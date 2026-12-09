@@ -121,8 +121,9 @@ jobs:
       - name: cold boot (run mode, egress none)
         run: |
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
-          sudo ./propel debug boot work/server.ext4 --port 8123 --json --keep --timeout 300s \
-            > boot.json 2> boot.err &
+          # Its own session, HUP ignored: the held boot must outlive this step's shell.
+          sudo setsid nohup ./propel debug boot work/server.ext4 --port 8123 --json --keep --timeout 300s \
+            > boot.json 2> boot.err < /dev/null &
           job=$!
           for _ in $(seq 1 600); do
             if [ -s boot.json ]; then break; fi
@@ -136,10 +137,12 @@ jobs:
           echo "PROPEL_INSTANCE_DIR=$(cat instance.dir)" >> "$GITHUB_ENV"
           jq -e '.direct == "10.201.0.2:25565" and .host == "127.0.0.1:25600" and .egress == "none"' boot.json
           jq -e '.slp.version == "Paper 26.3" and .guest.mode == "run"' boot.json
+          ./propel ping 10.201.0.2:25565
 
       - name: SLP via direct and host
         run: |
           set -euo pipefail
+          pgrep -a firecracker && pgrep -ax propel
           for a in 10.201.0.2:25565 127.0.0.1:25600; do
             ./propel ping "$a" --json | tee -a slp.jsonl
           done
