@@ -1,3 +1,4 @@
+# shellcheck shell=bash disable=SC2024 # outputs belong to the runner user, not root
 # Shared helpers of the restore integration tests (spec §7.2), sourced by tests/it/run.sh.
 #
 # Needs: root via sudo, /dev/kvm, jq, curl, python3; PROPEL = the propel binary; IT = a scratch

@@ -12,6 +12,7 @@ use crate::{Out, emit_json, line};
 use propel_core::backing::BackingRequest;
 use propel_core::instance::{self, Listed};
 use propel_core::{PropelError, Result};
+use propel_proto::ErrorCode;
 use propel_proto::api::{Instance, InstanceState};
 use std::io::Write;
 use std::path::PathBuf;
@@ -288,6 +289,30 @@ pub(crate) fn kill_one(_: &Ctx, l: &Listed) -> Result<()> {
     Err(linux_only(&format!("kill {}", l.id)))
 }
 
+/// After a failed restore: how long to wait before the next attempt, or `None` to give up.
+/// `capacity_exhausted` waits for capacity until `deadline` (`--wait-capacity`);
+/// `infra_kvm_entry_failed` (runner-images #15441) is retried at once, on a rebuilt slot, once.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn next_attempt(
+    e: &PropelError,
+    now: std::time::Instant,
+    deadline: Option<std::time::Instant>,
+    kvm_retried: &mut bool,
+) -> Option<std::time::Duration> {
+    match e.code() {
+        ErrorCode::CapacityExhausted => {
+            let left = deadline?.checked_duration_since(now).filter(|d| !d.is_zero())?;
+            let wait = std::time::Duration::from_secs(e.retry_after_s().unwrap_or(1).into());
+            Some(wait.min(left))
+        }
+        ErrorCode::InfraKvmEntryFailed if !*kvm_retried => {
+            *kvm_retried = true;
+            Some(std::time::Duration::ZERO)
+        }
+        _ => None,
+    }
+}
+
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 fn linux_only(what: &str) -> PropelError {
     PropelError::EnvUnsupported {
@@ -556,20 +581,15 @@ mod linux {
     /// runs out.
     fn restore_one(p: &Plan, name: Option<String>, slot: Option<u16>, k: &Knobs) -> Result<Instance> {
         let deadline = k.wait_capacity.map(|d| Instant::now() + d);
+        let mut kvm_retried = false;
         loop {
             let spec = p.spec(name.clone(), slot, k);
-            let r = launch(&p.exe, &p.root, &spec).and_then(Launched::wait);
-            match r {
-                Err(e)
-                    if e.code() == propel_proto::ErrorCode::CapacityExhausted
-                        && deadline.is_some_and(|d| Instant::now() < d) =>
-                {
-                    let wait = Duration::from_secs(e.retry_after_s().unwrap_or(1).into());
-                    std::thread::sleep(
-                        wait.min(deadline.map_or(wait, |d| d.saturating_duration_since(Instant::now()))),
-                    );
-                }
-                other => return other,
+            match launch(&p.exe, &p.root, &spec).and_then(Launched::wait) {
+                Err(e) => match super::next_attempt(&e, Instant::now(), deadline, &mut kvm_retried) {
+                    Some(wait) => std::thread::sleep(wait),
+                    None => return Err(e),
+                },
+                ok => return ok,
             }
         }
     }

@@ -71,7 +71,7 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   identity). Restore stack: `pagesource` (the `PageSource` trait a UFFD handler serves from:
   `MappedFile` over the hot tier, `ChunkSource` over the disk tier), `uffd` (the native
   userfaultfd handler: Firecracker's socket handshake, one thread per instance serving
-  `UFFDIO_COPY` / `UFFDIO_ZEROPAGE` by 2 MiB block), `instance` (records, listing and lookup,
+  `UFFDIO_COPY` / `UFFDIO_ZEROPAGE` by aligned 64 KiB block), `instance` (records, listing and lookup,
   capacity reservations, the holder report). `instance::linux` is the restore sequence and its
   lifetime: until the daemon exists, every instance is a detached `propel debug hold` process
   that owns its VM, slot, forwarder, UFFD handler, cgroup and hugepage admission, holds

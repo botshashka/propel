@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2024 # outputs belong to the runner user, not root
 # The restore integration tests of spec §7.2, one per subcommand, run by kvm-it.yml's `restore`
 # job from the repo root after `build`:
 #
@@ -58,7 +59,6 @@ cmd_build() {
   local dir=$1
   mocknet_up
   cp "$MOCK/ca.pem" "$dir/ca.pem"
-  # shellcheck disable=SC2024 # the output belongs to the runner user
   sudo "$P" --json build "$dir" > "$IT/build.json" 2> "$IT/build.err" || { cat "$IT/build.err"; die "build"; }
   cat "$IT/build.err"
   jq -c '{id, name, stats}' "$IT/build.json"
@@ -431,7 +431,9 @@ cmd_it12() {
   rc=$?
   set -e
   cat "$IT/it12-a.err"
-  [ "$rc" = 8 ] && grep -q 'file-4k is refused on hyperv-nested' "$IT/it12-a.err" || die "IT-12: serve file-4k on hyperv-nested exits $rc"
+  if [ "$rc" != 8 ] || ! grep -q 'file-4k is refused on hyperv-nested' "$IT/it12-a.err"; then
+    die "IT-12: serve file-4k on hyperv-nested exits $rc"
+  fi
   set +e
   sudo env PROPEL_FAKE_PROBE="$PWD/$FAKE_PROBE/azure-hyperv-nested.json" "$P" spawn "$SNAP" --memory-backing file-4k 2> "$IT/it12-b.err"
   rc=$?

@@ -1045,4 +1045,43 @@ mod instances {
             propel_core::backing::BackingRequest::File4k
         );
     }
+
+    #[test]
+    fn a_failed_restore_waits_for_capacity_or_retries_a_kvm_entry_failure_once() {
+        use crate::instances::next_attempt;
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let short = PropelError::CapacityExhausted {
+            resource: "hugepages".into(),
+            need: 1024,
+            available: 0,
+            retry_after_s: 5,
+        };
+        let mut kvm = false;
+        // No --wait-capacity: give up at once.
+        assert_eq!(next_attempt(&short, now, None, &mut kvm), None);
+        // Wait the retry hint, but never past the deadline; none once it passed.
+        let far = now + Duration::from_secs(60);
+        assert_eq!(
+            next_attempt(&short, now, Some(far), &mut kvm),
+            Some(Duration::from_secs(5))
+        );
+        let near = now + Duration::from_secs(2);
+        assert_eq!(
+            next_attempt(&short, now, Some(near), &mut kvm),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(next_attempt(&short, near, Some(near), &mut kvm), None);
+        assert!(!kvm);
+        // KVM_EXIT_FAIL_ENTRY: once, at once.
+        let entry = PropelError::InfraKvmEntryFailed {
+            message: "KVM_EXIT_FAIL_ENTRY".into(),
+        };
+        assert_eq!(next_attempt(&entry, now, None, &mut kvm), Some(Duration::ZERO));
+        assert!(kvm);
+        assert_eq!(next_attempt(&entry, now, None, &mut kvm), None);
+        // Anything else is final.
+        let other = PropelError::internal("x");
+        assert_eq!(next_attempt(&other, now, Some(far), &mut false), None);
+    }
 }
