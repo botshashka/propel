@@ -192,6 +192,10 @@ impl FcApi {
         self.checked("PUT", path, Some(body)).map(drop)
     }
 
+    pub fn patch(&self, path: &str, body: &Value) -> Result<(), FcError> {
+        self.checked("PATCH", path, Some(body)).map(drop)
+    }
+
     pub fn get(&self, path: &str) -> Result<Value, FcError> {
         let r = self.checked("GET", path, None)?;
         serde_json::from_slice(&r.body).map_err(|e| FcError::Malformed {

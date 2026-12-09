@@ -10,6 +10,11 @@
 # - the guest opens no connection to the host end of its slot (10.201.0.1);
 # - `STEP +24h` returns READY rc=0 and the guest wall clock moves +24h;
 # - SIGKILL of the `propel debug boot` process leaves 0 firecracker processes within 1 s.
+#
+# The `snapshot` job is spec §7.2 IT-1 and IT-11 (M3a scope): `propel build` of the same server
+# from a 3-line recipe — bake, snapshot, hot tier, disk tier, the second build `cached`, the
+# snapshot critical path on a cached bake ≤ 45 s; then the disk tier rehydrates an evicted hot
+# tier byte for byte and a corrupted chunk is `restore_failed` naming it; prune GCs the store.
 name: kvm-it
 
 on:
@@ -311,3 +316,179 @@ jobs:
             paper*.log
             pdeathsig.txt
             instance/
+
+  snapshot:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: propel-kvm-it
+
+      - name: runner
+        run: |
+          chmod +x propel
+          ./propel version
+          echo "nproc=$(nproc)"; grep -E '^MemTotal' /proc/meminfo
+          sudo apt-get -qq update && sudo apt-get -qq install -y e2fsprogs iproute2 iptables conntrack jq >/dev/null
+          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          mkdir -p work/lp
+          # The 3-line recipe (spec §5.3 shorthand) plus the LuckPerms warmup.
+          cat > work/lp/propel.toml <<'TOML'
+          name = "lp-demo"
+          plugins = ["modrinth:luckperms@5.5.71"]
+          [server]
+          paper = "26.3#273"
+          eula = true
+          [snapshot]
+          warmup = [ { line = "lp creategroup base", expect = "successfully created", timeout = "20s" } ]
+          TOML
+          cat work/lp/propel.toml
+
+      - name: IT-1 cold build (bake + snapshot)
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2024 # the output files belong to the runner user, not root
+          sudo ./propel --json build work/lp > build1.json 2> build1.err || { cat build1.err; exit 1; }
+          cat build1.err
+          jq -c '{id, name, cached, stats, hot: .artifacts.mem.tiers.hot, disk: .artifacts.mem.tiers.disk}' build1.json
+          jq -e '(.cached // false) == false and .state == "ready" and .name == "lp-demo"' build1.json
+          jq -e '.guest.server == {"type":"paper","version":"26.3","build":273,"protocol":.guest.server.protocol} and .guest.server.protocol > 0' build1.json
+          jq -e '.artifacts.mem.tiers.disk.state == "ready" and .artifacts.mem.tiers.disk.format == "propel.chunks/v1"' build1.json
+          jq -e '.stats.bake_ms > 0 and .stats.critical_path_ms > 0' build1.json
+          id=$(jq -r .id build1.json)
+          echo "SNAP=$id" >> "$GITHUB_ENV"
+          # The lock is written next to the recipe, owned by the recipe's owner.
+          cat work/lp/propel.lock
+          test "$(stat -c %U work/lp/propel.lock)" = "$(id -un)"
+          grep -F 'version = "26.3"' work/lp/propel.lock
+          grep -F 'build = 273' work/lp/propel.lock
+          # The guard agent's report is in the snapshot's boot log.
+          sudo cp "/var/lib/propel/snapshots/$id/boot.log" boot-1.log
+          grep -F 'rewrote sites=8 {java/util/Timer=6, java/util/TimerTask=1, java/util/TimerThread=1}' boot-1.log
+          grep -F 'base was successfully created' boot-1.log
+          # Committed state only: no staging, no scratch, no VM.
+          test -z "$(sudo ls -A /var/lib/propel/snapshots/.staging 2>/dev/null)"
+          test -z "$(sudo ls -A /run/propel/shm/staging 2>/dev/null)"
+          if sudo ls /var/lib/propel/images | grep -E '^\.'; then exit 1; fi
+          test "$(pgrep -cx firecracker || true)" = 0
+          # The baked image is read-only and fsck-clean.
+          img=$(jq -r '.artifacts.images[] | select(.role == "server") | .path' build1.json)
+          test "$(sudo stat -c %a "$img")" = 444
+          sudo e2fsck -fn "$img"
+
+      - name: IT-1 second build is cached; a forced one reuses the bake
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2024 # the output files belong to the runner user, not root
+          sudo ./propel --json build work/lp --locked > build2.json 2> build2.err || { cat build2.err; exit 1; }
+          jq -e --arg id "$SNAP" '.cached == true and .id == $id' build2.json
+          # shellcheck disable=SC2024 # the output files belong to the runner user, not root
+          sudo ./propel --json build --recipe work/lp/propel.toml --force > build3.json 2> build3.err \
+            || { cat build3.err; exit 1; }
+          cat build3.err
+          jq -c '{id, stats}' build3.json
+          jq -e --arg id "$SNAP" '(.cached // false) == false and .id != $id and (.stats | has("bake_ms") | not)' build3.json
+          jq -e --slurpfile a build1.json '.fingerprint_hash == $a[0].fingerprint_hash and .artifacts.images == $a[0].artifacts.images' build3.json
+          crit=$(jq -r .stats.critical_path_ms build3.json)
+          echo "snapshot critical path on a cached bake: ${crit} ms (budget 45000)"
+          jq -e '.stats.critical_path_ms <= 45000' build3.json
+          echo "SNAP3=$(jq -r .id build3.json)" >> "$GITHUB_ENV"
+          sudo ./propel snapshots ls
+          sudo ./propel snapshots inspect lp-demo
+          sudo ./propel --json snapshots ls | jq -e 'length == 2 and all(.[]; .eligible == true and .hot == "present")'
+
+      - name: IT-11 evict the hot tier, warm rehydrates byte for byte
+        run: |
+          set -euo pipefail
+          hot=$(jq -r .artifacts.mem.tiers.hot.path build3.json)
+          want=$(sudo sha256sum "$hot" | cut -d' ' -f1)
+          sudo rm "$hot"
+          sudo ./propel --json snapshots ls | jq -e --arg id "$SNAP3" '.[] | select(.id == $id) | .hot == "missing"'
+          # shellcheck disable=SC2024 # the output files belong to the runner user, not root
+          sudo ./propel --json snapshots warm "$SNAP3" > warm.json
+          jq . warm.json
+          jq -e '.rehydrated == true and .verified_chunks > 0 and .timings_ms.warm > 0' warm.json
+          got=$(sudo sha256sum "$hot" | cut -d' ' -f1)
+          echo "hot tier sha256 before $want, after $got"
+          test "$got" = "$want"
+          sudo ./propel --json snapshots warm "$SNAP3" | jq -e '.rehydrated == false'
+
+      - name: IT-11 a corrupted chunk is restore_failed naming the chunk
+        run: |
+          set -euo pipefail
+          d=/var/lib/propel/snapshots/$SNAP3
+          read -r idx off len < <(sudo jq -r '.pages[(.pages | length) / 2 | floor] | "\(.idx) \(.off) \(.len)"' "$d/mem.index.json")
+          echo "corrupting chunk $idx at mem.chunks offset $off (+$((len / 2)))"
+          sudo python3 - "$d/mem.chunks" "$((off + len / 2))" <<'PY'
+          import sys
+          with open(sys.argv[1], "r+b") as f:
+              f.seek(int(sys.argv[2])); b = f.read(1); f.seek(int(sys.argv[2])); f.write(bytes([b[0] ^ 0xFF]))
+          PY
+          sudo rm "$(jq -r .artifacts.mem.tiers.hot.path build3.json)"
+          set +e
+          sudo ./propel --json snapshots warm "$SNAP3" > warm-bad.json 2> warm-bad.err
+          rc=$?
+          set -e
+          cat warm-bad.err
+          test "$rc" = 9
+          jq -e --arg want "chunk $idx (mem.chunks offset $off)" \
+            '.error.code == "restore_failed" and (.error.message | contains($want))' warm-bad.err
+          test ! -e "$(jq -r .artifacts.mem.tiers.hot.path build3.json)"
+          # prune --verify finds it too.
+          sudo ./propel --json snapshots prune --verify --dry-run | tee prune-verify.json
+          jq -e --arg id "$SNAP3" 'any(.removed[]; . == $id)' prune-verify.json
+
+      - name: prune GCs the store
+        run: |
+          set -euo pipefail
+          sudo ./propel snapshots rm "$SNAP3"
+          sudo ./propel snapshots rm lp-demo
+          sudo ./propel --json snapshots prune | tee prune.json
+          jq -e '.freed_bytes > 0 and (.removed | any(startswith("images/"))) and (.removed | any(startswith("blobs/")))' prune.json
+          test -z "$(sudo ls -A /var/lib/propel/images)"
+          test -z "$(sudo ls -A /var/lib/propel/blobs/sha256)"
+          test -z "$(sudo ls -A /var/lib/propel/snapshots | grep -v '^.staging$' || true)"
+          test -z "$(sudo find /run/propel/hugetlbfs /run/propel/shm/hot -type f 2>/dev/null || true)"
+          sudo ./propel snapshots ls
+
+      - name: diagnostics
+        if: failure()
+        run: |
+          set +e
+          pgrep -a firecracker
+          cat build*.err warm*.err
+          sudo ls -laR /var/lib/propel/snapshots /var/lib/propel/images /run/propel 2>&1 | head -80
+          for d in /run/propel/instances/*; do sudo tail -40 "$d/fc.log"; sudo tail -80 "$d/serial.log"; done
+          grep -E 'HugePages|Hugetlb' /proc/meminfo
+
+      - name: summary
+        if: always()
+        run: |
+          {
+            echo "### propel build (IT-1, IT-11) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
+            echo '```'
+            jq -r '"cold build: bake_ms=\(.stats.bake_ms) boot_to_ready_ms=\(.stats.boot_to_ready_ms) settle_ms=\(.stats.settle_ms) prep_ms=\(.stats.prep_ms) snapshot_create_ms=\(.stats.snapshot_create_ms) hot_copy_ms=\(.stats.hot_copy_ms) critical_path_ms=\(.stats.critical_path_ms) disk_tier_ms=\(.stats.disk_tier_ms)"' build1.json 2>/dev/null || true
+            jq -r '"cached-bake build: critical_path_ms=\(.stats.critical_path_ms) boot_to_ready_ms=\(.stats.boot_to_ready_ms) pause_ms=\(.stats.pause_ms) snapshot_create_ms=\(.stats.snapshot_create_ms) hot_copy_ms=\(.stats.hot_copy_ms)"' build3.json 2>/dev/null || true
+            jq -r '"memory: \(.artifacts.mem.bytes) bytes, nonzero \(.artifacts.mem.nonzero_bytes); hot \(.artifacts.mem.tiers.hot.kind); disk tier \(.artifacts.mem.tiers.disk.bytes) bytes (zstd-1)"' build3.json 2>/dev/null || true
+            jq -r '"server image: \(.artifacts.images[] | select(.role == "server") | .bytes) bytes"' build1.json 2>/dev/null || true
+            jq -r '"second build cached=\(.cached)"' build2.json 2>/dev/null || true
+            jq -r '"warm: \(.timings_ms.warm) ms (verify \(.timings_ms.verify) ms), \(.verified_chunks) chunks"' warm.json 2>/dev/null || true
+            jq -r '.error.message' warm-bad.err 2>/dev/null || true
+            grep -ho 'sites=8 {[^}]*}' boot-1.log 2>/dev/null || echo "sites: not found"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: kvm-it-snapshot-logs
+          path: |
+            build*.json
+            build*.err
+            warm*.json
+            warm*.err
+            prune*.json
+            boot-*.log
+            work/lp/propel.lock

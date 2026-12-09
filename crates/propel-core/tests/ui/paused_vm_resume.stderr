@@ -1,0 +1,5 @@
+error[E0599]: no method named `resume` found for struct `Box<(dyn PausedVm + 'static)>` in the current scope
+ --> tests/ui/paused_vm_resume.rs:5:8
+  |
+5 |     vm.resume();
+  |        ^^^^^^ method not found in `Box<(dyn PausedVm + 'static)>`

@@ -1,0 +1,19 @@
+error[E0382]: use of moved value: `vm`
+ --> tests/ui/paused_vm_used_after_snapshot.rs:6:13
+  |
+4 | fn snapshot_twice(vm: Box<dyn PausedVm>, dst: &StagingDir) {
+  |                   -- move occurs because `vm` has type `Box<dyn PausedVm>`, which does not implement the `Copy` trait
+5 |     let _ = vm.snapshot_and_kill(dst);
+  |                ---------------------- `vm` moved due to this method call
+6 |     let _ = vm.kill();
+  |             ^^ value used here after move
+  |
+note: `propel_core::vm::PausedVm::snapshot_and_kill` takes ownership of the receiver `self`, which moves `vm`
+ --> src/vm.rs
+  |
+  |     fn snapshot_and_kill(self: Box<Self>, dst: &StagingDir) -> Result<(SnapshotFiles, Exited)>;
+  |                          ^^^^
+help: you could `clone` the value and consume it, if the following trait bounds could be satisfied: `dyn PausedVm: Sized` and `dyn PausedVm: Clone`
+  |
+5 |     let _ = vm.clone().snapshot_and_kill(dst);
+  |               ++++++++

@@ -474,3 +474,153 @@ fn port_problems_are_shared_with_ad_hoc_boots() {
     let many: Vec<u16> = (1..=20).collect();
     assert_eq!(port_problems(&many), ["at most 19 extra ports"]);
 }
+
+#[test]
+fn the_three_line_shorthand_is_the_minimal_recipe() {
+    let short = "[server]\npaper = \"26.3\"\neula  = true\n";
+    let r = Recipe::from_toml(short, None).unwrap();
+    assert_eq!(r, Recipe::from_toml(minimal(), None).unwrap());
+    r.validate_for_build(None).unwrap();
+    let pinned = Recipe::from_toml("[server]\npaper = \"26.3#273\"\neula = true\n", None).unwrap();
+    assert_eq!(pinned.server.build, Build::Number(273));
+    assert_eq!(pinned.server.version, "26.3");
+    assert_eq!(pinned.server.kind, ServerType::Paper);
+    assert_eq!(pinned.schema, RECIPE_SCHEMA, "schema defaults to 1");
+}
+
+#[test]
+fn plugin_strings_expand_to_full_entries_under_server_or_top_level() {
+    let want = vec![
+        Plugin::Path {
+            path: "./plugins".into(),
+        },
+        Plugin::Modrinth {
+            project: "luckperms".into(),
+            version: "5.5.71".into(),
+        },
+        Plugin::Path {
+            path: "build/libs/x.jar".into(),
+        },
+    ];
+    let list = r#"["./plugins", "modrinth:luckperms@5.5.71", "build/libs/x.jar"]"#;
+    let under_server = format!("[server]\npaper = \"26.3\"\neula = true\nplugins = {list}\n");
+    let top = format!("plugins = {list}\n[server]\npaper = \"26.3\"\neula = true\n");
+    for text in [under_server, top] {
+        let r = Recipe::from_toml(&text, None).unwrap();
+        assert_eq!(r.plugins, want, "{text}");
+    }
+    // Strings and tables mix in one top-level array, and the full spelling is untouched.
+    let mixed = Recipe::from_toml(
+        &format!(
+            "plugins = [\"a.jar\", {{ source = \"url\", url = \"https://e.org/f.jar\", sha256 = \"{H}\" }}]\n{}",
+            minimal()
+        ),
+        None,
+    )
+    .unwrap();
+    assert_eq!(mixed.plugins.len(), 2);
+    assert!(matches!(mixed.plugins[1], Plugin::Url { .. }));
+}
+
+#[test]
+fn shorthand_and_full_spelling_hash_identically() {
+    use crate::resolved::{Resolution, ResolvedFile, ResolvedRecipe};
+    let short = "[server]\npaper = \"26.3#273\"\neula = true\nplugins = [\"modrinth:luckperms@5.5.71\"]\n";
+    let full = "schema = 1\n[server]\ntype = \"paper\"\nversion = \"26.3\"\nbuild = 273\neula = true\n\
+                [[plugins]]\nsource = \"modrinth\"\nproject = \"luckperms\"\nversion = \"5.5.71\"\n";
+    let res = Resolution {
+        server_build: 273,
+        server_sha256: H.parse().unwrap(),
+        plugins: vec![ResolvedFile {
+            dest: "plugins/LuckPerms-Bukkit-5.5.71.jar".into(),
+            sha256: H.parse().unwrap(),
+        }],
+        files: vec![],
+        world: None,
+    };
+    let h = |t: &str| {
+        ResolvedRecipe::new(&Recipe::from_toml(t, None).unwrap(), &res)
+            .unwrap()
+            .recipe_hash()
+    };
+    assert_eq!(h(short), h(full));
+}
+
+#[test]
+fn a_missing_eula_is_refused_with_the_fix() {
+    for text in [
+        "[server]\npaper = \"26.3\"\n",
+        "schema = 1\n[server]\ntype = \"paper\"\nversion = \"26.3\"\nbuild = 1\n",
+    ] {
+        let e = Recipe::from_toml(text, Some("x/propel.toml")).unwrap_err();
+        let s = e.to_string();
+        assert_eq!(e.code(), propel_proto::ErrorCode::RecipeInvalid);
+        assert!(
+            s.contains("server.eula: missing") && s.contains("eula = true"),
+            "{s}"
+        );
+        assert!(s.contains("x/propel.toml"), "{s}");
+    }
+    let e = Recipe::from_toml("[server]\npaper = \"26.3\"\neula = false\n", None)
+        .unwrap()
+        .validate_for_build(None)
+        .unwrap_err();
+    assert!(e.to_string().contains(EULA_FALSE), "{e}");
+}
+
+#[test]
+fn bad_shorthand_is_reported_all_at_once() {
+    let e = Recipe::from_toml(
+        "plugins = [\"x.jar\"]\n[server]\npaper = \"26.3#x\"\ntype = \"paper\"\neula = true\nplugins = [\"modrinth:lp\", \"https://e.org/a.jar\", \"\"]\n",
+        None,
+    )
+    .unwrap_err();
+    let PropelError::RecipeInvalid { problems, .. } = &e else {
+        panic!("{e:?}")
+    };
+    let all = problems.join("\n");
+    for needle in [
+        "remove type",
+        "the build after '#' must be a number",
+        "given both under [server] and at the top level",
+    ] {
+        assert!(all.contains(needle), "{needle}: {all}");
+    }
+    let cases = [
+        ("[server]\npaper = 26\neula = true\n", "must be a string"),
+        ("[server]\npaper = \"26.3#0\"\neula = true\n", "≥ 1"),
+        (
+            "[server]\npaper = \"26 3\"\neula = true\n",
+            "expected a Paper version",
+        ),
+        (
+            "[server]\npaper = \"#5\"\neula = true\n",
+            "expected a Paper version",
+        ),
+        (
+            "[server]\npaper = \"26.3\"\neula = true\nplugins = \"x\"\n",
+            "plugins: must be a list",
+        ),
+        (
+            "[server]\npaper = \"26.3\"\neula = true\nplugins = [\"modrinth:lp@\"]\n",
+            "modrinth:<project>@<exact version>",
+        ),
+        (
+            "[server]\npaper = \"26.3\"\neula = true\nplugins = [\"http://e.org/a.jar\"]\n",
+            "needs its sha256",
+        ),
+        (
+            "[server]\npaper = \"26.3\"\neula = true\nplugins = [\" \"]\n",
+            "is empty",
+        ),
+        // A shorthand recipe still rejects unknown keys (after the rewrite, without spans).
+        (
+            "[server]\npaper = \"26.3\"\neula = true\ntypo = 1\n",
+            "unknown field `typo`",
+        ),
+    ];
+    for (text, needle) in cases {
+        let e = Recipe::from_toml(text, None).unwrap_err();
+        assert!(e.to_string().contains(needle), "{needle}: {e}");
+    }
+}

@@ -1,4 +1,7 @@
-# Captured verbatim from live endpoints; byte-exact (CRLF, ANSI escapes, binary frames).
+# Captured verbatim from live endpoints; byte-exact (CRLF, ANSI escapes, binary frames). The one edit:
+# third-party `Co-authored-by` trailers in Fill commit messages read `contributor <contributor@example.com>`.
 *.http -text
 *.bin binary
 *.log -text
+*.json -text
+*.body -text

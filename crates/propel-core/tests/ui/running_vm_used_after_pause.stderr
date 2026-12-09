@@ -1,0 +1,19 @@
+error[E0382]: use of moved value: `vm`
+ --> tests/ui/running_vm_used_after_pause.rs:6:13
+  |
+4 | fn pause_then_poke(vm: Box<dyn RunningVm>) {
+  |                    -- move occurs because `vm` has type `Box<dyn RunningVm>`, which does not implement the `Copy` trait
+5 |     let _paused = vm.pause();
+  |                      ------- `vm` moved due to this method call
+6 |     let _ = vm.kill();
+  |             ^^ value used here after move
+  |
+note: `propel_core::vm::RunningVm::pause` takes ownership of the receiver `self`, which moves `vm`
+ --> src/vm.rs
+  |
+  |     fn pause(self: Box<Self>) -> Result<Box<dyn PausedVm>>;
+  |              ^^^^
+help: you could `clone` the value and consume it, if the following trait bounds could be satisfied: `dyn RunningVm: Sized` and `dyn RunningVm: Clone`
+  |
+5 |     let _paused = vm.clone().pause();
+  |                     ++++++++

@@ -46,8 +46,8 @@ pub enum ChunkError {
     Io(#[from] io::Error),
     #[error("invalid chunk index: {0}")]
     InvalidIndex(String),
-    #[error("chunk {idx} is corrupt: {reason}")]
-    Corrupt { idx: u64, reason: String },
+    #[error("chunk {idx} (mem.chunks offset {off}) is corrupt: {reason}")]
+    Corrupt { idx: u64, off: u64, reason: String },
     #[error("page {0} is out of range")]
     OutOfRange(u64),
 }
@@ -280,7 +280,8 @@ impl<R: Read + Seek> ChunkReader<R> {
             return Ok(false);
         };
         let e = &self.index.pages[pos];
-        let corrupt = |reason: String| ChunkError::Corrupt { idx, reason };
+        let off = e.off;
+        let corrupt = |reason: String| ChunkError::Corrupt { idx, off, reason };
         // `len` is bounded by validate().
         self.frame.resize(e.len as usize, 0);
         self.src.seek(SeekFrom::Start(e.off))?;

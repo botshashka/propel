@@ -71,7 +71,7 @@ impl Default for UreqTransport {
             .timeout_recv_response(Some(Duration::from_secs(60)))
             // A stalled body fails (and is retried) instead of hanging setup forever.
             .timeout_per_read(Some(Duration::from_secs(60)))
-            .user_agent(format!("propel/{}", crate::VERSION))
+            .user_agent(user_agent())
             .build()
             .new_agent();
         UreqTransport { agent }
@@ -103,6 +103,14 @@ impl Transport for UreqTransport {
             body,
         })
     }
+}
+
+/// `propel/<version> (+<repo>)`: Modrinth asks API clients for an identifying User-Agent.
+pub fn user_agent() -> String {
+    format!(
+        "propel/{} (+https://github.com/botshashka/propel)",
+        crate::VERSION
+    )
 }
 
 /// Retry schedule.
@@ -241,12 +249,24 @@ impl Http {
         want: &Expected,
         dst: &Path,
     ) -> Result<u64, Fail> {
+        self.download_with(url, headers, |body| write_verified(body, dst, want))
+    }
+
+    /// GETs `url` and hands each 2xx body to `sink`, retrying like [`Http::get`] and also when
+    /// `sink` reports that the body broke off ([`VerifyError::Read`]). A mismatch or a local
+    /// failure is `Fail::Fatal`.
+    pub fn download_with<T>(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        mut sink: impl FnMut(Box<dyn Read + Send>) -> Result<T, VerifyError>,
+    ) -> Result<T, Fail> {
         self.retrying(|| {
             let r = match self.request(url, headers) {
                 Ok(r) => r,
                 Err(s) => return s,
             };
-            match write_verified(r.body, dst, want) {
+            match sink(r.body) {
                 Ok(n) => Step::Done(n),
                 Err(VerifyError::Read(e)) => Step::Retry {
                     why: format!("the body broke off: {e}"),

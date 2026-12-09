@@ -3,6 +3,19 @@
 //! Parsing is strict (`deny_unknown_fields` everywhere): a typo in a recipe is an error, not a
 //! silently ignored key. [`Recipe::validate`] checks cross-field rules; [`Recipe::validate_for_build`]
 //! additionally requires the explicit EULA acceptance.
+//!
+//! Two spellings parse to the same [`Recipe`]: the full schema, and the minimal shorthand
+//!
+//! ```toml
+//! [server]
+//! paper   = "26.3"            # or "26.3#273" (a pinned build)
+//! eula    = true
+//! plugins = ["./plugins", "modrinth:luckperms@5.5.71"]
+//! ```
+//!
+//! [`expand_shorthand`] rewrites the shorthand into the full schema before deserialisation, so
+//! everything downstream — validation, `recipe_hash`, the lock — sees one shape. `schema` defaults
+//! to 1. `eula` is never defaulted: a recipe without it is refused with the fix.
 
 use crate::duration::HumanDuration;
 use crate::{PropelError, Result};
@@ -24,6 +37,7 @@ pub const DEFAULT_VCPUS: u32 = 2;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
+    #[serde(default = "schema_v1")]
     pub schema: u32,
     /// Default snapshot name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -43,6 +57,10 @@ pub struct Recipe {
     pub network: Network,
     #[serde(default)]
     pub snapshot: SnapshotSpec,
+}
+
+fn schema_v1() -> u32 {
+    RECIPE_SCHEMA
 }
 
 propel_proto::open_enum!(
@@ -443,7 +461,7 @@ fn duration_problem(what: &str, d: HumanDuration) -> Option<String> {
 impl Recipe {
     /// Parses `propel.toml` text. `origin` (a file path) is used in error messages.
     pub fn from_toml(text: &str, origin: Option<&str>) -> Result<Self> {
-        let recipe: Recipe = toml::from_str(text).map_err(|e| {
+        let at = |e: toml::de::Error| {
             PropelError::recipe_invalid(
                 origin,
                 e.message().to_owned()
@@ -451,8 +469,24 @@ impl Recipe {
                         .map(|s| format!(" (at byte {})", s.start))
                         .unwrap_or_default(),
             )
+        };
+        let mut table: toml::Table = toml::from_str(text).map_err(at)?;
+        let expanded = expand_shorthand(&mut table).map_err(|problems| PropelError::RecipeInvalid {
+            path: origin.map(str::to_owned),
+            problems,
         })?;
-        Ok(recipe)
+        if let Some(toml::Value::Table(server)) = table.get("server")
+            && !server.contains_key("eula")
+        {
+            return Err(PropelError::recipe_invalid(origin, EULA_MISSING));
+        }
+        if expanded {
+            // The rewritten table has no source spans; its field names still say where.
+            Recipe::deserialize(toml::Value::Table(table))
+                .map_err(|e| PropelError::recipe_invalid(origin, e.message().to_owned()))
+        } else {
+            toml::from_str(text).map_err(at)
+        }
     }
 
     pub fn to_toml(&self) -> String {
@@ -475,12 +509,7 @@ impl Recipe {
     pub fn validate_for_build(&self, origin: Option<&str>) -> Result<()> {
         let mut p = self.problems();
         if !self.server.eula {
-            p.insert(
-                0,
-                "server.eula: must be true — accept the Minecraft EULA (https://aka.ms/MinecraftEULA) \
-                 by setting `eula = true`"
-                    .to_owned(),
-            );
+            p.insert(0, EULA_FALSE.to_owned());
         }
         Self::verdict(origin, p)
     }
@@ -621,8 +650,13 @@ impl Recipe {
                 .map(|e| format!("network.ports: {e}")),
         );
         for d in &net.dns {
-            if d.parse::<std::net::IpAddr>().is_err() {
-                p.push(format!("network.dns: {d:?} is not an IP address"));
+            match d.parse::<std::net::IpAddr>() {
+                Err(_) => p.push(format!("network.dns: {d:?} is not an IP address")),
+                // The guest's resolv.conf is built from IPv4 nameservers (its only network).
+                Ok(std::net::IpAddr::V6(_)) => {
+                    p.push(format!("network.dns: {d:?}: the guest network is IPv4-only"));
+                }
+                Ok(_) => {}
             }
         }
         let snap = &self.snapshot;
@@ -656,6 +690,135 @@ impl Recipe {
         p.extend(duration_problem("snapshot.settle", snap.settle));
         p.extend(duration_problem("snapshot.max_age", snap.max_age));
         p
+    }
+}
+
+/// `[server]` without `eula`: the problem names the fix.
+pub const EULA_MISSING: &str = "server.eula: missing — Propel never implies the Minecraft EULA; \
+     accept it (https://aka.ms/MinecraftEULA) by adding `eula = true` under [server]";
+/// `eula = false` in a recipe being built.
+pub const EULA_FALSE: &str = "server.eula: must be true — accept the Minecraft EULA \
+     (https://aka.ms/MinecraftEULA) by setting `eula = true` under [server]";
+
+/// The `[server] paper = "…"` shorthand: `"26.3"` (latest stable) or `"26.3#273"` (pinned).
+pub fn parse_paper_shorthand(s: &str) -> std::result::Result<(String, Build), String> {
+    let (version, build) = match s.split_once('#') {
+        None => (s, Build::LatestStable),
+        Some((v, b)) => match b.parse::<u32>() {
+            Ok(n) if n > 0 => (v, Build::Number(n)),
+            _ => {
+                return Err(format!(
+                    "server.paper: {s:?}: the build after '#' must be a number ≥ 1 (e.g. \"26.3#273\")"
+                ));
+            }
+        },
+    };
+    let ok = !version.is_empty()
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    if !ok {
+        return Err(format!(
+            "server.paper: {s:?}: expected a Paper version, e.g. \"26.3\" or \"26.3#273\""
+        ));
+    }
+    Ok((version.to_owned(), build))
+}
+
+/// One `plugins = [...]` string: `modrinth:<project>@<version>`, or a local `.jar` / directory.
+pub fn parse_plugin_shorthand(s: &str) -> std::result::Result<Plugin, String> {
+    if let Some(rest) = s.strip_prefix("modrinth:") {
+        return match rest.split_once('@') {
+            Some((project, version)) if !project.is_empty() && !version.is_empty() => Ok(Plugin::Modrinth {
+                project: project.to_owned(),
+                version: version.to_owned(),
+            }),
+            _ => Err(format!(
+                "plugin {s:?}: expected modrinth:<project>@<exact version>, e.g. modrinth:luckperms@5.5.71"
+            )),
+        };
+    }
+    if s.starts_with("https://") || s.starts_with("http://") {
+        return Err(format!(
+            "plugin {s:?}: a URL plugin needs its sha256 — use a [[plugins]] table with \
+             source = \"url\", url and sha256"
+        ));
+    }
+    if s.trim().is_empty() {
+        return Err("plugins: an entry is empty".into());
+    }
+    Ok(Plugin::Path { path: s.to_owned() })
+}
+
+/// Rewrites the shorthand spellings in a parsed `propel.toml` into the full schema: `[server]
+/// paper = …`, `[server] plugins = [...]` and string entries of a top-level `plugins` array.
+/// Returns whether anything changed; `Err` lists every shorthand problem.
+pub fn expand_shorthand(t: &mut toml::Table) -> std::result::Result<bool, Vec<String>> {
+    use toml::Value;
+    let mut problems = Vec::new();
+    let mut changed = false;
+    let mut moved_plugins = None;
+    if let Some(Value::Table(server)) = t.get_mut("server") {
+        if let Some(paper) = server.remove("paper") {
+            changed = true;
+            let clash: Vec<&str> = ["type", "version", "build"]
+                .into_iter()
+                .filter(|k| server.contains_key(*k))
+                .collect();
+            if !clash.is_empty() {
+                problems.push(format!(
+                    "server.paper: is shorthand for type/version/build; remove {}",
+                    clash.join(", ")
+                ));
+            }
+            match paper.as_str().map(parse_paper_shorthand) {
+                Some(Ok((version, build))) => {
+                    server.insert("type".into(), Value::String(ServerType::Paper.as_str().into()));
+                    server.insert("version".into(), Value::String(version));
+                    server.insert(
+                        "build".into(),
+                        match build {
+                            Build::Number(n) => Value::Integer(i64::from(n)),
+                            Build::LatestStable => Value::String("latest-stable".into()),
+                        },
+                    );
+                }
+                Some(Err(e)) => problems.push(e),
+                None => problems.push("server.paper: must be a string like \"26.3\"".into()),
+            }
+        }
+        if let Some(p) = server.remove("plugins") {
+            changed = true;
+            moved_plugins = Some(p);
+        }
+    }
+    if let Some(p) = moved_plugins {
+        if t.contains_key("plugins") {
+            problems.push("plugins: given both under [server] and at the top level; keep one".into());
+        } else {
+            t.insert("plugins".into(), p);
+        }
+    }
+    match t.get_mut("plugins") {
+        Some(Value::Array(items)) => {
+            for (i, item) in items.iter_mut().enumerate() {
+                let Value::String(s) = item else { continue };
+                changed = true;
+                match parse_plugin_shorthand(s) {
+                    Ok(p) => {
+                        *item = Value::try_from(&p).expect("plugins serialise to TOML");
+                    }
+                    Err(e) => problems.push(format!("plugins[{i}]: {e}")),
+                }
+            }
+        }
+        Some(_) if changed => problems.push("plugins: must be a list".into()),
+        _ => {}
+    }
+    if problems.is_empty() {
+        Ok(changed)
+    } else {
+        Err(problems)
     }
 }
 

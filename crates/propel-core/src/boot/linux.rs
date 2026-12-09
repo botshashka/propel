@@ -58,6 +58,12 @@ pub struct BootSpec {
     /// Place the VM in its own cgroup when a cgroup2 hierarchy is writable.
     pub cgroup: bool,
     pub ready_timeout: Duration,
+    /// Bind the slot's host ports and forward them once ready (run mode). A build's snapshot
+    /// boot has no clients, so it doesn't.
+    pub forward: bool,
+    /// Run mode: ready on this Paper log line (ANSI stripped) instead of a real SLP; both also
+    /// need `Done (`.
+    pub ready_log: Option<regex::Regex>,
 }
 
 /// What a ready boot reports.
@@ -207,7 +213,7 @@ impl Instance {
         };
         mgr.ensure(&slot)?;
         mgr.set_egress(&slot, spec.egress)?;
-        if spec.mode == GuestMode::Run {
+        if spec.mode == GuestMode::Run && spec.forward {
             let f = Forwarder::bind(Ipv4Addr::LOCALHOST, &slot.host_ports()).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::AddrInUse {
                     ports_in_use(&slot, &e)
@@ -276,7 +282,12 @@ impl Instance {
 
         let (direct, host) = slot.game();
         let mut wait = ReadyWait::new(spec.mode, direct.into());
+        wait.log = spec.ready_log.clone();
         wait.run(&mut control, &dir, pid, t_start, deadline)?;
+        if wait.slp.is_none() && spec.mode == GuestMode::Run {
+            // Ready by log line: one best-effort ping for the protocol number.
+            wait.slp = slp::ping(direct.into(), SLP_TIMEOUT).ok();
+        }
         let ready = t_fork.elapsed();
 
         let forwarded = |i: u16| {
@@ -343,6 +354,22 @@ impl Instance {
 
     pub fn control(&mut self) -> &mut Control {
         &mut self.control
+    }
+
+    /// The Firecracker API of this VM.
+    pub fn api(&self) -> FcApi {
+        FcApi::new(&self.booted.dir.join(config::API_SOCK), API_TIMEOUT)
+    }
+
+    /// SIGKILL Firecracker and reap it, then release everything else; how it ended (`None` if
+    /// it was already reaped).
+    pub fn kill(mut self) -> Option<std::process::ExitStatus> {
+        let st = self.held.child.take().and_then(|mut c| {
+            let _ = c.kill();
+            c.wait().ok()
+        });
+        drop(self);
+        st
     }
 
     /// Bake mode: `shutdown` (init stops Paper, syncs, unmounts and reboots), then wait for
@@ -431,6 +458,9 @@ fn connect_control(dir: &Path, pid: u32, deadline: Instant) -> crate::Result<(Co
 struct ReadyWait {
     mode: GuestMode,
     direct: SocketAddr,
+    /// Ready on a log line instead of an SLP.
+    log: Option<regex::Regex>,
+    log_at: Option<Duration>,
     offset: u64,
     tail: VecDeque<String>,
     done_at: Option<Duration>,
@@ -444,6 +474,8 @@ impl ReadyWait {
         ReadyWait {
             mode,
             direct,
+            log: None,
+            log_at: None,
             offset: 0,
             tail: VecDeque::with_capacity(TAIL_LINES),
             done_at: None,
@@ -458,7 +490,12 @@ impl ReadyWait {
     }
 
     fn ready(&self) -> bool {
-        self.done_at.is_some() && (self.mode == GuestMode::Bake || self.slp_at.is_some())
+        self.done_at.is_some()
+            && match (self.mode, &self.log) {
+                (GuestMode::Bake, _) => true,
+                (GuestMode::Run, Some(_)) => self.log_at.is_some(),
+                (GuestMode::Run, None) => self.slp_at.is_some(),
+            }
     }
 
     fn observe(&mut self, l: LogLine, since_start: Duration) {
@@ -467,6 +504,12 @@ impl ReadyWait {
         {
             self.done_at = Some(since_start);
             self.done_secs = Some(s);
+        }
+        if self.log_at.is_none()
+            && let Some(re) = &self.log
+            && re.is_match(&crate::console::strip_ansi(&l.text))
+        {
+            self.log_at = Some(since_start);
         }
         if self.tail.len() == TAIL_LINES {
             self.tail.pop_front();
@@ -507,6 +550,7 @@ impl ReadyWait {
                 self.offset = next;
             }
             if self.mode == GuestMode::Run
+                && self.log.is_none()
                 && self.done_at.is_some()
                 && self.slp_at.is_none()
                 && let Ok(s) = slp::ping(self.direct, SLP_TIMEOUT)
@@ -534,9 +578,10 @@ impl ReadyWait {
                 }
             }
             if Instant::now() >= deadline {
-                let what = match self.done_at {
-                    None => "no `Done (` line",
-                    Some(_) => "no SLP answer on the direct address",
+                let what = match (self.done_at, &self.log) {
+                    (None, _) => "no `Done (` line".to_owned(),
+                    (Some(_), Some(re)) => format!("no log line matching {:?}", re.as_str()),
+                    (Some(_), None) => "no SLP answer on the direct address".to_owned(),
                 };
                 return Err(boot_failure(
                     format!("not ready in time: {what}"),
@@ -650,6 +695,22 @@ mod tests {
         }
         assert_eq!(b.tail.len(), TAIL_LINES);
         assert_eq!(b.tail.back().cloned(), Some(format!("l{}", TAIL_LINES + 4)));
+    }
+
+    #[test]
+    fn a_log_condition_replaces_the_slp_and_still_needs_done() {
+        let line = |t: &str| LogLine {
+            offset: 0,
+            text: t.to_owned(),
+        };
+        let mut w = ReadyWait::new(GuestMode::Run, "10.201.0.2:25565".parse().unwrap());
+        w.log = Some(regex::Regex::new("^Timings Reset$").unwrap());
+        w.observe(line("\x1b[32mTimings Reset\x1b[0m"), Duration::from_millis(3));
+        assert_eq!(w.log_at, Some(Duration::from_millis(3)), "matched ANSI-stripped");
+        assert!(!w.ready(), "Done ( is still required");
+        w.observe(line("Done (1.0s)! For help"), Duration::from_millis(4));
+        assert!(w.ready());
+        assert!(w.slp_at.is_none());
     }
 
     #[test]

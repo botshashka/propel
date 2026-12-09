@@ -1,0 +1,862 @@
+use super::*;
+use crate::assets::download::tests::{Fake, http, ok};
+use crate::manifest::{Arch, DiskTierState, HostKernel, Vmm};
+use crate::mc::slp::SlpResult;
+use crate::resolve::Endpoints;
+use crate::resolve::tests::{
+    FILL, LP, MODRINTH, PAPER, fill_stable, lp_versions_url, modrinth_versions, stable_url,
+};
+use crate::snapshots::hot::PAGE;
+use crate::vm::{BakeReport, Exited, PausedVm, RunningVm, SnapshotFiles, VmHandle};
+use propel_guest_init::testkit::{FakeVm, fake_vm};
+use propel_proto::ErrorCode;
+use std::cell::{Cell, RefCell};
+use std::sync::{Arc, Mutex};
+
+const LP_URL: &str = "https://cdn.modrinth.com/data/Vebnzrzj/versions/b0mk8uS6/LuckPerms-Bukkit-5.5.71.jar";
+const PAPER_URL: &str = "https://fill-data.papermc.io/v1/objects/2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364/paper-26.3-273.jar";
+const LP_CREATED: &str = "[12:00:02 INFO]: [LP] base was successfully created.\n";
+
+fn online() -> Arc<Fake> {
+    Fake::with(vec![
+        (stable_url(), vec![ok(fill_stable().as_bytes())]),
+        (PAPER_URL.into(), vec![ok(PAPER)]),
+        (lp_versions_url(), vec![ok(modrinth_versions().as_bytes())]),
+        (LP_URL.into(), vec![ok(LP)]),
+    ])
+}
+
+/// What the fake hypervisor should do wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fail {
+    None,
+    Bake,
+    Boot,
+    Snapshot,
+}
+
+#[derive(Debug, Default)]
+struct Calls {
+    bakes: Vec<PathBuf>,
+    boots: Vec<VmSpec>,
+    kills: u32,
+    snapshots: u32,
+}
+
+/// Boots a [`FakeVm`] (the real guest control server over a fake vsock) and "snapshots" a fixed
+/// memory image.
+struct FakeHv {
+    instances: tempfile::TempDir,
+    mem: Vec<u8>,
+    fail: Cell<Fail>,
+    calls: Arc<Mutex<Calls>>,
+}
+
+impl FakeHv {
+    fn new() -> FakeHv {
+        let mut mem = vec![0u8; (2 * PAGE) as usize];
+        mem[..PAGE as usize].fill(0x5a);
+        FakeHv {
+            instances: tempfile::tempdir().unwrap(),
+            mem,
+            fail: Cell::new(Fail::None),
+            calls: Arc::default(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FakeRunning {
+    handle: VmHandle,
+    _vm: FakeVm,
+    mem: Vec<u8>,
+    fail: Fail,
+    calls: Arc<Mutex<Calls>>,
+}
+
+impl Drop for FakeRunning {
+    fn drop(&mut self) {
+        self.calls.lock().unwrap().kills += 1;
+    }
+}
+
+impl RunningVm for FakeRunning {
+    fn handle(&self) -> &VmHandle {
+        &self.handle
+    }
+    fn pause(self: Box<Self>) -> Result<Box<dyn PausedVm>> {
+        Ok(Box::new(FakePaused(*self)))
+    }
+    fn kill(self: Box<Self>) -> Result<Exited> {
+        Ok(Exited {
+            code: None,
+            signal: Some(9),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct FakePaused(FakeRunning);
+
+impl PausedVm for FakePaused {
+    fn handle(&self) -> &VmHandle {
+        &self.0.handle
+    }
+    fn pause_ms(&self) -> f64 {
+        0.5
+    }
+    fn snapshot_and_kill(self: Box<Self>, dst: &StagingDir) -> Result<(SnapshotFiles, Exited)> {
+        let vm = self.0;
+        vm.calls.lock().unwrap().snapshots += 1;
+        if vm.fail == Fail::Snapshot {
+            return Err(PropelError::Internal("snapshot/create: 400 boom".into()));
+        }
+        std::fs::write(dst.vmstate(), b"vmstate-bytes").unwrap();
+        std::fs::write(dst.mem(), &vm.mem).unwrap();
+        Ok((
+            SnapshotFiles {
+                vmstate: dst.vmstate(),
+                mem: dst.mem(),
+                create_ms: 12.0,
+            },
+            Exited {
+                code: None,
+                signal: Some(9),
+            },
+        ))
+    }
+    fn kill(self: Box<Self>) -> Result<Exited> {
+        Ok(Exited {
+            code: None,
+            signal: Some(9),
+        })
+    }
+}
+
+impl Hypervisor for FakeHv {
+    fn boot(&self, spec: &VmSpec) -> Result<Box<dyn RunningVm>> {
+        self.calls.lock().unwrap().boots.push(spec.clone());
+        if self.fail.get() == Fail::Boot {
+            return Err(PropelError::BootFailed {
+                message: "not ready in time".into(),
+                log_tail: vec![],
+            });
+        }
+        assert_eq!(spec.mode, GuestMode::Run);
+        let vm = fake_vm(0, 0, true, LP_CREATED);
+        // Like Firecracker's: an instance dir that outlives the VM, holding the vsock and logs.
+        let dir = self.instances.path().join(&spec.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&vm.uds, dir.join(propel_proto::guest::VSOCK_UDS)).unwrap();
+        std::fs::write(dir.join(crate::fc::config::SERIAL_LOG), "[    0.1] serial line\n").unwrap();
+        let handle = VmHandle {
+            id: spec.id.clone(),
+            dir,
+            pid: 1,
+            slot: 3,
+            direct: "10.201.3.2:25565".parse().unwrap(),
+            log_offset: 0,
+            boot_ms: 1500.0,
+            paper_done_secs: Some(1.0),
+            slp: Some(SlpResult {
+                address: "10.201.3.2:25565".into(),
+                version: "Paper 26.3".into(),
+                protocol: 777,
+                players: None,
+                motd: "A Minecraft Server".into(),
+                latency_ms: 0.2,
+                total_ms: 1.0,
+            }),
+        };
+        Ok(Box::new(FakeRunning {
+            handle,
+            _vm: vm,
+            mem: self.mem.clone(),
+            fail: self.fail.get(),
+            calls: self.calls.clone(),
+        }))
+    }
+
+    fn bake(&self, spec: &VmSpec) -> Result<BakeReport> {
+        assert_eq!((spec.mode, spec.egress), (GuestMode::Bake, LaunchEgress::Nat));
+        self.calls.lock().unwrap().bakes.push(spec.server_image.clone());
+        if self.fail.get() == Fail::Bake {
+            return Err(PropelError::BootFailed {
+                message: "the server exited (code Some(1)) before it was ready".into(),
+                log_tail: vec![],
+            });
+        }
+        // Paperclip's output lands on the (rw) drive.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&spec.server_image)
+            .unwrap();
+        f.write_all(b"\nversions/26.3/paper-26.3.jar\n").unwrap();
+        Ok(BakeReport {
+            boot_ms: 9000.0,
+            paper_done_secs: Some(8.0),
+            paper_exit_code: 0,
+        })
+    }
+}
+
+/// "Packs" a dir into a listing of its files and contents.
+#[derive(Default)]
+struct FakeImages {
+    packed: RefCell<Vec<BTreeMap<String, String>>>,
+    fscks: Cell<u32>,
+}
+
+fn tree(dir: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let rel = p.strip_prefix(dir).unwrap().to_string_lossy().into_owned();
+                out.insert(
+                    rel,
+                    String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned(),
+                );
+            }
+        }
+    }
+    out
+}
+
+impl ImageOps for FakeImages {
+    fn pack(&self, dir: &Path, img: &Path, size_mib: u64) -> Result<()> {
+        assert!(size_mib >= boot::BAKE_HEADROOM_MIB);
+        let t = tree(dir);
+        let listing: Vec<String> = t.keys().cloned().collect();
+        std::fs::write(img, listing.join("\n")).unwrap();
+        self.packed.borrow_mut().push(t);
+        Ok(())
+    }
+    fn fsck(&self, _: &Path) -> Result<i32> {
+        self.fscks.set(self.fscks.get() + 1);
+        Ok(0)
+    }
+    fn shrink(&self, img: &Path, slack_mib: u64) -> Result<u64> {
+        assert_eq!(slack_mib, IMAGE_SLACK_MIB);
+        Ok(std::fs::metadata(img).unwrap().len())
+    }
+}
+
+#[derive(Default)]
+struct Pool {
+    prepared: RefCell<Vec<u64>>,
+    released: RefCell<Vec<u64>>,
+}
+
+impl HotEnv for Pool {
+    fn prepare(&self, _: &HotKind, bytes: u64) -> Result<()> {
+        self.prepared.borrow_mut().push(bytes);
+        Ok(())
+    }
+    fn release(&self, _: &HotKind, bytes: u64) {
+        self.released.borrow_mut().push(bytes);
+    }
+}
+
+struct Fx {
+    _d: tempfile::TempDir,
+    dir: PathBuf,
+    store: Store,
+    rootfs: InstalledFile,
+    host: HostFacts,
+    hv: FakeHv,
+    images: FakeImages,
+    pool: Pool,
+}
+
+const RECIPE: &str = r#"plugins = ["./plugins", "modrinth:luckperms@5.5.71"]
+[server]
+paper = "26.3"
+eula = true
+[snapshot]
+warmup = [ { line = "lp creategroup base", expect = "successfully created", timeout = "5s" } ]
+settle = "10ms"
+prep = false
+"#;
+
+impl Fx {
+    fn new() -> Fx {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("proj");
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        std::fs::write(dir.join("plugins/a.jar"), b"a").unwrap();
+        let store = Store::new(&d.path().join("home"), &d.path().join("run"));
+        let rootfs_path = d.path().join("rootfs.ext4");
+        std::fs::write(&rootfs_path, b"rootfs").unwrap();
+        let rootfs = InstalledFile::record(&rootfs_path).unwrap();
+        let host = HostFacts {
+            vmm: Vmm {
+                name: "firecracker".into(),
+                version: "1.18.0".into(),
+                sha256: Sha256Hex([0xfc; 32]),
+                extra: Map::new(),
+            },
+            host_kernel: HostKernel {
+                release: "7.0.0".into(),
+                version: "#1 SMP".into(),
+                extra: Map::new(),
+            },
+            cpu_fingerprint: Digest([0xc9; 32]),
+            arch: Arch::X86_64,
+            assets_hash: Digest([0xa5; 32]),
+        };
+        Fx {
+            _d: d,
+            dir,
+            store,
+            rootfs,
+            host,
+            hv: FakeHv::new(),
+            images: FakeImages::default(),
+            pool: Pool::default(),
+        }
+    }
+
+    fn recipe(&self, text: &str) -> Recipe {
+        Recipe::from_toml(text, Some("proj/propel.toml")).unwrap()
+    }
+
+    fn build_with(
+        &self,
+        t: Arc<Fake>,
+        recipe: &Recipe,
+        lock: Option<&Lock>,
+        opts: &BuildOptions,
+    ) -> (Result<Built>, Vec<(BuildPhase, String)>) {
+        let h = http(t);
+        let b = Builder {
+            store: &self.store,
+            resolver: Resolver {
+                http: &h,
+                store: &self.store,
+                endpoints: Endpoints {
+                    fill: FILL.into(),
+                    modrinth: MODRINTH.into(),
+                },
+            },
+            hv: &self.hv,
+            images: &self.images,
+            rootfs: &self.rootfs,
+            host: &self.host,
+            hot_kind: HotKind::Tmpfs,
+            hot_env: &self.pool,
+        };
+        let mut events = Vec::new();
+        let r = b.build(
+            BuildInput {
+                recipe,
+                dir: &self.dir,
+                origin: Some("proj/propel.toml"),
+                lock,
+            },
+            opts,
+            &mut |p, m| events.push((p, m)),
+        );
+        (r, events)
+    }
+
+    fn build(&self, opts: &BuildOptions) -> Built {
+        let (r, _) = self.build_with(online(), &self.recipe(RECIPE), None, opts);
+        r.unwrap()
+    }
+
+    fn calls(&self) -> std::sync::MutexGuard<'_, Calls> {
+        self.hv.calls.lock().unwrap()
+    }
+
+    /// Nothing but committed state is left: no staging, scratch or temp files.
+    fn assert_clean(&self) {
+        let s = &self.store;
+        let empty = |p: PathBuf| {
+            let n = std::fs::read_dir(&p).map(|rd| rd.count()).unwrap_or(0);
+            assert_eq!(n, 0, "{} is not empty", p.display());
+        };
+        empty(s.snapshots_dir().join(store::STAGING));
+        empty(s.shm().join("staging"));
+        empty(self.hv.instances.path().to_path_buf());
+        for e in std::fs::read_dir(s.images_dir()).into_iter().flatten() {
+            let n = e.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!n.starts_with('.'), "scratch {n} left in images/");
+        }
+    }
+}
+
+fn names(events: &[(BuildPhase, String)]) -> Vec<BuildPhase> {
+    let mut v: Vec<BuildPhase> = events.iter().map(|(p, _)| *p).collect();
+    v.dedup();
+    v
+}
+
+#[test]
+fn a_cold_build_bakes_snapshots_and_commits_both_tiers() {
+    let fx = Fx::new();
+    let (r, events) = fx.build_with(
+        online(),
+        &fx.recipe(RECIPE),
+        None,
+        &BuildOptions {
+            name: Some("lp-demo".into()),
+            ..Default::default()
+        },
+    );
+    let b = r.unwrap();
+    use BuildPhase::*;
+    assert_eq!(
+        names(&events),
+        [Resolve, Bake, Boot, Warmup, Settle, Snapshot, Hot, Commit]
+    );
+    assert!(!b.cached && !b.bake_cached && b.lock_changed);
+
+    assert_eq!(b.downloads, 2, "paper + luckperms");
+
+    // The staged server dir.
+    let packed = fx.images.packed.borrow();
+    let t = &packed[0];
+    assert_eq!(t["paper.jar"].as_bytes(), PAPER);
+    assert_eq!(t["plugins/a.jar"], "a");
+    assert_eq!(t["plugins/LuckPerms-Bukkit-5.5.71.jar"].as_bytes(), LP);
+    assert_eq!(t["eula.txt"], "eula=true\n");
+    let props = &t["server.properties"];
+    assert!(
+        props.contains("server-port=25565\n") && props.contains("online-mode=false\n"),
+        "{props}"
+    );
+    let launch = propel_proto::guest::LaunchConfig::parse(t[LAUNCH_PATH].as_bytes()).unwrap();
+    assert_eq!(launch.network.egress, LaunchEgress::None);
+    assert_eq!(fx.images.fscks.get(), 1);
+
+    // The published image and its record.
+    let m = &b.manifest;
+    let server = &m.artifacts.images[1];
+    assert_eq!(server.role, ImageRole::Server);
+    let img = PathBuf::from(&server.path);
+    let key = b.manifest.artifacts.images[1].path.clone();
+    assert!(key.contains("/images/sha256-"), "{key}");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&img).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+    assert_eq!(server.sha256, sha256_file(&img).unwrap());
+    assert!(
+        std::fs::read_to_string(&img)
+            .unwrap()
+            .ends_with("paper-26.3.jar\n"),
+        "the bake's output"
+    );
+    let rootfs = &m.artifacts.images[0];
+    assert_eq!(
+        (rootfs.path.as_str(), rootfs.sha256),
+        (fx.rootfs.path.to_str().unwrap(), fx.rootfs.sha256)
+    );
+
+    // The boot: read-only image, recipe egress, warmup ran.
+    {
+        let calls = fx.calls();
+        assert_eq!(calls.bakes.len(), 1);
+        assert_eq!(calls.boots.len(), 1);
+        assert_eq!(calls.boots[0].server_image, img);
+        assert_eq!(calls.boots[0].egress, LaunchEgress::None);
+        assert_eq!(calls.boots[0].ready_timeout, READY_TIMEOUT);
+        assert!(matches!(calls.boots[0].ready, Ready::Slp));
+        assert_eq!((calls.snapshots, calls.kills), (1, 1));
+    }
+
+    // The manifest.
+    assert_eq!(m.name.as_deref(), Some("lp-demo"));
+    assert_eq!(m.state, SnapshotState::Ready);
+    assert_eq!(m.fingerprint, fingerprint(&b.manifest_recipe(&fx), &fx.host));
+    assert_eq!(m.fingerprint_hash, m.fingerprint.hash().unwrap());
+    assert_eq!(m.max_age_s, 7 * 86_400);
+    assert_eq!(
+        m.expires_at.duration_since(m.created_at),
+        SignedDuration::from_secs(7 * 86_400)
+    );
+    assert_eq!(m.guest.server.protocol, 777);
+    assert_eq!(
+        (m.guest.server.version.as_str(), m.guest.server.build),
+        ("26.3", 273)
+    );
+    assert_eq!(m.guest.ports.len(), 1);
+    assert_eq!(m.guest.ports[0].role, Some(PortRole::Game));
+    assert_eq!(m.artifacts.vmstate.bytes, 13);
+    assert_eq!(m.artifacts.mem.bytes, 2 * PAGE);
+    assert_eq!(m.artifacts.mem.nonzero_bytes, PAGE);
+    for k in [
+        "resolve_ms",
+        "bake_ms",
+        "boot_to_ready_ms",
+        "warmup_ms",
+        "settle_ms",
+        "pause_ms",
+        "snapshot_create_ms",
+        "hot_copy_ms",
+        "critical_path_ms",
+    ] {
+        assert!(m.stats.contains_key(k), "stats lack {k}: {:?}", m.stats.keys());
+    }
+    assert!(!m.stats.contains_key("prep_ms"), "prep = false");
+    assert_eq!(snapshots::load(&fx.store, &m.id).unwrap(), *m);
+
+    // Hot tier: tmpfs, byte-exact.
+    let hot = m.artifacts.mem.tiers.hot.as_ref().unwrap();
+    assert_eq!(hot.kind, HotKind::Tmpfs);
+    assert_eq!(std::fs::read(&hot.path).unwrap(), fx.hv.mem);
+    assert_eq!(*fx.pool.prepared.borrow(), [2 * PAGE]);
+    assert!(fx.pool.released.borrow().is_empty());
+    // Disk tier: ready, one stored page.
+    let disk = m.artifacts.mem.tiers.disk.as_ref().unwrap();
+    assert_eq!(disk.state, DiskTierState::Ready);
+    assert_eq!(b.disk.as_ref().unwrap().stored_pages, 1);
+    assert!(b.timings_ms.contains_key("disk_tier"));
+    assert!(
+        m.stats.contains_key("disk_tier_ms"),
+        "recorded in the committed manifest"
+    );
+
+    // boot.log: the Paper log (warmup included) and the serial tail.
+    let log = std::fs::read_to_string(fx.store.snapshot_dir(&m.id).join(store::BOOT_LOG)).unwrap();
+    assert!(log.contains("Done (1.0s)!"), "{log}");
+    assert!(log.contains("base was successfully created"), "{log}");
+    assert!(log.contains("# serial (tail)\n[    0.1] serial line"), "{log}");
+    // The recipe record.
+    let rdir = fx.store.recipe_dir(&m.fingerprint.recipe_hash);
+    let recipe_json = std::fs::read(rdir.join(RECIPE_JSON)).unwrap();
+    assert_eq!(Digest::of(&recipe_json), m.fingerprint.recipe_hash);
+    let lock: Lock = serde_json::from_slice(&std::fs::read(rdir.join(LOCK_JSON)).unwrap()).unwrap();
+    assert_eq!(lock, b.lock);
+    fx.assert_clean();
+}
+
+impl Built {
+    /// The resolved recipe this build recorded.
+    fn manifest_recipe(&self, fx: &Fx) -> ResolvedRecipe {
+        let p = fx
+            .store
+            .recipe_dir(&self.manifest.fingerprint.recipe_hash)
+            .join(RECIPE_JSON);
+        serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+    }
+}
+
+#[test]
+fn a_second_build_is_cached_and_force_reuses_only_the_bake() {
+    let fx = Fx::new();
+    let first = fx.build(&BuildOptions::default());
+    let (r, events) = fx.build_with(
+        online(),
+        &fx.recipe(RECIPE),
+        Some(&first.lock),
+        &BuildOptions::default(),
+    );
+    let second = r.unwrap();
+    assert!(second.cached && !second.lock_changed);
+    assert_eq!(second.manifest, first.manifest);
+    assert_eq!(second.downloads, 0, "the lock and blobs make it offline");
+    assert_eq!(names(&events), [BuildPhase::Resolve, BuildPhase::Commit]);
+    assert_eq!(fx.calls().boots.len(), 1);
+    assert_eq!(second.timings_ms.keys().collect::<Vec<_>>(), ["resolve"]);
+
+    let forced = fx.build(&BuildOptions {
+        force: true,
+        ..Default::default()
+    });
+    assert!(!forced.cached && forced.bake_cached);
+    assert_ne!(forced.manifest.id, first.manifest.id);
+    assert_eq!(forced.manifest.fingerprint_hash, first.manifest.fingerprint_hash);
+    assert_eq!(forced.manifest.artifacts.images, first.manifest.artifacts.images);
+    assert_eq!(fx.calls().bakes.len(), 1, "the image is reused");
+    assert_eq!(fx.calls().boots.len(), 2);
+    assert!(!forced.timings_ms.contains_key("bake"));
+
+    // A cache hit picks the newest.
+    assert_eq!(fx.build(&BuildOptions::default()).manifest.id, forced.manifest.id);
+}
+
+#[test]
+fn a_cache_hit_must_be_restorable_and_eligible() {
+    let fx = Fx::new();
+    let first = fx.build(&BuildOptions {
+        store: propel_proto::api::Store::Memory,
+        ..Default::default()
+    });
+    assert!(first.disk.is_none() && first.manifest.artifacts.mem.tiers.disk.is_none());
+    // A memory-only hit is upgraded when the build asks for the disk tier.
+    let up = fx.build(&BuildOptions::default());
+    assert!(up.cached);
+    assert_eq!(up.manifest.id, first.manifest.id);
+    assert!(snapshots::disk_ready(&up.manifest));
+    assert_eq!(
+        snapshots::load(&fx.store, &first.manifest.id).unwrap(),
+        up.manifest
+    );
+
+    // An evicted hot tier with a disk tier is still a hit (spawn warms it).
+    std::fs::remove_file(&up.manifest.artifacts.mem.tiers.hot.as_ref().unwrap().path).unwrap();
+    assert!(fx.build(&BuildOptions::default()).cached);
+
+    // Lost (memory-only, evicted): rebuilt.
+    let mem_only = fx.build(&BuildOptions {
+        store: propel_proto::api::Store::Memory,
+        force: true,
+        ..Default::default()
+    });
+    for e in snapshots::list(&fx.store).unwrap() {
+        if e.id != mem_only.manifest.id {
+            snapshots::remove(&fx.store, &e.id, None, &snapshots::hot::PlainDirs).unwrap();
+        }
+    }
+    std::fs::remove_file(&mem_only.manifest.artifacts.mem.tiers.hot.as_ref().unwrap().path).unwrap();
+    let rebuilt = fx.build(&BuildOptions::default());
+    assert!(!rebuilt.cached);
+
+    // A missing image makes it ineligible: rebuilt (and re-baked).
+    std::fs::remove_file(&rebuilt.manifest.artifacts.images[1].path).unwrap();
+    let bakes = fx.calls().bakes.len();
+    let again = fx.build(&BuildOptions::default());
+    assert!(!again.cached);
+    assert_eq!(fx.calls().bakes.len(), bakes + 1);
+}
+
+#[test]
+fn a_bake_failure_leaves_nothing_behind() {
+    let fx = Fx::new();
+    fx.hv.fail.set(Fail::Bake);
+    let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+    let e = r.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::BootFailed);
+    assert!(snapshots::list(&fx.store).unwrap().is_empty());
+    let images: Vec<_> = std::fs::read_dir(fx.store.images_dir()).unwrap().collect();
+    assert!(images.is_empty(), "no image, no record, no scratch");
+    fx.assert_clean();
+    assert!(fx.calls().boots.is_empty());
+}
+
+#[test]
+fn a_boot_or_snapshot_failure_leaves_the_baked_image_and_nothing_else() {
+    for fail in [Fail::Boot, Fail::Snapshot] {
+        let fx = Fx::new();
+        fx.hv.fail.set(fail);
+        let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+        let e = r.unwrap_err();
+        assert!(snapshots::list(&fx.store).unwrap().is_empty(), "{fail:?}: {e}");
+        assert_eq!(
+            std::fs::read_dir(fx.store.images_dir()).unwrap().count(),
+            2,
+            "image + record"
+        );
+        let hot = fx.store.shm().join("hot");
+        assert_eq!(std::fs::read_dir(&hot).map(|d| d.count()).unwrap_or(0), 0);
+        fx.assert_clean();
+        if fail == Fail::Snapshot {
+            assert_eq!(fx.calls().kills, 1, "the VM is gone");
+        }
+        // The retry reuses the bake.
+        fx.hv.fail.set(Fail::None);
+        let ok = fx.build(&BuildOptions::default());
+        assert!(ok.bake_cached && !ok.cached);
+    }
+}
+
+#[test]
+fn a_failed_warmup_or_prep_kills_the_vm_and_commits_nothing() {
+    let fx = Fx::new();
+    let text = RECIPE
+        .replace("successfully created", "never printed")
+        .replace("5s", "300ms");
+    let (r, _) = fx.build_with(online(), &fx.recipe(&text), None, &BuildOptions::default());
+    let e = r.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::ExpectNotMatched, "{e}");
+    assert_eq!(fx.calls().kills, 1);
+    assert!(snapshots::list(&fx.store).unwrap().is_empty());
+    fx.assert_clean();
+
+    // The fake guest has no jcmd, so prep fails like a broken JVM would.
+    let text = RECIPE.replace("prep = false", "prep = true");
+    let (r, _) = fx.build_with(online(), &fx.recipe(&text), None, &BuildOptions::default());
+    let e = r.unwrap_err();
+    assert!(
+        e.to_string().contains("jcmd") || e.to_string().contains("nonexistent"),
+        "{e}"
+    );
+    assert_eq!(fx.calls().kills, 2);
+    assert!(snapshots::list(&fx.store).unwrap().is_empty());
+    fx.assert_clean();
+}
+
+#[test]
+fn bad_inputs_fail_before_anything_runs() {
+    let fx = Fx::new();
+    let (r, _) = fx.build_with(
+        online(),
+        &fx.recipe(RECIPE),
+        None,
+        &BuildOptions {
+            name: Some("snp_x".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(r.unwrap_err().code(), ErrorCode::InvalidArgument);
+    // Refused when parsed or when built, never booted.
+    let refused = |text: &str| match Recipe::from_toml(text, None) {
+        Err(e) => e,
+        Ok(recipe) => fx
+            .build_with(online(), &recipe, None, &BuildOptions::default())
+            .0
+            .unwrap_err(),
+    };
+    let e = refused(&RECIPE.replace("eula = true", "eula = false"));
+    assert_eq!(e.code(), ErrorCode::RecipeInvalid);
+    assert!(e.to_string().contains("eula"), "{e}");
+    let e = refused(&RECIPE.replace("eula = true\n", ""));
+    assert_eq!(e.code(), ErrorCode::RecipeInvalid);
+    assert!(e.to_string().contains("eula"), "{e}");
+    let e = refused(&RECIPE.replace("settle = \"10ms\"", "settle = \"10ms\"\nready = \"log:(\""));
+    assert_eq!(e.code(), ErrorCode::RecipeInvalid);
+    assert!(fx.calls().boots.is_empty() && fx.calls().bakes.is_empty());
+    // --locked without a lock.
+    let (r, _) = fx.build_with(
+        online(),
+        &fx.recipe(RECIPE),
+        None,
+        &BuildOptions {
+            locked: true,
+            ..Default::default()
+        },
+    );
+    assert!(r.is_err());
+    assert!(fx.calls().bakes.is_empty());
+}
+
+#[test]
+fn a_log_ready_condition_and_extra_ports_reach_the_vm() {
+    let fx = Fx::new();
+    let text = RECIPE.replace(
+        "settle = \"10ms\"",
+        "settle = \"10ms\"\nready = \"log:Timings Reset\"",
+    ) + "[network]\nports = [8123]\n";
+    let (r, _) = fx.build_with(
+        online(),
+        &fx.recipe(&text),
+        None,
+        &BuildOptions {
+            max_age_s: Some(60),
+            ..Default::default()
+        },
+    );
+    let b = r.unwrap();
+    let calls = fx.calls();
+    assert!(matches!(&calls.boots[0].ready, Ready::Log(re) if re.as_str() == "Timings Reset"));
+    assert_eq!(calls.boots[0].extra_ports, [8123]);
+    let ports: Vec<(u16, Option<PortRole>)> = b
+        .manifest
+        .guest
+        .ports
+        .iter()
+        .map(|p| (p.guest, p.role.clone()))
+        .collect();
+    assert_eq!(ports, [(25565, Some(PortRole::Game)), (8123, None)]);
+    assert_eq!(b.manifest.max_age_s, 60);
+}
+
+#[test]
+fn the_recipe_name_is_the_default_and_the_flag_wins() {
+    let fx = Fx::new();
+    let text = format!("name = \"from-recipe\"\n{RECIPE}");
+    let (r, _) = fx.build_with(online(), &fx.recipe(&text), None, &BuildOptions::default());
+    assert_eq!(r.unwrap().manifest.name.as_deref(), Some("from-recipe"));
+    let (r, _) = fx.build_with(
+        online(),
+        &fx.recipe(&text),
+        None,
+        &BuildOptions {
+            name: Some("flag".into()),
+            force: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(r.unwrap().manifest.name.as_deref(), Some("flag"));
+}
+
+#[test]
+fn names_properties_and_dumpe2fs() {
+    for ok in ["lp-demo", "a", "a.b_c-1", "snp", &"x".repeat(63)] {
+        check_name(ok).unwrap();
+    }
+    for bad in ["", ".hidden", "snp_01", "Upper", "a b", "a/b", &"x".repeat(64)] {
+        assert_eq!(
+            check_name(bad).unwrap_err().code(),
+            ErrorCode::InvalidArgument,
+            "{bad:?}"
+        );
+    }
+    // `dumpe2fs -h` (e2fsprogs 1.47) header lines.
+    let out = "dumpe2fs 1.47.0 (5-Feb-2023)\nFilesystem volume name:   propel-server\n\
+               Block count:              93184\nReserved block count:     0\n\
+               Free blocks:              16113\nBlock size:               4096\n";
+    assert_eq!(fs_bytes(out), Some(93184 * 4096));
+    assert_eq!(fs_bytes("Block count: 1\n"), None);
+    assert_eq!(fs_bytes("Block count: x\nBlock size: 4096\n"), None);
+}
+
+/// The real e2fsprogs round trip, where they are installed (CI's Linux jobs).
+#[test]
+fn e2fs_packs_checks_and_shrinks_with_slack() {
+    if crate::tool::e2fsprogs("mke2fs").is_err() || crate::tool::e2fsprogs("resize2fs").is_err() {
+        eprintln!("skipped: no e2fsprogs");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("srv");
+    std::fs::create_dir_all(src.join("plugins")).unwrap();
+    std::fs::write(src.join("paper.jar"), vec![7u8; 3 << 20]).unwrap();
+    let img = d.path().join("img.ext4");
+    E2fs.pack(&src, &img, 256).unwrap();
+    assert_eq!(std::fs::metadata(&img).unwrap().len(), 256 << 20);
+    assert!(E2fs.fsck(&img).unwrap() <= 1);
+    let bytes = E2fs.shrink(&img, IMAGE_SLACK_MIB).unwrap();
+    assert_eq!(std::fs::metadata(&img).unwrap().len(), bytes);
+    assert!(
+        ((3 + IMAGE_SLACK_MIB) << 20..256 << 20).contains(&bytes),
+        "{bytes}"
+    );
+    assert!(bytes.is_multiple_of(1 << 20));
+    assert!(E2fs.fsck(&img).unwrap() <= 1, "still a clean filesystem");
+}
+
+#[test]
+fn a_commit_failure_after_the_hot_copy_removes_it_and_returns_the_pages() {
+    let fx = Fx::new();
+    // `snapshots/.staging` can't be created: the commit fails after the hot tier was filled.
+    std::fs::create_dir_all(fx.store.snapshots_dir()).unwrap();
+    std::fs::write(fx.store.snapshots_dir().join(store::STAGING), b"in the way").unwrap();
+    let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+    assert!(r.is_err());
+    assert_eq!(*fx.pool.prepared.borrow(), [2 * PAGE]);
+    assert_eq!(
+        *fx.pool.released.borrow(),
+        [2 * PAGE],
+        "the pages are handed back"
+    );
+    let hot = fx.store.shm().join("hot");
+    assert_eq!(
+        std::fs::read_dir(&hot).unwrap().count(),
+        0,
+        "no uncommitted hot file"
+    );
+    assert!(
+        std::fs::read_dir(fx.store.shm().join("staging"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}

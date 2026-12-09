@@ -33,6 +33,7 @@ hex.workspace = true
 [dev-dependencies]
 propel-guest-init = { workspace = true, features = ["testkit"] }
 tempfile.workspace = true
+trybuild.workspace = true
 
 [lints]
 workspace = true

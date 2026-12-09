@@ -1,0 +1,280 @@
+//! Modrinth v2 (`https://api.modrinth.com/v2`): a project's server-plugin versions and their jar.
+//!
+//! `GET /project/{id|slug}/version?loaders=[…server loaders…]` lists versions newest first. A
+//! file carries `hashes.sha1` and `hashes.sha512` — never sha256, which Propel computes on
+//! download. Version numbers are the author's: LuckPerms publishes `v5.5.71-bukkit`, so a recipe's
+//! `version = "5.5.71"` matches by exact `version_number` or id first, then with a leading `v` and
+//! a `-<loader>`/`+<loader>` suffix ignored. An unknown project is a 404 with an empty body. The
+//! golden tests parse a response captured from the live API.
+
+use serde::Deserialize;
+
+pub const BASE: &str = "https://api.modrinth.com/v2";
+/// Loaders whose plugins run on Paper.
+pub const SERVER_LOADERS: [&str; 5] = ["paper", "bukkit", "spigot", "folia", "purpur"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Version {
+    pub id: String,
+    pub project_id: String,
+    pub version_number: String,
+    #[serde(default)]
+    pub loaders: Vec<String>,
+    #[serde(default)]
+    pub game_versions: Vec<String>,
+    pub files: Vec<File>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct File {
+    pub url: String,
+    pub filename: String,
+    #[serde(default)]
+    pub primary: bool,
+    pub size: u64,
+    pub hashes: Hashes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Hashes {
+    pub sha512: Option<String>,
+    pub sha1: Option<String>,
+}
+
+/// The jar a recipe's `{project, version}` resolves to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picked {
+    pub version_id: String,
+    pub version_number: String,
+    pub url: String,
+    pub filename: String,
+    pub size: u64,
+    pub sha512: crate::digest::Sha512Hex,
+}
+
+/// Project ids and slugs are interpolated into URLs.
+pub fn valid_project(p: &str) -> bool {
+    !p.is_empty() && p.len() <= 64 && p.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
+}
+
+pub fn versions_url(base: &str, project: &str) -> String {
+    let loaders: Vec<String> = SERVER_LOADERS.iter().map(|l| format!("%22{l}%22")).collect();
+    format!(
+        "{base}/project/{project}/version?loaders=%5B{}%5D",
+        loaders.join(",")
+    )
+}
+
+pub fn parse_versions(body: &[u8]) -> Result<Vec<Version>, String> {
+    serde_json::from_slice(body).map_err(|e| format!("unexpected Modrinth versions response: {e}"))
+}
+
+/// `5.5.71`, `v5.5.71`, `v5.5.71-bukkit` and `5.5.71+paper` all normalise to `5.5.71` (the
+/// suffix only when it names one of the version's own loaders).
+fn normalise(n: &str, loaders: &[String]) -> String {
+    let n = n.strip_prefix(['v', 'V']).unwrap_or(n);
+    for l in loaders {
+        for sep in ['-', '+'] {
+            if let Some(base) = n.strip_suffix(&format!("{sep}{l}")) {
+                return base.to_owned();
+            }
+        }
+    }
+    n.to_owned()
+}
+
+/// Picks the version a recipe names and its primary jar.
+pub fn pick(versions: &[Version], project: &str, want: &str) -> Result<Picked, String> {
+    let exact: Vec<&Version> = versions
+        .iter()
+        .filter(|v| v.version_number == want || v.id == want)
+        .collect();
+    let candidates = if exact.is_empty() {
+        let w = normalise(want, &[]);
+        versions
+            .iter()
+            .filter(|v| normalise(&v.version_number, &v.loaders) == w)
+            .collect()
+    } else {
+        exact
+    };
+    let v = match candidates.as_slice() {
+        [v] => *v,
+        [] => {
+            let near: Vec<&str> = versions
+                .iter()
+                .take(5)
+                .map(|v| v.version_number.as_str())
+                .collect();
+            return Err(format!(
+                "modrinth: {project} has no Paper/Bukkit version {want:?} (newest: {})",
+                if near.is_empty() {
+                    "none".to_owned()
+                } else {
+                    near.join(", ")
+                }
+            ));
+        }
+        many => {
+            let ids: Vec<String> = many
+                .iter()
+                .map(|v| format!("{} ({})", v.version_number, v.id))
+                .collect();
+            return Err(format!(
+                "modrinth: {project} version {want:?} is ambiguous: {}; use the exact version number or id",
+                ids.join(", ")
+            ));
+        }
+    };
+    let file = match v.files.iter().find(|f| f.primary) {
+        Some(f) => f,
+        None if v.files.len() == 1 => &v.files[0],
+        None => {
+            return Err(format!(
+                "modrinth: {project} {} has {} files and none is primary",
+                v.version_number,
+                v.files.len()
+            ));
+        }
+    };
+    if !file.filename.ends_with(".jar") || file.filename.contains('/') || file.filename.starts_with('.') {
+        return Err(format!(
+            "modrinth: {project} {}: primary file {:?} is not a plugin jar",
+            v.version_number, file.filename
+        ));
+    }
+    let sha512 = file
+        .hashes
+        .sha512
+        .as_deref()
+        .ok_or_else(|| format!("modrinth: {project} {}: the file has no sha512", v.version_number))?
+        .parse()
+        .map_err(|e| format!("modrinth: {project} {}: sha512: {e}", v.version_number))?;
+    Ok(Picked {
+        version_id: v.id.clone(),
+        version_number: v.version_number.clone(),
+        url: file.url.clone(),
+        filename: file.filename.clone(),
+        size: file.size,
+        sha512,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn golden() -> Vec<Version> {
+        let p = format!(
+            "{}/tests/golden/modrinth/luckperms-versions-server.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        parse_versions(&std::fs::read(p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn parses_real_modrinth_version_response() {
+        let vs = golden();
+        assert_eq!(vs.len(), 5);
+        let v = &vs[0];
+        assert_eq!(
+            (v.id.as_str(), v.version_number.as_str()),
+            ("b0mk8uS6", "v5.5.71-bukkit")
+        );
+        assert!(v.loaders.iter().any(|l| l == "paper"));
+        assert!(v.game_versions.iter().any(|g| g == "26.3"));
+        // Modrinth publishes sha1 + sha512 only.
+        let f = &v.files[0];
+        assert!(f.hashes.sha512.is_some() && f.hashes.sha1.is_some());
+        let p = pick(&vs, "luckperms", "5.5.71").unwrap();
+        assert_eq!(p.version_id, "b0mk8uS6");
+        assert_eq!(p.filename, "LuckPerms-Bukkit-5.5.71.jar");
+        assert_eq!(
+            p.url,
+            "https://cdn.modrinth.com/data/Vebnzrzj/versions/b0mk8uS6/LuckPerms-Bukkit-5.5.71.jar"
+        );
+        assert!(p.size > 1_000_000);
+        assert_eq!(p.sha512.to_string(), *f.hashes.sha512.as_ref().unwrap());
+    }
+
+    #[test]
+    fn versions_match_exactly_by_id_or_normalised() {
+        let vs = golden();
+        for want in ["5.5.71", "v5.5.71", "v5.5.71-bukkit", "b0mk8uS6"] {
+            assert_eq!(
+                pick(&vs, "luckperms", want).unwrap().version_id,
+                "b0mk8uS6",
+                "{want}"
+            );
+        }
+        assert_eq!(
+            pick(&vs, "luckperms", "5.5.53").unwrap().version_number,
+            "v5.5.53-bukkit"
+        );
+        let e = pick(&vs, "luckperms", "5.5.7").unwrap_err();
+        assert!(
+            e.contains("no Paper/Bukkit version \"5.5.7\"") && e.contains("v5.5.71-bukkit"),
+            "{e}"
+        );
+        let e = pick(&[], "x", "1").unwrap_err();
+        assert!(e.contains("newest: none"), "{e}");
+        // A suffix that is not one of the version's loaders is part of the number.
+        let mut odd = vs[0].clone();
+        odd.version_number = "5.5.71-beta".into();
+        assert!(pick(&[odd], "luckperms", "5.5.71").is_err());
+    }
+
+    #[test]
+    fn edge_cases_in_versions_and_files() {
+        let vs = golden();
+        let mut twin = vs[0].clone();
+        twin.id = "zzzzzzzz".into();
+        twin.version_number = "5.5.71+paper".into();
+        let e = pick(&[vs[0].clone(), twin], "luckperms", "5.5.71").unwrap_err();
+        assert!(e.contains("ambiguous") && e.contains("zzzzzzzz"), "{e}");
+
+        let mut v = vs[0].clone();
+        let mut extra = v.files[0].clone();
+        extra.primary = false;
+        v.files[0].primary = false;
+        v.files.push(extra);
+        assert!(
+            pick(&[v.clone()], "lp", "5.5.71")
+                .unwrap_err()
+                .contains("none is primary")
+        );
+        v.files.truncate(1);
+        assert_eq!(
+            pick(&[v.clone()], "lp", "5.5.71").unwrap().filename,
+            "LuckPerms-Bukkit-5.5.71.jar"
+        );
+        for bad in ["LuckPerms.zip", "a/b.jar", ".hidden.jar"] {
+            let mut b = v.clone();
+            b.files[0].filename = bad.into();
+            assert!(
+                pick(&[b], "lp", "5.5.71")
+                    .unwrap_err()
+                    .contains("not a plugin jar"),
+                "{bad}"
+            );
+        }
+        let mut b = v.clone();
+        b.files[0].hashes.sha512 = None;
+        assert!(pick(&[b], "lp", "5.5.71").unwrap_err().contains("no sha512"));
+        let mut b = v.clone();
+        b.files[0].hashes.sha512 = Some("zz".into());
+        assert!(pick(&[b], "lp", "5.5.71").unwrap_err().contains("sha512"));
+        assert!(parse_versions(b"{}").unwrap_err().contains("unexpected Modrinth"));
+        assert_eq!(
+            versions_url(BASE, "luckperms"),
+            "https://api.modrinth.com/v2/project/luckperms/version?loaders=%5B%22paper%22,%22bukkit%22,%22spigot%22,%22folia%22,%22purpur%22%5D"
+        );
+        assert!(valid_project("luckperms") && valid_project("Vebnzrzj") && valid_project("a_b-c"));
+        assert!(
+            !valid_project("")
+                && !valid_project("a/b")
+                && !valid_project("a?b")
+                && !valid_project(&"x".repeat(65))
+        );
+    }
+}

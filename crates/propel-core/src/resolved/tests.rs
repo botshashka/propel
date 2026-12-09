@@ -393,3 +393,76 @@ fn resolved_spec_example_matches_the_committed_golden_file() {
     let back: ResolvedRecipe = serde_json::from_str(&golden).unwrap();
     assert_eq!(back.recipe_hash().to_string(), GOLDEN_RECIPE_HASH);
 }
+
+#[test]
+fn the_launch_config_carries_args_network_tmpfs_and_debug_exec() {
+    let r = resolved(&spec_example());
+    let l = r.launch_config();
+    l.validate().unwrap();
+    assert_eq!(l.java.args, r.java.args);
+    assert_eq!(l.network.egress, LaunchEgress::None);
+    assert!(l.network.dns.is_empty(), "offline: no nameservers");
+    assert_eq!((l.vm.run_mib, l.vm.tmp_mib), (768, 256));
+    assert!(l.debug_exec);
+    let nat = resolved(
+        &spec_example()
+            .replace("egress = \"none\"", "egress = \"nat\"")
+            .replace("debug_exec = true", "debug_exec = false"),
+    )
+    .launch_config();
+    assert_eq!(nat.network.egress, LaunchEgress::Nat);
+    assert_eq!(
+        nat.network.dns,
+        ["1.1.1.1".parse::<std::net::Ipv4Addr>().unwrap()]
+    );
+    assert!(!nat.debug_exec);
+}
+
+#[test]
+fn the_bake_key_covers_the_image_content_and_the_assets_only() {
+    let assets: Digest = format!("sha256:{}", "ab".repeat(32)).parse().unwrap();
+    let other_assets: Digest = format!("sha256:{}", "cd".repeat(32)).parse().unwrap();
+    let base = resolved(&spec_example());
+    let key = base.bake_key(&assets);
+    assert_ne!(key, base.bake_key(&other_assets), "assets_hash is in the key");
+    assert_ne!(key, base.recipe_hash(), "the key is not the recipe hash");
+    // Snapshot-only changes reuse the baked image…
+    for (from, to) in [
+        ("settle   = \"20s\"", "settle   = \"5s\""),
+        ("ports  = [8123]", "ports  = [8123, 8124]"),
+        ("vcpus      = 2", "vcpus      = 4"),
+        ("max_age  = \"7d\"", "max_age  = \"1d\""),
+        ("prep     = true", "prep     = false"),
+        ("memory_mib = 2048", "memory_mib = 4096"),
+    ] {
+        let r = resolved(&spec_example().replace(from, to));
+        assert_eq!(r.bake_key(&assets), key, "{from} → {to} must not re-bake");
+        assert_ne!(r.recipe_hash(), base.recipe_hash(), "{from} → {to} re-snapshots");
+    }
+    // …anything inside the image re-bakes.
+    for (from, to) in [
+        ("heap = \"1G\"", "heap = \"768M\""),
+        ("args = []", "args = [\"-Dx=1\"]"),
+        ("egress = \"none\"", "egress = \"nat\""),
+        ("\"view-distance\" = 6", "\"view-distance\" = 8"),
+        ("run_mib    = 768", "run_mib    = 512"),
+        ("debug_exec = true", "debug_exec = false"),
+        ("build   = 273", "build   = 273\n"),
+    ] {
+        let r = resolved(&spec_example().replace(from, to));
+        if from == "build   = 273" {
+            assert_eq!(r.bake_key(&assets), key, "formatting never re-bakes");
+        } else {
+            assert_ne!(r.bake_key(&assets), key, "{from} → {to} must re-bake");
+        }
+    }
+    let mut res = resolution();
+    res.plugins[0].sha256 = sha(9);
+    let recipe = Recipe::from_toml(&spec_example(), None).unwrap();
+    res.files[0].dest = "plugins/LuckPerms/config.yml".into();
+    assert_ne!(
+        ResolvedRecipe::new(&recipe, &res).unwrap().bake_key(&assets),
+        key,
+        "a different plugin jar re-bakes"
+    );
+}

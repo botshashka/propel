@@ -42,6 +42,9 @@ pub struct Ctx {
     /// Where debug boots keep their instance directories: `$PROPEL_INSTANCES_DIR`, else
     /// `/run/propel/instances`.
     pub instances_dir: PathBuf,
+    /// The runtime dir (tmpfs: staging, hot tier, slot locks): `$PROPEL_RUN_DIR`, else
+    /// `/run/propel`.
+    pub run_dir: PathBuf,
 }
 
 impl std::fmt::Debug for Ctx {
@@ -105,7 +108,15 @@ impl Ctx {
             instances_dir: std::env::var_os("PROPEL_INSTANCES_DIR")
                 .filter(|v| !v.is_empty())
                 .map_or_else(|| PathBuf::from(propel_core::boot::INSTANCES_DIR), PathBuf::from),
+            run_dir: std::env::var_os("PROPEL_RUN_DIR")
+                .filter(|v| !v.is_empty())
+                .map_or_else(|| PathBuf::from(propel_core::store::RUN_DIR), PathBuf::from),
         })
+    }
+
+    /// The snapshot store.
+    pub fn store(&self) -> propel_core::store::Store {
+        propel_core::store::Store::new(&self.propel_home, &self.run_dir)
     }
 
     pub fn probe(&self, depth: ProbeDepth) -> HostSnapshot {

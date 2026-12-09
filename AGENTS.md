@@ -18,7 +18,7 @@ cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings
 PROPEL_UPDATE_GOLDEN=1 cargo test -p propel-core          # regenerate golden files (review the diff!)
 cargo xtask agent [--check]                              # guard agent jar (pinned Temurin, reproducible)
 cargo xtask dist [--target TRIPLE]                       # static guest init embedded into propel
-cargo zigbuild clippy --workspace --all-targets --target aarch64-unknown-linux-musl -- -D warnings
+cargo-zigbuild clippy --workspace --all-targets --target aarch64-unknown-linux-musl -- -D warnings   # and x86_64
 sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r 'select(.profile.test) | .executable')" --ignored   # root-only tests (Linux)
 ```
 
@@ -53,7 +53,14 @@ real KVM host — natively on Linux, or in a Lima VM with nested virtualization 
   starting → live), `vsock` (STEP on 53, control on 52), `mc::slp` (Server List Ping),
   `console` (ANSI stripping for `--expect`), `boot` (server images, readiness,
   `boot::linux::Instance` — a booted VM whose one resource guard tears everything down in order
-  on drop).
+  on drop). Build stack: `resolve` (Fill v3, Modrinth v2, url, path, files, world → verified
+  blobs + `propel.lock`; `resolve::world` is the deterministic tar), `store` (the `$PROPEL_HOME`
+  / `/run/propel` layout, content-addressed blobs, snapshot ids, `store.lock`: builds share it,
+  `rm`/`prune`/`warm` take it alone), `vm` (the `RunningVm` → `PausedVm` typestate and the
+  `Hypervisor` trait; `fc::vm::Firecracker` implements it on Linux), `build` (the §5.4 pipeline
+  over a `Hypervisor` and `ImageOps`, so unit tests drive it with fakes), `snapshots` (commit,
+  the hot tier in `snapshots::hot` — hugetlbfs through a shared mapping or tmpfs — the disk tier,
+  `warm`, `rm`, `prune`), `hostfp` (this host's fingerprint: vmm, kernel, CPU identity).
 - **`propel-cli`** — clap tree in `cli.rs`; `lib.rs::run` is the whole program with injected
   stdout/stderr, so CLI tests run in-process. `ctx.rs::Ctx` injects the machine (probe,
   `$PROPEL_HOME`, sysroot, runner, HTTP transport, payload, provider); `host.rs` renders
@@ -61,6 +68,8 @@ real KVM host — natively on Linux, or in a Lima VM with nested virtualization 
   `propel-core/tests/golden/fake-probe/`, `PROPEL_UPDATE_GOLDEN=1` regenerates them).
   `ping.rs` is `propel ping HOST:PORT`; `debug.rs` is the hidden `propel debug boot|step|exec|
   logs|control` (`boot` needs Linux + root; the rest only need the instance dir's `v.sock`).
+  `build.rs` runs `propel build` in-process (Linux + root + installed assets) and writes
+  `propel.lock`; `snapshots.rs` is `propel snapshots ls|inspect|rm|prune|warm` over the store.
 - **`propel-guest-init`** — guest PID 1, std + libc + the `propel-proto` wire types (no async
   runtime): mounts (overlay in
   run mode, rw server drive in bake mode), raw-netlink networking, the STEP server (vsock 53), the
@@ -78,8 +87,14 @@ real KVM host — natively on Linux, or in a Lima VM with nested virtualization 
   snapshot ineligible (`unsupported_snapshot`) — never a parse error, never misread.
 - **Recipes are strict:** `deny_unknown_fields` everywhere; `eula` is required and never implied.
 - **Identity hashes go through `jcs`**, which refuses integers beyond 2^53.
-- **A VM is never resumed in place:** pause → snapshot → kill. The string for Firecracker's
+- **A VM is never resumed in place:** pause → snapshot → kill. `PausedVm` has no resume and
+  consumes itself (`tests/typestate.rs` compile-fail cases), and the string for Firecracker's
   in-place resume state must not appear in the codebase.
+- **A snapshot is visible only once its `manifest.json` exists**, written last (temp + rename);
+  every later change re-commits it the same way, and `rm` removes it first. Everything before
+  the commit is owned by a guard, so a failed build leaves only what `prune` removes anyway.
+- **The bake key excludes the VM shape, extra ports and snapshot steps**: changing them
+  re-snapshots, never re-bakes.
 - **Runtime inputs are pinned by sha256** in `assets/assets.lock.toml`, and a mismatch is
   `download_failed` (exit 10) with the file discarded. Changing any pin, the guest payload or
   `rootfs_build` changes `assets_hash`, which invalidates every snapshot built on the old one.

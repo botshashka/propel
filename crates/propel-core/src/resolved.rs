@@ -16,7 +16,9 @@ use crate::recipe::{
     Build, Egress, PropertyValue, ReadyCondition, Recipe, ServerType, Vm, level_name, normalize_dest,
 };
 use crate::{PropelError, Result};
+use propel_proto::guest::{LaunchConfig, LaunchEgress, LaunchNetwork, LaunchVm};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub const RESOLVED_SCHEMA: u32 = 1;
@@ -298,6 +300,54 @@ impl ResolvedRecipe {
     /// The RFC 8785 canonical JSON, as written to `recipes/<recipe_hash>/recipe.json`.
     pub fn canonical_json(&self) -> Vec<u8> {
         crate::jcs::canonical_bytes(self).expect("resolved recipes contain only JCS-safe values")
+    }
+
+    /// `.propel/launch.json` of the baked server image: the JVM arguments, the guest network,
+    /// the tmpfs sizes and `debug_exec`.
+    pub fn launch_config(&self) -> LaunchConfig {
+        let mut launch = LaunchConfig::new(self.java.args.clone());
+        launch.network = LaunchNetwork {
+            egress: match self.network.egress {
+                Egress::Nat => LaunchEgress::Nat,
+                _ => LaunchEgress::None,
+            },
+            dns: self
+                .network
+                .dns
+                .iter()
+                .map(|d| d.parse().expect("validated: IPv4 nameservers"))
+                .collect(),
+        };
+        launch.vm = LaunchVm {
+            run_mib: self.vm.run_mib,
+            tmp_mib: self.vm.tmp_mib,
+        };
+        launch.debug_exec = self.snapshot.debug_exec;
+        launch
+    }
+
+    /// The part of the resolved recipe that ends up inside the baked server image: every input
+    /// file, the server properties, and everything [`Self::launch_config`] writes. The VM shape
+    /// (`memory_mib`, `vcpus` — except through the heap they default), the extra ports and the
+    /// snapshot steps are not in it: changing them re-snapshots but never re-bakes.
+    pub fn server_content(&self) -> Value {
+        json!({
+            "recipe_schema": self.recipe_schema,
+            "server": self.server,
+            "artifacts": self.artifacts,
+            "properties": self.properties,
+            "launch": self.launch_config(),
+        })
+    }
+
+    /// The bake cache key (spec §5.3): `sha256(JCS(server content) ‖ assets_hash)`, where
+    /// `assets_hash` contributes its 32 raw bytes. It names `images/sha256-<hex>.ext4`: the same
+    /// inputs on the same runtime assets always reuse one baked image.
+    pub fn bake_key(&self, assets_hash: &Digest) -> Digest {
+        let mut bytes = crate::jcs::canonical_bytes(&self.server_content())
+            .expect("resolved recipes contain only JCS-safe values");
+        bytes.extend_from_slice(&assets_hash.0);
+        Digest::of(&bytes)
     }
 }
 

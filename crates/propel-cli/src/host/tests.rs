@@ -170,6 +170,7 @@ impl Host {
             payload: self.payload,
             provider: Some(Box::new(self.provider.clone())),
             instances_dir: self.dir.path().join("instances"),
+            run_dir: self.dir.path().join("run"),
         }
     }
     fn run(&self, args: &[&str]) -> Run {

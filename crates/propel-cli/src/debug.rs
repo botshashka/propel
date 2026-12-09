@@ -320,6 +320,8 @@ fn hold(
         id: id.to_owned(),
         cgroup: !a.no_cgroup,
         ready_timeout: dur(a.timeout),
+        forward: true,
+        ready_log: None,
     };
     progress(err, format!("Booting {id} ({mode:?}) in slot {} …", a.slot));
     boot::install_stop_signals();

@@ -1,0 +1,146 @@
+//! The VM typestate (spec §3.1): **pause → snapshot → kill, never resume in place**.
+//!
+//! An in-place resume let guest clocks jump and tripped Paper's watchdog, Hikari and CoreProtect
+//! ([H] finding 2), so the type system rules it out: a [`RunningVm`] can only be paused or killed,
+//! and a [`PausedVm`] can only be snapshotted-and-killed or killed. Both consume the VM (`self:
+//! Box<Self>`), so nothing can touch it afterwards, and no method — on either trait or anywhere
+//! in the Firecracker client — moves a paused VM back to running. `tests/typestate.rs` proves it
+//! with `trybuild` compile-fail cases; a source grep keeps Firecracker's in-place resume state
+//! string out of the codebase.
+
+use crate::Result;
+use crate::mc::slp::SlpResult;
+use propel_proto::guest::{GuestMode, LaunchEgress};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// How a VM ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Exited {
+    /// The exit code, when it exited.
+    pub code: Option<i32>,
+    /// The signal, when one killed it (SIGKILL for every kill).
+    pub signal: Option<i32>,
+}
+
+impl Exited {
+    pub fn from_status(st: std::process::ExitStatus) -> Exited {
+        use std::os::unix::process::ExitStatusExt;
+        Exited {
+            code: st.code(),
+            signal: st.signal(),
+        }
+    }
+}
+
+/// Readiness of a run-mode boot; both also require Paper's `Done (` line.
+#[derive(Debug, Clone)]
+pub enum Ready {
+    /// A real Server List Ping on the slot's direct address.
+    Slp,
+    /// A Paper log line (ANSI stripped) matching the regex.
+    Log(regex::Regex),
+}
+
+/// What to boot.
+#[derive(Debug, Clone)]
+pub struct VmSpec {
+    pub id: String,
+    pub server_image: PathBuf,
+    pub mode: GuestMode,
+    pub vcpus: u32,
+    pub mem_mib: u32,
+    /// The slot's egress (a bake always has `nat`).
+    pub egress: LaunchEgress,
+    /// Guest ports behind host ports `i = 1..` (run mode).
+    pub extra_ports: Vec<u16>,
+    pub ready: Ready,
+    pub ready_timeout: Duration,
+}
+
+/// A ready VM.
+#[derive(Debug, Clone)]
+pub struct VmHandle {
+    pub id: String,
+    /// The instance directory: `v.sock` (control on 52, STEP on 53), logs.
+    pub dir: PathBuf,
+    pub pid: u32,
+    pub slot: u16,
+    pub direct: SocketAddr,
+    /// The Paper log offset where readiness was reached.
+    pub log_offset: u64,
+    /// Fork → ready.
+    pub boot_ms: f64,
+    pub paper_done_secs: Option<f64>,
+    pub slp: Option<SlpResult>,
+}
+
+impl VmHandle {
+    pub fn vsock(&self) -> PathBuf {
+        self.dir.join(propel_proto::guest::VSOCK_UDS)
+    }
+}
+
+/// Where a snapshot is written: a fresh directory on tmpfs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagingDir(pub PathBuf);
+
+impl StagingDir {
+    pub fn vmstate(&self) -> PathBuf {
+        self.0.join(crate::store::VMSTATE)
+    }
+    pub fn mem(&self) -> PathBuf {
+        self.0.join(crate::store::STAGING_MEM)
+    }
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+/// A full snapshot written by [`PausedVm::snapshot_and_kill`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapshotFiles {
+    pub vmstate: PathBuf,
+    pub mem: PathBuf,
+    /// `PUT /snapshot/create`.
+    pub create_ms: f64,
+}
+
+/// A running VM. There is no way back from [`RunningVm::pause`] except through a snapshot.
+pub trait RunningVm: Send + std::fmt::Debug {
+    fn handle(&self) -> &VmHandle;
+    /// Pauses the vCPUs. Consumes the running VM.
+    fn pause(self: Box<Self>) -> Result<Box<dyn PausedVm>>;
+    /// SIGKILL and reap.
+    fn kill(self: Box<Self>) -> Result<Exited>;
+}
+
+/// A paused VM. It has no resume.
+pub trait PausedVm: Send + std::fmt::Debug {
+    fn handle(&self) -> &VmHandle;
+    /// How long the pause took.
+    fn pause_ms(&self) -> f64;
+    /// Consumes the VM: a Full `snapshot/create` into `dst`, then SIGKILL. The VM is killed even
+    /// when the snapshot fails.
+    fn snapshot_and_kill(self: Box<Self>, dst: &StagingDir) -> Result<(SnapshotFiles, Exited)>;
+    /// SIGKILL without a snapshot.
+    fn kill(self: Box<Self>) -> Result<Exited>;
+}
+
+/// A bake boot's report.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct BakeReport {
+    pub boot_ms: f64,
+    pub paper_done_secs: Option<f64>,
+    pub paper_exit_code: i32,
+}
+
+/// Boots VMs (Firecracker in v0.1).
+pub trait Hypervisor {
+    /// A run-mode boot, returned once ready (`Done (` + `spec.ready`).
+    fn boot(&self, spec: &VmSpec) -> Result<Box<dyn RunningVm>>;
+    /// A bake-mode boot: ready at `Done (`, then a clean `shutdown` and power-off. The image is
+    /// left for the caller to fsck.
+    fn bake(&self, spec: &VmSpec) -> Result<BakeReport>;
+}

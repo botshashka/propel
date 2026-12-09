@@ -16,6 +16,7 @@ path = "src/main.rs"
 propel-core.workspace = true
 propel-proto.workspace = true
 clap.workspace = true
+jiff.workspace = true
 libc.workspace = true
 regex.workspace = true
 serde.workspace = true

@@ -41,6 +41,7 @@ ureq = { version = "3.6", default-features = false, features = ["rustls-no-provi
 assert_cmd = "2"
 predicates = "3"
 tempfile = "3"
+trybuild = "1"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

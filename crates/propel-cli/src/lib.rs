@@ -1,14 +1,16 @@
 //! The `propel` CLI. [`run`] is the whole program, with its output streams injected so tests can
 //! drive it in-process; `main` only wires stdio and the exit code.
 
+pub(crate) mod build;
 pub(crate) mod cli;
 pub mod ctx;
 pub(crate) mod debug;
 pub(crate) mod host;
 pub(crate) mod ping;
+pub(crate) mod snapshots;
 
 use clap::Parser;
-use cli::{BuildArgs, Cli, Cmd, InitArgs};
+use cli::{Cli, Cmd, InitArgs};
 pub use ctx::Ctx;
 use propel_core::recipe::{self, Plugin, Recipe};
 use propel_core::{PropelError, Result};
@@ -136,10 +138,8 @@ fn dispatch(cli: Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn Writ
         Cmd::Init(a) => init(a, o, out),
         Cmd::Doctor => host::doctor(ctx, o, out),
         Cmd::Setup(a) => host::setup(ctx, a, o, out, err),
-        Cmd::Build(a) => {
-            check_recipe(a)?;
-            not_implemented(&cli.cmd)
-        }
+        Cmd::Build(a) => build::build(ctx, a, o, out, err),
+        Cmd::Snapshots(c) => snapshots::run(ctx, c, o, out),
         Cmd::Serve(a) => {
             a.validate().map_err(PropelError::InvalidArgument)?;
             host::check_serve_backing(ctx, a)?;
@@ -278,19 +278,18 @@ pub fn recipe_path(arg: &Path) -> PathBuf {
     }
 }
 
-/// Everything `build` can check without a daemon: the recipe parses, validates, accepts the
-/// EULA, and its local `path` plugins exist.
-fn check_recipe(a: &BuildArgs) -> Result<Recipe> {
-    let path = recipe_path(&a.recipe);
+/// Everything `build` checks before touching the host: the recipe parses, validates, accepts the
+/// EULA, its local `path` plugins exist, and `--name` is a valid snapshot name.
+fn check_recipe(path: &Path, name: Option<&str>) -> Result<Recipe> {
     let origin = path.display().to_string();
-    let text = std::fs::read_to_string(&path).map_err(|e| PropelError::NotFound {
+    let text = std::fs::read_to_string(path).map_err(|e| PropelError::NotFound {
         kind: "recipe".into(),
         id: format!("{origin} ({e})"),
     })?;
     let r = Recipe::from_toml(&text, Some(&origin))?;
     r.validate_for_build(Some(&origin))?;
-    if let Some(n) = &a.name {
-        recipe::validate_name(n).map_err(|e| PropelError::InvalidArgument(format!("--name {e}")))?;
+    if let Some(n) = name {
+        propel_core::build::check_name(n)?;
     }
     let dir = path
         .parent()

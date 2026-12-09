@@ -203,23 +203,6 @@ fn unimplemented_commands_exit_8_naming_their_milestone() {
         (&["exec", "ins_1", "--shell", "--", "cat", "/proc/meminfo"], "M4"),
         (&["logs", "ins_1", "-f", "--from", "10"], "M4"),
         (&["ping", "lp-demo", "--timeout", "1s"], "M4"),
-        (&["snapshots", "ls"], "M3a"),
-        (&["snapshots", "inspect", "s"], "M3a"),
-        (&["snapshots", "rm", "s", "--force"], "M3a"),
-        (
-            &[
-                "snapshots",
-                "prune",
-                "--expired",
-                "--stale",
-                "--keep-last",
-                "3",
-                "--dry-run",
-                "--verify",
-            ],
-            "M3a",
-        ),
-        (&["snapshots", "warm", "s"], "M3a"),
         (&["serve"], "M4"),
         (
             &[
@@ -515,27 +498,14 @@ fn build_validates_locally_before_needing_a_daemon() {
         "[[plugins]]\nsource = \"path\"\npath = \"build/libs\"\n[[plugins]]\nsource = \"path\"\npath = \"build/libs/a.jar\"\n",
     );
 
-    // Valid recipe (dir form and file form): only the daemon part is missing.
+    // Valid recipe (dir form and file form): the recipe checks pass and the build moves on to
+    // the host (`build/tests.rs` covers what it needs there).
+    let recipe_ok = |arg: &str| {
+        let path = recipe_path(Path::new(arg));
+        check_recipe(&path, Some("ok")).map(|_| ())
+    };
     for arg in [d.to_str().unwrap(), recipe.to_str().unwrap()] {
-        let r = propel(&[
-            "build",
-            arg,
-            "--name",
-            "ok",
-            "--locked",
-            "--force",
-            "--store",
-            "memory",
-            "--max-age",
-            "1d",
-        ]);
-        assert_eq!(r.code, 8, "{}", r.err);
-        assert!(
-            r.err
-                .contains("propel build is not implemented in this build (planned: M3a)"),
-            "{}",
-            r.err
-        );
+        recipe_ok(arg).unwrap();
     }
 
     // A missing path plugin is a recipe error naming the recipe file.
@@ -641,7 +611,17 @@ fn command_metadata_is_total() {
     ] {
         let cli = Cli::try_parse_from(std::iter::once("propel").chain(args.iter().copied())).unwrap();
         assert_eq!(cli.cmd.name(), args[0]);
-        let implemented = ["setup", "init", "doctor", "version", "ping", "debug"].contains(&args[0]);
+        let implemented = [
+            "setup",
+            "init",
+            "doctor",
+            "version",
+            "ping",
+            "debug",
+            "build",
+            "snapshots",
+        ]
+        .contains(&args[0]);
         assert_eq!(cli.cmd.planned_in().is_none(), implemented, "{}", args[0]);
         assert!(cli.cmd.planned_in().is_none_or(|m| m.starts_with('M')));
     }

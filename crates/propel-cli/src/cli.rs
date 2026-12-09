@@ -151,8 +151,14 @@ impl Cmd {
     /// The milestone (spec §8) that implements a command this build doesn't; `None` once it does.
     pub fn planned_in(&self) -> Option<&'static str> {
         match self {
-            Cmd::Init(_) | Cmd::Version | Cmd::Setup(_) | Cmd::Doctor | Cmd::Ping(_) | Cmd::Debug(_) => None,
-            Cmd::Build(_) | Cmd::Snapshots(_) => Some("M3a"),
+            Cmd::Init(_)
+            | Cmd::Version
+            | Cmd::Setup(_)
+            | Cmd::Doctor
+            | Cmd::Ping(_)
+            | Cmd::Debug(_)
+            | Cmd::Build(_)
+            | Cmd::Snapshots(_) => None,
             Cmd::Spawn(_) | Cmd::Reset(_) | Cmd::Kill(_) => Some("M3b"),
             Cmd::Ls(_) | Cmd::Exec(_) | Cmd::Logs(_) | Cmd::Serve(_) => Some("M4"),
             Cmd::Vm(_) => Some("M5"),
@@ -200,9 +206,13 @@ pub enum StoreArg {
 
 #[derive(Debug, Args)]
 pub struct BuildArgs {
-    /// Recipe file or directory containing propel.toml.
-    #[arg(default_value = ".")]
-    pub recipe: PathBuf,
+    /// Recipe file or directory containing propel.toml (default: ./propel.toml).
+    #[arg(value_name = "RECIPE")]
+    pub recipe: Option<PathBuf>,
+    /// The recipe, as a flag (same as the positional argument).
+    #[arg(long = "recipe", value_name = "PATH", conflicts_with = "recipe")]
+    pub recipe_flag: Option<PathBuf>,
+    /// Snapshot name (default: the recipe's `name`).
     #[arg(long)]
     pub name: Option<String>,
     /// Fail if resolution would change propel.lock.
@@ -211,10 +221,21 @@ pub struct BuildArgs {
     /// Rebuild even if an identical eligible snapshot exists.
     #[arg(long)]
     pub force: bool,
+    /// `disk` also writes the compressed disk tier, which survives a reboot.
     #[arg(long, value_enum, default_value_t = StoreArg::Disk)]
     pub store: StoreArg,
+    /// Overrides the recipe's `snapshot.max_age`.
     #[arg(long, value_name = "DUR")]
     pub max_age: Option<HumanDuration>,
+}
+
+impl BuildArgs {
+    pub fn recipe_arg(&self) -> PathBuf {
+        self.recipe
+            .clone()
+            .or_else(|| self.recipe_flag.clone())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
 }
 
 const READY_TIMEOUT: HumanDuration = HumanDuration::from_millis(DEFAULT_READY_TIMEOUT_MS);
@@ -454,17 +475,19 @@ pub struct KillArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum SnapshotsCmd {
+    /// List snapshots with their tiers and eligibility on this host.
     Ls,
-    Inspect {
-        snapshot: String,
-    },
+    /// Show one snapshot (id, unique id prefix, or name).
+    Inspect { snapshot: String },
+    /// Remove a snapshot and its hot and disk tiers.
     Rm {
         snapshot: String,
         /// Also kill instances restored from it.
         #[arg(long)]
         force: bool,
     },
-    /// Remove expired/stale snapshots and unreferenced images/blobs.
+    /// Remove leftovers, broken and unrestorable snapshots, and unreferenced recipes, images and
+    /// blobs; the flags remove more.
     Prune {
         #[arg(long)]
         expired: bool,
@@ -474,14 +497,13 @@ pub enum SnapshotsCmd {
         keep_last: Option<u32>,
         #[arg(long)]
         dry_run: bool,
-        /// Verify full sha256 of every remaining artefact.
+        /// Verify every snapshot's files in full (sha256 of vmstate, images and each disk-tier
+        /// chunk) and remove the corrupt ones.
         #[arg(long)]
         verify: bool,
     },
-    /// Rehydrate the hot tier from the disk tier.
-    Warm {
-        snapshot: String,
-    },
+    /// Verify a snapshot and rehydrate its hot tier from the disk tier when it is missing.
+    Warm { snapshot: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

@@ -126,14 +126,17 @@ fn flipped_byte_is_detected_and_names_the_chunk() {
     assert!(matches!(e, ChunkError::Corrupt { idx: 2, .. }), "{e}");
     let pe = e.into_propel();
     assert_eq!(pe.code(), propel_proto::ErrorCode::RestoreFailed);
-    assert!(pe.to_string().contains("chunk 2 is corrupt: sha256"), "{pe}");
+    let want = format!("chunk 2 (mem.chunks offset {}) is corrupt: sha256", target.off);
+    assert!(pe.to_string().contains(&want), "{pe}");
 }
 
 #[test]
 fn truncated_body_is_detected() {
     let (ix, body) = pack(&image(0), P);
     let e = unpack(&ix, &body[..body.len() - 3]).unwrap_err();
-    assert!(e.to_string().contains("chunk 4 is corrupt: truncated"), "{e}");
+    let last = ix.pages.last().unwrap();
+    let want = format!("chunk 4 (mem.chunks offset {}) is corrupt: truncated", last.off);
+    assert!(e.to_string().contains(&want), "{e}");
 }
 
 #[test]
