@@ -58,6 +58,23 @@ jobs:
           name: lcov
           path: lcov.info
 
+  # The slot and boot-guard tests that run real `ip`/`iptables` commands (PROPEL_IT_NET=1): the
+  # test binary builds as the runner user and runs as root.
+  netns:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: real netns slot commands as root
+        run: |
+          bin=$(cargo test -p propel-core --lib --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .target.name == "propel_core") | .executable')
+          test -x "$bin"
+          sudo env PROPEL_IT_NET=1 "$bin" --test-threads 1 net::slots boot::linux 2>&1 | tee netns.out
+          grep -E 'real_slot_lifecycle_when_privileged \.\.\. ok' netns.out
+          grep -E 'a_committed_boot_keeps_its_slot_and_a_failed_one_releases_it \.\.\. ok' netns.out
+
   musl:
     name: musl (${{ matrix.target }})
     runs-on: ubuntu-latest

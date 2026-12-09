@@ -126,8 +126,10 @@ fn lock_slot(n: u16) -> crate::Result<File> {
     Ok(f)
 }
 
-/// Partial state while booting; cleaned up on any failure.
+/// Partial state while booting; cleaned up on any failure. [`Building::commit`] disarms it once
+/// an [`Instance`] owns everything.
 struct Building {
+    committed: bool,
     spawner: Option<Spawner>,
     child: Option<Child>,
     forwarder: Option<Forwarder>,
@@ -136,8 +138,17 @@ struct Building {
     net: SlotNet,
 }
 
+impl Building {
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
 impl Drop for Building {
     fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -171,6 +182,7 @@ impl Instance {
         let serial = File::create(&serial_path).map_err(|e| PropelError::io("create", &serial_path, e))?;
 
         let mut b = Building {
+            committed: false,
             spawner: None,
             child: None,
             forwarder: None,
@@ -314,6 +326,7 @@ impl Instance {
         json.push(b'\n');
         crate::fsx::write_atomic(&state, &json, 0o644)?;
 
+        b.commit();
         Ok(Instance {
             booted,
             child: b.child.take().expect("spawned"),
@@ -541,6 +554,38 @@ impl ReadyWait {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The boot guard tears the slot down on failure only: a committed boot keeps it (the
+    /// regression was a ready VM losing its netns the moment `boot` returned). Real `ip`
+    /// commands, so it runs where `PROPEL_IT_NET=1` (privileged CI and containers).
+    #[test]
+    fn a_committed_boot_keeps_its_slot_and_a_failed_one_releases_it() {
+        if std::env::var_os("PROPEL_IT_NET").is_none() {
+            return;
+        }
+        let net = SlotNet::default();
+        let slot = net.slot(251).unwrap();
+        let mgr = SlotManager {
+            net,
+            runner: &RealRunner,
+        };
+        let guard = |committed| Building {
+            committed,
+            spawner: None,
+            child: None,
+            forwarder: None,
+            cgroup: None,
+            slot,
+            net,
+        };
+        mgr.ensure(&slot).unwrap();
+        let mut b = guard(false);
+        b.commit();
+        drop(b);
+        assert!(slot.exists(), "a committed boot's slot survives the guard");
+        drop(guard(false));
+        assert!(!slot.exists(), "a failed boot's slot is torn down");
+    }
 
     #[test]
     fn running_tells_live_from_gone_and_zombie() {
