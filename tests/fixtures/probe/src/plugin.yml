@@ -3,3 +3,6 @@ version: 1.0.0
 main: dev.propel.probe.ProbePlugin
 api-version: '1.21'
 description: Gate A zero-cooperation probe (SQLite + HTTP :8123 + timers + WatchService). No snapshot hooks.
+commands:
+  probe:
+    description: "probe dns <host>...: resolve now (warmup)"

@@ -29,7 +29,7 @@ use crate::vsock::Control;
 use crate::{PropelError, Result};
 use jiff::{SignedDuration, Timestamp};
 use propel_proto::api::{BuildPhase, PortProto, PortRole};
-use propel_proto::control::{Op, PREP_GC_TIMEOUT, PrepResult};
+use propel_proto::control::{HealthResult, Op, PREP_GC_TIMEOUT, PrepResult};
 use propel_proto::guest::{GAME_PORT, GuestMode, LAUNCH_PATH, LaunchEgress};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -627,6 +627,9 @@ impl Builder<'_> {
             paper_log.push(strip_ansi(&l.text));
             Ok(())
         })?;
+        // The guest's CLOCK_MONOTONIC at the snapshot point (≈ the pause): a restore must not
+        // advance it by the downtime (spec §4.4).
+        let uptime: HealthResult = ctl.call(Op::Health, CONTROL_TIMEOUT)?;
         drop(ctl);
         boot::stop_checkpoint("before the snapshot")?;
 
@@ -688,6 +691,7 @@ impl Builder<'_> {
             hot_path: &hot_dst,
             vm: &h,
             log_end,
+            guest_uptime_ms: uptime.uptime_ms,
             timings,
         });
         m.seal()?;
@@ -724,6 +728,8 @@ struct Taken<'a> {
     vm: &'a crate::vm::VmHandle,
     /// The Paper log offset at the snapshot point.
     log_end: u64,
+    /// The guest's monotonic uptime just before the pause.
+    guest_uptime_ms: u64,
     timings: &'a BTreeMap<String, f64>,
 }
 
@@ -757,6 +763,7 @@ fn new_manifest(t: Taken<'_>) -> Manifest {
             ("paper_done_s".to_owned(), json!(t.vm.paper_done_secs)),
             ("slot".to_owned(), json!(t.vm.slot)),
             (SNAPSHOT_LOG_OFFSET.to_owned(), json!(t.log_end)),
+            ("snapshot_guest_uptime_ms".to_owned(), json!(t.guest_uptime_ms)),
         ])
         .collect();
     let image = |role, path: &Path, sha256, bytes| ImageRef {

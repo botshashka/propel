@@ -20,6 +20,7 @@ cargo xtask agent [--check]                              # guard agent jar (pinn
 cargo xtask dist [--target TRIPLE]                       # static guest init embedded into propel
 cargo-zigbuild clippy --workspace --all-targets --target aarch64-unknown-linux-musl -- -D warnings   # and x86_64
 sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r 'select(.profile.test) | .executable')" --ignored   # root-only tests (Linux)
+tests/it/run.sh <it2|it3|it4|…>                          # restore ITs (KVM host, root; see kvm-it.yml)
 ```
 
 Check locally before pushing rather than iterating through GitHub Actions: cross-check both Linux
@@ -66,7 +67,16 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `Hypervisor` trait; `fc::vm::Firecracker` implements it on Linux), `build` (the §5.4 pipeline
   over a `Hypervisor` and `ImageOps`, so unit tests drive it with fakes), `snapshots` (commit,
   the hot tier in `snapshots::hot` — hugetlbfs through a shared mapping or tmpfs — the disk tier,
-  `warm`, `rm`, `prune`), `hostfp` (this host's fingerprint: vmm, kernel, CPU identity).
+  `warm`, `rm`, `prune`, `ensure_hot`), `hostfp` (this host's fingerprint: vmm, kernel, CPU
+  identity). Restore stack: `pagesource` (the `PageSource` trait a UFFD handler serves from:
+  `MappedFile` over the hot tier, `ChunkSource` over the disk tier), `uffd` (the native
+  userfaultfd handler: Firecracker's socket handshake, one thread per instance serving
+  `UFFDIO_COPY` / `UFFDIO_ZEROPAGE` by 2 MiB block), `instance` (records, listing and lookup,
+  capacity reservations, the holder report). `instance::linux` is the restore sequence and its
+  lifetime: until the daemon exists, every instance is a detached `propel debug hold` process
+  that owns its VM, slot, forwarder, UFFD handler, cgroup and hugepage admission, holds
+  `holder.lock` while alive, and keeps a `crashed` record when its VM dies; `kill` signals it and
+  cleans up after one that died.
 - **`propel-cli`** — clap tree in `cli.rs`; `lib.rs::run` is the whole program with injected
   stdout/stderr, so CLI tests run in-process. `ctx.rs::Ctx` injects the machine (probe,
   `$PROPEL_HOME`, the run dir, sysroot, runner, HTTP transport, payload, provider); `host.rs` renders
@@ -75,7 +85,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `ping.rs` is `propel ping HOST:PORT`; `debug.rs` is the hidden `propel debug boot|step|exec|
   logs|control` (`boot` needs Linux + root; the rest only need the instance dir's `v.sock`).
   `build.rs` runs `propel build` in-process (Linux + root + installed assets) and writes
-  `propel.lock`; `snapshots.rs` is `propel snapshots ls|inspect|rm|prune|warm` over the store.
+  `propel.lock`; `snapshots.rs` is `propel snapshots ls|inspect|rm|prune|warm` over the store;
+  `instances.rs` is `spawn|reset|ls|kill|exec|logs` (the backing is decided per spawn from a
+  quick probe).
 - **`propel-guest-init`** — guest PID 1, std + libc + the `propel-proto` wire types (no async
   runtime): mounts (overlay in
   run mode, rw server drive in bake mode), raw-netlink networking, the STEP server (vsock 53), the
@@ -116,6 +128,11 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
 - **A guest never opens a connection to the host or another slot**, whatever its egress: the
   netns drops new connections from `tap0` into the slot range, and the host's `PROPEL-FORWARD` /
   `PROPEL-INPUT` chains drop new ones from `pvh+`.
+- **A snapshot a live instance restores from is never removed**: `snapshots rm` refuses it
+  (`in_use`; `--force` kills the instances first) and `prune` keeps it.
+- **A spawn admits its worst case before it forks**: under `hot.lock`, the hugepage pool (or
+  `MemAvailable`) must cover the new reservation plus what every live instance may still fault
+  in; `kill` releases the pages the reservation grew.
 - **Every error is a `PropelError`** with a stable `ErrorCode`; the exit code and HTTP status
   come from the code, never ad hoc.
 

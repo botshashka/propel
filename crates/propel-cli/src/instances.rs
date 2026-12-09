@@ -464,9 +464,10 @@ mod linux {
         err: &mut dyn Write,
         o: Out,
     ) -> Result<Plan> {
+        // The guards first (§6.2, IT-12): a refused backing fails before anything is touched.
+        let backing = decide(ctx, req)?;
         let assets = crate::snapshots::installed_assets(ctx)?;
         let host = propel_core::hostfp::current(&assets)?;
-        let backing = decide(ctx, req)?;
         let store = ctx.store();
         let hot_env = SystemHot { store: store.clone() };
         let _lock = store.lock_shared()?;
@@ -611,13 +612,16 @@ mod linux {
             .map(|i| instance_name(a.name.as_deref(), i, a.count))
             .collect();
         let all = instance::list_here(&root(ctx));
-        for n in names.iter().flatten() {
-            for l in all.iter().filter(|l| l.live && l.name() == Some(n.as_str())) {
-                if !a.replace {
-                    return Err(PropelError::NameConflict { name: n.clone() });
-                }
-                super::kill_one(ctx, l)?;
-            }
+        let taken: Vec<&Listed> = all
+            .iter()
+            .filter(|l| l.live && names.iter().flatten().any(|n| l.name() == Some(n.as_str())))
+            .collect();
+        if let Some(l) = taken.first()
+            && !a.replace
+        {
+            return Err(PropelError::NameConflict {
+                name: l.name().unwrap_or_default().to_owned(),
+            });
         }
         let p = plan(
             ctx,
@@ -627,6 +631,10 @@ mod linux {
             err,
             o,
         )?;
+        // `--replace`: the old instances go once the new ones can be restored.
+        for l in taken {
+            super::kill_one(ctx, l)?;
+        }
         let results: Vec<Result<Instance>> = std::thread::scope(|s| {
             let hs: Vec<_> = names
                 .iter()

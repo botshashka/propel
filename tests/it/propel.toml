@@ -1,0 +1,26 @@
+# The restore ITs' snapshot (tests/it/run.sh): Paper + LuckPerms + PropelProbe, egress through
+# the host's mock network (tests/it/mocknet.py), the probe's :8123 exposed. The workflow puts
+# PropelProbe.jar and the mock CA's ca.pem next to it.
+name = "it"
+plugins = ["modrinth:luckperms@5.5.71", "PropelProbe.jar"]
+
+[[files]]
+src = "ca.pem"
+dest = "plugins/PropelProbe/ca.pem"
+
+[server]
+paper = "26.3#273"
+eula = true
+properties = { level-seed = "propel-it" }
+
+[network]
+egress = "nat"
+dns = ["198.18.0.53"]
+ports = [8123]
+
+[snapshot]
+warmup = [
+  { line = "lp creategroup base", expect = "successfully created", timeout = "20s" },
+  # The lookups the restores must not see again: pos → 198.18.0.10, neg → NXDOMAIN.
+  { line = "probe dns pos.it.test neg.it.test", expect = "dns done", timeout = "20s" },
+]

@@ -747,3 +747,20 @@ fn confine_follows_symlinks() {
     let e = confine(&d.path().join("nope"), "w", "world.path", None).unwrap_err();
     assert!(e.to_string().contains("the recipe directory"), "{e}");
 }
+
+/// The restore ITs' recipe (`tests/it/propel.toml`) stays valid.
+#[test]
+fn the_restore_it_recipe_is_valid() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/it/propel.toml");
+    let text = std::fs::read_to_string(path).unwrap();
+    let r = Recipe::from_toml(&text, Some("tests/it/propel.toml")).unwrap();
+    r.validate_for_build(Some("tests/it/propel.toml")).unwrap();
+    assert_eq!(r.name.as_deref(), Some("it"));
+    assert_eq!(r.network.egress, Egress::Nat);
+    assert_eq!(r.network.ports, vec![8123]);
+    assert_eq!(r.snapshot.warmup.len(), 2);
+    assert_eq!(
+        r.server.properties["level-seed"],
+        PropertyValue::String("propel-it".into())
+    );
+}

@@ -3,6 +3,8 @@ package dev.propel.probe;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.World;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandSender;
 import org.bukkit.entity.EntityType;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -11,6 +13,10 @@ import java.lang.management.ManagementFactory;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.security.KeyStore;
+import java.security.SecureRandom;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
 import java.sql.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -36,6 +42,8 @@ public final class ProbePlugin extends JavaPlugin {
     // bench state
     private volatile long benchStartNanos, benchEndNanos; private final AtomicInteger benchChunks = new AtomicInteger();
     private volatile int benchTarget;
+    // RNG state created before the snapshot: clones share it unless the guest reseeds.
+    private SecureRandom nativePrng, drbg;
 
     @Override public void onEnable() {
         enableNanos = System.nanoTime(); enableWall = System.currentTimeMillis();
@@ -81,6 +89,11 @@ public final class ProbePlugin extends JavaPlugin {
                 catch (Exception ignored) {}
             }, "probe-watch"); w.setDaemon(true); w.start();
         } catch (IOException e) { getLogger().warning("watch failed: " + e); }
+        try {
+            nativePrng = SecureRandom.getInstance("NativePRNG"); nativePrng.nextBytes(new byte[16]);
+            drbg = SecureRandom.getInstance("DRBG"); drbg.nextBytes(new byte[16]);
+            UUID.randomUUID(); // initialises UUID's own SecureRandom before the snapshot
+        } catch (Exception e) { getLogger().warning("[PROBE] rng: " + e); }
         getLogger().info("[PROBE] enabled; http :8123 bound, sqlite open, timers armed");
     }
 
@@ -118,6 +131,10 @@ public final class ProbePlugin extends JavaPlugin {
                 case "/mspt" -> body = mspt();
                 case "/bench" -> body = bench(params);
                 case "/benchstatus" -> body = benchStatus();
+                case "/clock" -> body = String.format(Locale.ROOT, "{\"wallMs\":%d,\"nanos\":%d}", System.currentTimeMillis(), System.nanoTime());
+                case "/rng" -> body = rng();
+                case "/dns" -> body = dns(params.getOrDefault("host", ""));
+                case "/tls" -> body = tls(params.getOrDefault("host", ""), Integer.parseInt(params.getOrDefault("port", "443")));
                 default -> { code = 404; body = "{\"error\":\"not found\"}"; }
             }
             byte[] b = body.getBytes(StandardCharsets.UTF_8);
@@ -222,6 +239,67 @@ public final class ProbePlugin extends JavaPlugin {
         long end = benchEndNanos;
         return String.format(Locale.ROOT, "{\"done\":%d,\"target\":%d,\"elapsedMs\":%.1f,\"finished\":%b,\"entities\":%d}", benchChunks.get(), benchTarget,
             ((end == 0 ? System.nanoTime() : end) - benchStartNanos) / 1e6, end != 0, Bukkit.getWorlds().get(0).getEntityCount());
+    }
+
+    /** `probe dns <host>…`: resolves each now (a warmup line, so the lookups predate the snapshot). */
+    @Override public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        if (args.length >= 1 && args[0].equals("dns")) {
+            for (int i = 1; i < args.length; i++) getLogger().info("[PROBE] dns " + args[i] + " -> " + dns(args[i]));
+            getLogger().info("[PROBE] dns done");
+            return true;
+        }
+        return false;
+    }
+
+    private static String hex(byte[] b) { StringBuilder sb = new StringBuilder(); for (byte x : b) sb.append(String.format("%02x", x)); return sb.toString(); }
+
+    private String rng() {
+        byte[] u = new byte[16], n = new byte[16], d = new byte[16];
+        try (InputStream in = new FileInputStream("/dev/urandom")) { in.readNBytes(u, 0, 16); } catch (IOException e) { return "{\"err\":" + js(e.toString()) + "}"; }
+        nativePrng.nextBytes(n); drbg.nextBytes(d);
+        return String.format(Locale.ROOT, "{\"urandom\":\"%s\",\"nativePrng\":\"%s\",\"drbg\":\"%s\",\"uuid\":\"%s\"}", hex(u), hex(n), hex(d), UUID.randomUUID());
+    }
+
+    /** A lookup through the JVM's resolver (and its caches: positive TTL 0, negative per java.security). */
+    private String dns(String host) {
+        long t0 = System.nanoTime();
+        try {
+            List<String> a = new ArrayList<>();
+            for (InetAddress i : InetAddress.getAllByName(host)) a.add(js(i.getHostAddress()));
+            return String.format(Locale.ROOT, "{\"host\":%s,\"addrs\":[%s],\"err\":\"\",\"ms\":%.1f}", js(host), String.join(",", a), (System.nanoTime() - t0) / 1e6);
+        } catch (Exception e) {
+            return String.format(Locale.ROOT, "{\"host\":%s,\"addrs\":[],\"err\":%s,\"ms\":%.1f}", js(host), js(e.toString()), (System.nanoTime() - t0) / 1e6);
+        }
+    }
+
+    /** A TLS handshake with hostname verification against the CA in this plugin's data folder (`ca.pem`). */
+    private String tls(String host, int port) {
+        try {
+            KeyStore ks = KeyStore.getInstance(KeyStore.getDefaultType()); ks.load(null, null);
+            try (InputStream in = new FileInputStream(new File(getDataFolder(), "ca.pem"))) {
+                ks.setCertificateEntry("it-ca", CertificateFactory.getInstance("X.509").generateCertificate(in));
+            }
+            javax.net.ssl.TrustManagerFactory tmf = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+            tmf.init(ks);
+            javax.net.ssl.SSLContext ctx = javax.net.ssl.SSLContext.getInstance("TLS");
+            ctx.init(null, tmf.getTrustManagers(), null);
+            try (Socket raw = new Socket()) {
+                raw.connect(new InetSocketAddress(host, port), 3000);
+                raw.setSoTimeout(3000);
+                try (javax.net.ssl.SSLSocket s = (javax.net.ssl.SSLSocket) ctx.getSocketFactory().createSocket(raw, host, port, false)) {
+                    javax.net.ssl.SSLParameters p = s.getSSLParameters();
+                    p.setEndpointIdentificationAlgorithm("HTTPS");
+                    s.setSSLParameters(p);
+                    s.startHandshake();
+                    X509Certificate leaf = (X509Certificate) s.getSession().getPeerCertificates()[0];
+                    return String.format(Locale.ROOT, "{\"ok\":true,\"ip\":%s,\"subject\":%s,\"notAfter\":%s,\"now\":%d}",
+                        js(raw.getInetAddress().getHostAddress()), js(leaf.getSubjectX500Principal().getName()), js(leaf.getNotAfter().toInstant().toString()), System.currentTimeMillis());
+                }
+            }
+        } catch (Exception e) {
+            Throwable root = e; while (root.getCause() != null) root = root.getCause();
+            return String.format(Locale.ROOT, "{\"ok\":false,\"err\":%s,\"cause\":%s,\"now\":%d}", js(e.toString()), js(root.toString()), System.currentTimeMillis());
+        }
     }
 
     private static String js(String s) { return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ") + "\""; }

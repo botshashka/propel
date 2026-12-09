@@ -15,10 +15,20 @@
 # from a 3-line recipe — bake, snapshot, hot tier, disk tier, the second build `cached`, the
 # snapshot critical path on a cached bake ≤ 45 s; then the disk tier rehydrates an evicted hot
 # tier byte for byte and a corrupted chunk is `restore_failed` naming it; prune GCs the store.
+#
+# The `restore` job (two runners) is spec §7.2 IT-2/3/4/7/8/9/10/11/12 (M3b scope), driven by
+# tests/it/run.sh against one snapshot of Paper + LuckPerms + PropelProbe built with `egress =
+# "nat"` through a mock network on the host (DNS + TLS, tests/it/mocknet.py). A push runs the
+# smoke counts; a dispatch with `full` runs IT-2 50× and IT-4 10× + 10× with 60 s watches.
 name: kvm-it
 
 on:
   workflow_dispatch:
+    inputs:
+      full:
+        description: "Full counts: IT-2 50×, IT-4 10× +24h and 10× +30d with 60 s watches, IT-9 3×"
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -27,6 +37,7 @@ on:
       - "guest/**"
       - "xtask/**"
       - "tests/fixtures/probe/**"
+      - "tests/it/**"
       - "Cargo.*"
       - ".github/workflows/kvm-it.yml"
       - ".github/actions/**"
@@ -497,3 +508,131 @@ jobs:
             prune*.json
             boot-*.log
             work/lp/propel.lock
+
+  restore:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [a, b]
+    env:
+      FULL: ${{ inputs.full && '1' || '' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: propel-kvm-it
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: runner
+        run: |
+          chmod +x propel
+          ./propel version
+          echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
+          ls -l /dev/kvm
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography >/dev/null
+          shellcheck -x tests/it/lib.sh tests/it/run.sh
+          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          {
+            echo "PROPEL=$PWD/propel"
+            echo "IT=$RUNNER_TEMP/it"
+            echo "RUNNER_LABEL=${{ matrix.lane }}/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
+          } >> "$GITHUB_ENV"
+
+      - name: payload (recipe + PropelProbe; native server for IT-7)
+        run: |
+          set -euo pipefail
+          fetch() { curl -fsSL --retry 5 --retry-all-errors -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
+          mkdir -p work/patch work/it work/native/plugins
+          fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
+          fetch "$LP_URL" work/native/plugins/LuckPerms-Bukkit-5.5.71.jar "$LP_SHA256"
+          cp work/patch/paper.jar work/native/
+          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
+          bash tests/fixtures/probe/build.sh work/patch work/it/PropelProbe.jar x86_64
+          cp work/it/PropelProbe.jar work/native/plugins/
+          echo "eula=true" > work/native/eula.txt
+          printf 'online-mode=false\nlevel-seed=propel-it\nserver-port=25590\n' > work/native/server.properties
+          cp tests/it/propel.toml work/it/
+
+      - name: build the IT snapshot (mock DNS + TLS up)
+        run: tests/it/run.sh build work/it
+
+      - name: IT-12 backing guards
+        run: tests/it/run.sh it12
+
+      - name: IT-2 restore ladder (hugetlb-2m)
+        run: tests/it/run.sh it2 "$([ -n "$FULL" ] && echo 50 || echo 10)"
+
+      - name: IT-3 rollback
+        run: tests/it/run.sh it3 10
+
+      - name: IT-9 clone entropy
+        run: tests/it/run.sh it9 "$([ -n "$FULL" ] && echo 3 || echo 1)"
+
+      - name: IT-4 clock step +24h
+        run: tests/it/run.sh it4 +24h "$([ -n "$FULL" ] && echo 10 || echo 3)" "$([ -n "$FULL" ] && echo 60 || echo 20)"
+
+      - name: IT-4 clock step +30d
+        run: tests/it/run.sh it4 +30d "$([ -n "$FULL" ] && echo 10 || echo 3)" "$([ -n "$FULL" ] && echo 60 || echo 20)"
+
+      - name: IT-7 native baseline
+        run: tests/it/run.sh it7-native work/native
+
+      - name: IT-7 MSPT parity (hugetlb-2m)
+        run: tests/it/run.sh it7 hugetlb-2m
+
+      - name: IT-8 forced uffd (ladder + MSPT parity)
+        run: |
+          tests/it/run.sh it8 20
+          tests/it/run.sh it7 uffd
+
+      - name: IT-11 rehydrate on spawn; a bad chunk fails it
+        run: tests/it/run.sh it11
+
+      - name: IT-10 stale snapshots; --rebuild-stale
+        run: tests/it/run.sh it10
+
+      - name: nothing left
+        run: tests/it/run.sh leftovers
+
+      - name: diagnostics
+        if: failure()
+        run: |
+          set +e
+          pgrep -a firecracker; pgrep -af 'propel debug hold'
+          sudo ./propel ls --all
+          for d in /run/propel/instances/*; do
+            echo "== $d"; sudo ls -la "$d"; sudo cat "$d/state.json"; echo
+            sudo tail -60 "$d/holder.log"; sudo tail -40 "$d/fc.log"; sudo tail -60 "$d/serial.log"
+          done
+          grep -E 'HugePages|Hugetlb|MemAvailable' /proc/meminfo
+          sudo iptables -L PROPEL-INPUT -nv
+          cat "$IT"/mocknet/serve.log; tail -40 "$IT"/mocknet/queries.log
+          tail -80 "$IT"/native.log
+          sudo find /run/propel -maxdepth 3 | head -60
+
+      - name: summary
+        if: always()
+        run: |
+          {
+            echo "### restore ITs, lane ${{ matrix.lane }} on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)${FULL:+ (full)}"
+            tests/it/run.sh summary
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: kvm-it-restore-${{ matrix.lane }}
+          path: |
+            ${{ runner.temp }}/it/*.json
+            ${{ runner.temp }}/it/*.jsonl
+            ${{ runner.temp }}/it/*.err
+            ${{ runner.temp }}/it/*.verdict
+            ${{ runner.temp }}/it/*.bench
+            ${{ runner.temp }}/it/native.log
+            ${{ runner.temp }}/it/mocknet/queries.log
