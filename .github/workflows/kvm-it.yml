@@ -84,7 +84,7 @@ jobs:
           want=$(./propel version --json | jq -r .guest_init_sha256)
           test -n "$want" && test "$want" != null
           rootfs=$(sudo jq -r .rootfs.path /var/lib/propel/runtime/assets.lock.json)
-          sudo debugfs -R "dump /sbin/propel-guest-init $RUNNER_TEMP/guest-init" "$rootfs"
+          sudo debugfs -R "dump -p /sbin/propel-guest-init $RUNNER_TEMP/guest-init" "$rootfs"
           got=$(sudo sha256sum "$RUNNER_TEMP/guest-init" | cut -d' ' -f1)
           echo "embedded $want"; echo "in rootfs $got"
           test "$got" = "$want"
