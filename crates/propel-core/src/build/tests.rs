@@ -594,7 +594,8 @@ fn a_cold_build_bakes_snapshots_and_commits_both_tiers() {
         fx.pool.created.borrow().is_empty(),
         "tmpfs renames the staged file in"
     );
-    assert!(fx.pool.released.borrow().is_empty());
+    // Idle hugepages go back before each cold boot (bake, snapshot boot); nothing else.
+    assert_eq!(*fx.pool.released.borrow(), [HotKind::Tmpfs, HotKind::Tmpfs]);
     // Disk tier: ready, one stored page.
     let disk = m.artifacts.mem.tiers.disk.as_ref().unwrap();
     assert_eq!(disk.state, DiskTierState::Ready);
@@ -924,9 +925,9 @@ fn a_commit_failure_after_the_hot_copy_removes_it_and_returns_the_pages() {
     let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
     assert!(r.is_err());
     assert_eq!(
-        *fx.pool.released.borrow(),
-        [HotKind::Tmpfs],
-        "the pages are handed back"
+        fx.pool.released.borrow().len(),
+        3,
+        "the pages are handed back (after the two cold boots' releases)"
     );
     let hot = fx.store.shm().join("hot");
     assert_eq!(

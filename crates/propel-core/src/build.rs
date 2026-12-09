@@ -496,6 +496,8 @@ impl Builder<'_> {
             BuildPhase::Bake,
             format!("baking (Paperclip patches the server; {mib} MiB scratch image)"),
         );
+        // Cold boots run on 4 KiB memory: hugepages nothing needs go back first (spec §3.3).
+        self.hot_env.release(&self.hot_kind);
         let report = self.hv.bake(&VmSpec {
             id: format!("bake-{}", store::op_suffix(&op)),
             server_image: tmp.clone(),
@@ -552,6 +554,7 @@ impl Builder<'_> {
 
         // 3. boot
         progress(BuildPhase::Boot, "booting the snapshot VM".into());
+        self.hot_env.release(&self.hot_kind);
         let vm = self.hv.boot(&VmSpec {
             id: format!("bld-{}", store::op_suffix(&op)),
             server_image: image.path.clone(),

@@ -73,17 +73,21 @@ cmd_build() {
 }
 
 cmd_it2() {
-  local n=${1:-10} i f free0 total0
+  local n=${1:-10} i f pool=""
   for i in $(seq 1 "$n"); do
     f=$IT/it2-$i.json
-    free0=$(hp Free)
-    total0=$(hp Total)
     spawn_it "IT-2 #$i" "$f"
     jq -e '.memory_backing == "hugetlb-2m"' "$f" > /dev/null || die "IT-2: auto didn't pick hugetlb-2m"
     ladder "$f" "r$i"
     kill_checked "$f"
-    [ "$(hp Free)" -le "$free0" ] && [ "$(hp Total)" -le "$total0" ] \
-      || die "IT-2 #$i: hugepages not released (free $free0 → $(hp Free), total $total0 → $(hp Total))"
+    # The kill hands the reservation back, and the pool keeps one instance's worth for the next
+    # spawn: after the first, no cycle grows or shrinks it.
+    [ "$(hp Free)" -ge 1024 ] || die "IT-2 #$i: the instance's pages aren't usable after its kill"
+    if [ -z "$pool" ]; then
+      pool=$(hp Total)
+    elif [ "$(hp Total)" != "$pool" ]; then
+      die "IT-2 #$i: the pool went from $pool to $(hp Total) pages"
+    fi
     record "$f" it2 "{wall_ms: $(cat "$f.wall")}"
     log "IT-2 #$i ok: load→SLP $(jq .timings_ms.load_to_slp "$f") ms"
   done
@@ -161,8 +165,8 @@ cmd_it4() {
     spawn_it "IT-4 $off #$i" "$f" --clock-offset "$off"
     up=$(idebug "$f" control '{"op":"health"}' | jq .uptime_ms)
     # Guest monotonic time advanced only by what the guest ran since the restore.
-    local jump=$((up - snap_up - ($(now_ms) - t0)))
-    log "monotonic: uptime $up ms at snapshot $snap_up ms, excess over the spawn's wall time: $jump ms"
+    local advance=$((up - snap_up)) jump=$((up - snap_up - ($(now_ms) - t0)))
+    log "monotonic: +$advance ms since the snapshot point ($((jump)) ms over the spawn's own wall time)"
     [ "$jump" -lt 1000 ] || die "IT-4 $off #$i: guest nanoTime advanced ${jump} ms across the restore"
     jq -e --argjson o "$off_ms" '.clock.offset_ms == $o and (.clock.guest_wall_delta_ms | fabs) <= 50' "$f" > /dev/null \
       || { jq .clock "$f" >&2; die "IT-4 $off #$i: guest wall not within ±50 ms of the target"; }
@@ -194,7 +198,7 @@ cmd_it4() {
     done
     log_clean "$f"
     kill_checked "$f"
-    record "$f" "it4" "{offset: \"$off\", monotonic_excess_ms: $jump, wall_skew_ms: $skew}"
+    record "$f" "it4" "{offset: \"$off\", nanotime_advance_ms: $advance, monotonic_excess_ms: $jump, wall_skew_ms: $skew}"
     log "IT-4 $off #$i ok: step $(jq .timings_ms.step "$f") ms, steps $(jq .clock.steps "$f"), wall Δ $(jq .clock.guest_wall_delta_ms "$f") ms"
   done
 }
@@ -463,7 +467,13 @@ cmd_leftovers() {
   [ -z "$(sudo ls -A "$INSTANCES" 2> /dev/null)" ] || { sudo ls -la "$INSTANCES"; die "instance dirs left"; }
   [ -z "$(sudo find /run/propel -name reserved.json)" ] || die "a reservation is left"
   grep -E '^HugePages_(Total|Free|Rsvd)' /proc/meminfo
-  log "no instance, holder, firecracker, reservation or directory left"
+  # One instance's worth idles for the next spawn; removing the snapshots hands every grown
+  # page back.
+  local s
+  for s in $(sudo "$P" --json snapshots ls | jq -r '.[].id'); do sudo "$P" snapshots rm "$s" > /dev/null; done
+  grep -E '^HugePages_(Total|Free|Rsvd)' /proc/meminfo
+  [ "$(hp Total)" = 0 ] || die "$(hp Total) hugepages left after removing every snapshot"
+  log "no instance, holder, firecracker, reservation, directory or hugepage left"
 }
 
 cmd_summary() {
@@ -484,7 +494,7 @@ cmd_summary() {
   echo "STEP over all restores: $(jq -r '.timings_ms.step // empty' "$r" | stats)"
   echo "steps: $(jq -r '.clock.steps // empty' "$r" | sort | uniq -c | tr '\n' ' ')"
   echo "IT-4 |wall Δ| ms: $(jq -r 'select(.it == "it4") | .clock.guest_wall_delta_ms | fabs' "$r" | stats)"
-  echo "IT-4 monotonic excess ms: $(jq -r 'select(.it == "it4") | .monotonic_excess_ms' "$r" | stats)"
+  echo "IT-4 guest nanoTime advance across the restore ms: $(jq -r 'select(.it == "it4") | .nanotime_advance_ms' "$r" | stats)"
   jq -r 'select(.it == "it7") | "IT-7 \(.memory_backing): restored steady \(.bench.steady_mspt) ms worst \(.bench.worst_tick_ms) ms chunkgen \(.bench.chunkgen_ms) ms | native steady \(.native.steady_mspt) worst \(.native.worst_tick_ms) chunkgen \(.native.chunkgen_ms) | can'"'"'t keep up \(.cant_keep_up)"' "$r"
   jq -r 'select(.it == "it8") | .uffd_final | "uffd: faults \(.demand_faults) copied \(.bytes_copied) zero \(.zero_blocks) p50 \(.fault_us_p50) us p99 \(.fault_us_p99) us"' "$r" | tail -3
   for v in "$IT"/it9-*.json.verdict; do

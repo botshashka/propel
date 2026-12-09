@@ -124,8 +124,8 @@ impl Admission {
 impl Drop for Admission {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(self.dir.join(RESERVED));
-        if matches!(self.res, Reservation::Hugepages { .. }) {
-            release_pool(&self.run_dir);
+        if let Reservation::Hugepages { pages, .. } = self.res {
+            release_pool(&self.run_dir, pages);
         }
     }
 }
@@ -134,11 +134,15 @@ fn hot_lock(run_dir: &Path) -> Result<File> {
     crate::snapshots::hot::linux::lock_blocking(&run_dir.join("hot.lock"))
 }
 
-/// Hands back grown hugepages that neither a hot file nor a live instance's promise needs.
-pub fn release_pool(run_dir: &Path) {
+/// Hands back grown hugepages that neither a hot file nor a live instance's promise needs,
+/// beyond `linger` pages: the departing instance's own worth stays usable for the next spawn,
+/// because growing the pool is the slowest part of a hugetlb-2m spawn (~250 ms for 2 GiB on GHA).
+/// So at most one instance's worth idles after the last kill (the daemon keeps its whole pool
+/// until it stops); a build's cold boot and `snapshots rm` / `prune` shrink it.
+pub fn release_pool(run_dir: &Path, linger: u64) {
     if let Ok(_l) = hot_lock(run_dir) {
         let (promised, _) = outstanding_here(&run_dir.join("instances"), None);
-        crate::hugepool::Pool::host(run_dir).release(promised);
+        crate::hugepool::Pool::host(run_dir).release(promised + linger);
     }
 }
 
@@ -789,13 +793,16 @@ pub fn cleanup(dir: &Path, run_dir: &Path) {
     }
     retire_sockets(dir);
     let reserved = dir.join(RESERVED);
-    let had_hugepages = std::fs::read(&reserved)
+    let hugepages = std::fs::read(&reserved)
         .ok()
         .and_then(|b| serde_json::from_slice::<Reservation>(&b).ok())
-        .is_some_and(|r| matches!(r, Reservation::Hugepages { .. }));
+        .and_then(|r| match r {
+            Reservation::Hugepages { pages, .. } => Some(pages),
+            Reservation::Ram { .. } => None,
+        });
     let _ = std::fs::remove_dir_all(dir);
-    if had_hugepages {
-        release_pool(run_dir);
+    if let Some(pages) = hugepages {
+        release_pool(run_dir, pages);
     }
 }
 
