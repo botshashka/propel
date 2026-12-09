@@ -324,7 +324,7 @@ impl Builder<'_> {
         let t = Instant::now();
         let (image, meta, bake_cached) = match self.cached_image(&key) {
             Some(meta) => {
-                progress(BuildPhase::Bake, format!("cached image sha256-{}", key.short()));
+                progress(BuildPhase::Bake, format!("cached image {}", key.short()));
                 (self.store.image(&key), meta, true)
             }
             None => {

@@ -86,7 +86,7 @@ pub struct HugepageTrial {
     pub requested: u64,
     /// `nr_hugepages` read back after the write: the kernel grants what it can find.
     pub granted: u64,
-    /// `free_hugepages` at the peak: what Propel could use.
+    /// Free, unreserved pages at the peak: what Propel could use.
     pub free_after: u64,
     /// The pool was written back to `baseline` (and read back equal).
     pub restored: bool,
@@ -99,6 +99,7 @@ pub struct HugetlbFacts {
     /// `/sys/kernel/mm/hugepages/hugepages-2048kB/` exists.
     pub sysfs_2m: bool,
     pub nr_hugepages: Option<u64>,
+    /// `free_hugepages − resv_hugepages`: pages a new mapping can take.
     pub free_hugepages: Option<u64>,
     /// `None` when not attempted (not root, or no 2 MiB pool).
     pub trial: Option<HugepageTrial>,

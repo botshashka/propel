@@ -345,15 +345,21 @@ pub mod linux {
         std::fs::write(&p, n.to_string()).map_err(|e| PropelError::io("write", &p, e))
     }
 
-    /// Grows the 2 MiB pool until `need` pages are free, reading the grant back: a short pool
+    /// Pool pages free for a new file: `free_hugepages` counts pages reserved by mappings that
+    /// haven't faulted them yet — every unwritten (zero) page of a hot file — so those are taken.
+    fn usable() -> Result<u64> {
+        Ok(read_pool("free_hugepages")?.saturating_sub(read_pool("resv_hugepages")?))
+    }
+
+    /// Grows the 2 MiB pool until `need` pages are usable, reading the grant back: a short pool
     /// (fragmentation) is `capacity_exhausted` with the pool restored, never a partial grant.
     pub fn ensure_free_pages(need: u64) -> Result<()> {
-        let (total, free) = (read_pool("nr_hugepages")?, read_pool("free_hugepages")?);
+        let (total, free) = (read_pool("nr_hugepages")?, usable()?);
         let Some(target) = grow_target(total, free, need) else {
             return Ok(());
         };
         write_total(target)?;
-        let free_now = read_pool("free_hugepages")?;
+        let free_now = usable()?;
         if free_now < need {
             let granted = read_pool("nr_hugepages")?;
             let _ = write_total(total);
@@ -367,9 +373,10 @@ pub mod linux {
         Ok(())
     }
 
-    /// Hands `pages` free pages back to the kernel (after a hot file is removed); best effort.
+    /// Hands up to `pages` usable pages back to the kernel (after a hot file is removed, which
+    /// frees its faulted and its reserved pages); best effort.
     pub fn release_pages(pages: u64) {
-        if let (Ok(total), Ok(free)) = (read_pool("nr_hugepages"), read_pool("free_hugepages")) {
+        if let (Ok(total), Ok(free)) = (read_pool("nr_hugepages"), usable()) {
             let _ = write_total(total - pages.min(free));
         }
     }
@@ -571,8 +578,24 @@ mod tests {
             v,
             "hugetlbfs reads back byte for byte"
         );
-        std::fs::remove_file(&dst).unwrap();
-        env.release(&HotKind::Hugetlbfs, 3 * PAGE);
+        // The zero page was never faulted: it stays reserved for the file, so it isn't free for
+        // the next one. A second hot file fits only if the pool counts it as taken.
+        let resv = || {
+            std::fs::read_to_string(format!("{}/resv_hugepages", crate::probe::HUGEPAGES_2M_SYSFS))
+                .unwrap()
+                .trim()
+                .parse::<u64>()
+                .unwrap()
+        };
+        assert!(resv() >= 1, "the unwritten page is reserved");
+        env.prepare(&HotKind::Hugetlbfs, 3 * PAGE).unwrap();
+        std::fs::write(&src, &v).unwrap(); // `install` consumed it
+        let dst2 = store.hugetlb_hot("snp_TEST2");
+        install(&HotKind::Hugetlbfs, &src, &dst2).unwrap();
+        for d in [&dst, &dst2] {
+            std::fs::remove_file(d).unwrap();
+            env.release(&HotKind::Hugetlbfs, 3 * PAGE);
+        }
         assert_eq!(pool().0, before.0, "the pool is back to its baseline");
         for m in [store.hugetlbfs(), store.shm()] {
             let c = std::ffi::CString::new(m.to_string_lossy().as_bytes()).unwrap();

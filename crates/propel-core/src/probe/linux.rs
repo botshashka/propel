@@ -221,12 +221,16 @@ fn hugetlb(is_root: bool, need: u64) -> HugetlbFacts {
     let dir = Path::new(HUGEPAGES_2M);
     let sysfs_2m = dir.is_dir();
     let nr = dir.join("nr_hugepages");
-    let free = dir.join("free_hugepages");
+    // Reserved pages (mapped, not yet faulted — a hot file's unwritten pages) aren't free to use.
+    let free = || {
+        let resv = read_u64(dir.join("resv_hugepages")).unwrap_or(0);
+        read_u64(dir.join("free_hugepages")).map(|f| f.saturating_sub(resv))
+    };
     let mut f = HugetlbFacts {
         fs_listed,
         sysfs_2m,
         nr_hugepages: read_u64(&nr),
-        free_hugepages: read_u64(&free),
+        free_hugepages: free(),
         trial: None,
         trial_error: None,
     };
@@ -252,7 +256,7 @@ fn hugetlb(is_root: bool, need: u64) -> HugetlbFacts {
     let _deferred = DeferSignals::new();
     let grown = std::fs::write(&nr, requested.to_string());
     let granted = read_u64(&nr).unwrap_or(0);
-    let free_after = read_u64(&free).unwrap_or(0);
+    let free_after = free().unwrap_or(0);
     let restored = granted == baseline
         || (std::fs::write(&nr, baseline.to_string()).is_ok() && read_u64(&nr) == Some(baseline));
     if let Err(e) = grown {
