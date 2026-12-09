@@ -3,8 +3,7 @@
 //! (spec §2.4).
 
 use super::download::{
-    Expected, Http, Transport, VerifyError, download_failed, fetch_verified, verified_or_removed,
-    write_verified,
+    Expected, Http, Transport, VerifyError, download_failed, fetch_verified, is_verified, write_verified,
 };
 use super::installed::InstalledFile;
 use super::rootfs::{self, TarMapping};
@@ -127,7 +126,7 @@ impl LocalBuildProvider {
     /// A verified `runtime/dl/` entry for `i`, downloaded on a miss. `Ok(None)` = cache hit.
     fn fetch(&self, store: &AssetStore, plan: &AssetPlan, i: &Input) -> crate::Result<Option<u64>> {
         let dst = store.dl(&i.want.sha256);
-        if verified_or_removed(&dst, &i.want.sha256)? {
+        if is_verified(&dst, &i.want.sha256)? {
             return Ok(None);
         }
         match i.source {
@@ -311,8 +310,8 @@ impl AssetProvider for LocalBuildProvider {
             size: None,
             mode: 0o755,
         };
-        let need_fc = !verified_or_removed(&fc, &fc_bin.sha256)?;
-        let need_kernel = !verified_or_removed(&kernel, &plan.kernel.sha256)?;
+        let need_fc = !is_verified(&fc, &fc_bin.sha256)?;
+        let need_kernel = !is_verified(&kernel, &plan.kernel.sha256)?;
         // Published atomically and read-only: present means complete.
         let need_rootfs = !img.is_file();
 

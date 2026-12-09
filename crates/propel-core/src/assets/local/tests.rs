@@ -218,6 +218,30 @@ fn a_corrupted_cache_entry_is_downloaded_again() {
 }
 
 #[test]
+fn a_refused_re_pin_leaves_the_installed_assets_alone() {
+    let fx = fixture(payload());
+    let t = Fake::with(fx.routes.clone());
+    let d = tempfile::tempdir().unwrap();
+    let store = AssetStore::new(d.path());
+    let p = provider(t);
+    let (rt, _) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
+    let wrong = Sha256Hex::of(b"not what upstream serves");
+    let mut kernel = fx.plan.clone();
+    kernel.kernel.sha256 = wrong;
+    let mut fc = fx.plan.clone();
+    fc.firecracker.binary_sha256 = wrong;
+    for re_pinned in [kernel, fc] {
+        let e = p.ensure(&re_pinned, &store, &NoProgress).unwrap_err();
+        assert_eq!(e.exit_code(), 10, "{e}");
+        assert_eq!(fs::read(&rt.kernel.path).unwrap(), KERNEL);
+        assert_eq!(fs::read(&rt.firecracker.path).unwrap(), FC_BIN);
+    }
+    let (rt2, stats) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
+    assert_eq!(rt2, rt);
+    assert_eq!(stats.downloads, 0, "the original install is intact");
+}
+
+#[test]
 fn a_tampered_download_fails_with_exit_10_and_installs_nothing() {
     let mut fx = fixture(payload());
     fx.routes[1] = (KERNEL_URL.into(), vec![ok(b"tampered kernel")]);

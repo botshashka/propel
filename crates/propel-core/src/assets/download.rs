@@ -376,17 +376,13 @@ pub fn sha256_file(path: &Path) -> std::io::Result<Sha256Hex> {
     Ok(Sha256Hex(h.finalize().into()))
 }
 
-/// Whether `path` holds exactly `sha256`. Anything else there (other bytes, unreadable) is
-/// removed, so the caller can write it fresh.
-pub fn verified_or_removed(path: &Path, sha256: &Sha256Hex) -> crate::Result<bool> {
+/// Whether `path` holds exactly `sha256`. Other bytes are left in place: every writer publishes
+/// by renaming over the path, so a file only goes once a verified replacement is ready.
+pub fn is_verified(path: &Path, sha256: &Sha256Hex) -> crate::Result<bool> {
     match sha256_file(path) {
-        Ok(h) if h == *sha256 => Ok(true),
+        Ok(h) => Ok(h == *sha256),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        _ => match std::fs::remove_file(path) {
-            Ok(()) => Ok(false),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(PropelError::io("remove", path, e)),
-        },
+        Err(e) => Err(PropelError::io("read", path, e)),
     }
 }
 

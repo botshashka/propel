@@ -251,22 +251,19 @@ fn verified_writes_check_size_and_mode() {
 }
 
 #[test]
-fn verified_or_removed_keeps_only_the_right_bytes() {
+fn is_verified_checks_without_touching() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("f");
     let sha = Sha256Hex::of(b"abc");
-    assert!(!verified_or_removed(&p, &sha).unwrap(), "absent");
+    assert!(!is_verified(&p, &sha).unwrap(), "absent");
     std::fs::write(&p, b"abc").unwrap();
-    assert!(verified_or_removed(&p, &sha).unwrap());
+    assert!(is_verified(&p, &sha).unwrap());
     std::fs::write(&p, b"rot").unwrap();
-    assert!(!verified_or_removed(&p, &sha).unwrap());
-    assert!(!p.exists(), "wrong bytes are removed");
-    std::fs::create_dir(&p).unwrap();
-    std::fs::write(p.join("x"), b"").unwrap();
-    assert!(
-        verified_or_removed(&p, &sha).is_err(),
-        "a directory in the way can't be removed"
-    );
+    assert!(!is_verified(&p, &sha).unwrap());
+    assert_eq!(std::fs::read(&p).unwrap(), b"rot", "a mismatch is left in place");
+    let dir = d.path().join("dir");
+    std::fs::create_dir(&dir).unwrap();
+    assert!(is_verified(&dir, &sha).is_err(), "an unreadable path is an error");
 }
 
 #[test]
