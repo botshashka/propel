@@ -390,6 +390,7 @@ pub fn warm(
     let index = disk_index(store, m)?;
     let bytes = m.artifacts.mem.bytes;
     let dst = hot_path(store, kind, &m.id);
+    env.mount(kind)?;
     env.prepare(kind, bytes)?;
     let tmp = crate::fsx::temp_sibling(&dst);
     let result = (|| {

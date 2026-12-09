@@ -246,14 +246,38 @@ impl ImageOps for FakeImages {
     }
 }
 
-#[derive(Default)]
+/// Models the real tier: the first mount hides what was written under shm before it, and
+/// `prepare` refuses an unmounted tier.
 struct Pool {
+    shm: PathBuf,
+    mounts: Cell<u32>,
     prepared: RefCell<Vec<u64>>,
     released: RefCell<Vec<u64>>,
 }
 
+impl Pool {
+    fn new(shm: PathBuf) -> Self {
+        Pool {
+            shm,
+            mounts: Cell::new(0),
+            prepared: RefCell::default(),
+            released: RefCell::default(),
+        }
+    }
+}
+
 impl HotEnv for Pool {
+    fn mount(&self, _: &HotKind) -> Result<()> {
+        if self.mounts.get() == 0 && self.shm.exists() {
+            std::fs::remove_dir_all(&self.shm).unwrap();
+        }
+        self.mounts.set(self.mounts.get() + 1);
+        Ok(())
+    }
     fn prepare(&self, _: &HotKind, bytes: u64) -> Result<()> {
+        if self.mounts.get() == 0 {
+            return Err(PropelError::internal("the hot tier is not mounted"));
+        }
         self.prepared.borrow_mut().push(bytes);
         Ok(())
     }
@@ -290,6 +314,7 @@ impl Fx {
         std::fs::create_dir_all(dir.join("plugins")).unwrap();
         std::fs::write(dir.join("plugins/a.jar"), b"a").unwrap();
         let store = Store::new(&d.path().join("home"), &d.path().join("run"));
+        let pool = Pool::new(store.shm());
         let rootfs_path = d.path().join("rootfs.ext4");
         std::fs::write(&rootfs_path, b"rootfs").unwrap();
         let rootfs = InstalledFile::record(&rootfs_path).unwrap();
@@ -317,7 +342,7 @@ impl Fx {
             host,
             hv: FakeHv::new(),
             images: FakeImages::default(),
-            pool: Pool::default(),
+            pool,
         }
     }
 
@@ -511,6 +536,8 @@ fn a_cold_build_bakes_snapshots_and_commits_both_tiers() {
     let hot = m.artifacts.mem.tiers.hot.as_ref().unwrap();
     assert_eq!(hot.kind, HotKind::Tmpfs);
     assert_eq!(std::fs::read(&hot.path).unwrap(), fx.hv.mem);
+    // Mounted once, before the bake staged anything: a mount hides what's under it.
+    assert_eq!(fx.pool.mounts.get(), 1);
     assert_eq!(*fx.pool.prepared.borrow(), [2 * PAGE]);
     assert!(fx.pool.released.borrow().is_empty());
     // Disk tier: ready, one stored page.

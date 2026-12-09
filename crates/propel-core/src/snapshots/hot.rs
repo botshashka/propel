@@ -220,10 +220,13 @@ pub fn mounted(mountinfo: &str, path: &Path, fstype: &str) -> bool {
     })
 }
 
-/// The host side of a hot tier: making room before a hot file is filled and giving it back after
-/// one is removed.
+/// The host side of a hot tier: its filesystems, making room before a hot file is filled and
+/// giving it back after one is removed.
 pub trait HotEnv {
-    /// Readies the tier's filesystem for a `bytes`-byte file (mounts, hugepage pool).
+    /// Mounts the filesystems `kind` lives on (and the shm staging area). A mount hides whatever
+    /// was written to its directory before, so this runs before anything is written there.
+    fn mount(&self, kind: &HotKind) -> Result<()>;
+    /// Makes room for a `bytes`-byte hot file (the hugepage pool) on a [`HotEnv::mount`]ed tier.
     fn prepare(&self, kind: &HotKind, bytes: u64) -> Result<()>;
     /// A `bytes`-byte hot file of `kind` was removed.
     fn release(&self, kind: &HotKind, bytes: u64);
@@ -235,14 +238,17 @@ pub trait HotEnv {
 pub struct PlainDirs;
 
 impl HotEnv for PlainDirs {
+    fn mount(&self, _: &HotKind) -> Result<()> {
+        Ok(())
+    }
     fn prepare(&self, _: &HotKind, _: u64) -> Result<()> {
         Ok(())
     }
     fn release(&self, _: &HotKind, _: u64) {}
 }
 
-/// The real host (root): `/run/propel/shm` and `/run/propel/hugetlbfs` are mounted on first use
-/// and the 2 MiB pool grows for each hugetlbfs hot file and shrinks when it is removed.
+/// The real host (root): `/run/propel/shm` and `/run/propel/hugetlbfs` are mounted before first
+/// use and the 2 MiB pool grows for each hugetlbfs hot file and shrinks when it is removed.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 pub struct SystemHot {
@@ -251,8 +257,11 @@ pub struct SystemHot {
 
 #[cfg(target_os = "linux")]
 impl HotEnv for SystemHot {
+    fn mount(&self, kind: &HotKind) -> Result<()> {
+        linux::ensure_runtime_mounts(&self.store, *kind == HotKind::Hugetlbfs)
+    }
     fn prepare(&self, kind: &HotKind, bytes: u64) -> Result<()> {
-        linux::ensure_runtime_mounts(&self.store, *kind == HotKind::Hugetlbfs)?;
+        linux::require_runtime_mounts(&self.store, *kind == HotKind::Hugetlbfs)?;
         if *kind == HotKind::Hugetlbfs {
             linux::ensure_free_pages(pages(bytes))?;
         }
@@ -403,6 +412,22 @@ pub mod linux {
         }
         Ok(())
     }
+
+    /// Fails unless [`ensure_runtime_mounts`] ran: mounting now would hide files already written.
+    pub fn require_runtime_mounts(store: &crate::store::Store, hugetlb: bool) -> Result<()> {
+        let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let mut want = vec![(store.shm(), "tmpfs")];
+        if hugetlb {
+            want.push((store.hugetlbfs(), "hugetlbfs"));
+        }
+        match want.into_iter().find(|(p, t)| !mounted(&info, p, t)) {
+            None => Ok(()),
+            Some((p, t)) => Err(PropelError::internal(format!(
+                "{} is not a {t} mount (mount the hot tier first)",
+                p.display()
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -524,13 +549,20 @@ mod tests {
         v[1] = 1;
         v[(2 * PAGE + 9) as usize] = 2;
         std::fs::write(&src, &v).unwrap();
-        env.prepare(&HotKind::Hugetlbfs, 3 * PAGE).unwrap();
+        let e = env.prepare(&HotKind::Hugetlbfs, 3 * PAGE).unwrap_err();
+        assert!(e.to_string().contains("not a tmpfs mount"), "{e}");
+        env.mount(&HotKind::Hugetlbfs).unwrap();
         let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
         assert!(mounted(&info, &store.shm(), "tmpfs"));
         assert!(mounted(&info, &store.hugetlbfs(), "hugetlbfs"));
-        assert!(pool().1 >= 3, "the pool has room");
-        // Mounting again is a no-op.
+        // Mounting again is a no-op: it doesn't hide what's already there.
+        let staged = store.shm().join("staged");
+        std::fs::write(&staged, b"x").unwrap();
+        env.mount(&HotKind::Hugetlbfs).unwrap();
+        assert!(staged.exists());
         env.prepare(&HotKind::Hugetlbfs, 3 * PAGE).unwrap();
+        assert!(pool().1 >= 3, "the pool has room");
+        std::fs::remove_file(&staged).unwrap();
         let dst = store.hugetlb_hot("snp_TEST");
         let r = install(&HotKind::Hugetlbfs, &src, &dst).unwrap();
         assert_eq!((r.bytes, r.nonzero_bytes), (3 * PAGE, 2 * PAGE));

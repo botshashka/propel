@@ -271,6 +271,8 @@ impl Builder<'_> {
             check_name(n)?;
         }
         let _lock = self.store.lock_shared()?;
+        // Before anything is staged under shm: mounting later would hide it.
+        self.hot_env.mount(&self.hot_kind)?;
         let mut timings = BTreeMap::new();
 
         // 1. resolve

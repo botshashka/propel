@@ -135,13 +135,19 @@ fn now() -> Timestamp {
 /// Counts hot-tier preparations and releases.
 #[derive(Default)]
 struct Counting {
+    mounts: std::cell::Cell<u32>,
     prepared: RefCell<Vec<u64>>,
     released: RefCell<Vec<u64>>,
     refuse: bool,
 }
 
 impl HotEnv for Counting {
+    fn mount(&self, _: &HotKind) -> Result<()> {
+        self.mounts.set(self.mounts.get() + 1);
+        Ok(())
+    }
     fn prepare(&self, _: &HotKind, bytes: u64) -> Result<()> {
+        assert!(self.mounts.get() > 0, "prepare before mount");
         if self.refuse {
             return Err(PropelError::CapacityExhausted {
                 resource: "hugepages".into(),
@@ -189,9 +195,12 @@ fn commit_makes_a_snapshot_visible_and_findable() {
 fn a_dir_without_a_valid_manifest_is_listed_as_broken_and_never_found() {
     let fx = Fx::new();
     let m = fx.snapshot(Some("lp"), 1, 1);
+    // ULIDs only order across milliseconds; within one the random part decides.
+    std::thread::sleep(std::time::Duration::from_millis(2));
     let torn = store::snapshot_id();
     std::fs::create_dir_all(fx.store.snapshot_dir(&torn)).unwrap();
     std::fs::create_dir_all(fx.store.snapshots_dir().join("not-a-snapshot")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2));
     let mut tampered = m.clone();
     tampered.id = store::snapshot_id();
     tampered.fingerprint.vcpus = 9; // fingerprint_hash no longer matches
