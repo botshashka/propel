@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fails if personal data (CLAUDE.md "Public-Repo Privacy Hygiene") is in any tracked file, binaries
+# Fails if personal data (AGENTS.md "Public-Repo Privacy Hygiene") is in any tracked file, binaries
 # included, or — with `--commits <rev-range>` — in any commit's author, committer or message.
 # Every occurrence is checked on its own, so an allowed match can't hide a real one on the same
 # line. The patterns use bracket classes so this script never matches itself.
@@ -57,7 +57,7 @@ check "email address"     '[A-Za-z0-9._%+-]+[@][A-Za-z0-9-]+([.][A-Za-z0-9-]+)*[
                           '[@](users[.]noreply[.]github[.]com|example[.](com|org|net))$'
 
 if [ "$fail" -ne 0 ]; then
-  echo "privacy check failed: remove the personal data above (see CLAUDE.md)" >&2
+  echo "privacy check failed: remove the personal data above (see AGENTS.md)" >&2
   exit 1
 fi
 if [ "$mode" = files ]; then

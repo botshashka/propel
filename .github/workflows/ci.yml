@@ -19,7 +19,7 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  # The repo is public: no home paths, personal emails or private-notes references (CLAUDE.md),
+  # The repo is public: no home paths, personal emails or private-notes references (AGENTS.md),
   # in tracked files or in any commit's author, committer or message.
   privacy:
     runs-on: ubuntu-latest
