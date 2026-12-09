@@ -1,0 +1,15 @@
+[package]
+name = "propel-guest-init"
+description = "Guest PID 1: static musl, std + libc (no async runtime). M0: build stub."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "AGPL-3.0-only"
+
+[dependencies]
+libc.workspace = true
+propel-proto.workspace = true
+
+[lints]
+workspace = true

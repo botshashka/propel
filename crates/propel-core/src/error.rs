@@ -1,0 +1,444 @@
+//! [`PropelError`]: every failure Propel reports, with its stable wire code, HTTP status (spec
+//! §5.2) and CLI exit code (§5.1). The mapping itself lives on [`ErrorCode`] so a client can
+//! derive the exit code from an error body it received over the wire.
+
+use propel_proto::api::IneligibleReason;
+use propel_proto::{ErrorBody, ErrorCode, ErrorObject};
+use serde_json::{Value, json};
+
+pub type Result<T, E = PropelError> = std::result::Result<T, E>;
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum PropelError {
+    #[error("internal error: {0}")]
+    Internal(String),
+
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
+    /// One entry per problem, each `"<toml path>: <what is wrong>"`.
+    #[error("invalid recipe {}: {}", .path.as_deref().unwrap_or("<inline>"), .problems.join("; "))]
+    RecipeInvalid {
+        path: Option<String>,
+        problems: Vec<String>,
+    },
+
+    #[error("propel daemon unreachable at {host}: {message}")]
+    DaemonUnreachable { host: String, message: String },
+
+    #[error("version mismatch: client build {client}, daemon build {daemon}")]
+    VersionMismatch { client: String, daemon: String },
+
+    #[error("timed out after {after_ms} ms waiting for {what}")]
+    Timeout { what: String, after_ms: u64 },
+
+    #[error("expectation {expect:?} not matched")]
+    ExpectNotMatched { expect: String, lines: Vec<String> },
+
+    #[error("{kind} {id:?} not found")]
+    NotFound { kind: String, id: String },
+
+    #[error("{kind} {id:?} is in use by {}", .dependents.join(", "))]
+    InUse {
+        kind: String,
+        id: String,
+        dependents: Vec<String>,
+    },
+
+    #[error("name {name:?} is already taken")]
+    NameConflict { name: String },
+
+    #[error("snapshot {id} is stale on this host ({})", mismatch_list(.reasons))]
+    SnapshotStale {
+        id: String,
+        reasons: Vec<IneligibleReason>,
+    },
+
+    #[error("snapshot {id} is not supported by this build ({})", mismatch_list(.reasons))]
+    UnsupportedSnapshot {
+        id: String,
+        reasons: Vec<IneligibleReason>,
+    },
+
+    #[error("capacity exhausted: {resource} needs {need}, {available} available")]
+    CapacityExhausted {
+        resource: String,
+        need: u64,
+        available: u64,
+        retry_after_s: u32,
+    },
+
+    #[error("environment unsupported: {message}{}", .remedy.as_deref().map(|r| format!("; {r}")).unwrap_or_default())]
+    EnvUnsupported { message: String, remedy: Option<String> },
+
+    #[error("{feature} is not implemented in this build{}", .available_in.as_deref().map(|m| format!(" (planned: {m})")).unwrap_or_default())]
+    NotImplemented {
+        feature: String,
+        available_in: Option<String>,
+    },
+
+    #[error("boot failed: {message}")]
+    BootFailed { message: String, log_tail: Vec<String> },
+
+    #[error("restore failed: {message}")]
+    RestoreFailed { message: String, log_tail: Vec<String> },
+
+    #[error("guest crashed: {message}")]
+    GuestCrashed { message: String, log_tail: Vec<String> },
+
+    #[error("clock step failed: {message}")]
+    StepFailed { message: String },
+
+    #[error("KVM entry failed (KVM_EXIT_FAIL_ENTRY); retryable: {message}")]
+    InfraKvmEntryFailed { message: String },
+
+    #[error("download of {url} failed: {message}")]
+    DownloadFailed { url: String, message: String },
+}
+
+fn mismatch_list(reasons: &[IneligibleReason]) -> String {
+    reasons
+        .iter()
+        .map(|r| r.field.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl PropelError {
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            PropelError::Internal(_) => ErrorCode::Internal,
+            PropelError::InvalidArgument(_) => ErrorCode::InvalidArgument,
+            PropelError::RecipeInvalid { .. } => ErrorCode::RecipeInvalid,
+            PropelError::DaemonUnreachable { .. } => ErrorCode::DaemonUnreachable,
+            PropelError::VersionMismatch { .. } => ErrorCode::VersionMismatch,
+            PropelError::Timeout { .. } => ErrorCode::Timeout,
+            PropelError::ExpectNotMatched { .. } => ErrorCode::ExpectNotMatched,
+            PropelError::NotFound { .. } => ErrorCode::NotFound,
+            PropelError::InUse { .. } => ErrorCode::InUse,
+            PropelError::NameConflict { .. } => ErrorCode::NameConflict,
+            PropelError::SnapshotStale { .. } => ErrorCode::SnapshotStale,
+            PropelError::UnsupportedSnapshot { .. } => ErrorCode::UnsupportedSnapshot,
+            PropelError::CapacityExhausted { .. } => ErrorCode::CapacityExhausted,
+            PropelError::EnvUnsupported { .. } => ErrorCode::EnvUnsupported,
+            PropelError::NotImplemented { .. } => ErrorCode::NotImplemented,
+            PropelError::BootFailed { .. } => ErrorCode::BootFailed,
+            PropelError::RestoreFailed { .. } => ErrorCode::RestoreFailed,
+            PropelError::GuestCrashed { .. } => ErrorCode::GuestCrashed,
+            PropelError::StepFailed { .. } => ErrorCode::StepFailed,
+            PropelError::InfraKvmEntryFailed { .. } => ErrorCode::InfraKvmEntryFailed,
+            PropelError::DownloadFailed { .. } => ErrorCode::DownloadFailed,
+        }
+    }
+
+    pub fn http_status(&self) -> u16 {
+        self.code().http_status()
+    }
+
+    pub fn exit_code(&self) -> u8 {
+        self.code().exit_code()
+    }
+
+    pub fn retryable(&self) -> bool {
+        self.code().retryable()
+    }
+
+    /// `Retry-After` seconds for 503 responses.
+    pub fn retry_after_s(&self) -> Option<u32> {
+        match self {
+            PropelError::CapacityExhausted { retry_after_s, .. } => Some(*retry_after_s),
+            e if e.code().sends_retry_after() => Some(1),
+            _ => None,
+        }
+    }
+
+    /// Structured `error.details`.
+    pub fn details(&self) -> Option<Value> {
+        let tail = |t: &Vec<String>| (!t.is_empty()).then(|| json!({ "log_tail": t }));
+        match self {
+            PropelError::Internal(_)
+            | PropelError::InvalidArgument(_)
+            | PropelError::StepFailed { .. }
+            | PropelError::InfraKvmEntryFailed { .. } => None,
+            PropelError::RecipeInvalid { path, problems } => {
+                Some(json!({ "path": path, "problems": problems }))
+            }
+            PropelError::DaemonUnreachable { host, .. } => Some(json!({ "host": host })),
+            PropelError::VersionMismatch { client, daemon } => {
+                Some(json!({ "client": client, "daemon": daemon }))
+            }
+            PropelError::Timeout { what, after_ms } => Some(json!({ "what": what, "after_ms": after_ms })),
+            PropelError::ExpectNotMatched { expect, lines } => {
+                Some(json!({ "expect": expect, "lines": lines }))
+            }
+            PropelError::NotFound { kind, id } => Some(json!({ "kind": kind, "id": id })),
+            PropelError::InUse { kind, id, dependents } => {
+                Some(json!({ "kind": kind, "id": id, "dependents": dependents }))
+            }
+            PropelError::NameConflict { name } => Some(json!({ "name": name })),
+            PropelError::SnapshotStale { id, reasons } | PropelError::UnsupportedSnapshot { id, reasons } => {
+                let mismatch: Vec<&str> = reasons.iter().map(|r| r.field.as_str()).collect();
+                Some(json!({ "snapshot_id": id, "mismatch": mismatch, "reasons": reasons }))
+            }
+            PropelError::CapacityExhausted {
+                resource,
+                need,
+                available,
+                retry_after_s,
+            } => Some(
+                json!({ "resource": resource, "need": need, "available": available, "retry_after_s": retry_after_s }),
+            ),
+            PropelError::EnvUnsupported { remedy, .. } => remedy.as_ref().map(|r| json!({ "remedy": r })),
+            PropelError::NotImplemented {
+                feature,
+                available_in,
+            } => Some(json!({ "feature": feature, "available_in": available_in })),
+            PropelError::BootFailed { log_tail, .. }
+            | PropelError::RestoreFailed { log_tail, .. }
+            | PropelError::GuestCrashed { log_tail, .. } => tail(log_tail),
+            PropelError::DownloadFailed { url, .. } => Some(json!({ "url": url })),
+        }
+    }
+
+    pub fn to_object(&self) -> ErrorObject {
+        let o = ErrorObject::new(self.code(), self.to_string());
+        match self.details() {
+            Some(d) => o.with_details(d),
+            None => o,
+        }
+    }
+
+    pub fn to_body(&self) -> ErrorBody {
+        ErrorBody {
+            error: self.to_object(),
+        }
+    }
+
+    pub fn internal(e: impl std::fmt::Display) -> Self {
+        PropelError::Internal(e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use propel_proto::api::IneligibleKind;
+
+    fn reason(field: &str) -> IneligibleReason {
+        IneligibleReason {
+            field: field.into(),
+            kind: IneligibleKind::Mismatch,
+            snapshot: Some(json!("7.0.0-1018-aws")),
+            host: Some(json!("7.0.0-1020-azure")),
+        }
+    }
+
+    /// One instance of every variant. The match in `code()` is exhaustive, so a new variant can't
+    /// compile without a code; this list makes the test fail until the variant is exercised here.
+    fn every_variant() -> Vec<PropelError> {
+        let s = String::from;
+        vec![
+            PropelError::Internal(s("boom")),
+            PropelError::InvalidArgument(s("--count must be ≥ 1")),
+            PropelError::RecipeInvalid {
+                path: Some(s("propel.toml")),
+                problems: vec![s("schema: must be 1")],
+            },
+            PropelError::DaemonUnreachable {
+                host: s("unix:/run/propel/propel.sock"),
+                message: s("ENOENT"),
+            },
+            PropelError::VersionMismatch {
+                client: s("abc"),
+                daemon: s("def"),
+            },
+            PropelError::Timeout {
+                what: s("SLP"),
+                after_ms: 30_000,
+            },
+            PropelError::ExpectNotMatched {
+                expect: s("created"),
+                lines: vec![s("x")],
+            },
+            PropelError::NotFound {
+                kind: s("instance"),
+                id: s("ins_1"),
+            },
+            PropelError::InUse {
+                kind: s("snapshot"),
+                id: s("snp_1"),
+                dependents: vec![s("ins_1"), s("ins_2")],
+            },
+            PropelError::NameConflict { name: s("lp-demo") },
+            PropelError::SnapshotStale {
+                id: s("snp_1"),
+                reasons: vec![reason("fingerprint.host_kernel.release")],
+            },
+            PropelError::UnsupportedSnapshot {
+                id: s("snp_1"),
+                reasons: vec![reason("fingerprint.disk_mode")],
+            },
+            PropelError::CapacityExhausted {
+                resource: s("hugepages"),
+                need: 1024,
+                available: 512,
+                retry_after_s: 5,
+            },
+            PropelError::EnvUnsupported {
+                message: s("no /dev/kvm"),
+                remedy: Some(s("gVisor backend is v0.2")),
+            },
+            PropelError::NotImplemented {
+                feature: s("propel spawn"),
+                available_in: Some(s("M3b")),
+            },
+            PropelError::BootFailed {
+                message: s("no Done ("),
+                log_tail: vec![s("panic")],
+            },
+            PropelError::RestoreFailed {
+                message: s("chunk 7 corrupt"),
+                log_tail: vec![],
+            },
+            PropelError::GuestCrashed {
+                message: s("firecracker exited 1"),
+                log_tail: vec![s("l")],
+            },
+            PropelError::StepFailed {
+                message: s("ERR bad request"),
+            },
+            PropelError::InfraKvmEntryFailed { message: s("fc.log") },
+            PropelError::DownloadFailed {
+                url: s("https://fill.papermc.io"),
+                message: s("HTTP 429"),
+            },
+        ]
+    }
+
+    #[test]
+    fn every_variant_maps_to_a_distinct_code_and_its_status_and_exit() {
+        let all = every_variant();
+        let codes: Vec<ErrorCode> = all.iter().map(PropelError::code).collect();
+        assert_eq!(
+            codes,
+            ErrorCode::ALL.to_vec(),
+            "one variant per code, in ErrorCode order"
+        );
+        for e in &all {
+            let c = e.code();
+            assert_eq!(e.http_status(), c.http_status());
+            assert_eq!(e.exit_code(), c.exit_code());
+            assert_eq!(e.retryable(), c.retryable());
+            let body = e.to_body();
+            assert_eq!(body.error.code, c);
+            assert_eq!(body.error.message, e.to_string());
+            assert_eq!(body.error.retryable, c.retryable());
+            assert_eq!(body.error.details, e.details());
+            assert_eq!(e.retry_after_s().is_some(), c.http_status() == 503, "{c}");
+            // Body round-trips through the wire type.
+            let wire = serde_json::to_value(&body).unwrap();
+            assert_eq!(serde_json::from_value::<ErrorBody>(wire).unwrap(), body);
+        }
+    }
+
+    #[test]
+    fn messages_are_human_readable() {
+        let msgs: Vec<String> = every_variant().iter().map(ToString::to_string).collect();
+        assert_eq!(msgs[2], "invalid recipe propel.toml: schema: must be 1");
+        assert_eq!(msgs[8], "snapshot \"snp_1\" is in use by ins_1, ins_2");
+        assert_eq!(
+            msgs[10],
+            "snapshot snp_1 is stale on this host (fingerprint.host_kernel.release)"
+        );
+        assert_eq!(
+            msgs[13],
+            "environment unsupported: no /dev/kvm; gVisor backend is v0.2"
+        );
+        assert_eq!(
+            msgs[14],
+            "propel spawn is not implemented in this build (planned: M3b)"
+        );
+        assert_eq!(
+            PropelError::RecipeInvalid {
+                path: None,
+                problems: vec!["a".into(), "b".into()]
+            }
+            .to_string(),
+            "invalid recipe <inline>: a; b"
+        );
+        assert_eq!(
+            PropelError::EnvUnsupported {
+                message: "x".into(),
+                remedy: None
+            }
+            .to_string(),
+            "environment unsupported: x"
+        );
+        assert_eq!(
+            PropelError::NotImplemented {
+                feature: "f".into(),
+                available_in: None
+            }
+            .to_string(),
+            "f is not implemented in this build"
+        );
+        assert_eq!(
+            PropelError::internal("disk full").to_string(),
+            "internal error: disk full"
+        );
+    }
+
+    #[test]
+    fn stale_details_match_the_spec_shape() {
+        let e = PropelError::SnapshotStale {
+            id: "snp_1".into(),
+            reasons: vec![reason("fingerprint.host_kernel.release")],
+        };
+        let d = e.details().unwrap();
+        assert_eq!(d["mismatch"], json!(["fingerprint.host_kernel.release"]));
+        assert_eq!(d["reasons"][0]["snapshot"], json!("7.0.0-1018-aws"));
+        assert_eq!(d["reasons"][0]["host"], json!("7.0.0-1020-azure"));
+    }
+
+    #[test]
+    fn retry_after_and_optional_details() {
+        let cap = PropelError::CapacityExhausted {
+            resource: "slots".into(),
+            need: 1,
+            available: 0,
+            retry_after_s: 9,
+        };
+        assert_eq!(cap.retry_after_s(), Some(9));
+        assert_eq!(
+            PropelError::InfraKvmEntryFailed {
+                message: String::new()
+            }
+            .retry_after_s(),
+            Some(1)
+        );
+        assert_eq!(PropelError::Internal("x".into()).retry_after_s(), None);
+        assert_eq!(
+            PropelError::EnvUnsupported {
+                message: "x".into(),
+                remedy: None
+            }
+            .details(),
+            None
+        );
+        assert_eq!(
+            PropelError::BootFailed {
+                message: "x".into(),
+                log_tail: vec![]
+            }
+            .details(),
+            None
+        );
+        assert!(
+            PropelError::Internal("x".into())
+                .to_body()
+                .error
+                .details
+                .is_none()
+        );
+    }
+}

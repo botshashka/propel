@@ -1,0 +1,85 @@
+{
+  "recipe_schema": 1,
+  "server": {
+    "type": "paper",
+    "version": "26.3",
+    "build": 273,
+    "sha256": "2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364"
+  },
+  "artifacts": [
+    {
+      "role": "server_jar",
+      "dest": "paper.jar",
+      "sha256": "2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364"
+    },
+    {
+      "role": "plugin",
+      "dest": "plugins/Foo-1.2.jar",
+      "sha256": "0202020202020202020202020202020202020202020202020202020202020202"
+    },
+    {
+      "role": "plugin",
+      "dest": "plugins/LuckPerms-Bukkit-5.5.71.jar",
+      "sha256": "0101010101010101010101010101010101010101010101010101010101010101"
+    },
+    {
+      "role": "file",
+      "dest": "plugins/LuckPerms/config.yml",
+      "sha256": "0404040404040404040404040404040404040404040404040404040404040404"
+    },
+    {
+      "role": "plugin",
+      "dest": "plugins/my-plugin.jar",
+      "sha256": "0303030303030303030303030303030303030303030303030303030303030303"
+    },
+    {
+      "role": "world",
+      "dest": "world",
+      "sha256": "0505050505050505050505050505050505050505050505050505050505050505"
+    }
+  ],
+  "properties": {
+    "enable-rcon": false,
+    "online-mode": false,
+    "view-distance": 6,
+    "white-list": false
+  },
+  "vm": {
+    "memory_mib": 2048,
+    "vcpus": 2,
+    "run_mib": 768,
+    "tmp_mib": 256
+  },
+  "java": {
+    "heap_mib": 1024,
+    "args": [
+      "-Xms1G",
+      "-Xmx1G",
+      "-XX:+UseG1GC",
+      "-javaagent:/opt/propel/propel-guard-agent.jar",
+      "-Dsun.net.inetaddr.ttl=0",
+      "-Djava.security.properties=/opt/propel/java.security.override"
+    ]
+  },
+  "network": {
+    "ports": [
+      8123
+    ],
+    "egress": "none",
+    "dns": []
+  },
+  "snapshot": {
+    "ready": "slp",
+    "warmup": [
+      {
+        "line": "lp creategroup base",
+        "expect": "successfully created",
+        "timeout_ms": 10000
+      }
+    ],
+    "settle_ms": 20000,
+    "prep": true,
+    "max_age_s": 604800,
+    "debug_exec": true
+  }
+}

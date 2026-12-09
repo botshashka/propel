@@ -1,0 +1,252 @@
+use super::*;
+use crate::digest::Sha256Hex;
+use crate::manifest::DiskGeneration;
+use crate::manifest::tests::{ROOTFS, SERVER, sample};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+struct Table(HashMap<PathBuf, u64>);
+
+impl ImageProbe for Table {
+    fn size(&self, path: &Path) -> Option<u64> {
+        self.0.get(path).copied()
+    }
+}
+
+fn probe() -> Table {
+    Table(HashMap::from([
+        (PathBuf::from(ROOTFS), 1_073_741_824),
+        (PathBuf::from(SERVER), 335_544_320),
+    ]))
+}
+
+fn host() -> HostFacts {
+    let f = sample().fingerprint;
+    HostFacts {
+        vmm: f.vmm,
+        host_kernel: f.host_kernel,
+        cpu_fingerprint: f.cpu_fingerprint,
+        arch: f.arch,
+        assets_hash: f.assets_hash,
+    }
+}
+
+fn now() -> Timestamp {
+    "2026-12-10T00:00:00Z".parse().unwrap()
+}
+
+fn fields(e: &Eligibility) -> Vec<(&str, IneligibleKind)> {
+    e.reasons.iter().map(|r| (r.field.as_str(), r.kind)).collect()
+}
+
+#[test]
+fn identical_host_is_eligible() {
+    let e = check(&sample(), &host(), now(), &probe());
+    assert!(e.is_eligible(), "{:?}", e.reasons);
+    e.into_result("snp_x").unwrap();
+}
+
+/// The truth table: one row per rule/fingerprint field, each flipping exactly that input.
+#[test]
+fn truth_table_one_case_per_field() {
+    type Mutate = fn(&mut Manifest, &mut HostFacts, &mut Table, &mut Timestamp);
+    type Row = (&'static str, Mutate, IneligibleKind, propel_proto::ErrorCode);
+    fn row(f: &'static str, m: Mutate, k: IneligibleKind, c: propel_proto::ErrorCode) -> Row {
+        (f, m, k, c)
+    }
+    let rows: Vec<Row> = {
+        use IneligibleKind::*;
+        use propel_proto::ErrorCode::{SnapshotStale as Stale, UnsupportedSnapshot as Unsup};
+        vec![
+            row(
+                "state",
+                |m, _, _, _| m.state = SnapshotState::Invalid,
+                NotReady,
+                Stale,
+            ),
+            row(
+                "state",
+                |m, _, _, _| m.state = SnapshotState::Other("hibernated".into()),
+                Unsupported,
+                Unsup,
+            ),
+            row(
+                "expires_at",
+                |_, _, _, t| *t = "2026-12-16T14:02:11Z".parse().unwrap(),
+                Expired,
+                Stale,
+            ),
+            row(
+                "fingerprint.vmm.name",
+                |_, h, _, _| h.vmm.name = "cloud-hypervisor".into(),
+                Mismatch,
+                Stale,
+            ),
+            row(
+                "fingerprint.vmm.version",
+                |_, h, _, _| h.vmm.version = "1.18.1".into(),
+                Mismatch,
+                Stale,
+            ),
+            row(
+                "fingerprint.vmm.sha256",
+                |_, h, _, _| h.vmm.sha256 = Sha256Hex([0; 32]),
+                Mismatch,
+                Stale,
+            ),
+            row(
+                "fingerprint.host_kernel.release",
+                |_, h, _, _| h.host_kernel.release = "7.0.0-1018-aws".into(),
+                Mismatch,
+                Stale,
+            ),
+            row(
+                "fingerprint.host_kernel.version",
+                |_, h, _, _| h.host_kernel.version = "#21-Ubuntu".into(),
+                Mismatch,
+                Stale,
+            ),
+            row(
+                "fingerprint.cpu_fingerprint",
+                |_, h, _, _| h.cpu_fingerprint = Digest([1; 32]),
+                Mismatch,
+                Stale,
+            ),
+            row(
+                "fingerprint.arch",
+                |_, h, _, _| h.arch = Arch::Aarch64,
+                Mismatch,
+                Stale,
+            ),
+            row(
+                "fingerprint.assets_hash",
+                |_, h, _, _| h.assets_hash = Digest([2; 32]),
+                Mismatch,
+                Stale,
+            ),
+            row(
+                "lifecycle",
+                |m, _, _, _| m.lifecycle = Lifecycle::Durable,
+                Unsupported,
+                Unsup,
+            ),
+            row(
+                "lifecycle",
+                |m, _, _, _| m.lifecycle = Lifecycle::Other("forked".into()),
+                Unsupported,
+                Unsup,
+            ),
+            row(
+                "fingerprint.disk_mode",
+                |m, _, _, _| m.fingerprint.disk_mode = DiskMode::DurableVolume,
+                Unsupported,
+                Unsup,
+            ),
+            row(
+                "fingerprint.disk_mode",
+                |m, _, _, _| m.fingerprint.disk_mode = DiskMode::Other("x".into()),
+                Unsupported,
+                Unsup,
+            ),
+            row(
+                "fingerprint.boot_memory",
+                |m, _, _, _| m.fingerprint.boot_memory = BootMemory::Other("hugetlb-2m".into()),
+                Unsupported,
+                Unsup,
+            ),
+            row(
+                "fingerprint.disk_generation",
+                |m, _, _, _| {
+                    m.fingerprint.disk_generation = Some(DiskGeneration {
+                        volume_id: "vol_1".into(),
+                        generation: 17,
+                    })
+                },
+                Unsupported,
+                Unsup,
+            ),
+            row(
+                "artifacts.images[0].path",
+                |_, _, p, _| {
+                    p.0.remove(Path::new(ROOTFS));
+                },
+                ImageMissing,
+                Stale,
+            ),
+            row(
+                "artifacts.images[1].path",
+                |_, _, p, _| {
+                    p.0.insert(SERVER.into(), 1);
+                },
+                ImageSizeMismatch,
+                Stale,
+            ),
+        ]
+    };
+    for (field, mutate, kind, code) in rows {
+        let (mut m, mut h, mut p, mut t) = (sample(), host(), probe(), now());
+        mutate(&mut m, &mut h, &mut p, &mut t);
+        let e = check(&m, &h, t, &p);
+        assert_eq!(fields(&e), vec![(field, kind)], "row {field}");
+        let err = e.into_result(&m.id).unwrap_err();
+        assert_eq!(err.code(), code, "row {field}");
+        assert_eq!(err.exit_code(), 6);
+        assert_eq!(err.details().unwrap()["mismatch"], json!([field]));
+    }
+}
+
+#[test]
+fn snapshot_only_fields_are_not_compared_to_the_host() {
+    let mut m = sample();
+    m.fingerprint.recipe_hash = Digest([9; 32]);
+    m.fingerprint.memory_mib = 8192;
+    m.fingerprint.vcpus = 8;
+    m.stats.clear();
+    assert!(check(&m, &host(), now(), &probe()).is_eligible());
+}
+
+#[test]
+fn expiry_boundary_is_exclusive() {
+    let m = sample();
+    let just_before: Timestamp = "2026-12-16T14:02:10.999999999Z".parse().unwrap();
+    assert!(check(&m, &host(), just_before, &probe()).is_eligible());
+    assert!(!check(&m, &host(), m.expires_at, &probe()).is_eligible());
+}
+
+#[test]
+fn all_failures_are_reported_and_unsupported_wins() {
+    let mut m = sample();
+    let mut h = host();
+    h.host_kernel.release = "other".into();
+    h.arch = Arch::Aarch64;
+    m.fingerprint.disk_mode = DiskMode::DurableVolume;
+    let e = check(&m, &h, now(), &Table(HashMap::new()));
+    assert_eq!(
+        fields(&e),
+        vec![
+            ("fingerprint.host_kernel.release", IneligibleKind::Mismatch),
+            ("fingerprint.arch", IneligibleKind::Mismatch),
+            ("fingerprint.disk_mode", IneligibleKind::Unsupported),
+            ("artifacts.images[0].path", IneligibleKind::ImageMissing),
+            ("artifacts.images[1].path", IneligibleKind::ImageMissing),
+        ]
+    );
+    let r = &e.reasons[0];
+    assert_eq!(
+        (r.snapshot.clone(), r.host.clone()),
+        (Some(json!("7.0.0-1020-azure")), Some(json!("other")))
+    );
+    let err = e.into_result("snp_x").unwrap_err();
+    assert_eq!(err.code(), propel_proto::ErrorCode::UnsupportedSnapshot);
+    assert_eq!(err.details().unwrap()["mismatch"].as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn fs_probe_reads_real_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("img.ext4");
+    std::fs::write(&f, vec![0u8; 4096]).unwrap();
+    assert_eq!(FsProbe.size(&f), Some(4096));
+    assert_eq!(FsProbe.size(dir.path()), None, "directories are not images");
+    assert_eq!(FsProbe.size(&dir.path().join("missing")), None);
+}

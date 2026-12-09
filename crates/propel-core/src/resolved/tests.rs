@@ -1,0 +1,362 @@
+use super::*;
+use crate::recipe::tests::spec_example;
+
+const PAPER: &str = "2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364";
+
+fn sha(n: u8) -> Sha256Hex {
+    Sha256Hex([n; 32])
+}
+
+fn resolution() -> Resolution {
+    Resolution {
+        server_build: 273,
+        server_sha256: PAPER.parse().unwrap(),
+        plugins: vec![
+            ResolvedFile {
+                dest: "plugins/LuckPerms-Bukkit-5.5.71.jar".into(),
+                sha256: sha(1),
+            },
+            ResolvedFile {
+                dest: "plugins/Foo-1.2.jar".into(),
+                sha256: sha(2),
+            },
+            ResolvedFile {
+                dest: "plugins/my-plugin.jar".into(),
+                sha256: sha(3),
+            },
+        ],
+        files: vec![sha(4)],
+        world: Some(sha(5)),
+    }
+}
+
+fn resolved(text: &str) -> ResolvedRecipe {
+    ResolvedRecipe::new(&Recipe::from_toml(text, None).unwrap(), &resolution()).unwrap()
+}
+
+/// The spec example's hash, pinned. If this changes, every existing snapshot's `recipe_hash`
+/// changes with it: that is a schema change and must be deliberate.
+const GOLDEN_RECIPE_HASH: &str = "sha256:dbfc5b63d088bfac4acadb30262cbbe21fa80ed7bd6c46a84a4fbaf7d88a9acb";
+
+#[test]
+fn recipe_hash_is_pinned_for_the_spec_example() {
+    assert_eq!(
+        resolved(&spec_example()).recipe_hash().to_string(),
+        GOLDEN_RECIPE_HASH
+    );
+}
+
+#[test]
+fn recipe_hash_ignores_toml_formatting_key_order_and_comments() {
+    let a = resolved(&spec_example());
+    // Same recipe: keys reordered within tables, tables reordered, comments/whitespace removed,
+    // inline-table vs array-of-tables spelling for warmup.
+    let b = resolved(&format!(
+        r#"schema=1
+[snapshot]
+debug_exec=true
+max_age="7d"
+prep=true
+settle="20s"
+ready="slp"
+[[snapshot.warmup]]
+timeout="10s"
+expect="successfully created"
+line="lp creategroup base"
+
+[network]
+dns=["1.1.1.1"]
+egress="none"
+ports=[8123]
+
+[java]
+args=[]
+heap="1G"
+
+[vm]
+tmp_mib=256
+run_mib=768
+vcpus=2
+memory_mib=2048
+
+[world]
+path="fixtures/world"
+
+[[files]]
+dest="plugins/LuckPerms/config.yml"
+src="test/LuckPerms/config.yml"
+
+[[plugins]]
+path="build/libs/my-plugin.jar"
+source="path"
+[[plugins]]
+sha256="{PAPER}"
+url="https://example.org/Foo-1.2.jar"
+source="url"
+[[plugins]]
+version="5.5.71"
+project="luckperms"
+source="modrinth"
+
+[server]
+eula=true
+sha256="{PAPER}"
+build=273
+version="26.3"
+type="paper"
+properties={{ "view-distance"=6, "online-mode"=false }}
+"#
+    ));
+    assert_eq!(a.recipe_hash(), b.recipe_hash());
+}
+
+#[test]
+fn recipe_hash_ignores_name_and_input_declaration_order() {
+    let a = resolved(&spec_example());
+    let renamed = resolved(&spec_example().replace("name   = \"lp-demo\"", "name = \"other\""));
+    assert_eq!(a.recipe_hash(), renamed.recipe_hash());
+    let mut res = resolution();
+    res.plugins.reverse();
+    let shuffled = ResolvedRecipe::new(&Recipe::from_toml(&spec_example(), None).unwrap(), &res).unwrap();
+    assert_eq!(a.recipe_hash(), shuffled.recipe_hash());
+}
+
+#[test]
+fn recipe_hash_changes_with_every_server_relevant_input() {
+    let base = resolved(&spec_example()).recipe_hash();
+    let variants = [
+        spec_example().replace("\"view-distance\" = 6", "\"view-distance\" = 7"),
+        spec_example().replace("memory_mib = 2048", "memory_mib = 4096"),
+        spec_example().replace("vcpus      = 2", "vcpus = 4"),
+        spec_example().replace("run_mib    = 768", "run_mib = 512"),
+        spec_example().replace("heap = \"1G\"", "heap = \"768M\""),
+        spec_example().replace("args = []", "args = [\"-Dfoo=1\"]"),
+        spec_example().replace("ports  = [8123]", "ports = [8124]"),
+        spec_example().replace("egress = \"none\"", "egress = \"nat\""),
+        spec_example().replace("settle   = \"20s\"", "settle = \"21s\""),
+        spec_example().replace("prep     = true", "prep = false"),
+        spec_example().replace("max_age  = \"7d\"", "max_age = \"1d\""),
+        spec_example().replace("debug_exec = true", "debug_exec = false"),
+        spec_example().replace("ready    = \"slp\"", "ready = \"log:Done\""),
+        spec_example().replace("lp creategroup base", "lp creategroup other"),
+        spec_example().replace(
+            "dest = \"plugins/LuckPerms/config.yml\"",
+            "dest = \"plugins/LuckPerms/other.yml\"",
+        ),
+    ];
+    for (i, text) in variants.iter().enumerate() {
+        assert_ne!(
+            resolved(text).recipe_hash(),
+            base,
+            "variant {i} should change the hash"
+        );
+    }
+    let mut res = resolution();
+    res.plugins[0].sha256 = sha(9);
+    let changed = ResolvedRecipe::new(&Recipe::from_toml(&spec_example(), None).unwrap(), &res).unwrap();
+    assert_ne!(changed.recipe_hash(), base);
+}
+
+#[test]
+fn dns_is_ignored_offline_and_defaulted_for_nat() {
+    let offline = resolved(&spec_example());
+    assert!(offline.network.dns.is_empty());
+    let no_dns = resolved(&spec_example().replace("dns    = [\"1.1.1.1\"]", ""));
+    assert_eq!(offline.recipe_hash(), no_dns.recipe_hash());
+    let nat = resolved(
+        &spec_example()
+            .replace("egress = \"none\"", "egress = \"nat\"")
+            .replace("dns    = [\"1.1.1.1\"]", ""),
+    );
+    assert_eq!(nat.network.dns, vec!["1.1.1.1"]);
+    let nat9 = resolved(
+        &spec_example()
+            .replace("egress = \"none\"", "egress = \"nat\"")
+            .replace("1.1.1.1", "9.9.9.9"),
+    );
+    assert_eq!(nat9.network.dns, vec!["9.9.9.9"]);
+}
+
+#[test]
+fn derives_the_exact_jvm_args_and_defaults() {
+    let r = resolved(&spec_example());
+    assert_eq!(
+        r.java.args,
+        [
+            "-Xms1G",
+            "-Xmx1G",
+            "-XX:+UseG1GC",
+            "-javaagent:/opt/propel/propel-guard-agent.jar",
+            "-Dsun.net.inetaddr.ttl=0",
+            "-Djava.security.properties=/opt/propel/java.security.override"
+        ]
+    );
+    assert!(
+        !r.java.args.iter().any(|a| a.contains("negative.ttl")),
+        "silently ignored flag [B]"
+    );
+    assert_eq!(r.properties["white-list"], PropertyValue::Bool(false));
+    assert_eq!(r.properties["enable-rcon"], PropertyValue::Bool(false));
+    assert_eq!(r.properties["view-distance"], PropertyValue::Int(6));
+    assert_eq!(r.snapshot.settle_ms, 20_000);
+    assert_eq!(r.snapshot.max_age_s, 604_800);
+    assert_eq!(r.snapshot.warmup[0].timeout_ms, 10_000);
+    assert_eq!(r.server.build, 273);
+    let roles: Vec<_> = r.artifacts.iter().map(|a| (a.role, a.dest.as_str())).collect();
+    assert_eq!(
+        roles,
+        [
+            (ArtifactRole::ServerJar, "paper.jar"),
+            (ArtifactRole::Plugin, "plugins/Foo-1.2.jar"),
+            (ArtifactRole::Plugin, "plugins/LuckPerms-Bukkit-5.5.71.jar"),
+            (ArtifactRole::File, "plugins/LuckPerms/config.yml"),
+            (ArtifactRole::Plugin, "plugins/my-plugin.jar"),
+            (ArtifactRole::World, "world"),
+        ]
+    );
+    let extra = jvm_args(1536, &["-Da=b".into()]);
+    assert_eq!(&extra[..2], ["-Xms1536M", "-Xmx1536M"]);
+    assert_eq!(extra.last().unwrap(), "-Da=b");
+}
+
+#[test]
+fn world_dest_follows_level_name_and_log_ready_is_kept() {
+    let text = spec_example()
+        .replace(
+            "\"view-distance\" = 6",
+            "\"view-distance\" = 6\n\"level-name\" = \"arena\"",
+        )
+        .replace("ready    = \"slp\"", "ready = \"log:Done \\\\(\"");
+    let r = resolved(&text);
+    assert!(
+        r.artifacts
+            .iter()
+            .any(|a| a.role == ArtifactRole::World && a.dest == "arena")
+    );
+    assert_eq!(r.snapshot.ready, "log:Done \\(");
+}
+
+#[test]
+fn canonical_json_round_trips_and_hashes_to_the_recipe_hash() {
+    let r = resolved(&spec_example());
+    let bytes = r.canonical_json();
+    assert_eq!(crate::digest::Digest::of(&bytes), r.recipe_hash());
+    let back: ResolvedRecipe = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(back, r);
+    assert!(
+        !String::from_utf8(bytes).unwrap().contains("lp-demo"),
+        "name is not part of the hash"
+    );
+}
+
+#[test]
+fn resolution_must_agree_with_the_recipe() {
+    let recipe = Recipe::from_toml(&spec_example(), None).unwrap();
+    let cases: Vec<(Resolution, &str)> = vec![
+        (
+            Resolution {
+                server_build: 274,
+                ..resolution()
+            },
+            "recipe pins 273, resolution found 274",
+        ),
+        (
+            Resolution {
+                server_sha256: sha(7),
+                ..resolution()
+            },
+            "server.sha256: recipe pins",
+        ),
+        (
+            Resolution {
+                files: vec![],
+                ..resolution()
+            },
+            "file digests",
+        ),
+        (
+            Resolution {
+                world: None,
+                ..resolution()
+            },
+            "world digest",
+        ),
+        (
+            Resolution {
+                plugins: vec![ResolvedFile {
+                    dest: "mods/x.jar".into(),
+                    sha256: sha(1),
+                }],
+                ..resolution()
+            },
+            "must be plugins/<file>",
+        ),
+        (
+            Resolution {
+                plugins: vec![ResolvedFile {
+                    dest: "plugins/a/b.jar".into(),
+                    sha256: sha(1),
+                }],
+                ..resolution()
+            },
+            "must be plugins/<file>",
+        ),
+        (
+            Resolution {
+                plugins: vec![
+                    ResolvedFile {
+                        dest: "plugins/x.jar".into(),
+                        sha256: sha(1),
+                    },
+                    ResolvedFile {
+                        dest: "plugins/x.jar".into(),
+                        sha256: sha(2),
+                    },
+                ],
+                ..resolution()
+            },
+            "two inputs write \"plugins/x.jar\"",
+        ),
+    ];
+    for (res, needle) in cases {
+        let e = ResolvedRecipe::new(&recipe, &res).unwrap_err();
+        assert!(e.to_string().contains(needle), "{needle}: {e}");
+    }
+    let invalid = Recipe::from_toml(&spec_example().replace("schema = 1", "schema = 3"), None).unwrap();
+    assert!(ResolvedRecipe::new(&invalid, &resolution()).is_err());
+    // A latest-stable recipe accepts whatever build resolution found.
+    let latest = Recipe::from_toml(
+        &spec_example()
+            .replace("build   = 273", "build = \"latest-stable\"")
+            .replace(&format!("sha256  = \"{PAPER}\""), ""),
+        None,
+    )
+    .unwrap();
+    let r = ResolvedRecipe::new(
+        &latest,
+        &Resolution {
+            server_build: 280,
+            server_sha256: sha(8),
+            ..resolution()
+        },
+    )
+    .unwrap();
+    assert_eq!((r.server.build, r.server.sha256), (280, sha(8)));
+}
+
+/// Readable companion to `GOLDEN_RECIPE_HASH`: the resolved spec example, pretty-printed. A diff
+/// here shows exactly which field moved when the hash changes.
+#[test]
+fn resolved_spec_example_matches_the_committed_golden_file() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/resolved-recipe-v1.json");
+    let mut bytes = serde_json::to_vec_pretty(&resolved(&spec_example())).unwrap();
+    bytes.push(b'\n');
+    if std::env::var_os("PROPEL_UPDATE_GOLDEN").is_some() {
+        std::fs::write(&path, &bytes).unwrap();
+    }
+    let golden =
+        std::fs::read_to_string(&path).expect("golden file (regenerate with PROPEL_UPDATE_GOLDEN=1)");
+    assert_eq!(String::from_utf8(bytes).unwrap(), golden);
+    let back: ResolvedRecipe = serde_json::from_str(&golden).unwrap();
+    assert_eq!(back.recipe_hash().to_string(), GOLDEN_RECIPE_HASH);
+}

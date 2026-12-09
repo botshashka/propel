@@ -1,0 +1,652 @@
+//! HTTP/JSON API v1 DTOs (spec §5.2).
+//!
+//! Types that embed core-owned schemas (the recipe, the snapshot manifest) are generic over that
+//! payload so this crate never depends on `propel-core`; they default to raw JSON for clients
+//! that don't need the typed form.
+
+use crate::error::ErrorObject;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+// ---- version / health ----------------------------------------------------------------------
+
+/// `propel version --json` (also the build identity a client compares against `/v1/health`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionInfo {
+    pub version: String,
+    pub build_id: String,
+    /// sha256 (bare hex) of the embedded guard agent jar; equals `guest/agent/SHA256`.
+    pub agent_sha256: String,
+    /// sha256 of the embedded guest init, `null` for a dev build that embeds the zero-byte stub.
+    pub guest_init_sha256: Option<String>,
+    pub api: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus {
+    Ok,
+    Degraded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MemoryBackingMode {
+    #[serde(rename = "hugetlb-2m")]
+    Hugetlb2m,
+    #[serde(rename = "uffd-4k")]
+    Uffd4k,
+    #[serde(rename = "file-4k")]
+    File4k,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HugepagePolicy {
+    Dynamic,
+    Static,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSummary {
+    pub arch: String,
+    /// `bare-metal`, `hyperv-nested`, `kvm-nested`, `other-nested`, `apple-vz-nested`, `arm-nested`.
+    pub env: String,
+    pub kernel: String,
+    pub cpu: String,
+    pub kvm: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryBackingInfo {
+    pub mode: MemoryBackingMode,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HugepageInfo {
+    pub policy: HugepagePolicy,
+    pub total: u64,
+    pub free: u64,
+    pub reserved: u64,
+    pub baseline: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotInfo {
+    pub total: u32,
+    pub used: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetsInfo {
+    pub provider: String,
+    pub assets_hash: String,
+    pub firecracker: String,
+}
+
+/// `GET /v1/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Health {
+    pub status: HealthStatus,
+    pub version: String,
+    pub build_id: String,
+    pub api: u32,
+    pub host: HostSummary,
+    pub memory_backing: MemoryBackingInfo,
+    pub hugepages: HugepageInfo,
+    pub slots: SlotInfo,
+    pub instances: u32,
+    pub prepares_in_flight: u32,
+    pub assets: AssetsInfo,
+}
+
+// ---- snapshots -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Store {
+    #[default]
+    Disk,
+    Memory,
+}
+
+/// `POST /v1/snapshots`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateSnapshotRequest<R = Value> {
+    pub recipe: R,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub store: Store,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_s: Option<u64>,
+}
+
+/// Why a snapshot can't be restored on this host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IneligibleKind {
+    NotReady,
+    Expired,
+    /// A host property differs from the fingerprint (→ `snapshot_stale`).
+    Mismatch,
+    /// A value this build can't restore, e.g. a v0.2 `disk_mode` (→ `unsupported_snapshot`).
+    Unsupported,
+    ImageMissing,
+    ImageSizeMismatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IneligibleReason {
+    /// Dotted manifest path, e.g. `fingerprint.host_kernel.release` or `artifacts.images[1].path`.
+    pub field: String,
+    pub kind: IneligibleKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<Value>,
+}
+
+/// A snapshot as served by the API: the full manifest plus host-relative eligibility.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot<M = Map<String, Value>> {
+    #[serde(flatten)]
+    pub manifest: M,
+    pub eligible: bool,
+    #[serde(default)]
+    pub ineligible_reasons: Vec<IneligibleReason>,
+    /// Set on `POST /v1/snapshots` when an identical eligible snapshot was returned.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cached: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildPhase {
+    Resolve,
+    Bake,
+    Boot,
+    Warmup,
+    Settle,
+    Prep,
+    Snapshot,
+    Hot,
+    Commit,
+}
+
+/// NDJSON events of a streaming `POST /v1/snapshots`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum BuildEvent<S = Snapshot> {
+    Progress {
+        phase: BuildPhase,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pct: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        msg: Option<String>,
+    },
+    Result {
+        snapshot: S,
+    },
+    Error {
+        error: ErrorObject,
+    },
+}
+
+/// `POST /v1/snapshots/prune`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PruneRequest {
+    pub expired: bool,
+    pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_last: Option<u32>,
+    pub dry_run: bool,
+    pub verify: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneResponse {
+    pub removed: Vec<String>,
+    pub freed_bytes: u64,
+}
+
+/// `POST /v1/blobs` → 201.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobCreated {
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+// ---- instances -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitMode {
+    #[default]
+    Ready,
+    None,
+}
+
+fn one() -> u32 {
+    1
+}
+fn thirty_s() -> u64 {
+    30_000
+}
+
+/// `POST /v1/instances`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateInstanceRequest {
+    pub snapshot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default = "one")]
+    pub count: u32,
+    #[serde(default)]
+    pub clock_offset_ms: i64,
+    #[serde(default)]
+    pub wait: WaitMode,
+    #[serde(default = "thirty_s")]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub wait_capacity_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceState {
+    Starting,
+    Ready,
+    Killing,
+    Gone,
+    Failed,
+    Crashed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortProto {
+    Tcp,
+    Udp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortRole {
+    Game,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstancePort {
+    pub guest: u16,
+    pub proto: PortProto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<PortRole>,
+    /// `127.0.0.1:<port>` via the daemon's forwarder (TCP only in v0.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// `10.201.<n>.2:<port>`; Linux only, omitted on macOS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockInfo {
+    pub offset_ms: i64,
+    pub target_ns: i64,
+    pub guest_wall_delta_ms: i64,
+    pub steps: u32,
+    pub rng_injected: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Timings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vmm_spawn: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_to_ready: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Instance {
+    pub id: String,
+    pub name: Option<String>,
+    pub snapshot: String,
+    pub state: InstanceState,
+    pub slot: Option<u32>,
+    pub memory_backing: MemoryBackingMode,
+    pub ports: Vec<InstancePort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<ClockInfo>,
+    #[serde(default)]
+    pub timings_ms: Timings,
+    pub pid: Option<u32>,
+    pub created_at: String,
+    /// Present on `failed` / `crashed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorObject>,
+}
+
+/// `POST /v1/instances/{id}/exec`: a console line (`line`, optional `expect`) or, with
+/// `shell: true`, a debug guest command (`argv`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shell: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<String>>,
+}
+
+/// The validated form of an [`ExecRequest`], with spec defaults applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecKind {
+    Console {
+        line: String,
+        expect: Option<String>,
+        idle_ms: u64,
+        timeout_ms: u64,
+    },
+    Shell {
+        argv: Vec<String>,
+        timeout_ms: u64,
+    },
+}
+
+pub const DEFAULT_EXEC_IDLE_MS: u64 = 250;
+pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 10_000;
+
+impl ExecRequest {
+    pub fn kind(&self) -> Result<ExecKind, String> {
+        let timeout_ms = self.timeout_ms.unwrap_or(DEFAULT_EXEC_TIMEOUT_MS);
+        match (self.shell, &self.line, &self.argv) {
+            (false, Some(line), None) => {
+                if line.contains('\n') {
+                    return Err("line must be a single console line".into());
+                }
+                Ok(ExecKind::Console {
+                    line: line.clone(),
+                    expect: self.expect.clone(),
+                    idle_ms: self.idle_ms.unwrap_or(DEFAULT_EXEC_IDLE_MS),
+                    timeout_ms,
+                })
+            }
+            (true, None, Some(argv)) if !argv.is_empty() => {
+                if self.expect.is_some() || self.idle_ms.is_some() {
+                    return Err("expect/idle_ms apply to console lines, not shell commands".into());
+                }
+                Ok(ExecKind::Shell {
+                    argv: argv.clone(),
+                    timeout_ms,
+                })
+            }
+            (true, None, _) => Err("shell exec needs a non-empty argv".into()),
+            _ => Err("send either {\"line\":…} or {\"shell\":true,\"argv\":[…]}".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecResponse {
+    pub matched: bool,
+    pub lines: Vec<String>,
+    pub offset_from: u64,
+    pub offset_to: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellExecResponse {
+    pub status: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// `DELETE /v1/instances/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteInstanceResponse {
+    pub id: String,
+    pub state: InstanceState,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorCode;
+    use serde_json::json;
+
+    fn rt<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(wire: Value) -> T {
+        let v: T = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&v).unwrap(), wire);
+        v
+    }
+
+    #[test]
+    fn instance_matches_spec_example() {
+        let i: Instance = rt(json!({
+            "id": "ins_01JF7R", "name": null, "snapshot": "snp_01JF7Q", "state": "ready", "slot": 2,
+            "memory_backing": "hugetlb-2m",
+            "ports": [
+                {"guest": 25565, "proto": "tcp", "role": "game", "host": "127.0.0.1:25640", "direct": "10.201.2.2:25565"},
+                {"guest": 8123, "proto": "tcp", "host": "127.0.0.1:25641", "direct": "10.201.2.2:8123"}
+            ],
+            "clock": {"offset_ms": 0, "target_ns": 1765288931000000000_i64, "guest_wall_delta_ms": -3, "steps": 1, "rng_injected": 32},
+            "timings_ms": {"vmm_spawn": 6.8, "load": 8.1, "step": 11.4, "slp": 57.9, "api_to_ready": 79.6},
+            "pid": 41213, "created_at": "2026-12-09T14:05:44.120Z"
+        }));
+        assert_eq!(i.state, InstanceState::Ready);
+        assert_eq!(i.ports[0].role, Some(PortRole::Game));
+        assert_eq!(i.timings_ms.api_to_ready, Some(79.6));
+    }
+
+    #[test]
+    fn failed_instance_carries_its_error() {
+        let i: Instance = rt(json!({
+            "id": "ins_x", "name": "a", "snapshot": "snp_y", "state": "failed", "slot": null,
+            "memory_backing": "uffd-4k", "ports": [], "timings_ms": {}, "pid": null,
+            "created_at": "2026-12-09T14:05:44Z",
+            "error": {"code": "infra_kvm_entry_failed", "message": "KVM_EXIT_FAIL_ENTRY", "retryable": true}
+        }));
+        assert_eq!(i.error.unwrap().code, ErrorCode::InfraKvmEntryFailed);
+    }
+
+    #[test]
+    fn health_matches_spec_example() {
+        let h: Health = rt(
+            json!({"status":"ok","version":"0.1.0","build_id":"a1b2c3d","api":1,
+            "host":{"arch":"x86_64","env":"hyperv-nested","kernel":"7.0.0-1020-azure","cpu":"AMD EPYC 9V74","kvm":true},
+            "memory_backing":{"mode":"hugetlb-2m","reason":"hugetlbfs available; pool grown to 3136 pages"},
+            "hugepages":{"policy":"dynamic","total":3136,"free":1088,"reserved":2048,"baseline":0},
+            "slots":{"total":8,"used":1},"instances":1,"prepares_in_flight":0,
+            "assets":{"provider":"local-build","assets_hash":"sha256:00","firecracker":"1.18.0"}}),
+        );
+        assert_eq!(h.memory_backing.mode, MemoryBackingMode::Hugetlb2m);
+        let _: Health = rt(
+            json!({"status":"degraded","version":"0.1.0","build_id":"x","api":1,
+            "host":{"arch":"aarch64","env":"apple-vz-nested","kernel":"6.8","cpu":"Apple M3","kvm":true},
+            "memory_backing":{"mode":"file-4k","reason":"explicit"},
+            "hugepages":{"policy":"static","total":0,"free":0,"reserved":0,"baseline":0},
+            "slots":{"total":8,"used":0},"instances":0,"prepares_in_flight":0,
+            "assets":{"provider":"local-build","assets_hash":"sha256:00","firecracker":"1.18.0"}}),
+        );
+    }
+
+    #[test]
+    fn version_info_round_trips_with_stub_guest_init() {
+        let v: VersionInfo = rt(json!({"version":"0.1.0","build_id":"abc","agent_sha256":"00",
+            "guest_init_sha256":null,"api":1}));
+        assert_eq!(v.guest_init_sha256, None);
+    }
+
+    #[test]
+    fn create_instance_applies_spec_defaults_and_is_strict() {
+        let r: CreateInstanceRequest = serde_json::from_value(json!({"snapshot":"lp-demo"})).unwrap();
+        assert_eq!(
+            r,
+            CreateInstanceRequest {
+                snapshot: "lp-demo".into(),
+                name: None,
+                count: 1,
+                clock_offset_ms: 0,
+                wait: WaitMode::Ready,
+                timeout_ms: 30_000,
+                wait_capacity_ms: 0
+            }
+        );
+        let full = json!({"snapshot":"s","name":"n","count":4,"clock_offset_ms":-86400000,"wait":"none",
+            "timeout_ms":5,"wait_capacity_ms":60000});
+        let _: CreateInstanceRequest = rt(full);
+        assert!(serde_json::from_value::<CreateInstanceRequest>(json!({"snapshot":"s","cnt":2})).is_err());
+    }
+
+    #[test]
+    fn exec_request_validates_both_shapes() {
+        let console: ExecRequest = rt(
+            json!({"line":"lp creategroup x","expect":"was successfully created",
+            "idle_ms":250,"timeout_ms":10000}),
+        );
+        assert_eq!(
+            console.kind().unwrap(),
+            ExecKind::Console {
+                line: "lp creategroup x".into(),
+                expect: Some("was successfully created".into()),
+                idle_ms: 250,
+                timeout_ms: 10_000
+            }
+        );
+        let bare: ExecRequest = rt(json!({"line":"list"}));
+        assert_eq!(
+            bare.kind().unwrap(),
+            ExecKind::Console {
+                line: "list".into(),
+                expect: None,
+                idle_ms: 250,
+                timeout_ms: 10_000
+            }
+        );
+        let shell: ExecRequest = rt(json!({"shell":true,"argv":["ls","/srv"],"timeout_ms":3000}));
+        assert_eq!(
+            shell.kind().unwrap(),
+            ExecKind::Shell {
+                argv: vec!["ls".into(), "/srv".into()],
+                timeout_ms: 3000
+            }
+        );
+
+        for bad in [
+            json!({}),
+            json!({"line":"a","argv":["x"]}),
+            json!({"shell":true}),
+            json!({"shell":true,"argv":[]}),
+            json!({"shell":true,"line":"a","argv":["x"]}),
+            json!({"shell":true,"argv":["x"],"expect":"y"}),
+            json!({"argv":["x"]}),
+            json!({"line":"a\nb"}),
+        ] {
+            let r: ExecRequest = serde_json::from_value(bad.clone()).unwrap();
+            assert!(r.kind().is_err(), "{bad}");
+        }
+        assert!(serde_json::from_value::<ExecRequest>(json!({"line":"a","bogus":1})).is_err());
+    }
+
+    #[test]
+    fn exec_responses_round_trip() {
+        let _: ExecResponse = rt(json!({"matched":true,"lines":["a"],"offset_from":1,"offset_to":9}));
+        let _: ShellExecResponse = rt(json!({"status":0,"stdout":"","stderr":"x"}));
+        let _: DeleteInstanceResponse = rt(json!({"id":"ins_1","state":"gone"}));
+        let _: BlobCreated = rt(json!({"sha256":"ab","bytes":3}));
+        let _: PruneResponse = rt(json!({"removed":["snp_1"],"freed_bytes":10}));
+    }
+
+    #[test]
+    fn snapshot_view_flattens_the_manifest() {
+        let s: Snapshot = rt(
+            json!({"schema":"propel.snapshot/v1","id":"snp_1","eligible":false,
+            "ineligible_reasons":[{"field":"fingerprint.host_kernel.release","kind":"mismatch",
+                "snapshot":"7.0.0-1018-aws","host":"7.0.0-1020-azure"},
+                {"field":"expires_at","kind":"expired"}]}),
+        );
+        assert_eq!(s.manifest["id"], json!("snp_1"));
+        assert_eq!(s.ineligible_reasons[1].kind, IneligibleKind::Expired);
+        let cached: Snapshot =
+            rt(json!({"id":"snp_2","eligible":true,"ineligible_reasons":[],"cached":true}));
+        assert!(cached.cached);
+    }
+
+    #[test]
+    fn create_snapshot_and_prune_defaults() {
+        let r: CreateSnapshotRequest = serde_json::from_value(json!({"recipe":{"schema":1}})).unwrap();
+        assert_eq!(
+            (r.store, r.force, r.max_age_s.is_none()),
+            (Store::Disk, false, true)
+        );
+        let _: CreateSnapshotRequest =
+            rt(json!({"recipe":{},"name":"x","store":"memory","force":true,"max_age_s":60}));
+        let p: PruneRequest = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(p, PruneRequest::default());
+        let _: PruneRequest =
+            rt(json!({"expired":true,"stale":true,"keep_last":3,"dry_run":true,"verify":true}));
+    }
+
+    #[test]
+    fn build_events_match_the_ndjson_shapes() {
+        let all = [
+            json!({"event":"progress","phase":"resolve","pct":0.0,"msg":"fill v3"}),
+            json!({"event":"progress","phase":"bake"}),
+            json!({"event":"result","snapshot":{"id":"snp_1","eligible":true,"ineligible_reasons":[]}}),
+            json!({"event":"error","error":{"code":"boot_failed","message":"x","retryable":false}}),
+        ];
+        for e in all {
+            let _: BuildEvent = rt(e);
+        }
+        for p in [
+            "resolve", "bake", "boot", "warmup", "settle", "prep", "snapshot", "hot", "commit",
+        ] {
+            let _: BuildEvent = rt(json!({"event":"progress","phase":p}));
+        }
+    }
+
+    #[test]
+    fn enum_vocabularies_are_closed() {
+        for (ty, bad) in [
+            ("backing", json!("hugetlb")),
+            ("state", json!("paused")),
+            ("wait", json!("slp")),
+        ] {
+            let ok = match ty {
+                "backing" => serde_json::from_value::<MemoryBackingMode>(bad).is_ok(),
+                "state" => serde_json::from_value::<InstanceState>(bad).is_ok(),
+                _ => serde_json::from_value::<WaitMode>(bad).is_ok(),
+            };
+            assert!(!ok, "{ty}");
+        }
+        for s in ["starting", "ready", "killing", "gone", "failed", "crashed"] {
+            let st: InstanceState = serde_json::from_value(json!(s)).unwrap();
+            assert_eq!(serde_json::to_value(st).unwrap(), json!(s));
+        }
+        let _: PortProto = serde_json::from_value(json!("udp")).unwrap();
+    }
+}

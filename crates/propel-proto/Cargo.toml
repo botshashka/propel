@@ -1,0 +1,16 @@
+[package]
+name = "propel-proto"
+description = "Wire types shared by the Propel host and guest: vsock STEP + control codecs, HTTP API v1 DTOs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "Apache-2.0"
+
+[dependencies]
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

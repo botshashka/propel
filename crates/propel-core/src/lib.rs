@@ -1,0 +1,82 @@
+//! Propel domain model.
+//!
+//! - [`recipe`]: `propel.toml` (strict schema + validation), [`resolved`]: the resolved recipe and
+//!   its canonical `recipe_hash`, [`lock`]: `propel.lock`.
+//! - [`manifest`]: the `propel.snapshot/v1` manifest, [`eligibility`]: the restore truth table.
+//! - [`chunks`]: the `propel.chunks/v1` memory-image codec.
+//! - [`error`]: [`PropelError`] with its HTTP status and CLI exit code.
+//! - [`embedded`]: build-time artefacts (guard agent jar, guest init, build id).
+
+pub mod chunks;
+pub mod digest;
+pub mod duration;
+pub mod eligibility;
+pub mod embedded;
+pub mod error;
+pub mod jcs;
+pub mod lock;
+pub mod manifest;
+pub mod open_enum;
+pub mod recipe;
+pub mod resolved;
+pub mod scaffold;
+
+pub use error::{PropelError, Result};
+
+/// The `propel` version (workspace version).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// `propel version` / `GET /v1/health` build identity.
+pub fn version_info() -> propel_proto::api::VersionInfo {
+    propel_proto::api::VersionInfo {
+        version: VERSION.to_owned(),
+        build_id: embedded::BUILD_ID.to_owned(),
+        agent_sha256: embedded::AGENT_SHA256.to_owned(),
+        guest_init_sha256: embedded::GUEST_INIT_SHA256.map(str::to_owned),
+        api: propel_proto::API_VERSION,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn version_info_reflects_the_embedded_artefacts() {
+        let v = super::version_info();
+        assert_eq!(v.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(v.api, 1);
+        assert_eq!(v.agent_sha256, super::embedded::AGENT_SHA256);
+        assert_eq!(v.guest_init_sha256.as_deref(), super::embedded::GUEST_INIT_SHA256);
+        assert!(!v.build_id.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod invariants {
+    /// Spec §3.1: a VM is never resumed in place (pause → snapshot → kill). Firecracker's
+    /// in-place resume is `PATCH /vm {"state": "<that word>"}`; it must not appear anywhere.
+    #[test]
+    fn no_in_place_resume_anywhere_in_the_workspace() {
+        let needle = concat!("\"Res", "umed\"");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut hits = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).unwrap().flatten() {
+                let p = e.path();
+                let name = e.file_name();
+                if p.is_dir() {
+                    if !matches!(name.to_str(), Some("target" | ".git" | ".xtask")) {
+                        stack.push(p);
+                    }
+                } else if p
+                    .extension()
+                    .is_some_and(|x| x == "rs" || x == "py" || x == "sh" || x == "toml")
+                    && std::fs::read_to_string(&p).is_ok_and(|s| s.contains(needle))
+                {
+                    hits.push(p);
+                }
+            }
+        }
+        assert!(hits.is_empty(), "in-place resume found in {hits:?}");
+    }
+}

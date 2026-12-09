@@ -1,0 +1,27 @@
+[package]
+name = "propel-cli"
+description = "The `propel` command: CLI client, `serve` entry point, macOS Lima bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "AGPL-3.0-only"
+
+[[bin]]
+name = "propel"
+path = "src/main.rs"
+
+[dependencies]
+propel-core.workspace = true
+propel-proto.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,286 @@
+//! The stable error vocabulary shared by the daemon (HTTP bodies) and the CLI (exit codes).
+//!
+//! Spec §5.1 fixes the exit codes and §5.2 the HTTP statuses for most codes. The rows the spec
+//! leaves open are completed here and recorded in `docs/m0-notes.md`.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    Internal,
+    InvalidArgument,
+    RecipeInvalid,
+    DaemonUnreachable,
+    VersionMismatch,
+    Timeout,
+    ExpectNotMatched,
+    NotFound,
+    InUse,
+    NameConflict,
+    SnapshotStale,
+    UnsupportedSnapshot,
+    CapacityExhausted,
+    EnvUnsupported,
+    NotImplemented,
+    BootFailed,
+    RestoreFailed,
+    GuestCrashed,
+    StepFailed,
+    InfraKvmEntryFailed,
+    DownloadFailed,
+}
+
+impl ErrorCode {
+    /// Every code, in declaration order.
+    pub const ALL: [ErrorCode; 21] = [
+        ErrorCode::Internal,
+        ErrorCode::InvalidArgument,
+        ErrorCode::RecipeInvalid,
+        ErrorCode::DaemonUnreachable,
+        ErrorCode::VersionMismatch,
+        ErrorCode::Timeout,
+        ErrorCode::ExpectNotMatched,
+        ErrorCode::NotFound,
+        ErrorCode::InUse,
+        ErrorCode::NameConflict,
+        ErrorCode::SnapshotStale,
+        ErrorCode::UnsupportedSnapshot,
+        ErrorCode::CapacityExhausted,
+        ErrorCode::EnvUnsupported,
+        ErrorCode::NotImplemented,
+        ErrorCode::BootFailed,
+        ErrorCode::RestoreFailed,
+        ErrorCode::GuestCrashed,
+        ErrorCode::StepFailed,
+        ErrorCode::InfraKvmEntryFailed,
+        ErrorCode::DownloadFailed,
+    ];
+
+    /// The wire string (`"snapshot_stale"`, …).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::Internal => "internal",
+            ErrorCode::InvalidArgument => "invalid_argument",
+            ErrorCode::RecipeInvalid => "recipe_invalid",
+            ErrorCode::DaemonUnreachable => "daemon_unreachable",
+            ErrorCode::VersionMismatch => "version_mismatch",
+            ErrorCode::Timeout => "timeout",
+            ErrorCode::ExpectNotMatched => "expect_not_matched",
+            ErrorCode::NotFound => "not_found",
+            ErrorCode::InUse => "in_use",
+            ErrorCode::NameConflict => "name_conflict",
+            ErrorCode::SnapshotStale => "snapshot_stale",
+            ErrorCode::UnsupportedSnapshot => "unsupported_snapshot",
+            ErrorCode::CapacityExhausted => "capacity_exhausted",
+            ErrorCode::EnvUnsupported => "env_unsupported",
+            ErrorCode::NotImplemented => "not_implemented",
+            ErrorCode::BootFailed => "boot_failed",
+            ErrorCode::RestoreFailed => "restore_failed",
+            ErrorCode::GuestCrashed => "guest_crashed",
+            ErrorCode::StepFailed => "step_failed",
+            ErrorCode::InfraKvmEntryFailed => "infra_kvm_entry_failed",
+            ErrorCode::DownloadFailed => "download_failed",
+        }
+    }
+
+    /// CLI process exit code (spec §5.1).
+    pub fn exit_code(self) -> u8 {
+        match self {
+            ErrorCode::Internal => 1,
+            ErrorCode::InvalidArgument | ErrorCode::RecipeInvalid => 2,
+            // Completed (spec leaves open): both are "fix your invocation" conflicts.
+            ErrorCode::InUse | ErrorCode::NameConflict => 2,
+            ErrorCode::DaemonUnreachable | ErrorCode::VersionMismatch => 3,
+            ErrorCode::Timeout | ErrorCode::ExpectNotMatched => 4,
+            ErrorCode::NotFound => 5,
+            ErrorCode::SnapshotStale | ErrorCode::UnsupportedSnapshot => 6,
+            ErrorCode::CapacityExhausted => 7,
+            // Completed: a feature this build doesn't have is an unsupported environment.
+            ErrorCode::EnvUnsupported | ErrorCode::NotImplemented => 8,
+            ErrorCode::BootFailed
+            | ErrorCode::RestoreFailed
+            | ErrorCode::GuestCrashed
+            | ErrorCode::StepFailed => 9,
+            ErrorCode::InfraKvmEntryFailed | ErrorCode::DownloadFailed => 10,
+        }
+    }
+
+    /// HTTP status of an API error body carrying this code (spec §5.2).
+    pub fn http_status(self) -> u16 {
+        match self {
+            ErrorCode::InvalidArgument => 400,
+            ErrorCode::NotFound => 404,
+            ErrorCode::InUse | ErrorCode::NameConflict | ErrorCode::SnapshotStale => 409,
+            ErrorCode::RecipeInvalid | ErrorCode::ExpectNotMatched => 422,
+            ErrorCode::Timeout => 408,
+            ErrorCode::EnvUnsupported | ErrorCode::NotImplemented => 501,
+            ErrorCode::CapacityExhausted | ErrorCode::InfraKvmEntryFailed => 503,
+            ErrorCode::Internal => 500,
+            // Completed rows (spec §5.2 leaves these open):
+            ErrorCode::UnsupportedSnapshot => 409, // same family as snapshot_stale
+            ErrorCode::VersionMismatch => 409,     // client/daemon build conflict
+            ErrorCode::DownloadFailed => 503,      // retryable infra, like infra_*
+            ErrorCode::DaemonUnreachable => 503,   // client-side only; never sent by a daemon
+            ErrorCode::BootFailed
+            | ErrorCode::RestoreFailed
+            | ErrorCode::GuestCrashed
+            | ErrorCode::StepFailed => 500,
+        }
+    }
+
+    /// Whether retrying the identical request can succeed without changing anything.
+    pub fn retryable(self) -> bool {
+        matches!(
+            self,
+            ErrorCode::CapacityExhausted
+                | ErrorCode::InfraKvmEntryFailed
+                | ErrorCode::DownloadFailed
+                | ErrorCode::DaemonUnreachable
+        )
+    }
+
+    /// 503 responses carry `Retry-After`.
+    pub fn sends_retry_after(self) -> bool {
+        self.http_status() == 503
+    }
+}
+
+impl std::fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `{"error":{…}}` — CLI stderr with `--json`, and every HTTP error body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    pub error: ErrorObject,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ErrorObject {
+    pub code: ErrorCode,
+    pub message: String,
+    pub retryable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+impl ErrorObject {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            retryable: code.retryable(),
+            details: None,
+        }
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    /// The full mapping, row by row. Spec §5.1 (exit) / §5.2 (status); `*` = completed in M0.
+    const TABLE: [(ErrorCode, &str, u8, u16, bool); 21] = [
+        (ErrorCode::Internal, "internal", 1, 500, false),
+        (ErrorCode::InvalidArgument, "invalid_argument", 2, 400, false),
+        (ErrorCode::RecipeInvalid, "recipe_invalid", 2, 422, false),
+        (ErrorCode::DaemonUnreachable, "daemon_unreachable", 3, 503, true), // * status
+        (ErrorCode::VersionMismatch, "version_mismatch", 3, 409, false),    // * status
+        (ErrorCode::Timeout, "timeout", 4, 408, false),
+        (ErrorCode::ExpectNotMatched, "expect_not_matched", 4, 422, false),
+        (ErrorCode::NotFound, "not_found", 5, 404, false),
+        (ErrorCode::InUse, "in_use", 2, 409, false), // * exit
+        (ErrorCode::NameConflict, "name_conflict", 2, 409, false), // * exit
+        (ErrorCode::SnapshotStale, "snapshot_stale", 6, 409, false),
+        (
+            ErrorCode::UnsupportedSnapshot,
+            "unsupported_snapshot",
+            6,
+            409,
+            false,
+        ), // * status
+        (ErrorCode::CapacityExhausted, "capacity_exhausted", 7, 503, true),
+        (ErrorCode::EnvUnsupported, "env_unsupported", 8, 501, false),
+        (ErrorCode::NotImplemented, "not_implemented", 8, 501, false), // * exit
+        (ErrorCode::BootFailed, "boot_failed", 9, 500, false),         // * status
+        (ErrorCode::RestoreFailed, "restore_failed", 9, 500, false),   // * status
+        (ErrorCode::GuestCrashed, "guest_crashed", 9, 500, false),     // * status
+        (ErrorCode::StepFailed, "step_failed", 9, 500, false),         // * status
+        (
+            ErrorCode::InfraKvmEntryFailed,
+            "infra_kvm_entry_failed",
+            10,
+            503,
+            true,
+        ),
+        (ErrorCode::DownloadFailed, "download_failed", 10, 503, true), // * status
+    ];
+
+    #[test]
+    fn every_code_maps_exactly_as_specified() {
+        assert_eq!(TABLE.len(), ErrorCode::ALL.len());
+        for (i, (code, s, exit, status, retry)) in TABLE.into_iter().enumerate() {
+            assert_eq!(ErrorCode::ALL[i], code);
+            assert_eq!(code.as_str(), s);
+            assert_eq!(code.to_string(), s);
+            assert_eq!(serde_json::to_value(code).unwrap(), json!(s));
+            assert_eq!(serde_json::from_value::<ErrorCode>(json!(s)).unwrap(), code);
+            assert_eq!(code.exit_code(), exit, "{s} exit");
+            assert_eq!(code.http_status(), status, "{s} status");
+            assert_eq!(code.retryable(), retry, "{s} retryable");
+            assert_eq!(code.sends_retry_after(), status == 503, "{s} retry-after");
+        }
+        let distinct: BTreeSet<_> = ErrorCode::ALL.iter().collect();
+        assert_eq!(distinct.len(), ErrorCode::ALL.len());
+    }
+
+    #[test]
+    fn exit_codes_cover_the_spec_range_without_gaps() {
+        let used: BTreeSet<u8> = ErrorCode::ALL.iter().map(|c| c.exit_code()).collect();
+        assert_eq!(used, (1..=10).collect());
+    }
+
+    #[test]
+    fn unknown_code_strings_do_not_parse() {
+        assert!(serde_json::from_value::<ErrorCode>(json!("weird")).is_err());
+        assert!(serde_json::from_value::<ErrorCode>(json!("SnapshotStale")).is_err());
+    }
+
+    #[test]
+    fn error_body_matches_spec_example() {
+        let spec = json!({"error":{"code":"snapshot_stale","message":"host kernel changed since snapshot",
+            "retryable":false,"details":{"mismatch":["host_kernel.release"],"snapshot":"7.0.0-1018-aws",
+            "host":"7.0.0-1020-azure"}}});
+        let body: ErrorBody = serde_json::from_value(spec.clone()).unwrap();
+        assert_eq!(body.error.code, ErrorCode::SnapshotStale);
+        assert_eq!(serde_json::to_value(&body).unwrap(), spec);
+
+        let built = ErrorBody {
+            error: ErrorObject::new(ErrorCode::SnapshotStale, "host kernel changed since snapshot").with_details(
+                json!({"mismatch":["host_kernel.release"],"snapshot":"7.0.0-1018-aws","host":"7.0.0-1020-azure"}),
+            ),
+        };
+        assert_eq!(built, body);
+    }
+
+    #[test]
+    fn details_are_omitted_when_absent() {
+        let o = ErrorObject::new(ErrorCode::CapacityExhausted, "pool short");
+        assert!(o.retryable);
+        assert_eq!(
+            serde_json::to_value(&o).unwrap(),
+            json!({"code":"capacity_exhausted","message":"pool short","retryable":true})
+        );
+    }
+}

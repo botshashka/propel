@@ -1,0 +1,295 @@
+//! `propel.chunks/v1` — the disk-tier memory image format (spec §5.4 step 10; the [H] chunkify
+//! format plus per-chunk integrity).
+//!
+//! A guest memory file is split into fixed `page_bytes` pages (2 MiB). Each non-zero page is
+//! compressed independently with zstd level 1 and appended to `mem.chunks`; all-zero pages are
+//! omitted and served as zeros. `mem.index.json` lists `{idx, off, len, sha256}` per stored page,
+//! where `sha256` covers the *compressed* bytes, so a chunk fetched by range (local file now,
+//! object storage in v0.2) is verified before it is decompressed.
+
+use crate::digest::Sha256Hex;
+use serde::{Deserialize, Serialize};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+
+pub const FORMAT: &str = "propel.chunks/v1";
+pub const COMPRESSION: &str = "zstd-1";
+pub const DEFAULT_PAGE_BYTES: u64 = 2 << 20;
+/// Largest accepted page. Indexes are untrusted input (v0.2 fetches them remotely), so every
+/// allocation they drive is bounded before it happens.
+pub const MAX_PAGE_BYTES: u64 = 64 << 20;
+const ZSTD_LEVEL: i32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChunkIndex {
+    pub format: String,
+    pub compression: String,
+    pub page_bytes: u64,
+    /// Size of the original memory file (the last page may be short).
+    pub total_bytes: u64,
+    /// Stored (non-zero) pages, strictly increasing `idx`, contiguous `off`.
+    pub pages: Vec<ChunkEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChunkEntry {
+    pub idx: u64,
+    pub off: u64,
+    pub len: u64,
+    pub sha256: Sha256Hex,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ChunkError {
+    #[error("chunk i/o: {0}")]
+    Io(#[from] io::Error),
+    #[error("invalid chunk index: {0}")]
+    InvalidIndex(String),
+    #[error("chunk {idx} is corrupt: {reason}")]
+    Corrupt { idx: u64, reason: String },
+    #[error("page {0} is out of range")]
+    OutOfRange(u64),
+}
+
+impl ChunkError {
+    /// Spec IT-11: a corrupted chunk fails the restore, naming the chunk.
+    pub fn into_propel(self) -> crate::PropelError {
+        crate::PropelError::RestoreFailed {
+            message: self.to_string(),
+            log_tail: Vec::new(),
+        }
+    }
+}
+
+impl ChunkIndex {
+    pub fn page_count(&self) -> u64 {
+        self.total_bytes.div_ceil(self.page_bytes)
+    }
+
+    /// Length of page `idx` (the final page may be shorter than `page_bytes`).
+    pub fn page_len(&self, idx: u64) -> u64 {
+        let start = idx * self.page_bytes;
+        self.page_bytes.min(self.total_bytes - start)
+    }
+
+    /// Total compressed bytes in `mem.chunks`.
+    pub fn stored_bytes(&self) -> u64 {
+        self.pages.last().map_or(0, |e| e.off + e.len)
+    }
+
+    /// Uncompressed bytes of the stored (non-zero) pages.
+    pub fn nonzero_bytes(&self) -> u64 {
+        self.pages.iter().map(|e| self.page_len(e.idx)).sum()
+    }
+
+    /// Canonical (JCS) JSON — the exact bytes of `mem.index.json`, hashed into the manifest.
+    pub fn to_json(&self) -> Vec<u8> {
+        crate::jcs::canonical_bytes(self).expect("chunk indexes contain only JCS-safe values")
+    }
+
+    pub fn sha256(&self) -> Sha256Hex {
+        Sha256Hex::of(&self.to_json())
+    }
+
+    pub fn from_json(bytes: &[u8]) -> Result<Self, ChunkError> {
+        let ix: ChunkIndex =
+            serde_json::from_slice(bytes).map_err(|e| ChunkError::InvalidIndex(e.to_string()))?;
+        ix.validate()?;
+        Ok(ix)
+    }
+
+    /// Structural checks: known format, sane geometry, ordered non-overlapping contiguous entries.
+    pub fn validate(&self) -> Result<(), ChunkError> {
+        let bad = |m: String| Err(ChunkError::InvalidIndex(m));
+        if self.format != FORMAT {
+            return bad(format!("format {:?}, expected {FORMAT:?}", self.format));
+        }
+        if self.compression != COMPRESSION {
+            return bad(format!(
+                "compression {:?}, expected {COMPRESSION:?}",
+                self.compression
+            ));
+        }
+        check_page_bytes(self.page_bytes)?;
+        let max_len = max_frame_len(self.page_bytes);
+        let mut next_off = 0;
+        let mut prev: Option<u64> = None;
+        for e in &self.pages {
+            if prev.is_some_and(|p| e.idx <= p) {
+                return bad(format!("page {} is out of order or duplicated", e.idx));
+            }
+            if e.idx >= self.page_count() {
+                return bad(format!(
+                    "page {} is beyond the {} pages of the image",
+                    e.idx,
+                    self.page_count()
+                ));
+            }
+            if e.off != next_off {
+                return bad(format!(
+                    "page {} at offset {} (expected {next_off})",
+                    e.idx, e.off
+                ));
+            }
+            if e.len == 0 {
+                return bad(format!("page {} has zero length", e.idx));
+            }
+            if e.len > max_len {
+                return bad(format!(
+                    "page {} is {} bytes, above the zstd bound {max_len}",
+                    e.idx, e.len
+                ));
+            }
+            next_off = e.off.saturating_add(e.len); // len is bounded, so this never saturates in practice
+            prev = Some(e.idx);
+        }
+        Ok(())
+    }
+}
+
+fn check_page_bytes(page_bytes: u64) -> Result<(), ChunkError> {
+    if page_bytes == 0 || !page_bytes.is_multiple_of(4096) || page_bytes > MAX_PAGE_BYTES {
+        return Err(ChunkError::InvalidIndex(format!(
+            "page_bytes {page_bytes} is not a multiple of 4096 in 4096..={MAX_PAGE_BYTES}"
+        )));
+    }
+    Ok(())
+}
+
+/// Worst-case compressed size of one page (zstd's compress bound).
+pub fn max_frame_len(page_bytes: u64) -> u64 {
+    zstd::zstd_safe::compress_bound(page_bytes as usize) as u64
+}
+
+fn fill(src: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match src.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+/// Streams `src` into `dst` (the `mem.chunks` body) and returns the index.
+pub fn write_chunks(
+    mut src: impl Read,
+    page_bytes: u64,
+    mut dst: impl Write,
+) -> Result<ChunkIndex, ChunkError> {
+    let mut ix = ChunkIndex {
+        format: FORMAT.into(),
+        compression: COMPRESSION.into(),
+        page_bytes,
+        total_bytes: 0,
+        pages: Vec::new(),
+    };
+    check_page_bytes(page_bytes)?;
+    let mut buf = vec![0u8; page_bytes as usize];
+    let mut off = 0;
+    for idx in 0.. {
+        let n = fill(&mut src, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ix.total_bytes += n as u64;
+        let page = &buf[..n];
+        if page.iter().all(|&b| b == 0) {
+            if n < buf.len() {
+                break;
+            }
+            continue;
+        }
+        let z = zstd::bulk::compress(page, ZSTD_LEVEL)?;
+        dst.write_all(&z)?;
+        ix.pages.push(ChunkEntry {
+            idx,
+            off,
+            len: z.len() as u64,
+            sha256: Sha256Hex::of(&z),
+        });
+        off += z.len() as u64;
+        if n < buf.len() {
+            break;
+        }
+    }
+    dst.flush()?;
+    Ok(ix)
+}
+
+/// Random-access reader over `mem.chunks` with per-chunk verification.
+#[derive(Debug)]
+pub struct ChunkReader<R> {
+    index: ChunkIndex,
+    src: R,
+}
+
+impl<R: Read + Seek> ChunkReader<R> {
+    pub fn new(index: ChunkIndex, src: R) -> Result<Self, ChunkError> {
+        index.validate()?;
+        Ok(Self { index, src })
+    }
+
+    pub fn index(&self) -> &ChunkIndex {
+        &self.index
+    }
+
+    /// Fills `out` (exactly `page_len(idx)` bytes) with page `idx`. Returns `false` for an
+    /// omitted zero page, `true` for a stored one.
+    pub fn read_page(&mut self, idx: u64, out: &mut [u8]) -> Result<bool, ChunkError> {
+        if idx >= self.index.page_count() {
+            return Err(ChunkError::OutOfRange(idx));
+        }
+        let want = self.index.page_len(idx) as usize;
+        if out.len() != want {
+            return Err(ChunkError::InvalidIndex(format!(
+                "buffer is {} bytes, page {idx} is {want}",
+                out.len()
+            )));
+        }
+        let Ok(pos) = self.index.pages.binary_search_by_key(&idx, |e| e.idx) else {
+            out.fill(0);
+            return Ok(false);
+        };
+        let e = self.index.pages[pos].clone();
+        let corrupt = |reason: String| ChunkError::Corrupt { idx, reason };
+        let mut z = vec![0u8; e.len as usize]; // bounded by validate()
+        self.src.seek(SeekFrom::Start(e.off))?;
+        let got = fill(&mut self.src, &mut z)?;
+        if got != z.len() {
+            return Err(corrupt(format!("truncated: {got} of {} bytes", e.len)));
+        }
+        let actual = Sha256Hex::of(&z);
+        if actual != e.sha256 {
+            return Err(corrupt(format!("sha256 {actual}, index says {}", e.sha256)));
+        }
+        let page = zstd::bulk::decompress(&z, want).map_err(|err| corrupt(format!("zstd: {err}")))?;
+        if page.len() != want {
+            return Err(corrupt(format!(
+                "decompressed to {} bytes, expected {want}",
+                page.len()
+            )));
+        }
+        out.copy_from_slice(&page);
+        Ok(true)
+    }
+
+    /// Rehydrates the whole image into `dst` (the disk → hot path). Returns bytes written.
+    pub fn restore_to(&mut self, mut dst: impl Write) -> Result<u64, ChunkError> {
+        let mut buf = vec![0u8; self.index.page_bytes as usize];
+        for idx in 0..self.index.page_count() {
+            let len = self.index.page_len(idx) as usize;
+            self.read_page(idx, &mut buf[..len])?;
+            dst.write_all(&buf[..len])?;
+        }
+        dst.flush()?;
+        Ok(self.index.total_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,625 @@
+use super::*;
+use crate::cli::{Host, HttpListen, parse_host, parse_http};
+use propel_proto::{ErrorBody, ErrorCode, api::VersionInfo};
+use serde_json::Value;
+
+struct Run {
+    code: u8,
+    out: String,
+    err: String,
+}
+
+fn propel(args: &[&str]) -> Run {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let argv = std::iter::once("propel").chain(args.iter().copied());
+    let code = run(argv, &mut out, &mut err);
+    Run {
+        code,
+        out: String::from_utf8(out).unwrap(),
+        err: String::from_utf8(err).unwrap(),
+    }
+}
+
+fn json_err(r: &Run) -> ErrorBody {
+    serde_json::from_str(r.err.trim())
+        .unwrap_or_else(|e| panic!("stderr is not an error body ({e}): {}", r.err))
+}
+
+fn pinned_agent_sha() -> String {
+    let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../../guest/agent/SHA256");
+    std::fs::read_to_string(p)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn version_json_reports_the_pinned_agent() {
+    let r = propel(&["version", "--json"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let v: VersionInfo = serde_json::from_str(r.out.trim()).unwrap();
+    assert_eq!(v.agent_sha256, pinned_agent_sha());
+    assert_eq!(v.api, 1);
+    assert_eq!(v.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        v.guest_init_sha256,
+        propel_core::embedded::GUEST_INIT_SHA256.map(str::to_owned)
+    );
+    let keys: Vec<String> = serde_json::from_str::<serde_json::Map<String, Value>>(r.out.trim())
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(
+        keys.len(),
+        5,
+        "exactly {{version, build_id, agent_sha256, guest_init_sha256, api}}: {keys:?}"
+    );
+    // Global flags work before the subcommand too.
+    assert_eq!(propel(&["--json", "version"]).out, r.out);
+}
+
+#[test]
+fn version_human_lists_every_digest() {
+    let r = propel(&["version"]);
+    assert_eq!(r.code, 0);
+    assert!(
+        r.out
+            .starts_with(&format!("propel {}\n", env!("CARGO_PKG_VERSION")))
+    );
+    assert!(r.out.contains(&pinned_agent_sha()));
+    assert!(r.out.contains("api         v1"));
+    if propel_core::embedded::GUEST_INIT_SHA256.is_none() {
+        assert!(r.out.contains("guest-init  stub"));
+    }
+}
+
+#[test]
+fn help_and_clap_version_exit_zero_and_list_every_command() {
+    let r = propel(&["--help"]);
+    assert_eq!(r.code, 0);
+    for c in [
+        "setup",
+        "init",
+        "doctor",
+        "build",
+        "spawn",
+        "ls",
+        "exec",
+        "logs",
+        "ping",
+        "kill",
+        "snapshots",
+        "serve",
+        "vm",
+        "version",
+    ] {
+        assert!(
+            r.out.contains(&format!("  {c}")),
+            "missing {c} in help:\n{}",
+            r.out
+        );
+    }
+    for g in ["--json", "--host", "--quiet", "--verbose"] {
+        assert!(r.out.contains(g), "missing {g}");
+    }
+    let v = propel(&["--version"]);
+    assert_eq!(
+        (v.code, v.out.trim()),
+        (0, format!("propel {}", env!("CARGO_PKG_VERSION")).as_str())
+    );
+    assert_eq!(propel(&["snapshots", "--help"]).code, 0);
+}
+
+#[test]
+fn no_subcommand_is_a_usage_error() {
+    let r = propel(&[]);
+    assert_eq!(r.code, 2);
+    assert!(r.err.contains("Usage"), "{}", r.err);
+    // Even with --json, the bare-invocation help goes to stderr as text.
+    assert_eq!(propel(&["--json"]).code, 2);
+}
+
+#[test]
+fn usage_errors_exit_2_and_render_json_bodies() {
+    for args in [
+        vec!["frobnicate"],
+        vec!["exec", "ins_1"],
+        vec!["exec", "ins_1", "--shell"],
+        vec!["exec", "ins_1", "list", "--shell", "--", "ls"],
+        vec!["exec", "ins_1", "--", "ls"],
+        vec!["kill"],
+        vec!["kill", "a", "--all"],
+        vec!["-q", "-v", "version"],
+        vec!["spawn", "s", "--timeout", "soon"],
+        vec!["spawn", "s", "--count", "0"],
+        vec!["spawn", "s", "--clock-offset", "1d1d"],
+        vec!["build", "--store", "tape"],
+        vec!["serve", "--memory-backing", "4k"],
+        vec!["serve", "--http", "localhost"],
+        vec!["--host", "tcp://x", "version"],
+        vec!["ls", "--bogus"],
+    ] {
+        let r = propel(&args);
+        assert_eq!(r.code, 2, "{args:?}: {}", r.err);
+        let mut j = args.clone();
+        j.push("--json");
+        let rj = propel(&j);
+        assert_eq!(rj.code, 2, "{j:?}");
+        let body = json_err(&rj);
+        assert_eq!(body.error.code, ErrorCode::InvalidArgument, "{j:?}");
+        assert!(!body.error.message.is_empty());
+    }
+}
+
+#[test]
+fn unimplemented_commands_exit_8_naming_their_milestone() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["setup", "--ci"], "M1"),
+        (&["doctor"], "M1"),
+        (
+            &[
+                "spawn",
+                "lp-demo",
+                "--count",
+                "4",
+                "--clock-offset",
+                "-24h",
+                "--wait",
+                "none",
+                "--wait-capacity",
+                "1m",
+            ],
+            "M3b",
+        ),
+        (
+            &["spawn", "lp-demo", "--clock-offset", "+30d", "--rebuild-stale"],
+            "M3b",
+        ),
+        (&["kill", "--all"], "M3b"),
+        (&["kill", "a", "b", "--ignore-missing"], "M3b"),
+        (&["kill", "--snapshot", "lp-demo"], "M3b"),
+        (&["ls", "--all", "--snapshot", "x"], "M4"),
+        (
+            &[
+                "exec",
+                "ins_1",
+                "lp creategroup x",
+                "--expect",
+                "created",
+                "--idle",
+                "100ms",
+                "--timeout",
+                "5s",
+            ],
+            "M4",
+        ),
+        (&["exec", "ins_1", "--shell", "--", "cat", "/proc/meminfo"], "M4"),
+        (&["logs", "ins_1", "-f", "--from", "10"], "M4"),
+        (&["ping", "127.0.0.1:25565", "--timeout", "1s"], "M4"),
+        (&["snapshots", "ls"], "M3a"),
+        (&["snapshots", "inspect", "s"], "M3a"),
+        (&["snapshots", "rm", "s", "--force"], "M3a"),
+        (
+            &[
+                "snapshots",
+                "prune",
+                "--expired",
+                "--stale",
+                "--keep-last",
+                "3",
+                "--dry-run",
+                "--verify",
+            ],
+            "M3a",
+        ),
+        (&["snapshots", "warm", "s"], "M3a"),
+        (&["serve"], "M4"),
+        (
+            &[
+                "serve",
+                "--http",
+                "off",
+                "--session",
+                "--idle-exit",
+                "10m",
+                "--memory-backing",
+                "file-4k",
+                "--hugepages",
+                "static",
+                "--max-instances",
+                "4",
+                "--slots",
+                "4",
+                "--port-base",
+                "30000",
+            ],
+            "M4",
+        ),
+        (&["serve", "--http", "0.0.0.0:7171", "--http-allow-remote"], "M4"),
+        (&["--host", "http://127.0.0.1:7171", "-vv", "doctor"], "M1"),
+        (&["--host", "unix:/tmp/p.sock", "--quiet", "doctor"], "M1"),
+    ];
+    for (args, milestone) in cases {
+        let r = propel(args);
+        assert_eq!(r.code, 8, "{args:?}: {}", r.err);
+        assert!(r.err.starts_with("error[not_implemented]: propel "), "{}", r.err);
+        assert!(
+            r.err.contains(&format!("(planned: {milestone})")),
+            "{args:?}: {}",
+            r.err
+        );
+        // `--json` goes first: after `--` it would be part of a shell argv.
+        let j: Vec<&str> = std::iter::once("--json").chain(args.iter().copied()).collect();
+        let body = json_err(&propel(&j));
+        assert_eq!(body.error.code, ErrorCode::NotImplemented);
+        assert_eq!(
+            body.error.details.unwrap()["available_in"],
+            Value::from(*milestone)
+        );
+    }
+}
+
+#[test]
+fn vm_is_macos_only() {
+    for sub in [
+        &["vm", "start"][..],
+        &["vm", "stop"],
+        &["vm", "status"],
+        &["vm", "shell"],
+        &["vm", "destroy"],
+        &["vm", "config", "--cpus", "4", "--memory", "8"],
+    ] {
+        let r = propel(sub);
+        assert_eq!(r.code, 8, "{sub:?}");
+        if cfg!(target_os = "macos") {
+            assert!(r.err.contains("(planned: M5)"), "{}", r.err);
+        } else {
+            assert!(
+                r.err
+                    .starts_with("error[env_unsupported]: environment unsupported: `propel vm`"),
+                "{}",
+                r.err
+            );
+        }
+    }
+}
+
+#[test]
+fn serve_defaults_enable_loopback_http_and_validate_flags() {
+    use clap::Parser;
+    let cli = Cli::try_parse_from(["propel", "serve"]).unwrap();
+    let Cmd::Serve(a) = cli.cmd else { panic!() };
+    assert_eq!(a.listen, Host::Unix("/run/propel/propel.sock".into()));
+    assert_eq!(
+        a.http,
+        HttpListen::On("127.0.0.1:7171".parse().unwrap()),
+        "HTTP on by default (spec §5.2)"
+    );
+    assert_eq!((a.slots, a.port_base), (8, 25600));
+    a.validate().unwrap();
+
+    for (args, needle) in [
+        (&["serve", "--http", "0.0.0.0:7171"][..], "not loopback"),
+        (
+            &["serve", "--listen", "http://127.0.0.1:1"],
+            "--listen takes unix:PATH",
+        ),
+        (
+            &["serve", "--port-base", "65000", "--slots", "100"],
+            "exceeds 65535",
+        ),
+        (
+            &["serve", "--max-instances", "9"],
+            "--max-instances must be in 1..=8",
+        ),
+        (&["serve", "--max-instances", "0"], "--max-instances"),
+    ] {
+        let r = propel(args);
+        assert_eq!(r.code, 2, "{args:?}");
+        assert!(r.err.contains(needle), "{args:?}: {}", r.err);
+    }
+    assert_eq!(
+        propel(&["serve", "--http", "[::1]:7171"]).code,
+        8,
+        "IPv6 loopback is fine"
+    );
+}
+
+#[test]
+fn hosts_parse_and_display() {
+    assert_eq!(
+        parse_host("unix:/run/propel/propel.sock").unwrap(),
+        Host::Unix("/run/propel/propel.sock".into())
+    );
+    assert_eq!(
+        parse_host("http://127.0.0.1:7171/").unwrap(),
+        Host::Http("127.0.0.1:7171".into())
+    );
+    assert_eq!(
+        parse_host("http://localhost:7171").unwrap().to_string(),
+        "http://localhost:7171"
+    );
+    assert_eq!(parse_host("unix:/x").unwrap().to_string(), "unix:/x");
+    for bad in [
+        "unix:",
+        "http://",
+        "http://:1",
+        "http://h",
+        "http://h:0",
+        "http://h:99999",
+        "/run/x.sock",
+        "https://h:1",
+    ] {
+        assert!(parse_host(bad).is_err(), "{bad}");
+    }
+    assert_eq!(parse_http("off").unwrap(), HttpListen::Off);
+    assert!(parse_http("7171").is_err());
+    let d = Host::platform_default(Some("/home/u".into()));
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            d,
+            Host::Unix("/home/u/.propel/lima/propel-vm/sock/propel.sock".into())
+        );
+        assert_eq!(
+            Host::platform_default(None).to_string(),
+            "unix:~/.propel/lima/propel-vm/sock/propel.sock"
+        );
+    } else {
+        assert_eq!(d, Host::Unix("/run/propel/propel.sock".into()));
+    }
+    // PROPEL_HOST is honoured (clap env) — checked through the parser directly.
+    use clap::Parser;
+    let cli = Cli::try_parse_from(["propel", "--host", "unix:/tmp/a.sock", "version"]).unwrap();
+    assert_eq!(cli.global.host, Some(Host::Unix("/tmp/a.sock".into())));
+}
+
+// ---- init ----------------------------------------------------------------------------------
+
+#[test]
+fn init_scaffolds_a_recipe_that_needs_the_eula() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("My Plugin");
+    let r = propel(&["init", proj.to_str().unwrap()]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.out.contains("snapshot name \"my-plugin\""), "{}", r.out);
+    assert!(r.out.contains("accept the Minecraft EULA"), "{}", r.out);
+    let text = std::fs::read_to_string(proj.join("propel.toml")).unwrap();
+    let recipe = Recipe::from_toml(&text, None).unwrap();
+    assert_eq!(recipe.server.version, "26.3");
+    assert!(!recipe.server.eula, "never implied");
+    assert!(!proj.join(".propel.toml.tmp").exists());
+
+    // Building it refuses until the EULA is accepted.
+    let b = propel(&["build", proj.to_str().unwrap()]);
+    assert_eq!(b.code, 2, "{}", b.err);
+    assert!(b.err.contains("server.eula: must be true"), "{}", b.err);
+}
+
+#[test]
+fn init_json_accept_eula_and_overwrite_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().to_str().unwrap();
+    let r = propel(&[
+        "init",
+        p,
+        "--accept-eula",
+        "--name",
+        "lp-demo",
+        "--paper",
+        "26.4",
+        "--json",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let v: Value = serde_json::from_str(r.out.trim()).unwrap();
+    assert_eq!(v["name"], "lp-demo");
+    assert_eq!(v["paper"], "26.4");
+    assert_eq!(v["eula_accepted"], true);
+    assert_eq!(
+        v["path"],
+        Value::from(dir.path().join("propel.toml").to_str().unwrap())
+    );
+    let recipe = Recipe::from_toml(
+        &std::fs::read_to_string(dir.path().join("propel.toml")).unwrap(),
+        None,
+    )
+    .unwrap();
+    recipe.validate_for_build(None).unwrap();
+
+    let again = propel(&["init", p]);
+    assert_eq!(again.code, 2);
+    assert!(
+        again.err.contains("already exists (use --force to overwrite)"),
+        "{}",
+        again.err
+    );
+    let forced = propel(&["init", p, "--force", "--quiet"]);
+    assert_eq!((forced.code, forced.out.as_str()), (0, ""));
+    let recipe = Recipe::from_toml(
+        &std::fs::read_to_string(dir.path().join("propel.toml")).unwrap(),
+        None,
+    )
+    .unwrap();
+    assert!(!recipe.server.eula, "overwritten without --accept-eula");
+}
+
+#[test]
+fn init_rejects_bad_names_and_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().to_str().unwrap();
+    let r = propel(&["init", p, "--name", "Bad Name", "--json"]);
+    assert_eq!(r.code, 2);
+    assert_eq!(json_err(&r).error.code, ErrorCode::InvalidArgument);
+    assert_eq!(propel(&["init", p, "--paper", "26.3 beta"]).code, 2);
+    assert!(!dir.path().join("propel.toml").exists());
+    // A directory name with nothing usable falls back to a fixed name.
+    let weird = dir.path().join("!!!");
+    assert_eq!(propel(&["init", weird.to_str().unwrap()]).code, 0);
+    assert!(
+        std::fs::read_to_string(weird.join("propel.toml"))
+            .unwrap()
+            .contains("name   = \"propel-server\"")
+    );
+}
+
+#[test]
+fn init_reports_io_failures_as_internal() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("not-a-dir");
+    std::fs::write(&file, b"").unwrap();
+    let r = propel(&["init", file.to_str().unwrap(), "--json"]);
+    assert_eq!(r.code, 1, "{}", r.err);
+    assert_eq!(json_err(&r).error.code, ErrorCode::Internal);
+}
+
+// ---- build (local checks) ------------------------------------------------------------------
+
+fn write_recipe(dir: &Path, extra: &str) -> PathBuf {
+    let text = format!(
+        "schema = 1\nname = \"t\"\n[server]\ntype = \"paper\"\nversion = \"26.3\"\nbuild = \"latest-stable\"\neula = true\n{extra}"
+    );
+    let p = dir.join("propel.toml");
+    std::fs::write(&p, text).unwrap();
+    p
+}
+
+#[test]
+fn build_validates_locally_before_needing_a_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::create_dir_all(d.join("build/libs")).unwrap();
+    std::fs::write(d.join("build/libs/a.jar"), b"PK").unwrap();
+    std::fs::write(d.join("build/libs/b.jar"), b"PK").unwrap();
+    let recipe = write_recipe(
+        d,
+        "[[plugins]]\nsource = \"path\"\npath = \"build/libs\"\n[[plugins]]\nsource = \"path\"\npath = \"build/libs/a.jar\"\n",
+    );
+
+    // Valid recipe (dir form and file form): only the daemon part is missing.
+    for arg in [d.to_str().unwrap(), recipe.to_str().unwrap()] {
+        let r = propel(&[
+            "build",
+            arg,
+            "--name",
+            "ok",
+            "--locked",
+            "--force",
+            "--store",
+            "memory",
+            "--max-age",
+            "1d",
+        ]);
+        assert_eq!(r.code, 8, "{}", r.err);
+        assert!(
+            r.err
+                .contains("propel build is not implemented in this build (planned: M3a)"),
+            "{}",
+            r.err
+        );
+    }
+
+    // A missing path plugin is a recipe error naming the recipe file.
+    write_recipe(
+        d,
+        "[[plugins]]\nsource = \"path\"\npath = \"build/missing.jar\"\n",
+    );
+    let r = propel(&["build", d.to_str().unwrap(), "--json"]);
+    assert_eq!(r.code, 2, "{}", r.err);
+    let body = json_err(&r);
+    assert_eq!(body.error.code, ErrorCode::RecipeInvalid);
+    assert!(body.error.message.contains("propel.toml") && body.error.message.contains("build/missing.jar"));
+
+    // Bad --name.
+    write_recipe(d, "");
+    assert_eq!(propel(&["build", d.to_str().unwrap(), "--name", "UPPER"]).code, 2);
+
+    // Several problems are listed one per line.
+    write_recipe(d, "[vm]\nvcpus = 0\nmemory_mib = 1\n");
+    let r = propel(&["build", d.to_str().unwrap()]);
+    assert_eq!(r.code, 2);
+    assert!(
+        r.err.contains("\n  - vm.memory_mib") && r.err.contains("\n  - vm.vcpus"),
+        "{}",
+        r.err
+    );
+
+    // Unknown keys and missing files.
+    std::fs::write(d.join("propel.toml"), "schema = 1\nbogus = true\n").unwrap();
+    assert_eq!(propel(&["build", d.to_str().unwrap()]).code, 2);
+    let missing = propel(&["build", d.join("nope.toml").to_str().unwrap(), "--json"]);
+    assert_eq!(missing.code, 5);
+    assert_eq!(json_err(&missing).error.code, ErrorCode::NotFound);
+}
+
+#[test]
+fn recipe_path_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(recipe_path(dir.path()), dir.path().join("propel.toml"));
+    assert_eq!(
+        recipe_path(Path::new("x/custom.toml")),
+        PathBuf::from("x/custom.toml")
+    );
+}
+
+#[test]
+fn report_renders_both_formats() {
+    let e = PropelError::RecipeInvalid {
+        path: Some("p".into()),
+        problems: vec!["a".into(), "b".into()],
+    };
+    let mut buf = Vec::new();
+    report(
+        &e,
+        Out {
+            json: false,
+            quiet: false,
+        },
+        &mut buf,
+    );
+    assert_eq!(
+        String::from_utf8(buf).unwrap(),
+        "error[recipe_invalid]: invalid recipe p: a; b\n  - a\n  - b\n"
+    );
+    let mut buf = Vec::new();
+    report(
+        &e,
+        Out {
+            json: true,
+            quiet: false,
+        },
+        &mut buf,
+    );
+    let body: ErrorBody = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(
+        body.error.details.unwrap()["problems"],
+        serde_json::json!(["a", "b"])
+    );
+}
+
+#[test]
+fn command_metadata_is_total() {
+    use clap::Parser;
+    for args in [
+        &["setup"][..],
+        &["init"],
+        &["doctor"],
+        &["build"],
+        &["spawn", "s"],
+        &["ls"],
+        &["exec", "i", "l"],
+        &["logs", "i"],
+        &["ping", "t"],
+        &["kill", "--all"],
+        &["snapshots", "ls"],
+        &["serve"],
+        &["vm", "status"],
+        &["version"],
+    ] {
+        let cli = Cli::try_parse_from(std::iter::once("propel").chain(args.iter().copied())).unwrap();
+        assert_eq!(cli.cmd.name(), args[0]);
+        assert!(cli.cmd.milestone().starts_with('M'));
+    }
+}

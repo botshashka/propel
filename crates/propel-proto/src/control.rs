@@ -1,0 +1,672 @@
+//! Control channel — vsock port 52, NDJSON protocol v1 (spec §4.5).
+//!
+//! Requests: `{"id":<u64>,"op":"<name>",…}`. Replies: `{"id":…,"ok":true,"result":{…}}` or
+//! `{"id":…,"ok":false,"error":{"code":"…","message":"…"}}`. Streams emit
+//! `{"id":…,"event":"…",…}` until `{"id":…,"event":"end"}`. One connection serves many requests.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fmt;
+
+/// Control protocol version negotiated by `hello`.
+pub const PROTOCOL: u32 = 1;
+/// Upper bound on one NDJSON line (newline included). Log lines are chunked below this.
+pub const MAX_LINE_BYTES: usize = 1 << 20;
+
+/// A request frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Request {
+    pub id: u64,
+    #[serde(flatten)]
+    pub op: Op,
+}
+
+/// Every control operation. `flush` is reserved for v0.2; a v0.1 guest answers it `unsupported`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Op {
+    Hello {
+        protocol: u32,
+    },
+    Health,
+    Console {
+        line: String,
+    },
+    Logs {
+        from: u64,
+        max_bytes: u64,
+    },
+    #[serde(rename = "logs.follow")]
+    LogsFollow {
+        from: u64,
+    },
+    Prep {
+        gc: bool,
+        drop_caches: bool,
+    },
+    Shutdown {
+        timeout_ms: u64,
+    },
+    Exec {
+        argv: Vec<String>,
+        timeout_ms: u64,
+    },
+    Flush,
+}
+
+impl Op {
+    /// The wire name of the operation.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Op::Hello { .. } => "hello",
+            Op::Health => "health",
+            Op::Console { .. } => "console",
+            Op::Logs { .. } => "logs",
+            Op::LogsFollow { .. } => "logs.follow",
+            Op::Prep { .. } => "prep",
+            Op::Shutdown { .. } => "shutdown",
+            Op::Exec { .. } => "exec",
+            Op::Flush => "flush",
+        }
+    }
+
+    /// Whether the reply is a stream of events rather than one reply.
+    pub fn is_stream(&self) -> bool {
+        matches!(self, Op::LogsFollow { .. })
+    }
+}
+
+/// Error codes a guest can return on the control channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlErrorCode {
+    /// Unparseable frame or invalid fields.
+    BadRequest,
+    /// Unknown op, or a reserved op (`flush` in v0.1).
+    Unsupported,
+    /// `hello.protocol` is not one this guest speaks.
+    ProtocolMismatch,
+    /// The op needs a running JVM and there is none.
+    JavaNotRunning,
+    /// `exec` on a snapshot built with `debug_exec = false`.
+    ExecDisabled,
+    Timeout,
+    Internal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlError {
+    pub code: ControlErrorCode,
+    pub message: String,
+}
+
+impl fmt::Display for ControlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let code = serde_json::to_value(self.code).ok();
+        let code = code.as_ref().and_then(Value::as_str).unwrap_or("?");
+        write!(f, "{code}: {}", self.message)
+    }
+}
+
+impl std::error::Error for ControlError {}
+
+/// A reply frame (`ok` discriminates `result` from `error`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reply {
+    Ok { id: u64, result: Value },
+    Err { id: u64, error: ControlError },
+}
+
+/// Stream event payloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    Log { offset: u64, text: String },
+    End,
+}
+
+/// Any frame a guest sends to the host.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GuestFrame {
+    Reply(Reply),
+    Event { id: u64, event: Event },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplyWire {
+    id: u64,
+    ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<ControlError>,
+}
+
+#[derive(Serialize)]
+struct EventWire<'a> {
+    id: u64,
+    #[serde(flatten)]
+    event: &'a Event,
+}
+
+/// Why a frame could not be decoded. `id` is recovered when the frame was valid JSON with a
+/// numeric `id`, so a guest can still address its `bad_request`/`unsupported` reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeError {
+    pub id: Option<u64>,
+    pub code: ControlErrorCode,
+    pub message: String,
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "control frame: {}", self.message)
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+impl DecodeError {
+    /// The reply a guest sends for this decode failure (id 0 when none was recoverable).
+    pub fn to_reply(&self) -> Reply {
+        Reply::Err {
+            id: self.id.unwrap_or(0),
+            error: ControlError {
+                code: self.code,
+                message: self.message.clone(),
+            },
+        }
+    }
+}
+
+const KNOWN_OPS: [&str; 9] = [
+    "hello",
+    "health",
+    "console",
+    "logs",
+    "logs.follow",
+    "prep",
+    "shutdown",
+    "exec",
+    "flush",
+];
+
+fn bad(id: Option<u64>, message: impl Into<String>) -> DecodeError {
+    DecodeError {
+        id,
+        code: ControlErrorCode::BadRequest,
+        message: message.into(),
+    }
+}
+
+fn check_line(line: &str) -> Result<&str, DecodeError> {
+    if line.len() > MAX_LINE_BYTES {
+        return Err(bad(None, format!("frame exceeds {MAX_LINE_BYTES} bytes")));
+    }
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    if line.contains('\n') {
+        return Err(bad(None, "embedded newline"));
+    }
+    Ok(line)
+}
+
+/// Serialises one frame as a single NDJSON line (compact JSON never contains a raw newline).
+fn line_of<T: Serialize>(v: &T) -> String {
+    let mut s = serde_json::to_string(v).expect("control frames always serialise");
+    s.push('\n');
+    s
+}
+
+impl Request {
+    pub fn encode(&self) -> String {
+        line_of(self)
+    }
+
+    /// Two-stage decode so an unknown op from a newer host is answered `unsupported` (with its
+    /// id) rather than as an anonymous parse failure.
+    pub fn decode(line: &str) -> Result<Self, DecodeError> {
+        let line = check_line(line)?;
+        let v: Value = serde_json::from_str(line).map_err(|e| bad(None, format!("invalid JSON: {e}")))?;
+        let obj = v.as_object().ok_or_else(|| bad(None, "frame is not an object"))?;
+        let id = obj.get("id").and_then(Value::as_u64);
+        let Some(id) = id else {
+            return Err(bad(None, "missing or non-u64 id"));
+        };
+        let op = obj
+            .get("op")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad(Some(id), "missing op"))?
+            .to_owned();
+        if !KNOWN_OPS.contains(&op.as_str()) {
+            return Err(DecodeError {
+                id: Some(id),
+                code: ControlErrorCode::Unsupported,
+                message: format!("unknown op {op:?}"),
+            });
+        }
+        serde_json::from_value(v).map_err(|e| bad(Some(id), format!("invalid {op} request: {e}")))
+    }
+}
+
+impl Reply {
+    pub fn ok<T: Serialize>(id: u64, result: &T) -> Self {
+        Reply::Ok {
+            id,
+            result: serde_json::to_value(result).expect("results always serialise"),
+        }
+    }
+
+    pub fn err(id: u64, code: ControlErrorCode, message: impl Into<String>) -> Self {
+        Reply::Err {
+            id,
+            error: ControlError {
+                code,
+                message: message.into(),
+            },
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        match self {
+            Reply::Ok { id, .. } | Reply::Err { id, .. } => *id,
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        line_of(&match self {
+            Reply::Ok { id, result } => ReplyWire {
+                id: *id,
+                ok: true,
+                result: Some(result.clone()),
+                error: None,
+            },
+            Reply::Err { id, error } => ReplyWire {
+                id: *id,
+                ok: false,
+                result: None,
+                error: Some(error.clone()),
+            },
+        })
+    }
+
+    /// Deserialises a successful result into its typed form, or returns the guest's error.
+    pub fn into_result<T: serde::de::DeserializeOwned>(self) -> Result<T, ControlError> {
+        match self {
+            Reply::Ok { result, .. } => serde_json::from_value(result).map_err(|e| ControlError {
+                code: ControlErrorCode::BadRequest,
+                message: format!("unexpected result shape: {e}"),
+            }),
+            Reply::Err { error, .. } => Err(error),
+        }
+    }
+}
+
+impl GuestFrame {
+    pub fn encode(&self) -> String {
+        match self {
+            GuestFrame::Reply(r) => r.encode(),
+            GuestFrame::Event { id, event } => line_of(&EventWire { id: *id, event }),
+        }
+    }
+
+    pub fn decode(line: &str) -> Result<Self, DecodeError> {
+        let line = check_line(line)?;
+        let mut v: Value = serde_json::from_str(line).map_err(|e| bad(None, format!("invalid JSON: {e}")))?;
+        let obj = v
+            .as_object_mut()
+            .ok_or_else(|| bad(None, "frame is not an object"))?;
+        let id = obj
+            .get("id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| bad(None, "missing or non-u64 id"))?;
+        if obj.contains_key("event") {
+            obj.remove("id");
+            let event =
+                serde_json::from_value(v).map_err(|e| bad(Some(id), format!("invalid event: {e}")))?;
+            return Ok(GuestFrame::Event { id, event });
+        }
+        let w: ReplyWire =
+            serde_json::from_value(v).map_err(|e| bad(Some(id), format!("invalid reply: {e}")))?;
+        match (w.ok, w.result, w.error) {
+            (true, Some(result), None) => Ok(GuestFrame::Reply(Reply::Ok { id, result })),
+            (false, None, Some(error)) => Ok(GuestFrame::Reply(Reply::Err { id, error })),
+            _ => Err(bad(Some(id), "reply must carry result iff ok, error iff !ok")),
+        }
+    }
+}
+
+// ---- typed results -------------------------------------------------------------------------
+
+/// Lifecycle of the JVM child of PID 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JavaState {
+    NotStarted,
+    Running,
+    Exited,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JavaStatus {
+    pub pid: Option<u32>,
+    pub state: JavaState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+
+/// Which boot the guest is in (kernel cmdline `propel.mode=`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestMode {
+    Bake,
+    Run,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloResult {
+    pub protocol: u32,
+    pub init_version: String,
+    pub mode: GuestMode,
+    pub java: JavaStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemInfo {
+    pub total: u64,
+    pub free: u64,
+    pub available: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResult {
+    pub uptime_ms: u64,
+    pub java: JavaStatus,
+    pub mem: MemInfo,
+    pub ov_upper_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleResult {
+    /// Log offset *before* the console write: the host streams from here.
+    pub log_offset: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogLine {
+    pub offset: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogsResult {
+    pub lines: Vec<LogLine>,
+    pub next: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrepResult {
+    pub gc_ms: u64,
+    pub drop_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShutdownResult {
+    pub exit_code: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecResult {
+    pub status: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn all_ops() -> Vec<(Op, Value)> {
+        vec![
+            (
+                Op::Hello { protocol: 1 },
+                json!({"id":1,"op":"hello","protocol":1}),
+            ),
+            (Op::Health, json!({"id":1,"op":"health"})),
+            (
+                Op::Console {
+                    line: "lp creategroup x".into(),
+                },
+                json!({"id":1,"op":"console","line":"lp creategroup x"}),
+            ),
+            (
+                Op::Logs {
+                    from: 10,
+                    max_bytes: 4096,
+                },
+                json!({"id":1,"op":"logs","from":10,"max_bytes":4096}),
+            ),
+            (
+                Op::LogsFollow { from: 3 },
+                json!({"id":1,"op":"logs.follow","from":3}),
+            ),
+            (
+                Op::Prep {
+                    gc: true,
+                    drop_caches: false,
+                },
+                json!({"id":1,"op":"prep","gc":true,"drop_caches":false}),
+            ),
+            (
+                Op::Shutdown { timeout_ms: 30000 },
+                json!({"id":1,"op":"shutdown","timeout_ms":30000}),
+            ),
+            (
+                Op::Exec {
+                    argv: vec!["cat".into(), "/proc/meminfo".into()],
+                    timeout_ms: 5000,
+                },
+                json!({"id":1,"op":"exec","argv":["cat","/proc/meminfo"],"timeout_ms":5000}),
+            ),
+            (Op::Flush, json!({"id":1,"op":"flush"})),
+        ]
+    }
+
+    #[test]
+    fn every_op_has_the_spec_wire_shape_and_round_trips() {
+        let ops = all_ops();
+        assert_eq!(ops.len(), KNOWN_OPS.len());
+        for (op, wire) in ops {
+            assert!(KNOWN_OPS.contains(&op.name()));
+            let req = Request {
+                id: 1,
+                op: op.clone(),
+            };
+            let line = req.encode();
+            assert!(line.ends_with('\n') && line.matches('\n').count() == 1);
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap(),
+                wire,
+                "{}",
+                op.name()
+            );
+            assert_eq!(Request::decode(&line).unwrap(), req);
+            assert_eq!(Request::decode(line.trim_end()).unwrap(), req);
+            assert_eq!(op.is_stream(), op.name() == "logs.follow");
+        }
+    }
+
+    #[test]
+    fn unknown_op_is_unsupported_with_its_id() {
+        let e = Request::decode(r#"{"id":9,"op":"hibernate"}"#).unwrap_err();
+        assert_eq!(e.id, Some(9));
+        assert_eq!(e.code, ControlErrorCode::Unsupported);
+        assert_eq!(
+            e.to_reply().encode(),
+            "{\"id\":9,\"ok\":false,\"error\":{\"code\":\"unsupported\",\"message\":\"unknown op \\\"hibernate\\\"\"}}\n"
+        );
+    }
+
+    #[test]
+    fn malformed_requests_are_bad_request() {
+        let huge = format!(
+            "{{\"id\":1,\"op\":\"console\",\"line\":\"{}\"}}",
+            "x".repeat(MAX_LINE_BYTES)
+        );
+        let cases: [(&str, Option<u64>); 9] = [
+            ("not json", None),
+            ("[1,2]", None),
+            (r#"{"op":"health"}"#, None),
+            (r#"{"id":-1,"op":"health"}"#, None),
+            (r#"{"id":"1","op":"health"}"#, None),
+            (r#"{"id":4}"#, Some(4)),
+            (r#"{"id":5,"op":"logs","from":1}"#, Some(5)),
+            (r#"{"id":6,"op":"console","line":7}"#, Some(6)),
+            ("{\"id\":1,\"op\":\"health\"}\n{\"id\":2,\"op\":\"health\"}", None),
+        ];
+        for (line, id) in cases {
+            let e = Request::decode(line).unwrap_err();
+            assert_eq!((e.id, e.code), (id, ControlErrorCode::BadRequest), "{line}");
+            assert!(e.to_string().starts_with("control frame: "));
+            assert_eq!(e.to_reply().id(), id.unwrap_or(0));
+        }
+        assert_eq!(
+            Request::decode(&huge).unwrap_err().code,
+            ControlErrorCode::BadRequest
+        );
+    }
+
+    #[test]
+    fn replies_round_trip_and_type_their_results() {
+        let hello = HelloResult {
+            protocol: PROTOCOL,
+            init_version: "0.1.0".into(),
+            mode: GuestMode::Run,
+            java: JavaStatus {
+                pid: Some(212),
+                state: JavaState::Running,
+                exit_code: None,
+            },
+        };
+        let r = Reply::ok(1, &hello);
+        assert_eq!(
+            serde_json::from_str::<Value>(&r.encode()).unwrap(),
+            json!({"id":1,"ok":true,"result":{"protocol":1,"init_version":"0.1.0","mode":"run",
+                "java":{"pid":212,"state":"running"}}})
+        );
+        assert_eq!(GuestFrame::Reply(r.clone()).encode(), r.encode());
+        let GuestFrame::Reply(back) = GuestFrame::decode(&r.encode()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(back, r);
+        assert_eq!(back.into_result::<HelloResult>().unwrap(), hello);
+
+        let e = Reply::err(
+            2,
+            ControlErrorCode::ExecDisabled,
+            "snapshot built with debug_exec=false",
+        );
+        assert_eq!(e.id(), 2);
+        let GuestFrame::Reply(back) = GuestFrame::decode(&e.encode()).unwrap() else {
+            panic!()
+        };
+        let err = back.into_result::<ExecResult>().unwrap_err();
+        assert_eq!(err.code, ControlErrorCode::ExecDisabled);
+        assert_eq!(
+            err.to_string(),
+            "exec_disabled: snapshot built with debug_exec=false"
+        );
+
+        // A result with the wrong shape is reported, not silently defaulted.
+        let wrong = Reply::ok(3, &json!({"nope": 1}))
+            .into_result::<PrepResult>()
+            .unwrap_err();
+        assert_eq!(wrong.code, ControlErrorCode::BadRequest);
+    }
+
+    #[test]
+    fn every_typed_result_round_trips() {
+        fn rt<T: Serialize + serde::de::DeserializeOwned + PartialEq + fmt::Debug>(v: T) {
+            assert_eq!(Reply::ok(1, &v).into_result::<T>().unwrap(), v);
+        }
+        rt(HealthResult {
+            uptime_ms: 1,
+            java: JavaStatus {
+                pid: None,
+                state: JavaState::Exited,
+                exit_code: Some(137),
+            },
+            mem: MemInfo {
+                total: 2,
+                free: 1,
+                available: 1,
+            },
+            ov_upper_bytes: 4096,
+        });
+        rt(ConsoleResult { log_offset: 99 });
+        rt(LogsResult {
+            lines: vec![LogLine {
+                offset: 0,
+                text: "[Server thread/INFO]: Done (1.2s)!".into(),
+            }],
+            next: 35,
+        });
+        rt(PrepResult {
+            gc_ms: 312,
+            drop_ms: 40,
+        });
+        rt(ShutdownResult { exit_code: 0 });
+        rt(ExecResult {
+            status: 0,
+            stdout: "ok\n".into(),
+            stderr: String::new(),
+        });
+        rt(JavaStatus {
+            pid: None,
+            state: JavaState::NotStarted,
+            exit_code: None,
+        });
+        rt(GuestMode::Bake);
+    }
+
+    #[test]
+    fn stream_events_round_trip() {
+        let log = GuestFrame::Event {
+            id: 7,
+            event: Event::Log {
+                offset: 120,
+                text: "hi".into(),
+            },
+        };
+        assert_eq!(
+            log.encode(),
+            "{\"id\":7,\"event\":\"log\",\"offset\":120,\"text\":\"hi\"}\n"
+        );
+        assert_eq!(GuestFrame::decode(&log.encode()).unwrap(), log);
+        let end = GuestFrame::Event {
+            id: 7,
+            event: Event::End,
+        };
+        assert_eq!(end.encode(), "{\"id\":7,\"event\":\"end\"}\n");
+        assert_eq!(GuestFrame::decode(&end.encode()).unwrap(), end);
+    }
+
+    #[test]
+    fn malformed_guest_frames_are_rejected() {
+        for bad in [
+            "nope",
+            "1",
+            r#"{"ok":true,"result":{}}"#,
+            r#"{"id":1,"event":"mystery"}"#,
+            r#"{"id":1,"ok":true}"#,
+            r#"{"id":1,"ok":false}"#,
+            r#"{"id":1,"ok":true,"result":{},"error":{"code":"internal","message":""}}"#,
+            r#"{"id":1,"ok":false,"result":{}}"#,
+            r#"{"id":1,"ok":true,"result":{},"extra":1}"#,
+            r#"{"id":1,"ok":false,"error":{"code":"weird","message":""}}"#,
+        ] {
+            assert!(GuestFrame::decode(bad).is_err(), "{bad}");
+        }
+    }
+}

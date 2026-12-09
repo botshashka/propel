@@ -1,0 +1,4 @@
+Premain-Class: dev.propel.guard.GuardAgent
+Agent-Class: dev.propel.guard.GuardAgent
+Can-Retransform-Classes: true
+Can-Redefine-Classes: true

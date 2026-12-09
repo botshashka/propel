@@ -1,0 +1,124 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  # The repo is public: no home paths, personal emails or private-notes references (CLAUDE.md).
+  privacy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - run: ./scripts/privacy-check.sh
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: cargo test (with coverage)
+        run: cargo llvm-cov --workspace --lcov --output-path lcov.info
+      - name: coverage summary
+        run: cargo llvm-cov report --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lcov
+          path: lcov.info
+
+  musl:
+    name: musl (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - name: cargo xtask dist
+        run: cargo xtask dist --target ${{ matrix.target }}
+      - name: binaries are static
+        run: |
+          d=target/dist/${{ matrix.target }}
+          for b in "$d/propel" "$d/propel-guest-init"; do
+            file "$b" | tee /dev/stderr | grep -Eq 'statically linked|static-pie linked'
+          done
+      - name: propel version embeds the real guest init and the pinned agent
+        if: startsWith(matrix.target, 'x86_64')
+        run: |
+          d=target/dist/${{ matrix.target }}
+          "$d/propel" version --json | tee version.json
+          jq -e --arg a "$(awk '{print $1}' guest/agent/SHA256)" \
+                --arg g "$(sha256sum "$d/propel-guest-init" | awk '{print $1}')" \
+                '.agent_sha256 == $a and .guest_init_sha256 == $g and .api == 1' version.json
+      - name: unit tests against the real embedded guest init
+        if: startsWith(matrix.target, 'x86_64')
+        run: PROPEL_GUEST_INIT="$PWD/target/dist/${{ matrix.target }}/propel-guest-init" cargo test -p propel-core -p propel-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: propel-${{ matrix.target }}
+          path: target/dist/${{ matrix.target }}/
+
+  agent-repro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: .xtask/dl
+          key: jdk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('guest/agent/jdk.toml') }}
+      - name: rebuild the guard agent with the pinned Temurin and require byte identity
+        run: cargo xtask agent --check
+      - name: the agent installs and rewrites java.util.Timer (sites=8)
+        run: |
+          java=$(find .xtask/jdk -path '*/bin/java' -type f | head -1)
+          "$java" -javaagent:guest/propel-guard-agent.jar -version 2>&1 | tee agent.out
+          grep -F 'rewrote sites=8 {java/util/Timer=6, java/util/TimerTask=1, java/util/TimerThread=1}' agent.out
+
+  darwin:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p propel-cli
+      - run: cargo test -p propel-cli -p propel-proto

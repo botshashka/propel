@@ -1,0 +1,21 @@
+//! Wire types shared by the Propel host (daemon, CLI) and guest (`propel-guest-init`).
+//!
+//! This crate stays dependency-light (serde + serde_json + hex) because it is compiled into the
+//! static-musl guest PID 1.
+//!
+//! - [`vsock`]: Firecracker hybrid-vsock `CONNECT`/`OK` handshake.
+//! - [`step`]: restore STEP line codec on vsock port 53 (the proven Gate B wire).
+//! - [`control`]: NDJSON control protocol v1 on vsock port 52.
+//! - [`api`]: HTTP/JSON API v1 DTOs.
+//! - [`error`]: the stable error-code vocabulary with its HTTP status and CLI exit-code mapping.
+
+pub mod api;
+pub mod control;
+pub mod error;
+pub mod step;
+pub mod vsock;
+
+pub use error::{ErrorBody, ErrorCode, ErrorObject};
+
+/// HTTP API major version served under `/v1`.
+pub const API_VERSION: u32 = 1;

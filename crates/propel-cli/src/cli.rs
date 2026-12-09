@@ -1,0 +1,441 @@
+//! The `propel` command tree (spec §5.1).
+
+use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use propel_core::duration::{HumanDuration, SignedDuration};
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "propel",
+    version,
+    about = "Instant, disposable Minecraft servers restored from microVM snapshots",
+    propagate_version = true,
+    disable_help_subcommand = true
+)]
+pub struct Cli {
+    #[command(flatten)]
+    pub global: Global,
+    #[command(subcommand)]
+    pub cmd: Cmd,
+}
+
+#[derive(Debug, Args)]
+pub struct Global {
+    /// Machine-readable output on stdout (progress and logs go to stderr).
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Daemon address: `unix:PATH` or `http://ADDR`.
+    #[arg(long, global = true, env = "PROPEL_HOST", value_parser = parse_host)]
+    pub host: Option<Host>,
+    /// Only print results and errors.
+    #[arg(long, short = 'q', global = true, conflicts_with = "verbose")]
+    pub quiet: bool,
+    /// More detail (repeatable).
+    #[arg(short = 'v', long, global = true, action = ArgAction::Count)]
+    pub verbose: u8,
+}
+
+/// Where the daemon listens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Host {
+    Unix(PathBuf),
+    Http(String),
+}
+
+impl fmt::Display for Host {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Host::Unix(p) => write!(f, "unix:{}", p.display()),
+            Host::Http(a) => write!(f, "http://{a}"),
+        }
+    }
+}
+
+impl Host {
+    /// The platform default: the daemon socket on Linux, the Lima-forwarded socket on macOS.
+    pub fn platform_default(home: Option<PathBuf>) -> Host {
+        if cfg!(target_os = "macos") {
+            let home = home.unwrap_or_else(|| PathBuf::from("~"));
+            Host::Unix(home.join(".propel/lima/propel-vm/sock/propel.sock"))
+        } else {
+            Host::Unix(PathBuf::from("/run/propel/propel.sock"))
+        }
+    }
+}
+
+pub fn parse_host(s: &str) -> Result<Host, String> {
+    if let Some(p) = s.strip_prefix("unix:") {
+        if p.is_empty() {
+            return Err("unix: needs a socket path".into());
+        }
+        return Ok(Host::Unix(PathBuf::from(p)));
+    }
+    if let Some(a) = s.strip_prefix("http://") {
+        let a = a.trim_end_matches('/');
+        let ok = match a.rsplit_once(':') {
+            Some((h, port)) => !h.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0),
+            None => false,
+        };
+        if !ok {
+            return Err(format!("{s:?}: expected http://HOST:PORT"));
+        }
+        return Ok(Host::Http(a.to_owned()));
+    }
+    Err(format!("{s:?}: expected unix:PATH or http://HOST:PORT"))
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Cmd {
+    /// Install runtime assets and the daemon (Linux), or the Lima bridge (macOS).
+    Setup(SetupArgs),
+    /// Scaffold a starter propel.toml.
+    Init(InitArgs),
+    /// Probe this host: KVM, nesting, hugepages, userfaultfd, memory backing.
+    Doctor,
+    /// Resolve a recipe, bake the server image (cached) and take a snapshot.
+    Build(BuildArgs),
+    /// Restore instance(s) from a snapshot.
+    Spawn(SpawnArgs),
+    /// List instances.
+    Ls(LsArgs),
+    /// Run a console line (or, with --shell, a debug guest command).
+    Exec(ExecArgs),
+    /// Show an instance's Paper log.
+    Logs(LogsArgs),
+    /// Real Server List Ping: handshake → status → ping/pong.
+    Ping(PingArgs),
+    /// SIGKILL instance(s) and release their resources.
+    Kill(KillArgs),
+    /// Snapshot lifecycle.
+    #[command(subcommand)]
+    Snapshots(SnapshotsCmd),
+    /// Run the daemon.
+    Serve(ServeArgs),
+    /// Manage the macOS Lima bridge VM.
+    #[command(subcommand)]
+    Vm(VmCmd),
+    /// Print version, build id and embedded artefact digests.
+    Version,
+}
+
+impl Cmd {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Cmd::Setup(_) => "setup",
+            Cmd::Init(_) => "init",
+            Cmd::Doctor => "doctor",
+            Cmd::Build(_) => "build",
+            Cmd::Spawn(_) => "spawn",
+            Cmd::Ls(_) => "ls",
+            Cmd::Exec(_) => "exec",
+            Cmd::Logs(_) => "logs",
+            Cmd::Ping(_) => "ping",
+            Cmd::Kill(_) => "kill",
+            Cmd::Snapshots(_) => "snapshots",
+            Cmd::Serve(_) => "serve",
+            Cmd::Vm(_) => "vm",
+            Cmd::Version => "version",
+        }
+    }
+
+    /// The milestone that implements a command (spec §8).
+    pub fn milestone(&self) -> &'static str {
+        match self {
+            Cmd::Init(_) | Cmd::Version => "M0",
+            Cmd::Setup(_) | Cmd::Doctor => "M1",
+            Cmd::Build(_) | Cmd::Snapshots(_) => "M3a",
+            Cmd::Spawn(_) | Cmd::Kill(_) => "M3b",
+            Cmd::Ls(_) | Cmd::Exec(_) | Cmd::Logs(_) | Cmd::Ping(_) | Cmd::Serve(_) => "M4",
+            Cmd::Vm(_) => "M5",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct SetupArgs {
+    /// CI mode: install the kvm udev rule, no prompts.
+    #[arg(long)]
+    pub ci: bool,
+    /// Use this assets lock instead of the embedded one.
+    #[arg(long, value_name = "PATH")]
+    pub assets_lock: Option<PathBuf>,
+    /// Reinstall even if assets verify.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// Directory to scaffold (created if missing).
+    #[arg(default_value = ".")]
+    pub dir: PathBuf,
+    /// Paper version.
+    #[arg(long, value_name = "VERSION", default_value = propel_core::scaffold::DEFAULT_PAPER_VERSION)]
+    pub paper: String,
+    /// Snapshot name (default: derived from the directory name).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Accept the Minecraft EULA (https://aka.ms/MinecraftEULA) in the generated recipe.
+    #[arg(long)]
+    pub accept_eula: bool,
+    /// Overwrite an existing propel.toml.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum StoreArg {
+    Disk,
+    Memory,
+}
+
+#[derive(Debug, Args)]
+pub struct BuildArgs {
+    /// Recipe file or directory containing propel.toml.
+    #[arg(default_value = ".")]
+    pub recipe: PathBuf,
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Fail if resolution would change propel.lock.
+    #[arg(long)]
+    pub locked: bool,
+    /// Rebuild even if an identical eligible snapshot exists.
+    #[arg(long)]
+    pub force: bool,
+    #[arg(long, value_enum, default_value_t = StoreArg::Disk)]
+    pub store: StoreArg,
+    #[arg(long, value_name = "DUR")]
+    pub max_age: Option<HumanDuration>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WaitArg {
+    Ready,
+    None,
+}
+
+#[derive(Debug, Args)]
+pub struct SpawnArgs {
+    /// Snapshot id, unique id prefix, or name.
+    pub snapshot: String,
+    #[arg(long)]
+    pub name: Option<String>,
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=64))]
+    pub count: u32,
+    /// Guest wall clock offset at restore, e.g. +24h or -1h.
+    #[arg(long, value_name = "DUR", allow_hyphen_values = true)]
+    pub clock_offset: Option<SignedDuration>,
+    #[arg(long, value_enum, default_value_t = WaitArg::Ready)]
+    pub wait: WaitArg,
+    #[arg(long, value_name = "DUR", default_value = "30s")]
+    pub timeout: HumanDuration,
+    /// Queue for capacity instead of failing with exit 7.
+    #[arg(long, value_name = "DUR")]
+    pub wait_capacity: Option<HumanDuration>,
+    /// Rebuild a stale snapshot from its recipe and spawn from the result.
+    #[arg(long)]
+    pub rebuild_stale: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LsArgs {
+    /// Include exited instances.
+    #[arg(long)]
+    pub all: bool,
+    #[arg(long)]
+    pub snapshot: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ExecArgs {
+    pub instance: String,
+    /// Console line.
+    #[arg(required_unless_present = "shell", conflicts_with = "shell")]
+    pub line: Option<String>,
+    /// Return once a logged line matches this regex.
+    #[arg(long, conflicts_with = "shell")]
+    pub expect: Option<String>,
+    #[arg(long, value_name = "DUR", default_value = "250ms", conflicts_with = "shell")]
+    pub idle: HumanDuration,
+    #[arg(long, value_name = "DUR", default_value = "10s")]
+    pub timeout: HumanDuration,
+    /// Run a debug command in the guest instead (`-- ARGV…`).
+    #[arg(long, requires = "argv")]
+    pub shell: bool,
+    #[arg(last = true, requires = "shell", value_name = "ARGV")]
+    pub argv: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct LogsArgs {
+    pub instance: String,
+    #[arg(short = 'f', long)]
+    pub follow: bool,
+    #[arg(long, value_name = "OFFSET")]
+    pub from: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct PingArgs {
+    /// Instance id/name, or HOST:PORT.
+    pub target: String,
+    #[arg(long, value_name = "DUR", default_value = "5s")]
+    pub timeout: HumanDuration,
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("which").required(true).multiple(true).args(["instances", "all", "snapshot"])))]
+pub struct KillArgs {
+    pub instances: Vec<String>,
+    #[arg(long, conflicts_with = "instances")]
+    pub all: bool,
+    /// Kill every instance of this snapshot.
+    #[arg(long)]
+    pub snapshot: Option<String>,
+    #[arg(long)]
+    pub ignore_missing: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SnapshotsCmd {
+    Ls,
+    Inspect {
+        snapshot: String,
+    },
+    Rm {
+        snapshot: String,
+        /// Also kill instances restored from it.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove expired/stale snapshots and unreferenced images/blobs.
+    Prune {
+        #[arg(long)]
+        expired: bool,
+        #[arg(long)]
+        stale: bool,
+        #[arg(long, value_name = "N")]
+        keep_last: Option<u32>,
+        #[arg(long)]
+        dry_run: bool,
+        /// Verify full sha256 of every remaining artefact.
+        #[arg(long)]
+        verify: bool,
+    },
+    /// Rehydrate the hot tier from the disk tier.
+    Warm {
+        snapshot: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MemoryBackingArg {
+    Auto,
+    Hugetlb,
+    Uffd,
+    #[value(name = "file-4k")]
+    File4k,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HugepagesArg {
+    Dynamic,
+    Static,
+}
+
+/// `--http ADDR|off`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpListen {
+    Off,
+    On(SocketAddr),
+}
+
+pub const DEFAULT_HTTP: &str = "127.0.0.1:7171";
+
+pub fn parse_http(s: &str) -> Result<HttpListen, String> {
+    if s == "off" {
+        return Ok(HttpListen::Off);
+    }
+    s.parse()
+        .map(HttpListen::On)
+        .map_err(|_| format!("{s:?}: expected ADDR:PORT or off"))
+}
+
+#[derive(Debug, Args)]
+pub struct ServeArgs {
+    /// API socket.
+    #[arg(long, value_name = "unix:PATH", default_value = "unix:/run/propel/propel.sock", value_parser = parse_host)]
+    pub listen: Host,
+    /// Token-authenticated HTTP listener (`off` to disable).
+    #[arg(long, value_name = "ADDR|off", default_value = DEFAULT_HTTP, value_parser = parse_http)]
+    pub http: HttpListen,
+    /// Allow --http to bind a non-loopback address.
+    #[arg(long)]
+    pub http_allow_remote: bool,
+    /// Run as a session daemon (no systemd, no delegated cgroup).
+    #[arg(long)]
+    pub session: bool,
+    /// Exit after this long without instances or requests.
+    #[arg(long, value_name = "DUR")]
+    pub idle_exit: Option<HumanDuration>,
+    #[arg(long, value_enum, default_value_t = MemoryBackingArg::Auto)]
+    pub memory_backing: MemoryBackingArg,
+    #[arg(long, value_enum, default_value_t = HugepagesArg::Dynamic)]
+    pub hugepages: HugepagesArg,
+    #[arg(long, value_name = "N")]
+    pub max_instances: Option<u32>,
+    #[arg(long, value_name = "N", default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=255))]
+    pub slots: u32,
+    #[arg(long, value_name = "P", default_value_t = 25600)]
+    pub port_base: u16,
+}
+
+impl ServeArgs {
+    /// Cross-flag rules clap can't express.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Host::Http(_) = self.listen {
+            return Err("--listen takes unix:PATH (use --http for TCP)".into());
+        }
+        if let HttpListen::On(addr) = self.http
+            && !addr.ip().is_loopback()
+            && !self.http_allow_remote
+        {
+            return Err(format!(
+                "--http {addr} is not loopback; pass --http-allow-remote to expose the API"
+            ));
+        }
+        // 20 pre-bound host ports per slot (§4.3).
+        if u32::from(self.port_base) + self.slots * 20 > 65_536 {
+            return Err(format!(
+                "--port-base {} + {} slots × 20 ports exceeds 65535",
+                self.port_base, self.slots
+            ));
+        }
+        if let Some(m) = self.max_instances
+            && (m == 0 || m > self.slots)
+        {
+            return Err(format!(
+                "--max-instances must be in 1..={} (the slot count)",
+                self.slots
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum VmCmd {
+    Start,
+    Stop,
+    Status,
+    Shell,
+    Destroy,
+    Config {
+        #[arg(long)]
+        cpus: Option<u32>,
+        #[arg(long, value_name = "GiB")]
+        memory: Option<u32>,
+    },
+}

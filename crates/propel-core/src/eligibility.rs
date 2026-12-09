@@ -1,0 +1,208 @@
+//! Restore eligibility (spec §2.2): checked on every spawn, every rule a hard reject. Never
+//! silently cold-boot.
+//!
+//! 1. `state == ready`;
+//! 2. `now < expires_at`;
+//! 3. the host's `vmm.{name,version,sha256}`, `host_kernel.{release,version}`, `cpu_fingerprint`,
+//!    `arch` and `assets_hash` equal the fingerprint's;
+//! 4. `lifecycle`, `disk_mode`, `boot_memory` and `disk_generation` are values this build restores
+//!    (v0.1: `ephemeral`, `ephemeral-overlay`, `anon-4k`, `null`);
+//! 5. every `artifacts.images[*].path` exists with the recorded size.
+//!
+//! `recipe_hash`, `memory_mib` and `vcpus` describe the snapshot itself, not the host, and are not
+//! compared here.
+
+use crate::digest::Digest;
+use crate::manifest::{Arch, BootMemory, DiskMode, HostKernel, Lifecycle, Manifest, SnapshotState, Vmm};
+use crate::{PropelError, Result};
+use jiff::Timestamp;
+use propel_proto::api::{IneligibleKind, IneligibleReason};
+use serde_json::{Value, json};
+use std::path::Path;
+
+/// The current host's side of the fingerprint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostFacts {
+    pub vmm: Vmm,
+    pub host_kernel: HostKernel,
+    pub cpu_fingerprint: Digest,
+    pub arch: Arch,
+    pub assets_hash: Digest,
+}
+
+/// How image presence/size is observed (a real filesystem, or a table in tests).
+pub trait ImageProbe {
+    /// Size in bytes, or `None` if the path does not exist / is not a regular file.
+    fn size(&self, path: &Path) -> Option<u64>;
+}
+
+/// [`ImageProbe`] over the local filesystem.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FsProbe;
+
+impl ImageProbe for FsProbe {
+    fn size(&self, path: &Path) -> Option<u64> {
+        std::fs::metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Eligibility {
+    pub reasons: Vec<IneligibleReason>,
+}
+
+impl Eligibility {
+    pub fn is_eligible(&self) -> bool {
+        self.reasons.is_empty()
+    }
+
+    /// `Ok` when eligible; otherwise `unsupported_snapshot` if any value is unsupported by this
+    /// build (a rebuild on this host is the only fix either way, but the code tells the user why),
+    /// else `snapshot_stale`. All failing fields are listed.
+    pub fn into_result(self, snapshot_id: &str) -> Result<()> {
+        if self.is_eligible() {
+            return Ok(());
+        }
+        let id = snapshot_id.to_owned();
+        if self.reasons.iter().any(|r| r.kind == IneligibleKind::Unsupported) {
+            Err(PropelError::UnsupportedSnapshot {
+                id,
+                reasons: self.reasons,
+            })
+        } else {
+            Err(PropelError::SnapshotStale {
+                id,
+                reasons: self.reasons,
+            })
+        }
+    }
+}
+
+fn reason(
+    field: impl Into<String>,
+    kind: IneligibleKind,
+    snapshot: Option<Value>,
+    host: Option<Value>,
+) -> IneligibleReason {
+    IneligibleReason {
+        field: field.into(),
+        kind,
+        snapshot,
+        host,
+    }
+}
+
+/// Evaluates every rule and collects every failure (not just the first).
+pub fn check(m: &Manifest, host: &HostFacts, now: Timestamp, probe: &dyn ImageProbe) -> Eligibility {
+    let mut r = Vec::new();
+    if m.state != SnapshotState::Ready {
+        let kind = if m.state.is_known() {
+            IneligibleKind::NotReady
+        } else {
+            IneligibleKind::Unsupported
+        };
+        r.push(reason(
+            "state",
+            kind,
+            Some(json!(m.state.as_str())),
+            Some(json!("ready")),
+        ));
+    }
+    if now >= m.expires_at {
+        r.push(reason(
+            "expires_at",
+            IneligibleKind::Expired,
+            Some(json!(m.expires_at.to_string())),
+            Some(json!(now.to_string())),
+        ));
+    }
+
+    let f = &m.fingerprint;
+    let mut cmp = |field: &str, snap: Value, here: Value| {
+        if snap != here {
+            r.push(reason(
+                format!("fingerprint.{field}"),
+                IneligibleKind::Mismatch,
+                Some(snap),
+                Some(here),
+            ));
+        }
+    };
+    cmp("vmm.name", json!(f.vmm.name), json!(host.vmm.name));
+    cmp("vmm.version", json!(f.vmm.version), json!(host.vmm.version));
+    cmp("vmm.sha256", json!(f.vmm.sha256), json!(host.vmm.sha256));
+    cmp(
+        "host_kernel.release",
+        json!(f.host_kernel.release),
+        json!(host.host_kernel.release),
+    );
+    cmp(
+        "host_kernel.version",
+        json!(f.host_kernel.version),
+        json!(host.host_kernel.version),
+    );
+    cmp(
+        "cpu_fingerprint",
+        json!(f.cpu_fingerprint),
+        json!(host.cpu_fingerprint),
+    );
+    cmp("arch", json!(f.arch), json!(host.arch));
+    cmp("assets_hash", json!(f.assets_hash), json!(host.assets_hash));
+
+    let mut unsupported = |field: &str, value: Value, supported: Value| {
+        r.push(reason(
+            field,
+            IneligibleKind::Unsupported,
+            Some(value),
+            Some(supported),
+        ));
+    };
+    if m.lifecycle != Lifecycle::Ephemeral {
+        unsupported("lifecycle", json!(m.lifecycle), json!([Lifecycle::Ephemeral]));
+    }
+    if f.disk_mode != DiskMode::EphemeralOverlay {
+        unsupported(
+            "fingerprint.disk_mode",
+            json!(f.disk_mode),
+            json!([DiskMode::EphemeralOverlay]),
+        );
+    }
+    if f.boot_memory != BootMemory::Anon4k {
+        unsupported(
+            "fingerprint.boot_memory",
+            json!(f.boot_memory),
+            json!([BootMemory::Anon4k]),
+        );
+    }
+    if let Some(g) = &f.disk_generation {
+        unsupported("fingerprint.disk_generation", json!(g), Value::Null);
+    }
+
+    for (i, img) in m.artifacts.images.iter().enumerate() {
+        let field = format!("artifacts.images[{i}].path");
+        match probe.size(Path::new(&img.path)) {
+            None => r.push(reason(
+                field,
+                IneligibleKind::ImageMissing,
+                Some(json!(img.path)),
+                None,
+            )),
+            Some(sz) if sz != img.bytes => {
+                r.push(reason(
+                    field,
+                    IneligibleKind::ImageSizeMismatch,
+                    Some(json!(img.bytes)),
+                    Some(json!(sz)),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Eligibility { reasons: r }
+}
+
+#[cfg(test)]
+mod tests;

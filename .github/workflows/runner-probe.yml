@@ -1,0 +1,93 @@
+# Settles T1: what do GitHub-hosted runners give a *private* repo? vCPUs, RAM, /dev/kvm,
+# hypervisor, nesting, hugepages. Three x64 copies sample the Azure/AWS hardware mix.
+name: runner-probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: probe (${{ matrix.runner }} #${{ matrix.copy }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    continue-on-error: ${{ matrix.runner != 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, copy: 1 }
+          - { runner: ubuntu-latest, copy: 2 }
+          - { runner: ubuntu-latest, copy: 3 }
+          - { runner: ubuntu-24.04-arm, copy: 1 }
+    steps:
+      - name: probe
+        shell: bash
+        run: |
+          # Probe, don't gate: an absent feature (no vmx on arm, no kvm module) must not end the run.
+          set +e
+          sec() { echo; echo "=== $* ==="; }
+          sec os;        grep -E '^(PRETTY_NAME|VERSION_ID)=' /etc/os-release; uname -a; cat /proc/version
+          sec sudo;      sudo --version 2>&1 | head -1
+          sec cpu;       echo "nproc=$(nproc)"; lscpu
+          sec cpuinfo;   grep -m1 'model name' /proc/cpuinfo || true; grep -m1 -E '^(CPU implementer|CPU part)' /proc/cpuinfo || true
+                         grep -m1 -oE '\b(vmx|svm|hypervisor)\b' /proc/cpuinfo | sort -u | tr '\n' ' '; echo
+                         grep -m1 microcode /proc/cpuinfo || true
+          sec memory;    grep -E '^(MemTotal|MemAvailable|SwapTotal|Huge|Hugetlb)' /proc/meminfo
+          sec kvm;       ls -l /dev/kvm 2>&1; id; getent group kvm || true
+                         [ -r /dev/kvm ] && [ -w /dev/kvm ] && echo "kvm rw as $(whoami): yes" || echo "kvm rw as $(whoami): no"
+          sec kvm-api
+          sudo python3 - <<'PY' || true
+          import fcntl, os
+          try:
+              fd = os.open("/dev/kvm", os.O_RDWR | os.O_CLOEXEC)
+              print("KVM_GET_API_VERSION =", fcntl.ioctl(fd, 0xAE00, 0))
+          except OSError as e:
+              print("open/ioctl /dev/kvm failed:", e)
+          PY
+          sec nested;    for f in /sys/module/kvm_intel/parameters/nested /sys/module/kvm_amd/parameters/nested; do [ -e "$f" ] && echo "$f=$(cat $f)"; done; lsmod | grep -E '^kvm' || echo "no kvm modules listed"
+          sec dmi;       for f in sys_vendor product_name product_version board_vendor bios_vendor chassis_asset_tag; do echo "$f=$(sudo cat /sys/class/dmi/id/$f 2>/dev/null)"; done
+          sec virt;      systemd-detect-virt --vm 2>&1 || true
+          sec cpuid
+          if [ "$(uname -m)" = x86_64 ]; then
+            sudo modprobe cpuid 2>/dev/null || true
+            sudo python3 - <<'PY' || true
+          import struct
+          def cpuid(leaf, sub=0):
+              with open("/dev/cpu/0/cpuid", "rb") as f:
+                  f.seek(leaf | (sub << 32)); return struct.unpack("<IIII", f.read(16))
+          a, b, c, d = cpuid(1)
+          print("leaf1.ecx.hypervisor_bit =", (c >> 31) & 1)
+          a, b, c, d = cpuid(0x40000000)
+          print("hypervisor_signature =", repr(struct.pack("<III", b, c, d)), "max_leaf =", hex(a))
+          if struct.pack("<III", b, c, d).startswith(b"Microsoft Hv"):
+              a4 = cpuid(0x40000004)[0]
+              print("hyperv.0x40000004.eax =", hex(a4), "remote_tlb_flush_recommended(bit2) =", (a4 >> 2) & 1)
+          PY
+          else
+            echo "aarch64: no CPUID; MIDR:"; cat /sys/devices/system/cpu/cpu0/regs/identification/midr_el1 2>/dev/null || true
+          fi
+          sec dmesg;     sudo dmesg 2>/dev/null | grep -iE 'hypervisor detected|hyper-v|remote tlb|kvm' | head -20 || true
+          sec hugepages; ls /sys/kernel/mm/hugepages/ 2>&1
+                         d=/sys/kernel/mm/hugepages/hugepages-2048kB
+                         [ -d $d ] && for f in nr_hugepages free_hugepages resv_hugepages surplus_hugepages; do echo "2048kB.$f=$(cat $d/$f)"; done
+                         grep -w hugetlbfs /proc/filesystems || echo "hugetlbfs: absent"
+                         echo "thp=$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null)"
+          sec hugepage-trial
+          for want in 2048 5248; do
+            echo $want | sudo tee /proc/sys/vm/nr_hugepages >/dev/null
+            echo "requested=$want got=$(awk '/HugePages_Total/{print $2}' /proc/meminfo)"
+          done
+          echo 0 | sudo tee /proc/sys/vm/nr_hugepages >/dev/null
+          sec userfaultfd; ls -l /dev/userfaultfd 2>&1; echo "vm.unprivileged_userfaultfd=$(cat /proc/sys/vm/unprivileged_userfaultfd 2>/dev/null)"
+          sec cgroup;    stat -fc %T /sys/fs/cgroup
+          sec disk;      df -h / /mnt 2>/dev/null
+
+          kvm=$([ -e /dev/kvm ] && echo present || echo absent)
+          mem=$(awk '/MemTotal/{printf "%.1f", $2/1048576}' /proc/meminfo)
+          hp=$([ -d /sys/kernel/mm/hugepages/hugepages-2048kB ] && echo yes || echo no)
+          summary="T1 ${{ matrix.runner }}#${{ matrix.copy }}: vcpus=$(nproc) mem_gib=$mem kvm=$kvm virt=$(systemd-detect-virt --vm 2>/dev/null) vendor=$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) cpu=\"$(lscpu | awk -F: '/Model name/{gsub(/^ +/,"",$2); print $2; exit}')\" kernel=$(uname -r) hugepages_2m=$hp"
+          sec summary; echo "$summary"
+          echo "$summary" >> "$GITHUB_STEP_SUMMARY"

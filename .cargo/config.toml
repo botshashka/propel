@@ -1,0 +1,11 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+# The guest init is pure Rust (std + libc), so rust-lld links it statically against the
+# self-contained musl CRT with no C toolchain. `cargo zigbuild` overrides these when C code is
+# involved (propel itself links zstd).
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
