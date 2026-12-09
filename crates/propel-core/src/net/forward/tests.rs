@@ -145,7 +145,13 @@ fn binding_a_taken_port_names_it_and_drop_stops_listening() {
     let port = f.addrs()[0].port();
     let e = Forwarder::bind(Ipv4Addr::LOCALHOST, &[port]).err().unwrap();
     assert!(e.to_string().contains(&format!("bind 127.0.0.1:{port}")), "{e}");
+    let addr = f.addrs()[0];
     drop(f);
-    // The port is free again.
-    Forwarder::bind(Ipv4Addr::LOCALHOST, &[port]).unwrap();
+    // Nothing listens any more. (Rebinding the port would race other tests' ephemeral sockets.)
+    assert_eq!(
+        TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::ConnectionRefused
+    );
 }
