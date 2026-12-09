@@ -5,8 +5,10 @@ Instant, disposable Minecraft (Paper) servers restored from Firecracker microVM 
 restores it in ~100 ms with the guest clock stepped to now; `propel kill` throws it away, exactly
 rolled back by construction.
 
-> Pre-release. Status: **M0** (scaffold) — `propel version` and `propel init` work, and
-> `propel build` validates recipes locally; everything else reports the milestone that ships it.
+> Pre-release. Status: **M1** (host probe and assets) — `propel doctor` checks a host,
+> `sudo propel setup` installs Firecracker, the guest kernel and a guest root filesystem,
+> `propel version` / `init` work and `propel build` validates recipes locally; everything else
+> reports the milestone that ships it.
 > The spec and plan live in [`docs/v0.1-spec.md`](docs/v0.1-spec.md).
 
 ## Layout
@@ -14,9 +16,11 @@ rolled back by construction.
 | path | what |
 |---|---|
 | `crates/propel-proto` | wire types shared by host and guest: vsock STEP + control NDJSON codecs, HTTP API v1 DTOs, error codes |
-| `crates/propel-core` | recipe / lock / manifest schemas, `recipe_hash` (RFC 8785 JCS), eligibility, `PropelError`, `propel.chunks/v1`, embedded artefacts |
+| `crates/propel-core` | recipe / lock / manifest schemas, `recipe_hash` (RFC 8785 JCS), eligibility, `PropelError`, `propel.chunks/v1`, embedded artefacts; host probe, memory-backing decision, runtime assets (`AssetProvider`), `setup` / `doctor` logic |
 | `crates/propel-cli` | the `propel` binary |
 | `crates/propel-guest-init` | guest PID 1 (static musl; M0 stub) |
+| `assets/assets.lock.toml` | every pinned runtime input (Firecracker, kernel, Temurin, Debian base image by digest), embedded into `propel` |
+| `guest/rootfs/` | files copied verbatim into the guest root filesystem |
 | `guest/agent/` | Gate B guard agent sources (verbatim) + pinned JDK; `guest/propel-guard-agent.jar` is the committed build |
 | `xtask/` | `cargo xtask agent`, `cargo xtask dist` |
 
@@ -26,6 +30,8 @@ rolled back by construction.
 cargo test --workspace
 cargo run -p propel-cli -- version --json
 cargo run -p propel-cli -- init my-server
+cargo run -p propel-cli -- doctor           # what this host supports, with a fix under every failure
+sudo target/dist/<triple>/propel setup      # Linux: install runtime assets (needs a `cargo xtask dist` build)
 
 cargo xtask agent           # rebuild guest/propel-guard-agent.jar with the pinned Temurin (downloaded to .xtask/)
 cargo xtask agent --check   # require a byte-identical rebuild (CI: agent-repro)

@@ -1,0 +1,622 @@
+//! `doctor`, `setup` and `serve`'s backing guard, driven in-process against a fake host: the
+//! golden `PROPEL_FAKE_PROBE` files, a temp `$PROPEL_HOME` and sysroot, a recording runner, a
+//! transport that refuses the network, and a provider that installs stand-in assets.
+
+use crate::ctx::{Ctx, HostSnapshot, load_fake_probe};
+use propel_core::assets::download::{HttpResponse, Transport};
+use propel_core::assets::installed::InstalledFile;
+use propel_core::assets::{
+    AssetPlan, AssetProvider, AssetStore, DownloadStats, GuestPayload, Progress, RuntimeAssets,
+};
+use propel_core::macos::MacFacts;
+use propel_core::probe::{HostFacts, KvmAccess, KvmFacts};
+use propel_core::setup::{Runner, SystemPaths, UDEV_RULE_PATH};
+use propel_core::{PropelError, Result};
+use propel_proto::{ErrorBody, ErrorCode};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+const GOLDEN: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../propel-core/tests/golden/fake-probe"
+);
+
+fn golden(name: &str) -> HostSnapshot {
+    load_fake_probe(&Path::new(GOLDEN).join(name)).unwrap()
+}
+
+fn linux(name: &str) -> HostFacts {
+    match golden(name) {
+        HostSnapshot::Linux(f) => *f,
+        HostSnapshot::Macos(_) => unreachable!(),
+    }
+}
+
+fn mac(chip: &str, os: &str, lima: Option<&str>) -> HostSnapshot {
+    HostSnapshot::Macos(MacFacts {
+        chip: Some(chip.into()),
+        macos_version: Some(os.into()),
+        limactl: lima.map(str::to_owned),
+    })
+}
+
+#[derive(Clone, Default)]
+struct Rec(Arc<Mutex<Vec<String>>>);
+impl Rec {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut self.0.lock().unwrap())
+    }
+}
+impl Runner for Rec {
+    fn run(&self, argv: &[&str]) -> Result<()> {
+        self.0.lock().unwrap().push(argv.join(" "));
+        Ok(())
+    }
+}
+
+/// Answers every request 404 (not retryable, so a test fails fast instead of backing off).
+struct NoNetwork;
+impl Transport for NoNetwork {
+    fn get(&self, _: &str, _: &[(&str, &str)]) -> std::io::Result<HttpResponse> {
+        Ok(HttpResponse {
+            status: 404,
+            headers: vec![],
+            body: Box::new(std::io::empty()),
+        })
+    }
+}
+
+/// Installs three small files and reports four downloads.
+#[derive(Clone, Debug, Default)]
+struct FakeProvider(Arc<AtomicUsize>);
+impl AssetProvider for FakeProvider {
+    fn id(&self) -> &'static str {
+        "fake"
+    }
+    fn ensure(
+        &self,
+        plan: &AssetPlan,
+        store: &AssetStore,
+        p: &dyn Progress,
+    ) -> Result<(RuntimeAssets, DownloadStats)> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        p.step("Downloading the fakes");
+        let put = |rel: &str, body: &[u8]| {
+            let path = store.runtime.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, body).unwrap();
+            InstalledFile::record(&path)
+        };
+        let hash = plan.assets_hash();
+        Ok((
+            RuntimeAssets {
+                assets_hash: hash,
+                firecracker: put("firecracker/fc", b"fc")?,
+                kernel: put("kernel/vmlinux", b"kernel")?,
+                rootfs: put("rootfs/root.ext4", b"rootfs")?,
+            },
+            DownloadStats {
+                downloads: 4,
+                bytes: 3 << 20,
+                cached: 0,
+            },
+        ))
+    }
+}
+
+fn payload() -> Result<GuestPayload> {
+    Ok(GuestPayload {
+        guest_init: b"\x7fELF init".to_vec(),
+        agent_jar: b"PK jar".to_vec(),
+    })
+}
+
+fn stub_payload() -> Result<GuestPayload> {
+    Err(PropelError::EnvUnsupported {
+        message: "dev build without guest init".into(),
+        remedy: Some("use `cargo xtask dist`".into()),
+    })
+}
+
+struct Host {
+    dir: tempfile::TempDir,
+    probe: HostSnapshot,
+    root: bool,
+    payload: fn() -> Result<GuestPayload>,
+    runner: Rec,
+    provider: FakeProvider,
+}
+
+struct Run {
+    code: u8,
+    out: String,
+    err: String,
+}
+
+impl Host {
+    fn new(probe: HostSnapshot) -> Host {
+        Host {
+            dir: tempfile::tempdir().unwrap(),
+            probe,
+            root: true,
+            payload,
+            runner: Rec::default(),
+            provider: FakeProvider::default(),
+        }
+    }
+    fn home(&self) -> PathBuf {
+        self.dir.path().join("home")
+    }
+    fn sysroot(&self) -> PathBuf {
+        self.dir.path().join("sys")
+    }
+    fn installs(&self) -> usize {
+        self.provider.0.load(Ordering::SeqCst)
+    }
+    fn ctx(&self) -> Ctx {
+        Ctx {
+            fake_probe: Some(self.probe.clone()),
+            propel_home: self.home(),
+            system: SystemPaths {
+                sysroot: self.sysroot(),
+            },
+            runner: Box::new(self.runner.clone()),
+            transport: Arc::new(NoNetwork),
+            is_root: self.root,
+            exe: PathBuf::from("/usr/local/bin/propel"),
+            sudo_user: Some("dev".into()),
+            payload: self.payload,
+            provider: Some(Box::new(self.provider.clone())),
+        }
+    }
+    fn run(&self, args: &[&str]) -> Run {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let argv = std::iter::once("propel").chain(args.iter().copied());
+        let code = crate::run_with(argv, || Ok(self.ctx()), &mut out, &mut err);
+        Run {
+            code,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+        }
+    }
+}
+
+fn json(s: &str) -> Value {
+    serde_json::from_str(s.trim()).unwrap_or_else(|e| panic!("not JSON ({e}): {s}"))
+}
+
+fn err_body(r: &Run) -> ErrorBody {
+    serde_json::from_str(r.err.trim()).unwrap_or_else(|e| panic!("not an error body ({e}): {}", r.err))
+}
+
+// ---- doctor ----
+
+#[test]
+fn doctor_on_a_ready_azure_runner() {
+    let h = Host::new(golden("azure-hyperv-nested.json"));
+    // Assets are missing until setup runs: that's the one failure.
+    let r = h.run(&["doctor"]);
+    assert_eq!(r.code, 8, "{}", r.err);
+    assert!(r.out.contains("✗ Runtime assets"), "{}", r.out);
+    assert!(r.out.contains("fix: sudo propel setup"), "{}", r.out);
+    assert!(
+        r.out
+            .ends_with("1 problem: run the fix above, then `propel doctor` again.\n"),
+        "{}",
+        r.out
+    );
+    assert_eq!(
+        r.err,
+        "error[env_unsupported]: environment unsupported: Runtime assets: not installed; sudo propel setup\n"
+    );
+
+    assert_eq!(h.run(&["setup", "--ci"]).code, 0);
+    let r = h.run(&["doctor"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let want = "\
+Propel doctor — linux x86_64 · AMD EPYC 7763 64-Core Processor · hyperv-nested
+
+  ✓ KVM                /dev/kvm is usable (API 12)
+  ✓ Environment        nested under Hyper-V
+  ✓ Hyper-V TLB flush  Hyper-V flushes guest TLBs by hypercall: 2 MiB hugepages are required here
+  ✓ Hugepages          the pool can grow to 2112 pages (4.1 GiB); restored to 0
+  ✓ userfaultfd        available
+  ✓ Memory backing     hugetlb-2m
+";
+    assert!(r.out.starts_with(want), "{}", r.out);
+    assert!(
+        r.out
+            .contains("  ✓ Runtime assets     installed: Firecracker 1.18.0"),
+        "{}",
+        r.out
+    );
+    assert!(
+        r.out
+            .ends_with("\n\nReady: this host can run Propel (memory backing: hugetlb-2m).\n"),
+        "{}",
+        r.out
+    );
+    assert!(!r.out.contains("CPUID"), "details only with -v");
+
+    let v = h.run(&["doctor", "-v"]);
+    assert!(
+        v.out.contains(
+            "                     CPUID 0x40000004 EAX=0x140c2c, bit 2 (remote TLB flush recommended) = 1"
+        ),
+        "{}",
+        v.out
+    );
+    assert!(
+        v.out
+            .contains("CPUID hypervisor \"Microsoft Hv\", DMI \"Microsoft Corporation\"")
+    );
+    assert_eq!(h.run(&["-q", "doctor"]).out, "");
+}
+
+#[test]
+fn doctor_json_is_the_report() {
+    let h = Host::new(golden("azure-hyperv-nested.json"));
+    let r = h.run(&["doctor", "--json"]);
+    assert_eq!(r.code, 8);
+    let v = json(&r.out);
+    assert_eq!(v["schema"], "propel.doctor/v1");
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["host"]["env"], "hyperv-nested");
+    assert_eq!(v["host"]["hyperv_remote_tlb_flush"], true);
+    assert_eq!(v["memory_backing"]["mode"], "hugetlb-2m");
+    assert_eq!(v["assets"]["state"], "missing");
+    assert_eq!(v["assets"]["provider"], "local-build");
+    assert!(v["assets"]["expected"].as_str().unwrap().starts_with("sha256:"));
+    assert_eq!(v["facts"]["cpuid"]["hyperv_recommendations_eax"], 0x140c2c);
+    let body = err_body(&r);
+    assert_eq!(body.error.code, ErrorCode::EnvUnsupported);
+    assert_eq!(body.error.details.unwrap()["remedy"], "sudo propel setup");
+}
+
+#[test]
+fn doctor_on_kvm_and_lima_hosts() {
+    let mut aws = Host::new(golden("aws-kvm-nested.json"));
+    aws.payload = stub_payload;
+    let r = aws.run(&["doctor"]);
+    assert_eq!(r.code, 0, "a dev build is a warning, not a failure: {}", r.out);
+    assert!(r.out.contains("· kvm-nested"));
+    assert!(!r.out.contains("Hyper-V"));
+    assert!(r.out.contains("! Runtime assets"));
+    assert!(r.out.contains("fix: cargo xtask dist"));
+
+    let r = Host::new(golden("lima-apple-vz.json")).run(&["doctor"]);
+    assert!(r.out.contains("linux aarch64 · apple-vz-nested"), "{}", r.out);
+    assert!(r.out.contains("✓ Transparent hugepages  always"), "{}", r.out);
+}
+
+#[test]
+fn doctor_unprivileged_and_without_kvm() {
+    let mut f = linux("aws-kvm-nested.json");
+    f.is_root = false;
+    f.kvm = KvmFacts {
+        access: KvmAccess::PermissionDenied,
+        api_version: None,
+        missing_extensions: vec![],
+    };
+    f.hugetlb.trial = None;
+    let mut h = Host::new(HostSnapshot::Linux(Box::new(f.clone())));
+    h.root = false;
+    let r = h.run(&["doctor"]);
+    assert!(r.out.contains("! KVM"), "{}", r.out);
+    assert!(r.out.contains("fix: sudo propel doctor"));
+    assert!(r.out.contains("– Hugepages"));
+
+    f.kvm = KvmFacts::missing();
+    f.is_root = true;
+    let r = Host::new(HostSnapshot::Linux(Box::new(f))).run(&["doctor", "--json"]);
+    assert_eq!(r.code, 8);
+    assert_eq!(json(&r.out)["checks"][0]["status"], "fail");
+    assert!(err_body(&r).error.message.contains("KVM: no /dev/kvm"));
+}
+
+#[test]
+fn doctor_on_macs() {
+    let r = Host::new(mac("Apple M3 Pro", "15.3.1", Some("limactl version 2.0.3"))).run(&["doctor"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(
+        r.out,
+        "\
+Propel doctor — macos aarch64 · Apple M3 Pro
+
+  ✓ Apple silicon  Apple M3 Pro
+  ✓ macOS          15.3.1
+  ✓ Lima           limactl version 2.0.3
+  – Lima bridge    the macOS Lima bridge (propel-vm) arrives in M5
+
+This Mac meets Propel's requirements; the Lima bridge that runs servers arrives in M5.
+"
+        .replace("aarch64", std::env::consts::ARCH)
+    );
+    let r = Host::new(mac("Apple M1", "14.6", None)).run(&["doctor"]);
+    assert_eq!(r.code, 8);
+    assert!(
+        r.out
+            .ends_with("3 problems: run the fix above, then `propel doctor` again.\n"),
+        "{}",
+        r.out
+    );
+    assert!(r.out.contains("fix: brew install lima"));
+}
+
+// ---- setup ----
+
+#[test]
+fn setup_installs_then_reruns_without_downloading() {
+    let h = Host::new(golden("azure-hyperv-nested.json"));
+    let r = h.run(&["setup", "--ci", "--json"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(r.err, "", "--json keeps progress off stderr");
+    let v = json(&r.out);
+    assert_eq!(v["schema"], "propel.setup/v1");
+    assert_eq!(v["fresh"], true);
+    assert_eq!(v["provider"], "fake");
+    assert_eq!(v["arch"], "x86_64");
+    assert_eq!(v["downloads"]["downloads"], 4);
+    assert_eq!(v["system"]["group"], "created");
+    assert_eq!(v["system"]["member_added"], "dev");
+    assert_eq!(v["system"]["udev_rule"], "created");
+    assert_eq!(v["system"]["units"], "created");
+    let hash = v["assets_hash"].as_str().unwrap().to_owned();
+    assert_eq!(h.installs(), 1);
+    assert_eq!(
+        h.runner.take(),
+        [
+            "groupadd --system propel",
+            "usermod -aG propel dev",
+            "udevadm control --reload-rules",
+            "udevadm trigger --name-match=kvm",
+            "udevadm settle",
+            "systemctl daemon-reload",
+        ]
+    );
+    assert!(h.sysroot().join(UDEV_RULE_PATH).is_file());
+    let record = json(&std::fs::read_to_string(h.home().join("runtime/assets.lock.json")).unwrap());
+    assert_eq!(record["assets_hash"], hash.as_str());
+
+    // The group now exists with the member in it (setup's own groupadd/usermod, simulated).
+    std::fs::create_dir_all(h.sysroot().join("etc")).unwrap();
+    std::fs::write(h.sysroot().join("etc/group"), "root:x:0:\npropel:x:990:dev\n").unwrap();
+    let r = h.run(&["setup", "--ci", "--json"]);
+    let v = json(&r.out);
+    assert_eq!(v["fresh"], false);
+    assert_eq!(
+        v["downloads"],
+        serde_json::json!({"downloads": 0, "bytes": 0, "cached": 0})
+    );
+    assert_eq!(v["assets_hash"], hash.as_str());
+    assert_eq!(v["provider"], "fake");
+    assert_eq!(v["system"]["group"], "unchanged");
+    assert_eq!(v["system"]["member_added"], Value::Null);
+    assert_eq!(h.installs(), 1, "no second install");
+    assert!(h.runner.take().is_empty(), "nothing reloads when nothing changed");
+
+    // A vanished rootfs, or --force, reinstalls.
+    std::fs::remove_file(h.home().join("runtime/rootfs/root.ext4")).unwrap();
+    assert_eq!(json(&h.run(&["setup", "--json"]).out)["fresh"], true);
+    assert_eq!(json(&h.run(&["setup", "--force", "--json"]).out)["fresh"], true);
+    assert_eq!(h.installs(), 3);
+}
+
+#[test]
+fn setup_human_output() {
+    let h = Host::new(golden("azure-hyperv-nested.json"));
+    let r = h.run(&["setup", "--ci"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        r.out
+            .starts_with("Installing Propel runtime assets (Firecracker 1.18.0"),
+        "{}",
+        r.out
+    );
+    assert!(r.out.contains("  ✓ Runtime assets  installed in "), "{}", r.out);
+    assert!(r.out.contains("(4 downloads, 3 MiB)"), "{}", r.out);
+    assert!(
+        r.out.contains(
+            "  ✓ propel group    created; added dev (log out and back in to use propel without sudo)"
+        )
+    );
+    assert!(
+        r.out
+            .contains("  ✓ KVM access      udev rule installed (every user can open /dev/kvm)")
+    );
+    assert!(
+        r.out
+            .contains("  ✓ systemd units   installed (the daemon itself arrives in M4)")
+    );
+    assert!(r.out.contains("\n\nSetup complete in "), "{}", r.out);
+    assert!(r.out.ends_with(" s. Next: propel doctor\n"));
+    assert_eq!(r.err, "  • Downloading the fakes…\n");
+
+    std::fs::create_dir_all(h.sysroot().join("etc")).unwrap();
+    std::fs::write(h.sysroot().join("etc/group"), "propel:x:990:\n").unwrap();
+    let r = h.run(&["setup", "-v"]);
+    assert!(
+        r.out
+            .contains("  ✓ Runtime assets  already installed — Firecracker 1.18.0"),
+        "{}",
+        r.out
+    );
+    assert!(
+        r.out.contains("  ✓ propel group    exists; added dev"),
+        "{}",
+        r.out
+    );
+    assert!(!r.out.contains("KVM access"), "no udev rule without --ci");
+    assert!(r.out.contains("  ✓ systemd units   already in place"));
+    assert!(r.out.contains("assets_hash sha256:"), "{}", r.out);
+    assert!(r.out.contains("rootfs      "), "{}", r.out);
+    assert_eq!(r.err, "");
+
+    std::fs::write(h.sysroot().join("etc/group"), "propel:x:990:dev\n").unwrap();
+    let r = h.run(&["setup"]);
+    assert!(
+        r.out.contains("  ✓ propel group    already in place"),
+        "{}",
+        r.out
+    );
+    assert_eq!(h.run(&["-q", "setup"]).out, "");
+}
+
+#[test]
+fn setup_refusals() {
+    let mut h = Host::new(golden("azure-hyperv-nested.json"));
+    h.root = false;
+    let r = h.run(&["setup", "--ci"]);
+    assert_eq!(r.code, 8);
+    assert_eq!(
+        r.err,
+        "error[env_unsupported]: environment unsupported: propel setup installs into /var/lib/propel and /etc, so it needs root; sudo propel setup --ci\n"
+    );
+    assert!(h.run(&["setup"]).err.ends_with("; sudo propel setup\n"));
+
+    let mut h = Host::new(golden("azure-hyperv-nested.json"));
+    h.payload = stub_payload;
+    let r = h.run(&["setup", "--ci"]);
+    assert_eq!(r.code, 8);
+    assert_eq!(
+        r.err,
+        "error[env_unsupported]: environment unsupported: dev build without guest init; use `cargo xtask dist`\n"
+    );
+    assert_eq!(h.installs(), 0);
+    assert!(h.runner.take().is_empty());
+
+    let mut f = linux("aws-kvm-nested.json");
+    f.kvm = KvmFacts::missing();
+    let r = Host::new(HostSnapshot::Linux(Box::new(f.clone()))).run(&["setup"]);
+    assert!(
+        r.err
+            .contains("no /dev/kvm on this host; enable (nested) virtualization"),
+        "{}",
+        r.err
+    );
+    let mut arm = linux("lima-apple-vz.json");
+    arm.kvm = KvmFacts::missing();
+    let r = Host::new(HostSnapshot::Linux(Box::new(arm))).run(&["setup"]);
+    assert!(r.err.contains("gVisor backend"), "{}", r.err);
+
+    let r =
+        Host::new(golden("aws-kvm-nested.json")).run(&["setup", "--assets-lock", "/nonexistent/lock.toml"]);
+    assert_ne!(r.code, 0);
+    assert!(r.err.contains("/nonexistent/lock.toml"), "{}", r.err);
+}
+
+#[test]
+fn setup_with_a_custom_lock_and_the_real_provider() {
+    let h = Host::new(golden("aws-kvm-nested.json"));
+    let lock = h.dir.path().join("lock.toml");
+    std::fs::write(&lock, propel_core::assets::EMBEDDED_LOCK).unwrap();
+    let mut ctx = h.ctx();
+    ctx.provider = None;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let args = ["propel", "setup", "--assets-lock", lock.to_str().unwrap()];
+    let code = crate::run_with(args, || Ok(ctx), &mut out, &mut err);
+    let err = String::from_utf8(err).unwrap();
+    // The local-build provider ran and hit the (refused) network: download_failed, exit 10.
+    assert_eq!(code, 10, "{err}");
+    assert!(err.contains("github.com/firecracker-microvm"), "{err}");
+    assert!(err.contains("404"), "{err}");
+}
+
+#[test]
+fn setup_on_macs_checks_then_defers_to_m5() {
+    let r = Host::new(mac("Apple M4 Max", "26.1", Some("limactl version 2.1.0"))).run(&["setup"]);
+    assert_eq!(r.code, 8);
+    assert!(
+        r.out.starts_with("Propel setup — macOS\n\n  ✓ Apple silicon"),
+        "{}",
+        r.out
+    );
+    assert_eq!(
+        r.err,
+        "error[not_implemented]: this Mac meets the requirements; the macOS Lima bridge (propel-vm) is not implemented in this build (planned: M5)\n"
+    );
+    let r = Host::new(mac("Apple M2", "15.1", Some("limactl version 2.1.0"))).run(&["setup", "--json"]);
+    assert_eq!(r.out, "");
+    assert_eq!(err_body(&r).error.code, ErrorCode::EnvUnsupported);
+}
+
+// ---- serve's backing guard (spec §6.2, IT-12) ----
+
+#[test]
+fn serve_refuses_file_4k_where_it_stalls() {
+    for name in ["azure-hyperv-nested.json", "lima-apple-vz.json"] {
+        let r = Host::new(golden(name)).run(&["serve", "--memory-backing", "file-4k"]);
+        assert_eq!(r.code, 8, "{name}");
+        assert!(r.err.starts_with("error[env_unsupported]: "), "{}", r.err);
+        assert!(
+            r.err.contains("--memory-backing file-4k is refused on"),
+            "{}",
+            r.err
+        );
+        assert!(r.err.contains("use --memory-backing auto"), "{}", r.err);
+    }
+    let r = Host::new(golden("lima-apple-vz.json")).run(&["serve", "--memory-backing", "uffd"]);
+    assert_eq!(r.code, 8);
+    // Where it is safe, the guard passes and serve is simply not here yet.
+    for (name, b) in [
+        ("aws-kvm-nested.json", "file-4k"),
+        ("azure-hyperv-nested.json", "hugetlb"),
+        ("azure-hyperv-nested.json", "uffd"),
+        ("azure-hyperv-nested.json", "auto"),
+    ] {
+        let r = Host::new(golden(name)).run(&["serve", "--memory-backing", b]);
+        assert!(
+            r.err
+                .contains("propel serve is not implemented in this build (planned: M4)"),
+            "{name} {b}: {}",
+            r.err
+        );
+    }
+    let r = Host::new(mac("Apple M3", "15.0", None)).run(&["serve", "--memory-backing", "file-4k"]);
+    assert!(r.err.contains("(planned: M4)"), "{}", r.err);
+}
+
+// ---- ctx ----
+
+#[test]
+fn fake_probe_files_load_and_bad_ones_are_invalid_arguments() {
+    assert!(matches!(golden("lima-apple-vz.json"), HostSnapshot::Linux(_)));
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("mac.json");
+    std::fs::write(
+        &p,
+        r#"{"macos":{"chip":"Apple M3","macos_version":"15.0","limactl":null}}"#,
+    )
+    .unwrap();
+    assert!(matches!(load_fake_probe(&p).unwrap(), HostSnapshot::Macos(_)));
+    std::fs::write(&p, "{").unwrap();
+    let e = load_fake_probe(&p).unwrap_err();
+    assert_eq!(e.exit_code(), 2);
+    assert!(e.to_string().contains("PROPEL_FAKE_PROBE="), "{e}");
+    let e = load_fake_probe(&d.path().join("missing.json")).unwrap_err();
+    assert_eq!(e.exit_code(), 2);
+}
+
+#[test]
+fn propel_home_defaults() {
+    use crate::ctx::default_home;
+    assert_eq!(default_home(Some("/srv/p".into()), None), PathBuf::from("/srv/p"));
+    let d = default_home(Some("".into()), Some("/home/u".into()));
+    if cfg!(target_os = "macos") {
+        assert_eq!(d, PathBuf::from("/home/u/.propel"));
+        assert_eq!(default_home(None, None), PathBuf::from("~/.propel"));
+    } else {
+        assert_eq!(d, PathBuf::from("/var/lib/propel"));
+    }
+}
+
+#[test]
+fn ctx_debug_hides_the_boxes() {
+    let h = Host::new(golden("aws-kvm-nested.json"));
+    let s = format!("{:?}", h.ctx());
+    assert!(s.starts_with("Ctx { fake_probe: true, propel_home: "), "{s}");
+    assert!(s.ends_with(".. }"), "{s}");
+    assert_eq!(h.ctx().probe(true), golden("aws-kvm-nested.json"));
+}

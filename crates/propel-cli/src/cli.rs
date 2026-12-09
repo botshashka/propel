@@ -98,6 +98,8 @@ pub enum Cmd {
     Build(BuildArgs),
     /// Restore instance(s) from a snapshot.
     Spawn(SpawnArgs),
+    /// Kill an instance and restore a fresh one in the same slot and port.
+    Reset(ResetArgs),
     /// List instances.
     Ls(LsArgs),
     /// Run a console line (or, with --shell, a debug guest command).
@@ -128,6 +130,7 @@ impl Cmd {
             Cmd::Doctor => "doctor",
             Cmd::Build(_) => "build",
             Cmd::Spawn(_) => "spawn",
+            Cmd::Reset(_) => "reset",
             Cmd::Ls(_) => "ls",
             Cmd::Exec(_) => "exec",
             Cmd::Logs(_) => "logs",
@@ -146,7 +149,7 @@ impl Cmd {
             Cmd::Init(_) | Cmd::Version => "M0",
             Cmd::Setup(_) | Cmd::Doctor => "M1",
             Cmd::Build(_) | Cmd::Snapshots(_) => "M3a",
-            Cmd::Spawn(_) | Cmd::Kill(_) => "M3b",
+            Cmd::Spawn(_) | Cmd::Reset(_) | Cmd::Kill(_) => "M3b",
             Cmd::Ls(_) | Cmd::Exec(_) | Cmd::Logs(_) | Cmd::Ping(_) | Cmd::Serve(_) => "M4",
             Cmd::Vm(_) => "M5",
         }
@@ -218,8 +221,8 @@ pub enum WaitArg {
 
 #[derive(Debug, Args)]
 pub struct SpawnArgs {
-    /// Snapshot id, unique id prefix, or name.
-    pub snapshot: String,
+    /// Snapshot id, unique id prefix, or name (default: the snapshot of ./propel.toml).
+    pub snapshot: Option<String>,
     #[arg(long)]
     pub name: Option<String>,
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=64))]
@@ -237,6 +240,17 @@ pub struct SpawnArgs {
     /// Rebuild a stale snapshot from its recipe and spawn from the result.
     #[arg(long)]
     pub rebuild_stale: bool,
+    /// Kill a running instance with the same name first.
+    #[arg(long)]
+    pub replace: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ResetArgs {
+    /// Instance id/name (default: the only running instance).
+    pub instance: Option<String>,
+    #[arg(long, value_name = "DUR", default_value = "30s")]
+    pub timeout: HumanDuration,
 }
 
 #[derive(Debug, Args)]

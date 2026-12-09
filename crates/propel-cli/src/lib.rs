@@ -2,9 +2,12 @@
 //! drive it in-process; `main` only wires stdio and the exit code.
 
 pub mod cli;
+pub mod ctx;
+pub mod host;
 
 use clap::Parser;
 use cli::{BuildArgs, Cli, Cmd, InitArgs};
+pub use ctx::Ctx;
 use propel_core::recipe::{self, Plugin, Recipe};
 use propel_core::{PropelError, Result};
 use serde::Serialize;
@@ -17,10 +20,25 @@ use std::path::{Path, PathBuf};
 pub struct Out {
     pub json: bool,
     pub quiet: bool,
+    pub verbose: u8,
 }
 
-/// Runs `propel` with `args` (including argv[0]); returns the process exit code.
+/// Runs `propel` with `args` (including argv[0]) on the real machine; returns the exit code.
 pub fn run<I, T>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> u8
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    run_with(args, Ctx::from_env, out, err)
+}
+
+/// [`run`] against an injected machine (`ctx` is built only once the arguments parse).
+pub fn run_with<I, T>(
+    args: I,
+    ctx: impl FnOnce() -> Result<Ctx>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
@@ -33,8 +51,9 @@ where
     let o = Out {
         json: cli.global.json,
         quiet: cli.global.quiet,
+        verbose: cli.global.verbose,
     };
-    match dispatch(cli, o, out) {
+    match ctx().and_then(|ctx| dispatch(cli, &ctx, o, out, err)) {
         Ok(()) => 0,
         Err(e) => {
             report(&e, o, err);
@@ -63,6 +82,7 @@ fn clap_error(e: &clap::Error, json: bool, out: &mut dyn Write, err: &mut dyn Wr
                     Out {
                         json: true,
                         quiet: false,
+                        verbose: 0,
                     },
                     err,
                 );
@@ -94,21 +114,24 @@ pub fn report(e: &PropelError, o: Out, err: &mut dyn Write) {
     }
 }
 
-fn emit_json<T: Serialize>(out: &mut dyn Write, v: &T) -> Result<()> {
+pub(crate) fn emit_json<T: Serialize>(out: &mut dyn Write, v: &T) -> Result<()> {
     let s = serde_json::to_string(v).map_err(PropelError::internal)?;
     writeln!(out, "{s}").map_err(PropelError::internal)
 }
 
-fn dispatch(cli: Cli, o: Out, out: &mut dyn Write) -> Result<()> {
+fn dispatch(cli: Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
     match &cli.cmd {
         Cmd::Version => version(o, out),
         Cmd::Init(a) => init(a, o, out),
+        Cmd::Doctor => host::doctor(ctx, o, out),
+        Cmd::Setup(a) => host::setup(ctx, a, o, out, err),
         Cmd::Build(a) => {
             check_recipe(a)?;
             not_implemented(&cli.cmd)
         }
         Cmd::Serve(a) => {
             a.validate().map_err(PropelError::InvalidArgument)?;
+            host::check_serve_backing(ctx, a)?;
             not_implemented(&cli.cmd)
         }
         Cmd::Vm(_) if !cfg!(target_os = "macos") => Err(PropelError::EnvUnsupported {

@@ -1,0 +1,1 @@
+Bearer realm="https://public.ecr.aws/token/",service="public.ecr.aws",scope="aws"

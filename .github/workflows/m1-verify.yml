@@ -1,0 +1,194 @@
+# M1 exit criteria on real GitHub-hosted KVM runners (spec §8): `sudo propel setup --ci` from
+# scratch, an idempotent second run (≤ 2 s, zero downloads), a corrupted download failing sha
+# (exit 10), `doctor --json` classifying the runner against its DMI and closing [VERIFY M1]
+# (CPUID 0x40000004 EAX bit 2 vs dmesg), and an identical `assets_hash` on two runners.
+name: m1-verify
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "assets/**"
+      - "guest/**"
+      - "xtask/**"
+      - "Cargo.*"
+      - ".github/workflows/m1-verify.yml"
+
+concurrency:
+  group: m1-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ env.TARGET }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - run: cargo xtask dist --target "$TARGET"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: propel-m1
+          path: target/dist/${{ env.TARGET }}/propel
+
+  verify:
+    name: verify (runner ${{ matrix.copy }})
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: assets
+      - uses: actions/download-artifact@v5
+        with:
+          name: propel-m1
+      - name: runner
+        run: |
+          chmod +x propel
+          ./propel version
+          echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
+          for f in sys_vendor product_name; do echo "$f=$(sudo cat /sys/class/dmi/id/$f)"; done
+          ls -l /dev/kvm
+          test ! -e /var/lib/propel/runtime
+
+      - name: setup from scratch
+        run: |
+          t0=$(date +%s%N)
+          # shellcheck disable=SC2024 # the output files belong to the runner user, not root
+          sudo ./propel setup --ci --json > setup-1.json
+          echo "wall_ms=$(( ($(date +%s%N) - t0) / 1000000 ))" | tee setup-1.time
+          jq . setup-1.json
+          jq -e '.fresh == true and .downloads.downloads == 4 and .provider == "local-build"' setup-1.json
+          jq -e '.system.group == "created" and .system.udev_rule == "created" and .system.units == "created"' setup-1.json
+          getent group propel
+          test -f /etc/udev/rules.d/99-propel-kvm.rules
+          test -f /etc/systemd/system/propel.service && test -f /etc/systemd/system/propel.socket
+          ls -l /dev/kvm
+
+      - name: second run is idempotent (≤ 2 s, no downloads)
+        run: |
+          t0=$(date +%s%N)
+          # shellcheck disable=SC2024 # the output files belong to the runner user, not root
+          sudo ./propel setup --ci --json > setup-2.json
+          ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+          echo "wall_ms=$ms" | tee setup-2.time
+          jq -e '.fresh == false and .downloads.downloads == 0 and .downloads.bytes == 0' setup-2.json
+          jq -e --slurpfile a setup-1.json '.assets_hash == $a[0].assets_hash' setup-2.json
+          jq -e '.system | .group == "unchanged" and .udev_rule == "unchanged" and .units == "unchanged"' setup-2.json
+          test "$ms" -le 2000
+
+      - name: a corrupted download fails sha (exit 10)
+        run: |
+          # A wrong pin for the kernel: the hash changes, so setup re-fetches and must refuse it.
+          sed '/^\[kernel.x86_64\]/,/^sha256/ s/^sha256 = ".*"/sha256 = "0000000000000000000000000000000000000000000000000000000000000000"/' \
+            assets/assets.lock.toml > tampered.toml
+          if cmp -s assets/assets.lock.toml tampered.toml; then echo "the sed matched nothing"; exit 1; fi
+          set +e
+          # shellcheck disable=SC2024 # the output files belong to the runner user, not root
+          sudo ./propel setup --ci --json --assets-lock tampered.toml 2> tampered.err
+          code=$?
+          set -e
+          cat tampered.err
+          test "$code" -eq 10
+          jq -e '.error.code == "download_failed" and (.error.message | contains("sha256 mismatch"))' tampered.err
+          # The installed assets are untouched.
+          sudo ./propel setup --ci --json | jq -e '.fresh == false'
+
+      - name: doctor classifies the runner and closes [VERIFY M1]
+        run: |
+          ./propel doctor --json > doctor-user.json || true
+          # shellcheck disable=SC2024 # the output files belong to the runner user, not root
+          sudo ./propel doctor --json > doctor-root.json
+          sudo ./propel doctor -v
+          jq -e '.ok == true' doctor-user.json doctor-root.json
+          vendor=$(sudo cat /sys/class/dmi/id/sys_vendor)
+          case "$vendor" in
+            "Microsoft Corporation") want=hyperv-nested ;;
+            "Amazon EC2"|"Google"|"QEMU") want=kvm-nested ;;
+            *) want=unknown ;;
+          esac
+          env=$(jq -r .host.env doctor-root.json)
+          echo "DMI vendor: $vendor -> expected $want, doctor says $env"
+          test "$env" = "$want"
+          jq -e '.assets.state == "installed"' doctor-root.json
+          # Auto never picks 4 KiB file backing; hugetlb-2m unless the pool trial came up short.
+          jq -e '.memory_backing.mode == "hugetlb-2m" or .memory_backing.mode == "uffd-4k"' doctor-root.json
+          if [ "$env" = hyperv-nested ]; then
+            # [VERIFY M1]: the CPUID bit and the kernel's own log must agree.
+            bit=$(jq -r .host.hyperv_remote_tlb_flush doctor-root.json)
+            dmesg_says=$(jq -r .facts.dmesg_remote_tlb_flush doctor-root.json)
+            eax=$(jq -r '.facts.cpuid.hyperv_recommendations_eax' doctor-root.json)
+            printf 'CPUID 0x40000004 EAX=0x%x bit2=%s dmesg=%s\n' "$eax" "$bit" "$dmesg_says"
+            sudo dmesg | grep -i 'remote TLB flush' || true
+            test "$bit" = "$dmesg_says"
+            # IT-12 in miniature: 4 KiB file backing is refused here before anything starts.
+            set +e
+            # shellcheck disable=SC2024 # the output files belong to the runner user, not root
+          sudo ./propel serve --memory-backing file-4k 2> serve.err
+            code=$?
+            set -e
+            cat serve.err
+            test "$code" -eq 8
+            grep -F 'file-4k is refused on hyperv-nested' serve.err
+          fi
+
+      - name: summary
+        if: always()
+        run: |
+          {
+            echo "### runner ${{ matrix.copy }}"
+            echo '```'
+            jq -r '"env=\(.host.env) cpu=\(.host.cpu) tlb_flush_bit=\(.host.hyperv_remote_tlb_flush) eax=\(.facts.cpuid.hyperv_recommendations_eax) dmesg=\(.facts.dmesg_remote_tlb_flush) backing=\(.memory_backing.mode)"' doctor-root.json || true
+            jq -r '"assets_hash=\(.assets_hash) downloads=\(.downloads.downloads) bytes=\(.downloads.bytes) elapsed_ms=\(.elapsed_ms)"' setup-1.json || true
+            echo "setup-1 $(cat setup-1.time 2>/dev/null)  setup-2 $(cat setup-2.time 2>/dev/null)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m1-runner-${{ matrix.copy }}
+          path: |
+            setup-*.json
+            setup-*.time
+            doctor-*.json
+            *.err
+
+  compare:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: m1-runner-*
+      - name: identical assets_hash on both runners
+        run: |
+          a=$(jq -r .assets_hash m1-runner-1/setup-1.json)
+          b=$(jq -r .assets_hash m1-runner-2/setup-1.json)
+          echo "runner 1: $a"; echo "runner 2: $b"
+          test -n "$a" && test "$a" = "$b"
+          # And it is the hash doctor expects from this binary.
+          jq -e --arg h "$a" '.assets.expected == $h and .assets.installed == $h' m1-runner-*/doctor-root.json
+          echo "assets_hash on both runners: \`$a\`" >> "$GITHUB_STEP_SUMMARY"

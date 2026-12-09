@@ -6,20 +6,30 @@
 //! - [`chunks`]: the `propel.chunks/v1` memory-image codec.
 //! - [`error`]: [`PropelError`] with its HTTP status and CLI exit code.
 //! - [`embedded`]: build-time artefacts (guard agent jar, guest init, build id).
+//! - [`probe`]: host facts and environment classification, [`backing`]: the memory-backing
+//!   decision, [`doctor`]: both as `propel doctor` checks, [`macos`]: the macOS requirements.
+//! - [`assets`]: the pinned runtime assets, `assets_hash` and the asset providers;
+//!   [`setup`]: `propel setup`'s host integration (group, udev rule, systemd units).
 
+pub mod assets;
+pub mod backing;
 pub mod chunks;
 pub mod digest;
+pub mod doctor;
 pub mod duration;
 pub mod eligibility;
 pub mod embedded;
 pub mod error;
 pub mod jcs;
 pub mod lock;
+pub mod macos;
 pub mod manifest;
 pub mod open_enum;
+pub mod probe;
 pub mod recipe;
 pub mod resolved;
 pub mod scaffold;
+pub mod setup;
 
 pub use error::{PropelError, Result};
 

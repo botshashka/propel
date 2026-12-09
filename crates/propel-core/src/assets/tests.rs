@@ -1,0 +1,326 @@
+use super::*;
+
+fn payload() -> GuestPayload {
+    GuestPayload {
+        guest_init: b"init".to_vec(),
+        agent_jar: b"jar".to_vec(),
+    }
+}
+
+fn plan(arch: Arch) -> AssetPlan {
+    AssetPlan::new(&AssetLock::embedded(), arch, payload())
+}
+
+#[test]
+fn the_embedded_lock_pins_the_spec_assets() {
+    let l = AssetLock::embedded();
+    assert_eq!(
+        (l.schema, l.provider.as_str(), l.rootfs_build),
+        (1, "local-build", 1)
+    );
+    assert_eq!(l.firecracker.version, "1.18.0");
+    assert_eq!(l.kernel.version, "6.1.155");
+    assert_eq!(l.jdk.version, "25.0.5.1+2");
+    assert_eq!(l.base.image, "debian:trixie-slim");
+    // Spec §2.4 pins, verified against the live objects when the lock was written.
+    assert_eq!(
+        l.kernel.x86_64.sha256.to_string(),
+        "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2"
+    );
+    assert_eq!(
+        l.kernel.aarch64.sha256.to_string(),
+        "e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591"
+    );
+    assert_eq!(
+        l.base.index_digest.to_string(),
+        "sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
+    );
+    assert!(l.jdk.x86_64.sha256.to_string().starts_with("760f91b2"));
+    assert!(l.jdk.aarch64.sha256.to_string().starts_with("c37879e0"));
+    for arch in [Arch::X86_64, Arch::Aarch64] {
+        let a = arch_str(arch);
+        assert!(
+            l.firecracker
+                .get(arch)
+                .url
+                .ends_with(&format!("firecracker-v1.18.0-{a}.tgz"))
+        );
+        assert!(
+            l.firecracker
+                .get(arch)
+                .member
+                .ends_with(&format!("firecracker-v1.18.0-{a}"))
+        );
+        assert!(l.kernel.get(arch).url.contains(&format!("/{a}/vmlinux-6.1.155")));
+        assert_eq!(l.base.for_arch(arch).layers.len(), 1);
+    }
+    assert_eq!(l.base.sources.len(), 2);
+}
+
+#[test]
+fn the_jdk_matches_the_agent_build_pin() {
+    // One Temurin for the guard-agent build (`guest/agent/jdk.toml`) and the guest runtime.
+    let pin: toml::Value = toml::from_str(include_str!("../../../../guest/agent/jdk.toml")).unwrap();
+    let l = AssetLock::embedded();
+    assert_eq!(pin["version"].as_str(), Some(l.jdk.version.as_str()));
+    for (arch, key) in [(Arch::X86_64, "linux-x86_64"), (Arch::Aarch64, "linux-aarch64")] {
+        let p = &pin["platform"][key];
+        assert_eq!(p["url"].as_str(), Some(l.jdk.get(arch).url.as_str()));
+        assert_eq!(
+            p["sha256"].as_str().map(str::to_owned),
+            Some(l.jdk.get(arch).sha256.to_string())
+        );
+    }
+}
+
+#[test]
+fn lock_validation_errors_name_the_problem() {
+    let base = EMBEDDED_LOCK;
+    let cases = [
+        (
+            base.replace("schema = 1", "schema = 2"),
+            "schema must be 1, not 2",
+        ),
+        (
+            base.replace("provider = \"local-build\"", "provider = \"s3\""),
+            "provider must be",
+        ),
+        (
+            base.replace("https://s3.amazonaws.com", "http://s3.amazonaws.com"),
+            "is not an https:// URL",
+        ),
+        (
+            base.replace(
+                "registry = \"https://public.ecr.aws\"",
+                "registry = \"https://public.ecr.aws/\"",
+            ),
+            "no trailing slash",
+        ),
+        (
+            base.replace(
+                "vnd.oci.image.layer.v1.tar+gzip",
+                "vnd.oci.image.layer.v1.tar+zstd",
+            ),
+            "only gzip tar layers",
+        ),
+        (format!("{base}\nsurprise = true\n"), "unknown field"),
+        (
+            base.replace(
+                "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2",
+                "E20E",
+            ),
+            "invalid sha256",
+        ),
+    ];
+    for (text, want) in cases {
+        let e = AssetLock::parse(&text, "test.toml").unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains(want), "want {want:?} in {e}");
+        assert!(e.to_string().contains("test.toml: "), "{e}");
+    }
+    // Empty sources and empty layers.
+    let mut l: toml::Value = toml::from_str(base).unwrap();
+    l["base"]["sources"] = toml::Value::Array(vec![]);
+    let e = AssetLock::parse(&toml::to_string(&l).unwrap(), "x").unwrap_err();
+    assert!(e.to_string().contains("at least one registry"), "{e}");
+    let mut l: toml::Value = toml::from_str(base).unwrap();
+    l["base"]["aarch64"]["layers"] = toml::Value::Array(vec![]);
+    let e = AssetLock::parse(&toml::to_string(&l).unwrap(), "x").unwrap_err();
+    assert!(e.to_string().contains("base.aarch64 has no layers"), "{e}");
+
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("assets.lock.toml");
+    let e = AssetLock::from_file(&p).unwrap_err();
+    assert_eq!(e.exit_code(), 5);
+    std::fs::write(&p, base).unwrap();
+    assert_eq!(AssetLock::from_file(&p).unwrap(), AssetLock::embedded());
+}
+
+#[test]
+fn assets_hash_is_deterministic_and_ignores_urls_and_provider() {
+    let a = plan(Arch::X86_64).assets_hash();
+    assert_eq!(a, plan(Arch::X86_64).assets_hash());
+    // Reformatted, re-ordered, mirrored and switched to Option 1: same inputs, same hash.
+    let mut l: toml::Value = toml::from_str(EMBEDDED_LOCK).unwrap();
+    l["provider"] = "github-release".into();
+    l["kernel"]["x86_64"]["url"] = "https://mirror.example.com/vmlinux".into();
+    l["base"]["sources"].as_array_mut().unwrap().reverse();
+    let pretty = toml::to_string_pretty(&l).unwrap();
+    let other = AssetPlan::new(&AssetLock::parse(&pretty, "x").unwrap(), Arch::X86_64, payload());
+    assert_eq!(other.assets_hash(), a);
+    assert_ne!(plan(Arch::Aarch64).assets_hash(), a);
+}
+
+#[test]
+fn assets_hash_covers_every_input() {
+    let base = plan(Arch::X86_64);
+    let h = base.assets_hash();
+    let mut variants: Vec<AssetPlan> = Vec::new();
+    let mut p = base.clone();
+    p.payload.guest_init.push(0);
+    variants.push(p);
+    let mut p = base.clone();
+    p.payload.agent_jar.push(0);
+    variants.push(p);
+    let mut p = base.clone();
+    p.rootfs_build += 1;
+    variants.push(p);
+    let mut p = base.clone();
+    p.kernel.sha256 = crate::digest::Sha256Hex::of(b"k");
+    variants.push(p);
+    let mut p = base.clone();
+    p.firecracker.binary_sha256 = crate::digest::Sha256Hex::of(b"f");
+    variants.push(p);
+    let mut p = base.clone();
+    p.jdk.strip = "jdk".into();
+    variants.push(p);
+    let mut p = base.clone();
+    p.base.layers[0].digest = Digest::of(b"l");
+    variants.push(p);
+    let mut p = base.clone();
+    p.base.manifest_digest = Digest::of(b"m");
+    variants.push(p);
+    let mut p = base.clone();
+    p.jdk_version = "26".into();
+    variants.push(p);
+    for (i, v) in variants.iter().enumerate() {
+        assert_ne!(v.assets_hash(), h, "variant {i}");
+    }
+    let inputs = base.hash_inputs();
+    assert_eq!(inputs["schema"], "propel.assets/v1");
+    assert_eq!(
+        inputs["guest"]["files"].as_object().unwrap().len(),
+        rootfs::ROOTFS_FILES.len()
+    );
+    let text = inputs.to_string();
+    assert!(!text.contains("https://"), "no URLs in the hashed inputs: {text}");
+    assert!(!text.contains("local-build"), "no provider in the hashed inputs");
+}
+
+/// Pins the hash of a fixed payload: changing the lock, the rootfs files or the hash recipe must
+/// be a deliberate, visible change here (every installed rootfs is named by this hash).
+#[test]
+fn assets_hash_golden() {
+    let expected_inputs = serde_json::json!({
+        "schema": "propel.assets/v1",
+        "arch": "x86_64",
+        "rootfs_build": 1,
+        "firecracker": {
+            "version": "1.18.0",
+            "sha256": "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd",
+            "binary_sha256": "b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba"
+        },
+        "kernel": { "version": "6.1.155", "sha256": "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2" },
+        "jdk": { "version": "25.0.5.1+2", "sha256": "760f91b22c3efc9bd1b64ff950598231be82928cc807e30691a0e7a2995a62c0", "strip": "jdk-25.0.5.1+2" },
+        "base": {
+            "image": "debian:trixie-slim",
+            "index_digest": "sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
+            "manifest_digest": "sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d",
+            "layers": ["sha256:40748add9f4f6f944f334cbfc286590d6e93f60fb06f6ee7ffa1b894080ad861"]
+        },
+        "guest": {
+            "guest_init": crate::digest::Sha256Hex::of(b"init"),
+            "guard_agent": crate::digest::Sha256Hex::of(b"jar"),
+            "files": {
+                "etc/hosts": crate::digest::Sha256Hex::of(b"127.0.0.1 localhost\n127.0.1.1 propel-guest\n::1 localhost\n"),
+                "etc/hostname": crate::digest::Sha256Hex::of(b"propel-guest\n"),
+                "opt/propel/java.security.override": crate::digest::Sha256Hex::of(
+                    b"networkaddress.cache.ttl=0\nnetworkaddress.cache.negative.ttl=0\n"
+                ),
+            }
+        }
+    });
+    let p = plan(Arch::X86_64);
+    assert_eq!(p.hash_inputs(), expected_inputs);
+    assert_eq!(p.assets_hash(), crate::jcs::digest(&expected_inputs).unwrap());
+}
+
+#[test]
+fn store_layout() {
+    let s = AssetStore::new(Path::new("/var/lib/propel"));
+    let h = Digest::of(b"x");
+    assert_eq!(s.runtime, Path::new("/var/lib/propel/runtime"));
+    assert_eq!(
+        s.dl(&crate::digest::Sha256Hex(h.0)),
+        Path::new("/var/lib/propel/runtime/dl").join(hex::encode(h.0))
+    );
+    assert_eq!(
+        s.firecracker("1.18.0", Arch::X86_64),
+        Path::new("/var/lib/propel/runtime/firecracker/v1.18.0-x86_64/firecracker")
+    );
+    assert_eq!(
+        s.kernel("6.1.155", Arch::Aarch64),
+        Path::new("/var/lib/propel/runtime/kernel/vmlinux-6.1.155-aarch64")
+    );
+    assert_eq!(
+        s.rootfs(&h),
+        Path::new("/var/lib/propel/runtime/rootfs").join(format!("sha256-{}.ext4", hex::encode(h.0)))
+    );
+    assert_eq!(
+        s.installed_lock(),
+        Path::new("/var/lib/propel/runtime/assets.lock.json")
+    );
+    assert_eq!(s.build_dir(), Path::new("/var/lib/propel/runtime/.build"));
+}
+
+#[test]
+fn providers_and_payload() {
+    let t: std::sync::Arc<dyn download::Transport> = std::sync::Arc::new(download::UreqTransport::default());
+    assert_eq!(
+        provider_for("local-build", t.clone()).unwrap().id(),
+        "local-build"
+    );
+    assert_eq!(
+        provider_for("github-release", t.clone()).unwrap().id(),
+        "github-release"
+    );
+    assert_eq!(provider_for("ftp", t).unwrap_err().exit_code(), 2);
+    match GuestPayload::embedded() {
+        Ok(p) => assert!(!p.guest_init.is_empty()),
+        Err(e) => assert!(e.to_string().contains("dev build without guest init")),
+    }
+    assert_eq!(
+        plan(Arch::X86_64).summary(),
+        "Firecracker 1.18.0, kernel 6.1.155, Temurin 25.0.5.1+2, debian:trixie-slim"
+    );
+    NoProgress.step("ignored");
+}
+
+#[test]
+fn installed_record_round_trips_and_detects_drift() {
+    use installed::{InstalledAssets, InstalledFile};
+    let d = tempfile::tempdir().unwrap();
+    let store = AssetStore::new(d.path());
+    std::fs::create_dir_all(&store.runtime).unwrap();
+    let file = |name: &str| {
+        let p = store.runtime.join(name);
+        std::fs::write(&p, name).unwrap();
+        InstalledFile::record(&p).unwrap()
+    };
+    let p = plan(Arch::X86_64);
+    let rt = RuntimeAssets {
+        assets_hash: p.assets_hash(),
+        firecracker: file("fc"),
+        kernel: file("k"),
+        rootfs: file("r"),
+    };
+    let rec = InstalledAssets::new(&p, "local-build", &rt);
+    rec.write(&store).unwrap();
+    let back = InstalledAssets::read(&store).unwrap();
+    assert_eq!(back, rec);
+    assert_eq!(back.runtime(), rt);
+    assert_eq!(back.mismatch(&p), None);
+    let mut other = p.clone();
+    other.payload.guest_init = b"new init".to_vec();
+    assert!(
+        back.mismatch(&other)
+            .unwrap()
+            .contains("differ from this build's")
+    );
+    std::fs::write(store.runtime.join("k"), "changed size").unwrap();
+    assert!(back.mismatch(&p).unwrap().starts_with("kernel "));
+    let mut foreign = serde_json::to_value(&rec).unwrap();
+    foreign["schema"] = "propel.assets-installed/v9".into();
+    std::fs::write(store.installed_lock(), foreign.to_string()).unwrap();
+    assert!(InstalledAssets::read(&store).is_none());
+}

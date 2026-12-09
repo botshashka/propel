@@ -1,0 +1,389 @@
+use super::*;
+
+/// CPUID 0x40000004 EAX values read on real private-repo `ubuntu-latest` runners (runner-probe
+/// T1 run, `docs/m0-notes.md`): AMD EPYC 7763/9V74 and Intel Xeon 8370C on Azure.
+const AZURE_AMD_EAX: u32 = 0x0014_0c2c;
+const AZURE_INTEL_EAX: u32 = 0x001e_4e24;
+
+pub(crate) fn facts(arch: Arch) -> HostFacts {
+    HostFacts {
+        arch,
+        kernel_release: "7.0.0-1020-azure".into(),
+        kernel_version: "#20-Ubuntu SMP".into(),
+        cpu_model: Some("AMD EPYC 7763 64-Core Processor".into()),
+        is_root: true,
+        kvm: KvmFacts {
+            access: KvmAccess::Ok,
+            api_version: Some(12),
+            missing_extensions: vec![],
+        },
+        cpuid: None,
+        dmi: DmiFacts::default(),
+        detect_virt: None,
+        hugetlb: HugetlbFacts {
+            fs_listed: true,
+            sysfs_2m: true,
+            nr_hugepages: Some(0),
+            free_hugepages: Some(0),
+            trial: Some(HugepageTrial {
+                baseline: 0,
+                requested: 2112,
+                granted: 2112,
+                restored: true,
+            }),
+            trial_error: None,
+        },
+        uffd: UffdFacts::Ok { features: 0x1ff },
+        thp: Some("always [madvise] never".into()),
+        dmesg_remote_tlb_flush: None,
+    }
+}
+
+pub(crate) fn azure_amd() -> HostFacts {
+    HostFacts {
+        cpuid: Some(CpuidFacts {
+            hypervisor_bit: true,
+            signature: Some("Microsoft Hv".into()),
+            max_leaf: Some(0x4000_000c),
+            hyperv_recommendations_eax: Some(AZURE_AMD_EAX),
+        }),
+        dmi: DmiFacts {
+            sys_vendor: Some("Microsoft Corporation".into()),
+            product_name: Some("Virtual Machine".into()),
+        },
+        detect_virt: Some("microsoft".into()),
+        dmesg_remote_tlb_flush: Some(true),
+        ..facts(Arch::X86_64)
+    }
+}
+
+pub(crate) fn aws_intel() -> HostFacts {
+    HostFacts {
+        kernel_release: "7.0.0-1018-aws".into(),
+        cpu_model: Some("Intel(R) Xeon(R) 6975P-C".into()),
+        cpuid: Some(CpuidFacts {
+            hypervisor_bit: true,
+            signature: Some("KVMKVMKVM".into()),
+            max_leaf: Some(0x4000_0001),
+            hyperv_recommendations_eax: None,
+        }),
+        dmi: DmiFacts {
+            sys_vendor: Some("Amazon EC2".into()),
+            product_name: Some("m8i.xlarge".into()),
+        },
+        detect_virt: Some("amazon".into()),
+        ..facts(Arch::X86_64)
+    }
+}
+
+fn x86(sig: Option<&str>, hv_bit: bool, vendor: Option<&str>, eax: Option<u32>) -> HostFacts {
+    HostFacts {
+        cpuid: Some(CpuidFacts {
+            hypervisor_bit: hv_bit,
+            signature: sig.map(str::to_owned),
+            max_leaf: Some(0x4000_000c),
+            hyperv_recommendations_eax: eax,
+        }),
+        dmi: DmiFacts {
+            sys_vendor: vendor.map(str::to_owned),
+            product_name: None,
+        },
+        ..facts(Arch::X86_64)
+    }
+}
+
+pub(crate) fn arm(virt: Option<&str>, vendor: Option<&str>, product: Option<&str>) -> HostFacts {
+    HostFacts {
+        detect_virt: virt.map(str::to_owned),
+        dmi: DmiFacts {
+            sys_vendor: vendor.map(str::to_owned),
+            product_name: product.map(str::to_owned),
+        },
+        ..facts(Arch::Aarch64)
+    }
+}
+
+#[test]
+fn classifies_the_real_runner_shapes() {
+    let c = classify(&azure_amd());
+    assert_eq!(c.env, EnvClass::HypervNested);
+    assert!(c.corroborated);
+    assert_eq!(c.hyperv_remote_tlb_flush, Some(true));
+    assert_eq!(
+        c.evidence,
+        "CPUID hypervisor \"Microsoft Hv\", DMI \"Microsoft Corporation\""
+    );
+
+    let intel = x86(
+        Some("Microsoft Hv"),
+        true,
+        Some("Microsoft Corporation"),
+        Some(AZURE_INTEL_EAX),
+    );
+    assert_eq!(classify(&intel).hyperv_remote_tlb_flush, Some(true));
+
+    let c = classify(&aws_intel());
+    assert_eq!(c.env, EnvClass::KvmNested);
+    assert!(c.corroborated);
+    assert_eq!(c.hyperv_remote_tlb_flush, None);
+}
+
+type X86Case = (
+    Option<&'static str>,
+    bool,
+    Option<&'static str>,
+    Option<u32>,
+    EnvClass,
+    bool,
+    Option<bool>,
+);
+
+#[test]
+fn x86_classification_table() {
+    use EnvClass::*;
+    let cases: &[X86Case] = &[
+        // sig, hypervisor bit, DMI vendor, hv eax → env, corroborated, remote tlb flush
+        (None, false, Some("Dell Inc."), None, BareMetal, true, None),
+        (Some("Microsoft Hv"), false, None, None, BareMetal, true, None),
+        (
+            Some("Microsoft Hv"),
+            true,
+            Some("Microsoft Corporation"),
+            Some(0),
+            HypervNested,
+            true,
+            Some(false),
+        ),
+        (
+            Some("Microsoft Hv"),
+            true,
+            Some("Microsoft Corporation"),
+            None,
+            HypervNested,
+            true,
+            None,
+        ),
+        // KVM exposing Hyper-V enlightenments (QEMU hv_* flags): Hyper-V-shaped, flagged.
+        (
+            Some("Microsoft Hv"),
+            true,
+            Some("QEMU"),
+            Some(AZURE_AMD_EAX),
+            HypervNested,
+            false,
+            Some(true),
+        ),
+        (
+            Some("Microsoft Hv"),
+            true,
+            None,
+            Some(AZURE_AMD_EAX),
+            HypervNested,
+            true,
+            Some(true),
+        ),
+        (
+            Some("KVMKVMKVM"),
+            true,
+            Some("Google"),
+            None,
+            KvmNested,
+            true,
+            None,
+        ),
+        (Some("KVMKVMKVM"), true, Some("QEMU"), None, KvmNested, true, None),
+        (
+            Some("KVMKVMKVM"),
+            true,
+            Some("Microsoft Corporation"),
+            None,
+            KvmNested,
+            false,
+            None,
+        ),
+        (Some("KVMKVMKVM"), true, Some(""), None, KvmNested, true, None),
+        (
+            Some("VMwareVMware"),
+            true,
+            Some("VMware, Inc."),
+            None,
+            OtherNested,
+            true,
+            None,
+        ),
+        (Some("XenVMMXenVMM"), true, None, None, OtherNested, true, None),
+        (None, true, None, None, OtherNested, true, None),
+    ];
+    for (sig, bit, vendor, eax, env, corroborated, tlb) in cases {
+        let c = classify(&x86(*sig, *bit, *vendor, *eax));
+        assert_eq!(
+            (c.env, c.corroborated, c.hyperv_remote_tlb_flush),
+            (*env, *corroborated, *tlb),
+            "{sig:?} bit={bit} {vendor:?} {eax:?}"
+        );
+    }
+    // No CPUID facts at all reads as bare metal.
+    let none = HostFacts {
+        cpuid: None,
+        ..facts(Arch::X86_64)
+    };
+    assert_eq!(classify(&none).env, BareMetal);
+}
+
+#[test]
+fn arm_classification_table() {
+    use EnvClass::*;
+    type ArmCase = (
+        Option<&'static str>,
+        Option<&'static str>,
+        Option<&'static str>,
+        EnvClass,
+    );
+    let cases: &[ArmCase] = &[
+        (Some("apple"), None, None, AppleVzNested),
+        (Some("vm-other"), Some("Apple Inc."), None, AppleVzNested),
+        (Some("none"), Some("Ampere"), None, BareMetal),
+        (Some("none\n"), None, None, BareMetal),
+        // GHA ubuntu-24.04-arm: Azure Neoverse-N2, no /dev/kvm.
+        (Some("microsoft"), Some("Microsoft Corporation"), None, ArmNested),
+        (Some("kvm"), Some("Amazon EC2"), Some("c7g.large"), ArmNested),
+        (None, Some("Apple Inc."), None, AppleVzNested),
+        (None, Some("Amazon EC2"), Some("c7g.metal"), BareMetal),
+        (None, None, None, ArmNested),
+    ];
+    for (virt, vendor, product, env) in cases {
+        let c = classify(&arm(*virt, *vendor, *product));
+        assert_eq!(c.env, *env, "{virt:?} {vendor:?} {product:?}");
+        assert_eq!(c.hyperv_remote_tlb_flush, None);
+    }
+    assert_eq!(
+        classify(&arm(None, None, None)).evidence,
+        "systemd-detect-virt \"unavailable\", DMI \"unknown\""
+    );
+}
+
+#[test]
+fn env_class_names_are_the_wire_strings() {
+    use EnvClass::*;
+    for (e, s) in [
+        (BareMetal, "bare-metal"),
+        (HypervNested, "hyperv-nested"),
+        (KvmNested, "kvm-nested"),
+        (OtherNested, "other-nested"),
+        (AppleVzNested, "apple-vz-nested"),
+        (ArmNested, "arm-nested"),
+    ] {
+        assert_eq!(e.as_str(), s);
+        assert_eq!(e.to_string(), s);
+        assert_eq!(serde_json::to_value(e).unwrap(), serde_json::json!(s));
+        assert_eq!(
+            serde_json::from_value::<EnvClass>(serde_json::json!(s)).unwrap(),
+            e
+        );
+    }
+}
+
+#[test]
+fn cpuid_signatures_decode_from_registers() {
+    // EBX, ECX, EDX of leaf 0x40000000 as the hardware returns them.
+    assert_eq!(
+        cpuid_signature(0x7263_694d, 0x666f_736f, 0x7648_2074),
+        "Microsoft Hv"
+    );
+    assert_eq!(
+        cpuid_signature(0x4b4d_564b, 0x564b_4d56, 0x0000_004d),
+        "KVMKVMKVM"
+    );
+    assert_eq!(cpuid_signature(0, 0, 0), "");
+}
+
+#[test]
+fn sysfs_and_procfs_parsers() {
+    assert_eq!(sysfs_choice("always [madvise] never"), Some("madvise"));
+    assert_eq!(sysfs_choice("[always] madvise never\n"), Some("always"));
+    assert_eq!(sysfs_choice("always madvise never"), None);
+    assert_eq!(sysfs_choice("[unterminated"), None);
+
+    let meminfo = "MemTotal:        8122092 kB\nHugePages_Total:    3496\nHugePages_Free:     3496\nHugepagesize:       2048 kB\n";
+    assert_eq!(meminfo_value(meminfo, "HugePages_Total"), Some(3496));
+    assert_eq!(meminfo_value(meminfo, "MemTotal"), Some(8_122_092));
+    assert_eq!(meminfo_value(meminfo, "Nope"), None);
+    assert_eq!(meminfo_value("Broken: x\n", "Broken"), None);
+
+    let x86 = "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: AMD EPYC 7763 64-Core Processor\n";
+    assert_eq!(cpu_model(x86).as_deref(), Some("AMD EPYC 7763 64-Core Processor"));
+    let arm = "processor\t: 0\nBogoMIPS\t: 2000.00\nCPU implementer\t: 0x41\nCPU part\t: 0xd49\n";
+    assert_eq!(
+        cpu_model(arm).as_deref(),
+        Some("arm64 implementer 0x41 part 0xd49")
+    );
+    assert_eq!(cpu_model("model name\t: \n"), None);
+    assert_eq!(cpu_model(""), None);
+}
+
+#[test]
+fn kvm_usability() {
+    let ok = facts(Arch::X86_64).kvm;
+    assert!(kvm_usable(&ok));
+    assert!(!kvm_usable(&KvmFacts::missing()));
+    assert!(!kvm_usable(&KvmFacts {
+        api_version: Some(11),
+        ..ok.clone()
+    }));
+    assert!(!kvm_usable(&KvmFacts {
+        missing_extensions: vec!["KVM_CAP_IRQFD".into()],
+        ..ok.clone()
+    }));
+    assert!(!kvm_usable(&KvmFacts {
+        access: KvmAccess::PermissionDenied,
+        ..ok
+    }));
+}
+
+#[test]
+fn facts_round_trip_through_json() {
+    // The fake-probe hook (`PROPEL_FAKE_PROBE`) feeds HostFacts back in as JSON.
+    for f in [azure_amd(), aws_intel(), arm(Some("apple"), None, None)] {
+        let v = serde_json::to_value(&f).unwrap();
+        assert_eq!(serde_json::from_value::<HostFacts>(v).unwrap(), f);
+    }
+    let k = serde_json::to_value(KvmAccess::Error {
+        message: "EIO".into(),
+    })
+    .unwrap();
+    assert_eq!(k, serde_json::json!({"status": "error", "message": "EIO"}));
+    let u = serde_json::to_value(UffdFacts::Denied {
+        message: "EPERM".into(),
+    })
+    .unwrap();
+    assert_eq!(u, serde_json::json!({"status": "denied", "message": "EPERM"}));
+}
+
+/// The `PROPEL_FAKE_PROBE` files (spec §7.2 IT-12) the CLI tests and the M1 workflow feed to
+/// `propel`: these fixtures, serialised. `PROPEL_UPDATE_GOLDEN=1` rewrites them.
+#[test]
+fn fake_probe_files_match_the_fixtures() {
+    let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/fake-probe"));
+    let mut lima = arm(Some("apple"), Some("Apple Inc."), None);
+    lima.kernel_release = "6.8.0-60-generic".into();
+    lima.cpu_model = None;
+    lima.thp = Some("[always] madvise never".into());
+    let cases = [
+        ("azure-hyperv-nested.json", azure_amd()),
+        ("aws-kvm-nested.json", aws_intel()),
+        ("lima-apple-vz.json", lima),
+    ];
+    for (name, f) in cases {
+        let want = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&serde_json::json!({ "linux": f })).unwrap()
+        );
+        let path = dir.join(name);
+        if std::env::var_os("PROPEL_UPDATE_GOLDEN").is_some() {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(&path, &want).unwrap();
+        }
+        let got = std::fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(got, want, "{name} is stale: rerun with PROPEL_UPDATE_GOLDEN=1");
+    }
+}

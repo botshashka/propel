@@ -1,0 +1,78 @@
+# Pinned upstream runtime assets (spec §2.4), embedded into `propel` and installed by
+# `propel setup`. Every digest below was verified against the live upstream object when pinned
+# (2026-12-09). `assets_hash` covers every sha256 here plus the embedded guest artefacts, and never
+# the URLs or the provider, so mirrors and the GitHub-release provider leave it unchanged.
+schema = 1
+provider = "local-build"   # "github-release" switches to prebuilt rootfs images (Option 1)
+# Bump when the rootfs build steps change in a way the inputs don't capture.
+rootfs_build = 1
+
+[firecracker]
+version = "1.18.0"
+
+[firecracker.x86_64]
+# Release tarball; its sha256 equals the release's `.sha256.txt` and the GitHub asset digest.
+url = "https://github.com/firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-x86_64.tgz"
+sha256 = "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd"
+member = "release-v1.18.0-x86_64/firecracker-v1.18.0-x86_64"
+# The binary inside, as listed in the tarball's SHA256SUMS (the manifest fingerprint's vmm.sha256).
+binary_sha256 = "b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba"
+
+[firecracker.aarch64]
+url = "https://github.com/firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-aarch64.tgz"
+sha256 = "2a6130ff0338901ff9d7fbd73ce046c6b1c6123889dc84a34d678aa53bd0c0c2"
+member = "release-v1.18.0-aarch64/firecracker-v1.18.0-aarch64"
+binary_sha256 = "6f9e08df0a0072e3e7086c51ff434c034d705845e349175a01beb3f9cc025ce3"
+
+[kernel]
+version = "6.1.155"
+
+[kernel.x86_64]
+# Firecracker CI guest kernel: OVERLAY_FS, TMPFS, VIRTIO_VSOCKETS, VMGENID, ext4 [A][B].
+url = "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155"
+sha256 = "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2"
+
+[kernel.aarch64]
+url = "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/aarch64/vmlinux-6.1.155"
+sha256 = "e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591"
+
+[jdk]
+# Stock Temurin, the same build `cargo xtask agent` compiles the guard agent with.
+version = "25.0.5.1+2"
+
+[jdk.x86_64]
+url = "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz"
+sha256 = "760f91b22c3efc9bd1b64ff950598231be82928cc807e30691a0e7a2995a62c0"
+strip = "jdk-25.0.5.1+2"
+
+[jdk.aarch64]
+url = "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_aarch64_linux_hotspot_25.0.5.1_2.tar.gz"
+sha256 = "c37879e0d08eeb1baa69fcbb7758cd455b7b1c0ceab1e2a136ccb1713c530984"
+strip = "jdk-25.0.5.1+2"
+
+[base]
+# debian:trixie-slim (= trixie-20261123-slim), pulled by digest. Registries are tried in order;
+# content is verified by digest, so a mirror can't change what gets installed.
+image = "debian:trixie-slim"
+index_digest = "sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
+
+[[base.sources]]
+registry = "https://registry-1.docker.io"
+repository = "library/debian"
+
+[[base.sources]]
+# Amazon's mirror of the Docker official images: same digests, separate rate limits.
+registry = "https://public.ecr.aws"
+repository = "docker/library/debian"
+
+[base.x86_64]
+manifest_digest = "sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d"
+layers = [
+  { digest = "sha256:40748add9f4f6f944f334cbfc286590d6e93f60fb06f6ee7ffa1b894080ad861", size = 29842182, media_type = "application/vnd.oci.image.layer.v1.tar+gzip" },
+]
+
+[base.aarch64]
+manifest_digest = "sha256:65d15c0ac2dd6639a130a05ffaf36b9d60697ef8d07125d79aecaaa9871bc97b"
+layers = [
+  { digest = "sha256:48fb00926fe468d83ca04ee6775f36350d17e0f328dfcb03aadb5de0c52ae3f6", size = 30198034, media_type = "application/vnd.oci.image.layer.v1.tar+gzip" },
+]

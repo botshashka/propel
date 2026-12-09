@@ -1,0 +1,46 @@
+{
+  "linux": {
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) 6975P-C",
+    "cpuid": {
+      "hyperv_recommendations_eax": null,
+      "hypervisor_bit": true,
+      "max_leaf": 1073741825,
+      "signature": "KVMKVMKVM"
+    },
+    "detect_virt": "amazon",
+    "dmesg_remote_tlb_flush": null,
+    "dmi": {
+      "product_name": "m8i.xlarge",
+      "sys_vendor": "Amazon EC2"
+    },
+    "hugetlb": {
+      "free_hugepages": 0,
+      "fs_listed": true,
+      "nr_hugepages": 0,
+      "sysfs_2m": true,
+      "trial": {
+        "baseline": 0,
+        "granted": 2112,
+        "requested": 2112,
+        "restored": true
+      },
+      "trial_error": null
+    },
+    "is_root": true,
+    "kernel_release": "7.0.0-1018-aws",
+    "kernel_version": "#20-Ubuntu SMP",
+    "kvm": {
+      "access": {
+        "status": "ok"
+      },
+      "api_version": 12,
+      "missing_extensions": []
+    },
+    "thp": "always [madvise] never",
+    "uffd": {
+      "features": 511,
+      "status": "ok"
+    }
+  }
+}

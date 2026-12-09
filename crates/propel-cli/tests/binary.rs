@@ -67,3 +67,75 @@ fn usage_error_is_exit_2() {
         .assert()
         .code(2);
 }
+
+const FAKE_PROBE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../propel-core/tests/golden/fake-probe"
+);
+
+/// `PROPEL_FAKE_PROBE` (spec §7.2 IT-12) reaches the real binary: an Azure runner without assets.
+#[test]
+fn fake_probe_drives_doctor_and_the_file_4k_refusal() {
+    let home = tempfile::tempdir().unwrap();
+    let probe = format!("{FAKE_PROBE}/azure-hyperv-nested.json");
+    let out = Command::cargo_bin("propel")
+        .unwrap()
+        .env("PROPEL_FAKE_PROBE", &probe)
+        .env("PROPEL_HOME", home.path())
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["host"]["env"], "hyperv-nested");
+    // A dev build can't install assets (a warning); a `cargo xtask dist` build lacks them (a failure).
+    let want = if v["assets"]["state"] == "dev-build" { 0 } else { 8 };
+    assert_eq!(
+        v["assets"]["state"],
+        if want == 0 { "dev-build" } else { "missing" }
+    );
+    assert_eq!(out.status.code(), Some(want));
+
+    Command::cargo_bin("propel")
+        .unwrap()
+        .env("PROPEL_FAKE_PROBE", &probe)
+        .args(["serve", "--memory-backing", "file-4k"])
+        .assert()
+        .code(8)
+        .stderr(predicate::str::contains("file-4k is refused on hyperv-nested"));
+
+    Command::cargo_bin("propel")
+        .unwrap()
+        .env("PROPEL_FAKE_PROBE", home.path().join("absent.json"))
+        .arg("doctor")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("PROPEL_FAKE_PROBE="));
+}
+
+/// The real probe of whatever machine runs the tests: always a well-formed report.
+#[test]
+fn doctor_probes_the_real_host() {
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::cargo_bin("propel")
+        .unwrap()
+        .env_remove("PROPEL_FAKE_PROBE")
+        .env("PROPEL_HOME", home.path())
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    let code = out.status.code().unwrap();
+    assert!(
+        code == 0 || code == 8,
+        "exit {code}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["schema"], "propel.doctor/v1");
+    assert_eq!(v["ok"], code == 0);
+    let os = if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        "macos"
+    };
+    assert_eq!(v["host"]["os"], os);
+}

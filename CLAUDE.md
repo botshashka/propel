@@ -15,7 +15,7 @@ milestone plan; §8 lists what each milestone must prove.
 cargo test --workspace                                   # all unit + CLI tests
 cargo test -p propel-core recipe::                       # one module
 cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings   # CI gates
-PROPEL_UPDATE_GOLDEN=1 cargo test -p propel-core golden  # regenerate golden files (review the diff!)
+PROPEL_UPDATE_GOLDEN=1 cargo test -p propel-core          # regenerate golden files (review the diff!)
 cargo xtask agent [--check]                              # guard agent jar (pinned Temurin, reproducible)
 cargo xtask dist [--target TRIPLE]                       # static guest init embedded into propel
 ```
@@ -31,8 +31,17 @@ cargo xtask dist [--target TRIPLE]                       # static guest init emb
   (`propel.snapshot/v1`), `eligibility` (restore truth table), `chunks` (`propel.chunks/v1`),
   `error::PropelError`. `build.rs` verifies `guest/propel-guard-agent.jar` against
   `guest/agent/SHA256` and embeds it, plus `PROPEL_GUEST_INIT` (zero-byte stub when unset).
+  Host side: `probe` (pure `classify` over `HostFacts`; `probe/linux.rs` collects them: KVM
+  ioctls, CPUID incl. Hyper-V leaf 0x40000004, DMI, hugepage trial, userfaultfd), `backing`
+  (pure `decide`: auto → hugetlb-2m → uffd-4k → refuse; never a silent 4 KiB file backing),
+  `assets` (embedded `assets.lock.toml` → `AssetPlan` → `assets_hash`; `LocalBuildProvider`
+  downloads with retry + sha256, pulls the OCI base, builds the rootfs with `mke2fs -d`),
+  `setup` (group, udev rule, systemd units through a `Runner`), `doctor` (checks → report).
 - **`propel-cli`** — clap tree in `cli.rs`; `lib.rs::run` is the whole program with injected
-  stdout/stderr, so CLI tests run in-process.
+  stdout/stderr, so CLI tests run in-process. `ctx.rs::Ctx` injects the machine (probe,
+  `$PROPEL_HOME`, sysroot, runner, HTTP transport, payload, provider); `host.rs` renders
+  `doctor` / `setup`. `PROPEL_FAKE_PROBE=<json>` replaces the probe (golden files in
+  `propel-core/tests/golden/fake-probe/`, `PROPEL_UPDATE_GOLDEN=1` regenerates them).
 - **`propel-guest-init`** — guest PID 1, std + libc only (no async runtime).
 - **`xtask`** — `agent` (reproducible jar) and `dist` (guest init + propel).
 
@@ -47,6 +56,11 @@ cargo xtask dist [--target TRIPLE]                       # static guest init emb
 - **Identity hashes go through `jcs`**, which refuses integers beyond 2^53.
 - **A VM is never resumed in place:** pause → snapshot → kill. The string for Firecracker's
   in-place resume state must not appear in the codebase.
+- **Runtime inputs are pinned by sha256** in `assets/assets.lock.toml`, and a mismatch is
+  `download_failed` (exit 10) with the file discarded. Changing any pin, the guest payload or
+  `rootfs_build` changes `assets_hash`, which invalidates every snapshot built on the old one.
+- **`--memory-backing file-4k` is refused on `hyperv-nested` and `apple-vz-nested`**: 4 KiB
+  copy-on-write there turns into remote TLB flushes (10–44 s stalls) [CF].
 - **Every error is a `PropelError`** with a stable `ErrorCode`; the exit code and HTTP status
   come from the code, never ad hoc.
 

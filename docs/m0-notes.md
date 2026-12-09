@@ -138,5 +138,5 @@ Per T1 this is the "bottleneck" branch: **decide on licensing or going public be
 integration suite**, instead of paying for self-hosted runners. Larger hosted runners are another
 option, but nobody has measured them, so their nested-KVM support is unverified.
 
-**Outcome:** the repo went public (AGPL-3.0 engine, Apache-2.0 protocol and docs; see `README.md`),
-which puts CI back on the 4 vCPU / 16 GiB public `ubuntu-latest` shape.
+**Outcome:** go public under open-core licensing (AGPL-3.0 engine, Apache-2.0 protocol and docs;
+see `README.md`), which puts CI back on the 4 vCPU / 16 GiB public `ubuntu-latest` shape.

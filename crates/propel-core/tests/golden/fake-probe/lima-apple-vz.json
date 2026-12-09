@@ -1,0 +1,41 @@
+{
+  "linux": {
+    "arch": "aarch64",
+    "cpu_model": null,
+    "cpuid": null,
+    "detect_virt": "apple",
+    "dmesg_remote_tlb_flush": null,
+    "dmi": {
+      "product_name": null,
+      "sys_vendor": "Apple Inc."
+    },
+    "hugetlb": {
+      "free_hugepages": 0,
+      "fs_listed": true,
+      "nr_hugepages": 0,
+      "sysfs_2m": true,
+      "trial": {
+        "baseline": 0,
+        "granted": 2112,
+        "requested": 2112,
+        "restored": true
+      },
+      "trial_error": null
+    },
+    "is_root": true,
+    "kernel_release": "6.8.0-60-generic",
+    "kernel_version": "#20-Ubuntu SMP",
+    "kvm": {
+      "access": {
+        "status": "ok"
+      },
+      "api_version": 12,
+      "missing_extensions": []
+    },
+    "thp": "[always] madvise never",
+    "uffd": {
+      "features": 511,
+      "status": "ok"
+    }
+  }
+}

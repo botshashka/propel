@@ -30,6 +30,12 @@ sha2 = "0.11"
 thiserror = "2"
 toml = "1.2"
 zstd = "0.14"
+flate2 = "1.1"
+tar = "0.4.46"
+# rustls on ring: pure Rust + a little C/asm that `cargo zigbuild` cross-compiles (aws-lc-rs would
+# need cmake for every musl target).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 # dev
 assert_cmd = "2"
 predicates = "3"

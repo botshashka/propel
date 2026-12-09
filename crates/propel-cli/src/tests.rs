@@ -87,6 +87,7 @@ fn help_and_clap_version_exit_zero_and_list_every_command() {
         "doctor",
         "build",
         "spawn",
+        "reset",
         "ls",
         "exec",
         "logs",
@@ -158,8 +159,10 @@ fn usage_errors_exit_2_and_render_json_bodies() {
 #[test]
 fn unimplemented_commands_exit_8_naming_their_milestone() {
     let cases: &[(&[&str], &str)] = &[
-        (&["setup", "--ci"], "M1"),
-        (&["doctor"], "M1"),
+        (&["spawn"], "M3b"),
+        (&["spawn", "lp-demo", "--replace"], "M3b"),
+        (&["reset"], "M3b"),
+        (&["reset", "ins_1", "--timeout", "10s"], "M3b"),
         (
             &[
                 "spawn",
@@ -226,8 +229,6 @@ fn unimplemented_commands_exit_8_naming_their_milestone() {
                 "--session",
                 "--idle-exit",
                 "10m",
-                "--memory-backing",
-                "file-4k",
                 "--hugepages",
                 "static",
                 "--max-instances",
@@ -240,8 +241,8 @@ fn unimplemented_commands_exit_8_naming_their_milestone() {
             "M4",
         ),
         (&["serve", "--http", "0.0.0.0:7171", "--http-allow-remote"], "M4"),
-        (&["--host", "http://127.0.0.1:7171", "-vv", "doctor"], "M1"),
-        (&["--host", "unix:/tmp/p.sock", "--quiet", "doctor"], "M1"),
+        (&["--host", "http://127.0.0.1:7171", "-vv", "ls"], "M4"),
+        (&["--host", "unix:/tmp/p.sock", "--quiet", "ls"], "M4"),
     ];
     for (args, milestone) in cases {
         let r = propel(args);
@@ -576,6 +577,7 @@ fn report_renders_both_formats() {
         Out {
             json: false,
             quiet: false,
+            verbose: 0,
         },
         &mut buf,
     );
@@ -589,6 +591,7 @@ fn report_renders_both_formats() {
         Out {
             json: true,
             quiet: false,
+            verbose: 0,
         },
         &mut buf,
     );
@@ -608,6 +611,7 @@ fn command_metadata_is_total() {
         &["doctor"],
         &["build"],
         &["spawn", "s"],
+        &["reset"],
         &["ls"],
         &["exec", "i", "l"],
         &["logs", "i"],

@@ -1,0 +1,447 @@
+use super::*;
+use crate::probe::tests::{arm, aws_intel, azure_amd};
+use crate::probe::{HugepageTrial, KvmFacts};
+
+fn installed() -> AssetsStatus {
+    AssetsStatus {
+        state: AssetsState::Installed,
+        provider: "local-build".into(),
+        expected: Some(Digest::of(b"a")),
+        installed: Some(Digest::of(b"a")),
+        summary: "installed: Firecracker 1.18.0".into(),
+        detail: Some("assets_hash sha256:…".into()),
+    }
+}
+
+fn status_of(r: &DoctorReport, id: &str) -> Status {
+    r.checks
+        .iter()
+        .find(|c| c.id == id)
+        .unwrap_or_else(|| panic!("no {id} in {:?}", r.checks))
+        .status
+}
+
+fn get<'a>(r: &'a DoctorReport, id: &str) -> &'a Check {
+    r.checks.iter().find(|c| c.id == id).unwrap()
+}
+
+#[test]
+fn azure_runner_as_root_is_ready_on_hugetlb() {
+    let r = linux_report(&azure_amd(), installed());
+    assert!(r.ok, "{:#?}", r.checks);
+    assert!(r.failure().is_none());
+    assert_eq!(r.schema, "propel.doctor/v1");
+    assert_eq!(r.host.env, Some(EnvClass::HypervNested));
+    assert_eq!(r.host.hyperv_remote_tlb_flush, Some(true));
+    assert_eq!(
+        r.memory_backing.as_ref().unwrap().mode,
+        backing::MemoryBacking::Hugetlb2m
+    );
+    let ids: Vec<&str> = r.checks.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "kvm",
+            "environment",
+            "hyperv_tlb_flush",
+            "hugepages",
+            "userfaultfd",
+            "memory_backing",
+            "assets"
+        ]
+    );
+    let tlb = get(&r, "hyperv_tlb_flush");
+    assert!(tlb.summary.contains("2 MiB hugepages are required"));
+    assert_eq!(
+        tlb.detail.as_deref(),
+        Some(
+            "CPUID 0x40000004 EAX=0x140c2c, bit 2 (remote TLB flush recommended) = 1; dmesg confirms \"Using hypercall for remote TLB flush\""
+        )
+    );
+    assert_eq!(
+        get(&r, "hugepages").summary,
+        "the pool can grow to 2112 pages (4.1 GiB); restored to 0"
+    );
+}
+
+#[test]
+fn unprivileged_runs_skip_what_needs_root_without_failing() {
+    let mut f = aws_intel();
+    f.is_root = false;
+    f.kvm = KvmFacts {
+        access: KvmAccess::PermissionDenied,
+        api_version: None,
+        missing_extensions: vec![],
+    };
+    f.hugetlb.trial = None;
+    f.uffd = UffdFacts::Denied {
+        message: "EPERM".into(),
+    };
+    let r = linux_report(&f, installed());
+    assert!(r.ok, "{:#?}", r.checks);
+    assert_eq!(status_of(&r, "kvm"), Status::Warn);
+    assert_eq!(get(&r, "kvm").fix.as_deref(), Some("sudo propel doctor"));
+    assert_eq!(status_of(&r, "hugepages"), Status::Skip);
+    assert_eq!(status_of(&r, "userfaultfd"), Status::Skip);
+    assert!(
+        !r.checks.iter().any(|c| c.id == "hyperv_tlb_flush"),
+        "KVM host: no Hyper-V row"
+    );
+    assert!(
+        get(&r, "memory_backing")
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("not measured")
+    );
+}
+
+#[test]
+fn missing_assets_fail_with_the_setup_fix() {
+    let mut a = installed();
+    a.state = AssetsState::Missing;
+    let r = linux_report(&azure_amd(), a);
+    assert!(!r.ok);
+    let e = r.failure().unwrap();
+    assert_eq!(e.exit_code(), 8);
+    assert_eq!(
+        e.to_string(),
+        "environment unsupported: Runtime assets: not installed; sudo propel setup"
+    );
+    let mut a = installed();
+    a.state = AssetsState::Outdated;
+    assert_eq!(
+        get(&linux_report(&azure_amd(), a), "assets").fix.as_deref(),
+        Some("sudo propel setup")
+    );
+    let mut a = installed();
+    a.state = AssetsState::DevBuild;
+    a.detail = None;
+    let r = linux_report(&azure_amd(), a);
+    assert!(r.ok);
+    assert_eq!(get(&r, "assets").fix.as_deref(), Some("cargo xtask dist"));
+}
+
+#[test]
+fn kvm_failure_modes() {
+    let cases: Vec<(KvmFacts, bool, Arch, &str)> = vec![
+        (KvmFacts::missing(), true, Arch::Aarch64, "gVisor backend"),
+        (KvmFacts::missing(), true, Arch::X86_64, "nested virtualization"),
+        (
+            KvmFacts {
+                access: KvmAccess::PermissionDenied,
+                api_version: None,
+                missing_extensions: vec![],
+            },
+            true,
+            Arch::X86_64,
+            "SELinux",
+        ),
+    ];
+    for (kvm, root, arch, fix) in cases {
+        let f = HostFacts {
+            kvm,
+            is_root: root,
+            ..if arch == Arch::X86_64 {
+                azure_amd()
+            } else {
+                arm(Some("microsoft"), None, None)
+            }
+        };
+        let r = linux_report(&f, installed());
+        let c = get(&r, "kvm");
+        assert_eq!(c.status, Status::Fail);
+        assert!(c.fix.as_deref().unwrap().contains(fix), "{c:?}");
+    }
+    let bare = HostFacts {
+        kvm: KvmFacts::missing(),
+        cpuid: None,
+        ..azure_amd()
+    };
+    assert!(
+        get(&linux_report(&bare, installed()), "kvm")
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("VT-x")
+    );
+    for (kvm, want) in [
+        (
+            KvmFacts {
+                access: KvmAccess::Error {
+                    message: "EIO".into(),
+                },
+                api_version: None,
+                missing_extensions: vec![],
+            },
+            "opening /dev/kvm failed: EIO",
+        ),
+        (
+            KvmFacts {
+                access: KvmAccess::Ok,
+                api_version: Some(11),
+                missing_extensions: vec![],
+            },
+            "KVM API version Some(11), need 12",
+        ),
+        (
+            KvmFacts {
+                access: KvmAccess::Ok,
+                api_version: Some(12),
+                missing_extensions: vec!["KVM_CAP_IRQFD".into()],
+            },
+            "KVM lacks what Firecracker needs: KVM_CAP_IRQFD",
+        ),
+    ] {
+        let r = linux_report(&HostFacts { kvm, ..azure_amd() }, installed());
+        assert_eq!(get(&r, "kvm").summary, want);
+        assert!(!r.ok);
+    }
+}
+
+#[test]
+fn lima_without_hugetlb_or_thp_fails_the_backing() {
+    let mut f = arm(Some("apple"), Some("Apple Inc."), None);
+    f.hugetlb.fs_listed = false;
+    f.thp = Some("always [madvise] never".into());
+    let r = linux_report(&f, installed());
+    assert!(!r.ok);
+    assert_eq!(status_of(&r, "hugepages"), Status::Fail);
+    assert_eq!(status_of(&r, "thp"), Status::Fail);
+    assert!(
+        get(&r, "thp")
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("transparent_hugepage")
+    );
+    assert_eq!(status_of(&r, "memory_backing"), Status::Fail);
+    assert!(r.memory_backing.is_none());
+    assert!(get(&r, "memory_backing").fix.is_some());
+
+    let mut ok = arm(Some("apple"), None, None);
+    ok.thp = Some("[always] madvise never".into());
+    let r = linux_report(&ok, installed());
+    assert!(r.ok, "{:#?}", r.checks);
+    assert_eq!(get(&r, "thp").summary, "always");
+    let other_arm = arm(Some("microsoft"), None, None);
+    assert_eq!(
+        get(&linux_report(&other_arm, installed()), "thp").summary,
+        "madvise"
+    );
+}
+
+#[test]
+fn hugepage_states() {
+    let with = |trial: Option<HugepageTrial>, err: Option<&str>| {
+        let mut f = azure_amd();
+        f.hugetlb.trial = trial;
+        f.hugetlb.trial_error = err.map(str::to_owned);
+        get(&linux_report(&f, installed()), "hugepages").clone()
+    };
+    let short = with(
+        Some(HugepageTrial {
+            baseline: 0,
+            requested: 2112,
+            granted: 900,
+            restored: true,
+        }),
+        None,
+    );
+    assert_eq!(short.status, Status::Warn);
+    assert!(short.summary.contains("only 900 of 2112"), "{}", short.summary);
+    let stuck = with(
+        Some(HugepageTrial {
+            baseline: 16,
+            requested: 2128,
+            granted: 2128,
+            restored: false,
+        }),
+        None,
+    );
+    assert_eq!(
+        stuck.fix.as_deref(),
+        Some("echo 16 | sudo tee /proc/sys/vm/nr_hugepages")
+    );
+    let err = with(None, Some("write: EBUSY"));
+    assert_eq!(err.status, Status::Warn);
+    assert!(err.summary.contains("EBUSY"));
+    // No hugetlbfs on x86: a warning (UFFD covers it), and the backing falls back.
+    let mut f = azure_amd();
+    f.hugetlb.sysfs_2m = false;
+    let r = linux_report(&f, installed());
+    assert_eq!(status_of(&r, "hugepages"), Status::Warn);
+    assert_eq!(r.memory_backing.unwrap().mode, backing::MemoryBacking::Uffd4k);
+}
+
+#[test]
+fn hyperv_rows_and_uffd_rows() {
+    let mut f = azure_amd();
+    f.cpuid.as_mut().unwrap().hyperv_recommendations_eax = Some(0);
+    f.dmesg_remote_tlb_flush = Some(false);
+    let r = linux_report(&f, installed());
+    assert_eq!(
+        get(&r, "hyperv_tlb_flush").summary,
+        "Hyper-V doesn't recommend remote TLB flush hypercalls"
+    );
+    assert!(
+        get(&r, "hyperv_tlb_flush")
+            .detail
+            .as_deref()
+            .unwrap()
+            .ends_with("dmesg doesn't mention it")
+    );
+    f.cpuid.as_mut().unwrap().hyperv_recommendations_eax = None;
+    f.dmesg_remote_tlb_flush = None;
+    let r = linux_report(&f, installed());
+    assert_eq!(
+        get(&r, "hyperv_tlb_flush").summary,
+        "Hyper-V recommendation leaf not readable"
+    );
+
+    let mut f = azure_amd();
+    f.uffd = UffdFacts::Unavailable {
+        message: "ENOSYS".into(),
+    };
+    let r = linux_report(&f, installed());
+    assert_eq!(status_of(&r, "userfaultfd"), Status::Warn);
+    assert_eq!(get(&r, "userfaultfd").detail.as_deref(), Some("ENOSYS"));
+    assert!(
+        get(&linux_report(&azure_amd(), installed()), "userfaultfd")
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("0x1ff")
+    );
+
+    // DMI contradicting CPUID is a warning on the environment row.
+    let mut f = azure_amd();
+    f.dmi.sys_vendor = Some("QEMU".into());
+    let r = linux_report(&f, installed());
+    assert_eq!(status_of(&r, "environment"), Status::Warn);
+    assert!(get(&r, "environment").summary.contains("doesn't confirm"));
+}
+
+#[test]
+fn report_json_shape() {
+    let v = serde_json::to_value(linux_report(&azure_amd(), installed())).unwrap();
+    let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "assets",
+            "checks",
+            "facts",
+            "host",
+            "macos",
+            "memory_backing",
+            "ok",
+            "schema",
+            "version"
+        ]
+    );
+    assert_eq!(v["host"]["env"], "hyperv-nested");
+    assert_eq!(v["memory_backing"]["mode"], "hugetlb-2m");
+    assert_eq!(
+        v["checks"][0],
+        serde_json::json!({"id": "kvm", "title": "KVM", "status": "pass", "summary": "/dev/kvm is usable (API 12)"})
+    );
+    assert_eq!(v["facts"]["cpuid"]["signature"], "Microsoft Hv");
+    let back: DoctorReport = serde_json::from_value(v).unwrap();
+    assert!(back.ok);
+}
+
+fn mac(chip: Option<&str>, os: Option<&str>, lima: Option<&str>) -> DoctorReport {
+    macos_report(&MacFacts {
+        chip: chip.map(str::to_owned),
+        macos_version: os.map(str::to_owned),
+        limactl: lima.map(str::to_owned),
+    })
+}
+
+#[test]
+fn macos_requirements() {
+    let r = mac(
+        Some("Apple M3 Pro"),
+        Some("15.3.1"),
+        Some("limactl version 2.3.1"),
+    );
+    assert!(r.ok);
+    assert_eq!(r.host.os, "macos");
+    assert_eq!(status_of(&r, "bridge"), Status::Skip);
+
+    let r = mac(Some("Apple M2 Max"), Some("15.0"), Some("limactl version 2.0.0"));
+    assert!(!r.ok);
+    let e = r.failure().unwrap();
+    assert!(e.to_string().contains("needs an Apple M3 or later"), "{e}");
+    assert!(
+        e.details().unwrap()["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("gVisor backend arrives in v0.2")
+    );
+
+    let r = mac(
+        Some("Intel(R) Core(TM) i9"),
+        Some("15.0"),
+        Some("limactl version 2.0.0"),
+    );
+    assert!(get(&r, "apple_silicon").summary.contains("needs Apple silicon"));
+    let r = mac(None, Some("14.7"), Some("limactl version 2.0.0"));
+    assert_eq!(status_of(&r, "macos"), Status::Fail);
+    assert!(get(&r, "apple_silicon").summary.starts_with("unknown CPU"));
+    let r = mac(Some("Apple M4"), None, None);
+    assert!(get(&r, "macos").summary.starts_with("unknown version"));
+    assert_eq!(get(&r, "lima").fix.as_deref(), Some("brew install lima"));
+    let r = mac(Some("Apple M4"), Some("26.1"), Some("limactl version 1.2.1"));
+    assert_eq!(get(&r, "lima").fix.as_deref(), Some("brew upgrade lima"));
+}
+
+#[test]
+fn assets_status_evaluation() {
+    use crate::assets::installed::{InstalledAssets, InstalledFile};
+    use crate::assets::{AssetPlan, RuntimeAssets};
+    let d = tempfile::tempdir().unwrap();
+    let store = AssetStore::new(d.path());
+    let lock = AssetLock::embedded();
+    let payload = || {
+        Ok(GuestPayload {
+            guest_init: b"init".to_vec(),
+            agent_jar: b"jar".to_vec(),
+        })
+    };
+    let s = AssetsStatus::evaluate(&store, &lock, Arch::X86_64, payload());
+    assert_eq!((s.state, s.installed), (AssetsState::Missing, None));
+    let dev = AssetsStatus::evaluate(
+        &store,
+        &lock,
+        Arch::X86_64,
+        Err(PropelError::Internal("stub".into())),
+    );
+    assert_eq!((dev.state, dev.expected), (AssetsState::DevBuild, None));
+
+    std::fs::create_dir_all(&store.runtime).unwrap();
+    let f = |n: &str| {
+        let p = store.runtime.join(n);
+        std::fs::write(&p, n).unwrap();
+        InstalledFile::record(&p).unwrap()
+    };
+    let plan = AssetPlan::new(&lock, Arch::X86_64, payload().unwrap());
+    let rt = RuntimeAssets {
+        assets_hash: plan.assets_hash(),
+        firecracker: f("fc"),
+        kernel: f("k"),
+        rootfs: f("r"),
+    };
+    InstalledAssets::new(&plan, "local-build", &rt)
+        .write(&store)
+        .unwrap();
+    let s = AssetsStatus::evaluate(&store, &lock, Arch::X86_64, payload());
+    assert_eq!(s.state, AssetsState::Installed);
+    assert_eq!(s.expected, s.installed);
+    assert!(s.summary.starts_with("installed: Firecracker 1.18.0"));
+    let s = AssetsStatus::evaluate(&store, &lock, Arch::Aarch64, payload());
+    assert_eq!(s.state, AssetsState::Outdated);
+    assert!(s.detail.unwrap().contains("differ"));
+}
