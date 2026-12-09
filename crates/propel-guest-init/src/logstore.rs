@@ -6,38 +6,53 @@
 //! exactly there. A line longer than [`MAX_LINE`] is split. At `rotate_at` bytes the file is
 //! renamed to `paper.out.1` (replacing the previous one) and a new one starts at the same
 //! offset, so offsets never go backwards and at most two segments exist.
+//!
+//! Lines are written with `pwrite` at the segment's committed length, so a short write (a full
+//! `/run`) is cut off again and never shifts an offset. Readers copy out a descriptor under the
+//! lock and read outside it: committed bytes never change, so a slow reader never stalls the
+//! JVM's output pump.
 
-use propel_proto::control::LogLine;
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use propel_proto::control::{LOGS_MAX_BYTES, LogLine, REPLY_BUDGET, encoded_len};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// Spec §4.2: rotate at 64 MiB.
 pub const ROTATE_AT: u64 = 64 << 20;
+/// Rotation of the in-memory store init falls back to when `/run` is unusable.
+pub const MEMORY_ROTATE_AT: u64 = 1 << 20;
 /// A line is split once it reaches this many bytes without a newline.
 pub const MAX_LINE: usize = 64 << 10;
-/// `logs.max_bytes` is clamped into this range: one maximal line always fits, and a reply stays
-/// well under the control frame limit even when every byte needs JSON escaping.
+/// `logs.max_bytes` is clamped into this range (raw bytes): one maximal line always fits.
+/// A page is also cut once its lines would encode past [`REPLY_BUDGET`].
 pub const MIN_READ: u64 = MAX_LINE as u64 + 1;
-pub const MAX_READ: u64 = 128 << 10;
+pub const MAX_READ: u64 = LOGS_MAX_BYTES;
+
+#[derive(Debug)]
+enum Backing {
+    File(Arc<File>),
+    Memory(Vec<u8>),
+}
 
 #[derive(Debug)]
 struct Segment {
-    path: PathBuf,
     base: u64,
     len: u64,
+    backing: Backing,
 }
 
 #[derive(Debug)]
 struct Inner {
-    path: PathBuf,
+    /// `None` for the in-memory store.
+    path: Option<PathBuf>,
     rotate_at: u64,
     cur: Segment,
-    file: File,
     prev: Option<Segment>,
     partial: Vec<u8>,
+    scratch: Vec<u8>,
     closed: bool,
 }
 
@@ -53,35 +68,78 @@ fn rotated(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+fn open_log(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+}
+
+/// What a read copies out under the lock.
+enum Source {
+    File(Arc<File>, u64),
+    Bytes(Vec<u8>),
+}
+
 impl Inner {
     fn end(&self) -> u64 {
         self.cur.base + self.cur.len
     }
 
-    fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
-        if self.cur.len >= self.rotate_at {
-            let old = rotated(&self.path);
-            std::fs::rename(&self.path, &old)?;
-            self.file = File::create(&self.path)?;
-            let base = self.end();
-            self.prev = Some(Segment {
-                path: old,
-                base: self.cur.base,
-                len: self.cur.len,
-            });
-            self.cur = Segment {
-                path: self.path.clone(),
+    fn rotate(&mut self) -> io::Result<()> {
+        let backing = match &self.path {
+            None => Backing::Memory(Vec::new()),
+            Some(path) => {
+                let old = rotated(path);
+                std::fs::rename(path, &old)?;
+                match open_log(path) {
+                    Ok(f) => Backing::File(Arc::new(f)),
+                    Err(e) => {
+                        // Keep writing the current segment under its own name.
+                        let _ = std::fs::rename(&old, path);
+                        return Err(e);
+                    }
+                }
+            }
+        };
+        let base = self.end();
+        self.prev = Some(std::mem::replace(
+            &mut self.cur,
+            Segment {
                 base,
                 len: 0,
-            };
-        }
-        // One write per line: a reader never sees half of one.
-        let mut buf = Vec::with_capacity(line.len() + 1);
-        buf.extend_from_slice(line);
-        buf.push(b'\n');
-        self.file.write_all(&buf)?;
-        self.cur.len += buf.len() as u64;
+                backing,
+            },
+        ));
         Ok(())
+    }
+
+    /// Writes the held partial line plus `tail` as one line. A failed rotation is reported, but
+    /// the line still lands in the current segment.
+    fn commit(&mut self, tail: &[u8]) -> io::Result<()> {
+        let rotation = if self.cur.len >= self.rotate_at {
+            self.rotate()
+        } else {
+            Ok(())
+        };
+        self.scratch.clear();
+        self.scratch.extend_from_slice(&self.partial);
+        self.scratch.extend_from_slice(tail);
+        self.scratch.push(b'\n');
+        self.partial.clear();
+        match &mut self.cur.backing {
+            Backing::File(f) => {
+                if let Err(e) = f.write_all_at(&self.scratch, self.cur.len) {
+                    let _ = f.set_len(self.cur.len);
+                    return Err(e);
+                }
+            }
+            Backing::Memory(v) => v.extend_from_slice(&self.scratch),
+        }
+        self.cur.len += self.scratch.len() as u64;
+        rotation
     }
 
     fn segment_for(&self, from: u64) -> &Segment {
@@ -97,26 +155,40 @@ impl Inner {
 }
 
 impl LogStore {
-    /// Creates (truncating) the log at `path`.
-    pub fn create(path: &Path, rotate_at: u64) -> io::Result<LogStore> {
-        let file = File::create(path)?;
-        let _ = std::fs::remove_file(rotated(path));
-        Ok(LogStore {
+    fn with(path: Option<PathBuf>, backing: Backing, rotate_at: u64) -> LogStore {
+        LogStore {
             inner: Mutex::new(Inner {
-                path: path.to_path_buf(),
+                path,
                 rotate_at: rotate_at.max(1),
                 cur: Segment {
-                    path: path.to_path_buf(),
                     base: 0,
                     len: 0,
+                    backing,
                 },
-                file,
                 prev: None,
                 partial: Vec::new(),
+                scratch: Vec::new(),
                 closed: false,
             }),
             cond: Condvar::new(),
-        })
+        }
+    }
+
+    /// Creates (truncating) the log at `path`.
+    pub fn create(path: &Path, rotate_at: u64) -> io::Result<LogStore> {
+        let file = open_log(path)?;
+        let _ = std::fs::remove_file(rotated(path));
+        Ok(Self::with(
+            Some(path.to_path_buf()),
+            Backing::File(Arc::new(file)),
+            rotate_at,
+        ))
+    }
+
+    /// A store in RAM, for when the log file can't be created: the boot errors stay readable
+    /// over the control channel.
+    pub fn in_memory(rotate_at: u64) -> LogStore {
+        Self::with(None, Backing::Memory(Vec::new()), rotate_at)
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -133,26 +205,18 @@ impl LogStore {
         let mut result = Ok(());
         while !rest.is_empty() {
             let room = MAX_LINE - g.partial.len();
-            match rest.iter().take(room).position(|&b| b == b'\n') {
-                Some(i) => {
-                    let mut line = std::mem::take(&mut g.partial);
-                    line.extend_from_slice(&rest[..i]);
-                    rest = &rest[i + 1..];
-                    result = result.and(g.write_line(&line));
-                    wrote = true;
-                }
-                None if rest.len() >= room => {
-                    let mut line = std::mem::take(&mut g.partial);
-                    line.extend_from_slice(&rest[..room]);
-                    rest = &rest[room..];
-                    result = result.and(g.write_line(&line));
-                    wrote = true;
-                }
+            // A newline right after `room` bytes still ends a line of exactly MAX_LINE.
+            let (cut, skip) = match rest.iter().take(room + 1).position(|&b| b == b'\n') {
+                Some(i) => (i, 1),
+                None if rest.len() > room => (room, 0),
                 None => {
                     g.partial.extend_from_slice(rest);
-                    rest = &[];
+                    break;
                 }
-            }
+            };
+            result = result.and(g.commit(&rest[..cut]));
+            rest = &rest[cut + skip..];
+            wrote = true;
         }
         drop(g);
         if wrote {
@@ -172,8 +236,7 @@ impl LogStore {
     pub fn close(&self) {
         let mut g = self.lock();
         if !g.partial.is_empty() {
-            let line = std::mem::take(&mut g.partial);
-            let _ = g.write_line(&line);
+            let _ = g.commit(&[]);
         }
         g.closed = true;
         drop(g);
@@ -189,36 +252,49 @@ impl LogStore {
         self.lock().end()
     }
 
-    /// Complete lines from `from`, at most `max_bytes` (clamped to `MIN_READ..=MAX_READ`) of
-    /// them. An offset before the oldest kept segment starts there; one past the end reads
+    /// Complete lines from `from`: at most `max_bytes` of them (clamped to
+    /// `MIN_READ..=MAX_READ`), and never more than encode in [`REPLY_BUDGET`] (always at least
+    /// one). An offset before the oldest kept segment starts there; one past the end reads
     /// nothing. `next` is where the following read continues.
     pub fn read(&self, from: u64, max_bytes: u64) -> io::Result<(Vec<LogLine>, u64)> {
-        let g = self.lock();
-        let from = from.clamp(g.earliest(), g.end());
-        let seg = g.segment_for(from);
-        let avail = seg.base + seg.len - from;
-        let want = avail.min(max_bytes.clamp(MIN_READ, MAX_READ));
-        let mut buf = vec![0u8; want as usize];
-        let mut f = File::open(&seg.path)?;
-        f.seek(SeekFrom::Start(from - seg.base))?;
-        f.read_exact(&mut buf)?;
+        let (from, src, want) = {
+            let g = self.lock();
+            let from = from.clamp(g.earliest(), g.end());
+            let seg = g.segment_for(from);
+            let at = from - seg.base;
+            let want = (seg.len - at).min(max_bytes.clamp(MIN_READ, MAX_READ)) as usize;
+            let src = match &seg.backing {
+                Backing::File(f) => Source::File(f.clone(), at),
+                Backing::Memory(v) => Source::Bytes(v[at as usize..at as usize + want].to_vec()),
+            };
+            (from, src, want)
+        };
+        let buf = match src {
+            Source::File(f, at) => {
+                let mut b = vec![0u8; want];
+                f.read_exact_at(&mut b, at)?;
+                b
+            }
+            Source::Bytes(b) => b,
+        };
         let mut lines = Vec::new();
-        let mut off = 0usize;
+        let (mut off, mut used) = (0usize, 0usize);
         while let Some(i) = buf[off..].iter().position(|&b| b == b'\n') {
             let raw = &buf[off..off + i];
             let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
-            lines.push(LogLine {
+            let line = LogLine {
                 offset: from + off as u64,
                 text: String::from_utf8_lossy(raw).into_owned(),
-            });
+            };
+            let cost = encoded_len(&line) + 1;
+            if !lines.is_empty() && used + cost > REPLY_BUDGET {
+                break;
+            }
+            used += cost;
+            lines.push(line);
             off += i + 1;
         }
-        let mut next = from + off as u64;
-        // The previous segment is exhausted: continue seamlessly in the current one.
-        if next == seg.base + seg.len && seg.base != g.cur.base {
-            next = g.cur.base;
-        }
-        Ok((lines, next))
+        Ok((lines, from + off as u64))
     }
 
     /// Waits until a line past `offset` exists or the store is closed; `true` if either holds.
@@ -321,6 +397,113 @@ mod tests {
         assert_eq!(l.len(), 2);
         assert_eq!(l[0].text.len(), MAX_LINE);
         assert_eq!(l[1].text, "c");
+    }
+
+    #[test]
+    fn a_line_of_exactly_max_line_bytes_is_one_line() {
+        let (_d, s) = store(ROTATE_AT);
+        let mut b = vec![b'x'; MAX_LINE];
+        b.push(b'\n');
+        s.append(&b).unwrap();
+        assert_eq!(s.end(), MAX_LINE as u64 + 1);
+        let (l, next) = s.read(0, MAX_READ).unwrap();
+        assert_eq!((l.len(), l[0].text.len(), next), (1, MAX_LINE, s.end()));
+        // Split across appends at the limit: the newline still ends the same line.
+        let (_d, s) = store(ROTATE_AT);
+        s.append(&b[..MAX_LINE]).unwrap();
+        s.append(b"\nnext\n").unwrap();
+        let (l, _) = s.read(0, MAX_READ).unwrap();
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[1].text, "next");
+    }
+
+    #[test]
+    fn a_page_never_encodes_past_the_reply_budget() {
+        use propel_proto::control::{LogsResult, MAX_LINE_BYTES, Reply};
+        let (_d, s) = store(ROTATE_AT);
+        // Empty lines and control bytes: the cheapest raw bytes and the most expensive JSON.
+        s.append(&vec![b'\n'; 200_000]).unwrap();
+        let ctl: Vec<u8> = std::iter::repeat_n([1u8, 1, 1, b'\n'], 50_000)
+            .flatten()
+            .collect();
+        s.append(&ctl).unwrap();
+        let (mut at, mut seen) = (0, 0);
+        while at < s.end() {
+            let (lines, next) = s.read(at, MAX_READ).unwrap();
+            assert!(next > at && !lines.is_empty());
+            let frame = Reply::ok(
+                u64::MAX,
+                &LogsResult {
+                    lines: lines.clone(),
+                    next,
+                },
+            )
+            .encode();
+            assert!(frame.len() <= MAX_LINE_BYTES, "{} bytes", frame.len());
+            seen += lines.len();
+            at = next;
+        }
+        assert_eq!(seen, 250_000);
+    }
+
+    #[test]
+    fn the_in_memory_store_reads_rotates_and_closes_like_the_file() {
+        let s = LogStore::in_memory(10);
+        s.line("boot error").unwrap();
+        s.append(b"abc\npart").unwrap();
+        let (l, next) = s.read(0, 0).unwrap();
+        assert_eq!(texts(&l), ["boot error"]);
+        let (l, _) = s.read(next, 0).unwrap();
+        assert_eq!((texts(&l), l[0].offset), (vec!["abc"], 11));
+        s.close();
+        assert!(s.is_closed());
+        let (l, _) = s.read(11, 0).unwrap();
+        assert_eq!(texts(&l), ["abc", "part"]);
+        // A second rotation drops the oldest segment, so RAM stays bounded.
+        s.append(b"0123\nz\n").unwrap();
+        let (l, _) = s.read(0, 0).unwrap();
+        assert_eq!((l[0].offset, l[0].text.as_str()), (11, "abc"));
+    }
+
+    /// A write that fills the disk midway (`/run` is a tmpfs shared with the overlay) must not
+    /// shift later offsets. `RLIMIT_FSIZE` forces the short write; it applies process-wide, so
+    /// the check re-runs this test alone in a fresh process.
+    #[test]
+    fn a_short_write_never_shifts_an_offset() {
+        const ENV: &str = "PROPEL_TEST_LOG_SHORT_WRITE";
+        if std::env::var_os(ENV).is_none() {
+            let st = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "logstore::tests::a_short_write_never_shifts_an_offset"])
+                .args(["--test-threads", "1", "--nocapture"])
+                .env(ENV, "1")
+                .status()
+                .unwrap();
+            assert!(st.success(), "the short-write check failed in the child process");
+            return;
+        }
+        let (d, s) = store(ROTATE_AT);
+        s.append(b"first\n").unwrap();
+        // SAFETY: plain rlimit/signal calls on this single-test process.
+        let old = unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let mut rl: libc::rlimit = std::mem::zeroed();
+            libc::getrlimit(libc::RLIMIT_FSIZE, &mut rl);
+            let old = rl;
+            rl.rlim_cur = 10;
+            libc::setrlimit(libc::RLIMIT_FSIZE, &rl);
+            old
+        };
+        assert!(s.append(b"0123456789\n").is_err());
+        // SAFETY: restores the soft limit saved above.
+        unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &old) };
+        s.append(b"second\n").unwrap();
+        let (l, next) = s.read(0, 0).unwrap();
+        assert_eq!(texts(&l), ["first", "second"]);
+        assert_eq!((l[1].offset, next), (6, s.end()));
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("paper.out")).unwrap(),
+            "first\nsecond\n"
+        );
     }
 
     #[test]

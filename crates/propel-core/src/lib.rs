@@ -4,14 +4,17 @@
 //!   its canonical `recipe_hash`, [`lock`]: `propel.lock`.
 //! - [`manifest`]: the `propel.snapshot/v1` manifest, [`eligibility`]: the restore truth table.
 //! - [`chunks`]: the `propel.chunks/v1` memory-image codec.
-//! - [`error`]: [`PropelError`] with its HTTP status and CLI exit code; [`fsx`]: atomic writes.
+//! - [`error`]: [`PropelError`] with its HTTP status and CLI exit code; [`fsx`]: atomic writes;
+//!   [`tool`]: the host tools Propel runs (e2fsprogs, `cp`).
 //! - [`embedded`]: build-time artefacts (guard agent jar, guest init).
 //! - [`probe`]: host facts and environment classification, [`backing`]: the memory-backing
 //!   decision, [`doctor`]: both as `propel doctor` checks, [`macos`]: the macOS requirements.
 //! - [`assets`]: the pinned runtime assets, `assets_hash` and the asset providers;
 //!   [`setup`]: `propel setup`'s host integration (group, udev rule, systemd units).
-//! - The boot stack (M2): [`vsock`] (host end of the STEP and control channels), [`console`]
-//!   (ANSI stripping for `--expect`), [`mc`] (the Server List Ping client).
+//! - The boot stack: [`boot`] (a cold boot, end to end), [`fc`] (Firecracker's API, config,
+//!   spawner and cgroups), [`net`] (slots and the forwarder), [`vsock`] (host end of the STEP and
+//!   control channels), [`console`] (ANSI stripping for `--expect`), [`mc`] (the Server List Ping
+//!   client).
 
 pub mod assets;
 pub mod backing;
@@ -37,6 +40,7 @@ pub mod recipe;
 pub mod resolved;
 pub mod scaffold;
 pub mod setup;
+pub mod tool;
 pub mod vsock;
 
 pub use error::{PropelError, Result};

@@ -2,7 +2,8 @@
 
 use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use propel_core::duration::{HumanDuration, SignedDuration};
-use propel_core::recipe::PORTS_PER_SLOT;
+use propel_core::net::slots::MAX_SLOTS;
+use propel_core::recipe::{DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, PORTS_PER_SLOT};
 use propel_proto::api::{
     DEFAULT_EXEC_IDLE_MS, DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_READY_TIMEOUT_MS, DEFAULT_SPAWN_COUNT,
     MAX_SPAWN_COUNT,
@@ -339,21 +340,21 @@ pub struct DebugBootArgs {
     /// Where the server image built from a directory goes (kept). Default: the instance dir.
     #[arg(long, value_name = "PATH")]
     pub image: Option<PathBuf>,
-    /// Guest egress (recorded in the image built from a directory). A bake itself always has
-    /// egress.
-    #[arg(long, value_enum, default_value_t = EgressArg::None)]
-    pub egress: EgressArg,
-    /// Nameservers when --egress nat.
+    /// Guest egress of a server directory (recorded in the image built from it; default none).
+    /// A bake itself always has egress; an image carries its own.
+    #[arg(long, value_enum)]
+    pub egress: Option<EgressArg>,
+    /// Nameservers when --egress nat (default 1.1.1.1).
     #[arg(long, value_name = "IP", value_delimiter = ',')]
     pub dns: Vec<std::net::Ipv4Addr>,
-    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..256))]
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..i64::from(MAX_SLOTS)))]
     pub slot: u16,
     /// Extra guest ports, forwarded from host ports `25600 + 20·slot + 1…`.
     #[arg(long = "port", value_name = "GUEST_PORT")]
     pub ports: Vec<u16>,
-    #[arg(long, value_name = "MiB", default_value_t = 2048)]
+    #[arg(long, value_name = "MiB", default_value_t = DEFAULT_MEMORY_MIB)]
     pub memory_mib: u32,
-    #[arg(long, default_value_t = 2)]
+    #[arg(long, default_value_t = DEFAULT_VCPUS)]
     pub vcpus: u32,
     /// JVM heap (`-Xms`=`-Xmx`). Default: half the memory.
     #[arg(long, value_name = "MiB")]
@@ -539,7 +540,7 @@ pub struct ServeArgs {
     pub hugepages: HugepagesArg,
     #[arg(long, value_name = "N")]
     pub max_instances: Option<u32>,
-    #[arg(long, value_name = "N", default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=255))]
+    #[arg(long, value_name = "N", default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_SLOTS)))]
     pub slots: u32,
     #[arg(long, value_name = "P", default_value_t = 25600)]
     pub port_base: u16,

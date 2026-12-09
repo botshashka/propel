@@ -11,18 +11,22 @@ use std::time::{Duration, Instant};
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 pub const BASE: &str = "propel/instances";
 
-/// Whether `root` is a cgroup2 mount we can create children in.
-pub fn available(root: &Path) -> bool {
-    root.join("cgroup.controllers").is_file() && crate::is_root()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceCgroup {
     pub path: PathBuf,
 }
 
 impl InstanceCgroup {
+    /// Creates the instance cgroup. This is also the availability probe: an `Err` (no cgroup2
+    /// mount at `root`, or no permission to create in it) means "run without one" — attempting
+    /// the create, rather than checking first, has no window between check and use.
     pub fn create(root: &Path, id: &str) -> io::Result<InstanceCgroup> {
+        if !root.join("cgroup.controllers").is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("{} is not a cgroup2 mount", root.display()),
+            ));
+        }
         let path = root.join(BASE).join(id);
         std::fs::create_dir_all(&path)?;
         Ok(InstanceCgroup { path })
@@ -83,7 +87,13 @@ mod tests {
     #[test]
     fn lifecycle_on_a_stand_in_hierarchy() {
         let d = tempfile::tempdir().unwrap();
-        assert!(!available(d.path()));
+        let e = InstanceCgroup::create(d.path(), "ins_a").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            !d.path().join(BASE).exists(),
+            "nothing is created without a cgroup2 mount"
+        );
+        std::fs::write(d.path().join("cgroup.controllers"), "").unwrap();
         let cg = InstanceCgroup::create(d.path(), "ins_a").unwrap();
         assert_eq!(cg.path, d.path().join("propel/instances/ins_a"));
         assert_eq!(cg.procs(), Vec::<i32>::new());
@@ -104,5 +114,14 @@ mod tests {
         cg.destroy(Duration::from_secs(1)).unwrap(); // already gone
         assert_eq!(leftovers(d.path()).len(), 1);
         assert!(leftovers(&d.path().join("nope")).is_empty());
+    }
+
+    #[test]
+    fn an_unwritable_hierarchy_is_an_error_not_a_panic() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("cgroup.controllers"), "").unwrap();
+        // `propel` exists as a file, so `propel/instances` can't be created.
+        std::fs::write(d.path().join("propel"), "").unwrap();
+        assert!(InstanceCgroup::create(d.path(), "ins_a").is_err());
     }
 }

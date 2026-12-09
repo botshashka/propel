@@ -6,14 +6,18 @@
 //! may still be booting, or faulting its pages back in after a restore).
 
 use crate::console::strip_ansi;
+use crate::error::{duration_ms, is_timeout};
 use crate::{PropelError, Result};
 use propel_proto::control::{
     ConsoleResult, ControlError, ControlErrorCode, Event, ExecResult, GuestFrame, HelloResult, LogLine,
-    LogsResult, Op, PROTOCOL, Reply, Request,
+    LogsResult, MAX_LINE_BYTES, Op, PROTOCOL, Reply, Request,
 };
+use propel_proto::line::{Line, read_line};
 use propel_proto::step::{StepReady, StepRequest, StepResponse};
-use propel_proto::vsock::{CONTROL_PORT, STEP_PORT, decode_connect_reply, encode_connect};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use propel_proto::vsock::{
+    CONTROL_PORT, STEP_PORT, decode_connect_reply, encode_connect, read_handshake_line,
+};
+use std::io::{self, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -24,40 +28,29 @@ pub const STEP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Two-phase correction threshold (§4.4): a second STEP if the guest is off by more.
 pub const STEP_TOLERANCE_NS: i64 = 50_000_000;
 
-fn timeout_err(what: impl Into<String>, after: Duration) -> PropelError {
-    PropelError::Timeout {
-        what: what.into(),
-        after_ms: after.as_millis() as u64,
-    }
-}
-
 /// One attempt: connect and complete the handshake, or say why not.
 fn try_connect(uds: &Path, port: u32, io_timeout: Duration) -> io::Result<UnixStream> {
     let mut s = UnixStream::connect(uds)?;
     s.set_read_timeout(Some(io_timeout))?;
     s.set_write_timeout(Some(io_timeout))?;
     s.write_all(encode_connect(port).as_bytes())?;
-    // Byte by byte: everything after the newline belongs to the guest protocol.
-    let mut line = Vec::with_capacity(16);
-    let mut b = [0u8; 1];
-    while line.last() != Some(&b'\n') {
-        if line.len() > 64 || s.read(&mut b)? == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "no guest listener yet",
-            ));
-        }
-        line.push(b[0]);
-    }
-    decode_connect_reply(&String::from_utf8_lossy(&line))
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let line = read_handshake_line(&mut s)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionAborted, "no guest listener yet"))?;
+    decode_connect_reply(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     s.set_read_timeout(None)?;
     s.set_write_timeout(None)?;
     Ok(s)
 }
 
-/// Opens a stream to guest `port`, retrying until `timeout`.
-pub fn connect(uds: &Path, port: u32, timeout: Duration) -> Result<UnixStream> {
+/// Opens a stream to guest `port`, retrying every `retry` until `timeout`. `abort` runs between
+/// attempts; an error from it ends the wait (a dead VM, a stop request).
+pub fn connect_with(
+    uds: &Path,
+    port: u32,
+    timeout: Duration,
+    retry: Duration,
+    abort: impl Fn() -> Result<()>,
+) -> Result<UnixStream> {
     let t0 = Instant::now();
     loop {
         let left = timeout.saturating_sub(t0.elapsed());
@@ -69,14 +62,20 @@ pub fn connect(uds: &Path, port: u32, timeout: Duration) -> Result<UnixStream> {
             Ok(s) => return Ok(s),
             Err(e) => e,
         };
+        abort()?;
         if t0.elapsed() >= timeout {
-            return Err(timeout_err(
+            return Err(PropelError::timeout(
                 format!("guest vsock port {port} via {} ({why})", uds.display()),
                 timeout,
             ));
         }
-        std::thread::sleep(CONNECT_RETRY);
+        std::thread::sleep(retry);
     }
+}
+
+/// Opens a stream to guest `port`, retrying every [`CONNECT_RETRY`] until `timeout`.
+pub fn connect(uds: &Path, port: u32, timeout: Duration) -> Result<UnixStream> {
+    connect_with(uds, port, timeout, CONNECT_RETRY, || Ok(()))
 }
 
 // ---- STEP (port 53) --------------------------------------------------------------------------
@@ -89,10 +88,12 @@ pub fn step_on(s: &mut UnixStream, req: &StepRequest, timeout: Duration) -> Resu
     s.write_all(req.encode().as_bytes())
         .map_err(|e| fail(format!("send: {e}")))?;
     let mut line = Vec::new();
-    BufReader::new(&mut *s)
-        .take(propel_proto::step::MAX_LINE_BYTES as u64)
-        .read_until(b'\n', &mut line)
-        .map_err(|e| fail(format!("read reply: {e}")))?;
+    read_line(
+        &mut BufReader::new(&mut *s),
+        propel_proto::step::MAX_LINE_BYTES,
+        &mut line,
+    )
+    .map_err(|e| fail(format!("read reply: {e}")))?;
     match StepResponse::decode(&String::from_utf8_lossy(&line)) {
         Ok(StepResponse::Ready(r)) if r.rc == 0 => Ok(r),
         Ok(StepResponse::Ready(r)) => Err(fail(format!("clock_settime failed with errno {}", r.rc))),
@@ -124,35 +125,41 @@ fn realtime_ns() -> i64 {
         .map_or(0, |d| d.as_nanos() as i64)
 }
 
+/// 32 bytes of host entropy for the guest's pool.
+fn host_entropy() -> io::Result<Vec<u8>> {
+    let mut b = vec![0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    Ok(b)
+}
+
 /// Steps the guest's wall clock to the host's plus `offset_ns` (§4.4 host policy): 32 bytes of
 /// host entropy with the first step when `inject`, and a second step if the first landed more
 /// than 50 ms off.
 pub fn step_clock(uds: &Path, offset_ns: i64, inject: bool, timeout: Duration) -> Result<ClockStep> {
+    let target_now = || realtime_ns() + offset_ns;
     let mut s = connect(uds, STEP_PORT, timeout.min(STEP_CONNECT_TIMEOUT))?;
     let seed = if inject {
-        let mut b = vec![0u8; 32];
-        getrandom(&mut b).map_err(|e| PropelError::StepFailed {
-            message: format!("host getrandom: {e}"),
-        })?;
-        Some(b)
+        Some(host_entropy().map_err(|e| PropelError::StepFailed {
+            message: format!("host entropy: {e}"),
+        })?)
     } else {
         None
     };
     let injected = seed.as_ref().map_or(0, |s| s.len() as u32);
-    let target = realtime_ns() + offset_ns;
+    let mut target_ns = target_now();
     let first = step_on(
         &mut s,
         &StepRequest {
-            target_unix_ns: target,
+            target_unix_ns: target_ns,
             seed,
         },
         timeout,
     )?;
     let mut last = first;
     let mut steps = 1;
-    let mut target_ns = target;
-    if needs_second_step(&first, realtime_ns() + offset_ns) {
-        target_ns = realtime_ns() + offset_ns;
+    let now = target_now();
+    if needs_second_step(&first, now) {
+        target_ns = now;
         last = step_on(
             &mut s,
             &StepRequest {
@@ -166,7 +173,7 @@ pub fn step_clock(uds: &Path, offset_ns: i64, inject: bool, timeout: Duration) -
     Ok(ClockStep {
         steps,
         target_ns,
-        guest_wall_delta_ns: last.rt_after - (realtime_ns() + offset_ns),
+        guest_wall_delta_ns: last.rt_after - target_now(),
         rng_injected: if first.inject_err == 0 {
             first.inject.min(injected)
         } else {
@@ -175,10 +182,6 @@ pub fn step_clock(uds: &Path, offset_ns: i64, inject: bool, timeout: Duration) -
         first,
         last,
     })
-}
-
-fn getrandom(buf: &mut [u8]) -> io::Result<()> {
-    std::fs::File::open("/dev/urandom")?.read_exact(buf)
 }
 
 // ---- control (port 52) -----------------------------------------------------------------------
@@ -209,9 +212,12 @@ pub fn control_error(e: ControlError) -> PropelError {
     }
 }
 
+/// The message of a closed control channel (a dead guest), so callers can tell it apart.
+pub const CHANNEL_CLOSED: &str = "guest closed the control channel";
+
 fn io_err(e: io::Error) -> PropelError {
-    if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
-        timeout_err("the guest control channel", Duration::ZERO)
+    if is_timeout(&e) {
+        PropelError::timeout("the guest control channel", Duration::ZERO)
     } else {
         PropelError::Internal(format!("guest control channel: {e}"))
     }
@@ -238,10 +244,15 @@ impl Control {
         })
     }
 
+    /// Checks the protocol version.
+    pub fn hello(&mut self, timeout: Duration) -> Result<HelloResult> {
+        self.call(Op::Hello { protocol: PROTOCOL }, timeout)
+    }
+
     /// Connects and checks the protocol version (`hello`).
     pub fn connect(uds: &Path, timeout: Duration) -> Result<(Control, HelloResult)> {
         let mut c = Control::on(connect(uds, CONTROL_PORT, timeout)?)?;
-        let hello = c.call(Op::Hello { protocol: PROTOCOL }, timeout)?;
+        let hello = c.hello(timeout)?;
         Ok((c, hello))
     }
 
@@ -252,7 +263,7 @@ impl Control {
             .write_all(Request { id, op }.encode().as_bytes())
             .map_err(|e| match e.kind() {
                 io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => {
-                    PropelError::Internal("guest closed the control channel".into())
+                    PropelError::Internal(CHANNEL_CLOSED.into())
                 }
                 _ => io_err(e),
             })?;
@@ -260,21 +271,17 @@ impl Control {
     }
 
     fn frame(&mut self) -> Result<GuestFrame> {
-        let limit = propel_proto::control::MAX_LINE_BYTES as u64;
-        let n = (&mut self.r)
-            .take(limit)
-            .read_until(b'\n', &mut self.pending)
-            .map_err(io_err)?;
-        if self.pending.last() != Some(&b'\n') {
-            return Err(PropelError::Internal(if n == 0 {
-                "guest closed the control channel".into()
-            } else {
-                format!("guest sent a frame over {limit} bytes")
-            }));
-        }
-        let line = std::mem::take(&mut self.pending);
-        GuestFrame::decode(&String::from_utf8_lossy(&line))
-            .map_err(|e| PropelError::Internal(format!("guest sent {e}")))
+        let read = read_line(&mut self.r, MAX_LINE_BYTES, &mut self.pending);
+        let result = match read.map_err(io_err)? {
+            Line::Complete => GuestFrame::decode(&String::from_utf8_lossy(&self.pending))
+                .map_err(|e| PropelError::Internal(format!("guest sent {e}"))),
+            Line::Eof => Err(PropelError::Internal(CHANNEL_CLOSED.into())),
+            Line::TooLong => Err(PropelError::Internal(format!(
+                "guest sent a frame over {MAX_LINE_BYTES} bytes"
+            ))),
+        };
+        self.pending.clear();
+        result
     }
 
     /// One request → its typed result. `timeout` bounds the wait for the reply.
@@ -290,7 +297,10 @@ impl Control {
         loop {
             let f = match self.frame() {
                 Err(PropelError::Timeout { .. }) => {
-                    return Err(timeout_err(format!("the guest's reply to `{name}`"), timeout));
+                    return Err(PropelError::timeout(
+                        format!("the guest's reply to `{name}`"),
+                        timeout,
+                    ));
                 }
                 f => f?,
             };
@@ -306,14 +316,36 @@ impl Control {
         self.call(Op::Logs { from, max_bytes }, timeout)
     }
 
-    /// Streams log lines from `from` (§4.5 `logs.follow`) to `on_line` until it returns `false`,
-    /// the stream ends (`Ok(true)`), or nothing arrives for `wait` (`Ok(false)`). The connection
-    /// is unusable for requests afterwards unless the stream ended.
+    /// Pages through the log from `from` until it is drained, handing every line to `on_line`;
+    /// returns where the next read continues.
+    pub fn drain_logs(
+        &mut self,
+        mut from: u64,
+        timeout: Duration,
+        mut on_line: impl FnMut(LogLine) -> Result<()>,
+    ) -> Result<u64> {
+        loop {
+            let r = self.logs(from, propel_proto::control::LOGS_MAX_BYTES, timeout)?;
+            let more = r.next > from && !r.lines.is_empty();
+            for l in r.lines {
+                on_line(l)?;
+            }
+            from = r.next;
+            if !more {
+                return Ok(from);
+            }
+        }
+    }
+
+    /// Streams log lines from `from` (§4.5 `logs.follow`) to `on_line` (each with the offset
+    /// one past it) until it returns `false`, the stream ends (`Ok(true)`), or nothing arrives
+    /// for `wait` (`Ok(false)`). The connection is unusable for requests afterwards unless the
+    /// stream ended.
     pub fn follow(
         &mut self,
         from: u64,
         wait: impl Fn() -> Option<Duration>,
-        mut on_line: impl FnMut(LogLine) -> bool,
+        mut on_line: impl FnMut(LogLine, u64) -> bool,
     ) -> Result<bool> {
         let id = self.send(Op::LogsFollow { from })?;
         loop {
@@ -330,9 +362,9 @@ impl Control {
             match f {
                 GuestFrame::Event {
                     id: eid,
-                    event: Event::Log { offset, text },
+                    event: Event::Log { offset, next, text },
                 } if eid == id => {
-                    if !on_line(LogLine { offset, text }) {
+                    if !on_line(LogLine { offset, text }, next) {
                         return Ok(false);
                     }
                 }
@@ -381,7 +413,6 @@ pub fn console_exec(
         },
         timeout,
     )?;
-    let (mut stream, _) = Control::connect(uds, timeout.saturating_sub(t0.elapsed()))?;
     let mut lines = Vec::new();
     let mut matched = false;
     let last_activity = std::cell::Cell::new(Instant::now());
@@ -394,10 +425,9 @@ pub fn console_exec(
         Some(left.min(idle_left))
     };
     let mut offset_to = c.log_offset;
-    stream.follow(c.log_offset, wait, |l| {
+    ctl.follow(c.log_offset, wait, |l, next| {
         last_activity.set(Instant::now());
-        // The guest's text is its line minus the newline (Paper writes LF-terminated UTF-8).
-        offset_to = l.offset + l.text.len() as u64 + 1;
+        offset_to = next;
         let text = strip_ansi(&l.text);
         let hit = expect.is_some_and(|re| re.is_match(&text));
         lines.push(text);
@@ -424,8 +454,9 @@ pub fn shell_exec(uds: &Path, argv: &[String], timeout: Duration) -> Result<Exec
     ctl.call(
         Op::Exec {
             argv: argv.to_vec(),
-            timeout_ms: timeout.as_millis() as u64,
+            timeout_ms: duration_ms(timeout),
         },
+        // The guest's own deadline plus its drain grace and the reply's trip.
         timeout + Duration::from_secs(5),
     )
 }

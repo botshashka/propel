@@ -1,4 +1,4 @@
-# M2 exit criteria on a real GitHub-hosted KVM runner (spec §8): the real guest init baked into
+# The cold-boot integration test on a real GitHub-hosted KVM runner (spec §8): the real guest init baked into
 # the rootfs by `sudo propel setup --ci`, then `propel debug boot` cold-boots Paper 26.3 b273 +
 # LuckPerms 5.5.71 (watch-files: true) + the bundled spark + PropelProbe:
 #
@@ -7,6 +7,7 @@
 #   and the probe's own);
 # - the guard agent logs `sites=8 {java/util/Timer=6, java/util/TimerTask=1, java/util/TimerThread=1}`;
 # - `exec --expect` matches LuckPerms' coloured output after ANSI stripping;
+# - the guest opens no connection to the host end of its slot (10.201.0.1);
 # - `STEP +24h` returns READY rc=0 and the guest wall clock moves +24h;
 # - SIGKILL of the `propel debug boot` process leaves 0 firecracker processes within 1 s.
 name: kvm-it
@@ -49,7 +50,7 @@ jobs:
       - uses: ./.github/actions/dist
         with:
           target: ${{ env.TARGET }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: propel-kvm-it
           path: target/dist/${{ env.TARGET }}/propel
@@ -60,7 +61,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           name: propel-kvm-it
       - uses: actions/setup-java@v5
@@ -137,7 +138,15 @@ jobs:
           echo "PROPEL_INSTANCE_DIR=$(cat instance.dir)" >> "$GITHUB_ENV"
           jq -e '.direct == "10.201.0.2:25565" and .host == "127.0.0.1:25600" and .egress == "none"' boot.json
           jq -e '.slp.version == "Paper 26.3" and .guest.mode == "run"' boot.json
-          for i in 1 2 3; do ./propel ping 10.201.0.2:25565 --timeout 10s && break; echo "ping $i failed"; done
+          ok=0
+          for i in 1 2 3; do
+            if ./propel ping 10.201.0.2:25565 --timeout 10s; then ok=1; break; fi
+            echo "ping $i failed"
+          done
+          test "$ok" = 1
+          # `./sp …`: propel as root, talking to this instance.
+          printf '#!/bin/sh\nexec sudo env PROPEL_INSTANCE_DIR=%s %s/propel "$@"\n' "$(cat instance.dir)" "$PWD" > sp
+          chmod +x sp
 
       - name: SLP via direct and host
         run: |
@@ -152,7 +161,7 @@ jobs:
       - name: Gate A ladder at boot
         run: |
           set -euo pipefail
-          sh_exec() { sudo env PROPEL_INSTANCE_DIR="$PROPEL_INSTANCE_DIR" ./propel debug exec --shell -- sh -c "$1"; }
+          sh_exec() { ./sp debug exec --shell -- sh -c "$1"; }
           # SQLite (JNI) UPDATE on the connection opened at enable; then the same through the forwarder.
           curl -fsS http://10.201.0.2:8123/bump | tee bump.json; echo
           jq -e '.ok == true and .err == "" and .dbBump == 1' bump.json
@@ -163,7 +172,7 @@ jobs:
           curl -fsS http://10.201.0.2:8123/spark | tee spark.json; echo
           jq -e '.api == true and (.sparkThreads | contains("spark"))' spark.json
           # LuckPerms' watch-files inotify watch covers a new directory, and the probe sees events.
-          pid=$(sudo env PROPEL_INSTANCE_DIR="$PROPEL_INSTANCE_DIR" ./propel debug control '{"op":"health"}' | jq -r .java.pid)
+          pid=$(./sp debug control '{"op":"health"}' | jq -r .java.pid)
           sh_exec "D=/srv/server/plugins/LuckPerms/wt-ci; mkdir \$D; touch /srv/server/plugins/LuckPerms/touch-ci
             INO=\$(printf '%x' \$(stat -c %i \$D)); ok=0
             for i in \$(seq 1 300); do
@@ -180,9 +189,25 @@ jobs:
           cat state2.json; echo
           jq -e --slurpfile a state.json '.watchEvents - $a[0].watchEvents >= 2' state2.json
 
+      - name: the guest opens nothing on the host end of its slot
+        run: |
+          set -euo pipefail
+          python3 -m http.server --bind 10.201.0.1 18080 > /dev/null 2>&1 &
+          srv=$!
+          trap 'kill "$srv"' EXIT
+          for _ in $(seq 1 50); do curl -fsS -o /dev/null http://10.201.0.1:18080/ && break; sleep 0.1; done
+          curl -fsS -o /dev/null http://10.201.0.1:18080/
+          # Positive control: the same probe reaches the guest's own listener.
+          ./sp debug exec --shell -- timeout 3 bash -c 'exec 3<>/dev/tcp/172.16.0.2/8123'
+          if ./sp debug exec --shell -- timeout 3 bash -c 'exec 3<>/dev/tcp/10.201.0.1/18080'; then
+            echo "the guest opened a connection to the host end of its slot"
+            exit 1
+          fi
+          echo "guest → 10.201.0.1:18080 blocked"
+
       - name: guard agent rewrote 8 Timer sites
         run: |
-          sudo env PROPEL_INSTANCE_DIR="$PROPEL_INSTANCE_DIR" ./propel debug logs | sed 's/\x1b\[[0-9;]*m//g' > paper.log
+          ./sp debug logs | sed 's/\x1b\[[0-9;]*m//g' > paper.log
           grep -F '[propel-guard]' paper.log
           grep -F 'rewrote sites=8 {java/util/Timer=6, java/util/TimerTask=1, java/util/TimerThread=1}' paper.log
           grep -E 'Done \([0-9.]+s\)!' paper.log
@@ -191,23 +216,23 @@ jobs:
         run: |
           set -euo pipefail
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
-          sudo env PROPEL_INSTANCE_DIR="$PROPEL_INSTANCE_DIR" ./propel debug exec \
+          ./sp debug exec \
             --expect 'ciprobe was successfully created' 'lp creategroup ciprobe' | tee lp.out
           grep -F 'ciprobe was successfully created' lp.out
           if grep -q $'\x1b' lp.out; then echo "ANSI left in the output"; exit 1; fi
           # The raw log really is coloured inside the group name (TERM=linux).
-          sudo env PROPEL_INSTANCE_DIR="$PROPEL_INSTANCE_DIR" ./propel debug logs | grep -a 'ciprobe' | grep -q $'\x1b' \
+          ./sp debug logs | grep -a 'ciprobe' | grep -q $'\x1b' \
             || echo "note: LuckPerms printed this line without colour"
-          sudo env PROPEL_INSTANCE_DIR="$PROPEL_INSTANCE_DIR" ./propel --json debug exec \
+          ./sp --json debug exec \
             --expect 'ciprobe2 was successfully created' 'lp creategroup ciprobe2' | jq -e '.matched == true'
 
       - name: STEP +24h
         run: |
           set -euo pipefail
-          gdate() { sudo env PROPEL_INSTANCE_DIR="$PROPEL_INSTANCE_DIR" ./propel debug exec --shell -- date +%s; }
+          gdate() { ./sp debug exec --shell -- date +%s; }
           before=$(gdate)
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
-          sudo env PROPEL_INSTANCE_DIR="$PROPEL_INSTANCE_DIR" ./propel --json debug step --offset +24h > step.json
+          ./sp --json debug step --offset +24h > step.json
           jq . step.json
           after=$(gdate)
           jq -e '.rc == 0 and .rng_injected == 32 and (.guest_wall_delta_ms | if . < 0 then -. else . end) < 1000' step.json
@@ -217,7 +242,7 @@ jobs:
           # Still serving afterwards.
           sleep 5
           ./propel ping 127.0.0.1:25600 --json | jq -e '.version == "Paper 26.3"'
-          sudo env PROPEL_INSTANCE_DIR="$PROPEL_INSTANCE_DIR" ./propel debug logs | sed 's/\x1b\[[0-9;]*m//g' > paper-after-step.log
+          ./sp debug logs | sed 's/\x1b\[[0-9;]*m//g' > paper-after-step.log
           if grep -E "Can't keep up|Watchdog|Server thread dump" paper-after-step.log; then exit 1; fi
 
       - name: SIGKILL of the debug process leaves 0 firecracker within 1 s
@@ -265,7 +290,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "### M2 cold boot on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
+            echo "### Cold boot on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
             echo '```'
             jq -r '"bake: boot_ms=\(.booted.timings_ms.boot_ms) paper_done_s=\(.booted.paper_done_secs) exit=\(.bake.paper_exit_code) fsck=\(.bake.fsck)"' bake.json 2>/dev/null || true
             jq -r '"cold boot: boot_ms=\(.timings_ms.boot_ms) spawn_ms=\(.timings_ms.spawn_ms) configure_ms=\(.timings_ms.configure_ms) hello_ms=\(.timings_ms.guest_hello_ms) done_ms=\(.timings_ms.done_ms) slp_ms=\(.timings_ms.slp_ms) paper_done_s=\(.paper_done_secs)"' boot.json 2>/dev/null || true
@@ -275,18 +300,14 @@ jobs:
             cat pdeathsig.txt 2>/dev/null || echo "pdeathsig: not run"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: kvm-it-logs
           path: |
-            setup.json
-            bake.json
-            bake.err
-            boot.json
-            boot.err
-            slp.jsonl
             *.json
+            *.err
+            slp.jsonl
             paper*.log
             pdeathsig.txt
             instance/

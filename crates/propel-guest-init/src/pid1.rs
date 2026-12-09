@@ -4,7 +4,7 @@
 
 use crate::control::{Guest, Paths, Shutdown};
 use crate::java::Java;
-use crate::logstore::{LogStore, ROTATE_AT};
+use crate::logstore::{LogStore, MEMORY_ROTATE_AT, ROTATE_AT};
 use crate::mounts;
 use crate::netlink::linux::{Rtnl, ifindex};
 use crate::reaper::{Mode, Reaper};
@@ -23,32 +23,30 @@ fn log(msg: &str) {
     eprintln!("propel-guest-init: {msg}");
 }
 
+/// An init error: on the console and in the Paper log, where the host's failure report reads it.
+fn report(logs: &LogStore, msg: &str) {
+    log(msg);
+    let _ = logs.line(&format!("[propel-guest-init] ERROR: {msg}"));
+}
+
 /// A listening `AF_VSOCK` stream socket on `port` (any CID).
 fn vsock_listen(port: u32) -> io::Result<OwnedFd> {
-    // SAFETY: plain socket(2).
-    let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fd is fresh and ours.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let fd = crate::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0)?;
     // SAFETY: a zeroed sockaddr_vm is valid; we set family, port and CID.
     let mut sa: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
     sa.svm_family = libc::AF_VSOCK as libc::sa_family_t;
     sa.svm_port = port;
     sa.svm_cid = libc::VMADDR_CID_ANY;
     // SAFETY: valid sockaddr of the stated size on our socket.
-    let r = unsafe {
+    crate::cvt(unsafe {
         libc::bind(
             fd.as_raw_fd(),
             (&sa as *const libc::sockaddr_vm).cast(),
             std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
         )
-    };
+    })?;
     // SAFETY: listen on our bound socket.
-    if r != 0 || unsafe { libc::listen(fd.as_raw_fd(), 16) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    crate::cvt(unsafe { libc::listen(fd.as_raw_fd(), 16) })?;
     Ok(fd)
 }
 
@@ -65,13 +63,11 @@ fn vsock_accept(fd: &OwnedFd) -> io::Result<UnixStream> {
                 libc::SOCK_CLOEXEC,
             )
         };
-        if c >= 0 {
+        match crate::cvt(c) {
             // SAFETY: c is a fresh connected socket we own.
-            return Ok(unsafe { UnixStream::from_raw_fd(c) });
-        }
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Interrupted {
-            return Err(e);
+            Ok(c) => return Ok(unsafe { UnixStream::from_raw_fd(c) }),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
         }
     }
 }
@@ -85,59 +81,70 @@ fn pin_to_cpu0() {
     }
 }
 
-/// STEP before the JVM, pinned to CPU 0 (the per-CPU CRNG is sampled on a fixed CPU, as in
-/// Gate B).
-fn start_step_thread() {
-    let spawned = std::thread::Builder::new().name("step".into()).spawn(|| {
-        pin_to_cpu0();
-        let l = match vsock_listen(STEP_PORT) {
+/// The longest pause between failing accepts (`EMFILE` and the like persist).
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+/// Listens on vsock `port` on a thread named `name` and hands every connection to `on_conn`.
+/// Accept errors back off exponentially and are logged once per distinct error.
+fn serve_vsock(name: &'static str, port: u32, setup: fn(), on_conn: impl Fn(UnixStream) + Send + 'static) {
+    let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+        setup();
+        let l = match vsock_listen(port) {
             Ok(l) => l,
-            Err(e) => return log(&format!("STEP: listen on vsock {STEP_PORT}: {e}")),
+            Err(e) => return log(&format!("{name}: listen on vsock {port}: {e}")),
         };
-        let sys = step::linux::RealStep {
-            ready_file: guest::READY_FILE,
-        };
+        let mut backoff = Duration::from_millis(1);
+        let mut last_err = None;
         loop {
             match vsock_accept(&l) {
                 Ok(c) => {
-                    let _ = step::serve(c, &sys);
+                    backoff = Duration::from_millis(1);
+                    last_err = None;
+                    on_conn(c);
                 }
                 Err(e) => {
-                    log(&format!("STEP: accept: {e}"));
-                    std::thread::sleep(Duration::from_millis(1));
+                    let msg = e.to_string();
+                    if last_err.as_ref() != Some(&msg) {
+                        log(&format!("{name}: accept: {msg}"));
+                        last_err = Some(msg);
+                    }
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(ACCEPT_BACKOFF_MAX);
                 }
             }
         }
     });
     if let Err(e) = spawned {
-        log(&format!("STEP thread: {e}"));
+        log(&format!("{name} thread: {e}"));
     }
 }
 
-fn start_control_thread(g: Arc<Guest>) {
-    let spawned = std::thread::Builder::new().name("control".into()).spawn(move || {
-        let l = match vsock_listen(CONTROL_PORT) {
-            Ok(l) => l,
-            Err(e) => return log(&format!("control: listen on vsock {CONTROL_PORT}: {e}")),
-        };
-        loop {
-            match vsock_accept(&l) {
-                Ok(c) => {
-                    let g = g.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("control-conn".into())
-                        .spawn(move || g.serve(c));
-                }
-                Err(e) => {
-                    log(&format!("control: accept: {e}"));
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
-        }
+/// STEP before the JVM, pinned to CPU 0 (the per-CPU CRNG is sampled on a fixed CPU, as in
+/// Gate B). One connection at a time, on the listener's thread.
+fn start_step_thread() {
+    let sys = step::linux::RealStep {
+        ready_file: guest::READY_FILE,
+    };
+    serve_vsock("step", STEP_PORT, pin_to_cpu0, move |c| {
+        let _ = step::serve(c, &sys);
     });
-    if let Err(e) = spawned {
-        log(&format!("control thread: {e}"));
-    }
+}
+
+fn start_control_thread(g: Arc<Guest>) {
+    serve_vsock(
+        "control",
+        CONTROL_PORT,
+        || {},
+        move |c| {
+            let g = g.clone();
+            if let Err(e) = std::thread::Builder::new()
+                .name("control-conn".into())
+                .spawn(move || g.serve(c))
+            {
+                log(&format!("control connection thread: {e}"));
+            }
+        },
+    );
 }
 
 /// Points stdio at the console once `/dev` exists (the kernel may not have had one to give us).
@@ -165,9 +172,7 @@ fn network(launch: Option<&LaunchConfig>, mode: GuestMode) -> io::Result<()> {
     nl.default_route(eth0, guest::GUEST_GATEWAY)?;
     let name = guest::GUEST_HOSTNAME;
     // SAFETY: valid buffer of the stated length.
-    if unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    crate::cvt(unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) })?;
     // Without a launch config a run boot is offline; a bake is always online.
     let resolv = launch
         .map(|l| l.network.clone())
@@ -188,20 +193,44 @@ fn block_sigchld() -> libc::sigset_t {
     }
 }
 
+/// How long power-off waits for SIGKILLed processes to be collected (their open files on the
+/// server drive must be closed before it is unmounted).
+const KILL_REAP_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Stops everything and reboots, which (`reboot=k`) makes Firecracker exit.
-fn power_off(mode: GuestMode, reaper: &Reaper) -> ! {
+fn power_off(mode: GuestMode, reaper: &Reaper, sigset: &libc::sigset_t) -> ! {
     log("powering off");
-    // SAFETY: as PID 1, kill(-1) signals every other process; then plain sync/umount/reboot.
-    unsafe {
-        libc::kill(-1, libc::SIGKILL);
+    // SAFETY: as PID 1, kill(-1) signals every other process.
+    unsafe { libc::kill(-1, libc::SIGKILL) };
+    let deadline = Instant::now() + KILL_REAP_TIMEOUT;
+    loop {
+        reaper.reap_all();
+        // SAFETY: a zeroed siginfo_t is a valid out-buffer; WNOWAIT leaves zombies to reap_all.
+        let none_left = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_ALL,
+                0,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            ) != 0
+        };
+        if none_left || Instant::now() >= deadline {
+            break; // ECHILD: every child is collected
+        }
+        let ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 10_000_000,
+        };
+        // SAFETY: valid sigset and timespec; a NULL siginfo is allowed.
+        unsafe { libc::sigtimedwait(sigset, std::ptr::null_mut(), &ts) };
     }
-    std::thread::sleep(Duration::from_millis(100));
-    reaper.reap_all();
-    // SAFETY: as above.
+    let server = std::ffi::CString::new(guest::SERVER_DIR).expect("no NUL in SERVER_DIR");
+    // SAFETY: plain sync/umount/mount/reboot with valid C strings.
     unsafe {
         libc::sync();
         if mode == GuestMode::Bake {
-            let dir = c"/srv/server";
+            let dir = server.as_c_str();
             if libc::umount2(dir.as_ptr(), 0) != 0 {
                 libc::mount(
                     std::ptr::null(),
@@ -224,7 +253,7 @@ fn power_off(mode: GuestMode, reaper: &Reaper) -> ! {
 pub fn run() -> ! {
     let started = Instant::now();
     let sigset = block_sigchld();
-    let reaper: &'static Reaper = Box::leak(Box::new(Reaper::new(Mode::Global)));
+    let reaper = Reaper::leaked(Mode::Global);
     let mut errors: Vec<String> = Vec::new();
 
     if let Err(e) = mounts::linux::apply(&mounts::api()) {
@@ -257,13 +286,13 @@ pub fn run() -> ! {
         Ok(l) => Arc::new(l),
         Err(e) => {
             errors.push(format!("create {}: {e}", guest::PAPER_LOG));
-            // /run is unusable: a store that holds nothing, so the control ops still answer.
-            Arc::new(LogStore::create(Path::new("/dev/null"), u64::MAX).expect("/dev/null"))
+            // /run is unusable: keep the log in RAM, so the control ops still answer and the
+            // host can read these errors.
+            Arc::new(LogStore::in_memory(MEMORY_ROTATE_AT))
         }
     };
     for e in &errors {
-        log(e);
-        let _ = logs.line(&format!("[propel-guest-init] ERROR: {e}"));
+        report(&logs, e);
     }
 
     // STEP first, before anything that could delay the first restore's clock step.
@@ -288,10 +317,7 @@ pub fn run() -> ! {
                 "{mode:?} mode: started the JVM (pid {pid}) after {} ms",
                 started.elapsed().as_millis()
             )),
-            Err(e) => {
-                log(&format!("start the JVM: {e}"));
-                let _ = logs.line(&format!("[propel-guest-init] ERROR: start the JVM: {e}"));
-            }
+            Err(e) => report(&logs, &format!("start the JVM: {e}")),
         }
     }
 
@@ -314,11 +340,12 @@ pub fn run() -> ! {
         }
         if mode == GuestMode::Bake || shutdown.is_requested() {
             if shutdown.is_requested() {
-                // The host is waiting for the shutdown reply; don't cut it off.
+                // The host is waiting for the shutdown reply. `wait_replied` only means it left
+                // our socket; give the vsock device a moment to deliver it before the VM dies.
                 shutdown.wait_replied(Duration::from_secs(5));
                 std::thread::sleep(Duration::from_millis(100));
             }
-            power_off(mode, reaper);
+            power_off(mode, reaper, &sigset);
         }
     }
 }

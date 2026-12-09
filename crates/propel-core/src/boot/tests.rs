@@ -2,22 +2,21 @@ use super::*;
 use propel_proto::guest::{LaunchEgress, LaunchNetwork};
 
 fn launch() -> LaunchConfig {
-    LaunchConfig::new(java_args(1024, &["-Dx=1".into()]))
+    LaunchConfig::new(crate::resolved::jvm_args(1024, &["-Dx=1".into()]))
 }
 
 #[test]
-fn java_args_put_propels_flags_first() {
-    assert_eq!(
-        java_args(1024, &["-Dfoo=bar".into()]),
-        [
-            "-Xms1024M",
-            "-Xmx1024M",
-            "-XX:+UseG1GC",
-            "-javaagent:/opt/propel/propel-guard-agent.jar",
-            "-Dsun.net.inetaddr.ttl=0",
-            "-Djava.security.properties=/opt/propel/java.security.override",
-            "-Dfoo=bar",
-        ]
+fn ad_hoc_ports_and_java_args_follow_the_recipe_rules() {
+    check_extra_ports(&[8123, 8124]).unwrap();
+    let e = check_extra_ports(&[25565, 8123, 8123]).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::InvalidArgument);
+    assert!(e.to_string().contains("--port: 25565 is not allowed"), "{e}");
+    assert!(e.to_string().contains("; duplicate 8123"), "{e}");
+    check_java_args(&["-Dok=1".into()]).unwrap();
+    let e = check_java_args(&["-Dok=1".into(), "-Xmx4G".into()]).unwrap_err();
+    assert!(
+        e.to_string().contains(r#"--java-arg "-Xmx4G": set the heap"#),
+        "{e}"
     );
 }
 
@@ -70,6 +69,13 @@ fn a_server_dir_needs_its_jar_and_the_eula() {
     assert!(check_server_dir(d.path(), &l).is_err());
     std::fs::write(d.path().join("eula.txt"), "#c\neula=true\n").unwrap();
     check_server_dir(d.path(), &l).unwrap();
+    // Paper must listen on the game port: the slot forwards nothing else.
+    let props = d.path().join("server.properties");
+    std::fs::write(&props, "motd=x\nserver-port=25565\n").unwrap();
+    check_server_dir(d.path(), &l).unwrap();
+    std::fs::write(&props, "motd=x\nserver-port = 25566\n").unwrap();
+    let e = check_server_dir(d.path(), &l).unwrap_err();
+    assert!(e.to_string().contains("server-port=25566"), "{e}");
 }
 
 #[test]
@@ -117,11 +123,13 @@ fn building_an_image_validates_first() {
 /// Real `mke2fs` + `e2fsck` when e2fsprogs is installed (Linux CI; Homebrew keeps it off PATH).
 #[test]
 fn builds_a_real_image_and_fscks_it() {
-    if find_tool("mke2fs").is_err() || find_tool("e2fsck").is_err() {
-        assert!(matches!(
-            find_tool("mke2fs-definitely-absent"),
-            Err(PropelError::EnvUnsupported { .. })
-        ));
+    let tools = ["mke2fs", "e2fsck", "debugfs"];
+    if tools.iter().any(|t| crate::tool::e2fsprogs(t).is_err()) {
+        let e = read_launch(Path::new("/nonexistent.ext4")).unwrap_err();
+        assert!(
+            matches!(e, PropelError::EnvUnsupported { .. } | PropelError::Internal(_)),
+            "{e:?}"
+        );
         return;
     }
     let d = tempfile::tempdir().unwrap();
@@ -134,6 +142,16 @@ fn builds_a_real_image_and_fscks_it() {
     assert_eq!(std::fs::metadata(&img).unwrap().len(), mib << 20);
     assert!(!img.with_extension("staging").exists(), "staging is removed");
     assert_eq!(fsck(&img).unwrap(), 0);
+    // The launch config reads back without mounting.
+    assert_eq!(read_launch(&img).unwrap(), launch());
+    // An ext4 image without one is an argument error that says so.
+    let empty = d.path().join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let bare = d.path().join("bare.ext4");
+    let mke2fs = crate::tool::e2fsprogs("mke2fs").unwrap();
+    crate::tool::run(&mke2fs, &mke2fs_args(&empty, &bare, 8), &[0]).unwrap();
+    let e = read_launch(&bare).unwrap_err();
+    assert!(e.to_string().contains("has no valid /.propel/launch.json"), "{e}");
     std::fs::write(&img, b"not ext4").unwrap();
     assert!(fsck(&img).is_err());
 }
@@ -144,6 +162,10 @@ fn tails_and_failure_classification() {
     assert!(tail(&d.path().join("none"), 3).is_empty());
     std::fs::write(d.path().join("serial.log"), "a\nb\nc\n").unwrap();
     assert_eq!(tail(&d.path().join("serial.log"), 2), ["b", "c"]);
+    // Only the window at the end is read, and the line it cuts is dropped.
+    std::fs::write(d.path().join("big"), "first-long-line\nx\ny\n").unwrap();
+    assert_eq!(tail_within(&d.path().join("big"), 10, 6), ["x", "y"]);
+    assert_eq!(tail_within(&d.path().join("big"), 10, 1 << 20).len(), 3);
     std::fs::write(d.path().join("fc.log"), "[warn] x\n").unwrap();
     match boot_failure("boom".into(), d.path(), &["\x1b[31mcrash\x1b[m".into()]) {
         PropelError::BootFailed { message, log_tail } => {
@@ -198,6 +220,25 @@ fn instance_dirs_are_found_by_their_vsock() {
             .to_string()
             .contains("2 instances")
     );
+}
+
+#[test]
+fn retired_sockets_hide_a_kept_instance_dir() {
+    let d = tempfile::tempdir().unwrap();
+    let a = d.path().join("a");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::write(a.join("v.sock"), "").unwrap();
+    std::fs::write(a.join("api.sock"), "").unwrap();
+    std::fs::write(a.join("serial.log"), "kept").unwrap();
+    assert_eq!(find_instance_dir(d.path(), None).unwrap(), a);
+    retire_sockets(&a);
+    assert!(!a.join("api.sock").exists());
+    assert!(a.join("serial.log").exists(), "the logs stay");
+    assert!(matches!(
+        find_instance_dir(d.path(), None),
+        Err(PropelError::NotFound { .. })
+    ));
+    retire_sockets(&a); // idempotent
 }
 
 #[test]

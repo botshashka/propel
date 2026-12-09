@@ -70,7 +70,7 @@ fn idle_closes_live_proxies_and_unused_ports_close() {
 fn starting_holds_connections_until_live() {
     let f = Forwarder::bind(Ipv4Addr::LOCALHOST, &[0]).unwrap();
     let a = f.addrs()[0];
-    f.starting(Duration::from_secs(10));
+    f.starting(Instant::now() + Duration::from_secs(10));
     let t = std::thread::spawn(move || roundtrip(a, "early"));
     wait_until(|| f.stats().accepted == 1);
     std::thread::sleep(Duration::from_millis(50));
@@ -83,12 +83,12 @@ fn starting_holds_connections_until_live() {
 fn starting_gives_up_at_its_deadline_and_on_idle() {
     let f = Forwarder::bind(Ipv4Addr::LOCALHOST, &[0]).unwrap();
     let a = f.addrs()[0];
-    f.starting(Duration::from_millis(100));
+    f.starting(Instant::now() + Duration::from_millis(100));
     let t0 = Instant::now();
     assert!(closed(a));
     assert!(t0.elapsed() >= Duration::from_millis(90));
 
-    f.starting(Duration::from_secs(10));
+    f.starting(Instant::now() + Duration::from_secs(10));
     let t = std::thread::spawn(move || closed(a));
     wait_until(|| f.stats().accepted == 2);
     f.idle();
@@ -146,7 +146,10 @@ fn binding_a_taken_port_names_it_and_drop_stops_listening() {
     let e = Forwarder::bind(Ipv4Addr::LOCALHOST, &[port]).err().unwrap();
     assert!(e.to_string().contains(&format!("bind 127.0.0.1:{port}")), "{e}");
     let addr = f.addrs()[0];
+    // Drop wakes the accept thread at once rather than at its next poll tick.
+    let t = Instant::now();
     drop(f);
+    assert!(t.elapsed() < Duration::from_millis(50), "{:?}", t.elapsed());
     // Nothing listens any more. (Rebinding the port would race other tests' ephemeral sockets.)
     assert_eq!(
         TcpStream::connect_timeout(&addr, Duration::from_secs(2))
@@ -154,4 +157,43 @@ fn binding_a_taken_port_names_it_and_drop_stops_listening() {
             .kind(),
         io::ErrorKind::ConnectionRefused
     );
+}
+
+/// A gate change shuts the upstream too: a guest that never sends again must not pin the
+/// session's threads (the client side closing only half-closes the upstream).
+#[test]
+fn a_gate_change_releases_a_silent_upstream() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = l.local_addr().unwrap();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // Accept and hold the connection open without ever writing or closing it.
+        let (s, _) = l.accept().unwrap();
+        held_tx.send(s).unwrap();
+    });
+    let f = Forwarder::bind(Ipv4Addr::LOCALHOST, &[0]).unwrap();
+    f.live(vec![Some(up)]);
+    let _c = TcpStream::connect(f.addrs()[0]).unwrap();
+    let _server_end = held_rx.recv().unwrap();
+    wait_until(|| f.active() == 1 && f.sessions() == 1);
+    f.idle();
+    wait_until(|| f.active() == 0 && f.sessions() == 0);
+}
+
+#[test]
+fn sessions_beyond_the_cap_are_refused_at_once() {
+    let f = Forwarder::bind(Ipv4Addr::LOCALHOST, &[0]).unwrap();
+    f.starting(Instant::now() + Duration::from_secs(30));
+    let held: Vec<TcpStream> = (0..MAX_SESSIONS)
+        .map(|_| TcpStream::connect(f.addrs()[0]).unwrap())
+        .collect();
+    wait_until(|| f.sessions() == MAX_SESSIONS);
+    let t = Instant::now();
+    assert!(closed(f.addrs()[0]), "over the cap: closed, not held");
+    assert!(t.elapsed() < Duration::from_secs(5));
+    wait_until(|| f.stats().refused == 1);
+    assert_eq!(f.sessions(), MAX_SESSIONS);
+    f.idle();
+    wait_until(|| f.sessions() == 0);
+    drop(held);
 }

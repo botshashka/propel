@@ -10,9 +10,24 @@ runs:
     - uses: Swatinem/rust-cache@v2
       with:
         key: ${{ inputs.target }}
-    - uses: mlugg/setup-zig@v2
-      with:
-        version: 0.14.1
+    # Zig, pinned and checksum-verified (no setup action runs on Node 24 yet).
+    - shell: bash
+      run: |
+        set -euo pipefail
+        v=0.17.1
+        case "$(uname -m)" in
+          x86_64) arch=x86_64 sha=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a ;;
+          aarch64) arch=aarch64 sha=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795 ;;
+          *) echo "no pinned zig for $(uname -m)" >&2; exit 1 ;;
+        esac
+        dir="$RUNNER_TOOL_CACHE/zig-$arch-linux-$v"
+        if [ ! -x "$dir/zig" ]; then
+          curl -fsSL --retry 3 "https://ziglang.org/download/$v/zig-$arch-linux-$v.tar.xz" -o "$RUNNER_TEMP/zig.tar.xz"
+          echo "$sha  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TOOL_CACHE"
+        fi
+        echo "$dir" >> "$GITHUB_PATH"
+        "$dir/zig" version
     - uses: taiki-e/install-action@v2
       with:
         tool: cargo-zigbuild

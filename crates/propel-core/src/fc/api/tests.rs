@@ -124,7 +124,7 @@ fn fake_fc(replies: Vec<Vec<u8>>) -> (tempfile::TempDir, FcApi, std::sync::mpsc:
             s.write_all(&reply[mid..]).unwrap();
         }
     });
-    (d, FcApi::new(&sock), rx)
+    (d, FcApi::new(&sock, Duration::from_secs(5)), rx)
 }
 
 #[test]
@@ -166,7 +166,7 @@ fn client_round_trips_against_captured_replies() {
 #[test]
 fn connection_failures_and_waiting_for_the_socket() {
     let d = tempfile::tempdir().unwrap();
-    let api = FcApi::new(&d.path().join("api.sock"));
+    let api = FcApi::new(&d.path().join("api.sock"), Duration::from_secs(5));
     let e = api.get("/").unwrap_err();
     assert!(matches!(e, FcError::Io { .. }) && e.to_string().starts_with("firecracker GET /: "));
     assert!(
@@ -181,4 +181,15 @@ fn connection_failures_and_waiting_for_the_socket() {
     );
     let _l = UnixListener::bind(&api.sock).unwrap();
     assert!(api.wait_listening(Duration::from_secs(5), || true).is_ok());
+}
+
+#[test]
+fn an_unconnectable_path_fails_at_once_instead_of_waiting_out_the_timeout() {
+    // sun_path holds 108 bytes on Linux (104 on macOS); a longer path can never connect.
+    let d = tempfile::tempdir().unwrap();
+    let api = FcApi::new(&d.path().join("x".repeat(200)), Duration::from_secs(5));
+    let t0 = std::time::Instant::now();
+    let e = api.wait_listening(Duration::from_secs(30), || true).unwrap_err();
+    assert!(e.starts_with("connect "), "{e}");
+    assert!(t0.elapsed() < Duration::from_secs(5));
 }

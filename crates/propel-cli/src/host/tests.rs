@@ -169,6 +169,7 @@ impl Host {
             sudo_user: Some("dev".into()),
             payload: self.payload,
             provider: Some(Box::new(self.provider.clone())),
+            instances_dir: self.dir.path().join("instances"),
         }
     }
     fn run(&self, args: &[&str]) -> Run {

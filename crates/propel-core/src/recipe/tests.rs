@@ -448,3 +448,29 @@ fn warmup_timeout_defaults_to_ten_seconds() {
     assert_eq!(r.snapshot.warmup[0].timeout.as_millis(), 10_000);
     assert_eq!(r.snapshot.warmup[0].expect, None);
 }
+
+#[test]
+fn the_server_port_is_propels() {
+    let text = merge(minimal(), "[server.properties]\nserver-port = 25566\n");
+    let r = Recipe::from_toml(&text, None).unwrap();
+    let e = r.validate(None).unwrap_err().to_string();
+    assert!(
+        e.contains("server.properties.server-port: the game port is always 25565"),
+        "{e}"
+    );
+}
+
+#[test]
+fn port_problems_are_shared_with_ad_hoc_boots() {
+    assert!(port_problems(&[8123, 8124]).is_empty());
+    assert_eq!(
+        port_problems(&[0, 25565, 7, 7]),
+        [
+            "0 is not allowed (the game port is always exposed)",
+            "25565 is not allowed (the game port is always exposed)",
+            "duplicate 7",
+        ]
+    );
+    let many: Vec<u16> = (1..=20).collect();
+    assert_eq!(port_problems(&many), ["at most 19 extra ports"]);
+}

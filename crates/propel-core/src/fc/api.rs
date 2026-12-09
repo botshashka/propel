@@ -130,14 +130,15 @@ pub fn encode(method: &str, path: &str, body: Option<&Value>) -> Vec<u8> {
 #[derive(Debug, Clone)]
 pub struct FcApi {
     pub sock: PathBuf,
+    /// Per-request read/write timeout.
     pub timeout: Duration,
 }
 
 impl FcApi {
-    pub fn new(sock: &Path) -> FcApi {
+    pub fn new(sock: &Path, timeout: Duration) -> FcApi {
         FcApi {
             sock: sock.to_path_buf(),
-            timeout: Duration::from_secs(30),
+            timeout,
         }
     }
 
@@ -159,7 +160,11 @@ impl FcApi {
                 Ok(None) => {}
                 Err(why) => return Err(FcError::Malformed { request, why }),
             }
-            let n = s.read(&mut buf).map_err(io)?;
+            let n = match s.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(io(e)),
+            };
             if n == 0 {
                 return Err(FcError::Malformed {
                     request,
@@ -196,12 +201,20 @@ impl FcApi {
     }
 
     /// Waits until the API socket accepts connections, or `alive` says the process is gone, or
-    /// `timeout`. `Err` carries the reason.
+    /// `timeout`. Only "not there yet" (`NotFound`, `ConnectionRefused`) is retried; any other
+    /// connect error (an over-long path, permissions) can't resolve by waiting and returns at
+    /// once. `Err` carries the reason.
     pub fn wait_listening(&self, timeout: Duration, alive: impl Fn() -> bool) -> Result<Duration, String> {
         let t0 = Instant::now();
         loop {
-            if UnixStream::connect(&self.sock).is_ok() {
-                return Ok(t0.elapsed());
+            match UnixStream::connect(&self.sock) {
+                Ok(_) => return Ok(t0.elapsed()),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) => {}
+                Err(e) => return Err(format!("connect {}: {e}", self.sock.display())),
             }
             if !alive() {
                 return Err("firecracker exited before its API socket accepted connections".into());

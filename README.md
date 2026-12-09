@@ -5,20 +5,21 @@ Instant, disposable Minecraft (Paper) servers restored from Firecracker microVM 
 restores it in ~100 ms with the guest clock stepped to now; `propel kill` throws it away, exactly
 rolled back by construction.
 
-> Pre-release. Status: **M1** (host probe and assets) — `propel doctor` checks a host,
-> `sudo propel setup` installs Firecracker, the guest kernel and a guest root filesystem,
-> `propel version` / `init` work and `propel build` validates recipes locally; everything else
-> reports the milestone that ships it.
+> Pre-release. Status: **M2** (guest init, network slots, cold boot) — `propel doctor` checks a
+> host, `sudo propel setup` installs Firecracker, the guest kernel and a guest root filesystem,
+> the hidden `sudo propel debug boot <server-dir>` cold-boots a Paper server in a microVM (Linux
+> with KVM), `propel ping HOST:PORT` speaks Server List Ping, `propel version` / `init` work and
+> `propel build` validates recipes locally; everything else reports the milestone that ships it.
 > The spec and plan live in [`docs/v0.1-spec.md`](docs/v0.1-spec.md).
 
 ## Layout
 
 | path | what |
 |---|---|
-| `crates/propel-proto` | wire types shared by host and guest: vsock STEP + control NDJSON codecs, HTTP API v1 DTOs, error codes |
-| `crates/propel-core` | recipe / lock / manifest schemas, `recipe_hash` (RFC 8785 JCS), eligibility, `PropelError`, `propel.chunks/v1`, embedded artefacts; host probe, memory-backing decision, runtime assets (`AssetProvider`), `setup` / `doctor` logic |
+| `crates/propel-proto` | wire types shared by host and guest: the host↔guest contract (identity, paths, `launch.json`), vsock STEP + control NDJSON codecs, HTTP API v1 DTOs, error codes |
+| `crates/propel-core` | recipe / lock / manifest schemas, `recipe_hash` (RFC 8785 JCS), eligibility, `PropelError`, `propel.chunks/v1`, embedded artefacts; host probe, memory-backing decision, runtime assets (`AssetProvider`), `setup` / `doctor` logic; the boot stack (Firecracker API + spawner, netns slots + forwarder, vsock clients, Server List Ping, cold boot) |
 | `crates/propel-cli` | the `propel` binary |
-| `crates/propel-guest-init` | guest PID 1 (static musl; a stub that reaps children until the guest runtime lands) |
+| `crates/propel-guest-init` | guest PID 1 (static musl): mounts, networking, the STEP and control servers, the JVM and its log, the reaper |
 | `assets/assets.lock.toml` | every pinned runtime input (Firecracker, kernel, Temurin, Debian base image by digest), embedded into `propel` |
 | `guest/rootfs/` | files copied verbatim into the guest root filesystem |
 | `guest/agent/` | Gate B guard agent sources (verbatim) + pinned JDK; `guest/propel-guard-agent.jar` is the committed build |

@@ -7,17 +7,26 @@
 //! - **Live**: it is proxied to the guest's `direct` address; [`Forwarder::idle`] shuts every
 //!   proxied connection down, so a reset slot never carries a previous guest's sessions.
 //!
-//! Threads, not async: a dev box holds a handful of connections per slot.
+//! Threads, not async: one accept thread per forwarder, one per live session direction. A dev
+//! box holds a handful of connections per slot; [`MAX_SESSIONS`] bounds the threads a local
+//! client can make it spawn.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Sessions (held or proxied) per forwarder; beyond it a connection is closed at once.
+pub const MAX_SESSIONS: usize = 256;
+/// Back-off after a failed `accept` (e.g. `EMFILE`), which would otherwise spin: the pending
+/// connection keeps the listener readable.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Gate {
@@ -38,11 +47,25 @@ pub struct Stats {
     pub refused: u64,
 }
 
+/// Both ends of one proxied session, so a gate change can end it from either side.
+struct Session {
+    generation: u64,
+    client: TcpStream,
+    upstream: TcpStream,
+}
+
+impl Session {
+    fn end(&self) {
+        let _ = self.client.shutdown(Shutdown::Both);
+        let _ = self.upstream.shutdown(Shutdown::Both);
+    }
+}
+
 struct State {
     gate: Gate,
     /// Bumped on every gate change; proxies remember theirs.
     generation: u64,
-    conns: HashMap<u64, (u64, TcpStream)>,
+    conns: HashMap<u64, Session>,
 }
 
 struct Shared {
@@ -53,12 +76,15 @@ struct Shared {
     accepted: AtomicU64,
     proxied: AtomicU64,
     refused: AtomicU64,
+    sessions: AtomicUsize,
 }
 
 pub struct Forwarder {
     shared: Arc<Shared>,
     addrs: Vec<SocketAddr>,
-    threads: Vec<JoinHandle<()>>,
+    /// Written on drop to wake the accept thread's `poll`.
+    wake: UnixStream,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for Forwarder {
@@ -71,7 +97,7 @@ impl std::fmt::Debug for Forwarder {
 }
 
 impl Forwarder {
-    /// Binds every port on `ip` (port 0 picks a free one) and starts their accept loops, idle.
+    /// Binds every port on `ip` (port 0 picks a free one) and starts accepting, idle.
     pub fn bind(ip: Ipv4Addr, ports: &[u16]) -> io::Result<Forwarder> {
         let mut listeners = Vec::new();
         for &p in ports {
@@ -92,25 +118,22 @@ impl Forwarder {
             accepted: AtomicU64::new(0),
             proxied: AtomicU64::new(0),
             refused: AtomicU64::new(0),
+            sessions: AtomicUsize::new(0),
         });
         let addrs = listeners
             .iter()
             .map(|l| l.local_addr())
             .collect::<io::Result<Vec<_>>>()?;
-        let threads = listeners
-            .into_iter()
-            .enumerate()
-            .map(|(i, l)| {
-                let sh = shared.clone();
-                std::thread::Builder::new()
-                    .name(format!("fwd-{}", addrs[i].port()))
-                    .spawn(move || accept_loop(&sh, i, &l))
-            })
-            .collect::<io::Result<Vec<_>>>()?;
+        let (wake, woken) = UnixStream::pair()?;
+        let sh = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name(format!("fwd-{}", addrs.first().map_or(0, SocketAddr::port)))
+            .spawn(move || accept_loop(&sh, &listeners, &woken))?;
         Ok(Forwarder {
             shared,
             addrs,
-            threads,
+            wake,
+            thread: Some(thread),
         })
     }
 
@@ -135,11 +158,12 @@ impl Forwarder {
         st.gate = gate;
         st.generation += 1;
         let current = st.generation;
-        // A live gate's sessions belong to it alone: any change ends them.
-        st.conns.retain(|_, (g, s)| {
-            let keep = *g == current;
+        // A live gate's sessions belong to it alone: any change ends them, both ends, so
+        // neither pipe direction is left blocked on a half-open socket.
+        st.conns.retain(|_, s| {
+            let keep = s.generation == current;
             if !keep {
-                let _ = s.shutdown(Shutdown::Both);
+                s.end();
             }
             keep
         });
@@ -147,10 +171,9 @@ impl Forwarder {
         self.shared.changed.notify_all();
     }
 
-    pub fn starting(&self, hold: Duration) {
-        self.set(Gate::Starting {
-            until: Instant::now() + hold,
-        });
+    /// Holds new connections until [`Forwarder::live`] or `until`, whichever is first.
+    pub fn starting(&self, until: Instant) {
+        self.set(Gate::Starting { until });
     }
 
     /// `targets[i]` serves listener `i`; missing entries close their connections.
@@ -167,44 +190,88 @@ impl Forwarder {
     pub fn active(&self) -> usize {
         self.shared.state.lock().unwrap().conns.len()
     }
+
+    /// Connections being served right now: held by a `Starting` gate, connecting, or proxied.
+    pub fn sessions(&self) -> usize {
+        self.shared.sessions.load(Ordering::SeqCst)
+    }
 }
 
 impl Drop for Forwarder {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.idle();
-        for t in self.threads.drain(..) {
+        let _ = (&self.wake).write_all(b"x");
+        if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }
 }
 
-/// How often an accept loop checks for shutdown. Polling (rather than a wake-up connection)
-/// leaves no TIME_WAIT behind, so the ports rebind at once.
-const ACCEPT_POLL_MS: i32 = 100;
-
-fn readable(l: &TcpListener) -> bool {
-    let mut p = libc::pollfd {
-        fd: std::os::fd::AsRawFd::as_raw_fd(l),
+fn pollfd(fd: &impl AsRawFd) -> libc::pollfd {
+    libc::pollfd {
+        fd: fd.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
-    };
-    // SAFETY: one valid pollfd.
-    unsafe { libc::poll(&raw mut p, 1, ACCEPT_POLL_MS) > 0 }
+    }
 }
 
-fn accept_loop(sh: &Arc<Shared>, i: usize, l: &TcpListener) {
+/// Polls every listener plus the wake socket; no timeout, so a dropped forwarder's ports stop
+/// listening the moment it is dropped, and a wake socket leaves no TIME_WAIT behind.
+fn accept_loop(sh: &Arc<Shared>, listeners: &[TcpListener], woken: &UnixStream) {
+    let mut fds: Vec<libc::pollfd> = listeners.iter().map(pollfd).collect();
+    fds.push(pollfd(woken));
+    let nfds = libc::nfds_t::try_from(fds.len()).expect("a few dozen fds");
     while !sh.stop.load(Ordering::SeqCst) {
-        if !readable(l) {
+        for p in &mut fds {
+            p.revents = 0;
+        }
+        // SAFETY: `fds` is a valid array of `nfds` pollfds that outlives the call.
+        if unsafe { libc::poll(fds.as_mut_ptr(), nfds, -1) } < 0 {
+            // EINTR; anything else (EFAULT, EINVAL) can't happen with this array.
             continue;
         }
-        let Ok((conn, _)) = l.accept() else { continue };
-        let _ = conn.set_nonblocking(false);
-        sh.accepted.fetch_add(1, Ordering::SeqCst);
-        let sh = sh.clone();
-        let _ = std::thread::Builder::new()
-            .name("fwd-conn".into())
-            .spawn(move || serve(&sh, i, conn));
+        for (i, l) in listeners.iter().enumerate() {
+            if fds[i].revents == 0 {
+                continue;
+            }
+            match l.accept() {
+                Ok((conn, _)) => admit_conn(sh, i, conn),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => std::thread::sleep(ACCEPT_BACKOFF),
+            }
+        }
+    }
+}
+
+/// Counts a session for as long as it lives.
+struct SessionSlot(Arc<Shared>);
+
+impl Drop for SessionSlot {
+    fn drop(&mut self) {
+        self.0.sessions.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn admit_conn(sh: &Arc<Shared>, i: usize, conn: TcpStream) {
+    sh.accepted.fetch_add(1, Ordering::SeqCst);
+    if sh.sessions.fetch_add(1, Ordering::SeqCst) >= MAX_SESSIONS {
+        sh.sessions.fetch_sub(1, Ordering::SeqCst);
+        sh.refused.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
+    let slot = SessionSlot(sh.clone());
+    let _ = conn.set_nonblocking(false);
+    let worker = sh.clone();
+    let spawned = std::thread::Builder::new()
+        .name("fwd-conn".into())
+        .spawn(move || {
+            let _slot = slot;
+            serve(&worker, i, conn);
+        });
+    if spawned.is_err() {
+        // The closure — the session slot and the connection with it — is already dropped.
+        sh.refused.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -230,51 +297,69 @@ fn admit(sh: &Shared, i: usize) -> Option<(SocketAddr, u64)> {
 }
 
 fn serve(sh: &Arc<Shared>, i: usize, client: TcpStream) {
-    let Some((target, generation)) = admit(sh, i) else {
+    let refuse = || {
         sh.refused.fetch_add(1, Ordering::SeqCst);
-        return;
+    };
+    let Some((target, generation)) = admit(sh, i) else {
+        return refuse();
     };
     let Ok(upstream) = TcpStream::connect_timeout(&target, CONNECT_TIMEOUT) else {
-        sh.refused.fetch_add(1, Ordering::SeqCst);
-        return;
+        return refuse();
+    };
+    let (Ok(c_session), Ok(u_session), Ok(c2), Ok(u2)) = (
+        client.try_clone(),
+        upstream.try_clone(),
+        client.try_clone(),
+        upstream.try_clone(),
+    ) else {
+        return refuse();
     };
     let id = sh.next_id.fetch_add(1, Ordering::SeqCst);
     {
         let mut st = sh.state.lock().unwrap();
         if st.generation != generation {
             // The gate moved while we connected.
-            sh.refused.fetch_add(1, Ordering::SeqCst);
-            return;
+            return refuse();
         }
-        if let Ok(c) = client.try_clone() {
-            st.conns.insert(id, (generation, c));
-        }
+        st.conns.insert(
+            id,
+            Session {
+                generation,
+                client: c_session,
+                upstream: u_session,
+            },
+        );
     }
     sh.proxied.fetch_add(1, Ordering::SeqCst);
     let _ = client.set_nodelay(true);
     let _ = upstream.set_nodelay(true);
-    let (Ok(c2), Ok(u2)) = (client.try_clone(), upstream.try_clone()) else {
-        sh.state.lock().unwrap().conns.remove(&id);
-        return;
-    };
-    let up = std::thread::spawn(move || pipe(c2, u2));
-    pipe(upstream, client);
-    let _ = up.join();
-    sh.state.lock().unwrap().conns.remove(&id);
+    if let Ok(up) = std::thread::Builder::new()
+        .name("fwd-up".into())
+        .spawn(move || pipe(c2, u2))
+    {
+        pipe(upstream, client);
+        let _ = up.join();
+    }
+    if let Some(s) = sh.state.lock().unwrap().conns.remove(&id) {
+        s.end();
+    }
 }
 
-/// Copies until EOF or error, then half-closes the writer and fully closes the reader side.
+/// Copies until EOF or error, then half-closes the writer (the peer sees EOF). A failed write
+/// also shuts the reader down, so its peer stops sending into a dead session.
 fn pipe(mut from: TcpStream, mut to: TcpStream) {
     let mut buf = [0u8; 16 << 10];
     loop {
         match from.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(n) => {
                 if to.write_all(&buf[..n]).is_err() {
                     let _ = from.shutdown(Shutdown::Both);
                     break;
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
         }
     }
     let _ = to.shutdown(Shutdown::Write);

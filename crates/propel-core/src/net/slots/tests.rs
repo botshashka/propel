@@ -1,31 +1,10 @@
 use super::*;
 use crate::PropelError;
+use crate::setup::RecordingRunner;
 use std::cell::RefCell;
 
-/// Records every command; commands whose joined text contains a `fail` needle fail.
-#[derive(Default)]
-struct Rec {
-    log: RefCell<Vec<String>>,
-    fail: Vec<&'static str>,
-}
-
-impl Runner for Rec {
-    fn run(&self, argv: &[&str]) -> crate::Result<()> {
-        let line = argv.join(" ");
-        self.log.borrow_mut().push(line.clone());
-        if self.fail.iter().any(|f| line.contains(f)) {
-            Err(PropelError::Internal(format!("{line} failed")))
-        } else {
-            Ok(())
-        }
-    }
-}
-
-fn rec(fail: &[&'static str]) -> Rec {
-    Rec {
-        log: RefCell::default(),
-        fail: fail.to_vec(),
-    }
+fn rec(fail: &[&'static str]) -> RecordingRunner {
+    RecordingRunner::failing(fail)
 }
 
 #[test]
@@ -68,14 +47,6 @@ fn port_index_is_bounded() {
 }
 
 #[test]
-fn egress_parses_and_prints() {
-    for e in [Egress::None, Egress::Nat] {
-        assert_eq!(Egress::parse(e.as_str()), Ok(e));
-    }
-    assert!(Egress::parse("bridge").unwrap_err().contains("none or nat"));
-}
-
-#[test]
 fn ensure_builds_the_slot_from_a_clean_state() {
     let r = rec(&[]);
     let m = SlotManager {
@@ -84,7 +55,7 @@ fn ensure_builds_the_slot_from_a_clean_state() {
     };
     let slot = m.net.slot(2).unwrap();
     m.ensure(&slot).unwrap();
-    let log = r.log.borrow().clone();
+    let log = r.lines();
     assert_eq!(
         log,
         [
@@ -103,6 +74,8 @@ fn ensure_builds_the_slot_from_a_clean_state() {
             "ip netns exec propel-s2 sysctl -qw net.ipv4.ip_forward=1",
             "ip netns exec propel-s2 iptables -w -t nat -A PREROUTING -i pvn2 -j DNAT --to-destination 172.16.0.2",
             "ip netns exec propel-s2 iptables -w -t nat -A POSTROUTING -s 172.16.0.0/30 -o pvn2 -j MASQUERADE",
+            "ip netns exec propel-s2 iptables -w -A FORWARD -i tap0 -d 10.201.0.0/16 -m conntrack ! --ctstate RELATED,ESTABLISHED -j DROP",
+            "ip netns exec propel-s2 iptables -w -A INPUT -i tap0 -m conntrack ! --ctstate RELATED,ESTABLISHED -j DROP",
         ]
     );
 }
@@ -119,7 +92,7 @@ fn a_failed_build_tears_the_half_built_slot_down() {
         e.to_string().contains("tuntap add dev tap0 mode tap failed"),
         "{e}"
     );
-    let log = r.log.borrow();
+    let log = r.lines();
     assert_eq!(
         log[log.len() - 2..],
         ["ip netns del propel-s0", "ip link del pvh0"]
@@ -134,42 +107,66 @@ fn egress_toggles_the_netns_default_route_and_nat_needs_host_rules_once() {
         runner: &r,
     };
     let slot = m.net.slot(1).unwrap();
-    m.set_egress(&slot, Egress::Nat).unwrap();
-    m.set_egress(&slot, Egress::None).unwrap();
-    let log = r.log.borrow().clone();
+    m.set_egress(&slot, LaunchEgress::Nat).unwrap();
+    m.set_egress(&slot, LaunchEgress::None).unwrap();
+    let log = r.lines();
+    let est = "-m conntrack --ctstate RELATED,ESTABLISHED";
+    let new = "-m conntrack ! --ctstate RELATED,ESTABLISHED";
     assert_eq!(
         log,
         [
-            "sysctl -qw net.ipv4.ip_forward=1",
-            "iptables -w -t nat -C POSTROUTING -s 10.201.0.0/16 ! -d 10.201.0.0/16 -j MASQUERADE",
-            "iptables -w -t nat -I POSTROUTING -s 10.201.0.0/16 ! -d 10.201.0.0/16 -j MASQUERADE",
-            "iptables -w -t filter -C FORWARD -i pvh+ -j ACCEPT",
-            "iptables -w -t filter -I FORWARD -i pvh+ -j ACCEPT",
-            "iptables -w -t filter -C FORWARD -o pvh+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-            "iptables -w -t filter -I FORWARD -o pvh+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-            "ip -n propel-s1 route replace default via 10.201.1.1",
-            "ip -n propel-s1 route flush exact 0.0.0.0/0",
+            "sysctl -qw net.ipv4.ip_forward=1".to_owned(),
+            "iptables -w -t nat -C POSTROUTING -s 10.201.0.0/16 ! -d 10.201.0.0/16 -j MASQUERADE".into(),
+            "iptables -w -t nat -I POSTROUTING -s 10.201.0.0/16 ! -d 10.201.0.0/16 -j MASQUERADE".into(),
+            // The first failed check rebuilds the whole chain, in order.
+            format!("iptables -w -t filter -C PROPEL-FORWARD -o pvh+ {est} -j ACCEPT"),
+            "iptables -w -t filter -N PROPEL-FORWARD".into(),
+            "iptables -w -t filter -F PROPEL-FORWARD".into(),
+            format!("iptables -w -t filter -A PROPEL-FORWARD -o pvh+ {est} -j ACCEPT"),
+            "iptables -w -t filter -A PROPEL-FORWARD -o pvh+ -j DROP".into(),
+            "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -j ACCEPT".into(),
+            format!("iptables -w -t filter -C PROPEL-INPUT -i pvh+ {new} -j DROP"),
+            "iptables -w -t filter -N PROPEL-INPUT".into(),
+            "iptables -w -t filter -F PROPEL-INPUT".into(),
+            format!("iptables -w -t filter -A PROPEL-INPUT -i pvh+ {new} -j DROP"),
+            "iptables -w -t filter -C FORWARD -j PROPEL-FORWARD".into(),
+            "iptables -w -t filter -I FORWARD -j PROPEL-FORWARD".into(),
+            "iptables -w -t filter -C INPUT -j PROPEL-INPUT".into(),
+            "iptables -w -t filter -I INPUT -j PROPEL-INPUT".into(),
+            "ip -n propel-s1 route replace default via 10.201.1.1".into(),
+            "ip -n propel-s1 route flush exact 0.0.0.0/0".into(),
         ]
     );
 
-    // Rules already present: only the checks run.
+    // Everything already present: only the checks run.
     let r = rec(&[]);
     let m = SlotManager {
         net: SlotNet::default(),
         runner: &r,
     };
     m.ensure_host_nat().unwrap();
-    assert_eq!(r.log.borrow().iter().filter(|l| l.contains(" -I ")).count(), 0);
+    assert!(
+        r.log.borrow().iter().skip(1).all(|l| l.contains(" -C ")),
+        "{:?}",
+        r.lines()
+    );
 
-    // A failing insert or route is an error.
-    for needle in [" -I ", "route replace"] {
+    // A failing insert, flush, append or route is an error; a failing `-N` (the chain exists)
+    // is not.
+    for needle in [" -I ", " -F ", " -A ", "route replace"] {
         let r = rec(&["-C", needle]);
         let m = SlotManager {
             net: SlotNet::default(),
             runner: &r,
         };
-        assert!(m.set_egress(&slot, Egress::Nat).is_err(), "{needle}");
+        assert!(m.set_egress(&slot, LaunchEgress::Nat).is_err(), "{needle}");
     }
+    let r = rec(&["-C", " -N "]);
+    let m = SlotManager {
+        net: SlotNet::default(),
+        runner: &r,
+    };
+    m.ensure_host_nat().unwrap();
     let r = rec(&["ip_forward"]);
     let m = SlotManager {
         net: SlotNet::default(),
@@ -178,12 +175,35 @@ fn egress_toggles_the_netns_default_route_and_nat_needs_host_rules_once() {
     assert!(m.ensure_host_nat().is_err());
 }
 
+/// The isolation rules, rule by rule: what a guest-started connection meets.
 #[test]
-fn host_nat_removal_deletes_duplicates_until_gone() {
+fn host_filter_rules_drop_new_connections_into_slots_and_onto_the_host() {
+    let rules: Vec<String> = host_filter_rules()
+        .iter()
+        .map(|r| r.argv("-A").join(" "))
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            "iptables -w -t filter -A PROPEL-FORWARD -o pvh+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+            // Slot-to-slot and anything else not a reply: dropped before the accept below.
+            "iptables -w -t filter -A PROPEL-FORWARD -o pvh+ -j DROP",
+            "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -j ACCEPT",
+            "iptables -w -t filter -A PROPEL-INPUT -i pvh+ -m conntrack ! --ctstate RELATED,ESTABLISHED -j DROP",
+        ]
+    );
+}
+
+#[test]
+fn host_nat_removal_deletes_duplicates_and_the_chains() {
     struct Twice(RefCell<u32>, RefCell<Vec<String>>);
     impl Runner for Twice {
         fn run(&self, argv: &[&str]) -> crate::Result<()> {
-            self.1.borrow_mut().push(argv.join(" "));
+            let line = argv.join(" ");
+            self.1.borrow_mut().push(line.clone());
+            if !line.contains(" -D ") {
+                return Ok(());
+            }
             let mut n = self.0.borrow_mut();
             *n += 1;
             // Each rule deletes twice, then is gone.
@@ -201,10 +221,47 @@ fn host_nat_removal_deletes_duplicates_until_gone() {
     }
     .remove_host_nat();
     let log = r.1.borrow();
-    assert_eq!(log.len(), 9);
+    // Two jumps and the MASQUERADE, three `-D` each; `-F` and `-X` per chain.
+    assert_eq!(log.iter().filter(|l| l.contains(" -D ")).count(), 9);
+    assert_eq!(
+        log.iter().filter(|l| !l.contains(" -D ")).collect::<Vec<_>>(),
+        [
+            "iptables -w -t filter -F PROPEL-FORWARD",
+            "iptables -w -t filter -X PROPEL-FORWARD",
+            "iptables -w -t filter -F PROPEL-INPUT",
+            "iptables -w -t filter -X PROPEL-INPUT",
+        ]
+    );
+    assert!(log.last().unwrap().contains("-t nat -D POSTROUTING"));
+}
+
+#[test]
+fn a_slot_lock_is_exclusive_names_its_holder_and_frees_on_drop() {
+    let d = tempfile::tempdir().unwrap();
+    let locks = d.path().join("slots");
+    let slot = SlotNet::default().slot(3).unwrap();
+    let held = slot.lock(&locks).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(locks.join("3.lock")).unwrap(),
+        format!("{}\n", std::process::id())
+    );
+    // flock is per open file description, so a second open in this process still conflicts.
+    let e = slot.lock(&locks).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::InUse);
     assert!(
-        log.iter()
-            .all(|l| l.starts_with("iptables -w -t ") && l.contains(" -D "))
+        e.to_string().contains(&format!("pid {}", std::process::id())),
+        "{e}"
+    );
+    // Another slot is independent.
+    let _other = SlotNet::default().slot(4).unwrap().lock(&locks).unwrap();
+    drop(held);
+    let _again = slot.lock(&locks).unwrap();
+    // An unopenable lock directory is an I/O error, not `in use`.
+    let file = d.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    assert_ne!(
+        slot.lock(&file).unwrap_err().code(),
+        propel_proto::ErrorCode::InUse
     );
 }
 
@@ -216,24 +273,34 @@ fn release_flushes_conntrack_best_effort() {
         runner: &r,
     };
     m.release(&m.net.slot(4).unwrap());
-    assert_eq!(*r.log.borrow(), ["ip netns exec propel-s4 conntrack -F"]);
+    assert_eq!(r.lines(), ["ip netns exec propel-s4 conntrack -F"]);
 }
 
 #[test]
-fn reconcile_tears_down_every_leftover_slot() {
+fn reconcile_tears_down_every_leftover_slot_nobody_holds() {
     let d = tempfile::tempdir().unwrap();
-    for name in ["propel-s0", "propel-s5", "propel-s999", "propel-sx", "other"] {
+    let locks = d.path().join("locks");
+    for name in [
+        "propel-s0",
+        "propel-s5",
+        "propel-s7",
+        "propel-s999",
+        "propel-sx",
+        "other",
+    ] {
         std::fs::write(d.path().join(name), "").unwrap();
     }
-    assert_eq!(leftover_slots(d.path()), [0, 5, 999]);
+    assert_eq!(leftover_slots(d.path()), [0, 5, 7, 999]);
     let r = rec(&[]);
     let m = SlotManager {
         net: SlotNet::default(),
         runner: &r,
     };
-    assert_eq!(m.reconcile(d.path()), [0, 5]);
+    // Slot 7 belongs to a live boot.
+    let _live = m.net.slot(7).unwrap().lock(&locks).unwrap();
+    assert_eq!(m.reconcile(d.path(), &locks).unwrap(), [0, 5]);
     assert_eq!(
-        *r.log.borrow(),
+        r.lines(),
         [
             "ip netns del propel-s0",
             "ip link del pvh0",
@@ -243,16 +310,17 @@ fn reconcile_tears_down_every_leftover_slot() {
     );
     assert!(leftover_slots(&d.path().join("missing")).is_empty());
     assert!(format!("{m:?}").contains("SlotNet"));
+    // A broken lock directory is an error rather than a silent teardown.
+    let file = d.path().join("other");
+    assert!(m.reconcile(d.path(), &file).is_err());
 }
 
-/// The real commands, in a privileged Linux environment with iproute2 and iptables
-/// (`PROPEL_IT_NET=1`; `kvm-it.yml` and a `--privileged` container set it).
+/// The real commands, in a privileged Linux environment with iproute2 and iptables (CI's
+/// `netns` job runs the ignored tests as root).
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "needs root, iproute2 and iptables"]
 fn real_slot_lifecycle_when_privileged() {
-    if std::env::var_os("PROPEL_IT_NET").is_none() {
-        return;
-    }
     let r = crate::setup::RealRunner;
     let m = SlotManager {
         net: SlotNet::default(),
@@ -263,10 +331,23 @@ fn real_slot_lifecycle_when_privileged() {
     assert!(slot.exists());
     assert!(leftover_slots(Path::new(NETNS_DIR)).contains(&250));
     // `none` on a fresh slot (no default route yet) is fine, and both directions are repeatable.
-    for e in [Egress::None, Egress::Nat, Egress::Nat, Egress::None, Egress::None] {
+    let (none, nat) = (LaunchEgress::None, LaunchEgress::Nat);
+    for e in [none, nat, nat, none, none] {
         m.set_egress(&slot, e).unwrap();
     }
     m.release(&slot);
+    // A second `nat` set-up finds every host rule in place and adds none.
+    m.ensure_host_nat().unwrap();
+    for r in host_filter_rules().iter().chain(&host_jumps()) {
+        let argv = r.argv("-D");
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        crate::setup::RealRunner.run(&refs).unwrap();
+        assert!(
+            crate::setup::RealRunner.run(&refs).is_err(),
+            "{argv:?} was duplicated"
+        );
+    }
+    m.ensure_host_nat().unwrap();
     // Over an existing slot: torn down and rebuilt.
     m.ensure(&slot).unwrap();
     m.teardown(&slot);

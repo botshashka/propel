@@ -9,10 +9,10 @@
 use super::GuestPayload;
 use crate::digest::{Digest, Sha256Hex};
 use crate::{PropelError, fsx};
+use propel_proto::guest;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 /// A file Propel writes into every rootfs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,16 +44,27 @@ pub const ROOTFS_FILES: &[RootfsFile] = &[
     },
 ];
 
-pub const GUEST_INIT_PATH: &str = "sbin/propel-guest-init";
+/// `/a/b` → `a/b`: the guest's absolute paths, relative to the tree the image is built from.
+const fn relative(abs: &'static str) -> &'static str {
+    match abs.as_bytes().split_first() {
+        Some((b'/', rest)) => match std::str::from_utf8(rest) {
+            Ok(r) => r,
+            Err(_) => panic!("a str minus its leading '/' is UTF-8"),
+        },
+        _ => panic!("guest paths are absolute"),
+    }
+}
+
+pub const GUEST_INIT_PATH: &str = relative(guest::GUEST_INIT);
 pub const GUEST_INIT_MODE: u32 = 0o755;
-pub const AGENT_PATH: &str = "opt/propel/propel-guard-agent.jar";
+pub const AGENT_PATH: &str = relative(guest::AGENT_JAR);
 pub const AGENT_MODE: u32 = 0o644;
 /// What a recipe's own `-javaagent:` must not name (a second copy of the guard agent).
 pub const AGENT_FILE_STEM: &str = "propel-guard-agent";
-pub const JAVA_SECURITY_PATH: &str = "opt/propel/java.security.override";
-pub const JDK_DIR: &str = "opt/jdk";
+pub const JAVA_SECURITY_PATH: &str = relative(guest::JAVA_SECURITY);
+pub const JDK_DIR: &str = relative(guest::JDK_DIR);
 /// `/etc/resolv.conf` → `/run/resolv.conf`, which the guest init writes per boot (§4.2).
-pub const RESOLV_TARGET: &str = "/run/resolv.conf";
+pub const RESOLV_TARGET: &str = guest::RESOLV_CONF;
 /// Mount points the guest init needs on the read-only root (§4.1), with their modes.
 pub const MOUNT_POINTS: &[(&str, u32)] = &[
     ("proc", 0o555),
@@ -61,8 +72,8 @@ pub const MOUNT_POINTS: &[(&str, u32)] = &[
     ("dev", 0o755),
     ("run", 0o755),
     ("tmp", 0o1777),
-    ("srv/paper", 0o755),
-    ("srv/server", 0o755),
+    (relative(guest::SERVER_LOWER_DIR), 0o755),
+    (relative(guest::SERVER_DIR), 0o755),
 ];
 /// Docker build debris a base image may carry, removed from the root.
 pub const DEBRIS: &[&str] = &[".dockerenv", ".dockerinit"];
@@ -377,7 +388,7 @@ pub fn tree_bytes(dir: &Path) -> crate::Result<u64> {
 
 /// Image size: tree + headroom, in MiB.
 pub fn image_mib(tree_bytes: u64) -> u64 {
-    tree_bytes.div_ceil(1 << 20) + HEADROOM_MIB
+    crate::tool::image_mib(tree_bytes, HEADROOM_MIB)
 }
 
 /// A filesystem UUID derived from `assets_hash` (RFC 4122 variant, version 8 "custom"), so a
@@ -415,33 +426,11 @@ pub fn mke2fs_args(dir: &Path, img: &Path, assets_hash: &Digest, size_mib: u64) 
     args
 }
 
-/// `mke2fs` from `PATH`, or the sbin directories `sudo` may leave out.
-pub fn find_mke2fs() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .chain(["/usr/sbin", "/sbin"].map(PathBuf::from))
-        .map(|d| d.join("mke2fs"))
-        .find(|p| p.is_file())
-}
-
 /// Step 4: packs `dir` into an ext4 image at `img`.
 pub fn mke2fs(dir: &Path, img: &Path, assets_hash: &Digest) -> crate::Result<u64> {
-    let bin = find_mke2fs().ok_or_else(|| PropelError::EnvUnsupported {
-        message: "mke2fs not found".into(),
-        remedy: Some("install e2fsprogs (`sudo apt-get install e2fsprogs`)".into()),
-    })?;
+    let bin = crate::tool::e2fsprogs("mke2fs")?;
     let size = image_mib(tree_bytes(dir)?);
-    let out = Command::new(&bin)
-        .args(mke2fs_args(dir, img, assets_hash, size))
-        .output()
-        .map_err(|e| PropelError::io("run", &bin, e))?;
-    if !out.status.success() {
-        return Err(PropelError::Internal(format!(
-            "mke2fs failed ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
+    crate::tool::run(&bin, &mke2fs_args(dir, img, assets_hash, size), &[0])?;
     Ok(size)
 }
 

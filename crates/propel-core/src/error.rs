@@ -224,6 +224,14 @@ impl PropelError {
         PropelError::Internal(format!("{what} {}: {e}", path.display()))
     }
 
+    /// `what` did not happen within `after`.
+    pub fn timeout(what: impl Into<String>, after: std::time::Duration) -> Self {
+        PropelError::Timeout {
+            what: what.into(),
+            after_ms: duration_ms(after),
+        }
+    }
+
     /// A single recipe (or lock) problem; `origin` is the file it came from.
     pub fn recipe_invalid(origin: Option<&str>, problem: impl Into<String>) -> Self {
         PropelError::RecipeInvalid {
@@ -240,6 +248,19 @@ impl PropelError {
             remedy: Some("use `cargo xtask dist`".into()),
         }
     }
+}
+
+/// `d` in whole milliseconds, saturating.
+pub fn duration_ms(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Whether `e` is a socket timeout (`SO_RCVTIMEO`/`SO_SNDTIMEO` report `WouldBlock` on Unix).
+pub fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
 }
 
 #[cfg(test)]

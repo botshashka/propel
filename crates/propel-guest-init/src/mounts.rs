@@ -6,6 +6,7 @@
 //! runtime write lands in guest RAM and therefore inside the snapshot. Bake mode mounts
 //! `/dev/vdb` read-write directly at `/srv/server`: the bake writes the image itself.
 
+pub use propel_proto::guest::SERVER_DEVICE;
 use propel_proto::guest::{GuestMode, LaunchVm, SERVER_DIR, SERVER_LOWER_DIR};
 
 pub const MS_RDONLY: u64 = 1;
@@ -13,7 +14,6 @@ pub const MS_NOSUID: u64 = 2;
 pub const MS_NODEV: u64 = 4;
 pub const MS_NOEXEC: u64 = 8;
 
-pub const SERVER_DEVICE: &str = "/dev/vdb";
 pub const OV_UPPER: &str = "/run/ov/upper";
 pub const OV_WORK: &str = "/run/ov/work";
 

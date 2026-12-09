@@ -21,8 +21,13 @@ pub const GUEST_MAC: &str = "06:00:AC:10:00:02";
 pub const GUEST_HOSTNAME: &str = "propel-guest";
 /// Firecracker's vsock guest CID.
 pub const GUEST_CID: u32 = 3;
-/// The game port inside the guest.
+/// The game port inside the guest. Propel owns `server-port`, so it is always this.
 pub const GAME_PORT: u16 = 25565;
+/// The TAP inside every slot netns (Firecracker's `host_dev_name`).
+pub const TAP: &str = "tap0";
+/// The vsock socket, relative to the instance directory (Firecracker's cwd), so every clone of a
+/// snapshot gets its own.
+pub const VSOCK_UDS: &str = "v.sock";
 
 /// The guest's root, server image and server working directory (§4.1).
 pub const SERVER_LOWER_DIR: &str = "/srv/paper";
@@ -32,8 +37,18 @@ pub const PAPER_LOG: &str = "/run/paper.out";
 /// Written by the STEP helper once the clock is stepped.
 pub const READY_FILE: &str = "/run/propel-ready";
 pub const RESOLV_CONF: &str = "/run/resolv.conf";
+
+/// The guest root filesystem layout the host builds and init relies on (`assets::rootfs` derives
+/// its relative paths from these).
+pub const GUEST_INIT: &str = "/sbin/propel-guest-init";
+pub const JDK_DIR: &str = "/opt/jdk";
 pub const JAVA: &str = "/opt/jdk/bin/java";
 pub const JCMD: &str = "/opt/jdk/bin/jcmd";
+pub const AGENT_JAR: &str = "/opt/propel/propel-guard-agent.jar";
+pub const JAVA_SECURITY: &str = "/opt/propel/java.security.override";
+/// The drives in Firecracker's order: the root filesystem first, the server image second.
+pub const ROOT_DEVICE: &str = "/dev/vda";
+pub const SERVER_DEVICE: &str = "/dev/vdb";
 
 // ---- kernel command line ------------------------------------------------------------------
 
@@ -41,7 +56,7 @@ pub const JCMD: &str = "/opt/jdk/bin/jcmd";
 /// non-negotiable: without it pre-snapshot prep frees nothing [H f8].
 pub const KERNEL_CMDLINE: &str = "console=ttyS0 reboot=k panic=1 ro root=/dev/vda rootfstype=ext4 \
      init=/sbin/propel-guest-init quiet loglevel=3 init_on_free=1";
-/// The cmdline token selecting the guest mode (Gate B's `propel_variant=` mechanism).
+/// The cmdline token selecting the guest mode.
 pub const MODE_TOKEN: &str = "propel.mode";
 
 /// Which boot the guest is in. The wire enum lives in [`crate::control::GuestMode`].
@@ -61,7 +76,7 @@ pub fn kernel_cmdline(mode: GuestMode) -> String {
 pub fn parse_mode(cmdline: &str) -> Result<GuestMode, String> {
     let mut mode = GuestMode::Run;
     for tok in cmdline.split_ascii_whitespace() {
-        if let Some(v) = tok.strip_prefix("propel.mode=") {
+        if let Some(v) = tok.strip_prefix(MODE_TOKEN).and_then(|t| t.strip_prefix('=')) {
             mode = match v {
                 "run" => GuestMode::Run,
                 "bake" => GuestMode::Bake,
@@ -101,8 +116,11 @@ pub struct LaunchJava {
     pub server_args: Vec<String>,
 }
 
+/// The server jar, relative to the server directory.
+pub const SERVER_JAR: &str = "paper.jar";
+
 fn default_jar() -> String {
-    "paper.jar".into()
+    SERVER_JAR.into()
 }
 
 fn default_server_args() -> Vec<String> {
@@ -140,8 +158,11 @@ impl LaunchNetwork {
     }
 }
 
-/// Nameservers of a bake whose recipe is offline (and so names none).
+/// Nameservers of a bake whose recipe is offline (and so names none): two, because a bake that
+/// can't resolve fails outright.
 pub const BAKE_DNS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
+/// Nameservers of a `nat` run that names none.
+pub const DEFAULT_NAT_DNS: [Ipv4Addr; 1] = [Ipv4Addr::new(1, 1, 1, 1)];
 
 fn nameservers(dns: &[Ipv4Addr]) -> String {
     let mut s: String = dns.iter().map(|d| format!("nameserver {d}\n")).collect();
@@ -157,11 +178,18 @@ pub struct LaunchVm {
     pub tmp_mib: u32,
 }
 
+/// `vm.run_mib` / `vm.tmp_mib` defaults and minima (the recipe's `[vm]` uses the same).
+pub const DEFAULT_RUN_MIB: u32 = 768;
+pub const DEFAULT_TMP_MIB: u32 = 256;
+/// The smallest tmpfs a guest can run with (overlay upper + logs need room).
+pub const MIN_RUN_MIB: u32 = 64;
+pub const MIN_TMP_MIB: u32 = 16;
+
 impl Default for LaunchVm {
     fn default() -> Self {
         Self {
-            run_mib: 768,
-            tmp_mib: 256,
+            run_mib: DEFAULT_RUN_MIB,
+            tmp_mib: DEFAULT_TMP_MIB,
         }
     }
 }
@@ -192,10 +220,6 @@ impl fmt::Display for LaunchError {
 }
 
 impl std::error::Error for LaunchError {}
-
-/// The smallest tmpfs a guest can run with (overlay upper + logs need room).
-pub const MIN_RUN_MIB: u32 = 16;
-pub const MIN_TMP_MIB: u32 = 1;
 
 impl LaunchConfig {
     pub fn new(java_args: Vec<String>) -> Self {
@@ -267,10 +291,6 @@ impl LaunchConfig {
         Ok(())
     }
 
-    pub fn resolv_conf(&self) -> String {
-        self.network.resolv_conf()
-    }
-
     /// `argv` of the server process (argv[0] is [`JAVA`]).
     pub fn java_argv(&self) -> Vec<String> {
         let mut v = vec![JAVA.to_owned()];
@@ -338,7 +358,7 @@ mod tests {
         // Minimal form: everything but schema and java.args defaults.
         let min =
             LaunchConfig::parse(br#"{"schema":"propel.launch/v1","java":{"args":["-Xmx1G"]}}"#).unwrap();
-        assert_eq!(min.java.jar, "paper.jar");
+        assert_eq!(min.java.jar, SERVER_JAR);
         assert_eq!(min.java.server_args, ["--nogui"]);
         assert_eq!(min.network, LaunchNetwork::default());
         assert_eq!(
@@ -381,8 +401,8 @@ mod tests {
                 "at least one nameserver",
                 Box::new(|c| c.network.egress = LaunchEgress::Nat),
             ),
-            ("vm.run_mib", Box::new(|c| c.vm.run_mib = 8)),
-            ("vm.run_mib", Box::new(|c| c.vm.tmp_mib = 0)),
+            ("vm.run_mib", Box::new(|c| c.vm.run_mib = MIN_RUN_MIB - 1)),
+            ("vm.run_mib", Box::new(|c| c.vm.tmp_mib = MIN_TMP_MIB - 1)),
         ];
         for (want, f) in cases {
             let mut c = sample();
@@ -408,25 +428,36 @@ mod tests {
     fn resolv_conf_is_the_proven_offline_config_or_the_nameservers() {
         let mut c = sample();
         assert_eq!(
-            c.resolv_conf(),
+            c.network.resolv_conf(),
             "nameserver 127.0.0.1\noptions timeout:1 attempts:1\n"
         );
-        assert_eq!(LaunchNetwork::default().resolv_conf(), c.resolv_conf());
+        assert_eq!(LaunchNetwork::default().resolv_conf(), c.network.resolv_conf());
         c.network.egress = LaunchEgress::Nat;
         c.network.dns = vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)];
         c.validate().unwrap();
+        let nat = c.network.resolv_conf();
         assert_eq!(
-            c.resolv_conf(),
+            nat,
             "nameserver 1.1.1.1\nnameserver 9.9.9.9\noptions timeout:2 attempts:2\n"
         );
         assert_eq!(serde_json::to_value(LaunchEgress::Nat).unwrap(), "nat");
-        assert_eq!(c.network.resolv_conf_for(GuestMode::Run), c.resolv_conf());
-        assert_eq!(c.network.resolv_conf_for(GuestMode::Bake), c.resolv_conf());
+        assert_eq!(c.network.resolv_conf_for(GuestMode::Run), nat);
+        assert_eq!(c.network.resolv_conf_for(GuestMode::Bake), nat);
         // An offline recipe still bakes online, through the default resolvers.
         assert_eq!(
             LaunchNetwork::default().resolv_conf_for(GuestMode::Bake),
             "nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n"
         );
+    }
+
+    #[test]
+    fn the_cmdline_and_paths_agree_with_the_layout_constants() {
+        assert!(KERNEL_CMDLINE.contains(&format!(" init={GUEST_INIT} ")));
+        assert!(KERNEL_CMDLINE.contains(&format!(" root={ROOT_DEVICE} ")));
+        for p in [JAVA, JCMD] {
+            assert!(p.starts_with(&format!("{JDK_DIR}/bin/")), "{p}");
+        }
+        assert_eq!(LaunchConfig::new(vec!["-X".into()]).java.jar, SERVER_JAR);
     }
 
     #[test]

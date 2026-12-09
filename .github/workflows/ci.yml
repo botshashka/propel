@@ -53,13 +53,13 @@ jobs:
         run: cargo llvm-cov --workspace --lcov --output-path lcov.info
       - name: coverage summary
         run: cargo llvm-cov report --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: lcov
           path: lcov.info
 
-  # The slot and boot-guard tests that run real `ip`/`iptables` commands (PROPEL_IT_NET=1): the
-  # test binary builds as the runner user and runs as root.
+  # The ignored tests — the slot and boot-guard tests that run real `ip`/`iptables` commands:
+  # the test binary builds as the runner user and runs as root.
   netns:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -68,12 +68,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: real netns slot commands as root
         run: |
+          set -euo pipefail
           bin=$(cargo test -p propel-core --lib --no-run --message-format=json \
             | jq -r 'select(.profile.test == true and .target.name == "propel_core") | .executable')
           test -x "$bin"
-          sudo env PROPEL_IT_NET=1 "$bin" --test-threads 1 net::slots boot::linux 2>&1 | tee netns.out
+          sudo "$bin" --ignored --test-threads 1 2>&1 | tee netns.out
           grep -E 'real_slot_lifecycle_when_privileged \.\.\. ok' netns.out
-          grep -E 'a_committed_boot_keeps_its_slot_and_a_failed_one_releases_it \.\.\. ok' netns.out
+          grep -E 'the_guard_releases_the_slot_and_the_lock_on_drop \.\.\. ok' netns.out
 
   musl:
     name: musl (${{ matrix.target }})
@@ -105,7 +106,7 @@ jobs:
       - name: unit tests against the real embedded guest init
         if: startsWith(matrix.target, 'x86_64')
         run: PROPEL_GUEST_INIT="$PWD/target/dist/${{ matrix.target }}/propel-guest-init" cargo test -p propel-core -p propel-cli
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: propel-${{ matrix.target }}
           path: target/dist/${{ matrix.target }}/
@@ -116,7 +117,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: .xtask/dl
           key: jdk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('guest/agent/jdk.toml') }}

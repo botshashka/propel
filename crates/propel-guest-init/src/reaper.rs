@@ -52,6 +52,12 @@ impl Reaper {
         }
     }
 
+    /// A reaper that lives for the rest of the process (spawned children and their waiter
+    /// threads hold `&'static` references to it).
+    pub fn leaked(mode: Mode) -> &'static Reaper {
+        Box::leak(Box::new(Reaper::new(mode)))
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<i32, Option<i32>>> {
         self.children.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -77,11 +83,14 @@ impl Reaper {
     }
 
     fn record(&self, pid: i32, raw: i32) {
-        let mut g = self.lock();
+        Self::record_in(&mut self.lock(), pid, raw);
+        self.cond.notify_all();
+    }
+
+    /// Records under the caller's guard, so a reused pid can't be registered in between.
+    fn record_in(g: &mut HashMap<i32, Option<i32>>, pid: i32, raw: i32) {
         if let Some(slot) = g.get_mut(&pid) {
             *slot = Some(exit_code(raw));
-            drop(g);
-            self.cond.notify_all();
         }
     }
 
@@ -108,15 +117,16 @@ impl Reaper {
             if r != 0 || pid == 0 {
                 return n;
             }
-            let g = self.lock();
+            let mut g = self.lock();
             let mut st = 0;
             // SAFETY: collects that exact zombie; ECHILD if spawn's own error path got it first.
             let got = unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) };
-            drop(g);
             if got == pid {
-                self.record(pid, st);
+                Self::record_in(&mut g, pid, st);
                 n += 1;
             }
+            drop(g);
+            self.cond.notify_all();
         }
     }
 
@@ -156,7 +166,7 @@ mod tests {
     use super::*;
 
     fn reaper() -> &'static Reaper {
-        Box::leak(Box::new(Reaper::new(Mode::PerChild)))
+        Reaper::leaked(Mode::PerChild)
     }
 
     #[test]
@@ -215,7 +225,7 @@ mod tests {
             assert!(st.success(), "global reaper check failed in the child process");
             return;
         }
-        let r: &'static Reaper = Box::leak(Box::new(Reaper::new(Mode::Global)));
+        let r = Reaper::leaked(Mode::Global);
         let c = r.spawn(Command::new("sh").args(["-c", "exit 5"])).unwrap();
         let mine = c.id() as i32;
         // An unregistered child, as an orphan would be.

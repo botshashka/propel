@@ -1,11 +1,13 @@
-//! `fc-spawner` (spec §3.2): the one long-lived thread that forks every Firecracker.
+//! `fc-spawner` (spec §3.2): the thread that forks Firecracker.
 //!
 //! In the child, before `execve`: `prctl(PR_SET_PDEATHSIG, SIGKILL)`, `setns` into the slot's
 //! network namespace, and (optionally) joining the instance cgroup; std's `Command` has already
-//! done the `chdir` into the instance directory. `PDEATHSIG` fires when the *forking thread*
-//! dies, not the process — forking from a pool thread would kill VMs whenever that thread
-//! retires — so every fork happens on this thread, and the thread lives as long as the
-//! [`Spawner`]. Dropping the `Spawner` ends the thread and SIGKILLs every VM it started.
+//! done the `chdir` into the instance directory and moved the child into its own process group,
+//! so a terminal's Ctrl-C reaches only Propel, which stops the VM in order. `PDEATHSIG` fires
+//! when the *forking thread* dies, not the process — forking from a pool thread would kill VMs
+//! whenever that thread retires — so every fork happens on a dedicated thread that lives exactly
+//! as long as its [`Spawner`]. Each `Spawner` owns one such thread; dropping it ends the thread
+//! and SIGKILLs every VM it started.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -66,11 +68,14 @@ fn spawn_one(spec: SpawnSpec, parent: libc::pid_t) -> io::Result<Child> {
         .current_dir(&spec.cwd)
         .stdin(Stdio::null())
         .stdout(out)
-        .stderr(err);
+        .stderr(err)
+        .process_group(0);
     let netns_fd = netns.as_ref().map(AsRawFd::as_raw_fd);
     let cgroup_fd = cgroup.as_ref().map(AsRawFd::as_raw_fd);
     // SAFETY: the closure runs between fork and exec and only makes async-signal-safe syscalls
-    // (prctl, getppid, setns, write) on descriptors opened before the fork.
+    // (prctl, getppid, setns, write) on descriptors opened before the fork; it never allocates
+    // (the forking process is multi-threaded, so the allocator's lock may be held by a thread
+    // that no longer exists in the child) — every error is a raw errno.
     unsafe {
         cmd.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) != 0 {
@@ -78,7 +83,7 @@ fn spawn_one(spec: SpawnSpec, parent: libc::pid_t) -> io::Result<Child> {
             }
             // The parent may have died between fork and prctl: then nobody would kill us.
             if libc::getppid() != parent {
-                return Err(io::Error::other("the parent exited during spawn"));
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
             }
             if let Some(fd) = netns_fd
                 && libc::setns(fd, libc::CLONE_NEWNET) != 0
@@ -154,7 +159,7 @@ mod tests {
     }
 
     /// A process is gone once it no longer exists or is a zombie nobody reaped.
-    pub(crate) fn is_dead(pid: u32) -> bool {
+    fn is_dead(pid: u32) -> bool {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Err(_) => true,
             Ok(s) => s
@@ -181,6 +186,21 @@ mod tests {
         );
         assert!(text.contains("SigBlk:\t0000000000000000"), "{text}");
         assert!(text.ends_with("err\n"), "stderr shares the output: {text}");
+    }
+
+    #[test]
+    fn children_get_their_own_process_group() {
+        let s = Spawner::start().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let mut sp = spec("sh", &["-c", "cut -d' ' -f5 /proc/$$/stat; echo $$"]);
+        sp.output = Some(File::create(d.path().join("out")).unwrap());
+        assert!(s.spawn(sp).unwrap().wait().unwrap().success());
+        let text = std::fs::read_to_string(d.path().join("out")).unwrap();
+        let v: Vec<&str> = text.split_whitespace().collect();
+        assert_eq!(v.len(), 2, "{text}");
+        assert_eq!(v[0], v[1], "the child leads its own group: {text}");
+        // SAFETY: getpgrp has no preconditions.
+        assert_ne!(v[0], unsafe { libc::getpgrp() }.to_string());
     }
 
     #[test]

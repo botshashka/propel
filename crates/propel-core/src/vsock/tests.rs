@@ -5,6 +5,7 @@
 use super::*;
 use propel_guest_init::testkit::{self, FakeVm};
 use propel_proto::control::{HealthResult, JavaState};
+use std::io::BufRead;
 use std::os::unix::net::UnixListener;
 use std::sync::atomic::Ordering;
 
@@ -45,7 +46,60 @@ fn connect_times_out_with_the_reason() {
         }
     });
     let e = connect(&uds, 52, Duration::from_millis(30)).unwrap_err();
-    assert!(e.to_string().contains("unexpected vsock handshake reply"), "{e}");
+    assert!(e.to_string().contains("unexpected vsock handshake line"), "{e}");
+}
+
+#[test]
+fn connect_with_stops_as_soon_as_abort_says_so() {
+    let d = tempfile::tempdir().unwrap();
+    let t = Instant::now();
+    let e = connect_with(
+        &d.path().join("v.sock"),
+        CONTROL_PORT,
+        Duration::from_secs(10),
+        Duration::from_millis(1),
+        || Err(PropelError::Internal("the VM died".into())),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("the VM died"), "{e}");
+    assert!(t.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn offset_to_counts_raw_bytes_not_the_cleaned_text() {
+    let vm = fake_vm(0, 0, true);
+    // `\r\n` and invalid UTF-8: the text is shorter or longer than the raw line.
+    let r = console_exec(
+        &vm.uds,
+        "crlf",
+        None,
+        Duration::from_millis(250),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(r.lines.len(), 2, "{:?}", r.lines);
+    assert_eq!(r.offset_to, vm.guest.logs.end());
+}
+
+#[test]
+fn drain_logs_pages_to_the_end() {
+    let vm = fake_vm(0, 0, true);
+    let (mut c, _) = Control::connect(&vm.uds, Duration::from_secs(5)).unwrap();
+    let mut seen = Vec::new();
+    let next = c
+        .drain_logs(0, Duration::from_secs(5), |l| {
+            seen.push(l.text);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(next, vm.guest.logs.end());
+    assert!(seen[0].contains("Done ("), "{seen:?}");
+    let e = c
+        .drain_logs(0, Duration::from_secs(5), |_| {
+            Err(PropelError::Internal("stop".into()))
+        })
+        .unwrap_err();
+    assert!(e.to_string().contains("stop"), "{e}");
 }
 
 #[test]
@@ -149,7 +203,7 @@ fn console_exec_after_the_jvm_exits_is_guest_crashed() {
         c.follow(
             0,
             || Some(Duration::from_secs(5)),
-            |_| {
+            |_, _| {
                 n += 1;
                 true
             }

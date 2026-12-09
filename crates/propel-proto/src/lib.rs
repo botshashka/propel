@@ -4,6 +4,7 @@
 //! static-musl guest PID 1.
 //!
 //! - [`vsock`]: Firecracker hybrid-vsock `CONNECT`/`OK` handshake.
+//! - [`line`]: the bounded line reader both newline-framed channels use.
 //! - [`step`]: restore STEP line codec on vsock port 53 (the proven Gate B wire).
 //! - [`control`]: NDJSON control protocol v1 on vsock port 52.
 //! - [`guest`]: the fixed guest identity, the kernel cmdline and `.propel/launch.json`.
@@ -17,6 +18,7 @@ pub mod api;
 pub mod control;
 pub mod error;
 pub mod guest;
+pub mod line;
 pub mod step;
 pub mod vsock;
 

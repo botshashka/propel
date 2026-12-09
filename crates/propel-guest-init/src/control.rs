@@ -3,28 +3,38 @@
 //! and its log drained, or the host hangs up.
 
 use crate::java::Java;
-use crate::logstore::LogStore;
+use crate::logstore::{LogStore, MAX_READ};
 use crate::reaper::Reaper;
 use propel_proto::control::{
     ConsoleResult, ControlErrorCode as Code, Event, ExecResult, GuestFrame, GuestMode, HealthResult,
-    HelloResult, JavaState, LogsResult, MAX_LINE_BYTES, MemInfo, Op, PROTOCOL, PrepResult, Reply, Request,
-    ShutdownResult,
+    HelloResult, JavaState, LogsResult, MAX_LINE_BYTES, MemInfo, Op, PROTOCOL, PrepResult, REPLY_BUDGET,
+    Reply, Request, ShutdownResult, encoded_len, truncate_encoded,
 };
 use propel_proto::guest::LaunchConfig;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use propel_proto::line::{Line, read_line};
+use serde::Serialize;
+use std::io::{self, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// `exec` captures at most this much of each stream; the rest is dropped with a marker.
 pub const EXEC_CAPTURE: usize = 256 << 10;
+/// How long `exec` waits, once its command exited, for background processes that still hold its
+/// output open. Their later output is dropped; they keep running.
+pub const EXEC_DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// How often an idle `logs.follow` checks that the host is still there.
 pub const FOLLOW_POLL: Duration = Duration::from_millis(250);
 /// `prep`'s `jcmd GC.run` limit.
 pub const GC_TIMEOUT: Duration = Duration::from_secs(120);
+const TRUNCATED: &str = "\n[propel: output truncated]\n";
+
+/// Why an op failed, as its error reply carries it.
+type Fail = (Code, String);
 
 /// Files the ops read or write, injectable for tests.
 #[derive(Debug, Clone)]
@@ -39,7 +49,7 @@ impl Default for Paths {
     fn default() -> Self {
         Self {
             meminfo: "/proc/meminfo".into(),
-            ov_upper: "/run/ov/upper".into(),
+            ov_upper: crate::mounts::OV_UPPER.into(),
             drop_caches: "/proc/sys/vm/drop_caches".into(),
             jcmd: propel_proto::guest::JCMD.into(),
         }
@@ -94,10 +104,6 @@ pub struct Guest {
     pub shutdown: Arc<Shutdown>,
 }
 
-fn err(id: u64, code: Code, msg: impl Into<String>) -> Reply {
-    Reply::err(id, code, msg)
-}
-
 /// `MemTotal`/`MemFree`/`MemAvailable` in bytes.
 pub fn parse_meminfo(text: &str) -> MemInfo {
     let mut m = MemInfo {
@@ -134,215 +140,266 @@ pub fn tree_bytes(dir: &std::path::Path) -> u64 {
         .sum()
 }
 
-/// Runs `argv` to completion (or `timeout`), capturing both streams.
-pub fn run_captured(
-    reaper: &'static Reaper,
-    argv: &[String],
-    timeout: Duration,
-) -> Result<ExecResult, (Code, String)> {
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Collects up to `EXEC_CAPTURE + 1` bytes of `r` (then keeps draining it, so the writer never
+/// blocks on a full pipe) and signals `done` at EOF.
+fn capture(r: Option<impl Read + Send + 'static>, done: mpsc::Sender<()>) -> io::Result<Arc<Mutex<Vec<u8>>>> {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let into = buf.clone();
+    std::thread::Builder::new()
+        .name("exec-capture".into())
+        .spawn(move || {
+            if let Some(mut r) = r {
+                let mut chunk = [0u8; 8 << 10];
+                loop {
+                    match r.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let mut g = lock(&into);
+                            let room = (EXEC_CAPTURE + 1).saturating_sub(g.len());
+                            g.extend_from_slice(&chunk[..n.min(room)]);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+            let _ = done.send(());
+        })?;
+    Ok(buf)
+}
+
+/// A captured stream as reply text: at most [`EXEC_CAPTURE`] raw bytes, and at most `budget`
+/// bytes once JSON-encoded, with a marker when anything was cut.
+fn captured_text(buf: &Mutex<Vec<u8>>, budget: usize) -> String {
+    let raw = lock(buf);
+    let mut s = String::from_utf8_lossy(&raw[..raw.len().min(EXEC_CAPTURE)]).into_owned();
+    let mut cut = raw.len() > EXEC_CAPTURE;
+    drop(raw);
+    cut |= truncate_encoded(&mut s, budget - encoded_len(TRUNCATED));
+    if cut {
+        s.push_str(TRUNCATED);
+    }
+    s
+}
+
+/// Runs `argv` in its own process group to completion (or `timeout`, which kills the whole
+/// group), capturing both streams.
+pub fn run_captured(reaper: &'static Reaper, argv: &[String], timeout: Duration) -> Result<ExecResult, Fail> {
     let (prog, args) = argv
         .split_first()
         .ok_or((Code::BadRequest, "empty argv".to_owned()))?;
     let mut cmd = Command::new(prog);
+    let cwd = propel_proto::guest::SERVER_DIR;
     cmd.args(args)
-        .current_dir(propel_proto::guest::SERVER_DIR)
+        .current_dir(if std::path::Path::new(cwd).is_dir() {
+            cwd
+        } else {
+            "/"
+        })
         .env_clear()
         .envs(crate::java::ENV.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if !std::path::Path::new(propel_proto::guest::SERVER_DIR).is_dir() {
-        cmd.current_dir("/");
-    }
+        .stderr(Stdio::piped())
+        .process_group(0);
     let mut child = reaper
         .spawn(&mut cmd)
         .map_err(|e| (Code::BadRequest, format!("spawn {prog}: {e}")))?;
     let pid = child.id() as i32;
-    let grab = |r: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut r) = r {
-                let _ = (&mut r).take(EXEC_CAPTURE as u64 + 1).read_to_end(&mut buf);
-                // Keep draining so the child never blocks on a full pipe.
-                let _ = io::copy(&mut r, &mut io::sink());
-            }
-            let truncated = buf.len() > EXEC_CAPTURE;
-            buf.truncate(EXEC_CAPTURE);
-            let mut s = String::from_utf8_lossy(&buf).into_owned();
-            if truncated {
-                s.push_str("\n[propel: output truncated]\n");
-            }
-            s
-        })
+    let kill_group = || {
+        // SAFETY: signals the command's own process group (`process_group(0)` above).
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        let _ = reaper.wait(pid, Duration::from_secs(5));
+        reaper.forget(pid);
     };
-    let out = grab(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
-    let errs = grab(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
-    let status = reaper.wait(pid, timeout);
-    let status = match status {
-        Some(s) => s,
-        None => {
-            let _ = child.kill();
-            let _ = reaper.wait(pid, Duration::from_secs(5));
-            reaper.forget(pid);
-            return Err((
-                Code::Timeout,
-                format!("{prog} still running after {} ms; killed", timeout.as_millis()),
-            ));
+    let (tx, rx) = mpsc::channel();
+    let streams =
+        capture(child.stdout.take(), tx.clone()).and_then(|o| Ok((o, capture(child.stderr.take(), tx)?)));
+    let (out, errs) = match streams {
+        Ok(s) => s,
+        Err(e) => {
+            kill_group();
+            return Err((Code::Internal, format!("exec capture thread: {e}")));
         }
     };
+    let Some(status) = reaper.wait(pid, timeout) else {
+        kill_group();
+        return Err((
+            Code::Timeout,
+            format!("{prog} still running after {} ms; killed", timeout.as_millis()),
+        ));
+    };
     reaper.forget(pid);
+    let grace = Instant::now() + EXEC_DRAIN_GRACE;
+    for _ in 0..2 {
+        if rx
+            .recv_timeout(grace.saturating_duration_since(Instant::now()))
+            .is_err()
+        {
+            break;
+        }
+    }
     Ok(ExecResult {
         status,
-        stdout: out.join().unwrap_or_default(),
-        stderr: errs.join().unwrap_or_default(),
+        stdout: captured_text(&out, REPLY_BUDGET / 2),
+        stderr: captured_text(&errs, REPLY_BUDGET / 2),
     })
 }
 
+fn reply<T: Serialize>(id: u64, r: Result<T, Fail>) -> Reply {
+    match r {
+        Ok(v) => Reply::ok(id, &v),
+        Err((code, m)) => Reply::err(id, code, m),
+    }
+}
+
 impl Guest {
-    fn java_running(&self, id: u64) -> Result<i32, Reply> {
+    fn java_running(&self) -> Result<i32, Fail> {
         self.java.running_pid().ok_or_else(|| {
-            err(
-                id,
+            (
                 Code::JavaNotRunning,
                 format!("the server JVM is {:?}", self.java.status().state),
             )
         })
     }
 
+    fn console_write(&self, line: &str) -> Result<(), Fail> {
+        self.java.console(line).map_err(|e| {
+            let code = if e.kind() == io::ErrorKind::TimedOut {
+                Code::Timeout
+            } else {
+                Code::JavaNotRunning
+            };
+            (code, format!("console write failed: {e}"))
+        })
+    }
+
+    fn hello(&self, protocol: u32) -> Result<HelloResult, Fail> {
+        if protocol != PROTOCOL {
+            return Err((
+                Code::ProtocolMismatch,
+                format!("guest speaks protocol {PROTOCOL}, host sent {protocol}"),
+            ));
+        }
+        Ok(HelloResult {
+            protocol: PROTOCOL,
+            init_version: env!("CARGO_PKG_VERSION").into(),
+            mode: self.mode,
+            java: self.java.status(),
+        })
+    }
+
+    fn health(&self) -> HealthResult {
+        let mem = std::fs::read_to_string(&self.paths.meminfo).unwrap_or_default();
+        HealthResult {
+            uptime_ms: self.started.elapsed().as_millis() as u64,
+            java: self.java.status(),
+            mem: parse_meminfo(&mem),
+            ov_upper_bytes: tree_bytes(&self.paths.ov_upper),
+        }
+    }
+
+    fn console(&self, line: &str) -> Result<ConsoleResult, Fail> {
+        if line.chars().any(char::is_control) {
+            return Err((
+                Code::BadRequest,
+                "a console line must not contain control characters".into(),
+            ));
+        }
+        self.java_running()?;
+        let log_offset = self.logs.end();
+        self.console_write(line)?;
+        Ok(ConsoleResult { log_offset })
+    }
+
+    fn logs(&self, from: u64, max_bytes: u64) -> Result<LogsResult, Fail> {
+        let (lines, next) = self
+            .logs
+            .read(from, max_bytes)
+            .map_err(|e| (Code::Internal, format!("read log: {e}")))?;
+        Ok(LogsResult { lines, next })
+    }
+
+    fn prep(&self, gc: bool, drop_caches: bool) -> Result<PrepResult, Fail> {
+        let mut res = PrepResult { gc_ms: 0, drop_ms: 0 };
+        if gc {
+            let pid = self.java_running()?;
+            let t = Instant::now();
+            let argv = [
+                self.paths.jcmd.display().to_string(),
+                pid.to_string(),
+                "GC.run".into(),
+            ];
+            let r = run_captured(self.reaper, &argv, GC_TIMEOUT)?;
+            if r.status != 0 {
+                return Err((
+                    Code::Internal,
+                    format!("jcmd GC.run exited {}: {}{}", r.status, r.stdout, r.stderr),
+                ));
+            }
+            res.gc_ms = t.elapsed().as_millis() as u64;
+        }
+        if drop_caches {
+            let t = Instant::now();
+            // SAFETY: sync has no preconditions.
+            unsafe { libc::sync() };
+            std::fs::write(&self.paths.drop_caches, "3\n")
+                .map_err(|e| (Code::Internal, format!("drop_caches: {e}")))?;
+            res.drop_ms = t.elapsed().as_millis() as u64;
+        }
+        Ok(res)
+    }
+
+    fn shutdown(&self, timeout_ms: u64) -> Result<ShutdownResult, Fail> {
+        let status = self.java.status();
+        if status.state == JavaState::Exited {
+            self.shutdown.request();
+            return Ok(ShutdownResult {
+                exit_code: status.exit_code.unwrap_or(-1),
+            });
+        }
+        self.java_running()?;
+        self.shutdown.request();
+        self.console_write("stop")?;
+        let exit_code = self
+            .java
+            .wait_exit(Duration::from_millis(timeout_ms))
+            .ok_or_else(|| {
+                (
+                    Code::Timeout,
+                    format!("the JVM did not exit within {timeout_ms} ms of `stop`"),
+                )
+            })?;
+        Ok(ShutdownResult { exit_code })
+    }
+
+    fn exec(&self, argv: &[String], timeout_ms: u64) -> Result<ExecResult, Fail> {
+        if !self.launch.as_ref().is_some_and(|l| l.debug_exec) {
+            return Err((
+                Code::ExecDisabled,
+                "this image was built with debug_exec = false".into(),
+            ));
+        }
+        run_captured(self.reaper, argv, Duration::from_millis(timeout_ms))
+    }
+
     /// Answers one non-streaming request.
     pub fn answer(&self, req: &Request) -> Reply {
         let id = req.id;
         match &req.op {
-            Op::Hello { protocol } => {
-                if *protocol != PROTOCOL {
-                    return err(
-                        id,
-                        Code::ProtocolMismatch,
-                        format!("guest speaks protocol {PROTOCOL}, host sent {protocol}"),
-                    );
-                }
-                Reply::ok(
-                    id,
-                    &HelloResult {
-                        protocol: PROTOCOL,
-                        init_version: env!("CARGO_PKG_VERSION").into(),
-                        mode: self.mode,
-                        java: self.java.status(),
-                    },
-                )
-            }
-            Op::Health => {
-                let mem = std::fs::read_to_string(&self.paths.meminfo).unwrap_or_default();
-                Reply::ok(
-                    id,
-                    &HealthResult {
-                        uptime_ms: self.started.elapsed().as_millis() as u64,
-                        java: self.java.status(),
-                        mem: parse_meminfo(&mem),
-                        ov_upper_bytes: tree_bytes(&self.paths.ov_upper),
-                    },
-                )
-            }
-            Op::Console { line } => {
-                if line.chars().any(char::is_control) {
-                    return err(
-                        id,
-                        Code::BadRequest,
-                        "a console line must not contain control characters",
-                    );
-                }
-                if let Err(r) = self.java_running(id) {
-                    return r;
-                }
-                let log_offset = self.logs.end();
-                match self.java.console(line) {
-                    Ok(()) => Reply::ok(id, &ConsoleResult { log_offset }),
-                    Err(e) => err(id, Code::JavaNotRunning, format!("console write failed: {e}")),
-                }
-            }
-            Op::Logs { from, max_bytes } => match self.logs.read(*from, *max_bytes) {
-                Ok((lines, next)) => Reply::ok(id, &LogsResult { lines, next }),
-                Err(e) => err(id, Code::Internal, format!("read log: {e}")),
-            },
-            Op::Prep { gc, drop_caches } => {
-                let mut res = PrepResult { gc_ms: 0, drop_ms: 0 };
-                if *gc {
-                    let pid = match self.java_running(id) {
-                        Ok(p) => p,
-                        Err(r) => return r,
-                    };
-                    let t = Instant::now();
-                    let argv = [
-                        self.paths.jcmd.display().to_string(),
-                        pid.to_string(),
-                        "GC.run".into(),
-                    ];
-                    match run_captured(self.reaper, &argv, GC_TIMEOUT) {
-                        Ok(r) if r.status == 0 => {}
-                        Ok(r) => {
-                            return err(
-                                id,
-                                Code::Internal,
-                                format!("jcmd GC.run exited {}: {}{}", r.status, r.stdout, r.stderr),
-                            );
-                        }
-                        Err((code, m)) => return err(id, code, m),
-                    }
-                    res.gc_ms = t.elapsed().as_millis() as u64;
-                }
-                if *drop_caches {
-                    let t = Instant::now();
-                    // SAFETY: sync has no preconditions.
-                    unsafe { libc::sync() };
-                    if let Err(e) = std::fs::write(&self.paths.drop_caches, "3\n") {
-                        return err(id, Code::Internal, format!("drop_caches: {e}"));
-                    }
-                    res.drop_ms = t.elapsed().as_millis() as u64;
-                }
-                Reply::ok(id, &res)
-            }
-            Op::Shutdown { timeout_ms } => {
-                let status = self.java.status();
-                if status.state == JavaState::Exited {
-                    self.shutdown.request();
-                    return Reply::ok(
-                        id,
-                        &ShutdownResult {
-                            exit_code: status.exit_code.unwrap_or(-1),
-                        },
-                    );
-                }
-                if let Err(r) = self.java_running(id) {
-                    return r;
-                }
-                self.shutdown.request();
-                if let Err(e) = self.java.console("stop") {
-                    return err(id, Code::JavaNotRunning, format!("console write failed: {e}"));
-                }
-                match self.java.wait_exit(Duration::from_millis(*timeout_ms)) {
-                    Some(code) => Reply::ok(id, &ShutdownResult { exit_code: code }),
-                    None => err(
-                        id,
-                        Code::Timeout,
-                        format!("the JVM did not exit within {timeout_ms} ms of `stop`"),
-                    ),
-                }
-            }
-            Op::Exec { argv, timeout_ms } => {
-                if !self.launch.as_ref().is_some_and(|l| l.debug_exec) {
-                    return err(
-                        id,
-                        Code::ExecDisabled,
-                        "this image was built with debug_exec = false",
-                    );
-                }
-                match run_captured(self.reaper, argv, Duration::from_millis(*timeout_ms)) {
-                    Ok(r) => Reply::ok(id, &r),
-                    Err((code, m)) => err(id, code, m),
-                }
-            }
-            Op::Flush => err(id, Code::Unsupported, "flush is reserved for v0.2"),
-            Op::LogsFollow { .. } => err(id, Code::Internal, "logs.follow is a stream"),
+            Op::Hello { protocol } => reply(id, self.hello(*protocol)),
+            Op::Health => Reply::ok(id, &self.health()),
+            Op::Console { line } => reply(id, self.console(line)),
+            Op::Logs { from, max_bytes } => reply(id, self.logs(*from, *max_bytes)),
+            Op::Prep { gc, drop_caches } => reply(id, self.prep(*gc, *drop_caches)),
+            Op::Shutdown { timeout_ms } => reply(id, self.shutdown(*timeout_ms)),
+            Op::Exec { argv, timeout_ms } => reply(id, self.exec(argv, *timeout_ms)),
+            Op::Flush => Reply::err(id, Code::Unsupported, "flush is reserved for v0.2"),
+            Op::LogsFollow { .. } => Reply::err(id, Code::Internal, "logs.follow is a stream"),
         }
     }
 
@@ -350,28 +407,35 @@ impl Guest {
     /// host goes away (`Ok` either way; an I/O error ends the stream silently).
     fn follow(&self, id: u64, from: u64, w: &mut UnixStream) -> io::Result<()> {
         let mut at = from;
+        let mut batch = String::new();
         loop {
-            let (lines, next) = self.logs.read(at, crate::logstore::MAX_READ)?;
-            for l in lines {
-                let f = GuestFrame::Event {
-                    id,
-                    event: Event::Log {
-                        offset: l.offset,
-                        text: l.text,
-                    },
+            let (lines, next) = self.logs.read(at, MAX_READ)?;
+            batch.clear();
+            let nexts: Vec<u64> = lines.iter().skip(1).map(|l| l.offset).chain([next]).collect();
+            for (l, line_next) in lines.into_iter().zip(nexts) {
+                let event = Event::Log {
+                    offset: l.offset,
+                    next: line_next,
+                    text: l.text,
                 };
-                w.write_all(f.encode().as_bytes())?;
+                batch.push_str(&GuestFrame::Event { id, event }.encode());
             }
-            w.flush()?;
             let drained = next == at;
             at = next;
             if drained && self.logs.is_closed() {
-                let end = GuestFrame::Event {
-                    id,
-                    event: Event::End,
-                };
-                w.write_all(end.encode().as_bytes())?;
+                batch.push_str(
+                    &GuestFrame::Event {
+                        id,
+                        event: Event::End,
+                    }
+                    .encode(),
+                );
+                w.write_all(batch.as_bytes())?;
                 return w.flush();
+            }
+            if !batch.is_empty() {
+                w.write_all(batch.as_bytes())?;
+                w.flush()?;
             }
             if drained && !self.logs.wait_beyond(at, FOLLOW_POLL) && peer_closed(w) {
                 return Ok(());
@@ -383,22 +447,21 @@ impl Guest {
     pub fn serve(&self, stream: UnixStream) -> io::Result<()> {
         let mut w = stream.try_clone()?;
         let mut r = BufReader::new(stream);
+        let mut line = Vec::new();
         loop {
-            let mut line = Vec::new();
-            let n = (&mut r)
-                .take(MAX_LINE_BYTES as u64 + 1)
-                .read_until(b'\n', &mut line)?;
-            if n == 0 {
-                return Ok(());
-            }
-            if line.last() != Some(&b'\n') && n > MAX_LINE_BYTES {
-                let e = err(
-                    0,
-                    Code::BadRequest,
-                    format!("frame exceeds {MAX_LINE_BYTES} bytes"),
-                );
-                w.write_all(e.encode().as_bytes())?;
-                return w.flush();
+            line.clear();
+            match read_line(&mut r, MAX_LINE_BYTES, &mut line)? {
+                Line::Complete => {}
+                Line::Eof => return Ok(()),
+                Line::TooLong => {
+                    let e = Reply::err(
+                        0,
+                        Code::BadRequest,
+                        format!("frame exceeds {MAX_LINE_BYTES} bytes"),
+                    );
+                    w.write_all(e.encode().as_bytes())?;
+                    return w.flush();
+                }
             }
             let req = match Request::decode(&String::from_utf8_lossy(&line)) {
                 Ok(r) => r,
@@ -443,8 +506,10 @@ fn peer_closed(s: &UnixStream) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::java::tests::{FAKE_SERVER, fake_java, wait_for_line};
+    use crate::java::tests::FAKE_SERVER;
+    use crate::testkit::{fake_java, wait_for_line};
     use propel_proto::control::ControlError;
+    use std::io::BufRead;
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -476,33 +541,12 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&jcmd, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        let mut launch = LaunchConfig::new(vec!["-Xmx1G".into()]);
-        launch.debug_exec = debug_exec;
-        let reaper = java_reaper();
-        let guest = Guest {
-            mode: GuestMode::Run,
-            launch: Some(launch),
-            logs,
-            java,
-            reaper,
-            started: Instant::now(),
-            paths: Paths {
-                meminfo: dir.join("meminfo"),
-                ov_upper: dir.join("upper"),
-                drop_caches: dir.join("drop_caches"),
-                jcmd,
-            },
-            shutdown: Arc::new(Shutdown::default()),
-        };
+        let guest = crate::testkit::guest(&dir, logs, java, debug_exec, jcmd);
         Fixture {
             _dir: d,
             guest: Arc::new(guest),
             dir,
         }
-    }
-
-    fn java_reaper() -> &'static Reaper {
-        Box::leak(Box::new(Reaper::new(crate::reaper::Mode::PerChild)))
     }
 
     /// A host-side connection to `serve`.
@@ -606,12 +650,13 @@ mod tests {
         );
         let GuestFrame::Event {
             id: 4,
-            event: Event::Log { text, offset },
+            event: Event::Log { text, offset, next },
         } = h.frame()
         else {
             panic!()
         };
         assert_eq!((text.as_str(), offset), ("> first", c.log_offset));
+        assert_eq!(next, offset + "> first\n".len() as u64);
         // A second connection drives the JVM while the first one streams.
         let mut h2 = Host::connect(&f.guest);
         let _: ConsoleResult = h2.ok(Op::Console { line: "stop".into() });
@@ -720,11 +765,27 @@ mod tests {
                 .to_vec(),
             timeout_ms: 10_000,
         });
-        assert!(big.stdout.ends_with("[propel: output truncated]\n"));
-        assert_eq!(
-            big.stdout.len(),
-            EXEC_CAPTURE + "\n[propel: output truncated]\n".len()
-        );
+        assert!(big.stdout.ends_with(TRUNCATED));
+        assert_eq!(big.stdout.len(), EXEC_CAPTURE + TRUNCATED.len());
+        // NULs cost six JSON bytes each: both streams full of them still fit one frame.
+        let req = Request {
+            id: 9,
+            op: Op::Exec {
+                argv: [
+                    "sh",
+                    "-c",
+                    "head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2",
+                ]
+                .map(String::from)
+                .to_vec(),
+                timeout_ms: 10_000,
+            },
+        };
+        let reply = f.guest.answer(&req);
+        assert!(reply.encode().len() <= MAX_LINE_BYTES, "{}", reply.encode().len());
+        let zeros: ExecResult = reply.into_result().unwrap();
+        assert!(zeros.stdout.starts_with('\0') && zeros.stdout.ends_with(TRUNCATED));
+        assert!(zeros.stderr.ends_with(TRUNCATED));
 
         let f = fixture(false, false);
         let mut h = Host::connect(&f.guest);
@@ -736,6 +797,48 @@ mod tests {
             .code,
             Code::ExecDisabled
         );
+    }
+
+    #[test]
+    fn exec_returns_once_its_command_exits_even_if_a_background_job_holds_the_output() {
+        let f = fixture(true, false);
+        let t = Instant::now();
+        let r = run_captured(
+            f.guest.reaper,
+            &["sh", "-c", "sleep 5 & echo hi"].map(String::from),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!((r.status, r.stdout.as_str()), (0, "hi\n"));
+        assert!(
+            t.elapsed() < EXEC_DRAIN_GRACE + Duration::from_secs(2),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+
+    #[test]
+    fn an_exec_timeout_kills_the_whole_process_group() {
+        let f = fixture(true, false);
+        let pidfile = f.dir.join("bg.pid");
+        let script = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+        let e = run_captured(
+            f.guest.reaper,
+            &["sh".into(), "-c".into(), script],
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert_eq!(e.0, Code::Timeout);
+        let bg: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // SAFETY: probes (signal 0) the background job's pid.
+        while unsafe { libc::kill(bg, 0) } == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the background job survived the timeout"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

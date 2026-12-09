@@ -265,10 +265,12 @@ fn a_missing_instance_is_not_found() {
     ] {
         assert_eq!(code_of(&propel(&args)), ErrorCode::NotFound, "{args:?}");
     }
-    assert_eq!(
-        super::instances_root(),
-        std::path::Path::new(propel_core::boot::INSTANCES_DIR)
-    );
+    if std::env::var_os("PROPEL_INSTANCES_DIR").is_none() {
+        assert_eq!(
+            crate::ctx::Ctx::from_env().unwrap().instances_dir,
+            std::path::Path::new(propel_core::boot::INSTANCES_DIR)
+        );
+    }
     assert_eq!(
         super::dur(propel_core::duration::HumanDuration::from_millis(0)),
         Duration::from_millis(1)
@@ -283,4 +285,110 @@ fn boot_refuses_without_linux_root_and_assets() {
     // The command is hidden from help but parses.
     assert!(!propel(&["--help"]).out.contains("\n  debug "));
     assert_eq!(propel(&["debug", "boot", "--help"]).code, 0);
+}
+
+/// Argument mistakes fail as such everywhere, before the platform and root checks.
+#[test]
+fn boot_arguments_are_checked_before_anything_else() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().display().to_string();
+    let img = d.path().join("server.ext4");
+    std::fs::write(&img, "").unwrap();
+    let img = img.display().to_string();
+    let missing = d.path().join("nope").display().to_string();
+    for (args, code, needle) in [
+        (
+            vec![dir.as_str(), "--port", "25565"],
+            ErrorCode::InvalidArgument,
+            "--port: 25565",
+        ),
+        (
+            vec![dir.as_str(), "--java-arg=-Xmx1G"],
+            ErrorCode::InvalidArgument,
+            "--java-arg",
+        ),
+        (
+            vec![dir.as_str(), "--dns", "1.1.1.1"],
+            ErrorCode::InvalidArgument,
+            "--dns needs --egress nat",
+        ),
+        (
+            vec![dir.as_str(), "--heap-mib", "2048"],
+            ErrorCode::InvalidArgument,
+            "smaller than --memory-mib 2048",
+        ),
+        (
+            vec![dir.as_str(), "--bake"],
+            ErrorCode::InvalidArgument,
+            "--bake of a directory needs --image",
+        ),
+        (
+            vec![img.as_str(), "--egress", "nat"],
+            ErrorCode::InvalidArgument,
+            "an image carries",
+        ),
+        (
+            vec![img.as_str(), "--heap-mib", "512"],
+            ErrorCode::InvalidArgument,
+            "an image carries",
+        ),
+        (vec![missing.as_str()], ErrorCode::NotFound, "nope"),
+    ] {
+        let mut argv = vec!["--json", "debug", "boot"];
+        argv.extend(args.iter().copied());
+        let r = propel(&argv);
+        assert_eq!(code_of(&r), code, "{args:?}: {}", r.err);
+        assert!(r.err.contains(needle), "{args:?}: {}", r.err);
+    }
+    // Valid arguments reach the platform/root check.
+    for args in [
+        vec![
+            dir.as_str(),
+            "--egress",
+            "nat",
+            "--dns",
+            "9.9.9.9",
+            "--port",
+            "8123",
+        ],
+        vec![img.as_str(), "--port", "8123"],
+    ] {
+        let mut argv = vec!["--json", "debug", "boot"];
+        argv.extend(args.iter().copied());
+        let r = propel(&argv);
+        assert_eq!(code_of(&r), ErrorCode::EnvUnsupported, "{args:?}: {}", r.err);
+    }
+    // The slot range is the slot table's.
+    assert_ne!(propel(&["debug", "boot", &dir, "--slot", "256"]).code, 0);
+}
+
+/// The launch config a server directory's image gets.
+#[test]
+fn a_directory_boot_plans_its_launch_config() {
+    use clap::Parser;
+    let d = tempfile::tempdir().unwrap();
+    let parse = |extra: &[&str]| {
+        let mut argv = vec!["propel", "debug", "boot", d.path().to_str().unwrap()];
+        argv.extend(extra);
+        match crate::cli::Cli::try_parse_from(argv).unwrap().cmd {
+            crate::cli::Cmd::Debug(crate::cli::DebugCmd::Boot(a)) => super::boot_plan(&a).unwrap(),
+            _ => unreachable!(),
+        }
+    };
+    let super::Server::Dir { launch, out } = parse(&["--egress", "nat", "--java-arg=-Dx=1"]) else {
+        panic!()
+    };
+    assert_eq!(out, None);
+    assert!(launch.debug_exec);
+    assert_eq!(launch.network.egress, propel_proto::guest::LaunchEgress::Nat);
+    assert_eq!(launch.network.dns, propel_proto::guest::DEFAULT_NAT_DNS);
+    assert_eq!(
+        launch.java.args,
+        propel_core::resolved::jvm_args(1024, &["-Dx=1".into()])
+    );
+    let super::Server::Dir { launch, .. } = parse(&["--memory-mib", "4096"]) else {
+        panic!()
+    };
+    assert_eq!(launch.network, propel_proto::guest::LaunchNetwork::default());
+    assert_eq!(launch.java.args, propel_core::resolved::jvm_args(2048, &[]));
 }

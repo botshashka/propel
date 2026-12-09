@@ -6,45 +6,37 @@
 //! `10.201.<n>.2` is DNATed 1:1 to the guest. Egress is the netns default route: `none` has
 //! none, `nat` routes via the host end, MASQUERADEd in the netns and again on the host.
 //!
+//! Isolation: a guest never opens a connection to the host or another slot, whatever its
+//! egress. In the netns, `tap0` may not start a connection to the slot range (which holds
+//! every host end) or to the netns itself; on the host (installed with the first `nat` slot),
+//! `pvh+` may not start a connection to the host (`INPUT`) or into another slot (`FORWARD`).
+//! Replies to host-initiated connections — the forwarder's, a direct SLP — pass.
+//!
 //! Every command goes through [`Runner`], so plans are tested against a recording runner and the
-//! real thing runs in `kvm-it.yml`.
+//! real thing runs in CI.
 
+use crate::PropelError;
 use crate::setup::Runner;
-use propel_proto::guest::{GAME_PORT, GUEST_GATEWAY, GUEST_IP, GUEST_PREFIX_LEN};
+use propel_proto::guest::{GAME_PORT, GUEST_GATEWAY, GUEST_IP, GUEST_PREFIX_LEN, LaunchEgress, TAP};
+use std::fs::File;
+use std::io::{Read, Seek, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 pub const PORT_BASE: u16 = 25600;
 /// Ports pre-bound per slot: `i = 0` is the game port, `1..20` the recipe's extra ports.
 pub use crate::recipe::PORTS_PER_SLOT;
-/// The default and largest slot count: `10.201.<n>.0/24` for `n < 256`, and the port block
-/// must stay below 65536.
+/// The largest slot count: slot `n` is `10.201.<n>.0/24`, so `n < 256`.
 pub const MAX_SLOTS: u16 = 256;
 pub const NETNS_DIR: &str = "/run/netns";
+/// One `<n>.lock` per slot in use (see [`Slot::lock`]).
+pub const SLOT_LOCK_DIR: &str = "/run/propel/slots";
 const PREFIX: &str = "propel-s";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Egress {
-    None,
-    Nat,
-}
-
-impl Egress {
-    pub fn parse(s: &str) -> Result<Egress, String> {
-        match s {
-            "none" => Ok(Egress::None),
-            "nat" => Ok(Egress::Nat),
-            other => Err(format!("unknown egress `{other}` (expected none or nat)")),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Egress::None => "none",
-            Egress::Nat => "nat",
-        }
-    }
-}
+/// Host chains holding the `nat` egress filter rules, jumped to from the top of `FORWARD` and
+/// `INPUT`, so their order is Propel's alone.
+pub const FORWARD_CHAIN: &str = "PROPEL-FORWARD";
+pub const INPUT_CHAIN: &str = "PROPEL-INPUT";
 
 /// The slot network: base `10.201.0.0/16` and the host port block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +66,7 @@ impl SlotNet {
         Ok(Slot { n, net: *self })
     }
 
-    /// `10.201.0.0/16`, for the host MASQUERADE rule.
+    /// `10.201.0.0/16`: every slot, host ends included.
     pub fn cidr(&self) -> String {
         format!("{}/16", self.base)
     }
@@ -88,6 +80,16 @@ pub struct Slot {
 
 fn s(v: &[&str]) -> Vec<String> {
     v.iter().map(|x| (*x).to_owned()).collect()
+}
+
+/// `-m conntrack [!] --ctstate RELATED,ESTABLISHED`.
+fn ct(established: bool) -> Vec<&'static str> {
+    let mut v = vec!["-m", "conntrack"];
+    if !established {
+        v.push("!");
+    }
+    v.extend(["--ctstate", "RELATED,ESTABLISHED"]);
+    v
 }
 
 impl Slot {
@@ -144,6 +146,44 @@ impl Slot {
         )
     }
 
+    /// An exclusive, non-blocking `flock` on `<dir>/<n>.lock`, so two boots never share a
+    /// slot. The holder writes its pid into the file so a refused boot can name it.
+    pub fn lock(&self, dir: &Path) -> crate::Result<SlotLock> {
+        std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
+        let path = dir.join(format!("{}.lock", self.n));
+        let mut f = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| PropelError::io("open", &path, e))?;
+        // SAFETY: flock on an fd we own.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
+                return Err(PropelError::io("lock", &path, err));
+            }
+            let mut holder = String::new();
+            let _ = f.read_to_string(&mut holder);
+            let holder = match holder.trim() {
+                "" => "another boot".to_owned(),
+                pid => format!("pid {pid}"),
+            };
+            return Err(PropelError::InUse {
+                kind: "slot".into(),
+                id: self.n.to_string(),
+                dependents: vec![holder],
+            });
+        }
+        // Informational only; the flock is what holds the slot.
+        let _ = f
+            .set_len(0)
+            .and_then(|()| f.rewind())
+            .and_then(|()| writeln!(f, "{}", std::process::id()));
+        Ok(SlotLock { _file: f })
+    }
+
     fn ns(&self, rest: &[&str]) -> Vec<String> {
         let mut v = s(&["ip", "netns", "exec", &self.netns()]);
         v.extend(s(rest));
@@ -156,6 +196,13 @@ impl Slot {
         v
     }
 
+    /// `iptables -w <rule…>` inside the netns.
+    fn ns_iptables(&self, rule: &[&str]) -> Vec<String> {
+        let mut v = vec!["iptables", "-w"];
+        v.extend(rule);
+        self.ns(&v)
+    }
+
     /// The commands that build the slot from nothing (§4.3 table), egress `none`.
     pub fn create_plan(&self) -> Vec<Vec<String>> {
         let (ns, hv, nv) = (self.netns(), self.host_veth(), self.ns_veth());
@@ -163,6 +210,13 @@ impl Slot {
         let direct = format!("{}/24", self.direct_ip());
         let tap = format!("{GUEST_GATEWAY}/{GUEST_PREFIX_LEN}");
         let guest_net = format!("{}/{GUEST_PREFIX_LEN}", Ipv4Addr::from(u32::from(GUEST_IP) & !3));
+        let guest_ip = GUEST_IP.to_string();
+        let slots = self.net.cidr();
+        let new = ct(false);
+        let drop_new = |head: &[&str]| -> Vec<String> {
+            let v: Vec<&str> = head.iter().chain(&new).chain(&["-j", "DROP"]).copied().collect();
+            self.ns_iptables(&v)
+        };
         vec![
             s(&["ip", "netns", "add", &ns]),
             s(&[
@@ -173,13 +227,11 @@ impl Slot {
             self.ip_ns(&["link", "set", "lo", "up"]),
             self.ip_ns(&["addr", "add", &direct, "dev", &nv]),
             self.ip_ns(&["link", "set", &nv, "up"]),
-            self.ip_ns(&["tuntap", "add", "dev", propel_tap(), "mode", "tap"]),
-            self.ip_ns(&["addr", "add", &tap, "dev", propel_tap()]),
-            self.ip_ns(&["link", "set", propel_tap(), "up"]),
+            self.ip_ns(&["tuntap", "add", "dev", TAP, "mode", "tap"]),
+            self.ip_ns(&["addr", "add", &tap, "dev", TAP]),
+            self.ip_ns(&["link", "set", TAP, "up"]),
             self.ns(&["sysctl", "-qw", "net.ipv4.ip_forward=1"]),
-            self.ns(&[
-                "iptables",
-                "-w",
+            self.ns_iptables(&[
                 "-t",
                 "nat",
                 "-A",
@@ -189,11 +241,9 @@ impl Slot {
                 "-j",
                 "DNAT",
                 "--to-destination",
-                &GUEST_IP.to_string(),
+                &guest_ip,
             ]),
-            self.ns(&[
-                "iptables",
-                "-w",
+            self.ns_iptables(&[
                 "-t",
                 "nat",
                 "-A",
@@ -205,6 +255,9 @@ impl Slot {
                 "-j",
                 "MASQUERADE",
             ]),
+            // Isolation: the guest opens nothing in the slot range or on the netns itself.
+            drop_new(&["-A", "FORWARD", "-i", TAP, "-d", &slots]),
+            drop_new(&["-A", "INPUT", "-i", TAP]),
         ]
     }
 
@@ -216,17 +269,18 @@ impl Slot {
         ]
     }
 
-    pub fn egress_plan(&self, e: Egress) -> Vec<Vec<String>> {
+    pub fn egress_plan(&self, e: LaunchEgress) -> Vec<Vec<String>> {
         match e {
-            Egress::Nat => {
+            LaunchEgress::Nat => {
                 vec![self.ip_ns(&["route", "replace", "default", "via", &self.host_ip().to_string()])]
             }
-            Egress::None => vec![self.ip_ns(&["route", "flush", "exact", "0.0.0.0/0"])],
+            LaunchEgress::None => vec![self.ip_ns(&["route", "flush", "exact", "0.0.0.0/0"])],
         }
     }
 
-    /// Between leases: forget the previous guest's connections (best effort; `conntrack` may be
-    /// absent, and a fresh netns has none).
+    /// Between leases of a kept slot: forget the previous guest's connections (best effort;
+    /// `conntrack` may be absent, and a fresh netns has none). Teardown needs no flush — the
+    /// conntrack table goes with the netns.
     pub fn release_plan(&self) -> Vec<Vec<String>> {
         vec![self.ns(&["conntrack", "-F"])]
     }
@@ -236,49 +290,74 @@ impl Slot {
     }
 }
 
-fn propel_tap() -> &'static str {
-    crate::fc::config::TAP
+/// A held slot lock; dropping it (or the process exiting) releases the slot.
+#[derive(Debug)]
+pub struct SlotLock {
+    _file: File,
 }
 
-/// Host rules for `nat` egress: forwarding on, MASQUERADE for the slot range, and FORWARD
-/// accepts (a Docker host's FORWARD policy is DROP). Each rule is `-C` checked first.
-pub fn host_nat_rules(net: &SlotNet) -> Vec<Vec<String>> {
+/// One host `iptables` rule: `-t <table> <op> <chain> <spec…>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRule {
+    pub table: &'static str,
+    pub chain: &'static str,
+    pub spec: Vec<String>,
+}
+
+impl HostRule {
+    fn new(table: &'static str, chain: &'static str, spec: &[&str]) -> HostRule {
+        HostRule {
+            table,
+            chain,
+            spec: s(spec),
+        }
+    }
+
+    /// `iptables -w -t <table> <op> <chain> <spec…>`.
+    pub fn argv(&self, op: &str) -> Vec<String> {
+        let mut v = s(&["iptables", "-w", "-t", self.table, op, self.chain]);
+        v.extend(self.spec.iter().cloned());
+        v
+    }
+}
+
+/// The host MASQUERADE for `nat` egress: the slot range leaving for anywhere else.
+pub fn host_masquerade(net: &SlotNet) -> HostRule {
     let cidr = net.cidr();
+    HostRule::new(
+        "nat",
+        "POSTROUTING",
+        &["-s", &cidr, "!", "-d", &cidr, "-j", "MASQUERADE"],
+    )
+}
+
+/// The host filter chains' contents, in order. `FORWARD`: replies into a slot pass, anything
+/// else into one is dropped (slot-to-slot, or the LAN reaching in), and a slot's own traffic
+/// out is accepted (a Docker host's `FORWARD` policy is DROP). `INPUT`: a slot opens nothing on
+/// the host.
+pub fn host_filter_rules() -> Vec<HostRule> {
+    let rule = |chain, parts: &[&[&str]]| {
+        let v: Vec<&str> = parts.iter().flat_map(|p| p.iter().copied()).collect();
+        HostRule::new("filter", chain, &v)
+    };
     vec![
-        s(&[
-            "-t",
-            "nat",
-            "POSTROUTING",
-            "-s",
-            &cidr,
-            "!",
-            "-d",
-            &cidr,
-            "-j",
-            "MASQUERADE",
-        ]),
-        s(&["-t", "filter", "FORWARD", "-i", "pvh+", "-j", "ACCEPT"]),
-        s(&[
-            "-t",
-            "filter",
-            "FORWARD",
-            "-o",
-            "pvh+",
-            "-m",
-            "conntrack",
-            "--ctstate",
-            "RELATED,ESTABLISHED",
-            "-j",
-            "ACCEPT",
-        ]),
+        rule(FORWARD_CHAIN, &[&["-o", "pvh+"], &ct(true), &["-j", "ACCEPT"]]),
+        rule(FORWARD_CHAIN, &[&["-o", "pvh+", "-j", "DROP"]]),
+        rule(FORWARD_CHAIN, &[&["-i", "pvh+", "-j", "ACCEPT"]]),
+        rule(INPUT_CHAIN, &[&["-i", "pvh+"], &ct(false), &["-j", "DROP"]]),
     ]
 }
 
-/// `iptables -w <table> <op> <chain> <rule…>`.
-fn iptables(rule: &[String], op: &str) -> Vec<String> {
-    let mut v = s(&["iptables", "-w", &rule[0], &rule[1], op, &rule[2]]);
-    v.extend(rule[3..].iter().cloned());
-    v
+/// The jumps from the built-in chains into Propel's.
+pub fn host_jumps() -> [HostRule; 2] {
+    [
+        HostRule::new("filter", "FORWARD", &["-j", FORWARD_CHAIN]),
+        HostRule::new("filter", "INPUT", &["-j", INPUT_CHAIN]),
+    ]
+}
+
+fn chain_op(op: &str, chain: &str) -> Vec<String> {
+    s(&["iptables", "-w", "-t", "filter", op, chain])
 }
 
 fn run(r: &dyn Runner, argv: &[String]) -> crate::Result<()> {
@@ -320,8 +399,8 @@ impl SlotManager<'_> {
         }
     }
 
-    pub fn set_egress(&self, slot: &Slot, e: Egress) -> crate::Result<()> {
-        if e == Egress::Nat {
+    pub fn set_egress(&self, slot: &Slot, e: LaunchEgress) -> crate::Result<()> {
+        if e == LaunchEgress::Nat {
             self.ensure_host_nat()?;
         }
         for c in slot.egress_plan(e) {
@@ -336,38 +415,73 @@ impl SlotManager<'_> {
         }
     }
 
+    /// The host side of `nat` egress: forwarding on, the MASQUERADE, and the isolation chains.
+    /// Idempotent. A chain whose contents aren't all there (a crash mid-build) is flushed and
+    /// rebuilt in order; a missing jump goes to the top of its built-in chain.
     pub fn ensure_host_nat(&self) -> crate::Result<()> {
         run(self.runner, &s(&["sysctl", "-qw", "net.ipv4.ip_forward=1"]))?;
-        for rule in host_nat_rules(&self.net) {
-            if run(self.runner, &iptables(&rule, "-C")).is_err() {
-                run(self.runner, &iptables(&rule, "-I"))?;
+        let masq = host_masquerade(&self.net);
+        if run(self.runner, &masq.argv("-C")).is_err() {
+            run(self.runner, &masq.argv("-I"))?;
+        }
+        let rules = host_filter_rules();
+        for chain in [FORWARD_CHAIN, INPUT_CHAIN] {
+            let mine: Vec<&HostRule> = rules.iter().filter(|r| r.chain == chain).collect();
+            if mine.iter().all(|r| run(self.runner, &r.argv("-C")).is_ok()) {
+                continue;
+            }
+            // `-N` fails when the chain exists, which is fine: `-F` then proves it does.
+            let _ = run(self.runner, &chain_op("-N", chain));
+            run(self.runner, &chain_op("-F", chain))?;
+            for r in mine {
+                run(self.runner, &r.argv("-A"))?;
+            }
+        }
+        for j in host_jumps() {
+            if run(self.runner, &j.argv("-C")).is_err() {
+                run(self.runner, &j.argv("-I"))?;
             }
         }
         Ok(())
     }
 
-    /// Removes the host NAT rules (each until `-D` fails, in case of duplicates).
+    /// Removes the host side of `nat` egress (best effort; each rule until `-D` fails, in case
+    /// of duplicates).
     pub fn remove_host_nat(&self) {
-        for rule in host_nat_rules(&self.net) {
+        let delete_all = |r: &HostRule| {
             for _ in 0..8 {
-                if run(self.runner, &iptables(&rule, "-D")).is_err() {
+                if run(self.runner, &r.argv("-D")).is_err() {
                     break;
                 }
             }
+        };
+        for j in host_jumps() {
+            delete_all(&j);
         }
+        for chain in [FORWARD_CHAIN, INPUT_CHAIN] {
+            let _ = run(self.runner, &chain_op("-F", chain));
+            let _ = run(self.runner, &chain_op("-X", chain));
+        }
+        delete_all(&host_masquerade(&self.net));
     }
 
-    /// Reconcile: tears down every `propel-s*` netns found under `netns_dir`.
-    pub fn reconcile(&self, netns_dir: &Path) -> Vec<u16> {
-        let mut gone = leftover_slots(netns_dir);
-        gone.retain(|&n| match self.net.slot(n) {
-            Ok(slot) => {
-                self.teardown(&slot);
-                true
-            }
-            Err(_) => false,
-        });
-        gone
+    /// Reconcile: tears down every `propel-s*` netns under `netns_dir` whose slot nobody holds
+    /// (a crashed run's); a slot locked in `lock_dir` belongs to a live boot and is left alone.
+    pub fn reconcile(&self, netns_dir: &Path, lock_dir: &Path) -> crate::Result<Vec<u16>> {
+        let mut gone = Vec::new();
+        for n in leftover_slots(netns_dir) {
+            let Ok(slot) = self.net.slot(n) else {
+                continue;
+            };
+            let _held = match slot.lock(lock_dir) {
+                Ok(l) => l,
+                Err(PropelError::InUse { .. }) => continue,
+                Err(e) => return Err(e),
+            };
+            self.teardown(&slot);
+            gone.push(n);
+        }
+        Ok(gone)
     }
 }
 

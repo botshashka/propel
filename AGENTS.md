@@ -18,12 +18,20 @@ cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings
 PROPEL_UPDATE_GOLDEN=1 cargo test -p propel-core          # regenerate golden files (review the diff!)
 cargo xtask agent [--check]                              # guard agent jar (pinned Temurin, reproducible)
 cargo xtask dist [--target TRIPLE]                       # static guest init embedded into propel
+cargo zigbuild clippy --workspace --all-targets --target aarch64-unknown-linux-musl -- -D warnings
+sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r 'select(.profile.test) | .executable')" --ignored   # root-only tests (Linux)
 ```
+
+Check locally before pushing rather than iterating through GitHub Actions: cross-check both Linux
+musl targets (`cargo zigbuild` / Linux clippy) from any host, and run KVM-touching changes on a
+real KVM host — natively on Linux, or in a Lima VM with nested virtualization on Apple M3+.
 
 ## Architecture
 
 - **`propel-proto`** — wire types only (serde + serde_json + hex), because it compiles into the
-  static guest init. vsock port 53 STEP line codec, port 52 control NDJSON, HTTP API v1 DTOs, and
+  static guest init. `guest` (the host↔guest contract: fixed identity, paths, devices, the kernel
+  cmdline, `launch.json`), vsock port 53 STEP line codec and the hybrid-vsock handshake, port 52
+  control NDJSON with its frame budget, `line` (bounded line reads), HTTP API v1 DTOs, and
   `ErrorCode` with its HTTP status / CLI exit-code mapping. Types embedding core schemas are
   generic (`Snapshot<M>`, `CreateSnapshotRequest<R>`), so proto never depends on core.
 - **`propel-core`** — domain model. `recipe` (strict `propel.toml`), `resolved` (`recipe_hash` =
@@ -37,12 +45,14 @@ cargo xtask dist [--target TRIPLE]                       # static guest init emb
   `assets` (embedded `assets.lock.toml` → `AssetPlan` → `assets_hash`; `LocalBuildProvider`
   downloads with retry + sha256, pulls the OCI base, builds the rootfs with `mke2fs -d`),
   `setup` (group, udev rule, systemd units through a `Runner`), `doctor` (checks → report).
-  Boot stack: `fc` (`api`: Firecracker HTTP over the API socket; `config`: the cold-boot call
-  sequence; `spawner`: the one `fc-spawner` thread that forks every VM with PDEATHSIG, `setns`
-  and cgroup placement; `cgroup`), `net` (`slots`: per-VM netns plans through a `Runner`;
-  `forward`: pre-bound `127.0.0.1` port blocks gated idle → starting → live), `vsock` (STEP on
-  53, control on 52), `mc::slp` (Server List Ping), `console` (ANSI stripping for `--expect`),
-  `boot` (server images, readiness, `boot::linux::Instance` — a booted VM that tears itself down
+  `tool` (e2fsprogs and `cp`). Boot stack: `fc` (`api`: Firecracker HTTP over the API socket;
+  `config`: the cold-boot call sequence; `spawner`: a dedicated `fc-spawner` thread per
+  `Spawner` that forks its VM with PDEATHSIG, `setns`, its own process group and cgroup
+  placement; `cgroup`), `net` (`slots`: per-VM netns plans and the isolation rules through a
+  `Runner`, plus the slot lock; `forward`: pre-bound `127.0.0.1` port blocks gated idle →
+  starting → live), `vsock` (STEP on 53, control on 52), `mc::slp` (Server List Ping),
+  `console` (ANSI stripping for `--expect`), `boot` (server images, readiness,
+  `boot::linux::Instance` — a booted VM whose one resource guard tears everything down in order
   on drop).
 - **`propel-cli`** — clap tree in `cli.rs`; `lib.rs::run` is the whole program with injected
   stdout/stderr, so CLI tests run in-process. `ctx.rs::Ctx` injects the machine (probe,
@@ -51,7 +61,8 @@ cargo xtask dist [--target TRIPLE]                       # static guest init emb
   `propel-core/tests/golden/fake-probe/`, `PROPEL_UPDATE_GOLDEN=1` regenerates them).
   `ping.rs` is `propel ping HOST:PORT`; `debug.rs` is the hidden `propel debug boot|step|exec|
   logs|control` (`boot` needs Linux + root; the rest only need the instance dir's `v.sock`).
-- **`propel-guest-init`** — guest PID 1, std + libc only (no async runtime): mounts (overlay in
+- **`propel-guest-init`** — guest PID 1, std + libc + the `propel-proto` wire types (no async
+  runtime): mounts (overlay in
   run mode, rw server drive in bake mode), raw-netlink networking, the STEP server (vsock 53), the
   control server (vsock 52), the JVM with its log store, and the zombie reaper. The `testkit`
   feature is a fake VM serving the real control and STEP code behind Firecracker's hybrid-vsock
@@ -74,10 +85,14 @@ cargo xtask dist [--target TRIPLE]                       # static guest init emb
   `rootfs_build` changes `assets_hash`, which invalidates every snapshot built on the old one.
 - **`--memory-backing file-4k` is refused on `hyperv-nested` and `apple-vz-nested`**: 4 KiB
   copy-on-write there turns into remote TLB flushes (10–44 s stalls) [CF].
-- **Every Firecracker is forked on `fc-spawner`**, never a pool thread: PDEATHSIG fires when the
-  forking *thread* exits, so killing the propel process leaves 0 VMs.
+- **Every Firecracker is forked on an `fc-spawner` thread**, never a pool thread: PDEATHSIG fires
+  when the forking *thread* exits, so killing the propel process leaves 0 VMs. The pre-exec hook
+  never allocates (the process is multi-threaded).
 - **Guest identity is fixed** (`172.16.0.2`, `06:00:AC:10:00:02`, CID 3, `tap0`); isolation comes
   from one netns per VM, and the vsock socket is the relative `v.sock` in the instance dir.
+- **A guest never opens a connection to the host or another slot**, whatever its egress: the
+  netns drops new connections from `tap0` into the slot range, and the host's `PROPEL-FORWARD` /
+  `PROPEL-INPUT` chains drop new ones from `pvh+`.
 - **Every error is a `PropelError`** with a stable `ErrorCode`; the exit code and HTTP status
   come from the code, never ad hoc.
 

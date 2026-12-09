@@ -1,5 +1,5 @@
-//! The restore STEP helper on vsock port 53 (spec §4.4): a port of Gate B's
-//! `propel-restore-helper.c`, same wire, same order of operations.
+//! The restore STEP helper on vsock port 53 (spec §4.4): a port of Gate B's C restore helper,
+//! same wire, same order of operations.
 //!
 //! Per request line: sample `CLOCK_MONOTONIC`/`CLOCK_REALTIME`, take the first `getrandom`
 //! output (`ur0`), parse, optionally inject the host seed (`RNDADDENTROPY` credited +
@@ -7,8 +7,9 @@
 //! `/run/propel-ready`, reply. `CLOCK_MONOTONIC` is never touched. Unlike the C helper a
 //! connection may carry several requests, so the two-phase correction can reuse it.
 
+use propel_proto::line::{Line, read_line};
 use propel_proto::step::{MAX_LINE_BYTES, StepReady, StepRequest, StepResponse};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Clock {
@@ -68,18 +69,17 @@ pub fn handle(line: &str, sys: &dyn StepSys) -> StepResponse {
 /// the connection.
 pub fn serve(stream: impl Read + Write, sys: &dyn StepSys) -> io::Result<()> {
     let mut stream = BufReader::new(stream);
+    let mut line = Vec::new();
     loop {
-        let mut line = Vec::new();
-        let n = (&mut stream)
-            .take(MAX_LINE_BYTES as u64 + 1)
-            .read_until(b'\n', &mut line)?;
-        if n == 0 {
-            return Ok(());
-        }
-        if line.last() != Some(&b'\n') && n > MAX_LINE_BYTES {
-            let w = stream.get_mut();
-            w.write_all(StepResponse::Err("line too long".into()).encode().as_bytes())?;
-            return w.flush();
+        line.clear();
+        match read_line(&mut stream, MAX_LINE_BYTES, &mut line)? {
+            Line::Complete => {}
+            Line::Eof => return Ok(()),
+            Line::TooLong => {
+                let w = stream.get_mut();
+                w.write_all(StepResponse::Err("line too long".into()).encode().as_bytes())?;
+                return w.flush();
+            }
         }
         let reply = handle(&String::from_utf8_lossy(&line), sys);
         let w = stream.get_mut();
@@ -92,7 +92,6 @@ pub fn serve(stream: impl Read + Write, sys: &dyn StepSys) -> io::Result<()> {
 pub mod linux {
     //! The real syscalls.
     use super::{Clock, StepSys};
-    use std::io;
 
     // <linux/random.h>: identical on x86_64 and aarch64 (generic ioctl encoding).
     const RNDADDENTROPY: libc::c_ulong = 0x4008_5203;
@@ -103,8 +102,11 @@ pub mod linux {
         pub ready_file: &'static str,
     }
 
-    fn errno() -> i32 {
-        io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
+    /// `Err(errno)` for a failed libc call: the STEP wire reports raw errnos.
+    fn check(r: i32) -> Result<(), i32> {
+        crate::cvt(r)
+            .map(drop)
+            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
     }
 
     impl StepSys for RealStep {
@@ -138,19 +140,11 @@ pub mod linux {
             info.extend_from_slice(seed);
             // SAFETY: plain open of a device path.
             let fd = unsafe { libc::open(c"/dev/urandom".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
-            if fd < 0 {
-                return Err(errno());
-            }
+            check(fd)?;
             // SAFETY: `info` is a valid rand_pool_info of buf_size bytes; fd is ours.
-            let r = unsafe {
-                if libc::ioctl(fd, RNDADDENTROPY as _, info.as_ptr()) != 0
-                    || libc::ioctl(fd, RNDRESEEDCRNG as _) != 0
-                {
-                    Err(errno())
-                } else {
-                    Ok(())
-                }
-            };
+            let r = check(unsafe { libc::ioctl(fd, RNDADDENTROPY as _, info.as_ptr()) })
+                // SAFETY: a plain reseed ioctl on the same fd.
+                .and_then(|()| check(unsafe { libc::ioctl(fd, RNDRESEEDCRNG as _) }));
             // SAFETY: closes the fd opened above.
             unsafe { libc::close(fd) };
             r
@@ -162,11 +156,7 @@ pub mod linux {
                 tv_nsec: ns % 1_000_000_000,
             };
             // SAFETY: valid timespec.
-            if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } != 0 {
-                Err(errno())
-            } else {
-                Ok(())
-            }
+            check(unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) })
         }
 
         fn mark_ready(&self, rt_after: i64) {
@@ -190,7 +180,8 @@ pub mod linux {
             assert_ne!(s.random16(), s.random16());
             // Unprivileged (or not, in a container): either way a definite answer, never a hang.
             let _ = s.inject(&[1, 2, 3, 4]);
-            if !crate::is_root() {
+            // SAFETY: geteuid has no preconditions.
+            if unsafe { libc::geteuid() } != 0 {
                 assert_eq!(s.set_realtime(0), Err(libc::EPERM));
                 assert_eq!(s.inject(&[1]), Err(libc::EPERM));
             }

@@ -188,7 +188,7 @@ impl ResolvedRecipe {
 
         let mut artifacts = vec![Artifact {
             role: ArtifactRole::ServerJar,
-            dest: "paper.jar".into(),
+            dest: propel_proto::guest::SERVER_JAR.into(),
             sha256: res.server_sha256,
         }];
         for p in &res.plugins {
@@ -261,7 +261,10 @@ impl ResolvedRecipe {
                 ports: recipe.network.ports.clone(),
                 egress: recipe.network.egress.clone(),
                 dns: match recipe.network.egress {
-                    Egress::Nat if recipe.network.dns.is_empty() => vec!["1.1.1.1".to_owned()],
+                    Egress::Nat if recipe.network.dns.is_empty() => propel_proto::guest::DEFAULT_NAT_DNS
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
                     Egress::Nat => recipe.network.dns.clone(),
                     _ => Vec::new(),
                 },

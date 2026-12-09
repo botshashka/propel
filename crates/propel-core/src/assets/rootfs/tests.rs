@@ -1,5 +1,6 @@
 use super::*;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::process::Command;
 
 fn mode(p: &Path) -> u32 {
     fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777
@@ -342,7 +343,7 @@ fn mke2fs_packs_the_tree() {
     overlay_payload(&root, &payload(), false).unwrap();
     let img = d.path().join("rootfs.ext4");
     let h = Digest::of(b"assets");
-    if find_mke2fs().is_none() {
+    if crate::tool::e2fsprogs("mke2fs").is_err() {
         let e = mke2fs(&root, &img, &h).unwrap_err();
         assert_eq!(e.exit_code(), 8);
         assert!(e.to_string().contains("install e2fsprogs"), "{e}");
@@ -350,7 +351,7 @@ fn mke2fs_packs_the_tree() {
     }
     let mib = mke2fs(&root, &img, &h).unwrap();
     assert_eq!(fs::metadata(&img).unwrap().len(), mib << 20);
-    let debugfs = find_mke2fs().unwrap().with_file_name("debugfs");
+    let debugfs = crate::tool::e2fsprogs("debugfs").unwrap_or_default();
     if debugfs.is_file() {
         let out = Command::new(&debugfs)
             .args(["-R", "cat /etc/hostname"])
@@ -368,7 +369,7 @@ fn mke2fs_packs_the_tree() {
     }
     // A failing mke2fs reports its stderr.
     let e = mke2fs(&root, Path::new("/proc/no/such/dir/x.ext4"), &h).unwrap_err();
-    assert!(e.to_string().contains("mke2fs failed"), "{e}");
+    assert!(e.to_string().contains("failed (exit status: 1): mke2fs:"), "{e}");
 }
 
 /// A layer's symlink where a mount point belongs is replaced by a real directory: chmod-ing it

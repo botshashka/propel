@@ -13,6 +13,51 @@ use std::fmt;
 pub const PROTOCOL: u32 = 1;
 /// Upper bound on one NDJSON line (newline included). Log lines are chunked below this.
 pub const MAX_LINE_BYTES: usize = 1 << 20;
+/// The largest `logs.max_bytes` a guest honours (raw log bytes per page).
+pub const LOGS_MAX_BYTES: u64 = 128 << 10;
+/// What one reply's payload (log lines, exec output) may take as JSON, leaving room for the
+/// envelope: a guest budgets by *encoded* size, because escaping can grow a raw byte six-fold.
+pub const REPLY_BUDGET: usize = MAX_LINE_BYTES - (4 << 10);
+
+/// Bytes `v` takes as compact JSON, counted without building the string.
+pub fn encoded_len<T: Serialize + ?Sized>(v: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut c = Count(0);
+    serde_json::to_writer(&mut c, v).expect("control frames always serialise");
+    c.0
+}
+
+/// Bytes `c` takes inside a JSON string (serde_json escapes `"`, `\` and C0 controls only).
+pub fn json_char_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+        '\0'..='\u{1f}' => 6,
+        _ => c.len_utf8(),
+    }
+}
+
+/// Cuts `s` at a char boundary so that it encodes (quotes included) in at most `budget` bytes;
+/// `true` if anything was cut.
+pub fn truncate_encoded(s: &mut String, budget: usize) -> bool {
+    let mut used = 2;
+    for (i, c) in s.char_indices() {
+        used += json_char_len(c);
+        if used > budget {
+            s.truncate(i);
+            return true;
+        }
+    }
+    false
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -133,7 +178,13 @@ pub enum Reply {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
-    Log { offset: u64, text: String },
+    /// One log line: `offset` is where it starts, `next` one past its newline (the raw line may
+    /// be longer than `text`, which drops a `\r` and replaces invalid UTF-8).
+    Log {
+        offset: u64,
+        next: u64,
+        text: String,
+    },
     End,
 }
 
@@ -680,12 +731,13 @@ mod tests {
             id: 7,
             event: Event::Log {
                 offset: 120,
+                next: 124,
                 text: "hi".into(),
             },
         };
         assert_eq!(
             log.encode(),
-            "{\"id\":7,\"event\":\"log\",\"offset\":120,\"text\":\"hi\"}\n"
+            "{\"id\":7,\"event\":\"log\",\"offset\":120,\"next\":124,\"text\":\"hi\"}\n"
         );
         assert_eq!(GuestFrame::decode(&log.encode()).unwrap(), log);
         let end = GuestFrame::Event {
@@ -694,6 +746,29 @@ mod tests {
         };
         assert_eq!(end.encode(), "{\"id\":7,\"event\":\"end\"}\n");
         assert_eq!(GuestFrame::decode(&end.encode()).unwrap(), end);
+    }
+
+    #[test]
+    fn encoded_sizes_match_serde_json() {
+        let mut probe: Vec<char> = (0u8..0x80).map(char::from).collect();
+        probe.extend(['\u{7f}', 'é', '€', '\u{fffd}', '😀']);
+        for c in probe {
+            assert_eq!(json_char_len(c) + 2, encoded_len(&c.to_string()), "{:?}", c);
+        }
+        let line = LogLine {
+            offset: 12,
+            text: "a\0\"b".into(),
+        };
+        assert_eq!(encoded_len(&line), serde_json::to_string(&line).unwrap().len());
+        let mut s = "ab\0c".to_owned();
+        assert!(!truncate_encoded(&mut s, 11));
+        assert!(truncate_encoded(&mut s, 10));
+        assert_eq!(s, "ab\0");
+        assert!(truncate_encoded(&mut s, 9));
+        assert_eq!(s, "ab", "an escape is never split");
+        let mut s = "é€".to_owned();
+        assert!(truncate_encoded(&mut s, 6));
+        assert_eq!(s, "é", "cuts at a char boundary");
     }
 
     #[test]

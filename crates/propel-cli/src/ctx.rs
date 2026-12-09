@@ -39,6 +39,9 @@ pub struct Ctx {
     pub payload: fn() -> Result<GuestPayload>,
     /// Replaces the lock's provider (tests).
     pub provider: Option<Box<dyn AssetProvider>>,
+    /// Where debug boots keep their instance directories: `$PROPEL_INSTANCES_DIR`, else
+    /// `/run/propel/instances`.
+    pub instances_dir: PathBuf,
 }
 
 impl std::fmt::Debug for Ctx {
@@ -99,6 +102,9 @@ impl Ctx {
             sudo_user: std::env::var("SUDO_USER").ok(),
             payload: GuestPayload::embedded,
             provider: None,
+            instances_dir: std::env::var_os("PROPEL_INSTANCES_DIR")
+                .filter(|v| !v.is_empty())
+                .map_or_else(|| PathBuf::from(propel_core::boot::INSTANCES_DIR), PathBuf::from),
         })
     }
 

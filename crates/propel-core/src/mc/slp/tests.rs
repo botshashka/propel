@@ -21,7 +21,7 @@ fn parses_real_paper_status_response() {
             protocol: 777
         }
     );
-    assert_eq!(players, SlpPlayers { max: 20, online: 0 });
+    assert_eq!(players, Some(SlpPlayers { max: 20, online: 0 }));
     assert_eq!(motd, "A Minecraft Server");
     let (id, pong) = read_packet(&mut Cursor::new(REAL_PONG)).unwrap();
     assert_eq!((id, pong), (1, 0x0123_4567_89ab_cdef_i64.to_be_bytes().to_vec()));
@@ -122,12 +122,9 @@ fn malformed_packets_are_protocol_errors() {
             .to_string()
             .contains("status.version")
     );
-    assert!(
-        summarize(&serde_json::json!({"version":{"name":"x","protocol":1}}))
-            .unwrap_err()
-            .to_string()
-            .contains("status.players")
-    );
+    // `players` is optional: absent or null means hidden.
+    let v = serde_json::json!({"version":{"name":"x","protocol":1},"players":null});
+    assert_eq!(summarize(&v).unwrap().1, None);
 }
 
 #[test]
@@ -166,8 +163,8 @@ fn pings_a_server_end_to_end() {
     let addr = fake_server(vec![], REAL_STATUS);
     let r = ping(addr, Duration::from_secs(5)).unwrap();
     assert_eq!(
-        (r.version.as_str(), r.protocol, r.players.max),
-        ("Paper 26.3", 777, 20)
+        (r.version.as_str(), r.protocol, r.players.as_ref().map(|p| p.max)),
+        ("Paper 26.3", 777, Some(20))
     );
     assert_eq!(r.address, addr.to_string());
     assert!(r.latency_ms >= 0.0 && r.total_ms >= r.latency_ms);
@@ -230,23 +227,73 @@ fn connection_failures_and_timeouts_are_io_errors() {
 
 #[test]
 fn resolves_targets_with_and_without_ports() {
-    assert_eq!(
-        resolve("127.0.0.1:25600").unwrap(),
-        "127.0.0.1:25600".parse().unwrap()
-    );
-    assert_eq!(
-        resolve("10.201.3.2").unwrap(),
-        "10.201.3.2:25565".parse().unwrap()
-    );
-    assert_eq!(resolve("::1").unwrap(), "[::1]:25565".parse().unwrap());
-    assert_eq!(resolve("[::1]:7").unwrap(), "[::1]:7".parse().unwrap());
-    assert_eq!(resolve("localhost:25601").unwrap().port(), 25601);
-    assert_eq!(resolve("localhost").unwrap().port(), 25565);
+    let one = |t: &str| resolve(t).unwrap();
+    assert_eq!(one("127.0.0.1:25600"), ["127.0.0.1:25600".parse().unwrap()]);
+    assert_eq!(one("10.201.3.2"), ["10.201.3.2:25565".parse().unwrap()]);
+    assert_eq!(one("::1"), ["[::1]:25565".parse().unwrap()]);
+    assert_eq!(one("[::1]"), ["[::1]:25565".parse().unwrap()]);
+    assert_eq!(one("[::1]:7"), ["[::1]:7".parse().unwrap()]);
+    let local = one("localhost:25601");
     assert!(
-        resolve("host:notaport")
-            .unwrap_err()
-            .contains("expected HOST:PORT")
+        !local.is_empty() && local.iter().all(|a| a.port() == 25601),
+        "{local:?}"
     );
-    assert!(resolve(":25565").is_err());
+    for bad in ["localhost", "host:notaport", ":25565", "[nope]"] {
+        assert!(resolve(bad).unwrap_err().contains("expected IP"), "{bad}");
+    }
     assert!(resolve("nonexistent.invalid:1").is_err());
+    for a in ["1.2.3.4", "::1", "[::1]", "h:1", "[::1]:7"] {
+        assert!(is_address(a), "{a}");
+    }
+    assert!(!is_address("lp-demo"));
+}
+
+#[test]
+fn hidden_player_counts_are_none_but_malformed_ones_fail() {
+    let v = serde_json::json!({"version": {"name": "x", "protocol": 1}});
+    assert_eq!(summarize(&v).unwrap().1, None);
+    let v = serde_json::json!({"version": {"name": "x", "protocol": 1}, "players": {"max": "lots"}});
+    assert!(summarize(&v).unwrap_err().to_string().contains("status.players"));
+}
+
+/// A server that sends its status one byte at a time, each just inside a per-call timeout:
+/// the overall deadline still ends the ping.
+#[test]
+fn a_dribbling_server_cannot_outlast_the_deadline() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        for b in REAL_STATUS {
+            if s.write_all(&[*b]).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let t = Instant::now();
+    let e = ping(addr, Duration::from_millis(300)).unwrap_err();
+    assert!(
+        matches!(&e, SlpError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut || io.kind() == std::io::ErrorKind::WouldBlock),
+        "{e}"
+    );
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+}
+
+#[test]
+fn ping_any_tries_every_address_in_turn() {
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let live = fake_server(vec![], REAL_STATUS);
+    let r = ping_any(&[dead, live], Duration::from_secs(5)).unwrap();
+    assert_eq!(r.address, live.to_string());
+    assert!(matches!(
+        ping_any(&[dead], Duration::from_secs(5)),
+        Err(SlpError::Io(_))
+    ));
+    assert!(
+        ping_any(&[], Duration::from_secs(5))
+            .unwrap_err()
+            .to_string()
+            .contains("no address")
+    );
 }

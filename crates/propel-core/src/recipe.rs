@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 
 pub const RECIPE_SCHEMA: u32 = 1;
 pub const RECIPE_FILE: &str = "propel.toml";
-pub const GAME_PORT: u16 = 25565;
+pub use propel_proto::guest::GAME_PORT;
 /// Host ports pre-bound per network slot (spec §4.3): the game port plus the extra ports.
 pub const PORTS_PER_SLOT: u16 = 20;
 pub const MAX_EXTRA_PORTS: usize = PORTS_PER_SLOT as usize - 1;
@@ -173,8 +173,8 @@ impl Default for Vm {
         Self {
             memory_mib: DEFAULT_MEMORY_MIB,
             vcpus: DEFAULT_VCPUS,
-            run_mib: 768,
-            tmp_mib: 256,
+            run_mib: propel_proto::guest::DEFAULT_RUN_MIB,
+            tmp_mib: propel_proto::guest::DEFAULT_TMP_MIB,
         }
     }
 }
@@ -353,7 +353,7 @@ pub fn validate_name(name: &str) -> std::result::Result<(), String> {
 }
 
 /// JVM flags Propel owns or that are proven harmful (spec §4.2).
-fn java_arg_problem(arg: &str) -> Option<&'static str> {
+pub fn java_arg_problem(arg: &str) -> Option<&'static str> {
     let a = arg.trim();
     if a == "-XX:+UseZGC" {
         Some("ZGC is not supported in v0.1 (OOM at -Xmx3G in 4 GiB, 2x G1 MSPT); use the default G1")
@@ -384,6 +384,32 @@ fn java_arg_problem(arg: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// The default `java.heap`: half the VM's memory.
+pub fn default_heap_mib(memory_mib: u32) -> u32 {
+    memory_mib / 2
+}
+
+/// `server.properties` key Paper listens on; the guest's game port is fixed, so it's Propel's.
+pub const SERVER_PORT: &str = "server-port";
+
+/// What is wrong with a list of extra guest ports (each problem without a field prefix): more
+/// than [`MAX_EXTRA_PORTS`], port 0 or the game port, or duplicates.
+pub fn port_problems(ports: &[u16]) -> Vec<String> {
+    let mut p = Vec::new();
+    if ports.len() > MAX_EXTRA_PORTS {
+        p.push(format!("at most {MAX_EXTRA_PORTS} extra ports"));
+    }
+    let mut seen = BTreeSet::new();
+    for port in ports {
+        if *port == 0 || *port == GAME_PORT {
+            p.push(format!("{port} is not allowed (the game port is always exposed)"));
+        } else if !seen.insert(port) {
+            p.push(format!("duplicate {port}"));
+        }
+    }
+    p
 }
 
 /// A destination inside the server dir in canonical form (`./a//b/` → `a/b`), or `None` when it
@@ -435,7 +461,9 @@ impl Recipe {
 
     /// Heap in MiB with the default applied.
     pub fn heap_mib(&self) -> u32 {
-        self.java.heap.map_or(self.vm.memory_mib / 2, |h| h.mib)
+        self.java
+            .heap
+            .map_or(default_heap_mib(self.vm.memory_mib), |h| h.mib)
     }
 
     /// Structural validation; every problem is reported at once.
@@ -508,6 +536,11 @@ impl Recipe {
                 ));
             }
         }
+        if self.server.properties.contains_key(SERVER_PORT) {
+            p.push(format!(
+                "server.properties.{SERVER_PORT}: the game port is always {GAME_PORT} in the guest"
+            ));
+        }
         let level = level_name(&self.server.properties);
         if normalize_dest(&level).is_none_or(|n| n != level) {
             p.push(format!(
@@ -562,11 +595,12 @@ impl Recipe {
         if !(1..=64).contains(&vm.vcpus) {
             p.push("vm.vcpus: must be in 1..=64".into());
         }
-        if vm.run_mib < 64 {
-            p.push("vm.run_mib: must be ≥ 64".into());
+        let (min_run, min_tmp) = (propel_proto::guest::MIN_RUN_MIB, propel_proto::guest::MIN_TMP_MIB);
+        if vm.run_mib < min_run {
+            p.push(format!("vm.run_mib: must be ≥ {min_run}"));
         }
-        if vm.tmp_mib < 16 {
-            p.push("vm.tmp_mib: must be ≥ 16".into());
+        if vm.tmp_mib < min_tmp {
+            p.push(format!("vm.tmp_mib: must be ≥ {min_tmp}"));
         }
         if self.heap_mib() >= vm.memory_mib {
             p.push(format!(
@@ -581,19 +615,11 @@ impl Recipe {
             }
         }
         let net = &self.network;
-        if net.ports.len() > MAX_EXTRA_PORTS {
-            p.push(format!("network.ports: at most {MAX_EXTRA_PORTS} extra ports"));
-        }
-        let mut seen = BTreeSet::new();
-        for port in &net.ports {
-            if *port == 0 || *port == GAME_PORT {
-                p.push(format!(
-                    "network.ports: {port} is not allowed (the game port is always exposed)"
-                ));
-            } else if !seen.insert(port) {
-                p.push(format!("network.ports: duplicate {port}"));
-            }
-        }
+        p.extend(
+            port_problems(&net.ports)
+                .into_iter()
+                .map(|e| format!("network.ports: {e}")),
+        );
         for d in &net.dns {
             if d.parse::<std::net::IpAddr>().is_err() {
                 p.push(format!("network.dns: {d:?} is not an IP address"));

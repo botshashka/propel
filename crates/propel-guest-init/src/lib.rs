@@ -4,7 +4,8 @@
 //! In order: mount the API filesystems, the server image and the `/run` + `/tmp` tmpfs (plus the
 //! overlay in run mode); read `.propel/launch.json`; configure `lo`/`eth0` over raw rtnetlink;
 //! start the STEP helper (vsock 53) and the control channel (vsock 52); launch the JVM; then reap
-//! children forever (PID 1 must never exit). std + libc only: no async runtime.
+//! children forever (PID 1 must never exit). std, libc and the `propel-proto` wire types only:
+//! no async runtime.
 //!
 //! Run as anything but PID 1 it prints its banner and exits, which is how the host checks a
 //! build. The modules are portable so their tests run on every platform; only [`pid1`] and the
@@ -19,10 +20,11 @@ pub mod netlink;
 pub mod pid1;
 pub mod reaper;
 pub mod step;
-#[cfg(feature = "testkit")]
+#[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 
 use propel_proto::{control as ctl, vsock};
+use std::io;
 
 pub fn banner() -> String {
     format!(
@@ -34,14 +36,52 @@ pub fn banner() -> String {
     )
 }
 
-/// Whether this process runs as root (effective uid 0).
-pub fn is_root() -> bool {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() == 0 }
+/// A libc return value whose negative values mean "see errno".
+pub(crate) trait SysRet: Copy {
+    fn failed(self) -> bool;
+}
+
+impl SysRet for i32 {
+    fn failed(self) -> bool {
+        self < 0
+    }
+}
+
+impl SysRet for isize {
+    fn failed(self) -> bool {
+        self < 0
+    }
+}
+
+/// `r`, or the errno it signals.
+pub(crate) fn cvt<T: SysRet>(r: T) -> io::Result<T> {
+    if r.failed() {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(r)
+    }
+}
+
+/// A fresh `SOCK_CLOEXEC` socket.
+#[cfg(target_os = "linux")]
+pub(crate) fn socket(domain: i32, ty: i32, proto: i32) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: plain socket(2); the descriptor is fresh, so OwnedFd may own it.
+    cvt(unsafe { libc::socket(domain, ty | libc::SOCK_CLOEXEC, proto) })
+        .map(|fd| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cvt_maps_negative_returns_to_errno() {
+        assert_eq!(super::cvt(3i32).unwrap(), 3);
+        assert_eq!(super::cvt(0isize).unwrap(), 0);
+        // SAFETY: close of an fd that is never open sets EBADF.
+        let r = unsafe { libc::close(-1) };
+        assert_eq!(super::cvt(r).unwrap_err().raw_os_error(), Some(libc::EBADF));
+    }
+
     #[test]
     fn banner_names_the_wire_ports() {
         let b = super::banner();

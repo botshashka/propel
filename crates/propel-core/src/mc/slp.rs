@@ -8,8 +8,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
-use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::io::{self, BufReader, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 /// Protocol version in the handshake: `-1` is the convention for "pinging to find the version";
@@ -120,7 +120,9 @@ pub fn read_packet(r: &mut impl Read) -> Result<(i32, Vec<u8>), SlpError> {
     r.read_exact(&mut body)?;
     let mut cur = &body[..];
     let id = read_varint(&mut cur)?;
-    Ok((id, cur.to_vec()))
+    let id_len = body.len() - cur.len();
+    body.drain(..id_len);
+    Ok((id, body))
 }
 
 /// The status JSON from a status response payload (`String`).
@@ -156,7 +158,8 @@ pub struct SlpResult {
     pub address: String,
     pub version: String,
     pub protocol: i64,
-    pub players: SlpPlayers,
+    /// `None` when the server hides its player counts (the field is optional in the protocol).
+    pub players: Option<SlpPlayers>,
     /// The MOTD as plain text (a chat component's `text`/`extra` flattened).
     pub motd: String,
     /// Ping → pong round trip.
@@ -181,32 +184,38 @@ pub fn flatten_text(v: &Value) -> String {
     }
 }
 
-/// The fields `propel ping` reports, from a status JSON.
-pub fn summarize(status: &Value) -> Result<(SlpVersion, SlpPlayers, String), SlpError> {
+/// The fields `propel ping` reports, from a status JSON. `version` is required; `players` may be
+/// absent, but is checked when present.
+pub fn summarize(status: &Value) -> Result<(SlpVersion, Option<SlpPlayers>, String), SlpError> {
     let version: SlpVersion = serde_json::from_value(status.get("version").cloned().unwrap_or(Value::Null))
         .map_err(|e| SlpError::Protocol(format!("status.version: {e}")))?;
-    let players: SlpPlayers = serde_json::from_value(status.get("players").cloned().unwrap_or(Value::Null))
+    let players = status
+        .get("players")
+        .filter(|p| !p.is_null())
+        .map(|p| serde_json::from_value::<SlpPlayers>(p.clone()))
+        .transpose()
         .map_err(|e| SlpError::Protocol(format!("status.players: {e}")))?;
     let motd = status.get("description").map(flatten_text).unwrap_or_default();
     Ok((version, players, motd))
 }
 
-/// Runs the whole exchange over `stream` (already connected).
+/// Runs the whole exchange: requests go to `w`, replies come from `r` (the same connection).
 pub fn exchange(
-    stream: &mut (impl Read + Write),
+    r: &mut impl Read,
+    w: &mut impl Write,
     host: &str,
     port: u16,
 ) -> Result<(Value, Duration), SlpError> {
-    stream.write_all(&handshake_and_status_request(host, port))?;
-    let (id, payload) = read_packet(stream)?;
+    w.write_all(&handshake_and_status_request(host, port))?;
+    let (id, payload) = read_packet(r)?;
     if id != 0 {
         return proto(format!("expected status response (0x00), got 0x{id:02x}"));
     }
     let status = decode_status(&payload)?;
     let token = 0x5052_4f50_454c_0001_i64; // "PROPEL" + 1
     let t = Instant::now();
-    stream.write_all(&ping_request(token))?;
-    let (id, payload) = read_packet(stream)?;
+    w.write_all(&ping_request(token))?;
+    let (id, payload) = read_packet(r)?;
     let rtt = t.elapsed();
     if id != 1 || payload.len() != 8 {
         return proto(format!(
@@ -220,15 +229,54 @@ pub fn exchange(
     Ok((status, rtt))
 }
 
-/// Pings `addr` with an overall `timeout` (connect, both round trips).
+/// A connection whose every read and write shares one deadline, so a server that dribbles
+/// bytes can't stretch the exchange past it (a socket timeout alone bounds each call).
+struct Deadline<'a> {
+    s: &'a TcpStream,
+    until: Instant,
+}
+
+impl Deadline<'_> {
+    fn left(&self) -> io::Result<Duration> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the ping's deadline passed",
+            ))
+        } else {
+            Ok(left)
+        }
+    }
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.s.set_read_timeout(Some(self.left()?))?;
+        (&mut &*self.s).read(buf)
+    }
+}
+
+impl Write for Deadline<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.s.set_write_timeout(Some(self.left()?))?;
+        (&mut &*self.s).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Pings `addr`; `timeout` bounds the whole exchange (connect and both round trips).
 pub fn ping(addr: SocketAddr, timeout: Duration) -> Result<SlpResult, SlpError> {
     let t0 = Instant::now();
-    let mut s = TcpStream::connect_timeout(&addr, timeout)?;
-    let left = timeout.saturating_sub(t0.elapsed()).max(Duration::from_millis(1));
-    s.set_read_timeout(Some(left))?;
-    s.set_write_timeout(Some(left))?;
+    let until = t0 + timeout;
+    let s = TcpStream::connect_timeout(&addr, timeout)?;
     s.set_nodelay(true)?;
-    let (status, rtt) = exchange(&mut s, &addr.ip().to_string(), addr.port())?;
+    let mut r = BufReader::new(Deadline { s: &s, until });
+    let mut w = Deadline { s: &s, until };
+    let (status, rtt) = exchange(&mut r, &mut w, &addr.ip().to_string(), addr.port())?;
     let (version, players, motd) = summarize(&status)?;
     Ok(SlpResult {
         address: addr.to_string(),
@@ -241,24 +289,56 @@ pub fn ping(addr: SocketAddr, timeout: Duration) -> Result<SlpResult, SlpError> 
     })
 }
 
-/// Resolves `HOST:PORT`, `IP` or `HOST` (the game port 25565 when no port is given).
-pub fn resolve(target: &str) -> Result<SocketAddr, String> {
+/// Pings each address in turn until one answers (a name may resolve to an IPv6 address the
+/// server doesn't listen on before the IPv4 one it does); `timeout` bounds the whole attempt.
+/// The error is the last address's.
+pub fn ping_any(addrs: &[SocketAddr], timeout: Duration) -> Result<SlpResult, SlpError> {
+    let until = Instant::now() + timeout;
+    let mut last = SlpError::Protocol("no address to ping".into());
+    for &a in addrs {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match ping(a, left) {
+            Ok(r) => return Ok(r),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// Whether `target` names an address (an IP, `[IPv6]`, or `HOST:PORT`) rather than an instance.
+pub fn is_address(target: &str) -> bool {
+    target.parse::<IpAddr>().is_ok() || target.starts_with('[') || target.rsplit_once(':').is_some()
+}
+
+/// Every address of `IP`, `[IPv6]`, `IP:PORT`, `[IPv6]:PORT` or `HOST:PORT` (the game port
+/// 25565 when none is given). A bare `HOST` is not an address: it names an instance.
+pub fn resolve(target: &str) -> Result<Vec<SocketAddr>, String> {
+    let game = propel_proto::guest::GAME_PORT;
     if let Ok(a) = target.parse::<SocketAddr>() {
-        return Ok(a);
+        return Ok(vec![a]);
     }
-    if let Ok(ip) = target.parse::<std::net::IpAddr>() {
-        return Ok(SocketAddr::new(ip, propel_proto::guest::GAME_PORT));
+    let bare = target
+        .strip_prefix('[')
+        .and_then(|t| t.strip_suffix(']'))
+        .unwrap_or(target);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, game)]);
     }
-    let with_port = match target.rsplit_once(':') {
-        Some((h, p)) if !h.is_empty() && p.parse::<u16>().is_ok() => target.to_owned(),
-        Some(_) => return Err(format!("{target:?}: expected HOST:PORT")),
-        None => format!("{target}:{}", propel_proto::guest::GAME_PORT),
-    };
-    with_port
+    match target.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && p.parse::<u16>().is_ok() => {}
+        _ => return Err(format!("{target:?}: expected IP, IP:PORT or HOST:PORT")),
+    }
+    let addrs: Vec<SocketAddr> = target
         .to_socket_addrs()
         .map_err(|e| format!("{target:?}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("{target:?} resolved to no address"))
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("{target:?} resolved to no address"));
+    }
+    Ok(addrs)
 }
 
 #[cfg(test)]

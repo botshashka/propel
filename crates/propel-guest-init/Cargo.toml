@@ -14,12 +14,12 @@ testkit = ["dep:tempfile"]
 [dependencies]
 libc.workspace = true
 propel-proto.workspace = true
+serde.workspace = true
 tempfile = { workspace = true, optional = true }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

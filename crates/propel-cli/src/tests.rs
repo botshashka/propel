@@ -741,6 +741,20 @@ mod ping {
     }
 
     #[test]
+    fn hidden_player_counts_render_as_unknown() {
+        let r = propel_core::mc::slp::SlpResult {
+            address: "a:1".into(),
+            version: "v".into(),
+            protocol: 1,
+            players: None,
+            motd: "m".into(),
+            latency_ms: 1.0,
+            total_ms: 2.0,
+        };
+        assert!(crate::ping::render(&r).contains("  ?/? players  "));
+    }
+
+    #[test]
     fn ping_failures_have_codes() {
         // An instance name: the daemon's (M4).
         assert_eq!(
@@ -766,16 +780,20 @@ mod ping {
         let silent = l.local_addr().unwrap().to_string();
         let r = propel(&["--json", "ping", &silent, "--timeout", "200ms"]);
         assert_eq!(json_err(&r).error.code, ErrorCode::Timeout, "{}", r.err);
-        // Speaks something else.
+        // Speaks something else: no Minecraft server there.
         let a = paper(b"\x03\x00\x01x");
         let r = propel(&["--json", "ping", &a.to_string()]);
-        assert_eq!(json_err(&r).error.code, ErrorCode::Internal);
+        assert_eq!(json_err(&r).error.code, ErrorCode::NotFound);
         assert!(r.err.contains("not answering as a Minecraft server"), "{}", r.err);
         drop(l);
         // A bare IP takes the game port.
         assert_eq!(
             crate::ping::address("127.0.0.1").unwrap().unwrap(),
-            "127.0.0.1:25565".parse::<SocketAddr>().unwrap()
+            ["127.0.0.1:25565".parse::<SocketAddr>().unwrap()]
         );
+        // A name resolving to several addresses: the one that answers wins.
+        let a = paper(REAL_STATUS);
+        let r = propel(&["--json", "ping", &format!("localhost:{}", a.port())]);
+        assert_eq!(r.code, 0, "{}", r.err);
     }
 }

@@ -1,16 +1,17 @@
-//! Cold boot of a server image: the M2 `propel debug boot` path, and the bake and boot steps of
-//! `build` (spec §5.4).
+//! Cold boot of a server image: `propel debug boot`, and the bake and boot steps of `build`
+//! (spec §5.4).
 //!
-//! The portable half — image sizing, the `mke2fs` call, the JVM arguments, `Done (` detection,
-//! log tails and failure classification — is here and unit-tested. [`linux`] runs a real boot:
-//! slot → forwarder (starting) → cgroup → `fc-spawner` → API calls → control hello → ready
-//! (`Done (` + a real SLP) → forwarder live. It needs KVM and root, so `kvm-it.yml` covers it.
+//! The portable half — image sizing, the `mke2fs` call, server-dir and argument checks, `Done (`
+//! detection, log tails and failure classification — is here and unit-tested. [`linux`] runs a
+//! real boot: slot → forwarder (starting) → cgroup → `fc-spawner` → API calls → control hello →
+//! ready (`Done (` + a real SLP) → forwarder live. It needs KVM and root, so `kvm-it.yml`
+//! covers it.
 
 use crate::PropelError;
 use crate::console::strip_ansi;
-use propel_proto::guest::{GuestMode, LAUNCH_PATH, LaunchConfig};
+use propel_proto::guest::{GAME_PORT, GuestMode, LAUNCH_PATH, LaunchConfig};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 /// Paper's ready line: `Done (12.345s)! For help, type "help"`.
@@ -20,25 +21,13 @@ pub const BAKE_HEADROOM_MIB: u64 = 2048;
 /// A run boot's server drive is read-only (writes go to the tmpfs overlay): tree + slack.
 pub const RUN_HEADROOM_MIB: u64 = 64;
 pub const INSTANCES_DIR: &str = "/run/propel/instances";
-pub const SLOT_LOCK_DIR: &str = "/run/propel/slots";
-pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(300);
+/// What a ready boot reports, in its instance directory.
+pub const STATE_FILE: &str = "state.json";
 /// Lines of `fc.log`, `serial.log` and the Paper log kept for a failure report (§3.2).
 pub const TAIL_LINES: usize = 200;
+/// How much of a log file's end [`tail`] reads: [`TAIL_LINES`] of up to 1 KiB each.
+const TAIL_BYTES: u64 = 200 << 10;
 pub const SERVER_LABEL: &str = "propel-server";
-
-/// Propel's fixed JVM flags (§4.2), then the recipe's.
-pub fn java_args(heap_mib: u32, extra: &[String]) -> Vec<String> {
-    let mut v = vec![
-        format!("-Xms{heap_mib}M"),
-        format!("-Xmx{heap_mib}M"),
-        "-XX:+UseG1GC".to_owned(),
-        "-javaagent:/opt/propel/propel-guard-agent.jar".to_owned(),
-        "-Dsun.net.inetaddr.ttl=0".to_owned(),
-        "-Djava.security.properties=/opt/propel/java.security.override".to_owned(),
-    ];
-    v.extend(extra.iter().cloned());
-    v
-}
 
 /// Server image size in MiB for a tree of `tree_bytes`.
 pub fn image_mib(tree_bytes: u64, mode: GuestMode) -> u64 {
@@ -46,7 +35,7 @@ pub fn image_mib(tree_bytes: u64, mode: GuestMode) -> u64 {
         GuestMode::Bake => BAKE_HEADROOM_MIB,
         GuestMode::Run => RUN_HEADROOM_MIB,
     };
-    tree_bytes.div_ceil(1 << 20) + headroom
+    crate::tool::image_mib(tree_bytes, headroom)
 }
 
 /// `mke2fs` packing `dir` into `img` (root-owned, no reserved blocks).
@@ -61,7 +50,7 @@ pub fn mke2fs_args(dir: &Path, img: &Path, size_mib: u64) -> Vec<String> {
         "-m",
         "0",
         "-E",
-        "root_owner=0:0",
+        crate::assets::rootfs::MKE2FS_EXTENDED,
         "-d",
     ]
     .map(str::to_owned)
@@ -74,39 +63,35 @@ pub fn mke2fs_args(dir: &Path, img: &Path, size_mib: u64) -> Vec<String> {
     v
 }
 
-fn run_tool(bin: &Path, args: &[String], ok: &[i32]) -> crate::Result<i32> {
-    let out = Command::new(bin)
-        .args(args)
-        .output()
-        .map_err(|e| PropelError::io("run", bin, e))?;
-    let code = out.status.code().unwrap_or(-1);
-    if ok.contains(&code) {
-        Ok(code)
+/// Extra guest ports for an ad-hoc boot, by the recipe's rules.
+pub fn check_extra_ports(ports: &[u16]) -> crate::Result<()> {
+    let p = crate::recipe::port_problems(ports);
+    if p.is_empty() {
+        Ok(())
     } else {
-        Err(PropelError::Internal(format!(
-            "{} {} failed ({}): {}",
-            bin.display(),
-            args.join(" "),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+        Err(PropelError::InvalidArgument(format!("--port: {}", p.join("; "))))
+    }
+}
+
+/// Extra JVM arguments for an ad-hoc boot, by the recipe's rules (§4.2).
+pub fn check_java_args(args: &[String]) -> crate::Result<()> {
+    let p: Vec<String> = args
+        .iter()
+        .filter_map(|a| crate::recipe::java_arg_problem(a).map(|why| format!("{a:?}: {why}")))
+        .collect();
+    if p.is_empty() {
+        Ok(())
+    } else {
+        Err(PropelError::InvalidArgument(format!(
+            "--java-arg {}",
+            p.join("; ")
         )))
     }
 }
 
-fn find_tool(name: &str) -> crate::Result<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .chain(["/usr/sbin", "/sbin"].map(PathBuf::from))
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
-        .ok_or_else(|| PropelError::EnvUnsupported {
-            message: format!("{name} not found"),
-            remedy: Some("install e2fsprogs (`sudo apt-get install e2fsprogs`)".into()),
-        })
-}
-
-/// Checks a server directory before it becomes an image: the jar exists and the EULA is
-/// accepted (Paper exits at once otherwise, which would look like a boot failure).
+/// Checks a server directory before it becomes an image: the jar exists, the EULA is accepted
+/// (Paper exits at once otherwise, which would look like a boot failure), and Paper listens on
+/// the game port (the slot forwards nothing else).
 pub fn check_server_dir(dir: &Path, launch: &LaunchConfig) -> crate::Result<()> {
     let jar = dir.join(&launch.java.jar);
     if !jar.is_file() {
@@ -122,6 +107,18 @@ pub fn check_server_dir(dir: &Path, launch: &LaunchConfig) -> crate::Result<()> 
             dir.join("eula.txt").display()
         )));
     }
+    let props = std::fs::read_to_string(dir.join("server.properties")).unwrap_or_default();
+    let key = crate::recipe::SERVER_PORT;
+    if let Some(port) = props.lines().find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        (k.trim() == key).then(|| v.trim().to_owned())
+    }) && port != GAME_PORT.to_string()
+    {
+        return Err(PropelError::InvalidArgument(format!(
+            "{}: {key}={port}, but the guest's game port is always {GAME_PORT}",
+            dir.join("server.properties").display()
+        )));
+    }
     Ok(())
 }
 
@@ -130,7 +127,7 @@ pub fn check_server_dir(dir: &Path, launch: &LaunchConfig) -> crate::Result<()> 
 pub fn stage_server(src: &Path, staging: &Path, launch: &LaunchConfig) -> crate::Result<()> {
     std::fs::create_dir_all(staging).map_err(|e| PropelError::io("create", staging, e))?;
     let from = format!("{}/.", src.display());
-    run_tool(
+    crate::tool::run(
         Path::new("cp"),
         &["-a".into(), from, staging.display().to_string()],
         &[0],
@@ -153,13 +150,13 @@ pub fn build_server_image(
         .validate()
         .map_err(|e| PropelError::InvalidArgument(e.to_string()))?;
     check_server_dir(src, launch)?;
-    let mke2fs = find_tool("mke2fs")?;
+    let mke2fs = crate::tool::e2fsprogs("mke2fs")?;
     let staging = img.with_extension("staging");
     let _ = std::fs::remove_dir_all(&staging);
     let r = (|| {
         stage_server(src, &staging, launch)?;
         let size = image_mib(crate::assets::rootfs::tree_bytes(&staging)?, mode);
-        run_tool(&mke2fs, &mke2fs_args(&staging, img, size), &[0])?;
+        crate::tool::run(&mke2fs, &mke2fs_args(&staging, img, size), &[0])?;
         Ok(size)
     })();
     let _ = std::fs::remove_dir_all(&staging);
@@ -168,8 +165,31 @@ pub fn build_server_image(
 
 /// `e2fsck -fy` after a bake: 0 (clean) or 1 (fixed) pass, anything else fails.
 pub fn fsck(img: &Path) -> crate::Result<i32> {
-    let bin = find_tool("e2fsck")?;
-    run_tool(&bin, &["-fy".into(), img.display().to_string()], &[0, 1])
+    let bin = crate::tool::e2fsprogs("e2fsck")?;
+    let out = crate::tool::run(&bin, &["-fy".into(), img.display().to_string()], &[0, 1])?;
+    Ok(out.status.code().unwrap_or_default())
+}
+
+/// The launch config a server image carries (`/.propel/launch.json`), read without mounting.
+pub fn read_launch(img: &Path) -> crate::Result<LaunchConfig> {
+    let bin = crate::tool::e2fsprogs("debugfs")?;
+    let out = crate::tool::run(
+        &bin,
+        &[
+            "-R".into(),
+            format!("cat /{LAUNCH_PATH}"),
+            img.display().to_string(),
+        ],
+        &[0],
+    )?;
+    // debugfs reports a missing file on stderr and still exits 0.
+    LaunchConfig::parse(&out.stdout).map_err(|e| {
+        PropelError::InvalidArgument(format!(
+            "{} has no valid /{LAUNCH_PATH} ({e}): {}",
+            img.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    })
 }
 
 /// Paper's startup time from its `Done (` line (ANSI stripped), in seconds.
@@ -183,16 +203,40 @@ pub fn done_secs(line: &str) -> Option<f64> {
     num.strip_suffix('s')?.parse().ok()
 }
 
-/// The last `n` lines of a file (lossy UTF-8; missing file → empty).
+/// The last `n` lines of a file (lossy UTF-8; missing file → empty). Only the file's last
+/// [`TAIL_BYTES`] are read, so a runaway serial log costs no more than a short one.
 pub fn tail(path: &Path, n: usize) -> Vec<String> {
-    let text = std::fs::read(path)
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default();
-    let lines: Vec<&str> = text.lines().collect();
+    tail_within(path, n, TAIL_BYTES)
+}
+
+fn tail_within(path: &Path, n: usize, max_bytes: u64) -> Vec<String> {
+    let mut buf = Vec::new();
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return vec![];
+    };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let start = len.saturating_sub(max_bytes);
+    if f.seek(SeekFrom::Start(start)).is_err() || f.take(max_bytes).read_to_end(&mut buf).is_err() {
+        return vec![];
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = text.lines().collect();
+    if start > 0 && !lines.is_empty() {
+        // The first line was cut by the window.
+        lines.remove(0);
+    }
     lines[lines.len().saturating_sub(n)..]
         .iter()
         .map(|l| (*l).to_owned())
         .collect()
+}
+
+/// Removes an instance directory's sockets once its VM is gone, so [`find_instance_dir`] (which
+/// looks for `v.sock`) never picks a kept directory of a dead instance.
+pub fn retire_sockets(dir: &Path) {
+    for s in [crate::fc::config::VSOCK_UDS, crate::fc::config::API_SOCK] {
+        let _ = std::fs::remove_file(dir.join(s));
+    }
 }
 
 /// A boot failure with the Firecracker and serial logs' tails; `KVM_EXIT_FAIL_ENTRY` (runner
@@ -206,7 +250,7 @@ pub fn boot_failure(message: String, dir: &Path, paper_tail: &[String]) -> Prope
     }
     let mut log_tail: Vec<String> = fc.into_iter().map(|l| format!("fc: {l}")).collect();
     log_tail.extend(
-        tail(&dir.join(crate::fc::config::SERIAL_LOG), 40)
+        tail(&dir.join(crate::fc::config::SERIAL_LOG), TAIL_LINES)
             .into_iter()
             .map(|l| format!("serial: {l}")),
     );
@@ -277,6 +321,7 @@ pub struct Timings {
     pub total_ms: f64,
 }
 
+/// `d` in milliseconds, rounded to the microsecond.
 pub fn ms(d: Duration) -> f64 {
     (d.as_secs_f64() * 1e6).round() / 1e3
 }

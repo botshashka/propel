@@ -6,15 +6,16 @@
 use crate::logstore::{self, LogStore};
 use crate::reaper::Reaper;
 use propel_proto::control::{JavaState, JavaStatus};
-use std::io::{self, Write};
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::path::Path;
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 /// The environment the JVM runs with: nothing inherited from the kernel's init environment.
-/// `TERM=linux` is the spikes' proven console; Paper then colours its log, which the host strips
-/// before matching `--expect`.
+/// `TERM=linux` is the kernel console's terminal type; Paper then colours its log, which the
+/// host strips before matching `--expect`.
 pub const ENV: &[(&str, &str)] = &[
     (
         "PATH",
@@ -25,34 +26,65 @@ pub const ENV: &[(&str, &str)] = &[
     ("TERM", "linux"),
 ];
 
-#[derive(Debug, Default)]
-struct Inner {
-    pid: Option<i32>,
-    stdin: Option<ChildStdin>,
-}
+/// How long a console write may wait for a JVM that stopped reading its stdin.
+pub const CONSOLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct Java {
     reaper: &'static Reaper,
-    inner: Mutex<Inner>,
+    /// Set once by [`Java::start`]; read without the console lock, so a console write stuck on
+    /// a wedged JVM never blocks status, reaping or power-off.
+    pid: OnceLock<i32>,
+    stdin: Mutex<Option<ChildStdin>>,
+}
+
+/// Writes all of `buf` to the non-blocking `fd`, waiting for room until `deadline`.
+fn write_all_by(fd: BorrowedFd<'_>, mut buf: &[u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        // SAFETY: writes from our buffer to a descriptor we hold.
+        match crate::cvt(unsafe { libc::write(fd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) }) {
+            Ok(n) => buf = &buf[n as usize..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the server is not reading its console",
+                    ));
+                }
+                let mut p = libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+                // SAFETY: one valid pollfd.
+                unsafe { libc::poll(&raw mut p, 1, ms) };
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 impl Java {
     pub fn new(reaper: &'static Reaper) -> Java {
         Java {
             reaper,
-            inner: Mutex::new(Inner::default()),
+            pid: OnceLock::new(),
+            stdin: Mutex::new(None),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    fn stdin(&self) -> MutexGuard<'_, Option<ChildStdin>> {
+        self.stdin.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Starts `argv` in `cwd`, its output pumped into `logs`. At most one start per boot.
     pub fn start(&self, argv: &[String], cwd: &Path, logs: Arc<LogStore>) -> io::Result<i32> {
-        let mut g = self.lock();
-        if g.pid.is_some() {
+        let mut stdin = self.stdin();
+        if self.pid.get().is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "the JVM was already started",
@@ -74,8 +106,21 @@ impl Java {
         // `cmd` holds the pipe's write ends: drop it so EOF arrives when the JVM exits.
         drop(cmd);
         let pid = child.id() as i32;
-        g.stdin = child.stdin.take();
-        g.pid = Some(pid);
+        let console = child.stdin.take();
+        if let Some(c) = &console {
+            let fd = c.as_raw_fd();
+            // SAFETY: fcntl on the pipe's write end, which we own; the JVM's read end is a
+            // separate open file description and stays blocking.
+            unsafe {
+                libc::fcntl(
+                    fd,
+                    libc::F_SETFL,
+                    libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK,
+                )
+            };
+        }
+        *stdin = console;
+        let _ = self.pid.set(pid);
         std::thread::Builder::new()
             .name("paper-log".into())
             .spawn(move || logstore::pump(reader, &logs))?;
@@ -83,28 +128,26 @@ impl Java {
     }
 
     pub fn pid(&self) -> Option<i32> {
-        self.lock().pid
+        self.pid.get().copied()
     }
 
     pub fn status(&self) -> JavaStatus {
-        match self.pid() {
-            None => JavaStatus {
+        let Some(pid) = self.pid() else {
+            return JavaStatus {
                 pid: None,
                 state: JavaState::NotStarted,
                 exit_code: None,
+            };
+        };
+        let exit_code = self.reaper.status(pid);
+        JavaStatus {
+            pid: Some(pid as u32),
+            state: if exit_code.is_some() {
+                JavaState::Exited
+            } else {
+                JavaState::Running
             },
-            Some(pid) => match self.reaper.status(pid) {
-                None => JavaStatus {
-                    pid: Some(pid as u32),
-                    state: JavaState::Running,
-                    exit_code: None,
-                },
-                Some(code) => JavaStatus {
-                    pid: Some(pid as u32),
-                    state: JavaState::Exited,
-                    exit_code: Some(code),
-                },
-            },
+            exit_code,
         }
     }
 
@@ -113,18 +156,22 @@ impl Java {
         self.reaper.status(pid).is_none().then_some(pid)
     }
 
-    /// Writes one console line. `NotConnected` if the JVM isn't running.
+    /// Writes one console line: `NotConnected` if the JVM isn't running, `TimedOut` if it
+    /// stopped reading for [`CONSOLE_TIMEOUT`].
     pub fn console(&self, line: &str) -> io::Result<()> {
+        self.console_within(line, CONSOLE_TIMEOUT)
+    }
+
+    fn console_within(&self, line: &str, timeout: Duration) -> io::Result<()> {
         if self.running_pid().is_none() {
             return Err(io::ErrorKind::NotConnected.into());
         }
-        let mut g = self.lock();
-        let stdin = g.stdin.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        let stdin = self.stdin();
+        let pipe = stdin.as_ref().ok_or(io::ErrorKind::NotConnected)?;
         let mut buf = Vec::with_capacity(line.len() + 1);
         buf.extend_from_slice(line.as_bytes());
         buf.push(b'\n');
-        stdin.write_all(&buf)?;
-        stdin.flush()
+        write_all_by(pipe.as_fd(), &buf, Instant::now() + timeout)
     }
 
     /// Waits for the JVM to exit; its exit code, or `None` on timeout / never started.
@@ -137,36 +184,13 @@ impl Java {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::logstore::ROTATE_AT;
-    use crate::reaper::Mode;
+    use crate::testkit::{fake_java, wait_for_line};
 
     /// A stand-in server: logs a Paper-style "Done" line, echoes console lines, exits 3 on
     /// `stop`, and prints its environment's TERM to prove the env was cleared and set.
     pub const FAKE_SERVER: &str = r#"echo "[Server thread/INFO]: Done (1.234s)! For help, type \"help\""
 echo "TERM=$TERM HOME=$HOME" >&2
 while read -r l; do echo "> $l"; [ "$l" = stop ] && exit 3; done"#;
-
-    pub fn fake_java() -> (tempfile::TempDir, Arc<LogStore>, Java) {
-        let d = tempfile::tempdir().unwrap();
-        let logs = Arc::new(LogStore::create(&d.path().join("paper.out"), ROTATE_AT).unwrap());
-        let reaper: &'static Reaper = Box::leak(Box::new(Reaper::new(Mode::PerChild)));
-        (d, logs, Java::new(reaper))
-    }
-
-    pub fn wait_for_line(logs: &LogStore, needle: &str) -> u64 {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let (lines, _) = logs.read(0, crate::logstore::MAX_READ).unwrap();
-            if let Some(l) = lines.iter().find(|l| l.text.contains(needle)) {
-                return l.offset;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "no line containing {needle:?}"
-            );
-            logs.wait_beyond(logs.end(), Duration::from_millis(50));
-        }
-    }
 
     #[test]
     fn lifecycle_console_and_exit() {
@@ -202,9 +226,9 @@ while read -r l; do echo "> $l"; [ "$l" = stop ] && exit 3; done"#;
             io::ErrorKind::NotConnected
         );
         // The pump sees EOF once the JVM is gone.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while !logs.is_closed() {
-            assert!(std::time::Instant::now() < deadline);
+            assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -218,5 +242,28 @@ while read -r l; do echo "> $l"; [ "$l" = stop ] && exit 3; done"#;
         );
         assert!(java.start(&["/nonexistent/java".into()], d.path(), logs).is_err());
         assert_eq!(java.status().state, JavaState::NotStarted);
+    }
+
+    #[test]
+    fn a_wedged_console_times_out_without_blocking_status() {
+        let (d, logs, java) = fake_java();
+        let java = Arc::new(java);
+        let argv: Vec<String> = ["sh", "-c", "exec sleep 30"].map(String::from).to_vec();
+        java.start(&argv, d.path(), logs).unwrap();
+        let w = {
+            let j = java.clone();
+            std::thread::spawn(move || j.console_within(&"x".repeat(1 << 20), Duration::from_millis(500)))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        let t = Instant::now();
+        assert_eq!(java.status().state, JavaState::Running);
+        assert!(java.running_pid().is_some());
+        assert!(
+            t.elapsed() < Duration::from_millis(100),
+            "status waited on the console"
+        );
+        assert_eq!(w.join().unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        // SAFETY: kills the stand-in we started.
+        unsafe { libc::kill(java.pid().unwrap(), libc::SIGKILL) };
     }
 }

@@ -93,6 +93,42 @@ pub trait Runner {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RealRunner;
 
+/// A [`Runner`] for testing command plans: records every command line and fails those
+/// containing any of `fail`.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct RecordingRunner {
+    pub log: std::cell::RefCell<Vec<String>>,
+    pub fail: Vec<&'static str>,
+}
+
+#[cfg(test)]
+impl RecordingRunner {
+    pub fn failing(fail: &[&'static str]) -> Self {
+        RecordingRunner {
+            log: Default::default(),
+            fail: fail.to_vec(),
+        }
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        self.log.borrow().clone()
+    }
+}
+
+#[cfg(test)]
+impl Runner for RecordingRunner {
+    fn run(&self, argv: &[&str]) -> crate::Result<()> {
+        let line = argv.join(" ");
+        self.log.borrow_mut().push(line.clone());
+        if self.fail.iter().any(|f| line.contains(f)) {
+            Err(PropelError::Internal(format!("{line} failed")))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl Runner for RealRunner {
     fn run(&self, argv: &[&str]) -> crate::Result<()> {
         let (prog, args) = argv
@@ -281,19 +317,8 @@ pub fn integrate(paths: &SystemPaths, run: &dyn Runner, o: &IntegrateOptions) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
 
-    #[derive(Default)]
-    struct Rec(RefCell<Vec<String>>, Option<&'static str>);
-    impl Runner for Rec {
-        fn run(&self, argv: &[&str]) -> crate::Result<()> {
-            self.0.borrow_mut().push(argv.join(" "));
-            if self.1.is_some_and(|f| argv[0] == f) {
-                return Err(PropelError::Internal(format!("{} failed", argv[0])));
-            }
-            Ok(())
-        }
-    }
+    type Rec = RecordingRunner;
 
     fn opts(ci: bool, member: Option<&str>) -> IntegrateOptions {
         IntegrateOptions {
@@ -337,7 +362,7 @@ mod tests {
         );
         assert!(rep.changed());
         assert_eq!(
-            *r.0.borrow(),
+            r.lines(),
             [
                 "groupadd -f --system propel",
                 "usermod -aG propel runner",
@@ -374,7 +399,7 @@ mod tests {
         let r2 = Rec::default();
         let rep2 = integrate(&paths, &r2, &opts(true, Some("runner"))).unwrap();
         assert!(!rep2.changed(), "{rep2:?}");
-        assert!(r2.0.borrow().is_empty(), "{:?}", r2.0.borrow());
+        assert!(r2.lines().is_empty(), "{:?}", r2.lines());
     }
 
     #[test]
@@ -389,7 +414,7 @@ mod tests {
         assert_eq!(rep.member_added, None);
         assert!(!paths.path(UDEV_RULE_PATH).exists());
         assert_eq!(
-            *r.0.borrow(),
+            r.lines(),
             ["groupadd -f --system propel", "systemctl daemon-reload"]
         );
     }
@@ -408,7 +433,7 @@ mod tests {
         let r = Rec::default();
         let rep = integrate(&paths, &r, &o).unwrap();
         assert_eq!(rep.units, Change::Updated);
-        assert_eq!(*r.0.borrow(), ["systemctl daemon-reload"]);
+        assert_eq!(r.lines(), ["systemctl daemon-reload"]);
         assert_eq!(
             ensure_file(&paths.path(SOCKET_PATH), &socket_unit(), 0o644).unwrap(),
             Change::Unchanged
@@ -424,13 +449,11 @@ mod tests {
         };
         std::fs::create_dir_all(paths.path("etc")).unwrap();
         std::fs::write(paths.path("etc/group"), "propel:x:990:\n").unwrap();
-        let e = integrate(
-            &paths,
-            &Rec(RefCell::default(), Some("udevadm")),
-            &opts(true, None),
-        )
-        .unwrap_err();
-        assert!(e.to_string().contains("udevadm failed"), "{e}");
+        let e = integrate(&paths, &Rec::failing(&["udevadm"]), &opts(true, None)).unwrap_err();
+        assert!(
+            e.to_string().contains("udevadm ") && e.to_string().ends_with(" failed"),
+            "{e}"
+        );
         assert!(!paths.path(UDEV_RULE_PATH).exists(), "a created rule is removed");
 
         // Units: an update is reverted to the old content, a creation removed.
@@ -438,8 +461,11 @@ mod tests {
         let old = std::fs::read_to_string(paths.path(SERVICE_PATH)).unwrap();
         let mut o = opts(false, None);
         o.exe = PathBuf::from("/opt/propel/bin/propel");
-        let e = integrate(&paths, &Rec(RefCell::default(), Some("systemctl")), &o).unwrap_err();
-        assert!(e.to_string().contains("systemctl failed"), "{e}");
+        let e = integrate(&paths, &Rec::failing(&["systemctl"]), &o).unwrap_err();
+        assert!(
+            e.to_string().contains("systemctl ") && e.to_string().ends_with(" failed"),
+            "{e}"
+        );
         assert_eq!(std::fs::read_to_string(paths.path(SERVICE_PATH)).unwrap(), old);
         assert_eq!(
             std::fs::read_to_string(paths.path(SOCKET_PATH)).unwrap(),
@@ -448,7 +474,7 @@ mod tests {
         );
         let r = Rec::default();
         assert_eq!(integrate(&paths, &r, &o).unwrap().units, Change::Updated);
-        assert_eq!(*r.0.borrow(), ["systemctl daemon-reload"], "retried");
+        assert_eq!(r.lines(), ["systemctl daemon-reload"], "retried");
     }
 
     #[test]
@@ -465,9 +491,9 @@ mod tests {
         let paths = SystemPaths {
             sysroot: d.path().to_path_buf(),
         };
-        let r = Rec(RefCell::default(), Some("groupadd"));
+        let r = Rec::failing(&["groupadd"]);
         let e = integrate(&paths, &r, &opts(false, None)).unwrap_err();
-        assert!(e.to_string().contains("groupadd failed"));
+        assert!(e.to_string().contains("groupadd ") && e.to_string().ends_with(" failed"));
     }
 
     #[test]

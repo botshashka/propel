@@ -6,13 +6,12 @@
 //! always `tap0` inside the slot's own netns.
 
 use propel_proto::guest::{GUEST_CID, GUEST_MAC, GuestMode, kernel_cmdline};
+/// The TAP inside every slot netns, and the vsock socket relative to the instance directory
+/// (Firecracker's cwd) — shared with the guest side of the contract.
+pub use propel_proto::guest::{TAP, VSOCK_UDS};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-/// The TAP inside every slot netns.
-pub const TAP: &str = "tap0";
-/// Relative to the instance directory (Firecracker's cwd).
-pub const VSOCK_UDS: &str = "v.sock";
 pub const API_SOCK: &str = "api.sock";
 pub const FC_LOG: &str = "fc.log";
 pub const SERIAL_LOG: &str = "serial.log";
@@ -27,20 +26,15 @@ pub struct BootConfig {
     pub mem_mib: u32,
 }
 
-/// One API call.
+/// One `PUT` API call (every boot-time call is a `PUT`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Call {
-    pub method: &'static str,
     pub path: &'static str,
     pub body: Value,
 }
 
 fn put(path: &'static str, body: Value) -> Call {
-    Call {
-        method: "PUT",
-        path,
-        body,
-    }
+    Call { path, body }
 }
 
 impl BootConfig {
@@ -103,7 +97,7 @@ mod tests {
         let calls = cfg(GuestMode::Run).calls();
         let wire: Vec<(String, Value)> = calls
             .iter()
-            .map(|c| (format!("{} {}", c.method, c.path), c.body.clone()))
+            .map(|c| (format!("PUT {}", c.path), c.body.clone()))
             .collect();
         assert_eq!(
             wire,
@@ -149,6 +143,23 @@ mod tests {
                 .ends_with(" propel.mode=bake")
         );
         assert_eq!(calls[1].body["is_read_only"], true, "the root stays read-only");
+    }
+
+    #[test]
+    fn drive_order_matches_the_guest_device_names() {
+        // Firecracker attaches drives as virtio-blk in configuration order: the first is
+        // `/dev/vda`, the second `/dev/vdb`. The guest mounts by those names.
+        use propel_proto::guest::{ROOT_DEVICE, SERVER_DEVICE};
+        let calls = cfg(GuestMode::Run).calls();
+        let drives: Vec<_> = calls
+            .iter()
+            .filter(|c| c.path.starts_with("/drives/"))
+            .map(|c| c.body["drive_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(drives, ["rootfs", "server"]);
+        assert_eq!(ROOT_DEVICE, "/dev/vda");
+        assert_eq!(SERVER_DEVICE, "/dev/vdb");
+        assert!(kernel_cmdline(GuestMode::Run).contains(&format!("root={ROOT_DEVICE}")));
     }
 
     #[test]

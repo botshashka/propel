@@ -1,6 +1,6 @@
 # PropelProbe
 
-The Gate A probe plugin, used by `kvm-it.yml` as the M2 boot ladder. It is an ordinary Paper
+The Gate A probe plugin, used by `kvm-it.yml` as the boot ladder. It is an ordinary Paper
 plugin with no snapshot awareness:
 
 - `GET :8123/bump`: an `UPDATE` on the SQLite (JNI) connection opened at enable;
