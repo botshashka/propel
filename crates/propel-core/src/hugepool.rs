@@ -79,16 +79,24 @@ impl Pool {
         crate::fsx::write_atomic(&self.grown_file, n.to_string().as_bytes(), 0o644)
     }
 
-    /// Grows the pool until `need` pages are usable (plus `slack`), reading the grant back: a
+    /// Grows the pool until `need()` pages are usable (plus `slack`), reading the grant back: a
     /// short pool (fragmentation) is `capacity_exhausted` with the pool restored, never a
     /// partial grant.
-    pub fn ensure_usable(&self, need: u64, slack: u64) -> Result<()> {
+    ///
+    /// `need` is evaluated before each read of the free count, because it includes what running
+    /// VMs may still fault in, and they keep faulting: a page one of them takes leaves the free
+    /// count and its outstanding promise together, so a need computed *before* the read is never
+    /// short — while one computed before the grow and checked after it would be (a VM faulting
+    /// in the meantime looks like a short grant).
+    pub fn ensure_usable(&self, need: impl Fn() -> u64, slack: u64) -> Result<()> {
+        let want = need();
         let (total, free) = (self.total()?, self.usable()?);
-        let Some(target) = grow_target(total, free, need, slack) else {
+        let Some(target) = grow_target(total, free, want, slack) else {
             return Ok(());
         };
         self.set_total(target)?;
         let granted = self.total()?;
+        let need = need();
         let free_now = self.usable()?;
         if free_now < need {
             let _ = self.set_total(total);
@@ -169,7 +177,7 @@ mod tests {
     #[test]
     fn a_pool_with_room_is_left_alone() {
         let (_d, p) = fake(2048, 2048, 0);
-        p.ensure_usable(1024, 64).unwrap();
+        p.ensure_usable(|| 1024, 64).unwrap();
         assert_eq!(p.total().unwrap(), 2048);
         assert_eq!(p.grown(), 0);
         // A release hands back nothing it didn't grow: the administrator's pool stays.
@@ -181,7 +189,7 @@ mod tests {
     fn reserved_pages_are_taken() {
         let (_d, p) = fake(10, 10, 8);
         assert_eq!(p.usable().unwrap(), 2);
-        let e = p.ensure_usable(4, 0).unwrap_err();
+        let e = p.ensure_usable(|| 4, 0).unwrap_err();
         assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
     }
 
@@ -189,7 +197,7 @@ mod tests {
     fn a_short_grant_is_capacity_exhausted_with_the_pool_restored() {
         // Plain files: the write "succeeds" but no page becomes free.
         let (_d, p) = fake(4, 0, 0);
-        let e = p.ensure_usable(3, 64).unwrap_err();
+        let e = p.ensure_usable(|| 3, 64).unwrap_err();
         assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
         assert!(e.to_string().contains("grew to 71 of 71 requested"), "{e}");
         assert_eq!(p.total().unwrap(), 4, "restored");
@@ -203,7 +211,7 @@ mod tests {
         let (_d, p) = fake(100, 0, 100);
         std::fs::remove_file(p.sysfs.join("free_hugepages")).unwrap();
         std::os::unix::fs::symlink("nr_hugepages", p.sysfs.join("free_hugepages")).unwrap();
-        p.ensure_usable(50, 0).unwrap();
+        p.ensure_usable(|| 50, 0).unwrap();
         assert_eq!((p.total().unwrap(), p.grown()), (150, 50));
         // 30 of the grown pages are now in use (a hot file): only 20 go back.
         set(&p, "resv_hugepages", 130);
@@ -220,6 +228,29 @@ mod tests {
     }
 
     #[test]
+    fn a_vm_faulting_during_the_grow_is_not_a_short_grant() {
+        // 100 pages in use; this admission needs 50 plus 40 a running VM was promised.
+        let (_d, p) = fake(100, 0, 100);
+        std::fs::remove_file(p.sysfs.join("free_hugepages")).unwrap();
+        std::os::unix::fs::symlink("nr_hugepages", p.sysfs.join("free_hugepages")).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let need = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                90
+            } else {
+                // While the pool grew, the VM faulted 30 of its 40 pages in: they left the free
+                // count, and its promise shrank with them.
+                set(&p, "resv_hugepages", 130);
+                60
+            }
+        };
+        p.ensure_usable(need, 0).unwrap();
+        assert_eq!(calls.get(), 2);
+        assert_eq!((p.total().unwrap(), p.usable().unwrap()), (190, 60));
+    }
+
+    #[test]
     fn unreadable_sysfs_is_an_error() {
         let p = Pool {
             sysfs: PathBuf::from("/nonexistent/hugepages"),
@@ -227,7 +258,7 @@ mod tests {
         };
         assert!(p.total().is_err());
         assert!(p.usable().is_err());
-        assert!(p.ensure_usable(1, 0).is_err());
+        assert!(p.ensure_usable(|| 1, 0).is_err());
         assert_eq!(p.grown(), 0);
         p.release(0);
         let d = tempfile::tempdir().unwrap();

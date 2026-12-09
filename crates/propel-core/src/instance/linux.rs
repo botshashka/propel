@@ -147,10 +147,14 @@ pub fn release_pool(run_dir: &Path) {
 /// RAM is checked against `MemAvailable` — else `capacity_exhausted`.
 pub fn admit(run_dir: &Path, dir: &Path, id: &str, res: Reservation) -> Result<Admission> {
     let _l = hot_lock(run_dir)?;
-    let (pages, bytes) = outstanding_here(&run_dir.join("instances"), Some(id));
+    let root = run_dir.join("instances");
+    let (pages, bytes) = outstanding_here(&root, Some(id));
     match res {
         Reservation::Hugepages { pages: need, .. } => crate::hugepool::Pool::host(run_dir)
-            .ensure_usable(need + pages, crate::backing::POOL_SLACK_PAGES)
+            .ensure_usable(
+                || need + outstanding_here(&root, Some(id)).0,
+                crate::backing::POOL_SLACK_PAGES,
+            )
             .map_err(|e| match e {
                 PropelError::CapacityExhausted {
                     need: n,

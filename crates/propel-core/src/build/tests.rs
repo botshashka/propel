@@ -416,6 +416,31 @@ impl Fx {
         (r, events)
     }
 
+    /// `Builder::rebuild` of `stale` (offline: no HTTP answers).
+    fn rebuild(&self, stale: &Manifest) -> (Result<Built>, Vec<(BuildPhase, String)>) {
+        let h = http(Fake::with(vec![]));
+        let b = Builder {
+            store: &self.store,
+            resolver: Resolver {
+                http: &h,
+                store: &self.store,
+                endpoints: Endpoints {
+                    fill: FILL.into(),
+                    modrinth: MODRINTH.into(),
+                },
+            },
+            hv: &self.hv,
+            images: &self.images,
+            rootfs: &self.rootfs,
+            host: &self.host,
+            hot_kind: HotKind::Tmpfs,
+            hot_env: &self.pool,
+        };
+        let mut events = Vec::new();
+        let r = b.rebuild(stale, &mut |p, m| events.push((p, m)));
+        (r, events)
+    }
+
     fn build(&self, opts: &BuildOptions) -> Built {
         let (r, _) = self.build_with(online(), &self.recipe(RECIPE), None, opts);
         r.unwrap()
@@ -1050,4 +1075,56 @@ fn a_broken_image_after_the_bake_is_never_published() {
         assert!(fx.calls().boots.is_empty());
         fx.assert_clean();
     }
+}
+
+#[test]
+fn a_stale_snapshot_rebuilds_offline_from_its_stored_recipe() {
+    let mut fx = Fx::new();
+    let first = fx.build(&BuildOptions {
+        name: Some("lp".into()),
+        ..Default::default()
+    });
+    // A Firecracker upgrade makes it stale; the rebuild needs no network and reuses the bake.
+    fx.host.vmm.version = "1.19.0".into();
+    let (r, events) = fx.rebuild(&first.manifest);
+    let rebuilt = r.unwrap();
+    assert!(!rebuilt.cached && rebuilt.bake_cached && !rebuilt.lock_changed);
+    assert_eq!(rebuilt.downloads, 0);
+    assert_eq!(rebuilt.lock, first.lock);
+    assert!(!names(&events).contains(&BuildPhase::Resolve));
+    let m = &rebuilt.manifest;
+    assert_ne!(m.id, first.manifest.id);
+    assert_eq!(m.fingerprint.vmm.version, "1.19.0");
+    assert_eq!(m.fingerprint.recipe_hash, first.manifest.fingerprint.recipe_hash);
+    assert_eq!(m.artifacts.images, first.manifest.artifacts.images);
+    assert_eq!(
+        (m.name.as_deref(), m.max_age_s),
+        (Some("lp"), first.manifest.max_age_s)
+    );
+    assert!(snapshots::disk_ready(m), "the stale snapshot's store is kept");
+    assert_eq!(fx.calls().bakes.len(), 1);
+    fx.assert_clean();
+
+    // Rebuilding the same stale snapshot again is a cache hit on the new one.
+    let (again, _) = fx.rebuild(&first.manifest);
+    let again = again.unwrap();
+    assert!(again.cached);
+    assert_eq!(again.manifest.id, m.id);
+
+    // A recipe dir that doesn't hash to its name is refused; a missing one is not_found.
+    let dir = fx.store.recipe_dir(&first.manifest.fingerprint.recipe_hash);
+    let json = dir.join(store::RECIPE_JSON);
+    let mut r: serde_json::Value = serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap();
+    r["vm"]["vcpus"] = serde_json::json!(4);
+    std::fs::write(&json, serde_json::to_vec(&r).unwrap()).unwrap();
+    let e = fx.rebuild(&first.manifest).0.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Internal);
+    assert!(
+        e.to_string().contains("doesn't hash to its directory's name"),
+        "{e}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    let e = fx.rebuild(&first.manifest).0.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::NotFound);
+    assert!(e.to_string().contains("rebuild it with `propel build`"), "{e}");
 }

@@ -294,9 +294,11 @@ impl HotEnv for SystemHot {
         // instances' unconsumed promises stay usable too (spec §3.3, T5).
         let _l = self.host_lock()?;
         let need = crate::hugepool::pages_for_bytes(bytes);
-        let (promised, _) = crate::instance::linux::outstanding_here(&self.store.instances(), None);
-        self.pool()
-            .ensure_usable(need + promised, crate::backing::POOL_SLACK_PAGES)?;
+        let instances = self.store.instances();
+        self.pool().ensure_usable(
+            || need + crate::instance::linux::outstanding_here(&instances, None).0,
+            crate::backing::POOL_SLACK_PAGES,
+        )?;
         HotFile::create(kind, path, bytes)
     }
     fn release(&self, kind: &HotKind) {
