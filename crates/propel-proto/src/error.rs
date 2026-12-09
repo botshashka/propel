@@ -6,6 +6,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// `Retry-After` seconds of a 503 whose error carries no more specific value.
+pub const DEFAULT_RETRY_AFTER_S: u32 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
@@ -141,7 +143,7 @@ impl ErrorCode {
         )
     }
 
-    /// 503 responses carry `Retry-After`.
+    /// 503 responses carry `Retry-After` ([`DEFAULT_RETRY_AFTER_S`] unless the error says otherwise).
     pub fn sends_retry_after(self) -> bool {
         self.http_status() == 503
     }
@@ -190,7 +192,7 @@ mod tests {
     use serde_json::json;
     use std::collections::BTreeSet;
 
-    /// The full mapping, row by row. Spec §5.1 (exit) / §5.2 (status); `*` = completed in M0.
+    /// The full mapping, row by row. Spec §5.1 (exit) / §5.2 (status); `*` = a row the spec leaves open, completed here.
     const TABLE: [(ErrorCode, &str, u8, u16, bool); 21] = [
         (ErrorCode::Internal, "internal", 1, 500, false),
         (ErrorCode::InvalidArgument, "invalid_argument", 2, 400, false),

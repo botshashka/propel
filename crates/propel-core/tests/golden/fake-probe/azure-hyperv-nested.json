@@ -21,6 +21,8 @@
       "sysfs_2m": true,
       "trial": {
         "baseline": 0,
+        "free_after": 2112,
+        "free_before": 0,
         "granted": 2112,
         "requested": 2112,
         "restored": true

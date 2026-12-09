@@ -1,7 +1,7 @@
 use super::*;
 use crate::digest::Sha256Hex;
-use crate::manifest::DiskGeneration;
 use crate::manifest::tests::{ROOTFS, SERVER, sample};
+use crate::manifest::{DiskGeneration, SnapshotArch};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -26,7 +26,7 @@ fn host() -> HostFacts {
         vmm: f.vmm,
         host_kernel: f.host_kernel,
         cpu_fingerprint: f.cpu_fingerprint,
-        arch: f.arch,
+        arch: Arch::X86_64,
         assets_hash: f.assets_hash,
     }
 }
@@ -119,6 +119,57 @@ fn truth_table_one_case_per_field() {
                 Stale,
             ),
             row(
+                "fingerprint.arch",
+                |m, _, _, _| m.fingerprint.arch = SnapshotArch::Other("riscv64".into()),
+                Mismatch,
+                Stale,
+            ),
+            row(
+                "artifacts.images[0].role",
+                |m, _, _, _| m.artifacts.images[0].role = ImageRole::Other("volume".into()),
+                Unsupported,
+                Unsup,
+            ),
+            row(
+                "artifacts.mem.tiers.hot.kind",
+                |m, _, _, _| m.artifacts.mem.tiers.hot.as_mut().unwrap().kind = HotKind::Other("cxl".into()),
+                Unsupported,
+                Unsup,
+            ),
+            row(
+                "artifacts.mem.tiers.disk.state",
+                |m, _, _, _| {
+                    m.artifacts.mem.tiers.disk.as_mut().unwrap().state =
+                        DiskTierState::Other("uploading".into())
+                },
+                Unsupported,
+                Unsup,
+            ),
+            row(
+                "guest.server.type",
+                |m, _, _, _| m.guest.server.kind = ServerType::Other("folia".into()),
+                Unsupported,
+                Unsup,
+            ),
+            row(
+                "guest.egress",
+                |m, _, _, _| m.guest.egress = Egress::Other("allowlist".into()),
+                Unsupported,
+                Unsup,
+            ),
+            row(
+                "guest.ports[0].proto",
+                |m, _, _, _| m.guest.ports[0].proto = PortProto::Other("sctp".into()),
+                Unsupported,
+                Unsup,
+            ),
+            row(
+                "guest.ports[0].role",
+                |m, _, _, _| m.guest.ports[0].role = Some(PortRole::Other("voice".into())),
+                Unsupported,
+                Unsup,
+            ),
+            row(
                 "fingerprint.assets_hash",
                 |_, h, _, _| h.assets_hash = Digest([2; 32]),
                 Mismatch,
@@ -160,6 +211,7 @@ fn truth_table_one_case_per_field() {
                     m.fingerprint.disk_generation = Some(DiskGeneration {
                         volume_id: "vol_1".into(),
                         generation: 17,
+                        extra: Default::default(),
                     })
                 },
                 Unsupported,

@@ -102,6 +102,19 @@ fn digest() -> Digest {
     Digest::of(LAYER)
 }
 
+fn layer() -> Layer {
+    Layer {
+        digest: digest(),
+        size: LAYER.len() as u64,
+        media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+    }
+}
+
+/// Same length as [`LAYER`], other bytes.
+fn tampered() -> Vec<u8> {
+    vec![b'x'; LAYER.len()]
+}
+
 fn challenge_401() -> Reply {
     Reply::Ok(401, vec![("www-authenticate", HUB_CHALLENGE.to_owned())], vec![])
 }
@@ -125,7 +138,7 @@ fn pulls_anonymously_after_a_bearer_challenge() {
     let d = tempfile::tempdir().unwrap();
     let dst = d.path().join("layer");
     assert_eq!(
-        fetch_blob(&http(t.clone()), &[hub()], &digest(), &dst).unwrap(),
+        fetch_blob(&http(t.clone()), &[hub()], &layer(), &dst).unwrap(),
         LAYER.len() as u64
     );
     assert_eq!(std::fs::read(&dst).unwrap(), LAYER);
@@ -143,7 +156,7 @@ fn falls_through_to_the_mirror_when_a_registry_is_unavailable() {
     ]);
     let d = tempfile::tempdir().unwrap();
     crate::assets::download::tests::slept();
-    fetch_blob(&http(t.clone()), &[hub(), ecr()], &digest(), &d.path().join("l")).unwrap();
+    fetch_blob(&http(t.clone()), &[hub(), ecr()], &layer(), &d.path().join("l")).unwrap();
     assert_eq!(t.urls().len(), 6, "5 tries at Docker Hub, then the mirror");
 }
 
@@ -155,13 +168,7 @@ fn every_failure_mode_is_download_failed() {
     let run = |routes: Vec<(String, Vec<Reply>)>| {
         let d = tempfile::tempdir().unwrap();
         crate::assets::download::tests::slept();
-        fetch_blob(
-            &http(Fake::with(routes)),
-            &[hub()],
-            &digest(),
-            &d.path().join("l"),
-        )
-        .unwrap_err()
+        fetch_blob(&http(Fake::with(routes)), &[hub()], &layer(), &d.path().join("l")).unwrap_err()
     };
     let cases: Vec<(crate::assets::download::tests::Routes, &str)> = vec![
         (vec![(url.clone(), vec![status(404)])], "HTTP 404"),
@@ -227,11 +234,11 @@ fn every_failure_mode_is_download_failed() {
 #[test]
 fn a_tampered_blob_fails_at_once_without_trying_the_mirror() {
     let t = Fake::with(vec![
-        (blob_url(&hub(), &digest()), vec![ok(b"tampered")]),
+        (blob_url(&hub(), &digest()), vec![ok(&tampered())]),
         (blob_url(&ecr(), &digest()), vec![ok(LAYER)]),
     ]);
     let d = tempfile::tempdir().unwrap();
-    let e = fetch_blob(&http(t.clone()), &[hub(), ecr()], &digest(), &d.path().join("l")).unwrap_err();
+    let e = fetch_blob(&http(t.clone()), &[hub(), ecr()], &layer(), &d.path().join("l")).unwrap_err();
     assert_eq!(e.exit_code(), 10);
     assert!(e.to_string().contains("sha256 mismatch"), "{e}");
     assert_eq!(t.urls().len(), 1);
@@ -241,12 +248,58 @@ fn a_tampered_blob_fails_at_once_without_trying_the_mirror() {
     let t = Fake::with(vec![
         (
             blob_url(&hub(), &digest()),
-            vec![challenge_401(), ok(b"tampered")],
+            vec![challenge_401(), ok(&tampered())],
         ),
         (token_url.into(), vec![ok(br#"{"token":"t"}"#)]),
     ]);
-    let e = fetch_blob(&http(t), &[hub()], &digest(), &d.path().join("l")).unwrap_err();
+    let e = fetch_blob(&http(t), &[hub()], &layer(), &d.path().join("l")).unwrap_err();
     assert!(e.to_string().contains("sha256 mismatch"), "{e}");
-    let e = fetch_blob(&http(Fake::with(vec![])), &[], &digest(), &d.path().join("l")).unwrap_err();
+    let e = fetch_blob(&http(Fake::with(vec![])), &[], &layer(), &d.path().join("l")).unwrap_err();
     assert!(e.to_string().contains("no registry served"), "{e}");
+}
+
+/// A body that keeps breaking off is retried, then the next registry serves the layer.
+#[test]
+fn a_body_that_breaks_off_is_retried_then_falls_through() {
+    let half = LAYER[..LAYER.len() / 2].to_vec();
+    let t = Fake::with(vec![
+        (blob_url(&hub(), &digest()), vec![Reply::BrokenBody(half)]),
+        (blob_url(&ecr(), &digest()), vec![ok(LAYER)]),
+    ]);
+    let d = tempfile::tempdir().unwrap();
+    crate::assets::download::tests::slept();
+    let dst = d.path().join("l");
+    fetch_blob(&http(t.clone()), &[hub(), ecr()], &layer(), &dst).unwrap();
+    assert_eq!(std::fs::read(&dst).unwrap(), LAYER);
+    assert_eq!(t.urls().len(), 6, "5 broken tries at Docker Hub, then the mirror");
+}
+
+/// A registry can't make Propel store more than the layer's size, and a short or long body is
+/// wrong bytes, not a flaky source.
+#[test]
+fn the_layer_size_bounds_what_is_read() {
+    let mut long = LAYER.to_vec();
+    long.extend(std::iter::repeat_n(0u8, 10 << 20));
+    for (body, want) in [
+        (
+            long,
+            format!("expected {} bytes, got more {}", LAYER.len(), LAYER.len() + 1),
+        ),
+        (LAYER[1..].to_vec(), format!("got only {}", LAYER.len() - 1)),
+    ] {
+        let t = Fake::with(vec![
+            (blob_url(&hub(), &digest()), vec![ok(&body)]),
+            (blob_url(&ecr(), &digest()), vec![ok(LAYER)]),
+        ]);
+        let d = tempfile::tempdir().unwrap();
+        let e = fetch_blob(&http(t.clone()), &[hub(), ecr()], &layer(), &d.path().join("l")).unwrap_err();
+        assert_eq!(e.exit_code(), 10);
+        assert!(e.to_string().contains(&want), "want {want:?} in {e}");
+        assert_eq!(t.urls().len(), 1, "wrong bytes never reach the mirror");
+        assert_eq!(
+            std::fs::read_dir(d.path()).unwrap().count(),
+            0,
+            "nothing left behind"
+        );
+    }
 }

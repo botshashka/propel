@@ -33,14 +33,71 @@ pub enum HealthStatus {
     Degraded,
 }
 
+/// What instances get (`Instance.memory_backing`, `Health.memory_backing.mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MemoryBackingMode {
+pub enum MemoryBacking {
+    /// Firecracker `File` backend on a hugetlbfs mem file.
     #[serde(rename = "hugetlb-2m")]
     Hugetlb2m,
+    /// Firecracker `Uffd` backend: anonymous 4 KiB memory, faults served by the daemon.
     #[serde(rename = "uffd-4k")]
     Uffd4k,
+    /// Firecracker `File` backend on the page cache (`MAP_PRIVATE`). Explicit opt-in only.
     #[serde(rename = "file-4k")]
     File4k,
+}
+
+impl MemoryBacking {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MemoryBacking::Hugetlb2m => "hugetlb-2m",
+            MemoryBacking::Uffd4k => "uffd-4k",
+            MemoryBacking::File4k => "file-4k",
+        }
+    }
+}
+
+impl std::fmt::Display for MemoryBacking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Where the host's KVM comes from (spec §6.1 "result" column).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EnvClass {
+    /// No hypervisor below us.
+    BareMetal,
+    /// Nested under Hyper-V (Azure; most GitHub-hosted runners).
+    HypervNested,
+    /// Nested under KVM (AWS Nitro, GCP, a local QEMU).
+    KvmNested,
+    /// Nested under another x86 hypervisor (VMware, Xen, …).
+    OtherNested,
+    /// arm64 nested under Apple's Virtualization.framework (Lima on an M3+).
+    AppleVzNested,
+    /// arm64 nested under anything else.
+    ArmNested,
+}
+
+impl EnvClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EnvClass::BareMetal => "bare-metal",
+            EnvClass::HypervNested => "hyperv-nested",
+            EnvClass::KvmNested => "kvm-nested",
+            EnvClass::OtherNested => "other-nested",
+            EnvClass::AppleVzNested => "apple-vz-nested",
+            EnvClass::ArmNested => "arm-nested",
+        }
+    }
+}
+
+impl std::fmt::Display for EnvClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,8 +110,7 @@ pub enum HugepagePolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostSummary {
     pub arch: String,
-    /// `bare-metal`, `hyperv-nested`, `kvm-nested`, `other-nested`, `apple-vz-nested`, `arm-nested`.
-    pub env: String,
+    pub env: EnvClass,
     pub kernel: String,
     pub cpu: String,
     pub kvm: bool,
@@ -62,7 +118,7 @@ pub struct HostSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryBackingInfo {
-    pub mode: MemoryBackingMode,
+    pub mode: MemoryBacking,
     pub reason: String,
 }
 
@@ -116,6 +172,7 @@ pub enum Store {
 
 /// `POST /v1/snapshots`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateSnapshotRequest<R = Value> {
     pub recipe: R,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,7 +258,7 @@ pub enum BuildEvent<S = Snapshot> {
 
 /// `POST /v1/snapshots/prune`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PruneRequest {
     pub expired: bool,
     pub stale: bool,
@@ -234,11 +291,17 @@ pub enum WaitMode {
     None,
 }
 
+/// Default and bounds of `count` (instances per spawn request).
+pub const DEFAULT_SPAWN_COUNT: u32 = 1;
+pub const MAX_SPAWN_COUNT: u32 = 64;
+/// Default `timeout_ms` of spawn and reset.
+pub const DEFAULT_READY_TIMEOUT_MS: u64 = 30_000;
+
 fn one() -> u32 {
-    1
+    DEFAULT_SPAWN_COUNT
 }
 fn thirty_s() -> u64 {
-    30_000
+    DEFAULT_READY_TIMEOUT_MS
 }
 
 /// `POST /v1/instances`.
@@ -271,18 +334,8 @@ pub enum InstanceState {
     Crashed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PortProto {
-    Tcp,
-    Udp,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PortRole {
-    Game,
-}
+crate::open_enum!(pub PortProto { Tcp => "tcp", Udp => "udp" });
+crate::open_enum!(pub PortRole { Game => "game" });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstancePort {
@@ -330,7 +383,7 @@ pub struct Instance {
     pub snapshot: String,
     pub state: InstanceState,
     pub slot: Option<u32>,
-    pub memory_backing: MemoryBackingMode,
+    pub memory_backing: MemoryBacking,
     pub ports: Vec<InstancePort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock: Option<ClockInfo>,
@@ -385,8 +438,10 @@ impl ExecRequest {
         let timeout_ms = self.timeout_ms.unwrap_or(DEFAULT_EXEC_TIMEOUT_MS);
         match (self.shell, &self.line, &self.argv) {
             (false, Some(line), None) => {
-                if line.contains('\n') {
-                    return Err("line must be a single console line".into());
+                // The console splits lines on `\r` as well as `\n`; any control character could
+                // smuggle a second command.
+                if line.chars().any(char::is_control) {
+                    return Err("line must be a single console line without control characters".into());
                 }
                 Ok(ExecKind::Console {
                     line: line.clone(),
@@ -483,7 +538,7 @@ mod tests {
             "slots":{"total":8,"used":1},"instances":1,"prepares_in_flight":0,
             "assets":{"provider":"local-build","assets_hash":"sha256:00","firecracker":"1.18.0"}}),
         );
-        assert_eq!(h.memory_backing.mode, MemoryBackingMode::Hugetlb2m);
+        assert_eq!(h.memory_backing.mode, MemoryBacking::Hugetlb2m);
         let _: Health = rt(
             json!({"status":"degraded","version":"0.1.0","build_id":"x","api":1,
             "host":{"arch":"aarch64","env":"apple-vz-nested","kernel":"6.8","cpu":"Apple M3","kvm":true},
@@ -565,6 +620,8 @@ mod tests {
             json!({"shell":true,"argv":["x"],"expect":"y"}),
             json!({"argv":["x"]}),
             json!({"line":"a\nb"}),
+            json!({"line":"say hi\rstop"}),
+            json!({"line":"a\u{0}b"}),
         ] {
             let r: ExecRequest = serde_json::from_value(bad.clone()).unwrap();
             assert!(r.kind().is_err(), "{bad}");
@@ -609,6 +666,30 @@ mod tests {
         assert_eq!(p, PruneRequest::default());
         let _: PruneRequest =
             rt(json!({"expired":true,"stale":true,"keep_last":3,"dry_run":true,"verify":true}));
+        // A typo must not silently drop a safety flag such as `dry_run`.
+        assert!(serde_json::from_value::<PruneRequest>(json!({"stale":true,"dry-run":true})).is_err());
+        assert!(serde_json::from_value::<CreateSnapshotRequest>(json!({"recipe":{},"forse":true})).is_err());
+    }
+
+    #[test]
+    fn shared_vocabularies_display_their_wire_names() {
+        for m in [
+            MemoryBacking::Hugetlb2m,
+            MemoryBacking::Uffd4k,
+            MemoryBacking::File4k,
+        ] {
+            assert_eq!(serde_json::to_value(m).unwrap(), json!(m.to_string()));
+        }
+        for e in [
+            EnvClass::BareMetal,
+            EnvClass::HypervNested,
+            EnvClass::KvmNested,
+            EnvClass::OtherNested,
+            EnvClass::AppleVzNested,
+            EnvClass::ArmNested,
+        ] {
+            assert_eq!(serde_json::to_value(e).unwrap(), json!(e.to_string()));
+        }
     }
 
     #[test]
@@ -637,7 +718,7 @@ mod tests {
             ("wait", json!("slp")),
         ] {
             let ok = match ty {
-                "backing" => serde_json::from_value::<MemoryBackingMode>(bad).is_ok(),
+                "backing" => serde_json::from_value::<MemoryBacking>(bad).is_ok(),
                 "state" => serde_json::from_value::<InstanceState>(bad).is_ok(),
                 _ => serde_json::from_value::<WaitMode>(bad).is_ok(),
             };
@@ -648,5 +729,8 @@ mod tests {
             assert_eq!(serde_json::to_value(st).unwrap(), json!(s));
         }
         let _: PortProto = serde_json::from_value(json!("udp")).unwrap();
+        // Port vocabularies are open: a newer daemon's value is preserved, not rejected.
+        let p: InstancePort = rt(json!({"guest": 1, "proto": "sctp", "role": "voice"}));
+        assert_eq!((p.proto.is_known(), p.role.unwrap().is_known()), (false, false));
     }
 }

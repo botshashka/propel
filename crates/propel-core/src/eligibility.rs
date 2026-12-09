@@ -6,17 +6,23 @@
 //! 3. the host's `vmm.{name,version,sha256}`, `host_kernel.{release,version}`, `cpu_fingerprint`,
 //!    `arch` and `assets_hash` equal the fingerprint's;
 //! 4. `lifecycle`, `disk_mode`, `boot_memory` and `disk_generation` are values this build restores
-//!    (v0.1: `ephemeral`, `ephemeral-overlay`, `anon-4k`, `null`);
+//!    (v0.1: `ephemeral`, `ephemeral-overlay`, `anon-4k`, `null`), and every other enum value
+//!    (image roles, memory tiers, server type, egress, ports) is one this build knows;
 //! 5. every `artifacts.images[*].path` exists with the recorded size.
 //!
 //! `recipe_hash`, `memory_mib` and `vcpus` describe the snapshot itself, not the host, and are not
 //! compared here.
 
 use crate::digest::Digest;
-use crate::manifest::{Arch, BootMemory, DiskMode, HostKernel, Lifecycle, Manifest, SnapshotState, Vmm};
+use crate::manifest::{
+    Arch, BootMemory, DiskMode, DiskTierState, HostKernel, HotKind, ImageRole, Lifecycle, Manifest,
+    SnapshotState, Vmm,
+};
+use crate::recipe::{Egress, ServerType};
 use crate::{PropelError, Result};
 use jiff::Timestamp;
 use propel_proto::api::{IneligibleKind, IneligibleReason};
+use propel_proto::api::{PortProto, PortRole};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -179,6 +185,56 @@ pub fn check(m: &Manifest, host: &HostFacts, now: Timestamp, probe: &dyn ImagePr
     }
     if let Some(g) = &f.disk_generation {
         unsupported("fingerprint.disk_generation", json!(g), Value::Null);
+    }
+    let mut unknown = |field: String, value: &str, known: &[&str]| {
+        unsupported(&field, json!(value), json!(known));
+    };
+    for (i, img) in m.artifacts.images.iter().enumerate() {
+        if !img.role.is_known() {
+            unknown(
+                format!("artifacts.images[{i}].role"),
+                img.role.as_str(),
+                ImageRole::KNOWN,
+            );
+        }
+    }
+    let tiers = &m.artifacts.mem.tiers;
+    if let Some(h) = tiers.hot.as_ref().filter(|h| !h.kind.is_known()) {
+        unknown(
+            "artifacts.mem.tiers.hot.kind".into(),
+            h.kind.as_str(),
+            HotKind::KNOWN,
+        );
+    }
+    if let Some(d) = tiers.disk.as_ref().filter(|d| !d.state.is_known()) {
+        unknown(
+            "artifacts.mem.tiers.disk.state".into(),
+            d.state.as_str(),
+            DiskTierState::KNOWN,
+        );
+    }
+    let g = &m.guest;
+    if !g.server.kind.is_known() {
+        unknown(
+            "guest.server.type".into(),
+            g.server.kind.as_str(),
+            ServerType::KNOWN,
+        );
+    }
+    if !g.egress.is_known() {
+        unknown("guest.egress".into(), g.egress.as_str(), Egress::KNOWN);
+    }
+    for (i, p) in g.ports.iter().enumerate() {
+        if !p.proto.is_known() {
+            unknown(
+                format!("guest.ports[{i}].proto"),
+                p.proto.as_str(),
+                PortProto::KNOWN,
+            );
+        }
+        if let Some(role) = p.role.as_ref().filter(|r| !r.is_known()) {
+            unknown(format!("guest.ports[{i}].role"), role.as_str(), PortRole::KNOWN);
+        }
     }
 
     for (i, img) in m.artifacts.images.iter().enumerate() {

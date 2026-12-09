@@ -25,13 +25,22 @@ fn resolution() -> Resolution {
                 sha256: sha(3),
             },
         ],
-        files: vec![sha(4)],
+        files: vec![ResolvedFile {
+            dest: "plugins/LuckPerms/config.yml".into(),
+            sha256: sha(4),
+        }],
         world: Some(sha(5)),
     }
 }
 
+/// Resolves `text` with [`resolution`]'s digests, the file digest keyed by the recipe's own dest.
 fn resolved(text: &str) -> ResolvedRecipe {
-    ResolvedRecipe::new(&Recipe::from_toml(text, None).unwrap(), &resolution()).unwrap()
+    let recipe = Recipe::from_toml(text, None).unwrap();
+    let mut res = resolution();
+    for (f, r) in recipe.files.iter().zip(&mut res.files) {
+        r.dest = normalize_dest(&f.dest).unwrap();
+    }
+    ResolvedRecipe::new(&recipe, &res).unwrap()
 }
 
 /// The spec example's hash, pinned. If this changes, every existing snapshot's `recipe_hash`
@@ -233,7 +242,7 @@ fn world_dest_follows_level_name_and_log_ready_is_kept() {
             .iter()
             .any(|a| a.role == ArtifactRole::World && a.dest == "arena")
     );
-    assert_eq!(r.snapshot.ready, "log:Done \\(");
+    assert_eq!(r.snapshot.ready.to_string(), "log:Done \\(");
 }
 
 #[test]
@@ -247,6 +256,30 @@ fn canonical_json_round_trips_and_hashes_to_the_recipe_hash() {
         !String::from_utf8(bytes).unwrap().contains("lp-demo"),
         "name is not part of the hash"
     );
+}
+
+/// A `[[files]]` dest is hashed in its normalized spelling, and its digest is found by dest,
+/// never by position.
+#[test]
+fn file_dests_are_normalized_and_matched_by_name() {
+    let base = resolved(&spec_example()).recipe_hash();
+    let respelled = spec_example().replace(
+        "dest = \"plugins/LuckPerms/config.yml\"",
+        "dest = \"./plugins//LuckPerms/config.yml\"",
+    );
+    assert_eq!(resolved(&respelled).recipe_hash(), base);
+    let recipe = Recipe::from_toml(&spec_example(), None).unwrap();
+    let mut res = resolution();
+    res.files[0].dest = "plugins/LuckPerms/other.yml".into();
+    let e = ResolvedRecipe::new(&recipe, &res).unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("no digest for [[files]] dest \"plugins/LuckPerms/config.yml\""),
+        "{e}"
+    );
+    res.files.push(res.files[0].clone());
+    let e = ResolvedRecipe::new(&recipe, &res).unwrap_err();
+    assert!(e.to_string().contains("2 file digests for 1"), "{e}");
 }
 
 #[test]

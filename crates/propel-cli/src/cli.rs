@@ -2,6 +2,11 @@
 
 use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use propel_core::duration::{HumanDuration, SignedDuration};
+use propel_core::recipe::PORTS_PER_SLOT;
+use propel_proto::api::{
+    DEFAULT_EXEC_IDLE_MS, DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_READY_TIMEOUT_MS, DEFAULT_SPAWN_COUNT,
+    MAX_SPAWN_COUNT,
+};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -54,14 +59,9 @@ impl fmt::Display for Host {
 }
 
 impl Host {
-    /// The platform default: the daemon socket on Linux, the Lima-forwarded socket on macOS.
-    pub fn platform_default(home: Option<PathBuf>) -> Host {
-        if cfg!(target_os = "macos") {
-            let home = home.unwrap_or_else(|| PathBuf::from("~"));
-            Host::Unix(home.join(".propel/lima/propel-vm/sock/propel.sock"))
-        } else {
-            Host::Unix(PathBuf::from("/run/propel/propel.sock"))
-        }
+    /// The Linux daemon's socket.
+    pub fn daemon_socket() -> Host {
+        Host::Unix(PathBuf::from(propel_core::setup::DAEMON_SOCKET))
     }
 }
 
@@ -143,15 +143,14 @@ impl Cmd {
         }
     }
 
-    /// The milestone that implements a command (spec §8).
-    pub fn milestone(&self) -> &'static str {
+    /// The milestone (spec §8) that implements a command this build doesn't; `None` once it does.
+    pub fn planned_in(&self) -> Option<&'static str> {
         match self {
-            Cmd::Init(_) | Cmd::Version => "M0",
-            Cmd::Setup(_) | Cmd::Doctor => "M1",
-            Cmd::Build(_) | Cmd::Snapshots(_) => "M3a",
-            Cmd::Spawn(_) | Cmd::Reset(_) | Cmd::Kill(_) => "M3b",
-            Cmd::Ls(_) | Cmd::Exec(_) | Cmd::Logs(_) | Cmd::Ping(_) | Cmd::Serve(_) => "M4",
-            Cmd::Vm(_) => "M5",
+            Cmd::Init(_) | Cmd::Version | Cmd::Setup(_) | Cmd::Doctor => None,
+            Cmd::Build(_) | Cmd::Snapshots(_) => Some("M3a"),
+            Cmd::Spawn(_) | Cmd::Reset(_) | Cmd::Kill(_) => Some("M3b"),
+            Cmd::Ls(_) | Cmd::Exec(_) | Cmd::Logs(_) | Cmd::Ping(_) | Cmd::Serve(_) => Some("M4"),
+            Cmd::Vm(_) => Some("M5"),
         }
     }
 }
@@ -213,6 +212,8 @@ pub struct BuildArgs {
     pub max_age: Option<HumanDuration>,
 }
 
+const READY_TIMEOUT: HumanDuration = HumanDuration::from_millis(DEFAULT_READY_TIMEOUT_MS);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum WaitArg {
     Ready,
@@ -225,14 +226,18 @@ pub struct SpawnArgs {
     pub snapshot: Option<String>,
     #[arg(long)]
     pub name: Option<String>,
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=64))]
+    #[arg(
+        long,
+        default_value_t = DEFAULT_SPAWN_COUNT,
+        value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_SPAWN_COUNT))
+    )]
     pub count: u32,
     /// Guest wall clock offset at restore, e.g. +24h or -1h.
     #[arg(long, value_name = "DUR", allow_hyphen_values = true)]
     pub clock_offset: Option<SignedDuration>,
     #[arg(long, value_enum, default_value_t = WaitArg::Ready)]
     pub wait: WaitArg,
-    #[arg(long, value_name = "DUR", default_value = "30s")]
+    #[arg(long, value_name = "DUR", default_value_t = READY_TIMEOUT)]
     pub timeout: HumanDuration,
     /// Queue for capacity instead of failing with exit 7.
     #[arg(long, value_name = "DUR")]
@@ -249,7 +254,7 @@ pub struct SpawnArgs {
 pub struct ResetArgs {
     /// Instance id/name (default: the only running instance).
     pub instance: Option<String>,
-    #[arg(long, value_name = "DUR", default_value = "30s")]
+    #[arg(long, value_name = "DUR", default_value_t = READY_TIMEOUT)]
     pub timeout: HumanDuration,
 }
 
@@ -271,9 +276,9 @@ pub struct ExecArgs {
     /// Return once a logged line matches this regex.
     #[arg(long, conflicts_with = "shell")]
     pub expect: Option<String>,
-    #[arg(long, value_name = "DUR", default_value = "250ms", conflicts_with = "shell")]
+    #[arg(long, value_name = "DUR", default_value_t = HumanDuration::from_millis(DEFAULT_EXEC_IDLE_MS), conflicts_with = "shell")]
     pub idle: HumanDuration,
-    #[arg(long, value_name = "DUR", default_value = "10s")]
+    #[arg(long, value_name = "DUR", default_value_t = HumanDuration::from_millis(DEFAULT_EXEC_TIMEOUT_MS))]
     pub timeout: HumanDuration,
     /// Run a debug command in the guest instead (`-- ARGV…`).
     #[arg(long, requires = "argv")]
@@ -380,7 +385,7 @@ pub fn parse_http(s: &str) -> Result<HttpListen, String> {
 #[derive(Debug, Args)]
 pub struct ServeArgs {
     /// API socket.
-    #[arg(long, value_name = "unix:PATH", default_value = "unix:/run/propel/propel.sock", value_parser = parse_host)]
+    #[arg(long, value_name = "unix:PATH", default_value_t = Host::daemon_socket(), value_parser = parse_host)]
     pub listen: Host,
     /// Token-authenticated HTTP listener (`off` to disable).
     #[arg(long, value_name = "ADDR|off", default_value = DEFAULT_HTTP, value_parser = parse_http)]
@@ -420,10 +425,10 @@ impl ServeArgs {
                 "--http {addr} is not loopback; pass --http-allow-remote to expose the API"
             ));
         }
-        // 20 pre-bound host ports per slot (§4.3).
-        if u32::from(self.port_base) + self.slots * 20 > 65_536 {
+        // Each slot pre-binds a block of host ports (§4.3).
+        if u32::from(self.port_base) + self.slots * u32::from(PORTS_PER_SLOT) > 65_536 {
             return Err(format!(
-                "--port-base {} + {} slots × 20 ports exceeds 65535",
+                "--port-base {} + {} slots × {PORTS_PER_SLOT} ports exceeds 65535",
                 self.port_base, self.slots
             ));
         }

@@ -326,10 +326,8 @@ fn sizing_and_uuid() {
     assert_eq!(&u[14..15], "8", "version 8");
     assert!("89ab".contains(&u[19..20]), "RFC 4122 variant");
     let args = mke2fs_args(Path::new("/b/root"), Path::new("/r/x.ext4"), &h, 612);
-    assert_eq!(
-        args[..8],
-        ["-q", "-F", "-t", "ext4", "-L", "propel-root", "-U", &u]
-    );
+    assert_eq!(args[..8], *MKE2FS_FLAGS);
+    assert_eq!(args[8..10], ["-U", &u]);
     assert!(args.contains(&format!("root_owner=0:0,hash_seed={u}")));
     assert_eq!(args[args.len() - 3..], ["/b/root", "/r/x.ext4", "612M"]);
 }
@@ -371,4 +369,25 @@ fn mke2fs_packs_the_tree() {
     // A failing mke2fs reports its stderr.
     let e = mke2fs(&root, Path::new("/proc/no/such/dir/x.ext4"), &h).unwrap_err();
     assert!(e.to_string().contains("mke2fs failed"), "{e}");
+}
+
+/// A layer's symlink where a mount point belongs is replaced by a real directory: chmod-ing it
+/// would follow the link out of the build root.
+#[test]
+fn mount_points_never_follow_a_layers_symlink() {
+    let d = tempfile::tempdir().unwrap();
+    let outside = d.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+    let root = d.path().join("root");
+    fs::create_dir(&root).unwrap();
+    symlink(&outside, root.join("tmp")).unwrap();
+    fs::write(root.join("run"), b"a file").unwrap();
+    overlay_payload(&root, &payload(), false).unwrap();
+    for (dir, want) in [("tmp", 0o1777), ("run", 0o755)] {
+        let m = fs::symlink_metadata(root.join(dir)).unwrap();
+        assert!(m.is_dir(), "{dir}");
+        assert_eq!(mode(&root.join(dir)), want, "{dir}");
+    }
+    assert_eq!(mode(&outside), 0o700, "the link target is untouched");
 }

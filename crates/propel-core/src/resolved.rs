@@ -1,23 +1,25 @@
 //! The resolved recipe and its `recipe_hash` (spec §5.3).
 //!
-//! Resolution (Fill v3, Modrinth, blob uploads — M3a) produces a [`Resolution`]: the concrete
+//! Resolution (Fill v3, Modrinth, blob uploads) produces a [`Resolution`]: the concrete
 //! build number and the sha256 of every input. [`ResolvedRecipe::new`] combines it with the
 //! [`Recipe`] into a fully explicit, default-applied description of the server, and
 //! `recipe_hash = sha256(JCS(resolved recipe))`.
 //!
 //! What is *not* hashed: the recipe `name` (a label — renaming must not invalidate a snapshot),
-//! TOML formatting/key order, and the declaration order of plugins/files (artifacts are sorted by
-//! destination, which also makes duplicate destinations an error).
+//! TOML formatting/key order, the declaration order of plugins/files (artifacts are sorted by
+//! destination, which also makes duplicate destinations an error), and how a destination is
+//! spelled (`./a` and `a` are the same file).
 
+use crate::assets::rootfs;
 use crate::digest::{Digest, Sha256Hex};
-use crate::recipe::{Build, Egress, PropertyValue, ReadyCondition, Recipe, ServerType, Vm};
+use crate::recipe::{
+    Build, Egress, PropertyValue, ReadyCondition, Recipe, ServerType, Vm, level_name, normalize_dest,
+};
 use crate::{PropelError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const RESOLVED_SCHEMA: u32 = 1;
-pub const GUARD_AGENT_GUEST_PATH: &str = "/opt/propel/propel-guard-agent.jar";
-pub const JAVA_SECURITY_GUEST_PATH: &str = "/opt/propel/java.security.override";
 
 /// `server.properties` Propel sets unless the recipe overrides them (Paper 26.3 ships
 /// `white-list=true`).
@@ -39,8 +41,8 @@ pub struct Resolution {
     pub server_sha256: Sha256Hex,
     /// Every plugin jar (a `path` directory contributes one entry per jar).
     pub plugins: Vec<ResolvedFile>,
-    /// One digest per recipe `[[files]]` entry, in recipe order.
-    pub files: Vec<Sha256Hex>,
+    /// One digest per recipe `[[files]]` entry, keyed by its (normalized) `dest`.
+    pub files: Vec<ResolvedFile>,
     /// Digest of the deterministic world tar, when the recipe has `[world]`.
     pub world: Option<Sha256Hex>,
 }
@@ -107,7 +109,7 @@ pub struct ResolvedWarmup {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResolvedSnapshot {
-    pub ready: String,
+    pub ready: ReadyCondition,
     pub warmup: Vec<ResolvedWarmup>,
     pub settle_ms: u64,
     pub prep: bool,
@@ -136,21 +138,20 @@ pub fn jvm_args(heap_mib: u32, extra: &[String]) -> Vec<String> {
         format!("-Xms{heap}"),
         format!("-Xmx{heap}"),
         "-XX:+UseG1GC".to_owned(),
-        format!("-javaagent:{GUARD_AGENT_GUEST_PATH}"),
+        format!("-javaagent:/{}", rootfs::AGENT_PATH),
         "-Dsun.net.inetaddr.ttl=0".to_owned(),
-        format!("-Djava.security.properties={JAVA_SECURITY_GUEST_PATH}"),
+        format!("-Djava.security.properties=/{}", rootfs::JAVA_SECURITY_PATH),
     ];
     args.extend(extra.iter().cloned());
     args
 }
 
 impl ResolvedRecipe {
+    /// The bake input, so the EULA must be accepted (`validate_for_build`). Everything in the
+    /// result is JCS-safe, which makes [`Self::recipe_hash`] infallible.
     pub fn new(recipe: &Recipe, res: &Resolution) -> Result<Self> {
-        recipe.validate(None)?;
-        let invalid = |msg: String| PropelError::RecipeInvalid {
-            path: None,
-            problems: vec![msg],
-        };
+        recipe.validate_for_build(None)?;
+        let invalid = |msg: String| PropelError::recipe_invalid(None, msg);
         if let Build::Number(n) = recipe.server.build
             && n != res.server_build
         {
@@ -167,7 +168,9 @@ impl ResolvedRecipe {
                 res.server_sha256
             )));
         }
-        if res.files.len() != recipe.files.len() {
+        let mut file_digests: BTreeMap<&str, Sha256Hex> =
+            res.files.iter().map(|f| (f.dest.as_str(), f.sha256)).collect();
+        if file_digests.len() != res.files.len() || file_digests.len() != recipe.files.len() {
             return Err(PropelError::internal(format!(
                 "resolution has {} file digests for {} [[files]] entries",
                 res.files.len(),
@@ -182,10 +185,6 @@ impl ResolvedRecipe {
 
         let mut properties = default_properties();
         properties.extend(recipe.server.properties.clone());
-        let level_name = match properties.get("level-name") {
-            Some(v) => v.to_string(),
-            None => "world".to_owned(),
-        };
 
         let mut artifacts = vec![Artifact {
             role: ArtifactRole::ServerJar,
@@ -193,10 +192,8 @@ impl ResolvedRecipe {
             sha256: res.server_sha256,
         }];
         for p in &res.plugins {
-            if !p.dest.starts_with("plugins/")
-                || p.dest.len() <= "plugins/".len()
-                || p.dest[8..].contains('/')
-            {
+            let file = p.dest.strip_prefix("plugins/");
+            if file.is_none_or(|f| f.is_empty() || f.contains('/')) {
                 return Err(PropelError::internal(format!(
                     "plugin dest {:?} must be plugins/<file>",
                     p.dest
@@ -208,19 +205,32 @@ impl ResolvedRecipe {
                 sha256: p.sha256,
             });
         }
-        for (f, sha) in recipe.files.iter().zip(&res.files) {
+        for f in &recipe.files {
+            let dest = normalize_dest(&f.dest).expect("validated");
+            let sha256 = file_digests.remove(dest.as_str()).ok_or_else(|| {
+                PropelError::internal(format!("resolution has no digest for [[files]] dest {dest:?}"))
+            })?;
             artifacts.push(Artifact {
                 role: ArtifactRole::File,
-                dest: f.dest.clone(),
-                sha256: *sha,
+                dest,
+                sha256,
             });
         }
         if let Some(sha) = res.world {
             artifacts.push(Artifact {
                 role: ArtifactRole::World,
-                dest: level_name,
+                dest: level_name(&properties),
                 sha256: sha,
             });
+        }
+        if let Some(a) = artifacts
+            .iter()
+            .find(|a| normalize_dest(&a.dest).as_deref() != Some(a.dest.as_str()))
+        {
+            return Err(PropelError::internal(format!(
+                "artifact dest {:?} is not a canonical path inside the server dir",
+                a.dest
+            )));
         }
         artifacts.sort_by(|a, b| a.dest.cmp(&b.dest).then(a.role.cmp(&b.role)));
         if let Some(w) = artifacts.windows(2).find(|w| w[0].dest == w[1].dest) {
@@ -232,10 +242,10 @@ impl ResolvedRecipe {
 
         let heap_mib = recipe.heap_mib();
         let snap = &recipe.snapshot;
-        Ok(ResolvedRecipe {
+        let resolved = ResolvedRecipe {
             recipe_schema: RESOLVED_SCHEMA,
             server: ResolvedServer {
-                kind: recipe.server.kind,
+                kind: recipe.server.kind.clone(),
                 version: recipe.server.version.clone(),
                 build: res.server_build,
                 sha256: res.server_sha256,
@@ -249,18 +259,15 @@ impl ResolvedRecipe {
             },
             network: ResolvedNetwork {
                 ports: recipe.network.ports.clone(),
-                egress: recipe.network.egress,
+                egress: recipe.network.egress.clone(),
                 dns: match recipe.network.egress {
                     Egress::Nat if recipe.network.dns.is_empty() => vec!["1.1.1.1".to_owned()],
                     Egress::Nat => recipe.network.dns.clone(),
-                    Egress::None => Vec::new(),
+                    _ => Vec::new(),
                 },
             },
             snapshot: ResolvedSnapshot {
-                ready: match &snap.ready {
-                    ReadyCondition::Slp => "slp".to_owned(),
-                    r @ ReadyCondition::Log(_) => r.to_string(),
-                },
+                ready: snap.ready.clone(),
                 warmup: snap
                     .warmup
                     .iter()
@@ -275,7 +282,9 @@ impl ResolvedRecipe {
                 max_age_s: snap.max_age.as_secs(),
                 debug_exec: snap.debug_exec,
             },
-        })
+        };
+        crate::jcs::canonical_bytes(&resolved).map_err(|e| invalid(e.to_string()))?;
+        Ok(resolved)
     }
 
     /// `sha256(JCS(self))`.

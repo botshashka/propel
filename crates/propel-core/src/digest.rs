@@ -1,8 +1,9 @@
-//! sha256 value types.
+//! Digest value types.
 //!
 //! - [`Sha256Hex`]: bare lowercase hex — fields literally named `sha256`.
 //! - [`Digest`]: `sha256:<hex>` — identity hashes (`recipe_hash`, `assets_hash`, `cpu_fingerprint`,
 //!   `fingerprint_hash`).
+//! - [`Sha512Hex`]: bare lowercase hex — the sha512 Modrinth publishes.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::Sha256;
@@ -15,17 +16,32 @@ pub struct Sha256Hex(pub [u8; 32]);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Digest(pub [u8; 32]);
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Sha512Hex(pub [u8; 64]);
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("invalid sha256 {0:?}: expected {1}")]
+#[error("invalid digest {0:?}: expected {1}")]
 pub struct DigestParseError(pub String, pub &'static str);
 
-fn parse_hex32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 || s.bytes().any(|b| b.is_ascii_uppercase()) {
+fn parse_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != 2 * N || s.bytes().any(|b| b.is_ascii_uppercase()) {
         return None;
     }
-    let mut out = [0u8; 32];
+    let mut out = [0u8; N];
     hex::decode_to_slice(s, &mut out).ok()?;
     Some(out)
+}
+
+impl From<Digest> for Sha256Hex {
+    fn from(d: Digest) -> Self {
+        Sha256Hex(d.0)
+    }
+}
+
+impl From<Sha256Hex> for Digest {
+    fn from(h: Sha256Hex) -> Self {
+        Digest(h.0)
+    }
 }
 
 pub fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -43,14 +59,24 @@ impl Digest {
     pub fn of(bytes: &[u8]) -> Self {
         Self(sha256(bytes))
     }
+
+    /// The 64 hex chars, without the `sha256:` prefix (for file names, which can't hold `:`).
+    pub fn hex(&self) -> String {
+        hex::encode(self.0)
+    }
+
+    /// `sha256:` and the first 12 hex chars: enough to tell digests apart in progress lines.
+    pub fn short(&self) -> String {
+        format!("sha256:{}", &self.hex()[..12])
+    }
 }
 
 impl FromStr for Sha256Hex {
     type Err = DigestParseError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        parse_hex32(s)
+        parse_hex(s)
             .map(Self)
-            .ok_or_else(|| DigestParseError(s.to_owned(), "64 lowercase hex chars"))
+            .ok_or_else(|| DigestParseError(s.to_owned(), "a sha256 as 64 lowercase hex chars"))
     }
 }
 
@@ -58,9 +84,30 @@ impl FromStr for Digest {
     type Err = DigestParseError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         s.strip_prefix("sha256:")
-            .and_then(parse_hex32)
+            .and_then(parse_hex)
             .map(Self)
             .ok_or_else(|| DigestParseError(s.to_owned(), "\"sha256:\" + 64 lowercase hex chars"))
+    }
+}
+
+impl FromStr for Sha512Hex {
+    type Err = DigestParseError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_hex(s)
+            .map(Self)
+            .ok_or_else(|| DigestParseError(s.to_owned(), "a sha512 as 128 lowercase hex chars"))
+    }
+}
+
+impl fmt::Display for Sha512Hex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&hex::encode(self.0))
+    }
+}
+
+impl fmt::Debug for Sha512Hex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Sha512Hex({self})")
     }
 }
 
@@ -105,6 +152,7 @@ macro_rules! string_serde {
 }
 string_serde!(Sha256Hex);
 string_serde!(Digest);
+string_serde!(Sha512Hex);
 
 #[cfg(test)]
 mod tests {
@@ -157,5 +205,23 @@ mod tests {
         }
         assert!(serde_json::from_str::<Digest>("\"nope\"").is_err());
         assert!(serde_json::from_str::<Sha256Hex>("1").is_err());
+    }
+
+    #[test]
+    fn sha512_and_conversions() {
+        let hex = "ab".repeat(64);
+        let h: Sha512Hex = serde_json::from_str(&format!("\"{hex}\"")).unwrap();
+        assert_eq!(h.to_string(), hex);
+        assert_eq!(format!("{h:?}"), format!("Sha512Hex({hex})"));
+        for bad in ["AB".repeat(64), "ab".repeat(63), EMPTY.to_owned()] {
+            assert!(
+                bad.parse::<Sha512Hex>()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("sha512")
+            );
+        }
+        let d = Digest::of(b"");
+        assert_eq!(Digest::from(Sha256Hex::from(d)), d);
     }
 }

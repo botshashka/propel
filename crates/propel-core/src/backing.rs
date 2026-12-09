@@ -6,13 +6,15 @@
 //!       else apple-vz-nested                                          → env_unsupported
 //!       else userfaultfd usable                                       → uffd-4k
 //!       else                                                          → env_unsupported
-//! file-4k is never chosen by auto; asked for explicitly it is refused wherever 4 KiB CoW turns
-//! into Hyper-V remote TLB flushes (hyperv-nested, the enlightenment bit, apple-vz-nested).
+//! file-4k is never chosen by auto; asked for explicitly it is allowed only on bare-metal and
+//! kvm-nested hosts that don't advertise Hyper-V remote TLB flush (spec §6.2).
 //! ```
 
 use crate::PropelError;
 use crate::probe::{Classification, EnvClass, HostFacts, UffdFacts, sysfs_choice};
 use serde::{Deserialize, Serialize};
+
+pub use propel_proto::api::MemoryBacking;
 
 /// `--memory-backing`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,44 +27,46 @@ pub enum BackingRequest {
     File4k,
 }
 
-/// What instances get (`Instance.memory_backing`, `Health.memory_backing.mode`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MemoryBacking {
-    /// Firecracker `File` backend on a hugetlbfs mem file.
-    #[serde(rename = "hugetlb-2m")]
-    Hugetlb2m,
-    /// Firecracker `Uffd` backend: anonymous 4 KiB memory, faults served by the daemon.
-    #[serde(rename = "uffd-4k")]
-    Uffd4k,
-    /// Firecracker `File` backend on the page cache (`MAP_PRIVATE`). Explicit opt-in only.
-    #[serde(rename = "file-4k")]
-    File4k,
-}
-
-impl MemoryBacking {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            MemoryBacking::Hugetlb2m => "hugetlb-2m",
-            MemoryBacking::Uffd4k => "uffd-4k",
-            MemoryBacking::File4k => "file-4k",
-        }
-    }
-}
-
-/// Default guest size the pool must hold (`[vm] memory_mib`, spec §5.3).
-pub const DEFAULT_MEMORY_MIB: u64 = 2048;
+/// Size of one hugetlb page.
+pub const HUGEPAGE_MIB: u64 = 2;
 /// Pages kept above the reservation when growing the pool (spec §3.3).
 pub const POOL_SLACK_PAGES: u64 = 64;
 
-/// 2 MiB pages one guest of `memory_mib` needs.
+/// Hugetlb pages one guest of `memory_mib` needs.
 pub fn pages_for(memory_mib: u64) -> u64 {
-    memory_mib.div_ceil(2)
+    memory_mib.div_ceil(HUGEPAGE_MIB)
 }
 
-/// Pages for one hot snapshot plus one instance of the default size, plus slack: the bar
+/// Pages for one hot snapshot plus one instance of the default recipe size, plus slack: the bar
 /// `auto` sets for hugetlb-2m.
 pub fn min_pool_pages() -> u64 {
-    2 * pages_for(DEFAULT_MEMORY_MIB) + POOL_SLACK_PAGES
+    2 * pages_for(crate::recipe::DEFAULT_MEMORY_MIB.into()) + POOL_SLACK_PAGES
+}
+
+/// Whether this environment has no fallback from hugetlb-2m: 4 KiB guest memory stalls for
+/// minutes on Apple nested KVM, and uffd-4k is unproven there.
+pub fn hugetlb_required(env: EnvClass) -> bool {
+    env == EnvClass::AppleVzNested
+}
+
+/// What the probe learned about the pool's capacity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PoolMeasure {
+    /// No trial (not root): assumed sufficient, the daemon grows it at start.
+    Unmeasured,
+    /// The trial was attempted and failed: capacity unknown, so never assumed.
+    Failed(String),
+    /// Pages free at the trial's peak.
+    Free(u64),
+}
+
+/// Whether userfaultfd can serve faults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UffdUse {
+    Usable,
+    /// Denied to this user but not to root (`vm.unprivileged_userfaultfd=0`): the daemon runs as root.
+    RootOnly,
+    Unavailable,
 }
 
 /// The facts the decision reads.
@@ -72,21 +76,31 @@ pub struct BackingInput {
     pub hyperv_remote_tlb_flush: bool,
     /// hugetlbfs is registered and the 2 MiB pool exists.
     pub hugetlb_available: bool,
-    /// Pool size a trial grow reached (`None`: not measured, e.g. not root).
-    pub pool_pages: Option<u64>,
+    pub pool: PoolMeasure,
     pub need_pages: u64,
-    pub uffd_ok: bool,
+    pub uffd: UffdUse,
 }
 
 impl BackingInput {
     pub fn from_facts(f: &HostFacts, c: &Classification) -> Self {
+        let h = &f.hugetlb;
+        let pool = match (&h.trial_error, &h.trial) {
+            (Some(e), _) => PoolMeasure::Failed(e.clone()),
+            (None, Some(t)) => PoolMeasure::Free(t.free_after),
+            (None, None) => PoolMeasure::Unmeasured,
+        };
+        let uffd = match f.uffd {
+            UffdFacts::Ok { .. } => UffdUse::Usable,
+            UffdFacts::Denied { .. } if !f.is_root => UffdUse::RootOnly,
+            _ => UffdUse::Unavailable,
+        };
         BackingInput {
             env: c.env,
             hyperv_remote_tlb_flush: c.hyperv_remote_tlb_flush == Some(true),
-            hugetlb_available: f.hugetlb.fs_listed && f.hugetlb.sysfs_2m,
-            pool_pages: f.hugetlb.trial.as_ref().map(|t| t.granted),
+            hugetlb_available: h.fs_listed && h.sysfs_2m,
+            pool,
             need_pages: min_pool_pages(),
-            uffd_ok: matches!(f.uffd, UffdFacts::Ok { .. }),
+            uffd,
         }
     }
 }
@@ -108,33 +122,57 @@ fn unsupported(message: impl Into<String>, remedy: impl Into<String>) -> PropelE
     }
 }
 
-fn file_4k_hazard(i: &BackingInput) -> Option<&'static str> {
-    if i.env == EnvClass::HypervNested {
-        Some("hyperv-nested")
-    } else if i.env == EnvClass::AppleVzNested {
-        Some("apple-vz-nested")
+/// Why file-4k is refused here, if it is: only bare metal and KVM nesting without the Hyper-V
+/// enlightenment are measured safe.
+fn file_4k_refusal(i: &BackingInput) -> Option<String> {
+    if matches!(i.env, EnvClass::HypervNested | EnvClass::AppleVzNested) {
+        Some(format!("{}: {STALL}", i.env))
     } else if i.hyperv_remote_tlb_flush {
-        Some("a host advertising Hyper-V remote TLB flush")
-    } else {
+        Some(format!("a host advertising Hyper-V remote TLB flush: {STALL}"))
+    } else if matches!(i.env, EnvClass::BareMetal | EnvClass::KvmNested) {
         None
+    } else {
+        Some(format!(
+            "{}: 4 KiB copy-on-write memory is measured safe only on bare-metal and kvm-nested hosts",
+            i.env
+        ))
     }
 }
 
-/// The hugetlb verdict: `Ok(reason)` if it can serve, else why not (and whether it's capacity).
-fn hugetlb_verdict(i: &BackingInput) -> Result<String, (String, bool)> {
+/// Whether hugetlb-2m can serve, and if not, why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HugetlbVerdict {
+    Ok(String),
+    /// hugetlbfs is missing, or the pool's capacity is unknown.
+    Unavailable(String),
+    /// The pool can't hold the working set.
+    Short {
+        free: u64,
+        reason: String,
+    },
+}
+
+pub fn hugetlb_verdict(i: &BackingInput) -> HugetlbVerdict {
     if !i.hugetlb_available {
-        return Err(("hugetlbfs with 2 MiB pages is not available".into(), false));
+        return HugetlbVerdict::Unavailable("hugetlbfs with 2 MiB pages is not available".into());
     }
-    match i.pool_pages {
-        Some(p) if p < i.need_pages => Err((
-            format!(
-                "the 2 MiB pool grew to only {p} of the {} pages one snapshot + one instance need",
+    match &i.pool {
+        PoolMeasure::Failed(e) => {
+            HugetlbVerdict::Unavailable(format!("the 2 MiB pool couldn't be trial-grown ({e})"))
+        }
+        PoolMeasure::Free(p) if *p < i.need_pages => HugetlbVerdict::Short {
+            free: *p,
+            reason: format!(
+                "only {p} 2 MiB pages could be freed of the {} one snapshot + one instance need",
                 i.need_pages
             ),
-            true,
+        },
+        PoolMeasure::Free(p) => HugetlbVerdict::Ok(format!(
+            "hugetlbfs available; {p} 2 MiB pages free after growing the pool"
         )),
-        Some(p) => Ok(format!("hugetlbfs available; the pool grew to {p} pages")),
-        None => Ok("hugetlbfs available (pool size not measured without root)".into()),
+        PoolMeasure::Unmeasured => {
+            HugetlbVerdict::Ok("hugetlbfs available (pool size not measured without root)".into())
+        }
     }
 }
 
@@ -146,45 +184,58 @@ pub fn decide(req: BackingRequest, i: &BackingInput) -> Result<BackingDecision, 
             warnings,
         })
     };
+    let uffd_note = match i.uffd {
+        UffdUse::RootOnly => " (root-only here; the daemon runs as root)",
+        _ => "",
+    };
+    let uffd_ok = i.uffd != UffdUse::Unavailable;
+    let verdict = hugetlb_verdict(i);
     match req {
-        BackingRequest::Auto => match hugetlb_verdict(i) {
-            Ok(reason) => ok(MemoryBacking::Hugetlb2m, reason, vec![]),
-            Err((why, _)) if i.env == EnvClass::AppleVzNested => Err(unsupported(
-                format!(
-                    "2 MiB hugepages are required on Apple nested KVM ({why}); 4 KiB memory stalls for over 9.5 minutes there"
-                ),
-                "enable hugetlbfs in the Lima VM (`propel vm destroy && propel setup` recreates it)",
-            )),
-            Err((why, _)) if i.uffd_ok => ok(
-                MemoryBacking::Uffd4k,
-                format!("{why}; falling back to userfaultfd with 4 KiB pages"),
-                vec![],
-            ),
-            Err((why, _)) => Err(unsupported(
-                format!("no usable memory backing: {why}, and userfaultfd is unavailable"),
-                "run the daemon as root on a kernel with hugetlbfs or userfaultfd",
-            )),
-        },
-        BackingRequest::Hugetlb => match hugetlb_verdict(i) {
-            Ok(reason) => ok(MemoryBacking::Hugetlb2m, reason, vec![]),
-            Err((_, true)) => Err(PropelError::CapacityExhausted {
+        BackingRequest::Auto => {
+            let why = match verdict {
+                HugetlbVerdict::Ok(reason) => return ok(MemoryBacking::Hugetlb2m, reason, vec![]),
+                HugetlbVerdict::Unavailable(why) | HugetlbVerdict::Short { reason: why, .. } => why,
+            };
+            if hugetlb_required(i.env) {
+                Err(unsupported(
+                    format!(
+                        "2 MiB hugepages are required on Apple nested KVM ({why}); 4 KiB memory stalls for over 9.5 minutes there"
+                    ),
+                    "enable hugetlbfs in the Lima VM (`propel vm destroy && propel setup` recreates it)",
+                ))
+            } else if uffd_ok {
+                ok(
+                    MemoryBacking::Uffd4k,
+                    format!("{why}; falling back to userfaultfd with 4 KiB pages{uffd_note}"),
+                    vec![],
+                )
+            } else {
+                Err(unsupported(
+                    format!("no usable memory backing: {why}, and userfaultfd is unavailable"),
+                    "run the daemon as root on a kernel with hugetlbfs or userfaultfd",
+                ))
+            }
+        }
+        BackingRequest::Hugetlb => match verdict {
+            HugetlbVerdict::Ok(reason) => ok(MemoryBacking::Hugetlb2m, reason, vec![]),
+            HugetlbVerdict::Short { free, .. } => Err(PropelError::CapacityExhausted {
                 resource: "hugepages".into(),
                 need: i.need_pages,
-                available: i.pool_pages.unwrap_or(0),
-                retry_after_s: 1,
+                available: free,
+                retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
             }),
-            Err((why, false)) => Err(unsupported(
+            HugetlbVerdict::Unavailable(why) => Err(unsupported(
                 format!("--memory-backing hugetlb: {why}"),
                 "use --memory-backing auto, or enable hugetlbfs (CONFIG_HUGETLBFS)",
             )),
         },
         BackingRequest::Uffd => {
-            if i.env == EnvClass::AppleVzNested {
+            if hugetlb_required(i.env) {
                 Err(unsupported(
                     "--memory-backing uffd is refused on apple-vz-nested: 4 KiB guest memory is unproven on Apple nested KVM",
                     "use --memory-backing auto (hugetlb-2m)",
                 ))
-            } else if !i.uffd_ok {
+            } else if !uffd_ok {
                 Err(unsupported(
                     "--memory-backing uffd: userfaultfd is unavailable",
                     "run the daemon as root, or use --memory-backing auto",
@@ -192,14 +243,14 @@ pub fn decide(req: BackingRequest, i: &BackingInput) -> Result<BackingDecision, 
             } else {
                 ok(
                     MemoryBacking::Uffd4k,
-                    "userfaultfd with 4 KiB pages (requested)".into(),
+                    format!("userfaultfd with 4 KiB pages (requested){uffd_note}"),
                     vec![],
                 )
             }
         }
-        BackingRequest::File4k => match file_4k_hazard(i) {
-            Some(env) => Err(unsupported(
-                format!("--memory-backing file-4k is refused on {env}: {STALL}"),
+        BackingRequest::File4k => match file_4k_refusal(i) {
+            Some(why) => Err(unsupported(
+                format!("--memory-backing file-4k is refused on {why}"),
                 "use --memory-backing auto",
             )),
             None => ok(

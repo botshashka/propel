@@ -4,8 +4,8 @@
 //!   its canonical `recipe_hash`, [`lock`]: `propel.lock`.
 //! - [`manifest`]: the `propel.snapshot/v1` manifest, [`eligibility`]: the restore truth table.
 //! - [`chunks`]: the `propel.chunks/v1` memory-image codec.
-//! - [`error`]: [`PropelError`] with its HTTP status and CLI exit code.
-//! - [`embedded`]: build-time artefacts (guard agent jar, guest init, build id).
+//! - [`error`]: [`PropelError`] with its HTTP status and CLI exit code; [`fsx`]: atomic writes.
+//! - [`embedded`]: build-time artefacts (guard agent jar, guest init).
 //! - [`probe`]: host facts and environment classification, [`backing`]: the memory-backing
 //!   decision, [`doctor`]: both as `propel doctor` checks, [`macos`]: the macOS requirements.
 //! - [`assets`]: the pinned runtime assets, `assets_hash` and the asset providers;
@@ -20,11 +20,11 @@ pub mod duration;
 pub mod eligibility;
 pub mod embedded;
 pub mod error;
+pub mod fsx;
 pub mod jcs;
 pub mod lock;
 pub mod macos;
 pub mod manifest;
-pub mod open_enum;
 pub mod probe;
 pub mod recipe;
 pub mod resolved;
@@ -32,15 +32,22 @@ pub mod scaffold;
 pub mod setup;
 
 pub use error::{PropelError, Result};
+pub use propel_proto::open_enum;
 
 /// The `propel` version (workspace version).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// `propel version` / `GET /v1/health` build identity.
-pub fn version_info() -> propel_proto::api::VersionInfo {
+/// Whether this process runs as root (effective uid 0).
+pub fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// `propel version` / `GET /v1/health` build identity; the binary supplies its build id.
+pub fn version_info(build_id: &str) -> propel_proto::api::VersionInfo {
     propel_proto::api::VersionInfo {
         version: VERSION.to_owned(),
-        build_id: embedded::BUILD_ID.to_owned(),
+        build_id: build_id.to_owned(),
         agent_sha256: embedded::AGENT_SHA256.to_owned(),
         guest_init_sha256: embedded::GUEST_INIT_SHA256.map(str::to_owned),
         api: propel_proto::API_VERSION,
@@ -51,12 +58,12 @@ pub fn version_info() -> propel_proto::api::VersionInfo {
 mod tests {
     #[test]
     fn version_info_reflects_the_embedded_artefacts() {
-        let v = super::version_info();
+        let v = super::version_info("abc");
         assert_eq!(v.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(v.api, 1);
         assert_eq!(v.agent_sha256, super::embedded::AGENT_SHA256);
         assert_eq!(v.guest_init_sha256.as_deref(), super::embedded::GUEST_INIT_SHA256);
-        assert!(!v.build_id.is_empty());
+        assert_eq!(v.build_id, "abc");
     }
 }
 
@@ -80,7 +87,7 @@ mod invariants {
                     }
                 } else if p
                     .extension()
-                    .is_some_and(|x| x == "rs" || x == "py" || x == "sh" || x == "toml")
+                    .is_some_and(|x| ["rs", "sh", "toml", "yml", "json"].iter().any(|e| x == *e))
                     && std::fs::read_to_string(&p).is_ok_and(|s| s.contains(needle))
                 {
                     hits.push(p);

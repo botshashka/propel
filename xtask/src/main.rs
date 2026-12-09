@@ -6,9 +6,10 @@
 //!   `guest/agent/SHA256`. `--check` rebuilds into scratch space and fails unless the result is
 //!   byte-identical to the committed jar (the CI `agent-repro` job).
 //! - `cargo xtask dist [--target TRIPLE]`: builds the same-arch static-musl guest init, then
-//!   `propel` with it embedded (`PROPEL_GUEST_INIT`), into `target/dist/<triple>/`.
+//!   `propel` with it embedded (`PROPEL_GUEST_INIT`), into `<target-dir>/dist/<triple>/`.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
+use clap::Parser;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -22,25 +23,30 @@ const JAR_DATE: &str = "2026-01-01T00:00:00Z";
 const JAR_PATH: &str = "guest/propel-guard-agent.jar";
 const AGENT_DIR: &str = "guest/agent";
 
+#[derive(Parser)]
+#[command(name = "cargo xtask")]
+enum Xtask {
+    /// Reproducibly build the guard agent jar with the pinned JDK.
+    Agent {
+        /// Rebuild into scratch space and fail unless it is byte-identical to the committed jar.
+        #[arg(long)]
+        check: bool,
+        /// Build with this JAVA_HOME instead of downloading the pinned JDK.
+        #[arg(long, value_name = "JAVA_HOME")]
+        jdk: Option<PathBuf>,
+    },
+    /// Build the static guest init and `propel` with it embedded.
+    Dist {
+        /// Target triple (default: the host's).
+        #[arg(long, value_name = "TRIPLE")]
+        target: Option<String>,
+    },
+}
+
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let (cmd, rest) = args
-        .split_first()
-        .map(|(c, r)| (c.as_str(), r))
-        .unwrap_or(("help", &[]));
-    match cmd {
-        "agent" => agent(rest),
-        "dist" => dist(rest),
-        _ => {
-            eprintln!(
-                "usage: cargo xtask agent [--check] [--jdk JAVA_HOME]\n       cargo xtask dist [--target TRIPLE]"
-            );
-            if cmd == "help" || cmd == "--help" {
-                Ok(())
-            } else {
-                bail!("unknown xtask {cmd:?}")
-            }
-        }
+    match Xtask::parse() {
+        Xtask::Agent { check, jdk } => agent(check, jdk),
+        Xtask::Dist { target } => dist(target),
     }
 }
 
@@ -72,19 +78,26 @@ fn run(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
-fn flag(rest: &[String], name: &str) -> bool {
-    rest.iter().any(|a| a == name)
+/// One `SHA256SUMS`-style line: `<hex>  <name>`.
+fn sums_line(sha: &str, name: &str) -> String {
+    format!("{sha}  {name}\n")
 }
 
-fn opt(rest: &[String], name: &str) -> Result<Option<String>> {
-    match rest.iter().position(|a| a == name) {
-        Some(i) => Ok(Some(
-            rest.get(i + 1)
-                .with_context(|| format!("{name} needs a value"))?
-                .clone(),
-        )),
-        None => Ok(None),
-    }
+/// Parses `SHA256SUMS`-style text into `(hex, name)` pairs, skipping blank lines.
+fn parse_sums(text: &str) -> Result<Vec<(String, String)>> {
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let (sha, name) = l
+                .split_once("  ")
+                .with_context(|| format!("bad checksum line {l:?}"))?;
+            ensure!(
+                sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                "bad sha256 in {l:?}"
+            );
+            Ok((sha.to_owned(), name.to_owned()))
+        })
+        .collect()
 }
 
 // ---- agent -----------------------------------------------------------------------------------
@@ -105,15 +118,15 @@ struct JdkAsset {
     sha256: String,
 }
 
-fn agent(rest: &[String]) -> Result<()> {
+fn agent(check: bool, jdk: Option<PathBuf>) -> Result<()> {
     let root = root();
     let agent_dir = root.join(AGENT_DIR);
-    verify_gate_b_sources(&agent_dir)?;
+    let sources = verify_gate_b_sources(&agent_dir)?;
 
     let pin: JdkPin =
         toml::from_str(&fs::read_to_string(agent_dir.join("jdk.toml"))?).context("guest/agent/jdk.toml")?;
-    let java_home = match opt(rest, "--jdk")? {
-        Some(h) => PathBuf::from(h),
+    let java_home = match jdk {
+        Some(h) => h,
         None => ensure_jdk(&root, &pin)?,
     };
     verify_jdk(&java_home, &pin)?;
@@ -125,12 +138,16 @@ fn agent(rest: &[String]) -> Result<()> {
     let classes = scratch.join("classes");
     fs::create_dir_all(&classes)?;
 
-    let sources = sorted_files(&agent_dir.join("src"), "java")?;
-    ensure!(!sources.is_empty(), "no agent sources under {AGENT_DIR}/src");
+    let release = pin
+        .version
+        .split(['.', '+'])
+        .next()
+        .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()))
+        .with_context(|| format!("jdk.toml version {:?} has no major version", pin.version))?;
     let mut javac = Command::new(java_home.join("bin/javac"));
     javac
         .current_dir(agent_dir.join("src"))
-        .args(["--release", "25", "-Xlint:all", "-d"])
+        .args(["--release", release, "-Xlint:all", "-d"])
         .arg(&classes)
         .args(&sources);
     run(&mut javac)?;
@@ -138,7 +155,7 @@ fn agent(rest: &[String]) -> Result<()> {
     // Entries are listed explicitly in sorted order (directory traversal order differs between
     // filesystems), stored uncompressed (deflate output depends on the zlib the JDK links), and
     // stamped with a fixed date.
-    let class_files = sorted_files(&classes, "class")?;
+    let class_files = sorted_files(&classes, Some("class"))?;
     let jar_out = scratch.join("propel-guard-agent.jar");
     let mut jar = Command::new(java_home.join("bin/jar"));
     jar.arg("--create")
@@ -154,13 +171,15 @@ fn agent(rest: &[String]) -> Result<()> {
     let built = sha256_file(&jar_out)?;
     let committed_jar = root.join(JAR_PATH);
     let sha_file = agent_dir.join("SHA256");
-    if flag(rest, "--check") {
+    if check {
         let committed = sha256_file(&committed_jar).context("committed jar")?;
-        let pinned = fs::read_to_string(&sha_file)?
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_owned();
+        let pinned = match parse_sums(&fs::read_to_string(&sha_file)?)?.as_slice() {
+            [(sha, _)] => sha.clone(),
+            other => anyhow::bail!(
+                "guest/agent/SHA256 must hold exactly one line, not {}",
+                other.len()
+            ),
+        };
         ensure!(
             pinned == committed,
             "guest/agent/SHA256 ({pinned}) does not match {JAR_PATH} ({committed})"
@@ -174,7 +193,7 @@ fn agent(rest: &[String]) -> Result<()> {
     } else {
         let before = sha256_file(&committed_jar).ok();
         fs::copy(&jar_out, &committed_jar)?;
-        fs::write(&sha_file, format!("{built}  propel-guard-agent.jar\n"))?;
+        fs::write(&sha_file, sums_line(&built, "propel-guard-agent.jar"))?;
         let note = if before.as_deref() == Some(built.as_str()) {
             "unchanged"
         } else {
@@ -185,30 +204,46 @@ fn agent(rest: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// T8: the agent ships byte-identical to Gate B's sources; any rewrite reopens Gate B.
-fn verify_gate_b_sources(agent_dir: &Path) -> Result<()> {
-    let pins = fs::read_to_string(agent_dir.join("GATE-B.sha256"))?;
-    for line in pins.lines().filter(|l| !l.trim().is_empty()) {
-        let (sha, rel) = line
-            .split_once("  ")
-            .with_context(|| format!("bad GATE-B.sha256 line {line:?}"))?;
+/// T8: the agent ships byte-identical to Gate B's sources; any rewrite reopens Gate B. The pin
+/// file must list `MANIFEST.MF` and exactly the files under `src/`, so an added source can't be
+/// compiled in unpinned. Returns the pinned sources, relative to `src/`, in pin order.
+fn verify_gate_b_sources(agent_dir: &Path) -> Result<Vec<String>> {
+    let pins = parse_sums(&fs::read_to_string(agent_dir.join("GATE-B.sha256"))?)?;
+    ensure!(!pins.is_empty(), "{AGENT_DIR}/GATE-B.sha256 pins nothing");
+    for (sha, rel) in &pins {
         let actual = sha256_file(&agent_dir.join(rel))?;
         ensure!(
-            actual == sha,
+            actual == *sha,
             "{AGENT_DIR}/{rel} differs from Gate B ({actual} != {sha}); T8 requires verbatim sources"
         );
     }
-    Ok(())
+    ensure!(
+        pins.iter().any(|(_, rel)| rel == "MANIFEST.MF"),
+        "{AGENT_DIR}/GATE-B.sha256 must pin MANIFEST.MF"
+    );
+    let mut pinned: Vec<String> = pins
+        .iter()
+        .filter_map(|(_, rel)| rel.strip_prefix("src/").map(str::to_owned))
+        .collect();
+    pinned.sort();
+    let present = sorted_files(&agent_dir.join("src"), None)?;
+    ensure!(
+        present == pinned,
+        "{AGENT_DIR}/src holds {present:?} but GATE-B.sha256 pins {pinned:?}; T8 requires exactly the Gate B sources"
+    );
+    let sources: Vec<String> = pinned.into_iter().filter(|r| r.ends_with(".java")).collect();
+    ensure!(!sources.is_empty(), "no agent sources under {AGENT_DIR}/src");
+    Ok(sources)
 }
 
-/// Relative paths (with `/`) of every `*.ext` file under `dir`, sorted.
-fn sorted_files(dir: &Path, ext: &str) -> Result<Vec<String>> {
-    fn walk(base: &Path, dir: &Path, ext: &str, out: &mut Vec<String>) -> Result<()> {
+/// Relative paths (with `/`) of every file under `dir` (only `*.ext` ones if given), sorted.
+fn sorted_files(dir: &Path, ext: Option<&str>) -> Result<Vec<String>> {
+    fn walk(base: &Path, dir: &Path, ext: Option<&str>, out: &mut Vec<String>) -> Result<()> {
         for e in fs::read_dir(dir)? {
             let p = e?.path();
             if p.is_dir() {
                 walk(base, &p, ext, out)?;
-            } else if p.extension().is_some_and(|x| x == ext) {
+            } else if ext.is_none_or(|ext| p.extension().is_some_and(|x| x == ext)) {
                 let rel = p
                     .strip_prefix(base)?
                     .components()
@@ -226,11 +261,11 @@ fn sorted_files(dir: &Path, ext: &str) -> Result<Vec<String>> {
 }
 
 fn platform_key() -> Result<String> {
-    let os = match std::env::consts::OS {
-        "linux" => "linux",
-        "macos" => "macos",
-        other => bail!("cargo xtask agent supports linux and macos hosts, not {other}"),
-    };
+    let os = std::env::consts::OS;
+    ensure!(
+        matches!(os, "linux" | "macos"),
+        "cargo xtask agent supports linux and macos hosts, not {os}"
+    );
     Ok(format!("{os}-{}", std::env::consts::ARCH))
 }
 
@@ -247,7 +282,7 @@ fn ensure_jdk(root: &Path, pin: &JdkPin) -> Result<PathBuf> {
     let dl = root.join(".xtask/dl");
     fs::create_dir_all(&dl)?;
     let file = dl.join(asset.url.rsplit('/').next().unwrap_or("jdk.tar.gz"));
-    if !file.exists() || sha256_file(&file)? != asset.sha256 {
+    if sha256_file(&file).ok().as_deref() != Some(asset.sha256.as_str()) {
         let part = file.with_extension("part");
         run(Command::new("curl")
             .args([
@@ -332,12 +367,29 @@ fn has_zigbuild() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-fn dist(rest: &[String]) -> Result<()> {
+/// Cargo's target directory, honouring `CARGO_TARGET_DIR` and `build.target-dir`.
+fn target_dir(root: &Path) -> Result<PathBuf> {
+    #[derive(Deserialize)]
+    struct Metadata {
+        target_directory: PathBuf,
+    }
+    let out = Command::new("cargo")
+        .current_dir(root)
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .output()
+        .context("spawn cargo metadata")?;
+    ensure!(out.status.success(), "cargo metadata failed: {}", out.status);
+    let m: Metadata = serde_json::from_slice(&out.stdout).context("cargo metadata output")?;
+    Ok(m.target_directory)
+}
+
+fn dist(target: Option<String>) -> Result<()> {
     let root = root();
-    let target = match opt(rest, "--target")? {
+    let target = match target {
         Some(t) => t,
         None => host_triple()?,
     };
+    let target_dir = target_dir(&root)?;
     let arch = target.split('-').next().context("target triple")?;
     ensure!(
         matches!(arch, "x86_64" | "aarch64"),
@@ -357,10 +409,7 @@ fn dist(rest: &[String]) -> Result<()> {
         "--target",
         &guest_target,
     ]))?;
-    let init = root
-        .join("target")
-        .join(&guest_target)
-        .join("guest/propel-guest-init");
+    let init = target_dir.join(&guest_target).join("guest/propel-guest-init");
     ensure!(init.is_file(), "missing {}", init.display());
 
     run(Command::new("cargo")
@@ -374,21 +423,20 @@ fn dist(rest: &[String]) -> Result<()> {
             "--target",
             &target,
         ]))?;
-    let bin = root.join("target").join(&target).join("release/propel");
+    let bin = target_dir.join(&target).join("release/propel");
 
-    let out = root.join("target/dist").join(&target);
+    let out = target_dir.join("dist").join(&target);
     fs::create_dir_all(&out)?;
     fs::copy(&bin, out.join("propel"))?;
     fs::copy(&init, out.join("propel-guest-init"))?;
-    let sums = format!(
-        "{}  propel\n{}  propel-guest-init\n",
-        sha256_file(&out.join("propel"))?,
-        sha256_file(&out.join("propel-guest-init"))?
-    );
+    let sums = sums_line(&sha256_file(&out.join("propel"))?, "propel")
+        + &sums_line(&sha256_file(&out.join("propel-guest-init"))?, "propel-guest-init");
     fs::write(out.join("SHA256SUMS"), &sums)?;
     print!("{}:\n{sums}", out.display());
     if target.contains("apple-darwin") {
-        println!("note: embedding the linux-aarch64 propel for the Lima bridge arrives in M5");
+        println!(
+            "note: this darwin build does not embed the linux-aarch64 propel the Lima bridge runs (spec §5.5)"
+        );
     }
     Ok(())
 }
@@ -399,17 +447,43 @@ fn dist(rest: &[String]) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn args(a: &[&str]) -> Vec<String> {
-        a.iter().map(|s| s.to_string()).collect()
+    #[test]
+    fn cli_parses_and_rejects_typos() {
+        use clap::CommandFactory;
+        Xtask::command().debug_assert();
+        assert!(matches!(
+            Xtask::try_parse_from(["xtask", "agent", "--check", "--jdk", "/opt/jdk"]).unwrap(),
+            Xtask::Agent { check: true, jdk: Some(p) } if p == Path::new("/opt/jdk")
+        ));
+        assert!(matches!(
+            Xtask::try_parse_from(["xtask", "dist"]).unwrap(),
+            Xtask::Dist { target: None }
+        ));
+        for bad in [
+            &["xtask", "agent", "--chek"][..],
+            &["xtask", "agent", "--jdk"],
+            &["xtask", "nope"],
+        ] {
+            assert!(Xtask::try_parse_from(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
-    fn flags_and_options() {
-        let a = args(&["--check", "--jdk", "/opt/jdk"]);
-        assert!(flag(&a, "--check") && !flag(&a, "--target"));
-        assert_eq!(opt(&a, "--jdk").unwrap().as_deref(), Some("/opt/jdk"));
-        assert_eq!(opt(&a, "--target").unwrap(), None);
-        assert!(opt(&args(&["--jdk"]), "--jdk").is_err());
+    fn checksum_lines_round_trip_and_reject_garbage() {
+        let sha = "a".repeat(64);
+        let text = sums_line(&sha, "x") + "\n" + &sums_line(&sha, "dir/y");
+        assert_eq!(
+            parse_sums(&text).unwrap(),
+            [(sha.clone(), "x".to_owned()), (sha.clone(), "dir/y".to_owned())]
+        );
+        for bad in ["no-separator", "abc  x", &format!("{}  x", "g".repeat(64))] {
+            assert!(parse_sums(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn finds_the_target_dir() {
+        assert!(target_dir(&root()).unwrap().is_absolute());
     }
 
     #[test]
@@ -425,7 +499,7 @@ mod tests {
             fs::write(d.path().join(f), b"").unwrap();
         }
         assert_eq!(
-            sorted_files(d.path(), "class").unwrap(),
+            sorted_files(d.path(), Some("class")).unwrap(),
             [
                 "dev/propel/guard/A$1.class",
                 "dev/propel/guard/A.class",
@@ -436,16 +510,49 @@ mod tests {
 
     #[test]
     fn gate_b_sources_in_this_repo_are_verbatim() {
-        verify_gate_b_sources(&root().join(AGENT_DIR)).unwrap();
+        let sources = verify_gate_b_sources(&root().join(AGENT_DIR)).unwrap();
+        assert_eq!(
+            sources,
+            [
+                "dev/propel/guard/GuardAgent.java",
+                "dev/propel/guard/PropelClock.java"
+            ]
+        );
+    }
+
+    #[test]
+    fn gate_b_check_rejects_changed_unpinned_and_empty_pins() {
+        let pin = |d: &Path, files: &[(&str, &[u8])]| {
+            let mut pins = String::new();
+            for (rel, body) in files {
+                let p = d.join(rel);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(&p, body).unwrap();
+                pins += &sums_line(&sha256_file(&p).unwrap(), rel);
+            }
+            fs::write(d.join("GATE-B.sha256"), pins).unwrap();
+        };
+        let err = |d: &Path| verify_gate_b_sources(d).unwrap_err().to_string();
+
         let d = tempfile::tempdir().unwrap();
-        fs::write(
-            d.path().join("GATE-B.sha256"),
-            format!("{}  f.java\n", "0".repeat(64)),
-        )
-        .unwrap();
-        fs::write(d.path().join("f.java"), b"changed").unwrap();
-        let e = verify_gate_b_sources(d.path()).unwrap_err().to_string();
-        assert!(e.contains("differs from Gate B"), "{e}");
+        pin(d.path(), &[("MANIFEST.MF", b"m"), ("src/a/A.java", b"a")]);
+        assert_eq!(verify_gate_b_sources(d.path()).unwrap(), ["a/A.java"]);
+
+        fs::write(d.path().join("src/a/A.java"), b"changed").unwrap();
+        assert!(err(d.path()).contains("differs from Gate B"));
+
+        pin(d.path(), &[("MANIFEST.MF", b"m"), ("src/a/A.java", b"a")]);
+        fs::write(d.path().join("src/a/Extra.java"), b"x").unwrap();
+        assert!(err(d.path()).contains("exactly the Gate B sources"));
+
+        let d = tempfile::tempdir().unwrap();
+        pin(d.path(), &[("src/a/A.java", b"a")]);
+        assert!(err(d.path()).contains("must pin MANIFEST.MF"));
+
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d.path().join("src")).unwrap();
+        fs::write(d.path().join("GATE-B.sha256"), "").unwrap();
+        assert!(err(d.path()).contains("pins nothing"));
         fs::write(d.path().join("GATE-B.sha256"), "no-separator\n").unwrap();
         assert!(verify_gate_b_sources(d.path()).is_err());
     }

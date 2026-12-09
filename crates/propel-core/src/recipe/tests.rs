@@ -188,7 +188,6 @@ fn merge(base: &str, extra: &str) -> String {
 #[test]
 fn rejects_wrong_types_and_values_at_parse_time() {
     for (from, to) in [
-        ("type = \"paper\"", "type = \"folia\""),
         ("build = \"latest-stable\"", "build = \"latest\""),
         ("build = \"latest-stable\"", "build = -1"),
         ("build = \"latest-stable\"", "build = 4294967296"),
@@ -207,7 +206,6 @@ fn rejects_wrong_types_and_values_at_parse_time() {
         "[snapshot]\nready = \"tcp\"\n",
         "[snapshot]\nready = \"log:\"\n",
         "[snapshot]\nsettle = \"soon\"\n",
-        "[network]\negress = \"bridge\"\n",
         "[[plugins]]\nsource = \"hangar\"\nproject = \"x\"\n",
         "[[plugins]]\nsource = \"url\"\nurl = \"https://x/y.jar\"\n",
         "[[plugins]]\nsource = \"url\"\nurl = \"https://x/y.jar\"\nsha256 = \"…\"\n",
@@ -217,6 +215,26 @@ fn rejects_wrong_types_and_values_at_parse_time() {
             Recipe::from_toml(&merge(minimal(), extra), None).is_err(),
             "{extra}"
         );
+    }
+}
+
+/// Server types and egress modes are open vocabularies (a v0.2 manifest may carry new ones), so
+/// an unknown value parses and is then refused by validation, by name.
+#[test]
+fn unknown_vocabulary_parses_but_fails_validation() {
+    for (text, want) in [
+        (
+            minimal().replace("type = \"paper\"", "type = \"folia\""),
+            "server.type: unknown",
+        ),
+        (
+            merge(minimal(), "[network]\negress = \"bridge\"\n"),
+            "network.egress: unknown",
+        ),
+    ] {
+        let r = Recipe::from_toml(&text, None).unwrap();
+        let e = r.validate(None).unwrap_err();
+        assert!(e.to_string().contains(want), "want {want:?} in {e}");
     }
 }
 

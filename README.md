@@ -18,7 +18,7 @@ rolled back by construction.
 | `crates/propel-proto` | wire types shared by host and guest: vsock STEP + control NDJSON codecs, HTTP API v1 DTOs, error codes |
 | `crates/propel-core` | recipe / lock / manifest schemas, `recipe_hash` (RFC 8785 JCS), eligibility, `PropelError`, `propel.chunks/v1`, embedded artefacts; host probe, memory-backing decision, runtime assets (`AssetProvider`), `setup` / `doctor` logic |
 | `crates/propel-cli` | the `propel` binary |
-| `crates/propel-guest-init` | guest PID 1 (static musl; M0 stub) |
+| `crates/propel-guest-init` | guest PID 1 (static musl; a stub that reaps children until the guest runtime lands) |
 | `assets/assets.lock.toml` | every pinned runtime input (Firecracker, kernel, Temurin, Debian base image by digest), embedded into `propel` |
 | `guest/rootfs/` | files copied verbatim into the guest root filesystem |
 | `guest/agent/` | Gate B guard agent sources (verbatim) + pinned JDK; `guest/propel-guard-agent.jar` is the committed build |

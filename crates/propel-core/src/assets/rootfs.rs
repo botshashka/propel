@@ -7,8 +7,8 @@
 //! merged-`/usr` links (`sbin -> usr/sbin`) can write outside it.
 
 use super::GuestPayload;
-use crate::PropelError;
-use crate::digest::Digest;
+use crate::digest::{Digest, Sha256Hex};
+use crate::{PropelError, fsx};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -38,14 +38,19 @@ pub const ROOTFS_FILES: &[RootfsFile] = &[
         bytes: include_bytes!("../../../../guest/rootfs/etc/hostname"),
     },
     RootfsFile {
-        path: "opt/propel/java.security.override",
+        path: JAVA_SECURITY_PATH,
         mode: 0o644,
         bytes: include_bytes!("../../../../guest/rootfs/opt/propel/java.security.override"),
     },
 ];
 
 pub const GUEST_INIT_PATH: &str = "sbin/propel-guest-init";
+pub const GUEST_INIT_MODE: u32 = 0o755;
 pub const AGENT_PATH: &str = "opt/propel/propel-guard-agent.jar";
+pub const AGENT_MODE: u32 = 0o644;
+/// What a recipe's own `-javaagent:` must not name (a second copy of the guard agent).
+pub const AGENT_FILE_STEM: &str = "propel-guard-agent";
+pub const JAVA_SECURITY_PATH: &str = "opt/propel/java.security.override";
 pub const JDK_DIR: &str = "opt/jdk";
 /// `/etc/resolv.conf` → `/run/resolv.conf`, which the guest init writes per boot (§4.2).
 pub const RESOLV_TARGET: &str = "/run/resolv.conf";
@@ -59,11 +64,35 @@ pub const MOUNT_POINTS: &[(&str, u32)] = &[
     ("srv/paper", 0o755),
     ("srv/server", 0o755),
 ];
+/// Docker build debris a base image may carry, removed from the root.
+pub const DEBRIS: &[&str] = &[".dockerenv", ".dockerinit"];
 /// Headroom on top of the tree size (spec §2.4 step 4: du + 200 MiB).
 pub const HEADROOM_MIB: u64 = 200;
+/// `mke2fs` flags besides the per-image UUID, hash seed, tree, image and size.
+pub const MKE2FS_FLAGS: &[&str] = &["-q", "-F", "-t", "ext4", "-L", "propel-root", "-m", "0"];
+/// `mke2fs -E` options, before the hash seed.
+pub const MKE2FS_EXTENDED: &str = "root_owner=0:0";
 
-fn io_err(what: &str, p: &Path, e: std::io::Error) -> PropelError {
-    PropelError::Internal(format!("{what} {}: {e}", p.display()))
+/// Everything about the image's shape besides its inputs' bytes, for `assets_hash`: change any
+/// of these and the image changes, so its name must too.
+pub fn layout() -> serde_json::Value {
+    let files: serde_json::Map<String, serde_json::Value> = ROOTFS_FILES
+        .iter()
+        .map(|f| {
+            let v = serde_json::json!({ "sha256": Sha256Hex::of(f.bytes), "mode": f.mode });
+            (f.path.to_owned(), v)
+        })
+        .collect();
+    serde_json::json!({
+        "guest_init": { "path": GUEST_INIT_PATH, "mode": GUEST_INIT_MODE },
+        "guard_agent": { "path": AGENT_PATH, "mode": AGENT_MODE },
+        "files": files,
+        "jdk_dir": JDK_DIR,
+        "resolv_conf": RESOLV_TARGET,
+        "mount_points": MOUNT_POINTS,
+        "debris": DEBRIS,
+        "mke2fs": { "flags": MKE2FS_FLAGS, "extended": MKE2FS_EXTENDED, "headroom_mib": HEADROOM_MIB },
+    })
 }
 
 /// Splits a tar/guest path into normal components; `None` for `..`, which a layer never needs.
@@ -117,7 +146,7 @@ pub fn resolve_in_root(root: &Path, rel: &Path) -> crate::Result<PathBuf> {
                     rel.display()
                 )));
             }
-            let target = fs::read_link(&candidate).map_err(|e| io_err("readlink", &candidate, e))?;
+            let target = fs::read_link(&candidate).map_err(|e| PropelError::io("readlink", &candidate, e))?;
             cur.pop();
             if target.is_absolute() {
                 cur.clear();
@@ -137,8 +166,8 @@ pub fn resolve_in_root(root: &Path, rel: &Path) -> crate::Result<PathBuf> {
 /// Removes whatever is at `p` (file, link or tree); absent is fine.
 fn remove_any(p: &Path) -> crate::Result<()> {
     match fs::symlink_metadata(p) {
-        Ok(m) if m.is_dir() => fs::remove_dir_all(p).map_err(|e| io_err("remove", p, e)),
-        Ok(_) => fs::remove_file(p).map_err(|e| io_err("remove", p, e)),
+        Ok(m) if m.is_dir() => fs::remove_dir_all(p).map_err(|e| PropelError::io("remove", p, e)),
+        Ok(_) => fs::remove_file(p).map_err(|e| PropelError::io("remove", p, e)),
         Err(_) => Ok(()),
     }
 }
@@ -173,17 +202,42 @@ fn map_path(m: &TarMapping, raw: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+/// Applies `rel` if it is an OCI whiteout (`.wh.NAME` deletes NAME, `.wh..wh..opq` empties its
+/// directory); `false` for an ordinary entry.
+fn apply_whiteout(root: &Path, rel: &Path) -> crate::Result<bool> {
+    let Some(target) = rel
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|n| n.strip_prefix(".wh."))
+    else {
+        return Ok(false);
+    };
+    // The whiteout's own path, unresolved in its last component: its parent is the directory.
+    let wh = resolve_in_root(root, rel)?;
+    let dir = wh.parent().unwrap_or(root);
+    if target == ".wh..opq" {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for e in rd.flatten() {
+                remove_any(&e.path())?;
+            }
+        }
+    } else {
+        remove_any(&dir.join(target))?;
+    }
+    Ok(true)
+}
+
 /// Extracts a tar stream into the guest tree at `root`. Returns the number of entries applied.
 pub fn apply_tar(root: &Path, reader: impl Read, m: &TarMapping) -> crate::Result<u64> {
     let mut ar = tar::Archive::new(reader);
     ar.set_preserve_ownerships(m.preserve_owner);
     let mut n = 0;
-    let entries = ar.entries().map_err(|e| io_err("read tar", root, e))?;
+    let entries = ar.entries().map_err(|e| PropelError::io("read tar", root, e))?;
     for entry in entries {
-        let mut entry = entry.map_err(|e| io_err("read tar entry in", root, e))?;
+        let mut entry = entry.map_err(|e| PropelError::io("read tar entry in", root, e))?;
         let raw = entry
             .path()
-            .map_err(|e| io_err("tar path in", root, e))?
+            .map_err(|e| PropelError::io("tar path in", root, e))?
             .into_owned();
         let Some(rel) = map_path(m, &raw) else {
             if components(&raw).is_none() {
@@ -197,26 +251,13 @@ pub fn apply_tar(root: &Path, reader: impl Read, m: &TarMapping) -> crate::Resul
         if rel.as_os_str().is_empty() {
             continue; // the archive's own top directory, when nothing prefixes it
         }
-        let name = rel.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if m.whiteouts && name.starts_with(".wh.") {
-            // The whiteout's own path, unresolved in its last component: its parent is the dir.
-            let wh = resolve_in_root(root, &rel)?;
-            let dir = wh.parent().unwrap_or(root).to_path_buf();
-            if name == ".wh..wh..opq" {
-                if let Ok(rd) = fs::read_dir(&dir) {
-                    for e in rd.flatten() {
-                        remove_any(&e.path())?;
-                    }
-                }
-            } else {
-                remove_any(&dir.join(&name[4..]))?;
-            }
+        if m.whiteouts && apply_whiteout(root, &rel)? {
             n += 1;
             continue;
         }
         let dst = resolve_in_root(root, &rel)?;
         if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent).map_err(|e| io_err("mkdir", parent, e))?;
+            fs::create_dir_all(parent).map_err(|e| PropelError::io("mkdir", parent, e))?;
         }
         let kind = entry.header().entry_type();
         match fs::symlink_metadata(&dst) {
@@ -227,7 +268,7 @@ pub fn apply_tar(root: &Path, reader: impl Read, m: &TarMapping) -> crate::Resul
         if kind.is_hard_link() {
             let target = entry
                 .link_name()
-                .map_err(|e| io_err("tar link in", root, e))?
+                .map_err(|e| PropelError::io("tar link in", root, e))?
                 .ok_or_else(|| PropelError::Internal(format!("hard link {} has no target", raw.display())))?
                 .into_owned();
             let target_rel = map_path(m, &target).ok_or_else(|| {
@@ -237,28 +278,23 @@ pub fn apply_tar(root: &Path, reader: impl Read, m: &TarMapping) -> crate::Resul
                 ))
             })?;
             let src = resolve_in_root(root, &target_rel)?;
-            fs::hard_link(&src, &dst).map_err(|e| io_err("link", &dst, e))?;
+            fs::hard_link(&src, &dst).map_err(|e| PropelError::io("link", &dst, e))?;
         } else {
             entry.set_preserve_permissions(true);
             entry.set_preserve_mtime(true);
             entry.set_unpack_xattrs(false);
-            entry.unpack(&dst).map_err(|e| io_err("unpack", &dst, e))?;
+            entry
+                .unpack(&dst)
+                .map_err(|e| PropelError::io("unpack", &dst, e))?;
         }
         n += 1;
     }
     Ok(n)
 }
 
-#[cfg(unix)]
-fn chmod(p: &Path, mode: u32) -> crate::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(p, fs::Permissions::from_mode(mode)).map_err(|e| io_err("chmod", p, e))
-}
-
-#[cfg(unix)]
 fn chown_root(p: &Path, enabled: bool) -> crate::Result<()> {
     if enabled {
-        std::os::unix::fs::lchown(p, Some(0), Some(0)).map_err(|e| io_err("chown", p, e))?;
+        std::os::unix::fs::lchown(p, Some(0), Some(0)).map_err(|e| PropelError::io("chown", p, e))?;
     }
     Ok(())
 }
@@ -270,8 +306,8 @@ fn put_file(root: &Path, rel: &str, bytes: &[u8], mode: u32, as_root: bool) -> c
         mkdirs(root, parent, as_root)?;
     }
     remove_any(&dst)?;
-    fs::write(&dst, bytes).map_err(|e| io_err("write", &dst, e))?;
-    chmod(&dst, mode)?;
+    fs::write(&dst, bytes).map_err(|e| PropelError::io("write", &dst, e))?;
+    fsx::chmod(&dst, mode)?;
     chown_root(&dst, as_root)
 }
 
@@ -282,28 +318,39 @@ fn mkdirs(root: &Path, dir: &Path, as_root: bool) -> crate::Result<()> {
     if let Some(p) = dir.parent().filter(|p| p.starts_with(root)) {
         mkdirs(root, p, as_root)?;
     }
-    fs::create_dir(dir).map_err(|e| io_err("mkdir", dir, e))?;
-    chmod(dir, 0o755)?;
+    fs::create_dir(dir).map_err(|e| PropelError::io("mkdir", dir, e))?;
+    fsx::chmod(dir, 0o755)?;
     chown_root(dir, as_root)
 }
 
 /// Step 3: Propel's payload over the extracted base + JDK.
 pub fn overlay_payload(root: &Path, payload: &GuestPayload, as_root: bool) -> crate::Result<()> {
-    put_file(root, GUEST_INIT_PATH, &payload.guest_init, 0o755, as_root)?;
-    put_file(root, AGENT_PATH, &payload.agent_jar, 0o644, as_root)?;
+    put_file(
+        root,
+        GUEST_INIT_PATH,
+        &payload.guest_init,
+        GUEST_INIT_MODE,
+        as_root,
+    )?;
+    put_file(root, AGENT_PATH, &payload.agent_jar, AGENT_MODE, as_root)?;
     for f in ROOTFS_FILES {
         put_file(root, f.path, f.bytes, f.mode, as_root)?;
     }
     let resolv = resolve_in_root(root, Path::new("etc/resolv.conf"))?;
     remove_any(&resolv)?;
-    std::os::unix::fs::symlink(RESOLV_TARGET, &resolv).map_err(|e| io_err("symlink", &resolv, e))?;
+    std::os::unix::fs::symlink(RESOLV_TARGET, &resolv).map_err(|e| PropelError::io("symlink", &resolv, e))?;
     chown_root(&resolv, as_root)?;
     for (dir, mode) in MOUNT_POINTS {
         let d = resolve_in_root(root, Path::new(dir))?;
+        // The guest mounts over these, so each must be a real directory: anything else there
+        // (a layer's symlink, which chmod would follow out of the root) is replaced.
+        if !fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir()) {
+            remove_any(&d)?;
+        }
         mkdirs(root, &d, as_root)?;
-        chmod(&d, *mode)?;
+        fsx::chmod(&d, *mode)?;
     }
-    for debris in [".dockerenv", ".dockerinit"] {
+    for debris in DEBRIS {
         remove_any(&root.join(debris))?;
     }
     Ok(())
@@ -315,9 +362,9 @@ pub fn tree_bytes(dir: &Path) -> crate::Result<u64> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         total += 4096;
-        for e in fs::read_dir(&d).map_err(|e| io_err("read", &d, e))? {
-            let e = e.map_err(|e| io_err("read", &d, e))?;
-            let m = fs::symlink_metadata(e.path()).map_err(|er| io_err("stat", &e.path(), er))?;
+        for e in fs::read_dir(&d).map_err(|e| PropelError::io("read", &d, e))? {
+            let e = e.map_err(|e| PropelError::io("read", &d, e))?;
+            let m = fs::symlink_metadata(e.path()).map_err(|er| PropelError::io("stat", &e.path(), er))?;
             if m.is_dir() {
                 stack.push(e.path());
             } else {
@@ -354,24 +401,18 @@ pub fn uuid_for(assets_hash: &Digest) -> String {
 /// The `mke2fs` invocation for step 4.
 pub fn mke2fs_args(dir: &Path, img: &Path, assets_hash: &Digest, size_mib: u64) -> Vec<String> {
     let uuid = uuid_for(assets_hash);
-    vec![
-        "-q".into(),
-        "-F".into(),
-        "-t".into(),
-        "ext4".into(),
-        "-L".into(),
-        "propel-root".into(),
+    let mut args: Vec<String> = MKE2FS_FLAGS.iter().map(|s| (*s).to_owned()).collect();
+    args.extend([
         "-U".into(),
         uuid.clone(),
-        "-m".into(),
-        "0".into(),
         "-E".into(),
-        format!("root_owner=0:0,hash_seed={uuid}"),
+        format!("{MKE2FS_EXTENDED},hash_seed={uuid}"),
         "-d".into(),
         dir.display().to_string(),
         img.display().to_string(),
         format!("{size_mib}M"),
-    ]
+    ]);
+    args
 }
 
 /// `mke2fs` from `PATH`, or the sbin directories `sudo` may leave out.
@@ -393,7 +434,7 @@ pub fn mke2fs(dir: &Path, img: &Path, assets_hash: &Digest) -> crate::Result<u64
     let out = Command::new(&bin)
         .args(mke2fs_args(dir, img, assets_hash, size))
         .output()
-        .map_err(|e| io_err("run", &bin, e))?;
+        .map_err(|e| PropelError::io("run", &bin, e))?;
     if !out.status.success() {
         return Err(PropelError::Internal(format!(
             "mke2fs failed ({}): {}",

@@ -3,6 +3,7 @@
 //! derive the exit code from an error body it received over the wire.
 
 use propel_proto::api::IneligibleReason;
+use propel_proto::error::DEFAULT_RETRY_AFTER_S;
 use propel_proto::{ErrorBody, ErrorCode, ErrorObject};
 use serde_json::{Value, json};
 
@@ -147,7 +148,7 @@ impl PropelError {
     pub fn retry_after_s(&self) -> Option<u32> {
         match self {
             PropelError::CapacityExhausted { retry_after_s, .. } => Some(*retry_after_s),
-            e if e.code().sends_retry_after() => Some(1),
+            e if e.code().sends_retry_after() => Some(DEFAULT_RETRY_AFTER_S),
             _ => None,
         }
     }
@@ -216,6 +217,28 @@ impl PropelError {
 
     pub fn internal(e: impl std::fmt::Display) -> Self {
         PropelError::Internal(e.to_string())
+    }
+
+    /// An I/O failure on `path` (`"<what> <path>: <error>"`), an internal error.
+    pub fn io(what: &str, path: &std::path::Path, e: std::io::Error) -> Self {
+        PropelError::Internal(format!("{what} {}: {e}", path.display()))
+    }
+
+    /// A single recipe (or lock) problem; `origin` is the file it came from.
+    pub fn recipe_invalid(origin: Option<&str>, problem: impl Into<String>) -> Self {
+        PropelError::RecipeInvalid {
+            path: origin.map(str::to_owned),
+            problems: vec![problem.into()],
+        }
+    }
+
+    /// `env_unsupported` for a binary built without the real guest init (spec §1: it can't build
+    /// a bootable rootfs).
+    pub fn dev_build() -> Self {
+        PropelError::EnvUnsupported {
+            message: "dev build without guest init".into(),
+            remedy: Some("use `cargo xtask dist`".into()),
+        }
     }
 }
 

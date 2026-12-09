@@ -17,22 +17,45 @@ const ENVS: [EnvClass; 6] = [
 enum Pool {
     Unavailable,
     Unmeasured,
+    TrialFailed,
     Short,
     Enough,
 }
 
-fn input(env: EnvClass, tlb: bool, pool: Pool, uffd_ok: bool) -> BackingInput {
+const POOLS: [Pool; 5] = [
+    Pool::Unavailable,
+    Pool::Unmeasured,
+    Pool::TrialFailed,
+    Pool::Short,
+    Pool::Enough,
+];
+
+fn input(env: EnvClass, tlb: bool, pool: Pool, uffd: bool) -> BackingInput {
+    input_with(
+        env,
+        tlb,
+        pool,
+        if uffd {
+            UffdUse::Usable
+        } else {
+            UffdUse::Unavailable
+        },
+    )
+}
+
+fn input_with(env: EnvClass, tlb: bool, pool: Pool, uffd: UffdUse) -> BackingInput {
     BackingInput {
         env,
         hyperv_remote_tlb_flush: tlb,
         hugetlb_available: pool != Pool::Unavailable,
-        pool_pages: match pool {
-            Pool::Short => Some(100),
-            Pool::Enough => Some(5248),
-            _ => None,
+        pool: match pool {
+            Pool::Short => PoolMeasure::Free(100),
+            Pool::Enough => PoolMeasure::Free(5248),
+            Pool::TrialFailed => PoolMeasure::Failed("EINVAL".into()),
+            _ => PoolMeasure::Unmeasured,
         },
         need_pages: min_pool_pages(),
-        uffd_ok,
+        uffd,
     }
 }
 
@@ -48,7 +71,6 @@ fn pool_arithmetic() {
 /// spec §6.2 stated independently of `decide`'s control flow.
 #[test]
 fn exhaustive_decision_table() {
-    let pools = [Pool::Unavailable, Pool::Unmeasured, Pool::Short, Pool::Enough];
     let reqs = [
         BackingRequest::Auto,
         BackingRequest::Hugetlb,
@@ -58,7 +80,7 @@ fn exhaustive_decision_table() {
     let mut rows = 0;
     for env in ENVS {
         for tlb in [false, true] {
-            for pool in pools {
+            for pool in POOLS {
                 for uffd in [false, true] {
                     for req in reqs {
                         rows += 1;
@@ -77,7 +99,9 @@ fn exhaustive_decision_table() {
                                 }
                             }
                             BackingRequest::Hugetlb => match pool {
-                                Pool::Unavailable => assert_eq!(got.unwrap_err().exit_code(), 8, "{ctx}"),
+                                Pool::Unavailable | Pool::TrialFailed => {
+                                    assert_eq!(got.unwrap_err().exit_code(), 8, "{ctx}")
+                                }
                                 Pool::Short => assert_eq!(got.unwrap_err().exit_code(), 7, "{ctx}"),
                                 _ => assert_eq!(got.unwrap().mode, MemoryBacking::Hugetlb2m, "{ctx}"),
                             },
@@ -89,7 +113,7 @@ fn exhaustive_decision_table() {
                                 }
                             }
                             BackingRequest::File4k => {
-                                if env == HypervNested || env == AppleVzNested || tlb {
+                                if !matches!(env, BareMetal | KvmNested) || tlb {
                                     let e = got.unwrap_err();
                                     assert_eq!(e.exit_code(), 8, "{ctx}");
                                     assert!(e.to_string().contains("file-4k is refused"), "{ctx}");
@@ -105,13 +129,13 @@ fn exhaustive_decision_table() {
             }
         }
     }
-    assert_eq!(rows, 6 * 2 * 4 * 2 * 4);
+    assert_eq!(rows, 6 * 2 * 5 * 2 * 4);
 }
 
 #[test]
 fn auto_never_picks_file_4k() {
     for env in ENVS {
-        for pool in [Pool::Unavailable, Pool::Short] {
+        for pool in POOLS {
             if let Ok(d) = decide(BackingRequest::Auto, &input(env, false, pool, true)) {
                 assert_ne!(d.mode, MemoryBacking::File4k);
             }
@@ -154,7 +178,7 @@ fn spec_rows_with_their_messages() {
     // The enlightenment bit alone refuses it, whatever the env says.
     let e = decide(
         BackingRequest::File4k,
-        &input(OtherNested, true, Pool::Enough, true),
+        &input(KvmNested, true, Pool::Enough, true),
     )
     .unwrap_err();
     assert!(
@@ -174,7 +198,10 @@ fn spec_rows_with_their_messages() {
         &input(HypervNested, true, Pool::Enough, true),
     )
     .unwrap();
-    assert_eq!(d.reason, "hugetlbfs available; the pool grew to 5248 pages");
+    assert_eq!(
+        d.reason,
+        "hugetlbfs available; 5248 2 MiB pages free after growing the pool"
+    );
     let d = decide(
         BackingRequest::Auto,
         &input(HypervNested, true, Pool::Unmeasured, false),
@@ -184,7 +211,8 @@ fn spec_rows_with_their_messages() {
     let d = decide(BackingRequest::Auto, &input(KvmNested, false, Pool::Short, true)).unwrap();
     assert_eq!(d.mode, MemoryBacking::Uffd4k);
     assert!(
-        d.reason.contains("grew to only 100 of the 2112 pages"),
+        d.reason
+            .contains("only 100 2 MiB pages could be freed of the 2112"),
         "{}",
         d.reason
     );
@@ -248,9 +276,9 @@ fn inputs_come_from_the_probe() {
             env: HypervNested,
             hyperv_remote_tlb_flush: true,
             hugetlb_available: true,
-            pool_pages: Some(2112),
+            pool: PoolMeasure::Free(2112),
             need_pages: 2112,
-            uffd_ok: true,
+            uffd: UffdUse::Usable,
         }
     );
     let mut f = aws_intel();
@@ -260,14 +288,64 @@ fn inputs_come_from_the_probe() {
         message: "EPERM".into(),
     };
     let i = BackingInput::from_facts(&f, &classify(&f));
-    assert!(!i.hyperv_remote_tlb_flush && !i.hugetlb_available && !i.uffd_ok);
-    assert_eq!(i.pool_pages, None);
+    assert!(!i.hyperv_remote_tlb_flush && !i.hugetlb_available);
+    assert_eq!(i.uffd, UffdUse::Unavailable, "denied to root: nobody can use it");
+    assert_eq!(i.pool, PoolMeasure::Unmeasured);
     assert_eq!(i.env, KvmNested);
+    f.is_root = false;
+    let i = BackingInput::from_facts(&f, &classify(&f));
+    assert_eq!(
+        i.uffd,
+        UffdUse::RootOnly,
+        "denied to a user: the root daemon may still use it"
+    );
+    f.hugetlb.trial_error = Some("EINVAL".into());
+    let i = BackingInput::from_facts(&f, &classify(&f));
+    assert_eq!(i.pool, PoolMeasure::Failed("EINVAL".into()));
     let lima = arm(Some("apple"), None, None);
     assert_eq!(
         BackingInput::from_facts(&lima, &classify(&lima)).env,
         AppleVzNested
     );
+}
+
+/// A failed trial never passes for an unmeasured pool, and a root-only userfaultfd still serves.
+#[test]
+fn failed_trials_and_root_only_uffd() {
+    let i = input_with(KvmNested, false, Pool::TrialFailed, UffdUse::RootOnly);
+    let d = decide(BackingRequest::Auto, &i).unwrap();
+    assert_eq!(d.mode, MemoryBacking::Uffd4k);
+    assert_eq!(
+        d.reason,
+        "the 2 MiB pool couldn't be trial-grown (EINVAL); falling back to userfaultfd with 4 KiB \
+         pages (root-only here; the daemon runs as root)"
+    );
+    let d = decide(BackingRequest::Uffd, &i).unwrap();
+    assert!(
+        d.reason.ends_with("(root-only here; the daemon runs as root)"),
+        "{}",
+        d.reason
+    );
+    let e = decide(BackingRequest::Hugetlb, &i).unwrap_err();
+    assert!(e.to_string().contains("couldn't be trial-grown"), "{e}");
+    assert!(hugetlb_required(AppleVzNested));
+    assert!(ENVS.iter().filter(|e| hugetlb_required(**e)).count() == 1);
+}
+
+/// file-4k is allowed only where it was measured safe; other nesting is refused with its own reason.
+#[test]
+fn file_4k_outside_the_measured_hosts_is_refused() {
+    for env in [OtherNested, ArmNested] {
+        let e = decide(BackingRequest::File4k, &input(env, false, Pool::Enough, true)).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "environment unsupported: --memory-backing file-4k is refused on {env}: 4 KiB \
+                 copy-on-write memory is measured safe only on bare-metal and kvm-nested hosts; \
+                 use --memory-backing auto"
+            )
+        );
+    }
 }
 
 #[test]

@@ -1,5 +1,6 @@
-# Settles T1: what do GitHub-hosted runners give a *private* repo? vCPUs, RAM, /dev/kvm,
-# hypervisor, nesting, hugepages. Three x64 copies sample the Azure/AWS hardware mix.
+# Records what GitHub-hosted runners give this (public) repo: vCPUs, RAM, /dev/kvm, hypervisor,
+# nesting, and the largest 2 MiB hugepage pool a trial grow reaches. Three x64 copies sample the
+# Azure/AWS hardware mix.
 name: runner-probe
 
 on:
@@ -76,11 +77,17 @@ jobs:
                          grep -w hugetlbfs /proc/filesystems || echo "hugetlbfs: absent"
                          echo "thp=$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null)"
           sec hugepage-trial
-          for want in 2048 5248; do
-            echo $want | sudo tee /proc/sys/vm/nr_hugepages >/dev/null
-            echo "requested=$want got=$(awk '/HugePages_Total/{print $2}' /proc/meminfo)"
-          done
-          echo 0 | sudo tee /proc/sys/vm/nr_hugepages >/dev/null
+          d2m=/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+          hp_max=0
+          if [ -w "$d2m" ] || sudo test -w "$d2m"; then
+            base=$(cat $d2m)
+            for want in 2048 5248 6144; do
+              echo $want | sudo tee $d2m >/dev/null
+              got=$(cat $d2m); echo "requested=$want got=$got"
+              [ "$got" -gt "$hp_max" ] && hp_max=$got
+            done
+            echo "$base" | sudo tee $d2m >/dev/null
+          fi
           sec userfaultfd; ls -l /dev/userfaultfd 2>&1; echo "vm.unprivileged_userfaultfd=$(cat /proc/sys/vm/unprivileged_userfaultfd 2>/dev/null)"
           sec cgroup;    stat -fc %T /sys/fs/cgroup
           sec disk;      df -h / /mnt 2>/dev/null
@@ -88,6 +95,6 @@ jobs:
           kvm=$([ -e /dev/kvm ] && echo present || echo absent)
           mem=$(awk '/MemTotal/{printf "%.1f", $2/1048576}' /proc/meminfo)
           hp=$([ -d /sys/kernel/mm/hugepages/hugepages-2048kB ] && echo yes || echo no)
-          summary="T1 ${{ matrix.runner }}#${{ matrix.copy }}: vcpus=$(nproc) mem_gib=$mem kvm=$kvm virt=$(systemd-detect-virt --vm 2>/dev/null) vendor=$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) cpu=\"$(lscpu | awk -F: '/Model name/{gsub(/^ +/,"",$2); print $2; exit}')\" kernel=$(uname -r) hugepages_2m=$hp"
+          summary="T1 ${{ matrix.runner }}#${{ matrix.copy }}: vcpus=$(nproc) mem_gib=$mem kvm=$kvm virt=$(systemd-detect-virt --vm 2>/dev/null) vendor=$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) cpu=\"$(lscpu | awk -F: '/Model name/{gsub(/^ +/,"",$2); print $2; exit}')\" kernel=$(uname -r) hugepages_2m=$hp hugepages_2m_max=$hp_max"
           sec summary; echo "$summary"
           echo "$summary" >> "$GITHUB_STEP_SUMMARY"

@@ -2,14 +2,18 @@
 //! cached by sha256), installs Firecracker and the kernel, and builds the rootfs on this host
 //! (spec §2.4).
 
-use super::download::{Http, Transport, fetch_verified, sha256_file};
+use super::download::{
+    Expected, Http, Transport, VerifyError, download_failed, fetch_verified, verified_or_removed,
+    write_verified,
+};
 use super::installed::InstalledFile;
 use super::rootfs::{self, TarMapping};
-use super::{AssetPlan, AssetProvider, AssetStore, DownloadStats, Progress, RuntimeAssets, oci};
-use crate::PropelError;
-use crate::digest::Sha256Hex;
+use super::{
+    AssetPlan, AssetProvider, AssetStore, DownloadStats, Layer, Progress, ProviderKind, RuntimeAssets, oci,
+};
+use crate::{PropelError, fsx};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -30,19 +34,10 @@ impl LocalBuildProvider {
     pub fn new(transport: Arc<dyn Transport>) -> Self {
         LocalBuildProvider {
             http: Http::new(transport),
-            preserve_owner: is_root(),
+            preserve_owner: crate::is_root(),
             pack: rootfs::mke2fs,
         }
     }
-}
-
-fn is_root() -> bool {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() == 0 }
-}
-
-fn io_err(what: &str, p: &Path, e: std::io::Error) -> PropelError {
-    PropelError::Internal(format!("{what} {}: {e}", p.display()))
 }
 
 /// Removes a scratch directory when dropped (success or failure), and its parent `.build/` once
@@ -57,8 +52,12 @@ impl Drop for Scratch {
     }
 }
 
-/// An exclusive `flock` on `runtime/.lock`, so two concurrent `setup`s don't interleave.
-struct InstallLock(#[allow(dead_code)] fs::File);
+/// An exclusive `flock` on `runtime/.lock`, held while it lives, so two concurrent `setup`s
+/// don't interleave.
+struct InstallLock {
+    _file: fs::File,
+}
+
 impl InstallLock {
     fn take(store: &AssetStore) -> crate::Result<InstallLock> {
         use std::os::fd::AsRawFd;
@@ -68,12 +67,12 @@ impl InstallLock {
             .truncate(false)
             .write(true)
             .open(&p)
-            .map_err(|e| io_err("open", &p, e))?;
+            .map_err(|e| PropelError::io("open", &p, e))?;
         // SAFETY: a valid fd we own; flock blocks until the other installer finishes.
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(io_err("lock", &p, std::io::Error::last_os_error()));
+            return Err(PropelError::io("lock", &p, std::io::Error::last_os_error()));
         }
-        Ok(InstallLock(f))
+        Ok(InstallLock { _file: f })
     }
 }
 
@@ -85,107 +84,182 @@ fn op_id() -> String {
     format!("{}-{nanos}", std::process::id())
 }
 
-#[cfg(unix)]
-fn chmod(p: &Path, mode: u32) -> crate::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(p, fs::Permissions::from_mode(mode)).map_err(|e| io_err("chmod", p, e))
+/// The prefix of an image being packed in `rootfs/`; one left behind is a crashed run's.
+const PACKING_PREFIX: &str = ".tmp-";
+
+/// Removes what crashed runs leave behind. Only called under the install lock, so nothing else
+/// is writing there.
+fn sweep_leftovers(store: &AssetStore) {
+    let _ = fs::remove_dir_all(store.build_dir());
+    let Ok(rd) = fs::read_dir(store.runtime.join("rootfs")) else {
+        return;
+    };
+    for e in rd.flatten() {
+        if e.file_name().to_string_lossy().starts_with(PACKING_PREFIX) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
 }
 
 fn gunzip(p: &Path) -> crate::Result<impl Read> {
-    let f = fs::File::open(p).map_err(|e| io_err("open", p, e))?;
+    let f = fs::File::open(p).map_err(|e| PropelError::io("open", p, e))?;
     Ok(flate2::read::MultiGzDecoder::new(
         std::io::BufReader::with_capacity(1 << 20, f),
     ))
 }
 
+/// Where an input comes from.
+#[derive(Debug, Clone)]
+enum Source<'a> {
+    Url(&'a str),
+    Layer(&'a Layer),
+}
+
+/// One pinned input this run needs in `runtime/dl/`.
+#[derive(Debug, Clone)]
+struct Input<'a> {
+    what: String,
+    source: Source<'a>,
+    want: Expected,
+}
+
 impl LocalBuildProvider {
-    /// A verified download cache entry for `sha256`, fetching it on a miss.
-    fn input(
-        &self,
-        store: &AssetStore,
-        what: &str,
-        url: &str,
-        sha256: &Sha256Hex,
-        stats: &mut DownloadStats,
-        p: &dyn Progress,
-    ) -> crate::Result<PathBuf> {
-        let dst = store.dl(sha256);
-        if dst.is_file() {
-            if sha256_file(&dst).is_ok_and(|h| h == *sha256) {
-                stats.cached += 1;
-                return Ok(dst);
-            }
-            fs::remove_file(&dst).map_err(|e| io_err("remove", &dst, e))?;
+    /// A verified `runtime/dl/` entry for `i`, downloaded on a miss. `Ok(None)` = cache hit.
+    fn fetch(&self, store: &AssetStore, plan: &AssetPlan, i: &Input) -> crate::Result<Option<u64>> {
+        let dst = store.dl(&i.want.sha256);
+        if verified_or_removed(&dst, &i.want.sha256)? {
+            return Ok(None);
         }
-        p.step(&format!("Downloading {what}"));
-        let n = fetch_verified(&self.http, url, &[], sha256, &dst)?;
-        stats.downloads += 1;
-        stats.bytes += n;
-        Ok(dst)
+        match i.source {
+            Source::Url(url) => fetch_verified(&self.http, url, &[], &i.want, &dst),
+            Source::Layer(l) => oci::fetch_blob(&self.http, &plan.sources, l, &dst),
+        }
+        .map(Some)
     }
 
-    fn layer(
+    /// Fetches every input in parallel; returns their `runtime/dl/` paths, in order.
+    fn fetch_all(
         &self,
         store: &AssetStore,
         plan: &AssetPlan,
-        l: &super::Layer,
+        inputs: &[Input],
         stats: &mut DownloadStats,
         p: &dyn Progress,
-    ) -> crate::Result<PathBuf> {
-        let sha = Sha256Hex(l.digest.0);
-        let dst = store.dl(&sha);
-        if dst.is_file() {
-            if sha256_file(&dst).is_ok_and(|h| h == sha) {
-                stats.cached += 1;
-                return Ok(dst);
-            }
-            fs::remove_file(&dst).map_err(|e| io_err("remove", &dst, e))?;
+    ) -> crate::Result<Vec<PathBuf>> {
+        for i in inputs {
+            p.step(&format!("Fetching {}", i.what));
         }
+        let results: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = inputs
+                .iter()
+                .map(|i| s.spawn(move || self.fetch(store, plan, i)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(PropelError::internal("a download thread panicked")))
+                })
+                .collect()
+        });
+        for r in results {
+            match r? {
+                Some(n) => {
+                    stats.downloads += 1;
+                    stats.bytes += n;
+                }
+                None => stats.cached += 1,
+            }
+        }
+        Ok(inputs.iter().map(|i| store.dl(&i.want.sha256)).collect())
+    }
+
+    /// Steps 2–5: extracts the layers and the JDK, overlays the payload, `mke2fs -d`, publishes
+    /// `rootfs/sha256-<hex>.ext4` read-only.
+    fn build_rootfs(
+        &self,
+        store: &AssetStore,
+        plan: &AssetPlan,
+        layers: &[PathBuf],
+        jdk_tgz: &Path,
+        p: &dyn Progress,
+    ) -> crate::Result<PathBuf> {
+        let hash = plan.assets_hash();
+        let img = store.rootfs(&hash);
+        let op = op_id();
+        let scratch = Scratch(store.build_dir().join(&op));
+        let root = scratch.0.join("root");
+        fs::create_dir_all(&root).map_err(|e| PropelError::io("mkdir", &root, e))?;
+        fsx::chmod(&root, 0o755)?;
         p.step(&format!(
-            "Downloading {} layer {}",
-            plan.base_image,
-            &l.digest.to_string()[..19]
+            "Building the guest root filesystem ({})",
+            plan.base_image
         ));
-        let n = oci::fetch_blob(&self.http, &plan.sources, &l.digest, &dst)?;
-        stats.downloads += 1;
-        stats.bytes += n;
-        Ok(dst)
+        for l in layers {
+            rootfs::apply_tar(
+                &root,
+                gunzip(l)?,
+                &TarMapping {
+                    strip: None,
+                    prefix: None,
+                    whiteouts: true,
+                    preserve_owner: self.preserve_owner,
+                },
+            )?;
+        }
+        rootfs::apply_tar(
+            &root,
+            gunzip(jdk_tgz)?,
+            &TarMapping {
+                strip: Some(&plan.jdk.strip),
+                prefix: Some(rootfs::JDK_DIR),
+                whiteouts: false,
+                preserve_owner: false,
+            },
+        )?;
+        if !root.join(rootfs::JDK_DIR).join("bin/java").is_file() {
+            return Err(PropelError::Internal(format!(
+                "the JDK tarball has no {}/bin/java",
+                plan.jdk.strip
+            )));
+        }
+        rootfs::overlay_payload(&root, &plan.payload, self.preserve_owner)?;
+        let dir = fsx::parent_dir(&img);
+        fs::create_dir_all(dir).map_err(|e| PropelError::io("mkdir", dir, e))?;
+        let tmp = dir.join(format!("{PACKING_PREFIX}{op}.ext4"));
+        let result = (self.pack)(&root, &tmp, &hash).and_then(|_| {
+            fsx::chmod(&tmp, 0o444)?;
+            fs::rename(&tmp, &img).map_err(|e| PropelError::io("rename", &img, e))
+        });
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result.map(|()| img)
     }
 }
 
-/// Copies one member out of a `.tgz` into `dst` (via `.partial`), requiring its sha256.
+/// Extracts one member of a verified `.tgz` into `dst`, streamed through [`write_verified`]: it
+/// must hash to `want` (`download_failed` naming `source` if not).
 pub fn extract_member(
     tgz: &Path,
+    source: &str,
     member: &str,
     dst: &Path,
-    sha256: &Sha256Hex,
-    mode: u32,
+    want: &Expected,
 ) -> crate::Result<()> {
     let mut ar = tar::Archive::new(gunzip(tgz)?);
-    let entries = ar.entries().map_err(|e| io_err("read", tgz, e))?;
+    let entries = ar.entries().map_err(|e| PropelError::io("read", tgz, e))?;
     for e in entries {
-        let mut e = e.map_err(|er| io_err("read", tgz, er))?;
+        let e = e.map_err(|er| PropelError::io("read", tgz, er))?;
         if e.path().ok().as_deref() != Some(Path::new(member)) {
             continue;
         }
-        let parent = dst.parent().unwrap_or(Path::new("."));
-        fs::create_dir_all(parent).map_err(|er| io_err("mkdir", parent, er))?;
-        let partial = dst.with_extension("partial");
-        let mut out = fs::File::create(&partial).map_err(|er| io_err("create", &partial, er))?;
-        let mut buf = Vec::new();
-        e.read_to_end(&mut buf).map_err(|er| io_err("read", tgz, er))?;
-        out.write_all(&buf).map_err(|er| io_err("write", &partial, er))?;
-        drop(out);
-        let got = Sha256Hex::of(&buf);
-        if got != *sha256 {
-            let _ = fs::remove_file(&partial);
-            return Err(PropelError::Internal(format!(
-                "{member} in {} has sha256 {got}, the lock pins {sha256}",
-                tgz.display()
-            )));
-        }
-        chmod(&partial, mode)?;
-        return fs::rename(&partial, dst).map_err(|er| io_err("rename", dst, er));
+        return match write_verified(e, dst, want) {
+            Ok(_) => Ok(()),
+            Err(VerifyError::Read(er)) => Err(PropelError::io("read", tgz, er)),
+            Err(VerifyError::Mismatch(m)) => Err(download_failed(source, format!("{member}: {m}"))),
+            Err(VerifyError::Local(er)) => Err(er),
+        };
     }
     Err(PropelError::Internal(format!(
         "{} has no member {member}",
@@ -193,88 +267,26 @@ pub fn extract_member(
     )))
 }
 
-/// Installed copy of a verified input: present with the right hash, or copied fresh.
-fn install_copy(src: &Path, dst: &Path, sha256: &Sha256Hex, mode: u32) -> crate::Result<()> {
-    if sha256_file(dst).is_ok_and(|h| h == *sha256) {
-        return chmod(dst, mode);
-    }
-    let parent = dst.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(parent).map_err(|e| io_err("mkdir", parent, e))?;
-    let partial = dst.with_extension("partial");
-    let _ = fs::remove_file(&partial);
-    fs::copy(src, &partial).map_err(|e| io_err("copy", &partial, e))?;
-    chmod(&partial, mode)?;
-    let _ = fs::remove_file(dst);
-    fs::rename(&partial, dst).map_err(|e| io_err("rename", dst, e))
-}
-
-/// Steps 2–5: extracts the layers and the JDK, overlays the payload, `mke2fs -d`, publishes
-/// `rootfs/sha256-<hex>.ext4` read-only.
-pub fn build_rootfs(
-    store: &AssetStore,
-    plan: &AssetPlan,
-    layers: &[PathBuf],
-    jdk_tgz: &Path,
-    preserve_owner: bool,
-    pack: Pack,
-    p: &dyn Progress,
-) -> crate::Result<PathBuf> {
-    let hash = plan.assets_hash();
-    let img = store.rootfs(&hash);
-    let op = op_id();
-    let scratch = Scratch(store.build_dir().join(&op));
-    let root = scratch.0.join("root");
-    fs::create_dir_all(&root).map_err(|e| io_err("mkdir", &root, e))?;
-    chmod(&root, 0o755)?;
-    p.step(&format!(
-        "Building the guest root filesystem ({})",
-        plan.base_image
-    ));
-    for l in layers {
-        rootfs::apply_tar(
-            &root,
-            gunzip(l)?,
-            &TarMapping {
-                strip: None,
-                prefix: None,
-                whiteouts: true,
-                preserve_owner,
-            },
-        )?;
-    }
-    rootfs::apply_tar(
-        &root,
-        gunzip(jdk_tgz)?,
-        &TarMapping {
-            strip: Some(&plan.jdk.strip),
-            prefix: Some(rootfs::JDK_DIR),
-            whiteouts: false,
-            preserve_owner: false,
-        },
-    )?;
-    if !root.join(rootfs::JDK_DIR).join("bin/java").is_file() {
-        return Err(PropelError::Internal(format!(
-            "the JDK tarball has no {}/bin/java",
-            plan.jdk.strip
-        )));
-    }
-    rootfs::overlay_payload(&root, &plan.payload, preserve_owner)?;
-    let dir = img.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir).map_err(|e| io_err("mkdir", dir, e))?;
-    let tmp = dir.join(format!(".tmp-{op}.ext4"));
-    let result = pack(&root, &tmp, &hash).and_then(|_| {
-        chmod(&tmp, 0o444)?;
-        fs::rename(&tmp, &img).map_err(|e| io_err("rename", &img, e))
-    });
+/// Publishes the verified file `src` at `dst` with `mode`: a hard link when both share a
+/// filesystem (the download cache and the runtime do), a copy otherwise.
+fn install_verified(src: &Path, dst: &Path, mode: u32) -> crate::Result<()> {
+    let dir = fsx::parent_dir(dst);
+    fs::create_dir_all(dir).map_err(|e| PropelError::io("mkdir", dir, e))?;
+    let tmp = fsx::temp_sibling(dst);
+    let result = fs::hard_link(src, &tmp)
+        .or_else(|_| fs::copy(src, &tmp).map(|_| ()))
+        .map_err(|e| PropelError::io("install", dst, e))
+        .and_then(|()| fsx::chmod(&tmp, mode))
+        .and_then(|()| fs::rename(&tmp, dst).map_err(|e| PropelError::io("rename", dst, e)));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    result.map(|()| img)
+    result
 }
 
 impl AssetProvider for LocalBuildProvider {
-    fn id(&self) -> &'static str {
-        "local-build"
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::LocalBuild
     }
 
     fn ensure(
@@ -284,73 +296,86 @@ impl AssetProvider for LocalBuildProvider {
         p: &dyn Progress,
     ) -> crate::Result<(RuntimeAssets, DownloadStats)> {
         if plan.payload.guest_init.is_empty() {
-            return Err(PropelError::EnvUnsupported {
-                message: "dev build without guest init".into(),
-                remedy: Some("use `cargo xtask dist`".into()),
-            });
+            return Err(PropelError::dev_build());
         }
-        fs::create_dir_all(&store.runtime).map_err(|e| io_err("mkdir", &store.runtime, e))?;
+        fs::create_dir_all(&store.runtime).map_err(|e| PropelError::io("mkdir", &store.runtime, e))?;
         let _lock = InstallLock::take(store)?;
-        // Crashed earlier runs leave scratch behind; nothing else uses `.build/`.
-        let _ = fs::remove_dir_all(store.build_dir());
-        let mut stats = DownloadStats::default();
-
-        let fc_tgz = self.input(
-            store,
-            &format!("Firecracker {}", plan.firecracker_version),
-            &plan.firecracker.url,
-            &plan.firecracker.sha256,
-            &mut stats,
-            p,
-        )?;
-        let kernel_dl = self.input(
-            store,
-            &format!("guest kernel {}", plan.kernel_version),
-            &plan.kernel.url,
-            &plan.kernel.sha256,
-            &mut stats,
-            p,
-        )?;
-        let jdk_tgz = self.input(
-            store,
-            &format!("Temurin {}", plan.jdk_version),
-            &plan.jdk.url,
-            &plan.jdk.sha256,
-            &mut stats,
-            p,
-        )?;
-        let layers = plan
-            .base
-            .layers
-            .iter()
-            .map(|l| self.layer(store, plan, l, &mut stats, p))
-            .collect::<crate::Result<Vec<_>>>()?;
-
-        let fc = store.firecracker(&plan.firecracker_version, plan.arch);
-        if !sha256_file(&fc).is_ok_and(|h| h == plan.firecracker.binary_sha256) {
-            p.step(&format!("Installing Firecracker {}", plan.firecracker_version));
-            extract_member(
-                &fc_tgz,
-                &plan.firecracker.member,
-                &fc,
-                &plan.firecracker.binary_sha256,
-                0o755,
-            )?;
-        }
-        let kernel = store.kernel(&plan.kernel_version, plan.arch);
-        install_copy(&kernel_dl, &kernel, &plan.kernel.sha256, 0o444)?;
+        sweep_leftovers(store);
 
         let hash = plan.assets_hash();
-        let mut img = store.rootfs(&hash);
-        if !img.is_file() {
-            img = build_rootfs(store, plan, &layers, &jdk_tgz, self.preserve_owner, self.pack, p)?;
+        let fc = store.firecracker(&plan.firecracker_version, plan.arch);
+        let kernel = store.kernel(&plan.kernel_version, plan.arch);
+        let img = store.rootfs(&hash);
+        let fc_bin = Expected {
+            sha256: plan.firecracker.binary_sha256,
+            size: None,
+            mode: 0o755,
+        };
+        let need_fc = !verified_or_removed(&fc, &fc_bin.sha256)?;
+        let need_kernel = !verified_or_removed(&kernel, &plan.kernel.sha256)?;
+        // Published atomically and read-only: present means complete.
+        let need_rootfs = !img.is_file();
+
+        // Only what is missing is fetched: a run that just rebuilds nothing downloads nothing.
+        let mut inputs = Vec::new();
+        if need_fc {
+            inputs.push(Input {
+                what: format!("Firecracker {}", plan.firecracker_version),
+                source: Source::Url(&plan.firecracker.url),
+                want: Expected::sha256(plan.firecracker.sha256),
+            });
+        }
+        if need_kernel {
+            inputs.push(Input {
+                what: format!("guest kernel {}", plan.kernel_version),
+                source: Source::Url(&plan.kernel.url),
+                want: Expected::sha256(plan.kernel.sha256),
+            });
+        }
+        if need_rootfs {
+            inputs.push(Input {
+                what: format!("Temurin {}", plan.jdk_version),
+                source: Source::Url(&plan.jdk.url),
+                want: Expected::sha256(plan.jdk.sha256),
+            });
+            inputs.extend(plan.base.layers.iter().map(|l| Input {
+                what: format!("{} layer {}", plan.base_image, l.digest.short()),
+                source: Source::Layer(l),
+                want: Expected {
+                    size: Some(l.size),
+                    ..Expected::sha256(l.digest.into())
+                },
+            }));
+        }
+        let mut stats = DownloadStats::default();
+        let mut fetched = self.fetch_all(store, plan, &inputs, &mut stats, p)?.into_iter();
+
+        if need_fc {
+            let tgz = fetched.next().expect("fetched in order");
+            p.step(&format!("Installing Firecracker {}", plan.firecracker_version));
+            extract_member(
+                &tgz,
+                &plan.firecracker.url,
+                &plan.firecracker.member,
+                &fc,
+                &fc_bin,
+            )?;
+        }
+        if need_kernel {
+            let dl = fetched.next().expect("fetched in order");
+            install_verified(&dl, &kernel, 0o444)?;
+        }
+        if need_rootfs {
+            let jdk = fetched.next().expect("fetched in order");
+            let layers: Vec<PathBuf> = fetched.collect();
+            self.build_rootfs(store, plan, &layers, &jdk, p)?;
         }
         p.step("Recording installed assets");
         Ok((
             RuntimeAssets {
                 assets_hash: hash,
-                firecracker: InstalledFile::record(&fc)?,
-                kernel: InstalledFile::record(&kernel)?,
+                firecracker: InstalledFile::verified(&fc, fc_bin.sha256)?,
+                kernel: InstalledFile::verified(&kernel, plan.kernel.sha256)?,
                 rootfs: InstalledFile::record(&img)?,
             },
             stats,

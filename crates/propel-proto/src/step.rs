@@ -210,8 +210,8 @@ impl StepResponse {
 mod tests {
     use super::*;
 
-    // Reconstructed byte-for-byte from Gate B results (`guardfix-2592000.json` row 0 and
-    // `clones.json`): the helper's dprintf format is fixed, so the recorded field values determine
+    // Reconstructed byte-for-byte from the Gate B results (the first row of the 30-day guard run and
+    // a clone run): the helper's dprintf format is fixed, so the recorded field values determine
     // the exact wire line. These are the source-of-truth golden replies.
     const REAL_READY_NO_SEED: &str = "READY rc=0 inject=0 inject_err=0 rt_before=1796767992707049058 \
         rt_after=1799362000035227722 mono_before=35251624016 mono_after=35255596974 boottime=35255596974 \
@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn request_matches_gate_b_host_format() {
-        // fcb.py: f"STEP {target_ns} {seed_hex or '-'}\n"
+        // The Gate B host harness formats `STEP {target_ns} {seed_hex or '-'}\n`.
         let r = StepRequest::decode("STEP 1796856595158792953 -\n").unwrap();
         assert_eq!(
             r,

@@ -15,8 +15,8 @@ fn plan(arch: Arch) -> AssetPlan {
 fn the_embedded_lock_pins_the_spec_assets() {
     let l = AssetLock::embedded();
     assert_eq!(
-        (l.schema, l.provider.as_str(), l.rootfs_build),
-        (1, "local-build", 1)
+        (l.schema, l.provider, l.rootfs_build),
+        (1, ProviderKind::LocalBuild, 1)
     );
     assert_eq!(l.firecracker.version, "1.18.0");
     assert_eq!(l.kernel.version, "6.1.155");
@@ -38,7 +38,7 @@ fn the_embedded_lock_pins_the_spec_assets() {
     assert!(l.jdk.x86_64.sha256.to_string().starts_with("760f91b2"));
     assert!(l.jdk.aarch64.sha256.to_string().starts_with("c37879e0"));
     for arch in [Arch::X86_64, Arch::Aarch64] {
-        let a = arch_str(arch);
+        let a = arch.as_str();
         assert!(
             l.firecracker
                 .get(arch)
@@ -83,7 +83,7 @@ fn lock_validation_errors_name_the_problem() {
         ),
         (
             base.replace("provider = \"local-build\"", "provider = \"s3\""),
-            "provider must be",
+            "unknown variant `s3`, expected `local-build` or `github-release`",
         ),
         (
             base.replace("https://s3.amazonaws.com", "http://s3.amazonaws.com"),
@@ -109,7 +109,7 @@ fn lock_validation_errors_name_the_problem() {
                 "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2",
                 "E20E",
             ),
-            "invalid sha256",
+            "expected a sha256 as 64 lowercase hex chars",
         ),
     ];
     for (text, want) in cases {
@@ -189,7 +189,7 @@ fn assets_hash_covers_every_input() {
     let inputs = base.hash_inputs();
     assert_eq!(inputs["schema"], "propel.assets/v1");
     assert_eq!(
-        inputs["guest"]["files"].as_object().unwrap().len(),
+        inputs["rootfs"]["files"].as_object().unwrap().len(),
         rootfs::ROOTFS_FILES.len()
     );
     let text = inputs.to_string();
@@ -221,12 +221,34 @@ fn assets_hash_golden() {
         "guest": {
             "guest_init": crate::digest::Sha256Hex::of(b"init"),
             "guard_agent": crate::digest::Sha256Hex::of(b"jar"),
+        },
+        "rootfs": {
+            "guest_init": { "path": "sbin/propel-guest-init", "mode": 0o755 },
+            "guard_agent": { "path": "opt/propel/propel-guard-agent.jar", "mode": 0o644 },
             "files": {
-                "etc/hosts": crate::digest::Sha256Hex::of(b"127.0.0.1 localhost\n127.0.1.1 propel-guest\n::1 localhost\n"),
-                "etc/hostname": crate::digest::Sha256Hex::of(b"propel-guest\n"),
-                "opt/propel/java.security.override": crate::digest::Sha256Hex::of(
-                    b"networkaddress.cache.ttl=0\nnetworkaddress.cache.negative.ttl=0\n"
-                ),
+                "etc/hosts": {
+                    "sha256": crate::digest::Sha256Hex::of(b"127.0.0.1 localhost\n127.0.1.1 propel-guest\n::1 localhost\n"),
+                    "mode": 0o644
+                },
+                "etc/hostname": { "sha256": crate::digest::Sha256Hex::of(b"propel-guest\n"), "mode": 0o644 },
+                "opt/propel/java.security.override": {
+                    "sha256": crate::digest::Sha256Hex::of(
+                        b"networkaddress.cache.ttl=0\nnetworkaddress.cache.negative.ttl=0\n"
+                    ),
+                    "mode": 0o644
+                },
+            },
+            "jdk_dir": "opt/jdk",
+            "resolv_conf": "/run/resolv.conf",
+            "mount_points": [
+                ["proc", 0o555], ["sys", 0o555], ["dev", 0o755], ["run", 0o755], ["tmp", 0o1777],
+                ["srv/paper", 0o755], ["srv/server", 0o755]
+            ],
+            "debris": [".dockerenv", ".dockerinit"],
+            "mke2fs": {
+                "flags": ["-q", "-F", "-t", "ext4", "-L", "propel-root", "-m", "0"],
+                "extended": "root_owner=0:0",
+                "headroom_mib": 200
             }
         }
     });
@@ -241,8 +263,8 @@ fn store_layout() {
     let h = Digest::of(b"x");
     assert_eq!(s.runtime, Path::new("/var/lib/propel/runtime"));
     assert_eq!(
-        s.dl(&crate::digest::Sha256Hex(h.0)),
-        Path::new("/var/lib/propel/runtime/dl").join(hex::encode(h.0))
+        s.dl(&h.into()),
+        Path::new("/var/lib/propel/runtime/dl").join(h.hex())
     );
     assert_eq!(
         s.firecracker("1.18.0", Arch::X86_64),
@@ -254,7 +276,7 @@ fn store_layout() {
     );
     assert_eq!(
         s.rootfs(&h),
-        Path::new("/var/lib/propel/runtime/rootfs").join(format!("sha256-{}.ext4", hex::encode(h.0)))
+        Path::new("/var/lib/propel/runtime/rootfs").join(format!("sha256-{}.ext4", h.hex()))
     );
     assert_eq!(
         s.installed_lock(),
@@ -266,15 +288,11 @@ fn store_layout() {
 #[test]
 fn providers_and_payload() {
     let t: std::sync::Arc<dyn download::Transport> = std::sync::Arc::new(download::UreqTransport::default());
-    assert_eq!(
-        provider_for("local-build", t.clone()).unwrap().id(),
-        "local-build"
-    );
-    assert_eq!(
-        provider_for("github-release", t.clone()).unwrap().id(),
-        "github-release"
-    );
-    assert_eq!(provider_for("ftp", t).unwrap_err().exit_code(), 2);
+    for k in [ProviderKind::LocalBuild, ProviderKind::GithubRelease] {
+        assert_eq!(provider_for(k, t.clone()).kind(), k);
+        assert_eq!(serde_json::to_value(k).unwrap(), k.as_str());
+        assert_eq!(k.to_string(), k.as_str());
+    }
     match GuestPayload::embedded() {
         Ok(p) => assert!(!p.guest_init.is_empty()),
         Err(e) => assert!(e.to_string().contains("dev build without guest init")),
@@ -304,7 +322,7 @@ fn installed_record_round_trips_and_detects_drift() {
         kernel: file("k"),
         rootfs: file("r"),
     };
-    let rec = InstalledAssets::new(&p, "local-build", &rt);
+    let rec = InstalledAssets::new(&p, ProviderKind::LocalBuild, &rt);
     rec.write(&store).unwrap();
     let back = InstalledAssets::read(&store).unwrap();
     assert_eq!(back, rec);

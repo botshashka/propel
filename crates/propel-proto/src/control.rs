@@ -3,6 +3,7 @@
 //! Requests: `{"id":<u64>,"op":"<name>",…}`. Replies: `{"id":…,"ok":true,"result":{…}}` or
 //! `{"id":…,"ok":false,"error":{"code":"…","message":"…"}}`. Streams emit
 //! `{"id":…,"event":"…",…}` until `{"id":…,"event":"end"}`. One connection serves many requests.
+//! Host request ids start at 1: id 0 is reserved for replies to frames whose id was unrecoverable.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,7 +14,6 @@ pub const PROTOCOL: u32 = 1;
 /// Upper bound on one NDJSON line (newline included). Log lines are chunked below this.
 pub const MAX_LINE_BYTES: usize = 1 << 20;
 
-/// A request frame.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     pub id: u64,
@@ -100,11 +100,23 @@ pub struct ControlError {
     pub message: String,
 }
 
+impl ControlErrorCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ControlErrorCode::BadRequest => "bad_request",
+            ControlErrorCode::Unsupported => "unsupported",
+            ControlErrorCode::ProtocolMismatch => "protocol_mismatch",
+            ControlErrorCode::JavaNotRunning => "java_not_running",
+            ControlErrorCode::ExecDisabled => "exec_disabled",
+            ControlErrorCode::Timeout => "timeout",
+            ControlErrorCode::Internal => "internal",
+        }
+    }
+}
+
 impl fmt::Display for ControlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let code = serde_json::to_value(self.code).ok();
-        let code = code.as_ref().and_then(Value::as_str).unwrap_or("?");
-        write!(f, "{code}: {}", self.message)
+        write!(f, "{}: {}", self.code.as_str(), self.message)
     }
 }
 
@@ -137,10 +149,19 @@ pub enum GuestFrame {
 struct ReplyWire {
     id: u64,
     ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<ControlError>,
+}
+
+/// Keeps a present `"result": null` as `Some(Null)`, so a unit result still satisfies "result iff ok".
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 #[derive(Serialize)]
@@ -168,7 +189,7 @@ impl fmt::Display for DecodeError {
 impl std::error::Error for DecodeError {}
 
 impl DecodeError {
-    /// The reply a guest sends for this decode failure (id 0 when none was recoverable).
+    /// The reply a guest sends for this decode failure (the reserved id 0 when none was recoverable).
     pub fn to_reply(&self) -> Reply {
         Reply::Err {
             id: self.id.unwrap_or(0),
@@ -294,7 +315,7 @@ impl Reply {
     pub fn into_result<T: serde::de::DeserializeOwned>(self) -> Result<T, ControlError> {
         match self {
             Reply::Ok { result, .. } => serde_json::from_value(result).map_err(|e| ControlError {
-                code: ControlErrorCode::BadRequest,
+                code: ControlErrorCode::Internal,
                 message: format!("unexpected result shape: {e}"),
             }),
             Reply::Err { error, .. } => Err(error),
@@ -582,7 +603,30 @@ mod tests {
         let wrong = Reply::ok(3, &json!({"nope": 1}))
             .into_result::<PrepResult>()
             .unwrap_err();
-        assert_eq!(wrong.code, ControlErrorCode::BadRequest);
+        assert_eq!(wrong.code, ControlErrorCode::Internal);
+
+        // A unit result encodes as `"result":null` and must decode back.
+        let unit = Reply::ok(4, &());
+        assert_eq!(unit.encode(), "{\"id\":4,\"ok\":true,\"result\":null}\n");
+        assert_eq!(
+            GuestFrame::decode(&unit.encode()).unwrap(),
+            GuestFrame::Reply(unit)
+        );
+    }
+
+    #[test]
+    fn every_error_code_displays_its_wire_name() {
+        for code in [
+            ControlErrorCode::BadRequest,
+            ControlErrorCode::Unsupported,
+            ControlErrorCode::ProtocolMismatch,
+            ControlErrorCode::JavaNotRunning,
+            ControlErrorCode::ExecDisabled,
+            ControlErrorCode::Timeout,
+            ControlErrorCode::Internal,
+        ] {
+            assert_eq!(serde_json::to_value(code).unwrap(), json!(code.as_str()));
+        }
     }
 
     #[test]

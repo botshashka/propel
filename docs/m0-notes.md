@@ -27,7 +27,7 @@ Stale/unsupported `details` carry `mismatch: [field…]` (the spec's key) plus `
 
 - **STEP** is the Gate B wire exactly as in spec §4.4: `STEP <ns> <seedhex|->` →
   `READY rc=… ur1=…` / `ERR …`. Golden tests are byte-for-byte reconstructions of recorded Gate B
-  replies (`guardfix-2592000.json`, `clones.json`).
+  replies (the 30-day guard run and a clone run).
 - **Control NDJSON** decodes in two stages, so an unknown op from a newer host is answered
   `unsupported` with its request id instead of an anonymous parse failure.
 - **`propel.chunks/v1`**: each entry's `sha256` covers the *compressed* frame, so a chunk fetched

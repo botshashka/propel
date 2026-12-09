@@ -1,17 +1,19 @@
-//! `propel doctor`, `propel setup`, and `propel serve`'s backing guard: the host-facing commands
-//! of M1. Human output is a checklist with one plain-English line per item and the exact fix
-//! command under anything that failed; `--json` prints the core report types verbatim.
+//! `propel doctor`, `propel setup`, and `propel serve`'s backing guard: the host-facing commands.
+//! Human output is a checklist with one plain-English line per item and the exact fix command
+//! under anything that failed; `--json` prints the core report types verbatim.
 
 use crate::Out;
 use crate::cli::{MemoryBackingArg, ServeArgs, SetupArgs};
-use crate::ctx::{Ctx, HostSnapshot};
+use crate::ctx::{Ctx, HostSnapshot, ProbeDepth};
 use propel_core::assets::installed::InstalledAssets;
 use propel_core::assets::{
-    AssetLock, AssetPlan, AssetStore, DownloadStats, Progress, RuntimeAssets, arch_str, provider_for,
+    AssetLock, AssetPlan, AssetStore, DownloadStats, Progress, ProviderKind, RuntimeAssets, provider_for,
 };
 use propel_core::backing::{self, BackingInput, BackingRequest};
-use propel_core::doctor::{self, AssetsStatus, Check, DoctorReport, Status};
-use propel_core::probe::{self, HostFacts, KvmAccess};
+use propel_core::digest::Digest;
+use propel_core::doctor::{self, AssetsStatus, Check, DoctorReport, Os, Status};
+use propel_core::manifest::Arch;
+use propel_core::probe::{self, HostFacts, KvmVerdict};
 use propel_core::setup::{self, IntegrateOptions, SystemReport};
 use propel_core::{PropelError, Result};
 use serde::Serialize;
@@ -67,7 +69,7 @@ pub fn render_doctor(out: &mut dyn Write, r: &DoctorReport, verbose: bool) -> Re
     render_checks(out, &r.checks, verbose)?;
     w(out, "")?;
     let fails = r.checks.iter().filter(|c| c.status == Status::Fail).count();
-    if fails == 0 && h.os == "macos" {
+    if fails == 0 && h.os == Os::Macos {
         w(
             out,
             "This Mac meets Propel's requirements; the Lima bridge that runs servers arrives in M5.",
@@ -98,7 +100,7 @@ fn assets_status(ctx: &Ctx, f: &HostFacts) -> AssetsStatus {
 }
 
 pub fn doctor(ctx: &Ctx, o: Out, out: &mut dyn Write) -> Result<()> {
-    let report = match ctx.probe(true) {
+    let report = match ctx.probe(ProbeDepth::Full) {
         HostSnapshot::Linux(f) => doctor::linux_report(&f, assets_status(ctx, &f)),
         HostSnapshot::Macos(m) => doctor::macos_report(&m),
     };
@@ -132,9 +134,9 @@ pub struct SetupResult {
     pub schema: &'static str,
     /// Assets were (re)installed by this run; `false` = already installed, nothing downloaded.
     pub fresh: bool,
-    pub provider: String,
-    pub arch: String,
-    pub assets_hash: String,
+    pub provider: ProviderKind,
+    pub arch: Arch,
+    pub assets_hash: Digest,
     pub summary: String,
     pub downloads: DownloadStats,
     pub elapsed_ms: u64,
@@ -159,30 +161,29 @@ fn macos_setup(m: &propel_core::macos::MacFacts, o: Out, out: &mut dyn Write) ->
     })
 }
 
+/// Setup refuses a host doctor would fail on KVM: the assets would never run there.
 fn require_kvm(f: &HostFacts) -> Result<()> {
-    if f.kvm.access != KvmAccess::Missing {
-        return Ok(());
+    match probe::kvm_verdict(f, Some(probe::classify(f).env)) {
+        KvmVerdict::Usable | KvmVerdict::RootOnly => Ok(()),
+        KvmVerdict::Unusable { summary, fix } => Err(PropelError::EnvUnsupported {
+            message: summary,
+            remedy: fix,
+        }),
     }
-    let remedy = if f.arch == propel_core::manifest::Arch::Aarch64 {
-        "this host has no KVM; Propel's gVisor backend for such hosts arrives in v0.2"
-    } else {
-        "enable (nested) virtualization for this machine, then run `sudo propel setup` again"
-    };
-    Err(PropelError::EnvUnsupported {
-        message: "no /dev/kvm on this host".into(),
-        remedy: Some(remedy.into()),
-    })
 }
 
 pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
     let t0 = Instant::now();
-    let facts = match ctx.probe(false) {
+    let facts = match ctx.probe(ProbeDepth::Quick) {
         HostSnapshot::Macos(m) => return macos_setup(&m, o, out),
         HostSnapshot::Linux(f) => f,
     };
     if !ctx.is_root {
         return Err(PropelError::EnvUnsupported {
-            message: "propel setup installs into /var/lib/propel and /etc, so it needs root".into(),
+            message: format!(
+                "propel setup installs into {} and /etc, so it needs root",
+                ctx.propel_home.display()
+            ),
             remedy: Some(format!("sudo propel setup{}", if a.ci { " --ci" } else { "" })),
         });
     }
@@ -217,13 +218,13 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
             let provider = match &ctx.provider {
                 Some(p) => p.as_ref(),
                 None => {
-                    fallback = provider_for(&lock.provider, ctx.transport.clone())?;
+                    fallback = provider_for(lock.provider, ctx.transport.clone());
                     fallback.as_ref()
                 }
             };
             let (rt, stats) = provider.ensure(&plan, &store, &progress)?;
-            InstalledAssets::new(&plan, provider.id(), &rt).write(&store)?;
-            (rt, stats, true, provider.id().to_owned())
+            InstalledAssets::new(&plan, provider.kind(), &rt).write(&store)?;
+            (rt, stats, true, provider.kind())
         }
     };
     let assets_secs = t0.elapsed().as_secs_f64();
@@ -242,8 +243,8 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
         schema: "propel.setup/v1",
         fresh,
         provider: provider_id,
-        arch: arch_str(plan.arch).into(),
-        assets_hash: runtime.assets_hash.to_string(),
+        arch: plan.arch,
+        assets_hash: runtime.assets_hash,
         summary: plan.summary(),
         downloads,
         elapsed_ms: elapsed.as_millis() as u64,
@@ -334,16 +335,21 @@ fn render_setup(
     )
 }
 
-/// `propel serve --memory-backing X`: refuses unsafe backings before anything starts
-/// (spec §6.2, IT-12). The daemon itself arrives in M4.
+/// `propel serve --memory-backing X`: decides the backing before anything starts, refusing a
+/// host or request with no safe one (spec §6.2, IT-12).
 pub fn check_serve_backing(ctx: &Ctx, a: &ServeArgs) -> Result<()> {
     let req = match a.memory_backing {
-        MemoryBackingArg::Auto => return Ok(()),
+        MemoryBackingArg::Auto => BackingRequest::Auto,
         MemoryBackingArg::Hugetlb => BackingRequest::Hugetlb,
         MemoryBackingArg::Uffd => BackingRequest::Uffd,
         MemoryBackingArg::File4k => BackingRequest::File4k,
     };
-    let HostSnapshot::Linux(f) = ctx.probe(false) else {
+    // Only hugetlb-2m depends on the pool's size, so only it pays for the trial.
+    let depth = match req {
+        BackingRequest::Auto | BackingRequest::Hugetlb => ProbeDepth::Backing,
+        BackingRequest::Uffd | BackingRequest::File4k => ProbeDepth::Quick,
+    };
+    let HostSnapshot::Linux(f) = ctx.probe(depth) else {
         return Ok(());
     };
     let c = probe::classify(&f);

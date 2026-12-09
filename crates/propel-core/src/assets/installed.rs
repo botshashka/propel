@@ -2,9 +2,10 @@
 //! presence means the install completed. A second `propel setup` compares it against the plan and
 //! checks every file's size — no hashing, no network — which is what keeps it under 2 s.
 
-use super::{AssetPlan, AssetStore, RuntimeAssets, arch_str};
+use super::{AssetPlan, AssetStore, ProviderKind, RuntimeAssets};
 use crate::PropelError;
 use crate::digest::{Digest, Sha256Hex};
+use crate::manifest::Arch;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -21,9 +22,15 @@ pub struct InstalledFile {
 impl InstalledFile {
     /// Records `path` as it is on disk now (hashing it).
     pub fn record(path: &Path) -> crate::Result<InstalledFile> {
-        let io = |e: std::io::Error| PropelError::Internal(format!("read {}: {e}", path.display()));
-        let bytes = std::fs::metadata(path).map_err(io)?.len();
-        let sha256 = super::download::sha256_file(path).map_err(io)?;
+        let sha256 = super::download::sha256_file(path).map_err(|e| PropelError::io("read", path, e))?;
+        InstalledFile::verified(path, sha256)
+    }
+
+    /// Records `path`, already verified to hold `sha256` by whoever just wrote it.
+    pub fn verified(path: &Path, sha256: Sha256Hex) -> crate::Result<InstalledFile> {
+        let bytes = std::fs::metadata(path)
+            .map_err(|e| PropelError::io("read", path, e))?
+            .len();
         Ok(InstalledFile {
             path: path.to_path_buf(),
             sha256,
@@ -40,8 +47,8 @@ impl InstalledFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledAssets {
     pub schema: String,
-    pub provider: String,
-    pub arch: String,
+    pub provider: ProviderKind,
+    pub arch: Arch,
     pub assets_hash: Digest,
     pub propel_version: String,
     /// [`AssetPlan::hash_inputs`]: every input sha256 the hash covers, for humans and audits.
@@ -52,11 +59,11 @@ pub struct InstalledAssets {
 }
 
 impl InstalledAssets {
-    pub fn new(plan: &AssetPlan, provider: &str, a: &RuntimeAssets) -> InstalledAssets {
+    pub fn new(plan: &AssetPlan, provider: ProviderKind, a: &RuntimeAssets) -> InstalledAssets {
         InstalledAssets {
             schema: INSTALLED_SCHEMA.into(),
-            provider: provider.into(),
-            arch: arch_str(plan.arch).into(),
+            provider,
+            arch: plan.arch,
             assets_hash: a.assets_hash,
             propel_version: crate::VERSION.into(),
             inputs: plan.hash_inputs(),
@@ -75,7 +82,7 @@ impl InstalledAssets {
         }
     }
 
-    /// Reads the record; `Ok(None)` when absent, unreadable or of another schema (reinstall).
+    /// Reads the record; `None` when absent, unreadable or of another schema (reinstall).
     pub fn read(store: &AssetStore) -> Option<InstalledAssets> {
         let bytes = std::fs::read(store.installed_lock()).ok()?;
         serde_json::from_slice::<InstalledAssets>(&bytes)
@@ -83,15 +90,11 @@ impl InstalledAssets {
             .filter(|i| i.schema == INSTALLED_SCHEMA)
     }
 
-    /// Atomically writes the record.
+    /// Writes the record atomically and durably: its presence must mean a complete install.
     pub fn write(&self, store: &AssetStore) -> crate::Result<()> {
-        let path = store.installed_lock();
-        let tmp = path.with_extension("json.tmp");
-        let io = |e: std::io::Error| PropelError::Internal(format!("write {}: {e}", path.display()));
         let mut text = serde_json::to_vec_pretty(self).map_err(PropelError::internal)?;
         text.push(b'\n');
-        std::fs::write(&tmp, text).map_err(io)?;
-        std::fs::rename(&tmp, &path).map_err(io)
+        crate::fsx::write_atomic(&store.installed_lock(), &text, 0o644)
     }
 
     /// Why this record does not satisfy `plan` (`None` = it does: skip the install).

@@ -52,10 +52,11 @@ impl std::fmt::Debug for Ctx {
     }
 }
 
-/// `$PROPEL_HOME`: `/var/lib/propel` for the Linux daemon (T2), `~/.propel` on macOS.
+/// `$PROPEL_HOME`: `/var/lib/propel` for the Linux daemon (T2), `~/.propel` on macOS. A relative
+/// override is made absolute: the path ends up in systemd units and the installed record.
 pub fn default_home(env_home: Option<PathBuf>, user_home: Option<PathBuf>) -> PathBuf {
     if let Some(h) = env_home.filter(|h| !h.as_os_str().is_empty()) {
-        return h;
+        return std::path::absolute(&h).unwrap_or(h);
     }
     if cfg!(target_os = "macos") {
         user_home.unwrap_or_else(|| PathBuf::from("~")).join(".propel")
@@ -64,9 +65,15 @@ pub fn default_home(env_home: Option<PathBuf>, user_home: Option<PathBuf>) -> Pa
     }
 }
 
-fn is_root() -> bool {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() == 0 }
+/// How much a command needs to know about the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeDepth {
+    /// Facts only (setup).
+    Quick,
+    /// Plus the root-only hugepage trial, so the backing decision sees the real pool (serve).
+    Backing,
+    /// Plus the kernel-log scan (doctor).
+    Full,
 }
 
 impl Ctx {
@@ -85,7 +92,7 @@ impl Ctx {
             system: SystemPaths::default(),
             runner: Box::new(RealRunner),
             transport: Arc::new(UreqTransport::default()),
-            is_root: is_root(),
+            is_root: propel_core::is_root(),
             exe: std::env::current_exe()
                 .and_then(|p| p.canonicalize())
                 .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/propel")),
@@ -95,30 +102,29 @@ impl Ctx {
         })
     }
 
-    /// Probes the host. `hugepage_trial` asks for the root-only pool trial (doctor).
-    pub fn probe(&self, hugepage_trial: bool) -> HostSnapshot {
+    pub fn probe(&self, depth: ProbeDepth) -> HostSnapshot {
         if let Some(f) = &self.fake_probe {
             return f.clone();
         }
-        real_probe(hugepage_trial)
+        real_probe(depth)
     }
 }
 
 #[cfg(target_os = "linux")]
-fn real_probe(hugepage_trial: bool) -> HostSnapshot {
+fn real_probe(depth: ProbeDepth) -> HostSnapshot {
     use propel_core::probe::{CollectOptions, collect};
-    let trial = if hugepage_trial {
-        propel_core::backing::min_pool_pages()
-    } else {
-        0
+    let trial = match depth {
+        ProbeDepth::Quick => 0,
+        ProbeDepth::Backing | ProbeDepth::Full => propel_core::backing::min_pool_pages(),
     };
     HostSnapshot::Linux(Box::new(collect(CollectOptions {
         hugepage_trial_pages: trial,
+        dmesg: depth == ProbeDepth::Full,
     })))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn real_probe(_hugepage_trial: bool) -> HostSnapshot {
+fn real_probe(_depth: ProbeDepth) -> HostSnapshot {
     HostSnapshot::Macos(propel_core::macos::collect())
 }
 

@@ -2,14 +2,14 @@
 //! with a plain-English summary and, when it fails, the one command that fixes it. Building the
 //! report is pure; the CLI renders it as text or as the `propel.doctor/v1` JSON below.
 
+use crate::PropelError;
 use crate::assets::installed::InstalledAssets;
 use crate::assets::{AssetLock, AssetPlan, AssetStore, GuestPayload};
-use crate::backing::{self, BackingDecision, BackingInput, BackingRequest};
+use crate::backing::{self, BackingDecision, BackingInput, BackingRequest, HugetlbVerdict};
 use crate::digest::Digest;
 use crate::macos::{self, MacFacts};
 use crate::manifest::Arch;
-use crate::probe::{self, EnvClass, HostFacts, KvmAccess, UffdFacts};
-use crate::{PropelError, assets::arch_str};
+use crate::probe::{self, EnvClass, HostFacts, KvmVerdict, UffdFacts};
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA: &str = "propel.doctor/v1";
@@ -59,9 +59,31 @@ impl Check {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Os {
+    Linux,
+    Macos,
+}
+
+impl Os {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Os::Linux => "linux",
+            Os::Macos => "macos",
+        }
+    }
+}
+
+impl std::fmt::Display for Os {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostSummary {
-    pub os: String,
+pub struct DoctorHost {
+    pub os: Os,
     pub arch: String,
     pub kernel: Option<String>,
     pub cpu: Option<String>,
@@ -85,7 +107,7 @@ pub enum AssetsState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetsStatus {
     pub state: AssetsState,
-    pub provider: String,
+    pub provider: crate::assets::ProviderKind,
     /// The `assets_hash` this build installs (`None` for a dev build).
     pub expected: Option<Digest>,
     pub installed: Option<Digest>,
@@ -104,7 +126,7 @@ impl AssetsStatus {
         let installed = InstalledAssets::read(store);
         let base = |state, expected, summary: String, detail| AssetsStatus {
             state,
-            provider: lock.provider.clone(),
+            provider: lock.provider,
             expected,
             installed: installed.as_ref().map(|i| i.assets_hash),
             summary,
@@ -144,7 +166,7 @@ pub struct DoctorReport {
     /// No check failed.
     pub ok: bool,
     pub version: String,
-    pub host: HostSummary,
+    pub host: DoctorHost,
     pub checks: Vec<Check>,
     /// The `--memory-backing auto` decision the daemon would make (Linux).
     pub memory_backing: Option<BackingDecision>,
@@ -156,9 +178,18 @@ pub struct DoctorReport {
 }
 
 impl DoctorReport {
-    fn finish(mut self) -> Self {
-        self.ok = !self.checks.iter().any(|c| c.status == Status::Fail);
-        self
+    fn new(host: DoctorHost, checks: Vec<Check>) -> Self {
+        DoctorReport {
+            schema: SCHEMA.into(),
+            ok: !checks.iter().any(|c| c.status == Status::Fail),
+            version: crate::VERSION.into(),
+            host,
+            checks,
+            memory_backing: None,
+            assets: None,
+            facts: None,
+            macos: None,
+        }
     }
 
     /// The first failure as an error (`env_unsupported`, exit 8), for the exit status.
@@ -172,66 +203,25 @@ impl DoctorReport {
 }
 
 fn gib(pages: u64) -> String {
-    format!("{:.1} GiB", pages as f64 * 2.0 / 1024.0)
+    format!("{:.1} GiB", (pages * backing::HUGEPAGE_MIB) as f64 / 1024.0)
 }
 
 fn kvm_check(f: &HostFacts, env: Option<EnvClass>) -> Check {
-    const T: &str = "KVM";
-    let k = &f.kvm;
-    match &k.access {
-        KvmAccess::Missing => {
-            let fix = match (f.arch, env) {
-                (Arch::Aarch64, _) => {
-                    "this host has no KVM; Propel's gVisor backend for hosts without KVM arrives in v0.2"
-                }
-                (_, Some(EnvClass::BareMetal)) => {
-                    "enable virtualization (Intel VT-x / AMD-V) in the firmware"
-                }
-                _ => "enable nested virtualization for this VM, or use a host with /dev/kvm",
-            };
-            check("kvm", T, Status::Fail, "no /dev/kvm on this host").fix(fix)
-        }
-        KvmAccess::PermissionDenied if !f.is_root => check(
-            "kvm",
-            T,
-            Status::Warn,
-            "/dev/kvm is root-only here (fine for the daemon, which runs as root)",
-        )
-        .fix("sudo propel doctor"),
-        KvmAccess::PermissionDenied => check("kvm", T, Status::Fail, "/dev/kvm can't be opened even as root")
-            .fix("check /dev/kvm permissions and SELinux/AppArmor policy"),
-        KvmAccess::Error { message } => check(
-            "kvm",
-            T,
-            Status::Fail,
-            format!("opening /dev/kvm failed: {message}"),
-        ),
-        KvmAccess::Ok if k.api_version != Some(probe::KVM_API_VERSION) => check(
-            "kvm",
-            T,
-            Status::Fail,
-            format!(
-                "KVM API version {:?}, need {}",
-                k.api_version,
-                probe::KVM_API_VERSION
-            ),
-        ),
-        KvmAccess::Ok if !k.missing_extensions.is_empty() => check(
-            "kvm",
-            T,
-            Status::Fail,
-            format!(
-                "KVM lacks what Firecracker needs: {}",
-                k.missing_extensions.join(", ")
-            ),
-        )
-        .fix("use a newer host kernel"),
-        KvmAccess::Ok => check(
-            "kvm",
-            T,
+    let c = |status, summary: String| check("kvm", "KVM", status, summary);
+    match probe::kvm_verdict(f, env) {
+        KvmVerdict::Usable => c(
             Status::Pass,
             format!("/dev/kvm is usable (API {})", probe::KVM_API_VERSION),
         ),
+        KvmVerdict::RootOnly => c(
+            Status::Warn,
+            "/dev/kvm is root-only here (fine for the daemon, which runs as root)".into(),
+        )
+        .fix("sudo propel doctor"),
+        KvmVerdict::Unusable { summary, fix } => Check {
+            fix,
+            ..c(Status::Fail, summary)
+        },
     }
 }
 
@@ -246,89 +236,73 @@ fn env_label(env: EnvClass) -> &'static str {
     }
 }
 
-fn hugepages_check(f: &HostFacts, env: EnvClass) -> Check {
-    const T: &str = "Hugepages";
+fn hugepages_check(f: &HostFacts, c: &probe::Classification) -> Check {
     let h = &f.hugetlb;
-    let need = backing::min_pool_pages();
-    if !(h.fs_listed && h.sysfs_2m) {
-        let status = if env == EnvClass::AppleVzNested {
-            Status::Fail
-        } else {
-            Status::Warn
-        };
-        return check(
-            "hugepages",
-            T,
-            status,
-            "2 MiB hugepages (hugetlbfs) are unavailable",
-        )
-        .fix("use a kernel with CONFIG_HUGETLBFS")
-        .detail(format!(
-            "hugetlbfs in /proc/filesystems: {}; hugepages-2048kB in sysfs: {}",
-            h.fs_listed, h.sysfs_2m
-        ));
-    }
+    let input = BackingInput::from_facts(f, c);
+    // A shortfall fails the check only where nothing else can back guest memory.
+    let short = if backing::hugetlb_required(c.env) {
+        Status::Fail
+    } else {
+        Status::Warn
+    };
+    let ch = |status, summary: String| check("hugepages", "Hugepages", status, summary);
     let detail = format!(
-        "nr_hugepages={:?} free={:?}; need {need} pages for 1 snapshot + 1 instance of {} MiB",
+        "nr_hugepages={:?} free={:?}; need {} free pages for 1 snapshot + 1 instance of {} MiB",
         h.nr_hugepages,
         h.free_hugepages,
-        backing::DEFAULT_MEMORY_MIB
+        input.need_pages,
+        crate::recipe::DEFAULT_MEMORY_MIB
     );
-    if let Some(e) = &h.trial_error {
-        return check(
-            "hugepages",
-            T,
-            Status::Warn,
-            format!("couldn't trial-grow the pool: {e}"),
-        )
-        .detail(detail);
-    }
-    match &h.trial {
-        None => check(
-            "hugepages",
-            T,
-            Status::Skip,
-            "available; pool size not measured without root",
-        )
-        .fix("sudo propel doctor")
-        .detail(detail),
-        Some(t) if !t.restored => check(
-            "hugepages",
-            T,
-            Status::Warn,
+    if let Some(t) = h.trial.as_ref().filter(|t| !t.restored) {
+        return ch(
+            Status::Fail,
             format!(
-                "the pool grew to {} pages but didn't shrink back to {}",
+                "the trial grew the pool to {} pages and couldn't shrink it back to {}",
                 t.granted, t.baseline
             ),
         )
         .fix(format!(
-            "echo {} | sudo tee /proc/sys/vm/nr_hugepages",
-            t.baseline
+            "echo {} | sudo tee {}/nr_hugepages",
+            t.baseline,
+            probe::HUGEPAGES_2M_SYSFS
         ))
-        .detail(detail),
-        Some(t) if t.granted < need => check(
-            "hugepages",
-            T,
-            Status::Warn,
+        .detail(detail);
+    }
+    match backing::hugetlb_verdict(&input) {
+        HugetlbVerdict::Unavailable(why) if !input.hugetlb_available => ch(short, why)
+            .fix("use a kernel with CONFIG_HUGETLBFS")
+            .detail(format!(
+                "hugetlbfs in /proc/filesystems: {}; hugepages-2048kB in sysfs: {}",
+                h.fs_listed, h.sysfs_2m
+            )),
+        HugetlbVerdict::Unavailable(why) => ch(short, why).detail(detail),
+        HugetlbVerdict::Short { free, .. } => ch(
+            short,
             format!(
-                "the pool grew to only {} of {need} pages ({}): memory is short or fragmented",
-                t.granted,
-                gib(t.granted)
+                "only {free} of {} pages ({}) could be freed: memory is short or fragmented",
+                input.need_pages,
+                gib(free)
             ),
         )
         .detail(detail),
-        Some(t) => check(
-            "hugepages",
-            T,
-            Status::Pass,
-            format!(
-                "the pool can grow to {} pages ({}); restored to {}",
-                t.granted,
-                gib(t.granted),
-                t.baseline
-            ),
-        )
-        .detail(detail),
+        HugetlbVerdict::Ok(_) => match &h.trial {
+            None => ch(
+                Status::Skip,
+                "available; pool size not measured without root".into(),
+            )
+            .fix("sudo propel doctor")
+            .detail(detail),
+            Some(t) => ch(
+                Status::Pass,
+                format!(
+                    "{} pages ({}) free at peak; restored to {}",
+                    t.free_after,
+                    gib(t.free_after),
+                    t.baseline
+                ),
+            )
+            .detail(detail),
+        },
     }
 }
 
@@ -356,7 +330,6 @@ fn uffd_check(f: &HostFacts) -> Check {
     }
 }
 
-/// The Linux report.
 pub fn linux_report(f: &HostFacts, assets: AssetsStatus) -> DoctorReport {
     let c = probe::classify(f);
     let mut checks = vec![kvm_check(f, Some(c.env))];
@@ -378,7 +351,7 @@ pub fn linux_report(f: &HostFacts, assets: AssetsStatus) -> DoctorReport {
         };
         let (summary, d) = match (c.hyperv_remote_tlb_flush, eax) {
             (Some(true), Some(eax)) => (
-                "Hyper-V flushes guest TLBs by hypercall: 2 MiB hugepages are required here",
+                "Hyper-V flushes guest TLBs by hypercall: 4 KiB copy-on-write memory (file-4k) is refused here",
                 format!("CPUID 0x40000004 EAX={eax:#x}, bit 2 (remote TLB flush recommended) = 1{dmesg}"),
             ),
             (_, Some(eax)) => (
@@ -393,7 +366,7 @@ pub fn linux_report(f: &HostFacts, assets: AssetsStatus) -> DoctorReport {
         checks.push(check("hyperv_tlb_flush", "Hyper-V TLB flush", Status::Pass, summary).detail(d));
     }
 
-    checks.push(hugepages_check(f, c.env));
+    checks.push(hugepages_check(f, &c));
     checks.push(uffd_check(f));
 
     if f.arch == Arch::Aarch64 {
@@ -461,30 +434,25 @@ pub fn linux_report(f: &HostFacts, assets: AssetsStatus) -> DoctorReport {
         None => a,
     });
 
+    let host = DoctorHost {
+        os: Os::Linux,
+        arch: f.arch.as_str().into(),
+        kernel: Some(f.kernel_release.clone()),
+        cpu: f.cpu_model.clone(),
+        env: Some(c.env),
+        evidence: Some(c.evidence),
+        hyperv_remote_tlb_flush: c.hyperv_remote_tlb_flush,
+        root: f.is_root,
+    };
     DoctorReport {
-        schema: SCHEMA.into(),
-        ok: false,
-        version: crate::VERSION.into(),
-        host: HostSummary {
-            os: "linux".into(),
-            arch: arch_str(f.arch).into(),
-            kernel: Some(f.kernel_release.clone()),
-            cpu: f.cpu_model.clone(),
-            env: Some(c.env),
-            evidence: Some(c.evidence),
-            hyperv_remote_tlb_flush: c.hyperv_remote_tlb_flush,
-            root: f.is_root,
-        },
-        checks,
         memory_backing,
         assets: Some(assets),
         facts: Some(f.clone()),
-        macos: None,
+        ..DoctorReport::new(host, checks)
     }
-    .finish()
 }
 
-/// The macOS report: requirements for the Lima bridge, which itself arrives in M5.
+/// The macOS report: the Lima bridge's host requirements.
 pub fn macos_report(m: &MacFacts) -> DoctorReport {
     let mut checks = Vec::new();
     let chip_gen = m.chip.as_deref().and_then(macos::apple_chip_generation);
@@ -496,7 +464,10 @@ pub fn macos_report(m: &MacFacts) -> DoctorReport {
             "apple_silicon",
             "Apple silicon",
             Status::Fail,
-            format!("{chip}: nested virtualization needs an Apple M3 or later"),
+            format!(
+                "{chip}: nested virtualization needs an Apple M{} or later",
+                macos::MIN_CHIP
+            ),
         )
         .fix("on M1/M2 Macs, Propel's gVisor backend arrives in v0.2; until then use a Linux host with KVM"),
         (_, chip) => check(
@@ -504,8 +475,9 @@ pub fn macos_report(m: &MacFacts) -> DoctorReport {
             "Apple silicon",
             Status::Fail,
             format!(
-                "{}: Propel on macOS needs Apple silicon (M3 or later)",
-                chip.unwrap_or("unknown CPU")
+                "{}: Propel on macOS needs Apple silicon (M{} or later)",
+                chip.unwrap_or("unknown CPU"),
+                macos::MIN_CHIP
             ),
         )
         .fix("use a Linux host with KVM"),
@@ -518,8 +490,9 @@ pub fn macos_report(m: &MacFacts) -> DoctorReport {
             "macOS",
             Status::Fail,
             format!(
-                "{}: nested virtualization needs macOS 15 or later",
-                s.unwrap_or("unknown version")
+                "{}: nested virtualization needs macOS {} or later",
+                s.unwrap_or("unknown version"),
+                macos::MIN_MACOS.0
             ),
         )
         .fix("update macOS (System Settings → General → Software Update)"),
@@ -531,7 +504,22 @@ pub fn macos_report(m: &MacFacts) -> DoctorReport {
             "lima",
             "Lima",
             Status::Fail,
-            format!("{s}: Propel needs Lima 2.0 or later"),
+            format!(
+                "{s}: Propel needs Lima {}.{} or later",
+                macos::MIN_LIMA.0,
+                macos::MIN_LIMA.1
+            ),
+        )
+        .fix("brew upgrade lima"),
+        (None, Some(s)) => check(
+            "lima",
+            "Lima",
+            Status::Fail,
+            format!(
+                "can't read the Lima version from {s:?}; Propel needs Lima {}.{} or later",
+                macos::MIN_LIMA.0,
+                macos::MIN_LIMA.1
+            ),
         )
         .fix("brew upgrade lima"),
         _ => check("lima", "Lima", Status::Fail, "limactl is not installed").fix("brew install lima"),
@@ -540,29 +528,22 @@ pub fn macos_report(m: &MacFacts) -> DoctorReport {
         "bridge",
         "Lima bridge",
         Status::Skip,
-        "the macOS Lima bridge (propel-vm) arrives in M5",
+        "the macOS Lima bridge (propel-vm) is not in this build yet",
     ));
+    let host = DoctorHost {
+        os: Os::Macos,
+        arch: std::env::consts::ARCH.into(),
+        kernel: None,
+        cpu: m.chip.clone(),
+        env: None,
+        evidence: None,
+        hyperv_remote_tlb_flush: None,
+        root: false,
+    };
     DoctorReport {
-        schema: SCHEMA.into(),
-        ok: false,
-        version: crate::VERSION.into(),
-        host: HostSummary {
-            os: "macos".into(),
-            arch: std::env::consts::ARCH.into(),
-            kernel: None,
-            cpu: m.chip.clone(),
-            env: None,
-            evidence: None,
-            hyperv_remote_tlb_flush: None,
-            root: false,
-        },
-        checks,
-        memory_backing: None,
-        assets: None,
-        facts: None,
         macos: Some(m.clone()),
+        ..DoctorReport::new(host, checks)
     }
-    .finish()
 }
 
 #[cfg(test)]

@@ -1,0 +1,22 @@
+name: propel dist
+description: Build the static guest init and `propel` with it embedded (`cargo xtask dist`).
+inputs:
+  target:
+    description: Target triple.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: ${{ inputs.target }}
+    - uses: mlugg/setup-zig@v2
+      with:
+        version: 0.14.1
+    - uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-zigbuild
+    - shell: bash
+      run: cargo xtask dist --target "$TARGET"
+      env:
+        TARGET: ${{ inputs.target }}

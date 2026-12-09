@@ -14,8 +14,12 @@ use std::path::{Component, Path, PathBuf};
 pub const RECIPE_SCHEMA: u32 = 1;
 pub const RECIPE_FILE: &str = "propel.toml";
 pub const GAME_PORT: u16 = 25565;
-/// 20 pre-bound host ports per slot: the game port plus up to 19 extra (spec §4.3).
-pub const MAX_EXTRA_PORTS: usize = 19;
+/// Host ports pre-bound per network slot (spec §4.3): the game port plus the extra ports.
+pub const PORTS_PER_SLOT: u16 = 20;
+pub const MAX_EXTRA_PORTS: usize = PORTS_PER_SLOT as usize - 1;
+/// `[vm]` defaults; the memory size is also the working set `--memory-backing auto` sizes for.
+pub const DEFAULT_MEMORY_MIB: u32 = 2048;
+pub const DEFAULT_VCPUS: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,11 +45,10 @@ pub struct Recipe {
     pub snapshot: SnapshotSpec,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ServerType {
-    Paper,
-}
+propel_proto::open_enum!(
+    /// Open so a newer snapshot's server type reads as unsupported; a recipe rejects `Other`.
+    pub ServerType { Paper => "paper" }
+);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -168,8 +171,8 @@ pub struct Vm {
 impl Default for Vm {
     fn default() -> Self {
         Self {
-            memory_mib: 2048,
-            vcpus: 2,
+            memory_mib: DEFAULT_MEMORY_MIB,
+            vcpus: DEFAULT_VCPUS,
             run_mib: 768,
             tmp_mib: 256,
         }
@@ -185,13 +188,11 @@ pub struct Java {
     pub args: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Egress {
-    #[default]
-    None,
-    Nat,
-}
+propel_proto::open_enum!(
+    /// Open so a newer snapshot's egress mode reads as unsupported; a recipe rejects `Other`.
+    #[derive(Default)]
+    pub Egress { #[default] None => "none", Nat => "nat" }
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -360,9 +361,18 @@ fn java_arg_problem(arg: &str) -> Option<&'static str> {
         Some("AlwaysPreTouch pulls the whole heap back in on every restore")
     } else if a.starts_with("-XX:G1PeriodicGCInterval") {
         Some("G1PeriodicGCInterval pulls the whole heap back in on wake")
-    } else if a.starts_with("-Xms") || a.starts_with("-Xmx") {
+    } else if [
+        "-Xms",
+        "-Xmx",
+        "-XX:MaxHeapSize=",
+        "-XX:InitialHeapSize=",
+        "-XX:MinHeapSize=",
+    ]
+    .iter()
+    .any(|f| a.starts_with(f))
+    {
         Some("set the heap with java.heap (Propel sets -Xms = -Xmx)")
-    } else if a.starts_with("-javaagent:") && a.contains("propel-guard-agent") {
+    } else if a.starts_with("-javaagent:") && a.contains(crate::assets::rootfs::AGENT_FILE_STEM) {
         Some("the guard agent is always installed by Propel; a second copy re-rewrites java.util.Timer")
     } else if a.starts_with("-Djava.security.properties=") {
         Some("Propel owns java.security.properties (DNS cache TTL override)")
@@ -376,25 +386,45 @@ fn java_arg_problem(arg: &str) -> Option<&'static str> {
     }
 }
 
-fn is_safe_relative(p: &str) -> bool {
-    let path = Path::new(p);
-    !p.is_empty()
-        && path
-            .components()
-            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+/// A destination inside the server dir in canonical form (`./a//b/` → `a/b`), or `None` when it
+/// is empty, the server dir itself, absolute, or climbs out with `..`. Destinations are compared
+/// and hashed in this form, so spelling variants can neither dodge the duplicate check nor change
+/// `recipe_hash`.
+pub fn normalize_dest(p: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for c in Path::new(p).components() {
+        match c {
+            Component::Normal(n) => parts.push(n.to_str()?),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// The world directory name (`level-name`): one plain path segment inside the server dir.
+pub fn level_name(properties: &BTreeMap<String, PropertyValue>) -> String {
+    properties
+        .get("level-name")
+        .map_or_else(|| "world".to_owned(), PropertyValue::to_string)
+}
+
+/// Durations are hashed as integer milliseconds, which JCS can represent only up to 2^53.
+fn duration_problem(what: &str, d: HumanDuration) -> Option<String> {
+    (d.as_millis() > crate::jcs::MAX_SAFE_INTEGER).then(|| format!("{what}: {d} is too long"))
 }
 
 impl Recipe {
     /// Parses `propel.toml` text. `origin` (a file path) is used in error messages.
     pub fn from_toml(text: &str, origin: Option<&str>) -> Result<Self> {
-        let recipe: Recipe = toml::from_str(text).map_err(|e| PropelError::RecipeInvalid {
-            path: origin.map(str::to_owned),
-            problems: vec![
+        let recipe: Recipe = toml::from_str(text).map_err(|e| {
+            PropelError::recipe_invalid(
+                origin,
                 e.message().to_owned()
                     + &e.span()
                         .map(|s| format!(" (at byte {})", s.start))
                         .unwrap_or_default(),
-            ],
+            )
         })?;
         Ok(recipe)
     }
@@ -449,11 +479,40 @@ impl Recipe {
         {
             p.push(format!("name: {e}"));
         }
+        if !self.server.kind.is_known() {
+            p.push(format!(
+                "server.type: unknown {:?} (supported: {})",
+                self.server.kind.as_str(),
+                ServerType::KNOWN.join(", ")
+            ));
+        }
+        if !self.network.egress.is_known() {
+            p.push(format!(
+                "network.egress: unknown {:?} (supported: {})",
+                self.network.egress.as_str(),
+                Egress::KNOWN.join(", ")
+            ));
+        }
         if self.server.version.trim().is_empty() {
             p.push("server.version: must not be empty".into());
         }
         if self.server.build == Build::Number(0) {
             p.push("server.build: must be ≥ 1 or \"latest-stable\"".into());
+        }
+        for (k, v) in &self.server.properties {
+            if let PropertyValue::Int(i) = v
+                && i.unsigned_abs() > crate::jcs::MAX_SAFE_INTEGER
+            {
+                p.push(format!(
+                    "server.properties.{k}: {i} is out of range (|n| ≤ 2^53 − 1)"
+                ));
+            }
+        }
+        let level = level_name(&self.server.properties);
+        if normalize_dest(&level).is_none_or(|n| n != level) {
+            p.push(format!(
+                "server.properties.level-name: {level:?} must be one directory name inside the server dir"
+            ));
         }
         for (i, pl) in self.plugins.iter().enumerate() {
             match pl {
@@ -481,12 +540,14 @@ impl Recipe {
             if f.src.trim().is_empty() {
                 p.push(format!("files[{i}].src: must not be empty"));
             }
-            if !is_safe_relative(&f.dest) {
-                p.push(format!(
+            match normalize_dest(&f.dest) {
+                None => p.push(format!(
                     "files[{i}].dest: must be a relative path inside the server dir"
-                ));
-            } else if !dests.insert(f.dest.as_str()) {
-                p.push(format!("files[{i}].dest: duplicate {:?}", f.dest));
+                )),
+                Some(d) if !dests.insert(d.clone()) => {
+                    p.push(format!("files[{i}].dest: duplicate {d:?}"));
+                }
+                Some(_) => {}
             }
         }
         if let Some(w) = &self.world
@@ -558,10 +619,16 @@ impl Recipe {
             if w.timeout.as_millis() == 0 {
                 p.push(format!("snapshot.warmup[{i}].timeout: must be > 0"));
             }
+            p.extend(duration_problem(
+                &format!("snapshot.warmup[{i}].timeout"),
+                w.timeout,
+            ));
         }
         if snap.max_age.as_millis() < 60_000 {
             p.push("snapshot.max_age: must be ≥ 1m".into());
         }
+        p.extend(duration_problem("snapshot.settle", snap.settle));
+        p.extend(duration_problem("snapshot.max_age", snap.max_age));
         p
     }
 }
@@ -571,10 +638,7 @@ impl Recipe {
 pub fn expand_path_plugin(recipe_dir: &Path, path: &str, origin: Option<&str>) -> Result<Vec<PathBuf>> {
     let full = recipe_dir.join(path);
     let is_jar = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jar"));
-    let invalid = |msg: String| PropelError::RecipeInvalid {
-        path: origin.map(str::to_owned),
-        problems: vec![msg],
-    };
+    let invalid = |msg: String| PropelError::recipe_invalid(origin, msg);
     let meta = std::fs::metadata(&full).map_err(|e| invalid(format!("plugins path {path:?}: {e}")))?;
     if meta.is_file() {
         return if is_jar(&full) {

@@ -46,10 +46,12 @@ The spec was updated to match each of these:
 - `PROPEL_FAKE_PROBE=<json>` swaps the probe for a recorded `HostSnapshot`. This is the IT-12 fake
   probe. The golden files are `crates/propel-core/tests/golden/fake-probe/*.json`, serialized from
   the unit-test fixtures (Azure Hyper-V, AWS KVM, Lima Apple VZ).
-- `doctor` grows the hugepage pool only as root. It asks for `2·1024 + 64 = 2112` pages (one hot
-  snapshot plus one 2 GiB instance) and then restores the old size.
-- `--memory-backing file-4k` is refused on `hyperv-nested`, on `apple-vz-nested`, and on any host
-  with the Hyper-V remote-TLB-flush bit set. `auto` never picks it.
+- `doctor` grows the hugepage pool only as root, with SIGINT/SIGTERM deferred while it does. It
+  needs `2·1024 + 64 = 2112` *free* pages (one hot snapshot plus one 2 GiB instance): pages other
+  users already hold don't count, so it grows the pool to `in use + 2112`, reads how many came
+  free, and restores the old size. A trial that fails is reported as such, never as "unmeasured".
+- `--memory-backing file-4k` is allowed only on `bare-metal` and `kvm-nested` hosts without the
+  Hyper-V remote-TLB-flush bit; it is refused everywhere else. `auto` never picks it.
 
 ## GitHub-hosted runners (`m1-verify.yml`, commit `9446c8e`)
 

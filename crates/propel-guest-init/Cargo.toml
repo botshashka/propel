@@ -1,6 +1,6 @@
 [package]
 name = "propel-guest-init"
-description = "Guest PID 1: static musl, std + libc (no async runtime). M0: build stub."
+description = "Guest PID 1: static musl, std + libc (no async runtime)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

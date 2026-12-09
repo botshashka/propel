@@ -1,9 +1,9 @@
-//! Embeds the guard agent jar (verified against `guest/agent/SHA256`), the guest init binary
-//! (`PROPEL_GUEST_INIT`, or a zero-byte stub), and the build id.
+//! Embeds the guard agent jar (verified against `guest/agent/SHA256`) and the guest init binary
+//! (`PROPEL_GUEST_INIT`, or a zero-byte stub).
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::{env, fs, process::Command};
+use std::{env, fs};
 
 fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -22,11 +22,7 @@ fn main() {
     let jar_bytes =
         fs::read(&jar).unwrap_or_else(|e| panic!("read {}: {e} (run `cargo xtask agent`)", jar.display()));
     let pinned = fs::read_to_string(&sha_file).unwrap_or_else(|e| panic!("read {}: {e}", sha_file.display()));
-    let pinned = pinned
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let pinned = pinned.split_whitespace().next().unwrap_or_default();
     let actual = sha256_hex(&jar_bytes);
     if pinned != actual {
         panic!(
@@ -52,13 +48,6 @@ fn main() {
         }
     };
 
-    // ---- build id ----
-    println!("cargo:rerun-if-env-changed=PROPEL_BUILD_ID");
-    let build_id = env::var("PROPEL_BUILD_ID")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| git_build_id(&root));
-
     let lit = |p: &Path| format!("{:?}", p.to_str().expect("utf-8 path"));
     let init_sha_lit = match &init_sha {
         Some(s) => format!("Some({s:?})"),
@@ -68,36 +57,9 @@ fn main() {
         "pub const AGENT_JAR: &[u8] = include_bytes!({jar});\n\
          pub const AGENT_SHA256: &str = {actual:?};\n\
          pub const GUEST_INIT: &[u8] = include_bytes!({init});\n\
-         pub const GUEST_INIT_SHA256: Option<&str> = {init_sha_lit};\n\
-         pub const BUILD_ID: &str = {build_id:?};\n",
+         pub const GUEST_INIT_SHA256: Option<&str> = {init_sha_lit};\n",
         jar = lit(&jar),
         init = lit(&init_path),
     );
     fs::write(out.join("embedded.rs"), generated).unwrap();
-}
-
-/// Short git commit of the workspace, or `dev` outside a checkout.
-fn git_build_id(root: &Path) -> String {
-    let git = root.join(".git");
-    for f in ["HEAD", "packed-refs"] {
-        if git.join(f).exists() {
-            println!("cargo:rerun-if-changed={}", git.join(f).display());
-        }
-    }
-    // Watch the branch ref even before it exists (first commit), so the id never sticks at `dev`.
-    if let Ok(head) = fs::read_to_string(git.join("HEAD"))
-        && let Some(r) = head.trim().strip_prefix("ref: ")
-    {
-        println!("cargo:rerun-if-changed={}", git.join(r).display());
-    }
-    Command::new("git")
-        .args(["rev-parse", "--short=12", "HEAD"])
-        .current_dir(root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "dev".to_owned())
 }

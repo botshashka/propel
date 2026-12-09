@@ -1,11 +1,11 @@
 use super::*;
 use crate::probe::tests::{arm, aws_intel, azure_amd};
-use crate::probe::{HugepageTrial, KvmFacts};
+use crate::probe::{HugepageTrial, KvmAccess, KvmFacts};
 
 fn installed() -> AssetsStatus {
     AssetsStatus {
         state: AssetsState::Installed,
-        provider: "local-build".into(),
+        provider: crate::assets::ProviderKind::LocalBuild,
         expected: Some(Digest::of(b"a")),
         installed: Some(Digest::of(b"a")),
         summary: "installed: Firecracker 1.18.0".into(),
@@ -51,7 +51,11 @@ fn azure_runner_as_root_is_ready_on_hugetlb() {
         ]
     );
     let tlb = get(&r, "hyperv_tlb_flush");
-    assert!(tlb.summary.contains("2 MiB hugepages are required"));
+    assert!(
+        tlb.summary.contains("(file-4k) is refused here"),
+        "{}",
+        tlb.summary
+    );
     assert_eq!(
         tlb.detail.as_deref(),
         Some(
@@ -60,7 +64,7 @@ fn azure_runner_as_root_is_ready_on_hugetlb() {
     );
     assert_eq!(
         get(&r, "hugepages").summary,
-        "the pool can grow to 2112 pages (4.1 GiB); restored to 0"
+        "2112 pages (4.1 GiB) free at peak; restored to 0"
     );
 }
 
@@ -242,30 +246,60 @@ fn hugepage_states() {
     let short = with(
         Some(HugepageTrial {
             baseline: 0,
+            free_before: 0,
             requested: 2112,
             granted: 900,
+            free_after: 900,
             restored: true,
         }),
         None,
     );
     assert_eq!(short.status, Status::Warn);
     assert!(short.summary.contains("only 900 of 2112"), "{}", short.summary);
+    // Pages already reserved by something else don't count: only free pages serve a guest.
+    let reserved = with(
+        Some(HugepageTrial {
+            baseline: 3000,
+            free_before: 100,
+            requested: 5012,
+            granted: 5012,
+            free_after: 2112,
+            restored: true,
+        }),
+        None,
+    );
+    assert_eq!(reserved.status, Status::Pass);
+    assert_eq!(
+        reserved.summary,
+        "2112 pages (4.1 GiB) free at peak; restored to 3000"
+    );
     let stuck = with(
         Some(HugepageTrial {
             baseline: 16,
+            free_before: 16,
             requested: 2128,
             granted: 2128,
+            free_after: 2128,
             restored: false,
         }),
         None,
     );
+    assert_eq!(stuck.status, Status::Fail);
     assert_eq!(
         stuck.fix.as_deref(),
-        Some("echo 16 | sudo tee /proc/sys/vm/nr_hugepages")
+        Some("echo 16 | sudo tee /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages")
     );
     let err = with(None, Some("write: EBUSY"));
     assert_eq!(err.status, Status::Warn);
     assert!(err.summary.contains("EBUSY"));
+    // A failed trial is never taken as an unmeasured (assumed-sufficient) pool.
+    let mut f = azure_amd();
+    f.hugetlb.trial = None;
+    f.hugetlb.trial_error = Some("write: EBUSY".into());
+    assert_eq!(
+        linux_report(&f, installed()).memory_backing.unwrap().mode,
+        backing::MemoryBacking::Uffd4k
+    );
     // No hugetlbfs on x86: a warning (UFFD covers it), and the backing falls back.
     let mut f = azure_amd();
     f.hugetlb.sysfs_2m = false;
@@ -368,7 +402,8 @@ fn macos_requirements() {
         Some("limactl version 2.3.1"),
     );
     assert!(r.ok);
-    assert_eq!(r.host.os, "macos");
+    assert_eq!(r.host.os, Os::Macos);
+    assert_eq!(serde_json::to_value(&r.host).unwrap()["os"], "macos");
     assert_eq!(status_of(&r, "bridge"), Status::Skip);
 
     let r = mac(Some("Apple M2 Max"), Some("15.0"), Some("limactl version 2.0.0"));
@@ -434,7 +469,7 @@ fn assets_status_evaluation() {
         kernel: f("k"),
         rootfs: f("r"),
     };
-    InstalledAssets::new(&plan, "local-build", &rt)
+    InstalledAssets::new(&plan, lock.provider, &rt)
         .write(&store)
         .unwrap();
     let s = AssetsStatus::evaluate(&store, &lock, Arch::X86_64, payload());

@@ -1,9 +1,9 @@
 //! The `propel` CLI. [`run`] is the whole program, with its output streams injected so tests can
 //! drive it in-process; `main` only wires stdio and the exit code.
 
-pub mod cli;
+pub(crate) mod cli;
 pub mod ctx;
-pub mod host;
+pub(crate) mod host;
 
 use clap::Parser;
 use cli::{BuildArgs, Cli, Cmd, InitArgs};
@@ -63,22 +63,16 @@ where
 }
 
 fn clap_error(e: &clap::Error, json: bool, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
-    use clap::error::ErrorKind::{DisplayHelp, DisplayHelpOnMissingArgumentOrSubcommand, DisplayVersion};
+    use clap::error::ErrorKind::{DisplayHelp, DisplayVersion};
     match e.kind() {
         DisplayHelp | DisplayVersion => {
             let _ = write!(out, "{}", e.render());
             0
         }
-        kind => {
-            if json && kind != DisplayHelpOnMissingArgumentOrSubcommand {
-                let msg = e.render().to_string();
-                let first = msg
-                    .lines()
-                    .next()
-                    .unwrap_or("invalid arguments")
-                    .trim_start_matches("error: ");
+        _ => {
+            if json {
                 report(
-                    &PropelError::InvalidArgument(first.to_owned()),
+                    &PropelError::InvalidArgument(clap_message(&e.render().to_string())),
                     Out {
                         json: true,
                         quiet: false,
@@ -89,8 +83,23 @@ fn clap_error(e: &clap::Error, json: bool, out: &mut dyn Write, err: &mut dyn Wr
             } else {
                 let _ = write!(err, "{}", e.render());
             }
-            PropelError::InvalidArgument(String::new()).exit_code()
+            propel_proto::ErrorCode::InvalidArgument.exit_code()
         }
+    }
+}
+
+/// A rendered clap error as one line: the error and its tips, without the usage footer.
+fn clap_message(rendered: &str) -> String {
+    let parts: Vec<&str> = rendered
+        .lines()
+        .take_while(|l| !l.starts_with("Usage:") && !l.starts_with("For more information"))
+        .map(|l| l.trim().trim_start_matches("error: "))
+        .filter(|l| !l.is_empty())
+        .collect();
+    if parts.is_empty() {
+        "invalid arguments".to_owned()
+    } else {
+        parts.join("; ")
     }
 }
 
@@ -145,12 +154,12 @@ fn dispatch(cli: Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn Writ
 fn not_implemented(cmd: &Cmd) -> Result<()> {
     Err(PropelError::NotImplemented {
         feature: format!("propel {}", cmd.name()),
-        available_in: Some(cmd.milestone().to_owned()),
+        available_in: cmd.planned_in().map(str::to_owned),
     })
 }
 
 fn version(o: Out, out: &mut dyn Write) -> Result<()> {
-    let v = propel_core::version_info();
+    let v = propel_core::version_info(env!("PROPEL_BUILD_ID_RESOLVED"));
     if o.json {
         return emit_json(out, &v);
     }
@@ -174,22 +183,35 @@ struct InitResult {
     eula_accepted: bool,
 }
 
+/// Creates `path` with `bytes`, failing with `AlreadyExists` rather than replacing a file.
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    let r = f.write_all(bytes).and_then(|()| f.sync_all());
+    if r.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    r
+}
+
 fn init(a: &InitArgs, o: Out, out: &mut dyn Write) -> Result<()> {
-    let io = |what: &str, p: &Path, e: std::io::Error| {
-        PropelError::Internal(format!("{what} {}: {e}", p.display()))
-    };
-    std::fs::create_dir_all(&a.dir).map_err(|e| io("create", &a.dir, e))?;
+    std::fs::create_dir_all(&a.dir).map_err(|e| PropelError::io("create", &a.dir, e))?;
     let path = a.dir.join(recipe::RECIPE_FILE);
-    if path.exists() && !a.force {
-        return Err(PropelError::InvalidArgument(format!(
+    let exists = || {
+        PropelError::InvalidArgument(format!(
             "{} already exists (use --force to overwrite)",
             path.display()
-        )));
+        ))
+    };
+    if path.exists() && !a.force {
+        return Err(exists());
     }
     let name = match &a.name {
         Some(n) => n.clone(),
         None => {
-            let abs = std::fs::canonicalize(&a.dir).map_err(|e| io("resolve", &a.dir, e))?;
+            let abs = std::fs::canonicalize(&a.dir).map_err(|e| PropelError::io("resolve", &a.dir, e))?;
             abs.file_name()
                 .and_then(|n| n.to_str())
                 .and_then(propel_core::scaffold::name_from_dir)
@@ -201,9 +223,15 @@ fn init(a: &InitArgs, o: Out, out: &mut dyn Write) -> Result<()> {
         paper_version: a.paper.clone(),
         accept_eula: a.accept_eula,
     })?;
-    let tmp = a.dir.join(format!(".{}.tmp", recipe::RECIPE_FILE));
-    std::fs::write(&tmp, &text).map_err(|e| io("write", &tmp, e))?;
-    std::fs::rename(&tmp, &path).map_err(|e| io("write", &path, e))?;
+    if a.force {
+        propel_core::fsx::write_atomic(&path, text.as_bytes(), 0o644)?;
+    } else {
+        // Exclusive create: a recipe that appeared since the check above is never clobbered.
+        write_new(&path, text.as_bytes()).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => exists(),
+            _ => PropelError::io("write", &path, e),
+        })?;
+    }
 
     if o.json {
         return emit_json(

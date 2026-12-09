@@ -52,9 +52,12 @@ pub fn render(opts: &InitOptions) -> Result<String> {
         "eula    = false                # REQUIRED: set to true to accept https://aka.ms/MinecraftEULA"
             .to_owned()
     };
+    // The template spells out the defaults, so it shows exactly what an omitted field means.
+    let vm = crate::recipe::Vm::default();
+    let snapshot = crate::recipe::SnapshotSpec::default();
     Ok(format!(
         r#"# Propel recipe. Build a snapshot with `propel build`, then restore it with `propel spawn {name}`.
-schema = 1
+schema = {schema}
 name   = "{name}"
 
 [server]
@@ -76,17 +79,22 @@ build   = "latest-stable"        # or a pinned build number; the resolved build 
 # version = "5.5.71"
 
 [vm]
-memory_mib = 2048
-vcpus      = 2
+memory_mib = {memory_mib}
+vcpus      = {vcpus}
 
 [network]
 egress = "none"                  # offline guest (deterministic tests); "nat" opts into egress
 
 [snapshot]
-ready  = "slp"                   # ready when a real Server List Ping answers
-settle = "20s"
+ready  = "{ready}"                   # ready when a real Server List Ping answers
+settle = "{settle}"
 "#,
-        name = opts.name
+        name = opts.name,
+        schema = crate::recipe::RECIPE_SCHEMA,
+        memory_mib = vm.memory_mib,
+        vcpus = vm.vcpus,
+        ready = snapshot.ready,
+        settle = snapshot.settle,
     ))
 }
 
@@ -112,6 +120,8 @@ mod tests {
         assert_eq!(r.server.version, "26.3");
         assert_eq!(r.server.build, Build::LatestStable);
         assert_eq!(r.name.as_deref(), Some("my-plugin"));
+        assert_eq!(r.vm, crate::recipe::Vm::default(), "spelled-out defaults");
+        assert_eq!(r.snapshot, crate::recipe::SnapshotSpec::default());
         let e = r.validate_for_build(None).unwrap_err();
         assert!(e.to_string().contains("server.eula: must be true"), "{e}");
     }

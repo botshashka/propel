@@ -29,8 +29,10 @@ pub(crate) fn facts(arch: Arch) -> HostFacts {
             free_hugepages: Some(0),
             trial: Some(HugepageTrial {
                 baseline: 0,
+                free_before: 0,
                 requested: 2112,
                 granted: 2112,
+                free_after: 2112,
                 restored: true,
             }),
             trial_error: None,
@@ -331,22 +333,56 @@ fn sysfs_and_procfs_parsers() {
 }
 
 #[test]
-fn kvm_usability() {
-    let ok = facts(Arch::X86_64).kvm;
-    assert!(kvm_usable(&ok));
-    assert!(!kvm_usable(&KvmFacts::missing()));
-    assert!(!kvm_usable(&KvmFacts {
-        api_version: Some(11),
-        ..ok.clone()
-    }));
-    assert!(!kvm_usable(&KvmFacts {
-        missing_extensions: vec!["KVM_CAP_IRQFD".into()],
-        ..ok.clone()
-    }));
-    assert!(!kvm_usable(&KvmFacts {
+fn kvm_verdicts() {
+    let usable = facts(Arch::X86_64);
+    assert_eq!(kvm_verdict(&usable, None), KvmVerdict::Usable);
+    let with = |kvm: KvmFacts, is_root: bool| HostFacts {
+        kvm,
+        is_root,
+        ..facts(Arch::X86_64)
+    };
+    let denied = KvmFacts {
         access: KvmAccess::PermissionDenied,
-        ..ok
-    }));
+        ..usable.kvm.clone()
+    };
+    assert_eq!(
+        kvm_verdict(&with(denied.clone(), false), None),
+        KvmVerdict::RootOnly
+    );
+    let unusable = |f: &HostFacts, env| match kvm_verdict(f, env) {
+        KvmVerdict::Unusable { summary, fix } => (summary, fix),
+        v => panic!("{v:?}"),
+    };
+    assert_eq!(
+        unusable(&with(denied, true), None).0,
+        "/dev/kvm can't be opened even as root"
+    );
+    let (summary, fix) = unusable(&with(KvmFacts::missing(), true), Some(EnvClass::BareMetal));
+    assert_eq!(summary, "no /dev/kvm on this host");
+    assert!(fix.unwrap().contains("VT-x"));
+    let fix = unusable(&with(KvmFacts::missing(), true), Some(EnvClass::KvmNested)).1;
+    assert!(fix.unwrap().contains("nested virtualization"));
+    let arm64 = HostFacts {
+        kvm: KvmFacts::missing(),
+        ..facts(Arch::Aarch64)
+    };
+    assert!(unusable(&arm64, None).1.unwrap().contains("gVisor"));
+    let old_api = KvmFacts {
+        api_version: Some(11),
+        ..usable.kvm.clone()
+    };
+    assert_eq!(
+        unusable(&with(old_api, true), None),
+        ("KVM API version Some(11), need 12".into(), None)
+    );
+    let missing_cap = KvmFacts {
+        missing_extensions: vec!["KVM_CAP_IRQFD".into()],
+        ..usable.kvm.clone()
+    };
+    assert_eq!(
+        unusable(&with(missing_cap, true), None).0,
+        "KVM lacks what Firecracker needs: KVM_CAP_IRQFD"
+    );
 }
 
 #[test]

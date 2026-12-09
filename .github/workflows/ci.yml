@@ -6,9 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Superseded PR runs are cancelled; every push to main is verified to completion.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -18,13 +19,17 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  # The repo is public: no home paths, personal emails or private-notes references (CLAUDE.md).
+  # The repo is public: no home paths, personal emails or private-notes references (CLAUDE.md),
+  # in tracked files or in any commit's author, committer or message.
   privacy:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - run: ./scripts/privacy-check.sh
+      - run: ./scripts/privacy-check.sh --commits HEAD
 
   lint:
     runs-on: ubuntu-latest
@@ -63,17 +68,9 @@ jobs:
         target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
     steps:
       - uses: actions/checkout@v5
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/dist
         with:
-          key: ${{ matrix.target }}
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.14.1
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-zigbuild
-      - name: cargo xtask dist
-        run: cargo xtask dist --target ${{ matrix.target }}
+          target: ${{ matrix.target }}
       - name: binaries are static
         run: |
           d=target/dist/${{ matrix.target }}
@@ -120,5 +117,4 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build -p propel-cli
-      - run: cargo test -p propel-cli -p propel-proto
+      - run: cargo test --workspace

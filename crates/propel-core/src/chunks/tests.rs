@@ -222,6 +222,10 @@ fn structurally_invalid_indexes_are_rejected() {
         (|ix| ix.pages[2].idx = 9, "beyond"),
         (|ix| ix.pages[1].off += 1, "at offset"),
         (|ix| ix.pages[0].len = 0, "zero length"),
+        (
+            |ix| ix.total_bytes = crate::jcs::MAX_SAFE_INTEGER + 1,
+            "exceeds 2^53",
+        ),
     ];
     for (mutate, needle) in mutations {
         let mut ix = good.clone();
@@ -260,4 +264,9 @@ fn io_errors_propagate() {
     // EINTR is retried; the 1-byte reads then fill exactly one page.
     let ix = write_chunks(std::io::Read::take(Interrupted(true), P), P, Vec::new()).unwrap();
     assert_eq!((ix.total_bytes, ix.pages.len()), (P, 1));
+}
+
+#[test]
+fn the_compression_name_records_the_level_used() {
+    assert_eq!(COMPRESSION, format!("zstd-{ZSTD_LEVEL}"));
 }

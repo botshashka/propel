@@ -105,12 +105,37 @@ pub struct BaseImage {
     pub aarch64: BaseArch,
 }
 
+/// Who installs the runtime assets (spec §2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderKind {
+    /// Download every input and build the rootfs on this host (v0.1).
+    LocalBuild,
+    /// Download a prebuilt rootfs (Option 1, stub).
+    GithubRelease,
+}
+
+impl ProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProviderKind::LocalBuild => "local-build",
+            ProviderKind::GithubRelease => "github-release",
+        }
+    }
+}
+
+impl std::fmt::Display for ProviderKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// `assets/assets.lock.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssetLock {
     pub schema: u32,
-    pub provider: String,
+    pub provider: ProviderKind,
     pub rootfs_build: u32,
     pub firecracker: PerArch<FirecrackerAsset>,
     pub kernel: PerArch<FileAsset>,
@@ -137,12 +162,6 @@ impl AssetLock {
                 lock.schema
             )));
         }
-        if !matches!(lock.provider.as_str(), "local-build" | "github-release") {
-            return Err(invalid(format!(
-                "provider must be \"local-build\" or \"github-release\", not {:?}",
-                lock.provider
-            )));
-        }
         if lock.base.sources.is_empty() {
             return Err(invalid("base.sources must list at least one registry".into()));
         }
@@ -157,7 +176,7 @@ impl AssetLock {
         for arch in [Arch::X86_64, Arch::Aarch64] {
             let b = lock.base.for_arch(arch);
             if b.layers.is_empty() {
-                return Err(invalid(format!("base.{} has no layers", arch_str(arch))));
+                return Err(invalid(format!("base.{arch} has no layers")));
             }
             if let Some(l) = b
                 .layers
@@ -165,10 +184,8 @@ impl AssetLock {
                 .find(|l| l.media_type != GZIP_LAYER && l.media_type != DOCKER_GZIP_LAYER)
             {
                 return Err(invalid(format!(
-                    "base.{} layer {} has media type {:?}; only gzip tar layers are supported",
-                    arch_str(arch),
-                    l.digest,
-                    l.media_type
+                    "base.{arch} layer {} has media type {:?}; only gzip tar layers are supported",
+                    l.digest, l.media_type
                 )));
             }
             let urls = [
@@ -202,13 +219,6 @@ impl BaseImage {
     }
 }
 
-pub fn arch_str(a: Arch) -> &'static str {
-    match a {
-        Arch::X86_64 => "x86_64",
-        Arch::Aarch64 => "aarch64",
-    }
-}
-
 /// The guest-side files Propel itself puts into every rootfs (spec §2.4 step 3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestPayload {
@@ -230,7 +240,6 @@ impl GuestPayload {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetPlan {
     pub arch: Arch,
-    pub provider: String,
     pub rootfs_build: u32,
     pub firecracker_version: String,
     pub firecracker: FirecrackerAsset,
@@ -249,7 +258,6 @@ impl AssetPlan {
     pub fn new(lock: &AssetLock, arch: Arch, payload: GuestPayload) -> AssetPlan {
         AssetPlan {
             arch,
-            provider: lock.provider.clone(),
             rootfs_build: lock.rootfs_build,
             firecracker_version: lock.firecracker.version.clone(),
             firecracker: lock.firecracker.get(arch).clone(),
@@ -266,15 +274,12 @@ impl AssetPlan {
     }
 
     /// The canonical object `assets_hash` is the JCS digest of. Inputs only: every upstream
-    /// sha256, the guest payload digests, the rootfs build version — no URLs, no provider.
+    /// sha256, the guest payload digests, the rootfs build version and layout — no URLs, no
+    /// provider.
     pub fn hash_inputs(&self) -> Value {
-        let files: serde_json::Map<String, Value> = rootfs::ROOTFS_FILES
-            .iter()
-            .map(|f| (f.path.to_owned(), json!(Sha256Hex::of(f.bytes))))
-            .collect();
         json!({
             "schema": "propel.assets/v1",
-            "arch": arch_str(self.arch),
+            "arch": self.arch,
             "rootfs_build": self.rootfs_build,
             "firecracker": {
                 "version": self.firecracker_version,
@@ -292,8 +297,8 @@ impl AssetPlan {
             "guest": {
                 "guest_init": Sha256Hex::of(&self.payload.guest_init),
                 "guard_agent": Sha256Hex::of(&self.payload.agent_jar),
-                "files": files,
             },
+            "rootfs": rootfs::layout(),
         })
     }
 
@@ -335,21 +340,21 @@ impl AssetStore {
     pub fn firecracker(&self, version: &str, arch: Arch) -> PathBuf {
         self.runtime
             .join("firecracker")
-            .join(format!("v{version}-{}", arch_str(arch)))
+            .join(format!("v{version}-{arch}"))
             .join("firecracker")
     }
 
     pub fn kernel(&self, version: &str, arch: Arch) -> PathBuf {
         self.runtime
             .join("kernel")
-            .join(format!("vmlinux-{version}-{}", arch_str(arch)))
+            .join(format!("vmlinux-{version}-{arch}"))
     }
 
     /// `rootfs/sha256-<hex>.ext4` (the `images/` naming: no `:` in file names).
     pub fn rootfs(&self, assets_hash: &Digest) -> PathBuf {
         self.runtime
             .join("rootfs")
-            .join(format!("sha256-{}.ext4", hex::encode(assets_hash.0)))
+            .join(format!("sha256-{}.ext4", assets_hash.hex()))
     }
 
     pub fn build_dir(&self) -> PathBuf {
@@ -390,13 +395,10 @@ pub trait Progress {
 pub struct NoProgress;
 impl Progress for NoProgress {}
 
-/// Installs a plan's runtime assets into a store (spec §2.4).
-///
-/// Synchronous: `propel setup` is a one-shot command, and the M4 daemon calls providers from a
-/// blocking task.
+/// Installs a plan's runtime assets into a store (spec §2.4). Synchronous: callers with an
+/// async runtime run it on a blocking task.
 pub trait AssetProvider: Send + Sync + std::fmt::Debug {
-    /// `"local-build"` (v0.1) or `"github-release"` (Option 1).
-    fn id(&self) -> &'static str;
+    fn kind(&self) -> ProviderKind;
     fn ensure(
         &self,
         plan: &AssetPlan,
@@ -407,15 +409,12 @@ pub trait AssetProvider: Send + Sync + std::fmt::Debug {
 
 /// The provider a lock names.
 pub fn provider_for(
-    lock_provider: &str,
+    kind: ProviderKind,
     transport: std::sync::Arc<dyn download::Transport>,
-) -> crate::Result<Box<dyn AssetProvider>> {
-    match lock_provider {
-        "local-build" => Ok(Box::new(LocalBuildProvider::new(transport))),
-        "github-release" => Ok(Box::new(GitHubReleaseProvider)),
-        other => Err(PropelError::InvalidArgument(format!(
-            "unknown asset provider {other:?}"
-        ))),
+) -> Box<dyn AssetProvider> {
+    match kind {
+        ProviderKind::LocalBuild => Box::new(LocalBuildProvider::new(transport)),
+        ProviderKind::GithubRelease => Box::new(GitHubReleaseProvider),
     }
 }
 

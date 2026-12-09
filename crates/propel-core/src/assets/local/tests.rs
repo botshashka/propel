@@ -4,7 +4,7 @@ use crate::assets::rootfs::tests::{Tar, debian_like, payload};
 use crate::assets::{
     AssetLock, FileAsset, FirecrackerAsset, GuestPayload, JdkAsset, Layer, NoProgress, RegistrySource,
 };
-use crate::digest::Digest;
+use crate::digest::{Digest, Sha256Hex};
 use crate::manifest::Arch;
 use std::cell::{Cell, RefCell};
 
@@ -112,7 +112,7 @@ fn installs_everything_then_a_second_run_downloads_nothing() {
     let store = AssetStore::new(d.path());
     PACKS.with(|c| c.set(0));
     let p = provider(t.clone());
-    assert_eq!(p.id(), "local-build");
+    assert_eq!(p.kind(), ProviderKind::LocalBuild);
 
     let (rt, stats) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
     assert_eq!(stats.downloads, 4);
@@ -155,12 +155,40 @@ fn installs_everything_then_a_second_run_downloads_nothing() {
     let requests = t.urls().len();
     assert_eq!(requests, 4);
 
-    // Second run: everything is already there — zero requests, no rebuild.
+    // Second run: everything is already installed — no inputs needed, no rebuild.
     let (rt2, stats2) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
     assert_eq!(rt2, rt);
-    assert_eq!((stats2.downloads, stats2.bytes, stats2.cached), (0, 0, 4));
+    assert_eq!((stats2.downloads, stats2.bytes, stats2.cached), (0, 0, 0));
     assert_eq!(t.urls().len(), requests);
     assert_eq!(PACKS.with(Cell::get), 1);
+
+    // The kernel is a hard link to its verified download: installing it copied nothing.
+    use std::os::unix::fs::MetadataExt;
+    let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+    assert_eq!(ino(&rt.kernel.path), ino(&store.dl(&fx.plan.kernel.sha256)));
+
+    // Only the rootfs gone: only its inputs are needed, both from the download cache.
+    fs::remove_file(&rt.rootfs.path).unwrap();
+    let (_, stats3) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
+    assert_eq!((stats3.downloads, stats3.cached), (0, 2));
+    assert_eq!(PACKS.with(Cell::get), 2);
+}
+
+#[test]
+fn leftovers_of_crashed_runs_are_swept() {
+    let fx = fixture(payload());
+    let d = tempfile::tempdir().unwrap();
+    let store = AssetStore::new(d.path());
+    let packing = store.runtime.join("rootfs/.tmp-123-456.ext4");
+    let scratch = store.build_dir().join("123-456/root/etc");
+    fs::create_dir_all(packing.parent().unwrap()).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    fs::write(&packing, b"half an image").unwrap();
+    provider(Fake::with(fx.routes.clone()))
+        .ensure(&fx.plan, &store, &NoProgress)
+        .unwrap();
+    assert!(!packing.exists());
+    assert!(!store.build_dir().exists());
 }
 
 #[test]
@@ -170,16 +198,23 @@ fn a_corrupted_cache_entry_is_downloaded_again() {
     let d = tempfile::tempdir().unwrap();
     let store = AssetStore::new(d.path());
     let p = provider(t.clone());
-    p.ensure(&fx.plan, &store, &NoProgress).unwrap();
+    let (rt, _) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
+    for f in [&rt.firecracker.path, &rt.kernel.path, &rt.rootfs.path] {
+        fs::remove_file(f).unwrap();
+    }
+    let layer_dl = store.dl(&fx.plan.base.layers[0].digest.into());
+    fs::remove_file(&layer_dl).unwrap();
+    fs::write(&layer_dl, b"bit rot").unwrap();
+    fs::remove_file(store.dl(&fx.plan.kernel.sha256)).unwrap();
     fs::write(store.dl(&fx.plan.kernel.sha256), b"bit rot").unwrap();
-    fs::write(store.dl(&Sha256Hex(fx.plan.base.layers[0].digest.0)), b"bit rot").unwrap();
-    fs::remove_file(store.firecracker("1.18.0", Arch::X86_64)).unwrap();
-    let (_, stats) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
-    assert_eq!((stats.downloads, stats.cached), (2, 2));
+    let (rt2, stats) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
     assert_eq!(
-        fs::read(store.firecracker("1.18.0", Arch::X86_64)).unwrap(),
-        FC_BIN
+        (stats.downloads, stats.cached),
+        (2, 2),
+        "kernel + layer again; fc + jdk cached"
     );
+    assert_eq!(rt2, rt);
+    assert_eq!(fs::read(&rt.kernel.path).unwrap(), KERNEL);
 }
 
 #[test]
@@ -254,40 +289,66 @@ fn extract_member_checks_presence_and_digest() {
     let tgz = d.path().join("fc.tgz");
     fs::write(&tgz, Tar::new().file("a/fc", FC_BIN, 0o755).gz()).unwrap();
     let dst = d.path().join("out/fc");
-    let e = extract_member(&tgz, "a/missing", &dst, &Sha256Hex::of(FC_BIN), 0o755).unwrap_err();
+    let bin = |sha: Sha256Hex| Expected {
+        sha256: sha,
+        size: None,
+        mode: 0o755,
+    };
+    let e = extract_member(&tgz, FC_URL, "a/missing", &dst, &bin(Sha256Hex::of(FC_BIN))).unwrap_err();
     assert!(e.to_string().contains("has no member a/missing"), "{e}");
-    let e = extract_member(&tgz, "a/fc", &dst, &Sha256Hex::of(b"other"), 0o755).unwrap_err();
-    assert!(e.to_string().contains("the lock pins"), "{e}");
-    assert!(!dst.exists() && !dst.with_extension("partial").exists());
-    extract_member(&tgz, "a/fc", &dst, &Sha256Hex::of(FC_BIN), 0o755).unwrap();
-    assert_eq!(fs::read(&dst).unwrap(), FC_BIN);
+    // The tarball verified but its binary doesn't: the pinned bytes didn't arrive (exit 10).
+    let e = extract_member(&tgz, FC_URL, "a/fc", &dst, &bin(Sha256Hex::of(b"other"))).unwrap_err();
+    assert_eq!(e.exit_code(), 10);
     assert!(
-        extract_member(
-            &d.path().join("nope.tgz"),
-            "a/fc",
-            &dst,
-            &Sha256Hex::of(FC_BIN),
-            0o755
-        )
-        .is_err()
+        e.to_string()
+            .contains(&format!("download of {FC_URL} failed: a/fc: sha256 mismatch")),
+        "{e}"
     );
+    assert!(!dst.exists() && !dst.with_extension("partial").exists());
+    extract_member(&tgz, FC_URL, "a/fc", &dst, &bin(Sha256Hex::of(FC_BIN))).unwrap();
+    assert_eq!(fs::read(&dst).unwrap(), FC_BIN);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o755);
+    let e = extract_member(
+        &d.path().join("nope.tgz"),
+        FC_URL,
+        "a/fc",
+        &dst,
+        &bin(Sha256Hex::of(FC_BIN)),
+    );
+    assert!(e.is_err());
+    // A corrupt archive is a local read error, not a download failure.
+    let truncated = d.path().join("bad.tgz");
+    let gz = Tar::new().file("a/fc", &vec![7u8; 1 << 16], 0o755).gz();
+    fs::write(&truncated, &gz[..gz.len() / 2]).unwrap();
+    let e = extract_member(&truncated, FC_URL, "a/fc", &dst, &bin(Sha256Hex::of(FC_BIN))).unwrap_err();
+    assert_eq!(e.exit_code(), 1, "{e}");
 }
 
 #[test]
-fn install_copy_is_idempotent() {
+fn install_verified_links_and_replaces() {
     let d = tempfile::tempdir().unwrap();
     let src = d.path().join("src");
     fs::write(&src, KERNEL).unwrap();
     let dst = d.path().join("k/vmlinux");
-    install_copy(&src, &dst, &Sha256Hex::of(KERNEL), 0o444).unwrap();
-    let before = fs::metadata(&dst).unwrap().modified().unwrap();
-    install_copy(&src, &dst, &Sha256Hex::of(KERNEL), 0o444).unwrap();
-    assert_eq!(
-        fs::metadata(&dst).unwrap().modified().unwrap(),
-        before,
-        "not rewritten"
-    );
+    fs::create_dir_all(dst.parent().unwrap()).unwrap();
+    fs::write(&dst, b"stale").unwrap();
+    install_verified(&src, &dst, 0o444).unwrap();
     assert_eq!(fs::read(&dst).unwrap(), KERNEL);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o444);
+    let names: Vec<_> = fs::read_dir(dst.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(names, ["vmlinux"]);
+    assert!(install_verified(&d.path().join("missing"), &dst, 0o444).is_err());
+    assert_eq!(
+        fs::read(&dst).unwrap(),
+        KERNEL,
+        "a failed install keeps the old file"
+    );
 }
 
 #[test]
@@ -317,5 +378,5 @@ fn concurrent_installs_serialise_on_the_lock() {
 fn new_uses_mke2fs_and_the_euid() {
     let p = LocalBuildProvider::new(Fake::with(vec![]));
     assert!(std::ptr::fn_addr_eq(p.pack, rootfs::mke2fs as Pack));
-    assert_eq!(p.preserve_owner, is_root());
+    assert_eq!(p.preserve_owner, crate::is_root());
 }

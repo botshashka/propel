@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const GROUP: &str = "propel";
+/// The daemon's API socket (the socket unit listens there).
+pub const DAEMON_SOCKET: &str = "/run/propel/propel.sock";
 pub const UDEV_RULE_PATH: &str = "etc/udev/rules.d/99-propel-kvm.rules";
 pub const SERVICE_PATH: &str = "etc/systemd/system/propel.service";
 pub const SOCKET_PATH: &str = "etc/systemd/system/propel.socket";
@@ -19,21 +21,26 @@ pub const SOCKET_PATH: &str = "etc/systemd/system/propel.socket";
 pub const UDEV_RULE: &str = "# Installed by `propel setup --ci`: let every user open /dev/kvm on this CI runner.\n\
 KERNEL==\"kvm\", GROUP=\"kvm\", MODE=\"0666\", OPTIONS+=\"static_node=kvm\"\n";
 
-pub const SOCKET_UNIT: &str = "\
+/// The socket unit: the API socket, reachable by the `propel` group.
+pub fn socket_unit() -> String {
+    format!(
+        "\
 # Installed by `propel setup`.
 [Unit]
 Description=Propel daemon API socket
 
 [Socket]
-ListenStream=/run/propel/propel.sock
+ListenStream={DAEMON_SOCKET}
 SocketUser=root
-SocketGroup=propel
+SocketGroup={GROUP}
 SocketMode=0660
 DirectoryMode=0755
 
 [Install]
 WantedBy=sockets.target
-";
+"
+    )
+}
 
 /// The service unit for the daemon at `exe` (spec §3.2: delegated cgroup, `KillMode=mixed`,
 /// 15 s stop timeout).
@@ -88,7 +95,9 @@ pub struct RealRunner;
 
 impl Runner for RealRunner {
     fn run(&self, argv: &[&str]) -> crate::Result<()> {
-        let (prog, args) = argv.split_first().expect("argv has a program");
+        let (prog, args) = argv
+            .split_first()
+            .ok_or_else(|| PropelError::internal("an empty command line"))?;
         let out = Command::new(prog)
             .args(args)
             .output()
@@ -177,26 +186,49 @@ pub fn group_membership(etc_group: &str, group: &str, user: Option<&str>) -> (bo
     (false, false)
 }
 
-/// Writes `content` to `path` unless it already holds exactly that.
+/// Writes `content` to `path` (atomically, durably) unless it already holds exactly that.
 pub fn ensure_file(path: &Path, content: &str, mode: u32) -> crate::Result<Change> {
-    let io = |e: std::io::Error| PropelError::Internal(format!("write {}: {e}", path.display()));
-    let change = match std::fs::read_to_string(path) {
-        Ok(cur) if cur == content => return Ok(Change::Unchanged),
-        Ok(_) => Change::Updated,
-        Err(_) => Change::Created,
-    };
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(io)?;
+    Ok(Staged::default().ensure(path, content, mode)?.0)
+}
+
+/// Files one step wrote, with what they held before: if the step's activation command fails,
+/// they are put back, so the next `setup` sees the change again and retries the command instead
+/// of finding the file "unchanged" and never activating it.
+#[derive(Debug, Default)]
+struct Staged {
+    previous: Vec<(PathBuf, Option<String>, u32)>,
+}
+
+impl Staged {
+    fn ensure(mut self, path: &Path, content: &str, mode: u32) -> crate::Result<(Change, Staged)> {
+        let previous = std::fs::read_to_string(path).ok();
+        let change = match &previous {
+            Some(cur) if cur == content => return Ok((Change::Unchanged, self)),
+            Some(_) => Change::Updated,
+            None => Change::Created,
+        };
+        crate::fsx::write_atomic(path, content.as_bytes(), mode)?;
+        self.previous.push((path.to_path_buf(), previous, mode));
+        Ok((change, self))
     }
-    let tmp = path.with_extension("propel-tmp");
-    std::fs::write(&tmp, content).map_err(io)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)).map_err(io)?;
+
+    /// Runs `activate` if anything changed, restoring every file if it fails.
+    fn activate(self, activate: impl FnOnce() -> crate::Result<()>) -> crate::Result<()> {
+        if self.previous.is_empty() {
+            return Ok(());
+        }
+        let Err(e) = activate() else {
+            return Ok(());
+        };
+        for (path, previous, mode) in self.previous.into_iter().rev() {
+            // Best effort: the activation error is the one to report.
+            let _ = match previous {
+                Some(c) => crate::fsx::write_atomic(&path, c.as_bytes(), mode),
+                None => std::fs::remove_file(&path).map_err(|e| PropelError::io("remove", &path, e)),
+            };
+        }
+        Err(e)
     }
-    std::fs::rename(&tmp, path).map_err(io)?;
-    Ok(change)
 }
 
 /// Applies the host integration. Idempotent.
@@ -207,7 +239,8 @@ pub fn integrate(paths: &SystemPaths, run: &dyn Runner, o: &IntegrateOptions) ->
     let group = if exists {
         Change::Unchanged
     } else {
-        run.run(&["groupadd", "--system", GROUP])?;
+        // `-f`: a group only NSS knows (LDAP, sssd) already exists; that's success.
+        run.run(&["groupadd", "-f", "--system", GROUP])?;
         Change::Created
     };
     let member_added = match member {
@@ -219,28 +252,26 @@ pub fn integrate(paths: &SystemPaths, run: &dyn Runner, o: &IntegrateOptions) ->
     };
 
     let udev_rule = if o.ci {
-        let c = ensure_file(&paths.path(UDEV_RULE_PATH), UDEV_RULE, 0o644)?;
-        if c.changed() {
+        let (c, staged) = Staged::default().ensure(&paths.path(UDEV_RULE_PATH), UDEV_RULE, 0o644)?;
+        staged.activate(|| {
             run.run(&["udevadm", "control", "--reload-rules"])?;
             run.run(&["udevadm", "trigger", "--name-match=kvm"])?;
-            run.run(&["udevadm", "settle"])?;
-        }
+            run.run(&["udevadm", "settle"])
+        })?;
         Some(c)
     } else {
         None
     };
 
-    let s = ensure_file(&paths.path(SERVICE_PATH), &service_unit(&o.exe), 0o644)?;
-    let k = ensure_file(&paths.path(SOCKET_PATH), SOCKET_UNIT, 0o644)?;
+    let (s, staged) = Staged::default().ensure(&paths.path(SERVICE_PATH), &service_unit(&o.exe), 0o644)?;
+    let (k, staged) = staged.ensure(&paths.path(SOCKET_PATH), &socket_unit(), 0o644)?;
     let units = match (s, k) {
         (Change::Unchanged, Change::Unchanged) => Change::Unchanged,
         (Change::Created, Change::Created) => Change::Created,
         _ => Change::Updated,
     };
-    if units.changed() {
-        // Installed, not enabled: the daemon itself arrives in M4.
-        run.run(&["systemctl", "daemon-reload"])?;
-    }
+    // Installed, not enabled: `propel serve` starts the daemon.
+    staged.activate(|| run.run(&["systemctl", "daemon-reload"]))?;
     Ok(SystemReport {
         group,
         member_added,
@@ -310,7 +341,7 @@ mod tests {
         assert_eq!(
             *r.0.borrow(),
             [
-                "groupadd --system propel",
+                "groupadd -f --system propel",
                 "usermod -aG propel runner",
                 "udevadm control --reload-rules",
                 "udevadm trigger --name-match=kvm",
@@ -331,17 +362,14 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(paths.path(SOCKET_PATH)).unwrap(),
-            SOCKET_UNIT
+            socket_unit()
         );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let m = std::fs::metadata(paths.path(SOCKET_PATH))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(m & 0o777, 0o644);
-        }
+        use std::os::unix::fs::PermissionsExt;
+        let m = std::fs::metadata(paths.path(SOCKET_PATH))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(m & 0o777, 0o644);
 
         // The group now exists with the member (what groupadd/usermod would have done).
         std::fs::write(paths.path("etc/group"), "root:x:0:\npropel:x:990:runner\n").unwrap();
@@ -364,7 +392,7 @@ mod tests {
         assert!(!paths.path(UDEV_RULE_PATH).exists());
         assert_eq!(
             *r.0.borrow(),
-            ["groupadd --system propel", "systemctl daemon-reload"]
+            ["groupadd -f --system propel", "systemctl daemon-reload"]
         );
     }
 
@@ -384,9 +412,53 @@ mod tests {
         assert_eq!(rep.units, Change::Updated);
         assert_eq!(*r.0.borrow(), ["systemctl daemon-reload"]);
         assert_eq!(
-            ensure_file(&paths.path(SOCKET_PATH), SOCKET_UNIT, 0o644).unwrap(),
+            ensure_file(&paths.path(SOCKET_PATH), &socket_unit(), 0o644).unwrap(),
             Change::Unchanged
         );
+    }
+
+    /// A failed activation puts the files back, so the next run sees the change and retries it.
+    #[test]
+    fn a_failed_reload_rolls_its_files_back() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = SystemPaths {
+            sysroot: d.path().to_path_buf(),
+        };
+        std::fs::create_dir_all(paths.path("etc")).unwrap();
+        std::fs::write(paths.path("etc/group"), "propel:x:990:\n").unwrap();
+        let e = integrate(
+            &paths,
+            &Rec(RefCell::default(), Some("udevadm")),
+            &opts(true, None),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("udevadm failed"), "{e}");
+        assert!(!paths.path(UDEV_RULE_PATH).exists(), "a created rule is removed");
+
+        // Units: an update is reverted to the old content, a creation removed.
+        integrate(&paths, &Rec::default(), &opts(false, None)).unwrap();
+        let old = std::fs::read_to_string(paths.path(SERVICE_PATH)).unwrap();
+        let mut o = opts(false, None);
+        o.exe = PathBuf::from("/opt/propel/bin/propel");
+        let e = integrate(&paths, &Rec(RefCell::default(), Some("systemctl")), &o).unwrap_err();
+        assert!(e.to_string().contains("systemctl failed"), "{e}");
+        assert_eq!(std::fs::read_to_string(paths.path(SERVICE_PATH)).unwrap(), old);
+        assert_eq!(
+            std::fs::read_to_string(paths.path(SOCKET_PATH)).unwrap(),
+            socket_unit(),
+            "an unchanged file is left alone"
+        );
+        let r = Rec::default();
+        assert_eq!(integrate(&paths, &r, &o).unwrap().units, Change::Updated);
+        assert_eq!(*r.0.borrow(), ["systemctl daemon-reload"], "retried");
+    }
+
+    #[test]
+    fn the_socket_unit_serves_the_group() {
+        let u = socket_unit();
+        assert!(u.contains(&format!("ListenStream={DAEMON_SOCKET}\n")));
+        assert!(u.contains(&format!("SocketGroup={GROUP}\n")));
+        assert!(RealRunner.run(&[]).is_err());
     }
 
     #[test]

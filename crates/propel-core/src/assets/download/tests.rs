@@ -125,7 +125,7 @@ fn fetch(replies: Vec<Reply>, body_sha_of: &[u8]) -> (crate::Result<u64>, tempfi
         &http(t.clone()),
         URL,
         &[],
-        &Sha256Hex::of(body_sha_of),
+        &Expected::sha256(Sha256Hex::of(body_sha_of)),
         &d.path().join("dl/x"),
     );
     (r, d, t)
@@ -202,12 +202,71 @@ fn a_tampered_download_fails_sha_with_exit_10_and_leaves_nothing() {
 }
 
 #[test]
-fn a_broken_body_is_download_failed() {
-    let (r, d, _) = fetch(vec![Reply::BrokenBody(b"half".to_vec())], b"whole");
+fn a_body_that_breaks_off_is_retried() {
+    slept();
+    let (r, d, t) = fetch(vec![Reply::BrokenBody(b"who".to_vec()), ok(b"whole")], b"whole");
+    assert_eq!(r.unwrap(), 5);
+    assert_eq!(std::fs::read(d.path().join("dl/x")).unwrap(), b"whole");
+    assert_eq!((t.urls().len(), slept()), (2, vec![1]));
+
+    let (r, d, t) = fetch(vec![Reply::BrokenBody(b"half".to_vec())], b"whole");
     let e = r.unwrap_err();
     assert_eq!(e.exit_code(), 10);
-    assert!(e.to_string().contains("reading the body: reset by peer"), "{e}");
+    assert!(
+        e.to_string()
+            .contains("the body broke off: reset by peer after 5 attempts"),
+        "{e}"
+    );
     assert!(!d.path().join("dl/x.partial").exists());
+    assert_eq!(t.urls().len(), 5);
+    slept();
+}
+
+#[test]
+fn verified_writes_check_size_and_mode() {
+    let d = tempfile::tempdir().unwrap();
+    let dst = d.path().join("f");
+    let want = |size| Expected {
+        sha256: Sha256Hex::of(b"abc"),
+        size,
+        mode: 0o600,
+    };
+    assert_eq!(write_verified(&b"abc"[..], &dst, &want(Some(3))).unwrap(), 3);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    for (body, size, msg) in [
+        (&b"abcd"[..], Some(3), "expected 3 bytes, got more 4"),
+        (&b"ab"[..], Some(3), "expected 3 bytes, got only 2"),
+        (&b"abd"[..], None, "sha256 mismatch"),
+    ] {
+        match write_verified(body, &d.path().join("g"), &want(size)) {
+            Err(VerifyError::Mismatch(m)) => assert!(m.contains(msg), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(!d.path().join("g").exists() && !d.path().join("g.partial").exists());
+    }
+}
+
+#[test]
+fn verified_or_removed_keeps_only_the_right_bytes() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("f");
+    let sha = Sha256Hex::of(b"abc");
+    assert!(!verified_or_removed(&p, &sha).unwrap(), "absent");
+    std::fs::write(&p, b"abc").unwrap();
+    assert!(verified_or_removed(&p, &sha).unwrap());
+    std::fs::write(&p, b"rot").unwrap();
+    assert!(!verified_or_removed(&p, &sha).unwrap());
+    assert!(!p.exists(), "wrong bytes are removed");
+    std::fs::create_dir(&p).unwrap();
+    std::fs::write(p.join("x"), b"").unwrap();
+    assert!(
+        verified_or_removed(&p, &sha).is_err(),
+        "a directory in the way can't be removed"
+    );
 }
 
 #[test]
@@ -256,10 +315,9 @@ fn helpers() {
         write_verified(
             std::io::empty(),
             Path::new("/proc/definitely/not/writable"),
-            &Sha256Hex::of(b""),
-            URL
+            &Expected::sha256(Sha256Hex::of(b"")),
         ),
-        Err(PropelError::Internal(_))
+        Err(VerifyError::Local(PropelError::Internal(_)))
     ));
 }
 

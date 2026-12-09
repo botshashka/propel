@@ -9,12 +9,14 @@ use std::process::Command;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CollectOptions {
-    /// Trial-grow the 2 MiB pool by this many pages above its baseline, then restore it. Needs
-    /// root; `0` skips the trial.
+    /// Trial-grow the 2 MiB pool until this many pages are free, then restore it. Needs root;
+    /// `0` skips the trial.
     pub hugepage_trial_pages: u64,
+    /// Scan the kernel log for the Hyper-V remote TLB flush line (root only).
+    pub dmesg: bool,
 }
 
-const HUGEPAGES_2M: &str = "/sys/kernel/mm/hugepages/hugepages-2048kB";
+const HUGEPAGES_2M: &str = HUGEPAGES_2M_SYSFS;
 
 fn read_trim(p: impl AsRef<Path>) -> Option<String> {
     std::fs::read_to_string(p).ok().map(|s| s.trim().to_owned())
@@ -27,10 +29,9 @@ fn read_u64(p: impl AsRef<Path>) -> Option<u64> {
 pub fn collect(opts: CollectOptions) -> HostFacts {
     let (kernel_release, kernel_version) = uname();
     let arch = Arch::host().unwrap_or(Arch::X86_64);
-    // SAFETY: geteuid has no preconditions.
-    let is_root = unsafe { libc::geteuid() } == 0;
+    let is_root = crate::is_root();
     let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    let dmesg_remote_tlb_flush = is_root.then(dmesg_remote_tlb_flush).flatten();
+    let dmesg_remote_tlb_flush = (is_root && opts.dmesg).then(dmesg_remote_tlb_flush).flatten();
     HostFacts {
         arch,
         kernel_release,
@@ -140,8 +141,7 @@ fn kvm(arch: Arch) -> KvmFacts {
 fn cpuid() -> Option<CpuidFacts> {
     use std::arch::x86_64::__cpuid;
     // CPUID is unprivileged and always present on x86_64.
-    #[allow(unused_unsafe)]
-    let leaf1 = unsafe { __cpuid(1) };
+    let leaf1 = __cpuid(1);
     let hypervisor_bit = leaf1.ecx & (1 << 31) != 0;
     if !hypervisor_bit {
         return Some(CpuidFacts {
@@ -151,14 +151,10 @@ fn cpuid() -> Option<CpuidFacts> {
             hyperv_recommendations_eax: None,
         });
     }
-    #[allow(unused_unsafe)]
-    let h = unsafe { __cpuid(0x4000_0000) };
+    let h = __cpuid(0x4000_0000);
     let signature = cpuid_signature(h.ebx, h.ecx, h.edx);
-    let hyperv_recommendations_eax = (signature == "Microsoft Hv" && h.eax >= 0x4000_0004).then(|| {
-        #[allow(unused_unsafe)]
-        let r = unsafe { __cpuid(0x4000_0004) };
-        r.eax
-    });
+    let hyperv_recommendations_eax =
+        (signature == "Microsoft Hv" && h.eax >= 0x4000_0004).then(|| __cpuid(0x4000_0004).eax);
     Some(CpuidFacts {
         hypervisor_bit,
         signature: Some(signature),
@@ -188,7 +184,36 @@ fn dmesg_remote_tlb_flush() -> Option<bool> {
     Some(log.contains("Using hypercall for remote TLB flush"))
 }
 
-fn hugetlb(is_root: bool, trial_pages: u64) -> HugetlbFacts {
+/// Defers SIGINT/SIGTERM/SIGHUP/SIGQUIT on this thread until dropped, so an interrupted trial
+/// can't leave the host's pool grown: blocked signals stay pending (they don't interrupt the
+/// sysfs write) and are delivered once the pool is restored. Covers the single-threaded CLI; a
+/// multi-threaded caller must route these signals through its own handling.
+struct DeferSignals(libc::sigset_t);
+
+impl DeferSignals {
+    fn new() -> Self {
+        // SAFETY: both sigsets are initialised (zeroed, then sigemptyset) before use.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            let mut old: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+                libc::sigaddset(&mut set, s);
+            }
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
+            DeferSignals(old)
+        }
+    }
+}
+
+impl Drop for DeferSignals {
+    fn drop(&mut self) {
+        // SAFETY: restores the mask saved by `new`.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut()) };
+    }
+}
+
+fn hugetlb(is_root: bool, need: u64) -> HugetlbFacts {
     let fs_listed = std::fs::read_to_string("/proc/filesystems").is_ok_and(|s| {
         s.lines()
             .any(|l| l.split_whitespace().last() == Some("hugetlbfs"))
@@ -196,32 +221,49 @@ fn hugetlb(is_root: bool, trial_pages: u64) -> HugetlbFacts {
     let dir = Path::new(HUGEPAGES_2M);
     let sysfs_2m = dir.is_dir();
     let nr = dir.join("nr_hugepages");
+    let free = dir.join("free_hugepages");
     let mut f = HugetlbFacts {
         fs_listed,
         sysfs_2m,
         nr_hugepages: read_u64(&nr),
-        free_hugepages: read_u64(dir.join("free_hugepages")),
+        free_hugepages: read_u64(&free),
         trial: None,
         trial_error: None,
     };
-    if !(is_root && sysfs_2m && trial_pages > 0) {
+    if !(is_root && sysfs_2m && need > 0) {
         return f;
     }
-    let Some(baseline) = f.nr_hugepages else {
-        f.trial_error = Some(format!("{} unreadable", nr.display()));
+    let (Some(baseline), Some(free_before)) = (f.nr_hugepages, f.free_hugepages) else {
+        f.trial_error = Some(format!("{} unreadable", dir.display()));
         return f;
     };
-    let requested = baseline + trial_pages;
-    if let Err(e) = std::fs::write(&nr, requested.to_string()) {
-        f.trial_error = Some(format!("write {}: {e}", nr.display()));
+    if free_before >= need {
+        f.trial = Some(HugepageTrial {
+            baseline,
+            free_before,
+            requested: baseline,
+            granted: baseline,
+            free_after: free_before,
+            restored: true,
+        });
         return f;
     }
+    let requested = baseline.saturating_sub(free_before) + need;
+    let _deferred = DeferSignals::new();
+    let grown = std::fs::write(&nr, requested.to_string());
     let granted = read_u64(&nr).unwrap_or(0);
-    let restored = std::fs::write(&nr, baseline.to_string()).is_ok() && read_u64(&nr) == Some(baseline);
+    let free_after = read_u64(&free).unwrap_or(0);
+    let restored = granted == baseline
+        || (std::fs::write(&nr, baseline.to_string()).is_ok() && read_u64(&nr) == Some(baseline));
+    if let Err(e) = grown {
+        f.trial_error = Some(format!("write {}: {e}", nr.display()));
+    }
     f.trial = Some(HugepageTrial {
         baseline,
+        free_before,
         requested,
         granted,
+        free_after,
         restored,
     });
     f
@@ -277,6 +319,27 @@ fn uffd() -> UffdFacts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sysfs_pool_is_the_backing_page_size() {
+        let kib = crate::backing::HUGEPAGE_MIB * 1024;
+        assert!(HUGEPAGES_2M.ends_with(&format!("/hugepages-{kib}kB")));
+    }
+
+    #[test]
+    fn deferred_signals_are_restored() {
+        let mask = || unsafe {
+            let mut cur: libc::sigset_t = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut cur);
+            libc::sigismember(&cur, libc::SIGTERM)
+        };
+        let before = mask();
+        {
+            let _d = DeferSignals::new();
+            assert_eq!(mask(), 1);
+        }
+        assert_eq!(mask(), before);
+    }
 
     /// Runs on any Linux test host: whatever it finds must be self-consistent, and the probe must
     /// leave the hugepage pool where it was (no trial without root).

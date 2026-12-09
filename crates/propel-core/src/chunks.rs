@@ -4,8 +4,8 @@
 //! A guest memory file is split into fixed `page_bytes` pages (2 MiB). Each non-zero page is
 //! compressed independently with zstd level 1 and appended to `mem.chunks`; all-zero pages are
 //! omitted and served as zeros. `mem.index.json` lists `{idx, off, len, sha256}` per stored page,
-//! where `sha256` covers the *compressed* bytes, so a chunk fetched by range (local file now,
-//! object storage in v0.2) is verified before it is decompressed.
+//! where `sha256` covers the *compressed* bytes, so a chunk fetched by range (from a local file or
+//! object storage) is verified before it is decompressed.
 
 use crate::digest::Sha256Hex;
 use serde::{Deserialize, Serialize};
@@ -112,6 +112,9 @@ impl ChunkIndex {
             ));
         }
         check_page_bytes(self.page_bytes)?;
+        if self.total_bytes > crate::jcs::MAX_SAFE_INTEGER {
+            return bad(format!("total_bytes {} exceeds 2^53", self.total_bytes));
+        }
         let max_len = max_frame_len(self.page_bytes);
         let mut next_off = 0;
         let mut prev: Option<u64> = None;
@@ -141,7 +144,10 @@ impl ChunkIndex {
                     e.idx, e.len
                 ));
             }
-            next_off = e.off.saturating_add(e.len); // len is bounded, so this never saturates in practice
+            next_off = match e.off.checked_add(e.len) {
+                Some(n) => n,
+                None => return bad(format!("page {} ends beyond 2^64", e.idx)),
+            };
             prev = Some(e.idx);
         }
         Ok(())
@@ -190,6 +196,8 @@ pub fn write_chunks(
     };
     check_page_bytes(page_bytes)?;
     let mut buf = vec![0u8; page_bytes as usize];
+    let mut zstd = zstd::bulk::Compressor::new(ZSTD_LEVEL)?;
+    let mut z = Vec::with_capacity(max_frame_len(page_bytes) as usize);
     let mut off = 0;
     for idx in 0.. {
         let n = fill(&mut src, &mut buf)?;
@@ -204,7 +212,8 @@ pub fn write_chunks(
             }
             continue;
         }
-        let z = zstd::bulk::compress(page, ZSTD_LEVEL)?;
+        z.clear();
+        zstd.compress_to_buffer(page, &mut z)?;
         dst.write_all(&z)?;
         ix.pages.push(ChunkEntry {
             idx,
@@ -221,17 +230,32 @@ pub fn write_chunks(
     Ok(ix)
 }
 
-/// Random-access reader over `mem.chunks` with per-chunk verification.
-#[derive(Debug)]
+/// Random-access reader over `mem.chunks` with per-chunk verification. One zstd context and one
+/// frame buffer serve every page.
 pub struct ChunkReader<R> {
     index: ChunkIndex,
     src: R,
+    zstd: zstd::bulk::Decompressor<'static>,
+    frame: Vec<u8>,
+}
+
+impl<R> std::fmt::Debug for ChunkReader<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChunkReader")
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<R: Read + Seek> ChunkReader<R> {
     pub fn new(index: ChunkIndex, src: R) -> Result<Self, ChunkError> {
         index.validate()?;
-        Ok(Self { index, src })
+        Ok(Self {
+            index,
+            src,
+            zstd: zstd::bulk::Decompressor::new()?,
+            frame: Vec::new(),
+        })
     }
 
     pub fn index(&self) -> &ChunkIndex {
@@ -255,26 +279,26 @@ impl<R: Read + Seek> ChunkReader<R> {
             out.fill(0);
             return Ok(false);
         };
-        let e = self.index.pages[pos].clone();
+        let e = &self.index.pages[pos];
         let corrupt = |reason: String| ChunkError::Corrupt { idx, reason };
-        let mut z = vec![0u8; e.len as usize]; // bounded by validate()
+        // `len` is bounded by validate().
+        self.frame.resize(e.len as usize, 0);
         self.src.seek(SeekFrom::Start(e.off))?;
-        let got = fill(&mut self.src, &mut z)?;
-        if got != z.len() {
+        let got = fill(&mut self.src, &mut self.frame)?;
+        if got != self.frame.len() {
             return Err(corrupt(format!("truncated: {got} of {} bytes", e.len)));
         }
-        let actual = Sha256Hex::of(&z);
+        let actual = Sha256Hex::of(&self.frame);
         if actual != e.sha256 {
             return Err(corrupt(format!("sha256 {actual}, index says {}", e.sha256)));
         }
-        let page = zstd::bulk::decompress(&z, want).map_err(|err| corrupt(format!("zstd: {err}")))?;
-        if page.len() != want {
-            return Err(corrupt(format!(
-                "decompressed to {} bytes, expected {want}",
-                page.len()
-            )));
+        let n = self
+            .zstd
+            .decompress_to_buffer(&self.frame, out)
+            .map_err(|err| corrupt(format!("zstd: {err}")))?;
+        if n != want {
+            return Err(corrupt(format!("decompressed to {n} bytes, expected {want}")));
         }
-        out.copy_from_slice(&page);
         Ok(true)
     }
 

@@ -1,6 +1,6 @@
 //! Verified downloads: every byte is hashed on the way to disk, a mismatch is `download_failed`
-//! (exit 10) and never retried, and HTTP 429/5xx and transport errors are retried with backoff
-//! (a Maven Central 429 killed the only AWS leg of Gate C-follow-up [CF]).
+//! (exit 10) and never retried, and HTTP 429/5xx, transport errors and bodies that break off are
+//! retried with backoff (a Maven Central 429 killed the only AWS leg of Gate C-follow-up [CF]).
 //!
 //! The HTTP stack sits behind [`Transport`] so the retry and verification rules are tested with
 //! scripted responses; [`UreqTransport`] is the real one (rustls on ring, webpki roots).
@@ -69,6 +69,8 @@ impl Default for UreqTransport {
             .max_redirects(10)
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
+            // A stalled body fails (and is retried) instead of hanging setup forever.
+            .timeout_per_read(Some(Duration::from_secs(60)))
             .user_agent(format!("propel/{}", crate::VERSION))
             .build()
             .new_agent();
@@ -157,9 +159,23 @@ impl std::fmt::Debug for Http {
 /// Why a single URL gave up.
 #[derive(Debug)]
 pub enum Fail {
-    /// Not worth retrying anywhere else with the same request (e.g. 401 needs a token first).
+    /// A status not worth retrying with the same request (e.g. 401 needs a token first).
     Status(HttpResponse),
+    /// Retries ran out: statuses, transport errors, or bodies that broke off.
     Exhausted(String),
+    /// The bytes arrived and are wrong, or the local write failed: never retried or tried
+    /// elsewhere.
+    Fatal(PropelError),
+}
+
+/// One attempt's outcome.
+enum Step<T> {
+    Done(T),
+    Retry {
+        why: String,
+        retry_after: Option<String>,
+    },
+    Stop(Fail),
 }
 
 impl Http {
@@ -171,31 +187,75 @@ impl Http {
         }
     }
 
-    /// GETs `url`, retrying 429/5xx and transport errors. Returns the first non-retryable
-    /// response: 2xx as `Ok`, anything else as `Fail::Status`.
-    pub fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, Fail> {
+    fn retrying<T>(&self, mut attempt: impl FnMut() -> Step<T>) -> Result<T, Fail> {
         let mut last = String::new();
         for n in 1..=self.policy.attempts {
-            let retry_after = match self.transport.get(url, headers) {
-                Ok(r) if (200..300).contains(&r.status) => return Ok(r),
-                Ok(r) if retryable_status(r.status) => {
-                    last = format!("HTTP {}", r.status);
-                    r.header("retry-after").map(str::to_owned)
+            match attempt() {
+                Step::Done(t) => return Ok(t),
+                Step::Stop(f) => return Err(f),
+                Step::Retry { why, retry_after } => {
+                    last = why;
+                    if n < self.policy.attempts {
+                        (self.sleep)(self.policy.delay(n, retry_after.as_deref()));
+                    }
                 }
-                Ok(r) => return Err(Fail::Status(r)),
-                Err(e) => {
-                    last = e.to_string();
-                    None
-                }
-            };
-            if n < self.policy.attempts {
-                (self.sleep)(self.policy.delay(n, retry_after.as_deref()));
             }
         }
         Err(Fail::Exhausted(format!(
             "{last} after {} attempts",
             self.policy.attempts
         )))
+    }
+
+    /// One GET: a 2xx response, or the step a failed one leads to.
+    fn request<T>(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, Step<T>> {
+        match self.transport.get(url, headers) {
+            Ok(r) if (200..300).contains(&r.status) => Ok(r),
+            Ok(r) if retryable_status(r.status) => Err(Step::Retry {
+                why: format!("HTTP {}", r.status),
+                retry_after: r.header("retry-after").map(str::to_owned),
+            }),
+            Ok(r) => Err(Step::Stop(Fail::Status(r))),
+            Err(e) => Err(Step::Retry {
+                why: e.to_string(),
+                retry_after: None,
+            }),
+        }
+    }
+
+    /// GETs `url`, retrying 429/5xx and transport errors. Returns the first non-retryable
+    /// response: 2xx as `Ok`, anything else as `Fail::Status`.
+    pub fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, Fail> {
+        self.retrying(|| match self.request(url, headers) {
+            Ok(r) => Step::Done(r),
+            Err(s) => s,
+        })
+    }
+
+    /// GETs `url` into `dst` through [`write_verified`], retrying like [`Http::get`] and also
+    /// when the body breaks off mid-stream. A verification failure is `Fail::Fatal`.
+    pub fn download(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        want: &Expected,
+        dst: &Path,
+    ) -> Result<u64, Fail> {
+        self.retrying(|| {
+            let r = match self.request(url, headers) {
+                Ok(r) => r,
+                Err(s) => return s,
+            };
+            match write_verified(r.body, dst, want) {
+                Ok(n) => Step::Done(n),
+                Err(VerifyError::Read(e)) => Step::Retry {
+                    why: format!("the body broke off: {e}"),
+                    retry_after: None,
+                },
+                Err(VerifyError::Mismatch(m)) => Step::Stop(Fail::Fatal(download_failed(url, m))),
+                Err(VerifyError::Local(e)) => Step::Stop(Fail::Fatal(e)),
+            }
+        })
     }
 }
 
@@ -206,20 +266,66 @@ pub fn download_failed(url: &str, message: impl Into<String>) -> PropelError {
     }
 }
 
-/// Streams `body` into `dst` (via `dst.partial`, renamed only once the sha256 matches).
-/// Returns the byte count. A mismatch deletes the partial file and is `download_failed`.
-pub fn write_verified(
-    mut body: impl Read,
-    dst: &Path,
-    expected: &Sha256Hex,
-    url: &str,
-) -> crate::Result<u64> {
-    let partial = dst.with_extension("partial");
-    let io = |e: std::io::Error| PropelError::Internal(format!("write {}: {e}", partial.display()));
-    if let Some(dir) = dst.parent() {
-        std::fs::create_dir_all(dir).map_err(io)?;
+/// What a verified write must produce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Expected {
+    pub sha256: Sha256Hex,
+    /// The exact length, when known: reading stops one byte past it, so a source can't fill the
+    /// disk before the digest check.
+    pub size: Option<u64>,
+    /// Mode of the published file.
+    pub mode: u32,
+}
+
+impl Expected {
+    pub fn sha256(sha256: Sha256Hex) -> Expected {
+        Expected {
+            sha256,
+            size: None,
+            mode: 0o644,
+        }
     }
-    let mut f = std::fs::File::create(&partial).map_err(io)?;
+}
+
+/// Why [`write_verified`] failed.
+#[derive(Debug)]
+pub enum VerifyError {
+    /// The source failed mid-stream (worth retrying).
+    Read(std::io::Error),
+    /// The bytes are not the expected ones (never worth retrying).
+    Mismatch(String),
+    /// Writing locally failed.
+    Local(PropelError),
+}
+
+/// Removes a path when dropped unless disarmed.
+struct RemoveOnDrop<'a>(Option<&'a Path>);
+impl Drop for RemoveOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Streams `body` into `dst` via `dst.partial`, which is renamed into place only once the bytes
+/// verify and is removed on every failure. Returns the byte count.
+pub fn write_verified(body: impl Read, dst: &Path, want: &Expected) -> Result<u64, VerifyError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let partial = dst.with_extension("partial");
+    let local = |e: std::io::Error| VerifyError::Local(PropelError::io("write", &partial, e));
+    if let Some(dir) = dst.parent() {
+        std::fs::create_dir_all(dir).map_err(local)?;
+    }
+    let _ = std::fs::remove_file(&partial);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(want.mode)
+        .open(&partial)
+        .map_err(local)?;
+    let mut cleanup = RemoveOnDrop(Some(&partial));
+    let mut body = body.take(want.size.map_or(u64::MAX, |n| n.saturating_add(1)));
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut total = 0u64;
@@ -228,28 +334,31 @@ pub fn write_verified(
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                let _ = std::fs::remove_file(&partial);
-                return Err(download_failed(url, format!("reading the body: {e}")));
-            }
+            Err(e) => return Err(VerifyError::Read(e)),
         };
         h.update(&buf[..n]);
-        f.write_all(&buf[..n]).map_err(io)?;
+        f.write_all(&buf[..n]).map_err(local)?;
         total += n as u64;
     }
-    f.sync_all().map_err(io)?;
-    drop(f);
-    let got = Sha256Hex(h.finalize().into());
-    if got != *expected {
-        let _ = std::fs::remove_file(&partial);
-        return Err(download_failed(
-            url,
-            format!(
-                "sha256 mismatch: expected {expected}, got {got} ({total} bytes); the file was discarded"
-            ),
-        ));
+    if let Some(size) = want.size.filter(|s| *s != total) {
+        let got = if total > size { "more" } else { "only" };
+        return Err(VerifyError::Mismatch(format!(
+            "expected {size} bytes, got {got} {total}; the file was discarded"
+        )));
     }
-    std::fs::rename(&partial, dst).map_err(io)?;
+    let got = Sha256Hex(h.finalize().into());
+    if got != want.sha256 {
+        return Err(VerifyError::Mismatch(format!(
+            "sha256 mismatch: expected {}, got {got} ({total} bytes); the file was discarded",
+            want.sha256
+        )));
+    }
+    // The umask may have narrowed `mode` at creation.
+    crate::fsx::chmod(&partial, want.mode).map_err(VerifyError::Local)?;
+    f.sync_all().map_err(local)?;
+    drop(f);
+    std::fs::rename(&partial, dst).map_err(local)?;
+    cleanup.0 = None;
     Ok(total)
 }
 
@@ -267,19 +376,33 @@ pub fn sha256_file(path: &Path) -> std::io::Result<Sha256Hex> {
     Ok(Sha256Hex(h.finalize().into()))
 }
 
+/// Whether `path` holds exactly `sha256`. Anything else there (other bytes, unreadable) is
+/// removed, so the caller can write it fresh.
+pub fn verified_or_removed(path: &Path, sha256: &Sha256Hex) -> crate::Result<bool> {
+    match sha256_file(path) {
+        Ok(h) if h == *sha256 => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => match std::fs::remove_file(path) {
+            Ok(()) => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(PropelError::io("remove", path, e)),
+        },
+    }
+}
+
 /// Downloads `url` into `dst`, verified. Any non-2xx left after retries is `download_failed`.
 pub fn fetch_verified(
     http: &Http,
     url: &str,
     headers: &[(&str, &str)],
-    expected: &Sha256Hex,
+    want: &Expected,
     dst: &Path,
 ) -> crate::Result<u64> {
-    match http.get(url, headers) {
-        Ok(r) => write_verified(r.body, dst, expected, url),
-        Err(Fail::Status(r)) => Err(download_failed(url, format!("HTTP {}", r.status))),
-        Err(Fail::Exhausted(m)) => Err(download_failed(url, m)),
-    }
+    http.download(url, headers, want, dst).map_err(|f| match f {
+        Fail::Status(r) => download_failed(url, format!("HTTP {}", r.status)),
+        Fail::Exhausted(m) => download_failed(url, m),
+        Fail::Fatal(e) => e,
+    })
 }
 
 #[cfg(test)]

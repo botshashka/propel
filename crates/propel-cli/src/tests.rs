@@ -359,19 +359,10 @@ fn hosts_parse_and_display() {
     }
     assert_eq!(parse_http("off").unwrap(), HttpListen::Off);
     assert!(parse_http("7171").is_err());
-    let d = Host::platform_default(Some("/home/u".into()));
-    if cfg!(target_os = "macos") {
-        assert_eq!(
-            d,
-            Host::Unix("/home/u/.propel/lima/propel-vm/sock/propel.sock".into())
-        );
-        assert_eq!(
-            Host::platform_default(None).to_string(),
-            "unix:~/.propel/lima/propel-vm/sock/propel.sock"
-        );
-    } else {
-        assert_eq!(d, Host::Unix("/run/propel/propel.sock".into()));
-    }
+    assert_eq!(
+        Host::daemon_socket(),
+        Host::Unix("/run/propel/propel.sock".into())
+    );
     // PROPEL_HOST is honoured (clap env) — checked through the parser directly.
     use clap::Parser;
     let cli = Cli::try_parse_from(["propel", "--host", "unix:/tmp/a.sock", "version"]).unwrap();
@@ -624,6 +615,51 @@ fn command_metadata_is_total() {
     ] {
         let cli = Cli::try_parse_from(std::iter::once("propel").chain(args.iter().copied())).unwrap();
         assert_eq!(cli.cmd.name(), args[0]);
-        assert!(cli.cmd.milestone().starts_with('M'));
+        let implemented = ["setup", "init", "doctor", "version"].contains(&args[0]);
+        assert_eq!(cli.cmd.planned_in().is_none(), implemented, "{}", args[0]);
+        assert!(cli.cmd.planned_in().is_none_or(|m| m.starts_with('M')));
     }
+}
+
+#[test]
+fn clap_errors_become_one_line_json() {
+    let r = propel(&["--json", "spawn", "s", "--count", "65"]);
+    assert_eq!(r.code, 2);
+    let body: serde_json::Value = serde_json::from_str(r.err.trim()).unwrap();
+    let msg = body["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("65 is not in 1..=64"), "{msg}");
+    assert!(!msg.contains("Usage") && !msg.contains('\n'), "{msg}");
+    // A typo keeps clap's suggestion.
+    let r = propel(&["--json", "doctor", "--jsn"]);
+    let body: serde_json::Value = serde_json::from_str(r.err.trim()).unwrap();
+    let msg = body["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("unexpected argument '--jsn'") && msg.contains("tip:"),
+        "{msg}"
+    );
+    // No subcommand: still JSON.
+    let r = propel(&["--json"]);
+    assert_eq!(r.code, 2);
+    let body: serde_json::Value = serde_json::from_str(r.err.trim()).unwrap();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("requires a subcommand")
+    );
+    assert_eq!(clap_message(""), "invalid arguments");
+}
+
+#[test]
+fn cli_defaults_come_from_the_api() {
+    use clap::Parser;
+    let cli = Cli::try_parse_from(["propel", "spawn", "s"]).unwrap();
+    let Cmd::Spawn(a) = cli.cmd else { panic!() };
+    assert_eq!(a.count, propel_proto::api::DEFAULT_SPAWN_COUNT);
+    assert_eq!(a.timeout.as_millis(), propel_proto::api::DEFAULT_READY_TIMEOUT_MS);
+    let cli = Cli::try_parse_from(["propel", "exec", "i", "list"]).unwrap();
+    let Cmd::Exec(a) = cli.cmd else { panic!() };
+    assert_eq!(a.idle.as_millis(), propel_proto::api::DEFAULT_EXEC_IDLE_MS);
+    assert_eq!(a.timeout.as_millis(), propel_proto::api::DEFAULT_EXEC_TIMEOUT_MS);
+    assert!(Cli::try_parse_from(["propel", "spawn", "s", "--count", "64"]).is_ok());
 }

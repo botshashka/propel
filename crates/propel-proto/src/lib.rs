@@ -8,6 +8,9 @@
 //! - [`control`]: NDJSON control protocol v1 on vsock port 52.
 //! - [`api`]: HTTP/JSON API v1 DTOs.
 //! - [`error`]: the stable error-code vocabulary with its HTTP status and CLI exit-code mapping.
+//! - [`open_enum!`]: string enums that preserve values a newer writer added.
+
+mod open_enum;
 
 pub mod api;
 pub mod control;

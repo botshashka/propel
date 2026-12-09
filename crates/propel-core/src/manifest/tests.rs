@@ -30,13 +30,15 @@ pub(crate) fn sample() -> Manifest {
                 name: "firecracker".into(),
                 version: "1.18.0".into(),
                 sha256: h(0xfc),
+                extra: Map::new(),
             },
             host_kernel: HostKernel {
                 release: "7.0.0-1020-azure".into(),
                 version: "#20-Ubuntu SMP PREEMPT_DYNAMIC Tue Nov 18 12:00:00 UTC 2026".into(),
+                extra: Map::new(),
             },
             cpu_fingerprint: d(0xc9),
-            arch: Arch::X86_64,
+            arch: Arch::X86_64.into(),
             recipe_hash: d(0x7e),
             assets_hash: d(0xa5),
             memory_mib: 2048,
@@ -51,6 +53,7 @@ pub(crate) fn sample() -> Manifest {
             vmstate: FileDigest {
                 sha256: h(1),
                 bytes: 27_648,
+                extra: Map::new(),
             },
             images: vec![
                 ImageRef {
@@ -58,12 +61,14 @@ pub(crate) fn sample() -> Manifest {
                     path: ROOTFS.into(),
                     sha256: h(2),
                     bytes: 1_073_741_824,
+                    extra: Map::new(),
                 },
                 ImageRef {
                     role: ImageRole::Server,
                     path: SERVER.into(),
                     sha256: h(3),
                     bytes: 335_544_320,
+                    extra: Map::new(),
                 },
             ],
             mem: MemArtifact {
@@ -73,6 +78,7 @@ pub(crate) fn sample() -> Manifest {
                     hot: Some(HotTier {
                         kind: HotKind::Hugetlbfs,
                         path: "/run/propel/hugetlbfs/snp_01JF7Q3XKZ8T2M4N6P8R0S2V4W.mem".into(),
+                        extra: Map::new(),
                     }),
                     disk: Some(DiskTier {
                         state: DiskTierState::Ready,
@@ -81,9 +87,13 @@ pub(crate) fn sample() -> Manifest {
                         compression: crate::chunks::COMPRESSION.into(),
                         bytes: 547_356_672,
                         index_sha256: h(4),
+                        extra: Map::new(),
                     }),
+                    extra: Map::new(),
                 },
+                extra: Map::new(),
             },
+            extra: Map::new(),
         },
         guest: GuestInfo {
             ports: vec![
@@ -91,11 +101,13 @@ pub(crate) fn sample() -> Manifest {
                     guest: 25565,
                     proto: propel_proto::api::PortProto::Tcp,
                     role: Some(propel_proto::api::PortRole::Game),
+                    extra: Map::new(),
                 },
                 GuestPort {
                     guest: 8123,
                     proto: propel_proto::api::PortProto::Tcp,
                     role: None,
+                    extra: Map::new(),
                 },
             ],
             server: ServerInfo {
@@ -103,10 +115,12 @@ pub(crate) fn sample() -> Manifest {
                 version: "26.3".into(),
                 build: 273,
                 protocol: 777,
+                extra: Map::new(),
             },
             java_args: crate::resolved::jvm_args(1024, &[]),
             egress: crate::recipe::Egress::None,
             debug_exec: true,
+            extra: Map::new(),
         },
         stats: [
             ("bake_ms", 24_120),
@@ -118,11 +132,11 @@ pub(crate) fn sample() -> Manifest {
             ("hot_copy_ms", 610),
         ]
         .into_iter()
-        .map(|(k, v)| (k.to_owned(), v))
+        .map(|(k, v)| (k.to_owned(), Value::from(v)))
         .collect(),
         extra: Map::new(),
     };
-    m.seal();
+    m.seal().unwrap();
     m
 }
 
@@ -148,7 +162,7 @@ fn matches_the_committed_golden_file() {
 fn golden_file_parses_and_verifies() {
     let m = Manifest::from_json(&std::fs::read(golden_path()).unwrap()).unwrap();
     assert_eq!(m, sample());
-    assert_eq!(m.fingerprint_hash, m.fingerprint.hash());
+    assert_eq!(m.fingerprint_hash, m.fingerprint.hash().unwrap());
 }
 
 #[test]
@@ -200,12 +214,53 @@ fn unknown_fields_and_values_survive_a_round_trip() {
         m.fingerprint.disk_generation,
         Some(DiskGeneration {
             volume_id: "vol_1".into(),
-            generation: 17
+            generation: 17,
+            extra: Map::new(),
         })
     );
     assert_eq!(m.fingerprint.extra["future_fp"], json!("y"));
     assert_eq!(m.extra["future_top"], json!({"x": 1}));
     // Writing it back loses nothing.
+    assert_eq!(serde_json::to_value(&m).unwrap(), v);
+}
+
+/// Unknown fields nested anywhere in the manifest survive a v0.1 read-modify-write, and
+/// unknown enum values deep inside it parse instead of failing the whole manifest.
+#[test]
+fn nested_unknown_fields_and_values_survive_a_round_trip() {
+    let mut v = serde_json::to_value(sample()).unwrap();
+    v["fingerprint"]["vmm"]["future"] = json!(1);
+    v["fingerprint"]["host_kernel"]["future"] = json!(2);
+    v["fingerprint"]["arch"] = json!("riscv64");
+    v["artifacts"]["future"] = json!(3);
+    v["artifacts"]["vmstate"]["future"] = json!(4);
+    v["artifacts"]["images"][0]["role"] = json!("volume");
+    v["artifacts"]["images"][1]["future"] = json!(5);
+    v["artifacts"]["mem"]["future"] = json!(6);
+    v["artifacts"]["mem"]["tiers"]["future"] = json!(7);
+    v["artifacts"]["mem"]["tiers"]["hot"]["kind"] = json!("cxl");
+    v["artifacts"]["mem"]["tiers"]["disk"]["state"] = json!("uploading");
+    v["guest"]["future"] = json!(8);
+    v["guest"]["ports"][0]["proto"] = json!("sctp");
+    v["guest"]["ports"][1]["future"] = json!(9);
+    v["guest"]["server"]["type"] = json!("folia");
+    v["guest"]["server"]["future"] = json!(10);
+    v["guest"]["egress"] = json!("allowlist");
+    v["stats"]["future_ms"] = json!({"p50": 1.5});
+    let fp_hash = crate::jcs::digest(&v["fingerprint"]).unwrap();
+    v["fingerprint_hash"] = json!(fp_hash.to_string());
+
+    let m = Manifest::from_json(&serde_json::to_vec(&v).unwrap()).unwrap();
+    assert_eq!(m.fingerprint.arch, SnapshotArch::Other("riscv64".into()));
+    assert_eq!(m.artifacts.images[0].role, ImageRole::Other("volume".into()));
+    assert_eq!(
+        m.artifacts.mem.tiers.hot.as_ref().unwrap().kind,
+        HotKind::Other("cxl".into())
+    );
+    assert_eq!(
+        m.guest.server.kind,
+        crate::recipe::ServerType::Other("folia".into())
+    );
     assert_eq!(serde_json::to_value(&m).unwrap(), v);
 }
 
@@ -242,7 +297,7 @@ fn rejects_foreign_schemas_and_tampering() {
 #[test]
 fn fingerprint_hash_covers_every_field() {
     let base = sample().fingerprint;
-    let h0 = base.hash();
+    let h0 = base.hash().unwrap();
     let mut variants: Vec<Fingerprint> = Vec::new();
     let mut f = base.clone();
     f.vmm.version = "1.19.0".into();
@@ -260,13 +315,14 @@ fn fingerprint_hash_covers_every_field() {
     f.disk_generation = Some(DiskGeneration {
         volume_id: "v".into(),
         generation: 1,
+        extra: Map::new(),
     });
     variants.push(f);
     let mut f = base.clone();
-    f.arch = Arch::Aarch64;
+    f.arch = Arch::Aarch64.into();
     variants.push(f);
     for v in variants {
-        assert_ne!(v.hash(), h0);
+        assert_ne!(v.hash().unwrap(), h0);
     }
 }
 

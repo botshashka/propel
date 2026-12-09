@@ -1,9 +1,10 @@
 //! String enums that preserve values this build doesn't know.
 //!
-//! Manifest fields such as `disk_mode` and `lifecycle` gain values in v0.2. A v0.1 reader must
-//! reject those snapshots with `unsupported_snapshot` — never fail to parse them, never misread
-//! them — and must write them back unchanged. [`open_enum!`] generates an enum with an
-//! `Other(String)` catch-all that round-trips through serde as the bare string.
+//! Manifest and API fields such as `disk_mode` and `lifecycle` gain values in v0.2. A v0.1 reader
+//! must reject those snapshots with `unsupported_snapshot` — never fail to parse them, never
+//! misread them — and must write them back unchanged. [`open_enum!`] generates an enum with an
+//! `Other(String)` catch-all that round-trips through serde as the bare string. Strict inputs
+//! (recipes) parse the same type and reject `Other` in validation.
 
 /// `open_enum!(pub Name { Variant => "wire", … })`
 #[macro_export]
@@ -65,7 +66,7 @@ macro_rules! open_enum {
 
 #[cfg(test)]
 mod tests {
-    open_enum!(pub Mode { A => "a-mode", B => "b" });
+    crate::open_enum!(pub Mode { A => "a-mode", B => "b" });
 
     #[test]
     fn known_values_round_trip() {

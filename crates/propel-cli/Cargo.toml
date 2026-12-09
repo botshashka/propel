@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license = "AGPL-3.0-only"
+build = "build.rs"
 
 [[bin]]
 name = "propel"

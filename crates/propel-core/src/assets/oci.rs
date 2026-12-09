@@ -6,9 +6,10 @@
 //! Blobs are content-addressed, so every source in the lock is tried in order and the bytes are
 //! verified against the layer digest whichever registry served them.
 
-use super::RegistrySource;
-use super::download::{Fail, Http, download_failed, write_verified};
-use crate::digest::{Digest, Sha256Hex};
+use super::download::{Expected, Fail, Http, download_failed};
+use super::{Layer, RegistrySource};
+use crate::PropelError;
+use crate::digest::Digest;
 use serde::Deserialize;
 use std::path::Path;
 
@@ -98,69 +99,90 @@ pub fn blob_url(src: &RegistrySource, digest: &Digest) -> String {
     format!("{}/v2/{}/blobs/{digest}", src.registry, src.repository)
 }
 
-fn read_small(mut r: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+/// A token response, bounded: a token server never needs more than 1 MiB.
+fn read_small(r: impl std::io::Read) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     let mut v = Vec::new();
-    r.by_ref().take(1 << 20).read_to_end(&mut v)?;
+    r.take(1 << 20).read_to_end(&mut v)?;
     Ok(v)
 }
 
-/// One source: anonymous GET, and on a 401 challenge, token + authenticated GET.
-fn try_source(
-    http: &Http,
-    src: &RegistrySource,
-    digest: &Digest,
-    dst: &Path,
-) -> Result<crate::Result<u64>, String> {
-    let url = blob_url(src, digest);
-    let expected = Sha256Hex(digest.0);
-    let resp = match http.get(&url, &[]) {
-        Ok(r) => return Ok(write_verified(r.body, dst, &expected, &url)),
-        Err(Fail::Exhausted(m)) => return Err(format!("{url}: {m}")),
-        Err(Fail::Status(r)) => r,
-    };
-    if resp.status != 401 {
-        return Err(format!("{url}: HTTP {}", resp.status));
-    }
-    let challenge = resp
-        .header("www-authenticate")
-        .and_then(parse_bearer_challenge)
-        .ok_or_else(|| format!("{url}: HTTP 401 without a Bearer challenge"))?;
-    let token_url = challenge.token_url();
-    let token = match http.get(&token_url, &[]) {
-        Ok(r) => read_small(r.body)
-            .map_err(|e| format!("{token_url}: {e}"))
-            .and_then(|b| parse_token(&b).map_err(|e| format!("{token_url}: {e}")))?,
-        Err(Fail::Status(r)) => return Err(format!("{token_url}: HTTP {}", r.status)),
-        Err(Fail::Exhausted(m)) => return Err(format!("{token_url}: {m}")),
-    };
-    let auth = format!("Bearer {token}");
-    match http.get(&url, &[("Authorization", &auth)]) {
-        Ok(r) => Ok(write_verified(r.body, dst, &expected, &url)),
-        Err(Fail::Status(r)) => Err(format!("{url}: HTTP {} with a token", r.status)),
-        Err(Fail::Exhausted(m)) => Err(format!("{url}: {m}")),
+/// What one registry did with a blob request.
+enum Outcome {
+    Fetched(u64),
+    /// Unreachable, refused or out of retries: try the next source.
+    Unavailable(String),
+    /// The bytes were wrong (or the local write failed): stop.
+    Fatal(PropelError),
+}
+
+impl Outcome {
+    fn of(url: &str, r: Result<u64, Fail>, status_note: &str) -> Outcome {
+        match r {
+            Ok(n) => Outcome::Fetched(n),
+            Err(Fail::Fatal(e)) => Outcome::Fatal(e),
+            Err(Fail::Status(r)) => Outcome::Unavailable(format!("{url}: HTTP {}{status_note}", r.status)),
+            Err(Fail::Exhausted(m)) => Outcome::Unavailable(format!("{url}: {m}")),
+        }
     }
 }
 
-/// Downloads blob `digest` into `dst` from the first source that serves it. A digest mismatch
-/// fails at once (`download_failed`); unreachable sources fall through to the next one.
-pub fn fetch_blob(
-    http: &Http,
-    sources: &[RegistrySource],
-    digest: &Digest,
-    dst: &Path,
-) -> crate::Result<u64> {
+/// One source: anonymous GET, and on a 401 challenge, token + authenticated GET.
+fn try_source(http: &Http, src: &RegistrySource, layer: &Layer, dst: &Path) -> Outcome {
+    let url = blob_url(src, &layer.digest);
+    let want = Expected {
+        sha256: layer.digest.into(),
+        size: Some(layer.size),
+        mode: 0o644,
+    };
+    let resp = match http.download(&url, &[], &want, dst) {
+        Err(Fail::Status(r)) if r.status == 401 => r,
+        r => return Outcome::of(&url, r, ""),
+    };
+    let Some(challenge) = resp.header("www-authenticate").and_then(parse_bearer_challenge) else {
+        return Outcome::Unavailable(format!("{url}: HTTP 401 without a Bearer challenge"));
+    };
+    let token_url = challenge.token_url();
+    let token = http
+        .get(&token_url, &[])
+        .map_err(|f| match f {
+            Fail::Status(r) => format!("HTTP {}", r.status),
+            Fail::Exhausted(m) => m,
+            Fail::Fatal(e) => e.to_string(),
+        })
+        .and_then(|r| read_small(r.body).map_err(|e| e.to_string()))
+        .and_then(|b| parse_token(&b));
+    let token = match token {
+        Ok(t) => t,
+        Err(e) => return Outcome::Unavailable(format!("{token_url}: {e}")),
+    };
+    let auth = format!("Bearer {token}");
+    Outcome::of(
+        &url,
+        http.download(&url, &[("Authorization", &auth)], &want, dst),
+        " with a token",
+    )
+}
+
+/// Downloads `layer` into `dst` from the first source that serves it. Wrong bytes fail at once
+/// (`download_failed`); a source that is unreachable, refuses, or keeps breaking off falls
+/// through to the next one.
+pub fn fetch_blob(http: &Http, sources: &[RegistrySource], layer: &Layer, dst: &Path) -> crate::Result<u64> {
     let mut errors = Vec::new();
     for src in sources {
-        match try_source(http, src, digest, dst) {
-            Ok(result) => return result,
-            Err(e) => errors.push(e),
+        match try_source(http, src, layer, dst) {
+            Outcome::Fetched(n) => return Ok(n),
+            Outcome::Fatal(e) => return Err(e),
+            Outcome::Unavailable(e) => errors.push(e),
         }
     }
-    let first = sources.first().map(|s| blob_url(s, digest)).unwrap_or_default();
+    let first = sources
+        .first()
+        .map(|s| blob_url(s, &layer.digest))
+        .unwrap_or_default();
     Err(download_failed(
         &first,
-        format!("no registry served {digest}: {}", errors.join("; ")),
+        format!("no registry served {}: {}", layer.digest, errors.join("; ")),
     ))
 }
 

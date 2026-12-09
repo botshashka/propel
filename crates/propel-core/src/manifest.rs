@@ -1,15 +1,17 @@
 //! The snapshot manifest, `propel.snapshot/v1` (spec §2.2).
 //!
-//! Forward compatibility: readers ignore unknown fields *semantically* but preserve them (`extra`)
-//! so a re-commit never drops a newer writer's data and `fingerprint_hash` stays verifiable.
-//! Enum-valued fields that v0.2 extends (`lifecycle`, `disk_mode`, `boot_memory`, `state`) are
-//! open enums: unknown values parse, round-trip, and make the snapshot ineligible
-//! (`unsupported_snapshot`) rather than unreadable.
+//! Forward compatibility: readers ignore unknown fields *semantically* but preserve them — every
+//! object, nested ones included, carries an `extra` map — so a re-commit never drops a newer
+//! writer's data and `fingerprint_hash` stays verifiable. Every enum-valued field is an open enum:
+//! unknown values parse, round-trip, and make the snapshot ineligible (`unsupported_snapshot`, or
+//! a mismatch for `arch`) rather than unreadable.
 
 use crate::digest::{Digest, Sha256Hex};
 use crate::open_enum;
+use crate::recipe::{Egress, ServerType};
 use crate::{PropelError, Result};
 use jiff::Timestamp;
+use propel_proto::api::{PortProto, PortRole};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -21,7 +23,7 @@ open_enum!(
     pub SnapshotState { Ready => "ready", Invalid => "invalid" }
 );
 open_enum!(
-    /// v0.2 adds `durable`.
+    /// `durable` parses, but this build doesn't restore it.
     pub Lifecycle { Ephemeral => "ephemeral", Durable => "durable" }
 );
 open_enum!(
@@ -33,6 +35,7 @@ open_enum!(
     pub BootMemory { Anon4k => "anon-4k" }
 );
 
+/// A host architecture Propel runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Arch {
@@ -48,19 +51,51 @@ impl Arch {
             _ => None,
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Arch::X86_64 => "x86_64",
+            Arch::Aarch64 => "aarch64",
+        }
+    }
 }
+
+impl std::fmt::Display for Arch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+open_enum!(
+    /// The fingerprint's `arch`: open, so a snapshot of an arch this build doesn't know reads as
+    /// a mismatch rather than failing to parse.
+    pub SnapshotArch { X86_64 => "x86_64", Aarch64 => "aarch64" }
+);
+
+impl From<Arch> for SnapshotArch {
+    fn from(a: Arch) -> Self {
+        SnapshotArch::from(a.as_str())
+    }
+}
+
+/// Unknown keys of a manifest object, kept for the round trip.
+pub type Extra = Map<String, Value>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Vmm {
     pub name: String,
     pub version: String,
     pub sha256: Sha256Hex,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostKernel {
     pub release: String,
     pub version: String,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 /// v0.2: the durable volume generation this snapshot captured.
@@ -68,6 +103,8 @@ pub struct HostKernel {
 pub struct DiskGeneration {
     pub volume_id: String,
     pub generation: u64,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -75,7 +112,7 @@ pub struct Fingerprint {
     pub vmm: Vmm,
     pub host_kernel: HostKernel,
     pub cpu_fingerprint: Digest,
-    pub arch: Arch,
+    pub arch: SnapshotArch,
     pub recipe_hash: Digest,
     pub assets_hash: Digest,
     pub memory_mib: u32,
@@ -85,13 +122,15 @@ pub struct Fingerprint {
     /// Always serialised (as `null` in v0.1) so the hash input shape is fixed.
     pub disk_generation: Option<DiskGeneration>,
     #[serde(flatten)]
-    pub extra: Map<String, Value>,
+    pub extra: Extra,
 }
 
 impl Fingerprint {
-    /// `sha256(JCS(fingerprint))`.
-    pub fn hash(&self) -> Digest {
-        crate::jcs::digest(self).expect("fingerprints contain only JCS-safe values")
+    /// `sha256(JCS(fingerprint))`. Fails only on a value JCS can't represent exactly (an integer
+    /// beyond 2^53), which only an unknown field of a corrupt or hostile manifest can carry.
+    pub fn hash(&self) -> Result<Digest> {
+        crate::jcs::digest(self)
+            .map_err(|e| PropelError::internal(format!("fingerprint is not canonicalisable: {e}")))
     }
 }
 
@@ -99,14 +138,11 @@ impl Fingerprint {
 pub struct FileDigest {
     pub sha256: Sha256Hex,
     pub bytes: u64,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ImageRole {
-    Rootfs,
-    Server,
-}
+open_enum!(pub ImageRole { Rootfs => "rootfs", Server => "server" });
 
 /// A drive image the vmstate references by absolute path (§2.1 absolute-path invariant).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,27 +152,21 @@ pub struct ImageRef {
     pub sha256: Sha256Hex,
     /// Checked against the file size on every spawn (full sha256 only on `warm`/`prune --verify`).
     pub bytes: u64,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HotKind {
-    Hugetlbfs,
-    Tmpfs,
-}
+open_enum!(pub HotKind { Hugetlbfs => "hugetlbfs", Tmpfs => "tmpfs" });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotTier {
     pub kind: HotKind,
     pub path: String,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiskTierState {
-    Pending,
-    Ready,
-}
+open_enum!(pub DiskTierState { Pending => "pending", Ready => "ready" });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskTier {
@@ -146,12 +176,16 @@ pub struct DiskTier {
     pub compression: String,
     pub bytes: u64,
     pub index_sha256: Sha256Hex,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tiers {
     pub hot: Option<HotTier>,
     pub disk: Option<DiskTier>,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +193,8 @@ pub struct MemArtifact {
     pub bytes: u64,
     pub nonzero_bytes: u64,
     pub tiers: Tiers,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,23 +202,29 @@ pub struct Artifacts {
     pub vmstate: FileDigest,
     pub images: Vec<ImageRef>,
     pub mem: MemArtifact,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestPort {
     pub guest: u16,
-    pub proto: propel_proto::api::PortProto,
+    pub proto: PortProto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<propel_proto::api::PortRole>,
+    pub role: Option<PortRole>,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerInfo {
     #[serde(rename = "type")]
-    pub kind: crate::recipe::ServerType,
+    pub kind: ServerType,
     pub version: String,
     pub build: u32,
     pub protocol: u32,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,8 +232,10 @@ pub struct GuestInfo {
     pub ports: Vec<GuestPort>,
     pub server: ServerInfo,
     pub java_args: Vec<String>,
-    pub egress: crate::recipe::Egress,
+    pub egress: Egress,
     pub debug_exec: bool,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -208,11 +252,12 @@ pub struct Manifest {
     pub fingerprint_hash: Digest,
     pub artifacts: Artifacts,
     pub guest: GuestInfo,
-    /// Informational timings (`bake_ms`, `boot_to_ready_ms`, …).
+    /// Informational timings (`bake_ms`, `boot_to_ready_ms`, …); any JSON value, since a newer
+    /// writer may record other kinds.
     #[serde(default)]
-    pub stats: BTreeMap<String, u64>,
+    pub stats: BTreeMap<String, Value>,
     #[serde(flatten)]
-    pub extra: Map<String, Value>,
+    pub extra: Extra,
 }
 
 impl Manifest {
@@ -237,7 +282,7 @@ impl Manifest {
         }
         let m: Manifest = serde_json::from_value(v)
             .map_err(|e| PropelError::internal(format!("manifest is malformed: {e}")))?;
-        let actual = m.fingerprint.hash();
+        let actual = m.fingerprint.hash()?;
         if actual != m.fingerprint_hash {
             return Err(PropelError::internal(format!(
                 "manifest {}: fingerprint_hash {} does not match fingerprint ({actual})",
@@ -255,8 +300,9 @@ impl Manifest {
     }
 
     /// Re-derives `fingerprint_hash` after the fingerprint was built or changed.
-    pub fn seal(&mut self) {
-        self.fingerprint_hash = self.fingerprint.hash();
+    pub fn seal(&mut self) -> Result<()> {
+        self.fingerprint_hash = self.fingerprint.hash()?;
+        Ok(())
     }
 
     /// The API view (`GET /v1/snapshots/{id}`).

@@ -14,42 +14,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{CollectOptions, collect};
 
-/// Where the host's KVM comes from (spec §6.1 "result" column).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum EnvClass {
-    /// No hypervisor below us.
-    BareMetal,
-    /// Nested under Hyper-V (Azure; most GitHub-hosted runners).
-    HypervNested,
-    /// Nested under KVM (AWS Nitro, GCP, a local QEMU).
-    KvmNested,
-    /// Nested under another x86 hypervisor (VMware, Xen, …).
-    OtherNested,
-    /// arm64 nested under Apple's Virtualization.framework (Lima on an M3+).
-    AppleVzNested,
-    /// arm64 nested under anything else.
-    ArmNested,
-}
-
-impl EnvClass {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            EnvClass::BareMetal => "bare-metal",
-            EnvClass::HypervNested => "hyperv-nested",
-            EnvClass::KvmNested => "kvm-nested",
-            EnvClass::OtherNested => "other-nested",
-            EnvClass::AppleVzNested => "apple-vz-nested",
-            EnvClass::ArmNested => "arm-nested",
-        }
-    }
-}
-
-impl std::fmt::Display for EnvClass {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+pub use propel_proto::api::EnvClass;
 
 /// Opening `/dev/kvm` read-write.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,13 +72,22 @@ pub struct DmiFacts {
     pub product_name: Option<String>,
 }
 
-/// One trial grow of the 2 MiB pool, restored afterwards.
+/// The 2 MiB pool's sysfs directory.
+pub const HUGEPAGES_2M_SYSFS: &str = "/sys/kernel/mm/hugepages/hugepages-2048kB";
+
+/// One trial grow of the 2 MiB pool, restored afterwards. Pages someone else already holds
+/// (`baseline − free_before`) stay theirs: the pool is grown to `in use + need`, and what counts
+/// is how many pages are free at the peak.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HugepageTrial {
     pub baseline: u64,
+    pub free_before: u64,
+    /// The `nr_hugepages` written; `baseline` when enough pages were already free (no write).
     pub requested: u64,
     /// `nr_hugepages` read back after the write: the kernel grants what it can find.
     pub granted: u64,
+    /// `free_hugepages` at the peak: what Propel could use.
+    pub free_after: u64,
     /// The pool was written back to `baseline` (and read back equal).
     pub restored: bool,
 }
@@ -128,6 +102,7 @@ pub struct HugetlbFacts {
     pub free_hugepages: Option<u64>,
     /// `None` when not attempted (not root, or no 2 MiB pool).
     pub trial: Option<HugepageTrial>,
+    /// The trial was attempted and failed: the pool's capacity is unknown.
     pub trial_error: Option<String>,
 }
 
@@ -286,9 +261,57 @@ pub fn sysfs_choice(raw: &str) -> Option<&str> {
     Some(&raw[start..end])
 }
 
-/// `KVM` is usable: opened read-write, API 12, nothing Firecracker needs is missing.
-pub fn kvm_usable(k: &KvmFacts) -> bool {
-    k.access == KvmAccess::Ok && k.api_version == Some(KVM_API_VERSION) && k.missing_extensions.is_empty()
+/// Whether KVM can run Firecracker here: opened read-write, API 12, nothing it needs missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KvmVerdict {
+    Usable,
+    /// `/dev/kvm` is root-only and this user isn't root: fine for the daemon, which runs as root.
+    RootOnly,
+    Unusable {
+        summary: String,
+        fix: Option<String>,
+    },
+}
+
+/// The one KVM rule: `doctor` renders it, `setup` and the daemon refuse on [`KvmVerdict::Unusable`].
+pub fn kvm_verdict(f: &HostFacts, env: Option<EnvClass>) -> KvmVerdict {
+    let unusable = |summary: String, fix: Option<&str>| KvmVerdict::Unusable {
+        summary,
+        fix: fix.map(str::to_owned),
+    };
+    let k = &f.kvm;
+    match &k.access {
+        KvmAccess::Missing => {
+            let fix = match (f.arch, env) {
+                (Arch::Aarch64, _) => {
+                    "this host has no KVM; Propel's gVisor backend for hosts without KVM is planned for v0.2"
+                }
+                (_, Some(EnvClass::BareMetal)) => {
+                    "enable virtualization (Intel VT-x / AMD-V) in the firmware"
+                }
+                _ => "enable nested virtualization for this VM, or use a host with /dev/kvm",
+            };
+            unusable("no /dev/kvm on this host".into(), Some(fix))
+        }
+        KvmAccess::PermissionDenied if !f.is_root => KvmVerdict::RootOnly,
+        KvmAccess::PermissionDenied => unusable(
+            "/dev/kvm can't be opened even as root".into(),
+            Some("check /dev/kvm permissions and SELinux/AppArmor policy"),
+        ),
+        KvmAccess::Error { message } => unusable(format!("opening /dev/kvm failed: {message}"), None),
+        KvmAccess::Ok if k.api_version != Some(KVM_API_VERSION) => unusable(
+            format!("KVM API version {:?}, need {KVM_API_VERSION}", k.api_version),
+            None,
+        ),
+        KvmAccess::Ok if !k.missing_extensions.is_empty() => unusable(
+            format!(
+                "KVM lacks what Firecracker needs: {}",
+                k.missing_extensions.join(", ")
+            ),
+            Some("use a newer host kernel"),
+        ),
+        KvmAccess::Ok => KvmVerdict::Usable,
+    }
 }
 
 /// Splits a 12-byte CPUID vendor signature into text (trailing NULs trimmed).

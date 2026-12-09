@@ -2,11 +2,11 @@
 //! golden `PROPEL_FAKE_PROBE` files, a temp `$PROPEL_HOME` and sysroot, a recording runner, a
 //! transport that refuses the network, and a provider that installs stand-in assets.
 
-use crate::ctx::{Ctx, HostSnapshot, load_fake_probe};
+use crate::ctx::{Ctx, HostSnapshot, ProbeDepth, load_fake_probe};
 use propel_core::assets::download::{HttpResponse, Transport};
 use propel_core::assets::installed::InstalledFile;
 use propel_core::assets::{
-    AssetPlan, AssetProvider, AssetStore, DownloadStats, GuestPayload, Progress, RuntimeAssets,
+    AssetPlan, AssetProvider, AssetStore, DownloadStats, GuestPayload, Progress, ProviderKind, RuntimeAssets,
 };
 use propel_core::macos::MacFacts;
 use propel_core::probe::{HostFacts, KvmAccess, KvmFacts};
@@ -72,8 +72,8 @@ impl Transport for NoNetwork {
 #[derive(Clone, Debug, Default)]
 struct FakeProvider(Arc<AtomicUsize>);
 impl AssetProvider for FakeProvider {
-    fn id(&self) -> &'static str {
-        "fake"
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::LocalBuild
     }
     fn ensure(
         &self,
@@ -220,8 +220,8 @@ Propel doctor — linux x86_64 · AMD EPYC 7763 64-Core Processor · hyperv-nest
 
   ✓ KVM                /dev/kvm is usable (API 12)
   ✓ Environment        nested under Hyper-V
-  ✓ Hyper-V TLB flush  Hyper-V flushes guest TLBs by hypercall: 2 MiB hugepages are required here
-  ✓ Hugepages          the pool can grow to 2112 pages (4.1 GiB); restored to 0
+  ✓ Hyper-V TLB flush  Hyper-V flushes guest TLBs by hypercall: 4 KiB copy-on-write memory (file-4k) is refused here
+  ✓ Hugepages          2112 pages (4.1 GiB) free at peak; restored to 0
   ✓ userfaultfd        available
   ✓ Memory backing     hugetlb-2m
 ";
@@ -328,7 +328,7 @@ Propel doctor — macos aarch64 · Apple M3 Pro
   ✓ Apple silicon  Apple M3 Pro
   ✓ macOS          15.3.1
   ✓ Lima           limactl version 2.0.3
-  – Lima bridge    the macOS Lima bridge (propel-vm) arrives in M5
+  – Lima bridge    the macOS Lima bridge (propel-vm) is not in this build yet
 
 This Mac meets Propel's requirements; the Lima bridge that runs servers arrives in M5.
 "
@@ -356,7 +356,7 @@ fn setup_installs_then_reruns_without_downloading() {
     let v = json(&r.out);
     assert_eq!(v["schema"], "propel.setup/v1");
     assert_eq!(v["fresh"], true);
-    assert_eq!(v["provider"], "fake");
+    assert_eq!(v["provider"], "local-build");
     assert_eq!(v["arch"], "x86_64");
     assert_eq!(v["downloads"]["downloads"], 4);
     assert_eq!(v["system"]["group"], "created");
@@ -368,7 +368,7 @@ fn setup_installs_then_reruns_without_downloading() {
     assert_eq!(
         h.runner.take(),
         [
-            "groupadd --system propel",
+            "groupadd -f --system propel",
             "usermod -aG propel dev",
             "udevadm control --reload-rules",
             "udevadm trigger --name-match=kvm",
@@ -391,7 +391,7 @@ fn setup_installs_then_reruns_without_downloading() {
         serde_json::json!({"downloads": 0, "bytes": 0, "cached": 0})
     );
     assert_eq!(v["assets_hash"], hash.as_str());
-    assert_eq!(v["provider"], "fake");
+    assert_eq!(v["provider"], "local-build");
     assert_eq!(v["system"]["group"], "unchanged");
     assert_eq!(v["system"]["member_added"], Value::Null);
     assert_eq!(h.installs(), 1, "no second install");
@@ -472,7 +472,10 @@ fn setup_refusals() {
     assert_eq!(r.code, 8);
     assert_eq!(
         r.err,
-        "error[env_unsupported]: environment unsupported: propel setup installs into /var/lib/propel and /etc, so it needs root; sudo propel setup --ci\n"
+        format!(
+            "error[env_unsupported]: environment unsupported: propel setup installs into {} and /etc, so it needs root; sudo propel setup --ci\n",
+            h.home().display()
+        )
     );
     assert!(h.run(&["setup"]).err.ends_with("; sudo propel setup\n"));
 
@@ -492,7 +495,7 @@ fn setup_refusals() {
     let r = Host::new(HostSnapshot::Linux(Box::new(f.clone()))).run(&["setup"]);
     assert!(
         r.err
-            .contains("no /dev/kvm on this host; enable (nested) virtualization"),
+            .contains("no /dev/kvm on this host; enable nested virtualization for this VM"),
         "{}",
         r.err
     );
@@ -603,6 +606,9 @@ fn fake_probe_files_load_and_bad_ones_are_invalid_arguments() {
 fn propel_home_defaults() {
     use crate::ctx::default_home;
     assert_eq!(default_home(Some("/srv/p".into()), None), PathBuf::from("/srv/p"));
+    let rel = default_home(Some("rel/home".into()), None);
+    assert!(rel.is_absolute(), "{rel:?}");
+    assert!(rel.ends_with("rel/home"), "{rel:?}");
     let d = default_home(Some("".into()), Some("/home/u".into()));
     if cfg!(target_os = "macos") {
         assert_eq!(d, PathBuf::from("/home/u/.propel"));
@@ -618,5 +624,7 @@ fn ctx_debug_hides_the_boxes() {
     let s = format!("{:?}", h.ctx());
     assert!(s.starts_with("Ctx { fake_probe: true, propel_home: "), "{s}");
     assert!(s.ends_with(".. }"), "{s}");
-    assert_eq!(h.ctx().probe(true), golden("aws-kvm-nested.json"));
+    for depth in [ProbeDepth::Quick, ProbeDepth::Backing, ProbeDepth::Full] {
+        assert_eq!(h.ctx().probe(depth), golden("aws-kvm-nested.json"));
+    }
 }
