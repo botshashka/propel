@@ -1,0 +1,166 @@
+//! Test support (feature `testkit`): a fake VM whose control and STEP channels are the *real*
+//! guest servers ([`Guest::serve`], [`crate::step::serve`]) behind a socket that speaks
+//! Firecracker v1.18's hybrid-vsock `CONNECT <port>` / `OK <port>` handshake. Host-side tests
+//! (the vsock client, the CLI's debug commands) run against it on any Unix.
+
+use crate::control::{Guest, Paths, Shutdown};
+use crate::java::Java;
+use crate::logstore::{LogStore, ROTATE_AT};
+use crate::reaper::{Mode, Reaper};
+use crate::step::{Clock, StepSys};
+use propel_proto::control::GuestMode;
+use propel_proto::guest::LaunchConfig;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+pub fn realtime_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i64)
+}
+
+/// A guest clock: realtime is whatever STEP set (initially the host's minus an hour).
+#[derive(Debug)]
+pub struct FakeClock {
+    pub rt: AtomicI64,
+    pub lag_ns: i64,
+    pub steps: AtomicU32,
+}
+
+impl StepSys for FakeClock {
+    fn now_ns(&self, c: Clock) -> i64 {
+        match c {
+            Clock::Realtime => self.rt.load(Ordering::SeqCst),
+            _ => 1_000,
+        }
+    }
+    fn random16(&self) -> [u8; 16] {
+        [7; 16]
+    }
+    fn inject(&self, _: &[u8]) -> std::result::Result<(), i32> {
+        Ok(())
+    }
+    fn set_realtime(&self, ns: i64) -> std::result::Result<(), i32> {
+        // The first step lands `lag_ns` late, as under nested virt [H f3]; the second is exact.
+        let n = self.steps.fetch_add(1, Ordering::SeqCst);
+        self.rt
+            .store(if n == 0 { ns - self.lag_ns } else { ns }, Ordering::SeqCst);
+        Ok(())
+    }
+    fn mark_ready(&self, _: i64) {}
+}
+
+pub struct FakeVm {
+    pub dir: tempfile::TempDir,
+    pub uds: PathBuf,
+    pub guest: Arc<Guest>,
+    pub clock: Arc<FakeClock>,
+}
+
+/// The stand-in server: prints Paper's Done line, answers each console line with the real
+/// LuckPerms line (for `lp …`) or an echo, and exits 0 on `stop`.
+const SERVER: &str = r#"echo "[12:00:00 INFO]: Done (1.0s)! For help, type \"help\""
+while read -r l; do
+  case "$l" in
+    lp*) cat "$LP_LINE" ;;
+    stop) exit 0 ;;
+    quiet) ;;
+    *) echo "[12:00:01 INFO]: > $l"; echo "[12:00:01 INFO]: second" ;;
+  esac
+done"#;
+
+impl std::fmt::Debug for FakeVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeVm")
+            .field("uds", &self.uds)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Spawns the fake VM. `refuse_first` connections are closed before `OK`, as Firecracker does
+/// while no guest listener exists.
+pub fn fake_vm(lag_ns: i64, refuse_first: u32, debug_exec: bool, lp_line: &str) -> FakeVm {
+    let d = tempfile::tempdir().unwrap();
+    let uds = d.path().join("v.sock");
+    let lp = d.path().join("lp.log");
+    std::fs::write(&lp, lp_line).unwrap();
+    let reaper: &'static Reaper = Box::leak(Box::new(Reaper::new(Mode::PerChild)));
+    let logs = Arc::new(LogStore::create(&d.path().join("paper.out"), ROTATE_AT).unwrap());
+    let java = Arc::new(Java::new(reaper));
+    // `Java` clears the environment, so hand the fixture path in through argv.
+    let script = SERVER.replace("$LP_LINE", &lp.display().to_string());
+    java.start(&["sh".into(), "-c".into(), script], d.path(), logs.clone())
+        .unwrap();
+    // Like the real boot: console lines are sent once the server is up.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while logs.end() == 0 {
+        assert!(Instant::now() < deadline, "the stand-in server never logged");
+        logs.wait_beyond(0, Duration::from_millis(50));
+    }
+    let mut launch = LaunchConfig::new(vec!["-Xmx1G".into()]);
+    launch.debug_exec = debug_exec;
+    let guest = Arc::new(Guest {
+        mode: GuestMode::Run,
+        launch: Some(launch),
+        logs,
+        java,
+        reaper,
+        started: Instant::now(),
+        paths: Paths {
+            meminfo: d.path().join("meminfo"),
+            ov_upper: d.path().join("upper"),
+            drop_caches: d.path().join("drop"),
+            jcmd: "/nonexistent".into(),
+        },
+        shutdown: Arc::new(Shutdown::default()),
+    });
+    let clock = Arc::new(FakeClock {
+        rt: AtomicI64::new(realtime_ns() - 3_600_000_000_000),
+        lag_ns,
+        steps: AtomicU32::new(0),
+    });
+    let l = UnixListener::bind(&uds).unwrap();
+    let (g, c) = (guest.clone(), clock.clone());
+    std::thread::spawn(move || {
+        let mut refused = 0;
+        for s in l.incoming() {
+            let Ok(mut s) = s else { return };
+            let mut line = Vec::new();
+            let mut b = [0u8; 1];
+            while line.last() != Some(&b'\n') && s.read(&mut b).unwrap_or(0) == 1 {
+                line.push(b[0]);
+            }
+            if refused < refuse_first {
+                refused += 1;
+                continue; // dropped: Firecracker's "no listener" behaviour
+            }
+            let port: u32 = String::from_utf8_lossy(&line)
+                .trim()
+                .strip_prefix("CONNECT ")
+                .unwrap()
+                .parse()
+                .unwrap();
+            s.write_all(b"OK 1073741824\n").unwrap();
+            let (g, c) = (g.clone(), c.clone());
+            std::thread::spawn(move || match port {
+                52 => {
+                    let _ = g.serve(s);
+                }
+                53 => {
+                    let _ = crate::step::serve(s, &*c);
+                }
+                _ => {}
+            });
+        }
+    });
+    FakeVm {
+        dir: d,
+        uds,
+        guest,
+        clock,
+    }
+}

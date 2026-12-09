@@ -589,7 +589,9 @@ dependencies = [
  "libc",
  "predicates",
  "propel-core",
+ "propel-guest-init",
  "propel-proto",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
@@ -603,6 +605,7 @@ dependencies = [
  "hex",
  "jiff",
  "libc",
+ "propel-guest-init",
  "propel-proto",
  "regex",
  "rustls",
@@ -624,6 +627,9 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "propel-proto",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

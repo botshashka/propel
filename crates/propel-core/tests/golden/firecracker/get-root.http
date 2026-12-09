@@ -1,0 +1,7 @@
+HTTP/1.1 200 
+Server: Firecracker API
+Connection: keep-alive
+Content-Type: application/json
+Content-Length: 97
+
+{"id":"anonymous-instance","state":"Not started","vmm_version":"1.18.0","app_name":"Firecracker"}

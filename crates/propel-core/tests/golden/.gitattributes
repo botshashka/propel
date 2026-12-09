@@ -1,0 +1,4 @@
+# Captured verbatim from live endpoints; byte-exact (CRLF, ANSI escapes, binary frames).
+*.http -text
+*.bin binary
+*.log -text

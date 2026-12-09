@@ -3,7 +3,9 @@
 
 pub(crate) mod cli;
 pub mod ctx;
+pub(crate) mod debug;
 pub(crate) mod host;
+pub(crate) mod ping;
 
 use clap::Parser;
 use cli::{BuildArgs, Cli, Cmd, InitArgs};
@@ -143,6 +145,8 @@ fn dispatch(cli: Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn Writ
             host::check_serve_backing(ctx, a)?;
             not_implemented(&cli.cmd)
         }
+        Cmd::Ping(a) => ping::ping(a, o, out),
+        Cmd::Debug(c) => debug::run(ctx, c, o, out, err),
         Cmd::Vm(_) if !cfg!(target_os = "macos") => Err(PropelError::EnvUnsupported {
             message: "`propel vm` manages the macOS Lima bridge".into(),
             remedy: Some("on Linux the daemon runs natively: `sudo propel setup`".into()),

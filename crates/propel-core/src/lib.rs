@@ -10,26 +10,34 @@
 //!   decision, [`doctor`]: both as `propel doctor` checks, [`macos`]: the macOS requirements.
 //! - [`assets`]: the pinned runtime assets, `assets_hash` and the asset providers;
 //!   [`setup`]: `propel setup`'s host integration (group, udev rule, systemd units).
+//! - The boot stack (M2): [`vsock`] (host end of the STEP and control channels), [`console`]
+//!   (ANSI stripping for `--expect`), [`mc`] (the Server List Ping client).
 
 pub mod assets;
 pub mod backing;
+pub mod boot;
 pub mod chunks;
+pub mod console;
 pub mod digest;
 pub mod doctor;
 pub mod duration;
 pub mod eligibility;
 pub mod embedded;
 pub mod error;
+pub mod fc;
 pub mod fsx;
 pub mod jcs;
 pub mod lock;
 pub mod macos;
 pub mod manifest;
+pub mod mc;
+pub mod net;
 pub mod probe;
 pub mod recipe;
 pub mod resolved;
 pub mod scaffold;
 pub mod setup;
+pub mod vsock;
 
 pub use error::{PropelError, Result};
 pub use propel_proto::open_enum;

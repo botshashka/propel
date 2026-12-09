@@ -17,6 +17,7 @@ publish = false
 [workspace.dependencies]
 propel-proto = { path = "crates/propel-proto" }
 propel-core = { path = "crates/propel-core" }
+propel-guest-init = { path = "crates/propel-guest-init" }
 anyhow = "1"
 clap = { version = "4.6", features = ["derive", "env"] }
 hex = "0.4"

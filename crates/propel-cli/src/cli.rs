@@ -120,6 +120,9 @@ pub enum Cmd {
     Vm(VmCmd),
     /// Print version, build id and embedded artefact digests.
     Version,
+    /// Developer tools: cold-boot a server, step its clock, talk to its guest (hidden).
+    #[command(subcommand, hide = true)]
+    Debug(DebugCmd),
 }
 
 impl Cmd {
@@ -140,16 +143,17 @@ impl Cmd {
             Cmd::Serve(_) => "serve",
             Cmd::Vm(_) => "vm",
             Cmd::Version => "version",
+            Cmd::Debug(_) => "debug",
         }
     }
 
     /// The milestone (spec §8) that implements a command this build doesn't; `None` once it does.
     pub fn planned_in(&self) -> Option<&'static str> {
         match self {
-            Cmd::Init(_) | Cmd::Version | Cmd::Setup(_) | Cmd::Doctor => None,
+            Cmd::Init(_) | Cmd::Version | Cmd::Setup(_) | Cmd::Doctor | Cmd::Ping(_) | Cmd::Debug(_) => None,
             Cmd::Build(_) | Cmd::Snapshots(_) => Some("M3a"),
             Cmd::Spawn(_) | Cmd::Reset(_) | Cmd::Kill(_) => Some("M3b"),
-            Cmd::Ls(_) | Cmd::Exec(_) | Cmd::Logs(_) | Cmd::Ping(_) | Cmd::Serve(_) => Some("M4"),
+            Cmd::Ls(_) | Cmd::Exec(_) | Cmd::Logs(_) | Cmd::Serve(_) => Some("M4"),
             Cmd::Vm(_) => Some("M5"),
         }
     }
@@ -301,6 +305,136 @@ pub struct PingArgs {
     /// Instance id/name, or HOST:PORT.
     pub target: String,
     #[arg(long, value_name = "DUR", default_value = "5s")]
+    pub timeout: HumanDuration,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DebugCmd {
+    /// Cold-boot a server directory (or a built server image) in a microVM and hold it until
+    /// SIGINT/SIGTERM. Linux, root.
+    Boot(DebugBootArgs),
+    /// Step the guest's wall clock over vsock 53 (the restore STEP).
+    Step(DebugStepArgs),
+    /// Run a console line (or, with --shell, a guest command) over the control channel.
+    Exec(DebugExecArgs),
+    /// Print the guest's Paper log.
+    Logs(DebugLogsArgs),
+    /// Send one raw control request (`{"op":"health"}`) and print the reply.
+    Control(DebugControlArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EgressArg {
+    None,
+    Nat,
+}
+
+#[derive(Debug, Args)]
+pub struct DebugBootArgs {
+    /// A server directory (paper.jar, eula.txt, plugins/…) or an ext4 server image.
+    pub server: PathBuf,
+    /// Bake: boot the drive read-write, wait for `Done (`, shut down cleanly and fsck.
+    #[arg(long)]
+    pub bake: bool,
+    /// Where the server image built from a directory goes (kept). Default: the instance dir.
+    #[arg(long, value_name = "PATH")]
+    pub image: Option<PathBuf>,
+    /// Guest egress (recorded in the image built from a directory). A bake itself always has
+    /// egress.
+    #[arg(long, value_enum, default_value_t = EgressArg::None)]
+    pub egress: EgressArg,
+    /// Nameservers when --egress nat.
+    #[arg(long, value_name = "IP", value_delimiter = ',')]
+    pub dns: Vec<std::net::Ipv4Addr>,
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..256))]
+    pub slot: u16,
+    /// Extra guest ports, forwarded from host ports `25600 + 20·slot + 1…`.
+    #[arg(long = "port", value_name = "GUEST_PORT")]
+    pub ports: Vec<u16>,
+    #[arg(long, value_name = "MiB", default_value_t = 2048)]
+    pub memory_mib: u32,
+    #[arg(long, default_value_t = 2)]
+    pub vcpus: u32,
+    /// JVM heap (`-Xms`=`-Xmx`). Default: half the memory.
+    #[arg(long, value_name = "MiB")]
+    pub heap_mib: Option<u32>,
+    /// Extra JVM argument after Propel's fixed flags (repeatable).
+    #[arg(long = "java-arg", value_name = "ARG", allow_hyphen_values = true)]
+    pub java_args: Vec<String>,
+    /// Ready timeout.
+    #[arg(long, value_name = "DUR", default_value = "300s")]
+    pub timeout: HumanDuration,
+    /// Keep the instance directory (logs, state.json) after exit.
+    #[arg(long)]
+    pub keep: bool,
+    /// Don't place the VM in its own cgroup.
+    #[arg(long)]
+    pub no_cgroup: bool,
+    /// Exit (and tear down) as soon as the server is ready instead of holding it.
+    #[arg(long)]
+    pub exit_when_ready: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct InstanceArg {
+    /// The instance directory (default: the only one under /run/propel/instances).
+    #[arg(long, value_name = "DIR", env = "PROPEL_INSTANCE_DIR")]
+    pub instance: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct DebugStepArgs {
+    #[command(flatten)]
+    pub instance: InstanceArg,
+    /// Target = host wall clock + offset.
+    #[arg(long, value_name = "DUR", default_value = "+0s", allow_hyphen_values = true)]
+    pub offset: SignedDuration,
+    /// Don't inject host entropy with the step.
+    #[arg(long)]
+    pub no_inject: bool,
+    #[arg(long, value_name = "DUR", default_value = "10s")]
+    pub timeout: HumanDuration,
+}
+
+#[derive(Debug, Args)]
+pub struct DebugExecArgs {
+    #[command(flatten)]
+    pub instance: InstanceArg,
+    /// Console line.
+    #[arg(required_unless_present = "shell", conflicts_with = "shell")]
+    pub line: Option<String>,
+    /// Return once a logged line matches this regex (ANSI stripped).
+    #[arg(long, conflicts_with = "shell")]
+    pub expect: Option<String>,
+    #[arg(long, value_name = "DUR", default_value_t = HumanDuration::from_millis(DEFAULT_EXEC_IDLE_MS), conflicts_with = "shell")]
+    pub idle: HumanDuration,
+    #[arg(long, value_name = "DUR", default_value_t = HumanDuration::from_millis(DEFAULT_EXEC_TIMEOUT_MS))]
+    pub timeout: HumanDuration,
+    /// Run a guest command instead (`-- ARGV…`; needs a debug_exec launch config).
+    #[arg(long, requires = "argv")]
+    pub shell: bool,
+    #[arg(last = true, requires = "shell", value_name = "ARGV")]
+    pub argv: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct DebugLogsArgs {
+    #[command(flatten)]
+    pub instance: InstanceArg,
+    #[arg(long, value_name = "OFFSET", default_value_t = 0)]
+    pub from: u64,
+    /// Keep streaming new lines (until the guest ends the stream or SIGINT).
+    #[arg(short = 'f', long)]
+    pub follow: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DebugControlArgs {
+    #[command(flatten)]
+    pub instance: InstanceArg,
+    /// The request without its id, e.g. `{"op":"health"}`.
+    pub request: String,
+    #[arg(long, value_name = "DUR", default_value = "30s")]
     pub timeout: HumanDuration,
 }
 

@@ -31,6 +31,7 @@ sha2.workspace = true
 hex.workspace = true
 
 [dev-dependencies]
+propel-guest-init = { workspace = true, features = ["testkit"] }
 tempfile.workspace = true
 
 [lints]

@@ -1,0 +1,287 @@
+//! The host client against the *real* guest servers (`propel-guest-init`'s control and STEP
+//! code), joined by a fake Firecracker hybrid-vsock socket that speaks the `CONNECT`/`OK`
+//! handshake exactly as Firecracker v1.18 does.
+
+use super::*;
+use propel_guest_init::testkit::{self, FakeVm};
+use propel_proto::control::{HealthResult, JavaState};
+use std::os::unix::net::UnixListener;
+use std::sync::atomic::Ordering;
+
+/// The real LuckPerms line (ANSI inside the group name), replayed by the stand-in server.
+const REAL_LP_LINE: &str = include_str!("../../tests/golden/mc/luckperms-5.5.71-creategroup-term-linux.log");
+
+fn fake_vm(lag_ns: i64, refuse_first: u32, debug_exec: bool) -> FakeVm {
+    testkit::fake_vm(lag_ns, refuse_first, debug_exec, REAL_LP_LINE)
+}
+
+#[test]
+fn connect_retries_until_the_guest_listens_then_hands_over_the_stream() {
+    let vm = fake_vm(0, 5, true);
+    let t = Instant::now();
+    let (mut c, hello) = Control::connect(&vm.uds, Duration::from_secs(10)).unwrap();
+    assert!(t.elapsed() >= CONNECT_RETRY * 5);
+    assert_eq!(hello.protocol, PROTOCOL);
+    assert_eq!(hello.java.state, JavaState::Running);
+    let h: HealthResult = c.call(Op::Health, Duration::from_secs(5)).unwrap();
+    assert_eq!(h.ov_upper_bytes, 0);
+}
+
+#[test]
+fn connect_times_out_with_the_reason() {
+    let d = tempfile::tempdir().unwrap();
+    let e = connect(&d.path().join("v.sock"), 52, Duration::from_millis(30)).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::Timeout);
+    assert!(e.to_string().contains("guest vsock port 52"), "{e}");
+    // A listener that answers garbage is retried too, then reported.
+    let uds = d.path().join("bad.sock");
+    let l = UnixListener::bind(&uds).unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut s = s;
+            let mut b = [0u8; 11];
+            let _ = s.read_exact(&mut b);
+            let _ = s.write_all(b"ERR nope\n");
+        }
+    });
+    let e = connect(&uds, 52, Duration::from_millis(30)).unwrap_err();
+    assert!(e.to_string().contains("unexpected vsock handshake reply"), "{e}");
+}
+
+#[test]
+fn console_exec_matches_expect_only_after_stripping_ansi() {
+    let vm = fake_vm(0, 0, true);
+    let re = regex::Regex::new("ansicap was successfully created").unwrap();
+    let r = console_exec(
+        &vm.uds,
+        "lp creategroup ansicap",
+        Some(&re),
+        Duration::from_millis(250),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(r.matched);
+    assert_eq!(r.lines.len(), 1);
+    assert!(
+        r.lines[0].ends_with("[LP] ansicap was successfully created."),
+        "{:?}",
+        r.lines
+    );
+    assert_eq!(r.offset_to, vm.guest.logs.end());
+    assert!(r.offset_from < r.offset_to);
+}
+
+#[test]
+fn console_exec_without_expect_returns_on_idle() {
+    let vm = fake_vm(0, 0, true);
+    let t = Instant::now();
+    let r = console_exec(
+        &vm.uds,
+        "list",
+        None,
+        Duration::from_millis(200),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(!r.matched);
+    assert_eq!(r.lines, ["[12:00:01 INFO]: > list", "[12:00:01 INFO]: second"]);
+    assert!(t.elapsed() < Duration::from_secs(5));
+    // A line that logs nothing returns empty after the idle period.
+    let r = console_exec(
+        &vm.uds,
+        "quiet",
+        None,
+        Duration::from_millis(50),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(r.lines.is_empty());
+    assert_eq!(r.offset_to, r.offset_from);
+}
+
+#[test]
+fn console_exec_reports_an_unmatched_expect_with_the_lines() {
+    let vm = fake_vm(0, 0, true);
+    let re = regex::Regex::new("never").unwrap();
+    let e = console_exec(
+        &vm.uds,
+        "list",
+        Some(&re),
+        Duration::from_millis(50),
+        Duration::from_millis(300),
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::ExpectNotMatched);
+    let PropelError::ExpectNotMatched { lines, .. } = e else {
+        panic!()
+    };
+    assert_eq!(lines.len(), 2);
+}
+
+#[test]
+fn console_exec_after_the_jvm_exits_is_guest_crashed() {
+    let vm = fake_vm(0, 0, true);
+    let _ = console_exec(
+        &vm.uds,
+        "stop",
+        None,
+        Duration::from_millis(50),
+        Duration::from_secs(5),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while vm.guest.java.running_pid().is_some() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let e = console_exec(
+        &vm.uds,
+        "list",
+        None,
+        Duration::from_millis(50),
+        Duration::from_secs(5),
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::GuestCrashed);
+    // A follow on an exited JVM ends with `end` once drained.
+    let (mut c, _) = Control::connect(&vm.uds, Duration::from_secs(5)).unwrap();
+    let mut n = 0;
+    assert!(
+        c.follow(
+            0,
+            || Some(Duration::from_secs(5)),
+            |_| {
+                n += 1;
+                true
+            }
+        )
+        .unwrap()
+    );
+    assert!(n >= 1);
+}
+
+#[test]
+fn shell_exec_runs_and_is_refused_without_debug_exec() {
+    let vm = fake_vm(0, 0, true);
+    let r = shell_exec(
+        &vm.uds,
+        &["sh".into(), "-c".into(), "echo hi; exit 2".into()],
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!((r.status, r.stdout.as_str()), (2, "hi\n"));
+    let vm = fake_vm(0, 0, false);
+    let e = shell_exec(&vm.uds, &["true".into()], Duration::from_secs(5)).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::EnvUnsupported);
+    assert!(e.to_string().contains("debug_exec"), "{e}");
+}
+
+#[test]
+fn step_clock_applies_the_offset_and_corrects_a_late_first_step() {
+    let day = 86_400_000_000_000i64;
+    // On time: one step.
+    let vm = fake_vm(0, 0, true);
+    let r = step_clock(&vm.uds, day, true, Duration::from_secs(5)).unwrap();
+    assert_eq!(r.steps, 1);
+    assert_eq!(r.rng_injected, 32);
+    assert_eq!(r.first.inject, 32);
+    assert!(
+        r.guest_wall_delta_ns.abs() < STEP_TOLERANCE_NS,
+        "{}",
+        r.guest_wall_delta_ns
+    );
+    assert!((r.last.rt_after - (realtime_ns() + day)).abs() < 5_000_000_000);
+    assert!(r.first.rt_before < realtime_ns());
+    // 400 ms late (nested-virt lag): a second, exact step.
+    let vm = fake_vm(400_000_000, 0, true);
+    let r = step_clock(&vm.uds, 0, false, Duration::from_secs(5)).unwrap();
+    assert_eq!((r.steps, r.rng_injected), (2, 0));
+    assert_eq!(vm.clock.steps.load(Ordering::SeqCst), 2);
+    assert!(r.guest_wall_delta_ns.abs() < STEP_TOLERANCE_NS);
+    assert!(needs_second_step(
+        &r.first,
+        r.first.rt_after + STEP_TOLERANCE_NS + 1
+    ));
+    assert!(!needs_second_step(&r.first, r.first.rt_after + STEP_TOLERANCE_NS));
+}
+
+#[test]
+fn step_failures_are_step_failed() {
+    let d = tempfile::tempdir().unwrap();
+    let uds = d.path().join("v.sock");
+    let l = UnixListener::bind(&uds).unwrap();
+    std::thread::spawn(move || {
+        let replies = [
+            "ERR bad request\n",
+            "READY rc=1 inject=0 inject_err=0 rt_before=1 rt_after=1 mono_before=1 mono_after=1 boottime=1 ur0=00000000000000000000000000000000 ur1=00000000000000000000000000000000\n",
+            "garbage\n",
+        ];
+        for (s, reply) in l.incoming().flatten().zip(replies) {
+            let mut s = s;
+            let mut b = [0u8; 11];
+            s.read_exact(&mut b).unwrap();
+            s.write_all(b"OK 1\n").unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            s.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    for want in ["guest answered ERR bad request", "errno 1", "step codec"] {
+        let e = step_clock(&uds, 0, false, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::StepFailed);
+        assert!(e.to_string().contains(want), "{want}: {e}");
+    }
+}
+
+#[test]
+fn control_errors_map_to_propel_codes() {
+    use propel_proto::ErrorCode as E;
+    for (code, want) in [
+        (ControlErrorCode::Timeout, E::Timeout),
+        (ControlErrorCode::BadRequest, E::InvalidArgument),
+        (ControlErrorCode::ExecDisabled, E::EnvUnsupported),
+        (ControlErrorCode::JavaNotRunning, E::GuestCrashed),
+        (ControlErrorCode::ProtocolMismatch, E::VersionMismatch),
+        (ControlErrorCode::Unsupported, E::Internal),
+        (ControlErrorCode::Internal, E::Internal),
+    ] {
+        let e = control_error(ControlError {
+            code,
+            message: "m".into(),
+        });
+        assert_eq!(e.code(), want, "{code:?}");
+    }
+}
+
+#[test]
+fn call_times_out_and_unsupported_ops_are_errors() {
+    let vm = fake_vm(0, 0, true);
+    let (mut c, _) = Control::connect(&vm.uds, Duration::from_secs(5)).unwrap();
+    let e = c
+        .call::<serde_json::Value>(Op::Flush, Duration::from_secs(5))
+        .unwrap_err();
+    assert!(e.to_string().contains("reserved for v0.2"), "{e}");
+    // A server that never answers.
+    let (a, _b) = UnixStream::pair().unwrap();
+    let mut c = Control::on(a).unwrap();
+    let e = c
+        .call::<serde_json::Value>(Op::Health, Duration::from_millis(30))
+        .unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::Timeout);
+    assert!(e.to_string().contains("reply to `health`"), "{e}");
+    // One that hangs up, and one that sends garbage.
+    let (a, b) = UnixStream::pair().unwrap();
+    drop(b);
+    let e = Control::on(a)
+        .unwrap()
+        .call::<serde_json::Value>(Op::Health, Duration::from_secs(1))
+        .unwrap_err();
+    assert!(e.to_string().contains("closed the control channel"), "{e}");
+    let (a, mut b) = UnixStream::pair().unwrap();
+    b.write_all(b"{not json}\n").unwrap();
+    let e = Control::on(a)
+        .unwrap()
+        .call::<serde_json::Value>(Op::Health, Duration::from_secs(1))
+        .unwrap_err();
+    assert!(e.to_string().contains("guest sent"), "{e}");
+}

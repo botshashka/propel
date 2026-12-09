@@ -1,0 +1,219 @@
+use super::*;
+use propel_proto::guest::{LaunchEgress, LaunchNetwork};
+
+fn launch() -> LaunchConfig {
+    LaunchConfig::new(java_args(1024, &["-Dx=1".into()]))
+}
+
+#[test]
+fn java_args_put_propels_flags_first() {
+    assert_eq!(
+        java_args(1024, &["-Dfoo=bar".into()]),
+        [
+            "-Xms1024M",
+            "-Xmx1024M",
+            "-XX:+UseG1GC",
+            "-javaagent:/opt/propel/propel-guard-agent.jar",
+            "-Dsun.net.inetaddr.ttl=0",
+            "-Djava.security.properties=/opt/propel/java.security.override",
+            "-Dfoo=bar",
+        ]
+    );
+}
+
+#[test]
+fn image_sizes_and_mke2fs_call() {
+    assert_eq!(image_mib(0, GuestMode::Run), 64);
+    assert_eq!(image_mib((1 << 20) + 1, GuestMode::Run), 66);
+    assert_eq!(image_mib(100 << 20, GuestMode::Bake), 2148);
+    assert_eq!(
+        mke2fs_args(Path::new("/s"), Path::new("/i.ext4"), 66).join(" "),
+        "-q -F -t ext4 -L propel-server -m 0 -E root_owner=0:0 -d /s /i.ext4 66M"
+    );
+}
+
+#[test]
+fn done_lines_parse_with_or_without_colour() {
+    let plain = r#"[12:00:00 INFO]: Done (12.345s)! For help, type "help""#;
+    assert_eq!(done_secs(plain), Some(12.345));
+    let coloured = "\x1b[m[12:00:00 INFO]: \x1b[92mDone (3.5s)! For help, type \"help\"\x1b[m";
+    assert_eq!(done_secs(coloured), Some(3.5));
+    for bad in [
+        "Done loading",
+        "Done (x)! ",
+        "Done (3.5s) For",
+        "[INFO]: Done (3.5)! x",
+        "nothing",
+    ] {
+        assert_eq!(done_secs(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn a_server_dir_needs_its_jar_and_the_eula() {
+    let d = tempfile::tempdir().unwrap();
+    let l = launch();
+    assert!(
+        check_server_dir(d.path(), &l)
+            .unwrap_err()
+            .to_string()
+            .contains("paper.jar is missing")
+    );
+    std::fs::write(d.path().join("paper.jar"), "jar").unwrap();
+    assert!(
+        check_server_dir(d.path(), &l)
+            .unwrap_err()
+            .to_string()
+            .contains("eula=true")
+    );
+    std::fs::write(d.path().join("eula.txt"), "#c\neula=false\n").unwrap();
+    assert!(check_server_dir(d.path(), &l).is_err());
+    std::fs::write(d.path().join("eula.txt"), "#c\neula=true\n").unwrap();
+    check_server_dir(d.path(), &l).unwrap();
+}
+
+#[test]
+fn staging_copies_the_tree_and_adds_the_launch_config() {
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("src");
+    std::fs::create_dir_all(src.join("plugins")).unwrap();
+    std::fs::write(src.join("plugins/a.jar"), "a").unwrap();
+    std::os::unix::fs::symlink("plugins/a.jar", src.join("link")).unwrap();
+    let staging = d.path().join("staging");
+    let mut l = launch();
+    l.network = LaunchNetwork {
+        egress: LaunchEgress::Nat,
+        dns: vec!["1.1.1.1".parse().unwrap()],
+    };
+    stage_server(&src, &staging, &l).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(staging.join("plugins/a.jar")).unwrap(),
+        "a"
+    );
+    assert_eq!(
+        std::fs::read_link(staging.join("link")).unwrap(),
+        Path::new("plugins/a.jar")
+    );
+    let back = LaunchConfig::parse(&std::fs::read(staging.join(LAUNCH_PATH)).unwrap()).unwrap();
+    assert_eq!(back, l);
+    // The source is untouched.
+    assert!(!src.join(".propel").exists());
+    // A missing source fails with cp's message.
+    let e = stage_server(&d.path().join("nope"), &d.path().join("s2"), &l).unwrap_err();
+    assert!(e.to_string().contains("cp -a"), "{e}");
+}
+
+#[test]
+fn building_an_image_validates_first() {
+    let d = tempfile::tempdir().unwrap();
+    let mut bad = launch();
+    bad.vm.run_mib = 1;
+    let e = build_server_image(d.path(), &d.path().join("x.ext4"), GuestMode::Run, &bad).unwrap_err();
+    assert!(e.to_string().contains("vm.run_mib"), "{e}");
+    let e = build_server_image(d.path(), &d.path().join("x.ext4"), GuestMode::Run, &launch()).unwrap_err();
+    assert!(e.to_string().contains("paper.jar is missing"), "{e}");
+}
+
+/// Real `mke2fs` + `e2fsck` when e2fsprogs is installed (Linux CI; Homebrew keeps it off PATH).
+#[test]
+fn builds_a_real_image_and_fscks_it() {
+    if find_tool("mke2fs").is_err() || find_tool("e2fsck").is_err() {
+        assert!(matches!(
+            find_tool("mke2fs-definitely-absent"),
+            Err(PropelError::EnvUnsupported { .. })
+        ));
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("srv");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("paper.jar"), vec![7u8; 4096]).unwrap();
+    std::fs::write(src.join("eula.txt"), "eula=true\n").unwrap();
+    let img = d.path().join("server.ext4");
+    let mib = build_server_image(&src, &img, GuestMode::Run, &launch()).unwrap();
+    assert_eq!(std::fs::metadata(&img).unwrap().len(), mib << 20);
+    assert!(!img.with_extension("staging").exists(), "staging is removed");
+    assert_eq!(fsck(&img).unwrap(), 0);
+    std::fs::write(&img, b"not ext4").unwrap();
+    assert!(fsck(&img).is_err());
+}
+
+#[test]
+fn tails_and_failure_classification() {
+    let d = tempfile::tempdir().unwrap();
+    assert!(tail(&d.path().join("none"), 3).is_empty());
+    std::fs::write(d.path().join("serial.log"), "a\nb\nc\n").unwrap();
+    assert_eq!(tail(&d.path().join("serial.log"), 2), ["b", "c"]);
+    std::fs::write(d.path().join("fc.log"), "[warn] x\n").unwrap();
+    match boot_failure("boom".into(), d.path(), &["\x1b[31mcrash\x1b[m".into()]) {
+        PropelError::BootFailed { message, log_tail } => {
+            assert_eq!(message, "boom");
+            assert_eq!(
+                log_tail,
+                [
+                    "fc: [warn] x",
+                    "serial: a",
+                    "serial: b",
+                    "serial: c",
+                    "paper: crash"
+                ]
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    std::fs::write(d.path().join("fc.log"), "Received KVM_EXIT_FAIL_ENTRY signal\n").unwrap();
+    let e = boot_failure("boom".into(), d.path(), &[]);
+    assert!(matches!(e, PropelError::InfraKvmEntryFailed { .. }), "{e:?}");
+}
+
+#[test]
+fn instance_dirs_are_found_by_their_vsock() {
+    let d = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        find_instance_dir(d.path(), None),
+        Err(PropelError::NotFound { .. })
+    ));
+    assert!(matches!(
+        find_instance_dir(&d.path().join("absent"), None),
+        Err(PropelError::NotFound { .. })
+    ));
+    let a = d.path().join("a");
+    std::fs::create_dir_all(&a).unwrap();
+    assert!(
+        find_instance_dir(d.path(), Some(&a))
+            .unwrap_err()
+            .to_string()
+            .contains("no v.sock")
+    );
+    std::fs::write(a.join("v.sock"), "").unwrap();
+    std::fs::create_dir_all(d.path().join("stale")).unwrap();
+    assert_eq!(find_instance_dir(d.path(), None).unwrap(), a);
+    assert_eq!(find_instance_dir(d.path(), Some(&a)).unwrap(), a);
+    let b = d.path().join("b");
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::write(b.join("v.sock"), "").unwrap();
+    assert!(
+        find_instance_dir(d.path(), None)
+            .unwrap_err()
+            .to_string()
+            .contains("2 instances")
+    );
+}
+
+#[test]
+fn ids_and_millisecond_rounding() {
+    let id = debug_instance_id();
+    assert!(id.starts_with(&format!("dbg-{}-", std::process::id())), "{id}");
+    assert_eq!(ms(Duration::from_micros(1234)), 1.234);
+    assert_eq!(Timings::default().done_ms, None);
+}
+
+#[test]
+fn stop_signals_set_the_flag() {
+    install_stop_signals();
+    assert!(!stop_requested());
+    // SAFETY: signalling ourselves; the handler only stores a flag.
+    unsafe { libc::raise(libc::SIGTERM) };
+    assert!(stop_requested());
+    STOP.store(false, std::sync::atomic::Ordering::SeqCst);
+}

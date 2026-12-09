@@ -37,12 +37,25 @@ cargo xtask dist [--target TRIPLE]                       # static guest init emb
   `assets` (embedded `assets.lock.toml` → `AssetPlan` → `assets_hash`; `LocalBuildProvider`
   downloads with retry + sha256, pulls the OCI base, builds the rootfs with `mke2fs -d`),
   `setup` (group, udev rule, systemd units through a `Runner`), `doctor` (checks → report).
+  Boot stack: `fc` (`api`: Firecracker HTTP over the API socket; `config`: the cold-boot call
+  sequence; `spawner`: the one `fc-spawner` thread that forks every VM with PDEATHSIG, `setns`
+  and cgroup placement; `cgroup`), `net` (`slots`: per-VM netns plans through a `Runner`;
+  `forward`: pre-bound `127.0.0.1` port blocks gated idle → starting → live), `vsock` (STEP on
+  53, control on 52), `mc::slp` (Server List Ping), `console` (ANSI stripping for `--expect`),
+  `boot` (server images, readiness, `boot::linux::Instance` — a booted VM that tears itself down
+  on drop).
 - **`propel-cli`** — clap tree in `cli.rs`; `lib.rs::run` is the whole program with injected
   stdout/stderr, so CLI tests run in-process. `ctx.rs::Ctx` injects the machine (probe,
   `$PROPEL_HOME`, sysroot, runner, HTTP transport, payload, provider); `host.rs` renders
   `doctor` / `setup`. `PROPEL_FAKE_PROBE=<json>` replaces the probe (golden files in
   `propel-core/tests/golden/fake-probe/`, `PROPEL_UPDATE_GOLDEN=1` regenerates them).
-- **`propel-guest-init`** — guest PID 1, std + libc only (no async runtime).
+  `ping.rs` is `propel ping HOST:PORT`; `debug.rs` is the hidden `propel debug boot|step|exec|
+  logs|control` (`boot` needs Linux + root; the rest only need the instance dir's `v.sock`).
+- **`propel-guest-init`** — guest PID 1, std + libc only (no async runtime): mounts (overlay in
+  run mode, rw server drive in bake mode), raw-netlink networking, the STEP server (vsock 53), the
+  control server (vsock 52), the JVM with its log store, and the zombie reaper. The `testkit`
+  feature is a fake VM serving the real control and STEP code behind Firecracker's hybrid-vsock
+  handshake, for host-side tests on any Unix.
 - **`xtask`** — `agent` (reproducible jar) and `dist` (guest init + propel).
 
 ## Invariants
@@ -61,6 +74,10 @@ cargo xtask dist [--target TRIPLE]                       # static guest init emb
   `rootfs_build` changes `assets_hash`, which invalidates every snapshot built on the old one.
 - **`--memory-backing file-4k` is refused on `hyperv-nested` and `apple-vz-nested`**: 4 KiB
   copy-on-write there turns into remote TLB flushes (10–44 s stalls) [CF].
+- **Every Firecracker is forked on `fc-spawner`**, never a pool thread: PDEATHSIG fires when the
+  forking *thread* exits, so killing the propel process leaves 0 VMs.
+- **Guest identity is fixed** (`172.16.0.2`, `06:00:AC:10:00:02`, CID 3, `tap0`); isolation comes
+  from one netns per VM, and the vsock socket is the relative `v.sock` in the instance dir.
 - **Every error is a `PropelError`** with a stable `ErrorCode`; the exit code and HTTP status
   come from the code, never ad hoc.
 

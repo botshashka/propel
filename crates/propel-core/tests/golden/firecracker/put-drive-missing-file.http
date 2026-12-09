@@ -1,0 +1,7 @@
+HTTP/1.1 400 
+Server: Firecracker API
+Connection: keep-alive
+Content-Type: application/json
+Content-Length: 204
+
+{"fault_message":"Drive config error: Unable to create the virtio block device: Virtio backend error: Error manipulating the backing file: No such file or directory (os error 2) /nonexistent/rootfs.ext4"}

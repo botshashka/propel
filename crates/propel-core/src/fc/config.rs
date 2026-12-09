@@ -1,0 +1,168 @@
+//! The Firecracker configuration of a cold boot (spec §4.1), as the exact API calls in order.
+//!
+//! The paths a snapshot records — drives, the vsock socket, the TAP — must be stable (§2.1
+//! absolute-path invariant): drives are content-addressed absolute paths, the vsock is the
+//! relative `v.sock` (every Firecracker runs with `cwd` = its instance directory), and the TAP is
+//! always `tap0` inside the slot's own netns.
+
+use propel_proto::guest::{GUEST_CID, GUEST_MAC, GuestMode, kernel_cmdline};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+/// The TAP inside every slot netns.
+pub const TAP: &str = "tap0";
+/// Relative to the instance directory (Firecracker's cwd).
+pub const VSOCK_UDS: &str = "v.sock";
+pub const API_SOCK: &str = "api.sock";
+pub const FC_LOG: &str = "fc.log";
+pub const SERIAL_LOG: &str = "serial.log";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootConfig {
+    pub kernel: PathBuf,
+    pub rootfs: PathBuf,
+    pub server: PathBuf,
+    pub mode: GuestMode,
+    pub vcpus: u32,
+    pub mem_mib: u32,
+}
+
+/// One API call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Call {
+    pub method: &'static str,
+    pub path: &'static str,
+    pub body: Value,
+}
+
+fn put(path: &'static str, body: Value) -> Call {
+    Call {
+        method: "PUT",
+        path,
+        body,
+    }
+}
+
+impl BootConfig {
+    /// Every configuration call, then `InstanceStart`. Boot memory is always anonymous 4 KiB
+    /// (no `huge_pages`), so one snapshot restores under both memory backings (§6.2).
+    pub fn calls(&self) -> Vec<Call> {
+        vec![
+            put(
+                "/boot-source",
+                json!({"kernel_image_path": self.kernel, "boot_args": kernel_cmdline(self.mode)}),
+            ),
+            put(
+                "/drives/rootfs",
+                json!({"drive_id": "rootfs", "path_on_host": self.rootfs, "is_root_device": true, "is_read_only": true}),
+            ),
+            put(
+                "/drives/server",
+                json!({"drive_id": "server", "path_on_host": self.server, "is_root_device": false,
+                       "is_read_only": self.mode == GuestMode::Run}),
+            ),
+            put(
+                "/machine-config",
+                json!({"vcpu_count": self.vcpus, "mem_size_mib": self.mem_mib, "smt": false}),
+            ),
+            put(
+                "/network-interfaces/eth0",
+                json!({"iface_id": "eth0", "guest_mac": GUEST_MAC, "host_dev_name": TAP}),
+            ),
+            put("/vsock", json!({"guest_cid": GUEST_CID, "uds_path": VSOCK_UDS})),
+            put("/entropy", json!({})),
+            put("/actions", json!({"action_type": "InstanceStart"})),
+        ]
+    }
+}
+
+/// `firecracker` argv after the binary: the API socket and log, both relative to the cwd.
+pub fn args() -> Vec<String> {
+    ["--api-sock", API_SOCK, "--level", "Warning", "--log-path", FC_LOG]
+        .map(str::to_owned)
+        .to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(mode: GuestMode) -> BootConfig {
+        BootConfig {
+            kernel: "/var/lib/propel/runtime/kernel/vmlinux-6.1.155-x86_64".into(),
+            rootfs: "/var/lib/propel/runtime/rootfs/sha256-ab.ext4".into(),
+            server: "/var/lib/propel/images/sha256-cd.ext4".into(),
+            mode,
+            vcpus: 2,
+            mem_mib: 2048,
+        }
+    }
+
+    #[test]
+    fn run_boot_matches_the_spec_call_sequence() {
+        let calls = cfg(GuestMode::Run).calls();
+        let wire: Vec<(String, Value)> = calls
+            .iter()
+            .map(|c| (format!("{} {}", c.method, c.path), c.body.clone()))
+            .collect();
+        assert_eq!(
+            wire,
+            vec![
+                (
+                    "PUT /boot-source".into(),
+                    json!({"kernel_image_path":"/var/lib/propel/runtime/kernel/vmlinux-6.1.155-x86_64",
+                    "boot_args":"console=ttyS0 reboot=k panic=1 ro root=/dev/vda rootfstype=ext4 init=/sbin/propel-guest-init quiet loglevel=3 init_on_free=1"})
+                ),
+                (
+                    "PUT /drives/rootfs".into(),
+                    json!({"drive_id":"rootfs","path_on_host":"/var/lib/propel/runtime/rootfs/sha256-ab.ext4","is_root_device":true,"is_read_only":true})
+                ),
+                (
+                    "PUT /drives/server".into(),
+                    json!({"drive_id":"server","path_on_host":"/var/lib/propel/images/sha256-cd.ext4","is_root_device":false,"is_read_only":true})
+                ),
+                (
+                    "PUT /machine-config".into(),
+                    json!({"vcpu_count":2,"mem_size_mib":2048,"smt":false})
+                ),
+                (
+                    "PUT /network-interfaces/eth0".into(),
+                    json!({"iface_id":"eth0","guest_mac":"06:00:AC:10:00:02","host_dev_name":"tap0"})
+                ),
+                ("PUT /vsock".into(), json!({"guest_cid":3,"uds_path":"v.sock"})),
+                ("PUT /entropy".into(), json!({})),
+                ("PUT /actions".into(), json!({"action_type":"InstanceStart"})),
+            ]
+        );
+        // Never hugepage-backed boot memory.
+        assert!(calls.iter().all(|c| c.body.get("huge_pages").is_none()));
+    }
+
+    #[test]
+    fn bake_boot_writes_the_server_drive_and_marks_the_cmdline() {
+        let calls = cfg(GuestMode::Bake).calls();
+        assert_eq!(calls[2].body["is_read_only"], false);
+        assert!(
+            calls[0].body["boot_args"]
+                .as_str()
+                .unwrap()
+                .ends_with(" propel.mode=bake")
+        );
+        assert_eq!(calls[1].body["is_read_only"], true, "the root stays read-only");
+    }
+
+    #[test]
+    fn firecracker_args_are_relative_to_the_instance_dir() {
+        assert_eq!(
+            args(),
+            [
+                "--api-sock",
+                "api.sock",
+                "--level",
+                "Warning",
+                "--log-path",
+                "fc.log"
+            ]
+        );
+    }
+}

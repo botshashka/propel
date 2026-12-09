@@ -202,7 +202,7 @@ fn unimplemented_commands_exit_8_naming_their_milestone() {
         ),
         (&["exec", "ins_1", "--shell", "--", "cat", "/proc/meminfo"], "M4"),
         (&["logs", "ins_1", "-f", "--from", "10"], "M4"),
-        (&["ping", "127.0.0.1:25565", "--timeout", "1s"], "M4"),
+        (&["ping", "lp-demo", "--timeout", "1s"], "M4"),
         (&["snapshots", "ls"], "M3a"),
         (&["snapshots", "inspect", "s"], "M3a"),
         (&["snapshots", "rm", "s", "--force"], "M3a"),
@@ -244,6 +244,31 @@ fn unimplemented_commands_exit_8_naming_their_milestone() {
         (&["--host", "http://127.0.0.1:7171", "-vv", "ls"], "M4"),
         (&["--host", "unix:/tmp/p.sock", "--quiet", "ls"], "M4"),
     ];
+    // `serve` probes the host's memory backing first: a ready runner's facts keep the result
+    // independent of where the tests run (root on a small box would fail the pool trial).
+    let ready = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../propel-core/tests/golden/fake-probe/azure-hyperv-nested.json"
+    );
+    let propel = |args: &[&str]| {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let ctx = || {
+            let mut c = Ctx::from_env()?;
+            c.fake_probe = Some(crate::ctx::load_fake_probe(Path::new(ready))?);
+            Ok(c)
+        };
+        let code = run_with(
+            std::iter::once("propel").chain(args.iter().copied()),
+            ctx,
+            &mut out,
+            &mut err,
+        );
+        Run {
+            code,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+        }
+    };
     for (args, milestone) in cases {
         let r = propel(args);
         assert_eq!(r.code, 8, "{args:?}: {}", r.err);
@@ -612,10 +637,11 @@ fn command_metadata_is_total() {
         &["serve"],
         &["vm", "status"],
         &["version"],
+        &["debug", "logs"],
     ] {
         let cli = Cli::try_parse_from(std::iter::once("propel").chain(args.iter().copied())).unwrap();
         assert_eq!(cli.cmd.name(), args[0]);
-        let implemented = ["setup", "init", "doctor", "version"].contains(&args[0]);
+        let implemented = ["setup", "init", "doctor", "version", "ping", "debug"].contains(&args[0]);
         assert_eq!(cli.cmd.planned_in().is_none(), implemented, "{}", args[0]);
         assert!(cli.cmd.planned_in().is_none_or(|m| m.starts_with('M')));
     }
@@ -662,4 +688,94 @@ fn cli_defaults_come_from_the_api() {
     assert_eq!(a.idle.as_millis(), propel_proto::api::DEFAULT_EXEC_IDLE_MS);
     assert_eq!(a.timeout.as_millis(), propel_proto::api::DEFAULT_EXEC_TIMEOUT_MS);
     assert!(Cli::try_parse_from(["propel", "spawn", "s", "--count", "64"]).is_ok());
+}
+
+mod ping {
+    use super::*;
+    use propel_core::mc::slp::read_packet;
+    use std::net::{SocketAddr, TcpListener};
+
+    /// A real Paper 26.3 build 273 status frame, captured from a live server.
+    const REAL_STATUS: &[u8] =
+        include_bytes!("../../propel-core/tests/golden/mc/slp-status-paper-26.3-b273.bin");
+
+    /// Answers one ping like Paper did: the captured status, then the pong echoing the token.
+    fn paper(status: &'static [u8]) -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = read_packet(&mut s).unwrap();
+            let _ = read_packet(&mut s).unwrap();
+            s.write_all(status).unwrap();
+            if let Ok((_, token)) = read_packet(&mut s) {
+                let mut pong = vec![0x09, 0x01];
+                pong.extend_from_slice(&token);
+                let _ = s.write_all(&pong);
+            }
+        });
+        a
+    }
+
+    #[test]
+    fn pings_a_real_paper_status_response() {
+        let a = paper(REAL_STATUS).to_string();
+        let r = propel(&["ping", &a, "--json"]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        let v: Value = serde_json::from_str(r.out.trim()).unwrap();
+        assert_eq!(
+            (v["version"].as_str(), v["protocol"].as_i64()),
+            (Some("Paper 26.3"), Some(777))
+        );
+        assert_eq!(v["players"]["max"], 20);
+        let a = paper(REAL_STATUS).to_string();
+        let r = propel(&["ping", &a]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert!(
+            r.out.starts_with(&format!(
+                "{a}  Paper 26.3 (protocol 777)  0/20 players  \"A Minecraft Server\"  "
+            )),
+            "{}",
+            r.out
+        );
+    }
+
+    #[test]
+    fn ping_failures_have_codes() {
+        // An instance name: the daemon's (M4).
+        assert_eq!(
+            json_err(&propel(&["--json", "ping", "lp-demo"])).error.code,
+            ErrorCode::NotImplemented
+        );
+        assert_eq!(
+            json_err(&propel(&["--json", "ping", "host:notaport"])).error.code,
+            ErrorCode::InvalidArgument
+        );
+        // Refused.
+        let free = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            json_err(&propel(&["--json", "ping", &free])).error.code,
+            ErrorCode::NotFound
+        );
+        // Accepts, never answers.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent = l.local_addr().unwrap().to_string();
+        let r = propel(&["--json", "ping", &silent, "--timeout", "200ms"]);
+        assert_eq!(json_err(&r).error.code, ErrorCode::Timeout, "{}", r.err);
+        // Speaks something else.
+        let a = paper(b"\x03\x00\x01x");
+        let r = propel(&["--json", "ping", &a.to_string()]);
+        assert_eq!(json_err(&r).error.code, ErrorCode::Internal);
+        assert!(r.err.contains("not answering as a Minecraft server"), "{}", r.err);
+        drop(l);
+        // A bare IP takes the game port.
+        assert_eq!(
+            crate::ping::address("127.0.0.1").unwrap().unwrap(),
+            "127.0.0.1:25565".parse::<SocketAddr>().unwrap()
+        );
+    }
 }

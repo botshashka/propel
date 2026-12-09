@@ -6,6 +6,7 @@
 //! - [`vsock`]: Firecracker hybrid-vsock `CONNECT`/`OK` handshake.
 //! - [`step`]: restore STEP line codec on vsock port 53 (the proven Gate B wire).
 //! - [`control`]: NDJSON control protocol v1 on vsock port 52.
+//! - [`guest`]: the fixed guest identity, the kernel cmdline and `.propel/launch.json`.
 //! - [`api`]: HTTP/JSON API v1 DTOs.
 //! - [`error`]: the stable error-code vocabulary with its HTTP status and CLI exit-code mapping.
 //! - [`open_enum!`]: string enums that preserve values a newer writer added.
@@ -15,6 +16,7 @@ mod open_enum;
 pub mod api;
 pub mod control;
 pub mod error;
+pub mod guest;
 pub mod step;
 pub mod vsock;
 

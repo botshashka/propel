@@ -1,0 +1,267 @@
+# M2 exit criteria on a real GitHub-hosted KVM runner (spec §8): the real guest init baked into
+# the rootfs by `sudo propel setup --ci`, then `propel debug boot` cold-boots Paper 26.3 b273 +
+# LuckPerms 5.5.71 (watch-files: true) + the bundled spark + PropelProbe:
+#
+# - SLP answers via `direct` (10.201.0.2:25565) and `host` (127.0.0.1:25600);
+# - the Gate A ladder at boot: SQLite /bump, HTTP :8123 /state, /spark, WatchService (LuckPerms'
+#   and the probe's own);
+# - the guard agent logs `sites=8 {java/util/Timer=6, java/util/TimerTask=1, java/util/TimerThread=1}`;
+# - `exec --expect` matches LuckPerms' coloured output after ANSI stripping;
+# - `STEP +24h` returns READY rc=0 and the guest wall clock moves +24h;
+# - SIGKILL of the `propel debug boot` process leaves 0 firecracker processes within 1 s.
+name: kvm-it
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "assets/**"
+      - "guest/**"
+      - "xtask/**"
+      - "tests/fixtures/probe/**"
+      - "Cargo.*"
+      - ".github/workflows/kvm-it.yml"
+      - ".github/actions/**"
+
+concurrency:
+  group: kvm-it-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-musl
+  PAPER_URL: https://fill-data.papermc.io/v1/objects/2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364/paper-26.3-273.jar
+  PAPER_SHA256: 2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364
+  LP_URL: https://cdn.modrinth.com/data/Vebnzrzj/versions/b0mk8uS6/LuckPerms-Bukkit-5.5.71.jar
+  LP_SHA256: 49cecb66fa1fd22a133039a490e9c1e5095a238e7cd66eb9d2a16fe6c897550d
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/dist
+        with:
+          target: ${{ env.TARGET }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: propel-kvm-it
+          path: target/dist/${{ env.TARGET }}/propel
+
+  boot:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: propel-kvm-it
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: runner
+        run: |
+          chmod +x propel
+          ./propel version
+          echo "nproc=$(nproc)"; grep -E '^MemTotal' /proc/meminfo
+          ls -l /dev/kvm
+          sudo apt-get -qq update && sudo apt-get -qq install -y e2fsprogs iproute2 iptables conntrack jq curl >/dev/null
+
+      - name: setup bakes the real guest init into the rootfs
+        run: |
+          # shellcheck disable=SC2024 # the output files belong to the runner user, not root
+          sudo ./propel setup --ci --json > setup.json
+          jq -c '{fresh, assets_hash, provider}' setup.json
+          want=$(./propel version --json | jq -r .guest_init_sha256)
+          test -n "$want" && test "$want" != null
+          rootfs=$(sudo jq -r .rootfs.path /var/lib/propel/runtime/assets.lock.json)
+          sudo debugfs -R "dump /sbin/propel-guest-init $RUNNER_TEMP/guest-init" "$rootfs"
+          got=$(sudo sha256sum "$RUNNER_TEMP/guest-init" | cut -d' ' -f1)
+          echo "embedded $want"; echo "in rootfs $got"
+          test "$got" = "$want"
+          sudo "$RUNNER_TEMP/guest-init" | grep -F 'propel-guest-init'
+
+      - name: payload (Paper 26.3 b273, LuckPerms 5.5.71, PropelProbe)
+        run: |
+          set -euo pipefail
+          fetch() { curl -fsSL --retry 5 --retry-all-errors -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
+          mkdir -p work/patch work/server/plugins
+          fetch "$PAPER_URL" work/server/paper.jar "$PAPER_SHA256"
+          fetch "$LP_URL" work/server/plugins/LuckPerms-Bukkit-5.5.71.jar "$LP_SHA256"
+          # The probe compiles against Paper's own libraries: patch a scratch copy on the host.
+          cp work/server/paper.jar work/patch/
+          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
+          bash tests/fixtures/probe/build.sh work/patch work/server/plugins/PropelProbe.jar x86_64
+          echo "eula=true" > work/server/eula.txt
+          printf 'online-mode=false\nenable-status=true\nserver-port=25565\nview-distance=4\nsimulation-distance=4\n' \
+            > work/server/server.properties
+          ls -l work/server work/server/plugins
+
+      - name: bake in the VM (egress nat; Paperclip patches in the guest)
+        run: |
+          # shellcheck disable=SC2024 # the output files belong to the runner user, not root
+          sudo ./propel debug boot work/server --bake --image work/server.ext4 --json --timeout 600s \
+            > bake.json 2> bake.err || { cat bake.err; exit 1; }
+          cat bake.err
+          jq -c '{boot_ms: .booted.timings_ms.boot_ms, done_s: .booted.paper_done_secs, bake}' bake.json
+          jq -e '.bake.paper_exit_code == 0 and (.bake.fsck == 0 or .bake.fsck == 1)' bake.json
+          # The baked image holds the patched server and LuckPerms' generated config.
+          sudo debugfs -R "cat /plugins/LuckPerms/config.yml" work/server.ext4 | grep -x 'watch-files: true'
+          sudo debugfs -R "ls -l /versions" work/server.ext4
+
+      - name: cold boot (run mode, egress none)
+        run: |
+          # shellcheck disable=SC2024 # the output files belong to the runner user, not root
+          sudo ./propel debug boot work/server.ext4 --port 8123 --json --keep --timeout 300s \
+            > boot.json 2> boot.err &
+          job=$!
+          for _ in $(seq 1 600); do
+            if [ -s boot.json ]; then break; fi
+            if ! ps -p "$job" > /dev/null; then cat boot.err; exit 1; fi
+            sleep 0.5
+          done
+          cat boot.err
+          test -s boot.json
+          jq . boot.json
+          jq -r .dir boot.json > instance.dir
+          echo "PROPEL_INSTANCE_DIR=$(cat instance.dir)" >> "$GITHUB_ENV"
+          jq -e '.direct == "10.201.0.2:25565" and .host == "127.0.0.1:25600" and .egress == "none"' boot.json
+          jq -e '.slp.version == "Paper 26.3" and .guest.mode == "run"' boot.json
+
+      - name: SLP via direct and host
+        run: |
+          set -euo pipefail
+          for a in 10.201.0.2:25565 127.0.0.1:25600; do
+            ./propel ping "$a" --json | tee -a slp.jsonl
+          done
+          jq -s -e 'length == 2 and all(.[]; .version == "Paper 26.3" and .protocol > 0)' slp.jsonl
+          ./propel ping 127.0.0.1:25600
+
+      - name: Gate A ladder at boot
+        run: |
+          set -euo pipefail
+          sh_exec() { sudo env PROPEL_INSTANCE_DIR="$PROPEL_INSTANCE_DIR" ./propel debug exec --shell -- sh -c "$1"; }
+          # SQLite (JNI) UPDATE on the connection opened at enable; then the same through the forwarder.
+          curl -fsS http://10.201.0.2:8123/bump | tee bump.json; echo
+          jq -e '.ok == true and .err == "" and .dbBump == 1' bump.json
+          curl -fsS http://127.0.0.1:25601/bump | tee bump2.json; echo
+          jq -e '.ok == true and .dbBump == 2' bump2.json
+          curl -fsS http://10.201.0.2:8123/state | tee state.json; echo
+          jq -e '.binds == 1 and .listenerClosed == false' state.json
+          curl -fsS http://10.201.0.2:8123/spark | tee spark.json; echo
+          jq -e '.api == true and (.sparkThreads | contains("spark"))' spark.json
+          # LuckPerms' watch-files inotify watch covers a new directory, and the probe sees events.
+          pid=$(sudo env PROPEL_INSTANCE_DIR="$PROPEL_INSTANCE_DIR" ./propel debug control '{"op":"health"}' | jq -r .java.pid)
+          sh_exec "D=/srv/server/plugins/LuckPerms/wt-ci; mkdir \$D; touch /srv/server/plugins/LuckPerms/touch-ci
+            INO=\$(printf '%x' \$(stat -c %i \$D)); ok=0
+            for i in \$(seq 1 300); do
+              for fd in /proc/$pid/fd/*; do case \"\$(readlink \$fd 2>/dev/null)\" in *inotify*) grep -q \"ino:\$INO \" /proc/$pid/fdinfo/\${fd##*/} && ok=1;; esac; done
+              [ \$ok = 1 ] && { echo WATCH_OK \$i; break; }; sleep 0.01
+            done
+            [ \$ok = 1 ] || { echo WATCH_FAIL; exit 1; }" | tee watch.out
+          # The probe's watcher thread counts asynchronously.
+          for _ in $(seq 1 50); do
+            curl -fsS http://10.201.0.2:8123/state > state2.json
+            if jq -e --slurpfile a state.json '.watchEvents - $a[0].watchEvents >= 2' state2.json > /dev/null; then break; fi
+            sleep 0.1
+          done
+          cat state2.json; echo
+          jq -e --slurpfile a state.json '.watchEvents - $a[0].watchEvents >= 2' state2.json
+
+      - name: guard agent rewrote 8 Timer sites
+        run: |
+          sudo env PROPEL_INSTANCE_DIR="$PROPEL_INSTANCE_DIR" ./propel debug logs | sed 's/\x1b\[[0-9;]*m//g' > paper.log
+          grep -F '[propel-guard]' paper.log
+          grep -F 'rewrote sites=8 {java/util/Timer=6, java/util/TimerTask=1, java/util/TimerThread=1}' paper.log
+          grep -E 'Done \([0-9.]+s\)!' paper.log
+
+      - name: exec --expect strips ANSI
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2024 # the output files belong to the runner user, not root
+          sudo env PROPEL_INSTANCE_DIR="$PROPEL_INSTANCE_DIR" ./propel debug exec \
+            --expect 'ciprobe was successfully created' 'lp creategroup ciprobe' | tee lp.out
+          grep -F 'ciprobe was successfully created' lp.out
+          if grep -q $'\x1b' lp.out; then echo "ANSI left in the output"; exit 1; fi
+          # The raw log really is coloured inside the group name (TERM=linux).
+          sudo env PROPEL_INSTANCE_DIR="$PROPEL_INSTANCE_DIR" ./propel debug logs | grep -a 'ciprobe' | grep -q $'\x1b' \
+            || echo "note: LuckPerms printed this line without colour"
+          sudo env PROPEL_INSTANCE_DIR="$PROPEL_INSTANCE_DIR" ./propel --json debug exec \
+            --expect 'ciprobe2 was successfully created' 'lp creategroup ciprobe2' | jq -e '.matched == true'
+
+      - name: STEP +24h
+        run: |
+          set -euo pipefail
+          gdate() { sudo env PROPEL_INSTANCE_DIR="$PROPEL_INSTANCE_DIR" ./propel debug exec --shell -- date +%s; }
+          before=$(gdate)
+          # shellcheck disable=SC2024 # the output files belong to the runner user, not root
+          sudo env PROPEL_INSTANCE_DIR="$PROPEL_INSTANCE_DIR" ./propel --json debug step --offset +24h > step.json
+          jq . step.json
+          after=$(gdate)
+          jq -e '.rc == 0 and .rng_injected == 32 and (.guest_wall_delta_ms | if . < 0 then -. else . end) < 1000' step.json
+          moved=$(( after - before ))
+          echo "guest wall moved ${moved}s (host+24h = 86400s)"
+          test "$moved" -ge 86390 && test "$moved" -le 86460
+          # Still serving afterwards.
+          sleep 5
+          ./propel ping 127.0.0.1:25600 --json | jq -e '.version == "Paper 26.3"'
+          sudo env PROPEL_INSTANCE_DIR="$PROPEL_INSTANCE_DIR" ./propel debug logs | sed 's/\x1b\[[0-9;]*m//g' > paper-after-step.log
+          if grep -E "Can't keep up|Watchdog|Server thread dump" paper-after-step.log; then exit 1; fi
+
+      - name: SIGKILL of the debug process leaves 0 firecracker within 1 s
+        run: |
+          set -euo pipefail
+          pgrep -a firecracker
+          test "$(pgrep -cx firecracker)" -eq 1
+          pid=$(pgrep -x propel)
+          mkdir -p instance
+          sudo cp "$PROPEL_INSTANCE_DIR"/fc.log "$PROPEL_INSTANCE_DIR"/serial.log "$PROPEL_INSTANCE_DIR"/state.json instance/ || true
+          t0=$(date +%s%N)
+          sudo kill -9 "$pid"
+          ms=0
+          while pgrep -x firecracker > /dev/null; do
+            ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+            if [ "$ms" -gt 1000 ]; then pgrep -a firecracker; echo "firecracker survived 1 s"; exit 1; fi
+            sleep 0.005
+          done
+          ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+          echo "0 firecracker processes ${ms} ms after SIGKILL" | tee pdeathsig.txt
+
+      - name: summary
+        if: always()
+        run: |
+          {
+            echo "### M2 cold boot on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
+            echo '```'
+            jq -r '"bake: boot_ms=\(.booted.timings_ms.boot_ms) paper_done_s=\(.booted.paper_done_secs) exit=\(.bake.paper_exit_code) fsck=\(.bake.fsck)"' bake.json 2>/dev/null || true
+            jq -r '"cold boot: boot_ms=\(.timings_ms.boot_ms) spawn_ms=\(.timings_ms.spawn_ms) configure_ms=\(.timings_ms.configure_ms) hello_ms=\(.timings_ms.guest_hello_ms) done_ms=\(.timings_ms.done_ms) slp_ms=\(.timings_ms.slp_ms) paper_done_s=\(.paper_done_secs)"' boot.json 2>/dev/null || true
+            jq -r '"SLP \(.address): latency_ms=\(.latency_ms) total_ms=\(.total_ms)"' slp.jsonl 2>/dev/null || true
+            grep -ho 'sites=8 {[^}]*}' paper.log 2>/dev/null || echo "sites: not found"
+            jq -r '"STEP +24h: rc=\(.rc) steps=\(.steps) delta_ms=\(.guest_wall_delta_ms) moved_ms=\(.guest_wall_moved_ms) rng_injected=\(.rng_injected)"' step.json 2>/dev/null || true
+            cat pdeathsig.txt 2>/dev/null || echo "pdeathsig: not run"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kvm-it-logs
+          path: |
+            setup.json
+            bake.json
+            bake.err
+            boot.json
+            boot.err
+            slp.jsonl
+            *.json
+            paper*.log
+            pdeathsig.txt
+            instance/

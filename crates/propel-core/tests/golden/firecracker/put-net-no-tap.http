@@ -1,0 +1,7 @@
+HTTP/1.1 400 
+Server: Firecracker API
+Connection: keep-alive
+Content-Type: application/json
+Content-Length: 169
+
+{"fault_message":"Network config error: Could not create the network device: Open tap device failed: Couldn't open /dev/net/tun: No such file or directory (os error 2)"}

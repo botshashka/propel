@@ -103,11 +103,9 @@ impl Runner for RealRunner {
             .output()
             .map_err(|e| match e.kind() {
                 std::io::ErrorKind::NotFound => PropelError::EnvUnsupported {
-                    message: format!(
-                        "`{prog}` is not installed; propel setup needs shadow-utils, udev and systemd"
-                    ),
+                    message: format!("`{prog}` is not installed"),
                     remedy: Some(format!(
-                        "install the package that provides `{prog}`, or run Propel on a systemd host"
+                        "install the package that provides `{prog}` (Propel needs shadow-utils, udev, systemd, iproute2 and iptables)"
                     )),
                 },
                 _ => PropelError::Internal(format!("run {prog}: {e}")),
