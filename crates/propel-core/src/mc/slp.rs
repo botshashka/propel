@@ -270,9 +270,20 @@ impl Write for Deadline<'_> {
 
 /// Pings `addr`; `timeout` bounds the whole exchange (connect and both round trips).
 pub fn ping(addr: SocketAddr, timeout: Duration) -> Result<SlpResult, SlpError> {
+    ping_with(addr, timeout, timeout)
+}
+
+/// [`ping`] with its own connect timeout: a readiness poll gives up on a connect quickly (a
+/// restoring guest either accepts at once or not yet) but gives a connected server the whole
+/// `timeout` to answer.
+pub fn ping_with(
+    addr: SocketAddr,
+    connect_timeout: Duration,
+    timeout: Duration,
+) -> Result<SlpResult, SlpError> {
     let t0 = Instant::now();
-    let until = t0 + timeout;
-    let s = TcpStream::connect_timeout(&addr, timeout)?;
+    let until = t0 + timeout.max(connect_timeout);
+    let s = TcpStream::connect_timeout(&addr, connect_timeout.min(timeout))?;
     s.set_nodelay(true)?;
     let mut r = BufReader::new(Deadline { s: &s, until });
     let mut w = Deadline { s: &s, until };

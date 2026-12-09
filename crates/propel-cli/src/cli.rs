@@ -109,7 +109,7 @@ pub enum Cmd {
     Logs(LogsArgs),
     /// Real Server List Ping: handshake → status → ping/pong.
     Ping(PingArgs),
-    /// SIGKILL instance(s) and release their resources.
+    /// Stop instance(s) and release everything they hold.
     Kill(KillArgs),
     /// Snapshot lifecycle.
     #[command(subcommand)]
@@ -158,9 +158,14 @@ impl Cmd {
             | Cmd::Ping(_)
             | Cmd::Debug(_)
             | Cmd::Build(_)
-            | Cmd::Snapshots(_) => None,
-            Cmd::Spawn(_) | Cmd::Reset(_) | Cmd::Kill(_) => Some("M3b"),
-            Cmd::Ls(_) | Cmd::Exec(_) | Cmd::Logs(_) | Cmd::Serve(_) => Some("M4"),
+            | Cmd::Snapshots(_)
+            | Cmd::Spawn(_)
+            | Cmd::Reset(_)
+            | Cmd::Kill(_)
+            | Cmd::Ls(_)
+            | Cmd::Exec(_)
+            | Cmd::Logs(_) => None,
+            Cmd::Serve(_) => Some("M4"),
             Cmd::Vm(_) => Some("M5"),
         }
     }
@@ -274,6 +279,13 @@ pub struct SpawnArgs {
     /// Kill a running instance with the same name first.
     #[arg(long)]
     pub replace: bool,
+    /// Guest memory backing, decided per spawn until the daemon (M4) fixes it at start.
+    #[arg(long, value_enum, default_value_t = MemoryBackingArg::Auto)]
+    pub memory_backing: MemoryBackingArg,
+    /// Don't inject host entropy with the clock step (clones then share the snapshot's CRNG
+    /// state until the guest reseeds; for tests).
+    #[arg(long)]
+    pub no_inject_entropy: bool,
 }
 
 #[derive(Debug, Args)]
@@ -343,6 +355,17 @@ pub enum DebugCmd {
     Logs(DebugLogsArgs),
     /// Send one raw control request (`{"op":"health"}`) and print the reply.
     Control(DebugControlArgs),
+    /// Restore and hold one instance (`propel spawn` starts this, detached).
+    Hold(DebugHoldArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DebugHoldArgs {
+    /// The instance directory holding `spawn.json`.
+    pub dir: PathBuf,
+    /// The inherited, already-locked `holder.lock`.
+    #[arg(long, value_name = "FD")]
+    pub lock_fd: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -513,6 +536,7 @@ pub enum SnapshotsCmd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum MemoryBackingArg {
     Auto,
+    #[value(alias = "hugetlb-2m")]
     Hugetlb,
     Uffd,
     #[value(name = "file-4k")]

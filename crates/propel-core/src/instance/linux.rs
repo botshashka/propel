@@ -1,0 +1,1003 @@
+//! Instances on Linux (root + KVM): the holder process that restores and keeps a VM, the
+//! capacity admission it runs first, and `kill`'s cleanup.
+//!
+//! The restore, in order: slot (first free, or the one asked for) → netns + egress → forwarder
+//! bound and holding (`starting`) → capacity admission → cgroup → UFFD handler (uffd-4k) →
+//! `fc-spawner` forks Firecracker → `PUT /snapshot/load` with `resume_vm: true` → two-phase STEP
+//! over vsock with host entropy → SLP polled every millisecond on the direct address → forwarder
+//! live. Every step's resources live in one [`Held`] guard, so any failure — or the holder's end —
+//! releases them in order.
+
+use super::{
+    HOLDER_LOCK, HOLDER_LOG, HolderReport, ID_PREFIX, Listed, MemSource, RECORD, RESERVED, Record,
+    Reservation, SPAWN_SPEC, SpawnSpec, anon_bytes, hugetlb_anon_pages, is_instance_id, lock_held,
+    mem_available, outstanding, ram_admits,
+};
+use crate::boot::linux::{API_TIMEOUT, CGROUP_DESTROY_TIMEOUT, Held, check_alive, ports_in_use, running};
+use crate::boot::{boot_failure, ms, retire_sockets, stop_requested};
+use crate::fc::api::FcApi;
+use crate::fc::cgroup::{self, InstanceCgroup};
+use crate::fc::config;
+use crate::fc::spawner::{SpawnSpec as FcSpawn, Spawner};
+use crate::mc::slp;
+use crate::net::forward::Forwarder;
+use crate::net::slots::{MAX_SLOTS, SLOT_KIND, SLOT_LOCK_DIR, Slot, SlotLock, SlotManager, SlotNet};
+use crate::pagesource::{MappedFile, PageSource};
+use crate::setup::RealRunner;
+use crate::uffd::linux::UffdServer;
+use crate::{PropelError, Result};
+use propel_proto::api::{
+    ClockInfo, Instance, InstancePort, InstanceState, MemoryBacking, PortProto, PortRole, Timings,
+};
+use serde_json::json;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// `PUT /snapshot/load`: Firecracker maps the memory and loads device state (tens of ms).
+const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// The clock step's whole exchange (connect included).
+const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+/// The readiness poll: one SLP attempt per millisecond, each connect given up quickly.
+const SLP_POLL: Duration = Duration::from_millis(1);
+const SLP_CONNECT: Duration = Duration::from_millis(20);
+const SLP_TIMEOUT: Duration = Duration::from_millis(500);
+/// How often a ready holder checks its VM and its stop flag.
+const MONITOR: Duration = Duration::from_millis(50);
+/// How often a ready holder refreshes the UFFD counters in its record.
+const STATS_EVERY: Duration = Duration::from_secs(1);
+/// `kill`: SIGTERM, then this long for the holder to release everything, then SIGKILL.
+pub const KILL_GRACE: Duration = Duration::from_secs(10);
+const KILL_REAP: Duration = Duration::from_secs(5);
+
+// ---- capacity ---------------------------------------------------------------------------------
+
+/// What a live instance's Firecracker has consumed of its reservation so far: copy-on-write
+/// hugepages, or anonymous bytes. 0 when unknown (no pid yet, or `/proc` unreadable), which only
+/// ever over-reserves.
+pub fn consumed(r: &Reservation) -> u64 {
+    match *r {
+        Reservation::Hugepages { fc_pid: Some(p), .. } => {
+            std::fs::read_to_string(format!("/proc/{p}/numa_maps"))
+                .map(|s| hugetlb_anon_pages(&s))
+                .unwrap_or(0)
+        }
+        Reservation::Ram { fc_pid: Some(p), .. } => {
+            std::fs::read_to_string(format!("/proc/{p}/smaps_rollup"))
+                .map(|s| anon_bytes(&s))
+                .unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+/// The reservations of every live instance under `root` but `except`.
+pub fn live_reservations(root: &Path, except: Option<&str>) -> Vec<Reservation> {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| is_instance_id(n) && Some(n) != except)
+        })
+        .map(|e| e.path())
+        .filter(|d| lock_held(d))
+        .filter_map(|d| serde_json::from_slice(&std::fs::read(d.join(RESERVED)).ok()?).ok())
+        .collect()
+}
+
+/// `(hugepages, ram bytes)` live instances under `root` (but `except`) were promised and haven't
+/// consumed.
+pub fn outstanding_here(root: &Path, except: Option<&str>) -> (u64, u64) {
+    outstanding(&live_reservations(root, except), &consumed)
+}
+
+/// An admitted instance's reservation (`reserved.json`). Dropping it removes the record and
+/// hands grown hugepages nothing else needs back to the kernel.
+#[derive(Debug)]
+pub struct Admission {
+    dir: PathBuf,
+    run_dir: PathBuf,
+    res: Reservation,
+}
+
+impl Admission {
+    /// Records Firecracker's pid, so others read what it has consumed.
+    pub fn set_pid(&mut self, pid: u32) {
+        self.res = self.res.with_pid(pid);
+        let _ = crate::fsx::write_json(&self.dir.join(RESERVED), &self.res, 0o644);
+    }
+
+    pub fn reservation(&self) -> Reservation {
+        self.res
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.dir.join(RESERVED));
+        if matches!(self.res, Reservation::Hugepages { .. }) {
+            release_pool(&self.run_dir);
+        }
+    }
+}
+
+fn hot_lock(run_dir: &Path) -> Result<File> {
+    crate::snapshots::hot::linux::lock_blocking(&run_dir.join("hot.lock"))
+}
+
+/// Hands back grown hugepages that neither a hot file nor a live instance's promise needs.
+pub fn release_pool(run_dir: &Path) {
+    if let Ok(_l) = hot_lock(run_dir) {
+        let (promised, _) = outstanding_here(&run_dir.join("instances"), None);
+        crate::hugepool::Pool::host(run_dir).release(promised);
+    }
+}
+
+/// Admits instance `id` (directory `dir`) under the host-wide hot-tier lock: its worst case on
+/// top of every live instance's unconsumed promise must fit — the 2 MiB pool is grown for it,
+/// RAM is checked against `MemAvailable` — else `capacity_exhausted`.
+pub fn admit(run_dir: &Path, dir: &Path, id: &str, res: Reservation) -> Result<Admission> {
+    let _l = hot_lock(run_dir)?;
+    let (pages, bytes) = outstanding_here(&run_dir.join("instances"), Some(id));
+    match res {
+        Reservation::Hugepages { pages: need, .. } => crate::hugepool::Pool::host(run_dir)
+            .ensure_usable(need + pages, crate::backing::POOL_SLACK_PAGES)
+            .map_err(|e| match e {
+                PropelError::CapacityExhausted {
+                    need: n,
+                    available,
+                    retry_after_s,
+                    resource,
+                } => PropelError::CapacityExhausted {
+                    resource: format!(
+                        "{resource}; this instance's worst case is {need} pages and live instances hold {pages} more"
+                    ),
+                    need: n,
+                    available,
+                    retry_after_s,
+                },
+                other => other,
+            })?,
+        Reservation::Ram { bytes: need, .. } => {
+            let meminfo = std::fs::read_to_string("/proc/meminfo")
+                .map_err(|e| PropelError::io("read", Path::new("/proc/meminfo"), e))?;
+            let avail = mem_available(&meminfo)
+                .ok_or_else(|| PropelError::Internal("/proc/meminfo has no MemAvailable".into()))?;
+            ram_admits(avail, bytes, need)?;
+        }
+    }
+    crate::fsx::write_json(&dir.join(RESERVED), &res, 0o644)?;
+    Ok(Admission {
+        dir: dir.to_path_buf(),
+        run_dir: run_dir.to_path_buf(),
+        res,
+    })
+}
+
+// ---- spawn (the parent side) ------------------------------------------------------------------
+
+/// A holder started by [`launch`], not yet reported.
+#[derive(Debug)]
+pub struct Launched {
+    pub id: String,
+    pub dir: PathBuf,
+    pub run_dir: PathBuf,
+    child: Child,
+    stdout: ChildStdout,
+}
+
+/// Starts the holder for `spec`: writes `spawn.json` into a new instance directory under `root`,
+/// takes `holder.lock` and hands it to `exe debug hold <dir>` in a new session (so a terminal's
+/// signals and the CLI's exit leave it alone).
+pub fn launch(exe: &Path, root: &Path, spec: &SpawnSpec) -> Result<Launched> {
+    let dir = root.join(&spec.id);
+    std::fs::create_dir_all(&dir).map_err(|e| PropelError::io("create", &dir, e))?;
+    crate::fsx::write_json(&dir.join(SPAWN_SPEC), spec, 0o600)?;
+    let lock = crate::fsx::lock_file(&dir.join(HOLDER_LOCK), true)?.expect("a blocking lock is always taken");
+    let log_path = dir.join(HOLDER_LOG);
+    let log = File::create(&log_path).map_err(|e| PropelError::io("create", &log_path, e))?;
+    let fd = lock.as_raw_fd();
+    let mut cmd = Command::new(exe);
+    cmd.args(["debug", "hold", "--lock-fd", &fd.to_string()])
+        .arg(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(log);
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setsid() < 0 || libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| PropelError::Internal(format!("start the instance holder: {e}")))?;
+    // The holder now shares the lock; ours closes here.
+    drop(lock);
+    let stdout = child.stdout.take().expect("piped");
+    Ok(Launched {
+        id: spec.id.clone(),
+        dir,
+        run_dir: spec.run_dir.clone(),
+        child,
+        stdout,
+    })
+}
+
+impl Launched {
+    /// The holder's report: the instance once restored (and ready, unless `--wait none`), or its
+    /// error. A holder that dies without reporting is cleaned up after.
+    pub fn wait(mut self) -> Result<Instance> {
+        let mut line = String::new();
+        let _ = BufReader::new(&mut self.stdout).read_line(&mut line);
+        match serde_json::from_str::<HolderReport>(line.trim()) {
+            Ok(r) => r.into_result(),
+            Err(_) => {
+                let status = self.child.wait().ok();
+                let log = crate::boot::tail(&self.dir.join(HOLDER_LOG), 20);
+                cleanup(&self.dir, &self.run_dir);
+                Err(PropelError::Internal(format!(
+                    "the instance holder exited ({}) without a report{}",
+                    status.map_or_else(|| "?".to_owned(), |s| s.to_string()),
+                    if log.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", log.join(" | "))
+                    }
+                )))
+            }
+        }
+    }
+}
+
+// ---- the holder -------------------------------------------------------------------------------
+
+/// A restored VM and everything it holds.
+#[derive(Debug)]
+struct Live {
+    held: Held,
+    record: Record,
+    pid: u32,
+    direct: SocketAddr,
+    t_load: Instant,
+    t_stepped: Instant,
+    targets: Vec<Option<SocketAddr>>,
+}
+
+fn now_rfc3339() -> String {
+    jiff::Timestamp::now().to_string()
+}
+
+fn realtime_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i64)
+}
+
+/// A boot-style failure (`boot_failure`'s log tails) as `restore_failed`; `KVM_EXIT_FAIL_ENTRY`
+/// stays the retryable `infra_kvm_entry_failed`.
+fn restore_failure(message: String, dir: &Path) -> PropelError {
+    match boot_failure(message, dir, &[]) {
+        PropelError::BootFailed { message, log_tail } => PropelError::RestoreFailed { message, log_tail },
+        other => other,
+    }
+}
+
+/// The first record: `starting`, nothing held yet.
+fn initial_record(spec: &SpawnSpec) -> Record {
+    Record {
+        instance: Instance {
+            id: spec.id.clone(),
+            name: spec.name.clone(),
+            snapshot: spec.snapshot.clone(),
+            state: InstanceState::Starting,
+            slot: None,
+            memory_backing: spec.memory_backing,
+            ports: Vec::new(),
+            clock: None,
+            timings_ms: Timings {
+                warm: spec.warm_ms,
+                ..Timings::default()
+            },
+            pid: None,
+            created_at: now_rfc3339(),
+            error: None,
+            log_offset: spec.log_offset,
+            uffd: None,
+        },
+        holder_pid: std::process::id(),
+        snapshot_name: spec.snapshot_name.clone(),
+        clock_offset_ms: spec.clock_offset_ms,
+        inject_entropy: spec.inject_entropy,
+    }
+}
+
+fn write_record(dir: &Path, r: &Record) {
+    let _ = crate::fsx::write_json(&dir.join(RECORD), r, 0o644);
+}
+
+/// The slot to restore in: `want`, or the first one nobody holds.
+fn take_slot(net: SlotNet, want: Option<u16>) -> Result<(Slot, SlotLock)> {
+    let dir = Path::new(SLOT_LOCK_DIR);
+    if let Some(n) = want {
+        let s = net.slot(n).map_err(PropelError::InvalidArgument)?;
+        let l = s.lock(dir)?;
+        return Ok((s, l));
+    }
+    for n in 0..MAX_SLOTS {
+        let s = net.slot(n).map_err(PropelError::InvalidArgument)?;
+        match s.lock(dir) {
+            Ok(l) => return Ok((s, l)),
+            Err(PropelError::InUse { kind, .. }) if kind == SLOT_KIND => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(PropelError::CapacityExhausted {
+        resource: "network slots".into(),
+        need: 1,
+        available: 0,
+        retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
+    })
+}
+
+/// Fails once the VM or its UFFD handler died, or a stop was requested.
+fn check_restoring(held: &Held, pid: u32, what: &str) -> Result<()> {
+    if let Some(why) = held.uffd.as_ref().and_then(UffdServer::failed) {
+        return Err(restore_failure(
+            format!("the UFFD handler failed {what}: {why}"),
+            &held.dir,
+        ));
+    }
+    check_alive(pid, &held.dir, what, &[]).map_err(|e| match e {
+        PropelError::BootFailed { message, log_tail } => PropelError::RestoreFailed { message, log_tail },
+        other => other,
+    })
+}
+
+/// The memory backend `PUT /snapshot/load` names. A UFFD socket is relative to Firecracker's cwd
+/// (the instance directory).
+pub fn mem_backend(mem: &MemSource) -> serde_json::Value {
+    match mem {
+        MemSource::File { path } => json!({"backend_type": "File", "backend_path": path}),
+        MemSource::Uffd { .. } => json!({"backend_type": "Uffd", "backend_path": crate::uffd::SOCKET}),
+    }
+}
+
+/// The `PUT /snapshot/load` body: load and resume in one call — there is no separate resume.
+pub fn load_body(vmstate: &Path, mem: &MemSource) -> serde_json::Value {
+    json!({
+        "snapshot_path": vmstate,
+        "mem_backend": mem_backend(mem),
+        "resume_vm": true,
+    })
+}
+
+/// Restores `spec` up to the clock step; [`Live::await_ready`] finishes it.
+fn restore(spec: &SpawnSpec, dir: &Path, record: Record) -> Result<Live> {
+    let t0 = Instant::now();
+    let timeout = Duration::from_millis(spec.timeout_ms);
+    let net = SlotNet::default();
+    let (slot, lock) = take_slot(net, spec.slot)?;
+    let fc_log = dir.join(config::FC_LOG);
+    File::create(&fc_log).map_err(|e| PropelError::io("create", &fc_log, e))?;
+    let serial_path = dir.join(config::SERIAL_LOG);
+    let serial = File::create(&serial_path).map_err(|e| PropelError::io("create", &serial_path, e))?;
+    let mut held = Held::new(slot, dir.to_path_buf(), lock);
+    let mut record = record;
+    record.instance.slot = Some(u32::from(slot.n));
+    write_record(dir, &record);
+
+    let mgr = SlotManager {
+        net,
+        runner: &RealRunner,
+    };
+    mgr.ensure(&slot)?;
+    mgr.set_egress(&slot, spec.egress)?;
+    let f = Forwarder::bind(Ipv4Addr::LOCALHOST, &slot.host_ports()).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            ports_in_use(&slot, &e)
+        } else {
+            PropelError::Internal(format!("forwarder: {e}"))
+        }
+    })?;
+    // Clients wait (not refused) until the guest answers an SLP.
+    f.starting(Instant::now() + API_TIMEOUT + LOAD_TIMEOUT + timeout);
+    held.forwarder = Some(f);
+    held.admission = Some(admit(
+        &spec.run_dir,
+        dir,
+        &spec.id,
+        Reservation::for_backing(spec.memory_backing, spec.mem_mib),
+    )?);
+    if spec.cgroup {
+        held.cgroup = InstanceCgroup::create(Path::new(cgroup::CGROUP_ROOT), &spec.id).ok();
+    }
+    if let MemSource::Uffd { path } = &spec.mem {
+        let source: Arc<dyn PageSource> = Arc::new(MappedFile::open(path)?);
+        held.uffd = Some(UffdServer::start(
+            &dir.join(crate::uffd::SOCKET),
+            source,
+            API_TIMEOUT + LOAD_TIMEOUT,
+        )?);
+    }
+    let admit_ms = ms(t0.elapsed());
+
+    let spawner = Spawner::start().map_err(|e| PropelError::Internal(format!("fc-spawner: {e}")))?;
+    let child = spawner
+        .spawn(FcSpawn {
+            exe: spec.firecracker.clone(),
+            args: config::args(),
+            cwd: dir.to_path_buf(),
+            netns: Some(slot.netns_path()),
+            cgroup: held.cgroup.as_ref().map(|c| c.path.clone()),
+            output: Some(serial),
+        })
+        .map_err(|e| PropelError::Internal(format!("spawn firecracker: {e}")))?;
+    held.spawner = Some(spawner);
+    let pid = child.id();
+    held.child = Some(child);
+    if let Some(a) = held.admission.as_mut() {
+        a.set_pid(pid);
+    }
+    record.instance.pid = Some(pid);
+    write_record(dir, &record);
+
+    let api = FcApi::new(&dir.join(config::API_SOCK), API_TIMEOUT);
+    let spawn = api
+        .wait_listening(API_TIMEOUT, || running(pid))
+        .map_err(|m| restore_failure(m, dir))?;
+
+    let t_load = Instant::now();
+    FcApi::new(&dir.join(config::API_SOCK), LOAD_TIMEOUT)
+        .put("/snapshot/load", &load_body(&spec.vmstate, &spec.mem))
+        .map_err(|e| restore_failure(e.to_string(), dir))?;
+    let load = t_load.elapsed();
+    check_restoring(&held, pid, "during the snapshot load")?;
+
+    let t_step = Instant::now();
+    let step = crate::vsock::step_clock(
+        &dir.join(config::VSOCK_UDS),
+        spec.clock_offset_ms.saturating_mul(1_000_000),
+        spec.inject_entropy,
+        STEP_TIMEOUT,
+    )
+    .map_err(|e| {
+        // A dead VM explains a failed step better than the step's own error.
+        check_restoring(&held, pid, "during the clock step")
+            .err()
+            .unwrap_or(e)
+    })?;
+    let t_stepped = Instant::now();
+
+    let (direct, _) = slot.game();
+    let ports: Vec<InstancePort> = spec
+        .ports
+        .iter()
+        .zip(0u16..)
+        .map(|(&g, i)| InstancePort {
+            guest: g,
+            proto: PortProto::Tcp,
+            role: (i == 0).then_some(PortRole::Game),
+            host: Some(format!("127.0.0.1:{}", slot.host_port(i))),
+            direct: Some(slot.direct(g).to_string()),
+        })
+        .collect();
+    let targets = spec
+        .ports
+        .iter()
+        .map(|&g| Some(SocketAddr::from(slot.direct(g))))
+        .collect();
+    record.instance.ports = ports;
+    record.instance.clock = Some(ClockInfo {
+        offset_ms: spec.clock_offset_ms,
+        target_ns: step.target_ns,
+        guest_wall_delta_ms: step.guest_wall_delta_ns / 1_000_000,
+        steps: step.steps,
+        rng_injected: step.rng_injected,
+        first_delta_ms: Some(step.first_delta_ns as f64 / 1e6),
+        ur0: Some(hex::encode(step.first.ur0)),
+    });
+    let t = &mut record.instance.timings_ms;
+    t.admit = Some(admit_ms);
+    t.vmm_spawn = Some(ms(spawn));
+    t.load = Some(ms(load));
+    t.step = Some(ms(t_stepped - t_step));
+    write_record(dir, &record);
+    Ok(Live {
+        held,
+        record,
+        pid,
+        direct: direct.into(),
+        t_load,
+        t_stepped,
+        targets,
+    })
+}
+
+impl Live {
+    /// Polls SLP on the direct address every millisecond until Paper answers, then opens the
+    /// forwarder: `ready`.
+    fn await_ready(&mut self, spec: &SpawnSpec) -> Result<()> {
+        let deadline = self.t_stepped + Duration::from_millis(spec.timeout_ms);
+        loop {
+            check_restoring(&self.held, self.pid, "before the server answered")?;
+            if stop_requested() {
+                return Err(crate::boot::stopped("before the server answered"));
+            }
+            if slp::ping_with(self.direct, SLP_CONNECT, SLP_TIMEOUT).is_ok() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(restore_failure(
+                    format!(
+                        "no SLP answer on {} within {} ms of the clock step",
+                        self.direct, spec.timeout_ms
+                    ),
+                    &self.held.dir,
+                ));
+            }
+            std::thread::sleep(SLP_POLL);
+        }
+        let now = Instant::now();
+        if let Some(f) = &self.held.forwarder {
+            f.live(self.targets.clone());
+        }
+        let t = &mut self.record.instance.timings_ms;
+        t.slp = Some(ms(now - self.t_stepped));
+        t.load_to_slp = Some(ms(now - self.t_load));
+        t.api_to_ready = Some((realtime_ns() - spec.started_unix_ns) as f64 / 1e6);
+        self.record.instance.state = InstanceState::Ready;
+        self.refresh_stats();
+        write_record(&self.held.dir, &self.record);
+        Ok(())
+    }
+
+    fn refresh_stats(&mut self) -> bool {
+        let Some(u) = &self.held.uffd else {
+            return false;
+        };
+        let s = Some(u.stats());
+        let changed = s != self.record.instance.uffd;
+        self.record.instance.uffd = s;
+        changed
+    }
+
+    /// Holds the VM until a stop (`kill`) or its end. A crash is recorded (`crashed`, with the
+    /// logs' tails) and the directory kept for `ls`; a stop removes it.
+    fn hold(mut self) -> Result<()> {
+        let mut last_stats = Instant::now();
+        loop {
+            if stop_requested() {
+                self.record.instance.state = InstanceState::Killing;
+                write_record(&self.held.dir, &self.record);
+                if let Some(f) = &self.held.forwarder {
+                    f.idle();
+                }
+                let dir = self.held.dir.clone();
+                drop(self.held);
+                let _ = std::fs::remove_dir_all(&dir);
+                return Ok(());
+            }
+            let exited = self.held.child.as_mut().and_then(|c| c.try_wait().ok().flatten());
+            let uffd_failed = self.held.uffd.as_ref().and_then(UffdServer::failed);
+            if exited.is_some() || uffd_failed.is_some() {
+                let why = match (exited, uffd_failed) {
+                    (Some(st), _) => format!("firecracker exited ({st})"),
+                    (None, Some(e)) => format!("the UFFD handler failed: {e}"),
+                    (None, None) => unreachable!(),
+                };
+                let e = match boot_failure(why, &self.held.dir, &[]) {
+                    PropelError::BootFailed { message, log_tail } => {
+                        PropelError::GuestCrashed { message, log_tail }
+                    }
+                    other => other,
+                };
+                self.refresh_stats();
+                self.record.instance.state = InstanceState::Crashed;
+                self.record.instance.error = Some(e.to_object());
+                if let Some(f) = &self.held.forwarder {
+                    f.idle();
+                }
+                write_record(&self.held.dir, &self.record);
+                drop(self.held);
+                return Err(e);
+            }
+            if last_stats.elapsed() >= STATS_EVERY {
+                last_stats = Instant::now();
+                if self.refresh_stats() {
+                    write_record(&self.held.dir, &self.record);
+                }
+            }
+            std::thread::sleep(MONITOR);
+        }
+    }
+}
+
+/// Writes the holder's one-line report and points stdout at `/dev/null` (the parent stops
+/// reading after one line, and may be gone).
+fn report(r: &HolderReport) {
+    let mut out = std::io::stdout().lock();
+    let _ = serde_json::to_writer(&mut out, r);
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+    drop(out);
+    if let Ok(null) = File::options().write(true).open("/dev/null") {
+        // SAFETY: dup2 onto our own stdout.
+        unsafe { libc::dup2(null.as_raw_fd(), libc::STDOUT_FILENO) };
+    }
+}
+
+/// The holder's lock: inherited from `launch` as `lock_fd`, else taken here (a holder started by
+/// hand). Close-on-exec, so Firecracker never inherits it.
+fn holder_lock(dir: &Path, lock_fd: Option<i32>) -> Result<File> {
+    if let Some(fd) = lock_fd {
+        // SAFETY: `launch` passed us this open fd; it is ours from here on.
+        let f = unsafe { File::from_raw_fd(fd) };
+        // SAFETY: plain fcntl/flock on our fd. Re-locking an fd we hold is a no-op.
+        let ok = unsafe {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0
+                && libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0
+        };
+        if !ok {
+            return Err(PropelError::io(
+                "lock",
+                &dir.join(HOLDER_LOCK),
+                std::io::Error::last_os_error(),
+            ));
+        }
+        return Ok(f);
+    }
+    crate::fsx::lock_file(&dir.join(HOLDER_LOCK), false)?.ok_or_else(|| PropelError::InUse {
+        kind: "instance".into(),
+        id: dir.display().to_string(),
+        dependents: vec!["another holder".into()],
+    })
+}
+
+/// `propel debug hold <dir>`: restores the instance `dir/spawn.json` describes, reports it on
+/// stdout (one JSON line, [`HolderReport`]) and holds it until SIGTERM (`Ok`) or its end (the
+/// crash, recorded in `state.json` with the directory kept for `ls`).
+pub fn run_holder(dir: &Path, lock_fd: Option<i32>) -> Result<()> {
+    crate::boot::install_stop_signals();
+    // SAFETY: ignoring SIGHUP: the holder has no terminal.
+    unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+    let fail = |e: PropelError| {
+        report(&HolderReport::Error(e.to_object()));
+        Err(e)
+    };
+    let _lock = match holder_lock(dir, lock_fd) {
+        Ok(l) => l,
+        Err(e) => return fail(e),
+    };
+    let spec: SpawnSpec = match std::fs::read(dir.join(SPAWN_SPEC))
+        .map_err(|e| PropelError::io("read", &dir.join(SPAWN_SPEC), e))
+        .and_then(|b| serde_json::from_slice(&b).map_err(PropelError::internal))
+    {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let record = initial_record(&spec);
+    write_record(dir, &record);
+    let restored = restore(&spec, dir, record).and_then(|mut live| {
+        if spec.wait_ready {
+            live.await_ready(&spec)?;
+        }
+        Ok(live)
+    });
+    let mut live = match restored {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(dir);
+            return fail(e);
+        }
+    };
+    report(&HolderReport::Ok(Box::new(live.record.instance.clone())));
+    if !spec.wait_ready
+        && let Err(e) = live.await_ready(&spec)
+    {
+        live.record.instance.state = InstanceState::Failed;
+        live.record.instance.error = Some(e.to_object());
+        write_record(dir, &live.record);
+        drop(live.held);
+        return Err(e);
+    }
+    live.hold()
+}
+
+// ---- kill -------------------------------------------------------------------------------------
+
+/// What `kill` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Killed {
+    /// The holder released everything on SIGTERM.
+    Clean,
+    /// The holder didn't stop in time: SIGKILLed, then cleaned up after.
+    Forced,
+    /// Nothing ran any more (a crashed or failed instance): its leftovers were removed.
+    Leftover,
+}
+
+/// Whether `pid` is the holder of `dir` (its command line names it), not a recycled pid.
+fn is_holder_of(pid: u32, dir: &Path) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| {
+        let args: Vec<&[u8]> = c.split(|b| *b == 0).collect();
+        args.contains(&b"hold".as_slice()) && args.contains(&dir.as_os_str().as_encoded_bytes())
+    })
+}
+
+fn wait_released(dir: &Path, within: Duration) -> bool {
+    let t = Instant::now();
+    while lock_held(dir) {
+        if t.elapsed() >= within {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// Removes what a holder that ended without cleaning up left: its slot (when nobody took it
+/// since), cgroup, Firecracker (PDEATHSIG normally got it), reservation and directory.
+pub fn cleanup(dir: &Path, run_dir: &Path) {
+    let record = super::read_record(dir);
+    if let Some(r) = &record {
+        if let Some(pid) = r.instance.pid
+            && running(pid)
+            && std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == "firecracker")
+        {
+            // SAFETY: SIGKILL to the instance's own Firecracker.
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+        let net = SlotNet::default();
+        if let Some(slot) = r.instance.slot.and_then(|n| net.slot(n as u16).ok())
+            && let Ok(_l) = slot.lock(Path::new(SLOT_LOCK_DIR))
+        {
+            SlotManager {
+                net,
+                runner: &RealRunner,
+            }
+            .teardown(&slot);
+        }
+    }
+    if let Some(id) = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| n.starts_with(ID_PREFIX))
+    {
+        let cg = InstanceCgroup {
+            path: Path::new(cgroup::CGROUP_ROOT).join(cgroup::BASE).join(id),
+        };
+        if cg.path.is_dir() {
+            let _ = cg.destroy(CGROUP_DESTROY_TIMEOUT);
+        }
+    }
+    retire_sockets(dir);
+    let reserved = dir.join(RESERVED);
+    let had_hugepages = std::fs::read(&reserved)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Reservation>(&b).ok())
+        .is_some_and(|r| matches!(r, Reservation::Hugepages { .. }));
+    let _ = std::fs::remove_dir_all(dir);
+    if had_hugepages {
+        release_pool(run_dir);
+    }
+}
+
+/// Stops instance `l` and releases everything it holds: SIGTERM to its holder, which releases in
+/// order; after `grace`, SIGKILL (Firecracker dies with the holder's spawner thread) and
+/// [`cleanup`].
+pub fn kill(l: &Listed, run_dir: &Path, grace: Duration) -> Result<Killed> {
+    if !l.live || !l.dir.exists() {
+        cleanup(&l.dir, run_dir);
+        return Ok(Killed::Leftover);
+    }
+    let pid = l
+        .record
+        .as_ref()
+        .map(|r| r.holder_pid)
+        .filter(|&p| is_holder_of(p, &l.dir));
+    let Some(pid) = pid else {
+        return Err(PropelError::Internal(format!(
+            "instance {}: its holder is running but its pid is unknown",
+            l.id
+        )));
+    };
+    // SAFETY: signals to the verified holder.
+    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    if wait_released(&l.dir, grace) {
+        if l.dir.exists() {
+            cleanup(&l.dir, run_dir);
+        }
+        return Ok(Killed::Clean);
+    }
+    // SAFETY: as above.
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    wait_released(&l.dir, KILL_REAP);
+    cleanup(&l.dir, run_dir);
+    Ok(Killed::Forced)
+}
+
+/// The instances directory's leftovers a reboot or a crash left: directories nobody holds whose
+/// record isn't a kept `crashed`/`failed` one.
+pub fn is_orphan(l: &Listed) -> bool {
+    !l.live
+        && !l
+            .record
+            .as_ref()
+            .is_some_and(|r| matches!(r.instance.state, InstanceState::Crashed | InstanceState::Failed))
+}
+
+/// Which backing a restore of `mem` runs: the Firecracker backend type for `backing`.
+pub fn mem_source(backing: MemoryBacking, hot: PathBuf) -> MemSource {
+    match backing {
+        MemoryBacking::Uffd4k => MemSource::Uffd { path: hot },
+        MemoryBacking::Hugetlb2m | MemoryBacking::File4k => MemSource::File { path: hot },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_load_body_resumes_and_names_the_backend() {
+        let b = load_body(
+            Path::new("/var/lib/propel/snapshots/snp_X/vmstate"),
+            &MemSource::File {
+                path: "/run/propel/hugetlbfs/snp_X.mem".into(),
+            },
+        );
+        assert_eq!(
+            b,
+            json!({"snapshot_path": "/var/lib/propel/snapshots/snp_X/vmstate",
+                   "mem_backend": {"backend_type": "File", "backend_path": "/run/propel/hugetlbfs/snp_X.mem"},
+                   "resume_vm": true})
+        );
+        let u = load_body(
+            Path::new("/v"),
+            &MemSource::Uffd {
+                path: "/run/propel/shm/hot/snp_X.mem".into(),
+            },
+        );
+        assert_eq!(
+            u["mem_backend"],
+            json!({"backend_type": "Uffd", "backend_path": "uffd.sock"})
+        );
+        assert_eq!(
+            mem_source(MemoryBacking::Uffd4k, "/h".into()),
+            MemSource::Uffd { path: "/h".into() }
+        );
+        assert_eq!(
+            mem_source(MemoryBacking::File4k, "/h".into()),
+            MemSource::File { path: "/h".into() }
+        );
+    }
+
+    #[test]
+    fn reservations_count_only_live_instances_but_the_one_asking() {
+        let root = tempfile::tempdir().unwrap();
+        let mk = |id: &str, r: Reservation, live: bool| {
+            let d = root.path().join(id);
+            std::fs::create_dir_all(&d).unwrap();
+            crate::fsx::write_json(&d.join(RESERVED), &r, 0o644).unwrap();
+            live.then(|| {
+                crate::fsx::lock_file(&d.join(HOLDER_LOCK), false)
+                    .unwrap()
+                    .unwrap()
+            })
+        };
+        let a = "ins_01JAAAAAAAAAAAAAAAAAAAAAAA";
+        let b = "ins_01JBBBBBBBBBBBBBBBBBBBBBBB";
+        let c = "ins_01JCCCCCCCCCCCCCCCCCCCCCCC";
+        let _la = mk(
+            a,
+            Reservation::Hugepages {
+                pages: 1024,
+                fc_pid: None,
+            },
+            true,
+        );
+        let _lb = mk(
+            b,
+            Reservation::Ram {
+                bytes: 1 << 30,
+                fc_pid: None,
+            },
+            true,
+        );
+        let _lc = mk(
+            c,
+            Reservation::Hugepages {
+                pages: 7,
+                fc_pid: None,
+            },
+            false,
+        );
+        std::fs::create_dir_all(root.path().join("not-an-instance")).unwrap();
+        assert_eq!(outstanding_here(root.path(), None), (1024, 1 << 30));
+        assert_eq!(outstanding_here(root.path(), Some(a)), (0, 1 << 30));
+        assert_eq!(outstanding_here(&root.path().join("missing"), None), (0, 0));
+        // Our own process stands in for Firecracker: its numa_maps has no hugetlb pages.
+        let me = std::process::id();
+        assert_eq!(
+            consumed(&Reservation::Hugepages {
+                pages: 4,
+                fc_pid: Some(me)
+            }),
+            0
+        );
+        assert!(
+            consumed(&Reservation::Ram {
+                bytes: 4,
+                fc_pid: Some(me)
+            }) > 0
+        );
+        assert_eq!(
+            consumed(&Reservation::Ram {
+                bytes: 4,
+                fc_pid: Some(u32::MAX)
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn only_the_holders_own_command_line_is_signalled() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(!is_holder_of(std::process::id(), d.path()));
+        // `sh -c 'sleep 30; :' hold <dir>`: the trailing `:` keeps sh from exec'ing sleep.
+        let mut c = Command::new("sh")
+            .args(["-c", "sleep 30; :", "hold"])
+            .arg(d.path())
+            .spawn()
+            .unwrap();
+        let t = Instant::now();
+        while !is_holder_of(c.id(), d.path()) {
+            assert!(t.elapsed() < Duration::from_secs(5), "the cmdline names the dir");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let other = tempfile::tempdir().unwrap();
+        assert!(!is_holder_of(c.id(), other.path()), "another instance's dir");
+        let _ = c.kill();
+        let _ = c.wait();
+        assert!(!is_holder_of(u32::MAX, d.path()));
+    }
+
+    #[test]
+    fn a_dead_holders_leftovers_are_removed() {
+        let run = tempfile::tempdir().unwrap();
+        let dir = run.path().join("instances/ins_01JAAAAAAAAAAAAAAAAAAAAAAA");
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::fsx::write_json(
+            &dir.join(RESERVED),
+            &Reservation::Ram {
+                bytes: 1,
+                fc_pid: None,
+            },
+            0o644,
+        )
+        .unwrap();
+        std::fs::write(dir.join(config::VSOCK_UDS), "").unwrap();
+        let listed = crate::instance::list_here(&run.path().join("instances"));
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].live);
+        assert!(is_orphan(&listed[0]));
+        assert_eq!(
+            kill(&listed[0], run.path(), Duration::ZERO).unwrap(),
+            Killed::Leftover
+        );
+        assert!(!dir.exists());
+    }
+}

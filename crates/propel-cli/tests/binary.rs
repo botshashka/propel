@@ -50,7 +50,7 @@ fn init_then_build_reports_the_eula_with_exit_2() {
 fn not_implemented_is_exit_8_with_a_json_body_on_stderr() {
     Command::cargo_bin("propel")
         .unwrap()
-        .args(["--json", "spawn", "lp-demo"])
+        .args(["--json", "--host", "unix:/nonexistent.sock", "ls"])
         .assert()
         .code(8)
         .stdout(predicate::str::is_empty())

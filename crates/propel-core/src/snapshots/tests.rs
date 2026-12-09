@@ -929,3 +929,112 @@ fn helpers() {
     assert!(is_lost(&m));
     assert_eq!(snapshot_bytes(&fx.store, &m), 0);
 }
+
+/// A live instance (its holder's lock held) restoring from `m`.
+fn live_instance(store: &Store, m: &Manifest) -> std::fs::File {
+    let id = crate::instance::instance_id();
+    let dir = store.instances().join(&id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let rec = serde_json::json!({
+        "id": id, "name": null, "snapshot": m.id, "state": "ready", "slot": 0,
+        "memory_backing": "hugetlb-2m", "ports": [], "pid": null,
+        "created_at": "2026-12-09T00:00:00Z", "holder_pid": 1, "snapshot_name": null,
+        "clock_offset_ms": 0, "inject_entropy": true
+    });
+    crate::fsx::write_json(&dir.join(crate::instance::RECORD), &rec, 0o644).unwrap();
+    crate::fsx::lock_file(&dir.join(crate::instance::HOLDER_LOCK), false)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn a_snapshot_a_live_instance_restores_from_is_neither_removed_nor_pruned() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let a1 = fx.with_disk(Some("a"), 1, 1);
+    let a2 = fx.with_disk(Some("a"), 1, 2);
+    let held = live_instance(s, &a1);
+    let e = rm(s, &a1.id, None, &PlainDirs).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InUse);
+    assert!(e.to_string().contains("ins_"), "{e}");
+    assert!(s.snapshot_dir(&a1.id).exists());
+
+    // --keep-last 1 would drop a1, and an expired a1 would go too: both are kept, with a warning.
+    let host = host_for(&a1);
+    let req = PruneRequest {
+        keep_last: Some(1),
+        ..Default::default()
+    };
+    let r = prune(s, &req, Some(&host), now(), &PlainDirs).unwrap();
+    assert!(r.removed.is_empty(), "{:?}", r.removed);
+    let late = now() + jiff::SignedDuration::from_hours(24 * 365);
+    let req = PruneRequest {
+        expired: true,
+        ..Default::default()
+    };
+    let r = prune(s, &req, Some(&host), late, &PlainDirs).unwrap();
+    assert_eq!(reasons(&r), [(a2.id.clone(), PruneReason::Expired)]);
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains(&a1.id) && w.contains("in use by ins_")),
+        "{:?}",
+        r.warnings
+    );
+
+    // Once the instance is gone, both work again.
+    drop(held);
+    rm(s, &a1.id, None, &PlainDirs).unwrap();
+}
+
+#[test]
+fn ensure_hot_uses_rehydrates_or_converts_the_hot_tier() {
+    let fx = Fx::new();
+    let mut m = fx.with_disk(Some("lp"), 1, 5);
+    let tmpfs = fx.store.shm_hot(&m.id);
+    let want = std::fs::read(&tmpfs).unwrap();
+    let env = Counting::default();
+
+    // Present: used as is, by either request.
+    for k in [None, Some(&HotKind::Tmpfs)] {
+        let r = ensure_hot(&fx.store, &mut m, k, &env).unwrap();
+        assert_eq!((r.path.as_path(), r.warm_ms), (tmpfs.as_path(), None));
+    }
+    assert!(env.created.borrow().is_empty());
+
+    // Evicted: rehydrated from the disk tier (verified), timed.
+    std::fs::remove_file(&tmpfs).unwrap();
+    let r = ensure_hot(&fx.store, &mut m, None, &env).unwrap();
+    assert_eq!(r.kind, HotKind::Tmpfs);
+    assert!(r.warm_ms.is_some());
+    assert_eq!(std::fs::read(&tmpfs).unwrap(), want);
+
+    // Present on hugetlbfs but tmpfs wanted (file-4k): copied over, the old file removed.
+    let huge = fx.store.hugetlb_hot(&m.id);
+    std::fs::create_dir_all(huge.parent().unwrap()).unwrap();
+    std::fs::rename(&tmpfs, &huge).unwrap();
+    let mut rec = m.artifacts.mem.tiers.hot.clone().unwrap();
+    rec.kind = HotKind::Hugetlbfs;
+    rec.path = huge.to_string_lossy().into_owned();
+    m.artifacts.mem.tiers.hot = Some(rec);
+    write_manifest(&fx.store, &m).unwrap();
+    let r = ensure_hot(&fx.store, &mut m, None, &env).unwrap();
+    assert_eq!(
+        (r.kind.clone(), r.warm_ms),
+        (HotKind::Hugetlbfs, None),
+        "uffd maps either"
+    );
+    let r = ensure_hot(&fx.store, &mut m, Some(&HotKind::Tmpfs), &env).unwrap();
+    assert_eq!(r.path, tmpfs);
+    assert!(r.warm_ms.is_some());
+    assert_eq!(std::fs::read(&tmpfs).unwrap(), want);
+    assert!(!huge.exists());
+    assert_eq!(*env.released.borrow(), [HotKind::Hugetlbfs]);
+    assert_eq!(load(&fx.store, &m.id).unwrap(), m, "recorded");
+
+    // Lost (memory-only, evicted): the warm's error.
+    let mut lost = fx.snapshot(None, 2, 1);
+    std::fs::remove_file(fx.store.shm_hot(&lost.id)).unwrap();
+    let e = ensure_hot(&fx.store, &mut lost, None, &env).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::RestoreFailed);
+}

@@ -290,18 +290,21 @@ impl HotEnv for SystemHot {
         if *kind != HotKind::Hugetlbfs {
             return HotFile::create(kind, path, bytes);
         }
-        // Held until the mapping exists: its pages then count as reserved, not usable.
+        // Held until the mapping exists: its pages then count as reserved, not usable. Live
+        // instances' unconsumed promises stay usable too (spec §3.3, T5).
         let _l = self.host_lock()?;
         let need = crate::hugepool::pages_for_bytes(bytes);
+        let (promised, _) = crate::instance::linux::outstanding_here(&self.store.instances(), None);
         self.pool()
-            .ensure_usable(need, crate::backing::POOL_SLACK_PAGES)?;
+            .ensure_usable(need + promised, crate::backing::POOL_SLACK_PAGES)?;
         HotFile::create(kind, path, bytes)
     }
     fn release(&self, kind: &HotKind) {
         if *kind == HotKind::Hugetlbfs
             && let Ok(_l) = self.host_lock()
         {
-            self.pool().release();
+            let (promised, _) = crate::instance::linux::outstanding_here(&self.store.instances(), None);
+            self.pool().release(promised);
         }
     }
 }

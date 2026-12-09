@@ -494,6 +494,98 @@ pub fn warm(store: &Store, m: &mut Manifest, kind: &HotKind, env: &dyn HotEnv) -
     })
 }
 
+/// A hot tier a restore can map.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HotReady {
+    pub path: PathBuf,
+    pub kind: HotKind,
+    /// Rehydrated or converted now (ms); `None` when it was ready.
+    pub warm_ms: Option<f64>,
+}
+
+/// Makes snapshot `m`'s hot tier usable by a restore: present as `want` (`None`: either kind).
+/// Missing, it is rehydrated from the disk tier ([`warm`], which verifies the snapshot in full);
+/// present as the other kind (a backing on another filesystem than the build's), it is copied
+/// over. One process prepares a snapshot at a time (`<run>/warm/<id>.lock`); the others then
+/// find it ready. The caller holds the store lock (shared).
+pub fn ensure_hot(
+    store: &Store,
+    m: &mut Manifest,
+    want: Option<&HotKind>,
+    env: &dyn HotEnv,
+) -> Result<HotReady> {
+    let present = |m: &Manifest| {
+        (hot_state(m) == HotState::Present)
+            .then(|| m.artifacts.mem.tiers.hot.clone())
+            .flatten()
+            .filter(|h| want.is_none_or(|k| *k == h.kind))
+    };
+    if let Some(h) = present(m) {
+        return Ok(HotReady {
+            path: PathBuf::from(h.path),
+            kind: h.kind,
+            warm_ms: None,
+        });
+    }
+    let _l = crate::fsx::lock_file(&store.run.join("warm").join(format!("{}.lock", m.id)), true)?;
+    // Another process may have prepared it while this one waited.
+    *m = load(store, &m.id)?;
+    if let Some(h) = present(m) {
+        return Ok(HotReady {
+            path: PathBuf::from(h.path),
+            kind: h.kind,
+            warm_ms: None,
+        });
+    }
+    let t = Instant::now();
+    let kind = want.cloned().unwrap_or(HotKind::Tmpfs);
+    let hot = match m.artifacts.mem.tiers.hot.clone() {
+        Some(old) if hot_state(m) == HotState::Present => convert_hot(store, m, &old, &kind, env)?,
+        _ => warm(store, m, &kind, env)?.hot,
+    };
+    Ok(HotReady {
+        path: PathBuf::from(hot.path),
+        kind: hot.kind,
+        warm_ms: Some(crate::boot::ms(t.elapsed())),
+    })
+}
+
+/// Copies a present hot tier onto `kind`'s filesystem, records it and removes the old file (a
+/// running instance's mapping of it stays valid).
+fn convert_hot(
+    store: &Store,
+    m: &mut Manifest,
+    old: &HotTier,
+    kind: &HotKind,
+    env: &dyn HotEnv,
+) -> Result<HotTier> {
+    let dst = store.hot_path(kind, &m.id);
+    env.mount(kind)?;
+    let tmp = crate::fsx::temp_sibling(&dst);
+    let result = (|| {
+        let guard = RemoveOnDrop::new(&tmp);
+        let mut file = env.create(kind, &tmp, m.artifacts.mem.bytes)?;
+        hot::scan_pages(Path::new(&old.path), |off, data| file.write_at(off, data))?;
+        file.finish()?;
+        std::fs::rename(&tmp, &dst).map_err(|e| PropelError::io("rename", &tmp, e))?;
+        guard.disarm();
+        Ok(())
+    })();
+    if let Err(e) = result {
+        env.release(kind);
+        return Err(e);
+    }
+    let hot = HotTier {
+        kind: kind.clone(),
+        path: dst.to_string_lossy().into_owned(),
+        extra: Map::new(),
+    };
+    m.artifacts.mem.tiers.hot = Some(hot.clone());
+    write_manifest(store, m)?;
+    remove_hot_file(store, Path::new(&old.path), &old.kind, env);
+    Ok(hot)
+}
+
 /// Removes a hot file and hands its pages back. Returns the bytes freed. Only a file in a hot-tier
 /// directory is touched, whatever path a manifest records.
 fn remove_hot_file(store: &Store, path: &Path, kind: &HotKind, env: &dyn HotEnv) -> u64 {
@@ -552,9 +644,18 @@ pub fn remove(store: &Store, id: &str, m: Option<&Manifest>, env: &dyn HotEnv) -
     Ok(freed)
 }
 
-/// `snapshots rm`: no instance restores from a snapshot yet, so nothing depends on it.
+/// `snapshots rm`: refused with `in_use` while a live instance restores from it (`--force`
+/// kills those first).
 pub fn rm(store: &Store, arg: &str, host: Option<&HostFacts>, env: &dyn HotEnv) -> Result<(String, u64)> {
     let m = find(store, arg, host, Timestamp::now())?;
+    let deps = crate::instance::dependents(&store.instances(), &m.id);
+    if !deps.is_empty() {
+        return Err(PropelError::InUse {
+            kind: "snapshot".into(),
+            id: m.id,
+            dependents: deps,
+        });
+    }
     let freed = remove(store, &m.id, Some(&m), env)?;
     Ok((m.id, freed))
 }
@@ -777,7 +878,9 @@ pub fn prune(
         }
     }
 
-    // 2. Snapshots.
+    // 2. Snapshots. One a live instance restores from is kept whatever else holds (its memory is
+    // mapped or served; `reset` restores it again).
+    let in_use = |id: &str| crate::instance::dependents(&store.instances(), id);
     let mut survivors: Vec<Manifest> = Vec::new();
     let mut verifier = Verifier::default();
     for e in list(store)? {
@@ -829,6 +932,18 @@ pub fn prune(
         } else {
             None
         };
+        let verdict = verdict.filter(|(reason, _)| {
+            let deps = in_use(&m.id);
+            if !deps.is_empty() {
+                warnings.push(format!(
+                    "kept {} ({}): in use by {}",
+                    m.id,
+                    reason.as_str(),
+                    deps.join(", ")
+                ));
+            }
+            deps.is_empty()
+        });
         match verdict {
             Some((reason, detail)) => plan.snapshot(m.id.clone(), Some(m), reason, detail),
             None => {
@@ -853,7 +968,11 @@ pub fn prune(
         let mut drop_idx = BTreeSet::new();
         for (_, mut idx) in groups {
             idx.sort_by(|&a, &b| newest_first(&survivors[a], &survivors[b]));
-            drop_idx.extend(idx.into_iter().skip(n as usize));
+            drop_idx.extend(
+                idx.into_iter()
+                    .skip(n as usize)
+                    .filter(|&i| in_use(&survivors[i].id).is_empty()),
+            );
         }
         let mut kept = Vec::new();
         for (i, m) in survivors.into_iter().enumerate() {

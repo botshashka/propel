@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::{Duration, Instant};
 
-const API_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const API_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(50);
 const HEALTH_EVERY: Duration = Duration::from_secs(1);
 const SLP_TIMEOUT: Duration = Duration::from_millis(500);
@@ -33,7 +33,7 @@ const CONTROL_RETRY: Duration = Duration::from_millis(20);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 /// From `shutdown`'s reply to Firecracker's exit (the guest syncs, unmounts and reboots).
 const POWER_OFF_TIMEOUT: Duration = Duration::from_secs(30);
-const CGROUP_DESTROY_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const CGROUP_DESTROY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct BootSpec {
@@ -108,19 +108,39 @@ pub fn running(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// Everything a boot holds, from the slot lock on. One guard for a boot in progress and a
-/// ready instance alike: dropping it releases everything in order — the forwarder first (no
-/// client reaches a dying VM), Firecracker killed and reaped, its cgroup, the slot's netns, the
-/// instance's sockets, the spawner thread, and the slot lock last.
+/// Everything a boot or a restore holds, from the slot lock on. One guard for a VM in progress
+/// and a ready instance alike: dropping it releases everything in order — the forwarder first
+/// (no client reaches a dying VM), Firecracker killed and reaped, then its UFFD handler (nothing
+/// faults any more) and its capacity reservation (its memory is free now), its cgroup, the
+/// slot's netns, the instance's sockets, the spawner thread, and the slot lock last.
 #[derive(Debug)]
-struct Held {
-    forwarder: Option<Forwarder>,
-    child: Option<Child>,
-    cgroup: Option<InstanceCgroup>,
-    slot: Slot,
-    dir: PathBuf,
-    spawner: Option<Spawner>,
-    lock: Option<SlotLock>,
+pub(crate) struct Held {
+    pub(crate) forwarder: Option<Forwarder>,
+    pub(crate) child: Option<Child>,
+    pub(crate) uffd: Option<crate::uffd::linux::UffdServer>,
+    pub(crate) admission: Option<crate::instance::linux::Admission>,
+    pub(crate) cgroup: Option<InstanceCgroup>,
+    pub(crate) slot: Slot,
+    pub(crate) dir: PathBuf,
+    pub(crate) spawner: Option<Spawner>,
+    pub(crate) lock: Option<SlotLock>,
+}
+
+impl Held {
+    /// A guard holding just the slot (and its lock) so far.
+    pub(crate) fn new(slot: Slot, dir: PathBuf, lock: SlotLock) -> Held {
+        Held {
+            forwarder: None,
+            child: None,
+            uffd: None,
+            admission: None,
+            cgroup: None,
+            slot,
+            dir,
+            spawner: None,
+            lock: Some(lock),
+        }
+    }
 }
 
 impl Drop for Held {
@@ -130,6 +150,8 @@ impl Drop for Held {
             let _ = c.kill();
             let _ = c.wait();
         }
+        self.uffd.take();
+        self.admission.take();
         if let Some(cg) = self.cgroup.take() {
             let _ = cg.destroy(CGROUP_DESTROY_TIMEOUT);
         }
@@ -154,7 +176,7 @@ pub struct Instance {
 }
 
 /// The `in use` error for a slot whose host ports something else holds.
-fn ports_in_use(slot: &Slot, e: &std::io::Error) -> PropelError {
+pub(crate) fn ports_in_use(slot: &Slot, e: &std::io::Error) -> PropelError {
     let ports = slot.host_ports();
     PropelError::InUse {
         kind: crate::net::slots::SLOT_KIND.into(),
@@ -168,7 +190,7 @@ fn ports_in_use(slot: &Slot, e: &std::io::Error) -> PropelError {
 }
 
 /// Fails the boot when Firecracker died or a stop was requested.
-fn check_alive(pid: u32, dir: &Path, what: &str, tail: &[String]) -> crate::Result<()> {
+pub(crate) fn check_alive(pid: u32, dir: &Path, what: &str, tail: &[String]) -> crate::Result<()> {
     if !running(pid) {
         return Err(boot_failure(format!("firecracker exited {what}"), dir, tail));
     }
@@ -198,15 +220,7 @@ impl Instance {
         let serial_path = dir.join(config::SERIAL_LOG);
         let serial = File::create(&serial_path).map_err(|e| PropelError::io("create", &serial_path, e))?;
 
-        let mut held = Held {
-            forwarder: None,
-            child: None,
-            cgroup: None,
-            slot,
-            dir: dir.clone(),
-            spawner: None,
-            lock: Some(lock),
-        };
+        let mut held = Held::new(slot, dir.clone(), lock);
         let mgr = SlotManager {
             net: spec.net,
             runner: &RealRunner,
@@ -619,15 +633,8 @@ mod tests {
         };
         mgr.ensure(&slot).unwrap();
         std::fs::write(d.path().join(config::VSOCK_UDS), "").unwrap();
-        let held = Held {
-            forwarder: None,
-            child: Some(std::process::Command::new("sleep").arg("30").spawn().unwrap()),
-            cgroup: None,
-            slot,
-            dir: d.path().to_path_buf(),
-            spawner: None,
-            lock: Some(slot.lock(&locks).unwrap()),
-        };
+        let mut held = Held::new(slot, d.path().to_path_buf(), slot.lock(&locks).unwrap());
+        held.child = Some(std::process::Command::new("sleep").arg("30").spawn().unwrap());
         let pid = held.child.as_ref().unwrap().id();
         assert!(slot.exists());
         assert!(slot.lock(&locks).is_err(), "held");

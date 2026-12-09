@@ -159,50 +159,6 @@ fn usage_errors_exit_2_and_render_json_bodies() {
 #[test]
 fn unimplemented_commands_exit_8_naming_their_milestone() {
     let cases: &[(&[&str], &str)] = &[
-        (&["spawn"], "M3b"),
-        (&["spawn", "lp-demo", "--replace"], "M3b"),
-        (&["reset"], "M3b"),
-        (&["reset", "ins_1", "--timeout", "10s"], "M3b"),
-        (
-            &[
-                "spawn",
-                "lp-demo",
-                "--count",
-                "4",
-                "--clock-offset",
-                "-24h",
-                "--wait",
-                "none",
-                "--wait-capacity",
-                "1m",
-            ],
-            "M3b",
-        ),
-        (
-            &["spawn", "lp-demo", "--clock-offset", "+30d", "--rebuild-stale"],
-            "M3b",
-        ),
-        (&["kill", "--all"], "M3b"),
-        (&["kill", "a", "b", "--ignore-missing"], "M3b"),
-        (&["kill", "--snapshot", "lp-demo"], "M3b"),
-        (&["ls", "--all", "--snapshot", "x"], "M4"),
-        (
-            &[
-                "exec",
-                "ins_1",
-                "lp creategroup x",
-                "--expect",
-                "created",
-                "--idle",
-                "100ms",
-                "--timeout",
-                "5s",
-            ],
-            "M4",
-        ),
-        (&["exec", "ins_1", "--shell", "--", "cat", "/proc/meminfo"], "M4"),
-        (&["logs", "ins_1", "-f", "--from", "10"], "M4"),
-        (&["ping", "lp-demo", "--timeout", "1s"], "M4"),
         (&["serve"], "M4"),
         (
             &[
@@ -620,6 +576,12 @@ fn command_metadata_is_total() {
             "debug",
             "build",
             "snapshots",
+            "spawn",
+            "reset",
+            "ls",
+            "exec",
+            "logs",
+            "kill",
         ]
         .contains(&args[0]);
         assert_eq!(cli.cmd.planned_in().is_none(), implemented, "{}", args[0]);
@@ -736,11 +698,16 @@ mod ping {
 
     #[test]
     fn ping_failures_have_codes() {
-        // An instance name: the daemon's (M4).
-        assert_eq!(
-            json_err(&propel(&["--json", "ping", "lp-demo"])).error.code,
-            ErrorCode::NotImplemented
+        // An instance name nothing answers to.
+        let d = tempfile::tempdir().unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_with(
+            ["propel", "--json", "ping", "lp-demo"],
+            || Ok(Ctx::for_tests(d.path())),
+            &mut out,
+            &mut err,
         );
+        assert_eq!(code, ErrorCode::NotFound.exit_code());
         assert_eq!(
             json_err(&propel(&["--json", "ping", "host:notaport"])).error.code,
             ErrorCode::InvalidArgument
@@ -775,5 +742,307 @@ mod ping {
         let a = paper(REAL_STATUS);
         let r = propel(&["--json", "ping", &format!("localhost:{}", a.port())]);
         assert_eq!(r.code, 0, "{}", r.err);
+    }
+}
+
+#[test]
+fn instance_commands_parse_their_flags() {
+    use crate::cli::{MemoryBackingArg, WaitArg};
+    for args in [
+        &["spawn"][..],
+        &["spawn", "lp-demo", "--replace"],
+        &["reset"],
+        &["reset", "ins_1", "--timeout", "10s"],
+        &[
+            "spawn",
+            "lp-demo",
+            "--count",
+            "4",
+            "--clock-offset",
+            "-24h",
+            "--wait",
+            "none",
+            "--wait-capacity",
+            "1m",
+        ],
+        &["spawn", "lp-demo", "--clock-offset", "+30d", "--rebuild-stale"],
+        &["kill", "--all"],
+        &["kill", "a", "b", "--ignore-missing"],
+        &["kill", "--snapshot", "lp-demo"],
+        &["ls", "--all", "--snapshot", "x"],
+        &[
+            "exec",
+            "ins_1",
+            "lp creategroup x",
+            "--expect",
+            "created",
+            "--idle",
+            "100ms",
+            "--timeout",
+            "5s",
+        ],
+        &["exec", "ins_1", "--shell", "--", "cat", "/proc/meminfo"],
+        &["logs", "ins_1", "-f", "--from", "10"],
+        &["ping", "lp-demo", "--timeout", "1s"],
+        &["debug", "hold", "/run/propel/instances/ins_1", "--lock-fd", "3"],
+    ] {
+        Cli::try_parse_from(std::iter::once("propel").chain(args.iter().copied()))
+            .unwrap_or_else(|e| panic!("{args:?}: {e}"));
+    }
+    let cli = Cli::try_parse_from([
+        "propel",
+        "spawn",
+        "s",
+        "--memory-backing",
+        "hugetlb-2m",
+        "--no-inject-entropy",
+        "--wait",
+        "none",
+    ])
+    .unwrap();
+    let Cmd::Spawn(a) = cli.cmd else { panic!() };
+    assert_eq!(
+        a.memory_backing,
+        MemoryBackingArg::Hugetlb,
+        "the spec's name is an alias"
+    );
+    assert!(a.no_inject_entropy);
+    assert_eq!(a.wait, WaitArg::None);
+    assert_eq!(a.timeout.as_millis(), 30_000, "30 s by default");
+    let cli = Cli::try_parse_from(["propel", "spawn"]).unwrap();
+    let Cmd::Spawn(a) = cli.cmd else { panic!() };
+    assert_eq!(a.memory_backing, MemoryBackingArg::Auto);
+    assert!(!a.no_inject_entropy && a.snapshot.is_none());
+}
+
+mod instances {
+    use super::*;
+    use propel_core::instance::{HOLDER_LOCK, RECORD, Record};
+    use propel_proto::api::{
+        ClockInfo, Instance, InstancePort, InstanceState, MemoryBacking, PortProto, PortRole, Timings,
+    };
+
+    fn inst(id: &str, name: Option<&str>, state: InstanceState) -> Instance {
+        Instance {
+            id: id.into(),
+            name: name.map(str::to_owned),
+            snapshot: "snp_01JQ7Z0000000000000000000A".into(),
+            state,
+            slot: Some(2),
+            memory_backing: MemoryBacking::Hugetlb2m,
+            ports: vec![
+                InstancePort {
+                    guest: 25565,
+                    proto: PortProto::Tcp,
+                    role: Some(PortRole::Game),
+                    host: Some("127.0.0.1:25640".into()),
+                    direct: Some("10.201.2.2:25565".into()),
+                },
+                InstancePort {
+                    guest: 8100,
+                    proto: PortProto::Tcp,
+                    role: None,
+                    host: Some("127.0.0.1:25641".into()),
+                    direct: Some("10.201.2.2:8100".into()),
+                },
+            ],
+            clock: Some(ClockInfo {
+                offset_ms: 86_400_000,
+                target_ns: 1,
+                guest_wall_delta_ms: 3,
+                steps: 2,
+                rng_injected: 32,
+                first_delta_ms: Some(70.0),
+                ur0: None,
+            }),
+            timings_ms: Timings {
+                load: Some(12.0),
+                step: Some(1.5),
+                load_to_slp: Some(61.25),
+                api_to_ready: Some(80.0),
+                warm: Some(900.0),
+                ..Timings::default()
+            },
+            pid: Some(9),
+            created_at: "2026-12-09T00:00:00Z".into(),
+            error: None,
+            log_offset: Some(100),
+            uffd: None,
+        }
+    }
+
+    const A: &str = "ins_01JQ7Z0000000000000000000A";
+    const B: &str = "ins_01JQ7Z1111111111111111111B";
+
+    /// An instance directory with a record; `live` holds its holder lock (returned).
+    fn put(root: &Path, i: Instance, live: bool) -> Option<std::fs::File> {
+        let d = root.join(&i.id);
+        std::fs::create_dir_all(&d).unwrap();
+        let r = Record {
+            instance: i,
+            holder_pid: 1,
+            snapshot_name: Some("lobby".into()),
+            clock_offset_ms: 0,
+            inject_entropy: true,
+        };
+        propel_core::fsx::write_json(&d.join(RECORD), &r, 0o644).unwrap();
+        live.then(|| {
+            propel_core::fsx::lock_file(&d.join(HOLDER_LOCK), false)
+                .unwrap()
+                .unwrap()
+        })
+    }
+
+    fn run_in(d: &Path, args: &[&str]) -> Run {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_with(
+            std::iter::once("propel").chain(args.iter().copied()),
+            || Ok(Ctx::for_tests(d)),
+            &mut out,
+            &mut err,
+        );
+        Run {
+            code,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+        }
+    }
+
+    #[test]
+    fn ls_shows_live_instances_and_with_all_the_dead_ones() {
+        let d = tempfile::tempdir().unwrap();
+        let root = Ctx::for_tests(d.path()).store().instances();
+        let r = run_in(d.path(), &["ls"]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert!(r.out.starts_with("No instances."), "{}", r.out);
+        let _a = put(&root, inst(A, Some("lobby-1"), InstanceState::Ready), true);
+        put(&root, inst(B, None, InstanceState::Ready), false);
+        let r = run_in(d.path(), &["ls"]);
+        let lines: Vec<&str> = r.out.lines().collect();
+        assert_eq!(lines.len(), 2, "{}", r.out);
+        assert!(lines[0].starts_with("ID "));
+        assert!(
+            lines[1].contains(A)
+                && lines[1].contains("lobby-1")
+                && lines[1].contains("ready")
+                && lines[1].contains("hugetlb-2m")
+                && lines[1].contains("127.0.0.1:25640"),
+            "{}",
+            lines[1]
+        );
+        let r = run_in(d.path(), &["--json", "ls", "--all"]);
+        let v: Vec<Instance> = serde_json::from_str(r.out.trim()).unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[1].state, InstanceState::Crashed, "its holder is gone");
+        for (snap, n) in [("lobby", 2), ("snp_01JQ7Z0000000000000000000A", 2), ("other", 0)] {
+            let r = run_in(d.path(), &["--json", "ls", "--all", "--snapshot", snap]);
+            let v: Vec<Instance> = serde_json::from_str(r.out.trim()).unwrap();
+            assert_eq!(v.len(), n, "{snap}");
+        }
+    }
+
+    #[test]
+    fn instance_lookup_errors_name_what_is_missing() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = Ctx::for_tests(d.path());
+        let root = ctx.store().instances();
+        assert_eq!(
+            crate::instances::find(&ctx, None).unwrap_err().code(),
+            ErrorCode::NotFound
+        );
+        let _a = put(&root, inst(A, Some("x"), InstanceState::Ready), true);
+        assert_eq!(
+            crate::instances::find(&ctx, None).unwrap().id,
+            A,
+            "the only live one"
+        );
+        let _b = put(&root, inst(B, Some("y"), InstanceState::Ready), true);
+        let e = crate::instances::find(&ctx, None).unwrap_err();
+        assert!(e.to_string().contains("2 instances are running"), "{e}");
+        assert_eq!(crate::instances::find(&ctx, Some("y")).unwrap().id, B);
+        assert_eq!(
+            crate::instances::ping_target(&ctx, "x").unwrap(),
+            ["127.0.0.1:25640".parse::<std::net::SocketAddr>().unwrap()]
+        );
+        // A dead instance has no control channel to exec or read logs through.
+        drop(_b);
+        for args in [&["exec", "y", "list"][..], &["logs", "y"]] {
+            let r = run_in(d.path(), args);
+            assert_eq!(r.code, ErrorCode::NotFound.exit_code(), "{args:?}: {}", r.err);
+            assert!(r.err.contains("crashed"), "{}", r.err);
+        }
+        // The daemon client is M4.
+        let r = run_in(d.path(), &["--host", "unix:/tmp/p.sock", "kill", "--all"]);
+        assert_eq!(r.code, 8);
+        assert!(r.err.contains("(planned: M4)"), "{}", r.err);
+    }
+
+    #[test]
+    fn kill_resolves_its_targets_before_touching_anything() {
+        let d = tempfile::tempdir().unwrap();
+        let r = run_in(d.path(), &["kill", "--all"]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_eq!(r.out, "No instances to kill.\n");
+        let r = run_in(d.path(), &["--json", "kill", "nope", "--ignore-missing"]);
+        assert_eq!((r.code, r.out.trim()), (0, "[]"), "{}", r.err);
+        let r = run_in(d.path(), &["kill", "nope"]);
+        assert_eq!(r.code, ErrorCode::NotFound.exit_code());
+        let root = Ctx::for_tests(d.path()).store().instances();
+        put(&root, inst(A, None, InstanceState::Ready), false);
+        let r = run_in(d.path(), &["kill", "--snapshot", "lobby"]);
+        // Not root (tests never are), or not Linux.
+        assert_eq!(r.code, ErrorCode::EnvUnsupported.exit_code(), "{}", r.err);
+    }
+
+    #[test]
+    fn spawn_and_reset_need_linux_and_root() {
+        let d = tempfile::tempdir().unwrap();
+        for args in [&["spawn", "s"][..], &["reset", "x"]] {
+            let r = run_in(d.path(), args);
+            assert_eq!(
+                r.code,
+                ErrorCode::EnvUnsupported.exit_code(),
+                "{args:?}: {}",
+                r.err
+            );
+        }
+        let r = run_in(d.path(), &["debug", "hold", "/nonexistent"]);
+        assert_ne!(r.code, 0);
+    }
+
+    #[test]
+    fn human_output_of_a_spawn() {
+        let i = inst(A, Some("lobby-1"), InstanceState::Ready);
+        let l = crate::instances::spawned_lines(&i);
+        assert_eq!(
+            l[0],
+            format!("{A} (lobby-1) ready on 127.0.0.1:25640 (hugetlb-2m, slot 2)")
+        );
+        assert!(
+            l[1].contains("load→SLP 61.2 ms") && l[1].contains("warm 900 ms"),
+            "{}",
+            l[1]
+        );
+        assert_eq!(l[2], "  clock +86400000 ms (2 steps, +3 ms from target)");
+        assert_eq!(l[3], "  port 8100 → 127.0.0.1:25641");
+        let mut s = inst(A, None, InstanceState::Starting);
+        s.clock = None;
+        s.timings_ms = Timings::default();
+        let l = crate::instances::spawned_lines(&s);
+        assert!(l[0].contains("restored (not yet answering) on"), "{}", l[0]);
+        assert!(l[1].contains("load→SLP –"), "{}", l[1]);
+        assert_eq!(l.len(), 3);
+    }
+
+    #[test]
+    fn names_and_the_default_snapshot() {
+        use crate::instances::instance_name;
+        assert_eq!(instance_name(Some("a"), 0, 1).as_deref(), Some("a"));
+        assert_eq!(instance_name(Some("a"), 2, 3).as_deref(), Some("a-3"));
+        assert_eq!(instance_name(None, 0, 3), None);
+        assert_eq!(
+            crate::instances::backing_request(crate::cli::MemoryBackingArg::File4k),
+            propel_core::backing::BackingRequest::File4k
+        );
     }
 }

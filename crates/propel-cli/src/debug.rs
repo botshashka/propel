@@ -2,12 +2,13 @@
 //! root); the rest talk to a running guest through its instance directory's `v.sock`.
 
 use crate::cli::{
-    DebugBootArgs, DebugCmd, DebugControlArgs, DebugExecArgs, DebugLogsArgs, DebugStepArgs, EgressArg,
-    InstanceArg,
+    DebugBootArgs, DebugCmd, DebugControlArgs, DebugExecArgs, DebugHoldArgs, DebugLogsArgs, DebugStepArgs,
+    EgressArg, InstanceArg,
 };
 use crate::ctx::Ctx;
 use crate::{Out, line};
 use propel_core::boot;
+use propel_core::duration::HumanDuration;
 use propel_core::fc::config::VSOCK_UDS;
 use propel_core::vsock::{self, Control};
 use propel_core::{PropelError, Result};
@@ -15,7 +16,7 @@ use propel_proto::control::Op;
 use propel_proto::guest::{DEFAULT_NAT_DNS, LaunchConfig, LaunchEgress, LaunchNetwork};
 use serde_json::{Value, json};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub fn run(ctx: &Ctx, cmd: &DebugCmd, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
@@ -25,6 +26,7 @@ pub fn run(ctx: &Ctx, cmd: &DebugCmd, o: Out, out: &mut dyn Write, err: &mut dyn
         DebugCmd::Exec(a) => exec(ctx, a, o, out, err),
         DebugCmd::Logs(a) => logs(ctx, a, out),
         DebugCmd::Control(a) => control(ctx, a, out),
+        DebugCmd::Hold(a) => hold_instance(a),
     }
 }
 
@@ -76,9 +78,37 @@ fn step(ctx: &Ctx, a: &DebugStepArgs, o: Out, out: &mut dyn Write) -> Result<()>
 }
 
 fn exec(ctx: &Ctx, a: &DebugExecArgs, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
-    let uds = uds(ctx, &a.instance)?;
+    exec_at(
+        &uds(ctx, &a.instance)?,
+        &ExecWhat {
+            line: a.line.as_deref(),
+            expect: a.expect.as_deref(),
+            idle: a.idle,
+            timeout: a.timeout,
+            shell: a.shell,
+            argv: &a.argv,
+        },
+        o,
+        out,
+        err,
+    )
+}
+
+/// What `exec` runs: a console line (until `expect` matches or `idle`), or a guest command.
+#[derive(Debug)]
+pub struct ExecWhat<'a> {
+    pub line: Option<&'a str>,
+    pub expect: Option<&'a str>,
+    pub idle: HumanDuration,
+    pub timeout: HumanDuration,
+    pub shell: bool,
+    pub argv: &'a [String],
+}
+
+/// `exec` against the guest behind `uds`.
+pub fn exec_at(uds: &Path, a: &ExecWhat<'_>, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
     if a.shell {
-        let r = vsock::shell_exec(&uds, &a.argv, dur(a.timeout))?;
+        let r = vsock::shell_exec(uds, a.argv, dur(a.timeout))?;
         if o.json {
             crate::emit_json(out, &r)?;
         } else {
@@ -96,12 +126,11 @@ fn exec(ctx: &Ctx, a: &DebugExecArgs, o: Out, out: &mut dyn Write, err: &mut dyn
     }
     let expect = a
         .expect
-        .as_deref()
         .map(regex::Regex::new)
         .transpose()
         .map_err(|e| PropelError::InvalidArgument(format!("--expect: {e}")))?;
-    let line_text = a.line.as_deref().expect("clap requires a line without --shell");
-    let r = vsock::console_exec(&uds, line_text, expect.as_ref(), dur(a.idle), dur(a.timeout))?;
+    let line_text = a.line.expect("clap requires a line without --shell");
+    let r = vsock::console_exec(uds, line_text, expect.as_ref(), dur(a.idle), dur(a.timeout))?;
     if o.json {
         return crate::emit_json(out, &r);
     }
@@ -113,16 +142,21 @@ fn exec(ctx: &Ctx, a: &DebugExecArgs, o: Out, out: &mut dyn Write, err: &mut dyn
 }
 
 fn logs(ctx: &Ctx, a: &DebugLogsArgs, out: &mut dyn Write) -> Result<()> {
+    logs_at(&uds(ctx, &a.instance)?, a.from, a.follow, out)
+}
+
+/// The Paper log of the guest behind `uds` from `from`, followed until SIGINT with `follow`.
+pub fn logs_at(uds: &Path, from: u64, follow: bool, out: &mut dyn Write) -> Result<()> {
     let timeout = Duration::from_secs(10);
-    let (mut c, _) = Control::connect(&uds(ctx, &a.instance)?, timeout)?;
-    if !a.follow {
-        c.drain_logs(a.from, timeout, |l| line(out, &l.text))?;
+    let (mut c, _) = Control::connect(uds, timeout)?;
+    if !follow {
+        c.drain_logs(from, timeout, |l| line(out, &l.text))?;
         return Ok(());
     }
     boot::install_stop_signals();
     let mut failed = None;
     c.follow(
-        a.from,
+        from,
         || (!boot::stop_requested()).then_some(Duration::from_millis(250)),
         |l, _| match writeln!(out, "{}", l.text).and_then(|()| out.flush()) {
             Ok(()) => true,
@@ -369,3 +403,17 @@ fn hold(
 
 #[cfg(test)]
 mod tests;
+
+/// `debug hold`: the instance holder `propel spawn` starts (Linux, root).
+#[cfg(target_os = "linux")]
+fn hold_instance(a: &DebugHoldArgs) -> Result<()> {
+    propel_core::instance::linux::run_holder(&a.dir, a.lock_fd)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn hold_instance(_: &DebugHoldArgs) -> Result<()> {
+    Err(PropelError::EnvUnsupported {
+        message: "`propel debug hold` restores a Firecracker microVM, which needs Linux with KVM".into(),
+        remedy: None,
+    })
+}

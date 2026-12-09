@@ -42,6 +42,9 @@ use std::time::{Duration, Instant};
 pub const READY_TIMEOUT: Duration = Duration::from_secs(300);
 /// Free space left in a baked image's filesystem after `resize2fs -M`.
 pub const IMAGE_SLACK_MIB: u64 = 64;
+/// The manifest `stats` key holding the Paper log offset at the snapshot point: a restored
+/// instance's `logs --from` starts there.
+pub const SNAPSHOT_LOG_OFFSET: &str = "snapshot_log_offset";
 /// Idle window of a warmup line without `expect` (the same as `propel exec`'s default).
 pub const WARMUP_IDLE: Duration = Duration::from_millis(propel_proto::api::DEFAULT_EXEC_IDLE_MS);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -309,39 +312,13 @@ impl Builder<'_> {
         let r = &out.resolved;
         self.record_recipe(r, &out.lock)?;
         timings.insert("resolve".to_owned(), ms_since(t));
-        let fp = fingerprint(r, self.host);
-        let fp_hash = fp.hash()?;
         let eff = Effective {
             name,
             max_age_s: opts.max_age_s.unwrap_or(r.snapshot.max_age_s),
             store: opts.store,
         };
-
-        // Cached prepare: an identical, eligible, restorable snapshot with this name and life.
-        let cached = if opts.force {
-            None
-        } else {
-            self.cached(&fp_hash, &eff)?
-        };
-        let (manifest, disk, cached, bake_cached) = if let Some(mut m) = cached {
-            progress(BuildPhase::Commit, format!("cached: {}", m.id));
-            let disk = if eff.store == propel_proto::api::Store::Disk && !snapshots::disk_ready(&m) {
-                // It was built `--store memory`; this build asks for durability.
-                let hot = m.artifacts.mem.tiers.hot.as_ref().map(|h| PathBuf::from(&h.path));
-                let hot = hot.ok_or_else(|| PropelError::Internal(format!("{} has no memory tier", m.id)))?;
-                Some(snapshots::write_disk_tier(self.store, &mut m, &hot)?)
-            } else {
-                None
-            };
-            (m, disk, true, true)
-        } else {
-            boot::stop_checkpoint("before the bake")?;
-            let (image, bake_cached) = self.image(r, &mut timings, progress)?;
-            boot::stop_checkpoint("before the snapshot boot")?;
-            // 3–10.
-            let (m, disk) = self.snapshot(r, fp, &image, &eff, &mut timings, progress)?;
-            (m, disk, false, bake_cached)
-        };
+        let (manifest, disk, cached, bake_cached) =
+            self.prepare(r, &eff, opts.force, &mut timings, progress)?;
         Ok(Built {
             manifest,
             cached,
@@ -352,6 +329,88 @@ impl Builder<'_> {
             disk,
             timings_ms: timings,
         })
+    }
+
+    /// `spawn --rebuild-stale`: a fresh snapshot of the recipe `stale` was built from, as
+    /// recorded at `recipes/<recipe_hash>/` — no resolution (the artifacts are in the blob store),
+    /// same name, `max_age` and store. An identical eligible snapshot is reused.
+    pub fn rebuild(&self, stale: &Manifest, progress: &mut dyn FnMut(BuildPhase, String)) -> Result<Built> {
+        let _lock = self.store.lock_shared()?;
+        self.hot_env.mount(&self.hot_kind)?;
+        let hash = &stale.fingerprint.recipe_hash;
+        let dir = self.store.recipe_dir(hash);
+        let read = |f: &str| {
+            let p = dir.join(f);
+            std::fs::read(&p).map_err(|e| PropelError::NotFound {
+                kind: "recipe".into(),
+                id: format!("{} ({e}); rebuild it with `propel build`", p.display()),
+            })
+        };
+        let r: ResolvedRecipe = serde_json::from_slice(&read(store::RECIPE_JSON)?)
+            .map_err(|e| PropelError::Internal(format!("{}: {e}", dir.join(store::RECIPE_JSON).display())))?;
+        if r.recipe_hash() != *hash {
+            return Err(PropelError::Internal(format!(
+                "{} doesn't hash to its directory's name",
+                dir.join(store::RECIPE_JSON).display()
+            )));
+        }
+        let lock: Lock = serde_json::from_slice(&read(store::LOCK_JSON)?)
+            .map_err(|e| PropelError::Internal(format!("{}: {e}", dir.join(store::LOCK_JSON).display())))?;
+        let eff = Effective {
+            name: stale.name.clone(),
+            max_age_s: stale.max_age_s,
+            store: if stale.artifacts.mem.tiers.disk.is_some() {
+                propel_proto::api::Store::Disk
+            } else {
+                propel_proto::api::Store::Memory
+            },
+        };
+        let mut timings = BTreeMap::new();
+        let (manifest, disk, cached, bake_cached) = self.prepare(&r, &eff, false, &mut timings, progress)?;
+        Ok(Built {
+            manifest,
+            cached,
+            bake_cached,
+            lock,
+            lock_changed: false,
+            downloads: 0,
+            disk,
+            timings_ms: timings,
+        })
+    }
+
+    /// A resolved recipe's snapshot: an identical eligible one (unless `force`), else baked (or
+    /// from the bake cache) and taken.
+    fn prepare(
+        &self,
+        r: &ResolvedRecipe,
+        eff: &Effective,
+        force: bool,
+        timings: &mut BTreeMap<String, f64>,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> Result<(Manifest, Option<DiskReport>, bool, bool)> {
+        let fp = fingerprint(r, self.host);
+        let fp_hash = fp.hash()?;
+        // Cached prepare: an identical, eligible, restorable snapshot with this name and life.
+        let cached = if force { None } else { self.cached(&fp_hash, eff)? };
+        if let Some(mut m) = cached {
+            progress(BuildPhase::Commit, format!("cached: {}", m.id));
+            let disk = if eff.store == propel_proto::api::Store::Disk && !snapshots::disk_ready(&m) {
+                // It was built `--store memory`; this build asks for durability.
+                let hot = m.artifacts.mem.tiers.hot.as_ref().map(|h| PathBuf::from(&h.path));
+                let hot = hot.ok_or_else(|| PropelError::Internal(format!("{} has no memory tier", m.id)))?;
+                Some(snapshots::write_disk_tier(self.store, &mut m, &hot)?)
+            } else {
+                None
+            };
+            return Ok((m, disk, true, true));
+        }
+        boot::stop_checkpoint("before the bake")?;
+        let (image, bake_cached) = self.image(r, timings, progress)?;
+        boot::stop_checkpoint("before the snapshot boot")?;
+        // 3–10.
+        let (m, disk) = self.snapshot(r, fp, &image, eff, timings, progress)?;
+        Ok((m, disk, false, bake_cached))
     }
 
     fn record_recipe(&self, r: &ResolvedRecipe, lock: &Lock) -> Result<()> {
@@ -563,7 +622,8 @@ impl Builder<'_> {
         }
         // The Paper log so far, for boot.log (the guard agent's report is in it).
         let mut paper_log = Vec::new();
-        ctl.drain_logs(0, CONTROL_TIMEOUT, |l| {
+        // Its end is where a restored instance's log starts (`logs --from`).
+        let log_end = ctl.drain_logs(0, CONTROL_TIMEOUT, |l| {
             paper_log.push(strip_ansi(&l.text));
             Ok(())
         })?;
@@ -627,6 +687,7 @@ impl Builder<'_> {
             hot_kind: &self.hot_kind,
             hot_path: &hot_dst,
             vm: &h,
+            log_end,
             timings,
         });
         m.seal()?;
@@ -661,6 +722,8 @@ struct Taken<'a> {
     hot_kind: &'a HotKind,
     hot_path: &'a Path,
     vm: &'a crate::vm::VmHandle,
+    /// The Paper log offset at the snapshot point.
+    log_end: u64,
     timings: &'a BTreeMap<String, f64>,
 }
 
@@ -693,6 +756,7 @@ fn new_manifest(t: Taken<'_>) -> Manifest {
         .chain([
             ("paper_done_s".to_owned(), json!(t.vm.paper_done_secs)),
             ("slot".to_owned(), json!(t.vm.slot)),
+            (SNAPSHOT_LOG_OFFSET.to_owned(), json!(t.log_end)),
         ])
         .collect();
     let image = |role, path: &Path, sha256, bytes| ImageRef {

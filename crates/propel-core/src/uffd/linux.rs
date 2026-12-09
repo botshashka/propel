@@ -1,0 +1,817 @@
+//! The handler's Linux half: the handshake socket, the event loop and the ioctls. See the parent
+//! module for the protocol.
+
+use super::{
+    Event, MAX_SAMPLES, MSG_BYTES, Region, UFFDIO_COPY, UFFDIO_UNREGISTER, UFFDIO_WAKE, UFFDIO_ZEROPAGE,
+    block_size, decode, parse_regions, percentiles,
+};
+use crate::pagesource::PageSource;
+use crate::{PropelError, Result};
+use propel_proto::api::UffdStats;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// The handshake message's size limit (a handful of regions is a few hundred bytes).
+const MAX_HANDSHAKE: usize = 64 << 10;
+/// How long a fault deferred by `EAGAIN` waits before it is retried.
+const RETRY: Duration = Duration::from_millis(1);
+
+#[derive(Debug, Default)]
+struct Counters {
+    demand_faults: AtomicU64,
+    bytes_copied: AtomicU64,
+    zero_blocks: AtomicU64,
+    eexist: AtomicU64,
+    eagain: AtomicU64,
+    removes: AtomicU64,
+    other_events: AtomicU64,
+    samples: Mutex<Vec<u32>>,
+}
+
+/// What the serving thread shares with its owner.
+#[derive(Debug, Default)]
+struct Shared {
+    counters: Counters,
+    /// Set once Firecracker's handshake arrived and checked out.
+    connected: AtomicBool,
+    /// Firecracker's pid from `SO_PEERCRED`.
+    peer_pid: AtomicU64,
+    /// Why the handler stopped serving (a fatal error); the VM can't run without it.
+    failed: Mutex<Option<String>>,
+}
+
+/// A running handler for one instance. Dropping it stops and joins its thread and closes the
+/// uffd, the socket and the listener (whose path is removed).
+#[derive(Debug)]
+pub struct UffdServer {
+    shared: Arc<Shared>,
+    stop: OwnedFd,
+    thread: Option<JoinHandle<()>>,
+    path: PathBuf,
+}
+
+fn errno() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    // SAFETY: pipe2 fills two fds we then own.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fresh fds from pipe2.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// `poll` on `fds` (`POLLIN`), restarted on `EINTR`; returns each fd's `revents`.
+fn poll_in(fds: &[RawFd], timeout: Option<Duration>) -> io::Result<Vec<i16>> {
+    let mut p: Vec<libc::pollfd> = fds
+        .iter()
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let ms = timeout.map_or(-1, |t| t.as_millis().min(i32::MAX as u128) as i32);
+    loop {
+        // SAFETY: `p` is a valid pollfd array of its length.
+        let n = unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, ms) };
+        if n >= 0 {
+            return Ok(p.iter().map(|x| x.revents).collect());
+        }
+        if errno() != libc::EINTR {
+            return Err(io::Error::last_os_error());
+        }
+    }
+}
+
+impl UffdServer {
+    /// Binds `path` (replacing a stale socket) and starts serving: the thread waits up to
+    /// `handshake_timeout` for Firecracker's handshake, then serves faults from `source` until
+    /// dropped.
+    pub fn start(
+        path: &Path,
+        source: Arc<dyn PageSource>,
+        handshake_timeout: Duration,
+    ) -> Result<UffdServer> {
+        let _ = std::fs::remove_file(path);
+        let listener = UnixListener::bind(path).map_err(|e| PropelError::io("bind", path, e))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| PropelError::io("configure", path, e))?;
+        let (stop_rx, stop_tx) = pipe().map_err(PropelError::internal)?;
+        let shared = Arc::new(Shared::default());
+        let s = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("uffd".into())
+            .spawn(move || {
+                if let Err(e) = serve(&listener, &stop_rx, source.as_ref(), &s, handshake_timeout) {
+                    *s.failed.lock().unwrap() = Some(e);
+                }
+            })
+            .map_err(|e| PropelError::Internal(format!("uffd thread: {e}")))?;
+        Ok(UffdServer {
+            shared,
+            stop: stop_tx,
+            thread: Some(thread),
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Whether Firecracker's handshake arrived.
+    pub fn connected(&self) -> bool {
+        self.shared.connected.load(Ordering::SeqCst)
+    }
+
+    /// Firecracker's pid as the socket reported it (0 before the handshake).
+    pub fn peer_pid(&self) -> u32 {
+        self.shared.peer_pid.load(Ordering::SeqCst) as u32
+    }
+
+    /// Why the handler stopped serving, if it did.
+    pub fn failed(&self) -> Option<String> {
+        self.shared.failed.lock().unwrap().clone()
+    }
+
+    pub fn stats(&self) -> UffdStats {
+        let c = &self.shared.counters;
+        let (p50, p99) = percentiles(&c.samples.lock().unwrap());
+        let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        UffdStats {
+            demand_faults: get(&c.demand_faults),
+            bytes_copied: get(&c.bytes_copied),
+            zero_blocks: get(&c.zero_blocks),
+            eexist: get(&c.eexist),
+            eagain: get(&c.eagain),
+            removes: get(&c.removes),
+            fault_us_p50: p50,
+            fault_us_p99: p99,
+        }
+    }
+}
+
+impl Drop for UffdServer {
+    fn drop(&mut self) {
+        // SAFETY: a one-byte write to our own pipe; it can't block (O_NONBLOCK).
+        unsafe { libc::write(self.stop.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Accepts Firecracker's connection and reads its handshake: the regions and the uffd.
+fn handshake(
+    listener: &UnixListener,
+    stop: &OwnedFd,
+    source_len: u64,
+    timeout: Duration,
+) -> std::result::Result<Option<(UnixStream, OwnedFd, Vec<Region>)>, String> {
+    let deadline = Instant::now() + timeout;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let stream = loop {
+        let ready = poll_in(&[listener.as_raw_fd(), stop.as_raw_fd()], Some(left()))
+            .map_err(|e| format!("poll: {e}"))?;
+        if ready[1] != 0 {
+            return Ok(None);
+        }
+        match listener.accept() {
+            Ok((s, _)) => break s,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(format!("accept: {e}")),
+        }
+        if left().is_zero() {
+            return Err(format!(
+                "Firecracker never connected to {} within {} ms",
+                super::SOCKET,
+                timeout.as_millis()
+            ));
+        }
+    };
+    let mut body = Vec::new();
+    let mut uffd: Option<OwnedFd> = None;
+    loop {
+        let ready = poll_in(&[stream.as_raw_fd(), stop.as_raw_fd()], Some(left()))
+            .map_err(|e| format!("poll: {e}"))?;
+        if ready[1] != 0 {
+            return Ok(None);
+        }
+        if ready[0] == 0 {
+            return Err("Firecracker's handshake did not arrive in time".into());
+        }
+        let (n, fd) = recv_with_fd(&stream).map_err(|e| format!("recvmsg: {e}"))?;
+        if let Some(fd) = fd {
+            if uffd.is_some() {
+                return Err("Firecracker sent more than one descriptor".into());
+            }
+            uffd = Some(fd);
+        }
+        if n.is_empty() {
+            return Err("Firecracker closed the socket mid-handshake".into());
+        }
+        body.extend_from_slice(&n);
+        if body.len() > MAX_HANDSHAKE {
+            return Err(format!("handshake larger than {MAX_HANDSHAKE} bytes"));
+        }
+        if let Some(regions) = parse_regions(&body, source_len).map_err(|e| e.to_string())? {
+            let uffd = uffd.ok_or("Firecracker's handshake carried no userfaultfd")?;
+            return Ok(Some((stream, uffd, regions)));
+        }
+    }
+}
+
+/// One `recvmsg` with room for one `SCM_RIGHTS` descriptor (received close-on-exec).
+fn recv_with_fd(s: &UnixStream) -> io::Result<(Vec<u8>, Option<OwnedFd>)> {
+    let mut buf = vec![0u8; MAX_HANDSHAKE];
+    // SAFETY: CMSG_SPACE is a pure size computation.
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
+    let mut cmsg = vec![0u64; space.div_ceil(8)];
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    // SAFETY: zeroed msghdr, then pointed at our live buffers.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg.as_mut_ptr().cast();
+    msg.msg_controllen = (cmsg.len() * 8) as _;
+    let n = loop {
+        // SAFETY: recvmsg into the buffers above.
+        let n = unsafe { libc::recvmsg(s.as_raw_fd(), &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if n >= 0 {
+            break n as usize;
+        }
+        if errno() != libc::EINTR {
+            return Err(io::Error::last_os_error());
+        }
+    };
+    let mut fd = None;
+    // SAFETY: walking the control messages the kernel wrote into `cmsg`.
+    unsafe {
+        let mut c = libc::CMSG_FIRSTHDR(&raw const msg);
+        while !c.is_null() {
+            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                let raw: RawFd = std::ptr::read_unaligned(libc::CMSG_DATA(c).cast());
+                fd = Some(OwnedFd::from_raw_fd(raw));
+            }
+            c = libc::CMSG_NXTHDR(&raw const msg, c);
+        }
+    }
+    buf.truncate(n);
+    Ok((buf, fd))
+}
+
+fn peer_pid(s: &UnixStream) -> u32 {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: getsockopt into a ucred of the right size.
+    let rc = unsafe {
+        libc::getsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 { cred.pid as u32 } else { 0 }
+}
+
+/// What one ioctl over a range did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    /// Every byte placed (and the range woken).
+    Done,
+    /// The first `n` bytes placed; then a page that was already present.
+    Partial(u64),
+    /// The first page was already present.
+    Exists,
+    /// The address space is changing: retry after draining the queue.
+    Again,
+    /// Firecracker's memory is gone (the VM exited).
+    Gone,
+}
+
+#[repr(C)]
+struct Copy {
+    dst: u64,
+    src: u64,
+    len: u64,
+    mode: u64,
+    copy: i64,
+}
+
+#[repr(C)]
+struct Zero {
+    start: u64,
+    len: u64,
+    mode: u64,
+    zeropage: i64,
+}
+
+#[repr(C)]
+struct Range {
+    start: u64,
+    len: u64,
+}
+
+/// Interprets an `UFFDIO_COPY`/`UFFDIO_ZEROPAGE` result: `rc`, the errno, and the count field
+/// (bytes done, or a negative errno).
+fn fill_result(rc: i32, err: i32, count: i64, len: u64) -> std::result::Result<Fill, String> {
+    if rc == 0 {
+        return Ok(Fill::Done);
+    }
+    if count > 0 && (count as u64) < len {
+        return Ok(Fill::Partial(count as u64));
+    }
+    match err {
+        libc::EEXIST => Ok(Fill::Exists),
+        libc::EAGAIN => Ok(Fill::Again),
+        libc::ESRCH => Ok(Fill::Gone),
+        e => Err(format!(
+            "userfaultfd ioctl failed: {}",
+            io::Error::from_raw_os_error(e)
+        )),
+    }
+}
+
+struct Uffd<'a> {
+    fd: &'a OwnedFd,
+}
+
+impl Uffd<'_> {
+    fn copy(&self, dst: u64, src: &[u8]) -> std::result::Result<Fill, String> {
+        let mut c = Copy {
+            dst,
+            src: src.as_ptr() as u64,
+            len: src.len() as u64,
+            mode: 0,
+            copy: 0,
+        };
+        // SAFETY: UFFDIO_COPY reads `len` bytes at `src` (a live slice) into the registered
+        // range at `dst` in Firecracker's address space.
+        let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), UFFDIO_COPY as _, &raw mut c) };
+        fill_result(rc, errno(), c.copy, src.len() as u64)
+    }
+
+    fn zero(&self, dst: u64, len: u64) -> std::result::Result<Fill, String> {
+        let mut z = Zero {
+            start: dst,
+            len,
+            mode: 0,
+            zeropage: 0,
+        };
+        // SAFETY: UFFDIO_ZEROPAGE on a registered range.
+        let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), UFFDIO_ZEROPAGE as _, &raw mut z) };
+        fill_result(rc, errno(), z.zeropage, len)
+    }
+
+    fn range_op(&self, op: u64, start: u64, len: u64) -> io::Result<()> {
+        let mut r = Range { start, len };
+        // SAFETY: UFFDIO_WAKE / UFFDIO_UNREGISTER take a uffdio_range.
+        if unsafe { libc::ioctl(self.fd.as_raw_fd(), op as _, &raw mut r) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// Outcome of serving one fault.
+#[derive(Debug, PartialEq, Eq)]
+enum Served {
+    Yes,
+    Again,
+    Gone,
+}
+
+struct Server<'a> {
+    uffd: Uffd<'a>,
+    regions: Vec<Region>,
+    source: &'a dyn PageSource,
+    counters: &'a Counters,
+    buf: Vec<u8>,
+}
+
+impl Server<'_> {
+    fn serve(&mut self, addr: u64) -> std::result::Result<Served, String> {
+        let r = *self
+            .regions
+            .iter()
+            .find(|r| r.contains(addr))
+            .ok_or_else(|| format!("fault at {addr:#x} outside every guest region"))?;
+        let (dst, len, src_off) = r.block_for(addr, block_size(r.page_size));
+        let n = len as usize;
+        let data: &[u8] = match self.source.mapped(src_off, n) {
+            Some(d) => d,
+            None => {
+                self.buf.resize(n, 0);
+                self.source
+                    .read_at(src_off, &mut self.buf[..n])
+                    .map_err(|e| e.to_string())?;
+                &self.buf[..n]
+            }
+        };
+        let zero = crate::chunks::is_zero(data);
+        let (mut at, end, mut existed) = (dst, dst + len, false);
+        while at < end {
+            let off = (at - dst) as usize;
+            let res = if zero {
+                self.uffd.zero(at, end - at)?
+            } else {
+                self.uffd.copy(at, &data[off..])?
+            };
+            match res {
+                Fill::Done => {
+                    self.account(zero, end - at);
+                    at = end;
+                }
+                Fill::Partial(k) => {
+                    self.account(zero, k);
+                    at += k;
+                }
+                Fill::Exists => {
+                    // Present already (another vCPU's block): skip the page.
+                    existed = true;
+                    at += r.page_size;
+                }
+                // Nothing of this attempt was placed (`Partial` covers progress).
+                Fill::Again => return Ok(Served::Again),
+                Fill::Gone => return Ok(Served::Gone),
+            }
+        }
+        if existed {
+            self.counters.eexist.fetch_add(1, Ordering::Relaxed);
+            // The faulting page may be one that was present: make sure its thread runs.
+            let _ = self.uffd.range_op(UFFDIO_WAKE, r.page_of(addr), r.page_size);
+        }
+        Ok(Served::Yes)
+    }
+
+    fn account(&self, zero: bool, bytes: u64) {
+        if zero {
+            self.counters.zero_blocks.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.counters.bytes_copied.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// A `UFFD_EVENT_REMOVE` (only a balloon causes one): the range stops being served, so a
+    /// later fault there gets a fresh zero page from the kernel, as the guest expects.
+    fn remove(&self, start: u64, end: u64) {
+        let _ = self.uffd.range_op(UFFDIO_UNREGISTER, start, end - start);
+        self.counters.removes.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Reads every queued message (the fd is non-blocking). `None` once the uffd is closed.
+fn read_events(fd: &OwnedFd, out: &mut Vec<Event>) -> std::result::Result<bool, String> {
+    let mut buf = [0u8; MSG_BYTES * 64];
+    loop {
+        // SAFETY: read into a local buffer.
+        let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            for m in buf[..n as usize].as_chunks::<MSG_BYTES>().0 {
+                out.push(decode(m));
+            }
+            continue;
+        }
+        if n == 0 {
+            return Ok(false);
+        }
+        match errno() {
+            libc::EAGAIN => return Ok(true),
+            libc::EINTR => {}
+            e => return Err(format!("read userfaultfd: {}", io::Error::from_raw_os_error(e))),
+        }
+    }
+}
+
+/// The thread: handshake, then the event loop until stopped, Firecracker's memory is gone, or a
+/// fatal error.
+fn serve(
+    listener: &UnixListener,
+    stop: &OwnedFd,
+    source: &dyn PageSource,
+    shared: &Shared,
+    handshake_timeout: Duration,
+) -> std::result::Result<(), String> {
+    let Some((stream, uffd_fd, regions)) = handshake(listener, stop, source.len(), handshake_timeout)? else {
+        return Ok(());
+    };
+    shared
+        .peer_pid
+        .store(u64::from(peer_pid(&stream)), Ordering::SeqCst);
+    shared.connected.store(true, Ordering::SeqCst);
+    let page = regions.iter().map(|r| r.page_size).max().unwrap_or(4096);
+    let mut srv = Server {
+        uffd: Uffd { fd: &uffd_fd },
+        regions,
+        source,
+        counters: &shared.counters,
+        buf: Vec::with_capacity(block_size(page) as usize),
+    };
+    let mut pending: Vec<(u64, Instant)> = Vec::new();
+    let mut events = Vec::new();
+    loop {
+        let wait = if pending.is_empty() { None } else { Some(RETRY) };
+        let ready =
+            poll_in(&[uffd_fd.as_raw_fd(), stop.as_raw_fd()], wait).map_err(|e| format!("poll: {e}"))?;
+        if ready[1] != 0 {
+            return Ok(());
+        }
+        if ready[0] & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Ok(());
+        }
+        let t = Instant::now();
+        events.clear();
+        if !read_events(&uffd_fd, &mut events)? {
+            return Ok(());
+        }
+        // Removes first: until they are read, every ioctl answers EAGAIN.
+        for e in &events {
+            match *e {
+                Event::Remove { start, end } => srv.remove(start, end),
+                Event::Pagefault { addr, .. } => {
+                    shared.counters.demand_faults.fetch_add(1, Ordering::Relaxed);
+                    pending.push((addr, t));
+                }
+                Event::Other(_) => {
+                    shared.counters.other_events.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let mut again = Vec::new();
+        for (addr, since) in pending.drain(..) {
+            match srv.serve(addr)? {
+                Served::Yes => {
+                    let mut s = shared.counters.samples.lock().unwrap();
+                    if s.len() < MAX_SAMPLES {
+                        s.push(since.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
+                    }
+                }
+                Served::Again => {
+                    shared.counters.eagain.fetch_add(1, Ordering::Relaxed);
+                    again.push((addr, since));
+                }
+                Served::Gone => return Ok(()),
+            }
+        }
+        pending = again;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pagesource::MappedFile;
+    use crate::uffd::{
+        BLOCK, UFFD_API, UFFD_FEATURE_EVENT_REMOVE, UFFD_USER_MODE_ONLY, UFFDIO_API, UFFDIO_REGISTER,
+        UFFDIO_REGISTER_MODE_MISSING,
+    };
+    use std::io::Write;
+
+    #[test]
+    fn ioctl_results_are_classified() {
+        assert_eq!(fill_result(0, 0, 4096, 4096), Ok(Fill::Done));
+        assert_eq!(
+            fill_result(-1, libc::EAGAIN, 8192, 65536),
+            Ok(Fill::Partial(8192))
+        );
+        assert_eq!(
+            fill_result(-1, libc::EEXIST, -i64::from(libc::EEXIST), 65536),
+            Ok(Fill::Exists)
+        );
+        assert_eq!(
+            fill_result(-1, libc::EAGAIN, -i64::from(libc::EAGAIN), 4096),
+            Ok(Fill::Again)
+        );
+        assert_eq!(fill_result(-1, libc::ESRCH, 0, 4096), Ok(Fill::Gone));
+        assert!(
+            fill_result(-1, libc::EINVAL, -22, 4096)
+                .unwrap_err()
+                .contains("ioctl failed")
+        );
+    }
+
+    /// A stand-in for Firecracker: a userfaultfd over an anonymous mapping (user-mode faults
+    /// only, so no privilege is needed where the sysctl allows it), registered MISSING, sent to
+    /// the handler with the v1.18 handshake.
+    struct FakeVm {
+        base: *mut u8,
+        len: usize,
+        uffd: OwnedFd,
+    }
+
+    impl FakeVm {
+        fn new(len: usize) -> Option<FakeVm> {
+            // SAFETY: plain syscalls on fds and a mapping this test owns.
+            unsafe {
+                let fd = libc::syscall(
+                    libc::SYS_userfaultfd,
+                    libc::O_CLOEXEC | libc::O_NONBLOCK | UFFD_USER_MODE_ONLY,
+                ) as i32;
+                if fd < 0 {
+                    eprintln!(
+                        "skipped: userfaultfd unavailable ({})",
+                        io::Error::last_os_error()
+                    );
+                    return None;
+                }
+                let uffd = OwnedFd::from_raw_fd(fd);
+                let mut api = [UFFD_API, UFFD_FEATURE_EVENT_REMOVE, 0u64];
+                assert_eq!(
+                    libc::ioctl(fd, UFFDIO_API as _, api.as_mut_ptr()),
+                    0,
+                    "UFFDIO_API"
+                );
+                let base = libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                    -1,
+                    0,
+                );
+                assert_ne!(base, libc::MAP_FAILED);
+                let mut reg = [base as u64, len as u64, UFFDIO_REGISTER_MODE_MISSING, 0u64];
+                assert_eq!(
+                    libc::ioctl(fd, UFFDIO_REGISTER as _, reg.as_mut_ptr()),
+                    0,
+                    "UFFDIO_REGISTER"
+                );
+                Some(FakeVm {
+                    base: base.cast(),
+                    len,
+                    uffd,
+                })
+            }
+        }
+
+        /// Firecracker's `send_uffd_handshake`: one sendmsg, JSON + SCM_RIGHTS, socket kept.
+        fn handshake(&self, sock: &Path) -> UnixStream {
+            let s = UnixStream::connect(sock).unwrap();
+            let body = format!(
+                r#"[{{"base_host_virt_addr":{},"size":{},"offset":0,"page_size":4096,"page_size_kib":4096}}]"#,
+                self.base as u64, self.len
+            );
+            let mut iov = libc::iovec {
+                iov_base: body.as_ptr() as *mut _,
+                iov_len: body.len(),
+            };
+            // SAFETY: building a one-fd SCM_RIGHTS message over live buffers.
+            unsafe {
+                let space = libc::CMSG_SPACE(4) as usize;
+                let mut cbuf = vec![0u64; space.div_ceil(8)];
+                let mut msg: libc::msghdr = std::mem::zeroed();
+                msg.msg_iov = &raw mut iov;
+                msg.msg_iovlen = 1;
+                msg.msg_control = cbuf.as_mut_ptr().cast();
+                msg.msg_controllen = space as _;
+                let c = libc::CMSG_FIRSTHDR(&raw const msg);
+                (*c).cmsg_level = libc::SOL_SOCKET;
+                (*c).cmsg_type = libc::SCM_RIGHTS;
+                (*c).cmsg_len = libc::CMSG_LEN(4) as _;
+                std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<i32>(), self.uffd.as_raw_fd());
+                assert!(libc::sendmsg(s.as_raw_fd(), &raw const msg, 0) > 0);
+            }
+            s
+        }
+
+        fn slice(&self) -> &[u8] {
+            // SAFETY: the mapping lives as long as `self`; reads fault through the handler.
+            unsafe { std::slice::from_raw_parts(self.base, self.len) }
+        }
+    }
+
+    impl Drop for FakeVm {
+        fn drop(&mut self) {
+            // SAFETY: unmapping our own mapping.
+            unsafe { libc::munmap(self.base.cast(), self.len) };
+        }
+    }
+
+    fn wait_for(cond: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !cond() {
+            assert!(t.elapsed() < Duration::from_secs(10), "timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The handler serves real faults byte for byte from the source — data blocks by copy, zero
+    /// blocks by zeropage, blocks other threads already populated — and a REMOVE unregisters.
+    #[test]
+    fn serves_real_faults_from_the_hot_file() {
+        let len = 64 * BLOCK as usize; // 4 MiB
+        let Some(vm) = FakeVm::new(len) else { return };
+        let d = tempfile::tempdir().unwrap();
+        let mut img = vec![0u8; len];
+        for (i, b) in img.iter_mut().enumerate() {
+            // Every other 64 KiB block is all zeros.
+            if (i / BLOCK as usize).is_multiple_of(2) {
+                *b = (i % 253) as u8 + 1;
+            }
+        }
+        let mem = d.path().join("hot.mem");
+        std::fs::File::create(&mem).unwrap().write_all(&img).unwrap();
+        let source: Arc<dyn PageSource> = Arc::new(MappedFile::open(&mem).unwrap());
+        let sock = d.path().join("uffd.sock");
+        let srv = UffdServer::start(&sock, source, Duration::from_secs(10)).unwrap();
+        assert!(!srv.connected());
+        let _keep = vm.handshake(&sock);
+        wait_for(|| srv.connected());
+        assert_eq!(srv.peer_pid(), std::process::id());
+        // Four threads fault the same memory concurrently (EEXIST paths), reading it all.
+        let base = vm.base as usize;
+        let sums: Vec<u64> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..4)
+                .map(|k| {
+                    s.spawn(move || {
+                        // SAFETY: the mapping outlives the scope.
+                        let m = unsafe { std::slice::from_raw_parts(base as *const u8, len) };
+                        let mut sum = 0u64;
+                        for i in (k * 512..len).step_by(4096) {
+                            sum += u64::from(m[i]);
+                        }
+                        sum
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(sums.len(), 4);
+        assert!(
+            vm.slice() == &img[..],
+            "guest memory matches the image byte for byte"
+        );
+        let st = srv.stats();
+        assert!(st.demand_faults >= 64, "{st:?}");
+        assert!(st.zero_blocks >= 32, "{st:?}");
+        assert_eq!(st.bytes_copied, 32 * BLOCK, "{st:?}");
+        assert!(
+            st.fault_us_p50.is_some() && st.fault_us_p99 >= st.fault_us_p50,
+            "{st:?}"
+        );
+        assert_eq!(srv.failed(), None);
+        // A REMOVE (what a balloon would cause): the range is unregistered, then reads zero.
+        // SAFETY: madvise on our own mapping.
+        assert_eq!(
+            unsafe { libc::madvise(vm.base.cast(), BLOCK as usize, libc::MADV_DONTNEED) },
+            0
+        );
+        wait_for(|| srv.stats().removes == 1);
+        assert!(vm.slice()[..BLOCK as usize].iter().all(|&b| b == 0));
+        drop(srv);
+        assert!(!sock.exists(), "the socket is removed");
+    }
+
+    #[test]
+    fn a_missing_handshake_fails_and_a_stop_ends_the_wait() {
+        let d = tempfile::tempdir().unwrap();
+        let mem = d.path().join("m");
+        std::fs::write(&mem, vec![1u8; 4096]).unwrap();
+        let src: Arc<dyn PageSource> = Arc::new(MappedFile::open(&mem).unwrap());
+        let srv =
+            UffdServer::start(&d.path().join("a.sock"), src.clone(), Duration::from_millis(50)).unwrap();
+        wait_for(|| srv.failed().is_some());
+        assert!(srv.failed().unwrap().contains("never connected"));
+        // Dropping a server still waiting returns promptly.
+        let t = Instant::now();
+        drop(UffdServer::start(&d.path().join("b.sock"), src.clone(), Duration::from_secs(60)).unwrap());
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // A connection that sends garbage fails the handshake.
+        let p = d.path().join("c.sock");
+        let srv = UffdServer::start(&p, src.clone(), Duration::from_secs(10)).unwrap();
+        let mut s = UnixStream::connect(&p).unwrap();
+        s.write_all(b"{\"not\":\"regions\"}").unwrap();
+        wait_for(|| srv.failed().is_some());
+        assert!(srv.failed().unwrap().contains("handshake"), "{:?}", srv.failed());
+        // Valid regions without a descriptor.
+        let p = d.path().join("d.sock");
+        let srv = UffdServer::start(&p, src, Duration::from_secs(10)).unwrap();
+        let mut s = UnixStream::connect(&p).unwrap();
+        s.write_all(br#"[{"base_host_virt_addr":4096,"size":4096,"offset":0,"page_size":4096}]"#)
+            .unwrap();
+        wait_for(|| srv.failed().is_some());
+        assert!(
+            srv.failed().unwrap().contains("no userfaultfd"),
+            "{:?}",
+            srv.failed()
+        );
+        drop(s);
+    }
+}

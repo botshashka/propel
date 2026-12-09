@@ -107,6 +107,9 @@ pub fn step_on(s: &mut UnixStream, req: &StepRequest, timeout: Duration) -> Resu
 pub struct ClockStep {
     pub steps: u32,
     pub target_ns: i64,
+    /// Guest `CLOCK_REALTIME` after the first step minus the host's target at its reply: what
+    /// decided the second step.
+    pub first_delta_ns: i64,
     /// Guest `CLOCK_REALTIME` after the last step minus the host's wall clock + offset then.
     pub guest_wall_delta_ns: i64,
     pub rng_injected: u32,
@@ -158,6 +161,7 @@ pub fn step_clock(uds: &Path, offset_ns: i64, inject: bool, timeout: Duration) -
     let mut last = first;
     let mut steps = 1;
     let now = target_now();
+    let first_delta_ns = first.rt_after - now;
     if needs_second_step(&first, now) {
         target_ns = now;
         last = step_on(
@@ -173,6 +177,7 @@ pub fn step_clock(uds: &Path, offset_ns: i64, inject: bool, timeout: Duration) -
     Ok(ClockStep {
         steps,
         target_ns,
+        first_delta_ns,
         guest_wall_delta_ns: last.rt_after - target_now(),
         rng_injected: if first.inject_err == 0 {
             first.inject.min(injected)

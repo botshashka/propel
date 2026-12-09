@@ -6,6 +6,7 @@ pub(crate) mod cli;
 pub mod ctx;
 pub(crate) mod debug;
 pub(crate) mod host;
+pub(crate) mod instances;
 pub(crate) mod ping;
 pub(crate) mod snapshots;
 
@@ -150,7 +151,21 @@ fn dispatch(cli: Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn Writ
             host::check_serve_backing(ctx, a)?;
             not_implemented(&cli.cmd)
         }
-        Cmd::Ping(a) => ping::ping(a, o, out),
+        Cmd::Spawn(_) | Cmd::Reset(_) | Cmd::Ls(_) | Cmd::Exec(_) | Cmd::Logs(_) | Cmd::Kill(_)
+            if cli.global.host.is_some() =>
+        {
+            Err(PropelError::NotImplemented {
+                feature: format!("propel --host … {} (the daemon client)", cli.cmd.name()),
+                available_in: Some("M4".into()),
+            })
+        }
+        Cmd::Spawn(a) => instances::spawn(ctx, a, o, out, err),
+        Cmd::Reset(a) => instances::reset(ctx, a, o, out, err),
+        Cmd::Ls(a) => instances::ls(ctx, a, o, out),
+        Cmd::Kill(a) => instances::kill(ctx, a, o, out),
+        Cmd::Exec(a) => instances::exec(ctx, a, o, out, err),
+        Cmd::Logs(a) => instances::logs(ctx, a, out),
+        Cmd::Ping(a) => ping::ping(ctx, a, o, out),
         Cmd::Debug(c) => debug::run(ctx, c, o, out, err),
         Cmd::Vm(_) if !cfg!(target_os = "macos") => Err(PropelError::EnvUnsupported {
             message: "`propel vm` manages the macOS Lima bridge".into(),

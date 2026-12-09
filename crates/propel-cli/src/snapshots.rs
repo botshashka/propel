@@ -270,10 +270,19 @@ pub fn run(ctx: &Ctx, c: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Result<(
                 .into_iter()
                 .try_for_each(|l| line(out, l))
         }
-        // `--force` kills the instances restored from the snapshot; none exist outside a
-        // daemon, so there is nothing for it to do here yet.
-        SnapshotsCmd::Rm { snapshot, force: _ } => {
+        // Refused while live instances restore from it; `--force` kills them first.
+        SnapshotsCmd::Rm { snapshot, force } => {
             let host = host_facts(ctx);
+            if *force {
+                let m = snapshots::find(&store, snapshot, host.as_ref(), jiff::Timestamp::now())?;
+                let root = crate::instances::root(ctx);
+                for l in propel_core::instance::list_here(&root)
+                    .iter()
+                    .filter(|l| l.live && l.snapshot() == Some(m.id.as_str()))
+                {
+                    crate::instances::kill_one(ctx, l)?;
+                }
+            }
             let _lock = store.lock_exclusive()?;
             let (id, freed) = snapshots::rm(&store, snapshot, host.as_ref(), &*hot_env(ctx))?;
             if o.json {

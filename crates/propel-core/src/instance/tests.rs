@@ -1,0 +1,326 @@
+use super::*;
+use propel_proto::api::Timings;
+
+fn record(id: &str, name: Option<&str>, state: InstanceState) -> Record {
+    Record {
+        instance: Instance {
+            id: id.into(),
+            name: name.map(str::to_owned),
+            snapshot: "snp_01JQ7Z0000000000000000000A".into(),
+            state,
+            slot: Some(3),
+            memory_backing: MemoryBacking::Hugetlb2m,
+            ports: vec![],
+            clock: None,
+            timings_ms: Timings::default(),
+            pid: Some(42),
+            created_at: "2026-12-09T00:00:00Z".into(),
+            error: None,
+            log_offset: Some(7),
+            uffd: None,
+        },
+        holder_pid: 41,
+        snapshot_name: Some("lobby".into()),
+        clock_offset_ms: 86_400_000,
+        inject_entropy: true,
+    }
+}
+
+const A: &str = "ins_01JQ7Z0000000000000000000A";
+const B: &str = "ins_01JQ7Z1111111111111111111B";
+const C: &str = "ins_01JQ8Z2222222222222222222C";
+
+#[test]
+fn ids_are_prefixed_ulids() {
+    let id = instance_id();
+    assert!(is_instance_id(&id), "{id}");
+    assert_ne!(instance_id(), id);
+    assert!(!is_instance_id("ins_short"));
+    assert!(!is_instance_id("snp_01JQ7Z0000000000000000000A"));
+    assert!(!is_instance_id("ins_01JQ7Z000000000000000000-A"));
+}
+
+#[test]
+fn the_record_flattens_the_api_object_and_round_trips() {
+    let r = record(A, Some("lobby-1"), InstanceState::Ready);
+    let v = serde_json::to_value(&r).unwrap();
+    assert_eq!(v["id"], A);
+    assert_eq!(v["state"], "ready");
+    assert_eq!(v["memory_backing"], "hugetlb-2m");
+    assert_eq!(v["holder_pid"], 41);
+    assert_eq!(v["log_offset"], 7);
+    let back: Record = serde_json::from_value(v).unwrap();
+    assert_eq!(back, r);
+}
+
+#[test]
+fn the_spawn_spec_round_trips_and_refuses_unknown_fields() {
+    let s = SpawnSpec {
+        id: A.into(),
+        name: None,
+        snapshot: "snp_X".into(),
+        snapshot_name: Some("lobby".into()),
+        firecracker: "/fc".into(),
+        vmstate: "/v".into(),
+        mem: MemSource::Uffd { path: "/h".into() },
+        memory_backing: MemoryBacking::Uffd4k,
+        mem_mib: 2048,
+        ports: vec![25565, 8100],
+        egress: propel_proto::guest::LaunchEgress::Nat,
+        slot: None,
+        clock_offset_ms: 0,
+        inject_entropy: true,
+        wait_ready: true,
+        timeout_ms: 60_000,
+        started_unix_ns: 1,
+        warm_ms: Some(812.5),
+        log_offset: None,
+        run_dir: "/run/propel".into(),
+        cgroup: true,
+    };
+    let v = serde_json::to_value(&s).unwrap();
+    assert_eq!(v["mem"], serde_json::json!({"kind": "uffd", "path": "/h"}));
+    assert_eq!(serde_json::from_value::<SpawnSpec>(v.clone()).unwrap(), s);
+    assert_eq!(s.mem.path(), Path::new("/h"));
+    assert_eq!(MemSource::File { path: "/f".into() }.path(), Path::new("/f"));
+    let mut bad = v;
+    bad["surprise"] = serde_json::json!(1);
+    assert!(serde_json::from_value::<SpawnSpec>(bad).is_err());
+}
+
+fn mkdir(root: &Path, id: &str, r: Option<&Record>) {
+    let d = root.join(id);
+    std::fs::create_dir_all(&d).unwrap();
+    if let Some(r) = r {
+        crate::fsx::write_json(&d.join(RECORD), r, 0o644).unwrap();
+    }
+}
+
+#[test]
+fn listing_reads_records_and_reports_dead_holders_as_crashed() {
+    let root = tempfile::tempdir().unwrap();
+    let ready = record(A, Some("lobby-1"), InstanceState::Ready);
+    mkdir(root.path(), A, Some(&ready));
+    mkdir(root.path(), B, None);
+    mkdir(root.path(), C, Some(&record(C, None, InstanceState::Failed)));
+    mkdir(root.path(), "stray", None);
+    std::fs::write(root.path().join(C).join(RECORD), b"{torn").unwrap();
+    let live = |d: &Path| d.ends_with(A) || d.ends_with(B);
+    let all = list(root.path(), &live);
+    assert_eq!(all.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), [A, B, C]);
+    assert_eq!(all[0].state(), InstanceState::Ready);
+    assert_eq!(all[0].name(), Some("lobby-1"));
+    assert_eq!(all[0].snapshot(), Some("snp_01JQ7Z0000000000000000000A"));
+    assert_eq!(all[1].state(), InstanceState::Starting, "live, no record yet");
+    assert_eq!(all[1].view(), None);
+    assert_eq!(all[2].state(), InstanceState::Crashed, "unreadable and not live");
+
+    let dead = list(root.path(), &|_| false);
+    assert_eq!(
+        dead[0].state(),
+        InstanceState::Crashed,
+        "ready, but the holder is gone"
+    );
+    assert_eq!(dead[0].view().unwrap().state, InstanceState::Crashed);
+    mkdir(root.path(), C, Some(&record(C, None, InstanceState::Failed)));
+    let dead = list(root.path(), &|_| false);
+    assert_eq!(dead[2].state(), InstanceState::Failed, "a recorded failure stays");
+    assert!(list(&root.path().join("missing"), &live).is_empty());
+}
+
+#[test]
+fn find_takes_ids_prefixes_and_names() {
+    let root = tempfile::tempdir().unwrap();
+    mkdir(
+        root.path(),
+        A,
+        Some(&record(A, Some("lobby"), InstanceState::Ready)),
+    );
+    mkdir(
+        root.path(),
+        B,
+        Some(&record(B, Some("lobby"), InstanceState::Ready)),
+    );
+    mkdir(
+        root.path(),
+        C,
+        Some(&record(C, Some("arena"), InstanceState::Ready)),
+    );
+    let all = list(root.path(), &|d: &Path| !d.ends_with(B));
+    assert_eq!(find(&all, A).unwrap().id, A);
+    assert_eq!(find(&all, "ins_01jq8z").unwrap().id, C, "case-insensitive prefix");
+    let e = find(&all, "ins_01JQ7Z").unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::InvalidArgument);
+    assert!(e.to_string().contains("matches 2 instances"), "{e}");
+    assert_eq!(find(&all, "arena").unwrap().id, C);
+    assert_eq!(find(&all, "lobby").unwrap().id, A, "the live one first");
+    let e = find(&all, "ins_01").unwrap_err();
+    assert_eq!(
+        e.code(),
+        propel_proto::ErrorCode::NotFound,
+        "too short to be a prefix"
+    );
+    assert_eq!(
+        find(&all, "nope").unwrap_err().code(),
+        propel_proto::ErrorCode::NotFound
+    );
+    let all = list(root.path(), &|_| true);
+    assert_eq!(
+        find(&all, "lobby").unwrap().id,
+        B,
+        "the newest when both are live"
+    );
+}
+
+#[test]
+fn reservations_are_the_worst_case_of_each_backing() {
+    assert_eq!(
+        Reservation::for_backing(MemoryBacking::Hugetlb2m, 2048),
+        Reservation::Hugepages {
+            pages: 1024,
+            fc_pid: None
+        }
+    );
+    assert_eq!(
+        Reservation::for_backing(MemoryBacking::Hugetlb2m, 2049),
+        Reservation::Hugepages {
+            pages: 1025,
+            fc_pid: None
+        }
+    );
+    for b in [MemoryBacking::Uffd4k, MemoryBacking::File4k] {
+        assert_eq!(
+            Reservation::for_backing(b, 2048),
+            Reservation::Ram {
+                bytes: 2 << 30,
+                fc_pid: None
+            }
+        );
+    }
+    let r = Reservation::for_backing(MemoryBacking::Hugetlb2m, 4).with_pid(9);
+    assert_eq!(
+        r,
+        Reservation::Hugepages {
+            pages: 2,
+            fc_pid: Some(9)
+        }
+    );
+    let r = Reservation::for_backing(MemoryBacking::Uffd4k, 1).with_pid(9);
+    assert_eq!(
+        serde_json::to_value(r).unwrap(),
+        serde_json::json!({"resource": "ram", "bytes": 1 << 20, "fc_pid": 9})
+    );
+}
+
+/// Firecracker's guest memory on a hugetlbfs hot file after a restore, in the kernel's
+/// `show_numa_map` format (`fs/proc/task_mmu.c`): `huge` vmas count in huge pages, `anon=` are
+/// the copy-on-write ones. A 1 GiB hugetlb vma doesn't count against the 2 MiB pool.
+const NUMA_MAPS: &str = "\
+55d0b6a00000 default file=/usr/local/bin/firecracker mapped=180 N0=180 kernelpagesize_kB=4
+7f2a40000000 default file=/run/propel/hugetlbfs/snp_01JQ.mem huge dirty=37 mapped=412 anon=37 N0=412 kernelpagesize_kB=2048
+7f2b40000000 default file=/run/propel/hugetlbfs/snp_01JQ.mem huge mapped=3 N0=3 kernelpagesize_kB=2048
+7f2c00000000 default anon=812 dirty=812 N0=812 kernelpagesize_kB=4
+7f2d00000000 default huge anon=5 dirty=5 N0=5 kernelpagesize_kB=1048576
+";
+
+#[test]
+fn hugetlb_consumption_is_the_anon_2m_pages() {
+    assert_eq!(hugetlb_anon_pages(NUMA_MAPS), 37);
+    assert_eq!(hugetlb_anon_pages(""), 0);
+}
+
+#[test]
+fn ram_consumption_and_availability_parse() {
+    let rollup = "55d0b6a00000-7ffd5b1fe000 ---p 00000000 00:00 0 [rollup]\nRss: 2101248 kB\nAnonymous:   1048576 kB\nLazyFree: 0 kB\n";
+    assert_eq!(anon_bytes(rollup), 1 << 30);
+    assert_eq!(anon_bytes("Rss: 1 kB\n"), 0);
+    assert_eq!(anon_bytes("Anonymous: x kB\n"), 0);
+    let meminfo = "MemTotal:       16303448 kB\nMemFree:          912344 kB\nMemAvailable:    8388608 kB\n";
+    assert_eq!(mem_available(meminfo), Some(8 << 30));
+    assert_eq!(mem_available("MemTotal: 1 kB\n"), None);
+}
+
+#[test]
+fn outstanding_is_the_unconsumed_promise_per_resource() {
+    let live = [
+        Reservation::Hugepages {
+            pages: 1024,
+            fc_pid: Some(1),
+        },
+        Reservation::Hugepages {
+            pages: 1024,
+            fc_pid: Some(2),
+        },
+        Reservation::Ram {
+            bytes: 2 << 30,
+            fc_pid: Some(3),
+        },
+        Reservation::Ram {
+            bytes: 1 << 30,
+            fc_pid: None,
+        },
+    ];
+    let used = |r: &Reservation| match r {
+        Reservation::Hugepages { fc_pid: Some(1), .. } => 100,
+        Reservation::Hugepages { fc_pid: Some(2), .. } => 5000,
+        Reservation::Ram { fc_pid: Some(3), .. } => 1 << 30,
+        _ => 0,
+    };
+    assert_eq!(outstanding(&live, &used), (924, (1 << 30) + (1 << 30)));
+    assert_eq!(outstanding(&[], &used), (0, 0));
+}
+
+#[test]
+fn ram_admission_needs_the_promise_the_others_and_headroom() {
+    let gib = 1u64 << 30;
+    let headroom = RAM_HEADROOM_MIB << 20;
+    ram_admits(4 * gib + headroom, 2 * gib, 2 * gib).unwrap();
+    let e = ram_admits(4 * gib + headroom - 1, 2 * gib, 2 * gib).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
+    assert!(e.to_string().contains("RAM for a 4 KiB guest"), "{e}");
+}
+
+#[test]
+fn a_holder_report_is_one_line_either_way() {
+    let ok = HolderReport::Ok(Box::new(record(A, None, InstanceState::Ready).instance));
+    let line = serde_json::to_string(&ok).unwrap();
+    assert!(line.starts_with("{\"ok\":{"), "{line}");
+    let back: HolderReport = serde_json::from_str(&line).unwrap();
+    assert_eq!(back.into_result().unwrap().id, A);
+    let e = PropelError::SnapshotStale {
+        id: "snp_X".into(),
+        reasons: vec![],
+    };
+    let err = HolderReport::Error(e.to_object());
+    let back: HolderReport = serde_json::from_str(&serde_json::to_string(&err).unwrap()).unwrap();
+    let e2 = back.into_result().unwrap_err();
+    assert_eq!(e2.code(), e.code());
+    assert_eq!(e2.to_string(), e.to_object().message);
+}
+
+#[test]
+fn a_held_lock_is_live_and_a_released_one_is_not() {
+    let d = tempfile::tempdir().unwrap();
+    assert!(!lock_held(d.path()), "no lock file");
+    let l = crate::fsx::lock_file(&d.path().join(HOLDER_LOCK), false)
+        .unwrap()
+        .unwrap();
+    assert!(lock_held(d.path()));
+    assert!(lock_held(d.path()), "a probe doesn't disturb it");
+    drop(l);
+    assert!(!lock_held(d.path()));
+}
+
+#[test]
+fn dependents_are_the_live_instances_of_a_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let snp = "snp_01JQ7Z0000000000000000000A";
+    mkdir(root.path(), A, Some(&record(A, None, InstanceState::Ready)));
+    mkdir(root.path(), B, Some(&record(B, None, InstanceState::Ready)));
+    let _l = crate::fsx::lock_file(&root.path().join(A).join(HOLDER_LOCK), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(dependents(root.path(), snp), [A], "B's holder is gone");
+    assert!(dependents(root.path(), "snp_other").is_empty());
+    assert_eq!(list_here(root.path()).len(), 2);
+}

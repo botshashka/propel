@@ -95,6 +95,11 @@ pub enum PropelError {
 
     #[error("download of {url} failed: {message}")]
     DownloadFailed { url: String, message: String },
+
+    /// An error another Propel process reported over the wire (an instance holder; the daemon
+    /// in M4), kept verbatim: its code, message, retryability and details.
+    #[error("{}", .0.message)]
+    Reported(ErrorObject),
 }
 
 fn mismatch_list(reasons: &[IneligibleReason]) -> String {
@@ -129,6 +134,7 @@ impl PropelError {
             PropelError::StepFailed { .. } => ErrorCode::StepFailed,
             PropelError::InfraKvmEntryFailed { .. } => ErrorCode::InfraKvmEntryFailed,
             PropelError::DownloadFailed { .. } => ErrorCode::DownloadFailed,
+            PropelError::Reported(o) => o.code,
         }
     }
 
@@ -141,13 +147,23 @@ impl PropelError {
     }
 
     pub fn retryable(&self) -> bool {
-        self.code().retryable()
+        match self {
+            PropelError::Reported(o) => o.retryable,
+            e => e.code().retryable(),
+        }
     }
 
     /// `Retry-After` seconds for 503 responses.
     pub fn retry_after_s(&self) -> Option<u32> {
         match self {
             PropelError::CapacityExhausted { retry_after_s, .. } => Some(*retry_after_s),
+            PropelError::Reported(o) if o.code.sends_retry_after() => Some(
+                o.details
+                    .as_ref()
+                    .and_then(|d| d.get("retry_after_s"))
+                    .and_then(Value::as_u64)
+                    .map_or(DEFAULT_RETRY_AFTER_S, |s| s.min(u64::from(u32::MAX)) as u32),
+            ),
             e if e.code().sends_retry_after() => Some(DEFAULT_RETRY_AFTER_S),
             _ => None,
         }
@@ -198,10 +214,14 @@ impl PropelError {
             | PropelError::RestoreFailed { log_tail, .. }
             | PropelError::GuestCrashed { log_tail, .. } => tail(log_tail),
             PropelError::DownloadFailed { url, .. } => Some(json!({ "url": url })),
+            PropelError::Reported(o) => o.details.clone(),
         }
     }
 
     pub fn to_object(&self) -> ErrorObject {
+        if let PropelError::Reported(o) = self {
+            return o.clone();
+        }
         let o = ErrorObject::new(self.code(), self.to_string());
         match self.details() {
             Some(d) => o.with_details(d),
@@ -492,5 +512,30 @@ mod tests {
                 .details
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_reported_error_round_trips_verbatim() {
+        let original = PropelError::CapacityExhausted {
+            resource: "2 MiB hugepages".into(),
+            need: 1024,
+            available: 3,
+            retry_after_s: 7,
+        };
+        let r = PropelError::Reported(original.to_object());
+        assert_eq!(r.code(), ErrorCode::CapacityExhausted);
+        assert_eq!(r.exit_code(), 7);
+        assert_eq!(r.to_string(), original.to_string());
+        assert_eq!(r.to_body(), original.to_body());
+        assert_eq!(r.retry_after_s(), Some(7));
+        assert!(r.retryable());
+        let stale = PropelError::Reported(ErrorObject::new(ErrorCode::SnapshotStale, "stale"));
+        assert_eq!(
+            (stale.exit_code(), stale.retry_after_s(), stale.details()),
+            (6, None, None)
+        );
+        // A 503 code without details falls back to the default Retry-After.
+        let kvm = PropelError::Reported(ErrorObject::new(ErrorCode::InfraKvmEntryFailed, "x"));
+        assert_eq!(kvm.retry_after_s(), Some(DEFAULT_RETRY_AFTER_S));
     }
 }

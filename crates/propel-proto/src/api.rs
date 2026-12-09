@@ -384,13 +384,20 @@ pub struct InstancePort {
     pub direct: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClockInfo {
     pub offset_ms: i64,
     pub target_ns: i64,
     pub guest_wall_delta_ms: i64,
     pub steps: u32,
     pub rng_injected: u32,
+    /// How far the guest's wall clock was off after the first step (what decided the second).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_delta_ms: Option<f64>,
+    /// The guest's first post-restore `getrandom` sample (`ur0`), before any injection: equal
+    /// across clones when nothing reseeded the guest's CRNG.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ur0: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -407,6 +414,34 @@ pub struct Timings {
     pub slp: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_to_ready: Option<f64>,
+    /// `PUT /snapshot/load` sent → the first good SLP: the warm-restore acceptance metric.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_to_slp: Option<f64>,
+    /// Slot, forwarder, hugepage admission and cgroup before the fork.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admit: Option<f64>,
+}
+
+/// The native UFFD handler's counters for one instance (spec §6.3).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct UffdStats {
+    /// Page-fault events served.
+    pub demand_faults: u64,
+    /// `UFFDIO_COPY` bytes.
+    pub bytes_copied: u64,
+    /// Blocks served by `UFFDIO_ZEROPAGE` (all-zero in the snapshot).
+    pub zero_blocks: u64,
+    /// Faults whose block was already (partly) present.
+    pub eexist: u64,
+    /// Faults deferred because the kernel answered `EAGAIN`.
+    pub eagain: u64,
+    /// `UFFD_EVENT_REMOVE` events (none without a balloon device).
+    pub removes: u64,
+    /// Event read → served, in microseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_us_p50: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_us_p99: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -427,6 +462,13 @@ pub struct Instance {
     /// Present on `failed` / `crashed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorObject>,
+    /// The Paper log offset at the snapshot point: every line from here was logged after the
+    /// restore (`logs --from`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_offset: Option<u64>,
+    /// Present with the `uffd-4k` backing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uffd: Option<UffdStats>,
 }
 
 /// `POST /v1/instances/{id}/exec`: a console line (`line`, optional `expect`) or, with
@@ -559,6 +601,26 @@ mod tests {
             "error": {"code": "infra_kvm_entry_failed", "message": "KVM_EXIT_FAIL_ENTRY", "retryable": true}
         }));
         assert_eq!(i.error.unwrap().code, ErrorCode::InfraKvmEntryFailed);
+    }
+
+    #[test]
+    fn a_uffd_instance_carries_its_handler_stats_and_log_offset() {
+        let i: Instance = rt(json!({
+            "id": "ins_u", "name": null, "snapshot": "snp_y", "state": "ready", "slot": 0,
+            "memory_backing": "uffd-4k", "ports": [], "pid": 7, "created_at": "2026-12-09T14:05:44Z",
+            "clock": {"offset_ms": 86400000, "target_ns": 1, "guest_wall_delta_ms": 0, "steps": 2,
+                      "rng_injected": 0, "first_delta_ms": 412.5, "ur0": "00ff"},
+            "timings_ms": {"load": 3.0, "load_to_slp": 120.5, "admit": 4.25},
+            "log_offset": 51234,
+            "uffd": {"demand_faults": 9, "bytes_copied": 589824, "zero_blocks": 2, "eexist": 1,
+                     "eagain": 0, "removes": 0, "fault_us_p50": 21.0, "fault_us_p99": 80.5}
+        }));
+        assert_eq!(i.uffd.as_ref().unwrap().demand_faults, 9);
+        assert_eq!(i.timings_ms.load_to_slp, Some(120.5));
+        assert_eq!(i.clock.unwrap().first_delta_ms, Some(412.5));
+        // Every new field is optional: an older daemon's instance still parses.
+        let _: UffdStats = rt(json!({"demand_faults": 0, "bytes_copied": 0, "zero_blocks": 0,
+                                     "eexist": 0, "eagain": 0, "removes": 0}));
     }
 
     #[test]

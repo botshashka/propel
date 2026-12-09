@@ -102,15 +102,16 @@ impl Pool {
         self.set_grown(self.grown() + granted.saturating_sub(total))
     }
 
-    /// Hands back every page Propel grew that nothing uses now (after a hot file is removed);
-    /// best effort.
-    pub fn release(&self) {
+    /// Hands back every page Propel grew that nothing uses now (after a hot file is removed or
+    /// an instance is gone), keeping `keep` usable: what live instances were promised and haven't
+    /// consumed yet ([`crate::instance::outstanding`]). Best effort.
+    pub fn release(&self, keep: u64) {
         let grown = self.grown();
         if grown == 0 {
             return;
         }
         if let (Ok(total), Ok(free)) = (self.total(), self.usable()) {
-            let back = grown.min(free).min(total);
+            let back = grown.min(free.saturating_sub(keep)).min(total);
             if back > 0 && self.set_total(total - back).is_ok() {
                 // The kernel may keep pages it can't free yet (surplus): count what went.
                 let went = self.total().map_or(0, |now| total.saturating_sub(now));
@@ -172,7 +173,7 @@ mod tests {
         assert_eq!(p.total().unwrap(), 2048);
         assert_eq!(p.grown(), 0);
         // A release hands back nothing it didn't grow: the administrator's pool stays.
-        p.release();
+        p.release(0);
         assert_eq!(p.total().unwrap(), 2048);
     }
 
@@ -206,12 +207,15 @@ mod tests {
         assert_eq!((p.total().unwrap(), p.grown()), (150, 50));
         // 30 of the grown pages are now in use (a hot file): only 20 go back.
         set(&p, "resv_hugepages", 130);
-        p.release();
+        p.release(0);
         assert_eq!((p.total().unwrap(), p.grown()), (130, 30));
+        // Live instances' unconsumed promises stay usable: of 30 free grown pages, 10 go.
         set(&p, "resv_hugepages", 100);
-        p.release();
+        p.release(20);
+        assert_eq!((p.total().unwrap(), p.grown()), (120, 20));
+        p.release(0);
         assert_eq!((p.total().unwrap(), p.grown()), (100, 0), "back to the baseline");
-        p.release();
+        p.release(0);
         assert_eq!(p.total().unwrap(), 100);
     }
 
@@ -225,7 +229,7 @@ mod tests {
         assert!(p.usable().is_err());
         assert!(p.ensure_usable(1, 0).is_err());
         assert_eq!(p.grown(), 0);
-        p.release();
+        p.release(0);
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("nr_hugepages"), "x").unwrap();
         let p = Pool {

@@ -1,5 +1,5 @@
-//! `propel ping <TARGET>`: a real Server List Ping (handshake → status → ping/pong). An address
-//! target is pinged directly; an instance target needs the daemon.
+//! `propel ping <TARGET>`: a real Server List Ping (handshake → status → ping/pong) to an
+//! address, or to an instance's forwarded game port.
 
 use crate::Out;
 use crate::cli::PingArgs;
@@ -43,14 +43,11 @@ pub fn render(r: &SlpResult) -> String {
     )
 }
 
-pub fn ping(a: &PingArgs, o: Out, out: &mut dyn Write) -> Result<()> {
-    let Some(addrs) = address(&a.target) else {
-        return Err(PropelError::NotImplemented {
-            feature: "propel ping <INSTANCE>".into(),
-            available_in: Some("M4".into()),
-        });
+pub fn ping(ctx: &crate::Ctx, a: &PingArgs, o: Out, out: &mut dyn Write) -> Result<()> {
+    let addrs = match address(&a.target) {
+        Some(addrs) => addrs?,
+        None => crate::instances::ping_target(ctx, &a.target)?,
     };
-    let addrs = addrs?;
     let timeout = Duration::from_millis(a.timeout.as_millis().max(1));
     let r = slp::ping_any(&addrs, timeout).map_err(|e| slp_error(&a.target, timeout, e))?;
     if o.json {
