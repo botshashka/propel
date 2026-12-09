@@ -44,9 +44,7 @@ pub struct ApiError {
 }
 
 /// Path segments are interpolated into URLs: Paper versions are `[A-Za-z0-9._-]`.
-pub fn valid_version(v: &str) -> bool {
-    !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-}
+pub use crate::recipe::valid_paper_version as valid_version;
 
 pub fn build_url(base: &str, version: &str, build: u32) -> String {
     format!("{base}/projects/paper/versions/{version}/builds/{build}")

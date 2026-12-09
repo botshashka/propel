@@ -192,8 +192,11 @@ impl FcApi {
         self.checked("PUT", path, Some(body)).map(drop)
     }
 
-    pub fn patch(&self, path: &str, body: &Value) -> Result<(), FcError> {
-        self.checked("PATCH", path, Some(body)).map(drop)
+    /// `PATCH /vm {"state": "Paused"}`: the only state change this client can make. There is
+    /// no call that moves a VM back to running.
+    pub fn pause(&self) -> Result<(), FcError> {
+        self.checked("PATCH", "/vm", Some(&serde_json::json!({ "state": "Paused" })))
+            .map(drop)
     }
 
     pub fn get(&self, path: &str) -> Result<Value, FcError> {

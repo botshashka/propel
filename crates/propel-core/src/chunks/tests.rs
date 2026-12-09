@@ -273,3 +273,30 @@ fn io_errors_propagate() {
 fn the_compression_name_records_the_level_used() {
     assert_eq!(COMPRESSION, format!("zstd-{ZSTD_LEVEL}"));
 }
+
+#[test]
+fn verify_frames_checks_every_chunk_without_decompressing() {
+    let (ix, mut body) = pack(&image(100), P);
+    let mut r = ChunkReader::new(ix.clone(), Cursor::new(body.clone())).unwrap();
+    assert_eq!(r.verify_frames().unwrap(), 3);
+    let target = &ix.pages[2];
+    body[target.off as usize] ^= 0xFF;
+    let mut r = ChunkReader::new(ix.clone(), Cursor::new(body)).unwrap();
+    let e = r.verify_frames().unwrap_err();
+    assert!(matches!(e, ChunkError::Corrupt { idx: 4, .. }), "{e}");
+}
+
+#[test]
+fn zero_detection_and_fill() {
+    assert!(is_zero(&[]));
+    assert!(is_zero(&[0u8; 37]));
+    for i in [0, 8, 36] {
+        let mut v = [0u8; 37];
+        v[i] = 1;
+        assert!(!is_zero(&v), "{i}");
+        // An unaligned start sees it too (unless it was cut off).
+        assert_eq!(is_zero(&v[1..]), i == 0, "{i}");
+    }
+    let mut buf = [0u8; 10];
+    assert_eq!(fill(&mut Cursor::new(b"abc"), &mut buf).unwrap(), 3);
+}

@@ -127,6 +127,11 @@ pub fn report(e: &PropelError, o: Out, err: &mut dyn Write) {
     }
 }
 
+/// One line of text output.
+pub(crate) fn line(out: &mut dyn Write, s: impl AsRef<str>) -> Result<()> {
+    writeln!(out, "{}", s.as_ref()).map_err(PropelError::internal)
+}
+
 pub(crate) fn emit_json<T: Serialize>(out: &mut dyn Write, v: &T) -> Result<()> {
     let s = serde_json::to_string(v).map_err(PropelError::internal)?;
     writeln!(out, "{s}").map_err(PropelError::internal)

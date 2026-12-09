@@ -238,7 +238,7 @@ fn verified_writes_check_size_and_mode() {
         0o600
     );
     for (body, size, msg) in [
-        (&b"abcd"[..], Some(3), "expected 3 bytes, got more 4"),
+        (&b"abcd"[..], Some(3), "expected 3 bytes, got more;"),
         (&b"ab"[..], Some(3), "expected 3 bytes, got only 2"),
         (&b"abd"[..], None, "sha256 mismatch"),
     ] {

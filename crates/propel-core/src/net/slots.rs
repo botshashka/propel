@@ -24,6 +24,9 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
+/// The `kind` of a slot's `in_use` error: a boot tries the next slot on it.
+pub const SLOT_KIND: &str = "slot";
+
 pub const PORT_BASE: u16 = 25600;
 /// Ports pre-bound per slot: `i = 0` is the game port, `1..20` the recipe's extra ports.
 pub use crate::recipe::PORTS_PER_SLOT;
@@ -171,7 +174,7 @@ impl Slot {
                 pid => format!("pid {pid}"),
             };
             return Err(PropelError::InUse {
-                kind: "slot".into(),
+                kind: SLOT_KIND.into(),
                 id: self.n.to_string(),
                 dependents: vec![holder],
             });

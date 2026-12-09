@@ -14,10 +14,18 @@ struct Run {
     err: String,
 }
 
+/// Runs the real context as a non-root user, so the root checks behave the same under `sudo`.
 fn propel(args: &[&str]) -> Run {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = crate::run(
+    let ctx = || {
+        Ok(crate::ctx::Ctx {
+            is_root: false,
+            ..crate::ctx::Ctx::from_env()?
+        })
+    };
+    let code = crate::run_with(
         std::iter::once("propel").chain(args.iter().copied()),
+        ctx,
         &mut out,
         &mut err,
     );
@@ -265,10 +273,10 @@ fn a_missing_instance_is_not_found() {
     ] {
         assert_eq!(code_of(&propel(&args)), ErrorCode::NotFound, "{args:?}");
     }
-    if std::env::var_os("PROPEL_INSTANCES_DIR").is_none() {
+    if std::env::var_os("PROPEL_INSTANCES_DIR").is_none() && std::env::var_os("PROPEL_RUN_DIR").is_none() {
         assert_eq!(
             crate::ctx::Ctx::from_env().unwrap().instances_dir,
-            std::path::Path::new(propel_core::boot::INSTANCES_DIR)
+            std::path::Path::new("/run/propel/instances")
         );
     }
     assert_eq!(

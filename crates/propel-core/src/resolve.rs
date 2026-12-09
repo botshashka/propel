@@ -23,7 +23,7 @@ use crate::digest::{Digest, Sha256Hex};
 use crate::lock::{LOCK_VERSION, Lock, LockedFile, LockedPlugin, LockedServer, LockedWorld};
 use crate::recipe::{Build, Plugin, Recipe, ServerType, expand_path_plugin, normalize_dest};
 use crate::resolved::ResolvedRecipe;
-use crate::store::{Check, IngestError, Store};
+use crate::store::{Check, Store};
 use crate::{PropelError, Result};
 use std::io::Read;
 use std::path::Path;
@@ -89,8 +89,7 @@ pub struct Outcome {
 pub fn url_file_name(url: &str) -> Option<String> {
     let path = url.split(['?', '#']).next()?;
     let name = path.rsplit('/').next()?;
-    let ok = name.ends_with(".jar")
-        && !name.starts_with('.')
+    let ok = crate::recipe::is_plugin_jar_name(name)
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c));
@@ -101,12 +100,19 @@ fn plugin_dest(file: &str) -> String {
     format!("plugins/{file}")
 }
 
-fn read_body(mut r: Box<dyn Read + Send>, url: &str) -> Result<Vec<u8>> {
+/// Reads an API response of at most [`MAX_API_BODY`] bytes: a longer one is an error, never a
+/// silently truncated document.
+fn read_body(r: impl Read) -> std::result::Result<Vec<u8>, VerifyError> {
     let mut v = Vec::new();
-    (&mut r)
-        .take(MAX_API_BODY)
+    r.take(MAX_API_BODY + 1)
         .read_to_end(&mut v)
-        .map_err(|e| download_failed(url, format!("reading the response: {e}")))?;
+        .map_err(VerifyError::Read)?;
+    if v.len() as u64 > MAX_API_BODY {
+        return Err(VerifyError::Mismatch(format!(
+            "the response is larger than {} MiB",
+            MAX_API_BODY >> 20
+        )));
+    }
     Ok(v)
 }
 
@@ -272,7 +278,7 @@ impl Resolver<'_> {
         // Files and the world: always hashed from the local tree.
         let mut files = Vec::new();
         for (i, f) in r.files.iter().enumerate() {
-            let src = req.dir.join(&f.src);
+            let src = crate::recipe::confine(req.dir, &f.src, &format!("files[{i}].src"), req.origin)?;
             if !src.is_file() {
                 return Err(invalid(format!(
                     "files[{i}].src: {} is not a file",
@@ -289,20 +295,17 @@ impl Resolver<'_> {
         let world = match &r.world {
             None => None,
             Some(w) => {
-                let tmp = crate::fsx::temp_sibling(&self.store.blobs_dir().join("world.tar"));
-                let guard = crate::store::RemoveOnDrop(Some(tmp.clone()));
-                std::fs::create_dir_all(self.store.blobs_dir())
-                    .map_err(|e| PropelError::io("create", &self.store.blobs_dir(), e))?;
-                let out = std::fs::File::create(&tmp).map_err(|e| PropelError::io("write", &tmp, e))?;
-                world::pack(&req.dir.join(&w.path), std::io::BufWriter::new(out)).map_err(|e| match e {
-                    PropelError::RecipeInvalid { problems, .. } => PropelError::RecipeInvalid {
-                        path: req.origin.map(str::to_owned),
-                        problems,
-                    },
-                    other => other,
-                })?;
-                let (sha256, _) = self.store.put_blob_file(&tmp)?;
-                drop(guard);
+                let root = crate::recipe::confine(req.dir, &w.path, "world.path", req.origin)?;
+                let sha256 =
+                    self.store
+                        .put_blob_with(|out| world::pack(&root, out))
+                        .map_err(|e| match e {
+                            PropelError::RecipeInvalid { problems, .. } => PropelError::RecipeInvalid {
+                                path: req.origin.map(str::to_owned),
+                                problems,
+                            },
+                            other => other,
+                        })?;
                 Some(LockedWorld {
                     path: w.path.clone(),
                     sha256,
@@ -318,6 +321,7 @@ impl Resolver<'_> {
             files,
             world,
         };
+        lock.canonicalize();
         let resolution = lock.resolution(r, req.origin)?;
         let resolved = ResolvedRecipe::new(r, &resolution).map_err(|e| match e {
             PropelError::RecipeInvalid { problems, .. } => PropelError::RecipeInvalid {
@@ -327,7 +331,8 @@ impl Resolver<'_> {
             other => other,
         })?;
         lock.recipe_hash = resolved.recipe_hash();
-        let lock_changed = req.lock != Some(&lock);
+        // Compared in canonical order: reordering the recipe's plugins changes nothing.
+        let lock_changed = req.lock.map(Lock::canonical).as_ref() != Some(&lock);
         if req.locked && lock_changed {
             return Err(stale(lock_diff(req.lock.expect("checked"), &lock)));
         }
@@ -342,14 +347,15 @@ impl Resolver<'_> {
     /// GETs an API URL: the body of a 2xx, the status and body of a non-retryable status, or
     /// the `download_failed` once retries ran out.
     fn api_get(&self, url: &str) -> Result<ApiReply> {
-        match self.http.get(url, &[("Accept", "application/json")]) {
-            Ok(r) => Ok(ApiReply::Ok(read_body(r.body, url)?)),
+        // The body is read inside the retry loop: a response that breaks off is retried.
+        match self
+            .http
+            .download_with(url, &[("Accept", "application/json")], read_body)
+        {
+            Ok(body) => Ok(ApiReply::Ok(body)),
             Err(Fail::Status(r)) => {
                 let status = r.status;
-                Ok(ApiReply::Status(
-                    status,
-                    read_body(r.body, url).unwrap_or_default(),
-                ))
+                Ok(ApiReply::Status(status, read_body(r.body).unwrap_or_default()))
             }
             Err(Fail::Exhausted(m)) => Err(download_failed(url, m)),
             Err(Fail::Fatal(e)) => Err(e),
@@ -486,13 +492,9 @@ impl Resolver<'_> {
 
     fn download_blob(&self, url: &str, check: &Check, progress: &mut dyn FnMut(String)) -> Result<Sha256Hex> {
         progress(format!("  downloading {url}"));
-        let r = self.http.download_with(url, &[], |body| {
-            self.store.ingest(body, check).map_err(|e| match e {
-                IngestError::Read(e) => VerifyError::Read(e),
-                IngestError::Mismatch(m) => VerifyError::Mismatch(m),
-                IngestError::Local(e) => VerifyError::Local(e),
-            })
-        });
+        let r = self
+            .http
+            .download_with(url, &[], |body| self.store.ingest(body, check));
         match r {
             Ok((sha, _)) => Ok(sha),
             Err(Fail::Status(r)) => Err(download_failed(url, format!("HTTP {}", r.status))),

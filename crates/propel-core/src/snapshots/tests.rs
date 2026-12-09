@@ -1,7 +1,7 @@
 use super::hot::{HotEnv, PAGE, PlainDirs};
 use super::*;
 use crate::digest::Digest;
-use crate::manifest::{Arch, FileDigest, ImageRef};
+use crate::manifest::{Arch, FileDigest, ImageRef, ImageRole};
 use propel_proto::ErrorCode;
 use std::cell::RefCell;
 
@@ -59,15 +59,11 @@ impl Fx {
             img(ImageRole::Rootfs, &self.rootfs),
             img(ImageRole::Server, &image),
         ];
-        // The recipe record, referencing one blob.
+        // The recipe record, whose one artifact (the Paper jar) is a blob.
         let rdir = self.store.recipe_dir(&m.fingerprint.recipe_hash);
         std::fs::create_dir_all(&rdir).unwrap();
         let blob = Sha256Hex([recipe; 32]);
-        std::fs::write(
-            rdir.join("recipe.json"),
-            serde_json::to_vec(&serde_json::json!({"server": {"sha256": blob}})).unwrap(),
-        )
-        .unwrap();
+        std::fs::write(rdir.join(store::RECIPE_JSON), recipe_record(blob)).unwrap();
         std::fs::create_dir_all(self.store.blobs_dir()).unwrap();
         std::fs::write(self.store.blob(&blob), b"blob").unwrap();
 
@@ -84,7 +80,13 @@ impl Fx {
         let shm = self.store.shm_staging(&op);
         std::fs::create_dir_all(&shm).unwrap();
         std::fs::write(shm.join("mem"), &mem).unwrap();
-        let installed = hot::install(&HotKind::Tmpfs, &shm.join("mem"), &self.store.shm_hot(&m.id)).unwrap();
+        let installed = hot::install(
+            &PlainDirs,
+            &HotKind::Tmpfs,
+            &shm.join("mem"),
+            &self.store.shm_hot(&m.id),
+        )
+        .unwrap();
         std::fs::remove_dir(&shm).unwrap();
         m.artifacts.mem.bytes = installed.bytes;
         m.artifacts.mem.nonzero_bytes = installed.nonzero_bytes;
@@ -104,6 +106,20 @@ impl Fx {
         write_disk_tier(&self.store, &mut m, &hot).unwrap();
         m
     }
+}
+
+/// A real `recipe.json`: a resolved recipe whose only artifact is a Paper jar of digest `jar`.
+fn recipe_record(jar: Sha256Hex) -> Vec<u8> {
+    let recipe =
+        crate::recipe::Recipe::from_toml("[server]\npaper = \"26.3#273\"\neula = true\n", None).unwrap();
+    let res = crate::resolved::Resolution {
+        server_build: 273,
+        server_sha256: jar,
+        plugins: Vec::new(),
+        files: Vec::new(),
+        world: None,
+    };
+    ResolvedRecipe::new(&recipe, &res).unwrap().canonical_json()
 }
 
 fn img(role: ImageRole, p: &Path) -> ImageRef {
@@ -132,12 +148,12 @@ fn now() -> Timestamp {
     "2026-12-10T00:00:00Z".parse().unwrap()
 }
 
-/// Counts hot-tier preparations and releases.
+/// Counts hot files created (their sizes) and releases (their kinds).
 #[derive(Default)]
 struct Counting {
     mounts: std::cell::Cell<u32>,
-    prepared: RefCell<Vec<u64>>,
-    released: RefCell<Vec<u64>>,
+    created: RefCell<Vec<u64>>,
+    released: RefCell<Vec<HotKind>>,
     refuse: bool,
 }
 
@@ -146,8 +162,11 @@ impl HotEnv for Counting {
         self.mounts.set(self.mounts.get() + 1);
         Ok(())
     }
-    fn prepare(&self, _: &HotKind, bytes: u64) -> Result<()> {
-        assert!(self.mounts.get() > 0, "prepare before mount");
+    fn check(&self, _: &HotKind) -> Result<()> {
+        Ok(())
+    }
+    fn create(&self, kind: &HotKind, path: &Path, bytes: u64) -> Result<hot::HotFile> {
+        assert!(self.mounts.get() > 0, "create before mount");
         if self.refuse {
             return Err(PropelError::CapacityExhausted {
                 resource: "hugepages".into(),
@@ -156,11 +175,11 @@ impl HotEnv for Counting {
                 retry_after_s: 1,
             });
         }
-        self.prepared.borrow_mut().push(bytes);
-        Ok(())
+        self.created.borrow_mut().push(bytes);
+        hot::HotFile::create(kind, path, bytes)
     }
-    fn release(&self, _: &HotKind, bytes: u64) {
-        self.released.borrow_mut().push(bytes);
+    fn release(&self, kind: &HotKind) {
+        self.released.borrow_mut().push(kind.clone());
     }
 }
 
@@ -176,17 +195,27 @@ fn commit_makes_a_snapshot_visible_and_findable() {
     assert!(!fx.store.snapshots_dir().join(store::STAGING).join("x").exists());
 
     assert_eq!(load(&fx.store, &a.id).unwrap(), a);
-    assert_eq!(find(&fx.store, &a.id).unwrap().id, a.id);
-    assert_eq!(find(&fx.store, "lp").unwrap().id, b.id, "a name finds the newest");
+    assert_eq!(find(&fx.store, &a.id, None, now()).unwrap().id, a.id);
+    assert_eq!(
+        find(&fx.store, "lp", None, now()).unwrap().id,
+        b.id,
+        "a name finds the newest"
+    );
     let prefix = &c.id[..24];
-    assert_eq!(find(&fx.store, prefix).unwrap().id, c.id);
-    assert_eq!(find(&fx.store, &prefix.to_lowercase()).unwrap().id, c.id);
+    assert_eq!(find(&fx.store, prefix, None, now()).unwrap().id, c.id);
+    assert_eq!(
+        find(&fx.store, &prefix.to_lowercase(), None, now()).unwrap().id,
+        c.id
+    );
     // `snp_` + 4 chars of a ULID timestamp is shared by all three.
-    let e = find(&fx.store, &a.id[..8]).unwrap_err();
+    let e = find(&fx.store, &a.id[..8], None, now()).unwrap_err();
     assert_eq!(e.code(), ErrorCode::InvalidArgument, "{e}");
     assert!(e.to_string().contains("matches 3 snapshots"), "{e}");
     for missing in ["nope", "snp_ZZZZZZZZ", "snp_01JF7Q3XKZ8T2M4N6P8R0S2V4W", "../etc"] {
-        assert_eq!(find(&fx.store, missing).unwrap_err().code(), ErrorCode::NotFound);
+        assert_eq!(
+            find(&fx.store, missing, None, now()).unwrap_err().code(),
+            ErrorCode::NotFound
+        );
     }
     assert_eq!(load(&fx.store, "../x").unwrap_err().code(), ErrorCode::NotFound);
 }
@@ -209,21 +238,19 @@ fn a_dir_without_a_valid_manifest_is_listed_as_broken_and_never_found() {
 
     let entries = list(&fx.store).unwrap();
     assert_eq!(entries.len(), 3, "the non-id dir is ignored");
-    assert!(matches!(entries[1].manifest, Err(PropelError::NotFound { .. })));
-    assert!(
-        entries[2]
-            .manifest
-            .as_ref()
-            .unwrap_err()
-            .to_string()
-            .contains("fingerprint_hash")
-    );
+    assert!(matches!(
+        entries[1].manifest,
+        Err((Unusable::Missing, PropelError::NotFound { .. }))
+    ));
+    let (kind, err) = entries[2].manifest.as_ref().unwrap_err();
+    assert_eq!(*kind, Unusable::Malformed);
+    assert!(err.to_string().contains("fingerprint_hash"), "{err}");
     let rows = rows(&fx.store, Some(&host_for(&m)), now()).unwrap();
     assert_eq!(rows[1].state, "broken");
     assert_eq!(rows[1].error.as_deref(), Some("no manifest"));
-    assert_eq!(rows[1].eligible, Some(false));
+    assert!(!rows[1].eligible);
     assert!(rows[2].error.as_deref().unwrap().contains("fingerprint_hash"));
-    assert_eq!(find(&fx.store, "lp").unwrap().id, m.id);
+    assert_eq!(find(&fx.store, "lp", None, now()).unwrap().id, m.id);
     assert!(load(&fx.store, &tampered.id).is_err());
 }
 
@@ -237,17 +264,25 @@ fn ls_rows_report_tiers_and_eligibility() {
     assert_eq!(r.state, "ready");
     assert_eq!(r.server, "paper 26.3 #273");
     assert_eq!(r.memory_mib, 2048);
-    assert_eq!((r.hot, r.hot_kind.as_deref()), (HotState::Present, Some("tmpfs")));
-    assert_eq!(r.disk.as_deref(), Some("ready"));
-    assert!(r.disk_bytes.unwrap() > 0);
-    assert_eq!(r.eligible, Some(true));
-    let late: Timestamp = "2027-01-01T00:00:00Z".parse().unwrap();
     assert_eq!(
-        rows(&fx.store, Some(&host_for(&m)), late).unwrap()[0].eligible,
-        Some(false)
+        (r.hot, r.hot_kind.clone()),
+        (HotState::Present, Some(HotKind::Tmpfs))
     );
-    assert_eq!(rows(&fx.store, None, now()).unwrap()[0].eligible, None);
-    serde_json::to_value(r).unwrap();
+    assert_eq!(r.disk, Some(DiskTierState::Ready));
+    assert!(r.disk_bytes.unwrap() > 0);
+    assert!(r.eligible && r.ineligible.is_empty());
+    let late: Timestamp = "2027-01-01T00:00:00Z".parse().unwrap();
+    let expired = &rows(&fx.store, Some(&host_for(&m)), late).unwrap()[0];
+    assert!(!expired.eligible);
+    assert_eq!(expired.ineligible, ["expires_at"]);
+    let unknown = &rows(&fx.store, None, now()).unwrap()[0];
+    assert!(!unknown.eligible);
+    assert_eq!(unknown.ineligible, ["host"]);
+    let v = serde_json::to_value(r).unwrap();
+    assert_eq!(
+        (v["hot_kind"].clone(), v["disk"].clone()),
+        (serde_json::json!("tmpfs"), serde_json::json!("ready"))
+    );
 }
 
 #[test]
@@ -275,14 +310,14 @@ fn the_disk_tier_skips_zero_pages_and_recommits_the_manifest() {
     );
     assert!(disk_ready(&on_disk));
     // No temp file is left behind.
-    assert!(children(&dir).iter().all(|p| !is_temp(&file_name(p))));
+    assert!(children(&dir).iter().all(|p| !is_temp(p)));
 
     // A memory file of the wrong size is refused and leaves no temp chunks.
     let short = fx.store.home.join("short");
     std::fs::write(&short, [1u8; 10]).unwrap();
     let e = write_disk_tier(&fx.store, &mut m, &short).unwrap_err();
     assert!(e.to_string().contains("the snapshot's memory is"), "{e}");
-    assert!(children(&dir).iter().all(|p| !is_temp(&file_name(p))));
+    assert!(children(&dir).iter().all(|p| !is_temp(p)));
     let e = write_disk_tier(&fx.store, &mut m, &fx.store.home.join("none")).unwrap_err();
     assert!(e.to_string().contains("none"), "{e}");
 }
@@ -298,53 +333,66 @@ fn warm_rehydrates_an_evicted_hot_tier_byte_for_byte() {
     assert!(!is_lost(&m), "the disk tier can restore it");
 
     let env = Counting::default();
-    let r = warm(&fx.store, &mut m, &HotKind::Tmpfs, &env, true).unwrap();
+    let r = warm(&fx.store, &mut m, &HotKind::Tmpfs, &env).unwrap();
     assert!(r.rehydrated);
     assert_eq!(r.verified_chunks, 3);
     assert!(r.timings_ms["warm"] >= 0.0 && r.timings_ms.contains_key("verify"));
     assert_eq!(r.hot.kind, HotKind::Tmpfs);
     assert_eq!(std::fs::read(&hot).unwrap(), want);
-    assert_eq!(*env.prepared.borrow(), [want.len() as u64]);
+    assert_eq!(*env.created.borrow(), [want.len() as u64]);
     assert_eq!(hot_state(&m), HotState::Present);
     assert_eq!(load(&fx.store, &m.id).unwrap(), m);
-    assert!(
-        children(hot.parent().unwrap())
-            .iter()
-            .all(|p| !is_temp(&file_name(p)))
-    );
+    assert!(children(hot.parent().unwrap()).iter().all(|p| !is_temp(p)));
 
     // Warm again: already hot, so it only verifies.
-    let r = warm(&fx.store, &mut m, &HotKind::Tmpfs, &env, false).unwrap();
+    let r = warm(&fx.store, &mut m, &HotKind::Tmpfs, &env).unwrap();
     assert!(!r.rehydrated);
     assert_eq!(r.verified_chunks, 3);
     assert!(r.timings_ms.contains_key("verify_chunks") && !r.timings_ms.contains_key("warm"));
-    assert_eq!(env.prepared.borrow().len(), 1);
+    assert_eq!(env.created.borrow().len(), 1);
 }
 
 #[test]
 fn warm_moves_a_recorded_hot_tier_of_another_kind() {
     let fx = Fx::new();
     let mut m = fx.with_disk(None, 1, 5);
-    let old = fx.store.shm_hot(&m.id);
-    // Recorded as tmpfs but the file is the wrong size: rehydrate where the caller asks.
-    std::fs::write(&old, b"short").unwrap();
-    let mut other = m.artifacts.mem.tiers.hot.clone().unwrap();
-    other.kind = HotKind::from("ramfs");
-    other.path = fx.store.run.join("elsewhere.mem").to_string_lossy().into_owned();
-    std::fs::write(&other.path, b"x").unwrap();
-    m.artifacts.mem.tiers.hot = Some(other.clone());
+    let tmpfs = fx.store.shm_hot(&m.id);
+    // Recorded on hugetlbfs, where the file is gone; a stale tmpfs file of the wrong size.
+    std::fs::write(&tmpfs, b"short").unwrap();
+    let record = |m: &mut Manifest, p: &Path| {
+        let mut rec = m.artifacts.mem.tiers.hot.clone().unwrap();
+        rec.kind = HotKind::Hugetlbfs;
+        rec.path = p.to_string_lossy().into_owned();
+        m.artifacts.mem.tiers.hot = Some(rec);
+    };
+    let huge = fx.store.hugetlb_hot(&m.id);
+    record(&mut m, &huge);
     let env = Counting::default();
-    let r = warm(&fx.store, &mut m, &HotKind::Tmpfs, &env, false).unwrap();
+    let r = warm(&fx.store, &mut m, &HotKind::Tmpfs, &env).unwrap();
     assert!(r.rehydrated);
-    assert!(
-        !Path::new(&other.path).exists(),
-        "the stale record's file is removed"
-    );
-    assert_eq!(*env.released.borrow(), [1]);
     assert_eq!(
         m.artifacts.mem.tiers.hot.as_ref().unwrap().path,
-        old.to_string_lossy()
+        tmpfs.to_string_lossy()
     );
+    assert_eq!(std::fs::metadata(&tmpfs).unwrap().len(), m.artifacts.mem.bytes);
+
+    // A recorded file outside the hot-tier dirs is never touched, whatever the manifest says.
+    let outside = fx.store.run.join("elsewhere.mem");
+    std::fs::write(&outside, b"x").unwrap();
+    record(&mut m, &outside);
+    std::fs::remove_file(&tmpfs).unwrap();
+    assert!(warm(&fx.store, &mut m, &HotKind::Tmpfs, &env).unwrap().rehydrated);
+    assert!(outside.exists(), "not a hot-tier path");
+    assert!(env.released.borrow().is_empty());
+
+    // A stale file in the other tier's dir is removed and its pages handed back.
+    std::fs::create_dir_all(fx.store.hugetlbfs()).unwrap();
+    std::fs::write(&huge, b"old").unwrap();
+    record(&mut m, &huge);
+    std::fs::remove_file(&tmpfs).unwrap();
+    assert!(warm(&fx.store, &mut m, &HotKind::Tmpfs, &env).unwrap().rehydrated);
+    assert!(!huge.exists());
+    assert_eq!(*env.released.borrow(), [HotKind::Hugetlbfs]);
 }
 
 /// Spec IT-11: a corrupted chunk fails with `restore_failed` naming the chunk and its offset,
@@ -365,7 +413,7 @@ fn warm_names_the_corrupt_chunk() {
     std::fs::write(&chunks, &bytes).unwrap();
 
     let env = Counting::default();
-    let e = warm(&fx.store, &mut m, &HotKind::Tmpfs, &env, false).unwrap_err();
+    let e = warm(&fx.store, &mut m, &HotKind::Tmpfs, &env).unwrap_err();
     assert_eq!(e.code(), ErrorCode::RestoreFailed);
     let msg = e.to_string();
     assert!(
@@ -377,11 +425,7 @@ fn warm_names_the_corrupt_chunk() {
     );
     assert!(!hot.exists());
     assert!(children(hot.parent().unwrap()).is_empty(), "no partial hot file");
-    assert_eq!(
-        *env.released.borrow(),
-        [m.artifacts.mem.bytes],
-        "pages handed back"
-    );
+    assert_eq!(*env.released.borrow(), [HotKind::Tmpfs], "pages handed back");
     assert_eq!(load(&fx.store, &m.id).unwrap(), m, "manifest untouched");
 }
 
@@ -392,8 +436,9 @@ fn warm_refuses_what_it_cannot_trust() {
     let mut lost = fx.snapshot(None, 1, 1);
     std::fs::remove_file(fx.store.shm_hot(&lost.id)).unwrap();
     assert!(is_lost(&lost));
-    let e = warm(&fx.store, &mut lost, &HotKind::Tmpfs, &PlainDirs, false).unwrap_err();
+    let e = warm(&fx.store, &mut lost, &HotKind::Tmpfs, &PlainDirs).unwrap_err();
     assert!(e.to_string().contains("memory-only"), "{e}");
+    assert!(e.to_string().contains("propel build --force"), "{e}");
 
     // A tampered index.
     let mut m = fx.with_disk(None, 2, 1);
@@ -401,22 +446,22 @@ fn warm_refuses_what_it_cannot_trust() {
     let ix = fx.store.snapshot_dir(&m.id).join(store::MEM_INDEX);
     crate::fsx::chmod(&ix, 0o644).unwrap();
     std::fs::write(&ix, b"{}").unwrap();
-    let e = warm(&fx.store, &mut m, &HotKind::Tmpfs, &PlainDirs, false).unwrap_err();
+    let e = warm(&fx.store, &mut m, &HotKind::Tmpfs, &PlainDirs).unwrap_err();
     assert!(e.to_string().contains("the manifest says"), "{e}");
     // …or a missing one.
     std::fs::remove_file(&ix).unwrap();
-    let e = warm(&fx.store, &mut m, &HotKind::Tmpfs, &PlainDirs, false).unwrap_err();
+    let e = warm(&fx.store, &mut m, &HotKind::Tmpfs, &PlainDirs).unwrap_err();
     assert_eq!(e.code(), ErrorCode::RestoreFailed);
     // An index that matches the manifest but describes another size.
     let mut m2 = fx.with_disk(None, 3, 1);
     std::fs::remove_file(fx.store.shm_hot(&m2.id)).unwrap();
     m2.artifacts.mem.bytes += 1;
-    let e = warm(&fx.store, &mut m2, &HotKind::Tmpfs, &PlainDirs, false).unwrap_err();
+    let e = warm(&fx.store, &mut m2, &HotKind::Tmpfs, &PlainDirs).unwrap_err();
     assert!(e.to_string().contains("describes"), "{e}");
     m2.artifacts.mem.bytes -= 1;
     // Missing chunks file.
     std::fs::remove_file(fx.store.snapshot_dir(&m2.id).join(store::MEM_CHUNKS)).unwrap();
-    let e = warm(&fx.store, &mut m2, &HotKind::Tmpfs, &PlainDirs, false).unwrap_err();
+    let e = warm(&fx.store, &mut m2, &HotKind::Tmpfs, &PlainDirs).unwrap_err();
     assert!(e.to_string().contains(store::MEM_CHUNKS), "{e}");
 
     // A capacity refusal surfaces as-is.
@@ -426,31 +471,36 @@ fn warm_refuses_what_it_cannot_trust() {
         refuse: true,
         ..Default::default()
     };
-    let e = warm(&fx.store, &mut m3, &HotKind::Tmpfs, &env, false).unwrap_err();
+    let e = warm(&fx.store, &mut m3, &HotKind::Tmpfs, &env).unwrap_err();
     assert_eq!(e.code(), ErrorCode::CapacityExhausted);
 
     // A corrupted image fails the full verification, even when hot.
     let mut m4 = fx.with_disk(None, 5, 1);
     let server = m4.artifacts.images[1].path.clone();
     std::fs::write(&server, [0u8; 64]).unwrap();
-    let e = warm(&fx.store, &mut m4, &HotKind::Tmpfs, &PlainDirs, true).unwrap_err();
+    let e = warm(&fx.store, &mut m4, &HotKind::Tmpfs, &PlainDirs).unwrap_err();
     assert!(e.to_string().contains("server image"), "{e}");
 }
 
 #[test]
-fn verify_files_lists_every_problem() {
+fn the_verifier_lists_every_problem_and_hashes_each_file_once() {
     let fx = Fx::new();
     let m = fx.snapshot(None, 1, 1);
-    assert!(verify_files(&fx.store, &m).is_empty());
+    let mut v = Verifier::default();
+    assert!(v.files(&fx.store, &m).is_empty());
     let mut bad = m.clone();
     bad.artifacts.vmstate.bytes = 99;
     bad.artifacts.images[0].sha256 = Sha256Hex([0; 32]);
     bad.artifacts.images[1].path = "/nonexistent/server.ext4".into();
-    let p = verify_files(&fx.store, &bad);
+    let p = v.files(&fx.store, &bad);
     assert_eq!(p.len(), 3, "{p:?}");
-    assert!(p[0].contains("is not 99 bytes"));
+    assert!(p[0].starts_with("vmstate") && p[0].contains("not 99"), "{}", p[0]);
     assert!(p[1].contains("rootfs image") && p[1].contains("the manifest says"));
     assert!(p[2].contains("/nonexistent/server.ext4"));
+    // Cached by (path, digest, size): an already-checked file isn't read again.
+    std::fs::write(&m.artifacts.images[0].path, b"rootfs-BYTES").unwrap();
+    assert!(v.files(&fx.store, &m).is_empty());
+    assert_eq!(Verifier::default().files(&fx.store, &m).len(), 1);
 }
 
 #[test]
@@ -460,13 +510,16 @@ fn rm_removes_the_manifest_hot_file_and_dir() {
     let keep = fx.snapshot(Some("other"), 2, 1);
     let hot = fx.store.shm_hot(&m.id);
     let env = Counting::default();
-    let (id, freed) = rm(&fx.store, "lp", &env).unwrap();
+    let (id, freed) = rm(&fx.store, "lp", None, &env).unwrap();
     assert_eq!(id, m.id);
     assert!(freed > m.artifacts.mem.bytes);
     assert!(!hot.exists() && !fx.store.snapshot_dir(&m.id).exists());
-    assert_eq!(*env.released.borrow(), [m.artifacts.mem.bytes]);
-    assert_eq!(rm(&fx.store, "lp", &env).unwrap_err().code(), ErrorCode::NotFound);
-    assert_eq!(find(&fx.store, "other").unwrap().id, keep.id);
+    assert_eq!(*env.released.borrow(), [HotKind::Tmpfs]);
+    assert_eq!(
+        rm(&fx.store, "lp", None, &env).unwrap_err().code(),
+        ErrorCode::NotFound
+    );
+    assert_eq!(find(&fx.store, "other", None, now()).unwrap().id, keep.id);
     // A torn dir (no manifest) is removable by `remove`.
     let torn = store::snapshot_id();
     std::fs::create_dir_all(fx.store.snapshot_dir(&torn)).unwrap();
@@ -575,7 +628,7 @@ fn prune_always_collects_leftovers_broken_lost_and_unreferenced() {
     ] {
         assert!(!gone.exists(), "{} survived", gone.display());
     }
-    assert_eq!(find(s, "live").unwrap(), live);
+    assert_eq!(find(s, "live", None, now()).unwrap(), live);
     assert!(s.shm_hot(&live.id).exists());
     assert!(s.image(&Digest([1; 32])).exists() && s.image_meta(&Digest([1; 32])).exists());
     assert!(s.blob(&Sha256Hex([1; 32])).exists());
@@ -584,8 +637,8 @@ fn prune_always_collects_leftovers_broken_lost_and_unreferenced() {
     assert!(s.blobs_dir().join("not-a-digest").exists());
     // The invalid snapshot's and the orphan's hot files handed their pages back.
     let mut released = env.released.borrow().clone();
-    released.sort();
-    assert_eq!(released, [3, invalid.artifacts.mem.bytes]);
+    released.sort_by_key(|k| k.to_string());
+    assert_eq!(released, [HotKind::Hugetlbfs, HotKind::Tmpfs]);
 
     // A second prune finds nothing.
     let again = prune(s, &PruneRequest::default(), None, now(), &env).unwrap();
@@ -724,15 +777,137 @@ fn prune_keeps_every_blob_when_a_live_recipe_record_is_unreadable() {
     let fx = Fx::new();
     let s = &fx.store;
     let m = fx.snapshot(None, 1, 1);
-    std::fs::write(
-        s.recipe_dir(&m.fingerprint.recipe_hash).join("lock.json"),
-        b"not json",
-    )
-    .unwrap();
+    let rdir = s.recipe_dir(&m.fingerprint.recipe_hash);
+    std::fs::write(rdir.join(store::RECIPE_JSON), b"not json").unwrap();
+    std::fs::write(rdir.join(".recipe.json.1-0.tmp"), b"t").unwrap();
     std::fs::write(s.blob(&Sha256Hex([7; 32])), b"x").unwrap();
     let r = prune(s, &PruneRequest::default(), None, now(), &PlainDirs).unwrap();
-    assert!(r.removed.is_empty(), "{:?}", r.removed);
+    let leftover = format!(
+        "recipes/{}/.recipe.json.1-0.tmp",
+        m.fingerprint.recipe_hash.file_stem()
+    );
+    assert_eq!(reasons(&r), [(leftover, PruneReason::Leftover)]);
     assert!(s.blob(&Sha256Hex([7; 32])).exists());
+    assert!(
+        r.warnings[0].contains("no blob was collected"),
+        "{:?}",
+        r.warnings
+    );
+}
+
+/// A manifest this build can't judge (a newer schema) keeps its snapshot and switches off every
+/// collection of what it may reference.
+#[test]
+fn prune_never_collects_around_a_manifest_it_cannot_read() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let m = fx.snapshot(None, 1, 1);
+    let future = fx.snapshot(None, 2, 1);
+    let path = s.snapshot_dir(&future.id).join(store::MANIFEST);
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    v["schema"] = serde_json::json!("propel.snapshot/v9");
+    crate::fsx::write_json(&path, &v, 0o444).unwrap();
+    std::fs::create_dir_all(s.hugetlbfs()).unwrap();
+    std::fs::write(s.hugetlb_hot("snp_ORPHAN"), [1u8; 3]).unwrap();
+    let r = prune(s, &PruneRequest::default(), None, now(), &PlainDirs).unwrap();
+    assert!(r.removed.is_empty(), "{:?}", r.removed);
+    assert_eq!(r.kept, std::slice::from_ref(&m.id));
+    assert!(
+        r.warnings[0].starts_with(&format!("kept {}", future.id)),
+        "{:?}",
+        r.warnings
+    );
+    assert!(s.snapshot_dir(&future.id).exists() && s.image(&Digest([2; 32])).exists());
+    assert!(s.hugetlb_hot("snp_ORPHAN").exists());
+    assert_eq!(rows(s, None, now()).unwrap()[1].state, "broken");
+}
+
+/// A snapshot with values this build doesn't know (`unsupported`) is never removed, whatever the
+/// flags; `--keep-last 0` is refused.
+#[test]
+fn prune_spares_unsupported_snapshots_and_refuses_keep_last_zero() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let mut m = fx.with_disk(Some("a"), 1, 1);
+    m.fingerprint.boot_memory = crate::manifest::BootMemory::from("hugetlb-1g");
+    m.seal().unwrap();
+    write_manifest(s, &m).unwrap();
+    let host = host_for(&m);
+    let late: Timestamp = "2027-01-01T00:00:00Z".parse().unwrap();
+    let req = PruneRequest {
+        expired: true,
+        stale: true,
+        verify: true,
+        ..Default::default()
+    };
+    let r = prune(s, &req, Some(&host), late, &PlainDirs).unwrap();
+    assert!(r.removed.is_empty(), "{:?}", r.removed);
+    assert_eq!(r.kept, [m.id.clone()]);
+    let zero = PruneRequest {
+        keep_last: Some(0),
+        ..Default::default()
+    };
+    let e = prune(s, &zero, None, now(), &PlainDirs).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidArgument);
+    assert!(e.to_string().contains("propel snapshots rm"), "{e}");
+}
+
+#[test]
+fn the_prune_report_serializes_as_the_api_response_plus_details() {
+    let report = PruneReport {
+        dry_run: true,
+        removed: vec![Pruned {
+            what: "snp_1".into(),
+            reason: PruneReason::OrphanHot,
+            bytes: 3,
+            detail: None,
+        }],
+        freed_bytes: 3,
+        kept: vec!["snp_2".into()],
+        warnings: vec!["w".into()],
+    };
+    assert_eq!(
+        serde_json::to_value(&report).unwrap(),
+        serde_json::json!({
+            "removed": ["snp_1"], "freed_bytes": 3, "dry_run": true,
+            "details": [{"what": "snp_1", "reason": "orphan_hot", "bytes": 3}],
+            "kept": ["snp_2"], "warnings": ["w"],
+        })
+    );
+    for r in [
+        PruneReason::Leftover,
+        PruneReason::Broken,
+        PruneReason::Invalid,
+        PruneReason::Lost,
+        PruneReason::Expired,
+        PruneReason::Stale,
+        PruneReason::Corrupt,
+        PruneReason::Superseded,
+        PruneReason::OrphanHot,
+        PruneReason::Unreferenced,
+    ] {
+        assert_eq!(serde_json::to_value(r).unwrap(), serde_json::json!(r.as_str()));
+    }
+}
+
+/// A name resolves to its newest *eligible* snapshot; with none eligible, to the newest ready one.
+#[test]
+fn a_name_prefers_the_newest_eligible_snapshot() {
+    let fx = Fx::new();
+    let old = fx.snapshot(Some("lp"), 1, 1);
+    let new = fx.snapshot(Some("lp"), 1, 2);
+    let host = host_for(&old);
+    assert_eq!(find(&fx.store, "lp", Some(&host), now()).unwrap().id, new.id);
+    std::fs::remove_file(fx.store.shm_hot(&new.id)).unwrap();
+    assert_eq!(
+        find(&fx.store, "lp", Some(&host), now()).unwrap().id,
+        old.id,
+        "the newest lost its memory"
+    );
+    std::fs::remove_file(fx.store.shm_hot(&old.id)).unwrap();
+    assert_eq!(find(&fx.store, "lp", Some(&host), now()).unwrap().id, new.id);
+    let e = find(&fx.store, &new.id[..8], None, now()).unwrap_err();
+    assert!(e.to_string().contains("propel snapshots ls"), "{e}");
 }
 
 #[test]
@@ -744,25 +919,9 @@ fn helpers() {
     std::fs::write(d.join("f"), [0u8; 10]).unwrap();
     std::fs::write(fx.store.home.join("d/g"), [0u8; 5]).unwrap();
     assert_eq!(disk_usage(&fx.store.home.join("d")), 15);
-    remove_path(&fx.store.home.join("d")).unwrap();
-    remove_path(&fx.store.home.join("d")).unwrap();
-    assert!(is_temp(".x.tmp") && !is_temp("x.tmp") && !is_temp(".x"));
-    let mut out = HashSet::new();
-    sha256_values(
-        &serde_json::json!({"sha256": "a", "x": [{"sha256": "b"}, {"sha256": 3}], "y": {"z": {"sha256": "c"}}}),
-        &mut out,
-    );
-    let mut v: Vec<_> = out.into_iter().collect();
-    v.sort();
-    assert_eq!(v, ["a", "b", "c"]);
-    assert_eq!(
-        hot_path(&fx.store, &HotKind::Hugetlbfs, "snp_X"),
-        fx.store.hugetlb_hot("snp_X")
-    );
-    assert_eq!(
-        hot_path(&fx.store, &HotKind::Tmpfs, "snp_X"),
-        fx.store.shm_hot("snp_X")
-    );
+    assert!(is_temp(Path::new("/a/.x.1-0.tmp")) && !is_temp(Path::new("x.tmp")) && !is_temp(Path::new(".x")));
+    assert_eq!(unusable_detail(&not_found("snp_1")), "no manifest");
+    assert!(unusable_detail(&PropelError::Internal("boom".into())).contains("boom"));
     let mut m = crate::manifest::tests::sample();
     m.artifacts.mem.tiers.hot = None;
     m.artifacts.mem.tiers.disk = None;

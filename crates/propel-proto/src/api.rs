@@ -197,6 +197,10 @@ pub enum IneligibleKind {
     Unsupported,
     ImageMissing,
     ImageSizeMismatch,
+    /// Memory-only (no ready disk tier) and its hot file is gone: it can never be restored.
+    MemoryLost,
+    /// This host's fingerprint can't be known (no Linux host with installed runtime assets).
+    HostUnknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -235,6 +239,35 @@ pub enum BuildPhase {
     Snapshot,
     Hot,
     Commit,
+}
+
+impl BuildPhase {
+    pub const ALL: [BuildPhase; 9] = [
+        BuildPhase::Resolve,
+        BuildPhase::Bake,
+        BuildPhase::Boot,
+        BuildPhase::Warmup,
+        BuildPhase::Settle,
+        BuildPhase::Prep,
+        BuildPhase::Snapshot,
+        BuildPhase::Hot,
+        BuildPhase::Commit,
+    ];
+
+    /// The wire name (`"resolve"`, …).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BuildPhase::Resolve => "resolve",
+            BuildPhase::Bake => "bake",
+            BuildPhase::Boot => "boot",
+            BuildPhase::Warmup => "warmup",
+            BuildPhase::Settle => "settle",
+            BuildPhase::Prep => "prep",
+            BuildPhase::Snapshot => "snapshot",
+            BuildPhase::Hot => "hot",
+            BuildPhase::Commit => "commit",
+        }
+    }
 }
 
 /// NDJSON events of a streaming `POST /v1/snapshots`.
@@ -732,5 +765,12 @@ mod tests {
         // Port vocabularies are open: a newer daemon's value is preserved, not rejected.
         let p: InstancePort = rt(json!({"guest": 1, "proto": "sctp", "role": "voice"}));
         assert_eq!((p.proto.is_known(), p.role.unwrap().is_known()), (false, false));
+    }
+
+    #[test]
+    fn build_phase_names_are_the_wire_names() {
+        for p in BuildPhase::ALL {
+            assert_eq!(serde_json::to_value(p).unwrap(), serde_json::json!(p.as_str()));
+        }
     }
 }

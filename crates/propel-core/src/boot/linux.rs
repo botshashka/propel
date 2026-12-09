@@ -157,7 +157,7 @@ pub struct Instance {
 fn ports_in_use(slot: &Slot, e: &std::io::Error) -> PropelError {
     let ports = slot.host_ports();
     PropelError::InUse {
-        kind: "slot".into(),
+        kind: crate::net::slots::SLOT_KIND.into(),
         id: slot.n.to_string(),
         dependents: vec![format!(
             "whatever holds a host port in {}–{} ({e}; pass another --slot)",
@@ -358,7 +358,13 @@ impl Instance {
 
     /// The Firecracker API of this VM.
     pub fn api(&self) -> FcApi {
-        FcApi::new(&self.booted.dir.join(config::API_SOCK), API_TIMEOUT)
+        self.api_with(API_TIMEOUT)
+    }
+
+    /// The Firecracker API with a longer reply timeout (a Full snapshot answers only once the
+    /// whole guest memory is written).
+    pub fn api_with(&self, timeout: Duration) -> FcApi {
+        FcApi::new(&self.booted.dir.join(config::API_SOCK), timeout)
     }
 
     /// SIGKILL Firecracker and reap it, then release everything else; how it ended (`None` if

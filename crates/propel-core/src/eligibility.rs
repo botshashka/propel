@@ -8,7 +8,8 @@
 //! 4. `lifecycle`, `disk_mode`, `boot_memory` and `disk_generation` are values this build restores
 //!    (v0.1: `ephemeral`, `ephemeral-overlay`, `anon-4k`, `null`), and every other enum value
 //!    (image roles, memory tiers, server type, egress, ports) is one this build knows;
-//! 5. every `artifacts.images[*].path` exists with the recorded size.
+//! 5. every `artifacts.images[*].path` exists with the recorded size;
+//! 6. the memory is somewhere: a ready disk tier, or the hot file with the memory's size.
 //!
 //! `recipe_hash`, `memory_mib` and `vcpus` describe the snapshot itself, not the host, and are not
 //! compared here.
@@ -101,9 +102,57 @@ fn reason(
     }
 }
 
+/// Rule 6, which needs no host: `Some` when a memory-only snapshot's hot file is gone (a disk
+/// tier in a state this build doesn't know is rule 4's to report, not this one's).
+pub fn memory_reason(m: &Manifest, probe: &dyn ImageProbe) -> Option<IneligibleReason> {
+    let mem = &m.artifacts.mem;
+    if mem
+        .tiers
+        .disk
+        .as_ref()
+        .is_some_and(|d| d.state == DiskTierState::Ready || !d.state.is_known())
+    {
+        return None;
+    }
+    let hot = mem.tiers.hot.as_ref();
+    if hot.is_some_and(|h| probe.size(Path::new(&h.path)) == Some(mem.bytes)) {
+        return None;
+    }
+    Some(reason(
+        "artifacts.mem.tiers",
+        IneligibleKind::MemoryLost,
+        hot.map(|h| json!(h.path)),
+        None,
+    ))
+}
+
+/// Whether `now` is at or past the snapshot's expiry.
+pub fn is_expired(m: &Manifest, now: Timestamp) -> bool {
+    now >= m.expires_at
+}
+
 /// Evaluates every rule and collects every failure (not just the first).
 pub fn check(m: &Manifest, host: &HostFacts, now: Timestamp, probe: &dyn ImageProbe) -> Eligibility {
+    check_here(m, Some(host), now, probe)
+}
+
+/// [`check`] where the host may be unknown: then never eligible (a `host` reason), with every
+/// rule that needs no host still evaluated.
+pub fn check_here(
+    m: &Manifest,
+    host: Option<&HostFacts>,
+    now: Timestamp,
+    probe: &dyn ImageProbe,
+) -> Eligibility {
     let mut r = Vec::new();
+    if host.is_none() {
+        r.push(reason(
+            "host",
+            IneligibleKind::HostUnknown,
+            None,
+            Some(json!("unknown: no Linux host with installed runtime assets")),
+        ));
+    }
     if m.state != SnapshotState::Ready {
         let kind = if m.state.is_known() {
             IneligibleKind::NotReady
@@ -117,7 +166,7 @@ pub fn check(m: &Manifest, host: &HostFacts, now: Timestamp, probe: &dyn ImagePr
             Some(json!("ready")),
         ));
     }
-    if now >= m.expires_at {
+    if is_expired(m, now) {
         r.push(reason(
             "expires_at",
             IneligibleKind::Expired,
@@ -127,6 +176,36 @@ pub fn check(m: &Manifest, host: &HostFacts, now: Timestamp, probe: &dyn ImagePr
     }
 
     let f = &m.fingerprint;
+    if let Some(host) = host {
+        compare_host(&mut r, f, host);
+    }
+    unsupported_values(&mut r, m);
+    for (i, img) in m.artifacts.images.iter().enumerate() {
+        let field = format!("artifacts.images[{i}].path");
+        match probe.size(Path::new(&img.path)) {
+            None => r.push(reason(
+                field,
+                IneligibleKind::ImageMissing,
+                Some(json!(img.path)),
+                None,
+            )),
+            Some(sz) if sz != img.bytes => {
+                r.push(reason(
+                    field,
+                    IneligibleKind::ImageSizeMismatch,
+                    Some(json!(img.bytes)),
+                    Some(json!(sz)),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    r.extend(memory_reason(m, probe));
+    Eligibility { reasons: r }
+}
+
+/// Rule 3: the host's side of the fingerprint.
+fn compare_host(r: &mut Vec<IneligibleReason>, f: &crate::manifest::Fingerprint, host: &HostFacts) {
     let mut cmp = |field: &str, snap: Value, here: Value| {
         if snap != here {
             r.push(reason(
@@ -157,7 +236,11 @@ pub fn check(m: &Manifest, host: &HostFacts, now: Timestamp, probe: &dyn ImagePr
     );
     cmp("arch", json!(f.arch), json!(host.arch));
     cmp("assets_hash", json!(f.assets_hash), json!(host.assets_hash));
+}
 
+/// Rule 4: values this build restores, and every other enum value one it knows.
+fn unsupported_values(r: &mut Vec<IneligibleReason>, m: &Manifest) {
+    let f = &m.fingerprint;
     let mut unsupported = |field: &str, value: Value, supported: Value| {
         r.push(reason(
             field,
@@ -236,28 +319,6 @@ pub fn check(m: &Manifest, host: &HostFacts, now: Timestamp, probe: &dyn ImagePr
             unknown(format!("guest.ports[{i}].role"), role.as_str(), PortRole::KNOWN);
         }
     }
-
-    for (i, img) in m.artifacts.images.iter().enumerate() {
-        let field = format!("artifacts.images[{i}].path");
-        match probe.size(Path::new(&img.path)) {
-            None => r.push(reason(
-                field,
-                IneligibleKind::ImageMissing,
-                Some(json!(img.path)),
-                None,
-            )),
-            Some(sz) if sz != img.bytes => {
-                r.push(reason(
-                    field,
-                    IneligibleKind::ImageSizeMismatch,
-                    Some(json!(img.bytes)),
-                    Some(json!(sz)),
-                ));
-            }
-            Some(_) => {}
-        }
-    }
-    Eligibility { reasons: r }
 }
 
 #[cfg(test)]

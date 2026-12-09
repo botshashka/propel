@@ -415,6 +415,12 @@ fn path_plugins_accept_a_jar_or_a_directory_of_jars() {
     std::fs::write(base.join("build/libs/nested/c.jar"), b"c").unwrap();
     std::fs::create_dir(base.join("build/libs/dir.jar")).unwrap();
     std::fs::create_dir(base.join("empty")).unwrap();
+    // Links out of the recipe directory: a jar, and a jar inside a linked-to directory.
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(elsewhere.path().join("x.jar"), b"x").unwrap();
+    std::os::unix::fs::symlink(elsewhere.path().join("x.jar"), base.join("link")).unwrap();
+    std::fs::create_dir(base.join("libs-link")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path().join("x.jar"), base.join("libs-link/x.jar")).unwrap();
 
     let one = expand_path_plugin(base, "build/libs/b-plugin.jar", None).unwrap();
     assert_eq!(one, vec![base.join("build/libs/b-plugin.jar")]);
@@ -431,7 +437,11 @@ fn path_plugins_accept_a_jar_or_a_directory_of_jars() {
     for (p, needle) in [
         ("build/libs/readme.txt", "not a .jar file"),
         ("empty", "contains no .jar files"),
-        ("missing", "plugins path \"missing\""),
+        ("missing", "plugins path: \"missing\": No such file"),
+        ("../outside", "inside the recipe directory"),
+        ("/etc", "inside the recipe directory"),
+        ("link", "through a symlink"),
+        ("libs-link", "through a symlink"),
     ] {
         let e = expand_path_plugin(base, p, Some("x/propel.toml")).unwrap_err();
         assert!(e.to_string().starts_with("invalid recipe x/propel.toml: "), "{e}");
@@ -623,4 +633,117 @@ fn bad_shorthand_is_reported_all_at_once() {
         let e = Recipe::from_toml(text, None).unwrap_err();
         assert!(e.to_string().contains(needle), "{needle}: {e}");
     }
+}
+
+#[test]
+fn inputs_stay_inside_the_recipe_dir_and_off_propels_own_paths() {
+    let base = "[server]\npaper = \"26.3\"\neula = true\n";
+    let cases = [
+        (
+            format!("plugins = [\"../x.jar\"]\n{base}"),
+            "plugins[0].path: \"../x.jar\" must be a relative path inside the recipe directory",
+        ),
+        (
+            format!("plugins = [\"/opt/x.jar\"]\n{base}"),
+            "plugins[0].path: \"/opt/x.jar\"",
+        ),
+        (
+            format!("{base}[[files]]\nsrc = \"/etc/shadow\"\ndest = \"x\"\n"),
+            "files[0].src: \"/etc/shadow\"",
+        ),
+        (
+            format!("{base}[[files]]\nsrc = \"a/../../b\"\ndest = \"x\"\n"),
+            "files[0].src",
+        ),
+        (format!("{base}[world]\npath = \"..\"\n"), "world.path: \"..\""),
+        (
+            format!("{base}[[files]]\nsrc = \"a\"\ndest = \"eula.txt\"\n"),
+            "files[0].dest: \"eula.txt\" is written by Propel",
+        ),
+        (
+            format!("{base}[[files]]\nsrc = \"a\"\ndest = \".propel/launch.json\"\n"),
+            "is written by Propel",
+        ),
+        (
+            format!("{base}[[files]]\nsrc = \"a\"\ndest = \"./paper.jar\"\n"),
+            "\"paper.jar\" is written by Propel",
+        ),
+        (
+            format!("{base}[server.properties]\n\"level-name\" = \"plugins\"\n"),
+            "level-name: \"plugins\" is one of the server's own",
+        ),
+        (
+            format!("{base}[server.properties]\n\"level-name\" = \"a/b\"\n"),
+            "must be one directory name",
+        ),
+        (format!("name = \"snp_x\"\n{base}"), "must not start with `snp_`"),
+        (base.replace("26.3", "26.3?x"), "expected a Paper version"),
+        (
+            base.replace("paper = \"26.3\"", "paper = \"26.3#+273\""),
+            "must be a number",
+        ),
+        (
+            format!("plugins = [\"hangar:luckperms@5\"]\n{base}"),
+            "unknown source \"hangar\"",
+        ),
+        (
+            format!("{base}[snapshot]\nmax_age = \"59s\"\n"),
+            "snapshot.max_age: must be ≥ 1m",
+        ),
+    ];
+    for (text, needle) in cases {
+        let e = Recipe::from_toml(&text, None)
+            .and_then(|r| r.validate_for_build(None))
+            .unwrap_err();
+        assert!(e.to_string().contains(needle), "{needle}: {e}");
+    }
+    // The long form gets the same version check as the shorthand.
+    let long = "[server]\ntype = \"paper\"\nversion = \"26/3\"\nbuild = 1\neula = true\n";
+    let e = Recipe::from_toml(long, None)
+        .and_then(|r| r.validate_for_build(None))
+        .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("server.version: \"26/3\" is not a Paper version"),
+        "{e}"
+    );
+    // `C:`-style single letters are paths, not schemes; `.` and plain subpaths are fine.
+    assert!(matches!(
+        parse_plugin_shorthand("C:x.jar"),
+        Ok(Plugin::Path { .. })
+    ));
+    for ok in [".", "plugins", "./a/b.jar"] {
+        assert!(is_confined(ok), "{ok}");
+    }
+    assert!(!is_confined("") && !is_confined("a/../.."));
+    assert!(
+        written_by_propel(".propel") && written_by_propel("eula.txt") && !written_by_propel("eula.txt.bak")
+    );
+    assert!(is_plugin_jar_name("A.JAR") && !is_plugin_jar_name(".x.jar") && !is_plugin_jar_name("x.zip"));
+    validate_snapshot_name("snp").unwrap();
+    assert!(max_age_problem("x", HumanDuration::from_secs(60)).is_none());
+    assert!(
+        max_age_problem("x", HumanDuration::from_secs(1 << 53))
+            .unwrap()
+            .contains("too long")
+    );
+}
+
+#[test]
+fn confine_follows_symlinks() {
+    let d = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join("w")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), d.path().join("out")).unwrap();
+    let ok = confine(d.path(), "w", "world.path", None).unwrap();
+    assert_eq!(ok, d.path().canonicalize().unwrap().join("w"));
+    let e = confine(d.path(), "out", "world.path", Some("p/propel.toml")).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::RecipeInvalid);
+    assert!(
+        e.to_string()
+            .contains("through a symlink, outside the recipe directory"),
+        "{e}"
+    );
+    let e = confine(&d.path().join("nope"), "w", "world.path", None).unwrap_err();
+    assert!(e.to_string().contains("the recipe directory"), "{e}");
 }

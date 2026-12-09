@@ -8,6 +8,7 @@
 
 use super::GuestPayload;
 use crate::digest::{Digest, Sha256Hex};
+use crate::fsx::remove_any;
 use crate::{PropelError, fsx};
 use propel_proto::guest;
 use std::fs;
@@ -172,15 +173,6 @@ pub fn resolve_in_root(root: &Path, rel: &Path) -> crate::Result<PathBuf> {
         }
     }
     Ok(host(&cur))
-}
-
-/// Removes whatever is at `p` (file, link or tree); absent is fine.
-fn remove_any(p: &Path) -> crate::Result<()> {
-    match fs::symlink_metadata(p) {
-        Ok(m) if m.is_dir() => fs::remove_dir_all(p).map_err(|e| PropelError::io("remove", p, e)),
-        Ok(_) => fs::remove_file(p).map_err(|e| PropelError::io("remove", p, e)),
-        Err(_) => Ok(()),
-    }
 }
 
 /// How a tarball maps onto the guest tree.

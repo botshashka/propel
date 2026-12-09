@@ -1,5 +1,5 @@
 //! [`Hypervisor`] over Firecracker (Linux, root, KVM): a cold boot is [`Instance::boot`] in the
-//! first free slot; pause is `PATCH /vm {"state":"Paused"}`; a snapshot is a Full
+//! first free slot; pause is [`crate::fc::api::FcApi::pause`]; a snapshot is a Full
 //! `PUT /snapshot/create` followed by SIGKILL. There is no call that moves a VM back to running.
 
 use crate::boot::linux::{BootSpec, Instance};
@@ -17,6 +17,12 @@ use std::time::{Duration, Instant};
 /// How long a bake's guest gets to stop Paper and power off.
 const BAKE_SHUTDOWN: Duration = Duration::from_secs(120);
 
+/// How long `snapshot/create` may take: it answers once the whole guest memory is written
+/// (~1 s per 2 GiB on tmpfs), so the limit grows with the memory.
+pub fn snapshot_timeout(mem_mib: u32) -> Duration {
+    Duration::from_secs(60).max(Duration::from_secs(5 * u64::from(mem_mib).div_ceil(1024)))
+}
+
 /// The Firecracker hypervisor with the installed runtime assets.
 #[derive(Debug, Clone)]
 pub struct Firecracker {
@@ -29,11 +35,6 @@ pub struct Firecracker {
     pub cgroup: bool,
 }
 
-/// A body for the Firecracker API's pause call.
-pub fn pause_body() -> serde_json::Value {
-    json!({ "state": "Paused" })
-}
-
 /// A Full snapshot into `dst`.
 pub fn snapshot_body(dst: &StagingDir) -> serde_json::Value {
     json!({
@@ -44,13 +45,13 @@ pub fn snapshot_body(dst: &StagingDir) -> serde_json::Value {
 }
 
 impl Firecracker {
-    fn spec(&self, s: &VmSpec, slot: u16) -> BootSpec {
+    fn spec(&self, s: &VmSpec, mode: GuestMode, slot: u16) -> BootSpec {
         BootSpec {
             firecracker: self.firecracker.clone(),
             kernel: self.kernel.clone(),
             rootfs: self.rootfs.clone(),
             server_image: s.server_image.clone(),
-            mode: s.mode,
+            mode,
             vcpus: s.vcpus,
             mem_mib: s.mem_mib,
             net: self.net,
@@ -70,11 +71,11 @@ impl Firecracker {
     }
 
     /// Boots in the first slot nobody holds.
-    fn boot_any(&self, s: &VmSpec) -> Result<Instance> {
+    fn boot_any(&self, s: &VmSpec, mode: GuestMode) -> Result<Instance> {
         for slot in 0..MAX_SLOTS {
-            let spec = self.spec(s, slot);
+            let spec = self.spec(s, mode, slot);
             match Instance::boot(&spec) {
-                Err(PropelError::InUse { kind, .. }) if kind == "slot" => continue,
+                Err(PropelError::InUse { kind, .. }) if kind == crate::net::slots::SLOT_KIND => continue,
                 Err(e) => {
                     // The error carries the logs' tails; the dir has nothing else.
                     let _ = std::fs::remove_dir_all(&spec.dir);
@@ -108,35 +109,32 @@ fn handle(i: &Instance) -> VmHandle {
 }
 
 fn exited(st: Option<std::process::ExitStatus>) -> Exited {
-    st.map_or(
-        Exited {
-            code: None,
-            signal: None,
-        },
-        Exited::from_status,
-    )
+    st.map_or_else(Exited::default, Exited::from_status)
 }
 
 impl Hypervisor for Firecracker {
     fn boot(&self, spec: &VmSpec) -> Result<Box<dyn RunningVm>> {
-        let inst = self.boot_any(spec)?;
+        let inst = self.boot_any(spec, GuestMode::Run)?;
         Ok(Box::new(FcRunning {
             handle: handle(&inst),
             inst,
+            mem_mib: spec.mem_mib,
         }))
     }
 
     fn bake(&self, spec: &VmSpec) -> Result<BakeReport> {
-        debug_assert_eq!(spec.mode, GuestMode::Bake);
-        let inst = self.boot_any(spec)?;
+        let inst = self.boot_any(spec, GuestMode::Bake)?;
         let dir = inst.booted.dir.clone();
         let (boot_ms, done) = (inst.booted.timings_ms.boot_ms, inst.booted.paper_done_secs);
         let code = inst.finish_bake(BAKE_SHUTDOWN);
+        // Read before the dir goes: the build reports it when Paper exited non-zero.
+        let log_tail = crate::boot::tail(&dir.join(crate::fc::config::SERIAL_LOG), crate::boot::TAIL_LINES);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(BakeReport {
             boot_ms,
             paper_done_secs: done,
             paper_exit_code: code?,
+            log_tail,
         })
     }
 }
@@ -145,6 +143,7 @@ impl Hypervisor for Firecracker {
 struct FcRunning {
     handle: VmHandle,
     inst: Instance,
+    mem_mib: u32,
 }
 
 impl RunningVm for FcRunning {
@@ -154,7 +153,7 @@ impl RunningVm for FcRunning {
 
     fn pause(self: Box<Self>) -> Result<Box<dyn PausedVm>> {
         let t = Instant::now();
-        if let Err(e) = self.inst.api().patch("/vm", &pause_body()) {
+        if let Err(e) = self.inst.api().pause() {
             let err = boot_failure(format!("pause: {e}"), &self.handle.dir, &[]);
             self.inst.kill();
             return Err(err);
@@ -163,6 +162,7 @@ impl RunningVm for FcRunning {
             handle: self.handle,
             inst: self.inst,
             pause_ms: ms(t.elapsed()),
+            mem_mib: self.mem_mib,
         }))
     }
 
@@ -176,6 +176,7 @@ struct FcPaused {
     handle: VmHandle,
     inst: Instance,
     pause_ms: f64,
+    mem_mib: u32,
 }
 
 impl PausedVm for FcPaused {
@@ -189,7 +190,10 @@ impl PausedVm for FcPaused {
 
     fn snapshot_and_kill(self: Box<Self>, dst: &StagingDir) -> Result<(SnapshotFiles, Exited)> {
         let t = Instant::now();
-        let created = self.inst.api().put("/snapshot/create", &snapshot_body(dst));
+        let created = self
+            .inst
+            .api_with(snapshot_timeout(self.mem_mib))
+            .put("/snapshot/create", &snapshot_body(dst));
         let create_ms = ms(t.elapsed());
         // The failure report reads fc.log, which outlives the VM.
         let failure = created
@@ -221,8 +225,7 @@ mod tests {
 
     #[test]
     fn the_api_bodies_match_firecracker_1_18() {
-        assert_eq!(pause_body(), json!({"state": "Paused"}));
-        let dst = StagingDir("/run/propel/shm/staging/op_1".into());
+        let dst = StagingDir::new("/run/propel/shm/staging/op_1");
         assert_eq!(
             snapshot_body(&dst),
             json!({"snapshot_type": "Full",
@@ -244,7 +247,6 @@ mod tests {
         let spec = VmSpec {
             id: "bld-1".into(),
             server_image: "/img".into(),
-            mode: GuestMode::Run,
             vcpus: 2,
             mem_mib: 2048,
             egress: propel_proto::guest::LaunchEgress::None,
@@ -252,7 +254,10 @@ mod tests {
             ready: Ready::Log(regex::Regex::new("x").unwrap()),
             ready_timeout: Duration::from_secs(300),
         };
-        let b = fc.spec(&spec, 7);
+        let b = fc.spec(&spec, GuestMode::Run, 7);
+        assert_eq!(b.mode, GuestMode::Run);
+        assert_eq!(snapshot_timeout(2048), Duration::from_secs(60));
+        assert_eq!(snapshot_timeout(32 * 1024), Duration::from_secs(160));
         assert!(!b.forward);
         assert_eq!(b.slot, 7);
         assert_eq!(b.dir, PathBuf::from("/run/propel/instances/bld-1"));
@@ -263,6 +268,7 @@ mod tests {
                 ready: Ready::Slp,
                 ..spec
             },
+            GuestMode::Run,
             0,
         );
         assert!(b.ready_log.is_none());

@@ -90,10 +90,11 @@ pub fn pick(versions: &[Version], project: &str, want: &str) -> Result<Picked, S
         .filter(|v| v.version_number == want || v.id == want)
         .collect();
     let candidates = if exact.is_empty() {
-        let w = normalise(want, &[]);
+        // Each side loses the suffix of *this* version's loaders: `5.5.71-bukkit` asks for the
+        // same thing as `5.5.71` from a version whose loaders include bukkit.
         versions
             .iter()
-            .filter(|v| normalise(&v.version_number, &v.loaders) == w)
+            .filter(|v| normalise(&v.version_number, &v.loaders) == normalise(want, &v.loaders))
             .collect()
     } else {
         exact

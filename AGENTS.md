@@ -25,6 +25,8 @@ sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r '
 Check locally before pushing rather than iterating through GitHub Actions: cross-check both Linux
 musl targets (`cargo zigbuild` / Linux clippy) from any host, and run KVM-touching changes on a
 real KVM host — natively on Linux, or in a Lima VM with nested virtualization on Apple M3+.
+To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per literal run id, never a
+`while` / `for id in $ids` loop (zsh does not word-split `$ids`, so the loop never ends).
 
 ## Architecture
 
@@ -45,7 +47,9 @@ real KVM host — natively on Linux, or in a Lima VM with nested virtualization 
   `assets` (embedded `assets.lock.toml` → `AssetPlan` → `assets_hash`; `LocalBuildProvider`
   downloads with retry + sha256, pulls the OCI base, builds the rootfs with `mke2fs -d`),
   `setup` (group, udev rule, systemd units through a `Runner`), `doctor` (checks → report).
-  `tool` (e2fsprogs and `cp`). Boot stack: `fc` (`api`: Firecracker HTTP over the API socket;
+  `tool` (e2fsprogs and `cp`). `fsx` holds the file primitives everything shares: atomic
+  `write_atomic` / `write_json` / `publish` (temp sibling + fsync + rename), `remove_any`,
+  `RemoveOnDrop`, `lock_file` (flock) and `check_no_symlinks`. Boot stack: `fc` (`api`: Firecracker HTTP over the API socket;
   `config`: the cold-boot call sequence; `spawner`: a dedicated `fc-spawner` thread per
   `Spawner` that forks its VM with PDEATHSIG, `setns`, its own process group and cgroup
   placement; `cgroup`), `net` (`slots`: per-VM netns plans and the isolation rules through a
@@ -56,14 +60,16 @@ real KVM host — natively on Linux, or in a Lima VM with nested virtualization 
   on drop). Build stack: `resolve` (Fill v3, Modrinth v2, url, path, files, world → verified
   blobs + `propel.lock`; `resolve::world` is the deterministic tar), `store` (the `$PROPEL_HOME`
   / `/run/propel` layout, content-addressed blobs, snapshot ids, `store.lock`: builds share it,
-  `rm`/`prune`/`warm` take it alone), `vm` (the `RunningVm` → `PausedVm` typestate and the
+  `rm`/`prune`/`warm` take it alone; `run/locks/bake-<key>.lock` makes concurrent builds of one
+  image bake it once), `hugepool` (2 MiB pool arithmetic and sysfs; Propel releases only the
+  pages it grew), `vm` (the `RunningVm` → `PausedVm` typestate and the
   `Hypervisor` trait; `fc::vm::Firecracker` implements it on Linux), `build` (the §5.4 pipeline
   over a `Hypervisor` and `ImageOps`, so unit tests drive it with fakes), `snapshots` (commit,
   the hot tier in `snapshots::hot` — hugetlbfs through a shared mapping or tmpfs — the disk tier,
   `warm`, `rm`, `prune`), `hostfp` (this host's fingerprint: vmm, kernel, CPU identity).
 - **`propel-cli`** — clap tree in `cli.rs`; `lib.rs::run` is the whole program with injected
   stdout/stderr, so CLI tests run in-process. `ctx.rs::Ctx` injects the machine (probe,
-  `$PROPEL_HOME`, sysroot, runner, HTTP transport, payload, provider); `host.rs` renders
+  `$PROPEL_HOME`, the run dir, sysroot, runner, HTTP transport, payload, provider); `host.rs` renders
   `doctor` / `setup`. `PROPEL_FAKE_PROBE=<json>` replaces the probe (golden files in
   `propel-core/tests/golden/fake-probe/`, `PROPEL_UPDATE_GOLDEN=1` regenerates them).
   `ping.rs` is `propel ping HOST:PORT`; `debug.rs` is the hidden `propel debug boot|step|exec|
@@ -93,7 +99,9 @@ real KVM host — natively on Linux, or in a Lima VM with nested virtualization 
 - **A snapshot is visible only once its `manifest.json` exists**, written last (temp + rename);
   every later change re-commits it the same way, and `rm` removes it first. Everything before
   the commit is owned by a guard, so a failed build leaves only what `prune` removes anyway.
-- **The bake key excludes the VM shape, extra ports and snapshot steps**: changing them
+- **The bake key is the image content**: the server, artifacts, properties and the whole
+  `launch.json` (heap, `run_mib`/`tmp_mib`, egress, `debug_exec`) plus `assets_hash`. The VM shape
+  (except through a defaulted heap), extra ports and snapshot steps stay out: changing them
   re-snapshots, never re-bakes.
 - **Runtime inputs are pinned by sha256** in `assets/assets.lock.toml`, and a mismatch is
   `download_failed` (exit 10) with the file discarded. Changing any pin, the guest payload or

@@ -1,16 +1,14 @@
-//! `propel snapshots ls|inspect|rm|prune|warm`, in-process against the store until the daemon
-//! (M4) serves them.
+//! `propel snapshots ls|inspect|rm|prune|warm`, in-process against the store.
 
 use crate::cli::SnapshotsCmd;
-use crate::{Ctx, Out, emit_json};
+use crate::{Ctx, Out, emit_json, line};
 use propel_core::assets::installed::InstalledAssets;
-use propel_core::eligibility::{FsProbe, HostFacts};
-use propel_core::manifest::{HotKind, Manifest};
+use propel_core::eligibility::HostFacts;
+use propel_core::manifest::{HotKind, Manifest, SnapshotState};
 use propel_core::snapshots::hot::HotEnv;
 use propel_core::snapshots::{self, HotState, PruneReport, Row, WarmReport};
 use propel_core::{PropelError, Result};
-use propel_proto::api::{PruneRequest, Snapshot};
-use serde_json::json;
+use propel_proto::api::{PruneRequest, PruneResponse, Snapshot};
 use std::io::Write;
 
 /// The installed runtime assets, or how to get them.
@@ -33,40 +31,18 @@ pub fn host_facts(ctx: &Ctx) -> Option<HostFacts> {
 /// The hot tier this host restores from: hugetlbfs for the hugetlb backing, tmpfs otherwise.
 pub fn hot_kind(ctx: &Ctx) -> Result<HotKind> {
     use crate::ctx::{HostSnapshot, ProbeDepth};
-    use propel_core::backing::{BackingInput, BackingRequest, MemoryBacking};
+    use propel_core::backing::{BackingInput, BackingRequest};
     let HostSnapshot::Linux(f) = ctx.probe(ProbeDepth::Backing) else {
         return Ok(HotKind::Tmpfs);
     };
     let c = propel_core::probe::classify(&f);
     let d = propel_core::backing::decide(BackingRequest::Auto, &BackingInput::from_facts(&f, &c))?;
-    Ok(match d.mode {
-        MemoryBacking::Hugetlb2m => HotKind::Hugetlbfs,
-        _ => HotKind::Tmpfs,
-    })
+    Ok(d.hot_kind())
 }
 
-/// The API view of a snapshot: eligibility against `host` (unknown host: judged only by what
-/// doesn't need one, so `eligible` is never claimed).
+/// The API view of a snapshot, with its eligibility here (an unknown host is never eligible).
 pub fn api_view(m: &Manifest, host: Option<&HostFacts>) -> Snapshot<Manifest> {
-    match host {
-        Some(h) => m.to_api(&propel_core::eligibility::check(
-            m,
-            h,
-            jiff::Timestamp::now(),
-            &FsProbe,
-        )),
-        None => Snapshot {
-            manifest: m.clone(),
-            eligible: false,
-            ineligible_reasons: vec![propel_proto::api::IneligibleReason {
-                field: "host".into(),
-                kind: propel_proto::api::IneligibleKind::Unsupported,
-                snapshot: None,
-                host: Some(json!("unknown: no Linux host with installed runtime assets")),
-            }],
-            cached: false,
-        },
-    }
+    m.to_api(&snapshots::eligibility(m, host, jiff::Timestamp::now()))
 }
 
 fn hot_env(ctx: &Ctx) -> Box<dyn HotEnv> {
@@ -76,10 +52,6 @@ fn hot_env(ctx: &Ctx) -> Box<dyn HotEnv> {
     }
     let _ = ctx;
     Box::new(propel_core::snapshots::hot::PlainDirs)
-}
-
-fn line(out: &mut dyn Write, s: impl AsRef<str>) -> Result<()> {
-    writeln!(out, "{}", s.as_ref()).map_err(PropelError::internal)
 }
 
 /// Bytes for humans: `512 MiB`, `1.3 GiB`.
@@ -92,14 +64,6 @@ pub fn human_bytes(b: u64) -> String {
         format!("{mib:.0} MiB")
     } else {
         format!("{b} B")
-    }
-}
-
-fn yes_no(b: Option<bool>) -> &'static str {
-    match b {
-        Some(true) => "yes",
-        Some(false) => "no",
-        None => "?",
     }
 }
 
@@ -138,8 +102,8 @@ pub fn ls_lines(rows: &[Row]) -> Vec<String> {
             },
             hot,
             disk,
-            if r.state == "ready" {
-                yes_no(r.eligible)
+            if r.state == SnapshotState::Ready.as_str() {
+                if r.eligible { "yes" } else { "no" }
             } else {
                 r.state.as_str()
             },
@@ -149,7 +113,8 @@ pub fn ls_lines(rows: &[Row]) -> Vec<String> {
     v
 }
 
-pub fn inspect_lines(s: &Snapshot<Manifest>) -> Vec<String> {
+/// `inspect`'s text. Host paths (hot file, images) only with `verbose`.
+pub fn inspect_lines(s: &Snapshot<Manifest>, verbose: bool) -> Vec<String> {
     let m = &s.manifest;
     let mem = &m.artifacts.mem;
     let mut v = vec![format!(
@@ -180,9 +145,13 @@ pub fn inspect_lines(s: &Snapshot<Manifest>) -> Vec<String> {
     ));
     v.push(match &mem.tiers.hot {
         Some(h) => format!(
-            "  hot       {} {} ({})",
+            "  hot       {}{} ({})",
             h.kind,
-            h.path,
+            if verbose {
+                format!(" {}", h.path)
+            } else {
+                String::new()
+            },
             match snapshots::hot_state(m) {
                 HotState::Present => "present",
                 _ => "evicted: `propel snapshots warm` restores it",
@@ -200,8 +169,10 @@ pub fn inspect_lines(s: &Snapshot<Manifest>) -> Vec<String> {
         None => "  disk      none (memory-only)".into(),
     });
     v.push(format!("  recipe    {}", m.fingerprint.recipe_hash));
-    for i in &m.artifacts.images {
-        v.push(format!("  {:<9} {}", i.role.as_str(), i.path));
+    if verbose {
+        for i in &m.artifacts.images {
+            v.push(format!("  {:<9} {}", i.role.as_str(), i.path));
+        }
     }
     let stats: Vec<String> = m
         .stats
@@ -230,10 +201,9 @@ pub fn prune_lines(r: &PruneReport) -> Vec<String> {
         .removed
         .iter()
         .map(|p| {
-            let reason = serde_json::to_value(p.reason).ok();
             format!(
                 "  {:<14} {} ({}){}",
-                reason.as_ref().and_then(|x| x.as_str()).unwrap_or("?"),
+                p.reason.as_str(),
                 p.what,
                 human_bytes(p.bytes),
                 p.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default()
@@ -249,24 +219,31 @@ pub fn prune_lines(r: &PruneReport) -> Vec<String> {
             r.kept.len()
         ),
     );
+    v.extend(r.warnings.iter().map(|w| format!("  warning: {w}")));
     v
 }
 
-pub fn warm_line(r: &WarmReport) -> String {
+/// `warm`'s text. The hot file's path only with `verbose`.
+pub fn warm_line(r: &WarmReport, verbose: bool) -> String {
     let warm = r
         .timings_ms
         .get("warm")
         .map(|ms| format!(" in {ms:.0} ms"))
         .unwrap_or_default();
+    let at = if verbose {
+        format!(" at {}", r.hot.path)
+    } else {
+        String::new()
+    };
     if r.rehydrated {
         format!(
-            "Warmed {}: {} chunks verified and written to {} ({}){warm}",
-            r.id, r.verified_chunks, r.hot.path, r.hot.kind
+            "Warmed {}: {} chunks verified and written to {}{at}{warm}",
+            r.id, r.verified_chunks, r.hot.kind
         )
     } else {
         format!(
-            "{} is already hot ({}); {} chunks verified",
-            r.id, r.hot.path, r.verified_chunks
+            "{} is already hot ({}{at}); {} chunks verified",
+            r.id, r.hot.kind, r.verified_chunks
         )
     }
 }
@@ -283,18 +260,30 @@ pub fn run(ctx: &Ctx, c: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Result<(
             ls_lines(&rows).into_iter().try_for_each(|l| line(out, l))
         }
         SnapshotsCmd::Inspect { snapshot } => {
-            let m = snapshots::find(&store, snapshot)?;
-            let s = api_view(&m, host_facts(ctx).as_ref());
+            let host = host_facts(ctx);
+            let m = snapshots::find(&store, snapshot, host.as_ref(), jiff::Timestamp::now())?;
+            let s = api_view(&m, host.as_ref());
             if o.json {
                 return emit_json(out, &s);
             }
-            inspect_lines(&s).into_iter().try_for_each(|l| line(out, l))
+            inspect_lines(&s, o.verbose > 0)
+                .into_iter()
+                .try_for_each(|l| line(out, l))
         }
+        // `--force` kills the instances restored from the snapshot; none exist outside a
+        // daemon, so there is nothing for it to do here yet.
         SnapshotsCmd::Rm { snapshot, force: _ } => {
+            let host = host_facts(ctx);
             let _lock = store.lock_exclusive()?;
-            let (id, freed) = snapshots::rm(&store, snapshot, &*hot_env(ctx))?;
+            let (id, freed) = snapshots::rm(&store, snapshot, host.as_ref(), &*hot_env(ctx))?;
             if o.json {
-                return emit_json(out, &json!({ "removed": [id], "freed_bytes": freed }));
+                return emit_json(
+                    out,
+                    &PruneResponse {
+                        removed: vec![id],
+                        freed_bytes: freed,
+                    },
+                );
             }
             if o.quiet {
                 return Ok(());
@@ -331,12 +320,7 @@ pub fn run(ctx: &Ctx, c: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Result<(
                 &*hot_env(ctx),
             )?;
             if o.json {
-                let api = r.to_api();
-                return emit_json(
-                    out,
-                    &json!({ "removed": api.removed, "freed_bytes": api.freed_bytes,
-                             "dry_run": r.dry_run, "details": r.removed, "kept": r.kept }),
-                );
+                return emit_json(out, &r);
             }
             if o.quiet {
                 return Ok(());
@@ -344,20 +328,18 @@ pub fn run(ctx: &Ctx, c: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Result<(
             prune_lines(&r).into_iter().try_for_each(|l| line(out, l))
         }
         SnapshotsCmd::Warm { snapshot } => {
+            let host = host_facts(ctx);
             let _lock = store.lock_exclusive()?;
-            let mut m = snapshots::find(&store, snapshot)?;
-            let kind = match &m.artifacts.mem.tiers.hot {
-                Some(h) if h.kind.is_known() => h.kind.clone(),
-                _ => hot_kind(ctx)?,
-            };
-            let r = snapshots::warm(&store, &mut m, &kind, &*hot_env(ctx), true)?;
+            let mut m = snapshots::find(&store, snapshot, host.as_ref(), jiff::Timestamp::now())?;
+            // Rehydrated onto the tier this host restores from now, whatever it was built on.
+            let r = snapshots::warm(&store, &mut m, &hot_kind(ctx)?, &*hot_env(ctx))?;
             if o.json {
                 return emit_json(out, &r);
             }
             if o.quiet {
                 return Ok(());
             }
-            line(out, warm_line(&r))
+            line(out, warm_line(&r, o.verbose > 0))
         }
     }
 }

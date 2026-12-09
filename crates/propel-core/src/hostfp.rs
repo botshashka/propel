@@ -135,11 +135,19 @@ pub fn parse_fc_version(out: &str) -> Option<String> {
     })
 }
 
-/// The kernel's `uname` release and version.
+/// The kernel's `uname` release and version (empty when `uname` fails). The probe and the
+/// fingerprint both read it here.
 pub fn uname() -> HostKernel {
     // SAFETY: uname fills a zeroed struct we own.
     let mut u: libc::utsname = unsafe { std::mem::zeroed() };
-    unsafe { libc::uname(&raw mut u) };
+    // SAFETY: as above.
+    if unsafe { libc::uname(&raw mut u) } != 0 {
+        return HostKernel {
+            release: String::new(),
+            version: String::new(),
+            extra: Default::default(),
+        };
+    }
     let s = |f: &[libc::c_char]| {
         // SAFETY: uname NUL-terminates every field.
         unsafe { std::ffi::CStr::from_ptr(f.as_ptr()) }

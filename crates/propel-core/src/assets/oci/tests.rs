@@ -281,10 +281,7 @@ fn the_layer_size_bounds_what_is_read() {
     let mut long = LAYER.to_vec();
     long.extend(std::iter::repeat_n(0u8, 10 << 20));
     for (body, want) in [
-        (
-            long,
-            format!("expected {} bytes, got more {}", LAYER.len(), LAYER.len() + 1),
-        ),
+        (long, format!("expected {} bytes, got more;", LAYER.len())),
         (LAYER[1..].to_vec(), format!("got only {}", LAYER.len() - 1)),
     ] {
         let t = Fake::with(vec![

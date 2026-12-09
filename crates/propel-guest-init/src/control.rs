@@ -30,7 +30,7 @@ pub const EXEC_DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// How often an idle `logs.follow` checks that the host is still there.
 pub const FOLLOW_POLL: Duration = Duration::from_millis(250);
 /// `prep`'s `jcmd GC.run` limit.
-pub const GC_TIMEOUT: Duration = Duration::from_secs(120);
+pub const GC_TIMEOUT: Duration = propel_proto::control::PREP_GC_TIMEOUT;
 const TRUNCATED: &str = "\n[propel: output truncated]\n";
 
 /// Why an op failed, as its error reply carries it.

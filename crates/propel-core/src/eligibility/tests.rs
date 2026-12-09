@@ -302,3 +302,40 @@ fn fs_probe_reads_real_files() {
     assert_eq!(FsProbe.size(dir.path()), None, "directories are not images");
     assert_eq!(FsProbe.size(&dir.path().join("missing")), None);
 }
+
+#[test]
+fn a_memory_only_snapshot_needs_its_hot_file() {
+    let mut m = sample();
+    let hot = m.artifacts.mem.tiers.hot.clone().unwrap();
+    // A ready disk tier: the hot file may be gone.
+    assert!(memory_reason(&m, &probe()).is_none());
+    // A disk tier in a state this build doesn't know is rule 4's, not this one's.
+    m.artifacts.mem.tiers.disk.as_mut().unwrap().state = DiskTierState::from("v0.2-state");
+    assert!(memory_reason(&m, &probe()).is_none());
+    // Memory-only: the hot file must be there with the memory's size.
+    m.artifacts.mem.tiers.disk = None;
+    let e = check(&m, &host(), now(), &probe());
+    assert_eq!(
+        fields(&e),
+        vec![("artifacts.mem.tiers", IneligibleKind::MemoryLost)]
+    );
+    assert_eq!(
+        e.into_result(&m.id).unwrap_err().code(),
+        propel_proto::ErrorCode::SnapshotStale
+    );
+    let mut p = probe();
+    p.0.insert(PathBuf::from(&hot.path), m.artifacts.mem.bytes);
+    assert!(check(&m, &host(), now(), &p).is_eligible());
+    p.0.insert(PathBuf::from(&hot.path), 1);
+    assert!(memory_reason(&m, &p).is_some(), "the wrong size");
+    m.artifacts.mem.tiers.hot = None;
+    assert_eq!(memory_reason(&m, &p).unwrap().snapshot, None);
+}
+
+#[test]
+fn an_unknown_host_is_never_eligible() {
+    let e = check_here(&sample(), None, now(), &probe());
+    assert_eq!(fields(&e), vec![("host", IneligibleKind::HostUnknown)]);
+    assert!(check_here(&sample(), Some(&host()), now(), &probe()).is_eligible());
+    assert!(is_expired(&sample(), sample().expires_at));
+}

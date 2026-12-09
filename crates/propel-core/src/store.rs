@@ -12,11 +12,17 @@
 //! /run/propel/shm/staging/<op>/{mem,vmstate}     snapshot/create target (tmpfs)
 //!             shm/hot/<id>.mem                  hot tier (UFFD backing)
 //!             hugetlbfs/<id>.mem                hot tier (hugetlb backing)
+//!             hot.lock, hugepages.grown         the hot tier's host lock and pool record
+//!             locks/bake-<key>.lock             one bake per bake key at a time
 //! ```
 
-use crate::digest::{Digest, Sha256Hex, Sha512Hex};
+pub use crate::assets::download::Check;
+use crate::assets::download::{VerifyError, copy_verified, sha256_file};
+use crate::digest::{Digest, Sha256Hex};
+use crate::fsx::RemoveOnDrop;
+use crate::manifest::HotKind;
 use crate::{PropelError, Result};
-use sha2::{Digest as _, Sha256, Sha512};
+use sha2::{Digest as _, Sha256};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -30,6 +36,13 @@ pub const MEM_CHUNKS: &str = "mem.chunks";
 pub const MEM_INDEX: &str = "mem.index.json";
 /// The staging memory file Firecracker writes.
 pub const STAGING_MEM: &str = "mem";
+pub const SNAPSHOT_ID_PREFIX: &str = "snp_";
+/// A recipe record's canonical resolved recipe (`recipes/sha256-<hash>/recipe.json`).
+pub const RECIPE_JSON: &str = "recipe.json";
+/// A recipe record's lock (`recipes/sha256-<hash>/lock.json`).
+pub const LOCK_JSON: &str = "lock.json";
+pub const OP_ID_PREFIX: &str = "op_";
+const IMAGE_TMP_PREFIX: &str = ".tmp-";
 
 /// Where everything lives. `home` is `$PROPEL_HOME`; `run` is `/run/propel` (tmpfs).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,20 +70,35 @@ impl Store {
     }
     /// A baked image, named by its bake key.
     pub fn image(&self, key: &Digest) -> PathBuf {
-        self.images_dir().join(format!("sha256-{}.ext4", key.hex()))
+        self.images_dir().join(format!("{}.ext4", key.file_stem()))
     }
     /// The baked image's record (its bytes and sha256, so a build never rehashes it).
     pub fn image_meta(&self, key: &Digest) -> PathBuf {
-        self.images_dir().join(format!("sha256-{}.json", key.hex()))
+        self.images_dir().join(format!("{}.json", key.file_stem()))
     }
     pub fn image_tmp(&self, op: &str) -> PathBuf {
-        self.images_dir().join(format!(".tmp-{op}.ext4"))
+        self.images_dir().join(format!("{IMAGE_TMP_PREFIX}{op}.ext4"))
+    }
+    /// The bake key an `images/` file ([`Store::image`] or [`Store::image_meta`]) is named by.
+    pub fn image_key(name: &str) -> Option<Digest> {
+        let stem = name
+            .strip_suffix(".ext4")
+            .or_else(|| name.strip_suffix(".json"))?;
+        Digest::from_file_stem(stem)
+    }
+    /// Whether an `images/` file is bake scratch ([`Store::image_tmp`]).
+    pub fn is_image_tmp(name: &str) -> bool {
+        name.starts_with(IMAGE_TMP_PREFIX)
+    }
+    /// The per-bake-key lock (on the run tmpfs): one bake of a key at a time.
+    pub fn bake_lock(&self, key: &Digest) -> PathBuf {
+        self.run.join("locks").join(format!("bake-{}.lock", key.hex()))
     }
     pub fn recipes_dir(&self) -> PathBuf {
         self.home.join("recipes")
     }
     pub fn recipe_dir(&self, recipe_hash: &Digest) -> PathBuf {
-        self.recipes_dir().join(recipe_hash.to_string().replace(':', "-"))
+        self.recipes_dir().join(recipe_hash.file_stem())
     }
     pub fn snapshots_dir(&self) -> PathBuf {
         self.home.join("snapshots")
@@ -84,17 +112,40 @@ impl Store {
     pub fn shm(&self) -> PathBuf {
         self.run.join("shm")
     }
+    pub fn shm_staging_dir(&self) -> PathBuf {
+        self.shm().join("staging")
+    }
     pub fn shm_staging(&self, op: &str) -> PathBuf {
-        self.shm().join("staging").join(op)
+        self.shm_staging_dir().join(op)
+    }
+    pub fn shm_hot_dir(&self) -> PathBuf {
+        self.shm().join("hot")
     }
     pub fn shm_hot(&self, id: &str) -> PathBuf {
-        self.shm().join("hot").join(format!("{id}.mem"))
+        self.shm_hot_dir().join(format!("{id}.mem"))
     }
     pub fn hugetlbfs(&self) -> PathBuf {
         self.run.join("hugetlbfs")
     }
     pub fn hugetlb_hot(&self, id: &str) -> PathBuf {
         self.hugetlbfs().join(format!("{id}.mem"))
+    }
+    /// The directory hot files of `kind` live in (an unknown kind: the tmpfs one).
+    pub fn hot_dir(&self, kind: &HotKind) -> PathBuf {
+        match kind {
+            HotKind::Hugetlbfs => self.hugetlbfs(),
+            _ => self.shm_hot_dir(),
+        }
+    }
+    /// Where snapshot `id`'s hot file of `kind` lives.
+    pub fn hot_path(&self, kind: &HotKind, id: &str) -> PathBuf {
+        self.hot_dir(kind).join(format!("{id}.mem"))
+    }
+    /// Whether `p` is a file directly in a hot-tier directory: the only hot paths Propel ever
+    /// removes, whatever a manifest records.
+    pub fn is_hot_path(&self, p: &Path) -> bool {
+        p.parent()
+            .is_some_and(|d| d == self.hugetlbfs() || d == self.shm_hot_dir())
     }
     pub fn instances(&self) -> PathBuf {
         self.run.join("instances")
@@ -105,14 +156,17 @@ impl Store {
 
     /// Shared hold on the store (a build): any number at once, never alongside an exclusive one.
     pub fn lock_shared(&self) -> Result<StoreLock> {
-        self.lock(libc::LOCK_SH, "a `snapshots rm`/`prune`/`warm` is running")
+        self.lock(
+            libc::LOCK_SH,
+            "a running `propel snapshots rm`/`prune`/`warm` (wait for it to finish, then re-run)",
+        )
     }
 
     /// Exclusive hold (rm, prune, warm): staging dirs are only removed while no build runs.
     pub fn lock_exclusive(&self) -> Result<StoreLock> {
         self.lock(
             libc::LOCK_EX,
-            "a `propel build` (or another snapshot command) is running",
+            "a running `propel build` or snapshot command (wait for it to finish, then re-run)",
         )
     }
 
@@ -125,7 +179,13 @@ impl Store {
             .truncate(false)
             .write(true)
             .open(&path)
-            .map_err(|e| PropelError::io("open", &path, e))?;
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::PermissionDenied => PropelError::EnvUnsupported {
+                    message: format!("the store {} belongs to root", self.home.display()),
+                    remedy: Some("re-run the command with `sudo`".into()),
+                },
+                _ => PropelError::io("open", &path, e),
+            })?;
         // SAFETY: flock on an fd we own.
         if unsafe { libc::flock(f.as_raw_fd(), how | libc::LOCK_NB) } != 0 {
             let err = std::io::Error::last_os_error();
@@ -141,116 +201,81 @@ impl Store {
         Ok(StoreLock { _file: f })
     }
 
+    /// Stores what `fill` writes as a blob, hashing it as it is written (one pass, no re-read).
+    /// An existing blob of the same digest is kept.
+    pub fn put_blob_with(&self, fill: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<Sha256Hex> {
+        let dir = self.blobs_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| PropelError::io("create", &dir, e))?;
+        let tmp = crate::fsx::temp_sibling(&dir.join("blob"));
+        let guard = RemoveOnDrop::new(&tmp);
+        let f = std::fs::File::create(&tmp).map_err(|e| PropelError::io("write", &tmp, e))?;
+        let mut w = Hashing {
+            inner: std::io::BufWriter::with_capacity(1 << 20, f),
+            sha: Sha256::new(),
+        };
+        fill(&mut w)?;
+        w.inner.flush().map_err(|e| PropelError::io("write", &tmp, e))?;
+        let sha = Sha256Hex(w.sha.finalize().into());
+        let dst = self.blob(&sha);
+        if !dst.is_file() {
+            crate::fsx::publish(&tmp, &dst, 0o444)?;
+            guard.disarm();
+        }
+        Ok(sha)
+    }
+
     /// Stores a local file as a blob; returns its digest and size. An existing blob of the same
-    /// digest is kept (its name is its content).
+    /// digest is kept (its name is its content), so the common case only reads the source.
     pub fn put_blob_file(&self, src: &Path) -> Result<(Sha256Hex, u64)> {
+        let sha = sha256_file(src).map_err(|e| PropelError::io("read", src, e))?;
+        if let Ok(md) = std::fs::metadata(self.blob(&sha)) {
+            return Ok((sha, md.len()));
+        }
         let f = std::fs::File::open(src).map_err(|e| PropelError::io("read", src, e))?;
-        self.ingest(f, &Check::default()).map_err(|e| match e {
-            IngestError::Read(e) => PropelError::io("read", src, e),
-            IngestError::Mismatch(m) => PropelError::Internal(m),
-            IngestError::Local(e) => e,
+        let want = Check {
+            sha256: Some(sha),
+            ..Check::default()
+        };
+        self.ingest(f, &want).map_err(|e| match e {
+            VerifyError::Read(e) => PropelError::io("read", src, e),
+            VerifyError::Mismatch(m) => {
+                PropelError::Internal(format!("{}: changed while read ({m})", src.display()))
+            }
+            VerifyError::Local(e) => e,
         })
     }
 
-    /// Streams `body` into the blob store, hashing it on the way: sha256 always (the blob's name),
-    /// and every expectation in `want` is checked before the blob is published. A partial file
-    /// never survives a failure.
-    pub fn ingest(&self, mut body: impl Read, want: &Check) -> Result<(Sha256Hex, u64), IngestError> {
+    /// Streams `body` into the blob store through [`copy_verified`]: every expectation in `want`
+    /// is checked before the blob is published, and a partial file never survives a failure.
+    pub fn ingest(&self, body: impl Read, want: &Check) -> Result<(Sha256Hex, u64), VerifyError> {
         let dir = self.blobs_dir();
-        let local = |what: &str, p: &Path, e: std::io::Error| IngestError::Local(PropelError::io(what, p, e));
+        let local = |what: &str, p: &Path, e: std::io::Error| VerifyError::Local(PropelError::io(what, p, e));
         std::fs::create_dir_all(&dir).map_err(|e| local("create", &dir, e))?;
         let tmp = crate::fsx::temp_sibling(&dir.join("blob"));
-        let guard = RemoveOnDrop(Some(tmp.clone()));
+        let guard = RemoveOnDrop::new(&tmp);
         let mut f = std::fs::File::create(&tmp).map_err(|e| local("write", &tmp, e))?;
-        let mut s256 = Sha256::new();
-        let mut s512 = want.sha512.map(|_| Sha512::new());
-        let mut buf = vec![0u8; 1 << 20];
-        let mut total = 0u64;
-        let cap = want.size.map_or(u64::MAX, |n| n.saturating_add(1));
-        loop {
-            let n = match body.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(IngestError::Read(e)),
-            };
-            s256.update(&buf[..n]);
-            if let Some(h) = &mut s512 {
-                h.update(&buf[..n]);
-            }
-            f.write_all(&buf[..n]).map_err(|e| local("write", &tmp, e))?;
-            total += n as u64;
-            if total >= cap {
-                break;
-            }
-        }
-        if let Some(size) = want.size.filter(|s| *s != total) {
-            return Err(IngestError::Mismatch(format!(
-                "expected {size} bytes, got {}{total}; the file was discarded",
-                if total > size { "more than " } else { "" }
-            )));
-        }
-        let sha256 = Sha256Hex(s256.finalize().into());
-        if let Some(w) = want.sha256.filter(|w| *w != sha256) {
-            return Err(IngestError::Mismatch(format!(
-                "sha256 mismatch: expected {w}, got {sha256}; the file was discarded"
-            )));
-        }
-        if let (Some(w), Some(h)) = (want.sha512, s512) {
-            let got = Sha512Hex(h.finalize().into());
-            if got != w {
-                return Err(IngestError::Mismatch(format!(
-                    "sha512 mismatch: expected {w}, got {got}; the file was discarded"
-                )));
-            }
-        }
-        f.sync_all().map_err(|e| local("write", &tmp, e))?;
+        let (sha256, total) = copy_verified(body, &mut f, want, &|e| local("write", &tmp, e))?;
         drop(f);
-        let dst = self.blob(&sha256);
-        crate::fsx::chmod(&tmp, 0o444).map_err(IngestError::Local)?;
-        std::fs::rename(&tmp, &dst).map_err(|e| local("write", &dst, e))?;
-        drop(guard.disarm());
+        crate::fsx::publish(&tmp, &self.blob(&sha256), 0o444).map_err(VerifyError::Local)?;
+        guard.disarm();
         Ok((sha256, total))
     }
 }
 
-/// What an ingested blob must be.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Check {
-    pub sha256: Option<Sha256Hex>,
-    pub sha512: Option<Sha512Hex>,
-    pub size: Option<u64>,
+/// A writer that hashes what passes through.
+struct Hashing<W> {
+    inner: W,
+    sha: Sha256,
 }
 
-#[derive(Debug)]
-pub enum IngestError {
-    /// The source failed mid-stream (a download worth retrying).
-    Read(std::io::Error),
-    /// The bytes are not the expected ones.
-    Mismatch(String),
-    Local(PropelError),
-}
-
-/// Removes a path when dropped unless disarmed.
-#[derive(Debug)]
-pub struct RemoveOnDrop(pub Option<PathBuf>);
-
-impl RemoveOnDrop {
-    pub fn disarm(mut self) -> Self {
-        self.0 = None;
-        self
+impl<W: Write> Write for Hashing<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.sha.update(&buf[..n]);
+        Ok(n)
     }
-}
-
-impl Drop for RemoveOnDrop {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            if p.is_dir() {
-                let _ = std::fs::remove_dir_all(&p);
-            } else {
-                let _ = std::fs::remove_file(&p);
-            }
-        }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -296,17 +321,22 @@ fn now_ms() -> u64 {
 
 /// A new snapshot id: `snp_<ULID>`.
 pub fn snapshot_id() -> String {
-    format!("snp_{}", ulid_at(now_ms(), random_bytes()))
+    format!("{SNAPSHOT_ID_PREFIX}{}", ulid_at(now_ms(), random_bytes()))
 }
 
 /// A new operation id (staging names): `op_<ULID>`.
 pub fn op_id() -> String {
-    format!("op_{}", ulid_at(now_ms(), random_bytes()))
+    format!("{OP_ID_PREFIX}{}", ulid_at(now_ms(), random_bytes()))
+}
+
+/// The ULID of an operation id (VM ids are built from it).
+pub fn op_suffix(op: &str) -> &str {
+    op.strip_prefix(OP_ID_PREFIX).unwrap_or(op)
 }
 
 /// Whether `s` is a snapshot id this build makes (and so a safe path segment).
 pub fn is_snapshot_id(s: &str) -> bool {
-    s.strip_prefix("snp_")
+    s.strip_prefix(SNAPSHOT_ID_PREFIX)
         .is_some_and(|u| u.len() == 26 && u.bytes().all(|b| CROCKFORD.contains(&b)))
 }
 

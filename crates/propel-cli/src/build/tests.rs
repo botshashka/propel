@@ -1,24 +1,11 @@
 use super::*;
 use propel_core::manifest::Manifest;
 use propel_proto::{ErrorBody, ErrorCode};
-use std::sync::Arc;
 
 fn ctx(dir: &Path, root: bool) -> Ctx {
     Ctx {
-        fake_probe: None,
-        propel_home: dir.join("home"),
-        system: propel_core::setup::SystemPaths {
-            sysroot: dir.join("sys"),
-        },
-        runner: Box::new(propel_core::setup::RealRunner),
-        transport: Arc::new(propel_core::assets::download::UreqTransport::default()),
         is_root: root,
-        exe: PathBuf::from("/usr/local/bin/propel"),
-        sudo_user: None,
-        payload: propel_core::assets::GuestPayload::embedded,
-        provider: None,
-        instances_dir: dir.join("instances"),
-        run_dir: dir.join("run"),
+        ..Ctx::for_tests(dir)
     }
 }
 
@@ -65,6 +52,10 @@ fn a_valid_recipe_needs_linux_root_and_assets() {
             "needs Linux"
         };
         assert!(body.error.message.contains(want), "{}", body.error.message);
+    }
+    if cfg!(target_os = "linux") {
+        let (_, _, err) = run(d.path(), false, &["build", p, "--force"]);
+        assert!(err.contains(&format!("sudo propel build {p} --force")), "{err}");
     }
     if cfg!(target_os = "linux") {
         let (code, _, err) = run(d.path(), true, &["build", p]);
@@ -124,7 +115,11 @@ fn locks_round_trip_and_keep_the_directory_owner() {
         files: vec![],
         world: None,
     };
-    write_lock(&p, &lock).unwrap();
+    assert_eq!(
+        write_lock(&p, &lock).unwrap(),
+        None,
+        "no chown needed, no warning"
+    );
     assert_eq!(read_lock(&p).unwrap(), Some(lock));
     use std::os::unix::fs::MetadataExt;
     let (dir, file) = (
@@ -146,7 +141,7 @@ fn the_summary_reads_well() {
     ))
     .unwrap();
     let mut m = Manifest::from_json(&golden).unwrap();
-    let v = summary(&m, false, Some(Path::new("proj/propel.lock")));
+    let v = summary(&m, false, Some(Path::new("proj/propel.lock")), true);
     assert_eq!(v[0], format!("Built {} (lp-demo)", m.id));
     assert_eq!(v[1], "  bake 24.1 s  ·  boot→ready 14.7 s  ·  snapshot path –");
     assert!(
@@ -154,17 +149,86 @@ fn the_summary_reads_well() {
         "{}",
         v[2]
     );
+    let quiet = summary(&m, false, None, false);
+    assert_eq!(
+        quiet[2],
+        "  memory 2048 MiB (1360 MiB non-zero)  ·  hot hugetlbfs"
+    );
     assert_eq!(v[3], "  disk tier ready · 522 MiB (propel.chunks/v1)");
     assert_eq!(v[4], "Wrote proj/propel.lock");
     m.stats.remove("bake_ms");
     m.artifacts.mem.tiers.disk = None;
     m.artifacts.mem.tiers.hot = None;
-    let v = summary(&m, false, None);
+    let v = summary(&m, false, None, false);
     assert!(v[1].starts_with("  bake cached"), "{}", v[1]);
     assert!(v[2].ends_with("hot none"), "{}", v[2]);
     assert_eq!(v[3], "  disk tier none (--store memory: lost on reboot)");
     m.name = None;
-    let v = summary(&m, true, None);
+    let v = summary(&m, true, None, false);
     assert_eq!(v[0], format!("{} is up to date (cached; --force rebuilds)", m.id));
     assert_eq!(v.len(), 3);
+}
+
+fn args(argv: &[&str]) -> BuildArgs {
+    use clap::Parser as _;
+    match crate::cli::Cli::try_parse_from(
+        std::iter::once("propel")
+            .chain(["build"])
+            .chain(argv.iter().copied()),
+    )
+    .unwrap()
+    .cmd
+    {
+        crate::cli::Cmd::Build(a) => a,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn the_command_line_maps_onto_build_options() {
+    let o = options(&args(&[]));
+    assert_eq!(o, propel_core::build::BuildOptions::default());
+    let o = options(&args(&[
+        "--name",
+        "lp",
+        "--store",
+        "memory",
+        "--force",
+        "--locked",
+        "--max-age",
+        "90m",
+    ]));
+    assert_eq!(
+        o,
+        propel_core::build::BuildOptions {
+            name: Some("lp".into()),
+            store: propel_proto::api::Store::Memory,
+            force: true,
+            locked: true,
+            max_age_s: Some(5400),
+        }
+    );
+}
+
+#[test]
+fn the_sudo_remedy_repeats_the_command() {
+    assert_eq!(sudo_command(&args(&[])), "sudo propel build");
+    assert_eq!(
+        sudo_command(&args(&[
+            "my dir/propel.toml",
+            "--name",
+            "lp",
+            "--store",
+            "memory",
+            "--force",
+            "--locked",
+            "--max-age",
+            "1d",
+        ])),
+        "sudo propel build 'my dir/propel.toml' --name lp --locked --force --store memory --max-age 1d"
+    );
+    assert_eq!(
+        sudo_command(&args(&["--recipe", "it's.toml"])),
+        r"sudo propel build 'it'\''s.toml'"
+    );
 }

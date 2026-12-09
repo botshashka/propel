@@ -113,6 +113,17 @@ pub struct BackingDecision {
     pub warnings: Vec<String>,
 }
 
+impl BackingDecision {
+    /// The hot tier snapshots are kept on under this backing: hugetlbfs for 2 MiB hugepages,
+    /// tmpfs otherwise.
+    pub fn hot_kind(&self) -> crate::manifest::HotKind {
+        match self.mode {
+            MemoryBacking::Hugetlb2m => crate::manifest::HotKind::Hugetlbfs,
+            _ => crate::manifest::HotKind::Tmpfs,
+        }
+    }
+}
+
 const STALL: &str = "4 KiB copy-on-write memory turns into remote TLB flushes there (10–44 s stalls)";
 
 fn unsupported(message: impl Into<String>, remedy: impl Into<String>) -> PropelError {

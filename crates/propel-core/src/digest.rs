@@ -66,6 +66,16 @@ impl Digest {
     }
 
     /// `sha256:` and the first 12 hex chars: enough to tell digests apart in progress lines.
+    /// `sha256-<hex>`: the digest as a file name (no `:`).
+    pub fn file_stem(&self) -> String {
+        format!("sha256-{}", self.hex())
+    }
+
+    /// The inverse of [`Digest::file_stem`].
+    pub fn from_file_stem(stem: &str) -> Option<Digest> {
+        stem.strip_prefix("sha256-").and_then(parse_hex).map(Digest)
+    }
+
     pub fn short(&self) -> String {
         format!("sha256:{}", &self.hex()[..12])
     }

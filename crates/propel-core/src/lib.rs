@@ -31,6 +31,7 @@ pub mod error;
 pub mod fc;
 pub mod fsx;
 pub mod hostfp;
+pub mod hugepool;
 pub mod jcs;
 pub mod lock;
 pub mod macos;
@@ -88,10 +89,11 @@ mod tests {
 #[cfg(test)]
 mod invariants {
     /// Spec §3.1: a VM is never resumed in place (pause → snapshot → kill). Firecracker's
-    /// in-place resume is `PATCH /vm {"state": "<that word>"}`; it must not appear anywhere.
+    /// in-place resume is `PATCH /vm {"state": "<that word>"}`; the word must not appear
+    /// anywhere, quoted or not (a serde variant would serialize to it).
     #[test]
     fn no_in_place_resume_anywhere_in_the_workspace() {
-        let needle = concat!("\"Res", "umed\"");
+        let needle = concat!("Res", "umed");
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut hits = Vec::new();
         let mut stack = vec![root.clone()];

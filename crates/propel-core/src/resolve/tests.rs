@@ -146,13 +146,14 @@ fn a_fresh_resolution_fetches_verifies_and_locks_everything() {
     assert_eq!(
         dests,
         [
+            "plugins/Foo-1.2.jar",
+            "plugins/LuckPerms-Bukkit-5.5.71.jar",
             "plugins/a.jar",
             "plugins/b.jar",
-            "plugins/LuckPerms-Bukkit-5.5.71.jar",
-            "plugins/Foo-1.2.jar"
-        ]
+        ],
+        "canonical: destination order, whatever the recipe's"
     );
-    match &l.plugins[2] {
+    match &l.plugins[1] {
         LockedPlugin::Modrinth {
             version_id,
             sha256,
@@ -328,6 +329,27 @@ fn fill_errors_are_recipe_or_download_errors() {
         "{err}"
     );
 
+    // Fill answering a pinned request with another build is a broken mirror, not a recipe error.
+    let recipe = Recipe::from_toml("[server]\npaper = \"26.3#274\"\neula = true\n", None).unwrap();
+    let t = Fake::with(vec![(
+        format!("{FILL}/projects/paper/versions/26.3/builds/274"),
+        vec![ok(golden("fill/paper-26.3-build-273.json").as_bytes())],
+    )]);
+    let err = resolve(&e, t, &recipe, None, false).unwrap_err();
+    assert_eq!(err.code(), propel_proto::ErrorCode::DownloadFailed);
+    assert!(
+        err.to_string()
+            .contains("asked for build 274, Fill answered build 273"),
+        "{err}"
+    );
+
+    // An API response is capped: a larger one fails instead of parsing a truncated document.
+    let huge = vec![b' '; (MAX_API_BODY + 1) as usize];
+    let t = Fake::with(vec![(stable_url(), vec![ok(&huge)])]);
+    let err = resolve(&e, t, &full_recipe(), None, false).unwrap_err();
+    assert_eq!(err.code(), propel_proto::ErrorCode::DownloadFailed);
+    assert!(err.to_string().contains("larger than 16 MiB"), "{err}");
+
     let mut odd = Recipe::from_toml("[server]\npaper = \"26.3\"\neula = true\n", None).unwrap();
     odd.server.version = "26/3".into();
     let err = resolve(&e, Fake::with(vec![]), &odd, None, false).unwrap_err();
@@ -453,7 +475,7 @@ fn local_input_errors() {
         ),
         (
             format!("{base}[[files]]\nsrc = \"nope\"\ndest = \"x\"\n"),
-            "is not a file",
+            "files[0].src: \"nope\": No such file",
         ),
         (
             format!("{base}[world]\npath = \"test/config.yml\"\n"),
@@ -461,7 +483,7 @@ fn local_input_errors() {
         ),
         (
             format!("plugins = [\"missing\"]\n{base}"),
-            "plugins path \"missing\"",
+            "plugins path: \"missing\": No such file",
         ),
         (
             format!("plugins = [\"plugins/a.jar\", \"plugins\"]\n{base}"),
@@ -512,7 +534,7 @@ fn lock_diffs_name_the_first_change() {
     b.plugins.remove(0);
     assert_eq!(
         lock_diff(&a, &b),
-        "plugins/a.jar is locked but no longer in the recipe"
+        "plugins/Foo-1.2.jar is locked but no longer in the recipe"
     );
     let mut b = a.clone();
     b.files[0].sha256 = Sha256Hex([9; 32]);
@@ -529,4 +551,76 @@ fn lock_diffs_name_the_first_change() {
     let mut b = a.clone();
     b.recipe_hash = Digest([1; 32]);
     assert!(lock_diff(&a, &b).starts_with("recipe_hash: locked"));
+}
+
+#[test]
+fn reordering_the_recipe_leaves_the_lock_alone() {
+    let e = env();
+    let recipe = full_recipe();
+    let first = resolve(&e, online(), &recipe, None, false).unwrap();
+    let mut shuffled = recipe.clone();
+    shuffled.plugins.reverse();
+    let again = resolve(&e, online(), &shuffled, Some(&first.lock), true).unwrap();
+    assert!(!again.lock_changed, "--locked accepts a reordered recipe");
+    assert_eq!(again.lock, first.lock);
+    // A lock written in another order (an older Propel, a hand edit) is equal too.
+    let mut reordered = first.lock.clone();
+    reordered.plugins.reverse();
+    let again = resolve(&e, online(), &recipe, Some(&reordered), true).unwrap();
+    assert!(!again.lock_changed);
+}
+
+#[test]
+fn local_inputs_must_live_in_the_recipe_dir() {
+    let e = env();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret"), b"s").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("secret"), e.dir.join("leak")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), e.dir.join("elsewhere")).unwrap();
+    let base = "[server]\npaper = \"26.3\"\neula = true\n";
+    for (text, needle) in [
+        (
+            format!("{base}[[files]]\nsrc = \"leak\"\ndest = \"x\"\n"),
+            "files[0].src: \"leak\" resolves to",
+        ),
+        (
+            format!("{base}[world]\npath = \"elsewhere\"\n"),
+            "world.path: \"elsewhere\" resolves to",
+        ),
+    ] {
+        let r = Recipe::from_toml(&text, None).unwrap();
+        let online_base = Fake::with(vec![
+            (stable_url(), vec![ok(fill_stable().as_bytes())]),
+            (REAL_PAPER_URL.into(), vec![ok(PAPER)]),
+        ]);
+        let err = resolve(&e, online_base, &r, None, false).unwrap_err();
+        assert_eq!(err.code(), propel_proto::ErrorCode::RecipeInvalid);
+        assert!(err.to_string().contains(needle), "{needle}: {err}");
+    }
+    assert!(
+        !e.store.blob(&Sha256Hex::of(b"s")).exists(),
+        "nothing outside was read into a blob"
+    );
+}
+
+#[test]
+fn a_jar_name_that_is_not_utf8_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let e = env();
+    let name = std::ffi::OsStr::from_bytes(b"bad-\xff.jar");
+    // Not every filesystem accepts non-UTF-8 names (APFS refuses them).
+    if std::fs::write(e.dir.join("plugins").join(name), b"x").is_err() {
+        return;
+    }
+    let r = Recipe::from_toml(
+        "plugins = [\"./plugins\"]\n[server]\npaper = \"26.3\"\neula = true\n",
+        None,
+    )
+    .unwrap();
+    let t = Fake::with(vec![
+        (stable_url(), vec![ok(fill_stable().as_bytes())]),
+        (REAL_PAPER_URL.into(), vec![ok(PAPER)]),
+    ]);
+    let err = resolve(&e, t, &r, None, false).unwrap_err();
+    assert!(err.to_string().contains("has no UTF-8 file name"), "{err}");
 }

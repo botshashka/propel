@@ -489,12 +489,16 @@ pub enum SnapshotsCmd {
     /// Remove leftovers, broken and unrestorable snapshots, and unreferenced recipes, images and
     /// blobs; the flags remove more.
     Prune {
+        /// Also remove snapshots past their `expires_at`.
         #[arg(long)]
         expired: bool,
+        /// Also remove snapshots this host can't restore (fingerprint mismatch).
         #[arg(long)]
         stale: bool,
-        #[arg(long, value_name = "N")]
+        /// Keep only the newest N snapshots of each name (unnamed ones group by recipe).
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
         keep_last: Option<u32>,
+        /// Report what would be removed; change nothing.
         #[arg(long)]
         dry_run: bool,
         /// Verify every snapshot's files in full (sha256 of vmstate, images and each disk-tier

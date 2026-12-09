@@ -370,6 +370,26 @@ pub fn validate_name(name: &str) -> std::result::Result<(), String> {
     }
 }
 
+/// A snapshot name: [`validate_name`], and not `snp_…`, which would read as an id prefix.
+pub fn validate_snapshot_name(name: &str) -> std::result::Result<(), String> {
+    validate_name(name)?;
+    if name.starts_with(crate::store::SNAPSHOT_ID_PREFIX) {
+        return Err(format!(
+            "{name:?} must not start with `{}` (snapshot ids do)",
+            crate::store::SNAPSHOT_ID_PREFIX
+        ));
+    }
+    Ok(())
+}
+
+/// `snapshot.max_age` (or `--max-age`) problems: at least a minute, at most 2^53 ms.
+pub fn max_age_problem(what: &str, d: HumanDuration) -> Option<String> {
+    if d.as_millis() < 60_000 {
+        return Some(format!("{what}: must be ≥ 1m"));
+    }
+    duration_problem(what, d)
+}
+
 /// JVM flags Propel owns or that are proven harmful (spec §4.2).
 pub fn java_arg_problem(arg: &str) -> Option<&'static str> {
     let a = arg.trim();
@@ -444,6 +464,79 @@ pub fn normalize_dest(p: &str) -> Option<String> {
         }
     }
     (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// A Paper version string as Fill names it (`26.3`, `1.21.11-rc3`): safe in a URL path.
+pub fn valid_paper_version(v: &str) -> bool {
+    !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+/// A recipe-relative input path (`plugins[].path`, `files[].src`, `world.path`) stays inside the
+/// recipe directory lexically: relative, no `..`. ([`confine`] also follows symlinks.)
+pub fn is_confined(p: &str) -> bool {
+    !p.is_empty()
+        && Path::new(p)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+/// `dir/rel`, canonical, refused when it resolves (through a symlink) outside `dir`. `what`
+/// names the recipe field in the error.
+pub fn confine(dir: &Path, rel: &str, what: &str, origin: Option<&str>) -> Result<PathBuf> {
+    let invalid = |m: String| PropelError::recipe_invalid(origin, m);
+    if !is_confined(rel) {
+        return Err(invalid(format!("{what}: {rel:?} {OUTSIDE}")));
+    }
+    let base = dir
+        .canonicalize()
+        .map_err(|e| invalid(format!("the recipe directory {}: {e}", dir.display())))?;
+    let full = dir
+        .join(rel)
+        .canonicalize()
+        .map_err(|e| invalid(format!("{what}: {rel:?}: {e}")))?;
+    within(&base, &full, what, rel, origin)?;
+    Ok(full)
+}
+
+fn within(base: &Path, full: &Path, what: &str, rel: &str, origin: Option<&str>) -> Result<()> {
+    if full.starts_with(base) {
+        Ok(())
+    } else {
+        Err(PropelError::recipe_invalid(
+            origin,
+            format!(
+                "{what}: {rel:?} resolves to {} through a symlink, outside the recipe directory; \
+                 copy it in",
+                full.display()
+            ),
+        ))
+    }
+}
+
+const OUTSIDE: &str = "must be a relative path inside the recipe directory (no absolute path or `..`)";
+
+/// Server-dir paths Propel writes itself: no input may write them, or anything under them.
+pub const PROPEL_WRITES: &[&str] = &["eula.txt", "server.properties", ".propel"];
+
+/// The `level-name` values that would put the world over one of the server's own files.
+const RESERVED_LEVEL_NAMES: &[&str] = &[
+    "plugins",
+    propel_proto::guest::SERVER_JAR,
+    "eula.txt",
+    "server.properties",
+    ".propel",
+    "logs",
+    "libraries",
+    "versions",
+    "cache",
+    "config",
+];
+
+/// Whether `dest` (normalized) is, or is under, one of [`PROPEL_WRITES`].
+pub fn written_by_propel(dest: &str) -> bool {
+    PROPEL_WRITES
+        .iter()
+        .any(|r| dest == *r || dest.strip_prefix(r).is_some_and(|rest| rest.starts_with('/')))
 }
 
 /// The world directory name (`level-name`): one plain path segment inside the server dir.
@@ -532,7 +625,7 @@ impl Recipe {
             p.push(format!("schema: must be {RECIPE_SCHEMA}, got {}", self.schema));
         }
         if let Some(n) = &self.name
-            && let Err(e) = validate_name(n)
+            && let Err(e) = validate_snapshot_name(n)
         {
             p.push(format!("name: {e}"));
         }
@@ -552,6 +645,11 @@ impl Recipe {
         }
         if self.server.version.trim().is_empty() {
             p.push("server.version: must not be empty".into());
+        } else if self.server.kind == ServerType::Paper && !valid_paper_version(&self.server.version) {
+            p.push(format!(
+                "server.version: {:?} is not a Paper version (e.g. \"26.3\")",
+                self.server.version
+            ));
         }
         if self.server.build == Build::Number(0) {
             p.push("server.build: must be ≥ 1 or \"latest-stable\"".into());
@@ -571,9 +669,14 @@ impl Recipe {
             ));
         }
         let level = level_name(&self.server.properties);
-        if normalize_dest(&level).is_none_or(|n| n != level) {
+        if normalize_dest(&level).is_none_or(|n| n != level) || level.contains('/') {
             p.push(format!(
                 "server.properties.level-name: {level:?} must be one directory name inside the server dir"
+            ));
+        } else if RESERVED_LEVEL_NAMES.contains(&level.as_str()) {
+            p.push(format!(
+                "server.properties.level-name: {level:?} is one of the server's own files or \
+                 directories; pick another world name"
             ));
         }
         for (i, pl) in self.plugins.iter().enumerate() {
@@ -593,6 +696,8 @@ impl Recipe {
                 Plugin::Path { path } => {
                     if path.trim().is_empty() {
                         p.push(format!("plugins[{i}].path: must not be empty"));
+                    } else if !is_confined(path) {
+                        p.push(format!("plugins[{i}].path: {path:?} {OUTSIDE}"));
                     }
                 }
             }
@@ -601,21 +706,28 @@ impl Recipe {
         for (i, f) in self.files.iter().enumerate() {
             if f.src.trim().is_empty() {
                 p.push(format!("files[{i}].src: must not be empty"));
+            } else if !is_confined(&f.src) {
+                p.push(format!("files[{i}].src: {:?} {OUTSIDE}", f.src));
             }
             match normalize_dest(&f.dest) {
                 None => p.push(format!(
                     "files[{i}].dest: must be a relative path inside the server dir"
                 )),
+                Some(d) if written_by_propel(&d) || d == propel_proto::guest::SERVER_JAR => {
+                    p.push(format!("files[{i}].dest: {d:?} is written by Propel"));
+                }
                 Some(d) if !dests.insert(d.clone()) => {
                     p.push(format!("files[{i}].dest: duplicate {d:?}"));
                 }
                 Some(_) => {}
             }
         }
-        if let Some(w) = &self.world
-            && w.path.trim().is_empty()
-        {
-            p.push("world.path: must not be empty".into());
+        if let Some(w) = &self.world {
+            if w.path.trim().is_empty() {
+                p.push("world.path: must not be empty".into());
+            } else if !is_confined(&w.path) {
+                p.push(format!("world.path: {:?} {OUTSIDE}", w.path));
+            }
         }
         let vm = &self.vm;
         if !(512..=262_144).contains(&vm.memory_mib) || !vm.memory_mib.is_multiple_of(2) {
@@ -684,11 +796,8 @@ impl Recipe {
                 w.timeout,
             ));
         }
-        if snap.max_age.as_millis() < 60_000 {
-            p.push("snapshot.max_age: must be ≥ 1m".into());
-        }
         p.extend(duration_problem("snapshot.settle", snap.settle));
-        p.extend(duration_problem("snapshot.max_age", snap.max_age));
+        p.extend(max_age_problem("snapshot.max_age", snap.max_age));
         p
     }
 }
@@ -705,7 +814,7 @@ pub fn parse_paper_shorthand(s: &str) -> std::result::Result<(String, Build), St
     let (version, build) = match s.split_once('#') {
         None => (s, Build::LatestStable),
         Some((v, b)) => match b.parse::<u32>() {
-            Ok(n) if n > 0 => (v, Build::Number(n)),
+            Ok(n) if n > 0 && b.bytes().all(|c| c.is_ascii_digit()) => (v, Build::Number(n)),
             _ => {
                 return Err(format!(
                     "server.paper: {s:?}: the build after '#' must be a number ≥ 1 (e.g. \"26.3#273\")"
@@ -713,11 +822,7 @@ pub fn parse_paper_shorthand(s: &str) -> std::result::Result<(String, Build), St
             }
         },
     };
-    let ok = !version.is_empty()
-        && version
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
-    if !ok {
+    if !valid_paper_version(version) {
         return Err(format!(
             "server.paper: {s:?}: expected a Paper version, e.g. \"26.3\" or \"26.3#273\""
         ));
@@ -746,6 +851,18 @@ pub fn parse_plugin_shorthand(s: &str) -> std::result::Result<Plugin, String> {
     }
     if s.trim().is_empty() {
         return Err("plugins: an entry is empty".into());
+    }
+    if let Some((scheme, _)) = s.split_once(':')
+        && scheme.len() > 1
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+    {
+        return Err(format!(
+            "plugin {s:?}: unknown source {scheme:?} (use modrinth:<project>@<version> or a local \
+             path; anything else needs a [[plugins]] table)"
+        ));
     }
     Ok(Plugin::Path { path: s.to_owned() })
 }
@@ -822,31 +939,53 @@ pub fn expand_shorthand(t: &mut toml::Table) -> std::result::Result<bool, Vec<St
     }
 }
 
+/// Whether `name` is a plugin jar's file name (`*.jar`, any case, not hidden).
+pub fn is_plugin_jar_name(name: &str) -> bool {
+    !name.starts_with('.')
+        && Path::new(name)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
+}
+
 /// Expands a `source = "path"` plugin relative to the recipe directory: a `.jar` file yields
-/// itself; a directory yields its `*.jar` entries (non-recursive, sorted by file name).
+/// itself; a directory yields its `*.jar` entries (non-recursive, sorted by file name). Every
+/// result is canonical and inside the recipe directory ([`confine`]).
 pub fn expand_path_plugin(recipe_dir: &Path, path: &str, origin: Option<&str>) -> Result<Vec<PathBuf>> {
-    let full = recipe_dir.join(path);
-    let is_jar = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jar"));
+    let what = "plugins path";
+    let full = confine(recipe_dir, path, what, origin)?;
+    let base = recipe_dir
+        .canonicalize()
+        .map_err(|e| PropelError::io("resolve", recipe_dir, e))?;
+    let is_jar = |p: &Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_none_or(is_plugin_jar_name)
+    };
     let invalid = |msg: String| PropelError::recipe_invalid(origin, msg);
-    let meta = std::fs::metadata(&full).map_err(|e| invalid(format!("plugins path {path:?}: {e}")))?;
+    let meta = std::fs::metadata(&full).map_err(|e| invalid(format!("{what} {path:?}: {e}")))?;
     if meta.is_file() {
+        // The name as written: it is the jar's name in plugins/.
         return if is_jar(&full) {
-            Ok(vec![full])
+            Ok(vec![recipe_dir.join(path)])
         } else {
-            Err(invalid(format!("plugins path {path:?}: not a .jar file")))
+            Err(invalid(format!("{what} {path:?}: not a .jar file")))
         };
     }
     let mut jars = Vec::new();
-    for entry in std::fs::read_dir(&full).map_err(|e| invalid(format!("plugins path {path:?}: {e}")))? {
-        let entry = entry.map_err(|e| invalid(format!("plugins path {path:?}: {e}")))?;
+    let dir = recipe_dir.join(path);
+    for entry in std::fs::read_dir(&dir).map_err(|e| invalid(format!("{what} {path:?}: {e}")))? {
+        let entry = entry.map_err(|e| invalid(format!("{what} {path:?}: {e}")))?;
         let p = entry.path();
         if is_jar(&p) && p.is_file() {
+            let canon = p.canonicalize().map_err(|e| PropelError::io("resolve", &p, e))?;
+            within(&base, &canon, what, &p.display().to_string(), origin)?;
+            // Keep the entry's own name: it is the jar's name in plugins/.
             jars.push(p);
         }
     }
     if jars.is_empty() {
         return Err(invalid(format!(
-            "plugins path {path:?}: directory contains no .jar files"
+            "{what} {path:?}: directory contains no .jar files"
         )));
     }
     jars.sort();

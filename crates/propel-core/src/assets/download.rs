@@ -6,8 +6,8 @@
 //! scripted responses; [`UreqTransport`] is the real one (rustls on ring, webpki roots).
 
 use crate::PropelError;
-use crate::digest::Sha256Hex;
-use sha2::{Digest as _, Sha256};
+use crate::digest::{Sha256Hex, Sha512Hex};
+use sha2::{Digest as _, Sha256, Sha512};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -318,18 +318,74 @@ pub enum VerifyError {
     Local(PropelError),
 }
 
-/// Removes a path when dropped unless disarmed.
-struct RemoveOnDrop<'a>(Option<&'a Path>);
-impl Drop for RemoveOnDrop<'_> {
-    fn drop(&mut self) {
-        if let Some(p) = self.0 {
-            let _ = std::fs::remove_file(p);
-        }
-    }
+/// What a verified stream must be.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Check {
+    pub sha256: Option<Sha256Hex>,
+    pub sha512: Option<Sha512Hex>,
+    /// The exact length: reading stops one byte past it, so a source can't fill the disk before
+    /// the digest check.
+    pub size: Option<u64>,
 }
 
-/// Streams `body` into `dst` via `dst.partial`, which is renamed into place only once the bytes
-/// verify and is removed on every failure. Returns the byte count.
+/// Copies `body` into `out`, hashing on the way (sha256 always, sha512 when expected), then
+/// checks every expectation in `want`. Returns the sha256 and the byte count. `local` maps a
+/// failed write to `out`.
+pub fn copy_verified(
+    body: impl Read,
+    out: &mut impl Write,
+    want: &Check,
+    local: &dyn Fn(std::io::Error) -> VerifyError,
+) -> Result<(Sha256Hex, u64), VerifyError> {
+    let mut body = body.take(want.size.map_or(u64::MAX, |n| n.saturating_add(1)));
+    let mut s256 = Sha256::new();
+    let mut s512 = want.sha512.map(|_| Sha512::new());
+    let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0u64;
+    loop {
+        let n = match body.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(VerifyError::Read(e)),
+        };
+        s256.update(&buf[..n]);
+        if let Some(h) = &mut s512 {
+            h.update(&buf[..n]);
+        }
+        out.write_all(&buf[..n]).map_err(local)?;
+        total += n as u64;
+    }
+    let discarded = "the file was discarded";
+    if let Some(size) = want.size.filter(|s| *s != total) {
+        let got = if total > size {
+            "more".to_owned()
+        } else {
+            format!("only {total}")
+        };
+        return Err(VerifyError::Mismatch(format!(
+            "expected {size} bytes, got {got}; {discarded}"
+        )));
+    }
+    let sha256 = Sha256Hex(s256.finalize().into());
+    if let Some(w) = want.sha256.filter(|w| *w != sha256) {
+        return Err(VerifyError::Mismatch(format!(
+            "sha256 mismatch: expected {w}, got {sha256} ({total} bytes); {discarded}"
+        )));
+    }
+    if let (Some(w), Some(h)) = (want.sha512, s512) {
+        let got = Sha512Hex(h.finalize().into());
+        if got != w {
+            return Err(VerifyError::Mismatch(format!(
+                "sha512 mismatch: expected {w}, got {got}; {discarded}"
+            )));
+        }
+    }
+    Ok((sha256, total))
+}
+
+/// Streams `body` into `dst` via `dst.partial`, which is published ([`crate::fsx::publish`])
+/// only once the bytes verify and is removed on every failure. Returns the byte count.
 pub fn write_verified(body: impl Read, dst: &Path, want: &Expected) -> Result<u64, VerifyError> {
     use std::os::unix::fs::OpenOptionsExt;
     let partial = dst.with_extension("partial");
@@ -344,42 +400,28 @@ pub fn write_verified(body: impl Read, dst: &Path, want: &Expected) -> Result<u6
         .mode(want.mode)
         .open(&partial)
         .map_err(local)?;
-    let mut cleanup = RemoveOnDrop(Some(&partial));
-    let mut body = body.take(want.size.map_or(u64::MAX, |n| n.saturating_add(1)));
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    let mut total = 0u64;
-    loop {
-        let n = match body.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(VerifyError::Read(e)),
-        };
-        h.update(&buf[..n]);
-        f.write_all(&buf[..n]).map_err(local)?;
-        total += n as u64;
-    }
-    if let Some(size) = want.size.filter(|s| *s != total) {
-        let got = if total > size { "more" } else { "only" };
-        return Err(VerifyError::Mismatch(format!(
-            "expected {size} bytes, got {got} {total}; the file was discarded"
-        )));
-    }
-    let got = Sha256Hex(h.finalize().into());
-    if got != want.sha256 {
-        return Err(VerifyError::Mismatch(format!(
-            "sha256 mismatch: expected {}, got {got} ({total} bytes); the file was discarded",
-            want.sha256
-        )));
-    }
-    // The umask may have narrowed `mode` at creation.
-    crate::fsx::chmod(&partial, want.mode).map_err(VerifyError::Local)?;
-    f.sync_all().map_err(local)?;
+    let cleanup = crate::fsx::RemoveOnDrop::new(&partial);
+    let check = Check {
+        sha256: Some(want.sha256),
+        sha512: None,
+        size: want.size,
+    };
+    let (_, total) = copy_verified(body, &mut f, &check, &local)?;
     drop(f);
-    std::fs::rename(&partial, dst).map_err(local)?;
-    cleanup.0 = None;
+    crate::fsx::publish(&partial, dst, want.mode).map_err(VerifyError::Local)?;
+    cleanup.disarm();
     Ok(total)
+}
+
+impl Fail {
+    /// The error a caller reports for `url`: any status left after retries is `download_failed`.
+    pub fn into_error(self, url: &str) -> PropelError {
+        match self {
+            Fail::Status(r) => download_failed(url, format!("HTTP {}", r.status)),
+            Fail::Exhausted(m) => download_failed(url, m),
+            Fail::Fatal(e) => e,
+        }
+    }
 }
 
 /// Hashes a file.
@@ -414,11 +456,8 @@ pub fn fetch_verified(
     want: &Expected,
     dst: &Path,
 ) -> crate::Result<u64> {
-    http.download(url, headers, want, dst).map_err(|f| match f {
-        Fail::Status(r) => download_failed(url, format!("HTTP {}", r.status)),
-        Fail::Exhausted(m) => download_failed(url, m),
-        Fail::Fatal(e) => e,
-    })
+    http.download(url, headers, want, dst)
+        .map_err(|f| f.into_error(url))
 }
 
 #[cfg(test)]

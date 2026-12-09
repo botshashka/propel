@@ -20,7 +20,6 @@ pub const DONE_MARKER: &str = "Done (";
 pub const BAKE_HEADROOM_MIB: u64 = 2048;
 /// A run boot's server drive is read-only (writes go to the tmpfs overlay): tree + slack.
 pub const RUN_HEADROOM_MIB: u64 = 64;
-pub const INSTANCES_DIR: &str = "/run/propel/instances";
 /// What a ready boot reports, in its instance directory.
 pub const STATE_FILE: &str = "state.json";
 /// Lines of `fc.log`, `serial.log` and the Paper log kept for a failure report (§3.2).
@@ -347,6 +346,23 @@ pub fn install_stop_signals() {
 
 pub fn stop_requested() -> bool {
     STOP.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The error of a long operation that a SIGINT/SIGTERM ended `what` (e.g. "before the bake").
+pub fn stopped(what: &str) -> crate::PropelError {
+    crate::PropelError::BootFailed {
+        message: format!("stopped by SIGINT/SIGTERM {what}"),
+        log_tail: Vec::new(),
+    }
+}
+
+/// Fails with [`stopped`] once a stop was requested: a checkpoint between long steps.
+pub fn stop_checkpoint(what: &str) -> crate::Result<()> {
+    if stop_requested() {
+        Err(stopped(what))
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]

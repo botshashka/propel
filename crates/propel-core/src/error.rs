@@ -219,6 +219,14 @@ impl PropelError {
         PropelError::Internal(e.to_string())
     }
 
+    /// `restore_failed` with no guest log.
+    pub fn restore_failed(message: impl Into<String>) -> Self {
+        PropelError::RestoreFailed {
+            message: message.into(),
+            log_tail: Vec::new(),
+        }
+    }
+
     /// An I/O failure on `path` (`"<what> <path>: <error>"`), an internal error.
     pub fn io(what: &str, path: &std::path::Path, e: std::io::Error) -> Self {
         PropelError::Internal(format!("{what} {}: {e}", path.display()))

@@ -59,8 +59,7 @@ fn blobs_are_content_addressed_and_verified() {
     assert_eq!(std::fs::read(s.blob(&sha)).unwrap(), b"hello");
     // Idempotent.
     assert_eq!(s.put_blob_file(&src).unwrap().0, sha);
-    use sha2::Digest as _;
-    let sha512 = Sha512Hex(Sha512::digest(b"hello").into());
+    let sha512 = crate::digest::Sha512Hex(sha2::Sha512::digest(b"hello").into());
     let ok = Check {
         sha256: Some(sha),
         sha512: Some(sha512),
@@ -68,8 +67,8 @@ fn blobs_are_content_addressed_and_verified() {
     };
     s.ingest(&b"hello"[..], &ok).unwrap();
     let bad = [
-        (Check { size: Some(4), ..ok }, "expected 4 bytes, got more than"),
-        (Check { size: Some(9), ..ok }, "expected 9 bytes, got 5"),
+        (Check { size: Some(4), ..ok }, "expected 4 bytes, got more;"),
+        (Check { size: Some(9), ..ok }, "expected 9 bytes, got only 5"),
         (
             Check {
                 sha256: Some(Sha256Hex([0; 32])),
@@ -79,7 +78,7 @@ fn blobs_are_content_addressed_and_verified() {
         ),
         (
             Check {
-                sha512: Some(Sha512Hex([0; 64])),
+                sha512: Some(crate::digest::Sha512Hex([0; 64])),
                 ..ok
             },
             "sha512 mismatch",
@@ -87,7 +86,7 @@ fn blobs_are_content_addressed_and_verified() {
     ];
     for (c, needle) in bad {
         match s.ingest(&b"hello"[..], &c) {
-            Err(IngestError::Mismatch(m)) => assert!(m.contains(needle), "{needle}: {m}"),
+            Err(VerifyError::Mismatch(m)) => assert!(m.contains(needle), "{needle}: {m}"),
             other => panic!("{needle}: {other:?}"),
         }
     }
@@ -99,6 +98,32 @@ fn blobs_are_content_addressed_and_verified() {
     assert_eq!(names, [sha.to_string()]);
     let e = s.put_blob_file(&d.path().join("missing")).unwrap_err();
     assert!(e.to_string().contains("missing"), "{e}");
+}
+
+#[test]
+fn a_blob_written_in_one_pass_is_hashed_as_written() {
+    let (_d, s) = store();
+    let sha = s
+        .put_blob_with(|w| w.write_all(b"world").map_err(PropelError::internal))
+        .unwrap();
+    assert_eq!(sha, Sha256Hex::of(b"world"));
+    assert_eq!(std::fs::read(s.blob(&sha)).unwrap(), b"world");
+    // Again: the existing blob is kept and the temp file goes.
+    assert_eq!(
+        s.put_blob_with(|w| w.write_all(b"world").map_err(PropelError::internal))
+            .unwrap(),
+        sha
+    );
+    // A failing writer leaves nothing behind.
+    let e = s
+        .put_blob_with(|_| Err(PropelError::internal("boom")))
+        .unwrap_err();
+    assert!(e.to_string().contains("boom"));
+    let names: Vec<_> = std::fs::read_dir(s.blobs_dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, [sha.to_string()]);
 }
 
 struct FailingReader;
@@ -113,7 +138,7 @@ fn a_broken_source_is_a_read_error() {
     let (_d, s) = store();
     assert!(matches!(
         s.ingest(FailingReader, &Check::default()),
-        Err(IngestError::Read(_))
+        Err(VerifyError::Read(_))
     ));
 }
 
@@ -127,11 +152,37 @@ fn builds_share_the_lock_and_maintenance_takes_it_alone() {
     assert!(e.to_string().contains("propel build"), "{e}");
     drop(a);
     drop(_b);
-    let x = s.lock_exclusive().unwrap();
+    // A child another test thread forks holds our fds until it execs: retry briefly.
+    let x = (0..200)
+        .find_map(|_| {
+            s.lock_exclusive().ok().or_else(|| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                None
+            })
+        })
+        .expect("free once the shared holds are dropped");
     let e = s.lock_shared().unwrap_err();
     assert!(e.to_string().contains("snapshots rm"), "{e}");
     drop(x);
     s.lock_shared().unwrap();
+}
+
+#[test]
+fn a_root_owned_store_says_to_use_sudo() {
+    let (_d, s) = store();
+    std::fs::create_dir_all(&s.home).unwrap();
+    std::fs::write(s.lock_file(), b"").unwrap();
+    crate::fsx::chmod(&s.lock_file(), 0o444).unwrap();
+    // Root ignores the mode; the error only exists for a normal user.
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        let e = s.lock_shared().unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::EnvUnsupported);
+        assert!(
+            e.to_string().contains("belongs to root") && format!("{e:?}").contains("sudo"),
+            "{e:?}"
+        );
+    }
 }
 
 #[test]
@@ -157,16 +208,35 @@ fn ulids_sort_by_time_and_ids_validate() {
 }
 
 #[test]
-fn remove_on_drop_removes_files_and_dirs_unless_disarmed() {
-    let d = tempfile::tempdir().unwrap();
-    let f = d.path().join("f");
-    let dir = d.path().join("dir");
-    std::fs::write(&f, "").unwrap();
-    std::fs::create_dir_all(dir.join("x")).unwrap();
-    drop(RemoveOnDrop(Some(f.clone())));
-    drop(RemoveOnDrop(Some(dir.clone())));
-    assert!(!f.exists() && !dir.exists());
-    std::fs::write(&f, "").unwrap();
-    drop(RemoveOnDrop(Some(f.clone())).disarm());
-    assert!(f.exists());
+fn derived_names_round_trip() {
+    let s = Store::new(Path::new("/var/lib/propel"), Path::new(RUN_DIR));
+    let key = Digest([0xab; 32]);
+    let stem = key.file_stem();
+    assert_eq!(stem, format!("sha256-{}", "ab".repeat(32)));
+    assert_eq!(Digest::from_file_stem(&stem), Some(key));
+    assert_eq!(Digest::from_file_stem("sha256-zz"), None);
+    assert_eq!(Digest::from_file_stem(&"ab".repeat(32)), None);
+    for name in [format!("{stem}.ext4"), format!("{stem}.json")] {
+        assert_eq!(Store::image_key(&name), Some(key), "{name}");
+    }
+    assert_eq!(Store::image_key("README"), None);
+    assert_eq!(Store::image_key(&format!("{stem}.txt")), None);
+    let tmp = s.image_tmp("op_1");
+    assert!(Store::is_image_tmp(&tmp.file_name().unwrap().to_string_lossy()));
+    assert!(!Store::is_image_tmp(&format!("{stem}.ext4")));
+    assert_eq!(
+        s.bake_lock(&key),
+        Path::new(RUN_DIR).join(format!("locks/bake-{}.lock", key.hex()))
+    );
+    for kind in [HotKind::Hugetlbfs, HotKind::Tmpfs] {
+        let p = s.hot_path(&kind, "snp_X");
+        assert_eq!(p.parent().unwrap(), s.hot_dir(&kind));
+        assert!(s.is_hot_path(&p), "{}", p.display());
+    }
+    assert_eq!(s.hot_path(&HotKind::Hugetlbfs, "snp_X"), s.hugetlb_hot("snp_X"));
+    assert_eq!(s.hot_path(&HotKind::Tmpfs, "snp_X"), s.shm_hot("snp_X"));
+    assert!(!s.is_hot_path(Path::new("/etc/passwd")));
+    assert!(!s.is_hot_path(&s.shm_hot_dir()));
+    assert_eq!(op_suffix("op_01ABC"), "01ABC");
+    assert_eq!(op_suffix("x"), "x");
 }

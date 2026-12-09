@@ -10,13 +10,13 @@
 
 use crate::Result;
 use crate::mc::slp::SlpResult;
-use propel_proto::guest::{GuestMode, LaunchEgress};
+use propel_proto::guest::LaunchEgress;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// How a VM ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Exited {
     /// The exit code, when it exited.
     pub code: Option<i32>,
@@ -48,7 +48,6 @@ pub enum Ready {
 pub struct VmSpec {
     pub id: String,
     pub server_image: PathBuf,
-    pub mode: GuestMode,
     pub vcpus: u32,
     pub mem_mib: u32,
     /// The slot's egress (a bake always has `nat`).
@@ -84,9 +83,12 @@ impl VmHandle {
 
 /// Where a snapshot is written: a fresh directory on tmpfs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StagingDir(pub PathBuf);
+pub struct StagingDir(PathBuf);
 
 impl StagingDir {
+    pub fn new(dir: impl Into<PathBuf>) -> StagingDir {
+        StagingDir(dir.into())
+    }
     pub fn vmstate(&self) -> PathBuf {
         self.0.join(crate::store::VMSTATE)
     }
@@ -133,7 +135,10 @@ pub trait PausedVm: Send + std::fmt::Debug {
 pub struct BakeReport {
     pub boot_ms: f64,
     pub paper_done_secs: Option<f64>,
+    /// Paper's exit code: 0 when Propel's `stop` ended it; anything else fails the build.
     pub paper_exit_code: i32,
+    /// The serial console's tail, for a failure report.
+    pub log_tail: Vec<String>,
 }
 
 /// Boots VMs (Firecracker in v0.1).

@@ -31,7 +31,10 @@ fn online() -> Arc<Fake> {
 enum Fail {
     None,
     Bake,
+    /// The bake ran, but Paper exited non-zero.
+    BakeExit,
     Boot,
+    Pause,
     Snapshot,
 }
 
@@ -85,6 +88,13 @@ impl RunningVm for FakeRunning {
         &self.handle
     }
     fn pause(self: Box<Self>) -> Result<Box<dyn PausedVm>> {
+        if self.fail == Fail::Pause {
+            // Like Firecracker's: the VM is killed (dropped) on the way out.
+            return Err(PropelError::BootFailed {
+                message: "pause: 400 boom".into(),
+                log_tail: vec![],
+            });
+        }
         Ok(Box::new(FakePaused(*self)))
     }
     fn kill(self: Box<Self>) -> Result<Exited> {
@@ -142,7 +152,6 @@ impl Hypervisor for FakeHv {
                 log_tail: vec![],
             });
         }
-        assert_eq!(spec.mode, GuestMode::Run);
         let vm = fake_vm(0, 0, true, LP_CREATED);
         // Like Firecracker's: an instance dir that outlives the VM, holding the vsock and logs.
         let dir = self.instances.path().join(&spec.id);
@@ -178,7 +187,8 @@ impl Hypervisor for FakeHv {
     }
 
     fn bake(&self, spec: &VmSpec) -> Result<BakeReport> {
-        assert_eq!((spec.mode, spec.egress), (GuestMode::Bake, LaunchEgress::Nat));
+        assert_eq!(spec.egress, LaunchEgress::Nat);
+        assert!(spec.id.starts_with("bake-"), "{}", spec.id);
         self.calls.lock().unwrap().bakes.push(spec.server_image.clone());
         if self.fail.get() == Fail::Bake {
             return Err(PropelError::BootFailed {
@@ -195,7 +205,8 @@ impl Hypervisor for FakeHv {
         Ok(BakeReport {
             boot_ms: 9000.0,
             paper_done_secs: Some(8.0),
-            paper_exit_code: 0,
+            paper_exit_code: if self.fail.get() == Fail::BakeExit { 1 } else { 0 },
+            log_tail: vec!["[ERROR] plugin crashed".into()],
         })
     }
 }
@@ -205,6 +216,8 @@ impl Hypervisor for FakeHv {
 struct FakeImages {
     packed: RefCell<Vec<BTreeMap<String, String>>>,
     fscks: Cell<u32>,
+    /// `fsck` reports uncorrectable errors (exit 4); `shrink` fails.
+    broken: Cell<Option<&'static str>>,
 }
 
 fn tree(dir: &Path) -> BTreeMap<String, String> {
@@ -238,21 +251,27 @@ impl ImageOps for FakeImages {
     }
     fn fsck(&self, _: &Path) -> Result<i32> {
         self.fscks.set(self.fscks.get() + 1);
+        if self.broken.get() == Some("fsck") {
+            return Err(PropelError::Internal("e2fsck exited 4".into()));
+        }
         Ok(0)
     }
     fn shrink(&self, img: &Path, slack_mib: u64) -> Result<u64> {
         assert_eq!(slack_mib, IMAGE_SLACK_MIB);
+        if self.broken.get() == Some("shrink") {
+            return Err(PropelError::Internal("resize2fs exited 1".into()));
+        }
         Ok(std::fs::metadata(img).unwrap().len())
     }
 }
 
-/// Models the real tier: the first mount hides what was written under shm before it, and
-/// `prepare` refuses an unmounted tier.
+/// Models the real tier: the first mount hides what was written under shm before it, and an
+/// unmounted tier refuses files.
 struct Pool {
     shm: PathBuf,
     mounts: Cell<u32>,
-    prepared: RefCell<Vec<u64>>,
-    released: RefCell<Vec<u64>>,
+    created: RefCell<Vec<u64>>,
+    released: RefCell<Vec<HotKind>>,
 }
 
 impl Pool {
@@ -260,9 +279,16 @@ impl Pool {
         Pool {
             shm,
             mounts: Cell::new(0),
-            prepared: RefCell::default(),
+            created: RefCell::default(),
             released: RefCell::default(),
         }
+    }
+
+    fn mounted(&self) -> Result<()> {
+        if self.mounts.get() == 0 {
+            return Err(PropelError::internal("the hot tier is not mounted"));
+        }
+        Ok(())
     }
 }
 
@@ -274,15 +300,16 @@ impl HotEnv for Pool {
         self.mounts.set(self.mounts.get() + 1);
         Ok(())
     }
-    fn prepare(&self, _: &HotKind, bytes: u64) -> Result<()> {
-        if self.mounts.get() == 0 {
-            return Err(PropelError::internal("the hot tier is not mounted"));
-        }
-        self.prepared.borrow_mut().push(bytes);
-        Ok(())
+    fn check(&self, _: &HotKind) -> Result<()> {
+        self.mounted()
     }
-    fn release(&self, _: &HotKind, bytes: u64) {
-        self.released.borrow_mut().push(bytes);
+    fn create(&self, kind: &HotKind, path: &Path, bytes: u64) -> Result<snapshots::hot::HotFile> {
+        self.mounted()?;
+        self.created.borrow_mut().push(bytes);
+        snapshots::hot::HotFile::create(kind, path, bytes)
+    }
+    fn release(&self, kind: &HotKind) {
+        self.released.borrow_mut().push(kind.clone());
     }
 }
 
@@ -538,7 +565,10 @@ fn a_cold_build_bakes_snapshots_and_commits_both_tiers() {
     assert_eq!(std::fs::read(&hot.path).unwrap(), fx.hv.mem);
     // Mounted once, before the bake staged anything: a mount hides what's under it.
     assert_eq!(fx.pool.mounts.get(), 1);
-    assert_eq!(*fx.pool.prepared.borrow(), [2 * PAGE]);
+    assert!(
+        fx.pool.created.borrow().is_empty(),
+        "tmpfs renames the staged file in"
+    );
     assert!(fx.pool.released.borrow().is_empty());
     // Disk tier: ready, one stored page.
     let disk = m.artifacts.mem.tiers.disk.as_ref().unwrap();
@@ -557,9 +587,9 @@ fn a_cold_build_bakes_snapshots_and_commits_both_tiers() {
     assert!(log.contains("# serial (tail)\n[    0.1] serial line"), "{log}");
     // The recipe record.
     let rdir = fx.store.recipe_dir(&m.fingerprint.recipe_hash);
-    let recipe_json = std::fs::read(rdir.join(RECIPE_JSON)).unwrap();
+    let recipe_json = std::fs::read(rdir.join(store::RECIPE_JSON)).unwrap();
     assert_eq!(Digest::of(&recipe_json), m.fingerprint.recipe_hash);
-    let lock: Lock = serde_json::from_slice(&std::fs::read(rdir.join(LOCK_JSON)).unwrap()).unwrap();
+    let lock: Lock = serde_json::from_slice(&std::fs::read(rdir.join(store::LOCK_JSON)).unwrap()).unwrap();
     assert_eq!(lock, b.lock);
     fx.assert_clean();
 }
@@ -570,7 +600,7 @@ impl Built {
         let p = fx
             .store
             .recipe_dir(&self.manifest.fingerprint.recipe_hash)
-            .join(RECIPE_JSON);
+            .join(store::RECIPE_JSON);
         serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
     }
 }
@@ -670,7 +700,7 @@ fn a_bake_failure_leaves_nothing_behind() {
 
 #[test]
 fn a_boot_or_snapshot_failure_leaves_the_baked_image_and_nothing_else() {
-    for fail in [Fail::Boot, Fail::Snapshot] {
+    for fail in [Fail::Boot, Fail::Pause, Fail::Snapshot] {
         let fx = Fx::new();
         fx.hv.fail.set(fail);
         let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
@@ -684,7 +714,7 @@ fn a_boot_or_snapshot_failure_leaves_the_baked_image_and_nothing_else() {
         let hot = fx.store.shm().join("hot");
         assert_eq!(std::fs::read_dir(&hot).map(|d| d.count()).unwrap_or(0), 0);
         fx.assert_clean();
-        if fail == Fail::Snapshot {
+        if fail != Fail::Boot {
             assert_eq!(fx.calls().kills, 1, "the VM is gone");
         }
         // The retry reuses the bake.
@@ -868,10 +898,9 @@ fn a_commit_failure_after_the_hot_copy_removes_it_and_returns_the_pages() {
     std::fs::write(fx.store.snapshots_dir().join(store::STAGING), b"in the way").unwrap();
     let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
     assert!(r.is_err());
-    assert_eq!(*fx.pool.prepared.borrow(), [2 * PAGE]);
     assert_eq!(
         *fx.pool.released.borrow(),
-        [2 * PAGE],
+        [HotKind::Tmpfs],
         "the pages are handed back"
     );
     let hot = fx.store.shm().join("hot");
@@ -886,4 +915,139 @@ fn a_commit_failure_after_the_hot_copy_removes_it_and_returns_the_pages() {
             .next()
             .is_none()
     );
+}
+
+#[test]
+fn a_cache_hit_needs_the_same_name_and_lifetime() {
+    let fx = Fx::new();
+    let named = |n: &str, max_age_s| BuildOptions {
+        name: Some(n.into()),
+        max_age_s,
+        ..Default::default()
+    };
+    let first = fx.build(&named("a", None));
+    let renamed = fx.build(&named("b", None));
+    assert!(
+        !renamed.cached && renamed.bake_cached,
+        "another name is another snapshot"
+    );
+    assert_eq!(renamed.manifest.name.as_deref(), Some("b"));
+    let shorter = fx.build(&named("a", Some(3600)));
+    assert!(!shorter.cached, "another max_age is another snapshot");
+    assert_eq!(shorter.manifest.max_age_s, 3600);
+    let again = fx.build(&named("a", None));
+    assert!(again.cached);
+    assert_eq!(again.manifest.id, first.manifest.id);
+    assert_eq!(fx.calls().bakes.len(), 1);
+}
+
+#[test]
+fn max_age_is_checked_before_anything_runs() {
+    let fx = Fx::new();
+    for bad in [0, 59, 1 << 53] {
+        let (r, events) = fx.build_with(
+            online(),
+            &fx.recipe(RECIPE),
+            None,
+            &BuildOptions {
+                max_age_s: Some(bad),
+                ..Default::default()
+            },
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.code(), ErrorCode::InvalidArgument, "{bad}: {e}");
+        assert!(e.to_string().contains("--max-age"), "{e}");
+        assert!(events.is_empty());
+    }
+    check_max_age(60).unwrap();
+}
+
+#[test]
+fn a_paper_that_exits_by_itself_fails_the_bake() {
+    let fx = Fx::new();
+    fx.hv.fail.set(Fail::BakeExit);
+    let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+    match r.unwrap_err() {
+        PropelError::BootFailed { message, log_tail } => {
+            assert!(message.contains("Paper exited 1 during the bake"), "{message}");
+            assert_eq!(log_tail, ["[ERROR] plugin crashed"]);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_dir(fx.store.images_dir()).unwrap().count(),
+        0,
+        "nothing cached"
+    );
+    assert!(fx.calls().boots.is_empty());
+    fx.assert_clean();
+}
+
+#[test]
+fn concurrent_builds_of_one_recipe_bake_once() {
+    let fx = Fx::new();
+    let first = fx.build(&BuildOptions::default());
+    let image = Path::new(&first.manifest.artifacts.images[1].path);
+    let key = Store::image_key(&image.file_name().unwrap().to_string_lossy()).unwrap();
+    // Another build holds the key's bake lock for a moment.
+    let held = crate::fsx::lock_file(&fx.store.bake_lock(&key), false)
+        .unwrap()
+        .unwrap();
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        drop(held);
+    });
+    let (r, events) = fx.build_with(
+        online(),
+        &fx.recipe(RECIPE),
+        Some(&first.lock),
+        &BuildOptions {
+            force: true,
+            ..Default::default()
+        },
+    );
+    other.join().unwrap();
+    let b = r.unwrap();
+    assert!(b.bake_cached, "the waiter finds the image the holder baked");
+    let bake: Vec<&str> = events
+        .iter()
+        .filter(|(p, _)| *p == BuildPhase::Bake)
+        .map(|(_, m)| m.as_str())
+        .collect();
+    assert!(
+        bake[0].starts_with("waiting for another build baking image"),
+        "{bake:?}"
+    );
+    assert!(bake[1].starts_with("cached image"), "{bake:?}");
+    assert_eq!(fx.calls().bakes.len(), 1);
+}
+
+#[test]
+fn guest_ports_lead_with_the_game_port() {
+    let fx = Fx::new();
+    let b = fx.build(&BuildOptions::default());
+    assert_eq!(b.manifest.guest.ports.len(), 1);
+    assert_eq!(b.manifest.guest.ports[0].guest, GAME_PORT);
+}
+
+#[test]
+fn a_broken_image_after_the_bake_is_never_published() {
+    for step in ["fsck", "shrink"] {
+        let fx = Fx::new();
+        fx.images.broken.set(Some(step));
+        let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+        let e = r.unwrap_err();
+        assert!(
+            e.to_string()
+                .contains(if step == "fsck" { "e2fsck" } else { "resize2fs" }),
+            "{e}"
+        );
+        assert_eq!(
+            std::fs::read_dir(fx.store.images_dir()).unwrap().count(),
+            0,
+            "{step}"
+        );
+        assert!(fx.calls().boots.is_empty());
+        fx.assert_clean();
+    }
 }

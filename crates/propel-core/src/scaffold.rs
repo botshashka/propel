@@ -4,7 +4,7 @@
 //! shape) with the optional sections present as comments. The EULA is never implied: without
 //! `--accept-eula` the file says `eula = false` and `propel build` refuses until it is flipped.
 
-use crate::recipe::validate_name;
+use crate::recipe::validate_snapshot_name;
 use crate::{PropelError, Result};
 
 pub const DEFAULT_PAPER_VERSION: &str = "26.3";
@@ -34,11 +34,11 @@ pub fn name_from_dir(dir: &str) -> Option<String> {
         .take(63)
         .collect();
     let out = out.trim_end_matches(['-', '.', '_']).to_owned();
-    validate_name(&out).is_ok().then_some(out)
+    validate_snapshot_name(&out).is_ok().then_some(out)
 }
 
 pub fn render(opts: &InitOptions) -> Result<String> {
-    validate_name(&opts.name).map_err(|e| PropelError::InvalidArgument(format!("--name {e}")))?;
+    validate_snapshot_name(&opts.name).map_err(|e| PropelError::InvalidArgument(format!("--name {e}")))?;
     let v = &opts.paper_version;
     if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
         return Err(PropelError::InvalidArgument(format!(

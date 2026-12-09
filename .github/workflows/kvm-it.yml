@@ -38,6 +38,11 @@ concurrency:
 permissions:
   contents: read
 
+# `bash -eo pipefail` for every step: a failing command on the left of a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
 env:
   CARGO_TERM_COLOR: always
   TARGET: x86_64-unknown-linux-musl

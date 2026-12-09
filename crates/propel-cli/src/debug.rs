@@ -1,12 +1,12 @@
 //! `propel debug …` (hidden): developer tools. `boot` cold-boots a server in a microVM (Linux,
 //! root); the rest talk to a running guest through its instance directory's `v.sock`.
 
-use crate::Out;
 use crate::cli::{
     DebugBootArgs, DebugCmd, DebugControlArgs, DebugExecArgs, DebugLogsArgs, DebugStepArgs, EgressArg,
     InstanceArg,
 };
 use crate::ctx::Ctx;
+use crate::{Out, line};
 use propel_core::boot;
 use propel_core::fc::config::VSOCK_UDS;
 use propel_core::vsock::{self, Control};
@@ -34,10 +34,6 @@ fn uds(ctx: &Ctx, a: &InstanceArg) -> Result<PathBuf> {
 
 fn dur(d: propel_core::duration::HumanDuration) -> Duration {
     Duration::from_millis(d.as_millis().max(1))
-}
-
-fn line(out: &mut dyn Write, s: impl AsRef<str>) -> Result<()> {
-    writeln!(out, "{}", s.as_ref()).map_err(PropelError::internal)
 }
 
 fn step(ctx: &Ctx, a: &DebugStepArgs, o: Out, out: &mut dyn Write) -> Result<()> {
@@ -309,12 +305,8 @@ fn hold(
         mem_mib: a.memory_mib,
         net: SlotNet::default(),
         slot: a.slot,
-        // A bake always has egress (Paperclip downloads the vanilla jar); the image's launch
-        // config records the run egress, which the slot must match.
-        egress: match mode {
-            GuestMode::Bake => LaunchEgress::Nat,
-            GuestMode::Run => run_egress,
-        },
+        // The image's launch config records the run egress, which the slot must match.
+        egress: LaunchEgress::for_mode(mode, run_egress),
         extra_ports: a.ports.clone(),
         dir: dir.to_path_buf(),
         id: id.to_owned(),

@@ -20,6 +20,7 @@ use propel_proto::guest::{LaunchConfig, LaunchEgress, LaunchNetwork, LaunchVm};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 pub const RESOLVED_SCHEMA: u32 = 1;
 
@@ -148,6 +149,32 @@ pub fn jvm_args(heap_mib: u32, extra: &[String]) -> Vec<String> {
     args
 }
 
+/// The first way two artifacts' destinations overlap — one inside the other (a file `plugins`
+/// next to `plugins/x.jar`, a `[[files]]` entry inside the world) — or one lands on a path
+/// Propel writes itself. Each input owns its whole destination, so nothing writes through
+/// another's.
+pub fn dest_conflict(artifacts: &[Artifact]) -> Option<String> {
+    let by_dest: BTreeMap<&str, ArtifactRole> = artifacts.iter().map(|a| (a.dest.as_str(), a.role)).collect();
+    for a in artifacts {
+        if crate::recipe::written_by_propel(&a.dest) {
+            return Some(format!("{:?} ({:?}) is written by Propel", a.dest, a.role));
+        }
+        let mut parent = Path::new(&a.dest).parent();
+        while let Some(p) = parent.filter(|p| !p.as_os_str().is_empty()) {
+            if let Some(role) = p.to_str().and_then(|p| by_dest.get(p)) {
+                return Some(format!(
+                    "{:?} ({:?}) is inside {:?} ({role:?}); one input cannot write into another",
+                    a.dest,
+                    a.role,
+                    p.display().to_string()
+                ));
+            }
+            parent = p.parent();
+        }
+    }
+    None
+}
+
 impl ResolvedRecipe {
     /// The bake input, so the EULA must be accepted (`validate_for_build`). Everything in the
     /// result is JCS-safe, which makes [`Self::recipe_hash`] infallible.
@@ -240,6 +267,9 @@ impl ResolvedRecipe {
                 "two inputs write {:?} ({:?} and {:?})",
                 w[0].dest, w[0].role, w[1].role
             )));
+        }
+        if let Some(problem) = dest_conflict(&artifacts) {
+            return Err(invalid(problem));
         }
 
         let heap_mib = recipe.heap_mib();

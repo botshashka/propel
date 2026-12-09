@@ -55,10 +55,7 @@ pub enum ChunkError {
 impl ChunkError {
     /// Spec IT-11: a corrupted chunk fails the restore, naming the chunk.
     pub fn into_propel(self) -> crate::PropelError {
-        crate::PropelError::RestoreFailed {
-            message: self.to_string(),
-            log_tail: Vec::new(),
-        }
+        crate::PropelError::restore_failed(self.to_string())
     }
 }
 
@@ -168,7 +165,15 @@ pub fn max_frame_len(page_bytes: u64) -> u64 {
     zstd::zstd_safe::compress_bound(page_bytes as usize) as u64
 }
 
-fn fill(src: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+/// Whether every byte is zero (word-at-a-time).
+pub fn is_zero(b: &[u8]) -> bool {
+    // SAFETY: u64 has no invalid bit patterns.
+    let (pre, mid, post) = unsafe { b.align_to::<u64>() };
+    pre.iter().all(|&x| x == 0) && mid.iter().all(|&x| x == 0) && post.iter().all(|&x| x == 0)
+}
+
+/// Reads until `buf` is full or `src` ends; returns the bytes read.
+pub fn fill(src: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
         match src.read(&mut buf[n..]) {
@@ -206,7 +211,7 @@ pub fn write_chunks(
         }
         ix.total_bytes += n as u64;
         let page = &buf[..n];
-        if page.iter().all(|&b| b == 0) {
+        if is_zero(page) {
             if n < buf.len() {
                 break;
             }
@@ -279,8 +284,23 @@ impl<R: Read + Seek> ChunkReader<R> {
             out.fill(0);
             return Ok(false);
         };
+        self.read_frame(pos)?;
+        let off = self.index.pages[pos].off;
+        let corrupt = |reason: String| ChunkError::Corrupt { idx, off, reason };
+        let n = self
+            .zstd
+            .decompress_to_buffer(&self.frame, out)
+            .map_err(|err| corrupt(format!("zstd: {err}")))?;
+        if n != want {
+            return Err(corrupt(format!("decompressed to {n} bytes, expected {want}")));
+        }
+        Ok(true)
+    }
+
+    /// Reads stored page `pos`'s frame into `self.frame` and checks its sha256.
+    fn read_frame(&mut self, pos: usize) -> Result<(), ChunkError> {
         let e = &self.index.pages[pos];
-        let off = e.off;
+        let (idx, off) = (e.idx, e.off);
         let corrupt = |reason: String| ChunkError::Corrupt { idx, off, reason };
         // `len` is bounded by validate().
         self.frame.resize(e.len as usize, 0);
@@ -293,14 +313,16 @@ impl<R: Read + Seek> ChunkReader<R> {
         if actual != e.sha256 {
             return Err(corrupt(format!("sha256 {actual}, index says {}", e.sha256)));
         }
-        let n = self
-            .zstd
-            .decompress_to_buffer(&self.frame, out)
-            .map_err(|err| corrupt(format!("zstd: {err}")))?;
-        if n != want {
-            return Err(corrupt(format!("decompressed to {n} bytes, expected {want}")));
+        Ok(())
+    }
+
+    /// Checks every stored chunk's sha256 without decompressing it (the sha256 covers the
+    /// compressed bytes). Returns the chunks checked.
+    pub fn verify_frames(&mut self) -> Result<u64, ChunkError> {
+        for pos in 0..self.index.pages.len() {
+            self.read_frame(pos)?;
         }
-        Ok(true)
+        Ok(self.index.pages.len() as u64)
     }
 
     /// Rehydrates the whole image into `dst` (the disk → hot path). Returns bytes written.

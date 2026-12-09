@@ -5,13 +5,14 @@ use propel_core::manifest::{HotTier, ImageRole};
 use propel_core::store::{self, Store};
 use propel_proto::{ErrorBody, ErrorCode};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::PathBuf;
 
 const PAGE: usize = 2 << 20;
 
 struct Fx {
     dir: tempfile::TempDir,
+    /// The fake host has 2 MiB hugepages (so its hot tier is hugetlbfs).
+    hugetlb: bool,
 }
 
 struct Run {
@@ -24,31 +25,35 @@ impl Fx {
     fn new() -> Fx {
         Fx {
             dir: tempfile::tempdir().unwrap(),
+            hugetlb: true,
+        }
+    }
+
+    /// A host without hugetlbfs: its hot tier is tmpfs, which works on any OS.
+    fn without_hugetlb() -> Fx {
+        Fx {
+            hugetlb: false,
+            ..Fx::new()
         }
     }
 
     fn ctx(&self) -> Ctx {
-        let probe: HostSnapshot = crate::ctx::load_fake_probe(Path::new(concat!(
+        let golden = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../propel-core/tests/golden/fake-probe/azure-hyperv-nested.json"
-        )))
-        .unwrap();
+        );
+        let mut v: Value = serde_json::from_slice(&std::fs::read(golden).unwrap()).unwrap();
+        if !self.hugetlb {
+            v["linux"]["hugetlb"]["fs_listed"] = Value::Bool(false);
+            v["linux"]["hugetlb"]["sysfs_2m"] = Value::Bool(false);
+        }
+        let path = self.dir.path().join("probe.json");
+        std::fs::write(&path, v.to_string()).unwrap();
+        let probe: HostSnapshot = crate::ctx::load_fake_probe(&path).unwrap();
+        // Not root: the hot tier stays plain directories under the temp run dir.
         Ctx {
             fake_probe: Some(probe),
-            propel_home: self.dir.path().join("home"),
-            system: propel_core::setup::SystemPaths {
-                sysroot: self.dir.path().join("sys"),
-            },
-            runner: Box::new(propel_core::setup::RealRunner),
-            transport: Arc::new(propel_core::assets::download::UreqTransport::default()),
-            // Not root: the hot tier stays plain directories under the temp run dir.
-            is_root: false,
-            exe: PathBuf::from("/usr/local/bin/propel"),
-            sudo_user: None,
-            payload: propel_core::assets::GuestPayload::embedded,
-            provider: None,
-            instances_dir: self.dir.path().join("instances"),
-            run_dir: self.dir.path().join("run"),
+            ..Ctx::for_tests(self.dir.path())
         }
     }
 
@@ -171,8 +176,9 @@ fn ls_and_inspect_show_tiers_in_both_formats() {
     assert_eq!(rows[0]["hot"], "present");
     assert_eq!(rows[0]["disk"], "ready");
     assert_eq!(rows[1]["disk"], Value::Null);
-    // No Linux host with runtime assets here: eligibility is unknown.
-    assert_eq!(rows[0]["eligible"], Value::Null);
+    // No Linux host with runtime assets here: never eligible, and `host` says why.
+    assert_eq!(rows[0]["eligible"], false);
+    assert_eq!(rows[0]["ineligible"], serde_json::json!(["host"]));
 
     let r = fx.run(&["snapshots", "inspect", "lp-demo"]);
     assert_eq!(r.code, 0, "{}", r.err);
@@ -193,7 +199,18 @@ fn ls_and_inspect_show_tiers_in_both_formats() {
         r.out
     );
     assert!(r.out.contains("  disk      ready"), "{}", r.out);
-    assert!(r.out.contains("  ✗ host (Unsupported)"), "{}", r.out);
+    assert!(r.out.contains("  ✗ host (HostUnknown)"), "{}", r.out);
+    assert!(!r.out.contains("rootfs "), "paths only with -v: {}", r.out);
+    let v = fx.run(&["-v", "snapshots", "inspect", "lp-demo"]);
+    assert!(
+        v.out.contains(&format!(
+            "  hot       tmpfs {}",
+            fx.store().shm_hot(&a.id).display()
+        )),
+        "{}",
+        v.out
+    );
+    assert!(v.out.contains("  rootfs "), "{}", v.out);
     let j = json(&fx.run(&["--json", "snapshots", "inspect", &b.id[..20]]).out);
     assert_eq!(j["id"], b.id.as_str());
     assert_eq!(j["schema"], "propel.snapshot/v1");
@@ -207,7 +224,7 @@ fn ls_and_inspect_show_tiers_in_both_formats() {
 
 #[test]
 fn warm_rehydrates_and_names_a_corrupt_chunk() {
-    let fx = Fx::new();
+    let fx = Fx::without_hugetlb();
     let m = fx.snapshot("lp-demo", true);
     let hot = PathBuf::from(&m.artifacts.mem.tiers.hot.as_ref().unwrap().path);
     let want = std::fs::read(&hot).unwrap();
@@ -230,7 +247,16 @@ fn warm_rehydrates_and_names_a_corrupt_chunk() {
     let r = fx.run(&["snapshots", "warm", "lp-demo"]);
     assert_eq!(
         r.out,
-        format!("{} is already hot ({}); 1 chunks verified\n", m.id, hot.display())
+        format!("{} is already hot (tmpfs); 1 chunks verified\n", m.id)
+    );
+    let r = fx.run(&["-v", "snapshots", "warm", "lp-demo"]);
+    assert_eq!(
+        r.out,
+        format!(
+            "{} is already hot (tmpfs at {}); 1 chunks verified\n",
+            m.id,
+            hot.display()
+        )
     );
 
     // Corrupt the only chunk, evict, warm: restore_failed naming chunk 0.
@@ -293,23 +319,26 @@ fn rm_and_prune() {
     assert_eq!(r.code, 8);
     assert_eq!(err_body(&r).error.code, ErrorCode::EnvUnsupported);
 
+    let r = fx.run(&["snapshots", "prune", "--keep-last", "0"]);
+    assert_eq!(r.code, 2, "--keep-last 0 is a usage error: {}", r.err);
     let r = fx.run(&[
         "snapshots",
         "prune",
         "--keep-last",
-        "0",
+        "1",
         "--verify",
         "--expired",
         "-q",
     ]);
     assert_eq!((r.code, r.out.as_str()), (0, ""), "{}", r.err);
-    assert!(
-        json(&fx.run(&["--json", "snapshots", "ls"]).out)
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-    let _ = (a, c);
+    // a and c: one per name, intact, unexpired — all kept.
+    let ids: Vec<String> = json(&fx.run(&["--json", "snapshots", "ls"]).out)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids, [a.id.clone(), c.id.clone()]);
 
     let d = fx.snapshot("d", true);
     let r = fx.run(&["snapshots", "rm", "d"]);
@@ -343,7 +372,4 @@ fn formatting_helpers() {
     assert_eq!(human_bytes(10), "10 B");
     assert_eq!(human_bytes(5 << 20), "5 MiB");
     assert_eq!(human_bytes(1536 << 20), "1.5 GiB");
-    assert_eq!(yes_no(Some(true)), "yes");
-    assert_eq!(yes_no(Some(false)), "no");
-    assert_eq!(yes_no(None), "?");
 }

@@ -258,3 +258,18 @@ fn stop_signals_set_the_flag() {
     assert!(stop_requested());
     STOP.store(false, std::sync::atomic::Ordering::SeqCst);
 }
+
+#[test]
+fn a_stop_names_the_step_it_ended() {
+    // The flag is process-wide; only the not-requested path is safe to run beside other tests.
+    if !stop_requested() {
+        stop_checkpoint("before the bake").unwrap();
+    }
+    let e = stopped("before the bake");
+    assert_eq!(e.code(), propel_proto::ErrorCode::BootFailed);
+    assert!(
+        e.to_string()
+            .contains("stopped by SIGINT/SIGTERM before the bake"),
+        "{e}"
+    );
+}

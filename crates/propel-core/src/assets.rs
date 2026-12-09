@@ -354,7 +354,7 @@ impl AssetStore {
     pub fn rootfs(&self, assets_hash: &Digest) -> PathBuf {
         self.runtime
             .join("rootfs")
-            .join(format!("sha256-{}.ext4", assets_hash.hex()))
+            .join(format!("{}.ext4", assets_hash.file_stem()))
     }
 
     pub fn build_dir(&self) -> PathBuf {

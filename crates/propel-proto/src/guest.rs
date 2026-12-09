@@ -103,6 +103,17 @@ pub enum LaunchEgress {
     Nat,
 }
 
+impl LaunchEgress {
+    /// The egress a boot in `mode` gets: a bake always has it (Paperclip downloads the vanilla
+    /// jar); a run boot gets the recipe's.
+    pub fn for_mode(mode: GuestMode, run: LaunchEgress) -> LaunchEgress {
+        match mode {
+            GuestMode::Bake => LaunchEgress::Nat,
+            GuestMode::Run => run,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchJava {

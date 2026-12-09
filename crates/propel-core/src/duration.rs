@@ -37,7 +37,9 @@ impl HumanDuration {
         Self { ms }
     }
     pub const fn from_secs(s: u64) -> Self {
-        Self { ms: s * 1000 }
+        Self {
+            ms: s.saturating_mul(1000),
+        }
     }
     pub const fn as_millis(self) -> u64 {
         self.ms

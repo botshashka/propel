@@ -1,6 +1,6 @@
 //! Everything a command reads from the machine, injected so CLI tests run in-process against a
-//! fake host: the probe, `$PROPEL_HOME`, the system root, the command runner and the HTTP
-//! transport.
+//! fake host: the probe, `$PROPEL_HOME`, the system root, the runtime and instance dirs, the
+//! command runner, the HTTP transport and the asset provider.
 
 use propel_core::assets::download::{Transport, UreqTransport};
 use propel_core::assets::{AssetProvider, GuestPayload};
@@ -9,7 +9,7 @@ use propel_core::probe::HostFacts;
 use propel_core::setup::{RealRunner, Runner, SystemPaths};
 use propel_core::{PropelError, Result};
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// What the host probe returns: Linux facts or macOS requirements.
@@ -39,8 +39,8 @@ pub struct Ctx {
     pub payload: fn() -> Result<GuestPayload>,
     /// Replaces the lock's provider (tests).
     pub provider: Option<Box<dyn AssetProvider>>,
-    /// Where debug boots keep their instance directories: `$PROPEL_INSTANCES_DIR`, else
-    /// `/run/propel/instances`.
+    /// Where VM instance directories live (builds and debug boots): `$PROPEL_INSTANCES_DIR`,
+    /// else the store's `instances/` under the runtime dir.
     pub instances_dir: PathBuf,
     /// The runtime dir (tmpfs: staging, hot tier, slot locks): `$PROPEL_RUN_DIR`, else
     /// `/run/propel`.
@@ -89,6 +89,8 @@ impl Ctx {
             Some(p) => Some(load_fake_probe(&PathBuf::from(p))?),
             None => None,
         };
+        let env_dir = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let run_dir = env_dir("PROPEL_RUN_DIR").unwrap_or_else(|| PathBuf::from(propel_core::store::RUN_DIR));
         Ok(Ctx {
             fake_probe,
             propel_home: default_home(
@@ -105,13 +107,32 @@ impl Ctx {
             sudo_user: std::env::var("SUDO_USER").ok(),
             payload: GuestPayload::embedded,
             provider: None,
-            instances_dir: std::env::var_os("PROPEL_INSTANCES_DIR")
-                .filter(|v| !v.is_empty())
-                .map_or_else(|| PathBuf::from(propel_core::boot::INSTANCES_DIR), PathBuf::from),
-            run_dir: std::env::var_os("PROPEL_RUN_DIR")
-                .filter(|v| !v.is_empty())
-                .map_or_else(|| PathBuf::from(propel_core::store::RUN_DIR), PathBuf::from),
+            instances_dir: env_dir("PROPEL_INSTANCES_DIR")
+                .unwrap_or_else(|| propel_core::store::Store::new(Path::new(""), &run_dir).instances()),
+            run_dir,
         })
+    }
+
+    /// A context under `dir` for tests: no real probe, no root, no network, every path inside
+    /// `dir`. Tests override what they exercise with struct-update syntax.
+    #[cfg(test)]
+    pub(crate) fn for_tests(dir: &Path) -> Ctx {
+        Ctx {
+            fake_probe: None,
+            propel_home: dir.join("home"),
+            system: SystemPaths {
+                sysroot: dir.join("sys"),
+            },
+            runner: Box::new(RealRunner),
+            transport: Arc::new(UreqTransport::default()),
+            is_root: false,
+            exe: PathBuf::from("/usr/local/bin/propel"),
+            sudo_user: None,
+            payload: GuestPayload::embedded,
+            provider: None,
+            instances_dir: dir.join("instances"),
+            run_dir: dir.join("run"),
+        }
     }
 
     /// The snapshot store.

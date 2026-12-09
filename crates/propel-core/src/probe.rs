@@ -337,12 +337,8 @@ pub fn meminfo_value(meminfo: &str, key: &str) -> Option<u64> {
 
 /// The `model name` (x86) or a `CPU implementer/part` summary (arm64) from `/proc/cpuinfo`.
 pub fn cpu_model(cpuinfo: &str) -> Option<String> {
-    let field = |name: &str| {
-        cpuinfo.lines().find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            (k.trim() == name).then(|| v.trim().to_owned())
-        })
-    };
+    let fields = crate::hostfp::cpuinfo_fields(cpuinfo);
+    let field = |name: &str| fields.get(name).cloned();
     if let Some(m) = field("model name").filter(|m| !m.is_empty()) {
         return Some(m);
     }

@@ -466,3 +466,49 @@ fn the_bake_key_covers_the_image_content_and_the_assets_only() {
         "a different plugin jar re-bakes"
     );
 }
+
+#[test]
+fn no_input_writes_into_another_or_onto_propels_files() {
+    let art = |role, dest: &str| Artifact {
+        role,
+        dest: dest.into(),
+        sha256: sha(1),
+    };
+    use ArtifactRole::*;
+    let ok = [
+        art(ServerJar, "paper.jar"),
+        art(Plugin, "plugins/a.jar"),
+        art(File, "plugins/A/config.yml"),
+        art(World, "world"),
+        art(File, "world-notes.txt"),
+    ];
+    assert_eq!(dest_conflict(&ok), None);
+    for (set, needle) in [
+        (
+            vec![art(Plugin, "plugins/a.jar"), art(File, "plugins")],
+            "\"plugins/a.jar\" (Plugin) is inside \"plugins\" (File)",
+        ),
+        (
+            vec![art(World, "world"), art(File, "world/datapacks/x.zip")],
+            "inside \"world\" (World)",
+        ),
+        (vec![art(File, "server.properties")], "is written by Propel"),
+        (vec![art(File, ".propel/x")], "is written by Propel"),
+    ] {
+        let got = dest_conflict(&set).unwrap();
+        assert!(got.contains(needle), "{needle}: {got}");
+    }
+    // Through ResolvedRecipe::new: a [[files]] entry inside the world is refused.
+    let text = spec_example().replace(
+        "dest = \"plugins/LuckPerms/config.yml\"",
+        "dest = \"world/x.yml\"",
+    );
+    let recipe = Recipe::from_toml(&text, None).unwrap();
+    let mut res = resolution();
+    res.files[0].dest = "world/x.yml".into();
+    let e = ResolvedRecipe::new(&recipe, &res).unwrap_err();
+    assert!(
+        e.to_string().contains("one input cannot write into another"),
+        "{e}"
+    );
+}

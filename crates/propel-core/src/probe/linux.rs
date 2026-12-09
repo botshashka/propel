@@ -3,7 +3,6 @@
 //! `m1-verify.yml` (unit tests can't open `/dev/kvm` or grow the hugepage pool).
 
 use super::*;
-use std::ffi::CStr;
 use std::path::Path;
 use std::process::Command;
 
@@ -27,7 +26,11 @@ fn read_u64(p: impl AsRef<Path>) -> Option<u64> {
 }
 
 pub fn collect(opts: CollectOptions) -> HostFacts {
-    let (kernel_release, kernel_version) = uname();
+    let crate::manifest::HostKernel {
+        release: kernel_release,
+        version: kernel_version,
+        ..
+    } = crate::hostfp::uname();
     let arch = Arch::host().unwrap_or(Arch::X86_64);
     let is_root = crate::is_root();
     let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
@@ -50,21 +53,6 @@ pub fn collect(opts: CollectOptions) -> HostFacts {
         thp: read_trim("/sys/kernel/mm/transparent_hugepage/enabled"),
         dmesg_remote_tlb_flush,
     }
-}
-
-fn uname() -> (String, String) {
-    // SAFETY: utsname is plain old data; uname fills it.
-    let mut u: libc::utsname = unsafe { std::mem::zeroed() };
-    if unsafe { libc::uname(&mut u) } != 0 {
-        return (String::new(), String::new());
-    }
-    let s = |f: &[libc::c_char]| {
-        // SAFETY: uname NUL-terminates every field within its array.
-        unsafe { CStr::from_ptr(f.as_ptr()) }
-            .to_string_lossy()
-            .into_owned()
-    };
-    (s(&u.release), s(&u.version))
 }
 
 // <linux/kvm.h>
@@ -221,10 +209,9 @@ fn hugetlb(is_root: bool, need: u64) -> HugetlbFacts {
     let dir = Path::new(HUGEPAGES_2M);
     let sysfs_2m = dir.is_dir();
     let nr = dir.join("nr_hugepages");
-    // Reserved pages (mapped, not yet faulted — a hot file's unwritten pages) aren't free to use.
     let free = || {
         let resv = read_u64(dir.join("resv_hugepages")).unwrap_or(0);
-        read_u64(dir.join("free_hugepages")).map(|f| f.saturating_sub(resv))
+        read_u64(dir.join("free_hugepages")).map(|f| crate::hugepool::usable(f, resv))
     };
     let mut f = HugetlbFacts {
         fs_listed,
@@ -252,7 +239,8 @@ fn hugetlb(is_root: bool, need: u64) -> HugetlbFacts {
         });
         return f;
     }
-    let requested = baseline.saturating_sub(free_before) + need;
+    // The trial measures whether `need` fits: no slack.
+    let requested = crate::hugepool::grow_target(baseline, free_before, need, 0).unwrap_or(baseline);
     let _deferred = DeferSignals::new();
     let grown = std::fs::write(&nr, requested.to_string());
     let granted = read_u64(&nr).unwrap_or(0);

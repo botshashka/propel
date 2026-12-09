@@ -1,0 +1,237 @@
+//! The 2 MiB hugepage pool (spec §3.3): its page size, the arithmetic every grow and release
+//! uses, and the sysfs knobs behind it.
+//!
+//! Propel grows the pool for a hot file and records how many pages it added (`grown`), so a
+//! release hands back only what Propel grew and nothing uses, never an administrator's
+//! boot-time reservation. Callers serialize grow/create/release through one host-wide lock (the
+//! hot tier's), so two builds never both see the same free pages.
+
+use crate::{PropelError, Result};
+use std::path::{Path, PathBuf};
+
+/// One hugetlb page.
+pub const PAGE_BYTES: u64 = crate::backing::HUGEPAGE_MIB << 20;
+
+/// Pages a file of `bytes` takes on hugetlbfs.
+pub fn pages_for_bytes(bytes: u64) -> u64 {
+    bytes.div_ceil(PAGE_BYTES)
+}
+
+/// Pages a new mapping can take: `free_hugepages` still counts the pages reserved by mappings
+/// that haven't faulted them yet (every unwritten page of a hot file), so those are taken.
+pub fn usable(free: u64, resv: u64) -> u64 {
+    free.saturating_sub(resv)
+}
+
+/// The `nr_hugepages` to write so `need` pages are usable with `slack` to spare: `None` when
+/// `need` already is.
+pub fn grow_target(total: u64, usable: u64, need: u64, slack: u64) -> Option<u64> {
+    (usable < need).then(|| total - usable.min(total) + need + slack)
+}
+
+/// The pool's sysfs directory and the file recording how many pages Propel grew it by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pool {
+    pub sysfs: PathBuf,
+    pub grown_file: PathBuf,
+}
+
+impl Pool {
+    /// The host's 2 MiB pool, with Propel's record under `run_dir`.
+    pub fn host(run_dir: &Path) -> Pool {
+        Pool {
+            sysfs: PathBuf::from(crate::probe::HUGEPAGES_2M_SYSFS),
+            grown_file: run_dir.join("hugepages.grown"),
+        }
+    }
+
+    fn read(&self, name: &str) -> Result<u64> {
+        let p = self.sysfs.join(name);
+        std::fs::read_to_string(&p)
+            .map_err(|e| PropelError::io("read", &p, e))?
+            .trim()
+            .parse()
+            .map_err(|e| PropelError::Internal(format!("{}: {e}", p.display())))
+    }
+
+    fn set_total(&self, n: u64) -> Result<()> {
+        let p = self.sysfs.join("nr_hugepages");
+        std::fs::write(&p, n.to_string()).map_err(|e| PropelError::io("write", &p, e))
+    }
+
+    pub fn total(&self) -> Result<u64> {
+        self.read("nr_hugepages")
+    }
+
+    pub fn usable(&self) -> Result<u64> {
+        Ok(usable(self.read("free_hugepages")?, self.read("resv_hugepages")?))
+    }
+
+    /// Pages Propel added and hasn't handed back (0 when nothing is recorded).
+    pub fn grown(&self) -> u64 {
+        std::fs::read_to_string(&self.grown_file)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    fn set_grown(&self, n: u64) -> Result<()> {
+        crate::fsx::write_atomic(&self.grown_file, n.to_string().as_bytes(), 0o644)
+    }
+
+    /// Grows the pool until `need` pages are usable (plus `slack`), reading the grant back: a
+    /// short pool (fragmentation) is `capacity_exhausted` with the pool restored, never a
+    /// partial grant.
+    pub fn ensure_usable(&self, need: u64, slack: u64) -> Result<()> {
+        let (total, free) = (self.total()?, self.usable()?);
+        let Some(target) = grow_target(total, free, need, slack) else {
+            return Ok(());
+        };
+        self.set_total(target)?;
+        let granted = self.total()?;
+        let free_now = self.usable()?;
+        if free_now < need {
+            let _ = self.set_total(total);
+            return Err(PropelError::CapacityExhausted {
+                resource: format!("2 MiB hugepages (the pool grew to {granted} of {target} requested)"),
+                need,
+                available: free_now,
+                retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
+            });
+        }
+        self.set_grown(self.grown() + granted.saturating_sub(total))
+    }
+
+    /// Hands back every page Propel grew that nothing uses now (after a hot file is removed);
+    /// best effort.
+    pub fn release(&self) {
+        let grown = self.grown();
+        if grown == 0 {
+            return;
+        }
+        if let (Ok(total), Ok(free)) = (self.total(), self.usable()) {
+            let back = grown.min(free).min(total);
+            if back > 0 && self.set_total(total - back).is_ok() {
+                // The kernel may keep pages it can't free yet (surplus): count what went.
+                let went = self.total().map_or(0, |now| total.saturating_sub(now));
+                let _ = self.set_grown(grown - went.min(grown));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sysfs stand-in: plain files, so writing `nr_hugepages` grants nothing by itself.
+    fn fake(total: u64, free: u64, resv: u64) -> (tempfile::TempDir, Pool) {
+        let d = tempfile::tempdir().unwrap();
+        let sysfs = d.path().join("sysfs");
+        std::fs::create_dir(&sysfs).unwrap();
+        for (f, v) in [
+            ("nr_hugepages", total),
+            ("free_hugepages", free),
+            ("resv_hugepages", resv),
+        ] {
+            std::fs::write(sysfs.join(f), format!("{v}\n")).unwrap();
+        }
+        let pool = Pool {
+            sysfs,
+            grown_file: d.path().join("run/hugepages.grown"),
+        };
+        (d, pool)
+    }
+
+    fn set(p: &Pool, f: &str, v: u64) {
+        std::fs::write(p.sysfs.join(f), v.to_string()).unwrap();
+    }
+
+    #[test]
+    fn arithmetic() {
+        assert_eq!(PAGE_BYTES, 2 << 20);
+        assert_eq!(pages_for_bytes(0), 0);
+        assert_eq!(pages_for_bytes(1), 1);
+        assert_eq!(pages_for_bytes(PAGE_BYTES * 3), 3);
+        assert_eq!(usable(10, 4), 6);
+        assert_eq!(usable(2, 4), 0, "never negative");
+        assert_eq!(grow_target(100, 50, 40, 0), None, "already usable");
+        assert_eq!(grow_target(100, 10, 40, 0), Some(130));
+        assert_eq!(grow_target(100, 10, 40, 64), Some(194));
+        assert_eq!(grow_target(0, 0, 3, 0), Some(3));
+        assert_eq!(
+            Pool::host(Path::new("/run/propel")).grown_file,
+            Path::new("/run/propel/hugepages.grown")
+        );
+    }
+
+    #[test]
+    fn a_pool_with_room_is_left_alone() {
+        let (_d, p) = fake(2048, 2048, 0);
+        p.ensure_usable(1024, 64).unwrap();
+        assert_eq!(p.total().unwrap(), 2048);
+        assert_eq!(p.grown(), 0);
+        // A release hands back nothing it didn't grow: the administrator's pool stays.
+        p.release();
+        assert_eq!(p.total().unwrap(), 2048);
+    }
+
+    #[test]
+    fn reserved_pages_are_taken() {
+        let (_d, p) = fake(10, 10, 8);
+        assert_eq!(p.usable().unwrap(), 2);
+        let e = p.ensure_usable(4, 0).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
+    }
+
+    #[test]
+    fn a_short_grant_is_capacity_exhausted_with_the_pool_restored() {
+        // Plain files: the write "succeeds" but no page becomes free.
+        let (_d, p) = fake(4, 0, 0);
+        let e = p.ensure_usable(3, 64).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
+        assert!(e.to_string().contains("grew to 71 of 71 requested"), "{e}");
+        assert_eq!(p.total().unwrap(), 4, "restored");
+        assert_eq!(p.grown(), 0);
+    }
+
+    #[test]
+    fn grows_are_recorded_and_releases_hand_back_only_unused_grown_pages() {
+        // `free_hugepages` linked to `nr_hugepages`: a write grants every page at once, and
+        // `resv_hugepages` stands for the pages in use.
+        let (_d, p) = fake(100, 0, 100);
+        std::fs::remove_file(p.sysfs.join("free_hugepages")).unwrap();
+        std::os::unix::fs::symlink("nr_hugepages", p.sysfs.join("free_hugepages")).unwrap();
+        p.ensure_usable(50, 0).unwrap();
+        assert_eq!((p.total().unwrap(), p.grown()), (150, 50));
+        // 30 of the grown pages are now in use (a hot file): only 20 go back.
+        set(&p, "resv_hugepages", 130);
+        p.release();
+        assert_eq!((p.total().unwrap(), p.grown()), (130, 30));
+        set(&p, "resv_hugepages", 100);
+        p.release();
+        assert_eq!((p.total().unwrap(), p.grown()), (100, 0), "back to the baseline");
+        p.release();
+        assert_eq!(p.total().unwrap(), 100);
+    }
+
+    #[test]
+    fn unreadable_sysfs_is_an_error() {
+        let p = Pool {
+            sysfs: PathBuf::from("/nonexistent/hugepages"),
+            grown_file: PathBuf::from("/nonexistent/grown"),
+        };
+        assert!(p.total().is_err());
+        assert!(p.usable().is_err());
+        assert!(p.ensure_usable(1, 0).is_err());
+        assert_eq!(p.grown(), 0);
+        p.release();
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("nr_hugepages"), "x").unwrap();
+        let p = Pool {
+            sysfs: d.path().to_path_buf(),
+            grown_file: d.path().join("g"),
+        };
+        assert!(p.total().unwrap_err().to_string().contains("nr_hugepages"));
+    }
+}

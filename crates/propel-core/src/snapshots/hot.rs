@@ -2,27 +2,20 @@
 //!
 //! - **hugetlbfs** (hugetlb backing): `/run/propel/hugetlbfs/<id>.mem`, filled through a shared
 //!   `mmap` — hugetlbfs has no `write(2)` — with the pool grown first and read back, never
-//!   overcommitted.
+//!   overcommitted ([`crate::hugepool`]).
 //! - **tmpfs** (UFFD backing): `/run/propel/shm/hot/<id>.mem`; from staging it is a `rename`.
 //!
 //! All-zero 2 MiB pages are never written (a fresh hot file reads as zeros), which is also how
 //! `nonzero_bytes` is counted.
 
+use crate::chunks::{fill, is_zero};
 use crate::manifest::HotKind;
 use crate::{PropelError, Result};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// The page size of the hot tier and of the disk tier's chunks.
-pub const PAGE: u64 = crate::chunks::DEFAULT_PAGE_BYTES;
-
-/// Whether every byte is zero (word-at-a-time).
-pub fn is_zero(b: &[u8]) -> bool {
-    // SAFETY: u64 has no invalid bit patterns.
-    let (pre, mid, post) = unsafe { b.align_to::<u64>() };
-    pre.iter().all(|&x| x == 0) && mid.iter().all(|&x| x == 0) && post.iter().all(|&x| x == 0)
-}
+/// The hot tier's page: one hugetlb page.
+pub const PAGE: u64 = crate::hugepool::PAGE_BYTES;
 
 /// A hot-tier file being filled. Dropping it unfinished leaves a partial file for the caller's
 /// cleanup guard to remove.
@@ -137,15 +130,7 @@ pub fn scan_pages(src: &Path, mut page: impl FnMut(u64, &[u8]) -> Result<()>) ->
     let mut buf = vec![0u8; PAGE as usize];
     let (mut off, mut nonzero) = (0u64, 0u64);
     loop {
-        let mut n = 0;
-        while n < buf.len() {
-            match f.read(&mut buf[n..]) {
-                Ok(0) => break,
-                Ok(k) => n += k,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(PropelError::io("read", src, e)),
-            }
-        }
+        let n = fill(&mut f, &mut buf).map_err(|e| PropelError::io("read", src, e))?;
         if n == 0 {
             break;
         }
@@ -162,10 +147,12 @@ pub fn scan_pages(src: &Path, mut page: impl FnMut(u64, &[u8]) -> Result<()>) ->
 }
 
 /// Moves a snapshot's staging memory file into the hot tier at `dst` (removing the staging file).
-pub fn install(kind: &HotKind, staging_mem: &Path, dst: &Path) -> Result<HotInstall> {
+/// A hugetlbfs file gets its pages from `env` first.
+pub fn install(env: &dyn HotEnv, kind: &HotKind, staging_mem: &Path, dst: &Path) -> Result<HotInstall> {
     let t = Instant::now();
     let (bytes, nonzero_bytes) = match kind {
         HotKind::Tmpfs => {
+            env.check(kind)?;
             let counted = scan_pages(staging_mem, |_, _| Ok(()))?;
             if let Some(dir) = dst.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
@@ -177,11 +164,11 @@ pub fn install(kind: &HotKind, staging_mem: &Path, dst: &Path) -> Result<HotInst
             let len = std::fs::metadata(staging_mem)
                 .map_err(|e| PropelError::io("read", staging_mem, e))?
                 .len();
-            let guard = crate::store::RemoveOnDrop(Some(dst.to_path_buf()));
-            let mut hot = HotFile::create(kind, dst, len)?;
+            let guard = crate::fsx::RemoveOnDrop::new(dst);
+            let mut hot = env.create(kind, dst, len)?;
             let counted = scan_pages(staging_mem, |off, data| hot.write_at(off, data))?;
             hot.finish()?;
-            drop(guard.disarm());
+            guard.disarm();
             let _ = std::fs::remove_file(staging_mem);
             counted
         }
@@ -199,37 +186,55 @@ pub fn present(path: &Path, bytes: u64) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == bytes)
 }
 
-/// How many 2 MiB pages a file of `bytes` takes on hugetlbfs.
-pub fn pages(bytes: u64) -> u64 {
-    bytes.div_ceil(PAGE)
+/// A mountinfo path field decoded: the kernel writes space, tab, newline and backslash as
+/// `\040`, `\011`, `\012` and `\134`.
+fn unescape_mountinfo(field: &str) -> String {
+    let b = field.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let oct = b
+            .get(i + 1..i + 4)
+            .filter(|d| b[i] == b'\\' && d.iter().all(|c| (b'0'..=b'7').contains(c)));
+        match oct {
+            Some(d) => {
+                out.push(d.iter().fold(0u8, |acc, c| acc.wrapping_mul(8) + (c - b'0')));
+                i += 4;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The `nr_hugepages` to write so `need` pages are free: `None` when they already are.
-pub fn grow_target(total: u64, free: u64, need: u64) -> Option<u64> {
-    (free < need).then(|| total + (need - free))
-}
-
-/// Whether `/proc/self/mountinfo` shows a `fstype` filesystem mounted exactly at `path`.
+/// Whether `/proc/self/mountinfo` shows a `fstype` filesystem mounted exactly at `path` (which
+/// must be canonical: mountinfo records the resolved path).
 pub fn mounted(mountinfo: &str, path: &Path, fstype: &str) -> bool {
     let want = path.to_string_lossy();
     mountinfo.lines().any(|l| {
         // `id parent maj:min root mountpoint opts [optional…] - fstype source superopts`
         let mut halves = l.splitn(2, " - ");
         let (left, right) = (halves.next().unwrap_or(""), halves.next().unwrap_or(""));
-        left.split(' ').nth(4) == Some(want.as_ref()) && right.split(' ').next() == Some(fstype)
+        left.split(' ').nth(4).map(unescape_mountinfo).as_deref() == Some(want.as_ref())
+            && right.split(' ').next() == Some(fstype)
     })
 }
 
-/// The host side of a hot tier: its filesystems, making room before a hot file is filled and
-/// giving it back after one is removed.
+/// The host side of a hot tier: its filesystems, the room a hot file takes and giving it back.
 pub trait HotEnv {
     /// Mounts the filesystems `kind` lives on (and the shm staging area). A mount hides whatever
     /// was written to its directory before, so this runs before anything is written there.
     fn mount(&self, kind: &HotKind) -> Result<()>;
-    /// Makes room for a `bytes`-byte hot file (the hugepage pool) on a [`HotEnv::mount`]ed tier.
-    fn prepare(&self, kind: &HotKind, bytes: u64) -> Result<()>;
-    /// A `bytes`-byte hot file of `kind` was removed.
-    fn release(&self, kind: &HotKind, bytes: u64);
+    /// Fails unless `kind`'s filesystems are [`HotEnv::mount`]ed.
+    fn check(&self, kind: &HotKind) -> Result<()>;
+    /// Creates the zero-filled hot file `path` of `bytes`, making room for it first (the 2 MiB
+    /// pool), atomically with respect to every other Propel process.
+    fn create(&self, kind: &HotKind, path: &Path, bytes: u64) -> Result<HotFile>;
+    /// A hot file of `kind` was removed: hand back what nothing uses now.
+    fn release(&self, kind: &HotKind);
 }
 
 /// A [`HotEnv`] that does nothing: the tier directories are plain directories (tests, or a store
@@ -241,14 +246,19 @@ impl HotEnv for PlainDirs {
     fn mount(&self, _: &HotKind) -> Result<()> {
         Ok(())
     }
-    fn prepare(&self, _: &HotKind, _: u64) -> Result<()> {
+    fn check(&self, _: &HotKind) -> Result<()> {
         Ok(())
     }
-    fn release(&self, _: &HotKind, _: u64) {}
+    fn create(&self, kind: &HotKind, path: &Path, bytes: u64) -> Result<HotFile> {
+        HotFile::create(kind, path, bytes)
+    }
+    fn release(&self, _: &HotKind) {}
 }
 
 /// The real host (root): `/run/propel/shm` and `/run/propel/hugetlbfs` are mounted before first
-/// use and the 2 MiB pool grows for each hugetlbfs hot file and shrinks when it is removed.
+/// use, and the 2 MiB pool grows for each hugetlbfs hot file and shrinks back when one is
+/// removed. Every step holds `/run/propel/hot.lock`, so concurrent builds never race a mount or
+/// both count the same free pages.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 pub struct SystemHot {
@@ -256,20 +266,42 @@ pub struct SystemHot {
 }
 
 #[cfg(target_os = "linux")]
+impl SystemHot {
+    fn host_lock(&self) -> Result<std::fs::File> {
+        linux::lock_blocking(&self.store.run.join("hot.lock"))
+    }
+
+    fn pool(&self) -> crate::hugepool::Pool {
+        crate::hugepool::Pool::host(&self.store.run)
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl HotEnv for SystemHot {
     fn mount(&self, kind: &HotKind) -> Result<()> {
+        let _l = self.host_lock()?;
         linux::ensure_runtime_mounts(&self.store, *kind == HotKind::Hugetlbfs)
     }
-    fn prepare(&self, kind: &HotKind, bytes: u64) -> Result<()> {
-        linux::require_runtime_mounts(&self.store, *kind == HotKind::Hugetlbfs)?;
-        if *kind == HotKind::Hugetlbfs {
-            linux::ensure_free_pages(pages(bytes))?;
-        }
-        Ok(())
+    fn check(&self, kind: &HotKind) -> Result<()> {
+        linux::require_runtime_mounts(&self.store, *kind == HotKind::Hugetlbfs)
     }
-    fn release(&self, kind: &HotKind, bytes: u64) {
-        if *kind == HotKind::Hugetlbfs {
-            linux::release_pages(pages(bytes));
+    fn create(&self, kind: &HotKind, path: &Path, bytes: u64) -> Result<HotFile> {
+        self.check(kind)?;
+        if *kind != HotKind::Hugetlbfs {
+            return HotFile::create(kind, path, bytes);
+        }
+        // Held until the mapping exists: its pages then count as reserved, not usable.
+        let _l = self.host_lock()?;
+        let need = crate::hugepool::pages_for_bytes(bytes);
+        self.pool()
+            .ensure_usable(need, crate::backing::POOL_SLACK_PAGES)?;
+        HotFile::create(kind, path, bytes)
+    }
+    fn release(&self, kind: &HotKind) {
+        if *kind == HotKind::Hugetlbfs
+            && let Ok(_l) = self.host_lock()
+        {
+            self.pool().release();
         }
     }
 }
@@ -278,8 +310,7 @@ impl HotEnv for SystemHot {
 pub mod linux {
     //! The hugetlbfs mapping, the 2 MiB pool and the `/run/propel` mounts (root).
 
-    use super::{grow_target, mounted};
-    use crate::probe::HUGEPAGES_2M_SYSFS;
+    use super::mounted;
     use crate::{PropelError, Result};
     use std::path::Path;
 
@@ -331,63 +362,28 @@ pub mod linux {
         }
     }
 
-    fn read_pool(name: &str) -> Result<u64> {
-        let p = Path::new(HUGEPAGES_2M_SYSFS).join(name);
-        std::fs::read_to_string(&p)
-            .map_err(|e| PropelError::io("read", &p, e))?
-            .trim()
-            .parse()
-            .map_err(|e| PropelError::Internal(format!("{}: {e}", p.display())))
+    /// An exclusive `flock` on `path` (created), waiting for any holder.
+    pub fn lock_blocking(path: &Path) -> Result<std::fs::File> {
+        Ok(crate::fsx::lock_file(path, true)?.expect("a blocking lock is always taken"))
     }
 
-    fn write_total(n: u64) -> Result<()> {
-        let p = Path::new(HUGEPAGES_2M_SYSFS).join("nr_hugepages");
-        std::fs::write(&p, n.to_string()).map_err(|e| PropelError::io("write", &p, e))
+    fn mountinfo() -> String {
+        std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()
     }
 
-    /// Pool pages free for a new file: `free_hugepages` counts pages reserved by mappings that
-    /// haven't faulted them yet — every unwritten (zero) page of a hot file — so those are taken.
-    fn usable() -> Result<u64> {
-        Ok(read_pool("free_hugepages")?.saturating_sub(read_pool("resv_hugepages")?))
-    }
-
-    /// Grows the 2 MiB pool until `need` pages are usable, reading the grant back: a short pool
-    /// (fragmentation) is `capacity_exhausted` with the pool restored, never a partial grant.
-    pub fn ensure_free_pages(need: u64) -> Result<()> {
-        let (total, free) = (read_pool("nr_hugepages")?, usable()?);
-        let Some(target) = grow_target(total, free, need) else {
-            return Ok(());
-        };
-        write_total(target)?;
-        let free_now = usable()?;
-        if free_now < need {
-            let granted = read_pool("nr_hugepages")?;
-            let _ = write_total(total);
-            return Err(PropelError::CapacityExhausted {
-                resource: format!("2 MiB hugepages (the pool grew to {granted} of {target} requested)"),
-                need,
-                available: free_now,
-                retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
-            });
-        }
-        Ok(())
-    }
-
-    /// Hands up to `pages` usable pages back to the kernel (after a hot file is removed, which
-    /// frees its faulted and its reserved pages); best effort.
-    pub fn release_pages(pages: u64) {
-        if let (Ok(total), Ok(free)) = (read_pool("nr_hugepages"), usable()) {
-            let _ = write_total(total - pages.min(free));
-        }
+    /// `path` resolved (it may be reached through a symlink such as `/var/run`): mountinfo
+    /// records the resolved path.
+    fn canonical(path: &Path) -> Result<std::path::PathBuf> {
+        std::fs::create_dir_all(path).map_err(|e| PropelError::io("create", path, e))?;
+        std::fs::canonicalize(path).map_err(|e| PropelError::io("resolve", path, e))
     }
 
     /// Mounts `fstype` at `path` unless it is already mounted there.
     pub fn ensure_mount(path: &Path, fstype: &str, data: &str) -> Result<()> {
-        let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-        if mounted(&info, path, fstype) {
+        let path = &canonical(path)?;
+        if mounted(&mountinfo(), path, fstype) {
             return Ok(());
         }
-        std::fs::create_dir_all(path).map_err(|e| PropelError::io("create", path, e))?;
         let c = |s: &str| std::ffi::CString::new(s).expect("no NUL");
         let (src, target, ty, data) = (c("propel"), c(&path.to_string_lossy()), c(fstype), c(data));
         // SAFETY: plain mount(2) with NUL-terminated strings.
@@ -422,12 +418,15 @@ pub mod linux {
 
     /// Fails unless [`ensure_runtime_mounts`] ran: mounting now would hide files already written.
     pub fn require_runtime_mounts(store: &crate::store::Store, hugetlb: bool) -> Result<()> {
-        let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let info = mountinfo();
         let mut want = vec![(store.shm(), "tmpfs")];
         if hugetlb {
             want.push((store.hugetlbfs(), "hugetlbfs"));
         }
-        match want.into_iter().find(|(p, t)| !mounted(&info, p, t)) {
+        let missing = |(p, t): &(std::path::PathBuf, &str)| {
+            std::fs::canonicalize(p).map_or(true, |c| !mounted(&info, &c, t))
+        };
+        match want.into_iter().find(missing) {
             None => Ok(()),
             Some((p, t)) => Err(PropelError::internal(format!(
                 "{} is not a {t} mount (mount the hot tier first)",
@@ -453,29 +452,12 @@ mod tests {
     }
 
     #[test]
-    fn zero_detection_and_page_arithmetic() {
-        assert!(is_zero(&[]) && is_zero(&[0; 33]));
-        let mut b = vec![0u8; 4099];
-        b[4098] = 1;
-        assert!(!is_zero(&b));
-        b[4098] = 0;
-        b[1] = 1;
-        assert!(!is_zero(&b[1..]));
-        assert_eq!(pages(0), 0);
-        assert_eq!(pages(1), 1);
-        assert_eq!(pages(2048 << 20), 1024);
-        assert_eq!(grow_target(100, 1100, 1024), None);
-        assert_eq!(grow_target(100, 24, 1024), Some(1100));
-        assert_eq!(grow_target(0, 0, 1024), Some(1024));
-    }
-
-    #[test]
     fn a_tmpfs_install_renames_and_counts_nonzero_pages() {
         let d = tempfile::tempdir().unwrap();
         let src = image(d.path());
         let want = std::fs::read(&src).unwrap();
         let dst = d.path().join("hot/snp.mem");
-        let r = install(&HotKind::Tmpfs, &src, &dst).unwrap();
+        let r = install(&PlainDirs, &HotKind::Tmpfs, &src, &dst).unwrap();
         assert_eq!(r.bytes, want.len() as u64);
         assert_eq!(r.nonzero_bytes, 2 * PAGE + 100);
         assert!(!src.exists(), "staging is consumed");
@@ -502,7 +484,7 @@ mod tests {
         let e = HotFile::create(&other, &d.path().join("y"), 3).unwrap_err();
         assert_eq!(e.code(), propel_proto::ErrorCode::EnvUnsupported);
         assert!(scan_pages(&d.path().join("missing"), |_, _| Ok(())).is_err());
-        assert!(install(&HotKind::Tmpfs, &d.path().join("missing"), &p).is_err());
+        assert!(install(&PlainDirs, &HotKind::Tmpfs, &d.path().join("missing"), &p).is_err());
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -523,7 +505,7 @@ mod tests {
         let src = d.path().join("mem2");
         std::fs::write(&src, &v).unwrap();
         let dst = d.path().join("huge/snp.mem");
-        let r = install(&HotKind::Hugetlbfs, &src, &dst).unwrap();
+        let r = install(&PlainDirs, &HotKind::Hugetlbfs, &src, &dst).unwrap();
         assert_eq!((r.bytes, r.nonzero_bytes), (3 * PAGE, 2 * PAGE));
         assert_eq!(std::fs::read(&dst).unwrap(), v);
         assert!(!src.exists());
@@ -556,22 +538,21 @@ mod tests {
         v[1] = 1;
         v[(2 * PAGE + 9) as usize] = 2;
         std::fs::write(&src, &v).unwrap();
-        let e = env.prepare(&HotKind::Hugetlbfs, 3 * PAGE).unwrap_err();
+        let e = env.check(&HotKind::Hugetlbfs).unwrap_err();
         assert!(e.to_string().contains("not a tmpfs mount"), "{e}");
         env.mount(&HotKind::Hugetlbfs).unwrap();
         let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
-        assert!(mounted(&info, &store.shm(), "tmpfs"));
-        assert!(mounted(&info, &store.hugetlbfs(), "hugetlbfs"));
+        let canon = |p: PathBuf| std::fs::canonicalize(p).unwrap();
+        assert!(mounted(&info, &canon(store.shm()), "tmpfs"));
+        assert!(mounted(&info, &canon(store.hugetlbfs()), "hugetlbfs"));
         // Mounting again is a no-op: it doesn't hide what's already there.
         let staged = store.shm().join("staged");
         std::fs::write(&staged, b"x").unwrap();
         env.mount(&HotKind::Hugetlbfs).unwrap();
         assert!(staged.exists());
-        env.prepare(&HotKind::Hugetlbfs, 3 * PAGE).unwrap();
-        assert!(pool().1 >= 3, "the pool has room");
         std::fs::remove_file(&staged).unwrap();
         let dst = store.hugetlb_hot("snp_TEST");
-        let r = install(&HotKind::Hugetlbfs, &src, &dst).unwrap();
+        let r = install(&env, &HotKind::Hugetlbfs, &src, &dst).unwrap();
         assert_eq!((r.bytes, r.nonzero_bytes), (3 * PAGE, 2 * PAGE));
         assert_eq!(
             std::fs::read(&dst).unwrap(),
@@ -588,13 +569,12 @@ mod tests {
                 .unwrap()
         };
         assert!(resv() >= 1, "the unwritten page is reserved");
-        env.prepare(&HotKind::Hugetlbfs, 3 * PAGE).unwrap();
         std::fs::write(&src, &v).unwrap(); // `install` consumed it
         let dst2 = store.hugetlb_hot("snp_TEST2");
-        install(&HotKind::Hugetlbfs, &src, &dst2).unwrap();
+        install(&env, &HotKind::Hugetlbfs, &src, &dst2).unwrap();
         for d in [&dst, &dst2] {
             std::fs::remove_file(d).unwrap();
-            env.release(&HotKind::Hugetlbfs, 3 * PAGE);
+            env.release(&HotKind::Hugetlbfs);
         }
         assert_eq!(pool().0, before.0, "the pool is back to its baseline");
         for m in [store.hugetlbfs(), store.shm()] {
@@ -614,5 +594,9 @@ mod tests {
         assert!(!mounted(info, Path::new("/run/propel/hugetlbfs"), "tmpfs"));
         assert!(!mounted(info, Path::new("/run/propel"), "tmpfs"));
         assert!(!mounted("garbage", Path::new("/run"), "tmpfs"));
+        // Paths with spaces are escaped in mountinfo.
+        let esc = "50 22 0:40 / /srv/my\\040run/shm rw - tmpfs propel rw\n";
+        assert!(mounted(esc, Path::new("/srv/my run/shm"), "tmpfs"));
+        assert_eq!(unescape_mountinfo(r"a\134b\011c\x"), "a\\b\tc\\x");
     }
 }

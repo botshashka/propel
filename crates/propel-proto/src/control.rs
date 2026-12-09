@@ -8,6 +8,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
+use std::time::Duration;
+
+/// `prep`'s `jcmd GC.run` limit in the guest; the host waits this plus a margin for the reply.
+pub const PREP_GC_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Control protocol version negotiated by `hello`.
 pub const PROTOCOL: u32 = 1;

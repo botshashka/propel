@@ -1,30 +1,36 @@
 //! The snapshot store (spec §2.1, §5.4 steps 8–10): committing a snapshot, its hot and disk memory
 //! tiers, and the lifecycle commands — `ls`, `inspect`, `rm`, `prune`, `warm`.
 //!
-//! A snapshot is visible only once `snapshots/<id>/manifest.json` exists: commit moves the
-//! staging dir into place and writes the manifest last, and every later change (the disk tier
-//! becoming ready, a warm) re-commits it atomically. `rm` removes the manifest first, so a
-//! half-removed snapshot is invisible and `prune` finishes the job.
+//! A snapshot is visible only once `snapshots/<id>/manifest.json` exists: commit makes the
+//! staging dir durable, moves it into place and writes the manifest last, and every later change
+//! (the disk tier becoming ready, a warm) re-commits it atomically. `rm` removes the manifest
+//! first, so a half-removed snapshot is invisible and `prune` finishes the job.
+//!
+//! Forward compatibility: a manifest this build can't read (a newer schema, an I/O error) or one
+//! with values it doesn't know is never removed by `prune`, and while one exists nothing it might
+//! reference (images, recipes, blobs) is collected either.
 
 pub mod hot;
 
 use crate::assets::download::sha256_file;
 use crate::chunks::{ChunkIndex, ChunkReader};
 use crate::digest::Sha256Hex;
-use crate::eligibility::{FsProbe, HostFacts};
-use crate::manifest::{DiskTier, DiskTierState, HotKind, HotTier, ImageRole, Manifest, SnapshotState};
+use crate::eligibility::{Eligibility, FsProbe, HostFacts};
+use crate::fsx::{RemoveOnDrop, remove_any};
+use crate::manifest::{DiskTier, DiskTierState, HotKind, HotTier, Manifest, SnapshotState};
+use crate::resolved::ResolvedRecipe;
 use crate::store::{self, Store};
 use crate::{PropelError, Result};
 use hot::HotEnv;
 use jiff::Timestamp;
-use propel_proto::api::{PruneRequest, PruneResponse};
+use propel_proto::api::{IneligibleKind, PruneRequest, PruneResponse};
 use serde::Serialize;
-use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use serde_json::{Map, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Publishes `m` as `snapshots/<id>/manifest.json` (temp + fsync + rename).
+/// Publishes `m` as `snapshots/<id>/manifest.json` (temp + fsync + rename + fsync dir).
 pub fn write_manifest(store: &Store, m: &Manifest) -> Result<()> {
     crate::fsx::write_atomic(
         &store.snapshot_dir(&m.id).join(store::MANIFEST),
@@ -33,27 +39,62 @@ pub fn write_manifest(store: &Store, m: &Manifest) -> Result<()> {
     )
 }
 
-/// Moves a staging dir (vmstate, boot.log) to `snapshots/<id>/`, then writes the manifest: only
-/// now is the snapshot visible.
+/// Makes a staging dir (vmstate, boot.log) durable, moves it to `snapshots/<id>/`, then writes the
+/// manifest: only now is the snapshot visible. A failed manifest write leaves nothing behind.
 pub fn commit(store: &Store, staging: &Path, m: &Manifest) -> Result<PathBuf> {
+    for e in std::fs::read_dir(staging).map_err(|e| PropelError::io("read", staging, e))? {
+        let p = e.map_err(|e| PropelError::io("read", staging, e))?.path();
+        std::fs::File::open(&p)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| PropelError::io("sync", &p, e))?;
+    }
+    crate::fsx::sync_dir(staging)?;
     let dst = store.snapshot_dir(&m.id);
     std::fs::rename(staging, &dst).map_err(|e| PropelError::io("rename", staging, e))?;
+    let guard = RemoveOnDrop::new(&dst);
+    crate::fsx::sync_dir(&store.snapshots_dir())?;
     write_manifest(store, m)?;
+    guard.disarm();
     Ok(dst)
 }
 
-/// Reads and verifies `snapshots/<id>/manifest.json`.
-pub fn load(store: &Store, id: &str) -> Result<Manifest> {
+/// Why a snapshot dir has no usable manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unusable {
+    /// No manifest: an aborted commit or a half-done `rm` (prune finishes it).
+    Missing,
+    /// A `propel.snapshot/v1` manifest that doesn't parse or verify (prune removes it).
+    Malformed,
+    /// Unreadable, or a schema this build doesn't know: never removed by prune.
+    Unknown,
+}
+
+fn read_manifest(store: &Store, id: &str) -> std::result::Result<Manifest, (Unusable, PropelError)> {
     if !store::is_snapshot_id(id) {
-        return Err(not_found(id));
+        return Err((Unusable::Missing, not_found(id)));
     }
     let path = store.snapshot_dir(id).join(store::MANIFEST);
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(not_found(id)),
-        Err(e) => return Err(PropelError::io("read", &path, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err((Unusable::Missing, not_found(id))),
+        Err(e) => return Err((Unusable::Unknown, PropelError::io("read", &path, e))),
     };
-    Manifest::from_json(&bytes)
+    let m = Manifest::from_json(&bytes).map_err(|e| match e {
+        PropelError::UnsupportedSnapshot { .. } => (Unusable::Unknown, e),
+        e => (Unusable::Malformed, e),
+    })?;
+    if m.id != id {
+        return Err((
+            Unusable::Malformed,
+            PropelError::Internal(format!("{}: records the id {:?}", path.display(), m.id)),
+        ));
+    }
+    Ok(m)
+}
+
+/// Reads and verifies `snapshots/<id>/manifest.json`, which must record `id`.
+pub fn load(store: &Store, id: &str) -> Result<Manifest> {
+    read_manifest(store, id).map_err(|(_, e)| e)
 }
 
 fn not_found(id: &str) -> PropelError {
@@ -68,8 +109,14 @@ fn not_found(id: &str) -> PropelError {
 pub struct Entry {
     pub id: String,
     pub dir: PathBuf,
-    /// The manifest, or why it can't be read (missing: an aborted commit or a half-done `rm`).
-    pub manifest: Result<Manifest>,
+    /// The manifest, or why it can't be used.
+    pub manifest: std::result::Result<Manifest, (Unusable, PropelError)>,
+}
+
+impl Entry {
+    pub fn ok(self) -> Option<Manifest> {
+        self.manifest.ok()
+    }
 }
 
 /// Every snapshot dir, oldest first (ids are ULIDs).
@@ -91,50 +138,61 @@ pub fn list(store: &Store) -> Result<Vec<Entry>> {
         .into_iter()
         .map(|id| Entry {
             dir: store.snapshot_dir(&id),
-            manifest: load(store, &id),
+            manifest: read_manifest(store, &id),
             id,
         })
         .collect())
 }
 
-/// Resolves a snapshot argument: an exact id, a unique id prefix (at least `snp_` plus 4), or a
-/// name (the newest ready snapshot with it).
-pub fn find(store: &Store, arg: &str) -> Result<Manifest> {
+/// Newest first: by `created_at`, then id.
+pub fn newest_first(a: &Manifest, b: &Manifest) -> std::cmp::Ordering {
+    b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id))
+}
+
+/// The eligibility of `m` here ([`crate::eligibility::check_here`] on the real filesystem).
+pub fn eligibility(m: &Manifest, host: Option<&HostFacts>, now: Timestamp) -> Eligibility {
+    crate::eligibility::check_here(m, host, now, &FsProbe)
+}
+
+/// Resolves a snapshot argument (spec §5.1): an exact id, a unique id prefix (at least `snp_`
+/// plus 4), or a name — the newest ready snapshot with it that is eligible here, else the newest
+/// ready one (whose eligibility then explains why it can't be used).
+pub fn find(store: &Store, arg: &str, host: Option<&HostFacts>, now: Timestamp) -> Result<Manifest> {
     if store::is_snapshot_id(arg) {
         return load(store, arg);
     }
-    let ready: Vec<Manifest> = list(store)?.into_iter().filter_map(|e| e.manifest.ok()).collect();
+    let all: Vec<Manifest> = list(store)?.into_iter().filter_map(Entry::ok).collect();
     let upper = arg.to_ascii_uppercase();
-    if let Some(prefix) = upper.strip_prefix("SNP_").filter(|p| p.len() >= 4) {
-        let hits: Vec<&Manifest> = ready
+    if let Some(prefix) = upper
+        .strip_prefix(&store::SNAPSHOT_ID_PREFIX.to_ascii_uppercase())
+        .filter(|p| p.len() >= 4)
+    {
+        let hits: Vec<&Manifest> = all
             .iter()
-            .filter(|m| m.id["snp_".len()..].starts_with(prefix))
+            .filter(|m| m.id[store::SNAPSHOT_ID_PREFIX.len()..].starts_with(prefix))
             .collect();
         match hits.as_slice() {
             [m] => return Ok((*m).clone()),
             [] => {}
             many => {
                 return Err(PropelError::InvalidArgument(format!(
-                    "{arg:?} matches {} snapshots ({}); give more of the id",
+                    "{arg:?} matches {} snapshots ({}); give more of the id (`propel snapshots ls` lists them)",
                     many.len(),
                     many.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(", ")
                 )));
             }
         }
     }
-    ready
+    let mut named: Vec<Manifest> = all
         .into_iter()
         .filter(|m| m.name.as_deref() == Some(arg) && m.state == SnapshotState::Ready)
-        .max_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)))
-        .ok_or_else(|| not_found(arg))
-}
-
-/// Where a hot file of `kind` lives.
-pub fn hot_path(store: &Store, kind: &HotKind, id: &str) -> PathBuf {
-    match kind {
-        HotKind::Hugetlbfs => store.hugetlb_hot(id),
-        _ => store.shm_hot(id),
-    }
+        .collect();
+    named.sort_by(newest_first);
+    let pick = named
+        .iter()
+        .position(|m| eligibility(m, host, now).is_eligible())
+        .unwrap_or(0);
+    named.into_iter().nth(pick).ok_or_else(|| not_found(arg))
 }
 
 /// The state of a snapshot's hot tier.
@@ -167,9 +225,10 @@ pub fn disk_ready(m: &Manifest) -> bool {
         .is_some_and(|d| d.state == DiskTierState::Ready)
 }
 
-/// A snapshot that can never be restored again: memory-only and its hot file is gone.
+/// A snapshot that can never be restored again: memory-only and its hot file is gone
+/// ([`crate::eligibility::memory_reason`]).
 pub fn is_lost(m: &Manifest) -> bool {
-    !disk_ready(m) && hot_state(m) != HotState::Present
+    crate::eligibility::memory_reason(m, &FsProbe).is_some()
 }
 
 /// What writing the disk tier did.
@@ -183,28 +242,23 @@ pub struct DiskReport {
 }
 
 /// §5.4 step 10: compresses `mem` (the hot file) into `mem.chunks` + `mem.index.json` and
-/// re-commits the manifest with `tiers.disk.state = ready`.
+/// re-commits the manifest with `tiers.disk.state = ready` and the `disk_tier_ms` stat.
 pub fn write_disk_tier(store: &Store, m: &mut Manifest, mem: &Path) -> Result<DiskReport> {
     let t = Instant::now();
     let dir = store.snapshot_dir(&m.id);
     let chunks = dir.join(store::MEM_CHUNKS);
     let index_path = dir.join(store::MEM_INDEX);
     let tmp = crate::fsx::temp_sibling(&chunks);
-    let guard = store::RemoveOnDrop(Some(tmp.clone()));
+    let guard = RemoveOnDrop::new(&tmp);
     let src = std::fs::File::open(mem).map_err(|e| PropelError::io("read", mem, e))?;
     let out = std::fs::File::create(&tmp).map_err(|e| PropelError::io("write", &tmp, e))?;
     let mut w = std::io::BufWriter::with_capacity(1 << 20, out);
-    let index = crate::chunks::write_chunks(
-        std::io::BufReader::with_capacity(1 << 21, src),
-        crate::chunks::DEFAULT_PAGE_BYTES,
-        &mut w,
-    )
-    .map_err(|e| PropelError::Internal(format!("writing {}: {e}", chunks.display())))?;
-    let out = w
-        .into_inner()
-        .map_err(|e| PropelError::io("write", &tmp, e.into_error()))?;
-    out.sync_all().map_err(|e| PropelError::io("sync", &tmp, e))?;
-    drop(out);
+    let index = crate::chunks::write_chunks(src, crate::chunks::DEFAULT_PAGE_BYTES, &mut w)
+        .map_err(|e| PropelError::Internal(format!("writing {}: {e}", chunks.display())))?;
+    drop(
+        w.into_inner()
+            .map_err(|e| PropelError::io("write", &tmp, e.into_error()))?,
+    );
     if index.total_bytes != m.artifacts.mem.bytes {
         return Err(PropelError::Internal(format!(
             "{} is {} bytes; the snapshot's memory is {}",
@@ -213,9 +267,8 @@ pub fn write_disk_tier(store: &Store, m: &mut Manifest, mem: &Path) -> Result<Di
             m.artifacts.mem.bytes
         )));
     }
-    crate::fsx::chmod(&tmp, 0o444)?;
-    std::fs::rename(&tmp, &chunks).map_err(|e| PropelError::io("rename", &tmp, e))?;
-    drop(guard.disarm());
+    crate::fsx::publish(&tmp, &chunks, 0o444)?;
+    guard.disarm();
     let json = index.to_json();
     crate::fsx::write_atomic(&index_path, &json, 0o444)?;
     m.artifacts.mem.tiers.disk = Some(DiskTier {
@@ -227,102 +280,118 @@ pub fn write_disk_tier(store: &Store, m: &mut Manifest, mem: &Path) -> Result<Di
         index_sha256: Sha256Hex::of(&json),
         extra: Map::new(),
     });
+    let ms = crate::boot::ms(t.elapsed());
+    m.stats.insert("disk_tier_ms".to_owned(), json!(ms));
     write_manifest(store, m)?;
     Ok(DiskReport {
         bytes: index.stored_bytes(),
         stored_pages: index.pages.len() as u64,
         total_pages: index.page_count(),
-        ms: crate::boot::ms(t.elapsed()),
+        ms,
     })
+}
+
+fn restore_err(m: &Manifest, message: impl std::fmt::Display) -> PropelError {
+    PropelError::restore_failed(format!("snapshot {}: {message}", m.id))
 }
 
 /// Loads the disk tier's index, checked against the manifest.
 fn disk_index(store: &Store, m: &Manifest) -> Result<ChunkIndex> {
-    let restore = |message: String| PropelError::RestoreFailed {
-        message: format!("snapshot {}: {message}", m.id),
-        log_tail: Vec::new(),
-    };
     let Some(disk) = m.artifacts.mem.tiers.disk.as_ref().filter(|_| disk_ready(m)) else {
-        return Err(restore("has no ready disk tier".into()));
+        return Err(restore_err(m, "has no ready disk tier"));
     };
     let path = store.snapshot_dir(&m.id).join(store::MEM_INDEX);
-    let raw = std::fs::read(&path).map_err(|e| restore(format!("{}: {e}", path.display())))?;
+    let raw = std::fs::read(&path).map_err(|e| restore_err(m, format!("{}: {e}", path.display())))?;
     let actual = Sha256Hex::of(&raw);
     if actual != disk.index_sha256 {
-        return Err(restore(format!(
-            "{} has sha256 {actual}; the manifest says {}",
-            store::MEM_INDEX,
-            disk.index_sha256
-        )));
+        return Err(restore_err(
+            m,
+            format!(
+                "{} has sha256 {actual}; the manifest says {}",
+                store::MEM_INDEX,
+                disk.index_sha256
+            ),
+        ));
     }
-    let index = ChunkIndex::from_json(&raw).map_err(|e| restore(e.to_string()))?;
+    let index = ChunkIndex::from_json(&raw).map_err(|e| restore_err(m, e))?;
     if index.total_bytes != m.artifacts.mem.bytes {
-        return Err(restore(format!(
-            "{} describes {} bytes; the snapshot's memory is {}",
-            store::MEM_INDEX,
-            index.total_bytes,
-            m.artifacts.mem.bytes
-        )));
+        return Err(restore_err(
+            m,
+            format!(
+                "{} describes {} bytes; the snapshot's memory is {}",
+                store::MEM_INDEX,
+                index.total_bytes,
+                m.artifacts.mem.bytes
+            ),
+        ));
     }
     Ok(index)
 }
 
-/// Full-content checks of a snapshot's files (`warm`, `prune --verify`): every problem found.
-pub fn verify_files(store: &Store, m: &Manifest) -> Vec<String> {
-    let mut problems = Vec::new();
-    let mut check = |what: &str, path: &Path, want: &Sha256Hex, bytes: u64| match sha256_file(path) {
-        Err(e) => problems.push(format!("{what} {}: {e}", path.display())),
-        Ok(got) if got != *want => problems.push(format!(
-            "{what} {} has sha256 {got}; the manifest says {want}",
-            path.display()
-        )),
-        Ok(_) => {
-            if std::fs::metadata(path).map(|md| md.len()).ok() != Some(bytes) {
-                problems.push(format!("{what} {} is not {bytes} bytes", path.display()));
-            }
-        }
-    };
-    let a = &m.artifacts;
-    check(
-        "vmstate",
-        &store.snapshot_dir(&m.id).join(store::VMSTATE),
-        &a.vmstate.sha256,
-        a.vmstate.bytes,
-    );
-    for img in &a.images {
-        check(
-            &format!("{} image", img.role),
-            Path::new(&img.path),
-            &img.sha256,
-            img.bytes,
-        );
-    }
-    problems
+fn chunk_reader(store: &Store, m: &Manifest) -> Result<ChunkReader<std::io::BufReader<std::fs::File>>> {
+    let index = disk_index(store, m)?;
+    let path = store.snapshot_dir(&m.id).join(store::MEM_CHUNKS);
+    let f = std::fs::File::open(&path).map_err(|e| restore_err(m, format!("{}: {e}", path.display())))?;
+    ChunkReader::new(index, std::io::BufReader::new(f)).map_err(|e| e.into_propel())
 }
 
-/// Reads every stored chunk (verifying its sha256 and decompressing it), handing each non-zero
-/// page to `page`.
-fn each_page(
-    store: &Store,
-    m: &Manifest,
-    index: ChunkIndex,
-    mut page: impl FnMut(u64, &[u8]) -> Result<()>,
-) -> Result<u64> {
-    let path = store.snapshot_dir(&m.id).join(store::MEM_CHUNKS);
-    let f = std::fs::File::open(&path).map_err(|e| PropelError::RestoreFailed {
-        message: format!("snapshot {}: {}: {e}", m.id, path.display()),
-        log_tail: Vec::new(),
-    })?;
-    let mut r = ChunkReader::new(index, std::io::BufReader::new(f)).map_err(|e| e.into_propel())?;
-    let pb = r.index().page_bytes;
-    let ids: Vec<u64> = r.index().pages.iter().map(|e| e.idx).collect();
-    let mut buf = vec![0u8; pb as usize];
-    for &idx in &ids {
-        let len = r.index().page_len(idx) as usize;
-        r.read_page(idx, &mut buf[..len]).map_err(|e| e.into_propel())?;
-        page(idx * pb, &buf[..len])?;
+/// Checks every disk-tier chunk's sha256 (no decompression). Returns the chunks checked.
+pub fn verify_chunks(store: &Store, m: &Manifest) -> Result<u64> {
+    chunk_reader(store, m)?
+        .verify_frames()
+        .map_err(|e| e.into_propel())
+}
+
+/// Full-content checks of snapshot files (`warm`, `prune --verify`), each file hashed at most
+/// once however many snapshots share it.
+#[derive(Debug, Default)]
+pub struct Verifier {
+    seen: HashMap<(PathBuf, Sha256Hex, u64), Option<String>>,
+}
+
+impl Verifier {
+    fn check(&mut self, what: &str, path: &Path, want: &Sha256Hex, bytes: u64) -> Option<String> {
+        let key = (path.to_path_buf(), *want, bytes);
+        let found = self.seen.entry(key).or_insert_with(|| {
+            match std::fs::metadata(path) {
+                Err(e) => return Some(format!("{}: {e}", path.display())),
+                Ok(md) if md.len() != bytes => {
+                    return Some(format!("{} is {} bytes, not {bytes}", path.display(), md.len()));
+                }
+                Ok(_) => {}
+            }
+            match sha256_file(path) {
+                Err(e) => Some(format!("{}: {e}", path.display())),
+                Ok(got) if got != *want => Some(format!(
+                    "{} has sha256 {got}; the manifest says {want}",
+                    path.display()
+                )),
+                Ok(_) => None,
+            }
+        });
+        found.as_ref().map(|p| format!("{what} {p}"))
     }
-    Ok(ids.len() as u64)
+
+    /// Every problem with `m`'s vmstate and images.
+    pub fn files(&mut self, store: &Store, m: &Manifest) -> Vec<String> {
+        let a = &m.artifacts;
+        let mut problems: Vec<String> = Vec::new();
+        problems.extend(self.check(
+            "vmstate",
+            &store.snapshot_dir(&m.id).join(store::VMSTATE),
+            &a.vmstate.sha256,
+            a.vmstate.bytes,
+        ));
+        for img in &a.images {
+            problems.extend(self.check(
+                &format!("{} image", img.role),
+                Path::new(&img.path),
+                &img.sha256,
+                img.bytes,
+            ));
+        }
+        problems
+    }
 }
 
 /// What `warm` did.
@@ -337,33 +406,21 @@ pub struct WarmReport {
     pub timings_ms: BTreeMap<String, f64>,
 }
 
-/// `snapshots warm`: verifies the snapshot (every disk-tier chunk's sha256 and, with
-/// `verify_files`, the vmstate and images in full), and rehydrates the hot tier from the disk tier
-/// when it is missing. Re-commits the manifest when the hot tier changes.
-pub fn warm(
-    store: &Store,
-    m: &mut Manifest,
-    kind: &HotKind,
-    env: &dyn HotEnv,
-    verify_files_too: bool,
-) -> Result<WarmReport> {
+/// `snapshots warm`: verifies the snapshot (the vmstate and images in full, every disk-tier
+/// chunk's sha256) and, when the hot tier is missing, rehydrates it as `kind` from the disk tier.
+/// Re-commits the manifest when the hot tier changes.
+pub fn warm(store: &Store, m: &mut Manifest, kind: &HotKind, env: &dyn HotEnv) -> Result<WarmReport> {
     let t = Instant::now();
     let mut timings = BTreeMap::new();
-    if verify_files_too {
-        let problems = verify_files(store, m);
-        timings.insert("verify".to_owned(), crate::boot::ms(t.elapsed()));
-        if !problems.is_empty() {
-            return Err(PropelError::RestoreFailed {
-                message: format!("snapshot {}: {}", m.id, problems.join("; ")),
-                log_tail: Vec::new(),
-            });
-        }
+    let problems = Verifier::default().files(store, m);
+    timings.insert("verify".to_owned(), crate::boot::ms(t.elapsed()));
+    if !problems.is_empty() {
+        return Err(restore_err(m, problems.join("; ")));
     }
-    let hot_now = hot_state(m);
-    if hot_now == HotState::Present {
+    if hot_state(m) == HotState::Present {
         let verified = if disk_ready(m) {
             let tv = Instant::now();
-            let n = each_page(store, m, disk_index(store, m)?, |_, _| Ok(()))?;
+            let n = verify_chunks(store, m)?;
             timings.insert("verify_chunks".to_owned(), crate::boot::ms(tv.elapsed()));
             n
         } else {
@@ -378,34 +435,39 @@ pub fn warm(
         });
     }
     if !disk_ready(m) {
-        return Err(PropelError::RestoreFailed {
-            message: format!(
-                "snapshot {} is memory-only (`--store memory`) and its hot tier is gone; rebuild it",
-                m.id
-            ),
-            log_tail: Vec::new(),
-        });
+        return Err(restore_err(
+            m,
+            "is memory-only (`--store memory`) and its hot tier is gone; rebuild it with `propel build --force`",
+        ));
     }
     let tw = Instant::now();
-    let index = disk_index(store, m)?;
+    let mut reader = chunk_reader(store, m)?;
     let bytes = m.artifacts.mem.bytes;
-    let dst = hot_path(store, kind, &m.id);
+    let dst = store.hot_path(kind, &m.id);
     env.mount(kind)?;
-    env.prepare(kind, bytes)?;
     let tmp = crate::fsx::temp_sibling(&dst);
     let result = (|| {
-        let guard = store::RemoveOnDrop(Some(tmp.clone()));
-        let mut file = hot::HotFile::create(kind, &tmp, bytes)?;
-        let n = each_page(store, m, index, |off, data| file.write_at(off, data))?;
+        let guard = RemoveOnDrop::new(&tmp);
+        let mut file = env.create(kind, &tmp, bytes)?;
+        let pb = reader.index().page_bytes;
+        let ids: Vec<u64> = reader.index().pages.iter().map(|e| e.idx).collect();
+        let mut buf = vec![0u8; pb as usize];
+        for &idx in &ids {
+            let len = reader.index().page_len(idx) as usize;
+            reader
+                .read_page(idx, &mut buf[..len])
+                .map_err(|e| e.into_propel())?;
+            file.write_at(idx * pb, &buf[..len])?;
+        }
         file.finish()?;
         std::fs::rename(&tmp, &dst).map_err(|e| PropelError::io("rename", &tmp, e))?;
-        drop(guard.disarm());
-        Ok(n)
+        guard.disarm();
+        Ok(ids.len() as u64)
     })();
     let verified = match result {
         Ok(n) => n,
         Err(e) => {
-            env.release(kind, bytes);
+            env.release(kind);
             return Err(e);
         }
     };
@@ -413,7 +475,7 @@ pub fn warm(
     if let Some(old) = &m.artifacts.mem.tiers.hot
         && Path::new(&old.path) != dst
     {
-        remove_hot_file(Path::new(&old.path), &old.kind, env);
+        remove_hot_file(store, Path::new(&old.path), &old.kind, env);
     }
     let hot = HotTier {
         kind: kind.clone(),
@@ -432,13 +494,17 @@ pub fn warm(
     })
 }
 
-/// Removes a hot file and hands its pages back. Returns the bytes freed.
-fn remove_hot_file(path: &Path, kind: &HotKind, env: &dyn HotEnv) -> u64 {
+/// Removes a hot file and hands its pages back. Returns the bytes freed. Only a file in a hot-tier
+/// directory is touched, whatever path a manifest records.
+fn remove_hot_file(store: &Store, path: &Path, kind: &HotKind, env: &dyn HotEnv) -> u64 {
+    if !store.is_hot_path(path) {
+        return 0;
+    }
     let Ok(md) = std::fs::metadata(path) else {
         return 0;
     };
     if std::fs::remove_file(path).is_ok() {
-        env.release(kind, md.len());
+        env.release(kind);
         md.len()
     } else {
         0
@@ -458,21 +524,11 @@ pub fn disk_usage(p: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn remove_path(p: &Path) -> Result<()> {
-    let r = match std::fs::symlink_metadata(p) {
-        Ok(md) if md.is_dir() => std::fs::remove_dir_all(p),
-        Ok(_) => std::fs::remove_file(p),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    };
-    r.map_err(|e| PropelError::io("remove", p, e))
-}
-
-/// Every hot file that may belong to snapshot `id` (the recorded one, and either tier's path).
+/// Every hot file that may belong to snapshot `id` (either tier's path, and the recorded one).
 fn hot_files(store: &Store, id: &str, m: Option<&Manifest>) -> Vec<(PathBuf, HotKind)> {
     let mut v = vec![
-        (store.hugetlb_hot(id), HotKind::Hugetlbfs),
-        (store.shm_hot(id), HotKind::Tmpfs),
+        (store.hot_path(&HotKind::Hugetlbfs, id), HotKind::Hugetlbfs),
+        (store.hot_path(&HotKind::Tmpfs, id), HotKind::Tmpfs),
     ];
     if let Some(h) = m.and_then(|m| m.artifacts.mem.tiers.hot.as_ref()) {
         let p = PathBuf::from(&h.path);
@@ -488,18 +544,17 @@ fn hot_files(store: &Store, id: &str, m: Option<&Manifest>) -> Vec<(PathBuf, Hot
 pub fn remove(store: &Store, id: &str, m: Option<&Manifest>, env: &dyn HotEnv) -> Result<u64> {
     let dir = store.snapshot_dir(id);
     let mut freed = disk_usage(&dir);
-    remove_path(&dir.join(store::MANIFEST))?;
+    remove_any(&dir.join(store::MANIFEST))?;
     for (p, kind) in hot_files(store, id, m) {
-        freed += remove_hot_file(&p, &kind, env);
+        freed += remove_hot_file(store, &p, &kind, env);
     }
-    remove_path(&dir)?;
+    remove_any(&dir)?;
     Ok(freed)
 }
 
-/// `snapshots rm`: dependents arrive with instances in M3b; until then nothing restores a
-/// snapshot, so `force` changes nothing.
-pub fn rm(store: &Store, arg: &str, env: &dyn HotEnv) -> Result<(String, u64)> {
-    let m = find(store, arg)?;
+/// `snapshots rm`: no instance restores from a snapshot yet, so nothing depends on it.
+pub fn rm(store: &Store, arg: &str, host: Option<&HostFacts>, env: &dyn HotEnv) -> Result<(String, u64)> {
+    let m = find(store, arg, host, Timestamp::now())?;
     let freed = remove(store, &m.id, Some(&m), env)?;
     Ok((m.id, freed))
 }
@@ -510,9 +565,9 @@ pub fn rm(store: &Store, arg: &str, env: &dyn HotEnv) -> Result<(String, u64)> {
 pub enum PruneReason {
     /// An interrupted build or commit (staging dirs, bake scratch, temp files).
     Leftover,
-    /// A snapshot dir without a readable, valid manifest.
+    /// A snapshot dir without a manifest, or with a malformed one.
     Broken,
-    /// `state` is not `ready`.
+    /// `state` is `invalid`.
     Invalid,
     /// Memory-only and its hot file is gone: it can never be restored.
     Lost,
@@ -529,6 +584,23 @@ pub enum PruneReason {
     Unreferenced,
 }
 
+impl PruneReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PruneReason::Leftover => "leftover",
+            PruneReason::Broken => "broken",
+            PruneReason::Invalid => "invalid",
+            PruneReason::Lost => "lost",
+            PruneReason::Expired => "expired",
+            PruneReason::Stale => "stale",
+            PruneReason::Corrupt => "corrupt",
+            PruneReason::Superseded => "superseded",
+            PruneReason::OrphanHot => "orphan_hot",
+            PruneReason::Unreferenced => "unreferenced",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Pruned {
     /// A snapshot id, or the path relative to the store home (or run dir).
@@ -539,13 +611,16 @@ pub struct Pruned {
     pub detail: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// What `prune` did (or, with `dry_run`, would do).
+#[derive(Debug, Clone, PartialEq)]
 pub struct PruneReport {
     pub dry_run: bool,
     pub removed: Vec<Pruned>,
     pub freed_bytes: u64,
     /// Snapshots that remain.
     pub kept: Vec<String>,
+    /// What was left alone and why (a manifest this build can't read blocks collection).
+    pub warnings: Vec<String>,
 }
 
 impl PruneReport {
@@ -554,6 +629,29 @@ impl PruneReport {
             removed: self.removed.iter().map(|p| p.what.clone()).collect(),
             freed_bytes: self.freed_bytes,
         }
+    }
+}
+
+/// The `--json` shape: the API response (`removed` ids/paths, `freed_bytes`) plus the details.
+impl Serialize for PruneReport {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct View<'a> {
+            #[serde(flatten)]
+            api: PruneResponse,
+            dry_run: bool,
+            details: &'a [Pruned],
+            kept: &'a [String],
+            warnings: &'a [String],
+        }
+        View {
+            api: self.to_api(),
+            dry_run: self.dry_run,
+            details: &self.removed,
+            kept: &self.kept,
+            warnings: &self.warnings,
+        }
+        .serialize(s)
     }
 }
 
@@ -569,32 +667,78 @@ fn file_name(p: &Path) -> String {
     p.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
-fn is_temp(name: &str) -> bool {
-    name.starts_with('.') && name.ends_with(".tmp")
+fn is_temp(p: &Path) -> bool {
+    crate::fsx::is_temp_sibling(&file_name(p))
 }
 
-/// Every `"sha256"` string anywhere in a JSON document (the blobs a recipe references).
-fn sha256_values(v: &Value, out: &mut HashSet<String>) {
-    match v {
-        Value::Object(o) => {
-            for (k, v) in o {
-                match v {
-                    Value::String(s) if k == "sha256" => {
-                        out.insert(s.clone());
-                    }
-                    _ => sha256_values(v, out),
-                }
-            }
-        }
-        Value::Array(a) => a.iter().for_each(|v| sha256_values(v, out)),
-        _ => {}
+/// What prune will remove, and how.
+#[derive(Debug)]
+enum Action {
+    /// A whole snapshot ([`remove`]).
+    Snapshot(String, Option<Box<Manifest>>),
+    /// A hot file nothing records.
+    Hot(PathBuf, HotKind),
+    /// Any other path.
+    Path(PathBuf),
+}
+
+struct Plan<'a> {
+    store: &'a Store,
+    items: Vec<(Action, Pruned)>,
+}
+
+impl Plan<'_> {
+    fn rel(&self, p: &Path) -> String {
+        p.strip_prefix(&self.store.home)
+            .or_else(|_| p.strip_prefix(&self.store.run))
+            .unwrap_or(p)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn path(&mut self, p: PathBuf, reason: PruneReason) {
+        let pruned = Pruned {
+            what: self.rel(&p),
+            reason,
+            bytes: disk_usage(&p),
+            detail: None,
+        };
+        self.items.push((Action::Path(p), pruned));
+    }
+
+    fn snapshot(&mut self, id: String, m: Option<Manifest>, reason: PruneReason, detail: Option<String>) {
+        let bytes = match &m {
+            Some(m) => snapshot_bytes(self.store, m),
+            None => disk_usage(&self.store.snapshot_dir(&id)),
+        };
+        let pruned = Pruned {
+            what: id.clone(),
+            reason,
+            bytes,
+            detail,
+        };
+        self.items.push((Action::Snapshot(id, m.map(Box::new)), pruned));
+    }
+
+    fn doomed_hot(&self) -> HashSet<PathBuf> {
+        self.items
+            .iter()
+            .filter_map(|(a, _)| match a {
+                Action::Snapshot(id, m) => Some(hot_files(self.store, id, m.as_deref())),
+                _ => None,
+            })
+            .flatten()
+            .map(|(p, _)| p)
+            .collect()
     }
 }
 
 /// `snapshots prune`. Always removes leftovers of interrupted operations, snapshot dirs without
-/// a valid manifest, `invalid` and lost (memory-only, hot file gone) snapshots, orphan hot files
-/// and unreferenced recipes, images and blobs. `expired`, `stale` (needs `host`), `keep_last` and
-/// `verify` remove more. The caller holds the store lock exclusively.
+/// a manifest or with a malformed one, `invalid` and lost (memory-only, hot file gone)
+/// snapshots, orphan hot files and unreferenced recipes, images and blobs. `expired`, `stale`
+/// (needs `host`), `keep_last` and `verify` remove more. A snapshot this build can't fully judge
+/// (a newer schema or unknown values) is never removed. The caller holds the store lock
+/// exclusively.
 pub fn prune(
     store: &Store,
     req: &PruneRequest,
@@ -602,95 +746,82 @@ pub fn prune(
     now: Timestamp,
     env: &dyn HotEnv,
 ) -> Result<PruneReport> {
-    let mut plan: Vec<(PathBuf, Pruned)> = Vec::new();
-    let mut doomed_snapshots: Vec<(String, Option<Manifest>)> = Vec::new();
-    let rel = |p: &Path| -> String {
-        p.strip_prefix(&store.home)
-            .or_else(|_| p.strip_prefix(&store.run))
-            .unwrap_or(p)
-            .to_string_lossy()
-            .into_owned()
-    };
-    let leftover = |p: PathBuf, plan: &mut Vec<(PathBuf, Pruned)>| {
-        let what = rel(&p);
-        plan.push((
-            p.clone(),
-            Pruned {
-                what,
-                reason: PruneReason::Leftover,
-                bytes: disk_usage(&p),
-                detail: None,
-            },
+    if req.keep_last == Some(0) {
+        return Err(PropelError::InvalidArgument(
+            "--keep-last must be at least 1 (`propel snapshots rm` removes a snapshot outright)".into(),
         ));
+    }
+    let mut plan = Plan {
+        store,
+        items: Vec::new(),
     };
+    let mut warnings = Vec::new();
+    // Collection of what snapshots reference; off while any snapshot can't be read.
+    let mut gc = true;
 
     // 1. Leftovers of interrupted operations (no build runs while the lock is held).
     for p in children(&store.snapshots_dir().join(store::STAGING)) {
-        leftover(p, &mut plan);
+        plan.path(p, PruneReason::Leftover);
     }
-    for p in children(&store.shm().join("staging")) {
-        leftover(p, &mut plan);
+    for p in children(&store.shm_staging_dir()) {
+        plan.path(p, PruneReason::Leftover);
     }
     for p in children(&store.images_dir()) {
-        let n = file_name(&p);
-        if n.starts_with(".tmp-") || is_temp(&n) {
-            leftover(p, &mut plan);
+        if Store::is_image_tmp(&file_name(&p)) || is_temp(&p) {
+            plan.path(p, PruneReason::Leftover);
         }
     }
     for dir in [store.blobs_dir(), store.snapshots_dir(), store.home.clone()] {
-        for p in children(&dir) {
-            if is_temp(&file_name(&p)) {
-                leftover(p, &mut plan);
-            }
+        for p in children(&dir).into_iter().filter(|p| is_temp(p)) {
+            plan.path(p, PruneReason::Leftover);
         }
     }
 
     // 2. Snapshots.
     let mut survivors: Vec<Manifest> = Vec::new();
+    let mut verifier = Verifier::default();
     for e in list(store)? {
         let m = match e.manifest {
             Ok(m) => m,
-            Err(err) => {
+            Err((Unusable::Unknown, err)) => {
+                warnings.push(format!(
+                    "kept {}: {err}; nothing it may reference was collected",
+                    e.id
+                ));
+                gc = false;
+                continue;
+            }
+            Err((_, err)) => {
                 let detail = match err {
                     PropelError::NotFound { .. } => "no manifest".to_owned(),
                     other => other.to_string(),
                 };
-                plan.push((
-                    e.dir.clone(),
-                    Pruned {
-                        what: e.id.clone(),
-                        reason: PruneReason::Broken,
-                        bytes: disk_usage(&e.dir),
-                        detail: Some(detail),
-                    },
-                ));
-                doomed_snapshots.push((e.id, None));
+                plan.snapshot(e.id, None, PruneReason::Broken, Some(detail));
                 continue;
             }
         };
-        let verdict: Option<(PruneReason, Option<String>)> = if m.state != SnapshotState::Ready {
+        let el = eligibility(&m, host, now);
+        let has = |k: IneligibleKind| el.reasons.iter().any(|r| r.kind == k);
+        let unsupported = has(IneligibleKind::Unsupported);
+        let verdict: Option<(PruneReason, Option<String>)> = if m.state == SnapshotState::Invalid {
             Some((PruneReason::Invalid, Some(format!("state {}", m.state))))
+        } else if unsupported {
+            None
         } else if is_lost(&m) {
             Some((
                 PruneReason::Lost,
                 Some("memory-only and its hot tier is gone".into()),
             ))
-        } else if req.expired && now >= m.expires_at {
+        } else if req.expired && crate::eligibility::is_expired(&m, now) {
             Some((PruneReason::Expired, Some(format!("expired {}", m.expires_at))))
-        } else if let Some(reasons) = req
-            .stale
-            .then_some(host)
-            .flatten()
-            .map(|h| crate::eligibility::check(&m, h, now, &FsProbe))
-            .filter(|el| !el.is_eligible())
-        {
-            let fields: Vec<&str> = reasons.reasons.iter().map(|r| r.field.as_str()).collect();
+        } else if req.stale && host.is_some() && !el.is_eligible() {
+            let fields: Vec<&str> = el.reasons.iter().map(|r| r.field.as_str()).collect();
             Some((PruneReason::Stale, Some(fields.join(", "))))
         } else if req.verify {
-            let mut problems = verify_files(store, &m);
+            let mut problems = verifier.files(store, &m);
             if problems.is_empty()
                 && disk_ready(&m)
-                && let Err(e) = disk_index(store, &m).and_then(|ix| each_page(store, &m, ix, |_, _| Ok(())))
+                && let Err(e) = verify_chunks(store, &m)
             {
                 problems.push(e.to_string());
             }
@@ -699,23 +830,10 @@ pub fn prune(
             None
         };
         match verdict {
-            Some((reason, detail)) => {
-                plan.push((
-                    e.dir.clone(),
-                    Pruned {
-                        what: m.id.clone(),
-                        reason,
-                        bytes: snapshot_bytes(store, &m),
-                        detail,
-                    },
-                ));
-                doomed_snapshots.push((m.id.clone(), Some(m)));
-            }
+            Some((reason, detail)) => plan.snapshot(m.id.clone(), Some(m), reason, detail),
             None => {
-                for p in children(&e.dir) {
-                    if is_temp(&file_name(&p)) {
-                        leftover(p, &mut plan);
-                    }
+                for p in children(&e.dir).into_iter().filter(|p| is_temp(p)) {
+                    plan.path(p, PruneReason::Leftover);
                 }
                 survivors.push(m);
             }
@@ -734,25 +852,14 @@ pub fn prune(
         }
         let mut drop_idx = BTreeSet::new();
         for (_, mut idx) in groups {
-            idx.sort_by(|&a, &b| {
-                let (a, b) = (&survivors[a], &survivors[b]);
-                b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id))
-            });
+            idx.sort_by(|&a, &b| newest_first(&survivors[a], &survivors[b]));
             drop_idx.extend(idx.into_iter().skip(n as usize));
         }
         let mut kept = Vec::new();
         for (i, m) in survivors.into_iter().enumerate() {
             if drop_idx.contains(&i) {
-                plan.push((
-                    store.snapshot_dir(&m.id),
-                    Pruned {
-                        what: m.id.clone(),
-                        reason: PruneReason::Superseded,
-                        bytes: snapshot_bytes(store, &m),
-                        detail: m.name.clone().map(|n| format!("name {n:?}")),
-                    },
-                ));
-                doomed_snapshots.push((m.id.clone(), Some(m)));
+                let detail = m.name.clone().map(|n| format!("name {n:?}"));
+                plan.snapshot(m.id.clone(), Some(m), PruneReason::Superseded, detail);
             } else {
                 kept.push(m);
             }
@@ -766,136 +873,97 @@ pub fn prune(
         .filter_map(|m| m.artifacts.mem.tiers.hot.as_ref())
         .map(|h| PathBuf::from(&h.path))
         .collect();
-    let doomed_hot: HashSet<PathBuf> = doomed_snapshots
-        .iter()
-        .flat_map(|(id, m)| hot_files(store, id, m.as_ref()))
-        .map(|(p, _)| p)
-        .collect();
-    let mut orphan_hot: Vec<(PathBuf, HotKind)> = Vec::new();
-    for (dir, kind) in [
-        (store.hugetlbfs(), HotKind::Hugetlbfs),
-        (store.shm().join("hot"), HotKind::Tmpfs),
-    ] {
-        for p in children(&dir) {
-            if !live_hot.contains(&p) && !doomed_hot.contains(&p) {
-                plan.push((
-                    p.clone(),
-                    Pruned {
-                        what: rel(&p),
+    let doomed_hot = plan.doomed_hot();
+    if gc {
+        for kind in [HotKind::Hugetlbfs, HotKind::Tmpfs] {
+            for p in children(&store.hot_dir(&kind)) {
+                if !live_hot.contains(&p) && !doomed_hot.contains(&p) {
+                    let pruned = Pruned {
+                        what: plan.rel(&p),
                         reason: PruneReason::OrphanHot,
                         bytes: disk_usage(&p),
                         detail: None,
-                    },
-                ));
-                orphan_hot.push((p, kind.clone()));
+                    };
+                    plan.items.push((Action::Hot(p, kind.clone()), pruned));
+                }
             }
         }
     }
 
-    // 5. Unreferenced recipes, images and blobs.
+    // 5. Unreferenced recipes, images and blobs: the blobs a live recipe's artifacts name.
     let live_recipes: HashSet<PathBuf> = survivors
         .iter()
         .map(|m| store.recipe_dir(&m.fingerprint.recipe_hash))
         .collect();
-    let mut live_blobs: HashSet<String> = HashSet::new();
-    let mut blob_gc = true;
+    let mut live_blobs: HashSet<Sha256Hex> = HashSet::new();
+    let mut blob_gc = gc;
     for p in children(&store.recipes_dir()) {
-        if live_recipes.contains(&p) {
-            for f in children(&p) {
-                match std::fs::read(&f)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                {
-                    Some(v) => sha256_values(&v, &mut live_blobs),
-                    // An unreadable record of a live recipe: keep every blob rather than guess.
-                    None => blob_gc = false,
-                }
+        if !live_recipes.contains(&p) {
+            if gc {
+                plan.path(p, PruneReason::Unreferenced);
             }
-        } else {
-            plan.push((
-                p.clone(),
-                Pruned {
-                    what: rel(&p),
-                    reason: PruneReason::Unreferenced,
-                    bytes: disk_usage(&p),
-                    detail: None,
-                },
-            ));
+            continue;
+        }
+        for f in children(&p).into_iter().filter(|f| is_temp(f)) {
+            plan.path(f, PruneReason::Leftover);
+        }
+        let recipe = p.join(store::RECIPE_JSON);
+        match std::fs::read(&recipe)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<ResolvedRecipe>(&b).ok())
+        {
+            Some(r) => live_blobs.extend(r.artifacts.iter().map(|a| a.sha256)),
+            None => {
+                warnings.push(format!(
+                    "{} is unreadable: no blob was collected",
+                    plan.rel(&recipe)
+                ));
+                blob_gc = false;
+            }
         }
     }
-    let live_images: HashSet<String> = survivors
-        .iter()
-        .flat_map(|m| m.artifacts.images.iter())
-        .filter(|i| i.role == ImageRole::Server)
-        .filter_map(|i| {
-            Path::new(&i.path)
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-        })
-        .collect();
-    for p in children(&store.images_dir()) {
-        let n = file_name(&p);
-        let Some(stem) = n.strip_suffix(".ext4").or_else(|| n.strip_suffix(".json")) else {
-            continue;
-        };
-        if stem.starts_with("sha256-") && !live_images.contains(stem) {
-            plan.push((
-                p.clone(),
-                Pruned {
-                    what: rel(&p),
-                    reason: PruneReason::Unreferenced,
-                    bytes: disk_usage(&p),
-                    detail: None,
-                },
-            ));
+    if gc {
+        // Every image a surviving snapshot names, whatever its role.
+        let live_images: HashSet<crate::digest::Digest> = survivors
+            .iter()
+            .flat_map(|m| m.artifacts.images.iter())
+            .map(|i| Path::new(&i.path))
+            .filter(|p| p.parent() == Some(store.images_dir().as_path()))
+            .filter_map(|p| Store::image_key(&file_name(p)))
+            .collect();
+        for p in children(&store.images_dir()) {
+            if Store::image_key(&file_name(&p)).is_some_and(|k| !live_images.contains(&k)) {
+                plan.path(p, PruneReason::Unreferenced);
+            }
         }
     }
     if blob_gc {
         for p in children(&store.blobs_dir()) {
-            let n = file_name(&p);
-            if !is_temp(&n) && n.parse::<Sha256Hex>().is_ok() && !live_blobs.contains(&n) {
-                plan.push((
-                    p.clone(),
-                    Pruned {
-                        what: rel(&p),
-                        reason: PruneReason::Unreferenced,
-                        bytes: disk_usage(&p),
-                        detail: None,
-                    },
-                ));
+            if file_name(&p)
+                .parse::<Sha256Hex>()
+                .is_ok_and(|sha| !live_blobs.contains(&sha))
+            {
+                plan.path(p, PruneReason::Unreferenced);
             }
         }
     }
 
-    let freed_bytes = plan.iter().map(|(_, p)| p.bytes).sum();
+    let freed_bytes = plan.items.iter().map(|(_, p)| p.bytes).sum();
     if !req.dry_run {
-        for (id, m) in &doomed_snapshots {
-            remove(store, id, m.as_ref(), env)?;
-        }
-        for (p, kind) in &orphan_hot {
-            remove_hot_file(p, kind, env);
-        }
-        for (p, pr) in &plan {
-            if !matches!(
-                pr.reason,
-                PruneReason::OrphanHot
-                    | PruneReason::Broken
-                    | PruneReason::Invalid
-                    | PruneReason::Lost
-                    | PruneReason::Expired
-                    | PruneReason::Stale
-                    | PruneReason::Corrupt
-                    | PruneReason::Superseded
-            ) {
-                remove_path(p)?;
+        for (action, _) in &plan.items {
+            match action {
+                Action::Snapshot(id, m) => drop(remove(store, id, m.as_deref(), env)?),
+                Action::Hot(p, kind) => drop(remove_hot_file(store, p, kind, env)),
+                Action::Path(p) => remove_any(p)?,
             }
         }
     }
     Ok(PruneReport {
         dry_run: req.dry_run,
-        removed: plan.into_iter().map(|(_, p)| p).collect(),
+        removed: plan.items.into_iter().map(|(_, p)| p).collect(),
         freed_bytes,
         kept: survivors.into_iter().map(|m| m.id).collect(),
+        warnings,
     })
 }
 
@@ -915,6 +983,7 @@ pub fn snapshot_bytes(store: &Store, m: &Manifest) -> u64 {
 pub struct Row {
     pub id: String,
     pub name: Option<String>,
+    /// The manifest's `state`, or `broken` for a dir without a usable manifest.
     pub state: String,
     pub created_at: Timestamp,
     pub expires_at: Timestamp,
@@ -922,38 +991,52 @@ pub struct Row {
     pub memory_mib: u32,
     pub hot: HotState,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub hot_kind: Option<String>,
-    pub disk: Option<String>,
+    pub hot_kind: Option<HotKind>,
+    pub disk: Option<DiskTierState>,
     pub disk_bytes: Option<u64>,
-    pub eligible: Option<bool>,
+    pub eligible: bool,
+    /// The fields that make it ineligible here (`host` when this host can't be known).
+    pub ineligible: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-/// The `snapshots ls` rows, eligibility included when the host is known.
+/// What `ls` and `inspect` say about a dir without a usable manifest.
+pub fn unusable_detail(e: &PropelError) -> String {
+    match e {
+        PropelError::NotFound { .. } => "no manifest".into(),
+        other => other.to_string(),
+    }
+}
+
+/// The `snapshots ls` rows, with eligibility here.
 pub fn rows(store: &Store, host: Option<&HostFacts>, now: Timestamp) -> Result<Vec<Row>> {
     Ok(list(store)?
         .into_iter()
         .map(|e| match e.manifest {
-            Ok(m) => Row {
-                id: m.id.clone(),
-                name: m.name.clone(),
-                state: m.state.to_string(),
-                created_at: m.created_at,
-                expires_at: m.expires_at,
-                server: format!(
-                    "{} {} #{}",
-                    m.guest.server.kind, m.guest.server.version, m.guest.server.build
-                ),
-                memory_mib: m.fingerprint.memory_mib,
-                hot: hot_state(&m),
-                hot_kind: m.artifacts.mem.tiers.hot.as_ref().map(|h| h.kind.to_string()),
-                disk: m.artifacts.mem.tiers.disk.as_ref().map(|d| d.state.to_string()),
-                disk_bytes: m.artifacts.mem.tiers.disk.as_ref().map(|d| d.bytes),
-                eligible: host.map(|h| crate::eligibility::check(&m, h, now, &FsProbe).is_eligible()),
-                error: None,
-            },
-            Err(err) => Row {
+            Ok(m) => {
+                let el = eligibility(&m, host, now);
+                Row {
+                    id: m.id.clone(),
+                    name: m.name.clone(),
+                    state: m.state.to_string(),
+                    created_at: m.created_at,
+                    expires_at: m.expires_at,
+                    server: format!(
+                        "{} {} #{}",
+                        m.guest.server.kind, m.guest.server.version, m.guest.server.build
+                    ),
+                    memory_mib: m.fingerprint.memory_mib,
+                    hot: hot_state(&m),
+                    hot_kind: m.artifacts.mem.tiers.hot.as_ref().map(|h| h.kind.clone()),
+                    disk: m.artifacts.mem.tiers.disk.as_ref().map(|d| d.state.clone()),
+                    disk_bytes: m.artifacts.mem.tiers.disk.as_ref().map(|d| d.bytes),
+                    eligible: el.is_eligible(),
+                    ineligible: el.reasons.into_iter().map(|r| r.field).collect(),
+                    error: None,
+                }
+            }
+            Err((_, err)) => Row {
                 id: e.id,
                 name: None,
                 state: "broken".into(),
@@ -965,11 +1048,9 @@ pub fn rows(store: &Store, host: Option<&HostFacts>, now: Timestamp) -> Result<V
                 hot_kind: None,
                 disk: None,
                 disk_bytes: None,
-                eligible: Some(false),
-                error: Some(match err {
-                    PropelError::NotFound { .. } => "no manifest".into(),
-                    other => other.to_string(),
-                }),
+                eligible: false,
+                ineligible: Vec::new(),
+                error: Some(unusable_detail(&err)),
             },
         })
         .collect())

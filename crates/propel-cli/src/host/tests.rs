@@ -10,7 +10,7 @@ use propel_core::assets::{
 };
 use propel_core::macos::MacFacts;
 use propel_core::probe::{HostFacts, KvmAccess, KvmFacts};
-use propel_core::setup::{Runner, SystemPaths, UDEV_RULE_PATH};
+use propel_core::setup::{Runner, UDEV_RULE_PATH};
 use propel_core::{PropelError, Result};
 use propel_proto::{ErrorBody, ErrorCode};
 use serde_json::Value;
@@ -158,19 +158,13 @@ impl Host {
     fn ctx(&self) -> Ctx {
         Ctx {
             fake_probe: Some(self.probe.clone()),
-            propel_home: self.home(),
-            system: SystemPaths {
-                sysroot: self.sysroot(),
-            },
             runner: Box::new(self.runner.clone()),
             transport: Arc::new(NoNetwork),
             is_root: self.root,
-            exe: PathBuf::from("/usr/local/bin/propel"),
             sudo_user: Some("dev".into()),
             payload: self.payload,
             provider: Some(Box::new(self.provider.clone())),
-            instances_dir: self.dir.path().join("instances"),
-            run_dir: self.dir.path().join("run"),
+            ..Ctx::for_tests(self.dir.path())
         }
     }
     fn run(&self, args: &[&str]) -> Run {

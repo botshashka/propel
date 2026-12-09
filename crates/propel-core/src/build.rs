@@ -11,7 +11,9 @@ use crate::assets::installed::InstalledFile;
 use crate::boot;
 use crate::console::strip_ansi;
 use crate::digest::{Digest, Sha256Hex};
+use crate::duration::HumanDuration;
 use crate::eligibility::{FsProbe, HostFacts};
+use crate::fsx::RemoveOnDrop;
 use crate::lock::Lock;
 use crate::manifest::{
     Artifacts, BootMemory, DiskMode, FileDigest, Fingerprint, GuestInfo, GuestPort, HotKind, HotTier,
@@ -21,13 +23,13 @@ use crate::recipe::{ReadyCondition, Recipe};
 use crate::resolve::{Request, Resolver};
 use crate::resolved::{ArtifactRole, ResolvedRecipe};
 use crate::snapshots::{self, DiskReport, hot::HotEnv};
-use crate::store::{self, RemoveOnDrop, Store};
+use crate::store::{self, Store};
 use crate::vm::{Hypervisor, Ready, StagingDir, VmSpec};
 use crate::vsock::Control;
 use crate::{PropelError, Result};
 use jiff::{SignedDuration, Timestamp};
 use propel_proto::api::{BuildPhase, PortProto, PortRole};
-use propel_proto::control::{Op, PrepResult};
+use propel_proto::control::{Op, PREP_GC_TIMEOUT, PrepResult};
 use propel_proto::guest::{GAME_PORT, GuestMode, LAUNCH_PATH, LaunchEgress};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -40,13 +42,11 @@ use std::time::{Duration, Instant};
 pub const READY_TIMEOUT: Duration = Duration::from_secs(300);
 /// Free space left in a baked image's filesystem after `resize2fs -M`.
 pub const IMAGE_SLACK_MIB: u64 = 64;
-/// Idle window of a warmup line without `expect`.
-pub const WARMUP_IDLE: Duration = Duration::from_millis(250);
+/// Idle window of a warmup line without `expect` (the same as `propel exec`'s default).
+pub const WARMUP_IDLE: Duration = Duration::from_millis(propel_proto::api::DEFAULT_EXEC_IDLE_MS);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
-/// `GC.run` on a 1–2 GiB heap takes a second or two; drop_caches less.
-const PREP_TIMEOUT: Duration = Duration::from_secs(120);
-const RECIPE_JSON: &str = "recipe.json";
-const LOCK_JSON: &str = "lock.json";
+/// The guest's `GC.run` limit plus drop_caches and the reply.
+const PREP_TIMEOUT: Duration = PREP_GC_TIMEOUT.saturating_add(Duration::from_secs(30));
 
 /// The e2fsprogs side of a bake, behind a trait so the pipeline is testable anywhere.
 pub trait ImageOps {
@@ -103,6 +103,21 @@ impl ImageOps for E2fs {
         f.sync_all().map_err(|e| PropelError::io("sync", img, e))?;
         Ok(target)
     }
+}
+
+/// A baked server image in the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BakedImage {
+    path: PathBuf,
+    meta: ImageMeta,
+}
+
+/// What this build's snapshot is called and how long it lives (the options over the recipe).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Effective {
+    name: Option<String>,
+    max_age_s: u64,
+    store: propel_proto::api::Store,
 }
 
 /// A baked image's record (`images/sha256-<key>.json`): what a build needs without rehashing.
@@ -171,17 +186,18 @@ pub struct Built {
     pub timings_ms: BTreeMap<String, f64>,
 }
 
-/// A snapshot name ([`crate::recipe::validate_name`]), which must not look like an id prefix.
+/// `--name` ([`crate::recipe::validate_snapshot_name`]).
 pub fn check_name(name: &str) -> Result<()> {
-    crate::recipe::validate_name(name)
-        .and_then(|()| {
-            if name.starts_with("snp_") {
-                Err(format!("{name:?} must not start with `snp_` (snapshot ids do)"))
-            } else {
-                Ok(())
-            }
-        })
+    crate::recipe::validate_snapshot_name(name)
         .map_err(|e| PropelError::InvalidArgument(format!("--name {e}")))
+}
+
+/// `--max-age` ([`crate::recipe::max_age_problem`]).
+pub fn check_max_age(secs: u64) -> Result<()> {
+    match crate::recipe::max_age_problem("--max-age", HumanDuration::from_secs(secs)) {
+        Some(p) => Err(PropelError::InvalidArgument(p)),
+        None => Ok(()),
+    }
 }
 
 /// The `server.properties` a baked image carries: `server-port` is always the guest game port.
@@ -200,6 +216,9 @@ pub fn stage_server_dir(store: &Store, r: &ResolvedRecipe, dir: &Path) -> Result
     std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
     for a in &r.artifacts {
         let src = store.blob(&a.sha256);
+        // Destinations never overlap (`resolved::dest_conflict`) and worlds hold no links; this
+        // is the last line before a root-run copy.
+        crate::fsx::check_no_symlinks(dir, Path::new(&a.dest))?;
         let dst = dir.join(&a.dest);
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent).map_err(|e| PropelError::io("create", parent, e))?;
@@ -219,10 +238,6 @@ pub fn stage_server_dir(store: &Store, r: &ResolvedRecipe, dir: &Path) -> Result
     let parent = launch.parent().expect("LAUNCH_PATH has a parent");
     std::fs::create_dir_all(parent).map_err(|e| PropelError::io("create", parent, e))?;
     crate::fsx::write_atomic(&launch, &r.launch_config().to_json(), 0o644)
-}
-
-fn launch_egress(r: &ResolvedRecipe) -> LaunchEgress {
-    r.launch_config().network.egress
 }
 
 /// The fingerprint a snapshot of `r` taken on `host` will have.
@@ -270,6 +285,9 @@ impl Builder<'_> {
         if let Some(n) = &name {
             check_name(n)?;
         }
+        if let Some(s) = opts.max_age_s {
+            check_max_age(s)?;
+        }
         let _lock = self.store.lock_shared()?;
         // Before anything is staged under shm: mounting later would hide it.
         self.hot_env.mount(&self.hot_kind)?;
@@ -293,70 +311,97 @@ impl Builder<'_> {
         timings.insert("resolve".to_owned(), ms_since(t));
         let fp = fingerprint(r, self.host);
         let fp_hash = fp.hash()?;
-        let done = |manifest, cached, bake_cached, disk, timings| Built {
-            manifest,
-            cached,
-            bake_cached,
-            lock: out.lock.clone(),
-            lock_changed: out.lock_changed,
-            downloads: out.downloads,
-            disk,
-            timings_ms: timings,
+        let eff = Effective {
+            name,
+            max_age_s: opts.max_age_s.unwrap_or(r.snapshot.max_age_s),
+            store: opts.store,
         };
 
-        // Cached prepare: an identical, eligible, restorable snapshot.
-        if !opts.force
-            && let Some(mut m) = self.cached(&fp_hash)?
-        {
+        // Cached prepare: an identical, eligible, restorable snapshot with this name and life.
+        let cached = if opts.force {
+            None
+        } else {
+            self.cached(&fp_hash, &eff)?
+        };
+        let (manifest, disk, cached, bake_cached) = if let Some(mut m) = cached {
             progress(BuildPhase::Commit, format!("cached: {}", m.id));
-            let disk = if opts.store == propel_proto::api::Store::Disk && !snapshots::disk_ready(&m) {
+            let disk = if eff.store == propel_proto::api::Store::Disk && !snapshots::disk_ready(&m) {
                 // It was built `--store memory`; this build asks for durability.
-                let hot = PathBuf::from(&m.artifacts.mem.tiers.hot.as_ref().expect("not lost").path);
+                let hot = m.artifacts.mem.tiers.hot.as_ref().map(|h| PathBuf::from(&h.path));
+                let hot = hot.ok_or_else(|| PropelError::Internal(format!("{} has no memory tier", m.id)))?;
                 Some(snapshots::write_disk_tier(self.store, &mut m, &hot)?)
             } else {
                 None
             };
-            return Ok(done(m, true, true, disk, timings));
-        }
-
-        // 2. bake (cached image)
-        let key = r.bake_key(&self.host.assets_hash);
-        let t = Instant::now();
-        let (image, meta, bake_cached) = match self.cached_image(&key) {
-            Some(meta) => {
-                progress(BuildPhase::Bake, format!("cached image {}", key.short()));
-                (self.store.image(&key), meta, true)
-            }
-            None => {
-                let (img, meta) = self.bake(r, &key, progress)?;
-                timings.insert("bake".to_owned(), ms_since(t));
-                (img, meta, false)
-            }
+            (m, disk, true, true)
+        } else {
+            boot::stop_checkpoint("before the bake")?;
+            let (image, bake_cached) = self.image(r, &mut timings, progress)?;
+            boot::stop_checkpoint("before the snapshot boot")?;
+            // 3–10.
+            let (m, disk) = self.snapshot(r, fp, &image, &eff, &mut timings, progress)?;
+            (m, disk, false, bake_cached)
         };
-
-        // 3–10.
-        let (m, disk) = self.snapshot(r, fp, &image, &meta, name, opts, &mut timings, progress)?;
-        Ok(done(m, false, bake_cached, disk, timings))
+        Ok(Built {
+            manifest,
+            cached,
+            bake_cached,
+            lock: out.lock,
+            lock_changed: out.lock_changed,
+            downloads: out.downloads,
+            disk,
+            timings_ms: timings,
+        })
     }
 
     fn record_recipe(&self, r: &ResolvedRecipe, lock: &Lock) -> Result<()> {
         let dir = self.store.recipe_dir(&r.recipe_hash());
-        std::fs::create_dir_all(&dir).map_err(|e| PropelError::io("create", &dir, e))?;
-        crate::fsx::write_atomic(&dir.join(RECIPE_JSON), &r.canonical_json(), 0o644)?;
-        let lock_json = serde_json::to_vec_pretty(lock).map_err(PropelError::internal)?;
-        crate::fsx::write_atomic(&dir.join(LOCK_JSON), &lock_json, 0o644)
+        crate::fsx::write_atomic(&dir.join(store::RECIPE_JSON), &r.canonical_json(), 0o644)?;
+        crate::fsx::write_json(&dir.join(store::LOCK_JSON), lock, 0o644)
     }
 
-    /// The newest ready snapshot with this fingerprint that is eligible here and restorable.
-    fn cached(&self, fp_hash: &Digest) -> Result<Option<Manifest>> {
+    /// The newest ready snapshot with this fingerprint, name and `max_age_s` that is eligible
+    /// here and restorable.
+    fn cached(&self, fp_hash: &Digest, eff: &Effective) -> Result<Option<Manifest>> {
         let now = Timestamp::now();
         Ok(snapshots::list(self.store)?
             .into_iter()
-            .filter_map(|e| e.manifest.ok())
+            .filter_map(snapshots::Entry::ok)
             .filter(|m| m.fingerprint_hash == *fp_hash && m.state == SnapshotState::Ready)
-            .filter(|m| !snapshots::is_lost(m))
+            .filter(|m| m.name == eff.name && m.max_age_s == eff.max_age_s)
             .filter(|m| crate::eligibility::check(m, self.host, now, &FsProbe).is_eligible())
-            .max_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id))))
+            .min_by(snapshots::newest_first))
+    }
+
+    /// §5.4 step 2: the server image, from the bake cache or baked now. A per-key lock makes
+    /// concurrent builds of one recipe bake it once: the second waits, then finds it cached.
+    fn image(
+        &self,
+        r: &ResolvedRecipe,
+        timings: &mut BTreeMap<String, f64>,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> Result<(BakedImage, bool)> {
+        let key = r.bake_key(&self.host.assets_hash);
+        let t = Instant::now();
+        let lock_path = self.store.bake_lock(&key);
+        let _bake_lock = match crate::fsx::lock_file(&lock_path, false)? {
+            Some(l) => l,
+            None => {
+                progress(
+                    BuildPhase::Bake,
+                    format!("waiting for another build baking image {}", key.short()),
+                );
+                crate::fsx::lock_file(&lock_path, true)?.expect("a blocking lock is always taken")
+            }
+        };
+        if let Some(meta) = self.cached_image(&key) {
+            progress(BuildPhase::Bake, format!("cached image {}", key.short()));
+            let path = self.store.image(&key);
+            return Ok((BakedImage { path, meta }, true));
+        }
+        let image = self.bake(r, &key, progress)?;
+        timings.insert("bake".to_owned(), ms_since(t));
+        Ok((image, false))
     }
 
     fn cached_image(&self, key: &Digest) -> Option<ImageMeta> {
@@ -366,24 +411,25 @@ impl Builder<'_> {
         (len == meta.bytes).then_some(meta)
     }
 
-    /// §5.4 step 2: stage → `mke2fs` → bake boot (rw drive, egress `nat`) → fsck → shrink →
-    /// hash → publish `images/sha256-<key>.ext4` (0444) with its record.
+    /// stage → `mke2fs` → bake boot (rw drive, egress `nat`) → fsck → shrink → hash → publish
+    /// `images/sha256-<key>.ext4` (0444), then its record (whose presence means the image is
+    /// complete).
     fn bake(
         &self,
         r: &ResolvedRecipe,
         key: &Digest,
         progress: &mut dyn FnMut(BuildPhase, String),
-    ) -> Result<(PathBuf, ImageMeta)> {
+    ) -> Result<BakedImage> {
         let op = store::op_id();
         let staging = self.store.shm_staging(&op).join("server");
-        let staging_guard = RemoveOnDrop(Some(self.store.shm_staging(&op)));
+        let staging_guard = RemoveOnDrop::new(self.store.shm_staging(&op));
         progress(BuildPhase::Bake, "assembling the server directory".into());
         stage_server_dir(self.store, r, &staging)?;
         boot::check_server_dir(&staging, &r.launch_config())?;
         let images = self.store.images_dir();
         std::fs::create_dir_all(&images).map_err(|e| PropelError::io("create", &images, e))?;
         let tmp = self.store.image_tmp(&op);
-        let tmp_guard = RemoveOnDrop(Some(tmp.clone()));
+        let tmp_guard = RemoveOnDrop::new(&tmp);
         let mib = boot::image_mib(crate::assets::rootfs::tree_bytes(&staging)?, GuestMode::Bake);
         self.images.pack(&staging, &tmp, mib)?;
         drop(staging_guard);
@@ -392,12 +438,11 @@ impl Builder<'_> {
             format!("baking (Paperclip patches the server; {mib} MiB scratch image)"),
         );
         let report = self.hv.bake(&VmSpec {
-            id: format!("bake-{}", &op[3..]),
+            id: format!("bake-{}", store::op_suffix(&op)),
             server_image: tmp.clone(),
-            mode: GuestMode::Bake,
             vcpus: r.vm.vcpus,
             mem_mib: r.vm.memory_mib,
-            egress: LaunchEgress::Nat,
+            egress: LaunchEgress::for_mode(GuestMode::Bake, r.launch_config().network.egress),
             extra_ports: Vec::new(),
             ready: Ready::Slp,
             ready_timeout: READY_TIMEOUT,
@@ -410,32 +455,35 @@ impl Builder<'_> {
                 report.paper_exit_code
             ),
         );
+        if report.paper_exit_code != 0 {
+            // A Paper that stopped by itself (a plugin crash, OOM) left a world to never cache.
+            return Err(PropelError::BootFailed {
+                message: format!(
+                    "Paper exited {} during the bake instead of at Propel's `stop`",
+                    report.paper_exit_code
+                ),
+                log_tail: report.log_tail,
+            });
+        }
+        boot::stop_checkpoint("after the bake")?;
         self.images.fsck(&tmp)?;
         let bytes = self.images.shrink(&tmp, IMAGE_SLACK_MIB)?;
         let sha256 = sha256_file(&tmp).map_err(|e| PropelError::io("read", &tmp, e))?;
         let meta = ImageMeta { bytes, sha256 };
-        crate::fsx::write_atomic(
-            &self.store.image_meta(key),
-            &serde_json::to_vec_pretty(&meta).map_err(PropelError::internal)?,
-            0o444,
-        )?;
-        crate::fsx::chmod(&tmp, 0o444)?;
-        let dst = self.store.image(key);
-        std::fs::rename(&tmp, &dst).map_err(|e| PropelError::io("rename", &tmp, e))?;
-        drop(tmp_guard.disarm());
-        Ok((dst, meta))
+        let path = self.store.image(key);
+        crate::fsx::publish(&tmp, &path, 0o444)?;
+        tmp_guard.disarm();
+        crate::fsx::write_json(&self.store.image_meta(key), &meta, 0o444)?;
+        Ok(BakedImage { path, meta })
     }
 
     /// §5.4 steps 3–10.
-    #[allow(clippy::too_many_arguments)]
     fn snapshot(
         &self,
         r: &ResolvedRecipe,
         fingerprint: Fingerprint,
-        image: &Path,
-        image_meta: &ImageMeta,
-        name: Option<String>,
-        opts: &BuildOptions,
+        image: &BakedImage,
+        eff: &Effective,
         timings: &mut BTreeMap<String, f64>,
         progress: &mut dyn FnMut(BuildPhase, String),
     ) -> Result<(Manifest, Option<DiskReport>)> {
@@ -446,18 +494,17 @@ impl Builder<'_> {
         // 3. boot
         progress(BuildPhase::Boot, "booting the snapshot VM".into());
         let vm = self.hv.boot(&VmSpec {
-            id: format!("bld-{}", &op[3..]),
-            server_image: image.to_path_buf(),
-            mode: GuestMode::Run,
+            id: format!("bld-{}", store::op_suffix(&op)),
+            server_image: image.path.clone(),
             vcpus: r.vm.vcpus,
             mem_mib: r.vm.memory_mib,
-            egress: launch_egress(r),
+            egress: r.launch_config().network.egress,
             extra_ports: r.network.ports.clone(),
             ready: ready_of(r)?,
             ready_timeout: READY_TIMEOUT,
         })?;
         let h = vm.handle().clone();
-        let _instance = RemoveOnDrop(Some(h.dir.clone()));
+        let _instance = RemoveOnDrop::new(&h.dir);
         timings.insert("boot_to_ready".to_owned(), h.boot_ms);
         progress(
             BuildPhase::Boot,
@@ -472,6 +519,7 @@ impl Builder<'_> {
         let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT)?;
         let t = Instant::now();
         for (i, w) in r.snapshot.warmup.iter().enumerate() {
+            boot::stop_checkpoint("during the warmup")?;
             progress(
                 BuildPhase::Warmup,
                 format!("[{}/{}] {}", i + 1, r.snapshot.warmup.len(), w.line),
@@ -499,6 +547,7 @@ impl Builder<'_> {
         sleep_checked(settle)?;
         timings.insert("settle".to_owned(), ms_since(t));
         if r.snapshot.prep {
+            boot::stop_checkpoint("before prep")?;
             progress(BuildPhase::Prep, "GC.run + drop_caches".into());
             let t = Instant::now();
             let p: PrepResult = ctl.call(
@@ -519,11 +568,12 @@ impl Builder<'_> {
             Ok(())
         })?;
         drop(ctl);
+        boot::stop_checkpoint("before the snapshot")?;
 
         // 7. snapshot: pause → snapshot_and_kill (the VM dies either way).
         progress(BuildPhase::Snapshot, "pause + snapshot/create".into());
-        let shm = StagingDir(self.store.shm_staging(&op));
-        let _shm = RemoveOnDrop(Some(shm.path().to_path_buf()));
+        let shm = StagingDir::new(self.store.shm_staging(&op));
+        let _shm = RemoveOnDrop::new(shm.path());
         std::fs::create_dir_all(shm.path()).map_err(|e| PropelError::io("create", shm.path(), e))?;
         let paused = vm.pause()?;
         timings.insert("pause".to_owned(), paused.pause_ms());
@@ -538,22 +588,20 @@ impl Builder<'_> {
             BuildPhase::Hot,
             format!("{} MiB → {}", mem_bytes >> 20, self.hot_kind),
         );
-        let hot_dst = snapshots::hot_path(self.store, &self.hot_kind, &id);
-        self.hot_env.prepare(&self.hot_kind, mem_bytes)?;
+        let hot_dst = self.store.hot_path(&self.hot_kind, &id);
         let hot_guard = HotGuard {
             path: Some(hot_dst.clone()),
             kind: self.hot_kind.clone(),
-            bytes: mem_bytes,
             env: self.hot_env,
         };
-        let hot = snapshots::hot::install(&self.hot_kind, &files.mem, &hot_dst)?;
+        let hot = snapshots::hot::install(self.hot_env, &self.hot_kind, &files.mem, &hot_dst)?;
         timings.insert("hot_copy".to_owned(), hot.ms);
 
         // 9. commit
         progress(BuildPhase::Commit, id.clone());
         let t = Instant::now();
         let staging = self.store.snapshot_staging(&op);
-        let staging_guard = RemoveOnDrop(Some(staging.clone()));
+        let staging_guard = RemoveOnDrop::new(&staging);
         std::fs::create_dir_all(&staging).map_err(|e| PropelError::io("create", &staging, e))?;
         let vmstate = staging.join(store::VMSTATE);
         std::fs::copy(&files.vmstate, &vmstate).map_err(|e| PropelError::io("copy", &files.vmstate, e))?;
@@ -566,113 +614,32 @@ impl Builder<'_> {
         };
         write_boot_log(&staging.join(store::BOOT_LOG), &paper_log, &h.dir)?;
 
-        let created_at = Timestamp::now();
-        let max_age_s = opts.max_age_s.unwrap_or(r.snapshot.max_age_s);
-        let expires_at = created_at
-            .checked_add(SignedDuration::from_secs(
-                i64::try_from(max_age_s).unwrap_or(i64::MAX),
-            ))
-            .unwrap_or(Timestamp::MAX);
-        let mut ports = vec![GuestPort {
-            guest: GAME_PORT,
-            proto: PortProto::Tcp,
-            role: Some(PortRole::Game),
-            extra: Map::new(),
-        }];
-        ports.extend(r.network.ports.iter().map(|&p| GuestPort {
-            guest: p,
-            proto: PortProto::Tcp,
-            role: None,
-            extra: Map::new(),
-        }));
         timings.insert("critical_path".to_owned(), ms_since(t_critical));
-        let stats: BTreeMap<String, Value> = timings
-            .iter()
-            .map(|(k, v)| (format!("{k}_ms"), json!(v)))
-            .chain([
-                ("paper_done_s".to_owned(), json!(h.paper_done_secs)),
-                ("slot".to_owned(), json!(h.slot)),
-            ])
-            .collect();
-        let mut m = Manifest {
-            schema: SNAPSHOT_SCHEMA.into(),
+        let mut m = new_manifest(Taken {
+            r,
             id: id.clone(),
-            name,
-            state: SnapshotState::Ready,
-            created_at,
-            max_age_s,
-            expires_at,
-            lifecycle: Lifecycle::Ephemeral,
+            eff,
             fingerprint,
-            fingerprint_hash: Digest([0; 32]),
-            artifacts: Artifacts {
-                vmstate: vmstate_digest,
-                images: vec![
-                    ImageRef {
-                        role: ImageRole::Rootfs,
-                        path: self.rootfs.path.to_string_lossy().into_owned(),
-                        sha256: self.rootfs.sha256,
-                        bytes: self.rootfs.bytes,
-                        extra: Map::new(),
-                    },
-                    ImageRef {
-                        role: ImageRole::Server,
-                        path: image.to_string_lossy().into_owned(),
-                        sha256: image_meta.sha256,
-                        bytes: image_meta.bytes,
-                        extra: Map::new(),
-                    },
-                ],
-                mem: MemArtifact {
-                    bytes: hot.bytes,
-                    nonzero_bytes: hot.nonzero_bytes,
-                    tiers: Tiers {
-                        hot: Some(HotTier {
-                            kind: self.hot_kind.clone(),
-                            path: hot_dst.to_string_lossy().into_owned(),
-                            extra: Map::new(),
-                        }),
-                        disk: None,
-                        extra: Map::new(),
-                    },
-                    extra: Map::new(),
-                },
-                extra: Map::new(),
-            },
-            guest: GuestInfo {
-                ports,
-                server: ServerInfo {
-                    kind: r.server.kind.clone(),
-                    version: r.server.version.clone(),
-                    build: r.server.build,
-                    protocol: h
-                        .slp
-                        .as_ref()
-                        .and_then(|s| u32::try_from(s.protocol).ok())
-                        .unwrap_or(0),
-                    extra: Map::new(),
-                },
-                java_args: r.java.args.clone(),
-                egress: r.network.egress.clone(),
-                debug_exec: r.snapshot.debug_exec,
-                extra: Map::new(),
-            },
-            stats,
-            extra: Map::new(),
-        };
+            vmstate: vmstate_digest,
+            rootfs: self.rootfs,
+            image,
+            hot: &hot,
+            hot_kind: &self.hot_kind,
+            hot_path: &hot_dst,
+            vm: &h,
+            timings,
+        });
         m.seal()?;
         snapshots::commit(self.store, &staging, &m)?;
-        drop(staging_guard.disarm());
+        staging_guard.disarm();
         hot_guard.disarm();
         timings.insert("commit".to_owned(), ms_since(t));
 
         // 10. disk tier
-        let disk = if opts.store == propel_proto::api::Store::Disk {
+        let disk = if eff.store == propel_proto::api::Store::Disk {
             progress(BuildPhase::Commit, "disk tier (zstd-1 per 2 MiB)".into());
             let d = snapshots::write_disk_tier(self.store, &mut m, &hot_dst)?;
             timings.insert("disk_tier".to_owned(), d.ms);
-            m.stats.insert("disk_tier_ms".to_owned(), json!(d.ms));
-            snapshots::write_manifest(self.store, &m)?;
             Some(d)
         } else {
             None
@@ -681,11 +648,127 @@ impl Builder<'_> {
     }
 }
 
+/// What a snapshot's manifest is made of.
+struct Taken<'a> {
+    r: &'a ResolvedRecipe,
+    id: String,
+    eff: &'a Effective,
+    fingerprint: Fingerprint,
+    vmstate: FileDigest,
+    rootfs: &'a InstalledFile,
+    image: &'a BakedImage,
+    hot: &'a snapshots::hot::HotInstall,
+    hot_kind: &'a HotKind,
+    hot_path: &'a Path,
+    vm: &'a crate::vm::VmHandle,
+    timings: &'a BTreeMap<String, f64>,
+}
+
+/// The guest ports a snapshot of `r` exposes: the game port, then the recipe's extra ports.
+fn guest_ports(r: &ResolvedRecipe) -> Vec<GuestPort> {
+    let port = |guest, role| GuestPort {
+        guest,
+        proto: PortProto::Tcp,
+        role,
+        extra: Map::new(),
+    };
+    std::iter::once(port(GAME_PORT, Some(PortRole::Game)))
+        .chain(r.network.ports.iter().map(|&p| port(p, None)))
+        .collect()
+}
+
+/// The (unsealed) manifest of a just-taken snapshot.
+fn new_manifest(t: Taken<'_>) -> Manifest {
+    let created_at = Timestamp::now();
+    let max_age_s = t.eff.max_age_s;
+    let expires_at = created_at
+        .checked_add(SignedDuration::from_secs(
+            i64::try_from(max_age_s).unwrap_or(i64::MAX),
+        ))
+        .unwrap_or(Timestamp::MAX);
+    let stats: BTreeMap<String, Value> = t
+        .timings
+        .iter()
+        .map(|(k, v)| (format!("{k}_ms"), json!(v)))
+        .chain([
+            ("paper_done_s".to_owned(), json!(t.vm.paper_done_secs)),
+            ("slot".to_owned(), json!(t.vm.slot)),
+        ])
+        .collect();
+    let image = |role, path: &Path, sha256, bytes| ImageRef {
+        role,
+        path: path.to_string_lossy().into_owned(),
+        sha256,
+        bytes,
+        extra: Map::new(),
+    };
+    let r = t.r;
+    Manifest {
+        schema: SNAPSHOT_SCHEMA.into(),
+        id: t.id,
+        name: t.eff.name.clone(),
+        state: SnapshotState::Ready,
+        created_at,
+        max_age_s,
+        expires_at,
+        lifecycle: Lifecycle::Ephemeral,
+        fingerprint: t.fingerprint,
+        fingerprint_hash: Digest([0; 32]),
+        artifacts: Artifacts {
+            vmstate: t.vmstate,
+            images: vec![
+                image(ImageRole::Rootfs, &t.rootfs.path, t.rootfs.sha256, t.rootfs.bytes),
+                image(
+                    ImageRole::Server,
+                    &t.image.path,
+                    t.image.meta.sha256,
+                    t.image.meta.bytes,
+                ),
+            ],
+            mem: MemArtifact {
+                bytes: t.hot.bytes,
+                nonzero_bytes: t.hot.nonzero_bytes,
+                tiers: Tiers {
+                    hot: Some(HotTier {
+                        kind: t.hot_kind.clone(),
+                        path: t.hot_path.to_string_lossy().into_owned(),
+                        extra: Map::new(),
+                    }),
+                    disk: None,
+                    extra: Map::new(),
+                },
+                extra: Map::new(),
+            },
+            extra: Map::new(),
+        },
+        guest: GuestInfo {
+            ports: guest_ports(r),
+            server: ServerInfo {
+                kind: r.server.kind.clone(),
+                version: r.server.version.clone(),
+                build: r.server.build,
+                protocol: t
+                    .vm
+                    .slp
+                    .as_ref()
+                    .and_then(|s| u32::try_from(s.protocol).ok())
+                    .unwrap_or(0),
+                extra: Map::new(),
+            },
+            java_args: r.java.args.clone(),
+            egress: r.network.egress.clone(),
+            debug_exec: r.snapshot.debug_exec,
+            extra: Map::new(),
+        },
+        stats,
+        extra: Map::new(),
+    }
+}
+
 /// Removes an uncommitted hot file and hands its pages back.
 struct HotGuard<'a> {
     path: Option<PathBuf>,
     kind: HotKind,
-    bytes: u64,
     env: &'a dyn HotEnv,
 }
 
@@ -699,7 +782,7 @@ impl Drop for HotGuard<'_> {
     fn drop(&mut self) {
         if let Some(p) = self.path.take() {
             let _ = std::fs::remove_file(p);
-            self.env.release(&self.kind, self.bytes);
+            self.env.release(&self.kind);
         }
     }
 }
@@ -708,9 +791,7 @@ impl Drop for HotGuard<'_> {
 fn sleep_checked(d: Duration) -> Result<()> {
     let end = Instant::now() + d;
     loop {
-        if boot::stop_requested() {
-            return Err(PropelError::Internal("stopped by SIGINT/SIGTERM".into()));
-        }
+        boot::stop_checkpoint("while settling")?;
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Ok(());

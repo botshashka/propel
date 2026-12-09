@@ -255,7 +255,15 @@ fn a_slot_lock_is_exclusive_names_its_holder_and_frees_on_drop() {
     // Another slot is independent.
     let _other = SlotNet::default().slot(4).unwrap().lock(&locks).unwrap();
     drop(held);
-    let _again = slot.lock(&locks).unwrap();
+    // A child that another test thread forks inherits our lock fd until it execs (CLOEXEC), so
+    // the lock can outlive `drop` by that window: retry briefly.
+    let again = (0..200).find_map(|_| {
+        slot.lock(&locks).ok().or_else(|| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            None
+        })
+    });
+    assert!(again.is_some(), "the slot is free again once dropped");
     // An unopenable lock directory is an I/O error, not `in use`.
     let file = d.path().join("file");
     std::fs::write(&file, "").unwrap();
