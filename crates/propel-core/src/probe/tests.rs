@@ -4,6 +4,8 @@ use super::*;
 /// T1 run, `docs/m0-notes.md`): AMD EPYC 7763/9V74 and Intel Xeon 8370C on Azure.
 const AZURE_AMD_EAX: u32 = 0x0014_0c2c;
 const AZURE_INTEL_EAX: u32 = 0x001e_4e24;
+/// `ubuntu-latest` on AMD EPYC 9V45, read by `m1-verify.yml` (2026-12-09); dmesg agreed.
+const AZURE_EPYC_9V45_EAX: u32 = 0x009c_0e24;
 
 pub(crate) fn facts(arch: Arch) -> HostFacts {
     HostFacts {
@@ -121,6 +123,13 @@ fn classifies_the_real_runner_shapes() {
         Some(AZURE_INTEL_EAX),
     );
     assert_eq!(classify(&intel).hyperv_remote_tlb_flush, Some(true));
+    let epyc = x86(
+        Some("Microsoft Hv"),
+        true,
+        Some("Microsoft Corporation"),
+        Some(AZURE_EPYC_9V45_EAX),
+    );
+    assert_eq!(classify(&epyc).hyperv_remote_tlb_flush, Some(true));
 
     let c = classify(&aws_intel());
     assert_eq!(c.env, EnvClass::KvmNested);

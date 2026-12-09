@@ -51,6 +51,33 @@ The spec was updated to match each of these:
 - `--memory-backing file-4k` is refused on `hyperv-nested`, on `apple-vz-nested`, and on any host
   with the Hyper-V remote-TLB-flush bit set. `auto` never picks it.
 
+## GitHub-hosted runners (`m1-verify.yml`, commit `9446c8e`)
+
+Two private-repo `ubuntu-latest` runners, each with 2 vCPUs and 7.7 GiB: an Azure AMD EPYC 9V45
+on kernel `7.0.0-1020-azure`. Every M1 exit criterion passed on both:
+
+| criterion | runner 1 | runner 2 |
+|---|---|---|
+| `sudo propel setup --ci` from scratch | 12.25 s wall: 4 downloads, 213 MiB | 12.25 s, same |
+| second run (≤ 2 s, no downloads) | 17 ms, 0 downloads, everything `unchanged` | 15 ms, same |
+| corrupted kernel pin | exit 10 `download_failed`: "sha256 mismatch … the file was discarded"; the install is untouched | same |
+| `doctor --json` vs DMI | `Microsoft Corporation` → `hyperv-nested` | same |
+| memory backing (`auto`) | `hugetlb-2m`: the pool grew to 2112/2112 pages and was restored to 0 | same |
+| `serve --memory-backing file-4k` | refused, exit 8 | refused, exit 8 |
+| unprivileged `doctor` | ok: KVM opens through the udev rule; hugepages and userfaultfd skipped (root only) | same |
+
+`assets_hash` was `sha256:c22478b25382d60debe7012a907e934e49f0f3fef11d7d78c05c888e746e1938` on
+both runners, and it matched what `doctor` expects from the binary.
+
+**[VERIFY M1] closed:**
+- On both runners, CPUID `0x40000004` EAX = `0x9c0e24` with bit 2 (remote TLB flush recommended)
+  set.
+- The kernel log agrees: `[0.000000] Hyper-V: Using hypercall for remote TLB flush`.
+- This adds a third real EAX value to the two from the earlier gates (`0x140c2c` AMD, `0x1e4e24`
+  Intel), and bit 2 is set in all three. The unit tests now include it.
+- So GitHub's Azure runners are exactly the [CF] stall host. `auto` picks 2 MiB hugepages there,
+  and `file-4k` is refused.
+
 ## Local end-to-end (aarch64, Docker, fake Lima probe)
 
 These numbers come from a real `propel setup --ci --json` in `rust:1-trixie`, as root, with the
