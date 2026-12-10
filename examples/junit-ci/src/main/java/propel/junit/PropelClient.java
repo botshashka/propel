@@ -20,8 +20,9 @@ import java.util.Map;
 /**
  * A client of Propel's HTTP API v1 over the daemon's TCP listener ({@code http://127.0.0.1:7171},
  * {@code Authorization: Bearer <token>}): the JDK's {@link HttpClient}, no Unix-socket library.
+ * Thread-safe; {@link #close()} releases its connections.
  */
-public final class PropelClient {
+public final class PropelClient implements AutoCloseable {
   /** Where {@code propel serve} listens by default. */
   public static final URI DEFAULT_URL = URI.create("http://127.0.0.1:7171");
   /** The daemon's token file on Linux (mode 0640, group {@code propel}). */
@@ -70,6 +71,12 @@ public final class PropelClient {
 
   public URI url() {
     return base;
+  }
+
+  /** Closes the HTTP client (its connections and selector thread) once in-flight requests end. */
+  @Override
+  public void close() {
+    http.close();
   }
 
   /** {@code GET /v1/health}. */

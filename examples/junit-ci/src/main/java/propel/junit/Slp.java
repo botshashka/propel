@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package propel.junit;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -22,6 +23,8 @@ import java.util.Map;
 public final class Slp {
   /** The protocol number sent in the handshake; a status request works with any. */
   static final int HANDSHAKE_PROTOCOL = 772;
+  /** The largest packet Minecraft's protocol allows (a 3-byte VarInt length). */
+  static final int MAX_PACKET = (1 << 21) - 1;
 
   private Slp() {}
 
@@ -54,13 +57,17 @@ public final class Slp {
       packet(out, new byte[] {0x00});
       out.flush();
 
-      readVarInt(in);
-      int id = readVarInt(in);
+      DataInputStream status = readPacket(in);
+      int id = readVarInt(status);
       if (id != 0x00) {
         throw new IOException("status: unexpected packet 0x" + Integer.toHexString(id));
       }
-      byte[] js = new byte[readVarInt(in)];
-      in.readFully(js);
+      int len = readVarInt(status);
+      if (len < 0 || len > status.available()) {
+        throw new IOException("status: string length " + len + " overruns its packet");
+      }
+      byte[] js = new byte[len];
+      status.readFully(js);
       String json = new String(js, StandardCharsets.UTF_8);
 
       long sent = System.nanoTime();
@@ -69,8 +76,8 @@ public final class Slp {
       new DataOutputStream(ping).writeLong(sent);
       packet(out, ping.toByteArray());
       out.flush();
-      readVarInt(in);
-      if (readVarInt(in) != 0x01 || in.readLong() != sent) {
+      DataInputStream pong = readPacket(in);
+      if (readVarInt(pong) != 0x01 || pong.readLong() != sent) {
         throw new IOException("pong doesn't echo the ping");
       }
       double latency = (System.nanoTime() - sent) / 1e6;
@@ -93,6 +100,21 @@ public final class Slp {
   private static void packet(OutputStream out, byte[] body) throws IOException {
     writeVarInt(out, body.length);
     out.write(body);
+  }
+
+  /**
+   * Reads one length-prefixed packet whole. A length outside {@code 1..MAX_PACKET} is an error
+   * before anything is allocated, so a broken or hostile server can't make us allocate gigabytes or
+   * throw a {@link NegativeArraySizeException}.
+   */
+  static DataInputStream readPacket(InputStream in) throws IOException {
+    int n = readVarInt(in);
+    if (n < 1 || n > MAX_PACKET) {
+      throw new IOException("packet length " + n + " out of range 1.." + MAX_PACKET);
+    }
+    byte[] b = new byte[n];
+    new DataInputStream(in).readFully(b);
+    return new DataInputStream(new ByteArrayInputStream(b));
   }
 
   static void writeVarInt(OutputStream out, int v) throws IOException {

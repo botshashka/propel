@@ -144,6 +144,6 @@ public final class PropelInstance implements AutoCloseable {
 
   @Override
   public String toString() {
-    return id() + " (" + snapshot() + ", " + host() + ")";
+    return id() + " (" + snapshot() + ", " + port(25565).orElse("no game port") + ")";
   }
 }

@@ -46,6 +46,7 @@ class JsonTest {
   @Test
   void decodesEscapes() {
     assertEquals("\"\\/\b\f\n\r\tA", Json.parse("\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\""));
+    assertEquals("😀é", Json.parse("\"\\uD83D\\ude00\\u00E9\""), "a surrogate pair, either case");
     assertEquals(List.of(), Json.parse(" [ ] "));
     assertEquals(Map.of(), Json.parse("{ }"));
     assertEquals(Boolean.FALSE, Json.parse("false"));
@@ -55,7 +56,8 @@ class JsonTest {
   @Test
   void rejectsWhatIsNotJson() {
     for (String bad : List.of("", "{", "[1,]", "{\"a\" 1}", "{a:1}", "\"x", "\"\\x\"", "\"\\u12\"", "\"\\uzzzz\"",
-        "01", "1.", "-", "tru", "nul", "{} x", "\"a\nb\"", "[1 2]", "@")) {
+        "01", "1.", "-", "tru", "nul", "{} x", "\"a\nb\"", "[1 2]", "@", "\"\\u+041\"", "\"\\u-041\"",
+        "\"\\u\uff10041\"")) {
       assertThrows(IllegalArgumentException.class, () -> Json.parse(bad), bad);
     }
     assertThrows(IllegalArgumentException.class, () -> Json.object("[]"));

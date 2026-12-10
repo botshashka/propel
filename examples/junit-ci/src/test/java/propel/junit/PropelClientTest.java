@@ -175,6 +175,15 @@ class PropelClientTest {
   }
 
   @Test
+  void aClosedClientSendsNothing() {
+    PropelClient c = new PropelClient(client.url(), "t0ken");
+    assertEquals("ok", c.health().get("status"));
+    c.close();
+    assertEquals("daemon_unreachable", assertThrows(PropelException.class, c::health).code());
+    assertEquals(1, seen.size());
+  }
+
+  @Test
   void anUnreachableDaemonIsDaemonUnreachable() throws IOException {
     int port;
     try (ServerSocket s = new ServerSocket(0)) {

@@ -209,11 +209,16 @@ public final class Json {
           if (i + 4 > s.length()) {
             throw error("short \\u escape");
           }
-          try {
-            b.append((char) Integer.parseInt(s.substring(i, i + 4), 16));
-          } catch (NumberFormatException ex) {
-            throw error("bad \\u escape");
+          // Exactly four hex digits: Integer.parseInt would also take a sign ("\\u+041", "\\u-041").
+          int u = 0;
+          for (int k = 0; k < 4; k++) {
+            int d = Character.digit(s.charAt(i + k), 16);
+            if (d < 0 || s.charAt(i + k) > 'f') {
+              throw error("bad \\u escape");
+            }
+            u = u * 16 + d;
           }
+          b.append((char) u);
           i += 4;
         }
         default -> throw error("bad escape \\" + e);

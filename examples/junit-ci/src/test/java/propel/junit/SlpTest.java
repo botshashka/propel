@@ -78,6 +78,42 @@ class SlpTest {
     }
   }
 
+  /** A stand-in server that answers the status request with {@code reply}, raw. */
+  private static CompletableFuture<Void> serveRaw(ServerSocket ss, byte[] reply) {
+    return CompletableFuture.runAsync(() -> {
+      try (Socket c = ss.accept()) {
+        DataInputStream in = new DataInputStream(c.getInputStream());
+        in.readFully(new byte[Slp.readVarInt(in)]); // handshake
+        in.readFully(new byte[Slp.readVarInt(in)]); // status request
+        c.getOutputStream().write(reply);
+        c.getOutputStream().flush();
+      } catch (IOException e) {
+        throw new java.io.UncheckedIOException(e);
+      }
+    });
+  }
+
+  @Test
+  void badLengthsAreIoErrorsNotAllocations() throws Exception {
+    byte[] minusOne = {(byte) 0xff, (byte) 0xff, (byte) 0xff, (byte) 0xff, 0x0f};
+    // A packet length of -1, of 256 MiB, and a status string longer than its packet (-1, and 100).
+    byte[] hugePacket = {(byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80, 0x01};
+    ByteArrayOutputStream negString = new ByteArrayOutputStream();
+    negString.write(1 + minusOne.length);
+    negString.write(0);
+    negString.write(minusOne);
+    byte[] longString = {3, 0, 100, '{'};
+    for (byte[] reply : new byte[][] {minusOne, hugePacket, negString.toByteArray(), longString}) {
+      try (ServerSocket ss = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+        CompletableFuture<Void> f = serveRaw(ss, reply);
+        IOException e = assertThrows(IOException.class,
+            () -> Slp.ping("127.0.0.1:" + ss.getLocalPort(), Duration.ofSeconds(5)));
+        f.get();
+        assertTrue(e.getMessage().contains("length"), e.getMessage());
+      }
+    }
+  }
+
   @Test
   void aWrongPongFails() throws Exception {
     try (ServerSocket ss = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {

@@ -25,8 +25,8 @@ import org.junit.platform.commons.support.AnnotationSupport;
 public final class PropelExtension implements BeforeEachCallback, ParameterResolver {
   private static final ExtensionContext.Namespace NS = ExtensionContext.Namespace.create(PropelExtension.class);
 
-  /** The client and the daemon's health, checked once per run. */
-  static final class Daemon {
+  /** The client and the daemon's health, checked once per run; the root store closes it last. */
+  static final class Daemon implements AutoCloseable {
     final PropelClient client;
     final Map<String, Object> health;
     final RuntimeException unavailable;
@@ -44,6 +44,13 @@ public final class PropelExtension implements BeforeEachCallback, ParameterResol
       this.client = c;
       this.health = h;
       this.unavailable = err;
+    }
+
+    @Override
+    public void close() {
+      if (client != null) {
+        client.close();
+      }
     }
   }
 
@@ -95,8 +102,14 @@ public final class PropelExtension implements BeforeEachCallback, ParameterResol
         Duration.ofMillis(cfg.waitCapacityMs()));
     // The method's store closes its AutoCloseable values when the test ends, pass or fail: a kill.
     context.getStore(NS).put(i.id(), i);
-    stats(context).add(context.getRequiredTestClass().getSimpleName() + "." + context.getRequiredTestMethod().getName(), i);
+    stats(context).add(testName(context), i);
     return i;
+  }
+
+  /** {@code Class.method}, or {@code Class} alone for a class-level parameter ({@code @BeforeAll}, a constructor). */
+  static String testName(ExtensionContext context) {
+    String c = context.getTestClass().map(Class::getSimpleName).orElse(context.getDisplayName());
+    return context.getTestMethod().map(m -> c + "." + m.getName()).orElse(c);
   }
 
   private static Optional<PropelTest> config(ExtensionContext context) {
