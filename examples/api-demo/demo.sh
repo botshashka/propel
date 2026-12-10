@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Propel's API, end to end: build the 3-line recipe next to this script, spawn a server with
+# `POST /v1/instances` over the daemon's Unix socket, read it back over the bearer-token HTTP
+# listener on 127.0.0.1:7171, ping it, run a console command, reset it in place, kill it.
+#
+# Needs: a running daemon you can reach (on Linux: `sudo propel setup`, then membership of the
+# `propel` group; in CI: the setup-propel action), curl and jq.
+#
+# Env: PROPEL (the CLI, default `propel`), PROPEL_SOCK (default /run/propel/propel.sock),
+# PROPEL_HTTP (default http://127.0.0.1:7171), PROPEL_API_TOKEN (default: read from
+# /var/lib/propel/api-token), DEMO_OUT (a directory to keep every response in).
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+PROPEL=${PROPEL:-propel}
+SOCK=${PROPEL_SOCK:-/run/propel/propel.sock}
+HTTP=${PROPEL_HTTP:-http://127.0.0.1:7171}
+OUT=${DEMO_OUT:-$(mktemp -d)}
+mkdir -p "$OUT"
+
+step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+die() {
+  echo "demo: $*" >&2
+  exit 1
+}
+
+TOKEN=${PROPEL_API_TOKEN:-}
+if [ -z "$TOKEN" ]; then
+  TOKEN=$(cat /var/lib/propel/api-token 2> /dev/null) \
+    || die "no PROPEL_API_TOKEN and /var/lib/propel/api-token isn't readable (join the propel group)"
+fi
+
+# `api METHOD PATH [JSON]` over the Unix socket, `web METHOD PATH [JSON]` over HTTP with the
+# token: print the body, fail on a non-2xx status (its error body says why).
+call() {
+  local method=$1 path=$2 body=${3:-} out code
+  shift 3
+  out=$(mktemp)
+  code=$(curl -sS --max-time 120 -o "$out" -w '%{http_code}' -X "$method" \
+    -H 'Content-Type: application/json' ${body:+--data "$body"} "$@" "$path") || die "$method $path: curl failed"
+  cat "$out"
+  rm -f "$out"
+  [[ $code == 2* ]] || die "$method $path: HTTP $code"
+}
+api() { call "$1" "http://propel$2" "${3:-}" --unix-socket "$SOCK"; }
+web() { call "$1" "$HTTP$2" "${3:-}" -H "Authorization: Bearer $TOKEN"; }
+
+instance=""
+cleanup() {
+  if [ -n "$instance" ]; then
+    "$PROPEL" kill "$instance" --ignore-missing > /dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+
+step "propel build (bake once, then snapshot; cached on the next run)"
+"$PROPEL" --json build "$here" --name api-demo > "$OUT/build.json"
+jq '{id, name, cached: (.cached // false), server: .guest.server, critical_path_ms: .stats.critical_path_ms}' "$OUT/build.json"
+snapshot=$(jq -r .id "$OUT/build.json")
+
+step "POST /v1/instances over the Unix socket ($SOCK)"
+api POST /v1/instances "{\"snapshot\":\"$snapshot\"}" > "$OUT/instance.json"
+instance=$(jq -r .id "$OUT/instance.json")
+jq '{id, state, slot, memory_backing, ports, clock, timings_ms}' "$OUT/instance.json"
+host=$(jq -r '.ports[] | select(.role == "game") | .host' "$OUT/instance.json")
+echo "api_to_ready: $(jq .timings_ms.api_to_ready "$OUT/instance.json") ms (load→SLP $(jq .timings_ms.load_to_slp "$OUT/instance.json") ms); Minecraft on $host"
+
+step "GET /v1/instances/$instance over HTTP ($HTTP, Authorization: Bearer …)"
+unauth=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' "$HTTP/v1/instances/$instance")
+echo "without the token: HTTP $unauth"
+[ "$unauth" = 401 ] || die "expected 401 without the token"
+web GET "/v1/instances/$instance" | tee "$OUT/instance-http.json" | jq -c '{id, state, slot}'
+jq -e '.state == "ready"' "$OUT/instance-http.json" > /dev/null || die "the instance isn't ready"
+
+step "propel ping $host (a real Server List Ping)"
+"$PROPEL" ping "$host"
+"$PROPEL" --json ping "$host" > "$OUT/ping.json"
+
+step "propel exec: a console command, its output matched"
+"$PROPEL" exec "$instance" "say hello from the api demo" --expect "hello from the api demo" | tee "$OUT/exec.txt"
+# The same over HTTP: the lines it logged, ANSI-stripped.
+web POST "/v1/instances/$instance/exec" '{"line":"list","idle_ms":500}' | tee "$OUT/exec-http.json" | jq -c '{matched, lines}'
+
+step "propel reset: a fresh copy of the snapshot in the same slot and port"
+"$PROPEL" --json reset "$instance" > "$OUT/reset.json"
+instance=$(jq -r .id "$OUT/reset.json")
+jq '{id, state, slot, ports, timings_ms}' "$OUT/reset.json"
+host2=$(jq -r '.ports[] | select(.role == "game") | .host' "$OUT/reset.json")
+[ "$host2" = "$host" ] || die "reset moved the server from $host to $host2"
+"$PROPEL" ping "$host2"
+
+step "propel kill"
+"$PROPEL" kill "$instance"
+api GET "/v1/instances?all=true" | jq -e --arg id "$instance" 'all(.[]; .id != $id or .state == "gone")' > /dev/null \
+  || die "$instance is still listed"
+instance=""
+echo "done: responses in $OUT"

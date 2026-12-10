@@ -393,7 +393,10 @@ pub fn max_age_problem(what: &str, d: HumanDuration) -> Option<String> {
 /// JVM flags Propel owns or that are proven harmful (spec §4.2).
 pub fn java_arg_problem(arg: &str) -> Option<&'static str> {
     let a = arg.trim();
-    if a == "-XX:+UseZGC" {
+    if !arg.starts_with('-') {
+        // `java <args> -jar paper.jar`: a word that isn't an option is the main class.
+        Some("not a JVM option (it must start with `-`; anything else is read as the main class)")
+    } else if a == "-XX:+UseZGC" {
         Some("ZGC is not supported in v0.1 (OOM at -Xmx3G in 4 GiB, 2x G1 MSPT); use the default G1")
     } else if a == "-XX:+AlwaysPreTouch" {
         Some("AlwaysPreTouch pulls the whole heap back in on every restore")

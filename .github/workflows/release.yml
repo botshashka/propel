@@ -1,0 +1,72 @@
+# A pushed `v*` tag builds the release binaries and opens a DRAFT GitHub Release with them; a
+# maintainer reviews and publishes it. Assets (what the setup-propel action downloads):
+#
+#   propel-x86_64-unknown-linux-musl    static daemon + CLI (GitHub runners, Linux KVM hosts)
+#   propel-aarch64-unknown-linux-musl   static daemon + CLI (arm64 Linux with KVM, inside Lima)
+#   propel-aarch64-apple-darwin         macOS client with the linux-aarch64 daemon embedded
+#   SHA256SUMS                          `sha256sum` lines for all three
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  dist:
+    name: dist (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/dist
+        with:
+          target: ${{ matrix.target }}
+      - name: the binary reports the tag's version
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp "target/dist/${{ matrix.target }}/propel" "out/propel-${{ matrix.target }}"
+          if [ "${{ matrix.target }}" != aarch64-unknown-linux-musl ]; then
+            v=$("out/propel-${{ matrix.target }}" version --json | jq -r .version)
+            test "v$v" = "$GITHUB_REF_NAME" || { echo "::error::propel says $v, the tag is $GITHUB_REF_NAME"; exit 1; }
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: out/
+
+  draft:
+    needs: dist
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: out
+      - name: draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd out
+          chmod +x propel-*
+          sha256sum propel-* | tee SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "Propel $GITHUB_REF_NAME" --generate-notes propel-* SHA256SUMS

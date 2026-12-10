@@ -271,3 +271,57 @@ fn a_listener_that_cannot_open_shuts_the_backend_down_and_unbinds() {
     assert!(cfg.unix.exists(), "another daemon's socket stays");
     drop(live);
 }
+
+#[test]
+fn a_token_that_cannot_be_made_stops_the_daemon_and_the_first_answer_finds_the_token() {
+    let d = tempfile::tempdir().unwrap();
+    let cfg = ListenConfig {
+        unix: d.path().join("propel.sock"),
+        http: Some("127.0.0.1:0".parse().unwrap()),
+        token_path: d.path().join("api-token"),
+        group: None,
+        idle_exit: None,
+        activation: false,
+    };
+    // A token that can't be written: the daemon fails before the socket answers anything.
+    std::fs::write(d.path().join("not-a-dir"), "").unwrap();
+    let bad = ListenConfig {
+        token_path: d.path().join("not-a-dir/api-token"),
+        ..cfg.clone()
+    };
+    let fake = FakeBackend::new();
+    run_until(fake.clone(), &bad, std::future::pending(), |_| {
+        panic!("never ready")
+    })
+    .unwrap_err();
+    assert_eq!(fake.state().calls, ["shutdown"]);
+    assert!(!bad.unix.exists(), "the socket it bound is gone");
+
+    // The first answer on the socket finds the token in place: poll from before the daemon
+    // starts, without waiting for `ready`.
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let c = cfg.clone();
+    let thread = std::thread::spawn(move || {
+        run_until(
+            FakeBackend::new(),
+            &c,
+            async move {
+                let _ = stop_rx.await;
+            },
+            |_| {},
+        )
+    });
+    let sock = cfg.unix.to_str().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, code) = curl(&["--unix-socket", sock, "http://propel/v1/health"]);
+        if code == 200 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the socket never answered");
+    }
+    let token = std::fs::read_to_string(&cfg.token_path).expect("the token exists once the socket answers");
+    assert_eq!(token.trim().len(), 64);
+    let _ = stop_tx.send(());
+    thread.join().unwrap().unwrap();
+}

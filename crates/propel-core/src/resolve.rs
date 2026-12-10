@@ -102,10 +102,8 @@ fn uploaded_jars(store: &Store, inputs: &UploadedInputs, i: usize) -> Result<Vec
         .ok_or_else(|| PropelError::InvalidArgument(format!("{what}: missing (a `path` plugin's jars)")))?;
     jars.iter()
         .map(|f| {
-            let plain = !f.name.is_empty()
-                && !f.name.starts_with('.')
-                && !f.name.contains(['/', '\\', '\0'])
-                && f.name.ends_with(".jar");
+            // The same names the client uploads (`expand_path_plugin`): `.jar` in any case.
+            let plain = !f.name.contains(['/', '\\', '\0']) && crate::recipe::is_plugin_jar_name(&f.name);
             if !plain {
                 return Err(PropelError::InvalidArgument(format!(
                     "{what}: {:?} is not a plain `.jar` file name",

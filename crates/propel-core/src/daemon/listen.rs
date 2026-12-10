@@ -322,18 +322,26 @@ pub fn run_until(
             })?),
             (None, None) => None,
         };
+        // The token exists before either listener serves: a client that has its first answer on
+        // the socket (setup-propel, after `/v1/health`) can read the token at once.
+        let tcp = match tcp {
+            Some(l) => {
+                let addr = l.local_addr().ok();
+                let token = load_or_create_token(&cfg.token_path, cfg.group)?;
+                l.set_nonblocking(true)
+                    .map_err(|e| PropelError::Internal(format!("listen {addr:?}: {e}")))?;
+                let l = tokio::net::TcpListener::from_std(l)
+                    .map_err(|e| PropelError::Internal(format!("listen {addr:?}: {e}")))?;
+                Some((l, addr, token))
+            }
+            None => None,
+        };
         let mut tasks = Vec::new();
         let mut tcp_addr = None;
         tasks.push(tokio::spawn(
             axum::serve(PeerLogged(unix), router(backend.clone(), activity.clone())).into_future(),
         ));
-        if let Some(l) = tcp {
-            let addr = l.local_addr().ok();
-            let token = load_or_create_token(&cfg.token_path, cfg.group)?;
-            l.set_nonblocking(true)
-                .map_err(|e| PropelError::Internal(format!("listen {addr:?}: {e}")))?;
-            let l = tokio::net::TcpListener::from_std(l)
-                .map_err(|e| PropelError::Internal(format!("listen {addr:?}: {e}")))?;
+        if let Some((l, addr, token)) = tcp {
             tasks.push(tokio::spawn(
                 axum::serve(l, tcp_router(backend.clone(), activity.clone(), &token)).into_future(),
             ));

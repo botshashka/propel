@@ -1,0 +1,1067 @@
+# Propel HTTP API v1
+
+Licensed under the Apache License, Version 2.0 (see ../LICENSE-APACHE).
+
+This is the reference for the HTTP/JSON API that the Propel daemon (`propel serve`) serves. The
+`propel` CLI is a client of this API. With `--json`, it prints the API's objects unchanged, and its
+exit codes come from the same error codes. Everything below describes what the code does. Where the
+code goes beyond or differs from `docs/v0.1-spec.md` §5.2, the code wins.
+
+Examples marked **captured** are verbatim daemon output from a KVM integration run. They are
+pretty-printed, and `…` marks a value trimmed for length. All other examples are illustrative.
+
+- [Overview](#overview)
+- [Listeners](#listeners)
+- [Requests and responses](#requests-and-responses)
+- [Streaming (NDJSON)](#streaming-ndjson)
+- [Errors](#errors)
+- [Routes](#routes)
+  - [Health](#get-v1health)
+  - [Blobs](#blobs)
+  - [Snapshots](#snapshots)
+  - [Instances](#instances)
+  - [Reserved v0.2 routes](#reserved-v02-routes)
+- [Objects](#objects)
+
+## Overview
+
+| | |
+|---|---|
+| Base path | `/v1` |
+| API version | `1` (`propel_proto::API_VERSION`) |
+| Version header | every response carries `Propel-Api: 1`: successes, errors, 404/405 fallbacks and the TCP listener's 401 |
+| Request bodies | `application/json` (the `Content-Type` header is not checked); raw bytes for `POST /v1/blobs` |
+| Responses | `application/json`, or `application/x-ndjson` for streams |
+| Ids | snapshots `snp_<ULID>`, instances `ins_<ULID>` (a 26-character Crockford ULID) |
+
+Clients should check the `Propel-Api` header. The CLI refuses an answer that lacks it ("the answer
+isn't from a Propel daemon").
+
+**Resolving ids and names.** Every `{id}` path segment takes a full id, a unique id prefix (the
+`snp_` / `ins_` prefix plus at least 4 ULID characters, any case), or a name:
+
+- A prefix that matches more than one object is `invalid_argument` (400).
+- A snapshot name resolves to the newest `ready` snapshot with that name that is eligible on this
+  host. If none is eligible, it resolves to the newest one with that name.
+- An instance name resolves to a live instance before an exited one, and to the newest one first.
+
+## Listeners
+
+The daemon serves the same router on two listeners.
+
+### Unix socket
+
+| | |
+|---|---|
+| Path | `/run/propel/propel.sock` (`propel serve --listen unix:PATH` to change it) |
+| Owner / mode | `root:propel`, `0660`. Access control is the file mode: root and members of the `propel` group can connect |
+| Auth | none beyond the file mode |
+| Logging | each connection's peer credentials are logged: `propel serve: connection from pid P uid U gid G` |
+
+The CLI uses this socket by default (`--host unix:PATH` or `PROPEL_HOST` to point it elsewhere).
+
+### TCP listener (bearer token)
+
+| | |
+|---|---|
+| Address | `127.0.0.1:7171` by default; plain HTTP, no TLS |
+| Auth | `Authorization: Bearer <token>` on every request, every route included. The comparison is constant-time |
+| Token file | `$PROPEL_HOME/api-token`, which is `/var/lib/propel/api-token` for the system daemon. Mode `0640`, owner `root:propel` |
+| Token | 32 random bytes, hex-encoded, written on the daemon's first start. An existing file is kept, but its mode and owner are reset to `0640 root:propel` on every start |
+| Missing or wrong token | `401` `unauthorized` (CLI exit 3), with `WWW-Authenticate: Bearer` and `Propel-Api: 1` |
+
+The TCP listener lets clients without Unix-socket support talk to Propel: Java's `HttpClient`,
+Kotlin, Node `fetch`, Python and `curl`.
+
+**`propel serve --http ADDR|off`:**
+
+| value | effect |
+|---|---|
+| *(default)* `127.0.0.1:7171` | listen on loopback port 7171 |
+| `ADDR:PORT` (loopback, e.g. `127.0.0.1:8080`, `[::1]:7171`) | listen there |
+| a non-loopback address (e.g. `0.0.0.0:7171`) | refused at startup unless `--http-allow-remote` is also passed |
+| `off` | no TCP listener; only the Unix socket is served |
+
+If the TCP address can't be bound (`bind --http ADDR: … (another daemon? --http off disables it)`)
+or the token file can't be read or written, the daemon exits before serving any request.
+
+### Startup, socket activation and shutdown
+
+- `propel setup` installs `propel.socket` (`ListenStream=/run/propel/propel.sock`,
+  `SocketGroup=propel`, `SocketMode=0660`) and `propel.service`, and enables only the socket. The
+  daemon therefore starts on the first connection to the Unix socket. Until then, nothing listens on
+  `127.0.0.1:7171`. Any Unix-socket request starts the daemon, for example
+  `curl --unix-socket /run/propel/propel.sock http://propel/v1/health` or `propel ls`.
+- With socket activation (`LISTEN_FDS`), the daemon takes the first Unix and the first TCP
+  listening socket systemd passes. If systemd passes no TCP socket, the daemon binds `--http`
+  itself. `propel serve --session` binds its own sockets and ignores `LISTEN_FDS`.
+- If the daemon binds the Unix socket itself, a stale socket file is replaced. A socket that a live
+  daemon answers on is `in_use`.
+- On SIGTERM or SIGINT, or after `--idle-exit DUR` with no requests and nothing running, the daemon
+  stops accepting connections. It then cancels builds, kills every instance and returns the hugepage
+  pool to its baseline. Open streams, such as a followed log, are cut. A spawn, reset or build
+  still in flight gets `503` `daemon_unreachable` ("it is shutting down").
+
+### macOS (Lima)
+
+On macOS, the daemon runs inside the Lima VM `propel-vm`. The Lima template forwards both listeners:
+
+| in the VM | on the Mac |
+|---|---|
+| `/run/propel/propel.sock` | `~/.propel/lima/propel-vm/sock/propel.sock` (what the CLI uses) |
+| `127.0.0.1:7171` | `127.0.0.1:7171` |
+| `/var/lib/propel/api-token` | mirrored to `~/.propel/api-token` (`0600`) by `propel setup` and by each daemon upgrade |
+
+A port's `direct` address (`10.201.<slot>.2:<port>`) is inside the VM, so it can't be reached from
+macOS. The CLI drops these addresses when it uses the bridge. Other HTTP clients should use `host`.
+
+### curl examples
+
+```sh
+# Unix socket (the host part of the URL is ignored).
+curl --unix-socket /run/propel/propel.sock http://propel/v1/health
+
+# TCP listener with the bearer token (readable by the propel group).
+TOKEN=$(cat /var/lib/propel/api-token)          # macOS: ~/.propel/api-token
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7171/v1/health
+
+# Spawn one instance of the snapshot named lp-demo.
+curl --unix-socket /run/propel/propel.sock -H 'Content-Type: application/json' \
+  -d '{"snapshot":"lp-demo"}' http://propel/v1/instances
+
+# A streaming build: the recipe as propel.toml text, progress as NDJSON (-N: no buffering).
+jq -n --rawfile r propel.toml '{recipe: $r}' |
+  curl -N -H "Authorization: Bearer $TOKEN" -H 'Accept: application/x-ndjson' \
+    -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:7171/v1/snapshots
+
+# Follow an instance's Paper log.
+curl -N --unix-socket /run/propel/propel.sock 'http://propel/v1/instances/ins_01M9FRDT/logs?follow=true'
+```
+
+## Requests and responses
+
+- **JSON bodies are strict.** Every request object rejects unknown fields. A typo such as
+  `"dry-run"` or `"cnt"` is `400 invalid_argument`, never silently ignored. This applies to
+  `CreateSnapshotRequest`, `UploadedInputs`, `UploadedFile`, `PruneRequest`,
+  `CreateInstanceRequest`, `ResetRequest` and `ExecRequest`. Malformed or mistyped JSON is also
+  `400 invalid_argument` (`request body: …`).
+- **An empty body (or one that is only whitespace) means `{}`.** Routes whose body fields are all
+  optional (`prune`, `reset`) can therefore be called with no body.
+- **Body limit:** JSON bodies are capped at 2 MiB (2,097,152 bytes, axum's default). A larger body
+  is `400 invalid_argument`. `POST /v1/blobs` has no limit.
+- **Query parameters are strict too.** An unknown parameter, or a value that doesn't parse, is
+  `400 invalid_argument` (`query: …`). Booleans are `true` / `false`.
+- Success responses are a JSON object or array with the status listed for each route.
+- **Unknown routes** get `404 not_found`, with `details: {"kind":"route","id":"GET /v2/nope"}`.
+- **A known route with the wrong method** gets `405 Method Not Allowed`, and the body's code is
+  `invalid_argument` (`"PUT is not allowed on /v1/health"`). This is the one response whose HTTP
+  status doesn't come from its code's mapping (`invalid_argument` maps to 400).
+- The daemon has no request timeout of its own. Long requests, such as a blocking build or a spawn
+  that waits for capacity, are bounded by their own `timeout_ms` / `wait_capacity_ms` and by the
+  client's timeout. The CLI allows 600 s for a plain call and 60 s of silence on a stream.
+
+## Streaming (NDJSON)
+
+Streams are `Content-Type: application/x-ndjson`: one JSON value per line, each line ending with
+`\n`. Readers should skip empty lines.
+
+| route | streams when | keepalive |
+|---|---|---|
+| `POST /v1/snapshots` | the request's `Accept` header contains `application/x-ndjson` (one of several comma-separated values is enough). Otherwise the request blocks and returns the final Snapshot | the latest phase's progress event again, without `msg`, every **2 s** while nothing else is sent: `{"event":"progress","phase":"settle"}` |
+| `GET /v1/instances/{id}/logs` | always, whatever the `Accept` header | an empty line (`\n`) after **10 s** of silence on a followed log |
+
+**Client disconnect cancels.** When the client of a streaming build goes away, the next write fails.
+The keepalive ensures a write happens at least every 2 s. The daemon then cancels the build, and the
+build checks the cancel flag at every step. A blocking (non-NDJSON) build is cancelled too when
+the server drops its request. A followed log stops when its client goes away. A spawn
+(`POST /v1/instances`, `…/reset`) is **not** cancelled: the instance it makes stays live after its
+client has gone, until a `DELETE` or `propel kill --all`. Give it a `name` to find it.
+
+**Status codes on a stream.** Once a stream has started, the status is `200` and stays `200`:
+
+- A build's request body is parsed before streaming starts. A malformed body is therefore a normal
+  JSON error response. Every later failure, the recipe's own problems included, arrives as the
+  stream's final `{"event":"error",…}` line.
+- A log request waits up to 500 ms for its first line. An error before that line, such as an
+  unknown or stopped instance, is a normal JSON error response with its status. An error after
+  streaming has started just ends the stream. A quiet followed log starts streaming (status 200,
+  no lines yet) after the 500 ms.
+
+## Errors
+
+### Error body
+
+Every error response, and every `error` NDJSON event, carries the same object. The CLI prints the
+same object on stderr with `--json`.
+
+```json
+{"error": {"code": "not_found", "message": "snapshot \"lp-dmeo\" not found", "retryable": false,
+           "details": {"kind": "snapshot", "id": "lp-dmeo"}}}
+```
+
+| field | type | |
+|---|---|---|
+| `code` | string | a stable [error code](#error-codes) |
+| `message` | string | human-readable; not stable |
+| `retryable` | bool | whether repeating the identical request can succeed without changing anything |
+| `details` | object, optional | structured data, by code (below); omitted when there is none |
+
+An error that one Propel process relays from another (an instance's failure, for example) is passed
+through verbatim: code, message, `retryable` and `details`.
+
+**`Retry-After`.** Every `503` response carries `Retry-After` in seconds. For `capacity_exhausted`,
+the value is `details.retry_after_s`. For a relayed 503 error, it is `details.retry_after_s` when
+present. Otherwise it is `1`.
+
+**Captured:** `503`, `Retry-After: 1`. The daemon runs with `--max-instances 4`, four instances
+are live, and a fifth spawn arrives without `wait_capacity_ms`:
+
+```json
+{
+  "error": {
+    "code": "capacity_exhausted",
+    "message": "capacity exhausted: instances: all 4 of this daemon's slots are in use (propel serve --max-instances) needs 1, 0 available",
+    "retryable": true,
+    "details": {
+      "available": 0,
+      "need": 1,
+      "resource": "instances: all 4 of this daemon's slots are in use (propel serve --max-instances)",
+      "retry_after_s": 1
+    }
+  }
+}
+```
+
+**Captured:** `409`. `DELETE /v1/snapshots/{id}` while a queued spawn holds the store:
+
+```json
+{
+  "error": {
+    "code": "in_use",
+    "message": "store \"/var/lib/propel\" is in use by a running `propel build` or snapshot command (wait for it to finish, then re-run)",
+    "retryable": false,
+    "details": {
+      "dependents": [
+        "a running `propel build` or snapshot command (wait for it to finish, then re-run)"
+      ],
+      "id": "/var/lib/propel",
+      "kind": "store"
+    }
+  }
+}
+```
+
+**Captured:** `409`. The same snapshot with `?force=true`: the live instances were killed, which
+admitted the queued spawn, and that spawn now restores from the snapshot:
+
+```json
+{
+  "error": {
+    "code": "in_use",
+    "message": "snapshot \"snp_01M9FRC9K5MJZ5WYC6SNAZ4T7T\" is in use by ins_01M9FRKF1RXYJ9BMQGGA6A15Y7",
+    "retryable": false,
+    "details": {
+      "dependents": ["ins_01M9FRKF1RXYJ9BMQGGA6A15Y7"],
+      "id": "snp_01M9FRC9K5MJZ5WYC6SNAZ4T7T",
+      "kind": "snapshot"
+    }
+  }
+}
+```
+
+### Error codes
+
+The mapping is defined on `propel_proto::ErrorCode`. The HTTP status and the CLI exit code both come
+from the code, never from anything else. The one exception is the 405 response described above.
+Rows marked `*` are values that spec §5.1/§5.2 left open and the code completes.
+
+| code | HTTP | CLI exit | retryable | `details` |
+|---|---|---|---|---|
+| `internal` | 500 | 1 | no | — |
+| `invalid_argument` | 400 | 2 | no | — |
+| `recipe_invalid` | 422 | 2 | no | `{path, problems: [string]}` (`path` may be `null`) |
+| `daemon_unreachable` | 503 `*` | 3 | yes | `{host}` |
+| `version_mismatch` | 409 `*` | 3 | no | `{client, daemon, remedy?}` |
+| `unauthorized` | 401 `*` | 3 `*` | no | — |
+| `timeout` | 408 | 4 | no | `{what, after_ms}` |
+| `expect_not_matched` | 422 | 4 | no | `{expect, lines: [string]}` |
+| `not_found` | 404 | 5 | no | `{kind, id}` |
+| `in_use` | 409 | 2 `*` | no | `{kind, id, dependents: [string]}` |
+| `name_conflict` | 409 | 2 `*` | no | `{name}` |
+| `snapshot_stale` | 409 | 6 | no | `{snapshot_id, mismatch: [field], reasons: [IneligibleReason]}` |
+| `unsupported_snapshot` | 409 `*` | 6 | no | same as `snapshot_stale` |
+| `capacity_exhausted` | 503 | 7 | yes | `{resource, need, available, retry_after_s}` |
+| `env_unsupported` | 501 | 8 | no | `{remedy}` when there is one |
+| `not_implemented` | 501 | 8 `*` | no | `{feature, available_in}` |
+| `boot_failed` | 500 `*` | 9 | no | `{log_tail: [string]}` when there is a log tail |
+| `restore_failed` | 500 `*` | 9 | no | `{log_tail}` when there is one |
+| `guest_crashed` | 500 `*` | 9 | no | `{log_tail}` when there is one |
+| `step_failed` | 500 `*` | 9 | no | — |
+| `infra_kvm_entry_failed` | 503 | 10 | yes | — |
+| `download_failed` | 503 `*` | 10 | yes | `{url}` |
+
+Every 503 (`daemon_unreachable`, `capacity_exhausted`, `infra_kvm_entry_failed`,
+`download_failed`) carries `Retry-After`. Exit code 0 means success. The exit codes 1–10 are all
+used.
+
+Notes on where codes come from:
+
+- `daemon_unreachable` is mostly produced by the client, when it can't connect. The daemon itself
+  returns it while it shuts down.
+- `version_mismatch` is produced by the client: the macOS bridge's build-id handshake. The daemon
+  returns it only when a guest speaks another control protocol.
+- `unauthorized` comes only from the TCP listener.
+- `snapshot_stale` is returned for every ineligible snapshot (an expired one included), unless one of
+  the reasons is `unsupported`, which makes it `unsupported_snapshot`.
+
+## Routes
+
+| method & path | request | success | notable errors |
+|---|---|---|---|
+| `GET /v1/health` | — | `200` [Health](#health) | none (never fails) |
+| `HEAD /v1/blobs/sha256:{hex}` | — | `200` present / `404` absent (no body) | `400` malformed digest |
+| `POST /v1/blobs` | raw bytes + `Propel-Sha256` header | `201` `{"sha256","bytes"}` | `400` missing header or hash mismatch, `409 in_use` |
+| `POST /v1/snapshots` | [CreateSnapshotRequest](#post-v1snapshots) | `201` Snapshot, `200` Snapshot with `cached: true`, or an NDJSON stream | `422 recipe_invalid`, `400`, `409 in_use`, `503 download_failed`, `500 boot_failed` / `step_failed` |
+| `GET /v1/snapshots` | — | `200` `[Snapshot]` | |
+| `GET /v1/snapshots/{id}` | — | `200` Snapshot | `404` |
+| `DELETE /v1/snapshots/{id}` | `?force=true` | `200` `{"removed":[id],"freed_bytes"}` | `409 in_use`, `404` |
+| `POST /v1/snapshots/prune` | [PruneRequest](#post-v1snapshotsprune) | `200` prune report | `400`, `409 in_use` |
+| `POST /v1/snapshots/{id}/warm` | — | `200` warm report | `404`, `409 in_use`, `500 restore_failed` |
+| `POST /v1/instances` | [CreateInstanceRequest](#post-v1instances) | `201` Instance (`count: 1`) or `[Instance]` (`count > 1`) | `400`, `404`, `409 snapshot_stale` / `unsupported_snapshot` / `name_conflict` / `in_use`, `503 capacity_exhausted` / `infra_kvm_entry_failed`, `500 restore_failed` / `step_failed` |
+| `GET /v1/instances` | `?all=true` | `200` `[Instance]` | |
+| `GET /v1/instances/{id}` | — | `200` Instance | `404` |
+| `POST /v1/instances/{id}/reset` | `{"timeout_ms"?}` | `200` Instance (the new one) | `404`, `503 capacity_exhausted`, `500 restore_failed` |
+| `POST /v1/instances/{id}/exec` | [ExecRequest](#post-v1instancesidexec) | `200` console or shell result | `400`, `404`, `408 timeout`, `422 expect_not_matched`, `501 env_unsupported` |
+| `GET /v1/instances/{id}/logs` | `?from=N&follow=true` | `200` NDJSON of LogEvent | `404` |
+| `DELETE /v1/instances/{id}` | `?ignore_missing=true` | `200` `{"id","state":"gone"}` | `404` |
+| *reserved v0.2* | `/v1/instances/{id}/hibernate`, `/v1/volumes…`, `/v1/proxies…` | — | `501 not_implemented` |
+
+### `GET /v1/health`
+
+This route is cheap and never fails. It returns the [Health](#health) object. Clients use its
+`build_id` to compare against `propel version --json`.
+
+### Blobs
+
+Blobs carry a recipe's local inputs (`path` plugins, `files`, the `world` directory's deterministic
+tar) from the client to the daemon. They are content-addressed by sha256.
+
+#### `HEAD /v1/blobs/sha256:{hex}`
+
+Checks whether a blob is already stored, so the client can skip the upload. The path segment
+takes `sha256:<64 hex digits>` or the bare hex.
+
+| status | meaning |
+|---|---|
+| `200` | present (empty body) |
+| `404` | absent (empty body) |
+| `400` | not a sha256 digest |
+
+#### `POST /v1/blobs`
+
+The body is the blob's raw bytes, streamed. There is no size limit.
+
+| header | |
+|---|---|
+| `Propel-Sha256` | required: `sha256:<hex>` or bare hex. The body must hash to it |
+
+| status | body |
+|---|---|
+| `201` | `{"sha256": "<bare hex>", "bytes": <n>}` |
+| `400 invalid_argument` | the header is missing or malformed, the body doesn't hash to it, or the body failed mid-upload. Nothing is stored |
+| `409 in_use` | the store is held exclusively (`snapshots rm` / `prune` / `warm` running) |
+
+### Snapshots
+
+A **Snapshot** is the full `propel.snapshot/v1` manifest (spec §2.2), with this host's view
+of it added at the top level. See [Snapshot](#snapshot).
+
+#### `POST /v1/snapshots`
+
+Builds a snapshot: resolve → bake (cached) → boot → warmup → settle → prep → snapshot → hot tier
+→ commit. If an identical eligible snapshot already exists, it is returned instead.
+
+**Request (`CreateSnapshotRequest`):**
+
+| field | type | default | |
+|---|---|---|---|
+| `recipe` | string or object | required | the `propel.toml` **text**, shorthand allowed (`[server] paper = "26.3#273"`). Or the recipe as a JSON object in the **full schema**: the object form doesn't expand shorthand. Validated for a build, `eula = true` included |
+| `name` | string | the recipe's `name` | `[a-z0-9][a-z0-9._-]{0,62}`, not starting with `snp_` |
+| `store` | `"disk"` \| `"memory"` | `"disk"` | `disk`: the hot tier, plus a compressed disk tier written in the background. `memory`: the hot tier only, which a reboot loses |
+| `force` | bool | `false` | build anew even if an identical eligible snapshot exists |
+| `max_age_s` | integer | the recipe's `snapshot.max_age` | at least 60 |
+| `locked` | bool | `false` | fail (`422 recipe_invalid`) if the resolution would change `lock` |
+| `lock` | object or string | none | the client's `propel.lock`, as JSON or as its TOML text. It pins remote inputs |
+| `origin` | string | none | the recipe's path on the client, used in messages |
+| `inputs` | object | none | the recipe's local inputs, uploaded as blobs first (below) |
+
+`inputs` (`UploadedInputs`, strict) maps the recipe's array indexes, written as JSON object keys,
+to blob digests:
+
+| field | type | |
+|---|---|---|
+| `plugins` | `{"<i>": [{"name": "X.jar", "sha256": "<hex>"}]}` | the jars of `path` plugin `plugins[i]`, in the client's expansion order. A `name` must be a plain `*.jar` file name |
+| `files` | `{"<i>": "<hex>"}` | the sha256 of `files[i].src` |
+| `world` | `"<hex>"` | the sha256 of the world directory's deterministic tar |
+
+The daemon never reads local paths. A recipe with local inputs whose blob is missing from `inputs`
+fails with `400 invalid_argument`: `inputs.files[0]: missing`, or `blob sha256:… was not uploaded
+(POST /v1/blobs first)`.
+
+```json
+{"recipe": "[server]\npaper = \"26.3#273\"\neula = true\n", "name": "lp-demo", "store": "disk"}
+```
+
+**Response (blocking):** `201` and the new Snapshot. If a cached snapshot was returned, the status
+is `200` and the Snapshot has `"cached": true`. A build's response also carries `lock` (this
+resolution's lock, to write to `propel.lock`) and `lock_changed`. `lock_changed` is `true` when
+`lock` differs from the request's lock, or when the request sent none.
+
+**Response (streaming, `Accept: application/x-ndjson`):** `200`, then `BuildEvent` lines tagged by
+`event`:
+
+| event | fields | |
+|---|---|---|
+| `progress` | `phase`, `msg?`, `pct?` | a phase started or reported something. Keepalives repeat the latest phase without `msg`. The daemon never sends `pct` |
+| `result` | `snapshot` | the final Snapshot. Always the last line on success |
+| `error` | `error` | the [error object](#error-body). Always the last line on failure |
+
+The phases, in order: `resolve`, `bake`, `boot`, `warmup`, `settle`, `prep`, `snapshot`, `hot`,
+`commit`. Phases can be skipped: a cached snapshot goes straight from `resolve` to `commit`.
+
+A stream reconstructed from a captured build's progress lines (the `result` snapshot is
+shortened):
+
+```
+{"event":"progress","phase":"resolve","msg":"resolving the recipe"}
+{"event":"progress","phase":"resolve","msg":"Resolving Paper 26.3 build 273 (Fill v3)"}
+{"event":"progress","phase":"resolve","msg":"Resolving modrinth:luckperms@5.5.71"}
+{"event":"progress","phase":"bake","msg":"cached image sha256:db93c9ec73d9"}
+{"event":"progress","phase":"boot","msg":"booting the snapshot VM"}
+{"event":"progress","phase":"boot","msg":"ready in 12.4 s (Paper Done 8.1 s)"}
+{"event":"progress","phase":"warmup","msg":"[1/1] lp creategroup base"}
+{"event":"progress","phase":"settle","msg":"settling 20 s"}
+{"event":"progress","phase":"settle"}
+…
+{"event":"progress","phase":"prep","msg":"GC.run + drop_caches"}
+{"event":"progress","phase":"snapshot","msg":"pause + snapshot/create"}
+{"event":"progress","phase":"hot","msg":"2048 MiB → hugetlbfs"}
+{"event":"progress","phase":"commit","msg":"snp_01M9FRCN4W4823QYAN6T0J7J6E"}
+{"event":"result","snapshot":{"id":"snp_01M9FRCN4W4823QYAN6T0J7J6E","name":"lp-demo",…,"eligible":true,"ineligible_reasons":[]}}
+```
+
+`msg` texts are for people and are not stable.
+
+#### `GET /v1/snapshots`
+
+`200` and every snapshot in the store, oldest first. A snapshot directory whose manifest is missing
+or unusable is listed as `{"id": …, "state": "broken", "error": "<why>", "eligible": false,
+"ineligible_reasons": []}`. `error` is `"no manifest"` when the manifest is missing.
+
+#### `GET /v1/snapshots/{id}`
+
+`200` Snapshot. Returns `404 not_found` when no snapshot matches.
+
+#### `DELETE /v1/snapshots/{id}`
+
+| query | default | |
+|---|---|---|
+| `force` | `false` | kill the live instances restoring from it first |
+
+`200` `{"removed": ["snp_…"], "freed_bytes": <n>}`. A snapshot that a live (or queued) spawn
+restores from is never removed. Without `force`, that is `409 in_use` with
+`details.dependents` = the instance ids. The removal takes the store exclusively, so a running
+build or a spawn still holding the store makes it `409 in_use` (`kind: "store"`) too. See the
+captured examples under [Errors](#errors).
+
+#### `POST /v1/snapshots/prune`
+
+**Request (`PruneRequest`, strict; every field optional, an empty body is fine):**
+
+| field | type | default | |
+|---|---|---|---|
+| `expired` | bool | `false` | also remove expired snapshots |
+| `stale` | bool | `false` | also remove snapshots that are ineligible on this host |
+| `keep_last` | integer | none | keep the newest N snapshots of each name (unnamed ones group by recipe). `0` is `400` |
+| `dry_run` | bool | `false` | report what would be removed and change nothing |
+| `verify` | bool | `false` | verify every snapshot's files in full (sha256 of the vmstate, the images and each disk-tier chunk) and remove the corrupt ones |
+
+A prune always removes the leftovers of interrupted operations, snapshot directories without a
+usable manifest, `invalid` and lost snapshots (memory-only with the hot file gone), orphan hot files,
+and recipes, images and blobs that no remaining snapshot references. It never removes a snapshot that
+a live instance restores from, or one this build can't fully judge. It takes the store exclusively,
+so it returns `409 in_use` while a build or spawn holds the store.
+
+**Response:** `200` and the prune report. Spec §5.2 shows only `removed` and `freed_bytes`. The
+daemon sends the full report:
+
+| field | type | |
+|---|---|---|
+| `removed` | `[string]` | snapshot ids, and paths relative to the store (`images/…`, `blobs/sha256/…`, `recipes/…`) |
+| `freed_bytes` | integer | |
+| `dry_run` | bool | |
+| `details` | `[{what, reason, bytes, detail?}]` | one per removed item. `reason` is one of `leftover`, `broken`, `invalid`, `lost`, `expired`, `stale`, `corrupt`, `superseded`, `orphan_hot`, `unreferenced` |
+| `kept` | `[string]` | the snapshot ids that remain |
+| `warnings` | `[string]` | what was left alone and why |
+
+**Captured**, with `{"dry_run": true, "verify": true}` after one chunk of a disk tier was
+corrupted:
+
+```json
+{
+  "details": [
+    {
+      "bytes": 342825070,
+      "detail": "restore failed: chunk 449 (mem.chunks offset 188388839) is corrupt: sha256 26d265ce…, index says 557f8682…",
+      "reason": "corrupt",
+      "what": "snp_01M9FRCN4W4823QYAN6T0J7J6E"
+    }
+  ],
+  "dry_run": true,
+  "freed_bytes": 342825070,
+  "kept": ["snp_01M9FRBFEG9N4AEF040VJB41FA"],
+  "removed": ["snp_01M9FRCN4W4823QYAN6T0J7J6E"],
+  "warnings": []
+}
+```
+
+#### `POST /v1/snapshots/{id}/warm`
+
+The body is ignored. This verifies the snapshot (the vmstate and images in full, plus every
+disk-tier chunk's sha256). If the hot tier is missing, for example after a reboot, it is rebuilt
+from the disk tier. `warm` takes the store exclusively.
+
+**Response:** `200` and the warm report:
+
+| field | type | |
+|---|---|---|
+| `id` | string | |
+| `rehydrated` | bool | `false` when the hot tier was already present, so `warm` only verified |
+| `hot` | `{kind, path}` | `kind` is `hugetlbfs` or `tmpfs` |
+| `verified_chunks` | integer | disk-tier chunks read and verified (0 without a disk tier) |
+| `timings_ms` | object | `verify`, plus `verify_chunks` (already hot) or `warm` (rehydrated) |
+
+**Captured** (rehydrated after the hot file was removed):
+
+```json
+{
+  "hot": {"kind": "hugetlbfs", "path": "/run/propel/hugetlbfs/snp_01M9FRCN4W4823QYAN6T0J7J6E.mem"},
+  "id": "snp_01M9FRCN4W4823QYAN6T0J7J6E",
+  "rehydrated": true,
+  "timings_ms": {"verify": 614.809, "warm": 891.919},
+  "verified_chunks": 825
+}
+```
+
+The call fails with `500 restore_failed` when a file is corrupt, or when the snapshot is
+memory-only and its hot tier is gone.
+
+**Captured:**
+
+```json
+{
+  "error": {
+    "code": "restore_failed",
+    "message": "restore failed: chunk 449 (mem.chunks offset 188388839) is corrupt: sha256 26d265cef3f376b2638733ed1d914b8f1842061584dd65883cd7ecccf4b87915, index says 557f8682420beb4e45e6562028d0e71d10f1caf0ba15a8f2e04ba03162c5f585",
+    "retryable": false
+  }
+}
+```
+
+### Instances
+
+#### `POST /v1/instances`
+
+Restores `count` instances of a snapshot. The response comes once all of them are ready (or, with
+`wait: "none"`, restored).
+
+**Request (`CreateInstanceRequest`, strict):**
+
+| field | type | default | |
+|---|---|---|---|
+| `snapshot` | string | required | id, unique id prefix or name |
+| `name` | string | none | `[a-z0-9][a-z0-9._-]{0,62}`, not starting with `snp_`. With `count > 1`, the instances are named `<name>-1` … `<name>-<count>` |
+| `count` | integer | `1` | `1..=64`. Anything else is `400` (`count must be in 1..=64`) |
+| `clock_offset_ms` | integer | `0` | the guest's wall clock is stepped to the host's plus this offset (may be negative) |
+| `wait` | `"ready"` \| `"none"` | `"ready"` | `ready`: answer once the server answers a Server List Ping (SLP). `none`: answer right after the restore and clock step, with `state: "starting"` |
+| `timeout_ms` | integer | `30000` | how long after the clock step to wait for the first SLP answer. Missing it is `500 restore_failed` (`no SLP answer on … within N ms of the clock step`), not `408` |
+| `wait_capacity_ms` | integer | `0` | `0`: when capacity is short, fail at once with `503 capacity_exhausted`. `> 0`: queue in FIFO order (counted in Health's `capacity_waiters`) for up to this long, then fail the same way |
+| `rebuild_stale` | bool | `false` | if the snapshot is ineligible here, rebuild it from its recorded recipe and spawn from the result (the request blocks for the build) |
+| `replace` | bool | `false` | kill live instances that already hold the requested names, once the snapshot is ready to restore. Without it, a taken name is `409 name_conflict` |
+| `inject_entropy` | bool | `true` | inject 32 bytes of host entropy with the clock step. Turn it off only to test the guest's own reseed |
+
+**Semantics:**
+
+- Names are checked first, so a conflict fails before anything is restored. Then the snapshot is
+  resolved and checked for eligibility, and its hot tier is made usable (rehydrated from the disk
+  tier if needed). The instances are then started in parallel. Each one takes a capacity turn,
+  admits (instance cap, network slot, hugepages or RAM), restores and waits for SLP.
+- **All or nothing:** if any instance of the request fails, every instance it started is killed,
+  none is listed afterwards, and the response is the first error.
+- A `KVM_EXIT_FAIL_ENTRY` is retried once automatically. A second failure is
+  `503 infra_kvm_entry_failed`.
+- A spawn holds the store (shared) and the snapshot's hot tier until its restores have reported.
+  It holds them even while queued for capacity, so a concurrent `rm` / `prune` / `warm` gets
+  `409 in_use`.
+
+**Response:** `201` and one Instance when `count` is 1, or an array of Instances in request order
+when `count > 1`.
+
+**Captured** (`POST /v1/instances` `{"snapshot": "snp_01M9FRCN4W4823QYAN6T0J7J6E"}` → `201`):
+
+```json
+{
+  "id": "ins_01M9FRDT7Y3FJ3MH3JDZP0XMJG",
+  "name": null,
+  "snapshot": "snp_01M9FRCN4W4823QYAN6T0J7J6E",
+  "state": "ready",
+  "slot": 0,
+  "memory_backing": "hugetlb-2m",
+  "ports": [
+    {"guest": 25565, "proto": "tcp", "role": "game", "host": "127.0.0.1:25600", "direct": "10.201.0.2:25565"}
+  ],
+  "clock": {
+    "offset_ms": 0,
+    "target_ns": 1796899006823800175,
+    "guest_wall_delta_ms": 0,
+    "steps": 1,
+    "rng_injected": 32,
+    "first_delta_ms": -0.928775,
+    "ur0": "768186dac68dbaaf324f0825c17cd62b"
+  },
+  "timings_ms": {
+    "vmm_spawn": 0.636,
+    "load": 10.361,
+    "step": 3.262,
+    "slp": 48.036,
+    "api_to_ready": 154.960803,
+    "load_to_slp": 61.706,
+    "admit": 82.712
+  },
+  "pid": 3348,
+  "created_at": "2026-12-10T10:36:46.718044103Z",
+  "log_offset": 15764
+}
+```
+
+#### `GET /v1/instances`
+
+| query | default | |
+|---|---|---|
+| `all` | `false` | also list exited instances (`failed`, `crashed`): the last 100 are kept until killed |
+
+`200` `[Instance]`, sorted by id (creation order).
+
+#### `GET /v1/instances/{id}`
+
+`200` Instance, live or exited (`failed` / `crashed`). Returns `404 not_found` if nothing matches.
+
+#### `POST /v1/instances/{id}/reset`
+
+Kills a live instance and restores a fresh one from the same snapshot **in the same slot**, so it
+gets the same host ports. A Minecraft client never has to change server address. The clock offset
+and `inject_entropy` carry over. The successor's capacity turn goes to the front of the queue and
+its slot is reserved before the old instance is killed, so nothing else can take what the kill
+frees.
+
+**Request (`ResetRequest`, strict; an empty body is fine):**
+
+| field | type | default | |
+|---|---|---|---|
+| `timeout_ms` | integer | `30000` | bounds both the wait for capacity and the wait for the first SLP answer |
+
+**Response:** `200` and the **new** Instance, which has a new `ins_` id, the same `name`, `slot` and
+`ports`, and `state: "ready"`. The old id is gone. Resetting an instance that isn't live is
+`404 not_found` (`running instance "<id> (<state>)" not found`).
+
+#### `POST /v1/instances/{id}/exec`
+
+Runs a Paper console line, or a debug command in the guest. The instance must be live.
+
+**Request (`ExecRequest`, strict).** Send exactly one of these two shapes:
+
+| shape | fields |
+|---|---|
+| console | `line` (required), `expect?`, `idle_ms?` (default `250`), `timeout_ms?` (default `10000`) |
+| shell | `shell: true`, `argv` (required, non-empty), `timeout_ms?` (default `10000`). `expect` and `idle_ms` are refused |
+
+Validation errors are `400 invalid_argument`:
+
+- `line` must be a single console line without control characters. The console splits on `\r` as
+  well as `\n`, so a control character could smuggle in a second command.
+- `line` together with `argv`, `argv` without `shell: true`, `shell: true` without a non-empty
+  `argv`, or an empty body.
+- `expect` must be a valid regular expression (Rust `regex` syntax).
+
+**Console semantics.** The line is written to the server console. The response then collects the
+log lines logged from that point:
+
+- With `expect`: until an ANSI-stripped line matches the regex. If `timeout_ms` passes first, the
+  result is `422 expect_not_matched`, with `details: {expect, lines}` listing the lines seen.
+- Without `expect`: until `idle_ms` passes with no new line, or until `timeout_ms`. This is always
+  `200`, with `matched: false`.
+
+```json
+{"line": "lp creategroup x", "expect": "was successfully created", "idle_ms": 250, "timeout_ms": 10000}
+```
+
+`200` (`ExecResponse`):
+
+| field | type | |
+|---|---|---|
+| `matched` | bool | `expect` matched (always `false` without `expect`) |
+| `lines` | `[string]` | the collected lines, ANSI-stripped |
+| `offset_from` | integer | the log offset when the line was sent |
+| `offset_to` | integer | one past the last returned line (a `from` for [logs](#get-v1instancesidlogs)) |
+
+**Shell semantics.** `argv` runs in the guest (no shell is involved unless you run one). A command
+still running after `timeout_ms` has its process group killed, and the result is `408 timeout`. A
+snapshot built with `debug_exec = false` refuses this with `501 env_unsupported` (remedy: rebuild
+with `debug_exec = true`). The recipe's `snapshot.debug_exec` defaults to `true`.
+
+```json
+{"shell": true, "argv": ["ls", "/srv"], "timeout_ms": 3000}
+```
+
+`200` (`ShellExecResponse`): `{"status": <exit status>, "stdout": "…", "stderr": "…"}`. Large output
+is truncated to fit the control channel's frame budget.
+
+A guest control channel that times out is `408 timeout`. A JVM that is no longer running is
+`500 guest_crashed`.
+
+#### `GET /v1/instances/{id}/logs`
+
+Streams the instance's Paper log as NDJSON, always, whatever the `Accept` header. The instance must
+be live: exited instances are `404`.
+
+| query | default | |
+|---|---|---|
+| `from` | the snapshot point (the instance's `log_offset`, or `0` if it has none) | byte offset to start at. The default shows only what was logged after the restore. `from=0` shows the log from the server's first boot |
+| `follow` | `false` | `false`: send what is in the log now, then end. `true`: keep streaming until the instance ends or the client goes away. After 10 s of silence an empty line is sent |
+
+Each line is a `LogEvent`:
+
+| field | type | |
+|---|---|---|
+| `offset` | integer | byte offset of this line in the guest's log |
+| `next` | integer | where the next line starts (use it as `from` to resume) |
+| `text` | string | the line, **ANSI escapes kept** (unlike `exec`) |
+
+```
+{"offset":15764,"next":15851,"text":"[10:36:46 INFO]: …"}
+{"offset":15851,"next":15930,"text":"[10:36:47 INFO]: …"}
+
+```
+
+The trailing empty line in the example is a keepalive.
+
+#### `DELETE /v1/instances/{id}`
+
+Stops the VM and releases everything (slot, forwarder, hugepage or RAM reservation) before
+answering.
+
+| query | default | |
+|---|---|---|
+| `ignore_missing` | `false` | answer `200` instead of `404` when nothing matches |
+
+`200` `{"id": "ins_…", "state": "gone"}`. Deleting an exited (`failed` / `crashed`) instance removes
+it from the `?all=true` list. With `ignore_missing` and no match, `id` echoes the argument.
+
+### Reserved v0.2 routes
+
+These routes are fixed now and answer every method with `501 not_implemented` (CLI exit 8):
+
+- `/v1/instances/{id}/hibernate`
+- `/v1/volumes` and `/v1/volumes/…`
+- `/v1/proxies` and `/v1/proxies/…`
+
+```json
+{"error": {"code": "not_implemented",
+           "message": "POST /v1/instances/ins_x/hibernate is not implemented in this build (planned: v0.2)",
+           "retryable": false,
+           "details": {"feature": "POST /v1/instances/ins_x/hibernate", "available_in": "v0.2"}}}
+```
+
+## Objects
+
+### Instance
+
+| field | type | |
+|---|---|---|
+| `id` | string | `ins_<ULID>` |
+| `name` | string \| null | |
+| `snapshot` | string | the snapshot id it was restored from |
+| `state` | string | see [states](#instance-states) |
+| `slot` | integer \| null | the network slot (its netns and host-port block) |
+| `memory_backing` | `"hugetlb-2m"` \| `"uffd-4k"` \| `"file-4k"` | decided once, at daemon start |
+| `ports` | `[Port]` | empty until the restore's clock step |
+| `clock` | object, optional | present after the clock step |
+| `timings_ms` | object | each field optional |
+| `pid` | integer \| null | the Firecracker process |
+| `created_at` | string | RFC 3339 UTC, nanoseconds |
+| `error` | error object, optional | present on `failed` and `crashed` |
+| `log_offset` | integer, optional | the Paper log offset at the snapshot point. Every line from here was logged after the restore |
+| `uffd` | object, optional | present with the `uffd-4k` backing |
+
+**Port:**
+
+| field | |
+|---|---|
+| `guest` | the guest port |
+| `proto` | `"tcp"` (`"udp"` is reserved). Open vocabulary: clients must accept unknown values |
+| `role` | `"game"` on the first port (the Minecraft port), absent on the others. Open vocabulary |
+| `host` | `127.0.0.1:<port>`: the daemon's forwarder, on a block of `--port-base` + 20 × slot. Pre-bound per slot: connections made while the instance is `starting` wait until it is ready |
+| `direct` | `10.201.<slot>.2:<port>`: the guest itself, routable on the daemon's host only (inside the Lima VM on macOS) |
+
+#### Instance states
+
+| state | meaning | listed by `GET /v1/instances` |
+|---|---|---|
+| `starting` | admitted and restoring, or restored and waiting for its first SLP answer (`wait: "none"` returns this) | yes |
+| `ready` | answered an SLP; the forwarder is open | yes |
+| `killing` | a kill or a daemon shutdown is releasing it | yes |
+| `failed` | never became ready (restore failed, or no SLP answer within `timeout_ms`); `error` says why | only with `?all=true` |
+| `crashed` | was ready, then its VM exited or its UFFD handler failed; `error` carries the logs' tails | only with `?all=true` |
+| `gone` | only in `DELETE` responses | no |
+
+Lifecycle: `starting → ready → killing → (removed)`, `starting → failed`, `ready → crashed`. A
+`reset` kills the old instance and returns a new `ready` one. A daemon restart kills every instance:
+v0.1 instances never survive a restart (see `reconcile` in Health). A failed spawn of `wait: "ready"`
+leaves nothing listed (all or nothing). A `wait: "none"` instance that fails later is listed as
+`failed`.
+
+**Captured** (`GET /v1/instances?all=true`, one entry; its VM was killed with SIGKILL):
+
+```json
+{
+  "id": "ins_01M9FRKCYWB56AES4HY2BM66GV",
+  "name": null,
+  "snapshot": "snp_01M9FRC9K5MJZ5WYC6SNAZ4T7T",
+  "state": "crashed",
+  "slot": 3,
+  "memory_backing": "hugetlb-2m",
+  "ports": [
+    {"guest": 25565, "proto": "tcp", "role": "game", "host": "127.0.0.1:25660", "direct": "10.201.3.2:25565"},
+    {"guest": 8123, "proto": "tcp", "host": "127.0.0.1:25661", "direct": "10.201.3.2:8123"}
+  ],
+  "clock": {"offset_ms": 0, "target_ns": 1796899190002759504, "guest_wall_delta_ms": -1, "steps": 1,
+            "rng_injected": 32, "first_delta_ms": -1.916349, "ur0": "5d1e293b2f303fb7f31b3a6c63201de1"},
+  "timings_ms": {"vmm_spawn": 0.679, "load": 20.644, "step": 5.77, "slp": 105.86,
+                 "api_to_ready": 386.784611, "load_to_slp": 132.356, "admit": 245.459},
+  "pid": 12242,
+  "created_at": "2026-12-10T10:39:49.724094742Z",
+  "error": {
+    "code": "guest_crashed",
+    "message": "guest crashed: firecracker exited (signal: 9 (SIGKILL))",
+    "retryable": false,
+    "details": {
+      "log_tail": [
+        "fc: 2026-12-10T10:39:49.989719363 [anonymous-instance:fc_vcpu 1] Received a VcpuEvent…",
+        "fc: 2026-12-10T10:39:49.990936681 [anonymous-instance:fc_vcpu 0] Received a VcpuEvent…"
+      ]
+    }
+  },
+  "log_offset": 5464
+}
+```
+
+#### `timings_ms`
+
+All values are milliseconds (floats). A field is absent when its step didn't run: for example,
+`slp`, `api_to_ready` and `load_to_slp` are absent on a `wait: "none"` response.
+
+| field | measures |
+|---|---|
+| `warm` | making the snapshot's hot tier usable for this spawn (rehydrated from the disk tier, or copied to the other hot-tier kind). Absent when it was ready |
+| `admit` | from the start of admission to its end: the capacity-gate turn (**including any wait for capacity**), the slot lease, and the hugepage or RAM reservation |
+| `vmm_spawn` | from the Firecracker fork until its API socket answers |
+| `load` | the `PUT /snapshot/load` call |
+| `step` | the clock step over vsock (one or two STEP rounds, including entropy injection) |
+| `slp` | from the end of the clock step to the first SLP answer on the `direct` address |
+| `load_to_slp` | from sending `PUT /snapshot/load` to the first SLP answer. This is the warm-restore acceptance metric |
+| `api_to_ready` | from the daemon receiving the spawn (or reset) request to ready, measured on `CLOCK_MONOTONIC`. It covers planning, queueing, `admit`, the restore and `slp` |
+
+#### `clock`
+
+| field | type | |
+|---|---|---|
+| `offset_ms` | integer | the requested `clock_offset_ms` |
+| `target_ns` | integer | the wall-clock time (Unix ns) the last step set the guest to |
+| `guest_wall_delta_ms` | integer | the guest's wall clock after the last step, minus the host's wall clock plus the offset at that moment |
+| `steps` | integer | `1`, or `2` when the first step landed more than 50 ms off |
+| `rng_injected` | integer | bytes of host entropy injected (`32`). `0` with `inject_entropy: false` or when the guest refused the injection |
+| `first_delta_ms` | float, optional | how far the guest's wall clock was off after the first step (what decided the second step) |
+| `ur0` | string, optional | hex of the guest's first post-restore `getrandom` sample, taken before any injection. It is equal across clones when nothing reseeded the guest's CRNG |
+
+#### `uffd`
+
+Present only with `memory_backing: "uffd-4k"`. These are the native userfaultfd handler's
+counters, refreshed while the instance runs.
+
+| field | |
+|---|---|
+| `demand_faults` | page-fault events served |
+| `bytes_copied` | bytes served with `UFFDIO_COPY` |
+| `zero_blocks` | blocks served with `UFFDIO_ZEROPAGE` (all-zero in the snapshot) |
+| `eexist` | faults whose block was already (partly) present |
+| `eagain` | faults deferred because the kernel answered `EAGAIN` |
+| `removes` | `UFFD_EVENT_REMOVE` events (none without a balloon device) |
+| `fault_us_p50`, `fault_us_p99` | optional: from event read to served, in microseconds |
+
+### Snapshot
+
+The manifest's own fields (`schema: "propel.snapshot/v1"`, `id`, `name`, `state`, `lifecycle`,
+`created_at`, `expires_at`, `max_age_s`, `fingerprint`, `fingerprint_hash`, `guest`, `artifacts`,
+`stats`, …) are flattened in at the top level, unchanged. Spec §2.2 defines them. Unknown fields a
+newer writer added are preserved. The API adds:
+
+| field | type | |
+|---|---|---|
+| `eligible` | bool | restorable on this host now |
+| `ineligible_reasons` | `[IneligibleReason]` | empty when eligible |
+| `cached` | bool, optional | `POST /v1/snapshots` only: an identical eligible snapshot was returned. Omitted when `false` |
+| `hot_state` | `"present"` \| `"missing"` \| `"none"` | `missing`: evicted (for example by a reboot). A spawn rehydrates it from the disk tier |
+| `bytes` | integer | bytes it occupies (its directory plus its hot file) |
+| `lock` | object, optional | `POST /v1/snapshots` only: this resolution's `propel.lock` |
+| `lock_changed` | bool, optional | `POST /v1/snapshots` only: write `lock` to `propel.lock`. Omitted when `false` |
+
+**IneligibleReason:** `{field, kind, snapshot?, host?}`. `field` is a dotted manifest path such as
+`fingerprint.host_kernel.release` or `artifacts.images[1].path`. `snapshot` and `host` hold the two
+values when they differ. `kind` is one of:
+
+| kind | |
+|---|---|
+| `not_ready` | `state` isn't `ready` |
+| `expired` | past `expires_at` |
+| `mismatch` | a host property differs from the fingerprint |
+| `unsupported` | a value this build can't restore, such as a v0.2 `disk_mode` (→ `unsupported_snapshot`) |
+| `image_missing` | a drive image is gone |
+| `image_size_mismatch` | a drive image has the wrong size |
+| `memory_lost` | memory-only, and its hot file is gone: it can never be restored |
+| `host_unknown` | this host's fingerprint can't be known (no Linux host with installed runtime assets) |
+
+**Captured** `POST /v1/snapshots` → `201` (a rebuild of a recipe whose image was cached; the
+fingerprint hashes and image paths are shortened):
+
+```json
+{
+  "artifacts": {
+    "images": [
+      {"bytes": 621805568, "path": "/var/lib/propel/runtime/rootfs/sha256-92b2ce33….ext4", "role": "rootfs", "sha256": "e297aab2…"},
+      {"bytes": 576716800, "path": "/var/lib/propel/images/sha256-db93c9ec….ext4", "role": "server", "sha256": "0c7c0d30…"}
+    ],
+    "mem": {
+      "bytes": 2147483648,
+      "nonzero_bytes": 1730150400,
+      "tiers": {
+        "disk": {"bytes": 0, "compression": "zstd-1", "format": "propel.chunks/v1", "index_sha256": "0000…", "page_bytes": 2097152, "state": "pending"},
+        "hot": {"kind": "hugetlbfs", "path": "/run/propel/hugetlbfs/snp_01M9FRCN4W4823QYAN6T0J7J6E.mem"}
+      }
+    },
+    "vmstate": {"bytes": 28107, "sha256": "b12cb91a…"}
+  },
+  "created_at": "2026-12-10T10:36:43.073955977Z",
+  "expires_at": "2026-12-17T10:36:43.073955977Z",
+  "fingerprint": {
+    "arch": "x86_64",
+    "assets_hash": "sha256:92b2ce33…",
+    "boot_memory": "anon-4k",
+    "cpu_fingerprint": "sha256:aa5cc0c7…",
+    "disk_generation": null,
+    "disk_mode": "ephemeral-overlay",
+    "host_kernel": {"release": "7.0.0-1020-azure", "version": "#21-Ubuntu SMP PREEMPT Tue Oct 27 22:34:38 UTC 2026"},
+    "memory_mib": 2048,
+    "recipe_hash": "sha256:f94e2d4e…",
+    "vcpus": 2,
+    "vmm": {"name": "firecracker", "sha256": "b33f46cd…", "version": "1.18.0"}
+  },
+  "fingerprint_hash": "sha256:47cf3a6e…",
+  "guest": {
+    "debug_exec": true,
+    "egress": "none",
+    "java_args": ["-Xms1G", "-Xmx1G", "-XX:+UseG1GC", "-javaagent:/opt/propel/propel-guard-agent.jar", "…"],
+    "ports": [{"guest": 25565, "proto": "tcp", "role": "game"}],
+    "server": {"build": 273, "protocol": 777, "type": "paper", "version": "26.3"}
+  },
+  "id": "snp_01M9FRCN4W4823QYAN6T0J7J6E",
+  "lifecycle": "ephemeral",
+  "max_age_s": 604800,
+  "name": "lp-demo",
+  "schema": "propel.snapshot/v1",
+  "state": "ready",
+  "stats": {"boot_to_ready_ms": 12382.413, "critical_path_ms": 34341.186, "settle_ms": 20000.069, "snapshot_log_offset": 15764, "…": "…"},
+  "eligible": true,
+  "ineligible_reasons": [],
+  "hot_state": "present",
+  "bytes": 2147530954,
+  "lock": {
+    "plugins": [{"dest": "plugins/LuckPerms-Bukkit-5.5.71.jar", "project": "luckperms", "source": "modrinth", "version": "5.5.71", "…": "…"}],
+    "recipe_hash": "sha256:f94e2d4e…",
+    "server": {"build": 273, "type": "paper", "version": "26.3", "url": "https://fill-data.papermc.io/v1/objects/…/paper-26.3-273.jar", "sha256": "2279e4e0…"},
+    "version": 1
+  }
+}
+```
+
+The disk tier is `pending` in that response because it is compressed in the background after the
+commit (Health's `disk_tiers_pending`). `lock_changed` is absent here because the request's lock
+matched.
+
+### Health
+
+| field | type | |
+|---|---|---|
+| `status` | `"ok"` \| `"degraded"` | the v0.1 daemon always reports `ok` |
+| `version` | string | |
+| `build_id` | string | compare with `propel version --json` |
+| `api` | integer | `1` |
+| `host` | `{arch, env, kernel, cpu, kvm}` | `env`: `bare-metal`, `hyperv-nested`, `kvm-nested`, `other-nested`, `apple-vz-nested`, `arm-nested` |
+| `memory_backing` | `{mode, reason}` | the backing every restore uses, decided at startup |
+| `hugepages` | `{policy, total, free, reserved, baseline}` | 2 MiB pages. `policy`: `dynamic` \| `static` (`--hugepages`). `total`: the pool (`nr_hugepages`). `free`: usable now (free minus kernel-reserved). `reserved`: promised to live instances and not yet faulted in. `baseline`: the pool size the daemon returns to |
+| `slots` | `{total, used}` | the pre-built network slots (`--max-instances`) |
+| `instances` | integer | live instances |
+| `prepares_in_flight` | integer | builds running, `rebuild_stale` rebuilds included |
+| `assets` | `{provider, assets_hash, firecracker}` | the installed runtime |
+| `pid` | integer, optional | the daemon's pid |
+| `max_instances` | integer, optional | the concurrency cap |
+| `capacity_waiters` | integer, optional | spawns queued for capacity (`wait_capacity_ms`) |
+| `disk_tiers_pending` | integer, optional | disk tiers still being written in the background |
+| `reconcile` | object, optional | what the startup reconcile cleaned up after the previous daemon (below) |
+
+The optional fields are always sent by the v0.1 daemon. They are optional only so that older
+clients and daemons stay compatible.
+
+**`reconcile`** (all integers):
+
+| field | |
+|---|---|
+| `orphans_killed` | Firecracker (or other) processes still alive in an instance cgroup or directory. `0` when PDEATHSIG did its job |
+| `instances_removed` | instance directories of the previous daemon |
+| `staging_removed` | `shm/staging/*` and `snapshots/.staging/*` |
+| `scratch_removed` | bake scratch (`images/.tmp-*`) and crashed writers' temp files |
+| `slots_torn_down` | network slots left behind |
+| `hot_files_removed` | hot files without a ready snapshot |
+| `disk_tiers_resumed` | pending disk tiers whose compression restarted |
+
+**Captured** (`GET /v1/health` on a fresh daemon):
+
+```json
+{
+  "status": "ok",
+  "version": "0.1.0",
+  "build_id": "d4accb949790",
+  "api": 1,
+  "host": {"arch": "x86_64", "env": "hyperv-nested", "kernel": "7.0.0-1020-azure", "cpu": "AMD EPYC 9V45 96-Core Processor", "kvm": true},
+  "memory_backing": {"mode": "hugetlb-2m", "reason": "hugetlbfs available; 2112 2 MiB pages free after growing the pool"},
+  "hugepages": {"policy": "dynamic", "total": 0, "free": 0, "reserved": 0, "baseline": 0},
+  "slots": {"total": 8, "used": 0},
+  "instances": 0,
+  "prepares_in_flight": 0,
+  "assets": {"provider": "local-build", "assets_hash": "sha256:92b2ce33b4ec91c9546adb718f203348eb2f608a9f4c4698e96329e9522bbb25", "firecracker": "1.18.0"},
+  "pid": 2653,
+  "max_instances": 8,
+  "capacity_waiters": 0,
+  "disk_tiers_pending": 0,
+  "reconcile": {"orphans_killed": 0, "instances_removed": 0, "staging_removed": 0, "scratch_removed": 0, "slots_torn_down": 0, "hot_files_removed": 0, "disk_tiers_resumed": 0}
+}
+```

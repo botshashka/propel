@@ -693,6 +693,14 @@ fn uploaded_inputs_stand_in_for_the_recipe_directory() {
             "plain `.jar` file name",
         );
     }
+    // `.JAR` is a jar to the client's directory scan, so to the daemon too.
+    let upper = with(&|i| i.plugins.get_mut(&0).unwrap()[0].name = "A.JAR".into());
+    let got = resolve_uploaded(&remote, online(), &recipe, None, false, Some(&upper)).unwrap();
+    assert!(
+        got.lock.plugins.iter().any(|p| p.dest() == "plugins/A.JAR"),
+        "{:?}",
+        got.lock.plugins
+    );
     bad(
         with(&|i| i.plugins.get_mut(&0).unwrap()[0].sha256 = "zz".into()),
         "is not a sha256",

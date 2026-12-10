@@ -1,0 +1,11 @@
+# The snapshot the JUnit tests spawn from: Paper 26.3 build 273 with LuckPerms, whose `base` group
+# the warmup creates before the snapshot (every test then starts with exactly that group).
+name = "junit-ci"
+plugins = ["modrinth:luckperms@5.5.71"]
+
+[server]
+paper = "26.3#273"
+eula = true
+
+[snapshot]
+warmup = [ { line = "lp creategroup base", expect = "successfully created", timeout = "20s" } ]

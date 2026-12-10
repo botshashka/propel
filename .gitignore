@@ -4,3 +4,6 @@
 /lcov.info
 # xtask scratch (pinned JDK download cache, agent build output)
 /.xtask/
+# Example build output and the locks example runs write next to their recipes
+/examples/junit-ci/target/
+/examples/*/propel.lock
