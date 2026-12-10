@@ -25,6 +25,8 @@
 # tests/it/run.sh against one snapshot of Paper + LuckPerms + PropelProbe built with `egress =
 # "nat"` through a mock network on the host (DNS + TLS, tests/it/mocknet.py). A push runs the
 # smoke counts; a dispatch with `full` runs IT-2 50× and IT-4 10× + 10× with 60 s watches.
+# run.sh holds the CI regression gates: IT-2 load→SLP median ≤ 130 ms, p95 ≤ 180 ms, API→ready
+# median ≤ 150 ms; IT-8 (forced uffd) median ≤ 300 ms.
 #
 # The `daemon` job is spec §7.2 IT-5 (4 parallel instances, a 5th refused) and IT-6 (the
 # daemon SIGKILLed mid-build in each phase and with 4 instances, SIGTERM, a dead Firecracker, a
