@@ -1,20 +1,19 @@
-//! Running instances (spec §3.2, §6.4): what a restored VM records about itself, how a spawn
-//! hands its work to the process that holds the VM, and the capacity each instance reserves.
+//! Running instances (spec §3.2, §6.4): what a restored VM records about itself and the capacity
+//! each instance reserves.
 //!
-//! Until the daemon exists (M4), every instance is held by its own detached **holder** process
-//! (`propel debug hold`, started by `propel spawn` in a new session): it restores the VM, serves
-//! its UFFD faults and slot forwarder, and releases everything when `propel kill` signals it or
-//! the VM exits. Firecracker is forked on the holder's `fc-spawner` thread, so killing the holder
-//! — even with SIGKILL — leaves no VM behind (PDEATHSIG).
+//! The daemon (`propel serve`) holds every instance on a thread of its own: it restores the VM,
+//! serves its UFFD faults and slot forwarder, and releases everything when the instance is killed
+//! or its VM exits. Firecracker is forked on that thread's own `fc-spawner` thread, so a daemon
+//! killed even with SIGKILL leaves no VM behind (PDEATHSIG); the next one's reconcile removes the
+//! rest.
 //!
 //! An instance directory `/run/propel/instances/ins_<ULID>/` holds:
 //!
 //! ```text
-//! spawn.json     what the holder restores (written by `propel spawn` before it starts)
 //! state.json     the instance record ([`Record`]), rewritten atomically on every change
-//! holder.lock    flock held by the holder for its whole life: held = the instance is live
+//! holder.lock    flock held by the daemon for the instance's whole life: held = live
 //! reserved.json  the capacity it holds (hugepages or RAM) and its Firecracker pid
-//! api.sock v.sock uffd.sock fc.log serial.log holder.log
+//! api.sock v.sock uffd.sock fc.log serial.log
 //! ```
 //!
 //! **Capacity (spec §3.3, T5: worst case, no overcommit).** Firecracker maps a hugetlbfs hot file
@@ -33,11 +32,9 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const ID_PREFIX: &str = "ins_";
-pub const SPAWN_SPEC: &str = "spawn.json";
 pub const RECORD: &str = "state.json";
 pub const HOLDER_LOCK: &str = "holder.lock";
 pub const RESERVED: &str = "reserved.json";
-pub const HOLDER_LOG: &str = "holder.log";
 /// RAM kept free beyond every 4 KiB guest's promise.
 pub const RAM_HEADROOM_MIB: u64 = 512;
 
@@ -51,7 +48,7 @@ pub fn is_instance_id(s: &str) -> bool {
 }
 
 /// `CLOCK_MONOTONIC` in ns: one clock for every process on this boot, never stepped, so
-/// intervals measured across processes (`propel spawn` → its holder) survive a wall-clock step.
+/// intervals measured from a request's receipt survive a wall-clock step.
 pub fn mono_ns() -> i64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -85,7 +82,7 @@ pub fn load_body(vmstate: &Path, backing: MemoryBacking, hot: &Path) -> serde_js
     })
 }
 
-/// What `propel spawn` asks a holder to restore (`spawn.json`).
+/// What the daemon restores for one instance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnSpec {
@@ -109,9 +106,9 @@ pub struct SpawnSpec {
     /// Report once ready (`true`) or right after the clock step.
     pub wait_ready: bool,
     pub timeout_ms: u64,
-    /// When `propel spawn` started ([`mono_ns`]): `api_to_ready` counts from here.
+    /// When the daemon received the request ([`mono_ns`]): `api_to_ready` counts from here.
     pub started_mono_ns: i64,
-    /// `propel spawn` rehydrated the hot tier first (ms).
+    /// The spawn rehydrated the hot tier first (ms).
     pub warm_ms: Option<f64>,
     /// The Paper log offset at the snapshot point.
     pub log_offset: Option<u64>,
@@ -120,8 +117,7 @@ pub struct SpawnSpec {
     pub cgroup: bool,
 }
 
-/// The instance record (`state.json`): the API object plus what the holder needs to be found,
-/// signalled and reset.
+/// The instance record (`state.json`): the API object plus what a reset needs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Record {
     #[serde(flatten)]
@@ -133,7 +129,7 @@ pub struct Record {
 }
 
 impl Record {
-    /// A `crashed` or `failed` record outlives its holder, kept for `ls --all` until `kill`.
+    /// A `crashed` or `failed` instance is kept for `ls --all` until `kill`.
     pub fn is_kept(&self) -> bool {
         matches!(
             self.instance.state,
@@ -185,6 +181,84 @@ impl Listed {
         i.state = self.state();
         Some(i)
     }
+}
+
+/// Where an instance's record goes on every change: `state.json` (for reconcile and debugging)
+/// and the daemon's in-memory copy, which is authoritative.
+#[derive(Debug, Clone)]
+pub struct Recorder {
+    dir: PathBuf,
+    shared: std::sync::Arc<std::sync::Mutex<Record>>,
+}
+
+impl Recorder {
+    pub fn new(dir: &Path, record: Record) -> Recorder {
+        let r = Recorder {
+            dir: dir.to_path_buf(),
+            shared: std::sync::Arc::new(std::sync::Mutex::new(record.clone())),
+        };
+        r.put(&record);
+        r
+    }
+
+    pub fn put(&self, r: &Record) {
+        let _ = crate::fsx::write_json(&self.dir.join(RECORD), r, 0o644);
+        *self.shared.lock().unwrap_or_else(|p| p.into_inner()) = r.clone();
+    }
+
+    pub fn get(&self) -> Record {
+        self.shared.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+/// The first record of an instance restoring `spec`: `starting`, nothing held yet.
+pub fn initial_record(spec: &SpawnSpec) -> Record {
+    Record {
+        instance: Instance {
+            id: spec.id.clone(),
+            name: spec.name.clone(),
+            snapshot: spec.snapshot.clone(),
+            state: InstanceState::Starting,
+            slot: spec.slot.map(u32::from),
+            memory_backing: spec.memory_backing,
+            ports: Vec::new(),
+            clock: None,
+            timings_ms: propel_proto::api::Timings {
+                warm: spec.warm_ms,
+                ..Default::default()
+            },
+            pid: None,
+            created_at: jiff::Timestamp::now().to_string(),
+            error: None,
+            log_offset: spec.log_offset,
+            uffd: None,
+        },
+        holder_pid: std::process::id(),
+        snapshot_name: spec.snapshot_name.clone(),
+        clock_offset_ms: spec.clock_offset_ms,
+        inject_entropy: spec.inject_entropy,
+    }
+}
+
+/// The `name` of instance `i` of a spawn of `count`: the name itself for one, `<name>-<i+1>`
+/// for several.
+pub fn instance_name(name: Option<&str>, i: u32, count: u32) -> Option<String> {
+    name.map(|n| {
+        if count == 1 {
+            n.to_owned()
+        } else {
+            format!("{n}-{}", i + 1)
+        }
+    })
+}
+
+/// Instance `id`'s directory under the run dir `run`.
+pub fn dir_of(run: &Path, id: &str) -> PathBuf {
+    crate::store::instances_dir(run).join(id)
 }
 
 /// Reads `dir/state.json`.
@@ -364,27 +438,10 @@ pub fn mem_available(meminfo: &str) -> Option<u64> {
     crate::probe::meminfo_value(meminfo, "MemAvailable").map(|kb| kb << 10)
 }
 
-/// The holder's report to `propel spawn`, one JSON line on its stdout.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HolderReport {
-    Ok(Box<Instance>),
-    Error(propel_proto::ErrorObject),
-}
-
-impl HolderReport {
-    pub fn into_result(self) -> Result<Instance> {
-        match self {
-            HolderReport::Ok(i) => Ok(*i),
-            HolderReport::Error(o) => Err(PropelError::Reported(o)),
-        }
-    }
-}
-
 #[cfg(target_os = "linux")]
 pub mod linux;
 
-/// Instance directories as a holder leaves them, for tests across modules.
+/// Instance directories as the daemon leaves them, for tests across modules.
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;

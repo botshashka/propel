@@ -109,6 +109,17 @@ pub(crate) fn online() -> Arc<Fake> {
 }
 
 fn resolve(e: &Env, t: Arc<Fake>, recipe: &Recipe, lock: Option<&Lock>, locked: bool) -> Result<Outcome> {
+    resolve_uploaded(e, t, recipe, lock, locked, None)
+}
+
+fn resolve_uploaded(
+    e: &Env,
+    t: Arc<Fake>,
+    recipe: &Recipe,
+    lock: Option<&Lock>,
+    locked: bool,
+    inputs: Option<&UploadedInputs>,
+) -> Result<Outcome> {
     let h = http(t);
     let r = Resolver {
         http: &h,
@@ -126,6 +137,7 @@ fn resolve(e: &Env, t: Arc<Fake>, recipe: &Recipe, lock: Option<&Lock>, locked: 
             origin: Some("proj/propel.toml"),
             lock,
             locked,
+            inputs,
         },
         &mut |m| log.push(m),
     )
@@ -623,4 +635,208 @@ fn a_jar_name_that_is_not_utf8_is_refused() {
     ]);
     let err = resolve(&e, t, &r, None, false).unwrap_err();
     assert!(err.to_string().contains("has no UTF-8 file name"), "{err}");
+}
+
+#[test]
+fn uploaded_inputs_stand_in_for_the_recipe_directory() {
+    use propel_proto::api::UploadedFile;
+    // The reference: resolved from the local tree.
+    let local = env();
+    let recipe = full_recipe();
+    let want = resolve(&local, online(), &recipe, None, false).unwrap().lock;
+    // The daemon's side: another store, a directory it can't read, the inputs as blobs.
+    let remote = env();
+    let gone = remote.dir.with_file_name("absent");
+    let remote = Env { dir: gone, ..remote };
+    let up = |bytes: &[u8]| {
+        let (sha, _) = remote
+            .store
+            .ingest(bytes, &crate::store::Check::default())
+            .unwrap();
+        sha.to_string()
+    };
+    let world_tar = {
+        let mut v = Vec::new();
+        world::pack(&local.dir.join("world"), &mut v).unwrap();
+        v
+    };
+    let file = |name: &str, bytes: &[u8]| UploadedFile {
+        name: name.into(),
+        sha256: up(bytes),
+    };
+    let inputs = UploadedInputs {
+        plugins: [(0, vec![file("a.jar", b"a"), file("b.jar", b"b")])].into(),
+        files: [(0, up(b"watch-files: true\n"))].into(),
+        world: Some(up(&world_tar)),
+    };
+    let got = resolve_uploaded(&remote, online(), &recipe, None, false, Some(&inputs)).unwrap();
+    assert_eq!(
+        got.lock, want,
+        "the same lock (and recipe hash) as a local resolution"
+    );
+
+    // Every way an upload can be incomplete or malformed is an invalid argument naming it.
+    let bad = |inputs: UploadedInputs, needle: &str| {
+        let e = resolve_uploaded(&remote, online(), &recipe, None, false, Some(&inputs)).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::InvalidArgument, "{e}");
+        assert!(e.to_string().contains(needle), "{needle}: {e}");
+    };
+    let with = |f: &dyn Fn(&mut UploadedInputs)| {
+        let mut i = inputs.clone();
+        f(&mut i);
+        i
+    };
+    bad(with(&|i| i.plugins.clear()), "inputs.plugins[0]: missing");
+    for name in ["../x.jar", "a.txt", ".hidden.jar", "", "a\\b.jar"] {
+        bad(
+            with(&|i| i.plugins.get_mut(&0).unwrap()[0].name = name.into()),
+            "plain `.jar` file name",
+        );
+    }
+    bad(
+        with(&|i| i.plugins.get_mut(&0).unwrap()[0].sha256 = "zz".into()),
+        "is not a sha256",
+    );
+    bad(
+        with(&|i| i.plugins.get_mut(&0).unwrap()[0].sha256 = Sha256Hex::of(b"never").to_string()),
+        "was not uploaded",
+    );
+    bad(with(&|i| i.files.clear()), "inputs.files[0]: missing");
+    bad(with(&|i| i.world = None), "inputs.world: missing");
+}
+
+#[test]
+fn a_clients_local_inputs_resolve_to_the_same_lock_on_the_daemon() {
+    let local = env();
+    let recipe = full_recipe();
+    let want = resolve(&local, online(), &recipe, None, false).unwrap().lock;
+    let scratch = local.dir.join("scratch");
+    let l = uploads::local_inputs(&recipe, &local.dir, Some("proj/propel.toml"), &scratch).unwrap();
+    assert!(!l.is_empty());
+    // Two jars, the file, the world; `notes.txt` is not a jar.
+    assert_eq!(l.uploads.len(), 4, "{:?}", l.uploads);
+    assert_eq!(
+        l.inputs.plugins[&0]
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        ["a.jar", "b.jar"]
+    );
+    assert!(l.uploads.iter().any(|u| u.what == "world" && u.bytes > 0));
+    assert!(
+        l.uploads
+            .iter()
+            .any(|u| u.what == "plugins[0] a.jar" && u.bytes == 1)
+    );
+    // The daemon: another store, the client's tree out of reach, the blobs uploaded.
+    let remote = env();
+    let remote = Env {
+        dir: remote.dir.with_file_name("absent"),
+        ..remote
+    };
+    for u in &l.uploads {
+        let f = std::fs::File::open(&u.path).unwrap();
+        let (sha, n) = remote.store.ingest(f, &crate::store::Check::default()).unwrap();
+        assert_eq!((sha, n), (u.sha256, u.bytes));
+    }
+    let got = resolve_uploaded(&remote, online(), &recipe, None, false, Some(&l.inputs)).unwrap();
+    assert_eq!(got.lock, want);
+    // The packed world is scratch: gone with the inputs.
+    let world = l.uploads.iter().find(|u| u.what == "world").unwrap().path.clone();
+    assert!(world.exists());
+    drop(l);
+    assert!(!world.exists());
+
+    // Identical content is uploaded once.
+    std::fs::write(local.dir.join("test/config.yml"), b"a").unwrap();
+    let r = Recipe::from_toml(
+        "plugins = [\"./plugins\"]\n[server]\npaper = \"26.3\"\neula = true\n[[files]]\nsrc = \"test/config.yml\"\ndest = \"x.yml\"\n",
+        None,
+    )
+    .unwrap();
+    let l = uploads::local_inputs(&r, &local.dir, None, &scratch).unwrap();
+    assert_eq!(l.uploads.len(), 2);
+    assert_eq!(l.inputs.files[&0], l.inputs.plugins[&0][0].sha256);
+    // None at all.
+    let l = uploads::local_inputs(
+        &Recipe::from_toml(crate::recipe::tests::minimal(), None).unwrap(),
+        &local.dir,
+        None,
+        &scratch,
+    )
+    .unwrap();
+    assert!(l.is_empty() && l.uploads.is_empty());
+}
+
+#[test]
+fn a_clients_missing_local_inputs_are_recipe_errors() {
+    let local = env();
+    let scratch = local.dir.join("scratch");
+    let bad = |toml: &str, needle: &str| {
+        let r = Recipe::from_toml(toml, None).unwrap();
+        let e = uploads::local_inputs(&r, &local.dir, Some("p.toml"), &scratch).unwrap_err();
+        assert!(e.to_string().contains(needle), "{needle}: {e}");
+    };
+    let base = "[server]\npaper = \"26.3\"\neula = true\n";
+    bad(&format!("plugins = [\"./nope\"]\n{base}"), "nope");
+    bad(
+        &format!("{base}[[files]]\nsrc = \"test\"\ndest = \"x.yml\"\n"),
+        "is not a file",
+    );
+    bad(
+        &format!("{base}[[files]]\nsrc = \"../x\"\ndest = \"x.yml\"\n"),
+        "files[0].src",
+    );
+    bad(&format!("{base}[world]\npath = \"nope\"\n"), "p.toml");
+    // A file that can't be read.
+    let e = uploads::local_inputs(
+        &Recipe::from_toml(
+            &format!("{base}[[files]]\nsrc = \"test/config.yml\"\ndest = \"x.yml\"\n"),
+            None,
+        )
+        .unwrap(),
+        &local.dir,
+        None,
+        &local.dir.join("test/config.yml/not-a-dir"),
+    );
+    assert!(e.is_ok(), "no world: the scratch dir is never touched");
+}
+
+#[test]
+fn a_clients_unpackable_world_names_its_recipe() {
+    let local = env();
+    let scratch = local.dir.join("scratch");
+    std::fs::write(local.dir.join("world.txt"), b"not a world").unwrap();
+    let r = Recipe::from_toml(
+        "[server]\npaper = \"26.3\"\neula = true\n[world]\npath = \"world.txt\"\n",
+        None,
+    )
+    .unwrap();
+    match uploads::local_inputs(&r, &local.dir, Some("p.toml"), &scratch).unwrap_err() {
+        PropelError::RecipeInvalid { path, problems } => {
+            assert_eq!(path.as_deref(), Some("p.toml"));
+            assert!(problems[0].contains("not a directory"), "{problems:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // The half-written tar goes with the error.
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+}
+
+/// Linux allows any bytes in a file name (APFS refuses invalid UTF-8 outright).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_clients_jar_without_a_utf8_name_is_a_recipe_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let local = env();
+    let plugins = local.dir.join("odd");
+    std::fs::create_dir_all(&plugins).unwrap();
+    std::fs::write(plugins.join(std::ffi::OsStr::from_bytes(b"\xff.jar")), b"jar").unwrap();
+    let r = Recipe::from_toml(
+        "plugins = [\"./odd\"]\n[server]\npaper = \"26.3\"\neula = true\n",
+        None,
+    )
+    .unwrap();
+    let e = uploads::local_inputs(&r, &local.dir, Some("p.toml"), &local.dir.join("scratch")).unwrap_err();
+    assert!(e.to_string().contains("has no UTF-8 file name"), "{e}");
 }

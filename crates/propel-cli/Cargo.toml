@@ -23,10 +23,12 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+propel-core = { workspace = true, features = ["testkit"] }
 propel-guest-init = { workspace = true, features = ["testkit"] }
 assert_cmd.workspace = true
 predicates.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

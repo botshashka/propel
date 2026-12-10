@@ -164,8 +164,8 @@ impl Cmd {
             | Cmd::Kill(_)
             | Cmd::Ls(_)
             | Cmd::Exec(_)
-            | Cmd::Logs(_) => None,
-            Cmd::Serve(_) => Some("M4"),
+            | Cmd::Logs(_)
+            | Cmd::Serve(_) => None,
             Cmd::Vm(_) => Some("M5"),
         }
     }
@@ -279,9 +279,6 @@ pub struct SpawnArgs {
     /// Kill a running instance with the same name first.
     #[arg(long)]
     pub replace: bool,
-    /// Guest memory backing, decided per spawn until the daemon (M4) fixes it at start.
-    #[arg(long, value_enum, default_value_t = MemoryBackingArg::Auto)]
-    pub memory_backing: MemoryBackingArg,
     /// Don't inject host entropy with the clock step (clones then share the snapshot's CRNG
     /// state until the guest reseeds; for tests).
     #[arg(long)]
@@ -362,17 +359,6 @@ pub enum DebugCmd {
     Logs(DebugLogsArgs),
     /// Send one raw control request (`{"op":"health"}`) and print the reply.
     Control(DebugControlArgs),
-    /// Restore and hold one instance (`propel spawn` starts this, detached).
-    Hold(DebugHoldArgs),
-}
-
-#[derive(Debug, Args)]
-pub struct DebugHoldArgs {
-    /// The instance directory holding `spawn.json`.
-    pub dir: PathBuf,
-    /// The inherited, already-locked `holder.lock`.
-    #[arg(long, value_name = "FD")]
-    pub lock_fd: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

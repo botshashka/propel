@@ -1,0 +1,369 @@
+//! The daemon's listeners and lifetime (spec §5.2, §3.2): the Unix socket (`root:propel 0660`,
+//! each connection's peer credentials logged), the localhost TCP port behind a bearer token,
+//! systemd socket activation (`LISTEN_FDS`), and the run loop that ends on SIGTERM/SIGINT or
+//! idle exit and then shuts the backend down.
+
+use super::Backend;
+use super::http::{Activity, ApiError, router};
+use crate::{PropelError, Result};
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use std::net::SocketAddr;
+use std::os::fd::{FromRawFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The first fd systemd passes (`SD_LISTEN_FDS_START`).
+pub const LISTEN_FDS_START: RawFd = 3;
+/// The API token's file name (in `$PROPEL_HOME`).
+pub const TOKEN_FILE: &str = "api-token";
+/// How often idle exit checks.
+const IDLE_CHECK: Duration = Duration::from_secs(1);
+
+/// Where and how the daemon listens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenConfig {
+    /// The Unix socket (unless systemd passed one).
+    pub unix: PathBuf,
+    /// The token-authenticated TCP listener (`None`: `--http off`).
+    pub http: Option<SocketAddr>,
+    /// The API token file (created on first start).
+    pub token_path: PathBuf,
+    /// The `propel` group: owns the socket and can read the token.
+    pub group: Option<u32>,
+    /// `--idle-exit`: exit after this long without requests or anything running.
+    pub idle_exit: Option<Duration>,
+    /// Take listeners systemd passes (`LISTEN_FDS`); a `--session` daemon binds its own.
+    pub activation: bool,
+}
+
+/// The gid of `group` in an `/etc/group` text.
+pub fn group_gid(etc_group: &str, group: &str) -> Option<u32> {
+    etc_group.lines().find_map(|l| {
+        let mut f = l.split(':');
+        (f.next() == Some(group)).then(|| f.nth(1)?.parse().ok())?
+    })
+}
+
+/// The `propel` group's gid on this host.
+pub fn propel_gid() -> Option<u32> {
+    group_gid(&std::fs::read_to_string("/etc/group").ok()?, crate::setup::GROUP)
+}
+
+fn chown(path: &Path, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
+    std::os::unix::fs::chown(path, uid, gid).map_err(|e| PropelError::io("chown", path, e))
+}
+
+/// The API token at `path`: read, or generated (32 random bytes, hex) and written `0640`
+/// `root:<gid>` on first use.
+pub fn load_or_create_token(path: &Path, gid: Option<u32>) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) if !t.trim().is_empty() => return Ok(t.trim().to_owned()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(PropelError::io("read", path, e)),
+    }
+    let token = hex::encode(crate::store::random_bytes::<32>());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
+    }
+    crate::fsx::write_atomic(path, format!("{token}\n").as_bytes(), 0o640)?;
+    if gid.is_some() && crate::is_root() {
+        chown(path, Some(0), gid)?;
+    }
+    Ok(token)
+}
+
+/// The fds systemd passed this process (`LISTEN_PID` must be ours).
+pub fn inherited_fds(listen_pid: Option<&str>, listen_fds: Option<&str>, pid: u32) -> Vec<RawFd> {
+    if listen_pid.and_then(|p| p.trim().parse::<u32>().ok()) != Some(pid) {
+        return Vec::new();
+    }
+    let n: RawFd = listen_fds.and_then(|n| n.trim().parse().ok()).unwrap_or(0);
+    (LISTEN_FDS_START..LISTEN_FDS_START + n.clamp(0, 64)).collect()
+}
+
+/// The address family of `fd` if it is a listening stream socket (`None` for anything else: a
+/// datagram socket, a connected one, not a socket at all).
+fn family(fd: RawFd) -> Option<libc::sa_family_t> {
+    let int_opt = |opt: libc::c_int| {
+        let mut v: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: getsockopt into an int of the size we pass.
+        let ok =
+            unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, opt, (&raw mut v).cast(), &raw mut len) == 0 };
+        ok.then_some(v)
+    };
+    // macOS has no SO_ACCEPTCONN for getsockopt (ENOPROTOOPT): there, stream is the check.
+    if int_opt(libc::SO_TYPE)? != libc::SOCK_STREAM || int_opt(libc::SO_ACCEPTCONN) == Some(0) {
+        return None;
+    }
+    // SAFETY: getsockname into a zeroed sockaddr_storage of the size we pass.
+    unsafe {
+        let mut ss: libc::sockaddr_storage = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        (libc::getsockname(fd, (&raw mut ss).cast(), &raw mut len) == 0).then_some(ss.ss_family)
+    }
+}
+
+/// Listeners systemd passed: the Unix one and the TCP one, if any. Each is made close-on-exec
+/// (systemd passes them inheritable; no Firecracker may hold the API socket).
+fn systemd_listeners() -> (
+    Option<std::os::unix::net::UnixListener>,
+    Option<std::net::TcpListener>,
+) {
+    adopt(inherited_fds(
+        std::env::var("LISTEN_PID").ok().as_deref(),
+        std::env::var("LISTEN_FDS").ok().as_deref(),
+        std::process::id(),
+    ))
+}
+
+/// Takes ownership of the listening sockets `fds`: the first Unix one and the first TCP one,
+/// close-on-exec. Any other fd is left alone.
+fn adopt(
+    fds: Vec<RawFd>,
+) -> (
+    Option<std::os::unix::net::UnixListener>,
+    Option<std::net::TcpListener>,
+) {
+    let (mut unix, mut tcp) = (None, None);
+    for fd in fds {
+        // SAFETY: fcntl on an fd systemd handed us.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        match family(fd).map(i32::from) {
+            // SAFETY: systemd passed us this listening socket; we own it from here on.
+            Some(libc::AF_UNIX) if unix.is_none() => {
+                unix = Some(unsafe { std::os::unix::net::UnixListener::from_raw_fd(fd) });
+            }
+            // SAFETY: as above.
+            Some(libc::AF_INET | libc::AF_INET6) if tcp.is_none() => {
+                tcp = Some(unsafe { std::net::TcpListener::from_raw_fd(fd) });
+            }
+            _ => {}
+        }
+    }
+    (unix, tcp)
+}
+
+/// Binds the Unix socket at `path`: a stale file is replaced, a live daemon's is `in_use`. Mode
+/// `0660`, owned `root:<gid>` (as root).
+pub fn bind_unix(path: &Path, gid: Option<u32>) -> Result<std::os::unix::net::UnixListener> {
+    if std::os::unix::net::UnixStream::connect(path).is_ok() {
+        return Err(PropelError::InUse {
+            kind: "socket".into(),
+            id: path.display().to_string(),
+            dependents: vec!["another propel daemon".into()],
+        });
+    }
+    let _ = std::fs::remove_file(path);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
+    }
+    let l = std::os::unix::net::UnixListener::bind(path).map_err(|e| PropelError::io("bind", path, e))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
+        .map_err(|e| PropelError::io("chmod", path, e))?;
+    if gid.is_some() && crate::is_root() {
+        chown(path, Some(0), gid)?;
+    }
+    Ok(l)
+}
+
+/// A Unix listener that logs each connection's peer credentials.
+struct PeerLogged(tokio::net::UnixListener);
+
+impl axum::serve::Listener for PeerLogged {
+    type Io = tokio::net::UnixStream;
+    type Addr = tokio::net::unix::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok((s, a)) => {
+                    if let Ok(c) = s.peer_cred() {
+                        eprintln!(
+                            "propel serve: connection from pid {} uid {} gid {}",
+                            c.pid().map_or_else(|| "?".to_owned(), |p| p.to_string()),
+                            c.uid(),
+                            c.gid()
+                        );
+                    }
+                    return (s, a);
+                }
+                // EMFILE and friends: back off instead of spinning.
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
+/// Constant-time equality (the token check must not leak a prefix).
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The TCP listener's guard: `Authorization: Bearer <token>`, else 401 `unauthorized`.
+pub async fn require_token(State(token): State<Arc<str>>, req: Request, next: Next) -> Response {
+    let given = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim);
+    if given.is_some_and(|t| ct_eq(t.as_bytes(), token.as_bytes())) {
+        return next.run(req).await;
+    }
+    let message = if given.is_none() {
+        "missing `Authorization: Bearer <token>`; the token is in /var/lib/propel/api-token (group propel)"
+    } else {
+        "wrong API token; use the one in /var/lib/propel/api-token (group propel)"
+    };
+    let mut r = ApiError(PropelError::Unauthorized {
+        message: message.into(),
+    })
+    .into_response();
+    r.headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    r.headers_mut().insert(
+        propel_proto::api::API_HEADER,
+        HeaderValue::from(propel_proto::API_VERSION),
+    );
+    r
+}
+
+/// The router a TCP listener serves: every route behind the token.
+pub fn tcp_router(backend: Arc<dyn Backend>, activity: Arc<Activity>, token: &str) -> axum::Router {
+    let token: Arc<str> = Arc::from(token);
+    router(backend, activity).layer(axum::middleware::from_fn_with_state(token, require_token))
+}
+
+/// Waits for SIGTERM or SIGINT.
+async fn stop_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt()))
+    else {
+        // Without signal handlers the daemon can only be killed; wait forever.
+        std::future::pending::<()>().await;
+        return;
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
+}
+
+/// Runs the daemon until SIGTERM/SIGINT (or idle exit), then shuts `backend` down and returns.
+/// In order (spec §3.2): stop accepting, [`Backend::shutdown`], remove the socket it bound.
+pub fn run(backend: Arc<dyn Backend>, cfg: &ListenConfig) -> Result<()> {
+    run_until(backend, cfg, stop_signal(), |_| {})
+}
+
+/// [`run`] until `stop` resolves; `ready` gets the TCP listener's address (if any) once every
+/// listener is up.
+pub fn run_until(
+    backend: Arc<dyn Backend>,
+    cfg: &ListenConfig,
+    stop: impl Future<Output = ()>,
+    ready: impl FnOnce(Option<SocketAddr>),
+) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("propel-api")
+        .build()
+        .map_err(|e| PropelError::Internal(format!("tokio runtime: {e}")))?;
+    let activity = Arc::new(Activity::default());
+    let result = rt.block_on(async {
+        let (sd_unix, sd_tcp) = if cfg.activation {
+            systemd_listeners()
+        } else {
+            (None, None)
+        };
+        let activated = sd_unix.is_some();
+        let unix = match sd_unix {
+            Some(l) => l,
+            None => bind_unix(&cfg.unix, cfg.group)?,
+        };
+        unix.set_nonblocking(true)
+            .map_err(|e| PropelError::io("listen", &cfg.unix, e))?;
+        let unix =
+            tokio::net::UnixListener::from_std(unix).map_err(|e| PropelError::io("listen", &cfg.unix, e))?;
+        let tcp = match (sd_tcp, cfg.http) {
+            (Some(l), _) => Some(l),
+            (None, Some(addr)) => Some(std::net::TcpListener::bind(addr).map_err(|e| {
+                PropelError::Internal(format!(
+                    "bind --http {addr}: {e} (another daemon? `--http off` disables it)"
+                ))
+            })?),
+            (None, None) => None,
+        };
+        let mut tasks = Vec::new();
+        let mut tcp_addr = None;
+        tasks.push(tokio::spawn(
+            axum::serve(PeerLogged(unix), router(backend.clone(), activity.clone())).into_future(),
+        ));
+        if let Some(l) = tcp {
+            let addr = l.local_addr().ok();
+            let token = load_or_create_token(&cfg.token_path, cfg.group)?;
+            l.set_nonblocking(true)
+                .map_err(|e| PropelError::Internal(format!("listen {addr:?}: {e}")))?;
+            let l = tokio::net::TcpListener::from_std(l)
+                .map_err(|e| PropelError::Internal(format!("listen {addr:?}: {e}")))?;
+            tasks.push(tokio::spawn(
+                axum::serve(l, tcp_router(backend.clone(), activity.clone(), &token)).into_future(),
+            ));
+            if let Some(a) = addr {
+                eprintln!(
+                    "propel serve: http://{a} (bearer token in {})",
+                    cfg.token_path.display()
+                );
+            }
+            tcp_addr = addr;
+        }
+        eprintln!(
+            "propel serve: listening on {}{}",
+            cfg.unix.display(),
+            if activated { " (socket-activated)" } else { "" }
+        );
+        ready(tcp_addr);
+        let idle = async {
+            match cfg.idle_exit {
+                None => std::future::pending::<()>().await,
+                Some(d) => loop {
+                    tokio::time::sleep(IDLE_CHECK).await;
+                    if activity.idle_for(d) && !backend.busy() {
+                        eprintln!("propel serve: idle for {} s; exiting", d.as_secs());
+                        break;
+                    }
+                },
+            }
+        };
+        tokio::select! {
+            () = stop => eprintln!("propel serve: stopping"),
+            () = idle => {}
+        }
+        // Stop accepting: the serve tasks own the listeners.
+        for t in &tasks {
+            t.abort();
+        }
+        let b = backend.clone();
+        let _ = tokio::task::spawn_blocking(move || b.shutdown()).await;
+        if !activated {
+            let _ = std::fs::remove_file(&cfg.unix);
+        }
+        Ok(())
+    });
+    // Streams still open (a log follow) are cut, not waited for.
+    rt.shutdown_timeout(Duration::from_millis(200));
+    result
+}
+
+#[cfg(test)]
+mod tests;

@@ -11,15 +11,24 @@
 # - `STEP +24h` returns READY rc=0 and the guest wall clock moves +24h;
 # - SIGKILL of the `propel debug boot` process leaves 0 firecracker processes within 1 s.
 #
-# The `snapshot` job is spec §7.2 IT-1 and IT-11 (M3a scope): `propel build` of the same server
-# from a 3-line recipe — bake, snapshot, hot tier, disk tier, the second build `cached`, the
-# snapshot critical path on a cached bake ≤ 45 s; then the disk tier rehydrates an evicted hot
+# Every job but `boot` talks to the daemon as `propel setup --ci` installs it: systemd's
+# `propel.socket` starts `propel.service` on the first request.
+#
+# The `snapshot` job is spec §7.2 IT-1 and IT-11 (M3a scope) plus the API's own checks:
+# socket activation, the socket's and token's modes, `curl --unix-socket` health and an instance
+# round trip, bearer auth on 127.0.0.1:7171. Then `propel build` of the same server from a 3-line
+# recipe — bake, snapshot, hot tier, the disk tier in the background, the second build `cached`,
+# the snapshot critical path on a cached bake ≤ 45 s; the disk tier rehydrates an evicted hot
 # tier byte for byte and a corrupted chunk is `restore_failed` naming it; prune GCs the store.
 #
-# The `restore` job (two runners) is spec §7.2 IT-2/3/4/7/8/9/10/11/12 (M3b scope), driven by
+# The `restore` job (two runners) is spec §7.2 IT-2/3/4/7/8/9/10/11/12, driven by
 # tests/it/run.sh against one snapshot of Paper + LuckPerms + PropelProbe built with `egress =
 # "nat"` through a mock network on the host (DNS + TLS, tests/it/mocknet.py). A push runs the
 # smoke counts; a dispatch with `full` runs IT-2 50× and IT-4 10× + 10× with 60 s watches.
+#
+# The `daemon` job is spec §7.2 IT-5 (4 parallel instances, a 5th refused) and IT-6 (the
+# daemon SIGKILLed mid-build in each phase and with 4 instances, SIGTERM, a dead Firecracker, a
+# spawn racing `snapshots rm`) on the same snapshot.
 name: kvm-it
 
 on:
@@ -78,7 +87,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
-          known=" it2 it3 it4 it7 it8 it9 it10 it11 it12 "
+          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 "
           if [[ ! $ONLY =~ ^[a-z0-9\ ]*$ ]]; then
             echo "::error::only: \"$ONLY\" must be IT names separated by spaces (e.g. \"it2 it8\")"
             exit 1
@@ -270,7 +279,7 @@ jobs:
           grep -F 'ciprobe was successfully created' lp.out
           if grep -q $'\x1b' lp.out; then echo "ANSI left in the output"; exit 1; fi
           # The raw log really is coloured inside the group name (TERM=linux).
-          ./sp debug logs | grep -a 'ciprobe' | grep -q $'\x1b' \
+          grep -q $'\x1b' <<< "$(./sp debug logs | grep -a 'ciprobe')" \
             || echo "note: LuckPerms printed this line without colour"
           ./sp --json debug exec \
             --expect 'ciprobe2 was successfully created' 'lp creategroup ciprobe2' | jq -e '.matched == true'
@@ -317,7 +326,7 @@ jobs:
         if: failure()
         run: |
           set +e
-          pgrep -a firecracker; pgrep -ax propel; ps -ef | grep -E '[s]udo|[p]ropel'
+          pgrep -a firecracker; pgrep -ax propel; pgrep -af 'sudo|propel'
           cat boot.err
           ip route; ip addr show pvh0
           sudo ip netns list
@@ -376,8 +385,8 @@ jobs:
           chmod +x propel
           ./propel version
           echo "nproc=$(nproc)"; grep -E '^MemTotal' /proc/meminfo
-          sudo apt-get -qq update && sudo apt-get -qq install -y e2fsprogs iproute2 iptables conntrack jq >/dev/null
-          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          sudo apt-get -qq update && sudo apt-get -qq install -y e2fsprogs iproute2 iptables conntrack jq curl >/dev/null
+          sudo ./propel setup --ci --json | tee setup.json | jq -c '{fresh, assets_hash, provider, system}'
           mkdir -p work/lp
           # The 3-line recipe (spec §5.3 shorthand) plus the LuckPerms warmup.
           cat > work/lp/propel.toml <<'TOML'
@@ -391,6 +400,45 @@ jobs:
           TOML
           cat work/lp/propel.toml
 
+      - name: the daemon is socket-activated
+        run: |
+          set -euo pipefail
+          jq -e '.system.socket_started == true' setup.json
+          systemctl is-enabled propel.socket
+          systemctl is-active propel.socket
+          test "$(sudo stat -c '%U:%G %a' /run/propel/propel.sock)" = "root:propel 660"
+          # Nothing runs until the first request.
+          if systemctl is-active -q propel.service; then echo "propel.service runs before any request"; exit 1; fi
+          # shellcheck disable=SC2024 # the output files belong to the runner user, not root
+          sudo curl -fsS --unix-socket /run/propel/propel.sock -D health.headers http://propel/v1/health > health.json
+          jq -c '{status, version, api, pid, max_instances, slots, hugepages, reconcile}' health.json
+          jq -e '.status == "ok" and .api == 1 and .pid > 0 and .slots.used == 0' health.json
+          grep -i '^propel-api: 1' health.headers
+          systemctl is-active propel.service
+          test "$(systemctl show -p MainPID --value propel.service)" = "$(jq .pid health.json)"
+          # A second run of setup changes nothing and leaves the daemon alone.
+          sudo ./propel setup --ci --json | jq -e '.system.socket_started == false'
+          test "$(systemctl show -p MainPID --value propel.service)" = "$(jq .pid health.json)"
+
+      - name: bearer auth on 127.0.0.1:7171
+        run: |
+          set -euo pipefail
+          test "$(sudo stat -c '%U:%G %a' /var/lib/propel/api-token)" = "root:propel 640"
+          code() { curl -s -o /dev/null -w '%{http_code}' "$@" http://127.0.0.1:7171/v1/health; }
+          test "$(code)" = 401
+          test "$(code -H 'Authorization: Bearer wrong')" = 401
+          curl -s http://127.0.0.1:7171/v1/health | jq -e '.error.code == "unauthorized"'
+          test "$(code -H "Authorization: Bearer $(sudo cat /var/lib/propel/api-token)")" = 200
+          # The CLI over TCP: PROPEL_API_TOKEN, exit 3 without it.
+          PROPEL_API_TOKEN="$(sudo cat /var/lib/propel/api-token)" ./propel --host http://127.0.0.1:7171 --json snapshots ls | jq -e 'type == "array"'
+          set +e
+          ./propel --host http://127.0.0.1:7171 --json snapshots ls 2> unauth.err
+          rc=$?
+          set -e
+          cat unauth.err
+          test "$rc" = 3
+          jq -e '.error.code == "unauthorized"' unauth.err
+
       - name: IT-1 cold build (bake + snapshot)
         run: |
           set -euo pipefail
@@ -400,10 +448,19 @@ jobs:
           jq -c '{id, name, cached, stats, hot: .artifacts.mem.tiers.hot, disk: .artifacts.mem.tiers.disk}' build1.json
           jq -e '(.cached // false) == false and .state == "ready" and .name == "lp-demo"' build1.json
           jq -e '.guest.server == {"type":"paper","version":"26.3","build":273,"protocol":.guest.server.protocol} and .guest.server.protocol > 0' build1.json
-          jq -e '.artifacts.mem.tiers.disk.state == "ready" and .artifacts.mem.tiers.disk.format == "propel.chunks/v1"' build1.json
+          jq -e '.artifacts.mem.tiers.disk.format == "propel.chunks/v1"' build1.json
           jq -e '.stats.bake_ms > 0 and .stats.critical_path_ms > 0' build1.json
           id=$(jq -r .id build1.json)
           echo "SNAP=$id" >> "$GITHUB_ENV"
+          # The daemon compresses the disk tier after the build returns.
+          for _ in $(seq 1 600); do
+            # shellcheck disable=SC2024 # the output files belong to the runner user, not root
+            sudo ./propel --json snapshots inspect "$id" > inspect1.json
+            if jq -e '.artifacts.mem.tiers.disk.state == "ready"' inspect1.json > /dev/null; then break; fi
+            sleep 0.5
+          done
+          jq -c '{disk: .artifacts.mem.tiers.disk, disk_tier_ms: .stats.disk_tier_ms}' inspect1.json
+          jq -e '.artifacts.mem.tiers.disk.state == "ready" and .stats.disk_tier_ms > 0' inspect1.json
           # The lock is written next to the recipe, owned by the recipe's owner.
           cat work/lp/propel.lock
           test "$(stat -c %U work/lp/propel.lock)" = "$(id -un)"
@@ -439,10 +496,36 @@ jobs:
           crit=$(jq -r .stats.critical_path_ms build3.json)
           echo "snapshot critical path on a cached bake: ${crit} ms (budget 45000)"
           jq -e '.stats.critical_path_ms <= 45000' build3.json
-          echo "SNAP3=$(jq -r .id build3.json)" >> "$GITHUB_ENV"
+          snap3=$(jq -r .id build3.json)
+          echo "SNAP3=$snap3" >> "$GITHUB_ENV"
+          # IT-11 below needs its disk tier, which the daemon finishes in the background.
+          for _ in $(seq 1 600); do
+            sudo ./propel --json snapshots inspect "$snap3" | jq -e '.artifacts.mem.tiers.disk.state == "ready"' > /dev/null && break
+            sleep 0.5
+          done
+          sudo ./propel --json snapshots inspect "$snap3" | jq -e '.artifacts.mem.tiers.disk.state == "ready"'
           sudo ./propel snapshots ls
           sudo ./propel snapshots inspect lp-demo
-          sudo ./propel --json snapshots ls | jq -e 'length == 2 and all(.[]; .eligible == true and .hot == "present")'
+          sudo ./propel --json snapshots ls | jq -e 'length == 2 and all(.[]; .eligible == true and .hot_state == "present")'
+
+      - name: curl --unix-socket POST /v1/instances round-trips
+        run: |
+          set -euo pipefail
+          api() { sudo curl -sS --unix-socket /run/propel/propel.sock "$@"; }
+          api -X POST -H 'Content-Type: application/json' -d '{"snapshot":"lp-demo"}' \
+            http://propel/v1/instances > inst.json
+          jq -c '{id, state, slot, ports, timings_ms}' inst.json
+          jq -e '.state == "ready" and (.id | startswith("ins_")) and .timings_ms.api_to_ready > 0' inst.json
+          id=$(jq -r .id inst.json)
+          ./propel ping "$(jq -r '.ports[0].host' inst.json)" --json | jq -e '.version == "Paper 26.3"'
+          api "http://propel/v1/instances/$id" | jq -e --arg id "$id" '.id == $id and .state == "ready"'
+          api -X DELETE "http://propel/v1/instances/$id" | tee del.json; echo
+          api "http://propel/v1/instances?all=true" | jq -e 'length == 0'
+          # A missing id is 404 not_found; ?ignore_missing=true makes it 200.
+          test "$(api -o /dev/null -w '%{http_code}' -X DELETE "http://propel/v1/instances/$id")" = 404
+          test "$(api -o /dev/null -w '%{http_code}' -X DELETE "http://propel/v1/instances/$id?ignore_missing=true")" = 200
+          # A reserved route.
+          test "$(api -o /dev/null -w '%{http_code}' -X POST "http://propel/v1/instances/$id/hibernate")" = 501
 
       - name: IT-11 evict the hot tier, warm rehydrates byte for byte
         run: |
@@ -450,7 +533,7 @@ jobs:
           hot=$(jq -r .artifacts.mem.tiers.hot.path build3.json)
           want=$(sudo sha256sum "$hot" | cut -d' ' -f1)
           sudo rm "$hot"
-          sudo ./propel --json snapshots ls | jq -e --arg id "$SNAP3" '.[] | select(.id == $id) | .hot == "missing"'
+          sudo ./propel --json snapshots ls | jq -e --arg id "$SNAP3" '.[] | select(.id == $id) | .hot_state == "missing"'
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
           sudo ./propel --json snapshots warm "$SNAP3" > warm.json
           jq . warm.json
@@ -473,6 +556,7 @@ jobs:
           PY
           sudo rm "$(jq -r .artifacts.mem.tiers.hot.path build3.json)"
           set +e
+          # shellcheck disable=SC2024 # the output files belong to the runner user, not root
           sudo ./propel --json snapshots warm "$SNAP3" > warm-bad.json 2> warm-bad.err
           rc=$?
           set -e
@@ -503,6 +587,8 @@ jobs:
         run: |
           set +e
           pgrep -a firecracker
+          systemctl status propel.socket propel.service --no-pager
+          sudo journalctl -u propel.service -n 200 --no-pager
           cat build*.err warm*.err
           sudo ls -laR /var/lib/propel/snapshots /var/lib/propel/images /run/propel 2>&1 | head -80
           for d in /run/propel/instances/*; do sudo tail -40 "$d/fc.log"; sudo tail -80 "$d/serial.log"; done
@@ -514,7 +600,9 @@ jobs:
           {
             echo "### propel build (IT-1, IT-11) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
             echo '```'
-            jq -r '"cold build: bake_ms=\(.stats.bake_ms) boot_to_ready_ms=\(.stats.boot_to_ready_ms) settle_ms=\(.stats.settle_ms) prep_ms=\(.stats.prep_ms) snapshot_create_ms=\(.stats.snapshot_create_ms) hot_copy_ms=\(.stats.hot_copy_ms) critical_path_ms=\(.stats.critical_path_ms) disk_tier_ms=\(.stats.disk_tier_ms)"' build1.json 2>/dev/null || true
+            jq -r '"cold build: bake_ms=\(.stats.bake_ms) boot_to_ready_ms=\(.stats.boot_to_ready_ms) settle_ms=\(.stats.settle_ms) prep_ms=\(.stats.prep_ms) snapshot_create_ms=\(.stats.snapshot_create_ms) hot_copy_ms=\(.stats.hot_copy_ms) critical_path_ms=\(.stats.critical_path_ms) disk_tier_ms=\(.stats.disk_tier_ms) (background)"' inspect1.json 2>/dev/null || true
+            jq -r '"daemon: health pid \(.pid), \(.slots.total) slots pre-built, reconcile \(.reconcile | tostring)"' health.json 2>/dev/null || true
+            jq -r '"curl POST /v1/instances: api_to_ready \(.timings_ms.api_to_ready) ms, load→SLP \(.timings_ms.load_to_slp) ms"' inst.json 2>/dev/null || true
             jq -r '"cached-bake build: critical_path_ms=\(.stats.critical_path_ms) boot_to_ready_ms=\(.stats.boot_to_ready_ms) pause_ms=\(.stats.pause_ms) snapshot_create_ms=\(.stats.snapshot_create_ms) hot_copy_ms=\(.stats.hot_copy_ms)"' build3.json 2>/dev/null || true
             jq -r '"memory: \(.artifacts.mem.bytes) bytes, nonzero \(.artifacts.mem.nonzero_bytes); hot \(.artifacts.mem.tiers.hot.kind); disk tier \(.artifacts.mem.tiers.disk.bytes) bytes (zstd-1)"' build3.json 2>/dev/null || true
             jq -r '"server image: \(.artifacts.images[] | select(.role == "server") | .bytes) bytes"' build1.json 2>/dev/null || true
@@ -531,6 +619,9 @@ jobs:
           path: |
             build*.json
             build*.err
+            inspect*.json
+            health.json
+            inst.json
             warm*.json
             warm*.err
             prune*.json
@@ -625,7 +716,7 @@ jobs:
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it7 ') }}
         run: tests/it/run.sh it7 hugetlb-2m
 
-      - name: IT-8 forced uffd (ladder + MSPT parity)
+      - name: IT-8 forced-uffd daemon (ladder + MSPT parity)
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it8 ') }}
         run: |
           tests/it/run.sh it8 20
@@ -647,9 +738,11 @@ jobs:
         run: |
           set +e
           tests/it/run.sh strays
+          sudo journalctl -u propel.service -n 300 --no-pager
+          cat /run/systemd/system/propel.service.d/it.conf
           for d in /run/propel/instances/*; do
             echo "== $d"; sudo ls -la "$d"; sudo cat "$d/state.json"; echo
-            sudo tail -60 "$d/holder.log"; sudo tail -40 "$d/fc.log"; sudo tail -60 "$d/serial.log"
+            sudo tail -40 "$d/fc.log"; sudo tail -60 "$d/serial.log"
           done
           grep -E 'HugePages|Hugetlb|MemAvailable' /proc/meminfo
           sudo iptables -L PROPEL-INPUT -nv
@@ -677,3 +770,96 @@ jobs:
             ${{ runner.temp }}/it/native.log
             ${{ runner.temp }}/it/dmesg-*.log
             ${{ runner.temp }}/it/mocknet/queries.log
+
+  daemon:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it5 ') || contains(format(' {0} ', inputs.only), ' it6 ') }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: propel-kvm-it
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: runner
+        run: |
+          chmod +x propel
+          ./propel version
+          echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
+          ls -l /dev/kvm
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography >/dev/null
+          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          {
+            echo "PROPEL=$PWD/propel"
+            echo "IT=$RUNNER_TEMP/it"
+            echo "RUNNER_LABEL=daemon/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
+          } >> "$GITHUB_ENV"
+
+      - name: payload (recipe + PropelProbe)
+        run: |
+          set -euo pipefail
+          fetch() { curl -fsSL --retry 5 --retry-all-errors -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
+          mkdir -p work/patch work/it
+          fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
+          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
+          bash tests/fixtures/probe/build.sh work/patch work/it/PropelProbe.jar x86_64
+          cp tests/it/propel.toml work/it/
+
+      - name: build the IT snapshot (mock DNS + TLS up)
+        run: tests/it/run.sh build work/it
+
+      - name: IT-5 spawn --count 4; a 5th is capacity_exhausted
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it5 ') }}
+        run: tests/it/run.sh it5
+
+      - name: IT-6 daemon crash & cleanup (a)–(e)
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it6 ') }}
+        run: tests/it/run.sh it6 work/it
+
+      - name: nothing left
+        run: tests/it/run.sh leftovers
+
+      - name: diagnostics
+        if: failure()
+        run: |
+          set +e
+          tests/it/run.sh strays
+          systemctl status propel.socket propel.service --no-pager
+          sudo journalctl -u propel.service -n 400 --no-pager
+          cat /run/systemd/system/propel.service.d/it.conf
+          tail -20 "$IT"/it6a-*.err
+          for d in /run/propel/instances/*; do
+            echo "== $d"; sudo ls -la "$d"; sudo cat "$d/state.json"; echo
+            sudo tail -40 "$d/fc.log"; sudo tail -60 "$d/serial.log"
+          done
+          grep -E 'HugePages|Hugetlb|MemAvailable' /proc/meminfo
+          sudo ip netns list
+          sudo find /run/propel /var/lib/propel/snapshots -maxdepth 2 | head -80
+
+      - name: summary
+        if: always()
+        run: |
+          {
+            echo "### daemon ITs (IT-5, IT-6) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
+            tests/it/run.sh summary
+            echo '```'
+            jq -r '"IT-6b reconcile after SIGKILL with 4 instances: \(.reconcile | tostring)"' "$IT/it6b-health.json" 2>/dev/null || true
+            cat "$IT/it6c-stop.txt" 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: kvm-it-daemon
+          path: |
+            ${{ runner.temp }}/it/*.json
+            ${{ runner.temp }}/it/*.jsonl
+            ${{ runner.temp }}/it/*.err
+            ${{ runner.temp }}/it/*.log
+            ${{ runner.temp }}/it/*.txt

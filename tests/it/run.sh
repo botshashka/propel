@@ -1,22 +1,28 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2024 # outputs belong to the runner user, not root
-# The restore integration tests of spec §7.2, one per subcommand, run by kvm-it.yml's `restore`
-# job from the repo root after `build`:
+# The integration tests of spec §7.2, one per subcommand, run by kvm-it.yml's `restore` and
+# `daemon` jobs from the repo root after `build`. Every command talks to systemd's
+# `propel.service` (socket-activated, as `propel setup` installs it); an IT that needs other
+# `propel serve` flags restarts it with them (lib.sh `daemon_flags`).
 #
 #   run.sh build RECIPE_DIR      # propel build of the IT snapshot (mock network up first)
-#   run.sh it2 [N]               # spawn → ladder → kill, N times (load→SLP median ≤ 100 ms)
+#   run.sh it2 [N]               # spawn → ladder → kill, N times (load→SLP median ≤ 100 ms,
+#                                #   API→ready median ≤ 120 ms)
 #   run.sh it3 [N]               # rollback: nothing of the previous instance survives; files intact
 #   run.sh it4 OFFSET N WATCH_S  # clock step: timers, nanoTime, wall, DNS, TLS over a watch
 #   run.sh it7-native SERVER_DIR # native Paper on 2 host CPUs: the bench baseline
-#   run.sh it7 [BACKING]         # a restored instance running the same bench
-#   run.sh it8 [N]               # forced uffd: IT-2 N times (median ≤ 250 ms) + IT-7
+#   run.sh it7 [BACKING]         # a restored instance running the same bench (daemon forced to
+#                                #   BACKING unless auto)
+#   run.sh it8 [N]               # forced-uffd daemon: IT-2 N times (median ≤ 250 ms)
 #   run.sh it9 [N]               # 2 clones' entropy, injection on (gated) and off (recorded)
 #   run.sh it10                  # tampered fingerprint/expiry → snapshot_stale; --rebuild-stale
 #   run.sh it11                  # evicted hot tier rehydrates on spawn; a bad chunk fails it
 #   run.sh it12                  # backing guards (env_unsupported, exit 8) on faked hosts
+#   run.sh it5                   # spawn --count 4: ladders, concurrent chunk-gen, a 5th → exit 7
+#   run.sh it6 RECIPE_DIR        # daemon crash & cleanup (a)–(e); RECIPE_DIR is the IT recipe's
 #   run.sh leftovers             # nothing of any instance is left
 #   run.sh summary               # markdown metrics from results.jsonl
-#   run.sh strays                # what a run left running (instances, holders, VMs, native Paper)
+#   run.sh strays                # what a run left running (instances, VMs, native Paper)
 #   run.sh cleanup               # stop all of that and the mock network, for a rerun
 #
 # `build` and every `it*` refuse to start over a previous run's leftovers (`strays`); after a
@@ -44,11 +50,11 @@ host_state() {
     --arg cg "$(paste -sd' ' /sys/fs/cgroup/cgroup.stat)" \
     --arg ct "$(sudo conntrack -C 2> /dev/null || echo -)" \
     --arg la "$(cut -d' ' -f1-3 /proc/loadavg)" \
-    --arg procs "$(holders -c || true) $(pgrep -c -x firecracker || true)" \
+    --arg procs "$(pgrep -c -x firecracker || true)" \
     --arg kvm "$(sudo find /sys/kernel/debug/kvm -mindepth 1 -maxdepth 1 -type d 2> /dev/null | wc -l)" \
     --arg threads "$(ps -eLf --no-headers | wc -l)" \
     --arg netns "$(sudo lsns -t net -n 2> /dev/null | wc -l)" \
-    '{hp: $hp, cgroup: $cg, conntrack: $ct, load: $la, holders_fc: $procs, kvm_vms: $kvm, threads: $threads, netns: $netns, vmstat: $vm}'
+    '{hp: $hp, cgroup: $cg, conntrack: $ct, load: $la, firecrackers: $procs, kvm_vms: $kvm, threads: $threads, netns: $netns, vmstat: $vm}'
 }
 
 # `spawn_it TAG FILE [ARGS…]`: spawns from the IT snapshot into FILE, checking the instance JSON.
@@ -84,7 +90,9 @@ cmd_build() {
   sudo "$P" --json build "$dir" > "$IT/build.json" 2> "$IT/build.err" || { cat "$IT/build.err"; die "build"; }
   cat "$IT/build.err"
   jq -c '{id, name, stats}' "$IT/build.json"
-  jq -e '.state == "ready" and .name == "it" and .artifacts.mem.tiers.disk.state == "ready"' "$IT/build.json" > /dev/null
+  jq -e '.state == "ready" and .name == "it"' "$IT/build.json" > /dev/null
+  # The daemon compresses the disk tier after the build returns; IT-11 needs it.
+  disk_ready "$(jq -r .id "$IT/build.json")"
   jq -e '.stats.snapshot_log_offset > 0 and .stats.snapshot_guest_uptime_ms > 0' "$IT/build.json" > /dev/null \
     || die "the snapshot doesn't record its log offset and guest uptime"
   local boot
@@ -96,6 +104,7 @@ cmd_build() {
 
 cmd_it2() {
   local n=${1:-10} i f pool=""
+  daemon_flags
   for i in $(seq 1 "$n"); do
     f=$IT/it2-$i.json
     spawn_it "IT-2 #$i" "$f"
@@ -125,9 +134,12 @@ cmd_it2() {
   local files=()
   for i in $(seq 1 "$n"); do files+=("$IT/it2-$i.json"); done
   slp_gate IT-2 100 160 "${files[@]}"
-  # §7.3's API→ready median ≤ 120 ms is a v0.1 acceptance bar (T4: reported per runner), which
-  # M3b's per-spawn admission misses by ~10 ms on some runners; report it, don't gate it here.
-  log "IT-2: api→ready $(jq -r .timings_ms.api_to_ready "${files[@]}" | stats)"
+  # Spec §7.3 API→ready: median ≤ 120 ms (the daemon's slots and cgroups are pre-built).
+  local a
+  a=$(jq -r .timings_ms.api_to_ready "${files[@]}" | stats)
+  log "IT-2: api→ready $a"
+  [[ $a =~ median=([0-9.]+) ]] || die "IT-2: no api→ready samples"
+  awk -v v="${BASH_REMATCH[1]}" 'BEGIN { exit !(v <= 120) }' || die "IT-2: api→ready median ${BASH_REMATCH[1]} ms > 120 ms"
 }
 
 # `slp_gate TAG MEDIAN_MAX P95_MAX FILE…`: load→SLP over this run's restores (their instance
@@ -158,6 +170,7 @@ snapshot_files() {
 
 cmd_it3() {
   local n=${1:-10} i f before
+  daemon_flags
   before=$(snapshot_files)
   for i in $(seq 1 "$n"); do
     f=$IT/it3-$i.json
@@ -208,6 +221,7 @@ cmd_it4() {
   local off=$1 n=$2 watch=$3 i f off_ms snap_up
   off_ms=$(offset_ms "$off")
   snap_up=$(jq .stats.snapshot_guest_uptime_ms "$IT/build.json")
+  daemon_flags
   flip_zone
   for i in $(seq 1 "$n"); do
     f=$IT/it4${off//[^0-9a-z]/}-$i.json
@@ -324,7 +338,8 @@ restored_send() { sp exec "$BENCH_ID" "$1" > /dev/null; }
 cmd_it7() {
   local backing=${1:-auto} f=$IT/it7-${1:-auto}.json
   [ -s "$IT/native.json" ] || die "run it7-native first"
-  spawn_it "IT-7 $backing" "$f" --memory-backing "$backing"
+  if [ "$backing" = auto ]; then daemon_flags; else daemon_flags --memory-backing "$backing"; fi
+  spawn_it "IT-7 $backing" "$f"
   BENCH_ID=$(id_of "$f")
   bench "$(probe_url "$f")" restored_send "$f.bench"
   # A line logged after the bench: the log read's positive control.
@@ -345,9 +360,10 @@ cmd_it7() {
 
 cmd_it8() {
   local n=${1:-20} i f
+  daemon_flags --memory-backing uffd
   for i in $(seq 1 "$n"); do
     f=$IT/it8-$i.json
-    spawn_it "IT-8 #$i" "$f" --memory-backing uffd
+    spawn_it "IT-8 #$i" "$f"
     jq -e '.memory_backing == "uffd-4k" and .uffd != null' "$f" > /dev/null || die "IT-8: not uffd-4k"
     ladder "$f" "u$i"
     # The handler served the guest's faults: refresh its counters before the kill.
@@ -388,6 +404,7 @@ clones() {
 
 cmd_it9() {
   local n=${1:-1} i
+  daemon_flags
   for i in $(seq 1 "$n"); do
     clones "on-$i" on
     jq -e '.urandom_differ and .native_prng_differ and .uuid_differ and all(.rng_injected[]; . > 0)' \
@@ -413,6 +430,7 @@ PY
 
 cmd_it10() {
   local id man
+  daemon_flags
   id=$(jq -r .id "$IT/build.json")
   man=/var/lib/propel/snapshots/$id/manifest.json
   sudo cp "$man" "$IT/manifest.orig"
@@ -456,6 +474,7 @@ EOF
 
 cmd_it11() {
   local hot f
+  daemon_flags
   hot=$(jq -r .artifacts.mem.tiers.hot.path "$IT/build.json")
   sudo rm "$hot"
   f=$IT/it11.json
@@ -498,7 +517,8 @@ PY
 
 # `refused TAG WHAT WANT CMD…`: CMD (a `propel --json …`) must be refused with exit 8,
 # `env_unsupported` and WANT in the message. Exit 8 alone proves nothing: `not_implemented`
-# exits 8 too, and `serve` ends in it whenever its guard lets the backing through.
+# exits 8 too. `serve` decides its backing before it checks for root, so these run unprivileged:
+# a guard that lets the backing through ends in "needs root" instead.
 refused() {
   local tag=$1 what=$2 want=$3 rc=0
   local err=$IT/it12-$tag.err
@@ -515,8 +535,6 @@ cmd_it12() {
   local hyperv=$PWD/$FAKE_PROBE/azure-hyperv-nested.json
   refused a "serve file-4k on hyperv-nested" "--memory-backing file-4k is refused on hyperv-nested" \
     env PROPEL_FAKE_PROBE="$hyperv" "$P" --json serve --memory-backing file-4k
-  refused b "spawn file-4k on hyperv-nested" "--memory-backing file-4k is refused on hyperv-nested" \
-    sudo env PROPEL_FAKE_PROBE="$hyperv" "$P" --json spawn "$SNAP" --memory-backing file-4k
   # Apple nested KVM without hugetlb: hugetlb-2m is the only backing allowed there, and it's
   # unavailable, so every request is refused, each for its own reason.
   local apple=$IT/apple-nohuge.json mode want
@@ -532,8 +550,288 @@ file-4k|--memory-backing file-4k is refused on apple-vz-nested
 EOF
 }
 
+# ---- IT-5 / IT-6: the daemon (spec §7.2) ------------------------------------------------------
+
+# `fc_n`: running Firecracker processes.
+fc_n() { pgrep -c -x firecracker || true; }
+
+# `split4 FILE`: the 4 instances of a `spawn --count 4` FILE into FILE.0 … FILE.3.
+split4() {
+  local f=$1 i
+  jq -e 'length == 4 and all(.[]; .state == "ready")' "$f" > /dev/null \
+    || { jq . "$f" >&2; die "$f: not 4 ready instances"; }
+  for i in 0 1 2 3; do jq ".[$i]" "$f" > "$f.$i"; done
+}
+
+# `spawn4 TAG FILE`: 4 ready instances at once, with distinct slots, host ports and addresses.
+spawn4() {
+  local tag=$1 f=$2 t0
+  t0=$(mono_ms)
+  spawn_into "$f" "$SNAP" --count 4 || die "$tag: spawn --count 4"
+  log "$tag: 4 ready in $(($(mono_ms) - t0)) ms"
+  split4 "$f"
+  jq -e '([.[].slot] | unique | length) == 4' "$f" > /dev/null || die "$tag: the slots aren't distinct"
+  jq -e '([.[].ports[].host] | unique | length) == ([.[].ports[]] | length)' "$f" > /dev/null \
+    || die "$tag: the host ports aren't distinct"
+  jq -e '([.[].ports[].direct] | unique | length) == ([.[].ports[]] | length)' "$f" > /dev/null \
+    || die "$tag: the direct addresses aren't distinct"
+}
+
+# `alive TAG FILE…`: each instance is listed `ready` and answers SLP.
+alive() {
+  local tag=$1 f ls
+  shift
+  ls=$(sp --json ls) || die "$tag: propel ls failed"
+  for f in "$@"; do
+    jq -e --arg id "$(id_of "$f")" 'any(.[]; .id == $id and .state == "ready")' <<< "$ls" > /dev/null \
+      || { echo "$ls" >&2; die "$tag: $(id_of "$f") isn't ready"; }
+    "$P" ping "$(game_host "$f")" --json --timeout 5s | jq -e '.version == "Paper 26.3"' > /dev/null \
+      || die "$tag: $(id_of "$f") doesn't answer SLP"
+  done
+}
+
+# `refused_code TAG RC CODE OUT_PREFIX CMD…`: CMD (a `propel --json …`) exits RC with error CODE.
+refused_code() {
+  local tag=$1 want_rc=$2 code=$3 out=$4 rc=0
+  shift 4
+  "$@" > "$out.out" 2> "$out.err" < /dev/null || rc=$?
+  jq -c .error "$out.err" 2> /dev/null || cat "$out.err"
+  [ "$rc" = "$want_rc" ] || die "$tag: exit $rc, not $want_rc"
+  jq -e --arg c "$code" '.error.code == $c' "$out.err" > /dev/null || die "$tag: not $code"
+}
+
+cmd_it5() {
+  local f=$IT/it5.json i pids=() rc
+  daemon_flags --max-instances 4
+  spawn4 IT-5 "$f"
+  # Ladders on all 4 at once.
+  LISTENER=
+  for i in 0 1 2 3; do
+    (ladder "$f.$i" "p$i") > "$IT/it5-ladder-$i.log" 2>&1 &
+    pids+=($!)
+  done
+  for i in 0 1 2 3; do
+    wait "${pids[$i]}" || { cat "$IT/it5-ladder-$i.log" >&2; die "IT-5: instance $i's ladder"; }
+  done
+  # Restored from one snapshot: one listener, the snapshot's, in all 4.
+  local l
+  l=$(for i in 0 1 2 3; do probe "$f.$i" /state | jq .listenerId; done | sort -u | wc -l)
+  [ "$l" = 1 ] || die "IT-5: the 4 instances don't share the snapshot's listener"
+  # Chunk generation on all 4 at once (allocation-heavy: every JVM collects).
+  for i in 0 1 2 3; do curl -fsS "$(probe_url "$f.$i")/bench?mobs=0&chunks=100" > /dev/null; done
+  local deadline=$(($(mono_ms) + 300000)) done=0
+  while [ "$done" -lt 4 ]; do
+    sleep 4
+    done=0
+    for i in 0 1 2 3; do
+      probe "$f.$i" /benchstatus | jq -e .finished > /dev/null && done=$((done + 1))
+    done
+    [ "$(mono_ms)" -lt "$deadline" ] || die "IT-5: chunk generation didn't finish on all 4 ($done done)"
+  done
+  for i in 0 1 2 3; do probe "$f.$i" /benchstatus | jq -c "{i: $i, elapsedMs, entities}"; done
+  alive IT-5 "$f".{0,1,2,3}
+  [ "$(fc_n)" = 4 ] || die "IT-5: $(fc_n) firecracker processes, not 4"
+  [ "$(sp --json ls --all | jq length)" = 4 ] || { sp ls --all >&2; die "IT-5: a VM died"; }
+  # A 5th: refused at once, the 4 untouched.
+  refused_code "IT-5 5th spawn" 7 capacity_exhausted "$IT/it5-5th" sudo "$P" --json spawn "$SNAP"
+  alive "IT-5 after the 5th" "$f".{0,1,2,3}
+  log "IT-5: api→ready $(jq -r '.[].timings_ms.api_to_ready' "$f" | stats)"
+  for i in 0 1 2 3; do
+    record "$f.$i" it5
+    kill_inst "$f.$i"
+  done
+  rc=$(sp --json ls --all | jq length)
+  [ "$rc" = 0 ] || die "IT-5: $rc instances left"
+}
+
+# Pages the hot files on hugetlbfs hold.
+hot_pages() {
+  sudo find /run/propel/hugetlbfs -type f -printf '%s\n' 2> /dev/null \
+    | awk '{ n += int(($1 + 2097151) / 2097152) } END { print n + 0 }'
+}
+
+# `daemon_kill9 TAG`: SIGKILLs the daemon: no Firecracker outlives it by 1 s (PDEATHSIG); then
+# waits for its successor (systemd restarts it; the socket would start it anyway).
+daemon_kill9() {
+  local tag=$1 old now t0
+  old=$(daemon_pid)
+  [ "${old:-0}" != 0 ] || die "$tag: the daemon isn't running"
+  t0=$(mono_ms)
+  sudo kill -KILL "$old"
+  while [ "$(fc_n)" != 0 ]; do
+    if [ $(($(mono_ms) - t0)) -gt 1000 ]; then
+      pgrep -a -x firecracker >&2
+      die "$tag: firecracker outlived the daemon by 1 s"
+    fi
+    sleep 0.01
+  done
+  log "$tag: 0 firecracker $(($(mono_ms) - t0)) ms after the daemon's SIGKILL"
+  for _ in $(seq 1 100); do
+    now=$(daemon_pid)
+    [ "${now:-0}" != 0 ] && [ "$now" != "$old" ] && break
+    sleep 0.1
+  done
+  daemon_wait
+}
+
+# The daemon's host footprint, nothing running: no Firecracker, staging, scratch image or
+# instance directory, the 2 MiB pool at the administrator's pages + the hot files', no
+# reservation, the slots' conntrack tables empty.
+baseline_ok() {
+  local tag=$1 ns c
+  [ "$(fc_n)" = 0 ] || die "$tag: firecracker running"
+  [ -z "$(sudo ls -A /var/lib/propel/snapshots/.staging 2> /dev/null)" ] || die "$tag: snapshot staging left"
+  [ -z "$(sudo ls -A /run/propel/shm/staging 2> /dev/null)" ] || die "$tag: shm staging left"
+  if sudo ls -A /var/lib/propel/images | grep -E '^\.'; then die "$tag: a scratch image is left"; fi
+  [ -z "$(sudo ls -A "$INSTANCES" 2> /dev/null)" ] || { sudo ls -la "$INSTANCES"; die "$tag: instance dirs left"; }
+  [ "$(hp Rsvd)" = 0 ] || die "$tag: $(hp Rsvd) hugepages reserved"
+  [ "$(hp Total)" = $((ADMIN_PAGES + $(hot_pages))) ] \
+    || die "$tag: $(hp Total) hugepages, not $ADMIN_PAGES + $(hot_pages) for the hot files"
+  for ns in $(sudo ip netns list | awk '/^propel-s/ { print $1 }'); do
+    c=$(sudo ip netns exec "$ns" conntrack -C 2> /dev/null || echo 0)
+    [ "$c" = 0 ] || die "$tag: $c conntrack entries in $ns"
+  done
+}
+
+# `crash_build TAG WANT [NEED_FC]`: a build of the IT-6 recipe, its daemon SIGKILLed once the
+# client printed a line matching WANT (and, with NEED_FC, a VM runs).
+crash_build() {
+  local tag=$1 want=$2 need_fc=${3:-} pid rc=0 n
+  n=$(sp --json snapshots ls | jq length)
+  sudo "$P" build "$RECIPE6" > "$IT/it6a-$tag.out" 2> "$IT/it6a-$tag.err" < /dev/null &
+  pid=$!
+  local deadline=$(($(mono_ms) + 900000))
+  until grep -qE "$want" "$IT/it6a-$tag.err" && { [ -z "$need_fc" ] || [ "$(fc_n)" != 0 ]; }; do
+    kill -0 "$pid" 2> /dev/null || { cat "$IT/it6a-$tag.err"; die "IT-6a $tag: the build ended first"; }
+    [ "$(mono_ms)" -lt "$deadline" ] || die "IT-6a $tag: no \"$want\" in 15 min"
+    sleep 0.05
+  done
+  daemon_kill9 "IT-6a $tag"
+  wait "$pid" || rc=$?
+  tail -3 "$IT/it6a-$tag.err"
+  [ "$rc" != 0 ] || die "IT-6a $tag: the client reported success"
+  health | jq -c .reconcile
+  baseline_ok "IT-6a $tag"
+  [ "$(sp --json snapshots ls | jq length)" = "$n" ] || die "IT-6a $tag: the aborted build left a snapshot"
+  log "IT-6a $tag: killed, client exit $rc, store and host clean"
+}
+
+cmd_it6() {
+  local dir=$1 f i
+  RECIPE6=$IT/it6-recipe
+  # The IT recipe with one more property: its own bake, so (a) can kill one.
+  rm -rf "$RECIPE6"
+  mkdir -p "$RECIPE6"
+  cp "$dir/PropelProbe.jar" "$dir/ca.pem" "$RECIPE6/"
+  sed -e 's/^name = "it"$/name = "it6"/' \
+    -e 's/^properties = { level-seed = "propel-it" }$/properties = { level-seed = "propel-it", motd = "it6" }/' \
+    "$dir/propel.toml" > "$RECIPE6/propel.toml"
+  grep -q 'motd = "it6"' "$RECIPE6/propel.toml" || die "IT-6: the recipe variant didn't apply"
+  mocknet_up
+  daemon_flags --max-instances 4
+  sudo systemctl restart propel.service
+  daemon_wait
+  ADMIN_PAGES=$(($(hp Total) - $(hot_pages)))
+  baseline_ok "IT-6 start"
+
+  # (a) SIGKILL mid-build, in each phase.
+  crash_build bake '^\[bake\] baking' fc
+  crash_build boot '^\[boot\] booting the snapshot VM' fc
+  crash_build settle '^\[settle\]' fc
+  crash_build snapshot '^\[snapshot\]'
+  sudo "$P" --json build "$RECIPE6" > "$IT/it6a-final.json" 2> "$IT/it6a-final.err" \
+    || { cat "$IT/it6a-final.err"; die "IT-6a: the build after the crashes"; }
+  local s6
+  s6=$(jq -r .id "$IT/it6a-final.json")
+  sp snapshots rm "$s6" > /dev/null
+  log "IT-6a: the next build succeeded ($s6, removed)"
+
+  # (b) SIGKILL with 4 ready instances: reconcile finds no orphan.
+  f=$IT/it6b.json
+  spawn4 IT-6b "$f"
+  daemon_kill9 IT-6b
+  health > "$IT/it6b-health.json"
+  jq -c .reconcile "$IT/it6b-health.json"
+  jq -e '.reconcile.orphans_killed == 0 and .reconcile.instances_removed == 4' "$IT/it6b-health.json" > /dev/null \
+    || die "IT-6b: reconcile isn't orphans_killed 0 / instances_removed 4"
+  jq -e '.slots.used == 0 and .instances == 0' "$IT/it6b-health.json" > /dev/null || die "IT-6b: slots or instances held"
+  sp --json snapshots ls | jq -e --arg id "$(jq -r .id "$IT/build.json")" \
+    'any(.[]; .id == $id and .eligible and .hot_state == "present")' > /dev/null || die "IT-6b: the snapshot isn't hot and eligible"
+  baseline_ok IT-6b
+  log "IT-6b: reconcile $(jq -c .reconcile "$IT/it6b-health.json")"
+
+  # (c) SIGTERM with 4 instances: exit 0 within 15 s, everything back.
+  f=$IT/it6c.json
+  spawn4 IT-6c "$f"
+  local t0 ms
+  t0=$(mono_ms)
+  sudo systemctl stop propel.service
+  ms=$(($(mono_ms) - t0))
+  systemctl show -p Result -p ExecMainCode -p ExecMainStatus propel.service | tee "$IT/it6c-stop.txt"
+  if ! grep -qx 'Result=success' "$IT/it6c-stop.txt" || ! grep -qx 'ExecMainStatus=0' "$IT/it6c-stop.txt"; then
+    sudo journalctl -u propel.service -n 40 --no-pager >&2
+    die "IT-6c: the daemon didn't exit 0"
+  fi
+  [ "$ms" -le 15000 ] || die "IT-6c: the stop took $ms ms"
+  [ -z "$(sudo ip netns list | awk '/^propel-s/')" ] || { sudo ip netns list; die "IT-6c: slot netns left"; }
+  [ -z "$(sudo find /sys/fs/cgroup/propel/instances -mindepth 1 -maxdepth 1 -type d 2> /dev/null)" ] \
+    || die "IT-6c: instance cgroups left"
+  baseline_ok IT-6c
+  log "IT-6c: SIGTERM → exit 0 in $ms ms, pool at baseline"
+  daemon_wait
+
+  # (d) kill -9 one Firecracker: that instance alone is `crashed`, its slot released.
+  f=$IT/it6d.json
+  spawn4 IT-6d "$f"
+  local victim vpid
+  victim=$(id_of "$f.0")
+  vpid=$(jq -r .pid "$f.0")
+  [[ $(ps -o comm= -p "$vpid") == firecracker ]] || die "IT-6d: pid $vpid isn't $victim's firecracker"
+  sudo kill -KILL "$vpid"
+  for _ in $(seq 1 100); do
+    sp --json ls --all | jq -e --arg id "$victim" 'any(.[]; .id == $id and .state == "crashed")' > /dev/null && break
+    sleep 0.1
+  done
+  sp --json ls --all | tee "$IT/it6d-ls.json" | jq -e --arg id "$victim" \
+    'any(.[]; .id == $id and .state == "crashed" and .error.code != null)' > /dev/null \
+    || die "IT-6d: $victim isn't crashed with an error"
+  jq -c --arg id "$victim" '.[] | select(.id == $id) | .error | {code, message}' "$IT/it6d-ls.json"
+  alive IT-6d "$f".{1,2,3}
+  for _ in $(seq 1 50); do
+    health | jq -e '.slots.used == 3 and .instances == 3' > /dev/null && break
+    sleep 0.1
+  done
+  health | jq -e '.slots.used == 3 and .instances == 3' > /dev/null \
+    || { health | jq -c '{slots, instances}'; die "IT-6d: the crashed instance's slot isn't released"; }
+  spawn_it "IT-6d replacement" "$IT/it6d-new.json"
+  alive "IT-6d after the replacement" "$f".{1,2,3} "$IT/it6d-new.json"
+  sp kill --all > /dev/null
+  [ "$(sp --json ls --all | jq length)" = 0 ] || die "IT-6d: instances left after kill --all"
+
+  # (e) A spawn racing `snapshots rm`: the spawn waiting for capacity holds the snapshot.
+  f=$IT/it6e.json
+  spawn4 IT-6e "$f"
+  sudo "$P" --json spawn "$SNAP" --wait-capacity 120s > "$IT/it6e-queued.json" 2> "$IT/it6e-queued.err" < /dev/null &
+  local qpid=$!
+  for _ in $(seq 1 100); do
+    [ "$(health | jq .capacity_waiters)" = 1 ] && break
+    sleep 0.1
+  done
+  [ "$(health | jq .capacity_waiters)" = 1 ] || die "IT-6e: the 5th spawn isn't queued"
+  refused_code "IT-6e rm" 2 in_use "$IT/it6e-rm" sudo "$P" --json snapshots rm "$SNAP"
+  # --force kills the 4 dependents, which admits the queued spawn: the snapshot is still in use.
+  refused_code "IT-6e rm --force" 2 in_use "$IT/it6e-rmf" sudo "$P" --json snapshots rm "$SNAP" --force
+  wait "$qpid" || { cat "$IT/it6e-queued.err"; die "IT-6e: the queued spawn failed"; }
+  jq -e '.state == "ready"' "$IT/it6e-queued.json" > /dev/null || die "IT-6e: the queued spawn isn't ready"
+  alive "IT-6e queued" "$IT/it6e-queued.json"
+  [ "$(sp --json ls --all | jq length)" = 1 ] || { sp ls --all >&2; die "IT-6e: rm --force didn't kill the 4 dependents"; }
+  sp --json snapshots inspect "$SNAP" | jq -e '.state == "ready"' > /dev/null || die "IT-6e: the snapshot is gone"
+  kill_checked "$IT/it6e-queued.json"
+  log "IT-6e: rm → in_use; rm --force with a spawn in flight → in_use, the spawn ready"
+}
+
 cmd_leftovers() {
-  if strays; then die "an instance, holder, firecracker or native Paper is left (above)"; fi
+  if strays; then die "an instance, firecracker or native Paper is left (above)"; fi
   [ -z "$(sudo ls -A "$INSTANCES" 2> /dev/null)" ] || { sudo ls -la "$INSTANCES"; die "instance dirs left"; }
   [ -z "$(sudo find /run/propel -name reserved.json)" ] || die "a reservation is left"
   grep -E '^HugePages_(Total|Free|Rsvd)' /proc/meminfo
@@ -543,28 +841,26 @@ cmd_leftovers() {
   for s in $(sudo "$P" --json snapshots ls | jq -r '.[].id'); do sudo "$P" snapshots rm "$s" > /dev/null; done
   grep -E '^HugePages_(Total|Free|Rsvd)' /proc/meminfo
   [ "$(hp Total)" = 0 ] || die "$(hp Total) hugepages left after removing every snapshot"
-  log "no instance, holder, firecracker, reservation, directory or hugepage left"
+  log "no instance, firecracker, reservation, directory or hugepage left"
 }
 
 cmd_strays() {
   if strays; then return 0; fi
-  log "no instance, holder, firecracker or native Paper"
+  log "no instance, firecracker or native Paper"
 }
 
-# Stops everything a failed or interrupted run left: every instance, any holder or Firecracker
-# that outlived `kill`, native Paper, the mock network. Snapshots, results and the mock CA stay.
+# Stops everything a failed or interrupted run left: every instance, any Firecracker that
+# outlived `kill`, native Paper, the mock network; the daemon goes back to its unit's flags.
+# Snapshots, results and the mock CA stay.
 cmd_cleanup() {
-  sudo "$P" kill --all > /dev/null || log "propel kill --all failed; killing the processes directly"
-  if holders > /dev/null || pgrep -x firecracker > /dev/null; then
-    sudo pkill -KILL -f "$HOLDER_CMD" || true
-    sudo pkill -KILL -x firecracker || true
-    for _ in $(seq 1 50); do
-      holders > /dev/null || pgrep -x firecracker > /dev/null || break
-      sleep 0.1
-    done
-    # `kill` cleans up after a holder that died: its slot, cgroup, reservation and directory.
-    sudo "$P" kill --all > /dev/null || true
-  fi
+  sudo "$P" kill --all > /dev/null || log "propel kill --all failed; restarting the daemon"
+  # A restart's reconcile kills what the daemon lost track of (and releases its slots, cgroups,
+  # reservations and directories).
+  sudo rm -f "$DROPIN"
+  sudo systemctl daemon-reload
+  sudo systemctl restart propel.service
+  daemon_wait
+  sudo "$P" kill --all > /dev/null || true
   if [ -s "$NATIVE_PID" ]; then
     local pid
     pid=$(cat "$NATIVE_PID")
@@ -578,14 +874,14 @@ cmd_cleanup() {
   fi
   mocknet_down
   if strays; then die "cleanup: the above is still left"; fi
-  log "cleanup: no instance, holder, firecracker, native Paper or mock network left"
+  log "cleanup: no instance, firecracker, native Paper or mock network left"
 }
 
 cmd_summary() {
   local r=$IT/results.jsonl
   [ -s "$r" ] || { echo "no results"; return 0; }
   echo '```'
-  for it in it2 it3 it4 it8 it9 it10 it11; do
+  for it in it2 it3 it4 it5 it6 it8 it9 it10 it11; do
     local n
     n=$(jq -r --arg it "$it" 'select(.it == $it) | .timings_ms.load_to_slp' "$r" | grep -c . || true)
     [ "$n" -gt 0 ] || continue
@@ -615,7 +911,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | it2 | it3 | it4 | it7 | it8 | it9 | it10 | it11 | it12)
+  build | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12)
     preflight
     "cmd_$cmd" "$@"
     ;;

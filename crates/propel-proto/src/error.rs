@@ -16,6 +16,7 @@ pub enum ErrorCode {
     RecipeInvalid,
     DaemonUnreachable,
     VersionMismatch,
+    Unauthorized,
     Timeout,
     ExpectNotMatched,
     NotFound,
@@ -36,12 +37,13 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every code, in declaration order.
-    pub const ALL: [ErrorCode; 21] = [
+    pub const ALL: [ErrorCode; 22] = [
         ErrorCode::Internal,
         ErrorCode::InvalidArgument,
         ErrorCode::RecipeInvalid,
         ErrorCode::DaemonUnreachable,
         ErrorCode::VersionMismatch,
+        ErrorCode::Unauthorized,
         ErrorCode::Timeout,
         ErrorCode::ExpectNotMatched,
         ErrorCode::NotFound,
@@ -68,6 +70,7 @@ impl ErrorCode {
             ErrorCode::RecipeInvalid => "recipe_invalid",
             ErrorCode::DaemonUnreachable => "daemon_unreachable",
             ErrorCode::VersionMismatch => "version_mismatch",
+            ErrorCode::Unauthorized => "unauthorized",
             ErrorCode::Timeout => "timeout",
             ErrorCode::ExpectNotMatched => "expect_not_matched",
             ErrorCode::NotFound => "not_found",
@@ -94,7 +97,8 @@ impl ErrorCode {
             ErrorCode::InvalidArgument | ErrorCode::RecipeInvalid => 2,
             // Completed (spec leaves open): both are "fix your invocation" conflicts.
             ErrorCode::InUse | ErrorCode::NameConflict => 2,
-            ErrorCode::DaemonUnreachable | ErrorCode::VersionMismatch => 3,
+            // Completed: a missing or wrong API token means the client can't talk to the daemon.
+            ErrorCode::DaemonUnreachable | ErrorCode::VersionMismatch | ErrorCode::Unauthorized => 3,
             ErrorCode::Timeout | ErrorCode::ExpectNotMatched => 4,
             ErrorCode::NotFound => 5,
             ErrorCode::SnapshotStale | ErrorCode::UnsupportedSnapshot => 6,
@@ -123,6 +127,7 @@ impl ErrorCode {
             // Completed rows (spec §5.2 leaves these open):
             ErrorCode::UnsupportedSnapshot => 409, // same family as snapshot_stale
             ErrorCode::VersionMismatch => 409,     // client/daemon build conflict
+            ErrorCode::Unauthorized => 401,        // the TCP listener's bearer token
             ErrorCode::DownloadFailed => 503,      // retryable infra, like infra_*
             ErrorCode::DaemonUnreachable => 503,   // client-side only; never sent by a daemon
             ErrorCode::BootFailed
@@ -193,12 +198,13 @@ mod tests {
     use std::collections::BTreeSet;
 
     /// The full mapping, row by row. Spec §5.1 (exit) / §5.2 (status); `*` = a row the spec leaves open, completed here.
-    const TABLE: [(ErrorCode, &str, u8, u16, bool); 21] = [
+    const TABLE: [(ErrorCode, &str, u8, u16, bool); 22] = [
         (ErrorCode::Internal, "internal", 1, 500, false),
         (ErrorCode::InvalidArgument, "invalid_argument", 2, 400, false),
         (ErrorCode::RecipeInvalid, "recipe_invalid", 2, 422, false),
         (ErrorCode::DaemonUnreachable, "daemon_unreachable", 3, 503, true), // * status
         (ErrorCode::VersionMismatch, "version_mismatch", 3, 409, false),    // * status
+        (ErrorCode::Unauthorized, "unauthorized", 3, 401, false),           // * exit + status
         (ErrorCode::Timeout, "timeout", 4, 408, false),
         (ErrorCode::ExpectNotMatched, "expect_not_matched", 4, 422, false),
         (ErrorCode::NotFound, "not_found", 5, 404, false),

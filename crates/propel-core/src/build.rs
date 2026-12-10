@@ -149,6 +149,8 @@ pub struct BuildInput<'a> {
     pub dir: &'a Path,
     pub origin: Option<&'a str>,
     pub lock: Option<&'a Lock>,
+    /// The local inputs the client uploaded (the daemon builds from these, not from `dir`).
+    pub inputs: Option<&'a propel_proto::api::UploadedInputs>,
 }
 
 /// Everything a build runs against.
@@ -161,6 +163,9 @@ pub struct Builder<'a> {
     pub host: &'a HostFacts,
     pub hot_kind: HotKind,
     pub hot_env: &'a dyn HotEnv,
+    /// Commit with the disk tier `pending` and leave step 10 to the caller (the daemon writes
+    /// it in the background, [`snapshots::finish_disk_tier`]).
+    pub defer_disk_tier: bool,
 }
 
 impl std::fmt::Debug for Builder<'_> {
@@ -316,6 +321,7 @@ impl Builder<'_> {
                 origin: input.origin,
                 lock: input.lock,
                 locked: opts.locked,
+                inputs: input.inputs,
             },
             &mut |m| progress(BuildPhase::Resolve, m),
         )?;
@@ -403,7 +409,15 @@ impl Builder<'_> {
         let cached = if force { None } else { self.cached(&fp_hash, eff)? };
         if let Some(mut m) = cached {
             progress(BuildPhase::Commit, format!("cached: {}", m.id));
-            let disk = if eff.store == propel_proto::api::Store::Disk && !snapshots::disk_ready(&m) {
+            let want_disk = eff.store == propel_proto::api::Store::Disk && !snapshots::disk_ready(&m);
+            let disk = if want_disk && self.defer_disk_tier {
+                // Pending already (being written), or marked now for the caller to write.
+                if !snapshots::disk_pending(&m) {
+                    snapshots::mark_disk_pending(&mut m);
+                    snapshots::write_manifest(self.store, &m)?;
+                }
+                None
+            } else if want_disk {
                 // It was built `--store memory`; this build asks for durability.
                 let hot = m.artifacts.mem.tiers.hot.as_ref().map(|h| PathBuf::from(&h.path));
                 let hot = hot.ok_or_else(|| PropelError::Internal(format!("{} has no memory tier", m.id)))?;
@@ -715,6 +729,9 @@ impl Builder<'_> {
             guest_uptime_ms: uptime.uptime_ms,
             timings,
         });
+        if eff.store == propel_proto::api::Store::Disk && self.defer_disk_tier {
+            snapshots::mark_disk_pending(&mut m);
+        }
         m.seal()?;
         snapshots::commit(self.store, &staging, &m)?;
         staging_guard.disarm();
@@ -722,7 +739,7 @@ impl Builder<'_> {
         timings.insert("commit".to_owned(), ms_since(t));
 
         // 10. disk tier
-        let disk = if eff.store == propel_proto::api::Store::Disk {
+        let disk = if eff.store == propel_proto::api::Store::Disk && !self.defer_disk_tier {
             progress(BuildPhase::Commit, "disk tier (zstd-1 per 2 MiB)".into());
             let d = snapshots::write_disk_tier(self.store, &mut m, &hot_dst)?;
             timings.insert("disk_tier".to_owned(), d.ms);

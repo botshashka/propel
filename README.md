@@ -5,12 +5,30 @@ Instant, disposable Minecraft (Paper) servers restored from Firecracker microVM 
 restores it in ~100 ms with the guest clock stepped to now; `propel kill` throws it away, exactly
 rolled back by construction.
 
-> Pre-release. Status: **M2** (guest init, network slots, cold boot) — `propel doctor` checks a
-> host, `sudo propel setup` installs Firecracker, the guest kernel and a guest root filesystem,
-> the hidden `sudo propel debug boot <server-dir>` cold-boots a Paper server in a microVM (Linux
-> with KVM), `propel ping HOST:PORT` speaks Server List Ping, `propel version` / `init` work and
-> `propel build` validates recipes locally; everything else reports the milestone that ships it.
+> Pre-release. Status: **M4** (the daemon and its CLI). On a Linux KVM host, `sudo propel setup`
+> installs Firecracker, the guest kernel, a guest root filesystem and systemd's `propel.socket`,
+> which starts the root daemon (`propel serve`) on the first request; `propel build` snapshots a
+> recipe, `propel spawn` / `reset` / `ls` / `exec` / `logs` / `kill` and `propel snapshots …`
+> drive it over `/run/propel/propel.sock` (group `propel`), or over `--host http://HOST:7171`
+> with `PROPEL_API_TOKEN`. The macOS bridge (M5) reports the milestone that ships it.
 > The spec and plan live in [`docs/v0.1-spec.md`](docs/v0.1-spec.md).
+
+## Use
+
+```bash
+sudo propel setup                  # runtime assets, propel.socket + propel.service, and you in
+                                   # group propel (log in again to use it without sudo)
+propel init my-server && cd my-server
+propel build                       # bake + snapshot → propel.lock
+propel spawn                       # ✓ Spawned … : Minecraft on 127.0.0.1:25600
+propel ls; propel exec INSTANCE "say hi" --expect hi; propel kill --all
+```
+
+`ppl` is the short name: `sudo ln -s "$(command -v propel)" /usr/local/bin/ppl` (or
+`alias ppl=propel`). Every command takes `--json` (the API's own objects, stable for scripts) and
+exits with the error's code (`2` in use, `3` daemon unreachable, `7` no capacity, … — see
+§5.1 of the spec). Without systemd, the CLI starts `propel serve --session --idle-exit 10m`
+itself the first time it is run as root.
 
 ## Layout
 

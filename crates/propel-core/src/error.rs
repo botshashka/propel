@@ -30,6 +30,10 @@ pub enum PropelError {
     #[error("version mismatch: client build {client}, daemon build {daemon}")]
     VersionMismatch { client: String, daemon: String },
 
+    /// The daemon's TCP listener refused the request's API token (missing or wrong).
+    #[error("unauthorized: {message}")]
+    Unauthorized { message: String },
+
     #[error("timed out after {after_ms} ms waiting for {what}")]
     Timeout { what: String, after_ms: u64 },
 
@@ -118,6 +122,7 @@ impl PropelError {
             PropelError::RecipeInvalid { .. } => ErrorCode::RecipeInvalid,
             PropelError::DaemonUnreachable { .. } => ErrorCode::DaemonUnreachable,
             PropelError::VersionMismatch { .. } => ErrorCode::VersionMismatch,
+            PropelError::Unauthorized { .. } => ErrorCode::Unauthorized,
             PropelError::Timeout { .. } => ErrorCode::Timeout,
             PropelError::ExpectNotMatched { .. } => ErrorCode::ExpectNotMatched,
             PropelError::NotFound { .. } => ErrorCode::NotFound,
@@ -175,6 +180,7 @@ impl PropelError {
         match self {
             PropelError::Internal(_)
             | PropelError::InvalidArgument(_)
+            | PropelError::Unauthorized { .. }
             | PropelError::StepFailed { .. }
             | PropelError::InfraKvmEntryFailed { .. } => None,
             PropelError::RecipeInvalid { path, problems } => {
@@ -324,6 +330,9 @@ mod tests {
                 client: s("abc"),
                 daemon: s("def"),
             },
+            PropelError::Unauthorized {
+                message: s("missing bearer token"),
+            },
             PropelError::Timeout {
                 what: s("SLP"),
                 after_ms: 30_000,
@@ -417,17 +426,18 @@ mod tests {
     fn messages_are_human_readable() {
         let msgs: Vec<String> = every_variant().iter().map(ToString::to_string).collect();
         assert_eq!(msgs[2], "invalid recipe propel.toml: schema: must be 1");
-        assert_eq!(msgs[8], "snapshot \"snp_1\" is in use by ins_1, ins_2");
+        assert_eq!(msgs[5], "unauthorized: missing bearer token");
+        assert_eq!(msgs[9], "snapshot \"snp_1\" is in use by ins_1, ins_2");
         assert_eq!(
-            msgs[10],
+            msgs[11],
             "snapshot snp_1 is stale on this host (fingerprint.host_kernel.release)"
         );
         assert_eq!(
-            msgs[13],
+            msgs[14],
             "environment unsupported: no /dev/kvm; gVisor backend is v0.2"
         );
         assert_eq!(
-            msgs[14],
+            msgs[15],
             "propel spawn is not implemented in this build (planned: M3b)"
         );
         assert_eq!(

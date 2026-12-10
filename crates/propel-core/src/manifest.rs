@@ -310,12 +310,11 @@ impl Manifest {
         &self,
         eligibility: &crate::eligibility::Eligibility,
     ) -> propel_proto::api::Snapshot<Manifest> {
-        propel_proto::api::Snapshot {
-            manifest: self.clone(),
-            eligible: eligibility.is_eligible(),
-            ineligible_reasons: eligibility.reasons.clone(),
-            cached: false,
-        }
+        propel_proto::api::Snapshot::new(
+            self.clone(),
+            eligibility.is_eligible(),
+            eligibility.reasons.clone(),
+        )
     }
 }
 

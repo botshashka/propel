@@ -1,0 +1,551 @@
+use super::*;
+use crate::daemon::fake::{FakeBackend, SNAPSHOT_ID};
+use axum::http::Request as HttpRequest;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+fn app(fake: &Arc<FakeBackend>) -> Router {
+    router(fake.clone(), Arc::new(Activity::default()))
+}
+
+/// A response as status, headers and body bytes.
+struct Got {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+impl Got {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|e| panic!("{e}: {:?}", self.body))
+    }
+    fn code(&self) -> String {
+        self.json()["error"]["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+    fn lines(&self) -> Vec<Value> {
+        String::from_utf8_lossy(&self.body)
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+}
+
+async fn send(r: &Router, method: &str, uri: &str, body: Option<Value>, headers: &[(&str, &str)]) -> Got {
+    let body = body.map_or_else(Vec::new, |v| serde_json::to_vec(&v).unwrap());
+    raw(r, method, uri, body, headers).await
+}
+
+async fn raw(r: &Router, method: &str, uri: &str, body: impl Into<Body>, headers: &[(&str, &str)]) -> Got {
+    let mut b = HttpRequest::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    let resp = r.clone().oneshot(b.body(body.into()).unwrap()).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    Got {
+        status,
+        headers,
+        body,
+    }
+}
+
+#[tokio::test]
+async fn health_and_the_api_header_on_every_response() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let g = send(&r, "GET", "/v1/health", None, &[]).await;
+    assert_eq!(g.status, StatusCode::OK);
+    assert_eq!(g.headers[API_HEADER], "1");
+    let h: propel_proto::api::Health = serde_json::from_slice(&g.body).unwrap();
+    assert_eq!((h.api, h.pid), (1, Some(4242)));
+    // Errors carry it too, and every unknown route is a JSON 404.
+    let g = send(&r, "GET", "/v2/nope", None, &[]).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::NOT_FOUND, "not_found")
+    );
+    assert_eq!(g.headers[API_HEADER], "1");
+    assert!(
+        g.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("GET /v2/nope")
+    );
+    let g = send(&r, "PUT", "/v1/health", None, &[]).await;
+    assert_eq!(g.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(g.code(), "invalid_argument");
+}
+
+#[tokio::test]
+async fn reserved_v02_routes_are_not_implemented() {
+    let r = app(&FakeBackend::new());
+    for (m, uri) in [
+        ("POST", "/v1/instances/ins_x/hibernate"),
+        ("GET", "/v1/volumes"),
+        ("POST", "/v1/volumes/v1/attach"),
+        ("DELETE", "/v1/proxies"),
+        ("GET", "/v1/proxies/p/routes"),
+    ] {
+        let g = send(&r, m, uri, None, &[]).await;
+        assert_eq!(g.status, StatusCode::NOT_IMPLEMENTED, "{m} {uri}");
+        assert_eq!(g.code(), "not_implemented");
+        assert_eq!(g.json()["error"]["details"]["available_in"], "v0.2");
+    }
+}
+
+#[tokio::test]
+async fn blobs_dedupe_and_verify_on_receipt() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let sha = Sha256Hex::of(b"jar bytes").to_string();
+    let head = format!("/v1/blobs/sha256:{sha}");
+    assert_eq!(
+        send(&r, "HEAD", &head, None, &[]).await.status,
+        StatusCode::NOT_FOUND
+    );
+    // A body that doesn't match its header is refused, and nothing is stored.
+    let g = raw(&r, "POST", "/v1/blobs", "other bytes", &[(SHA256_HEADER, &sha)]).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::BAD_REQUEST, "invalid_argument")
+    );
+    assert_eq!(
+        send(&r, "HEAD", &head, None, &[]).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let with_prefix = format!("sha256:{sha}");
+    let g = raw(
+        &r,
+        "POST",
+        "/v1/blobs",
+        "jar bytes",
+        &[(SHA256_HEADER, &with_prefix)],
+    )
+    .await;
+    assert_eq!(g.status, StatusCode::CREATED);
+    assert_eq!(g.json(), json!({"sha256": sha, "bytes": 9}));
+    assert_eq!(send(&r, "HEAD", &head, None, &[]).await.status, StatusCode::OK);
+    // Bare hex works for HEAD as well; a malformed digest is a 400 either way.
+    assert_eq!(
+        send(&r, "HEAD", &format!("/v1/blobs/{sha}"), None, &[])
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&r, "HEAD", "/v1/blobs/sha256:xyz", None, &[]).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let g = raw(&r, "POST", "/v1/blobs", "x", &[]).await;
+    assert!(
+        g.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(SHA256_HEADER)
+    );
+    let g = raw(&r, "POST", "/v1/blobs", "x", &[(SHA256_HEADER, "nope")]).await;
+    assert_eq!(g.code(), "invalid_argument");
+}
+
+#[tokio::test]
+async fn a_blocking_build_returns_the_snapshot_and_cached_is_200() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let req = json!({"recipe": {"server": {"paper": "26.3", "eula": true}}, "name": "lobby"});
+    let g = send(&r, "POST", "/v1/snapshots", Some(req.clone()), &[]).await;
+    assert_eq!(g.status, StatusCode::CREATED);
+    assert_eq!(g.json()["id"], SNAPSHOT_ID);
+    assert_eq!(g.json()["lock_changed"], true);
+    assert_eq!(
+        fake.state().last_build.as_ref().unwrap().name.as_deref(),
+        Some("lobby")
+    );
+    let mut with_lock = req.clone();
+    with_lock["lock"] = json!({"version": 1});
+    let g = send(&r, "POST", "/v1/snapshots", Some(with_lock), &[]).await;
+    assert_eq!(g.status, StatusCode::OK);
+    assert_eq!(g.json()["cached"], true);
+    // Malformed and mistyped bodies are 400s with the reason.
+    let g = raw(&r, "POST", "/v1/snapshots", "{not json", &[]).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::BAD_REQUEST, "invalid_argument")
+    );
+    let g = send(
+        &r,
+        "POST",
+        "/v1/snapshots",
+        Some(json!({"recipe": {}, "bogus": 1})),
+        &[],
+    )
+    .await;
+    assert!(g.json()["error"]["message"].as_str().unwrap().contains("bogus"));
+    // A backend error is its code's status.
+    fake.state().fail.insert(
+        "build",
+        PropelError::RecipeInvalid {
+            path: None,
+            problems: vec!["server.paper: missing".into()],
+        },
+    );
+    let g = send(&r, "POST", "/v1/snapshots", Some(req), &[]).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, "recipe_invalid")
+    );
+}
+
+#[tokio::test]
+async fn a_streaming_build_sends_progress_then_its_result_or_error() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let req = json!({"recipe": {}});
+    let g = send(
+        &r,
+        "POST",
+        "/v1/snapshots",
+        Some(req.clone()),
+        &[("accept", NDJSON)],
+    )
+    .await;
+    assert_eq!(g.status, StatusCode::OK);
+    assert_eq!(g.headers["content-type"], NDJSON);
+    let lines = g.lines();
+    assert_eq!(
+        lines[0],
+        json!({"event": "progress", "phase": "resolve", "msg": "resolving the recipe"})
+    );
+    assert_eq!(lines[1]["phase"], "boot");
+    let last = lines.last().unwrap();
+    assert_eq!(last["event"], "result");
+    assert_eq!(last["snapshot"]["id"], SNAPSHOT_ID);
+
+    fake.state()
+        .fail
+        .insert("build", PropelError::InvalidArgument("bad name".into()));
+    let accept = "application/json, application/x-ndjson";
+    let g = send(&r, "POST", "/v1/snapshots", Some(req), &[("accept", accept)]).await;
+    let lines = g.lines();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["event"], "error");
+    assert_eq!(lines[0]["error"]["code"], "invalid_argument");
+}
+
+async fn serve_tcp(
+    fake: &Arc<FakeBackend>,
+    activity: Arc<Activity>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(fake.clone(), activity);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, server)
+}
+
+use std::net::SocketAddr;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// Reads from `s` until the text so far contains `needle`.
+async fn read_until(s: &mut tokio::net::TcpStream, needle: &str) -> String {
+    let mut buf = vec![0u8; 4096];
+    let mut got = String::new();
+    while !got.contains(needle) {
+        let n = s.read(&mut buf).await.unwrap();
+        assert!(n > 0, "the stream ended early: {got}");
+        got.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    got
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streaming_build_whose_client_goes_away_is_cancelled() {
+    let fake = FakeBackend::new();
+    fake.state().build_blocks = true;
+    let (addr, server) = serve_tcp(&fake, Arc::new(Activity::default())).await;
+    let body = br#"{"recipe":{}}"#;
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(
+        format!(
+            "POST /v1/snapshots HTTP/1.1\r\nhost: x\r\naccept: {NDJSON}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    s.write_all(body).await.unwrap();
+    // The first progress line arrives; then the client hangs up mid-build.
+    read_until(&mut s, "\"progress\"").await;
+    drop(s);
+    let t = Instant::now();
+    while !fake.state().build_cancelled {
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "the build was never cancelled"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocking_build_whose_request_is_dropped_is_cancelled() {
+    let fake = FakeBackend::new();
+    fake.state().build_blocks = true;
+    let r = app(&fake);
+    let req = HttpRequest::builder()
+        .method("POST")
+        .uri("/v1/snapshots")
+        .body(Body::from(r#"{"recipe":{}}"#))
+        .unwrap();
+    // Polled until the build runs, then dropped.
+    let _ = tokio::time::timeout(Duration::from_millis(200), r.oneshot(req)).await;
+    let t = Instant::now();
+    while !fake.state().build_cancelled {
+        assert!(t.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn snapshot_routes_resolve_names_and_refuse_removing_one_in_use() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let g = send(&r, "GET", "/v1/snapshots", None, &[]).await;
+    assert_eq!(g.json().as_array().unwrap().len(), 1);
+    let g = send(&r, "GET", "/v1/snapshots/lp-demo", None, &[]).await;
+    assert_eq!(g.json()["id"], SNAPSHOT_ID);
+    assert_eq!(g.json()["eligible"], true);
+    let g = send(&r, "GET", "/v1/snapshots/nope", None, &[]).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::NOT_FOUND, "not_found")
+    );
+    let g = send(&r, "POST", "/v1/snapshots/lp-demo/warm", None, &[]).await;
+    assert_eq!(g.json()["rehydrated"], true);
+    let g = send(&r, "POST", "/v1/snapshots/prune", None, &[]).await;
+    assert_eq!(g.status, StatusCode::OK);
+    assert_eq!(g.json()["freed_bytes"], 1_048_576);
+    let g = send(
+        &r,
+        "POST",
+        "/v1/snapshots/prune",
+        Some(json!({"keep_last": "x"})),
+        &[],
+    )
+    .await;
+    assert_eq!(g.code(), "invalid_argument");
+    assert!(fake.state().calls.iter().any(|c| c.starts_with("prune {")));
+
+    // In use by a live instance: 409 without force, both gone with it.
+    let g = send(
+        &r,
+        "POST",
+        "/v1/instances",
+        Some(json!({"snapshot": "lp-demo"})),
+        &[],
+    )
+    .await;
+    let ins = g.json()["id"].as_str().unwrap().to_owned();
+    let g = send(&r, "DELETE", "/v1/snapshots/lp-demo", None, &[]).await;
+    assert_eq!((g.status, g.code().as_str()), (StatusCode::CONFLICT, "in_use"));
+    assert_eq!(g.json()["error"]["details"]["dependents"], json!([ins]));
+    let g = send(&r, "DELETE", "/v1/snapshots/lp-demo?force=nah", None, &[]).await;
+    assert_eq!(g.code(), "invalid_argument");
+    let g = send(&r, "DELETE", "/v1/snapshots/lp-demo?force=true", None, &[]).await;
+    assert_eq!(
+        g.json(),
+        json!({"removed": [SNAPSHOT_ID], "freed_bytes": 1u64 << 30})
+    );
+    assert!(fake.state().instances.is_empty());
+}
+
+#[tokio::test]
+async fn instance_routes_spawn_list_reset_exec_and_kill() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let spawn = |body: Value| send(&r, "POST", "/v1/instances", Some(body), &[]);
+    // One instance: an object; several: an array.
+    let g = spawn(json!({"snapshot": "lp-demo", "name": "a"})).await;
+    assert_eq!(g.status, StatusCode::CREATED);
+    assert_eq!(g.json()["name"], "a");
+    let g = spawn(json!({"snapshot": "lp-demo", "count": 2})).await;
+    assert_eq!(g.json().as_array().unwrap().len(), 2);
+    for count in [0, 65] {
+        let g = spawn(json!({"snapshot": "lp-demo", "count": count})).await;
+        assert_eq!(g.code(), "invalid_argument");
+    }
+    // A taken name, then capacity (503 + Retry-After).
+    let g = spawn(json!({"snapshot": "lp-demo", "name": "a"})).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::CONFLICT, "name_conflict")
+    );
+    let g = spawn(json!({"snapshot": "lp-demo", "count": 2})).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, "capacity_exhausted")
+    );
+    assert_eq!(g.headers[header::RETRY_AFTER], "1");
+    let spawned = fake.state().last_spawn.clone().unwrap();
+    assert_eq!((spawned.count, spawned.wait_capacity_ms), (2, 0));
+
+    let g = send(&r, "GET", "/v1/instances", None, &[]).await;
+    assert_eq!(g.json().as_array().unwrap().len(), 3);
+    fake.state()
+        .exited
+        .push(crate::daemon::fake::instance(9, None, SNAPSHOT_ID));
+    let g = send(&r, "GET", "/v1/instances?all=true", None, &[]).await;
+    assert_eq!(g.json().as_array().unwrap().len(), 4);
+    let g = send(&r, "GET", "/v1/instances?bogus=1", None, &[]).await;
+    assert_eq!(g.code(), "invalid_argument");
+    let g = send(&r, "GET", "/v1/instances/a", None, &[]).await;
+    let old = g.json();
+    assert_eq!(old["state"], "ready");
+
+    // Reset: a new id in the same slot and on the same ports.
+    let g = send(&r, "POST", "/v1/instances/a/reset", None, &[]).await;
+    assert_eq!(g.status, StatusCode::OK);
+    let new = g.json();
+    assert_ne!(new["id"], old["id"]);
+    assert_eq!((&new["slot"], &new["ports"]), (&old["slot"], &old["ports"]));
+    assert!(
+        fake.state()
+            .calls
+            .contains(&"reset a timeout_ms=30000".to_owned())
+    );
+
+    // Exec: a console line, an unmatched expectation (422), a shell command, a bad body.
+    let exec = |body: Value| send(&r, "POST", "/v1/instances/a/exec", Some(body), &[]);
+    assert_eq!(exec(json!({"line": "say hi"})).await.json()["matched"], true);
+    let g = exec(json!({"line": "say hi", "expect": "nope"})).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, "expect_not_matched")
+    );
+    let g = exec(json!({"shell": true, "argv": ["echo", "x"]})).await;
+    assert_eq!(g.json()["stdout"], "echo x\n");
+    assert_eq!(
+        exec(json!({"line": "a", "shell": true})).await.code(),
+        "invalid_argument"
+    );
+    fake.state()
+        .fail
+        .insert("exec", PropelError::timeout("the expect", Duration::from_secs(1)));
+    let g = exec(json!({"line": "x"})).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::REQUEST_TIMEOUT, "timeout")
+    );
+
+    // Kill: gone; missing is a 404 unless ignored.
+    let g = send(&r, "DELETE", "/v1/instances/a", None, &[]).await;
+    assert_eq!(g.json()["state"], "gone");
+    let g = send(&r, "DELETE", "/v1/instances/a", None, &[]).await;
+    assert_eq!(g.status, StatusCode::NOT_FOUND);
+    let g = send(&r, "DELETE", "/v1/instances/a?ignore_missing=true", None, &[]).await;
+    assert_eq!(g.json(), json!({"id": "a", "state": "gone"}));
+}
+
+#[tokio::test]
+async fn logs_stream_ndjson_from_an_offset_and_errors_before_the_first_line() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    send(
+        &r,
+        "POST",
+        "/v1/instances",
+        Some(json!({"snapshot": "lp-demo", "name": "a"})),
+        &[],
+    )
+    .await;
+    let g = send(&r, "GET", "/v1/instances/a/logs", None, &[]).await;
+    assert_eq!(g.headers["content-type"], NDJSON);
+    let lines = g.lines();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(
+        lines[0],
+        json!({"offset": 0, "next": 30, "text": "[00:00:01 INFO]: Done (1.0s)!"})
+    );
+    let g = send(&r, "GET", "/v1/instances/a/logs?from=30", None, &[]).await;
+    assert_eq!(g.lines().len(), 2);
+    let g = send(&r, "GET", "/v1/instances/nope/logs", None, &[]).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::NOT_FOUND, "not_found")
+    );
+    let g = send(&r, "GET", "/v1/instances/a/logs?from=x", None, &[]).await;
+    assert_eq!(g.code(), "invalid_argument");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_followed_log_ends_when_its_client_goes_away() {
+    let fake = FakeBackend::new();
+    fake.state()
+        .instances
+        .push(crate::daemon::fake::instance(1, Some("a".into()), SNAPSHOT_ID));
+    let activity = Arc::new(Activity::default());
+    let (addr, server) = serve_tcp(&fake, activity.clone()).await;
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET /v1/instances/a/logs?follow=true HTTP/1.1\r\nhost: x\r\n\r\n")
+        .await
+        .unwrap();
+    read_until(&mut s, "left").await;
+    assert!(
+        !activity.idle_for(Duration::ZERO),
+        "a streaming response is in flight"
+    );
+    drop(s);
+    // The keepalive's failed write ends the stream; the request is no longer in flight.
+    let t = Instant::now();
+    while !activity.idle_for(Duration::ZERO) {
+        assert!(t.elapsed() < Duration::from_secs(10), "the follow never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    server.abort();
+}
+
+#[test]
+fn error_responses_carry_the_status_body_and_retry_after() {
+    let r = ApiError(PropelError::CapacityExhausted {
+        resource: "pool".into(),
+        need: 2,
+        available: 1,
+        retry_after_s: 7,
+    })
+    .into_response();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.headers()[header::RETRY_AFTER], "7");
+    // Other 503s (infra) default to one second; non-503s have none.
+    let r = ApiError(PropelError::InfraKvmEntryFailed { message: "x".into() }).into_response();
+    assert_eq!(r.headers()[header::RETRY_AFTER], "1");
+    let r = ApiError(PropelError::Internal("x".into())).into_response();
+    assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(r.headers().get(header::RETRY_AFTER).is_none());
+    let mut h = HeaderMap::new();
+    assert!(!wants_ndjson(&h));
+    h.insert(
+        header::ACCEPT,
+        HeaderValue::from_static("application/x-ndjson; q=1"),
+    );
+    assert!(wants_ndjson(&h));
+}
+
+#[test]
+fn activity_counts_requests_in_flight() {
+    let a = Arc::new(Activity::default());
+    assert!(a.idle_for(Duration::ZERO));
+    assert!(!a.idle_for(Duration::from_secs(3600)), "it just started");
+    let g = InFlight::new(&a);
+    assert!(!a.idle_for(Duration::ZERO));
+    drop(g);
+    assert!(a.idle_for(Duration::ZERO));
+}

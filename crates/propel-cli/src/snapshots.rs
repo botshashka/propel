@@ -1,14 +1,15 @@
-//! `propel snapshots ls|inspect|rm|prune|warm`, in-process against the store.
+//! `propel snapshots ls|inspect|rm|prune|warm`: clients of the daemon's `/v1/snapshots`
+//! routes. `--json` prints the daemon's answer as it is.
 
 use crate::cli::SnapshotsCmd;
+use crate::client::{Client, seg};
 use crate::{Ctx, Out, emit_json, line};
 use propel_core::assets::installed::InstalledAssets;
-use propel_core::eligibility::HostFacts;
-use propel_core::manifest::{HotKind, Manifest, SnapshotState};
-use propel_core::snapshots::hot::HotEnv;
-use propel_core::snapshots::{self, HotState, PruneReport, Row, WarmReport};
+use propel_core::manifest::{Manifest, SnapshotState};
+use propel_core::snapshots::{HotState, PruneReport, Row, WarmReport};
 use propel_core::{PropelError, Result};
 use propel_proto::api::{PruneRequest, PruneResponse, Snapshot};
+use serde_json::Value;
 use std::io::Write;
 
 /// The installed runtime assets, or how to get them.
@@ -18,40 +19,6 @@ pub fn installed_assets(ctx: &Ctx) -> Result<InstalledAssets> {
         message: format!("no runtime assets under {}", store.runtime.display()),
         remedy: Some("sudo propel setup".into()),
     })
-}
-
-/// This host's side of the fingerprint, when it can be known (Linux with assets installed).
-pub fn host_facts(ctx: &Ctx) -> Option<HostFacts> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    propel_core::hostfp::current(&installed_assets(ctx).ok()?).ok()
-}
-
-/// The hot tier this host restores from: hugetlbfs for the hugetlb backing, tmpfs otherwise.
-pub fn hot_kind(ctx: &Ctx) -> Result<HotKind> {
-    use crate::ctx::{HostSnapshot, ProbeDepth};
-    use propel_core::backing::{BackingInput, BackingRequest};
-    let HostSnapshot::Linux(f) = ctx.probe(ProbeDepth::Backing) else {
-        return Ok(HotKind::Tmpfs);
-    };
-    let c = propel_core::probe::classify(&f);
-    let d = propel_core::backing::decide(BackingRequest::Auto, &BackingInput::from_facts(&f, &c))?;
-    Ok(d.hot_kind())
-}
-
-/// The API view of a snapshot, with its eligibility here (an unknown host is never eligible).
-pub fn api_view(m: &Manifest, host: Option<&HostFacts>) -> Snapshot<Manifest> {
-    m.to_api(&snapshots::eligibility(m, host, jiff::Timestamp::now()))
-}
-
-fn hot_env(ctx: &Ctx) -> Box<dyn HotEnv> {
-    #[cfg(target_os = "linux")]
-    if ctx.is_root {
-        return Box::new(propel_core::snapshots::hot::SystemHot { store: ctx.store() });
-    }
-    let _ = ctx;
-    Box::new(propel_core::snapshots::hot::PlainDirs)
 }
 
 /// Bytes for humans: `512 MiB`, `1.3 GiB`.
@@ -77,9 +44,9 @@ pub fn ls_lines(rows: &[Row]) -> Vec<String> {
     )];
     for r in rows {
         let hot = match (r.hot, &r.hot_kind) {
-            (HotState::Present, Some(k)) => k.clone(),
-            (HotState::Missing, _) => "evicted".into(),
-            _ => "–".into(),
+            (HotState::Present, Some(k)) => k.to_string(),
+            (HotState::Missing, _) => "evicted".to_owned(),
+            _ => "–".to_owned(),
         };
         let disk = match (&r.disk, r.disk_bytes) {
             (Some(s), Some(b)) => format!("{s} {}", human_bytes(b)),
@@ -152,8 +119,9 @@ pub fn inspect_lines(s: &Snapshot<Manifest>, verbose: bool) -> Vec<String> {
             } else {
                 String::new()
             },
-            match snapshots::hot_state(m) {
-                HotState::Present => "present",
+            // The daemon's view: the hot file is on its host.
+            match s.hot_state.as_deref() {
+                Some("present") => "present",
                 _ => "evicted: `propel snapshots warm` restores it",
             }
         ),
@@ -248,53 +216,48 @@ pub fn warm_line(r: &WarmReport, verbose: bool) -> String {
     }
 }
 
-pub fn run(ctx: &Ctx, c: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Result<()> {
-    let store = ctx.store();
-    match c {
+/// The daemon's answer as `T` (the prune and warm reports are JSON objects on the wire).
+fn parse<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
+    serde_json::from_value(v).map_err(|e| PropelError::Internal(format!("the daemon's answer: {e}")))
+}
+
+pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Result<()> {
+    match cmd {
         SnapshotsCmd::Ls => {
-            let host = host_facts(ctx);
-            let rows = snapshots::rows(&store, host.as_ref(), jiff::Timestamp::now())?;
+            let v: Vec<Snapshot> = c.get("/v1/snapshots")?;
             if o.json {
-                return emit_json(out, &rows);
+                return emit_json(out, &v);
             }
+            let rows: Vec<Row> = v.iter().map(Row::from_api).collect();
             ls_lines(&rows).into_iter().try_for_each(|l| line(out, l))
         }
         SnapshotsCmd::Inspect { snapshot } => {
-            let host = host_facts(ctx);
-            let m = snapshots::find(&store, snapshot, host.as_ref(), jiff::Timestamp::now())?;
-            let s = api_view(&m, host.as_ref());
+            let v: Snapshot = c.get(&format!("/v1/snapshots/{}", seg(snapshot)))?;
             if o.json {
-                return emit_json(out, &s);
+                return emit_json(out, &v);
             }
+            let s: Snapshot<Manifest> = parse(serde_json::to_value(&v).map_err(PropelError::internal)?)?;
             inspect_lines(&s, o.verbose > 0)
                 .into_iter()
                 .try_for_each(|l| line(out, l))
         }
-        // Refused while live instances restore from it; `--force` kills them first.
+        // Refused (`in_use`) while live instances restore from it; `--force` kills them first.
         SnapshotsCmd::Rm { snapshot, force } => {
-            let host = host_facts(ctx);
-            if *force {
-                let m = snapshots::find(&store, snapshot, host.as_ref(), jiff::Timestamp::now())?;
-                let all = propel_core::instance::list_here(&crate::instances::root(ctx));
-                for l in propel_core::instance::dependents_in(&all, &m.id) {
-                    crate::instances::kill_one(ctx, l)?;
-                }
-            }
-            let _lock = store.lock_exclusive()?;
-            let (id, freed) = snapshots::rm(&store, snapshot, host.as_ref(), &*hot_env(ctx))?;
+            let path = format!(
+                "/v1/snapshots/{}{}",
+                seg(snapshot),
+                if *force { "?force=true" } else { "" }
+            );
+            let r: PruneResponse = c.call::<(), _>("DELETE", &path, None)?;
             if o.json {
-                return emit_json(
-                    out,
-                    &PruneResponse {
-                        removed: vec![id],
-                        freed_bytes: freed,
-                    },
-                );
+                return emit_json(out, &r);
             }
             if o.quiet {
                 return Ok(());
             }
-            line(out, format!("Removed {id} ({})", human_bytes(freed)))
+            r.removed
+                .iter()
+                .try_for_each(|id| line(out, format!("Removed {id} ({})", human_bytes(r.freed_bytes))))
         }
         SnapshotsCmd::Prune {
             expired,
@@ -310,42 +273,24 @@ pub fn run(ctx: &Ctx, c: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Result<(
                 dry_run: *dry_run,
                 verify: *verify,
             };
-            let host = host_facts(ctx);
-            if req.stale && host.is_none() {
-                return Err(PropelError::EnvUnsupported {
-                    message: "--stale compares snapshots with this host's fingerprint, which needs Linux and installed runtime assets".into(),
-                    remedy: Some("sudo propel setup".into()),
-                });
-            }
-            let _lock = store.lock_exclusive()?;
-            let r = snapshots::prune(
-                &store,
-                &req,
-                host.as_ref(),
-                jiff::Timestamp::now(),
-                &*hot_env(ctx),
-            )?;
+            let v: Value = c.call("POST", "/v1/snapshots/prune", Some(&req))?;
             if o.json {
-                return emit_json(out, &r);
+                return emit_json(out, &v);
             }
             if o.quiet {
                 return Ok(());
             }
-            prune_lines(&r).into_iter().try_for_each(|l| line(out, l))
+            prune_lines(&parse(v)?).into_iter().try_for_each(|l| line(out, l))
         }
         SnapshotsCmd::Warm { snapshot } => {
-            let host = host_facts(ctx);
-            let _lock = store.lock_exclusive()?;
-            let mut m = snapshots::find(&store, snapshot, host.as_ref(), jiff::Timestamp::now())?;
-            // Rehydrated onto the tier this host restores from now, whatever it was built on.
-            let r = snapshots::warm(&store, &mut m, &hot_kind(ctx)?, &*hot_env(ctx))?;
+            let v: Value = c.call::<(), _>("POST", &format!("/v1/snapshots/{}/warm", seg(snapshot)), None)?;
             if o.json {
-                return emit_json(out, &r);
+                return emit_json(out, &v);
             }
             if o.quiet {
                 return Ok(());
             }
-            line(out, warm_line(&r, o.verbose > 0))
+            line(out, warm_line(&parse(v)?, o.verbose > 0))
         }
     }
 }

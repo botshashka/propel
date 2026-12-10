@@ -42,6 +42,10 @@ pub struct Ctx {
     /// The runtime dir (tmpfs: staging, hot tier, slot locks): `$PROPEL_RUN_DIR`, else
     /// `/run/propel`.
     pub run_dir: PathBuf,
+    /// `$PROPEL_API_TOKEN`: the bearer token for `--host` (otherwise read from the token file).
+    pub api_token: Option<String>,
+    /// Start a session daemon when none answers on the default socket (root on Linux).
+    pub autostart: bool,
 }
 
 impl std::fmt::Debug for Ctx {
@@ -105,6 +109,8 @@ impl Ctx {
             payload: GuestPayload::embedded,
             provider: None,
             run_dir,
+            api_token: std::env::var("PROPEL_API_TOKEN").ok().filter(|t| !t.is_empty()),
+            autostart: cfg!(target_os = "linux") && propel_core::is_root(),
         })
     }
 
@@ -126,6 +132,8 @@ impl Ctx {
             payload: GuestPayload::embedded,
             provider: None,
             run_dir: dir.join("run"),
+            api_token: None,
+            autostart: false,
         }
     }
 

@@ -1,0 +1,490 @@
+//! The daemon client (spec §5.2): HTTP/1.1 over the daemon's Unix socket (the default) or its
+//! token-authenticated TCP listener (`--host http://ADDR` / `PROPEL_HOST`).
+//!
+//! One connection per request (`Connection: close`), blocking: the CLI makes a handful of
+//! requests per command. Error bodies come back as the daemon's own error (code, message and
+//! details intact), so exit codes are the same as if the command ran in-process.
+
+use crate::cli::Host;
+use crate::ctx::Ctx;
+use propel_core::{PropelError, Result};
+use propel_proto::api::{API_HEADER, NDJSON, SHA256_HEADER};
+use propel_proto::error::ErrorBody;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// How long the CLI waits for an auto-started session daemon's socket.
+const AUTOSTART_WAIT: Duration = Duration::from_secs(15);
+/// A session daemon exits this long after its last instance and request.
+pub const SESSION_IDLE_EXIT: &str = "10m";
+
+trait Stream: Read + Write + Send {}
+impl<T: Read + Write + Send> Stream for T {}
+
+/// Where requests go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Unix(PathBuf),
+    Tcp { addr: String, token: Option<String> },
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Target::Unix(p) => write!(f, "unix:{}", p.display()),
+            Target::Tcp { addr, .. } => write!(f, "http://{addr}"),
+        }
+    }
+}
+
+/// A request's body.
+pub enum Body<'a> {
+    None,
+    Json(Vec<u8>),
+    /// A file, streamed (blob uploads).
+    File(&'a Path, u64),
+}
+
+/// A response: its status and the body, decoded (chunked or not).
+pub struct Response {
+    pub status: u16,
+    reader: BufReader<Box<dyn Read + Send>>,
+}
+
+impl Response {
+    pub fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// The body as `T`.
+    pub fn json<T: DeserializeOwned>(mut self) -> Result<T> {
+        let mut b = Vec::new();
+        self.reader
+            .read_to_end(&mut b)
+            .map_err(|e| PropelError::Internal(format!("reading the daemon's answer: {e}")))?;
+        serde_json::from_slice(&b).map_err(|e| PropelError::Internal(format!("the daemon's answer: {e}")))
+    }
+
+    /// Each non-empty NDJSON line, until `f` returns `false` or the stream ends.
+    pub fn lines(mut self, mut f: impl FnMut(&str) -> Result<bool>) -> Result<()> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self
+                .reader
+                .read_line(&mut line)
+                .map_err(|e| PropelError::Internal(format!("reading the daemon's stream: {e}")))?;
+            if n == 0 {
+                return Ok(());
+            }
+            let l = line.trim_end_matches(['\r', '\n']);
+            // Keepalives.
+            if l.trim().is_empty() {
+                continue;
+            }
+            if !f(l)? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The daemon's error for a non-2xx answer.
+    fn error(self) -> PropelError {
+        let status = self.status;
+        let mut b = Vec::new();
+        let mut r = self.reader;
+        let _ = r.read_to_end(&mut b);
+        match serde_json::from_slice::<ErrorBody>(&b) {
+            Ok(e) => PropelError::Reported(e.error),
+            Err(_) => PropelError::Internal(format!(
+                "the daemon answered {status}: {}",
+                String::from_utf8_lossy(&b).trim()
+            )),
+        }
+    }
+}
+
+/// Decodes `Transfer-Encoding: chunked`.
+struct Chunked<R> {
+    inner: R,
+    left: u64,
+    done: bool,
+}
+
+impl<R: BufRead> Read for Chunked<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.done {
+            return Ok(0);
+        }
+        if self.left == 0 {
+            let mut size = String::new();
+            self.inner.read_line(&mut size)?;
+            let hex = size.trim().split(';').next().unwrap_or("");
+            self.left = u64::from_str_radix(hex, 16).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("bad chunk size {size:?}"),
+                )
+            })?;
+            if self.left == 0 {
+                self.done = true;
+                return Ok(0);
+            }
+        }
+        let want = buf.len().min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let n = self.inner.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        self.left -= n as u64;
+        if self.left == 0 {
+            let mut crlf = String::new();
+            self.inner.read_line(&mut crlf)?;
+        }
+        Ok(n)
+    }
+}
+
+/// The client: a target and how to start a session daemon when none answers.
+#[derive(Debug, Clone)]
+pub struct Client {
+    pub target: Target,
+    /// Start `propel serve --session` when the default socket has no daemon (root only).
+    autostart: Option<PathBuf>,
+}
+
+/// The API token for a TCP target: `$PROPEL_API_TOKEN`, else `$PROPEL_HOME/api-token`, else
+/// `~/.propel/api-token`.
+fn token(ctx: &Ctx) -> Option<String> {
+    if let Some(t) = ctx.api_token.clone().filter(|t| !t.is_empty()) {
+        return Some(t);
+    }
+    let mut files = vec![ctx.propel_home.join(propel_core::daemon::listen::TOKEN_FILE)];
+    if let Some(h) = std::env::var_os("HOME") {
+        files.push(
+            PathBuf::from(h)
+                .join(".propel")
+                .join(propel_core::daemon::listen::TOKEN_FILE),
+        );
+    }
+    files
+        .iter()
+        .find_map(|f| std::fs::read_to_string(f).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+impl Client {
+    /// The client for this command: `--host`/`PROPEL_HOST`, else the daemon socket in the run
+    /// dir.
+    pub fn new(ctx: &Ctx, host: Option<&Host>) -> Client {
+        match host {
+            Some(Host::Unix(p)) => Client {
+                target: Target::Unix(p.clone()),
+                autostart: None,
+            },
+            Some(Host::Http(a)) => Client {
+                target: Target::Tcp {
+                    addr: a.clone(),
+                    token: token(ctx),
+                },
+                autostart: None,
+            },
+            None => Client {
+                target: Target::Unix(ctx.run_dir.join("propel.sock")),
+                autostart: ctx.autostart.then(|| ctx.exe.clone()),
+            },
+        }
+    }
+
+    fn unreachable(&self, e: &std::io::Error) -> PropelError {
+        use std::io::ErrorKind::{ConnectionRefused, NotFound, PermissionDenied};
+        let message = match (&self.target, e.kind()) {
+            (Target::Unix(p), PermissionDenied) => format!(
+                "{e}: {} belongs to root:propel; join the group (`sudo usermod -aG propel $USER`, then log in again) or use sudo",
+                p.display()
+            ),
+            (Target::Unix(_), NotFound | ConnectionRefused) => {
+                format!(
+                    "{e}: no daemon is running; start it with `sudo systemctl start propel.socket` (installed by `sudo propel setup`)"
+                )
+            }
+            (Target::Tcp { .. }, _) => format!("{e}: is `propel serve` running with --http there?"),
+            _ => e.to_string(),
+        };
+        PropelError::DaemonUnreachable {
+            host: self.target.to_string(),
+            message,
+        }
+    }
+
+    fn connect_once(&self) -> std::io::Result<Box<dyn Stream>> {
+        Ok(match &self.target {
+            Target::Unix(p) => Box::new(std::os::unix::net::UnixStream::connect(p)?),
+            Target::Tcp { addr, .. } => Box::new(std::net::TcpStream::connect(addr.as_str())?),
+        })
+    }
+
+    fn connect(&self) -> Result<Box<dyn Stream>> {
+        match self.connect_once() {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                use std::io::ErrorKind::{ConnectionRefused, NotFound};
+                if let (Some(exe), Target::Unix(sock), NotFound | ConnectionRefused) =
+                    (&self.autostart, &self.target, e.kind())
+                {
+                    self.start_session(exe, sock)?;
+                    return self.connect_once().map_err(|e| self.unreachable(&e));
+                }
+                Err(self.unreachable(&e))
+            }
+        }
+    }
+
+    /// No systemd socket: `propel serve --session --idle-exit 10m` in the background (its log in
+    /// the run dir), then wait for its socket.
+    fn start_session(&self, exe: &Path, sock: &Path) -> Result<()> {
+        use std::os::unix::process::CommandExt;
+        let dir = propel_core::fsx::parent_dir(sock);
+        std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
+        let log_path = dir.join("propel-serve.log");
+        let log = std::fs::File::create(&log_path).map_err(|e| PropelError::io("create", &log_path, e))?;
+        let err = log
+            .try_clone()
+            .map_err(|e| PropelError::io("open", &log_path, e))?;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["serve", "--session", "--idle-exit", SESSION_IDLE_EXIT, "--listen"])
+            .arg(format!("unix:{}", sock.display()))
+            .stdin(std::process::Stdio::null())
+            .stdout(log)
+            .stderr(err);
+        // SAFETY: setsid in the child before exec: the daemon outlives this command's session.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().map_err(|e| {
+            PropelError::Internal(format!("starting `{} serve --session`: {e}", exe.display()))
+        })?;
+        let t = std::time::Instant::now();
+        while t.elapsed() < AUTOSTART_WAIT {
+            if std::os::unix::net::UnixStream::connect(sock).is_ok() {
+                return Ok(());
+            }
+            if let Ok(Some(st)) = child.try_wait() {
+                return Err(PropelError::DaemonUnreachable {
+                    host: self.target.to_string(),
+                    message: format!(
+                        "the session daemon exited ({st}) before it listened; see {}",
+                        log_path.display()
+                    ),
+                });
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err(PropelError::DaemonUnreachable {
+            host: self.target.to_string(),
+            message: format!(
+                "the session daemon didn't listen within {} s; see {}",
+                AUTOSTART_WAIT.as_secs(),
+                log_path.display()
+            ),
+        })
+    }
+
+    /// Sends one request and reads the answer's head. A non-2xx answer is the daemon's error.
+    pub fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Body<'_>,
+        accept: &str,
+        extra: &[(&str, String)],
+    ) -> Result<Response> {
+        let r = self.send_raw(method, path, body, accept, extra)?;
+        if r.ok() { Ok(r) } else { Err(r.error()) }
+    }
+
+    /// [`Client::send`] without turning a non-2xx answer into an error.
+    pub fn send_raw(
+        &self,
+        method: &str,
+        path: &str,
+        body: Body<'_>,
+        accept: &str,
+        extra: &[(&str, String)],
+    ) -> Result<Response> {
+        let mut s = self.connect()?;
+        let io = |e: std::io::Error| PropelError::DaemonUnreachable {
+            host: self.target.to_string(),
+            message: format!("{method} {path}: {e}"),
+        };
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAccept: {accept}\r\nUser-Agent: propel/{}\r\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        if let Target::Tcp { token: Some(t), .. } = &self.target {
+            head.push_str(&format!("Authorization: Bearer {t}\r\n"));
+        }
+        for (k, v) in extra {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        match &body {
+            Body::None => head.push_str("Content-Length: 0\r\n"),
+            Body::Json(b) => head.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                b.len()
+            )),
+            Body::File(_, n) => head.push_str(&format!(
+                "Content-Type: application/octet-stream\r\nContent-Length: {n}\r\n"
+            )),
+        }
+        head.push_str("\r\n");
+        s.write_all(head.as_bytes()).map_err(io)?;
+        match body {
+            Body::None => {}
+            Body::Json(b) => s.write_all(&b).map_err(io)?,
+            Body::File(p, _) => {
+                let mut f = std::fs::File::open(p).map_err(|e| PropelError::io("read", p, e))?;
+                std::io::copy(&mut f, &mut s).map_err(io)?;
+            }
+        }
+        s.flush().map_err(io)?;
+        let mut r = BufReader::new(s);
+        let mut status_line = String::new();
+        r.read_line(&mut status_line).map_err(io)?;
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .ok_or_else(|| PropelError::Internal(format!("not an HTTP answer: {:?}", status_line.trim())))?;
+        let mut length = None;
+        let mut chunked = false;
+        let mut api = None;
+        loop {
+            let mut h = String::new();
+            if r.read_line(&mut h).map_err(io)? == 0 {
+                break;
+            }
+            let h = h.trim_end();
+            if h.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = h.split_once(':') {
+                let v = v.trim();
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "content-length" => length = v.parse::<u64>().ok(),
+                    "transfer-encoding" => chunked = v.eq_ignore_ascii_case("chunked"),
+                    k if k == API_HEADER.to_ascii_lowercase() => api = Some(v.to_owned()),
+                    _ => {}
+                }
+            }
+        }
+        if api.is_none() {
+            return Err(PropelError::DaemonUnreachable {
+                host: self.target.to_string(),
+                message: format!(
+                    "{method} {path}: the answer isn't from a Propel daemon (no {API_HEADER} header)"
+                ),
+            });
+        }
+        let reader: Box<dyn Read + Send> = if chunked {
+            Box::new(Chunked {
+                inner: r,
+                left: 0,
+                done: false,
+            })
+        } else if let Some(n) = length {
+            Box::new(r.take(n))
+        } else {
+            Box::new(r)
+        };
+        Ok(Response {
+            status,
+            reader: BufReader::new(reader),
+        })
+    }
+
+    /// A JSON request with a JSON answer.
+    pub fn call<B: Serialize, T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<T> {
+        let body = match body {
+            Some(b) => Body::Json(serde_json::to_vec(b).map_err(PropelError::internal)?),
+            None => Body::None,
+        };
+        self.send(method, path, body, "application/json", &[])?.json()
+    }
+
+    pub fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.call::<(), T>("GET", path, None)
+    }
+
+    /// A streaming request: each NDJSON line to `f`.
+    pub fn stream<B: Serialize>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&B>,
+        f: impl FnMut(&str) -> Result<bool>,
+    ) -> Result<()> {
+        let body = match body {
+            Some(b) => Body::Json(serde_json::to_vec(b).map_err(PropelError::internal)?),
+            None => Body::None,
+        };
+        self.send(method, path, body, NDJSON, &[])?.lines(f)
+    }
+
+    /// Whether the daemon has blob `sha256`.
+    pub fn has_blob(&self, sha256: &str) -> Result<bool> {
+        let r = self.send_raw(
+            "HEAD",
+            &format!("/v1/blobs/sha256:{sha256}"),
+            Body::None,
+            "*/*",
+            &[],
+        )?;
+        match r.status {
+            200 => Ok(true),
+            404 => Ok(false),
+            _ => Err(r.error()),
+        }
+    }
+
+    /// Uploads file `path` as blob `sha256`.
+    pub fn put_blob(&self, sha256: &str, path: &Path, bytes: u64) -> Result<()> {
+        self.send(
+            "POST",
+            "/v1/blobs",
+            Body::File(path, bytes),
+            "application/json",
+            &[(SHA256_HEADER, sha256.to_owned())],
+        )
+        .map(drop)
+    }
+}
+
+/// `/{segment}` with the argument percent-encoded (ids and names are plain, but a name with a
+/// space or a slash must still reach the daemon as one segment).
+pub fn seg(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

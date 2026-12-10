@@ -1,17 +1,21 @@
-//! `propel build` (spec §5.4), run in-process: Linux, root and the installed runtime assets.
+//! `propel build` (spec §5.4): the client checks the recipe, uploads its local inputs and asks
+//! the daemon to build, rendering the progress it streams; it writes the `propel.lock` the
+//! daemon resolved next to the recipe.
 
 use crate::cli::{BuildArgs, StoreArg};
-use crate::{Ctx, Out, emit_json};
+use crate::client::Client;
+use crate::{Out, emit_json};
 use propel_core::lock::{LOCK_FILE, Lock};
 use propel_core::manifest::Manifest;
 use propel_core::recipe::Recipe;
+use propel_core::resolve::uploads::LocalInputs;
 use propel_core::{PropelError, Result};
+use propel_proto::api::{BuildEvent, CreateSnapshotRequest, Snapshot, Store, UploadedInputs};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The recipe and its lock, as read from disk.
 #[derive(Debug)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct Loaded {
     pub recipe: Recipe,
     pub dir: PathBuf,
@@ -52,56 +56,6 @@ pub fn write_lock(path: &Path, lock: &Lock) -> Result<Option<String>> {
         }
     }
     Ok(None)
-}
-
-/// The core options a `propel build` command line asks for.
-pub fn options(a: &BuildArgs) -> propel_core::build::BuildOptions {
-    propel_core::build::BuildOptions {
-        name: a.name.clone(),
-        store: match a.store {
-            StoreArg::Disk => propel_proto::api::Store::Disk,
-            StoreArg::Memory => propel_proto::api::Store::Memory,
-        },
-        force: a.force,
-        locked: a.locked,
-        max_age_s: a.max_age.map(|d| d.as_secs()),
-    }
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-/// The same build as a command line to run under `sudo` (sudo-rs ignores `-E`, so nothing
-/// relies on the environment).
-pub fn sudo_command(a: &BuildArgs) -> String {
-    let quote = |s: &str| {
-        if !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "/._-:=@+".contains(c))
-        {
-            s.to_owned()
-        } else {
-            format!("'{}'", s.replace('\'', r"'\''"))
-        }
-    };
-    let mut v = vec!["sudo propel build".to_owned()];
-    if let Some(r) = a.recipe.as_ref().or(a.recipe_flag.as_ref()) {
-        v.push(quote(&r.display().to_string()));
-    }
-    if let Some(n) = &a.name {
-        v.push(format!("--name {}", quote(n)));
-    }
-    if a.locked {
-        v.push("--locked".into());
-    }
-    if a.force {
-        v.push("--force".into());
-    }
-    if a.store == StoreArg::Memory {
-        v.push("--store memory".into());
-    }
-    if let Some(d) = a.max_age {
-        v.push(format!("--max-age {d}"));
-    }
-    v.join(" ")
 }
 
 pub fn load(a: &BuildArgs) -> Result<Loaded> {
@@ -163,115 +117,127 @@ pub fn summary(m: &Manifest, cached: bool, lock_written: Option<&Path>, verbose:
     v
 }
 
-pub fn build(ctx: &Ctx, a: &BuildArgs, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
-    let loaded = load(a)?;
-    let (built, host) = run(ctx, a, &loaded, &options(a), o, err)?;
-    let lock_written = (built.lock_changed || loaded.lock.is_none()).then(|| loaded.lock_path.clone());
-    if let Some(p) = &lock_written
-        && let Some(w) = write_lock(p, &built.lock)?
-    {
-        writeln!(err, "warning: {w}").map_err(PropelError::internal)?;
-    }
-    if o.json {
-        let mut s = crate::snapshots::api_view(&built.manifest, Some(&host));
-        s.cached = built.cached;
-        return emit_json(out, &s);
-    }
-    if !o.quiet {
-        for l in summary(
-            &built.manifest,
-            built.cached,
-            lock_written.as_deref(),
-            o.verbose > 0,
-        ) {
-            writeln!(out, "{l}").map_err(PropelError::internal)?;
+/// The build request a command line asks for, with the recipe as JSON (shorthand expanded) and
+/// the lock the client has.
+pub fn request(a: &BuildArgs, l: &Loaded, inputs: Option<UploadedInputs>) -> Result<CreateSnapshotRequest> {
+    Ok(CreateSnapshotRequest {
+        recipe: to_json(&l.recipe)?,
+        name: a.name.clone(),
+        store: match a.store {
+            StoreArg::Disk => Store::Disk,
+            StoreArg::Memory => Store::Memory,
+        },
+        force: a.force,
+        max_age_s: a.max_age.map(|d| d.as_secs()),
+        locked: a.locked,
+        lock: l.lock.as_ref().map(to_json).transpose()?,
+        origin: Some(l.origin.clone()),
+        inputs,
+    })
+}
+
+fn to_json<T: serde::Serialize>(v: &T) -> Result<serde_json::Value> {
+    serde_json::to_value(v).map_err(PropelError::internal)
+}
+
+/// Uploads the blobs the daemon lacks (`HEAD` first, so a rebuild uploads nothing).
+fn upload(c: &Client, local: &LocalInputs, o: Out, err: &mut dyn Write) -> Result<()> {
+    for u in &local.uploads {
+        let sha = u.sha256.to_string();
+        if c.has_blob(&sha)? {
+            continue;
         }
-    } else {
-        writeln!(out, "{}", built.manifest.id).map_err(PropelError::internal)?;
+        if !o.quiet && !o.json {
+            let _ = writeln!(
+                err,
+                "[upload] {} ({})",
+                u.what,
+                crate::snapshots::human_bytes(u.bytes)
+            );
+        }
+        c.put_blob(&sha, &u.path, u.bytes)?;
     }
     Ok(())
 }
 
-type BuildRun = (propel_core::build::Built, propel_core::eligibility::HostFacts);
-
-#[cfg(not(target_os = "linux"))]
-fn run(
-    _: &Ctx,
-    _: &BuildArgs,
-    _: &Loaded,
-    _: &propel_core::build::BuildOptions,
-    _: Out,
-    _: &mut dyn Write,
-) -> Result<BuildRun> {
-    Err(PropelError::EnvUnsupported {
-        message: "`propel build` boots Firecracker microVMs, which needs Linux with KVM".into(),
-        remedy: Some("run it on a Linux host with KVM (`propel doctor` checks one)".into()),
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn run(
-    ctx: &Ctx,
-    a: &BuildArgs,
-    l: &Loaded,
-    opts: &propel_core::build::BuildOptions,
+/// One line of the build's NDJSON stream: progress to stderr, the result or the error kept.
+pub(crate) fn on_event(
+    l: &str,
     o: Out,
     err: &mut dyn Write,
-) -> Result<BuildRun> {
-    use propel_core::build::{BuildInput, Builder, E2fs};
-    use propel_core::resolve::{Endpoints, Resolver};
-    use propel_core::snapshots::hot::SystemHot;
-
-    if !ctx.is_root {
-        return Err(PropelError::EnvUnsupported {
-            message: "`propel build` needs root (it boots microVMs and mounts the hot tier)".into(),
-            remedy: Some(sudo_command(a)),
-        });
-    }
-    let assets = crate::snapshots::installed_assets(ctx)?;
-    let host = propel_core::hostfp::current(&assets)?;
-    let hot_kind = crate::snapshots::hot_kind(ctx)?;
-    let store = ctx.store();
-    let http = propel_core::assets::download::Http::new(ctx.transport.clone());
-    let hv = propel_core::fc::vm::Firecracker {
-        firecracker: assets.firecracker.path.clone(),
-        kernel: assets.kernel.path.clone(),
-        rootfs: assets.rootfs.path.clone(),
-        net: propel_core::net::slots::SlotNet::default(),
-        instances: ctx.instances_dir(),
-        cgroup: true,
-    };
-    let hot_env = SystemHot { store: store.clone() };
-    let b = Builder {
-        store: &store,
-        resolver: Resolver {
-            http: &http,
-            store: &store,
-            endpoints: Endpoints::default(),
-        },
-        hv: &hv,
-        images: &E2fs,
-        rootfs: &assets.rootfs,
-        host: &host,
-        hot_kind,
-        hot_env: &hot_env,
-    };
-    propel_core::boot::install_stop_signals();
-    let built = b.build(
-        BuildInput {
-            recipe: &l.recipe,
-            dir: &l.dir,
-            origin: Some(&l.origin),
-            lock: l.lock.as_ref(),
-        },
-        opts,
-        &mut |phase, msg| {
-            if !o.quiet {
-                let _ = writeln!(err, "[{}] {msg}", phase.as_str());
+    end: &mut Option<Result<Snapshot>>,
+) -> Result<bool> {
+    let ev: BuildEvent = serde_json::from_str(l)
+        .map_err(|e| PropelError::Internal(format!("the daemon's build stream: {e}")))?;
+    match ev {
+        BuildEvent::Progress { phase, msg, .. } => {
+            // A progress line without a message is a keepalive.
+            if let Some(m) = msg
+                && !o.quiet
+            {
+                let _ = writeln!(err, "[{}] {m}", phase.as_str());
             }
-        },
+            Ok(true)
+        }
+        BuildEvent::Result { snapshot } => {
+            *end = Some(Ok(snapshot));
+            Ok(false)
+        }
+        BuildEvent::Error { error } => {
+            *end = Some(Err(PropelError::Reported(error)));
+            Ok(false)
+        }
+    }
+}
+
+pub fn build(c: &Client, a: &BuildArgs, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
+    let loaded = load(a)?;
+    let local = propel_core::resolve::uploads::local_inputs(
+        &loaded.recipe,
+        &loaded.dir,
+        Some(&loaded.origin),
+        &std::env::temp_dir(),
     )?;
-    Ok((built, host))
+    upload(c, &local, o, err)?;
+    let req = request(a, &loaded, (!local.is_empty()).then(|| local.inputs.clone()))?;
+    let mut end = None;
+    c.stream("POST", "/v1/snapshots", Some(&req), |l| {
+        on_event(l, o, err, &mut end)
+    })?;
+    let s = end.unwrap_or_else(|| {
+        Err(PropelError::DaemonUnreachable {
+            host: c.target.to_string(),
+            message: "the build stream ended without a result (did the daemon stop?)".into(),
+        })
+    })?;
+    finish(&loaded, s, o, out, err)
+}
+
+/// Writes the lock the daemon resolved (when it changed) and prints the result.
+pub fn finish(l: &Loaded, s: Snapshot, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
+    let lock_written = match (&s.lock, s.lock_changed) {
+        (Some(v), true) => {
+            let lock: Lock = serde_json::from_value(v.clone())
+                .map_err(|e| PropelError::Internal(format!("the daemon's lock: {e}")))?;
+            if let Some(w) = write_lock(&l.lock_path, &lock)? {
+                writeln!(err, "warning: {w}").map_err(PropelError::internal)?;
+            }
+            Some(l.lock_path.clone())
+        }
+        _ => None,
+    };
+    if o.json {
+        return emit_json(out, &s);
+    }
+    let m: Manifest = serde_json::from_value(serde_json::Value::Object(s.manifest.clone()))
+        .map_err(|e| PropelError::Internal(format!("the daemon's snapshot: {e}")))?;
+    if o.quiet {
+        return writeln!(out, "{}", m.id).map_err(PropelError::internal);
+    }
+    for line in summary(&m, s.cached, lock_written.as_deref(), o.verbose > 0) {
+        writeln!(out, "{line}").map_err(PropelError::internal)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

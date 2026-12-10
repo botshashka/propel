@@ -7,10 +7,26 @@
 use crate::error::ErrorObject;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 fn is_false(b: &bool) -> bool {
     !*b
 }
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Response header naming the API major version every daemon response is served under.
+pub const API_HEADER: &str = "Propel-Api";
+/// `POST /v1/blobs`: the sha256 (bare hex) the body must hash to.
+pub const SHA256_HEADER: &str = "Propel-Sha256";
+/// NDJSON content type: `Accept` on a request that may stream, `Content-Type` on a stream.
+pub const NDJSON: &str = "application/x-ndjson";
 
 // ---- version / health ----------------------------------------------------------------------
 
@@ -158,6 +174,41 @@ pub struct Health {
     pub instances: u32,
     pub prepares_in_flight: u32,
     pub assets: AssetsInfo,
+    /// The daemon's pid (what `systemctl kill` and the ITs signal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// The concurrency cap (`--max-instances`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_instances: Option<u32>,
+    /// Spawns queued for capacity (`wait_capacity_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_waiters: Option<u32>,
+    /// Disk tiers still being written in the background.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_tiers_pending: Option<u32>,
+    /// What the startup reconcile cleaned up after the previous daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile: Option<ReconcileReport>,
+}
+
+/// What a daemon's startup reconcile found of a previous daemon (spec §3.2): v0.1 instances never
+/// survive a restart, so everything they held is swept.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReconcileReport {
+    /// Firecracker (and other) processes still alive in an instance cgroup or instance dir:
+    /// 0 when PDEATHSIG did its job.
+    pub orphans_killed: u32,
+    pub instances_removed: u32,
+    /// `shm/staging/*` and `snapshots/.staging/*`.
+    pub staging_removed: u32,
+    /// `images/.tmp-*` bake scratch and crashed writers' temp files.
+    pub scratch_removed: u32,
+    pub slots_torn_down: u32,
+    /// Hot files without a ready snapshot.
+    pub hot_files_removed: u32,
+    /// Disk tiers left pending, compressing again.
+    pub disk_tiers_resumed: u32,
 }
 
 // ---- snapshots -----------------------------------------------------------------------------
@@ -183,6 +234,43 @@ pub struct CreateSnapshotRequest<R = Value> {
     pub force: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_age_s: Option<u64>,
+    /// Fail if resolution would change `lock` (`--locked`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
+    /// The client's `propel.lock`, if any: it pins remote inputs like `Cargo.lock`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<Value>,
+    /// The recipe's file on the client, for messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// What the recipe's local inputs (`path` plugins, `files`, `world`) hashed to on the client,
+    /// uploaded as blobs first. Without it, a recipe with local inputs is `recipe_invalid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<UploadedInputs>,
+}
+
+/// A recipe's local inputs as uploaded blobs (spec §5.3: the client uploads `path`/`files`/`world`
+/// inputs; the daemon resolves everything else).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UploadedInputs {
+    /// `plugins[i]` (a `path` plugin) → its jars, in the client's expansion order.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugins: BTreeMap<u32, Vec<UploadedFile>>,
+    /// `files[i]` → the sha256 of its `src`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<u32, String>,
+    /// The sha256 of the world directory's deterministic tar.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub world: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UploadedFile {
+    /// The jar's file name (it is installed as `plugins/<name>`).
+    pub name: String,
+    pub sha256: String,
 }
 
 /// Why a snapshot can't be restored on this host.
@@ -225,6 +313,35 @@ pub struct Snapshot<M = Map<String, Value>> {
     /// Set on `POST /v1/snapshots` when an identical eligible snapshot was returned.
     #[serde(default, skip_serializing_if = "is_false")]
     pub cached: bool,
+    /// Whether its hot tier is on the host: `present`, `missing` (evicted; a spawn rehydrates it
+    /// from the disk tier) or `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot_state: Option<String>,
+    /// Bytes it occupies (its directory plus its hot file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// `POST /v1/snapshots`: the lock of this resolution, for the client's `propel.lock`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<Value>,
+    /// The lock differs from the one the request sent (or it sent none): write it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lock_changed: bool,
+}
+
+impl<M> Snapshot<M> {
+    /// A view of `manifest` with its eligibility; every optional field empty.
+    pub fn new(manifest: M, eligible: bool, ineligible_reasons: Vec<IneligibleReason>) -> Self {
+        Snapshot {
+            manifest,
+            eligible,
+            ineligible_reasons,
+            cached: false,
+            hot_state: None,
+            bytes: None,
+            lock: None,
+            lock_changed: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,6 +471,58 @@ pub struct CreateInstanceRequest {
     pub timeout_ms: u64,
     #[serde(default)]
     pub wait_capacity_ms: u64,
+    /// Rebuild a stale snapshot from its recorded recipe and spawn from the result.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rebuild_stale: bool,
+    /// Kill running instances with the requested names once the new ones can be restored.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replace: bool,
+    /// Inject host entropy with the clock step (off only for tests of the guest's own reseed).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub inject_entropy: bool,
+}
+
+impl CreateInstanceRequest {
+    /// A request for one instance of `snapshot` with every default.
+    pub fn new(snapshot: impl Into<String>) -> Self {
+        CreateInstanceRequest {
+            snapshot: snapshot.into(),
+            name: None,
+            count: DEFAULT_SPAWN_COUNT,
+            clock_offset_ms: 0,
+            wait: WaitMode::Ready,
+            timeout_ms: DEFAULT_READY_TIMEOUT_MS,
+            wait_capacity_ms: 0,
+            rebuild_stale: false,
+            replace: false,
+            inject_entropy: true,
+        }
+    }
+}
+
+/// `POST /v1/instances/{id}/reset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResetRequest {
+    #[serde(default = "thirty_s")]
+    pub timeout_ms: u64,
+}
+
+impl Default for ResetRequest {
+    fn default() -> Self {
+        ResetRequest {
+            timeout_ms: DEFAULT_READY_TIMEOUT_MS,
+        }
+    }
+}
+
+/// One line of `GET /v1/instances/{id}/logs` (NDJSON): the Paper log line at byte `offset`
+/// (ANSI kept), and `next`, where the line after it starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEvent {
+    pub offset: u64,
+    pub next: u64,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -673,18 +842,16 @@ mod tests {
     #[test]
     fn create_instance_applies_spec_defaults_and_is_strict() {
         let r: CreateInstanceRequest = serde_json::from_value(json!({"snapshot":"lp-demo"})).unwrap();
-        assert_eq!(
-            r,
-            CreateInstanceRequest {
-                snapshot: "lp-demo".into(),
-                name: None,
-                count: 1,
-                clock_offset_ms: 0,
-                wait: WaitMode::Ready,
-                timeout_ms: 30_000,
-                wait_capacity_ms: 0
-            }
+        assert_eq!(r, CreateInstanceRequest::new("lp-demo"));
+        assert_eq!((r.count, r.timeout_ms, r.inject_entropy), (1, 30_000, true));
+        let _: CreateInstanceRequest = rt(
+            json!({"snapshot":"s","count":2,"clock_offset_ms":0,"wait":"ready",
+            "timeout_ms":30000,"wait_capacity_ms":0,"rebuild_stale":true,"replace":true,"inject_entropy":false}),
         );
+        let reset: ResetRequest = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(reset, ResetRequest::default());
+        assert!(serde_json::from_value::<ResetRequest>(json!({"timeout":1})).is_err());
+        let _: LogEvent = rt(json!({"offset":0,"next":5,"text":"Done"}));
         let full = json!({"snapshot":"s","name":"n","count":4,"clock_offset_ms":-86400000,"wait":"none",
             "timeout_ms":5,"wait_capacity_ms":60000});
         let _: CreateInstanceRequest = rt(full);
@@ -783,6 +950,50 @@ mod tests {
         // A typo must not silently drop a safety flag such as `dry_run`.
         assert!(serde_json::from_value::<PruneRequest>(json!({"stale":true,"dry-run":true})).is_err());
         assert!(serde_json::from_value::<CreateSnapshotRequest>(json!({"recipe":{},"forse":true})).is_err());
+    }
+
+    #[test]
+    fn m4_build_request_carries_the_clients_lock_and_uploaded_inputs() {
+        let r: CreateSnapshotRequest = rt(
+            json!({"recipe":{},"store":"disk","force":false,"locked":true,"lock":{"version":1},
+            "origin":"work/propel.toml",
+            "inputs":{"plugins":{"1":[{"name":"P.jar","sha256":"ab"}]},"files":{"0":"cd"},"world":"ef"}}),
+        );
+        let i = r.inputs.unwrap();
+        assert_eq!(i.plugins[&1][0].name, "P.jar");
+        assert_eq!((i.files[&0].as_str(), i.world.as_deref()), ("cd", Some("ef")));
+        // Every addition is optional: an M3-shaped request still parses, and nothing extra is sent.
+        let bare: CreateSnapshotRequest = rt(json!({"recipe":{},"store":"disk","force":false}));
+        assert!(!bare.locked && bare.inputs.is_none());
+        assert!(serde_json::from_value::<UploadedInputs>(json!({"worlds":"x"})).is_err());
+    }
+
+    #[test]
+    fn m4_snapshot_and_health_extras_are_optional() {
+        let s: Snapshot = rt(json!({"id":"snp_1","eligible":true,"ineligible_reasons":[],
+            "hot_state":"present","bytes":7,"lock":{"version":1},"lock_changed":true}));
+        assert_eq!(
+            (s.hot_state.as_deref(), s.bytes, s.lock_changed),
+            (Some("present"), Some(7), true)
+        );
+        let v = serde_json::to_value(Snapshot::new(
+            json!({"id":"x"}).as_object().cloned().unwrap(),
+            false,
+            vec![],
+        ))
+        .unwrap();
+        assert_eq!(v, json!({"id":"x","eligible":false,"ineligible_reasons":[]}));
+        let h: Health = rt(json!({"status":"ok","version":"0.1.0","build_id":"x","api":1,
+            "host":{"arch":"x86_64","env":"kvm-nested","kernel":"k","cpu":"c","kvm":true},
+            "memory_backing":{"mode":"uffd-4k","reason":"r"},
+            "hugepages":{"policy":"dynamic","total":0,"free":0,"reserved":0,"baseline":0},
+            "slots":{"total":8,"used":0},"instances":0,"prepares_in_flight":0,
+            "assets":{"provider":"local-build","assets_hash":"sha256:00","firecracker":"1.18.0"},
+            "pid":42,"max_instances":8,"capacity_waiters":0,"disk_tiers_pending":1,
+            "reconcile":{"orphans_killed":0,"instances_removed":4,"staging_removed":1,"scratch_removed":0,
+                "slots_torn_down":2,"hot_files_removed":0,"disk_tiers_resumed":1}}));
+        assert_eq!(h.reconcile.unwrap().instances_removed, 4);
+        let _: ReconcileReport = serde_json::from_value(json!({})).unwrap();
     }
 
     #[test]

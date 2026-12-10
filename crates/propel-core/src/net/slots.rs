@@ -406,6 +406,12 @@ impl SlotManager<'_> {
         if e == LaunchEgress::Nat {
             self.ensure_host_nat()?;
         }
+        self.route_egress(slot, e)
+    }
+
+    /// The slot's half of [`SlotManager::set_egress`] alone: its default route. The host side
+    /// of `nat` must already be in place ([`SlotManager::ensure_host_nat`]).
+    pub fn route_egress(&self, slot: &Slot, e: LaunchEgress) -> crate::Result<()> {
         for c in slot.egress_plan(e) {
             run(self.runner, &c)?;
         }

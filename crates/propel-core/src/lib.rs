@@ -22,6 +22,7 @@ pub mod boot;
 pub mod build;
 pub mod chunks;
 pub mod console;
+pub mod daemon;
 pub mod digest;
 pub mod doctor;
 pub mod duration;

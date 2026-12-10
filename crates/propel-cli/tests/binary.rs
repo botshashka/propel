@@ -47,15 +47,15 @@ fn init_then_build_reports_the_eula_with_exit_2() {
 }
 
 #[test]
-fn not_implemented_is_exit_8_with_a_json_body_on_stderr() {
+fn no_daemon_is_exit_3_with_a_json_body_on_stderr() {
     Command::cargo_bin("propel")
         .unwrap()
         .args(["--json", "--host", "unix:/nonexistent.sock", "ls"])
         .assert()
-        .code(8)
+        .code(3)
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::starts_with(
-            "{\"error\":{\"code\":\"not_implemented\"",
+            "{\"error\":{\"code\":\"daemon_unreachable\"",
         ));
 }
 
