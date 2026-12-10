@@ -10,8 +10,9 @@
 # - IT-3 (10× rollback), IT-9 (clone entropy, 3×), IT-12 (backing guards);
 # - IT-4: runner 1 runs 10 × +24h and 10 × +30d with 60 s watches (spec: 20/20 on ≥ 1 runner);
 #   runners 2–4 run 3 + 3 with 20 s watches;
-# - IT-7 (MSPT parity against native Paper on the same runner), IT-8 (a forced-uffd daemon:
-#   20 restores, load→SLP median ≤ 250 ms, and IT-7 again) on every runner;
+# - IT-7 (MSPT parity against native Paper on the same runner) on every runner; IT-8 (a
+#   forced-uffd daemon: 20 restores, load→SLP median ≤ 250 ms, and IT-7 again) runs and is
+#   reported on every runner, and §7.3 gates it on ≥ 2 Azure runners (the `gate` job);
 # - IT-11 (disk tier, corrupted chunk), IT-5 (4 parallel + a 5th refused), IT-6 (a–e: SIGKILL
 #   mid-build in every phase and with 4 instances, SIGTERM, a dead Firecracker, a spawn racing
 #   `snapshots rm`), IT-10 (stale snapshots, --rebuild-stale), and nothing left over.
@@ -19,7 +20,8 @@
 # A failed IT doesn't stop the others (`run.sh recover` clears what it left); the job fails.
 # Every runner uploads meta.txt and its results (acceptance.json is the summary
 # docs/acceptance-v0.1.md is written from). The `examples` job runs examples/api-demo/demo.sh and
-# examples/junit-ci (4 tests at a time against 127.0.0.1:7171) and uploads their output.
+# examples/junit-ci (4 tests at a time against 127.0.0.1:7171) and uploads their output. The
+# `gate` job checks §7.3's table over all 4 runners (tests/it/gate.sh) and uploads gate.json.
 name: kvm-acceptance
 
 on:
@@ -149,7 +151,7 @@ jobs:
 
       - name: shellcheck
         timeout-minutes: 5
-        run: shellcheck -x tests/it/lib.sh tests/it/run.sh examples/api-demo/demo.sh .github/actions/setup-propel/install.sh
+        run: shellcheck -x tests/it/lib.sh tests/it/run.sh tests/it/gate.sh examples/api-demo/demo.sh .github/actions/setup-propel/install.sh
 
       - name: payload (PropelProbe; native server for IT-7)
         timeout-minutes: 10
@@ -230,13 +232,20 @@ jobs:
         timeout-minutes: 15
         run: tests/it/run.sh recover && tests/it/run.sh it7 hugetlb-2m
 
+      # Spec §7.3 gates IT-8 on ≥ 2 Azure runners, not on each: a miss here is reported (the
+      # step fails, the job doesn't) and the `gate` job counts the runners that passed it. IT-7
+      # on uffd runs even after a median miss, so every runner reports its MSPT.
       - name: IT-8 forced-uffd daemon (20 restores + MSPT parity)
         if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        continue-on-error: true
         timeout-minutes: 30
         run: |
+          rc=0
           tests/it/run.sh recover
-          tests/it/run.sh it8 20
-          tests/it/run.sh it7 uffd
+          tests/it/run.sh it8 20 || rc=1
+          tests/it/run.sh recover
+          tests/it/run.sh it7 uffd || rc=1
+          exit "$rc"
 
       - name: IT-11 rehydrate on spawn; a bad chunk fails it
         if: ${{ !cancelled() && steps.snapshot.outcome == 'success' }}
@@ -413,3 +422,37 @@ jobs:
             ${{ env.OUT }}
             examples/junit-ci/target/surefire-reports
             examples/junit-ci/propel.lock
+
+  gate:
+    needs: [build, accept, examples]
+    if: ${{ always() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: acceptance-runner-*
+          path: runners
+      - name: §7.3 over every runner
+        run: |
+          set -euo pipefail
+          rc=0
+          GATE_OUT=gate.json tests/it/gate.sh ${FULL:+--full} runners/acceptance-runner-* > gate.md || rc=$?
+          cat gate.md
+          {
+            echo "### §7.3 acceptance gate"
+            cat gate.md
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Every runner job (each IT but IT-8, and nothing left over) and the examples, too.
+          for r in "${{ needs.accept.result }}" "${{ needs.examples.result }}"; do
+            [ "$r" = success ] || { echo "a required job ended $r"; rc=1; }
+          done
+          exit "$rc"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: acceptance-gate
+          path: |
+            gate.json
+            gate.md

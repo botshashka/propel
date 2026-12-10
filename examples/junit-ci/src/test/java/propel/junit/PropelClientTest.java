@@ -63,7 +63,7 @@ class PropelClientTest {
       case "GET /v1/instances?all=true" -> reply(x, 200, "[" + Fixtures.read("instance.json") + "]");
       case "POST /v1/instances/ins_01M9FRDT7Y3FJ3MH3JDZP0XMJG/exec" -> reply(x, 200, body.contains("\"shell\"")
           ? "{\"status\":0,\"stdout\":\"1\\n\",\"stderr\":\"\"}"
-          : "{\"matched\":true,\"lines\":[\"[Server] hi\"],\"offset_from\":15764,\"offset_to\":15800}");
+          : Fixtures.read("exec-console.json"));
       case "DELETE /v1/instances/ins_01M9FRDT7Y3FJ3MH3JDZP0XMJG?ignore_missing=true" ->
           reply(x, 200, "{\"id\":\"ins_01M9FRDT7Y3FJ3MH3JDZP0XMJG\",\"state\":\"gone\"}");
       case "DELETE /v1/snapshots/it" -> reply(x, 409, Fixtures.read("in-use.json"));
@@ -106,14 +106,15 @@ class PropelClientTest {
     assertTrue(i.spawnWall().toNanos() > 0);
     assertTrue(i.toString().contains("127.0.0.1:25600"));
 
-    PropelClient.ExecResult r = i.exec("say hi", "hi");
-    assertTrue(r.matched() && r.contains("[Server] hi") && !r.contains("nope"));
-    assertEquals(List.of(15764L, 15800L), List.of(r.offsetFrom(), r.offsetTo()));
-    i.exec("list", Duration.ofMillis(500));
+    PropelClient.ExecResult r = i.exec("list", Duration.ofMillis(500));
+    assertFalse(r.matched(), "no expect: nothing to match");
+    assertTrue(r.contains("There are 0 of a max of 20 players online") && !r.contains("nope"));
+    assertEquals(List.of(15070L, 15144L), List.of(r.offsetFrom(), r.offsetTo()));
+    i.exec("say hi", "hi");
     assertEquals(new PropelClient.ShellResult(0, "1\n", ""), i.shell("sh", "-c", "echo 1"));
     assertEquals(List.of(
-            "POST /v1/instances/ins_01M9FRDT7Y3FJ3MH3JDZP0XMJG/exec {\"line\":\"say hi\",\"expect\":\"hi\",\"timeout_ms\":10000}",
             "POST /v1/instances/ins_01M9FRDT7Y3FJ3MH3JDZP0XMJG/exec {\"line\":\"list\",\"idle_ms\":500,\"timeout_ms\":10000}",
+            "POST /v1/instances/ins_01M9FRDT7Y3FJ3MH3JDZP0XMJG/exec {\"line\":\"say hi\",\"expect\":\"hi\",\"timeout_ms\":10000}",
             "POST /v1/instances/ins_01M9FRDT7Y3FJ3MH3JDZP0XMJG/exec {\"shell\":true,\"argv\":[\"sh\",\"-c\",\"echo 1\"],\"timeout_ms\":10000}"),
         seen.stream().skip(1).toList());
 

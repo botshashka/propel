@@ -63,8 +63,8 @@ class SlpTest {
 
   @Test
   void pingsAServer() throws Exception {
-    String json = "{\"version\":{\"name\":\"Paper 26.3\",\"protocol\":777},\"players\":{\"max\":20,\"online\":0},"
-        + "\"description\":\"A Minecraft Server\"}";
+    // What Paper 26.3 answered in a real run (src/test/resources/propel/junit/README.md).
+    String json = Fixtures.read("slp-status.json").strip();
     try (ServerSocket ss = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
       CompletableFuture<Void> f = serve(ss, json, true);
       Slp.Status s = Slp.ping("127.0.0.1:" + ss.getLocalPort(), Duration.ofSeconds(5));

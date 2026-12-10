@@ -56,7 +56,7 @@ trap cleanup EXIT
 
 step "propel build (bake once, then snapshot; cached on the next run)"
 "$PROPEL" --json build "$here" --name api-demo > "$OUT/build.json"
-jq '{id, name, cached, server: .guest.server, critical_path_ms: .stats.critical_path_ms}' "$OUT/build.json"
+jq '{id, name, cached: (.cached // false), server: .guest.server, critical_path_ms: .stats.critical_path_ms}' "$OUT/build.json"
 snapshot=$(jq -r .id "$OUT/build.json")
 
 step "POST /v1/instances over the Unix socket ($SOCK)"
