@@ -29,6 +29,19 @@ MOCK=$IT/mocknet
 
 hp() { awk -v k="HugePages_$1:" '$1 == k { print $2 }' /proc/meminfo; }
 
+# Host counters that may explain a restore-latency drift (recorded per IT-2 cycle).
+host_state() {
+  local vm
+  vm=$(awk '$1 ~ /^(compact_stall|compact_fail|htlb_buddy_alloc_success|thp_fault_alloc|pgmajfault|nr_free_pages)$/ { printf "%s\"%s\":%s", (n++ ? "," : ""), $1, $2 }' /proc/vmstat)
+  jq -n --argjson vm "{$vm}" \
+    --arg hp "$(grep -E '^HugePages_(Total|Free|Rsvd|Surp)' /proc/meminfo | awk '{print $2}' | paste -sd' ')" \
+    --arg cg "$(paste -sd' ' /sys/fs/cgroup/cgroup.stat)" \
+    --arg ct "$(sudo conntrack -C 2> /dev/null || echo -)" \
+    --arg la "$(cut -d' ' -f1-3 /proc/loadavg)" \
+    --arg procs "$(pgrep -c -f 'propel debug hold' || true) $(pgrep -c -x firecracker || true)" \
+    '{hp: $hp, cgroup: $cg, conntrack: $ct, load: $la, holders_fc: $procs, vmstat: $vm}'
+}
+
 # `spawn_it TAG FILE [ARGS…]`: spawns from the IT snapshot into FILE, checking the instance JSON.
 spawn_it() {
   local tag=$1 f=$2
@@ -79,16 +92,25 @@ cmd_it2() {
     spawn_it "IT-2 #$i" "$f"
     jq -e '.memory_backing == "hugetlb-2m"' "$f" > /dev/null || die "IT-2: auto didn't pick hugetlb-2m"
     ladder "$f" "r$i"
+    local fc
+    fc=$(sudo jq -r .pid "$(idir "$f")/state.json")
+    local anon2m
+    anon2m=$(sudo awk '/huge/ && /kernelpagesize_kB=2048/ { for (i = 1; i <= NF; i++) if ($i ~ /^anon=/) { sub("anon=", "", $i); n += $i } } END { print n + 0 }' "/proc/$fc/numa_maps")
     kill_checked "$f"
-    # The kill hands the reservation back, and the pool keeps one instance's worth for the next
-    # spawn: after the first, no cycle grows or shrinks it.
-    [ "$(hp Free)" -ge 1024 ] || die "IT-2 #$i: the instance's pages aren't usable after its kill"
-    if [ -z "$pool" ]; then
-      pool=$(hp Total)
-    elif [ "$(hp Total)" != "$pool" ]; then
-      die "IT-2 #$i: the pool went from $pool to $(hp Total) pages"
+    if [ -n "${IT2_SHRINK:-}" ]; then
+      # A/B: hand every free page back after each kill, as a pool without linger would.
+      echo $(($(hp Total) - $(hp Free) + $(hp Rsvd))) | sudo tee /proc/sys/vm/nr_hugepages > /dev/null
+    else
+      # The kill hands the reservation back, and the pool keeps one instance's worth for the
+      # next spawn: after the first, no cycle grows or shrinks it.
+      [ "$(hp Free)" -ge 1024 ] || die "IT-2 #$i: the instance's pages aren't usable after its kill"
+      if [ -z "$pool" ]; then
+        pool=$(hp Total)
+      elif [ "$(hp Total)" != "$pool" ]; then
+        die "IT-2 #$i: the pool went from $pool to $(hp Total) pages"
+      fi
     fi
-    record "$f" it2 "{wall_ms: $(cat "$f.wall")}"
+    record "$f" it2 "{wall_ms: $(cat "$f.wall"), fc_anon_2m: $anon2m, host: $(host_state)}"
     log "IT-2 #$i ok: load→SLP $(jq .timings_ms.load_to_slp "$f") ms"
   done
   local med

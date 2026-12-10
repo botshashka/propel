@@ -29,6 +29,14 @@ on:
         description: "Full counts: IT-2 50×, IT-4 10× +24h and 10× +30d with 60 s watches, IT-9 3×"
         type: boolean
         default: false
+      only:
+        description: "Run only these restore ITs (space-separated, e.g. \"it2 it8\"); empty runs all"
+        type: string
+        default: ""
+      it2_shrink:
+        description: "A/B: lane b shrinks the hugepage pool after every IT-2 kill"
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -519,6 +527,7 @@ jobs:
         lane: [a, b]
     env:
       FULL: ${{ inputs.full && '1' || '' }}
+      IT2_SHRINK: ${{ inputs.it2_shrink && matrix.lane == 'b' && '1' || '' }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
@@ -564,38 +573,49 @@ jobs:
         run: tests/it/run.sh build work/it
 
       - name: IT-12 backing guards
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it12 ') }}
         run: tests/it/run.sh it12
 
       - name: IT-2 restore ladder (hugetlb-2m)
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it2 ') }}
         run: tests/it/run.sh it2 "$([ -n "$FULL" ] && echo 50 || echo 10)"
 
       - name: IT-3 rollback
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it3 ') }}
         run: tests/it/run.sh it3 10
 
       - name: IT-9 clone entropy
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it9 ') }}
         run: tests/it/run.sh it9 "$([ -n "$FULL" ] && echo 3 || echo 1)"
 
       - name: IT-4 clock step +24h
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it4 ') }}
         run: tests/it/run.sh it4 +24h "$([ -n "$FULL" ] && echo 10 || echo 3)" "$([ -n "$FULL" ] && echo 60 || echo 20)"
 
       - name: IT-4 clock step +30d
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it4 ') }}
         run: tests/it/run.sh it4 +30d "$([ -n "$FULL" ] && echo 10 || echo 3)" "$([ -n "$FULL" ] && echo 60 || echo 20)"
 
       - name: IT-7 native baseline
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it7 ') || contains(format(' {0} ', inputs.only), ' it8 ') }}
         run: tests/it/run.sh it7-native work/native
 
       - name: IT-7 MSPT parity (hugetlb-2m)
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it7 ') }}
         run: tests/it/run.sh it7 hugetlb-2m
 
       - name: IT-8 forced uffd (ladder + MSPT parity)
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it8 ') }}
         run: |
           tests/it/run.sh it8 20
           tests/it/run.sh it7 uffd
 
       - name: IT-11 rehydrate on spawn; a bad chunk fails it
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it11 ') }}
         run: tests/it/run.sh it11
 
       - name: IT-10 stale snapshots; --rebuild-stale
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it10 ') }}
         run: tests/it/run.sh it10
 
       - name: nothing left

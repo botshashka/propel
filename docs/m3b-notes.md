@@ -43,6 +43,11 @@ The spec was updated to match each of these:
   part. Firecracker maps the File backend `MAP_PRIVATE | MAP_NORESERVE`, so the kernel reserves
   nothing for it: without this accounting a burst of spawns could each see a full pool and all
   die faulting later. Pool shrinks (`kill`, hot tier release) keep the outstanding promises.
+- **A kill keeps one instance's worth of hugepages.** It hands its reservation back, but the
+  pool keeps the departing instance's pages usable for the next spawn instead of shrinking:
+  growing the pool by 2 GiB took 250–300 ms of every hugetlb-2m spawn on GHA. At most one
+  instance's worth idles after the last kill (the daemon keeps its whole pool until it stops);
+  a build's cold boots and `snapshots rm` / `prune` shrink it.
 - **A snapshot a live instance restores from is never removed.** `snapshots rm` refuses it
   (`in_use`; `--force` kills its instances first) and `prune` keeps it with a warning.
 - **The hot tier follows the backing.** hugetlb-2m needs it on hugetlbfs and file-4k on tmpfs;
