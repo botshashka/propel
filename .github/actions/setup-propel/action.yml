@@ -28,7 +28,7 @@ inputs:
     required: false
     default: ""
   install-deps:
-    description: Install the host tools Propel runs (e2fsprogs iproute2 iptables conntrack jq curl acl) with apt.
+    description: Install the host tools Propel runs (e2fsprogs iproute2 iptables jq curl acl, and conntrack when the mirror has it) with apt.
     required: false
     default: "true"
   run-setup:
@@ -84,18 +84,25 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        # A runner's apt mirror can be inconsistent for a minute or more ("Package 'conntrack' has
-        # no installation candidate"): 5 attempts over ~2.5 min, each with a fresh index.
+        # A runner's apt mirror can be inconsistent for a minute or more: 5 attempts over ~2.5 min,
+        # each with a fresh index.
+        ok=
         for i in 1 2 3 4 5; do
-          if sudo apt-get -qq update && sudo apt-get -qq install -y e2fsprogs iproute2 iptables conntrack jq curl acl > /dev/null; then
-            exit 0
+          if sudo apt-get -qq update && sudo apt-get -qq install -y e2fsprogs iproute2 iptables jq curl acl > /dev/null; then
+            ok=1
+            break
           fi
           [ "$i" = 5 ] && break
           echo "apt attempt $i failed; retrying in $((15 * i)) s"
           sleep $((15 * i))
         done
-        echo "::error::apt-get install failed 5 times"
-        exit 1
+        [ -n "$ok" ] || { echo "::error::apt-get install failed 5 times"; exit 1; }
+        # conntrack is best effort in Propel (it flushes a kept slot's connections between leases).
+        # Some runners' mirrors have no candidate for it ("Package 'conntrack' has no installation
+        # candidate", seen on GitHub's AWS us-west-2 runners): warn and go on.
+        if ! sudo apt-get -qq install -y conntrack > /dev/null; then
+          echo "::warning::conntrack isn't installable from this runner's apt mirror; Propel runs without it (no conntrack flush between a slot's leases)"
+        fi
 
     - name: install propel
       id: install
