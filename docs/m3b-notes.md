@@ -79,3 +79,46 @@ The spec was updated to match each of these:
 - **IT-7's steady MSPT** is the median of three 100-tick means taken 10 s after the async chunk
   generation finished; the worst tick is the maximum over every 100-tick window from the bench's
   start. The native baseline runs the same jar, plugins, seed and heap on 2 pinned host CPUs.
+- **IT intervals use the guest's or the host's monotonic clock.** The runner's wall clock can be
+  stepped mid-test (an Azure runner's moved ~0.9 s back during a 60 s watch), so timer windows
+  are guest nanoTime read with the counts, loop deadlines and spawn times `/proc/uptime`, and
+  wall time is compared only against a wall clock (IT-4's skew brackets the request with host
+  time before and after it).
+
+## Runner findings
+
+- **A full kernel console slows restores.** On Azure's nested KVM every restore makes L1 log two
+  `Unhandled WRMSR` lines (DEBUGCTL, `lbrv=0`) at KERN_ERR. They go to the framebuffer console;
+  once it is full (~22 VMs in) every line scrolls the whole screen on a host CPU
+  (`drm_fb_helper_damage_work hogged CPU`) and load→SLP rises from ~64 ms to ~101 ms for every
+  later restore. An A/B with the console quiet removed the step (median 79.0 ms, p95 86.5 ms
+  over 50). `setup --ci` turns `kvm.report_ignored_msrs` off and IT-2 checks no such line is
+  logged.
+- **DRBG state in the heap repeats across clones.** IT-9's clones differ in `/dev/urandom`,
+  `NativePRNG` and `UUID.randomUUID()` with entropy injection on and off (their first
+  post-restore `getrandom` already differs on x86), but a `SecureRandom.getInstance("DRBG")`
+  seeded before the snapshot returns the same bytes in both: its state is heap, not kernel.
+
+## Measured (GHA, 2 lanes per run)
+
+AWS lanes (both lanes of the last full run), Azure lanes from the runs before it:
+
+| metric | AWS | Azure |
+|---|---|---|
+| IT-2 hugetlb-2m load→SLP, 50× | median 85.0 / 85.3 ms, p95 94.3 / 96.0 ms | median 79.0 ms, p95 86.5 ms (console quiet) |
+| STEP (hugetlb-2m) | median 15.4 / 11.3 ms, p95 19.2 / 17.9 ms | 12–19 ms |
+| API→ready (hugetlb-2m) | median 132 / 131 ms, p95 145 / 144 ms | median 144–151 ms |
+| admission (slot, forwarder, pool, cgroup) | median 35 ms; the first spawn grows the pool, ~245 ms | same |
+| IT-8 uffd load→SLP, 20× | median 172.5 ms, p95 193.2 ms; STEP 22 ms | median 161–179 ms |
+| uffd faults per restore | ~3,380 faults, 210 MiB copied, fault p50 19 µs / p99 86 µs | — |
+| IT-11 rehydration (2 GiB, verified) | 2.3 s | 2.0–2.6 s |
+
+- **IT-4** 20/20 (+24 h and +30 d, 60 s watches): one STEP each, guest wall within 21 ms of the
+  target (median 6.5 ms), guest nanoTime 93–113 ms past the snapshot point, no timer burst.
+- **IT-7** hugetlb-2m steady 0.58 ms vs native 0.51 ms, worst tick 78 vs 165 ms, chunk
+  generation 3.6 vs 3.8 s; uffd steady 0.81 ms, worst 159 ms.
+- **IT-3** 10/10 with every snapshot file unchanged; **IT-10** all four stale fields exit 6
+  naming the field, and `--rebuild-stale` rebuilds offline; **IT-12** all four backings and both
+  refusals.
+- **API→ready is above the 120 ms target** by 10–30 ms. It includes ~35 ms of per-spawn
+  admission that the M4 daemon does once (pre-built slots, a standing pool).

@@ -16,7 +16,14 @@ BAD_LOG='ERROR|Exception|Watchdog|Can.t keep up|netty|SQLITE_IOERR|DO NOT REPORT
 log() { printf '[%s] %s\n' "$(date +%T.%3N)" "$*" >&2; }
 die() { log "FAIL: $*"; exit 1; }
 sp() { sudo "$P" "$@"; }
+# Wall-clock ms, only for comparisons with a wall clock: the runner's clock can be stepped
+# (hypervisor time sync), so intervals use `mono_ms` (/proc/uptime, 10 ms resolution).
 now_ms() { date +%s%3N; }
+mono_ms() {
+  local up
+  read -r up _ < /proc/uptime
+  echo $((10#${up/./} * 10))
+}
 strip_ansi() { sed 's/\x1b\[[0-9;]*m//g'; }
 
 # `spawn_into FILE ARGS…`: `propel --json spawn ARGS…` into FILE (stderr kept next to it).
@@ -65,13 +72,14 @@ median() { stats | sed -E 's/.*median=([0-9.]+).*/\1/'; }
 # The timers' counters now: `<sched> <timer> <schedMinGapMs> <timerMinGapMs> <host ms>
 # <guest nanoTime ms since the probe's enable>`.
 timer_sample() {
-  probe "$1" /state | jq -r --arg t "$(now_ms)" '"\(.sched) \(.timer) \(.schedMinGapMs) \(.timerMinGapMs) \($t) \(.nanosSinceEnableMs)"'
+  probe "$1" /state | jq -r '"\(.sched) \(.timer) \(.schedMinGapMs) \(.timerMinGapMs) \(.nanosSinceEnableMs)"'
 }
 
 # Ladder row 8: over the window between two samples, neither the SES nor the Timer bursts
 # (excess ≤ 2 runs, min gap ≥ 50 ms). Both run every 500 ms from 500 ms after enable, so their
 # counts against guest nanoTime also catch a storm that ended before the first sample (a
-# wall-clock Timer catching up a +24 h step runs 172,800 times).
+# wall-clock Timer catching up a +24 h step runs 172,800 times). Windows are guest nanoTime,
+# read with the counts: the clock the timers run on, which no host clock step moves.
 timers_ok() {
   local a b
   read -r -a a <<< "$2"
@@ -84,9 +92,9 @@ timers_ok() {
   [ $((dtm - expect)) -le 2 ] || die "$1: Timer burst (+$dtm in ${dt} ms)"
   awk -v s="${b[2]}" -v t="${b[3]}" 'BEGIN { exit !((s < 0 || s >= 50) && (t < 0 || t >= 50)) }' \
     || die "$1: a timer ran twice within 50 ms (catch-up storm)"
-  local due=$((b[5] / 500))
+  local due=$((b[4] / 500))
   [ "${b[0]}" -le $((due + 2)) ] && [ "${b[1]}" -le $((due + 2)) ] \
-    || die "$1: sched ${b[0]} / timer ${b[1]} runs in ${b[5]} ms of guest nanoTime (≤ $((due + 2)) due)"
+    || die "$1: sched ${b[0]} / timer ${b[1]} runs in ${b[4]} ms of guest nanoTime (≤ $((due + 2)) due)"
 }
 
 # The Paper log since the restore, ANSI-stripped.

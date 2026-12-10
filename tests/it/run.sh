@@ -50,11 +50,11 @@ spawn_it() {
   local tag=$1 f=$2
   shift 2
   local t0
-  t0=$(now_ms)
+  t0=$(mono_ms)
   spawn_into "$f" "$SNAP" "$@" || die "$tag: spawn failed"
   jq -e '.state == "ready" and .timings_ms.load_to_slp > 0' "$f" > /dev/null \
     || { jq . "$f" >&2; die "$tag: the instance isn't ready"; }
-  echo $(($(now_ms) - t0)) > "$f.wall"
+  echo $(($(mono_ms) - t0)) > "$f.wall"
 }
 
 # Kills the instance in FILE and checks it's gone with everything it held.
@@ -185,21 +185,25 @@ cmd_it4() {
     f=$IT/it4${off//[^0-9a-z]/}-$i.json
     sudo python3 tests/it/mocknet.py leaves "$MOCK" $((($(now_ms) + off_ms) / 1000))
     local t0 up
-    t0=$(now_ms)
+    t0=$(mono_ms)
     spawn_it "IT-4 $off #$i" "$f" --clock-offset "$off"
     up=$(idebug "$f" control '{"op":"health"}' | jq .uptime_ms)
     # Guest monotonic time advanced only by what the guest ran since the restore.
-    local advance=$((up - snap_up)) jump=$((up - snap_up - ($(now_ms) - t0)))
+    local advance=$((up - snap_up)) jump=$((up - snap_up - ($(mono_ms) - t0)))
     log "monotonic: +$advance ms since the snapshot point ($((jump)) ms over the spawn's own wall time)"
     [ "$jump" -lt 1000 ] || die "IT-4 $off #$i: guest nanoTime advanced ${jump} ms across the restore"
     jq -e --argjson o "$off_ms" '.clock.offset_ms == $o and (.clock.guest_wall_delta_ms | fabs) <= 50' "$f" > /dev/null \
       || { jq .clock "$f" >&2; die "IT-4 $off #$i: guest wall not within ±50 ms of the target"; }
-    # The guest's own clock, read now, is host + offset.
-    local c now skew
-    now=$(now_ms)
+    # The guest's own clock, read now, is host + offset: its reading falls between the host's
+    # before and after the request (skew is the distance outside that window; rtt is the window).
+    local c lo hi skew rtt
+    lo=$(now_ms)
     c=$(probe "$f" /clock)
-    skew=$(echo "$c" | jq --argjson want $((now + off_ms)) '.wallMs - $want | fabs')
-    [ "$skew" -lt 1000 ] || die "IT-4 $off #$i: guest wall $c vs host+offset $((now + off_ms))"
+    hi=$(now_ms)
+    rtt=$((hi - lo))
+    skew=$(echo "$c" | jq --argjson lo $((lo + off_ms)) --argjson hi $((hi + off_ms)) \
+      '.wallMs as $w | if $w < $lo then $lo - $w elif $w > $hi then $w - $hi else 0 end')
+    [ "$skew" -lt 1000 ] || die "IT-4 $off #$i: guest wall $c outside host+offset [$((lo + off_ms)), $((hi + off_ms))]"
     # DNS: the answers the snapshot cached (pos → .10, neg → NXDOMAIN) are gone at the first lookup.
     probe "$f" "/dns?host=pos.it.test" | tee "$f.pos" | jq -e '.addrs == ["198.18.0.14"]' > /dev/null \
       || die "IT-4 $off #$i: positive DNS stale: $(cat "$f.pos")"
@@ -213,16 +217,16 @@ cmd_it4() {
       || die "IT-4 $off #$i: wrong-dated TLS not rejected for its date: $(cat "$f.tls-wrong")"
     ladder "$f" "c$i"
     # The watch: no timer storm, nothing logged, at any point.
-    local s0 s1 end=$(($(now_ms) + watch * 1000))
+    local s0 s1 end=$(($(mono_ms) + watch * 1000))
     s0=$(timer_sample "$f")
-    while [ "$(now_ms)" -lt "$end" ]; do
+    while [ "$(mono_ms)" -lt "$end" ]; do
       sleep 10
       s1=$(timer_sample "$f")
       timers_ok "$(id_of "$f")" "$s0" "$s1"
     done
     log_clean "$f"
     kill_checked "$f"
-    record "$f" "it4" "{offset: \"$off\", nanotime_advance_ms: $advance, monotonic_excess_ms: $jump, wall_skew_ms: $skew}"
+    record "$f" "it4" "{offset: \"$off\", nanotime_advance_ms: $advance, monotonic_excess_ms: $jump, wall_skew_ms: $skew, clock_rtt_ms: $rtt}"
     log "IT-4 $off #$i ok: step $(jq .timings_ms.step "$f") ms, steps $(jq .clock.steps "$f"), wall Δ $(jq .clock.guest_wall_delta_ms "$f") ms"
   done
 }
@@ -234,14 +238,14 @@ bench() {
   "$send" "forceload add 0 0 47 47"
   sleep 10
   curl -fsS "$url/bench?mobs=300&chunks=100" > /dev/null
-  local deadline=$(($(now_ms) + 300000))
+  local deadline=$(($(mono_ms) + 300000))
   while :; do
     sleep 4
     m=$(curl -fsS "$url/mspt")
     worst=$(echo "$m" | jq --argjson w "$worst" '[.max, $w] | max')
     st=$(curl -fsS "$url/benchstatus")
     echo "$st" | jq -e .finished > /dev/null && break
-    [ "$(now_ms)" -lt "$deadline" ] || die "bench: chunk generation didn't finish: $st"
+    [ "$(mono_ms)" -lt "$deadline" ] || die "bench: chunk generation didn't finish: $st"
   done
   sleep 10
   local steady=()
