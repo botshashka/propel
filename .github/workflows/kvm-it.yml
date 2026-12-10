@@ -116,7 +116,7 @@ jobs:
   boot:
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
@@ -128,14 +128,24 @@ jobs:
           java-version: "25"
 
       - name: runner
+        timeout-minutes: 10
         run: |
           chmod +x propel
           ./propel version
           echo "nproc=$(nproc)"; grep -E '^MemTotal' /proc/meminfo
           ls -l /dev/kvm
-          sudo apt-get -qq update && sudo apt-get -qq install -y e2fsprogs iproute2 iptables conntrack jq curl >/dev/null
+          # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
+          apt_install() {
+            for i in 1 2 3; do
+              sudo apt-get -qq update && sudo apt-get -qq install -y "$@" > /dev/null && return 0
+              echo "apt attempt $i failed; retrying"; sleep 20
+            done
+            return 1
+          }
+          apt_install e2fsprogs iproute2 iptables conntrack jq curl
 
       - name: setup bakes the real guest init into the rootfs
+        timeout-minutes: 10
         run: |
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
           sudo ./propel setup --ci --json > setup.json
@@ -150,6 +160,7 @@ jobs:
           sudo "$RUNNER_TEMP/guest-init" | grep -F 'propel-guest-init'
 
       - name: payload (Paper 26.3 b273, LuckPerms 5.5.71, PropelProbe)
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           fetch() { curl -fsSL --retry 5 --retry-all-errors -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
@@ -166,6 +177,7 @@ jobs:
           ls -l work/server work/server/plugins
 
       - name: bake in the VM (egress nat; Paperclip patches in the guest)
+        timeout-minutes: 15
         run: |
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
           sudo ./propel debug boot work/server --bake --image work/server.ext4 --json --timeout 600s \
@@ -178,6 +190,7 @@ jobs:
           sudo debugfs -R "ls -l /versions" work/server.ext4
 
       - name: cold boot (run mode, egress none)
+        timeout-minutes: 10
         run: |
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
           # Its own session, HUP ignored: the held boot must outlive this step's shell.
@@ -207,6 +220,7 @@ jobs:
           chmod +x sp
 
       - name: SLP via direct and host
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           pgrep -a firecracker && pgrep -ax propel
@@ -217,6 +231,7 @@ jobs:
           ./propel ping 127.0.0.1:25600
 
       - name: Gate A ladder at boot
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           sh_exec() { ./sp debug exec --shell -- sh -c "$1"; }
@@ -248,6 +263,7 @@ jobs:
           jq -e --slurpfile a state.json '.watchEvents - $a[0].watchEvents >= 2' state2.json
 
       - name: the guest opens nothing on the host end of its slot
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           python3 -m http.server --bind 10.201.0.1 18080 > /dev/null 2>&1 &
@@ -264,6 +280,7 @@ jobs:
           echo "guest → 10.201.0.1:18080 blocked"
 
       - name: guard agent rewrote 8 Timer sites
+        timeout-minutes: 5
         run: |
           ./sp debug logs | sed 's/\x1b\[[0-9;]*m//g' > paper.log
           grep -F '[propel-guard]' paper.log
@@ -271,6 +288,7 @@ jobs:
           grep -E 'Done \([0-9.]+s\)!' paper.log
 
       - name: exec --expect strips ANSI
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
@@ -285,6 +303,7 @@ jobs:
             --expect 'ciprobe2 was successfully created' 'lp creategroup ciprobe2' | jq -e '.matched == true'
 
       - name: STEP +24h
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           gdate() { ./sp debug exec --shell -- date +%s; }
@@ -304,6 +323,7 @@ jobs:
           if grep -E "Can't keep up|Watchdog|Server thread dump" paper-after-step.log; then exit 1; fi
 
       - name: SIGKILL of the debug process leaves 0 firecracker within 1 s
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           pgrep -a firecracker
@@ -323,7 +343,8 @@ jobs:
           echo "0 firecracker processes ${ms} ms after SIGKILL" | tee pdeathsig.txt
 
       - name: diagnostics
-        if: failure()
+        timeout-minutes: 10
+        if: failure() || cancelled()
         run: |
           set +e
           pgrep -a firecracker; pgrep -ax propel; pgrep -af 'sudo|propel'
@@ -345,6 +366,7 @@ jobs:
           sudo timeout 20 tcpdump -ni pvh0 -c 20 'tcp port 25565' & sleep 1; ./propel ping 10.201.0.2:25565 --timeout 3s; wait
 
       - name: summary
+        timeout-minutes: 5
         if: always()
         run: |
           {
@@ -373,7 +395,7 @@ jobs:
   snapshot:
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
@@ -381,11 +403,20 @@ jobs:
           name: propel-kvm-it
 
       - name: runner
+        timeout-minutes: 10
         run: |
           chmod +x propel
           ./propel version
           echo "nproc=$(nproc)"; grep -E '^MemTotal' /proc/meminfo
-          sudo apt-get -qq update && sudo apt-get -qq install -y e2fsprogs iproute2 iptables conntrack jq curl >/dev/null
+          # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
+          apt_install() {
+            for i in 1 2 3; do
+              sudo apt-get -qq update && sudo apt-get -qq install -y "$@" > /dev/null && return 0
+              echo "apt attempt $i failed; retrying"; sleep 20
+            done
+            return 1
+          }
+          apt_install e2fsprogs iproute2 iptables conntrack jq curl
           sudo ./propel setup --ci --json | tee setup.json | jq -c '{fresh, assets_hash, provider, system}'
           mkdir -p work/lp
           # The 3-line recipe (spec §5.3 shorthand) plus the LuckPerms warmup.
@@ -401,6 +432,7 @@ jobs:
           cat work/lp/propel.toml
 
       - name: the daemon is socket-activated
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           jq -e '.system.socket_started == true' setup.json
@@ -410,7 +442,7 @@ jobs:
           # Nothing runs until the first request.
           if systemctl is-active -q propel.service; then echo "propel.service runs before any request"; exit 1; fi
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
-          sudo curl -fsS --unix-socket /run/propel/propel.sock -D health.headers http://propel/v1/health > health.json
+          sudo curl -fsS --max-time 30 --unix-socket /run/propel/propel.sock -D health.headers http://propel/v1/health > health.json
           jq -c '{status, version, api, pid, max_instances, slots, hugepages, reconcile}' health.json
           jq -e '.status == "ok" and .api == 1 and .pid > 0 and .slots.used == 0' health.json
           grep -i '^propel-api: 1' health.headers
@@ -421,13 +453,14 @@ jobs:
           test "$(systemctl show -p MainPID --value propel.service)" = "$(jq .pid health.json)"
 
       - name: bearer auth on 127.0.0.1:7171
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           test "$(sudo stat -c '%U:%G %a' /var/lib/propel/api-token)" = "root:propel 640"
-          code() { curl -s -o /dev/null -w '%{http_code}' "$@" http://127.0.0.1:7171/v1/health; }
+          code() { curl -s --max-time 30 -o /dev/null -w '%{http_code}' "$@" http://127.0.0.1:7171/v1/health; }
           test "$(code)" = 401
           test "$(code -H 'Authorization: Bearer wrong')" = 401
-          curl -s http://127.0.0.1:7171/v1/health | jq -e '.error.code == "unauthorized"'
+          curl -s --max-time 30 http://127.0.0.1:7171/v1/health | jq -e '.error.code == "unauthorized"'
           test "$(code -H "Authorization: Bearer $(sudo cat /var/lib/propel/api-token)")" = 200
           # The CLI over TCP: PROPEL_API_TOKEN, exit 3 without it.
           PROPEL_API_TOKEN="$(sudo cat /var/lib/propel/api-token)" ./propel --host http://127.0.0.1:7171 --json snapshots ls | jq -e 'type == "array"'
@@ -440,6 +473,7 @@ jobs:
           jq -e '.error.code == "unauthorized"' unauth.err
 
       - name: IT-1 cold build (bake + snapshot)
+        timeout-minutes: 15
         run: |
           set -euo pipefail
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
@@ -481,6 +515,7 @@ jobs:
           sudo e2fsck -fn "$img"
 
       - name: IT-1 second build is cached; a forced one reuses the bake
+        timeout-minutes: 15
         run: |
           set -euo pipefail
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
@@ -509,9 +544,10 @@ jobs:
           sudo ./propel --json snapshots ls | jq -e 'length == 2 and all(.[]; .eligible == true and .hot_state == "present")'
 
       - name: curl --unix-socket POST /v1/instances round-trips
+        timeout-minutes: 5
         run: |
           set -euo pipefail
-          api() { sudo curl -sS --unix-socket /run/propel/propel.sock "$@"; }
+          api() { sudo curl -sS --max-time 120 --unix-socket /run/propel/propel.sock "$@"; }
           api -X POST -H 'Content-Type: application/json' -d '{"snapshot":"lp-demo"}' \
             http://propel/v1/instances > inst.json
           jq -c '{id, state, slot, ports, timings_ms}' inst.json
@@ -528,6 +564,7 @@ jobs:
           test "$(api -o /dev/null -w '%{http_code}' -X POST "http://propel/v1/instances/$id/hibernate")" = 501
 
       - name: IT-11 evict the hot tier, warm rehydrates byte for byte
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           hot=$(jq -r .artifacts.mem.tiers.hot.path build3.json)
@@ -544,6 +581,7 @@ jobs:
           sudo ./propel --json snapshots warm "$SNAP3" | jq -e '.rehydrated == false'
 
       - name: IT-11 a corrupted chunk is restore_failed naming the chunk
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           d=/var/lib/propel/snapshots/$SNAP3
@@ -570,6 +608,7 @@ jobs:
           jq -e --arg id "$SNAP3" 'any(.removed[]; . == $id)' prune-verify.json
 
       - name: prune GCs the store
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           sudo ./propel snapshots rm "$SNAP3"
@@ -583,7 +622,8 @@ jobs:
           sudo ./propel snapshots ls
 
       - name: diagnostics
-        if: failure()
+        timeout-minutes: 10
+        if: failure() || cancelled()
         run: |
           set +e
           pgrep -a firecracker
@@ -595,6 +635,7 @@ jobs:
           grep -E 'HugePages|Hugetlb' /proc/meminfo
 
       - name: summary
+        timeout-minutes: 5
         if: always()
         run: |
           {
@@ -631,7 +672,8 @@ jobs:
   restore:
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    # A smoke run takes ~10 min, a `full` one ~45; each step has its own deadline (run.sh).
+    timeout-minutes: ${{ inputs.full && 90 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -649,13 +691,21 @@ jobs:
           java-version: "25"
 
       - name: runner
+        timeout-minutes: 10
         run: |
           chmod +x propel
           ./propel version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
-          sudo apt-get -qq update
-          sudo apt-get -qq install -y e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography >/dev/null
+          # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
+          apt_install() {
+            for i in 1 2 3; do
+              sudo apt-get -qq update && sudo apt-get -qq install -y "$@" > /dev/null && return 0
+              echo "apt attempt $i failed; retrying"; sleep 20
+            done
+            return 1
+          }
+          apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
           shellcheck -x tests/it/lib.sh tests/it/run.sh
           sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider, kvm_msr_reports: .system.kvm_msr_reports}'
           echo "report_ignored_msrs=$(cat /sys/module/kvm/parameters/report_ignored_msrs)"
@@ -666,6 +716,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: payload (recipe + PropelProbe; native server for IT-7)
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           fetch() { curl -fsSL --retry 5 --retry-all-errors -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
@@ -734,7 +785,8 @@ jobs:
         run: tests/it/run.sh leftovers
 
       - name: diagnostics
-        if: failure()
+        timeout-minutes: 10
+        if: failure() || cancelled()
         run: |
           set +e
           tests/it/run.sh strays
@@ -751,6 +803,7 @@ jobs:
           sudo find /run/propel -maxdepth 3 | head -60
 
       - name: summary
+        timeout-minutes: 5
         if: always()
         run: |
           {
@@ -774,7 +827,7 @@ jobs:
   daemon:
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it5 ') || contains(format(' {0} ', inputs.only), ' it6 ') }}
     steps:
       - uses: actions/checkout@v5
@@ -787,13 +840,21 @@ jobs:
           java-version: "25"
 
       - name: runner
+        timeout-minutes: 10
         run: |
           chmod +x propel
           ./propel version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
-          sudo apt-get -qq update
-          sudo apt-get -qq install -y e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography >/dev/null
+          # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
+          apt_install() {
+            for i in 1 2 3; do
+              sudo apt-get -qq update && sudo apt-get -qq install -y "$@" > /dev/null && return 0
+              echo "apt attempt $i failed; retrying"; sleep 20
+            done
+            return 1
+          }
+          apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
           sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
           {
             echo "PROPEL=$PWD/propel"
@@ -802,6 +863,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: payload (recipe + PropelProbe)
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           fetch() { curl -fsSL --retry 5 --retry-all-errors -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
@@ -826,7 +888,8 @@ jobs:
         run: tests/it/run.sh leftovers
 
       - name: diagnostics
-        if: failure()
+        timeout-minutes: 10
+        if: failure() || cancelled()
         run: |
           set +e
           tests/it/run.sh strays
@@ -843,6 +906,7 @@ jobs:
           sudo find /run/propel /var/lib/propel/snapshots -maxdepth 2 | head -80
 
       - name: summary
+        timeout-minutes: 5
         if: always()
         run: |
           {
