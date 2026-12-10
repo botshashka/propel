@@ -27,7 +27,7 @@ jobs:
         with:
           version: v0.1.0
       - run: propel build                          # ./propel.toml → snapshot (+ propel.lock)
-      - run: propel spawn --json | jq .timings_ms  # restored in ~100 ms
+      - run: propel spawn --json | jq .timings_ms  # load→SLP ~60–90 ms on GitHub runners
       # Or from any language: http://127.0.0.1:7171 with `Authorization: Bearer $PROPEL_API_TOKEN`.
 ```
 
