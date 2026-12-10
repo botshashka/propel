@@ -459,6 +459,7 @@ fn mac(chip: Option<&str>, os: Option<&str>, lima: Option<&str>) -> DoctorReport
         chip: chip.map(str::to_owned),
         macos_version: os.map(str::to_owned),
         limactl: lima.map(str::to_owned),
+        ..MacFacts::default()
     })
 }
 
@@ -472,7 +473,13 @@ fn macos_requirements() {
     assert!(r.ok);
     assert_eq!(r.host.os, Os::Macos);
     assert_eq!(serde_json::to_value(&r.host).unwrap()["os"], "macos");
-    assert_eq!(status_of(&r, "bridge"), Status::Skip);
+    assert_eq!(r.checks.len(), 3, "the bridge's checks come from the CLI");
+    let mut r2 = r.clone();
+    r2.extend([Check::new("bridge", "Lima bridge", Status::Warn, "x").fix("propel setup")]);
+    assert!(r2.ok);
+    r2.extend([Check::new("daemon", "Daemon", Status::Fail, "y").detail("z")]);
+    assert!(!r2.ok);
+    assert_eq!(get(&r2, "daemon").detail.as_deref(), Some("z"));
 
     let r = mac(Some("Apple M2 Max"), Some("15.0"), Some("limactl version 2.0.0"));
     assert!(!r.ok);

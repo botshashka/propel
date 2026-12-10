@@ -229,7 +229,13 @@ fn classify_x86(f: &HostFacts) -> Classification {
 fn classify_arm(f: &HostFacts) -> Classification {
     let vendor = f.dmi.sys_vendor.as_deref().unwrap_or("unknown");
     let virt = f.detect_virt.as_deref().map(str::trim);
-    let apple_dmi = dmi_vendor_is(&f.dmi, &["apple"]) == Some(true);
+    // Apple Virtualization.framework guests: DMI `Apple Inc.` / `Apple Virtualization Generic
+    // Platform`; systemd ≥ 251 reports `apple`.
+    let apple_dmi = dmi_vendor_is(&f.dmi, &["apple"]) == Some(true)
+        || f.dmi
+            .product_name
+            .as_deref()
+            .is_some_and(|p| p.starts_with("Apple Virtualization"));
     let env = match virt {
         Some("apple") => EnvClass::AppleVzNested,
         Some(_) if apple_dmi => EnvClass::AppleVzNested,

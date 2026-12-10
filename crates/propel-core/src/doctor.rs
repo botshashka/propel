@@ -38,22 +38,27 @@ pub struct Check {
 }
 
 fn check(id: &str, title: &str, status: Status, summary: impl Into<String>) -> Check {
-    Check {
-        id: id.into(),
-        title: title.into(),
-        status,
-        summary: summary.into(),
-        fix: None,
-        detail: None,
-    }
+    Check::new(id, title, status, summary)
 }
 
 impl Check {
-    fn fix(mut self, f: impl Into<String>) -> Self {
+    pub fn new(id: &str, title: &str, status: Status, summary: impl Into<String>) -> Check {
+        Check {
+            id: id.into(),
+            title: title.into(),
+            status,
+            summary: summary.into(),
+            fix: None,
+            detail: None,
+        }
+    }
+    #[must_use]
+    pub fn fix(mut self, f: impl Into<String>) -> Self {
         self.fix = Some(f.into());
         self
     }
-    fn detail(mut self, d: impl Into<String>) -> Self {
+    #[must_use]
+    pub fn detail(mut self, d: impl Into<String>) -> Self {
         self.detail = Some(d.into());
         self
     }
@@ -190,6 +195,12 @@ impl DoctorReport {
             facts: None,
             macos: None,
         }
+    }
+
+    /// Adds checks made outside the probe (the macOS bridge's), keeping `ok` in step.
+    pub fn extend(&mut self, checks: impl IntoIterator<Item = Check>) {
+        self.checks.extend(checks);
+        self.ok = !self.checks.iter().any(|c| c.status == Status::Fail);
     }
 
     /// The first failure as an error (`env_unsupported`, exit 8), for the exit status.
@@ -482,7 +493,7 @@ pub fn linux_report(f: &HostFacts, assets: AssetsStatus) -> DoctorReport {
     }
 }
 
-/// The macOS report: the Lima bridge's host requirements.
+/// The macOS report: the Lima bridge's host requirements (the CLI adds the bridge's own state).
 pub fn macos_report(m: &MacFacts) -> DoctorReport {
     let mut checks = Vec::new();
     let chip_gen = m.chip.as_deref().and_then(macos::apple_chip_generation);
@@ -554,12 +565,6 @@ pub fn macos_report(m: &MacFacts) -> DoctorReport {
         .fix("brew upgrade lima"),
         _ => check("lima", "Lima", Status::Fail, "limactl is not installed").fix("brew install lima"),
     });
-    checks.push(check(
-        "bridge",
-        "Lima bridge",
-        Status::Skip,
-        "the macOS Lima bridge (propel-vm) is not in this build yet",
-    ));
     let host = DoctorHost {
         os: Os::Macos,
         arch: std::env::consts::ARCH.into(),

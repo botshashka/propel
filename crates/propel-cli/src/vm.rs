@@ -1,0 +1,361 @@
+//! `propel vm start|stop|status|shell|destroy|config|upgrade` (spec §5.1, §5.5): managing
+//! `propel-vm`, the Lima VM the daemon runs in on macOS; plus the bridge's rows of `propel doctor`
+//! and the rendering of `propel setup` on macOS.
+
+use crate::cli::VmCmd;
+use crate::lima::{Bridge, LimaInstance, PAYLOAD_FILE, Policy, RENDERED, SetupReport, VM, VmStatus};
+use crate::{Out, emit_json, line};
+use propel_core::daemon::listen::TOKEN_FILE;
+use propel_core::doctor::{Check, Status};
+use propel_core::{PropelError, Result};
+use propel_proto::api::Instance;
+use std::io::Write;
+
+pub fn run(b: &Bridge, c: &VmCmd, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
+    let mut say = |m: &str| {
+        if !o.quiet {
+            let _ = writeln!(err, "{m}");
+        }
+    };
+    // What changes the VM waits for any start, upgrade or setup in flight (`vm start` locks
+    // inside `ensure`; `status` changes nothing).
+    let _lock = match c {
+        VmCmd::Stop { .. } | VmCmd::Destroy { .. } | VmCmd::Config { .. } | VmCmd::Upgrade { .. } => {
+            Some(b.lock()?)
+        }
+        VmCmd::Start | VmCmd::Status | VmCmd::Shell { .. } => None,
+    };
+    match c {
+        VmCmd::Start => {
+            b.ensure(Policy::Strict, &mut say)?;
+        }
+        VmCmd::Stop { force } => stop(b, *force, &mut say)?,
+        VmCmd::Status => {}
+        VmCmd::Shell { command } => return shell(b, command, &mut say),
+        VmCmd::Destroy { force } => return destroy(b, *force, o, out, &mut say),
+        VmCmd::Config { cpus, memory, disk } => config(b, *cpus, *memory, *disk, &mut say)?,
+        VmCmd::Upgrade { force } => upgrade(b, *force, &mut say)?,
+    }
+    show(&b.status()?, o, out)
+}
+
+fn not_set_up() -> PropelError {
+    PropelError::NotFound {
+        kind: "Lima VM".into(),
+        id: format!("{VM} (run `propel setup` to create it)"),
+    }
+}
+
+fn existing(b: &Bridge) -> Result<LimaInstance> {
+    b.instance()?.ok_or_else(not_set_up)
+}
+
+/// What a running daemon is busy with: its instance ids and how many builds.
+fn busy(b: &Bridge) -> Option<String> {
+    let h = b.health().ok()?;
+    if h.instances == 0 && h.prepares_in_flight == 0 {
+        return None;
+    }
+    let ids = b
+        .client()
+        .with_timeout(b.timing.probe)
+        .get::<Vec<Instance>>("/v1/instances")
+        .map(|v| v.into_iter().map(|i| i.id).collect::<Vec<_>>().join(", "))
+        .unwrap_or_default();
+    Some(format!(
+        "{} instance(s) and {} build(s){}",
+        h.instances,
+        h.prepares_in_flight,
+        if ids.is_empty() {
+            String::new()
+        } else {
+            format!(" ({ids})")
+        }
+    ))
+}
+
+fn stop(b: &Bridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<()> {
+    let i = existing(b)?;
+    if !i.running() {
+        return Ok(());
+    }
+    if !force && let Some(what) = busy(b) {
+        return Err(PropelError::InvalidArgument(format!(
+            "{VM} runs {what}; stopping it ends them: `propel vm stop --force`"
+        )));
+    }
+    say(&format!("Stopping {VM}…"));
+    b.limactl.run(&["stop", VM]).map(drop)
+}
+
+fn shell(b: &Bridge, command: &[String], say: &mut dyn FnMut(&str)) -> Result<()> {
+    {
+        // Held while starting only: the session itself may last for hours.
+        let _lock = b.lock()?;
+        if !existing(b)?.running() {
+            say(&format!("Starting {VM}…"));
+            b.limactl.run(&["start", "--tty=false", VM])?;
+        }
+    }
+    let mut args = vec!["shell", "--workdir", "/", VM];
+    args.extend(command.iter().map(String::as_str));
+    match b.limactl.attach(&args)? {
+        0 => Ok(()),
+        n => Err(PropelError::Internal(format!(
+            "`limactl {}` exited with status {n}",
+            args.join(" ")
+        ))),
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct Destroyed {
+    name: &'static str,
+    deleted: bool,
+}
+
+fn destroy(b: &Bridge, force: bool, o: Out, out: &mut dyn Write, say: &mut dyn FnMut(&str)) -> Result<()> {
+    if !force {
+        return Err(PropelError::InvalidArgument(format!(
+            "this deletes {VM} with every snapshot, image and instance in it, with no undo: `propel vm destroy --force`"
+        )));
+    }
+    let deleted = b.instance()?.is_some();
+    if deleted {
+        say(&format!("Deleting {VM}…"));
+        b.limactl.run(&["delete", "--force", VM])?;
+    }
+    for p in [
+        b.home.join(TOKEN_FILE),
+        b.home.join(PAYLOAD_FILE),
+        b.lima_home.join(RENDERED),
+    ] {
+        match std::fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(PropelError::io("remove", &p, e)),
+        }
+    }
+    let r = Destroyed { name: VM, deleted };
+    if o.json {
+        return emit_json(out, &r);
+    }
+    if o.quiet {
+        return Ok(());
+    }
+    line(
+        out,
+        if deleted {
+            format!("Deleted {VM}. `propel setup` creates it again.")
+        } else {
+            format!("{VM} doesn't exist; nothing to delete.")
+        },
+    )
+}
+
+fn config(
+    b: &Bridge,
+    cpus: Option<u32>,
+    memory: Option<u32>,
+    disk: Option<u32>,
+    say: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let i = existing(b)?;
+    if cpus.is_none() && memory.is_none() && disk.is_none() {
+        return Ok(());
+    }
+    if i.running() {
+        return Err(PropelError::InvalidArgument(format!(
+            "{VM} is running; Lima changes a stopped VM: `propel vm stop`, then this again, then `propel vm start`"
+        )));
+    }
+    let current = i.disk.map(|d| d >> 30);
+    if let (Some(want), Some(have)) = (disk, current)
+        && u64::from(want) < have
+    {
+        return Err(PropelError::InvalidArgument(format!(
+            "{VM}'s disk is {have} GiB and Lima disks only grow: --disk {want} is too small"
+        )));
+    }
+    let values: Vec<(&str, String)> = [("--cpus", cpus), ("--memory", memory), ("--disk", disk)]
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|v| (k, v.to_string())))
+        .collect();
+    let mut args = vec!["edit", "--tty=false", VM];
+    for (k, v) in &values {
+        args.push(k);
+        args.push(v);
+    }
+    say(&format!("Reconfiguring {VM}…"));
+    b.limactl.run(&args).map(drop)
+}
+
+fn upgrade(b: &Bridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<()> {
+    b.payload.require()?;
+    let h = b.reach(say)?;
+    if h.build_id == b.build_id && h.api == propel_proto::API_VERSION {
+        say(&format!("The daemon in {VM} already runs build {}.", h.build_id));
+        return Ok(());
+    }
+    if !force && let Some(what) = busy(b) {
+        return Err(PropelError::VersionMismatch {
+            client: b.build_id.clone(),
+            daemon: h.build_id,
+            remedy: Some(format!(
+                "{VM} runs {what}; upgrading restarts the daemon and ends them: `propel vm upgrade --force`"
+            )),
+        });
+    }
+    say(&format!(
+        "Upgrading the propel daemon in {VM}: build {} → {}…",
+        h.build_id, b.build_id
+    ));
+    b.upgrade(say).map(drop)
+}
+
+/// `vm status` (and what the other `vm` commands print when done).
+pub fn status_lines(s: &VmStatus) -> Vec<String> {
+    if s.status == "absent" {
+        return vec![format!("{VM} is not set up: `propel setup` creates it.")];
+    }
+    let shape = match (s.cpus, s.memory_gib, s.disk_gib) {
+        (Some(c), Some(m), Some(d)) => format!("  ·  {c} CPUs, {m} GiB memory, {d} GiB disk"),
+        _ => String::new(),
+    };
+    let mut v = vec![format!("{VM}  {}{shape}", s.status)];
+    match (&s.daemon, &s.daemon_error) {
+        (Some(d), _) => v.push(format!(
+            "  daemon  propel {} (build {}{}), {} instance(s), {} build(s) running",
+            d.version,
+            d.build_id,
+            if d.current { "" } else { ", not this build's" },
+            d.instances,
+            d.prepares_in_flight
+        )),
+        (None, Some(e)) => v.push(format!("  daemon  not answering: {e}")),
+        (None, None) => v.push("  daemon  starts with the VM (any propel command starts it)".into()),
+    }
+    v.push(format!("  socket  {}", s.socket.display()));
+    v
+}
+
+fn show(s: &VmStatus, o: Out, out: &mut dyn Write) -> Result<()> {
+    if o.json {
+        return emit_json(out, s);
+    }
+    if o.quiet {
+        return Ok(());
+    }
+    status_lines(s).into_iter().try_for_each(|l| line(out, l))
+}
+
+/// The bridge's rows of `propel doctor` on macOS: the embedded daemon, the VM and its daemon.
+/// No side effects: nothing is started.
+pub fn doctor_checks(b: &Bridge, lima_ok: bool) -> Vec<Check> {
+    let mut v = vec![match b.payload.sha256 {
+        Some(sha) if b.payload.present() => Check::new(
+            "linux_daemon",
+            "Linux daemon",
+            Status::Pass,
+            format!("embedded (sha256 {})", &sha[..12.min(sha.len())]),
+        ),
+        _ if b.payload.present() => Check::new("linux_daemon", "Linux daemon", Status::Pass, "embedded"),
+        _ => Check::new(
+            "linux_daemon",
+            "Linux daemon",
+            Status::Warn,
+            "dev build: no linux-aarch64 daemon embedded, so setup and upgrades can't install one",
+        )
+        .fix("cargo xtask dist --target aarch64-apple-darwin"),
+    }];
+    if !lima_ok {
+        v.push(Check::new(VM, "Lima VM", Status::Skip, "needs Lima (above)"));
+        v.push(Check::new("daemon", "Daemon", Status::Skip, "needs the Lima VM"));
+        return v;
+    }
+    let s = match b.status() {
+        Ok(s) => s,
+        Err(e) => {
+            v.push(Check::new(VM, "Lima VM", Status::Fail, e.to_string()));
+            return v;
+        }
+    };
+    v.push(match s.status.as_str() {
+        "absent" => {
+            Check::new(VM, "Lima VM", Status::Warn, format!("{VM} is not set up")).fix("propel setup")
+        }
+        "running" => Check::new(VM, "Lima VM", Status::Pass, status_lines(&s)[0].clone()),
+        "stopped" => Check::new(
+            VM,
+            "Lima VM",
+            Status::Pass,
+            format!("{} (starts on demand)", status_lines(&s)[0]),
+        ),
+        other => Check::new(VM, "Lima VM", Status::Fail, format!("{VM} is {other}"))
+            .fix("propel vm stop --force && propel vm start"),
+    });
+    v.push(match (&s.daemon, &s.daemon_error) {
+        (Some(d), _) if d.current => Check::new(
+            "daemon",
+            "Daemon",
+            Status::Pass,
+            format!("build {}, {} instance(s)", d.build_id, d.instances),
+        ),
+        (Some(d), _) => Check::new(
+            "daemon",
+            "Daemon",
+            Status::Warn,
+            format!(
+                "build {}, not this propel's {} (upgraded automatically once idle)",
+                d.build_id, b.build_id
+            ),
+        )
+        .fix("propel vm upgrade"),
+        (None, Some(e)) => Check::new("daemon", "Daemon", Status::Fail, format!("not answering: {e}"))
+            .fix("propel vm stop --force && propel vm start"),
+        (None, None) => Check::new("daemon", "Daemon", Status::Skip, "starts with the VM"),
+    });
+    v
+}
+
+/// `propel setup` on macOS, for humans.
+pub fn setup_lines(r: &SetupReport) -> Vec<String> {
+    let vm = match (r.created, r.started) {
+        (true, _) => "created and started",
+        (false, true) => "started",
+        (false, false) => "already running",
+    };
+    let shape = match (r.vm.cpus, r.vm.memory_gib, r.vm.disk_gib) {
+        (Some(c), Some(m), Some(d)) => format!(" ({c} CPUs, {m} GiB memory, {d} GiB disk)"),
+        _ => String::new(),
+    };
+    let rows = [
+        (VM, format!("{vm}{shape}")),
+        (
+            "Daemon",
+            if r.installed {
+                format!("build {} installed and running", r.build_id)
+            } else {
+                format!("already build {}", r.build_id)
+            },
+        ),
+        (
+            "API token",
+            format!("{} (for http://127.0.0.1:7171)", r.token.display()),
+        ),
+    ];
+    let width = rows.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
+    let mut v: Vec<String> = rows
+        .iter()
+        .map(|(t, s)| format!("  ✓ {t:<width$}  {s}"))
+        .collect();
+    v.push(String::new());
+    v.push(format!(
+        "Setup complete in {:.1} s. Next: propel init --accept-eula && propel build && propel spawn",
+        r.elapsed_ms as f64 / 1e3
+    ));
+    v
+}
+
+#[cfg(test)]
+mod tests;

@@ -52,6 +52,10 @@ pub struct FakeState {
     pub build_cancelled: bool,
     /// A build blocks until its cancel flag is set (to test disconnects).
     pub build_blocks: bool,
+    /// The build id `health` reports (`fake` when unset): a client's handshake compares it.
+    pub build_id: Option<String>,
+    /// The builds `health` reports in flight.
+    pub prepares_in_flight: u32,
 }
 
 #[derive(Debug, Default)]
@@ -189,7 +193,7 @@ impl Backend for FakeBackend {
         Health {
             status: HealthStatus::Ok,
             version: env!("CARGO_PKG_VERSION").into(),
-            build_id: "fake".into(),
+            build_id: s.build_id.clone().unwrap_or_else(|| "fake".into()),
             api: propel_proto::API_VERSION,
             host: HostSummary {
                 arch: "x86_64".into(),
@@ -214,7 +218,7 @@ impl Backend for FakeBackend {
                 used: u32::try_from(s.instances.len()).unwrap_or(u32::MAX),
             },
             instances: u32::try_from(s.instances.len()).unwrap_or(u32::MAX),
-            prepares_in_flight: 0,
+            prepares_in_flight: s.prepares_in_flight,
             assets: AssetsInfo {
                 provider: "fake".into(),
                 assets_hash: "sha256:00".into(),

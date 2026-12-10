@@ -39,6 +39,8 @@ fn mac(chip: &str, os: &str, lima: Option<&str>) -> HostSnapshot {
         chip: Some(chip.into()),
         macos_version: Some(os.into()),
         limactl: lima.map(str::to_owned),
+        perf_cores: Some(6),
+        memory_bytes: Some(36 << 30),
     })
 }
 
@@ -351,9 +353,8 @@ Propel doctor — macos aarch64 · Apple M3 Pro
   ✓ Apple silicon  Apple M3 Pro
   ✓ macOS          15.3.1
   ✓ Lima           limactl version 2.0.3
-  – Lima bridge    the macOS Lima bridge (propel-vm) is not in this build yet
 
-This Mac meets Propel's requirements; the Lima bridge that runs servers arrives in M5.
+Ready: this Mac can run Propel (the daemon runs in propel-vm, started on demand).
 "
         .replace("aarch64", std::env::consts::ARCH)
     );
@@ -636,7 +637,7 @@ fn setup_with_a_custom_lock_and_the_real_provider() {
 }
 
 #[test]
-fn setup_on_macs_checks_then_defers_to_m5() {
+fn setup_on_macs_checks_then_needs_the_bridge() {
     let r = Host::new(mac("Apple M4 Max", "26.1", Some("limactl version 2.1.0"))).run(&["setup"]);
     assert_eq!(r.code, 8);
     assert!(
@@ -644,9 +645,10 @@ fn setup_on_macs_checks_then_defers_to_m5() {
         "{}",
         r.out
     );
+    // A context without the bridge (a fake macOS probe on Linux) can't set it up.
     assert_eq!(
         r.err,
-        "error[not_implemented]: this Mac meets the requirements; the macOS Lima bridge (propel-vm) is not implemented in this build (planned: M5)\n"
+        "error[env_unsupported]: environment unsupported: the Lima bridge is part of the macOS build of propel; run `propel setup` on the Mac itself\n"
     );
     let r = Host::new(mac("Apple M2", "15.1", Some("limactl version 2.1.0"))).run(&["setup", "--json"]);
     assert_eq!(r.out, "");

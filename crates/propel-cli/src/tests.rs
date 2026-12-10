@@ -69,10 +69,12 @@ fn version_json_reports_the_pinned_agent() {
         .keys()
         .cloned()
         .collect();
+    let payload = crate::lima::Payload::embedded().sha256;
+    assert_eq!(v.linux_aarch64_sha256.as_deref(), payload);
     assert_eq!(
         keys.len(),
-        5,
-        "exactly {{version, build_id, agent_sha256, guest_init_sha256, api}}: {keys:?}"
+        5 + usize::from(payload.is_some()),
+        "exactly {{version, build_id, agent_sha256, guest_init_sha256, api}} (+ linux_aarch64_sha256 when embedded): {keys:?}"
     );
     // Global flags work before the subcommand too.
     assert_eq!(propel(&["--json", "version"]).out, r.out);
@@ -90,6 +92,24 @@ fn version_human_lists_every_digest() {
     assert!(r.out.contains("api         v1"));
     if propel_core::embedded::GUEST_INIT_SHA256.is_none() {
         assert!(r.out.contains("guest-init  stub"));
+    }
+    match (crate::lima::Payload::embedded().sha256, cfg!(target_os = "macos")) {
+        (Some(s), _) => assert!(
+            r.out
+                .contains(&format!("  lima-vm     {s} (linux-aarch64 daemon)"))
+        ),
+        (None, true) => assert!(r.out.contains("  lima-vm     stub (dev build;"), "{}", r.out),
+        (None, false) => assert!(!r.out.contains("lima-vm"), "{}", r.out),
+    }
+    // Only macOS builds bridge to a Lima VM.
+    let ctx = crate::ctx::Ctx::from_env().unwrap();
+    assert_eq!(ctx.bridge.is_some(), cfg!(target_os = "macos"));
+    if let Some(b) = &ctx.bridge {
+        assert!(
+            b.socket.ends_with(".propel/lima/propel-vm/sock/propel.sock")
+                || std::env::var_os("PROPEL_HOME").is_some()
+        );
+        assert_eq!(b.build_id, env!("PROPEL_BUILD_ID_RESOLVED"));
     }
 }
 
@@ -288,28 +308,27 @@ fn serve_plans_its_listeners_and_host_summary() {
     );
 }
 
+/// Without the bridge (every non-macOS build), `propel vm` explains itself. (With it: vm/tests.rs.)
 #[test]
 fn vm_is_macos_only() {
+    let d = tempfile::tempdir().unwrap();
     for sub in [
         &["vm", "start"][..],
         &["vm", "stop"],
         &["vm", "status"],
         &["vm", "shell"],
         &["vm", "destroy"],
+        &["vm", "upgrade"],
         &["vm", "config", "--cpus", "4", "--memory", "8"],
     ] {
-        let r = propel(sub);
+        let r = run_in(d.path(), sub);
         assert_eq!(r.code, 8, "{sub:?}");
-        if cfg!(target_os = "macos") {
-            assert!(r.err.contains("(planned: M5)"), "{}", r.err);
-        } else {
-            assert!(
-                r.err
-                    .starts_with("error[env_unsupported]: environment unsupported: `propel vm`"),
-                "{}",
-                r.err
-            );
-        }
+        assert!(
+            r.err
+                .starts_with("error[env_unsupported]: environment unsupported: `propel vm`"),
+            "{}",
+            r.err
+        );
     }
 }
 
@@ -627,26 +646,6 @@ fn command_metadata_is_total() {
     ] {
         let cli = Cli::try_parse_from(std::iter::once("propel").chain(args.iter().copied())).unwrap();
         assert_eq!(cli.cmd.name(), args[0]);
-        let implemented = [
-            "setup",
-            "init",
-            "doctor",
-            "version",
-            "ping",
-            "debug",
-            "build",
-            "snapshots",
-            "spawn",
-            "reset",
-            "ls",
-            "exec",
-            "logs",
-            "kill",
-            "serve",
-        ]
-        .contains(&args[0]);
-        assert_eq!(cli.cmd.planned_in().is_none(), implemented, "{}", args[0]);
-        assert!(cli.cmd.planned_in().is_none_or(|m| m.starts_with('M')));
     }
 }
 

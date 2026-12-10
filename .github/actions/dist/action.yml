@@ -1,5 +1,5 @@
 name: propel dist
-description: Build the static guest init and `propel` with it embedded (`cargo xtask dist`).
+description: Build the static guest init and `propel` with it embedded (`cargo xtask dist`; a darwin target also embeds the linux-aarch64 propel).
 inputs:
   target:
     description: Target triple.
@@ -10,20 +10,22 @@ runs:
     - uses: Swatinem/rust-cache@v2
       with:
         key: ${{ inputs.target }}
-    # Zig, pinned and checksum-verified (no setup action runs on Node 24 yet).
+    # Zig, pinned and checksum-verified (no setup action runs on Node 24 yet). macOS hosts need it
+    # too: a darwin dist first cross-builds the linux-aarch64 propel it embeds.
     - shell: bash
       run: |
         set -euo pipefail
         v=0.17.1
-        case "$(uname -m)" in
-          x86_64) arch=x86_64 sha=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a ;;
-          aarch64) arch=aarch64 sha=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795 ;;
-          *) echo "no pinned zig for $(uname -m)" >&2; exit 1 ;;
+        case "$(uname -s)-$(uname -m)" in
+          Linux-x86_64) zig=zig-x86_64-linux-$v sha=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a ;;
+          Linux-aarch64) zig=zig-aarch64-linux-$v sha=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795 ;;
+          Darwin-arm64) zig=zig-aarch64-macos-$v sha=75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d ;;
+          *) echo "no pinned zig for $(uname -s)-$(uname -m)" >&2; exit 1 ;;
         esac
-        dir="$RUNNER_TOOL_CACHE/zig-$arch-linux-$v"
+        dir="$RUNNER_TOOL_CACHE/$zig"
         if [ ! -x "$dir/zig" ]; then
-          curl -fsSL --retry 3 "https://ziglang.org/download/$v/zig-$arch-linux-$v.tar.xz" -o "$RUNNER_TEMP/zig.tar.xz"
-          echo "$sha  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          curl -fsSL --retry 3 "https://ziglang.org/download/$v/$zig.tar.xz" -o "$RUNNER_TEMP/zig.tar.xz"
+          echo "$sha  $RUNNER_TEMP/zig.tar.xz" | shasum -a 256 -c -
           tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TOOL_CACHE"
         fi
         echo "$dir" >> "$GITHUB_PATH"

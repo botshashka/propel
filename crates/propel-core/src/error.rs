@@ -27,8 +27,12 @@ pub enum PropelError {
     #[error("propel daemon unreachable at {host}: {message}")]
     DaemonUnreachable { host: String, message: String },
 
-    #[error("version mismatch: client build {client}, daemon build {daemon}")]
-    VersionMismatch { client: String, daemon: String },
+    #[error("version mismatch: client build {client}, daemon build {daemon}{}", .remedy.as_deref().map(|r| format!("; {r}")).unwrap_or_default())]
+    VersionMismatch {
+        client: String,
+        daemon: String,
+        remedy: Option<String>,
+    },
 
     /// The daemon's TCP listener refused the request's API token (missing or wrong).
     #[error("unauthorized: {message}")]
@@ -187,9 +191,14 @@ impl PropelError {
                 Some(json!({ "path": path, "problems": problems }))
             }
             PropelError::DaemonUnreachable { host, .. } => Some(json!({ "host": host })),
-            PropelError::VersionMismatch { client, daemon } => {
-                Some(json!({ "client": client, "daemon": daemon }))
-            }
+            PropelError::VersionMismatch {
+                client,
+                daemon,
+                remedy,
+            } => Some(match remedy {
+                Some(r) => json!({ "client": client, "daemon": daemon, "remedy": r }),
+                None => json!({ "client": client, "daemon": daemon }),
+            }),
             PropelError::Timeout { what, after_ms } => Some(json!({ "what": what, "after_ms": after_ms })),
             PropelError::ExpectNotMatched { expect, lines } => {
                 Some(json!({ "expect": expect, "lines": lines }))
@@ -329,6 +338,7 @@ mod tests {
             PropelError::VersionMismatch {
                 client: s("abc"),
                 daemon: s("def"),
+                remedy: None,
             },
             PropelError::Unauthorized {
                 message: s("missing bearer token"),
@@ -420,6 +430,24 @@ mod tests {
             let wire = serde_json::to_value(&body).unwrap();
             assert_eq!(serde_json::from_value::<ErrorBody>(wire).unwrap(), body);
         }
+    }
+
+    #[test]
+    fn a_version_mismatch_carries_its_remedy() {
+        let e = PropelError::VersionMismatch {
+            client: "abc".into(),
+            daemon: "def".into(),
+            remedy: Some("propel vm upgrade --force".into()),
+        };
+        assert_eq!(
+            e.to_string(),
+            "version mismatch: client build abc, daemon build def; propel vm upgrade --force"
+        );
+        assert_eq!(
+            e.details().unwrap(),
+            json!({"client": "abc", "daemon": "def", "remedy": "propel vm upgrade --force"})
+        );
+        assert_eq!(e.exit_code(), 3);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! macOS client requirements (spec §5.5): Apple M3 or later and macOS ≥ 15 (nested
-//! virtualization), and `limactl` ≥ 2.0. Parsing is pure; [`collect`] runs the three commands.
+//! virtualization), and `limactl` ≥ 2.0; plus the host shape the Lima VM's defaults derive from
+//! (performance cores, RAM). Parsing is pure; [`collect`] runs the commands.
 
 use serde::{Deserialize, Serialize};
 use std::process::Command;
@@ -12,6 +13,12 @@ pub struct MacFacts {
     pub macos_version: Option<String>,
     /// First line of `limactl --version`, e.g. `limactl version 2.0.3`; `None` if not on PATH.
     pub limactl: Option<String>,
+    /// `sysctl -n hw.perflevel0.physicalcpu` (performance cores), else `hw.physicalcpu`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perf_cores: Option<u32>,
+    /// `sysctl -n hw.memsize`, bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
 }
 
 fn first_line(cmd: &str, args: &[&str]) -> Option<String> {
@@ -27,10 +34,15 @@ fn first_line(cmd: &str, args: &[&str]) -> Option<String> {
 }
 
 pub fn collect() -> MacFacts {
+    let sysctl = |k: &str| first_line("sysctl", &["-n", k]);
     MacFacts {
-        chip: first_line("sysctl", &["-n", "machdep.cpu.brand_string"]),
+        chip: sysctl("machdep.cpu.brand_string"),
         macos_version: first_line("sw_vers", &["-productVersion"]),
         limactl: first_line("limactl", &["--version"]),
+        perf_cores: sysctl("hw.perflevel0.physicalcpu")
+            .or_else(|| sysctl("hw.physicalcpu"))
+            .and_then(|s| s.parse().ok()),
+        memory_bytes: sysctl("hw.memsize").and_then(|s| s.parse().ok()),
     }
 }
 
@@ -52,6 +64,47 @@ pub fn parse_version(s: &str) -> Option<(u32, u32)> {
 /// `limactl version 2.0.3` → (2, 0).
 pub fn limactl_version(line: &str) -> Option<(u32, u32)> {
     parse_version(line.trim().rsplit(' ').next()?.trim_start_matches('v'))
+}
+
+/// The Lima VM's shape: vCPUs and memory/disk in GiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmShape {
+    pub cpus: u32,
+    pub memory_gib: u32,
+    pub disk_gib: u32,
+}
+
+/// The most vCPUs the VM gets by default.
+pub const MAX_DEFAULT_CPUS: u32 = 8;
+/// The most memory the VM gets by default: the proven Gate A shape.
+pub const MAX_DEFAULT_MEMORY_GIB: u32 = 11;
+/// What macOS keeps by default.
+pub const HOST_RESERVE_GIB: u32 = 6;
+/// The least memory the VM gets: one 2 GiB guest plus the L1's own needs.
+pub const MIN_MEMORY_GIB: u32 = 4;
+pub const DEFAULT_DISK_GIB: u32 = 60;
+/// The smallest disk `propel vm config` accepts: the OS, the runtime and a few snapshots.
+pub const MIN_DISK_GIB: u32 = 20;
+
+impl VmShape {
+    /// Spec §5.5: `min(8, performance cores)` vCPUs, `min(11 GiB, RAM − 6 GiB)` (at least
+    /// [`MIN_MEMORY_GIB`]) and 60 GiB of disk. Unknown facts take the maximum.
+    pub fn default_for(f: &MacFacts) -> VmShape {
+        let cpus = f
+            .perf_cores
+            .filter(|&c| c > 0)
+            .map_or(MAX_DEFAULT_CPUS, |c| c.min(MAX_DEFAULT_CPUS));
+        let memory_gib = f.memory_bytes.map_or(MAX_DEFAULT_MEMORY_GIB, |b| {
+            let gib = u32::try_from(b >> 30).unwrap_or(u32::MAX);
+            gib.saturating_sub(HOST_RESERVE_GIB)
+                .clamp(MIN_MEMORY_GIB, MAX_DEFAULT_MEMORY_GIB)
+        });
+        VmShape {
+            cpus,
+            memory_gib,
+            disk_gib: DEFAULT_DISK_GIB,
+        }
+    }
 }
 
 pub const MIN_CHIP: u32 = 3;
@@ -91,10 +144,37 @@ mod tests {
     }
 
     #[test]
+    fn default_shapes() {
+        let f = |cores, gib: Option<u64>| MacFacts {
+            perf_cores: cores,
+            memory_bytes: gib.map(|g| g << 30),
+            ..MacFacts::default()
+        };
+        let s = |c, m| VmShape {
+            cpus: c,
+            memory_gib: m,
+            disk_gib: 60,
+        };
+        // M3 Pro 36 GiB (6 P-cores), M3 Max 128 GiB (12 P-cores), M3 8 GiB, unknown host.
+        assert_eq!(VmShape::default_for(&f(Some(6), Some(36))), s(6, 11));
+        assert_eq!(VmShape::default_for(&f(Some(12), Some(128))), s(8, 11));
+        assert_eq!(VmShape::default_for(&f(Some(4), Some(16))), s(4, 10));
+        assert_eq!(VmShape::default_for(&f(Some(4), Some(8))), s(4, 4));
+        assert_eq!(VmShape::default_for(&f(Some(0), None)), s(8, 11));
+        assert_eq!(VmShape::default_for(&f(None, Some(1 << 20))), s(8, 11));
+        // Missing fields parse (older fake probes).
+        let m: MacFacts =
+            serde_json::from_str(r#"{"chip":"Apple M3","macos_version":"15.0","limactl":null}"#).unwrap();
+        assert_eq!((m.perf_cores, m.memory_bytes), (None, None));
+    }
+
+    #[test]
     fn collect_never_panics() {
         // Real values on macOS; all `None`/absent elsewhere.
         let f = collect();
-        if !cfg!(target_os = "macos") {
+        if cfg!(target_os = "macos") {
+            assert!(f.perf_cores.is_some() && f.memory_bytes.is_some(), "{f:?}");
+        } else {
             assert_eq!(f.macos_version, None);
         }
     }
