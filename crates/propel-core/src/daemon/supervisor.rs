@@ -844,13 +844,7 @@ impl Backend for Supervisor {
         let c = &inner.cfg;
         let m = snapshots::find(&c.store, arg, Some(&c.host), jiff::Timestamp::now())?;
         if force {
-            let deps: Vec<String> = inner
-                .listed()
-                .into_iter()
-                .filter(|l| l.live && l.snapshot() == Some(m.id.as_str()))
-                .map(|l| l.id)
-                .collect();
-            for id in deps {
+            for id in instance::force_victims(&inner.listed(), &m.id) {
                 inner.kill_id(&id);
             }
         }

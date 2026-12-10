@@ -281,6 +281,35 @@ fn dependents_are_the_live_instances_of_a_snapshot() {
 }
 
 #[test]
+fn rm_force_kills_running_instances_but_not_spawns_in_flight() {
+    let snp = "snp_01JQ7Z0000000000000000000A";
+    let at = |id: &str, state, live| Listed {
+        id: id.to_owned(),
+        dir: PathBuf::from("/run/propel/instances").join(id),
+        record: Some(record(id, None, state)),
+        live,
+    };
+    let all = [
+        at(A, InstanceState::Ready, true),
+        at(B, InstanceState::Killing, true),
+        // Queued for capacity (or restoring): it holds the store until it reports.
+        at(C, InstanceState::Starting, true),
+        // Exited: nothing to kill.
+        at("ins_01JQ9Z3333333333333333333D", InstanceState::Crashed, false),
+        Listed {
+            id: "ins_01JQ9Z4444444444444444444E".into(),
+            dir: PathBuf::from("/x"),
+            record: None,
+            live: true,
+        },
+    ];
+    assert_eq!(force_victims(&all, snp), [A, B]);
+    assert!(force_victims(&all, "snp_other").is_empty());
+    // A plain rm still sees the spawn in flight as a dependent.
+    assert_eq!(dependents_in(&all, snp).count(), 3);
+}
+
+#[test]
 fn the_load_body_resumes_and_names_the_backend() {
     let vmstate = Path::new("/var/lib/propel/snapshots/snp_X/vmstate");
     let huge = Path::new("/run/propel/hugetlbfs/snp_X.mem");

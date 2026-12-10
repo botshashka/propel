@@ -319,6 +319,21 @@ pub fn dependents_in<'a>(all: &'a [Listed], snapshot_id: &'a str) -> impl Iterat
         .filter(move |l| l.live && l.snapshot() == Some(snapshot_id))
 }
 
+/// The instances `snapshots rm --force` kills: the running ones (ready, or already being
+/// killed) restored from `snapshot_id`. A spawn still `starting` — queued for capacity, or
+/// restoring — is not one: it holds the store until it reports, so the rm stays `in_use`
+/// rather than kill an instance whose client is about to be told it is ready.
+pub fn force_victims(all: &[Listed], snapshot_id: &str) -> Vec<String> {
+    dependents_in(all, snapshot_id)
+        .filter(|l| {
+            l.record
+                .as_ref()
+                .is_some_and(|r| r.instance.state != InstanceState::Starting)
+        })
+        .map(|l| l.id.clone())
+        .collect()
+}
+
 /// Resolves an instance argument (spec §5.1): a full id, a unique id prefix (`ins_` plus at
 /// least 4), or a name (live instances first).
 pub fn find<'a>(all: &'a [Listed], arg: &str) -> Result<&'a Listed> {
