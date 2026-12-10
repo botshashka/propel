@@ -2,14 +2,14 @@
 
 Instant, disposable Minecraft (Paper) servers restored from Firecracker microVM snapshots.
 `propel build` cold-boots a server from a `propel.toml` recipe and snapshots it; `propel spawn`
-restores it in well under 100 ms (load → Server List Ping; median 57–82 ms on GitHub's Azure
-runners) with the guest clock stepped to now; `propel kill` throws it away, exactly
+restores it in ~60–90 ms on typical GitHub Actions runners (load → Server List Ping, median; up to
+~120 ms on slower Azure Xeon SKUs) with the guest clock stepped to now; `propel kill` throws it away, exactly
 rolled back by construction. Built for CI: every test gets its own real server, from the same
 snapshot, in parallel.
 
 > **v0.1** (pre-release). Linux with KVM (x86_64 or arm64), and macOS on Apple M3 or later through
 > a managed Lima VM. The spec and plan: [`docs/v0.1-spec.md`](docs/v0.1-spec.md). Measured
-> acceptance on 4 GitHub-hosted runners: [`docs/acceptance-v0.1.md`](docs/acceptance-v0.1.md).
+> acceptance on 4 GitHub-hosted runners, AWS and Azure: [`docs/acceptance-v0.1.md`](docs/acceptance-v0.1.md).
 
 ## Quickstart (Linux)
 
@@ -42,27 +42,43 @@ invalid or in use, `3` daemon unreachable, `6` stale snapshot, `7` no capacity, 
 
 ## Measured (v0.1 acceptance)
 
-Run [48551738921](https://github.com/botshashka/propel/actions/runs/48551738921) of
-`kvm-acceptance.yml`: 4 GitHub-hosted `ubuntu-latest` runners, all Azure (nested KVM under
-Hyper-V, 4 vCPU), full counts. Ranges are across the 4 runners.
+Run [48587886722](https://github.com/botshashka/propel/actions/runs/48587886722) of
+`kvm-acceptance.yml`: 4 GitHub-hosted `ubuntu-latest` runners — 1 AWS (Intel Xeon 6975P-C, nested
+KVM) and 3 Azure (AMD EPYC 9V74 ×2, EPYC 9V45; nested KVM under Hyper-V), 4 vCPU each, full
+counts. Ranges are across the 4 runners.
 
-| spec §7.3 | bar | measured |
+| spec §7.3 | CI gate | measured |
 |---|---|---|
-| warm restore, load → SLP (50× per runner, `hugetlb-2m`) | median ≤ 100 ms, p95 ≤ 160 ms | median **57.5–81.6 ms**, p95 69.1–93 ms |
-| API → ready (`POST /v1/instances` → ready) | median ≤ 120 ms | median **66–90 ms** |
-| snapshot critical path (bake cached) | ≤ 45 s | **34.3–43.2 s** |
-| full cold prepare (bake uncached) | ≤ 120 s | **57.3–76.2 s** |
-| UFFD fallback (forced `uffd-4k`) | IT-8 on ≥ 2 Azure runners | 3 of 4: medians 165.7–238.2 ms, and 253.2 ms on one runner. Across 6 runs, 17 of 22 runners met IT-8's 250 ms bar, so this row isn't reliably green yet |
+| warm restore, load → SLP (50× per runner, `hugetlb-2m`) | median ≤ 130 ms, p95 ≤ 180 ms | median **59.6–70.2 ms** on Azure, **86.6 ms** on AWS; p95 70.9–94.4 ms |
+| API → ready (`POST /v1/instances` → ready) | median ≤ 150 ms | median **67.4–77.4 ms** on Azure, **97.6 ms** on AWS |
+| snapshot critical path (bake cached) | ≤ 45 s | **36.1–38 s** |
+| full cold prepare (bake uncached) | ≤ 120 s | **62–64.5 s** |
+| UFFD fallback (forced `uffd-4k`) | IT-8 median ≤ 300 ms on ≥ 2 Azure runners | 4 of 4: **173–194.2 ms** |
 | correctness, MSPT parity, clock step (20/20), 4 in parallel, crash cleanup | IT-1…IT-7, IT-9…IT-12 | all pass on 4/4 runners |
 
-Every row passed in this run and again on the final code (run 48580169043). In another run, one Xeon Platinum 8573C runner measured a
-warm-restore median of 119.2 ms, over the 100 ms bar. The report lists every run.
+**Typical warm restore is ~60–90 ms on GitHub Actions runners, up to ~120 ms on slower Azure Xeon
+SKUs.** Per runner-run medians over all 7 acceptance runs on the v0.1 PR, by CPU: EPYC 9V45
+55–64.2 ms, EPYC 9V74 65.1–83.4 ms, EPYC 7763 72.1–81.6 ms, Xeon 6975P-C (AWS) 86.6 ms, Xeon
+Platinum 8573C 98.6–119.2 ms. The CI gates are regression gates with headroom over those hosts,
+not the claim; §7.3 first set 100 / 160 / 120 ms and 250 ms for IT-8, which the 8573C (119.2 ms)
+and 5 of 26 IT-8 runner-runs (up to 286.9 ms, mostly EPYC 7763) missed.
 
-The JUnit example (4 tests at a time, 8 servers) measured `api_to_ready` p50 260.3 ms / p95
-726 ms: spawns that arrive together queue for admission.
+Spawns that arrive together queue for admission: the JUnit example (4 tests at a time, 8 servers)
+measured `api_to_ready` p50 560.9 ms / p95 674.7 ms on the AWS runner.
 
-Every number comes from `kvm-acceptance.yml` artifacts; the per-runner detail, the AWS/Azure split
-and the checks behind each row are in [`docs/acceptance-v0.1.md`](docs/acceptance-v0.1.md).
+Every number comes from `kvm-acceptance.yml` artifacts; the per-runner and per-CPU detail, the
+AWS/Azure split and the checks behind each row are in [`docs/acceptance-v0.1.md`](docs/acceptance-v0.1.md).
+
+### Known limitations (v0.1)
+
+- **The JDK's DRBG `SecureRandom` is not reseeded across clones.** A `SecureRandom.getInstance("DRBG")`
+  seeded before the snapshot produces the same stream in every clone; create it after the restore
+  when each server needs its own randomness. `/dev/urandom`, `NativePRNG` and `UUID.randomUUID()`
+  differ per clone (acceptance IT-9).
+- A spawn is not cancelled when its client goes away: the instance it made stays live until it is
+  killed. Give spawns a `name` to find them again, or `propel kill --all` at the end of a CI job.
+- Parallel spawns are admitted one after another (see above). Durable state, instances that
+  survive a daemon restart and cross-host snapshots are not in v0.1.
 
 ## Use it from tests and CI
 

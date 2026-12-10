@@ -173,7 +173,9 @@ Streams are `Content-Type: application/x-ndjson`: one JSON value per line, each 
 **Client disconnect cancels.** When the client of a streaming build goes away, the next write fails.
 The keepalive ensures a write happens at least every 2 s. The daemon then cancels the build, and the
 build checks the cancel flag at every step. A blocking (non-NDJSON) build is cancelled too when
-the server drops its request. A followed log stops when its client goes away.
+the server drops its request. A followed log stops when its client goes away. A spawn
+(`POST /v1/instances`, `…/reset`) is **not** cancelled: the instance it makes stays live after its
+client has gone, until a `DELETE` or `propel kill --all`. Give it a `name` to find it.
 
 **Status codes on a stream.** Once a stream has started, the status is `200` and stays `200`:
 
