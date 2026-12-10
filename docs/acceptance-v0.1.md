@@ -14,7 +14,15 @@ Times are in milliseconds unless marked otherwise. The tables round them to 0.1 
 seconds. MSPT values are shown exactly as recorded. The tables were generated from the artifacts by
 script, not typed in by hand.
 
-## Result: §7.3 passes
+## Result: §7.3 passed on one run, and is not reliably green yet
+
+**Run 48551738921 passes every §7.3 row on 4 runners.** The other runs on this PR are covered
+[below](#all-runs-on-this-pr). Two rows sit at their bars on some GitHub hosts:
+
+- **warm restore**: a Xeon Platinum 8573C runner measured a **119.2 ms** median in one run, over
+  the 100 ms bar, and 98.6 ms in another;
+- **UFFD fallback**: IT-8 met its 250 ms median on 13 of 18 runner-runs.
+
 
 | | |
 |---|---|
@@ -50,13 +58,13 @@ the runners' `acceptance.json` (artifact `acceptance-gate`).
 | criterion | bar | measured | verdict |
 |---|---|---|---|
 | Correctness | IT-1…IT-6, IT-9…IT-12 green on every runner | all of them passed on 4/4 runners, as did "nothing left" after the suite | ✅ |
-| **Warm restore** (`hugetlb-2m`, 50×) | load→SLP median ≤ 100 ms per runner, p95 ≤ 160 ms | median **57.5–81.6 ms**, p95 69.1–93 ms, 50 restores per runner, every one ladder-clean | ✅ |
+| **Warm restore** (`hugetlb-2m`, 50×) | load→SLP median ≤ 100 ms per runner, p95 ≤ 160 ms | median **57.5–81.6 ms**, p95 69.1–93 ms, 50 restores per runner, every one ladder-clean. One Xeon 8573C runner measured 119.2 ms in a later run ([below](#warm-restore-on-a-xeon-platinum-8573c)) | ✅ here, ⚠️ across runs |
 | API → ready | median ≤ 120 ms per runner | median **66–90 ms** (p95 80.4–102.5 ms) | ✅ |
 | Tick stability | IT-7 on every runner | 4/4 on hugetlb-2m; also 4/4 on uffd-4k | ✅ |
 | Clock | IT-4 20/20 on ≥ 1 runner | runner 1: 10 × +24h and 10 × +30d, each with a 60 s watch. Runners 2–4 ran 3 + 3 with 20 s watches | ✅ |
 | Parallel | IT-5 on every runner | 4/4: 4 concurrent instances ladder-clean, then the chunk-gen bench, and a 5th spawn refused with `capacity_exhausted` | ✅ |
 | Prepare | snapshot critical path ≤ 45 s; full cold prepare (bake uncached, assets cached) ≤ 120 s | critical path **34.3–43.2 s**; cold prepare **57.3–76.2 s** | ✅ |
-| UFFD fallback | IT-8 on ≥ 2 Azure runners | passed on **3** Azure runners (medians 165.7, 185.7 and 238.2 ms). It missed its 250 ms bar on runner 2 (EPYC 7763) at **253.2 ms**. **Not reliably green:** 1 of 3 in a later run ([below](#it-8-the-forced-uffd-daemon-sits-at-its-250-ms-bar)) | ✅ here, ⚠️ across runs |
+| UFFD fallback | IT-8 on ≥ 2 Azure runners | passed on **3** Azure runners (medians 165.7, 185.7 and 238.2 ms). It missed its 250 ms bar on runner 2 (EPYC 7763) at **253.2 ms**. **Not reliably green:** 13 of 18 runner-runs across 5 runs ([below](#it-8-the-forced-uffd-daemon-sits-at-its-250-ms-bar)) | ✅ here, ⚠️ across runs |
 | macOS bridge (manual, a maintainer's Apple M3) | `propel setup` from scratch → `prepare` → 20 × `spawn`/`ping` → `kill`; 0 new `ssh`; warm spawn median recorded | **Pending:** the maintainer verifies this before tagging ([below](#macos-bridge-manual-row)) | ⏳ |
 
 ## Per-runner results (run 48551738921)
@@ -149,14 +157,17 @@ Other evidence from the artifacts:
 ### IT-8: the forced-uffd daemon sits at its 250 ms bar
 
 The 4 KiB userfaultfd backing (`--memory-backing uffd`) is the fallback for hosts without 2 MiB
-hugepages. Across the 4 runs on this PR, 14 runners measured it. **9 passed IT-8's 250 ms
+hugepages. Across the 5 runs on this PR, 18 runners measured it. **13 passed IT-8's 250 ms
 load→SLP median bar and 5 missed it.**
 
 The misses were not tied to one CPU:
 
-- EPYC 7763 missed in 4 of its 6 measurements;
-- EPYC 9V74 missed once, at 262.9 ms, after passing at 185.7–198 ms in the other runs;
-- EPYC 9V45 and the Xeon 8573C never missed.
+| CPU | measured | misses |
+|---|---|---|
+| EPYC 7763 | 6 | 4 |
+| EPYC 9V74 | 7 | 1 (262.9 ms; every other one was ≤ 198 ms) |
+| EPYC 9V45 | 3 | 0 |
+| Xeon 8573C | 2 | 0 |
 
 | run | runner | CPU | IT-8 load→SLP median | p95 | fault p50 (µs) | result |
 |---|---|---|---|---|---|---|
@@ -174,30 +185,48 @@ The misses were not tied to one CPU:
 | 48566774980 | 2 | AMD EPYC 9V74 80-Core Processor | 262.9 | 287.9 | 32 | **miss** |
 | 48566774980 | 3 | AMD EPYC 7763 64-Core Processor | 254.1 | 277.8 | 31 | **miss** |
 | 48566774980 | 4 | AMD EPYC 7763 64-Core Processor | 222.8 | 236.5 | 29 | pass |
+| 48571632353 | 1 | INTEL(R) XEON(R) PLATINUM 8573C | 236.6 | 274.5 | 25 | pass |
+| 48571632353 | 2 | AMD EPYC 9V74 80-Core Processor | 174.7 | 185.6 | 23 | pass |
+| 48571632353 | 3 | AMD EPYC 9V74 80-Core Processor | 174.5 | 189.5 | 25 | pass |
+| 48571632353 | 4 | AMD EPYC 9V74 80-Core Processor | 197.6 | 215.2 | 24.5 | pass |
 
 The handler's own fault service time stayed between 20 and 32 µs (p50) throughout. The variance is
 in the rest of the restore, on shared Azure hosts. Every IT-8 restore passed the whole per-restore
 ladder; only the median bar was missed.
 
-**§7.3's "IT-8 on ≥ 2 Azure runners" row is therefore not reliably green.**
+**§7.3's "IT-8 on ≥ 2 Azure runners" row is therefore not reliably green.** Measured runners
+passing IT-8, per run: 3 of 4, 3 of 4, 2 of 3, 1 of 3 and 4 of 4. The first run gated IT-8 on
+every runner. Commit `b53f6c3` aligned the workflow with §7.3: an IT-8 miss now fails its own
+step, but not its runner's job. IT-7 on uffd still runs after a median miss, and the `gate` job
+checks the §7.3 table as written.
 
-| run | IT-8 passes | result |
-|---|---|---|
-| 48544930287 | 3 of 4 | |
-| 48551738921 | 3 of 4 | the run this report is built on |
-| 48559119398 | 2 of 3 | |
-| 48566774980 | 1 of 3 | the `gate` would have failed this row even without the run's two infra failures ([below](#runs-48559119398-and-48566774980-infra-failures-and-a-daemon-race)) |
-
-The first run gated IT-8 on every runner. Commit `b53f6c3` aligned the workflow with §7.3: an
-IT-8 miss now fails its own step, but not its runner's job. IT-7 on uffd still runs after a median
-miss, and the `gate` job checks the §7.3 table as written.
-
-Default backing is unaffected. On Azure `auto` picks `hugetlb-2m`, whose medians stayed at 55–98.6
-ms in every run. **Before tagging, decide** on one of these:
+Default backing is unaffected. On Azure `auto` picks `hugetlb-2m`, whose medians stayed at
+55–98.6 ms in every run except the Xeon miss below. **Before tagging, decide** on one of these:
 
 1. Keep the 250 ms uffd bar, and make the handler faster first.
 2. Restate the bar from these measurements.
 3. Treat the nightly UFFD row as advisory.
+
+### Warm restore on a Xeon Platinum 8573C
+
+In run 48571632353, runner 1 (Azure, Intel Xeon Platinum 8573C, kernel `7.0.0-1020-azure`) failed
+IT-2 against §7.3's warm-restore bars:
+
+| | measured | bar |
+|---|---|---|
+| load→SLP median | **119.2** ms | ≤ 100 ms |
+| load→SLP p95 | 131.3 ms | ≤ 160 ms (passed) |
+| load→SLP range | 107.1–138.5 ms | |
+| API→ready median | **126.1** ms | ≤ 120 ms |
+
+Its STEP median was 17.5 ms and its snapshot load median 8.7 ms; its admission median, 0.1 ms,
+played no part. Every one of the 50 restores was ladder-clean, and every other IT on that runner
+passed.
+
+The only other Xeon 8573C runner, in run 48544930287, measured a 98.6 ms median (STEP 12.9 ms).
+Every AMD runner in every run measured 55–83.4 ms. **This model sits at the 100 ms bar**: it
+passed by 1.4 ms once and missed by 19.2 ms once. That is a release decision for the maintainer,
+like IT-8.
 
 ### Admission under parallel load
 
@@ -370,9 +399,16 @@ bar.
 
 </details>
 
-## Runs 48559119398 and 48566774980: infra failures and a daemon race
+## All runs on this PR
 
-Two later runs, on heads that changed only docs and CI, failed for reasons outside the §7.3 rows.
+| run | head | result |
+|---|---|---|
+| 48544930287 | `2b56ef3` | 4 runners. IT-8 was still gated per runner, so the 7763 miss failed the run; the §7.3 gate passes over its artifacts |
+| **48551738921** | `b53f6c3` | **§7.3 passes on 4 runners** (this report) |
+| 48559119398 | `f26e9cc` | an AWS runner stopped by an HTTP 429 before any IT, so only 3 runners measured |
+| 48566774980 | `235de8a` | a daemon race in setup on runner 1; the AWS `examples` runner had no `conntrack`; IT-8 passed on 1 of 3 |
+| 48571632353 | `4e3bd25` | the Xeon 8573C warm-restore miss; the AWS `examples` runner again had no `conntrack` |
+
 
 ### Run 48559119398 (`f26e9cc`)
 
@@ -410,6 +446,24 @@ places:
   This is the one Propel code change in M6. The race did not reproduce locally: the new unit test
   failed 0 times in 15 runs against the old ordering. So that test covers the path where the token
   can't be made, and checks the ordering only as a smoke test.
+
+### Run 48571632353 (`4e3bd25`)
+
+Run [48571632353](https://github.com/botshashka/propel/actions/runs/48571632353) included the daemon
+fix.
+
+- **Runner 1 (Xeon 8573C) missed the warm-restore bar.** Its median was 119.2 ms, over 100
+  ([above](#warm-restore-on-a-xeon-platinum-8573c)).
+- **IT-8 passed on all 4 runners**: 236.6, 174.7, 174.5 and 197.6 ms.
+- **Prepare** stayed at 37.3–40.1 s (critical path) and 64.9–73.2 s (cold).
+- **The `examples` job failed again in setup.** Like run 48566774980's `examples` job, it ran on
+  an AWS runner in region `us-west-2`, with image `20261207.23.1`. All 5 apt attempts answered
+  `E: Package 'conntrack' has no installation candidate`. An AWS `us-east-1` runner on the same
+  image (run 48559119398) installed it.
+
+Propel treats `conntrack` as best-effort: it only flushes a kept slot's connection table between
+leases. Since commit `55fd469`, setup-propel installs the required tools strictly, and
+`conntrack` only when the mirror has it, with a warning otherwise.
 
 **An AWS measurement of §7.3 is still outstanding.** No run here gave one.
 
