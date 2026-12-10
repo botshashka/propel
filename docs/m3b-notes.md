@@ -101,24 +101,29 @@ The spec was updated to match each of these:
 
 ## Measured (GHA, 2 lanes per run)
 
-AWS lanes (both lanes of the last full run), Azure lanes from the runs before it:
+The last full run on each runner family (two lanes each, every IT green; Azure after
+`setup --ci` quieted the console):
 
-| metric | AWS | Azure |
+| metric | Azure (2 lanes) | AWS (2 lanes) |
 |---|---|---|
-| IT-2 hugetlb-2m load→SLP, 50× | median 85.0 / 85.3 ms, p95 94.3 / 96.0 ms | median 79.0 ms, p95 86.5 ms (console quiet) |
-| STEP (hugetlb-2m) | median 15.4 / 11.3 ms, p95 19.2 / 17.9 ms | 12–19 ms |
-| API→ready (hugetlb-2m) | median 132 / 131 ms, p95 145 / 144 ms | median 144–151 ms |
-| admission (slot, forwarder, pool, cgroup) | median 35 ms; the first spawn grows the pool, ~245 ms | same |
-| IT-8 uffd load→SLP, 20× | median 172.5 ms, p95 193.2 ms; STEP 22 ms | median 161–179 ms |
-| uffd faults per restore | ~3,380 faults, 210 MiB copied, fault p50 19 µs / p99 86 µs | — |
-| IT-11 rehydration (2 GiB, verified) | 2.3 s | 2.0–2.6 s |
+| IT-2 hugetlb-2m load→SLP, 50× | median 71.4 / 51.2 ms, p95 82.2 / 58.2 ms | median 85.0 / 85.3 ms, p95 94.3 / 96.0 ms |
+| STEP (hugetlb-2m) | median 6.8 / 4.1 ms, p95 19.3 / 11.1 ms | median 15.4 / 11.3 ms, p95 19.2 / 17.9 ms |
+| API→ready (hugetlb-2m) | median 129 / 102 ms, p95 147 / 108 ms | median 132 / 131 ms, p95 145 / 144 ms |
+| admission (slot, forwarder, pool, cgroup) | median 48 / 40 ms | median 35 ms |
+| IT-8 uffd load→SLP, 20× | median 182.0 / 177.4 ms, p95 192.4 / 188.8 ms; STEP 25 / 21 ms | median 172.5 ms, p95 193.2 ms; STEP 22 ms |
+| uffd faults per restore | 3,150–3,500, 195–217 MiB, fault p50 23–29 µs / p99 97–119 µs | 3,380, 210 MiB, p50 19 µs / p99 86 µs |
+| IT-11 rehydration (2 GiB, verified) | 1.9 / 1.6 s | 2.3 s |
 
-- **IT-4** 20/20 (+24 h and +30 d, 60 s watches): one STEP each, guest wall within 21 ms of the
-  target (median 6.5 ms), guest nanoTime 93–113 ms past the snapshot point, no timer burst.
-- **IT-7** hugetlb-2m steady 0.58 ms vs native 0.51 ms, worst tick 78 vs 165 ms, chunk
-  generation 3.6 vs 3.8 s; uffd steady 0.81 ms, worst 159 ms.
-- **IT-3** 10/10 with every snapshot file unchanged; **IT-10** all four stale fields exit 6
-  naming the field, and `--rebuild-stale` rebuilds offline; **IT-12** all four backings and both
-  refusals.
-- **API→ready is above the 120 ms target** by 10–30 ms. It includes ~35 ms of per-spawn
-  admission that the M4 daemon does once (pre-built slots, a standing pool).
+- **IT-4** 20/20 per lane (+24 h and +30 d, 60 s watches): one STEP each, guest wall within
+  22 ms of the target, guest nanoTime 62–113 ms past the snapshot point, no timer burst. Two
+  Azure readings sat 0.56 and 0.87 s off the host's wall clock because the host's clock stepped
+  (one request measured −860 ms on it).
+- **IT-7** hugetlb-2m steady 0.37–0.58 ms vs native 0.39–0.51 ms, worst tick 78–120 ms vs
+  165–205 ms native; uffd steady 0.61–0.81 ms, worst 159–377 ms. Chunk generation within 10% of
+  native everywhere.
+- **IT-3** 10/10 with every snapshot file unchanged; **IT-9** as above; **IT-10** all four stale
+  fields exit 6 naming the field, and `--rebuild-stale` rebuilds offline; **IT-11** a bad chunk
+  exits 9 naming it; **IT-12** all four backings and both refusals.
+- **API→ready meets 120 ms on one Azure lane (102 ms) and misses it by ~10 ms elsewhere.** It
+  includes ~35–48 ms of per-spawn admission that the M4 daemon does once (pre-built slots, a
+  standing pool).
