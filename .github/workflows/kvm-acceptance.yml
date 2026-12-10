@@ -1,0 +1,415 @@
+# The v0.1 acceptance suite (spec §7.3) on 4 GitHub-hosted KVM runners at once, plus the examples
+# run live against a real daemon. Every runner installs Propel the way users do (the setup-propel
+# action, `binary-path` for this build), records what it runs on (meta.txt: cloud, CPU, kernel,
+# hypervisor, memory, hugepages), then runs spec §7.2's ITs through tests/it/run.sh:
+#
+# - IT-1: a cold build (bake uncached) ≤ 120 s, the next one cached, the snapshot critical path on
+#   the cached bake ≤ 45 s;
+# - IT-2: 50 warm restores on hugetlb-2m, each ladder-clean: load→SLP median ≤ 100 ms and
+#   p95 ≤ 160 ms; API→ready median ≤ 120 ms;
+# - IT-3 (10× rollback), IT-9 (clone entropy, 3×), IT-12 (backing guards);
+# - IT-4: runner 1 runs 10 × +24h and 10 × +30d with 60 s watches (spec: 20/20 on ≥ 1 runner);
+#   runners 2–4 run 3 + 3 with 20 s watches;
+# - IT-7 (MSPT parity against native Paper on the same runner), IT-8 (a forced-uffd daemon:
+#   20 restores, load→SLP median ≤ 250 ms, and IT-7 again) on every runner;
+# - IT-11 (disk tier, corrupted chunk), IT-5 (4 parallel + a 5th refused), IT-6 (a–e: SIGKILL
+#   mid-build in every phase and with 4 instances, SIGTERM, a dead Firecracker, a spawn racing
+#   `snapshots rm`), IT-10 (stale snapshots, --rebuild-stale), and nothing left over.
+#
+# A failed IT doesn't stop the others (`run.sh recover` clears what it left); the job fails.
+# Every runner uploads meta.txt and its results (acceptance.json is the summary
+# docs/acceptance-v0.1.md is written from). The `examples` job runs examples/api-demo/demo.sh and
+# examples/junit-ci (4 tests at a time against 127.0.0.1:7171) and uploads their output.
+name: kvm-acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "Full counts (IT-2 50×, IT-4 20/20 on runner 1, IT-9 3×); off: PR-sized smoke counts"
+        type: boolean
+        default: true
+  schedule:
+    - cron: "0 4 * * *"
+  pull_request:
+    paths:
+      - ".github/workflows/kvm-acceptance.yml"
+      - ".github/actions/setup-propel/**"
+      - "examples/**"
+      - "tests/it/**"
+
+concurrency:
+  group: kvm-acceptance-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-musl
+  # Full counts unless a dispatch turned them off.
+  FULL: ${{ (github.event_name != 'workflow_dispatch' || inputs.full) && '1' || '' }}
+  PAPER_URL: https://fill-data.papermc.io/v1/objects/2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364/paper-26.3-273.jar
+  PAPER_SHA256: 2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364
+  LP_URL: https://cdn.modrinth.com/data/Vebnzrzj/versions/b0mk8uS6/LuckPerms-Bukkit-5.5.71.jar
+  LP_SHA256: 49cecb66fa1fd22a133039a490e9c1e5095a238e7cd66eb9d2a16fe6c897550d
+  # Maven when the runner image has none (pinned, sha512-verified).
+  MAVEN_VERSION: 3.9.11
+  MAVEN_SHA512: bcfe4fe305c962ace56ac7b5fc7a08b87d5abd8b7e89027ab251069faebee516b0ded8961445d6d91ec1985dfe30f8153268843c89aa392733d1a3ec956c9978
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/dist
+        with:
+          target: ${{ env.TARGET }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: propel-acceptance
+          path: target/dist/${{ env.TARGET }}/propel
+
+  accept:
+    needs: build
+    runs-on: ubuntu-latest
+    # A full run takes ~1.5 h on runner 1 (IT-4's 20 × 60 s watches), less elsewhere; every IT has
+    # its own deadline (run.sh) below this.
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [1, 2, 3, 4]
+    env:
+      PROPEL: /usr/local/bin/propel
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: propel-acceptance
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+      - name: python3-cryptography (the mock network's TLS)
+        timeout-minutes: 10
+        run: |
+          for i in 1 2 3; do
+            sudo apt-get -qq update && sudo apt-get -qq install -y python3-cryptography > /dev/null && exit 0
+            echo "apt attempt $i failed; retrying"; sleep 20
+          done
+          exit 1
+      - uses: ./.github/actions/setup-propel
+        id: propel
+        timeout-minutes: 15
+        with:
+          binary-path: ./propel
+
+      - name: meta.txt
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/it"
+          dmi() { sudo cat "/sys/class/dmi/id/$1" 2> /dev/null || echo -; }
+          {
+            echo "runner: ${{ matrix.runner }} (run ${{ github.run_id }} attempt ${{ github.run_attempt }}, ${{ github.sha }})"
+            echo "image: ${ImageOS:-} ${ImageVersion:-}"
+            echo "sys_vendor: $(dmi sys_vendor)"
+            echo "product_name: $(dmi product_name)"
+            echo "board_vendor: $(dmi board_vendor)"
+            echo "bios_vendor: $(dmi bios_vendor)"
+            echo "cpu: $(awk -F': ' '/^model name/ { print $2; exit }' /proc/cpuinfo)"
+            echo "cpu_flags_hypervisor: $(grep -qw hypervisor /proc/cpuinfo && echo yes || echo no)"
+            echo "hypervisor: $(lscpu | awk -F': *' '/Hypervisor vendor/ { print $2 }')"
+            echo "virt: $(systemd-detect-virt 2> /dev/null || true)"
+            echo "kernel_release: $(uname -r)"
+            echo "kernel_version: $(uname -v)"
+            echo "nproc: $(nproc)"
+            grep -E '^(MemTotal|HugePages_Total|Hugepagesize)' /proc/meminfo
+            echo "report_ignored_msrs: $(cat /sys/module/kvm/parameters/report_ignored_msrs)"
+            echo "kvm_nested: $(cat /sys/module/kvm_*/parameters/nested 2> /dev/null | tr '\n' ' ')"
+            echo "propel: ${{ steps.propel.outputs.version }} build ${{ steps.propel.outputs.build-id }}"
+            echo "assets_hash: ${{ steps.propel.outputs.assets-hash }}"
+            echo "--- lscpu"
+            lscpu
+          } | tee "$RUNNER_TEMP/it/meta.txt"
+          propel doctor --json > "$RUNNER_TEMP/it/doctor.json" || true
+          jq -c '{env: .host.env, backing: .backing}' "$RUNNER_TEMP/it/doctor.json" || true
+          cp "$RUNNER_TEMP/propel-setup.json" "$RUNNER_TEMP/propel-health.json" "$RUNNER_TEMP/it/"
+          {
+            echo "IT=$RUNNER_TEMP/it"
+            echo "RUNNER_LABEL=r${{ matrix.runner }}/$(dmi sys_vendor)"
+          } >> "$GITHUB_ENV"
+
+      - name: shellcheck
+        timeout-minutes: 5
+        run: shellcheck -x tests/it/lib.sh tests/it/run.sh examples/api-demo/demo.sh .github/actions/setup-propel/install.sh
+
+      - name: payload (PropelProbe; native server for IT-7)
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          fetch() { curl -fsSL --retry 5 --retry-all-errors -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
+          mkdir -p work/patch work/it work/it1 work/native/plugins
+          fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
+          fetch "$LP_URL" work/native/plugins/LuckPerms-Bukkit-5.5.71.jar "$LP_SHA256"
+          cp work/patch/paper.jar work/native/
+          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
+          bash tests/fixtures/probe/build.sh work/patch work/it/PropelProbe.jar x86_64
+          cp work/it/PropelProbe.jar work/native/plugins/
+          echo "eula=true" > work/native/eula.txt
+          printf 'online-mode=false\nlevel-seed=propel-it\nserver-port=25590\n' > work/native/server.properties
+          cp tests/it/propel.toml work/it/
+          # IT-1 builds the junit-ci example's recipe (Paper + LuckPerms + a warmup) from a copy.
+          cp examples/junit-ci/propel.toml work/it1/
+
+      - name: IT-1 cold build ≤ 120 s; cached; critical path ≤ 45 s
+        timeout-minutes: 25
+        run: tests/it/run.sh it1 work/it1
+
+      - name: build the IT snapshot (mock DNS + TLS up)
+        id: snapshot
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: |
+          tests/it/run.sh recover
+          tests/it/run.sh build work/it
+
+      - name: IT-12 backing guards
+        if: ${{ !cancelled() && steps.snapshot.outcome == 'success' }}
+        timeout-minutes: 10
+        run: tests/it/run.sh recover && tests/it/run.sh it12
+
+      - name: IT-2 warm restores (hugetlb-2m)
+        if: ${{ !cancelled() && steps.snapshot.outcome == 'success' }}
+        timeout-minutes: 35
+        run: tests/it/run.sh recover && tests/it/run.sh it2 "$([ -n "$FULL" ] && echo 50 || echo 10)"
+
+      - name: IT-3 rollback
+        if: ${{ !cancelled() && steps.snapshot.outcome == 'success' }}
+        timeout-minutes: 15
+        run: tests/it/run.sh recover && tests/it/run.sh it3 10
+
+      - name: IT-9 clone entropy
+        if: ${{ !cancelled() && steps.snapshot.outcome == 'success' }}
+        timeout-minutes: 20
+        run: tests/it/run.sh recover && tests/it/run.sh it9 "$([ -n "$FULL" ] && echo 3 || echo 1)"
+
+      # Spec §7.3: IT-4 20/20 on ≥ 1 runner nightly. Runner 1 runs the full count; the others a
+      # shorter one, which keeps the 4 runners' wall time close.
+      - name: IT-4 clock step +24h
+        if: ${{ !cancelled() && steps.snapshot.outcome == 'success' }}
+        timeout-minutes: 40
+        run: |
+          tests/it/run.sh recover
+          if [ -n "$FULL" ] && [ "${{ matrix.runner }}" = 1 ]; then n=10 w=60; else n=3 w=20; fi
+          tests/it/run.sh it4 +24h "$n" "$w"
+
+      - name: IT-4 clock step +30d
+        if: ${{ !cancelled() && steps.snapshot.outcome == 'success' }}
+        timeout-minutes: 40
+        run: |
+          tests/it/run.sh recover
+          if [ -n "$FULL" ] && [ "${{ matrix.runner }}" = 1 ]; then n=10 w=60; else n=3 w=20; fi
+          tests/it/run.sh it4 +30d "$n" "$w"
+
+      - name: IT-7 native baseline
+        id: native
+        if: ${{ !cancelled() && steps.snapshot.outcome == 'success' }}
+        timeout-minutes: 15
+        run: tests/it/run.sh recover && tests/it/run.sh it7-native work/native
+
+      - name: IT-7 MSPT parity (hugetlb-2m)
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        timeout-minutes: 15
+        run: tests/it/run.sh recover && tests/it/run.sh it7 hugetlb-2m
+
+      - name: IT-8 forced-uffd daemon (20 restores + MSPT parity)
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        timeout-minutes: 30
+        run: |
+          tests/it/run.sh recover
+          tests/it/run.sh it8 20
+          tests/it/run.sh it7 uffd
+
+      - name: IT-11 rehydrate on spawn; a bad chunk fails it
+        if: ${{ !cancelled() && steps.snapshot.outcome == 'success' }}
+        timeout-minutes: 15
+        run: tests/it/run.sh recover && tests/it/run.sh it11
+
+      - name: IT-5 spawn --count 4; a 5th is capacity_exhausted
+        if: ${{ !cancelled() && steps.snapshot.outcome == 'success' }}
+        timeout-minutes: 20
+        run: tests/it/run.sh recover && tests/it/run.sh it5
+
+      - name: IT-6 daemon crash & cleanup (a)–(e)
+        if: ${{ !cancelled() && steps.snapshot.outcome == 'success' }}
+        timeout-minutes: 45
+        run: tests/it/run.sh recover && tests/it/run.sh it6 work/it
+
+      # Last: it leaves the build's snapshot stale (its rebuild is the newest `it`).
+      - name: IT-10 stale snapshots; --rebuild-stale
+        if: ${{ !cancelled() && steps.snapshot.outcome == 'success' }}
+        timeout-minutes: 20
+        run: tests/it/run.sh recover && tests/it/run.sh it10
+
+      - name: nothing left
+        if: ${{ !cancelled() && steps.snapshot.outcome == 'success' }}
+        timeout-minutes: 10
+        run: tests/it/run.sh leftovers
+
+      - name: acceptance.json
+        if: always()
+        timeout-minutes: 5
+        run: tests/it/run.sh acceptance
+
+      - name: diagnostics
+        timeout-minutes: 10
+        if: failure() || cancelled()
+        run: |
+          set +e
+          tests/it/run.sh strays
+          systemctl status propel.socket propel.service --no-pager
+          sudo journalctl -u propel.service -n 400 --no-pager
+          cat /run/systemd/system/propel.service.d/it.conf
+          for d in /run/propel/instances/*; do
+            echo "== $d"; sudo ls -la "$d"; sudo cat "$d/state.json"; echo
+            sudo tail -40 "$d/fc.log"; sudo tail -60 "$d/serial.log"
+          done
+          grep -E 'HugePages|Hugetlb|MemAvailable' /proc/meminfo
+          sudo iptables -L PROPEL-INPUT -nv
+          cat "$IT"/mocknet/serve.log; tail -40 "$IT"/mocknet/queries.log
+          tail -80 "$IT"/native.log
+          sudo ip netns list
+          sudo find /run/propel /var/lib/propel/snapshots -maxdepth 2 | head -80
+
+      - name: summary
+        timeout-minutes: 5
+        if: always()
+        run: |
+          {
+            echo "### acceptance runner ${{ matrix.runner }}: $(sed -n 's/^sys_vendor: //p' "$IT/meta.txt"), $(sed -n 's/^cpu: //p' "$IT/meta.txt")${FULL:+ (full)}"
+            echo "passed: $(jq -r '[.passed[].cmd] | join(" ")' "$IT/acceptance.json" 2> /dev/null)"
+            jq -r '.it1 // empty | "IT-1: cold build \(.cold_build_wall_ms) ms, critical path on the cached bake \(.forced_stats.critical_path_ms) ms"' "$IT/acceptance.json" 2> /dev/null || true
+            tests/it/run.sh summary
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: acceptance-runner-${{ matrix.runner }}
+          path: |
+            ${{ runner.temp }}/it/meta.txt
+            ${{ runner.temp }}/it/*.json
+            ${{ runner.temp }}/it/*.jsonl
+            ${{ runner.temp }}/it/*.err
+            ${{ runner.temp }}/it/*.verdict
+            ${{ runner.temp }}/it/*.bench
+            ${{ runner.temp }}/it/*.txt
+            ${{ runner.temp }}/it/*.ms
+            ${{ runner.temp }}/it/*.log
+            ${{ runner.temp }}/it/mocknet/queries.log
+
+  examples:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      OUT: ${{ github.workspace }}/examples-output
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: propel-acceptance
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: ./.github/actions/setup-propel
+        id: propel
+        timeout-minutes: 15
+        with:
+          binary-path: ./propel
+
+      - name: Maven
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT"
+          if ! command -v mvn > /dev/null; then
+            tgz=$RUNNER_TEMP/maven.tar.gz
+            curl -fsSL --retry 5 -o "$tgz" "https://archive.apache.org/dist/maven/maven-3/$MAVEN_VERSION/binaries/apache-maven-$MAVEN_VERSION-bin.tar.gz"
+            echo "$MAVEN_SHA512  $tgz" | sha512sum -c -
+            tar -xzf "$tgz" -C "$RUNNER_TEMP"
+            echo "$RUNNER_TEMP/apache-maven-$MAVEN_VERSION/bin" >> "$GITHUB_PATH"
+            export PATH="$RUNNER_TEMP/apache-maven-$MAVEN_VERSION/bin:$PATH"
+          fi
+          mvn -v | tee "$OUT/maven.txt"
+          {
+            echo "sys_vendor: $(sudo cat /sys/class/dmi/id/sys_vendor)"
+            echo "cpu: $(awk -F': ' '/^model name/ { print $2; exit }' /proc/cpuinfo)"
+            echo "nproc: $(nproc)"
+            echo "propel: ${{ steps.propel.outputs.version }} build ${{ steps.propel.outputs.build-id }}"
+          } | tee "$OUT/meta.txt"
+
+      # As the runner user, not root: the action gave it the socket and PROPEL_API_TOKEN.
+      - name: examples/api-demo/demo.sh
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          DEMO_OUT=$OUT/api-demo examples/api-demo/demo.sh 2>&1 | tee "$OUT/api-demo.log"
+
+      - name: examples/junit-ci (mvn test, 4 tests at a time)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          propel build examples/junit-ci 2>&1 | tee "$OUT/junit-ci-build.log"
+          cd examples/junit-ci
+          for i in 1 2 3; do mvn -B -ntp -q dependency:go-offline > /dev/null && break; echo "maven download attempt $i failed"; sleep 15; done
+          mvn -B -ntp -Dpropel.required=true test 2>&1 | tee "$OUT/junit-ci.log"
+          cp target/propel-spawn-stats.txt target/propel-spawn-stats.json target/slp-status.json "$OUT/"
+          cat target/propel-spawn-stats.txt
+          # Every live test ran (none skipped), and 4 servers were up at once.
+          jq -e '.spawns == 8 and .max_concurrent == 4' target/propel-spawn-stats.json
+
+      - name: no instance left
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          propel --json ls --all | tee "$OUT/ls-after.json" | jq -e 'all(.[]; .state != "ready" and .state != "starting")'
+          test "$(pgrep -cx firecracker || true)" = 0
+
+      - name: diagnostics
+        timeout-minutes: 10
+        if: failure() || cancelled()
+        run: |
+          set +e
+          propel ls --all
+          sudo journalctl -u propel.service -n 300 --no-pager
+          ls -la examples/junit-ci/target/surefire-reports
+          tail -100 examples/junit-ci/target/surefire-reports/*.txt
+
+      - name: summary
+        if: always()
+        timeout-minutes: 5
+        run: |
+          {
+            echo "### examples on $(sed -n 's/^sys_vendor: //p' "$OUT/meta.txt" 2> /dev/null)"
+            echo '```'
+            grep -E '^api_to_ready:' "$OUT/api-demo.log" 2> /dev/null || true
+            cat "$OUT/propel-spawn-stats.txt" 2> /dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: examples-output
+          path: |
+            ${{ env.OUT }}
+            examples/junit-ci/target/surefire-reports
+            examples/junit-ci/propel.lock

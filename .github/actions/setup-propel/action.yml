@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright the Propel contributors. Licensed under the Apache License, Version 2.0 (see
+# LICENSE-APACHE at the repository root and README.md next to this file).
+#
+# setup-propel: install `propel` on a GitHub-hosted Linux runner with /dev/kvm and start its
+# daemon the way `propel setup --ci` installs it (systemd's `propel.socket`, socket-activated).
+name: setup-propel
+description: >-
+  Install Propel (disposable Paper Minecraft servers restored from Firecracker snapshots) on a
+  Linux KVM runner: the binary, its runtime assets, the KVM udev rule and the socket-activated
+  daemon, reachable by the runner user over /run/propel/propel.sock and http://127.0.0.1:7171.
+author: Propel contributors
+branding:
+  icon: zap
+  color: green
+
+inputs:
+  version:
+    description: >-
+      Release tag of botshashka/propel to download (e.g. `v0.1.0`), or `latest`. The binary is
+      verified against the release's SHA256SUMS. Ignored when `binary-path` is set.
+    required: false
+    default: latest
+  binary-path:
+    description: >-
+      Path to an already-built `propel` (a `cargo xtask dist` build) to install instead of a
+      release download.
+    required: false
+    default: ""
+  install-deps:
+    description: Install the host tools Propel runs (e2fsprogs iproute2 iptables conntrack jq curl acl) with apt.
+    required: false
+    default: "true"
+  run-setup:
+    description: >-
+      Run `sudo propel setup --ci` (runtime assets, KVM udev rule, `propel` group, systemd units)
+      and start the daemon.
+    required: false
+    default: "true"
+  grant-access:
+    description: >-
+      Give the runner user access to the daemon's socket and API token through POSIX ACLs. Joining
+      the `propel` group only takes effect in a new login session, which later steps are not.
+    required: false
+    default: "true"
+  export-token:
+    description: Export the API token as PROPEL_API_TOKEN (masked in logs) for later steps.
+    required: false
+    default: "true"
+
+outputs:
+  binary:
+    description: The installed binary (`/usr/local/bin/propel`; `ppl` links to it).
+    value: ${{ steps.install.outputs.binary }}
+  version:
+    description: The installed Propel version (`propel version --json` .version).
+    value: ${{ steps.install.outputs.version }}
+  build-id:
+    description: The installed build id (`propel version --json` .build_id).
+    value: ${{ steps.install.outputs.build-id }}
+  assets-hash:
+    description: The runtime assets' hash (`propel setup --json` .assets_hash); empty without `run-setup`.
+    value: ${{ steps.setup.outputs.assets-hash }}
+
+runs:
+  using: composite
+  steps:
+    - name: check the runner
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "$(uname -s)" != Linux ]; then
+          echo "::error::setup-propel needs a Linux runner with /dev/kvm (this one is $(uname -s)); on macOS use \`propel setup\` (Lima, Apple M3 or later)"
+          exit 1
+        fi
+        if [ ! -e /dev/kvm ]; then
+          echo "::error::/dev/kvm is missing: Propel needs a runner with KVM (GitHub's x64 ubuntu-latest runners have it)"
+          exit 1
+        fi
+        echo "$(uname -m), $(nproc) vCPU, $(awk '/^MemTotal/ { printf "%.1f GiB", $2 / 1048576 }' /proc/meminfo), kernel $(uname -r)"
+
+    - name: install host tools
+      if: inputs.install-deps == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
+        for i in 1 2 3; do
+          if sudo apt-get -qq update && sudo apt-get -qq install -y e2fsprogs iproute2 iptables conntrack jq curl acl > /dev/null; then
+            exit 0
+          fi
+          echo "apt attempt $i failed; retrying in 20 s"
+          sleep 20
+        done
+        echo "::error::apt-get install failed 3 times"
+        exit 1
+
+    - name: install propel
+      id: install
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        BINARY_PATH: ${{ inputs.binary-path }}
+      run: bash "$GITHUB_ACTION_PATH/install.sh"
+
+    - name: propel setup --ci
+      id: setup
+      if: inputs.run-setup == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        out=$RUNNER_TEMP/propel-setup.json
+        # sudo-rs ignores `sudo -E`: nothing here depends on the caller's environment.
+        # shellcheck disable=SC2024 # the output belongs to the runner user, not root
+        sudo /usr/local/bin/propel setup --ci --json > "$out"
+        jq -c '{fresh, assets_hash, provider}' "$out"
+        echo "assets-hash=$(jq -r .assets_hash "$out")" >> "$GITHUB_OUTPUT"
+        # The KVM udev rule (`--ci`) leaves /dev/kvm usable by everyone.
+        test -f /etc/udev/rules.d/99-propel-kvm.rules
+        test -r /dev/kvm && test -w /dev/kvm || { ls -l /dev/kvm; echo "::error::/dev/kvm isn't read-write for $(id -un)"; exit 1; }
+        systemctl is-enabled -q propel.socket
+        systemctl is-active -q propel.socket
+        # The first request starts propel.service; the daemon creates the API token at start.
+        for _ in $(seq 1 300); do
+          if sudo curl -fsS --max-time 10 --unix-socket /run/propel/propel.sock http://propel/v1/health -o "$RUNNER_TEMP/propel-health.json" 2> /dev/null; then
+            break
+          fi
+          sleep 0.1
+        done
+        jq -e '.status == "ok"' "$RUNNER_TEMP/propel-health.json" > /dev/null \
+          || { sudo journalctl -u propel.service -n 80 --no-pager; echo "::error::propel.service didn't answer /v1/health"; exit 1; }
+        jq -c '{version, build_id, memory_backing, host, slots}' "$RUNNER_TEMP/propel-health.json"
+        sudo test -s /var/lib/propel/api-token
+
+    - name: grant the runner user access
+      if: inputs.run-setup == 'true' && inputs.grant-access == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        me=$(id -un)
+        # Read-write on the socket is what connect(2) needs; ACLs survive daemon restarts (systemd
+        # keeps the socket), not a restart of propel.socket itself.
+        sudo setfacl -m "u:$me:rw" /run/propel/propel.sock
+        sudo setfacl -m "u:$me:r" /var/lib/propel/api-token
+        curl -fsS --max-time 10 --unix-socket /run/propel/propel.sock http://propel/v1/health > /dev/null
+        code=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' \
+          -H "Authorization: Bearer $(cat /var/lib/propel/api-token)" http://127.0.0.1:7171/v1/health)
+        test "$code" = 200 || { echo "::error::http://127.0.0.1:7171/v1/health answered $code with the API token"; exit 1; }
+        echo "$me can use /run/propel/propel.sock and http://127.0.0.1:7171 (token /var/lib/propel/api-token)"
+
+    - name: export PROPEL_API_TOKEN
+      if: inputs.run-setup == 'true' && inputs.export-token == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        token=$(sudo cat /var/lib/propel/api-token)
+        test -n "$token"
+        echo "::add-mask::$token"
+        echo "PROPEL_API_TOKEN=$token" >> "$GITHUB_ENV"
