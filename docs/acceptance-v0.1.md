@@ -26,10 +26,13 @@ script, not typed in by hand.
 
 ### The cloud split
 
-**All 4 runners were Azure, in both runs.** DMI reported `sys_vendor: Microsoft Corporation` and
-`product_name: Virtual Machine`, and `lscpu` reported hypervisor vendor `Microsoft`. None was AWS.
-GitHub decides where `ubuntu-latest` runs, so these numbers describe Azure's nested KVM under
-Hyper-V and say nothing measured about AWS.
+**All 4 runners were Azure, in both runs reported here.** DMI reported
+`sys_vendor: Microsoft Corporation` and `product_name: Virtual Machine`, and `lscpu` reported
+hypervisor vendor `Microsoft`. GitHub decides where `ubuntu-latest` runs, so these numbers describe
+Azure's nested KVM under Hyper-V. **They say nothing measured about AWS.**
+
+One later run drew an AWS runner. It installed Propel, but never measured anything
+([below](#run-48559119398-an-aws-runner-that-never-reached-the-its)).
 
 The runners came from three CPU models in this run, plus a Xeon in the earlier run:
 
@@ -146,14 +149,15 @@ Other evidence from the artifacts:
 ### IT-8: the forced-uffd daemon on AMD EPYC 7763
 
 The 4 KiB userfaultfd backing (`--memory-backing uffd`) is the fallback for hosts without 2 MiB
-hugepages. In both runs it was **slowest on the EPYC 7763 runners**, and it missed the
-spec's 250 ms median there twice:
+hugepages. In every run it was **slowest on the EPYC 7763 runners**, and it missed the
+spec's 250 ms median there three times. One 7763 runner passed:
 
 | run | runner | CPU | IT-8 load→SLP median | p95 | result |
 |---|---|---|---|---|---|
 | 48551738921 | 2 | AMD EPYC 7763 | 253.2 | 270.9 | miss |
 | 48551738921 | 3 | AMD EPYC 7763 | 238.2 | 254.5 | pass |
 | 48544930287 | 1 | AMD EPYC 7763 | 269.1 | 291.8 | miss |
+| 48559119398 | 1 | AMD EPYC 7763 | 286.9 | – | miss |
 | both runs | others | EPYC 9V74 / 9V45, Xeon 8573C | 151.9–198 | 172.5–220.8 | pass |
 
 Per-fault service time doesn't explain the gap: the handler's fault p50 was 20–30.5 µs on every
@@ -339,6 +343,29 @@ bar.
 | 4 | 40, 40, 130, 20, 50 ms | 0 | 130 ms | `crashed` (`guest_crashed`) | rm → `in_use` | true/true/true ; true/true/true (6 pairs) | false |
 
 </details>
+
+## Run 48559119398: an AWS runner that never reached the ITs
+
+Run [48559119398](https://github.com/botshashka/propel/actions/runs/48559119398) ran on
+`f26e9cc`, a docs-only head.
+
+Its runner 3 was AWS: `Amazon EC2` `m8id.xlarge`, Intel Xeon 6975P-C, kernel `7.0.0-1021-aws`.
+
+- `setup-propel`, `propel setup --ci` and `propel doctor` all passed there. The doctor reported
+  `env: kvm-nested` from the evidence `CPUID hypervisor "KVMKVMKVM", DMI "Amazon EC2"`.
+- The suite's first step then failed. Fetching the Paper jar from `fill-data.papermc.io` got
+  HTTP 429 six times in a row, so **no IT ran**, and that runner reported no numbers.
+- The `gate` job failed this run, as it should for 3 runners.
+
+The 3 Azure runners passed every IT except IT-8 on runner 1, the EPYC 7763
+([above](#it-8-the-forced-uffd-daemon-on-amd-epyc-7763)). Their gate rows are in that run's
+`acceptance-gate` artifact.
+
+Commit `beef2f7` gives the payload downloads exponential backoff over up to 10 minutes. It also
+fixes a gate bug that run exposed: a missing API→ready median compared as `null <= 120`, which jq
+evaluates as true. A missing number now fails its bar.
+
+**An AWS measurement of §7.3 is still outstanding.** No run here gave one.
 
 ## Reproduce
 
