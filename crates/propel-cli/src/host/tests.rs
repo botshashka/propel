@@ -461,6 +461,27 @@ fn setup_human_output() {
 }
 
 #[test]
+fn setup_ci_turns_kvm_msr_reports_off() {
+    let h = Host::new(golden("azure-hyperv-nested.json"));
+    let param = h.sysroot().join(propel_core::setup::KVM_REPORT_IGNORED_MSRS);
+    std::fs::create_dir_all(param.parent().unwrap()).unwrap();
+    std::fs::write(&param, "Y\n").unwrap();
+    let r = h.run(&["setup", "--ci"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        r.out
+            .contains("  ✓ KVM MSR reports  turned off (keeps restores off a busy console)"),
+        "{}",
+        r.out
+    );
+    assert_eq!(std::fs::read_to_string(&param).unwrap(), "N\n");
+    let v = json(&h.run(&["setup", "--ci", "--json"]).out);
+    assert_eq!(v["system"]["kvm_msr_reports"], "unchanged");
+    let r = h.run(&["setup", "--ci"]);
+    assert!(r.out.contains("  ✓ KVM MSR reports  already off"), "{}", r.out);
+}
+
+#[test]
 fn setup_refusals() {
     let mut h = Host::new(golden("azure-hyperv-nested.json"));
     h.root = false;

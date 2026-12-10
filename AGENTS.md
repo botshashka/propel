@@ -47,7 +47,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   (pure `decide`: auto → hugetlb-2m → uffd-4k → refuse; never a silent 4 KiB file backing),
   `assets` (embedded `assets.lock.toml` → `AssetPlan` → `assets_hash`; `LocalBuildProvider`
   downloads with retry + sha256, pulls the OCI base, builds the rootfs with `mke2fs -d`),
-  `setup` (group, udev rule, systemd units through a `Runner`), `doctor` (checks → report).
+  `setup` (group, `--ci` udev rule and KVM MSR reports off, systemd units through a `Runner`),
+  `doctor` (checks → report).
   `tool` (e2fsprogs and `cp`). `fsx` holds the file primitives everything shares: atomic
   `write_atomic` / `write_json` / `publish` (temp sibling + fsync + rename), `remove_any`,
   `RemoveOnDrop`, `lock_file` (flock) and `check_no_symlinks`. Boot stack: `fc` (`api`: Firecracker HTTP over the API socket;

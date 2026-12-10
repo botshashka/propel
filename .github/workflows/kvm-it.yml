@@ -33,10 +33,6 @@ on:
         description: "Run only these restore ITs (space-separated, e.g. \"it2 it8\"); empty runs all"
         type: string
         default: ""
-      console_ab:
-        description: "A/B: lane b keeps kernel messages off the console (dmesg -n 1)"
-        type: boolean
-        default: false
   push:
     branches: [main]
     paths:
@@ -527,7 +523,6 @@ jobs:
         lane: [a, b]
     env:
       FULL: ${{ inputs.full && '1' || '' }}
-      CONSOLE_QUIET: ${{ inputs.console_ab && matrix.lane == 'b' && '1' || '' }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
@@ -547,7 +542,8 @@ jobs:
           sudo apt-get -qq update
           sudo apt-get -qq install -y e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography >/dev/null
           shellcheck -x tests/it/lib.sh tests/it/run.sh
-          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider, kvm_msr_reports: .system.kvm_msr_reports}'
+          echo "report_ignored_msrs=$(cat /sys/module/kvm/parameters/report_ignored_msrs)"
           {
             echo "PROPEL=$PWD/propel"
             echo "IT=$RUNNER_TEMP/it"
@@ -571,8 +567,6 @@ jobs:
 
       - name: build the IT snapshot (mock DNS + TLS up)
         run: |
-          cat /proc/sys/kernel/printk
-          if [ -n "$CONSOLE_QUIET" ]; then sudo dmesg -n 1; cat /proc/sys/kernel/printk; fi
           tests/it/run.sh build work/it
 
       - name: IT-12 backing guards

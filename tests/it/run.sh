@@ -112,6 +112,9 @@ cmd_it2() {
     log "IT-2 #$i ok: load→SLP $(jq .timings_ms.load_to_slp "$f") ms"
   done
   sudo dmesg -T > "$IT/dmesg-it2.log" 2>&1 || true
+  # `setup --ci` silences KVM's ignored-MSR reports: on a nested runner each restore logs two,
+  # and a full framebuffer console turns every line into a screen scroll that slows restores.
+  if grep -F 'Unhandled WRMSR' "$IT/dmesg-it2.log"; then die "IT-2: KVM still reports ignored MSRs"; fi
   local med
   med=$(jq -r 'select(.it == "it2") | .timings_ms.load_to_slp' "$IT/results.jsonl" | median)
   log "IT-2: $n/$n, load→SLP $(jq -r 'select(.it == "it2") | .timings_ms.load_to_slp' "$IT/results.jsonl" | stats)"

@@ -1,5 +1,5 @@
-//! `propel setup` host integration on Linux (spec §5.1): the `propel` group, the KVM udev rule
-//! (`--ci`), and the systemd service + socket units. Every step compares before it writes and
+//! `propel setup` host integration on Linux (spec §5.1): the `propel` group, the KVM udev rule and
+//! quiet ignored-MSR reports (`--ci`), and the systemd service + socket units. Every step compares before it writes and
 //! runs its reload command only on a change, so a second `setup` touches nothing.
 //!
 //! Paths are rooted at [`SystemPaths::sysroot`] (`/` for real) and commands go through
@@ -20,6 +20,11 @@ pub const SOCKET_PATH: &str = "etc/systemd/system/propel.socket";
 /// The standard hosted-runner rule: `/dev/kvm` usable by every user (CI only).
 pub const UDEV_RULE: &str = "# Installed by `propel setup --ci`: let every user open /dev/kvm on this CI runner.\n\
 KERNEL==\"kvm\", GROUP=\"kvm\", MODE=\"0666\", OPTIONS+=\"static_node=kvm\"\n";
+
+/// KVM's "Unhandled WRMSR" reports. On a nested runner every restore logs two at KERN_ERR, which
+/// reach the framebuffer console; once it fills, each line scrolls the whole screen on the host
+/// CPU and adds 30–45 ms to every restore.
+pub const KVM_REPORT_IGNORED_MSRS: &str = "sys/module/kvm/parameters/report_ignored_msrs";
 
 /// The socket unit: the API socket, reachable by the `propel` group.
 pub fn socket_unit() -> String {
@@ -194,6 +199,9 @@ pub struct SystemReport {
     pub member_added: Option<String>,
     /// `None` without `--ci`.
     pub udev_rule: Option<Change>,
+    /// Ignored-MSR reports turned off: `None` without `--ci` or without the KVM module.
+    #[serde(default)]
+    pub kvm_msr_reports: Option<Change>,
     pub units: Change,
 }
 
@@ -202,6 +210,7 @@ impl SystemReport {
         self.group.changed()
             || self.member_added.is_some()
             || self.udev_rule.is_some_and(Change::changed)
+            || self.kvm_msr_reports.is_some_and(Change::changed)
             || self.units.changed()
     }
 }
@@ -297,6 +306,12 @@ pub fn integrate(paths: &SystemPaths, run: &dyn Runner, o: &IntegrateOptions) ->
         None
     };
 
+    let kvm_msr_reports = if o.ci {
+        quiet_msr_reports(&paths.path(KVM_REPORT_IGNORED_MSRS))?
+    } else {
+        None
+    };
+
     let (s, staged) = Staged::default().ensure(&paths.path(SERVICE_PATH), &service_unit(&o.exe), 0o644)?;
     let (k, staged) = staged.ensure(&paths.path(SOCKET_PATH), &socket_unit(), 0o644)?;
     let units = match (s, k) {
@@ -310,8 +325,22 @@ pub fn integrate(paths: &SystemPaths, run: &dyn Runner, o: &IntegrateOptions) ->
         group,
         member_added,
         udev_rule,
+        kvm_msr_reports,
         units,
     })
+}
+
+/// Turns KVM's ignored-MSR reports off (runtime only: CI runners are ephemeral). A sysfs
+/// parameter is written in place, never renamed over.
+fn quiet_msr_reports(param: &Path) -> crate::Result<Option<Change>> {
+    let Ok(cur) = std::fs::read_to_string(param) else {
+        return Ok(None);
+    };
+    if matches!(cur.trim(), "N" | "0") {
+        return Ok(Some(Change::Unchanged));
+    }
+    std::fs::write(param, "N\n").map_err(|e| PropelError::io("write", param, e))?;
+    Ok(Some(Change::Updated))
 }
 
 #[cfg(test)]
@@ -357,6 +386,7 @@ mod tests {
                 group: Change::Created,
                 member_added: Some("runner".into()),
                 udev_rule: Some(Change::Created),
+                kvm_msr_reports: None,
                 units: Change::Created,
             }
         );
@@ -400,6 +430,46 @@ mod tests {
         let rep2 = integrate(&paths, &r2, &opts(true, Some("runner"))).unwrap();
         assert!(!rep2.changed(), "{rep2:?}");
         assert!(r2.lines().is_empty(), "{:?}", r2.lines());
+    }
+
+    #[test]
+    fn ci_turns_ignored_msr_reports_off_once() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = SystemPaths {
+            sysroot: d.path().to_path_buf(),
+        };
+        std::fs::create_dir_all(paths.path("etc")).unwrap();
+        std::fs::write(paths.path("etc/group"), "propel:x:990:\n").unwrap();
+        let param = paths.path(KVM_REPORT_IGNORED_MSRS);
+        std::fs::create_dir_all(param.parent().unwrap()).unwrap();
+        std::fs::write(&param, "Y\n").unwrap();
+
+        let rep = integrate(&paths, &Rec::default(), &opts(false, None)).unwrap();
+        assert_eq!(rep.kvm_msr_reports, None, "only --ci touches the host kernel");
+        assert_eq!(std::fs::read_to_string(&param).unwrap(), "Y\n");
+
+        let rep = integrate(&paths, &Rec::default(), &opts(true, None)).unwrap();
+        assert_eq!(rep.kvm_msr_reports, Some(Change::Updated));
+        assert_eq!(std::fs::read_to_string(&param).unwrap(), "N\n");
+        let rep = integrate(&paths, &Rec::default(), &opts(true, None)).unwrap();
+        assert_eq!(rep.kvm_msr_reports, Some(Change::Unchanged));
+        assert!(!rep.changed(), "{rep:?}");
+        std::fs::write(&param, "0").unwrap();
+        assert_eq!(quiet_msr_reports(&param).unwrap(), Some(Change::Unchanged));
+    }
+
+    #[test]
+    fn an_unwritable_msr_parameter_is_an_io_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let param = d.path().join("report_ignored_msrs");
+        std::fs::write(&param, "Y\n").unwrap();
+        std::fs::set_permissions(&param, std::fs::Permissions::from_mode(0o444)).unwrap();
+        match quiet_msr_reports(&param) {
+            Err(e) => assert!(e.to_string().contains("report_ignored_msrs"), "{e}"),
+            // Root ignores the mode bits; the write then succeeds.
+            Ok(c) => assert_eq!(c, Some(Change::Updated)),
+        }
     }
 
     #[test]
