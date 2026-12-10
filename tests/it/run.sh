@@ -650,6 +650,14 @@ hot_pages() {
     | awk '{ n += int(($1 + 2097151) / 2097152) } END { print n + 0 }'
 }
 
+# Pages the hot files reserve but never populated: each is written through a shared mapping of
+# the whole file, which reserves every page, and the zero blocks it skips stay reserved for as
+# long as the file exists (hugetlbfs counts populated pages in st_blocks).
+hot_holes() {
+  sudo find /run/propel/hugetlbfs -type f -printf '%s %b\n' 2> /dev/null \
+    | awk '{ n += int(($1 + 2097151) / 2097152) - $2 * 512 / 2097152 } END { print n + 0 }'
+}
+
 # `daemon_kill9 TAG`: SIGKILLs the daemon: no Firecracker outlives it by 1 s (PDEATHSIG); then
 # waits for its successor (systemd restarts it; the socket would start it anyway).
 daemon_kill9() {
@@ -676,7 +684,7 @@ daemon_kill9() {
 
 # The daemon's host footprint, nothing running: no Firecracker, staging, scratch image or
 # instance directory, the 2 MiB pool at the administrator's pages + the hot files', no
-# reservation, the slots' conntrack tables empty.
+# reservation but the hot files' own holes, the slots' conntrack tables empty.
 baseline_ok() {
   local tag=$1 ns c
   [ "$(fc_n)" = 0 ] || die "$tag: firecracker running"
@@ -684,7 +692,7 @@ baseline_ok() {
   [ -z "$(sudo ls -A /run/propel/shm/staging 2> /dev/null)" ] || die "$tag: shm staging left"
   if sudo ls -A /var/lib/propel/images | grep -E '^\.'; then die "$tag: a scratch image is left"; fi
   [ -z "$(sudo ls -A "$INSTANCES" 2> /dev/null)" ] || { sudo ls -la "$INSTANCES"; die "$tag: instance dirs left"; }
-  [ "$(hp Rsvd)" = 0 ] || die "$tag: $(hp Rsvd) hugepages reserved"
+  [ "$(hp Rsvd)" = "$(hot_holes)" ] || die "$tag: $(hp Rsvd) hugepages reserved, not the hot files' $(hot_holes)"
   [ "$(hp Total)" = $((ADMIN_PAGES + $(hot_pages))) ] \
     || die "$tag: $(hp Total) hugepages, not $ADMIN_PAGES + $(hot_pages) for the hot files"
   for ns in $(sudo ip netns list | awk '/^propel-s/ { print $1 }'); do
