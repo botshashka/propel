@@ -84,15 +84,17 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
-        for i in 1 2 3; do
+        # A runner's apt mirror can be inconsistent for a minute or more ("Package 'conntrack' has
+        # no installation candidate"): 5 attempts over ~2.5 min, each with a fresh index.
+        for i in 1 2 3 4 5; do
           if sudo apt-get -qq update && sudo apt-get -qq install -y e2fsprogs iproute2 iptables conntrack jq curl acl > /dev/null; then
             exit 0
           fi
-          echo "apt attempt $i failed; retrying in 20 s"
-          sleep 20
+          [ "$i" = 5 ] && break
+          echo "apt attempt $i failed; retrying in $((15 * i)) s"
+          sleep $((15 * i))
         done
-        echo "::error::apt-get install failed 3 times"
+        echo "::error::apt-get install failed 5 times"
         exit 1
 
     - name: install propel
@@ -130,7 +132,9 @@ runs:
         jq -e '.status == "ok"' "$RUNNER_TEMP/propel-health.json" > /dev/null \
           || { sudo journalctl -u propel.service -n 80 --no-pager; echo "::error::propel.service didn't answer /v1/health"; exit 1; }
         jq -c '{version, build_id, memory_backing, host, slots}' "$RUNNER_TEMP/propel-health.json"
-        sudo test -s /var/lib/propel/api-token
+        # The daemon writes the token before it serves; a daemon older than that may answer first.
+        for _ in $(seq 1 100); do sudo test -s /var/lib/propel/api-token && break; sleep 0.1; done
+        sudo test -s /var/lib/propel/api-token || { echo "::error::the daemon made no API token"; exit 1; }
 
     - name: grant the runner user access
       if: inputs.run-setup == 'true' && inputs.grant-access == 'true'

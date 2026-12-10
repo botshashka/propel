@@ -4,7 +4,7 @@ A composite GitHub Action that installs [Propel](../../../README.md) on a Linux 
 `/dev/kvm` (GitHub's x64 `ubuntu-latest` has it) and leaves its daemon ready for later steps:
 
 1. installs the host tools Propel runs (`e2fsprogs iproute2 iptables conntrack jq curl acl`, apt,
-   3 attempts);
+   5 attempts over ~2.5 min);
 2. installs `/usr/local/bin/propel` (and `ppl` → `propel`) from a release (verified against its
    `SHA256SUMS`, downloads retried on 429/5xx) or from `binary-path`;
 3. runs `sudo propel setup --ci`: runtime assets (Firecracker, guest kernel, guest root
