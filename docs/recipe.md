@@ -241,10 +241,11 @@ sha256 changes only when its content does.
 | `heap` | string | `memory_mib / 2` | A size such as `"1G"` or `"1536M"`; see [Sizes](#sizes). It sets both `-Xms` and `-Xmx`, and must be smaller than `vm.memory_mib`. |
 | `args` | array of strings | `[]` | Extra JVM flags, appended after Propel's own. Validated as listed below. |
 
-Each entry of `java.args` is trimmed and then refused if it matches one of these rules:
+Each entry of `java.args` must start with `-`; it is then trimmed and refused if it matches one of these rules:
 
 | Refused argument | Match | Reason given |
 |---|---|---|
+| anything not starting with `-` (an empty string, a leading space, a bare word) | checked before trimming | Not a JVM option: `java <args> -jar paper.jar` would read it as the main class. |
 | `-XX:+UseZGC` | exact | ZGC is not supported in v0.1 (OOM at `-Xmx3G` in 4 GiB, 2x G1 MSPT); use the default G1. |
 | `-XX:+AlwaysPreTouch` | exact | Pulls the whole heap back in on every restore. |
 | `-XX:G1PeriodicGCInterval…` | prefix | Pulls the whole heap back in on wake. |

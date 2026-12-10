@@ -359,6 +359,30 @@ fn port_and_heap_limits() {
 }
 
 #[test]
+fn a_java_arg_that_is_not_an_option_is_refused() {
+    // `java <args> -jar paper.jar` would read any of these as the main class.
+    for a in ["", " ", "nogui", " -Dx=1", "\t-Xss1M"] {
+        let why = crate::recipe::java_arg_problem(a).unwrap_or_else(|| panic!("{a:?} passed"));
+        assert!(why.starts_with("not a JVM option"), "{a:?}: {why}");
+    }
+    let text = merge(minimal(), "[java]\nargs = [\"-Dok=1\", \"\"]\n");
+    let e = Recipe::from_toml(&text, None)
+        .unwrap()
+        .validate(None)
+        .unwrap_err();
+    assert!(
+        e.to_string().contains("java.args[1] \"\": not a JVM option"),
+        "{e}"
+    );
+    // Options pass, and trailing whitespace still meets the rules (trimmed).
+    for a in ["-Dok=1", "-XX:+UseG1GC", "-Xss1M"] {
+        assert_eq!(crate::recipe::java_arg_problem(a), None, "{a}");
+    }
+    assert!(crate::recipe::java_arg_problem("-Xmx2G ").is_some());
+    assert!(crate::boot::check_java_args(&["x".into()]).is_err());
+}
+
+#[test]
 fn ready_log_condition_and_properties_display() {
     let text = merge(minimal(), "[snapshot]\nready = \"log:Done \\\\(\"\n");
     let r = Recipe::from_toml(&text, None).unwrap();
