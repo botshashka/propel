@@ -114,7 +114,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   embedded linux-aarch64 `propel` (`PROPEL_LINUX_AARCH64` at build time, a zero-byte stub
   otherwise, which `setup` refuses), `ensure` (health → start a stopped VM → `build_id`
   handshake: an idle daemon of another build is upgraded in place, a busy one refused with
-  `version_mismatch` unless the command tolerates it) and `setup`; commands then talk to the
+  `version_mismatch` unless the command tolerates it; all but the first step under a client
+  flock, so concurrent commands start or upgrade the VM once) and `setup`; commands then talk to the
   forwarded socket `~/.propel/lima/propel-vm/sock/propel.sock` with no SSH. `Ctx::bridge` is set
   only on macOS; `client::connect` routes through it, and a bridged client drops `direct`
   addresses. `vm.rs` is `propel vm start|stop|status|shell|destroy|config|upgrade`.

@@ -486,6 +486,90 @@ fn a_non_utf8_home_is_refused_before_ssh() {
     assert_eq!(lima.calls(), ["list --json"]);
 }
 
+#[test]
+fn a_home_with_a_colon_is_refused_before_ssh() {
+    let d = tempfile::tempdir().unwrap();
+    let home = d.path().join("a:b");
+    let lima = FakeLima::running(&lima_socket(d.path()), "old");
+    let b = bridge(&home, lima.clone(), "b1");
+    let e = b.ensure(Policy::Strict, &mut |_| {}).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidArgument);
+    assert!(e.to_string().contains("without ':'"), "{e}");
+    assert_eq!(lima.ssh_calls(), 0);
+}
+
+// ---- concurrent commands ----
+
+/// `n` threads run `ensure` at once against `lima`.
+fn ensure_concurrently(d: &Path, lima: &Arc<FakeLima>, n: usize) {
+    let barrier = Arc::new(std::sync::Barrier::new(n));
+    let threads: Vec<_> = (0..n)
+        .map(|_| {
+            let b = bridge(d, lima.clone(), "b1");
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                b.ensure(Policy::Strict, &mut |_| {}).map(|h| h.build_id)
+            })
+        })
+        .collect();
+    for t in threads {
+        assert_eq!(t.join().unwrap().unwrap(), "b1");
+    }
+}
+
+#[test]
+fn concurrent_commands_upgrade_an_idle_daemon_once() {
+    let d = tempfile::tempdir().unwrap();
+    let lima = FakeLima::running(&lima_socket(d.path()), "old");
+    lima.st().installs_build = Some("b1".into());
+    ensure_concurrently(d.path(), &lima, 4);
+    let calls = lima.calls();
+    assert_eq!(
+        calls.iter().filter(|c| c.starts_with("copy ")).count(),
+        1,
+        "{calls:?}"
+    );
+    assert!(d.path().join("lima").join(BRIDGE_LOCK).is_file());
+}
+
+#[test]
+fn concurrent_commands_start_a_stopped_vm_once() {
+    let d = tempfile::tempdir().unwrap();
+    let lima = FakeLima::new(&lima_socket(d.path()));
+    lima.fake.state().build_id = Some("b1".into());
+    lima.st().exists = true;
+    ensure_concurrently(d.path(), &lima, 4);
+    let calls = lima.calls();
+    assert_eq!(
+        calls.iter().filter(|c| c.starts_with("start ")).count(),
+        1,
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn a_held_bridge_lock_holds_back_everything_but_a_current_daemon() {
+    let d = tempfile::tempdir().unwrap();
+    let lima = FakeLima::running(&lima_socket(d.path()), "b1");
+    let b = bridge(d.path(), lima.clone(), "b1");
+    let held = b.lock().unwrap();
+    // A current daemon needs no lock.
+    b.ensure(Policy::Strict, &mut |_| {}).unwrap();
+    // A daemon of another build waits for the holder (here: a command upgrading it).
+    lima.fake.state().build_id = Some("old".into());
+    lima.st().installs_build = Some("b1".into());
+    let b2 = b.clone();
+    let t = std::thread::spawn(move || b2.ensure(Policy::Strict, &mut |_| {}).map(|h| h.build_id));
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!t.is_finished());
+    assert_eq!(lima.ssh_calls(), 0);
+    lima.fake.state().build_id = Some("b1".into());
+    drop(held);
+    assert_eq!(t.join().unwrap().unwrap(), "b1");
+    assert_eq!(lima.ssh_calls(), 0, "the holder already upgraded it");
+}
+
 // ---- status ----
 
 #[test]
@@ -559,7 +643,16 @@ fn setup_creates_starts_installs_and_is_idempotent() {
     assert!(r.installed && !r.created);
     assert_eq!(lima.ssh_calls(), 6);
 
-    // A stopped VM is started; a missing token reinstalls.
+    // A stopped VM is started, and its daemon (installed: the token is mirrored) waited for,
+    // not reinstalled.
+    lima.halt();
+    lima.st().running = false;
+    let ssh = lima.ssh_calls();
+    let r = b.setup(spec_shape(), false, &mut |_| {}).unwrap();
+    assert!(r.started && !r.installed && !r.created);
+    assert_eq!(lima.ssh_calls(), ssh);
+
+    // A missing token reinstalls.
     lima.halt();
     lima.st().running = false;
     std::fs::remove_file(d.path().join("api-token")).unwrap();

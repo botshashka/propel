@@ -14,6 +14,9 @@
 //!    restarted), and is otherwise `version_mismatch` (exit 3) — except for the commands that
 //!    drain it (`ls`, `kill`: [`Policy::Lenient`]).
 //!
+//! Steps 2–3 (and `setup`, and the `vm` commands that change the VM) run under
+//! [`Bridge::lock`], so concurrent commands start the VM or upgrade its daemon once.
+//!
 //! SSH (`limactl copy` / `limactl shell`) happens only in `setup`, an upgrade and `vm shell`.
 
 use crate::client::{Client, Target};
@@ -43,6 +46,9 @@ pub const GUEST_TOKEN: &str = "/var/lib/propel/api-token";
 pub const PAYLOAD_FILE: &str = "bin/propel-linux-aarch64";
 /// The rendered template, under `LIMA_HOME`.
 pub const RENDERED: &str = "propel-vm.yaml";
+/// The client-side lock that serialises starting the VM, upgrading its daemon and `setup`
+/// between concurrent `propel` commands, under `LIMA_HOME` (Lima skips dot files).
+pub const BRIDGE_LOCK: &str = ".propel-bridge.lock";
 /// What runs inside the VM, as root, after the upload: install the binary (and the `ppl`
 /// alias), let it install its runtime and systemd units (idempotent: seconds once installed),
 /// and restart the daemon on the new binary.
@@ -400,8 +406,29 @@ impl Bridge {
         self.limactl.run(&["start", "--tty=false", VM]).map(drop)
     }
 
-    /// The daemon, reachable and of this build: what every daemon command goes through.
+    /// Whether `h` is this build's daemon.
+    fn current(&self, h: &Health) -> bool {
+        h.build_id == self.build_id && h.api == propel_proto::API_VERSION
+    }
+
+    /// Holds [`BRIDGE_LOCK`] (waited for): one command at a time starts the VM or replaces its
+    /// daemon, and the others then see the result instead of starting or uploading again.
+    pub fn lock(&self) -> Result<std::fs::File> {
+        Ok(
+            propel_core::fsx::lock_file(&self.lima_home.join(BRIDGE_LOCK), true)?
+                .expect("a blocking lock is always taken"),
+        )
+    }
+
+    /// The daemon, reachable and of this build: what every daemon command goes through. A
+    /// current daemon costs one request; anything else is settled under [`Bridge::lock`].
     pub fn ensure(&self, policy: Policy, say: &mut dyn FnMut(&str)) -> Result<Health> {
+        if let Ok(h) = self.health()
+            && self.current(&h)
+        {
+            return Ok(h);
+        }
+        let _lock = self.lock()?;
         let h = self.reach(say)?;
         self.handshake(h, policy, say)
     }
@@ -440,7 +467,7 @@ impl Bridge {
 
     /// The build-id handshake (spec §5.5 step 3).
     fn handshake(&self, h: Health, policy: Policy, say: &mut dyn FnMut(&str)) -> Result<Health> {
-        if h.build_id == self.build_id && h.api == propel_proto::API_VERSION {
+        if self.current(&h) {
             return Ok(h);
         }
         let busy = h.instances > 0 || h.prepares_in_flight > 0;
@@ -485,9 +512,13 @@ impl Bridge {
     /// Copies the payload in and runs [`INSTALL_SCRIPT`]: two SSH sessions.
     fn install(&self) -> Result<()> {
         let bin = self.extract()?;
-        let bin = bin
-            .to_str()
-            .ok_or_else(|| PropelError::InvalidArgument(format!("{}: not a UTF-8 path", bin.display())))?;
+        // `limactl copy` reads an argument with a `:` as `INSTANCE:PATH`.
+        let bin = bin.to_str().filter(|b| !b.contains(':')).ok_or_else(|| {
+            PropelError::InvalidArgument(format!(
+                "{}: limactl copy needs a UTF-8 path without ':' (set PROPEL_HOME elsewhere)",
+                bin.display()
+            ))
+        })?;
         self.limactl
             .run(&["copy", bin, &format!("{VM}:{GUEST_STAGING}")])?;
         self.limactl
@@ -571,6 +602,7 @@ impl Bridge {
     pub fn setup(&self, shape: VmShape, force: bool, say: &mut dyn FnMut(&str)) -> Result<SetupReport> {
         let t0 = Instant::now();
         self.payload.require()?;
+        let _lock = self.lock()?;
         let (mut created, mut started) = (false, false);
         let inst = match self.instance()? {
             Some(i) => i,
@@ -597,11 +629,16 @@ impl Bridge {
             started = true;
         }
         let token = self.home.join(TOKEN_FILE);
+        // A mirrored token means a daemon was installed: one the VM just started gets time to
+        // answer (its socket forward comes up after `limactl start` returns).
         let current = !force
             && token.is_file()
-            && self
-                .health()
-                .is_ok_and(|h| h.build_id == self.build_id && h.api == propel_proto::API_VERSION);
+            && if started {
+                self.wait_healthy()
+            } else {
+                self.health()
+            }
+            .is_ok_and(|h| self.current(&h));
         if !current {
             say(&format!(
                 "Installing propel {} and its runtime in {VM} (the first time downloads ~300 MiB)…",

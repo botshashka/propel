@@ -675,7 +675,9 @@ mod tests {
                 event: Event::End
             }
         );
-        // The connection serves requests again after the stream.
+        // The stream ends at the log pipe's EOF, which can come before the reaper has collected
+        // the exit status: wait for that, then the connection serves requests again.
+        assert_eq!(f.guest.java.wait_exit(Duration::from_secs(10)), Some(3));
         let health: HealthResult = h.ok(Op::Health);
         assert_eq!(health.java.state, JavaState::Exited);
         assert_eq!(health.java.exit_code, Some(3));

@@ -179,6 +179,28 @@ fn stop_guards_running_instances() {
     assert!(r.err.contains("runs 0 instance(s) and 1 build(s);"), "{}", r.err);
 }
 
+#[test]
+fn commands_that_change_the_vm_wait_for_the_bridge_lock() {
+    let m = Mac::running("b1");
+    let held = m.b.lock().unwrap();
+    std::thread::scope(|s| {
+        // `status` reads only; it never waits.
+        assert_eq!(m.run(&["vm", "status"]).code, 0);
+        let stop = s.spawn(|| m.run(&["vm", "stop", "--force"]));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(!stop.is_finished());
+        assert!(!m.lima.calls().contains(&"stop propel-vm".to_owned()));
+        drop(held);
+        let r = stop.join().unwrap();
+        assert_eq!(r.code, 0, "{}", r.err);
+    });
+    assert!(m.lima.calls().contains(&"stop propel-vm".to_owned()));
+    // A shell session doesn't keep it: another command runs meanwhile (the fake attaches
+    // instantly, so this checks the lock is free again afterwards).
+    assert_eq!(m.run(&["vm", "shell"]).code, 0);
+    drop(m.b.lock().unwrap());
+}
+
 // ---- shell / destroy / config / upgrade ----
 
 #[test]

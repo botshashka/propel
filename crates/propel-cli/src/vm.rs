@@ -17,6 +17,14 @@ pub fn run(b: &Bridge, c: &VmCmd, o: Out, out: &mut dyn Write, err: &mut dyn Wri
             let _ = writeln!(err, "{m}");
         }
     };
+    // What changes the VM waits for any start, upgrade or setup in flight (`vm start` locks
+    // inside `ensure`; `status` changes nothing).
+    let _lock = match c {
+        VmCmd::Stop { .. } | VmCmd::Destroy { .. } | VmCmd::Config { .. } | VmCmd::Upgrade { .. } => {
+            Some(b.lock()?)
+        }
+        VmCmd::Start | VmCmd::Status | VmCmd::Shell { .. } => None,
+    };
     match c {
         VmCmd::Start => {
             b.ensure(Policy::Strict, &mut say)?;
@@ -81,9 +89,13 @@ fn stop(b: &Bridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<()> {
 }
 
 fn shell(b: &Bridge, command: &[String], say: &mut dyn FnMut(&str)) -> Result<()> {
-    if !existing(b)?.running() {
-        say(&format!("Starting {VM}…"));
-        b.limactl.run(&["start", "--tty=false", VM])?;
+    {
+        // Held while starting only: the session itself may last for hours.
+        let _lock = b.lock()?;
+        if !existing(b)?.running() {
+            say(&format!("Starting {VM}…"));
+            b.limactl.run(&["start", "--tty=false", VM])?;
+        }
     }
     let mut args = vec!["shell", "--workdir", "/", VM];
     args.extend(command.iter().map(String::as_str));
