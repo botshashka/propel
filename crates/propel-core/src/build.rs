@@ -172,6 +172,16 @@ impl std::fmt::Debug for Builder<'_> {
     }
 }
 
+/// What [`Builder::prepare`] produced.
+struct Prepared {
+    manifest: Manifest,
+    disk: Option<DiskReport>,
+    /// An identical eligible snapshot was reused.
+    cached: bool,
+    /// Its server image came from the bake cache.
+    bake_cached: bool,
+}
+
 /// What a build produced.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Built {
@@ -317,16 +327,15 @@ impl Builder<'_> {
             max_age_s: opts.max_age_s.unwrap_or(r.snapshot.max_age_s),
             store: opts.store,
         };
-        let (manifest, disk, cached, bake_cached) =
-            self.prepare(r, &eff, opts.force, &mut timings, progress)?;
+        let p = self.prepare(r, &eff, opts.force, &mut timings, progress)?;
         Ok(Built {
-            manifest,
-            cached,
-            bake_cached,
+            manifest: p.manifest,
+            cached: p.cached,
+            bake_cached: p.bake_cached,
             lock: out.lock,
             lock_changed: out.lock_changed,
             downloads: out.downloads,
-            disk,
+            disk: p.disk,
             timings_ms: timings,
         })
     }
@@ -339,23 +348,22 @@ impl Builder<'_> {
         self.hot_env.mount(&self.hot_kind)?;
         let hash = &stale.fingerprint.recipe_hash;
         let dir = self.store.recipe_dir(hash);
-        let read = |f: &str| {
+        fn read<T: serde::de::DeserializeOwned>(dir: &Path, f: &str) -> Result<T> {
             let p = dir.join(f);
-            std::fs::read(&p).map_err(|e| PropelError::NotFound {
+            let b = std::fs::read(&p).map_err(|e| PropelError::NotFound {
                 kind: "recipe".into(),
                 id: format!("{} ({e}); rebuild it with `propel build`", p.display()),
-            })
-        };
-        let r: ResolvedRecipe = serde_json::from_slice(&read(store::RECIPE_JSON)?)
-            .map_err(|e| PropelError::Internal(format!("{}: {e}", dir.join(store::RECIPE_JSON).display())))?;
+            })?;
+            serde_json::from_slice(&b).map_err(|e| PropelError::Internal(format!("{}: {e}", p.display())))
+        }
+        let r: ResolvedRecipe = read(&dir, store::RECIPE_JSON)?;
         if r.recipe_hash() != *hash {
             return Err(PropelError::Internal(format!(
                 "{} doesn't hash to its directory's name",
                 dir.join(store::RECIPE_JSON).display()
             )));
         }
-        let lock: Lock = serde_json::from_slice(&read(store::LOCK_JSON)?)
-            .map_err(|e| PropelError::Internal(format!("{}: {e}", dir.join(store::LOCK_JSON).display())))?;
+        let lock: Lock = read(&dir, store::LOCK_JSON)?;
         let eff = Effective {
             name: stale.name.clone(),
             max_age_s: stale.max_age_s,
@@ -366,15 +374,15 @@ impl Builder<'_> {
             },
         };
         let mut timings = BTreeMap::new();
-        let (manifest, disk, cached, bake_cached) = self.prepare(&r, &eff, false, &mut timings, progress)?;
+        let p = self.prepare(&r, &eff, false, &mut timings, progress)?;
         Ok(Built {
-            manifest,
-            cached,
-            bake_cached,
+            manifest: p.manifest,
+            cached: p.cached,
+            bake_cached: p.bake_cached,
             lock,
             lock_changed: false,
             downloads: 0,
-            disk,
+            disk: p.disk,
             timings_ms: timings,
         })
     }
@@ -388,7 +396,7 @@ impl Builder<'_> {
         force: bool,
         timings: &mut BTreeMap<String, f64>,
         progress: &mut dyn FnMut(BuildPhase, String),
-    ) -> Result<(Manifest, Option<DiskReport>, bool, bool)> {
+    ) -> Result<Prepared> {
         let fp = fingerprint(r, self.host);
         let fp_hash = fp.hash()?;
         // Cached prepare: an identical, eligible, restorable snapshot with this name and life.
@@ -403,14 +411,24 @@ impl Builder<'_> {
             } else {
                 None
             };
-            return Ok((m, disk, true, true));
+            return Ok(Prepared {
+                manifest: m,
+                disk,
+                cached: true,
+                bake_cached: true,
+            });
         }
         boot::stop_checkpoint("before the bake")?;
         let (image, bake_cached) = self.image(r, timings, progress)?;
         boot::stop_checkpoint("before the snapshot boot")?;
         // 3–10.
-        let (m, disk) = self.snapshot(r, fp, &image, eff, timings, progress)?;
-        Ok((m, disk, false, bake_cached))
+        let (manifest, disk) = self.snapshot(r, fp, &image, eff, timings, progress)?;
+        Ok(Prepared {
+            manifest,
+            disk,
+            cached: false,
+            bake_cached,
+        })
     }
 
     fn record_recipe(&self, r: &ResolvedRecipe, lock: &Lock) -> Result<()> {

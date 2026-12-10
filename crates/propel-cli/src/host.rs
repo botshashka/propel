@@ -303,15 +303,16 @@ fn render_setup(
             format!("udev rule {} (every user can open /dev/kvm)", change_word(u)),
         ));
     }
-    if let Some(c) = r.system.kvm_msr_reports {
+    if let Some(m) = r.system.kvm_msr_reports {
         rows.push((
             "KVM MSR reports",
             format!(
-                "{} (keeps restores off a busy console)",
-                match c {
+                "{}; modprobe.d option {} (keeps restores off a busy console)",
+                match m.runtime {
                     setup::Change::Unchanged => "already off",
                     _ => "turned off",
-                }
+                },
+                change_word(m.persisted)
             ),
         ));
     }

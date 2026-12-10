@@ -367,6 +367,25 @@ pub enum InstanceState {
     Crashed,
 }
 
+impl InstanceState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InstanceState::Starting => "starting",
+            InstanceState::Ready => "ready",
+            InstanceState::Killing => "killing",
+            InstanceState::Gone => "gone",
+            InstanceState::Failed => "failed",
+            InstanceState::Crashed => "crashed",
+        }
+    }
+}
+
+impl std::fmt::Display for InstanceState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 crate::open_enum!(pub PortProto { Tcp => "tcp", Udp => "udp" });
 crate::open_enum!(pub PortRole { Game => "game" });
 
@@ -822,6 +841,7 @@ mod tests {
         for s in ["starting", "ready", "killing", "gone", "failed", "crashed"] {
             let st: InstanceState = serde_json::from_value(json!(s)).unwrap();
             assert_eq!(serde_json::to_value(st).unwrap(), json!(s));
+            assert_eq!((st.as_str(), st.to_string().as_str()), (s, s), "the wire name");
         }
         let _: PortProto = serde_json::from_value(json!("udp")).unwrap();
         // Port vocabularies are open: a newer daemon's value is preserved, not rejected.

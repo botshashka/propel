@@ -305,24 +305,31 @@ pub struct LsArgs {
     pub snapshot: Option<String>,
 }
 
+/// What `exec` and `debug exec` run in the guest.
 #[derive(Debug, Args)]
-pub struct ExecArgs {
-    pub instance: String,
+pub struct ExecOpts {
     /// Console line.
     #[arg(required_unless_present = "shell", conflicts_with = "shell")]
     pub line: Option<String>,
-    /// Return once a logged line matches this regex.
+    /// Return once a logged line matches this regex (ANSI stripped).
     #[arg(long, conflicts_with = "shell")]
     pub expect: Option<String>,
     #[arg(long, value_name = "DUR", default_value_t = HumanDuration::from_millis(DEFAULT_EXEC_IDLE_MS), conflicts_with = "shell")]
     pub idle: HumanDuration,
     #[arg(long, value_name = "DUR", default_value_t = HumanDuration::from_millis(DEFAULT_EXEC_TIMEOUT_MS))]
     pub timeout: HumanDuration,
-    /// Run a debug command in the guest instead (`-- ARGV…`).
+    /// Run a guest command instead (`-- ARGV…`; needs a debug_exec launch config).
     #[arg(long, requires = "argv")]
     pub shell: bool,
     #[arg(last = true, requires = "shell", value_name = "ARGV")]
     pub argv: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ExecArgs {
+    pub instance: String,
+    #[command(flatten)]
+    pub run: ExecOpts,
 }
 
 #[derive(Debug, Args)]
@@ -445,21 +452,8 @@ pub struct DebugStepArgs {
 pub struct DebugExecArgs {
     #[command(flatten)]
     pub instance: InstanceArg,
-    /// Console line.
-    #[arg(required_unless_present = "shell", conflicts_with = "shell")]
-    pub line: Option<String>,
-    /// Return once a logged line matches this regex (ANSI stripped).
-    #[arg(long, conflicts_with = "shell")]
-    pub expect: Option<String>,
-    #[arg(long, value_name = "DUR", default_value_t = HumanDuration::from_millis(DEFAULT_EXEC_IDLE_MS), conflicts_with = "shell")]
-    pub idle: HumanDuration,
-    #[arg(long, value_name = "DUR", default_value_t = HumanDuration::from_millis(DEFAULT_EXEC_TIMEOUT_MS))]
-    pub timeout: HumanDuration,
-    /// Run a guest command instead (`-- ARGV…`; needs a debug_exec launch config).
-    #[arg(long, requires = "argv")]
-    pub shell: bool,
-    #[arg(last = true, requires = "shell", value_name = "ARGV")]
-    pub argv: Vec<String>,
+    #[command(flatten)]
+    pub run: ExecOpts,
 }
 
 #[derive(Debug, Args)]

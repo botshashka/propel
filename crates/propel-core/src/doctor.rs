@@ -330,6 +330,33 @@ fn uffd_check(f: &HostFacts) -> Check {
     }
 }
 
+/// KVM's ignored-MSR reports (an x86 KVM parameter). Nested KVM logs two per restore, and once
+/// they fill the framebuffer console each one scrolls it on a host CPU: a warning there. On bare
+/// metal the reports were never seen, so "on" only notes the value, like the THP row off Apple.
+fn msr_reports_check(f: &HostFacts, env: EnvClass) -> Check {
+    let c = |status, summary: &str| check("kvm_msr_reports", "KVM MSR reports", status, summary);
+    let value = match f.kvm_report_ignored_msrs {
+        Some(true) => "Y",
+        Some(false) => "N",
+        None => "unreadable",
+    };
+    let detail = format!("/{} = {value}", crate::setup::KVM_REPORT_IGNORED_MSRS);
+    match f.kvm_report_ignored_msrs {
+        Some(false) => c(Status::Pass, "off"),
+        Some(true) if env == EnvClass::BareMetal => c(
+            Status::Pass,
+            "on (only nested KVM was seen logging them on every restore)",
+        ),
+        Some(true) => c(
+            Status::Warn,
+            "on: nested KVM logs two per restore, and once they fill the console each one slows later restores",
+        )
+        .fix("sudo propel setup"),
+        None => c(Status::Skip, "unknown: the kvm module parameter isn't readable"),
+    }
+    .detail(detail)
+}
+
 pub fn linux_report(f: &HostFacts, assets: AssetsStatus) -> DoctorReport {
     let c = probe::classify(f);
     let mut checks = vec![kvm_check(f, Some(c.env))];
@@ -390,6 +417,9 @@ pub fn linux_report(f: &HostFacts, assets: AssetsStatus) -> DoctorReport {
             check("thp", "Transparent hugepages", Status::Pass, sel.to_owned())
         };
         checks.push(t);
+    }
+    if f.arch == Arch::X86_64 {
+        checks.push(msr_reports_check(f, c.env));
     }
 
     let decision = backing::decide(BackingRequest::Auto, &BackingInput::from_facts(f, &c));

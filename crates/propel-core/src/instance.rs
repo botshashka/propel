@@ -43,33 +43,46 @@ pub const RAM_HEADROOM_MIB: u64 = 512;
 
 /// A new instance id: `ins_<ULID>`.
 pub fn instance_id() -> String {
-    format!(
-        "{ID_PREFIX}{}",
-        crate::store::ulid_at(crate::store::now_ms(), crate::store::random_bytes())
-    )
+    crate::store::new_id(ID_PREFIX)
 }
 
 pub fn is_instance_id(s: &str) -> bool {
-    s.strip_prefix(ID_PREFIX)
-        .is_some_and(|u| u.len() == 26 && u.bytes().all(|b| b.is_ascii_alphanumeric()))
+    crate::store::is_id(ID_PREFIX, s)
 }
 
-/// The memory a holder restores from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "kind")]
-pub enum MemSource {
-    /// Firecracker maps the hot file (`File` backend): hugetlb-2m (hugetlbfs) or file-4k (tmpfs).
-    File { path: PathBuf },
-    /// Firecracker's `Uffd` backend; Propel serves faults from the hot file.
-    Uffd { path: PathBuf },
+/// `CLOCK_MONOTONIC` in ns: one clock for every process on this boot, never stepped, so
+/// intervals measured across processes (`propel spawn` → its holder) survive a wall-clock step.
+pub fn mono_ns() -> i64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes one timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) };
+    ts.tv_sec * 1_000_000_000 + ts.tv_nsec
 }
 
-impl MemSource {
-    pub fn path(&self) -> &Path {
-        match self {
-            MemSource::File { path } | MemSource::Uffd { path } => path,
+/// The memory backend `PUT /snapshot/load` names for `backing`: Firecracker maps the hot file
+/// (`File`: hugetlb-2m on hugetlbfs, file-4k on tmpfs), or connects to Propel's UFFD handler,
+/// which serves from it (`Uffd`; the socket is relative to Firecracker's cwd, the instance dir).
+pub fn mem_backend(backing: MemoryBacking, hot: &Path) -> serde_json::Value {
+    match backing {
+        MemoryBacking::Uffd4k => {
+            serde_json::json!({"backend_type": "Uffd", "backend_path": crate::uffd::SOCKET})
+        }
+        MemoryBacking::Hugetlb2m | MemoryBacking::File4k => {
+            serde_json::json!({"backend_type": "File", "backend_path": hot})
         }
     }
+}
+
+/// The `PUT /snapshot/load` body: load and resume in one call — there is no separate resume.
+pub fn load_body(vmstate: &Path, backing: MemoryBacking, hot: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "snapshot_path": vmstate,
+        "mem_backend": mem_backend(backing, hot),
+        "resume_vm": true,
+    })
 }
 
 /// What `propel spawn` asks a holder to restore (`spawn.json`).
@@ -82,7 +95,8 @@ pub struct SpawnSpec {
     pub snapshot_name: Option<String>,
     pub firecracker: PathBuf,
     pub vmstate: PathBuf,
-    pub mem: MemSource,
+    /// The hot file: mapped by Firecracker, or served by the UFFD handler (uffd-4k).
+    pub hot: PathBuf,
     pub memory_backing: MemoryBacking,
     pub mem_mib: u32,
     /// Guest ports in host-port order: the game port first, then the recipe's extra ports.
@@ -95,8 +109,8 @@ pub struct SpawnSpec {
     /// Report once ready (`true`) or right after the clock step.
     pub wait_ready: bool,
     pub timeout_ms: u64,
-    /// When `propel spawn` started (Unix ns): `api_to_ready` counts from here.
-    pub started_unix_ns: i64,
+    /// When `propel spawn` started ([`mono_ns`]): `api_to_ready` counts from here.
+    pub started_mono_ns: i64,
     /// `propel spawn` rehydrated the hot tier first (ms).
     pub warm_ms: Option<f64>,
     /// The Paper log offset at the snapshot point.
@@ -118,6 +132,16 @@ pub struct Record {
     pub inject_entropy: bool,
 }
 
+impl Record {
+    /// A `crashed` or `failed` record outlives its holder, kept for `ls --all` until `kill`.
+    pub fn is_kept(&self) -> bool {
+        matches!(
+            self.instance.state,
+            InstanceState::Failed | InstanceState::Crashed
+        )
+    }
+}
+
 /// One instance directory, as found.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Listed {
@@ -134,11 +158,7 @@ impl Listed {
     pub fn state(&self) -> InstanceState {
         match (&self.record, self.live) {
             (Some(r), true) => r.instance.state,
-            (Some(r), false)
-                if matches!(r.instance.state, InstanceState::Failed | InstanceState::Crashed) =>
-            {
-                r.instance.state
-            }
+            (Some(r), false) if r.is_kept() => r.instance.state,
             (None, true) => InstanceState::Starting,
             _ => InstanceState::Crashed,
         }
@@ -150,6 +170,13 @@ impl Listed {
 
     pub fn snapshot(&self) -> Option<&str> {
         self.record.as_ref().map(|r| r.instance.snapshot.as_str())
+    }
+
+    /// Whether it restores from snapshot `s`: its id, or the name it was spawned by.
+    pub fn restores_from(&self, s: &str) -> bool {
+        self.record
+            .as_ref()
+            .is_some_and(|r| r.instance.snapshot == s || r.snapshot_name.as_deref() == Some(s))
     }
 
     /// The API view with the reported state.
@@ -207,11 +234,15 @@ pub fn list_here(root: &Path) -> Vec<Listed> {
 /// The instances under `root` that restore from snapshot `id` and still hold it: live ones (a
 /// UFFD handler or a mapping reads its memory; `reset` restores it again).
 pub fn dependents(root: &Path, snapshot_id: &str) -> Vec<String> {
-    list_here(root)
-        .into_iter()
-        .filter(|l| l.live && l.snapshot() == Some(snapshot_id))
-        .map(|l| l.id)
+    dependents_in(&list_here(root), snapshot_id)
+        .map(|l| l.id.clone())
         .collect()
+}
+
+/// [`dependents`] among instances already listed.
+pub fn dependents_in<'a>(all: &'a [Listed], snapshot_id: &'a str) -> impl Iterator<Item = &'a Listed> {
+    all.iter()
+        .filter(move |l| l.live && l.snapshot() == Some(snapshot_id))
 }
 
 /// Resolves an instance argument (spec §5.1): a full id, a unique id prefix (`ins_` plus at
@@ -220,15 +251,7 @@ pub fn find<'a>(all: &'a [Listed], arg: &str) -> Result<&'a Listed> {
     if let Some(l) = all.iter().find(|l| l.id == arg) {
         return Ok(l);
     }
-    let upper = arg.to_ascii_uppercase();
-    if let Some(p) = upper
-        .strip_prefix(&ID_PREFIX.to_ascii_uppercase())
-        .filter(|p| p.len() >= 4)
-    {
-        let hits: Vec<&Listed> = all
-            .iter()
-            .filter(|l| l.id[ID_PREFIX.len()..].starts_with(p))
-            .collect();
+    if let Some(hits) = crate::store::by_id_prefix(all, |l| &l.id, ID_PREFIX, arg) {
         match hits.as_slice() {
             [l] => return Ok(l),
             [] => {}
@@ -304,12 +327,7 @@ pub fn hugetlb_anon_pages(numa_maps: &str) -> u64 {
 
 /// `Anonymous` bytes from `/proc/<pid>/smaps_rollup`.
 pub fn anon_bytes(smaps_rollup: &str) -> u64 {
-    smaps_rollup
-        .lines()
-        .find_map(|l| l.strip_prefix("Anonymous:"))
-        .and_then(|v| v.trim().strip_suffix("kB"))
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(0, |kb| kb << 10)
+    crate::probe::meminfo_value(smaps_rollup, "Anonymous").map_or(0, |kb| kb << 10)
 }
 
 /// What live instances were promised and haven't consumed, per resource: `(hugepages, ram
@@ -343,12 +361,7 @@ pub fn ram_admits(mem_available: u64, outstanding: u64, bytes: u64) -> Result<()
 
 /// `MemAvailable` from `/proc/meminfo`, in bytes.
 pub fn mem_available(meminfo: &str) -> Option<u64> {
-    meminfo
-        .lines()
-        .find_map(|l| l.strip_prefix("MemAvailable:"))
-        .and_then(|v| v.trim().strip_suffix("kB"))
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(|kb| kb << 10)
+    crate::probe::meminfo_value(meminfo, "MemAvailable").map(|kb| kb << 10)
 }
 
 /// The holder's report to `propel spawn`, one JSON line on its stdout.
@@ -370,6 +383,53 @@ impl HolderReport {
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+
+/// Instance directories as a holder leaves them, for tests across modules.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use propel_proto::api::Timings;
+
+    /// A record of snapshot `snp_01JQ7Z0000000000000000000A` (`lobby`), slot 3, 1 day ahead.
+    pub(crate) fn record(id: &str, name: Option<&str>, state: InstanceState) -> Record {
+        Record {
+            instance: Instance {
+                id: id.into(),
+                name: name.map(str::to_owned),
+                snapshot: "snp_01JQ7Z0000000000000000000A".into(),
+                state,
+                slot: Some(3),
+                memory_backing: MemoryBacking::Hugetlb2m,
+                ports: vec![],
+                clock: None,
+                timings_ms: Timings::default(),
+                pid: Some(42),
+                created_at: "2026-12-09T00:00:00Z".into(),
+                error: None,
+                log_offset: Some(7),
+                uffd: None,
+            },
+            holder_pid: 41,
+            snapshot_name: Some("lobby".into()),
+            clock_offset_ms: 86_400_000,
+            inject_entropy: true,
+        }
+    }
+
+    /// Instance dir `root/id` with record `r`; `live` holds its holder lock (returned).
+    pub(crate) fn put(root: &Path, id: &str, r: Option<&Record>, live: bool) -> Option<std::fs::File> {
+        let d = root.join(id);
+        std::fs::create_dir_all(&d).unwrap();
+        if let Some(r) = r {
+            crate::fsx::write_json(&d.join(RECORD), r, 0o644).unwrap();
+        }
+        live.then(|| {
+            crate::fsx::lock_file(&d.join(HOLDER_LOCK), false)
+                .unwrap()
+                .unwrap()
+        })
+    }
+}
 
 #[cfg(test)]
 mod tests;

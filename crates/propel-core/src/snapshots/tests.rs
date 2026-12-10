@@ -932,19 +932,11 @@ fn helpers() {
 
 /// A live instance (its holder's lock held) restoring from `m`.
 fn live_instance(store: &Store, m: &Manifest) -> std::fs::File {
+    use crate::instance::testing::{put, record};
     let id = crate::instance::instance_id();
-    let dir = store.instances().join(&id);
-    std::fs::create_dir_all(&dir).unwrap();
-    let rec = serde_json::json!({
-        "id": id, "name": null, "snapshot": m.id, "state": "ready", "slot": 0,
-        "memory_backing": "hugetlb-2m", "ports": [], "pid": null,
-        "created_at": "2026-12-09T00:00:00Z", "holder_pid": 1, "snapshot_name": null,
-        "clock_offset_ms": 0, "inject_entropy": true
-    });
-    crate::fsx::write_json(&dir.join(crate::instance::RECORD), &rec, 0o644).unwrap();
-    crate::fsx::lock_file(&dir.join(crate::instance::HOLDER_LOCK), false)
-        .unwrap()
-        .unwrap()
+    let mut r = record(&id, None, propel_proto::api::InstanceState::Ready);
+    r.instance.snapshot = m.id.clone();
+    put(&store.instances(), &id, Some(&r), true).unwrap()
 }
 
 #[test]
@@ -1008,6 +1000,7 @@ fn ensure_hot_uses_rehydrates_or_converts_the_hot_tier() {
     assert_eq!(r.kind, HotKind::Tmpfs);
     assert!(r.warm_ms.is_some());
     assert_eq!(std::fs::read(&tmpfs).unwrap(), want);
+    drop(r);
 
     // Present on hugetlbfs but tmpfs wanted (file-4k): copied over, the old file removed.
     let huge = fx.store.hugetlb_hot(&m.id);
@@ -1016,6 +1009,7 @@ fn ensure_hot_uses_rehydrates_or_converts_the_hot_tier() {
     let mut rec = m.artifacts.mem.tiers.hot.clone().unwrap();
     rec.kind = HotKind::Hugetlbfs;
     rec.path = huge.to_string_lossy().into_owned();
+    let rec_huge = rec.clone();
     m.artifacts.mem.tiers.hot = Some(rec);
     write_manifest(&fx.store, &m).unwrap();
     let r = ensure_hot(&fx.store, &mut m, None, &env).unwrap();
@@ -1024,6 +1018,29 @@ fn ensure_hot_uses_rehydrates_or_converts_the_hot_tier() {
         (HotKind::Hugetlbfs, None),
         "uffd maps either"
     );
+    // While that restore holds the tier, a conversion waits: the file it was handed stays.
+    let converted = std::thread::scope(|s| {
+        let store = &fx.store;
+        let mut m2 = m.clone();
+        let h = s.spawn(move || {
+            let r = ensure_hot(store, &mut m2, Some(&HotKind::Tmpfs), &Counting::default()).unwrap();
+            (r.path.clone(), r.warm_ms)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            huge.exists() && !h.is_finished(),
+            "the conversion waits for the hold"
+        );
+        drop(r);
+        h.join().unwrap()
+    });
+    assert_eq!(converted.0, tmpfs);
+    assert!(converted.1.is_some());
+    assert!(!huge.exists());
+    // Converted back the other way, then to tmpfs again by this thread.
+    std::fs::rename(&tmpfs, &huge).unwrap();
+    m.artifacts.mem.tiers.hot = Some(rec_huge.clone());
+    write_manifest(&fx.store, &m).unwrap();
     let r = ensure_hot(&fx.store, &mut m, Some(&HotKind::Tmpfs), &env).unwrap();
     assert_eq!(r.path, tmpfs);
     assert!(r.warm_ms.is_some());
@@ -1031,6 +1048,7 @@ fn ensure_hot_uses_rehydrates_or_converts_the_hot_tier() {
     assert!(!huge.exists());
     assert_eq!(*env.released.borrow(), [HotKind::Hugetlbfs]);
     assert_eq!(load(&fx.store, &m.id).unwrap(), m, "recorded");
+    drop(r);
 
     // Lost (memory-only, evicted): the warm's error.
     let mut lost = fx.snapshot(None, 2, 1);

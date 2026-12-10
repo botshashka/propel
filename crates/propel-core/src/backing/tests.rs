@@ -370,3 +370,22 @@ fn names_and_thp() {
     assert!(!thp_always(Some("always [madvise] never")));
     assert!(!thp_always(None));
 }
+
+#[test]
+fn each_backing_names_the_hot_tier_it_needs() {
+    use crate::manifest::HotKind;
+    assert_eq!(hot_need(MemoryBacking::Hugetlb2m), Some(HotKind::Hugetlbfs));
+    assert_eq!(hot_need(MemoryBacking::File4k), Some(HotKind::Tmpfs));
+    assert_eq!(hot_need(MemoryBacking::Uffd4k), None, "the handler reads either");
+    // `auto` follows the tier the host's measured decision put the snapshot on.
+    assert_eq!(request_for_hot(&HotKind::Hugetlbfs), BackingRequest::Hugetlb);
+    assert_eq!(request_for_hot(&HotKind::Tmpfs), BackingRequest::Uffd);
+    let d = |mode| BackingDecision {
+        mode,
+        reason: String::new(),
+        warnings: vec![],
+    };
+    assert_eq!(d(MemoryBacking::Hugetlb2m).hot_kind(), HotKind::Hugetlbfs);
+    assert_eq!(d(MemoryBacking::Uffd4k).hot_kind(), HotKind::Tmpfs);
+    assert_eq!(d(MemoryBacking::File4k).hot_kind(), HotKind::Tmpfs);
+}

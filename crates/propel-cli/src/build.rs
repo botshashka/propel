@@ -238,7 +238,7 @@ fn run(
         kernel: assets.kernel.path.clone(),
         rootfs: assets.rootfs.path.clone(),
         net: propel_core::net::slots::SlotNet::default(),
-        instances: ctx.instances_dir.clone(),
+        instances: ctx.instances_dir(),
         cgroup: true,
     };
     let hot_env = SystemHot { store: store.clone() };

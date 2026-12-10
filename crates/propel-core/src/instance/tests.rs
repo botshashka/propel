@@ -1,30 +1,5 @@
+use super::testing::{put, record};
 use super::*;
-use propel_proto::api::Timings;
-
-fn record(id: &str, name: Option<&str>, state: InstanceState) -> Record {
-    Record {
-        instance: Instance {
-            id: id.into(),
-            name: name.map(str::to_owned),
-            snapshot: "snp_01JQ7Z0000000000000000000A".into(),
-            state,
-            slot: Some(3),
-            memory_backing: MemoryBacking::Hugetlb2m,
-            ports: vec![],
-            clock: None,
-            timings_ms: Timings::default(),
-            pid: Some(42),
-            created_at: "2026-12-09T00:00:00Z".into(),
-            error: None,
-            log_offset: Some(7),
-            uffd: None,
-        },
-        holder_pid: 41,
-        snapshot_name: Some("lobby".into()),
-        clock_offset_ms: 86_400_000,
-        inject_entropy: true,
-    }
-}
 
 const A: &str = "ins_01JQ7Z0000000000000000000A";
 const B: &str = "ins_01JQ7Z1111111111111111111B";
@@ -62,7 +37,7 @@ fn the_spawn_spec_round_trips_and_refuses_unknown_fields() {
         snapshot_name: Some("lobby".into()),
         firecracker: "/fc".into(),
         vmstate: "/v".into(),
-        mem: MemSource::Uffd { path: "/h".into() },
+        hot: "/h".into(),
         memory_backing: MemoryBacking::Uffd4k,
         mem_mib: 2048,
         ports: vec![25565, 8100],
@@ -72,28 +47,22 @@ fn the_spawn_spec_round_trips_and_refuses_unknown_fields() {
         inject_entropy: true,
         wait_ready: true,
         timeout_ms: 60_000,
-        started_unix_ns: 1,
+        started_mono_ns: 1,
         warm_ms: Some(812.5),
         log_offset: None,
         run_dir: "/run/propel".into(),
         cgroup: true,
     };
     let v = serde_json::to_value(&s).unwrap();
-    assert_eq!(v["mem"], serde_json::json!({"kind": "uffd", "path": "/h"}));
+    assert_eq!(v["hot"], "/h");
     assert_eq!(serde_json::from_value::<SpawnSpec>(v.clone()).unwrap(), s);
-    assert_eq!(s.mem.path(), Path::new("/h"));
-    assert_eq!(MemSource::File { path: "/f".into() }.path(), Path::new("/f"));
     let mut bad = v;
     bad["surprise"] = serde_json::json!(1);
     assert!(serde_json::from_value::<SpawnSpec>(bad).is_err());
 }
 
 fn mkdir(root: &Path, id: &str, r: Option<&Record>) {
-    let d = root.join(id);
-    std::fs::create_dir_all(&d).unwrap();
-    if let Some(r) = r {
-        crate::fsx::write_json(&d.join(RECORD), r, 0o644).unwrap();
-    }
+    put(root, id, r, false);
 }
 
 #[test]
@@ -323,4 +292,34 @@ fn dependents_are_the_live_instances_of_a_snapshot() {
     assert_eq!(dependents(root.path(), snp), [A], "B's holder is gone");
     assert!(dependents(root.path(), "snp_other").is_empty());
     assert_eq!(list_here(root.path()).len(), 2);
+}
+
+#[test]
+fn the_load_body_resumes_and_names_the_backend() {
+    let vmstate = Path::new("/var/lib/propel/snapshots/snp_X/vmstate");
+    let huge = Path::new("/run/propel/hugetlbfs/snp_X.mem");
+    assert_eq!(
+        load_body(vmstate, MemoryBacking::Hugetlb2m, huge),
+        serde_json::json!({"snapshot_path": "/var/lib/propel/snapshots/snp_X/vmstate",
+               "mem_backend": {"backend_type": "File", "backend_path": "/run/propel/hugetlbfs/snp_X.mem"},
+               "resume_vm": true})
+    );
+    let tmp = Path::new("/run/propel/shm/hot/snp_X.mem");
+    assert_eq!(
+        mem_backend(MemoryBacking::File4k, tmp),
+        serde_json::json!({"backend_type": "File", "backend_path": "/run/propel/shm/hot/snp_X.mem"})
+    );
+    assert_eq!(
+        load_body(vmstate, MemoryBacking::Uffd4k, tmp)["mem_backend"],
+        serde_json::json!({"backend_type": "Uffd", "backend_path": "uffd.sock"}),
+        "the socket is relative to the instance dir"
+    );
+}
+
+#[test]
+fn the_monotonic_clock_moves_forward() {
+    let a = mono_ns();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let b = mono_ns();
+    assert!(a > 0 && b - a >= 2_000_000, "{a} {b}");
 }

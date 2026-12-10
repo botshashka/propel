@@ -113,14 +113,30 @@ pub struct BackingDecision {
     pub warnings: Vec<String>,
 }
 
+/// The hot-tier filesystem a restore with `mode` needs: Firecracker maps the file for
+/// hugetlb-2m (hugetlbfs) and file-4k (tmpfs); the UFFD handler reads either (`None`).
+pub fn hot_need(mode: MemoryBacking) -> Option<crate::manifest::HotKind> {
+    match mode {
+        MemoryBacking::Hugetlb2m => Some(crate::manifest::HotKind::Hugetlbfs),
+        MemoryBacking::File4k => Some(crate::manifest::HotKind::Tmpfs),
+        MemoryBacking::Uffd4k => None,
+    }
+}
+
+/// The explicit request `auto` amounts to for a hot tier on `kind`: the backing that tier was
+/// built (or warmed) for under the host's measured decision.
+pub fn request_for_hot(kind: &crate::manifest::HotKind) -> BackingRequest {
+    match kind {
+        crate::manifest::HotKind::Hugetlbfs => BackingRequest::Hugetlb,
+        _ => BackingRequest::Uffd,
+    }
+}
+
 impl BackingDecision {
     /// The hot tier snapshots are kept on under this backing: hugetlbfs for 2 MiB hugepages,
     /// tmpfs otherwise.
     pub fn hot_kind(&self) -> crate::manifest::HotKind {
-        match self.mode {
-            MemoryBacking::Hugetlb2m => crate::manifest::HotKind::Hugetlbfs,
-            _ => crate::manifest::HotKind::Tmpfs,
-        }
+        hot_need(self.mode).unwrap_or(crate::manifest::HotKind::Tmpfs)
     }
 }
 

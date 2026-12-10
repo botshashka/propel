@@ -71,6 +71,30 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      # Before any work: a token the restore steps' `if:`s don't know (`it2,it8`, `IT2`, `it-2`)
+      # would skip every IT and leave the run green.
+      - name: check the `only` input
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          set -euo pipefail
+          known=" it2 it3 it4 it7 it8 it9 it10 it11 it12 "
+          if [[ ! $ONLY =~ ^[a-z0-9\ ]*$ ]]; then
+            echo "::error::only: \"$ONLY\" must be IT names separated by spaces (e.g. \"it2 it8\")"
+            exit 1
+          fi
+          read -r -a tokens <<< "$ONLY"
+          if [ -n "$ONLY" ] && [ "${#tokens[@]}" = 0 ]; then
+            echo "::error::only: \"$ONLY\" names no IT; leave it empty to run all"
+            exit 1
+          fi
+          for t in "${tokens[@]}"; do
+            if [[ $known != *" $t "* ]]; then
+              echo "::error::only: unknown IT \"$t\" (known:$known)"
+              exit 1
+            fi
+          done
+          echo "only: ${ONLY:-(all)}"
       - uses: actions/checkout@v5
       - uses: ./.github/actions/dist
         with:
@@ -622,8 +646,7 @@ jobs:
         if: failure()
         run: |
           set +e
-          pgrep -a firecracker; pgrep -af 'propel debug hold'
-          sudo ./propel ls --all
+          tests/it/run.sh strays
           for d in /run/propel/instances/*; do
             echo "== $d"; sudo ls -la "$d"; sudo cat "$d/state.json"; echo
             sudo tail -60 "$d/holder.log"; sudo tail -40 "$d/fc.log"; sudo tail -60 "$d/serial.log"

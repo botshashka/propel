@@ -112,14 +112,15 @@ pub fn block_size(page_size: u64) -> u64 {
 }
 
 /// The `_IOC` encoding shared by x86_64 and aarch64 (asm-generic): dir, size, type 0xAA, nr.
-pub const fn ioc(dir: u64, nr: u64, size: u64) -> u64 {
+const fn ioc(dir: u64, nr: u64, size: u64) -> u64 {
     (dir << 30) | (size << 16) | (0xAA << 8) | nr
 }
 const IOC_READ: u64 = 2;
 const IOC_RW: u64 = 3;
 /// `struct uffdio_api` (24 bytes).
 pub const UFFDIO_API: u64 = ioc(IOC_RW, 0x3F, 24);
-/// `struct uffdio_register` (32 bytes).
+/// `struct uffdio_register` (32 bytes). Firecracker registers; the tests stand in for it.
+#[cfg(test)]
 pub const UFFDIO_REGISTER: u64 = ioc(IOC_RW, 0x00, 32);
 /// `struct uffdio_range` (16 bytes).
 pub const UFFDIO_UNREGISTER: u64 = ioc(IOC_READ, 0x01, 16);
@@ -129,8 +130,11 @@ pub const UFFDIO_COPY: u64 = ioc(IOC_RW, 0x03, 40);
 /// `struct uffdio_zeropage` (32 bytes).
 pub const UFFDIO_ZEROPAGE: u64 = ioc(IOC_RW, 0x04, 32);
 pub const UFFD_API: u64 = 0xAA;
+#[cfg(test)]
 pub const UFFD_FEATURE_EVENT_REMOVE: u64 = 1 << 3;
+#[cfg(test)]
 pub const UFFDIO_REGISTER_MODE_MISSING: u64 = 1;
+#[cfg(test)]
 pub const UFFD_USER_MODE_ONLY: i32 = 1;
 /// `sizeof(struct uffd_msg)`.
 pub const MSG_BYTES: usize = 32;
@@ -170,11 +174,10 @@ pub fn decode(m: &[u8; MSG_BYTES]) -> Event {
 }
 
 /// p50 and p99 of latency samples (microseconds).
-pub fn percentiles(samples: &[u32]) -> (Option<f64>, Option<f64>) {
-    if samples.is_empty() {
+pub fn percentiles(mut s: Vec<u32>) -> (Option<f64>, Option<f64>) {
+    if s.is_empty() {
         return (None, None);
     }
-    let mut s = samples.to_vec();
     s.sort_unstable();
     let at = |q: f64| f64::from(s[((s.len() - 1) as f64 * q).round() as usize]);
     (Some(at(0.50)), Some(at(0.99)))
@@ -299,9 +302,9 @@ mod tests {
 
     #[test]
     fn latency_percentiles() {
-        assert_eq!(percentiles(&[]), (None, None));
-        assert_eq!(percentiles(&[7]), (Some(7.0), Some(7.0)));
+        assert_eq!(percentiles(vec![]), (None, None));
+        assert_eq!(percentiles(vec![7]), (Some(7.0), Some(7.0)));
         let v: Vec<u32> = (1..=100).rev().collect();
-        assert_eq!(percentiles(&v), (Some(51.0), Some(99.0)));
+        assert_eq!(percentiles(v), (Some(51.0), Some(99.0)));
     }
 }

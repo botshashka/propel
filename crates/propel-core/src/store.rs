@@ -8,11 +8,14 @@
 //!             recipes/<recipe_hash>/{recipe.json,lock.json}
 //!             snapshots/<id>/{manifest.json,vmstate,boot.log,mem.chunks,mem.index.json}
 //!             snapshots/.staging/<op>/          a snapshot being committed
-//!             store.lock                        builds share it; rm/prune/warm take it alone
+//!             store.lock                        builds and spawns share it; rm/prune/warm take it alone
 //! /run/propel/shm/staging/<op>/{mem,vmstate}     snapshot/create target (tmpfs)
 //!             shm/hot/<id>.mem                  hot tier (UFFD backing)
 //!             hugetlbfs/<id>.mem                hot tier (hugetlb backing)
 //!             hot.lock, hugepages.grown         the hot tier's host lock and pool record
+//!             warm/<id>.lock                    preparing (warming, converting) a hot tier
+//!             instances/<id>/                   one restored instance: spawn.json, state.json,
+//!                                               holder.lock, reserved.json, sockets, logs
 //!             locks/bake-<key>.lock             one bake per bake key at a time
 //! ```
 
@@ -28,6 +31,17 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 pub const RUN_DIR: &str = "/run/propel";
+
+/// Where instance directories live under run dir `run` (the hugepage accounting reads them).
+pub fn instances_dir(run: &Path) -> PathBuf {
+    run.join("instances")
+}
+
+/// The hot tier's host lock under run dir `run`: mounts, hot files, the 2 MiB pool and instance
+/// admission all change under it.
+pub fn hot_lock_path(run: &Path) -> PathBuf {
+    run.join("hot.lock")
+}
 pub const STAGING: &str = ".staging";
 pub const MANIFEST: &str = "manifest.json";
 pub const VMSTATE: &str = "vmstate";
@@ -148,7 +162,10 @@ impl Store {
             .is_some_and(|d| d == self.hugetlbfs() || d == self.shm_hot_dir())
     }
     pub fn instances(&self) -> PathBuf {
-        self.run.join("instances")
+        instances_dir(&self.run)
+    }
+    pub fn hot_lock(&self) -> PathBuf {
+        hot_lock_path(&self.run)
     }
     pub fn lock_file(&self) -> PathBuf {
         self.home.join("store.lock")
@@ -321,12 +338,43 @@ pub(crate) fn now_ms() -> u64 {
 
 /// A new snapshot id: `snp_<ULID>`.
 pub fn snapshot_id() -> String {
-    format!("{SNAPSHOT_ID_PREFIX}{}", ulid_at(now_ms(), random_bytes()))
+    new_id(SNAPSHOT_ID_PREFIX)
 }
 
 /// A new operation id (staging names): `op_<ULID>`.
 pub fn op_id() -> String {
-    format!("{OP_ID_PREFIX}{}", ulid_at(now_ms(), random_bytes()))
+    new_id(OP_ID_PREFIX)
+}
+
+/// A new `<prefix><ULID>` id.
+pub fn new_id(prefix: &str) -> String {
+    format!("{prefix}{}", ulid_at(now_ms(), random_bytes()))
+}
+
+/// Whether `s` is a `<prefix><ULID>` id.
+pub fn is_id(prefix: &str, s: &str) -> bool {
+    s.strip_prefix(prefix)
+        .is_some_and(|u| u.len() == 26 && u.bytes().all(|b| CROCKFORD.contains(&b)))
+}
+
+/// The items whose `<prefix><ULID>` id starts with `arg`, when `arg` is an id prefix (`prefix`
+/// plus at least 4 ULID characters, any case); `None` when it isn't one.
+pub fn by_id_prefix<'a, T>(
+    items: &'a [T],
+    id: impl Fn(&T) -> &str,
+    prefix: &str,
+    arg: &str,
+) -> Option<Vec<&'a T>> {
+    let upper = arg.to_ascii_uppercase();
+    let want = upper
+        .strip_prefix(&prefix.to_ascii_uppercase())
+        .filter(|p| p.len() >= 4)?;
+    Some(
+        items
+            .iter()
+            .filter(|t| id(t).get(prefix.len()..).is_some_and(|u| u.starts_with(want)))
+            .collect(),
+    )
 }
 
 /// The ULID of an operation id (VM ids are built from it).
@@ -336,8 +384,7 @@ pub fn op_suffix(op: &str) -> &str {
 
 /// Whether `s` is a snapshot id this build makes (and so a safe path segment).
 pub fn is_snapshot_id(s: &str) -> bool {
-    s.strip_prefix(SNAPSHOT_ID_PREFIX)
-        .is_some_and(|u| u.len() == 26 && u.bytes().all(|b| CROCKFORD.contains(&b)))
+    is_id(SNAPSHOT_ID_PREFIX, s)
 }
 
 #[cfg(test)]

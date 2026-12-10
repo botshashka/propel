@@ -20,7 +20,7 @@ cargo xtask agent [--check]                              # guard agent jar (pinn
 cargo xtask dist [--target TRIPLE]                       # static guest init embedded into propel
 cargo-zigbuild clippy --workspace --all-targets --target aarch64-unknown-linux-musl -- -D warnings   # and x86_64
 sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r 'select(.profile.test) | .executable')" --ignored   # root-only tests (Linux)
-tests/it/run.sh <it2|it3|it4|…>                          # restore ITs (KVM host, root; see kvm-it.yml)
+PROPEL=… IT=… tests/it/run.sh <build|it2|it3|…|cleanup>   # restore ITs (KVM host, root; `build` first; see kvm-it.yml)
 ```
 
 Check locally before pushing rather than iterating through GitHub Actions: cross-check both Linux
@@ -43,15 +43,16 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `error::PropelError`. `build.rs` verifies `guest/propel-guard-agent.jar` against
   `guest/agent/SHA256` and embeds it, plus `PROPEL_GUEST_INIT` (zero-byte stub when unset).
   Host side: `probe` (pure `classify` over `HostFacts`; `probe/linux.rs` collects them: KVM
-  ioctls, CPUID incl. Hyper-V leaf 0x40000004, DMI, hugepage trial, userfaultfd), `backing`
-  (pure `decide`: auto → hugetlb-2m → uffd-4k → refuse; never a silent 4 KiB file backing),
+  ioctls, CPUID incl. Hyper-V leaf 0x40000004, DMI, hugepage trial, userfaultfd,
+  `kvm.report_ignored_msrs`), `backing` (pure `decide`: auto → hugetlb-2m → uffd-4k → refuse;
+  never a silent 4 KiB file backing),
   `assets` (embedded `assets.lock.toml` → `AssetPlan` → `assets_hash`; `LocalBuildProvider`
   downloads with retry + sha256, pulls the OCI base, builds the rootfs with `mke2fs -d`),
-  `setup` (group, `--ci` udev rule and KVM MSR reports off, systemd units through a `Runner`),
-  `doctor` (checks → report).
-  `tool` (e2fsprogs and `cp`). `fsx` holds the file primitives everything shares: atomic
+  `setup` (group, KVM MSR reports off now and in modprobe.d, `--ci` udev rule, systemd units
+  through a `Runner`), `doctor` (checks → report), `tool` (the host binaries Propel runs:
+  e2fsprogs, `cp`). `fsx` holds the file primitives everything shares: atomic
   `write_atomic` / `write_json` / `publish` (temp sibling + fsync + rename), `remove_any`,
-  `RemoveOnDrop`, `lock_file` (flock) and `check_no_symlinks`. Boot stack: `fc` (`api`: Firecracker HTTP over the API socket;
+  `RemoveOnDrop`, `lock_file` / `lock_file_shared` (flock) and `check_no_symlinks`. Boot stack: `fc` (`api`: Firecracker HTTP over the API socket;
   `config`: the cold-boot call sequence; `spawner`: a dedicated `fc-spawner` thread per
   `Spawner` that forks its VM with PDEATHSIG, `setns`, its own process group and cgroup
   placement; `cgroup`), `net` (`slots`: per-VM netns plans and the isolation rules through a
@@ -61,34 +62,40 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `boot::linux::Instance` — a booted VM whose one resource guard tears everything down in order
   on drop). Build stack: `resolve` (Fill v3, Modrinth v2, url, path, files, world → verified
   blobs + `propel.lock`; `resolve::world` is the deterministic tar), `store` (the `$PROPEL_HOME`
-  / `/run/propel` layout, content-addressed blobs, snapshot ids, `store.lock`: builds share it,
-  `rm`/`prune`/`warm` take it alone; `run/locks/bake-<key>.lock` makes concurrent builds of one
-  image bake it once), `hugepool` (2 MiB pool arithmetic and sysfs; Propel releases only the
+  / `/run/propel` layout, content-addressed blobs, snapshot and instance ids, `store.lock`: builds
+  and spawns share it, `rm`/`prune`/`warm` take it alone; `run/locks/bake-<key>.lock` makes
+  concurrent builds of one image bake it once; `run/warm/<id>.lock` orders preparing a hot tier
+  against restores using it), `hugepool` (2 MiB pool arithmetic and sysfs; Propel releases only the
   pages it grew), `vm` (the `RunningVm` → `PausedVm` typestate and the
   `Hypervisor` trait; `fc::vm::Firecracker` implements it on Linux), `build` (the §5.4 pipeline
   over a `Hypervisor` and `ImageOps`, so unit tests drive it with fakes), `snapshots` (commit,
   the hot tier in `snapshots::hot` — hugetlbfs through a shared mapping or tmpfs — the disk tier,
   `warm`, `rm`, `prune`, `ensure_hot`), `hostfp` (this host's fingerprint: vmm, kernel, CPU
   identity). Restore stack: `pagesource` (the `PageSource` trait a UFFD handler serves from:
-  `MappedFile` over the hot tier, `ChunkSource` over the disk tier), `uffd` (the native
+  `MappedFile` over the hot tier; `ChunkSource` reads the disk tier in place, the tested seam
+  for remote chunks, not yet wired to a restore), `uffd` (the native
   userfaultfd handler: Firecracker's socket handshake, one thread per instance serving
   `UFFDIO_COPY` / `UFFDIO_ZEROPAGE` by aligned 64 KiB block), `instance` (records, listing and lookup,
   capacity reservations, the holder report). `instance::linux` is the restore sequence and its
   lifetime: until the daemon exists, every instance is a detached `propel debug hold` process
   that owns its VM, slot, forwarder, UFFD handler, cgroup and hugepage admission, holds
   `holder.lock` while alive, and keeps a `crashed` record when its VM dies; `kill` signals it and
-  cleans up after one that died.
+  cleans up after one that died. A spawn keeps `store.lock` (shared) and the hot tier's warm
+  lock until its holders have reported, so neither `rm`/`prune` nor a conversion removes what
+  they restore from.
 - **`propel-cli`** — clap tree in `cli.rs`; `lib.rs::run` is the whole program with injected
   stdout/stderr, so CLI tests run in-process. `ctx.rs::Ctx` injects the machine (probe,
   `$PROPEL_HOME`, the run dir, sysroot, runner, HTTP transport, payload, provider); `host.rs` renders
   `doctor` / `setup`. `PROPEL_FAKE_PROBE=<json>` replaces the probe (golden files in
   `propel-core/tests/golden/fake-probe/`, `PROPEL_UPDATE_GOLDEN=1` regenerates them).
-  `ping.rs` is `propel ping HOST:PORT`; `debug.rs` is the hidden `propel debug boot|step|exec|
-  logs|control` (`boot` needs Linux + root; the rest only need the instance dir's `v.sock`).
+  `ping.rs` is `propel ping HOST:PORT|INSTANCE`; `debug.rs` is the hidden `propel debug
+  boot|step|exec|logs|control|hold` (`boot` and `hold`, the instance holder, need Linux + root;
+  the rest only need the instance dir's `v.sock`).
   `build.rs` runs `propel build` in-process (Linux + root + installed assets) and writes
   `propel.lock`; `snapshots.rs` is `propel snapshots ls|inspect|rm|prune|warm` over the store;
   `instances.rs` is `spawn|reset|ls|kill|exec|logs` (the backing is decided per spawn from a
-  quick probe).
+  quick probe, guards included; `auto` follows the snapshot's hot tier, which the host's
+  measured decision put there).
 - **`propel-guest-init`** — guest PID 1, std + libc + the `propel-proto` wire types (no async
   runtime): mounts (overlay in
   run mode, rw server drive in bake mode), raw-netlink networking, the STEP server (vsock 53), the
@@ -122,7 +129,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
 - **`--memory-backing file-4k` is refused on `hyperv-nested` and `apple-vz-nested`**: 4 KiB
   copy-on-write there turns into remote TLB flushes (10–44 s stalls) [CF].
 - **Every Firecracker is forked on an `fc-spawner` thread**, never a pool thread: PDEATHSIG fires
-  when the forking *thread* exits, so killing the propel process leaves 0 VMs. The pre-exec hook
+  when the forking *thread* exits, so killing the process that forked it (an instance's holder,
+  a build, a debug boot) leaves 0 VMs. The pre-exec hook
   never allocates (the process is multi-threaded).
 - **Guest identity is fixed** (`172.16.0.2`, `06:00:AC:10:00:02`, CID 3, `tap0`); isolation comes
   from one netns per VM, and the vsock socket is the relative `v.sock` in the instance dir.
@@ -132,8 +140,10 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
 - **A snapshot a live instance restores from is never removed**: `snapshots rm` refuses it
   (`in_use`; `--force` kills the instances first) and `prune` keeps it.
 - **A spawn admits its worst case before it forks**: under `hot.lock`, the hugepage pool (or
-  `MemAvailable`) must cover the new reservation plus what every live instance may still fault
-  in; `kill` releases the pages the reservation grew.
+  `MemAvailable` − 512 MiB) must cover the new reservation plus what every live instance may
+  still fault in. Every pool writer holds `hot.lock`, the doctor's trial included. `kill` hands
+  its reservation back but keeps one instance's worth of grown pages for the next spawn; a
+  build's cold boots and `snapshots rm` / `prune` shrink the pool.
 - **Every error is a `PropelError`** with a stable `ErrorCode`; the exit code and HTTP status
   come from the code, never ad hoc.
 

@@ -40,6 +40,7 @@ pub(crate) fn facts(arch: Arch) -> HostFacts {
         uffd: UffdFacts::Ok { features: 0x1ff },
         thp: Some("always [madvise] never".into()),
         dmesg_remote_tlb_flush: None,
+        kvm_report_ignored_msrs: None,
     }
 }
 
@@ -57,6 +58,8 @@ pub(crate) fn azure_amd() -> HostFacts {
         },
         detect_virt: Some("microsoft".into()),
         dmesg_remote_tlb_flush: Some(true),
+        // The kernel's default, which a fresh runner has before `propel setup`.
+        kvm_report_ignored_msrs: Some(true),
         ..facts(Arch::X86_64)
     }
 }
@@ -76,6 +79,7 @@ pub(crate) fn aws_intel() -> HostFacts {
             product_name: Some("m8i.xlarge".into()),
         },
         detect_virt: Some("amazon".into()),
+        kvm_report_ignored_msrs: Some(true),
         ..facts(Arch::X86_64)
     }
 }
@@ -402,6 +406,41 @@ fn facts_round_trip_through_json() {
     })
     .unwrap();
     assert_eq!(u, serde_json::json!({"status": "denied", "message": "EPERM"}));
+}
+
+/// Facts serialised before `kvm_report_ignored_msrs` existed (older `PROPEL_FAKE_PROBE` files)
+/// still parse, as "unknown".
+#[test]
+fn facts_without_the_msr_report_parameter_parse_as_unknown() {
+    let f = azure_amd();
+    let mut v = serde_json::to_value(&f).unwrap();
+    assert_eq!(v["kvm_report_ignored_msrs"], true);
+    v.as_object_mut().unwrap().remove("kvm_report_ignored_msrs");
+    let back: HostFacts = serde_json::from_value(v).unwrap();
+    assert_eq!(back.kvm_report_ignored_msrs, None);
+    assert_eq!(
+        back,
+        HostFacts {
+            kvm_report_ignored_msrs: None,
+            ..f
+        }
+    );
+}
+
+#[test]
+fn kernel_bool_reads_sysfs_booleans() {
+    for (raw, want) in [
+        ("Y\n", Some(true)),
+        ("y", Some(true)),
+        ("1\n", Some(true)),
+        ("N\n", Some(false)),
+        ("n", Some(false)),
+        ("0", Some(false)),
+        ("", None),
+        ("yes", None),
+    ] {
+        assert_eq!(kernel_bool(raw), want, "{raw:?}");
+    }
 }
 
 /// The `PROPEL_FAKE_PROBE` files (spec §7.2 IT-12) the CLI tests and the M1 workflow feed to

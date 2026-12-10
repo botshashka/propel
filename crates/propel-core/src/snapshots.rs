@@ -162,15 +162,7 @@ pub fn find(store: &Store, arg: &str, host: Option<&HostFacts>, now: Timestamp) 
         return load(store, arg);
     }
     let all: Vec<Manifest> = list(store)?.into_iter().filter_map(Entry::ok).collect();
-    let upper = arg.to_ascii_uppercase();
-    if let Some(prefix) = upper
-        .strip_prefix(&store::SNAPSHOT_ID_PREFIX.to_ascii_uppercase())
-        .filter(|p| p.len() >= 4)
-    {
-        let hits: Vec<&Manifest> = all
-            .iter()
-            .filter(|m| m.id[store::SNAPSHOT_ID_PREFIX.len()..].starts_with(prefix))
-            .collect();
+    if let Some(hits) = store::by_id_prefix(&all, |m| &m.id, store::SNAPSHOT_ID_PREFIX, arg) {
         match hits.as_slice() {
             [m] => return Ok((*m).clone()),
             [] => {}
@@ -494,20 +486,24 @@ pub fn warm(store: &Store, m: &mut Manifest, kind: &HotKind, env: &dyn HotEnv) -
     })
 }
 
-/// A hot tier a restore can map.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// A hot tier a restore can map, held there: while it lives, no other process converts or
+/// rehydrates this snapshot's hot tier, so the file stays until the restore has mapped it (a
+/// mapping outlives the file's removal).
+#[derive(Debug)]
 pub struct HotReady {
     pub path: PathBuf,
     pub kind: HotKind,
     /// Rehydrated or converted now (ms); `None` when it was ready.
     pub warm_ms: Option<f64>,
+    _hold: std::fs::File,
 }
 
 /// Makes snapshot `m`'s hot tier usable by a restore: present as `want` (`None`: either kind).
 /// Missing, it is rehydrated from the disk tier ([`warm`], which verifies the snapshot in full);
 /// present as the other kind (a backing on another filesystem than the build's), it is copied
-/// over. One process prepares a snapshot at a time (`<run>/warm/<id>.lock`); the others then
-/// find it ready. The caller holds the store lock (shared).
+/// over. `<run>/warm/<id>.lock` orders it: a tier that is ready is used under a shared hold, and
+/// one process at a time prepares one under an exclusive hold, which it keeps (the others then
+/// find it ready once its restore has mapped it). The caller holds the store lock (shared).
 pub fn ensure_hot(
     store: &Store,
     m: &mut Manifest,
@@ -520,22 +516,24 @@ pub fn ensure_hot(
             .flatten()
             .filter(|h| want.is_none_or(|k| *k == h.kind))
     };
+    let ready = |h: HotTier, warm_ms, hold| HotReady {
+        path: PathBuf::from(h.path),
+        kind: h.kind,
+        warm_ms,
+        _hold: hold,
+    };
+    let lock = store.run.join("warm").join(format!("{}.lock", m.id));
+    // Present (checked under the hold: a conversion removes the old file only alone).
+    let shared = crate::fsx::lock_file_shared(&lock)?;
     if let Some(h) = present(m) {
-        return Ok(HotReady {
-            path: PathBuf::from(h.path),
-            kind: h.kind,
-            warm_ms: None,
-        });
+        return Ok(ready(h, None, shared));
     }
-    let _l = crate::fsx::lock_file(&store.run.join("warm").join(format!("{}.lock", m.id)), true)?;
+    drop(shared);
+    let alone = crate::fsx::lock_file(&lock, true)?.expect("a blocking lock is always taken");
     // Another process may have prepared it while this one waited.
     *m = load(store, &m.id)?;
     if let Some(h) = present(m) {
-        return Ok(HotReady {
-            path: PathBuf::from(h.path),
-            kind: h.kind,
-            warm_ms: None,
-        });
+        return Ok(ready(h, None, alone));
     }
     let t = Instant::now();
     let kind = want.cloned().unwrap_or(HotKind::Tmpfs);
@@ -543,11 +541,7 @@ pub fn ensure_hot(
         Some(old) if hot_state(m) == HotState::Present => convert_hot(store, m, &old, &kind, env)?,
         _ => warm(store, m, &kind, env)?.hot,
     };
-    Ok(HotReady {
-        path: PathBuf::from(hot.path),
-        kind: hot.kind,
-        warm_ms: Some(crate::boot::ms(t.elapsed())),
-    })
+    Ok(ready(hot, Some(crate::boot::ms(t.elapsed())), alone))
 }
 
 /// Copies a present hot tier onto `kind`'s filesystem, records it and removes the old file (a
@@ -880,7 +874,12 @@ pub fn prune(
 
     // 2. Snapshots. One a live instance restores from is kept whatever else holds (its memory is
     // mapped or served; `reset` restores it again).
-    let in_use = |id: &str| crate::instance::dependents(&store.instances(), id);
+    let instances = crate::instance::list_here(&store.instances());
+    let in_use = |id: &str| -> Vec<String> {
+        crate::instance::dependents_in(&instances, id)
+            .map(|l| l.id.clone())
+            .collect()
+    };
     let mut survivors: Vec<Manifest> = Vec::new();
     let mut verifier = Verifier::default();
     for e in list(store)? {

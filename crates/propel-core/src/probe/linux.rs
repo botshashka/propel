@@ -3,14 +3,19 @@
 //! `m1-verify.yml` (unit tests can't open `/dev/kvm` or grow the hugepage pool).
 
 use super::*;
-use std::path::Path;
+use crate::uffd::{UFFD_API, UFFDIO_API};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct CollectOptions {
     /// Trial-grow the 2 MiB pool until this many pages are free, then restore it. Needs root;
     /// `0` skips the trial.
     pub hugepage_trial_pages: u64,
+    /// The run dir whose `hot.lock` the trial holds: without it, a spawn's admission could grow
+    /// the pool between the trial's read and its restore, and the restore would take those
+    /// pages back from under the admitted instance.
+    pub run_dir: Option<PathBuf>,
     /// Scan the kernel log for the Hyper-V remote TLB flush line (root only).
     pub dmesg: bool,
 }
@@ -48,10 +53,11 @@ pub fn collect(opts: CollectOptions) -> HostFacts {
             product_name: read_trim("/sys/class/dmi/id/product_name").filter(|s| !s.is_empty()),
         },
         detect_virt: detect_virt(),
-        hugetlb: hugetlb(is_root, opts.hugepage_trial_pages),
+        hugetlb: hugetlb(is_root, opts.hugepage_trial_pages, opts.run_dir.as_deref()),
         uffd: uffd(),
         thp: read_trim("/sys/kernel/mm/transparent_hugepage/enabled"),
         dmesg_remote_tlb_flush,
+        kvm_report_ignored_msrs: kvm_report_ignored_msrs(),
     }
 }
 
@@ -163,6 +169,12 @@ fn detect_virt() -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// World-readable (mode 0644), so no root needed.
+fn kvm_report_ignored_msrs() -> Option<bool> {
+    let p = Path::new("/").join(crate::setup::KVM_REPORT_IGNORED_MSRS);
+    kernel_bool(&std::fs::read_to_string(p).ok()?)
+}
+
 fn dmesg_remote_tlb_flush() -> Option<bool> {
     let out = Command::new("dmesg").output().ok()?;
     if !out.status.success() {
@@ -201,7 +213,7 @@ impl Drop for DeferSignals {
     }
 }
 
-fn hugetlb(is_root: bool, need: u64) -> HugetlbFacts {
+fn hugetlb(is_root: bool, need: u64, run_dir: Option<&Path>) -> HugetlbFacts {
     let fs_listed = std::fs::read_to_string("/proc/filesystems").is_ok_and(|s| {
         s.lines()
             .any(|l| l.split_whitespace().last() == Some("hugetlbfs"))
@@ -224,6 +236,18 @@ fn hugetlb(is_root: bool, need: u64) -> HugetlbFacts {
     if !(is_root && sysfs_2m && need > 0) {
         return f;
     }
+    let _pool_lock =
+        match run_dir.map(|r| crate::snapshots::hot::linux::lock_blocking(&crate::store::hot_lock_path(r))) {
+            Some(Err(e)) => {
+                f.trial_error = Some(e.to_string());
+                return f;
+            }
+            Some(Ok(l)) => Some(l),
+            None => None,
+        };
+    // Re-read under the lock: an admission may have grown the pool since.
+    f.nr_hugepages = read_u64(&nr);
+    f.free_hugepages = free();
     let (Some(baseline), Some(free_before)) = (f.nr_hugepages, f.free_hugepages) else {
         f.trial_error = Some(format!("{} unreadable", dir.display()));
         return f;
@@ -260,10 +284,6 @@ fn hugetlb(is_root: bool, need: u64) -> HugetlbFacts {
     });
     f
 }
-
-// <linux/userfaultfd.h>: _IOWR(0xAA, 0x3F, struct uffdio_api { u64 api, features, ioctls; })
-const UFFDIO_API: libc::c_ulong = 0xC018_AA3F;
-const UFFD_API: u64 = 0xAA;
 
 #[repr(C)]
 struct UffdioApi {

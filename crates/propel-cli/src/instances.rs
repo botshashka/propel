@@ -29,7 +29,7 @@ pub fn backing_request(a: MemoryBackingArg) -> BackingRequest {
 
 /// Where spawned instances live: the store's run dir, which the hugepage accounting reads.
 pub fn root(ctx: &Ctx) -> PathBuf {
-    ctx.store().instances()
+    ctx.instances_dir()
 }
 
 /// The instances this command shows: live ones, plus the kept `crashed`/`failed` ones with
@@ -37,13 +37,8 @@ pub fn root(ctx: &Ctx) -> PathBuf {
 pub fn select(all: &[Listed], show_all: bool, snapshot: Option<&str>) -> Vec<Instance> {
     all.iter()
         .filter(|l| show_all || l.live)
-        .filter_map(|l| {
-            let v = l.view()?;
-            let r = l.record.as_ref()?;
-            snapshot
-                .is_none_or(|s| v.snapshot == s || r.snapshot_name.as_deref() == Some(s))
-                .then_some(v)
-        })
+        .filter(|l| snapshot.is_none_or(|s| l.restores_from(s)))
+        .filter_map(Listed::view)
         .collect()
 }
 
@@ -71,24 +66,13 @@ pub fn ls_lines(v: &[Instance]) -> Vec<String> {
             "{:<30} {:<16} {:<8} {:<11} {:<21} {}",
             i.id,
             i.name.as_deref().unwrap_or("–"),
-            state_str(i.state),
+            i.state.as_str(),
             i.memory_backing,
             addr,
             i.snapshot
         ));
     }
     out
-}
-
-fn state_str(s: InstanceState) -> &'static str {
-    match s {
-        InstanceState::Starting => "starting",
-        InstanceState::Ready => "ready",
-        InstanceState::Killing => "killing",
-        InstanceState::Gone => "gone",
-        InstanceState::Failed => "failed",
-        InstanceState::Crashed => "crashed",
-    }
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -172,7 +156,7 @@ fn uds(ctx: &Ctx, arg: &str) -> Result<PathBuf> {
     if !l.live {
         return Err(PropelError::NotFound {
             kind: "running instance".into(),
-            id: format!("{} ({})", l.id, state_str(l.state())),
+            id: format!("{} ({})", l.id, l.state()),
         });
     }
     Ok(l.dir.join(propel_core::fc::config::VSOCK_UDS))
@@ -180,20 +164,7 @@ fn uds(ctx: &Ctx, arg: &str) -> Result<PathBuf> {
 
 pub fn exec(ctx: &Ctx, a: &ExecArgs, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
     let uds = uds(ctx, &a.instance)?;
-    crate::debug::exec_at(
-        &uds,
-        &crate::debug::ExecWhat {
-            line: a.line.as_deref(),
-            expect: a.expect.as_deref(),
-            idle: a.idle,
-            timeout: a.timeout,
-            shell: a.shell,
-            argv: &a.argv,
-        },
-        o,
-        out,
-        err,
-    )
+    crate::debug::exec_at(&uds, &a.run, o, out, err)
 }
 
 pub fn logs(ctx: &Ctx, a: &LogsArgs, out: &mut dyn Write) -> Result<()> {
@@ -205,12 +176,13 @@ pub fn logs(ctx: &Ctx, a: &LogsArgs, out: &mut dyn Write) -> Result<()> {
     crate::debug::logs_at(&uds(ctx, &a.instance)?, from, a.follow, out)
 }
 
-/// `ping <INSTANCE>`: the instance's forwarded game port.
+/// `ping <INSTANCE>`: a running instance's forwarded game port (a crashed one's slot may be
+/// another instance's now).
 pub fn ping_target(ctx: &Ctx, arg: &str) -> Result<Vec<std::net::SocketAddr>> {
     let l = find(ctx, Some(arg))?;
-    let v = l.view().ok_or_else(|| PropelError::NotFound {
-        kind: "instance".into(),
-        id: arg.to_owned(),
+    let v = l.view().filter(|_| l.live).ok_or_else(|| PropelError::NotFound {
+        kind: "running instance".into(),
+        id: format!("{} ({})", l.id, l.state()),
     })?;
     let addr = v
         .ports
@@ -218,7 +190,7 @@ pub fn ping_target(ctx: &Ctx, arg: &str) -> Result<Vec<std::net::SocketAddr>> {
         .and_then(|p| p.host.as_deref())
         .ok_or_else(|| PropelError::NotFound {
             kind: "instance address".into(),
-            id: format!("{} ({})", l.id, state_str(l.state())),
+            id: format!("{} ({})", l.id, l.state()),
         })?;
     addr.parse()
         .map(|a| vec![a])
@@ -243,12 +215,7 @@ pub fn kill(ctx: &Ctx, a: &KillArgs, o: Out, out: &mut dyn Write) -> Result<()> 
         all.iter().for_each(&mut add);
     }
     if let Some(s) = &a.snapshot {
-        all.iter()
-            .filter(|l| {
-                l.snapshot() == Some(s.as_str())
-                    || l.record.as_ref().and_then(|r| r.snapshot_name.as_deref()) == Some(s.as_str())
-            })
-            .for_each(&mut add);
+        all.iter().filter(|l| l.restores_from(s)).for_each(&mut add);
     }
     for arg in &a.instances {
         match instance::find(&all, arg) {
@@ -257,25 +224,38 @@ pub fn kill(ctx: &Ctx, a: &KillArgs, o: Out, out: &mut dyn Write) -> Result<()> 
             Err(e) => return Err(e),
         }
     }
+    // Every target is tried; the first failure is the result, after what did go is reported.
     let mut done = Vec::new();
+    let mut failed = None;
     for t in &targets {
-        kill_one(ctx, t)?;
-        done.push(KillResult {
-            id: t.id.clone(),
-            state: InstanceState::Gone,
-        });
+        match kill_one(ctx, t) {
+            Ok(()) => done.push(KillResult {
+                id: t.id.clone(),
+                state: InstanceState::Gone,
+            }),
+            Err(e) => {
+                failed.get_or_insert(e);
+            }
+        }
     }
-    if o.json {
-        return emit_json(out, &done);
+    let shown = if o.json {
+        // One JSON document: the error, when there is one.
+        match failed {
+            Some(e) => return Err(e),
+            None => emit_json(out, &done),
+        }
+    } else if o.quiet {
+        Ok(())
+    } else if done.is_empty() && failed.is_none() {
+        line(out, "No instances to kill.")
+    } else {
+        done.iter()
+            .try_for_each(|d| line(out, format!("Killed {}", d.id)))
+    };
+    match failed {
+        Some(e) => Err(e),
+        None => shown,
     }
-    if o.quiet {
-        return Ok(());
-    }
-    if done.is_empty() {
-        return line(out, "No instances to kill.");
-    }
-    done.iter()
-        .try_for_each(|d| line(out, format!("Killed {}", d.id)))
 }
 
 #[cfg(target_os = "linux")]
@@ -400,39 +380,54 @@ mod linux {
     use propel_core::backing::{BackingInput, MemoryBacking};
     use propel_core::instance::SpawnSpec;
     use propel_core::instance::linux::{Launched, launch};
-    use propel_core::manifest::{HotKind, Manifest};
-    use propel_core::snapshots::{self, hot::SystemHot};
+    use propel_core::manifest::Manifest;
+    use propel_core::snapshots::{self, HotReady, hot::SystemHot};
+    use propel_core::store::StoreLock;
     use propel_proto::guest::LaunchEgress;
     use std::time::{Duration, Instant};
 
-    /// The backing this spawn restores with (§6.2): decided from the host probe, guards included.
-    fn decide(ctx: &Ctx, req: BackingRequest) -> Result<MemoryBacking> {
+    /// This host's facts for the backing guards (§6.2), from the quick probe: no pool trial,
+    /// which would cost every spawn a grow and a shrink.
+    fn backing_input(ctx: &Ctx) -> Result<BackingInput> {
         let HostSnapshot::Linux(f) = ctx.probe(ProbeDepth::Quick) else {
             return Err(linux_only("spawn"));
         };
-        let c = propel_core::probe::classify(&f);
-        Ok(propel_core::backing::decide(req, &BackingInput::from_facts(&f, &c))?.mode)
+        Ok(BackingInput::from_facts(&f, &propel_core::probe::classify(&f)))
     }
 
-    fn now_ns() -> i64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as i64)
+    /// What `auto` means for snapshot `m`: the backing its hot tier was put on for, by the
+    /// host's measured decision (a build's, or `snapshots warm`'s); with no hot tier, that
+    /// decision made now (pool trial included). Explicit requests stay as they are.
+    fn resolve_auto(ctx: &Ctx, req: BackingRequest, m: &Manifest) -> Result<BackingRequest> {
+        if req != BackingRequest::Auto {
+            return Ok(req);
+        }
+        let kind = match snapshots::hot_state(m) {
+            snapshots::HotState::Present => m.artifacts.mem.tiers.hot.as_ref().map(|h| h.kind.clone()),
+            _ => None,
+        };
+        let kind = match kind {
+            Some(k) => k,
+            None => crate::snapshots::hot_kind(ctx)?,
+        };
+        Ok(propel_core::backing::request_for_hot(&kind))
     }
 
-    /// Everything the holders of one spawn share.
+    /// Everything the holders of one spawn share. It keeps the store lock (shared) and the hot
+    /// tier's hold until every holder has reported: by then each has recorded the snapshot it
+    /// restores from (so `snapshots rm`/`prune` see it) and mapped its memory.
     struct Plan {
         m: Manifest,
         snapshot_name: Option<String>,
         backing: MemoryBacking,
-        hot: PathBuf,
-        warm_ms: Option<f64>,
+        hot: HotReady,
         firecracker: PathBuf,
         vmstate: PathBuf,
         run_dir: PathBuf,
         /// The holder binary (this one) and where instances live.
         exe: PathBuf,
         root: PathBuf,
+        _store: StoreLock,
     }
 
     impl Plan {
@@ -445,7 +440,7 @@ mod linux {
                 snapshot_name: self.snapshot_name.clone(),
                 firecracker: self.firecracker.clone(),
                 vmstate: self.vmstate.clone(),
-                mem: propel_core::instance::linux::mem_source(self.backing, self.hot.clone()),
+                hot: self.hot.path.clone(),
                 memory_backing: self.backing,
                 mem_mib: u32::try_from(m.artifacts.mem.bytes >> 20).unwrap_or(u32::MAX),
                 ports: m.guest.ports.iter().map(|p| p.guest).collect(),
@@ -458,8 +453,8 @@ mod linux {
                 inject_entropy: a.inject,
                 wait_ready: a.wait_ready,
                 timeout_ms: a.timeout_ms,
-                started_unix_ns: a.started_unix_ns,
-                warm_ms: self.warm_ms,
+                started_mono_ns: a.started_mono_ns,
+                warm_ms: self.hot.warm_ms,
                 log_offset: m
                     .stats
                     .get(propel_core::build::SNAPSHOT_LOG_OFFSET)
@@ -476,8 +471,24 @@ mod linux {
         inject: bool,
         wait_ready: bool,
         timeout_ms: u64,
-        started_unix_ns: i64,
-        wait_capacity: Option<Duration>,
+        started_mono_ns: i64,
+        /// `--wait-capacity`: until when a capacity refusal is waited out.
+        capacity_deadline: Option<Instant>,
+    }
+
+    /// Runs `f` until it succeeds or fails for good: `capacity_exhausted` is waited out until
+    /// `deadline`, `infra_kvm_entry_failed` retried once ([`super::next_attempt`]).
+    fn with_retries<T>(deadline: Option<Instant>, mut f: impl FnMut() -> Result<T>) -> Result<T> {
+        let mut kvm_retried = false;
+        loop {
+            match f() {
+                Err(e) => match super::next_attempt(&e, Instant::now(), deadline, &mut kvm_retried) {
+                    Some(wait) => std::thread::sleep(wait),
+                    None => return Err(e),
+                },
+                ok => return ok,
+            }
+        }
     }
 
     /// Resolves, checks and warms the snapshot `arg` for a restore with `req`.
@@ -486,16 +497,18 @@ mod linux {
         arg: &str,
         req: BackingRequest,
         rebuild_stale: bool,
+        k: &Knobs,
         err: &mut dyn Write,
         o: Out,
     ) -> Result<Plan> {
         // The guards first (§6.2, IT-12): a refused backing fails before anything is touched.
-        let backing = decide(ctx, req)?;
+        let host_input = backing_input(ctx)?;
+        propel_core::backing::decide(req, &host_input)?;
         let assets = crate::snapshots::installed_assets(ctx)?;
         let host = propel_core::hostfp::current(&assets)?;
         let store = ctx.store();
         let hot_env = SystemHot { store: store.clone() };
-        let _lock = store.lock_shared()?;
+        let lock = store.lock_shared()?;
         let now = jiff::Timestamp::now();
         let mut m = snapshots::find(&store, arg, Some(&host), now)?;
         let el = snapshots::eligibility(&m, Some(&host), now);
@@ -505,12 +518,22 @@ mod linux {
             }
             m = rebuild(ctx, &assets, &host, &m, err, o)?;
         }
-        let want = match backing {
-            MemoryBacking::Hugetlb2m => Some(HotKind::Hugetlbfs),
-            MemoryBacking::File4k => Some(HotKind::Tmpfs),
-            MemoryBacking::Uffd4k => None,
+        let decision = propel_core::backing::decide(resolve_auto(ctx, req, &m)?, &host_input)?;
+        if !o.quiet {
+            for w in &decision.warnings {
+                let _ = writeln!(err, "warning: {w}");
+            }
+        }
+        // A uffd restore reads whichever tier is there; rehydrating one, it puts it where the
+        // host's decision keeps hot tiers.
+        let want = match propel_core::backing::hot_need(decision.mode) {
+            Some(k) => Some(k),
+            None if snapshots::hot_state(&m) == snapshots::HotState::Present => None,
+            None => Some(crate::snapshots::hot_kind(ctx)?),
         };
-        let hot = snapshots::ensure_hot(&store, &mut m, want.as_ref(), &hot_env)?;
+        let hot = with_retries(k.capacity_deadline, || {
+            snapshots::ensure_hot(&store, &mut m, want.as_ref(), &hot_env)
+        })?;
         Ok(Plan {
             snapshot_name: m.name.clone(),
             vmstate: store.snapshot_dir(&m.id).join(propel_core::store::VMSTATE),
@@ -518,10 +541,10 @@ mod linux {
             exe: ctx.exe.clone(),
             root: root(ctx),
             m,
-            backing,
-            hot: hot.path,
-            warm_ms: hot.warm_ms,
+            backing: decision.mode,
+            hot,
             firecracker: assets.firecracker.path.clone(),
+            _store: lock,
         })
     }
 
@@ -543,7 +566,7 @@ mod linux {
             kernel: assets.kernel.path.clone(),
             rootfs: assets.rootfs.path.clone(),
             net: propel_core::net::slots::SlotNet::default(),
-            instances: ctx.instances_dir.clone(),
+            instances: ctx.instances_dir(),
             cgroup: true,
         };
         let hot_env = SystemHot { store: store.clone() };
@@ -577,21 +600,11 @@ mod linux {
         Ok(built.manifest)
     }
 
-    /// Starts one holder and waits for its report; queues for capacity until `wait_capacity`
-    /// runs out.
+    /// Starts one holder and waits for its report; queues for capacity until the deadline.
     fn restore_one(p: &Plan, name: Option<String>, slot: Option<u16>, k: &Knobs) -> Result<Instance> {
-        let deadline = k.wait_capacity.map(|d| Instant::now() + d);
-        let mut kvm_retried = false;
-        loop {
-            let spec = p.spec(name.clone(), slot, k);
-            match launch(&p.exe, &p.root, &spec).and_then(Launched::wait) {
-                Err(e) => match super::next_attempt(&e, Instant::now(), deadline, &mut kvm_retried) {
-                    Some(wait) => std::thread::sleep(wait),
-                    None => return Err(e),
-                },
-                ok => return ok,
-            }
-        }
+        with_retries(k.capacity_deadline, || {
+            launch(&p.exe, &p.root, &p.spec(name.clone(), slot, k)).and_then(Launched::wait)
+        })
     }
 
     fn knobs(
@@ -606,8 +619,8 @@ mod linux {
             inject,
             wait_ready: wait == WaitArg::Ready,
             timeout_ms: timeout.max(1),
-            started_unix_ns: now_ns(),
-            wait_capacity,
+            started_mono_ns: instance::mono_ns(),
+            capacity_deadline: wait_capacity.map(|d| Instant::now() + d),
         }
     }
 
@@ -648,6 +661,7 @@ mod linux {
             &arg,
             backing_request(a.memory_backing),
             a.rebuild_stale,
+            &k,
             err,
             o,
         )?;
@@ -694,8 +708,6 @@ mod linux {
             MemoryBacking::Uffd4k => BackingRequest::Uffd,
             MemoryBacking::File4k => BackingRequest::File4k,
         };
-        let p = plan(ctx, &r.instance.snapshot, req, false, err, o)?;
-        super::kill_one(ctx, &l)?;
         let k = knobs(
             Some(propel_core::duration::SignedDuration::from_millis(
                 r.clock_offset_ms,
@@ -705,6 +717,8 @@ mod linux {
             a.timeout.as_millis(),
             None,
         );
+        let p = plan(ctx, &r.instance.snapshot, req, false, &k, err, o)?;
+        super::kill_one(ctx, &l)?;
         let i = restore_one(&p, r.instance.name.clone(), slot, &k)?;
         emit_spawned(&[i], o, out)
     }

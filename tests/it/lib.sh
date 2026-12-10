@@ -12,6 +12,15 @@ mkdir -p "$IT"
 INSTANCES=/run/propel/instances
 # The ladder's log scan (spec §7.2 ladder row 7).
 BAD_LOG='ERROR|Exception|Watchdog|Can.t keep up|netty|SQLITE_IOERR|DO NOT REPORT'
+# Process patterns (`pgrep -f`): an instance's holder (`propel debug hold <instance dir>`) and the
+# mock network's server. The brackets keep a pattern from matching a command line that contains
+# it, such as the `sudo pkill -f …` running it.
+HOLDER_CMD='[p]ropel debug hold'
+MOCKNET_CMD='[m]ocknet\.py serve'
+# The rule `mocknet_up` puts ahead of Propel's `PROPEL-INPUT` drop (and `mocknet_down` removes).
+MOCK_ACCEPT=(-i 'pvh+' -d 198.18.0.0/24 -j ACCEPT)
+# Native Paper of `run.sh it7-native`, while it runs.
+NATIVE_PID=$IT/native.pid
 
 log() { printf '[%s] %s\n' "$(date +%T.%3N)" "$*" >&2; }
 die() { log "FAIL: $*"; exit 1; }
@@ -52,6 +61,32 @@ probe() { curl -fsS --max-time 10 "$(probe_url "$1")$2"; }
 
 kill_inst() { sp kill "$(id_of "$1")" > /dev/null; }
 
+# `holders [PGREP FLAGS…]`: pgrep over the instances' holder processes.
+holders() { pgrep "$@" -f "$HOLDER_CMD"; }
+
+# What a run can leave behind that the next one would trip over: instances Propel lists, holder
+# and Firecracker processes, a native Paper. Prints them to stderr and succeeds if there are any.
+strays() {
+  local n found=1
+  n=$(sudo "$P" --json ls --all | jq length) || die "propel ls --all failed"
+  if [ "$n" != 0 ]; then
+    sudo "$P" ls --all >&2
+    found=0
+  fi
+  holders -a >&2 && found=0
+  pgrep -a -x firecracker >&2 && found=0
+  if [ -s "$NATIVE_PID" ] && kill -0 "$(cat "$NATIVE_PID")" 2> /dev/null; then
+    log "native Paper (pid $(cat "$NATIVE_PID")) is running"
+    found=0
+  fi
+  return $found
+}
+
+# Every IT starts from nothing: a failed or interrupted run's leftovers would skew it.
+preflight() {
+  if strays; then die "leftovers from a previous run (above); run tests/it/run.sh cleanup"; fi
+}
+
 # Records one measured restore: the instance JSON plus `extra` (a jq object expression).
 record() {
   local f=$1 it=$2 extra=${3:-'{}'}
@@ -67,7 +102,6 @@ stats() {
     printf "n=%d median=%.1f p95=%.1f min=%.1f max=%.1f\n", NR, m, p, a[1], a[NR]
   }'
 }
-median() { stats | sed -E 's/.*median=([0-9.]+).*/\1/'; }
 
 # The timers' counters now: `<sched> <timer> <schedMinGapMs> <timerMinGapMs> <host ms>
 # <guest nanoTime ms since the probe's enable>`.
@@ -90,6 +124,14 @@ timers_ok() {
   log "timers over ${dt} ms: sched +$ds timer +$dtm (expected ~$expect), min gaps ${b[2]} / ${b[3]} ms"
   [ $((ds - expect)) -le 2 ] || die "$1: SES burst (+$ds in ${dt} ms)"
   [ $((dtm - expect)) -le 2 ] || die "$1: Timer burst (+$dtm in ${dt} ms)"
+  # And no stall: a timer that stopped after the restore must not pass for "no burst". The bar
+  # is half the expected runs, from 3 expected up: a short window's count depends on where it
+  # starts in the 500 ms period, runs due near its end can sit behind a GC pause or a busy host
+  # CPU, and the counts and nanoTime aren't read atomically, but a stalled timer runs 0 times.
+  if [ "$expect" -ge 3 ]; then
+    [ "$ds" -ge $((expect / 2)) ] || die "$1: SES stalled (+$ds in ${dt} ms, ~$expect due)"
+    [ "$dtm" -ge $((expect / 2)) ] || die "$1: Timer stalled (+$dtm in ${dt} ms, ~$expect due)"
+  fi
   awk -v s="${b[2]}" -v t="${b[3]}" 'BEGIN { exit !((s < 0 || s >= 50) && (t < 0 || t >= 50)) }' \
     || die "$1: a timer ran twice within 50 ms (catch-up storm)"
   local due=$((b[4] / 500))
@@ -97,13 +139,39 @@ timers_ok() {
     || die "$1: sched ${b[0]} / timer ${b[1]} runs in ${b[4]} ms of guest nanoTime (≤ $((due + 2)) due)"
 }
 
-# The Paper log since the restore, ANSI-stripped.
-restored_log() { sp logs "$(id_of "$1")" | strip_ansi; }
+# `restored_log FILE WANT`: the Paper log since the restore, ANSI-stripped, read whole before
+# anything scans it (a scan piped from `propel logs` passes when the read fails). Use it as
+# `log=$(restored_log …) || exit 1`, then grep the variable.
+#
+# A scan for lines that must be absent passes on an empty or misplaced read, so each read has
+# two controls. WANT, a fixed string the test made this instance log after its restore (an
+# `exec --expect` match or a `say`), must be in it: `exec` reads the same log store, so the line
+# is there by construction, and only a read that ends early or comes back empty misses it. The
+# warmup's last line (`[PROBE] dns done`, tests/it/propel.toml) must not be: it precedes the
+# snapshot point, so only a read that starts before it sees it.
+restored_log() {
+  local f=$1 want=$2 id raw out
+  id=$(id_of "$f")
+  raw=$(sp logs "$id") || die "$id: propel logs failed"
+  out=$(strip_ansi <<< "$raw")
+  if ! grep -qF -- "$want" <<< "$out"; then
+    tail -20 <<< "$out" >&2
+    die "$id: \"$want\" isn't in the log since the restore ($(wc -l <<< "$out") lines read)"
+  fi
+  if grep -qF '[PROBE] dns done' <<< "$out"; then
+    die "$id: the log since the restore starts before the snapshot point"
+  fi
+  printf '%s\n' "$out"
+}
 
-# Ladder row 7: nothing bad logged since the snapshot point.
+# `log_clean FILE WANT`: ladder row 7, nothing bad logged since the snapshot point (WANT as in
+# `restored_log`).
 log_clean() {
-  local f=$1 bad
-  bad=$(restored_log "$f" | grep -E "$BAD_LOG" || true)
+  local f=$1 want=$2 log bad rc=0
+  log=$(restored_log "$f" "$want") || exit 1
+  # grep exits 1 for no match, 2 on an error (which must not read as clean).
+  bad=$(grep -E "$BAD_LOG" <<< "$log") || rc=$?
+  [ "$rc" -le 1 ] || die "the log scan failed (grep exit $rc)"
   if [ -n "$bad" ]; then
     printf '%s\n' "$bad" >&2
     die "$(id_of "$f"): the log since the restore has error lines"
@@ -155,7 +223,7 @@ ladder() {
   sleep 1
   s2=$(timer_sample "$f")
   timers_ok "$id" "$s1" "$s2"
-  log_clean "$f"
+  log_clean "$f" "g$tag was successfully created"
 }
 
 # The setup every job shares: the mock network of IT-4 and its zone at build time.
@@ -174,13 +242,34 @@ mocknet_up() {
     sudo iptables -w -A PROPEL-INPUT -i 'pvh+' -m conntrack ! --ctstate RELATED,ESTABLISHED -j DROP
   fi
   sudo iptables -w -C INPUT -j PROPEL-INPUT 2> /dev/null || sudo iptables -w -I INPUT -j PROPEL-INPUT
-  sudo iptables -w -C PROPEL-INPUT -i 'pvh+' -d 198.18.0.0/24 -j ACCEPT 2> /dev/null \
-    || sudo iptables -w -I PROPEL-INPUT 1 -i 'pvh+' -d 198.18.0.0/24 -j ACCEPT
+  sudo iptables -w -C PROPEL-INPUT "${MOCK_ACCEPT[@]}" 2> /dev/null \
+    || sudo iptables -w -I PROPEL-INPUT 1 "${MOCK_ACCEPT[@]}"
   [ -f "$dir/ca.pem" ] || python3 tests/it/mocknet.py ca "$dir"
   echo '{"pos.it.test": "198.18.0.10"}' > "$dir/zone.json"
-  if ! pgrep -f "mocknet.py serve" > /dev/null; then
+  # A server left by a run with another IT dir would answer from that dir's zone and leaves.
+  local _pid cmd
+  while read -r _pid cmd; do
+    [[ -z $cmd || $cmd == *" serve $dir" ]] \
+      || die "a mock network serves another directory ($cmd); run tests/it/run.sh cleanup"
+  done <<< "$(pgrep -af "$MOCKNET_CMD" || true)"
+  if ! pgrep -f "$MOCKNET_CMD" > /dev/null; then
     sudo setsid nohup python3 tests/it/mocknet.py serve "$dir" > "$dir/serve.log" 2>&1 < /dev/null &
     for _ in $(seq 1 50); do grep -q serving "$dir/serve.log" 2> /dev/null && break; sleep 0.1; done
     grep -q serving "$dir/serve.log" || { cat "$dir/serve.log"; die "mocknet didn't start"; }
   fi
+}
+
+# Undoes `mocknet_up`: its server, its ACCEPT and its dummy interface (with the addresses on it).
+# The `PROPEL-INPUT` chain, its drop and the `INPUT` jump are Propel's own rules (mocknet_up only
+# lays them down early), so they stay. Idempotent.
+mocknet_down() {
+  if pgrep -f "$MOCKNET_CMD" > /dev/null; then
+    sudo pkill -f "$MOCKNET_CMD" || true
+    for _ in $(seq 1 50); do pgrep -f "$MOCKNET_CMD" > /dev/null || break; sleep 0.1; done
+    if pgrep -f "$MOCKNET_CMD" > /dev/null; then sudo pkill -KILL -f "$MOCKNET_CMD" || true; fi
+  fi
+  while sudo iptables -w -C PROPEL-INPUT "${MOCK_ACCEPT[@]}" 2> /dev/null; do
+    sudo iptables -w -D PROPEL-INPUT "${MOCK_ACCEPT[@]}"
+  done
+  if ip link show pit0 > /dev/null 2>&1; then sudo ip link del pit0; fi
 }

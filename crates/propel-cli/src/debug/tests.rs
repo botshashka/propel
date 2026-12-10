@@ -273,9 +273,9 @@ fn a_missing_instance_is_not_found() {
     ] {
         assert_eq!(code_of(&propel(&args)), ErrorCode::NotFound, "{args:?}");
     }
-    if std::env::var_os("PROPEL_INSTANCES_DIR").is_none() && std::env::var_os("PROPEL_RUN_DIR").is_none() {
+    if std::env::var_os("PROPEL_RUN_DIR").is_none() {
         assert_eq!(
-            crate::ctx::Ctx::from_env().unwrap().instances_dir,
+            crate::ctx::Ctx::from_env().unwrap().instances_dir(),
             std::path::Path::new("/run/propel/instances")
         );
     }

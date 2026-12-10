@@ -275,11 +275,8 @@ pub fn run(ctx: &Ctx, c: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Result<(
             let host = host_facts(ctx);
             if *force {
                 let m = snapshots::find(&store, snapshot, host.as_ref(), jiff::Timestamp::now())?;
-                let root = crate::instances::root(ctx);
-                for l in propel_core::instance::list_here(&root)
-                    .iter()
-                    .filter(|l| l.live && l.snapshot() == Some(m.id.as_str()))
-                {
+                let all = propel_core::instance::list_here(&crate::instances::root(ctx));
+                for l in propel_core::instance::dependents_in(&all, &m.id) {
                     crate::instances::kill_one(ctx, l)?;
                 }
             }

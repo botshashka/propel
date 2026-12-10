@@ -13,9 +13,15 @@
 #   run.sh it9 [N]               # 2 clones' entropy, injection on (gated) and off (recorded)
 #   run.sh it10                  # tampered fingerprint/expiry → snapshot_stale; --rebuild-stale
 #   run.sh it11                  # evicted hot tier rehydrates on spawn; a bad chunk fails it
-#   run.sh it12                  # backing guards (exit 8) on faked hosts
+#   run.sh it12                  # backing guards (env_unsupported, exit 8) on faked hosts
 #   run.sh leftovers             # nothing of any instance is left
 #   run.sh summary               # markdown metrics from results.jsonl
+#   run.sh strays                # what a run left running (instances, holders, VMs, native Paper)
+#   run.sh cleanup               # stop all of that and the mock network, for a rerun
+#
+# `build` and every `it*` refuse to start over a previous run's leftovers (`strays`); after a
+# failed or interrupted run, `cleanup` clears them. Nothing cleans up on exit: a failed run's
+# state is what CI's diagnostics step reports.
 #
 # Env: PROPEL (binary), IT (scratch dir), RUNNER_LABEL (summary tag).
 
@@ -38,7 +44,7 @@ host_state() {
     --arg cg "$(paste -sd' ' /sys/fs/cgroup/cgroup.stat)" \
     --arg ct "$(sudo conntrack -C 2> /dev/null || echo -)" \
     --arg la "$(cut -d' ' -f1-3 /proc/loadavg)" \
-    --arg procs "$(pgrep -c -f 'propel debug hold' || true) $(pgrep -c -x firecracker || true)" \
+    --arg procs "$(holders -c || true) $(pgrep -c -x firecracker || true)" \
     --arg kvm "$(sudo find /sys/kernel/debug/kvm -mindepth 1 -maxdepth 1 -type d 2> /dev/null | wc -l)" \
     --arg threads "$(ps -eLf --no-headers | wc -l)" \
     --arg netns "$(sudo lsns -t net -n 2> /dev/null | wc -l)" \
@@ -64,9 +70,9 @@ kill_checked() {
   d=$(idir "$f")
   sp kill "$id" > /dev/null || die "$id: kill failed"
   sudo test ! -e "$d" || die "$id: $d is left"
-  if sudo "$P" --json ls --all | jq -e --arg id "$id" 'any(.[]; .id == $id)' > /dev/null; then
-    die "$id: still listed"
-  fi
+  local ls
+  ls=$(sudo "$P" --json ls --all) || die "$id: propel ls --all failed"
+  jq -e --arg id "$id" 'all(.[]; .id != $id)' <<< "$ls" > /dev/null || die "$id: still listed"
   # Restores run one at a time: none is left.
   if pgrep -x firecracker > /dev/null; then die "$id: firecracker survived"; fi
 }
@@ -115,10 +121,29 @@ cmd_it2() {
   # `setup --ci` silences KVM's ignored-MSR reports: on a nested runner each restore logs two,
   # and a full framebuffer console turns every line into a screen scroll that slows restores.
   if grep -F 'Unhandled WRMSR' "$IT/dmesg-it2.log"; then die "IT-2: KVM still reports ignored MSRs"; fi
-  local med
-  med=$(jq -r 'select(.it == "it2") | .timings_ms.load_to_slp' "$IT/results.jsonl" | median)
-  log "IT-2: $n/$n, load→SLP $(jq -r 'select(.it == "it2") | .timings_ms.load_to_slp' "$IT/results.jsonl" | stats)"
-  awk -v m="$med" 'BEGIN { exit !(m <= 100) }' || die "IT-2: load→SLP median $med ms > 100 ms"
+  # Spec §7.3 warm restore: median ≤ 100 ms, p95 ≤ 160 ms.
+  local files=()
+  for i in $(seq 1 "$n"); do files+=("$IT/it2-$i.json"); done
+  slp_gate IT-2 100 160 "${files[@]}"
+  # §7.3's API→ready median ≤ 120 ms is a v0.1 acceptance bar (T4: reported per runner), which
+  # M3b's per-spawn admission misses by ~10 ms on some runners; report it, don't gate it here.
+  log "IT-2: api→ready $(jq -r .timings_ms.api_to_ready "${files[@]}" | stats)"
+}
+
+# `slp_gate TAG MEDIAN_MAX P95_MAX FILE…`: load→SLP over this run's restores (their instance
+# JSON FILEs, not results.jsonl, which keeps earlier runs') against the spec's bars. An empty
+# P95_MAX gates the median only.
+slp_gate() {
+  local tag=$1 med_max=$2 p95_max=$3 s
+  shift 3
+  s=$(jq -r .timings_ms.load_to_slp "$@" | stats)
+  log "$tag: $# restores, load→SLP $s"
+  [[ $s =~ median=([0-9.]+)\ p95=([0-9.]+) ]] || die "$tag: no load→SLP samples"
+  local med=${BASH_REMATCH[1]} p95=${BASH_REMATCH[2]}
+  awk -v v="$med" -v b="$med_max" 'BEGIN { exit !(v <= b) }' || die "$tag: load→SLP median $med ms > $med_max ms"
+  if [ -n "$p95_max" ]; then
+    awk -v v="$p95" -v b="$p95_max" 'BEGIN { exit !(v <= b) }' || die "$tag: load→SLP p95 $p95 ms > $p95_max ms"
+  fi
 }
 
 # Sha256 of every file a restore must not change.
@@ -146,10 +171,13 @@ cmd_it3() {
     sp exec "$id" "lp listgroups" --idle 2s > "$f.groups"
     grep -q base "$f.groups" || { cat "$f.groups"; die "IT-3 #$i: lp listgroups shows no groups"; }
     if grep -q it3m "$f.groups"; then die "IT-3 #$i: the previous instance's group survived"; fi
-    if restored_log "$f" | grep -q IT3-MARKER; then die "IT-3 #$i: the previous instance's log line survived"; fi
-    # This instance's own changes, for the next one to not see.
+    # This instance's own changes, for the next one to not see. Re-creating the previous
+    # instance's group succeeds (spec IT-3), and its line is the log read's positive control.
     sp exec "$id" --shell -- touch /srv/server/it3-marker
     sp exec "$id" "lp creategroup it3m" --expect "it3m was successfully created" > /dev/null
+    local log
+    log=$(restored_log "$f" "it3m was successfully created") || exit 1
+    if grep -qF IT3-MARKER <<< "$log"; then die "IT-3 #$i: the previous instance's log line survived"; fi
     sp exec "$id" "say IT3-MARKER" --expect "IT3-MARKER" > /dev/null
     probe "$f" /bump | jq -e '.mem == 2 and .dbBump == 2' > /dev/null || die "IT-3 #$i: a second /bump"
     kill_checked "$f"
@@ -188,10 +216,13 @@ cmd_it4() {
     t0=$(mono_ms)
     spawn_it "IT-4 $off #$i" "$f" --clock-offset "$off"
     up=$(idebug "$f" control '{"op":"health"}' | jq .uptime_ms)
-    # Guest monotonic time advanced only by what the guest ran since the restore.
-    local advance=$((up - snap_up)) jump=$((up - snap_up - ($(mono_ms) - t0)))
-    log "monotonic: +$advance ms since the snapshot point ($((jump)) ms over the spawn's own wall time)"
-    [ "$jump" -lt 1000 ] || die "IT-4 $off #$i: guest nanoTime advanced ${jump} ms across the restore"
+    # Guest monotonic time across the restore (spec IT-4: < 1 s): its uptime past the snapshot
+    # point is what it ran since the restore (62–113 ms measured). The host's time for the spawn
+    # is reported, never subtracted: that would let a nanoTime jump hide inside a slow spawn.
+    local advance=$((up - snap_up)) host=$(($(mono_ms) - t0))
+    log "monotonic: +$advance ms since the snapshot point (host: ${host} ms from spawn to health)"
+    [ "$advance" -ge 0 ] || die "IT-4 $off #$i: guest nanoTime went back ${advance#-} ms across the restore"
+    [ "$advance" -lt 1000 ] || die "IT-4 $off #$i: guest nanoTime advanced ${advance} ms across the restore"
     jq -e --argjson o "$off_ms" '.clock.offset_ms == $o and (.clock.guest_wall_delta_ms | fabs) <= 50' "$f" > /dev/null \
       || { jq .clock "$f" >&2; die "IT-4 $off #$i: guest wall not within ±50 ms of the target"; }
     # The guest's own clock, read now, is host + offset: its reading falls between the host's
@@ -224,9 +255,9 @@ cmd_it4() {
       s1=$(timer_sample "$f")
       timers_ok "$(id_of "$f")" "$s0" "$s1"
     done
-    log_clean "$f"
+    log_clean "$f" "gc$i was successfully created"
     kill_checked "$f"
-    record "$f" "it4" "{offset: \"$off\", nanotime_advance_ms: $advance, monotonic_excess_ms: $jump, wall_skew_ms: $skew, clock_rtt_ms: $rtt}"
+    record "$f" "it4" "{offset: \"$off\", nanotime_advance_ms: $advance, spawn_to_health_ms: $host, monotonic_excess_ms: $((advance - host)), wall_skew_ms: $skew, clock_rtt_ms: $rtt}"
     log "IT-4 $off #$i ok: step $(jq .timings_ms.step "$f") ms, steps $(jq .clock.steps "$f"), wall Δ $(jq .clock.guest_wall_delta_ms "$f") ms"
   done
 }
@@ -270,6 +301,9 @@ cmd_it7_native() {
   exec 3<> "$IT/native.in"
   (cd "$dir" && exec taskset -c 0,1 java -Xms1G -Xmx1G -XX:+UseG1GC -jar paper.jar --nogui < "$IT/native.in" > "$IT/native.log" 2>&1) &
   pid=$!
+  # The subshell execs into taskset and then java: $! is the JVM, for `strays` and `cleanup`
+  # should this run fail before the `stop`.
+  echo "$pid" > "$NATIVE_PID"
   for _ in $(seq 1 600); do
     grep -qE 'Done \([0-9.]+s\)!' "$IT/native.log" && break
     kill -0 "$pid" 2> /dev/null || { tail -50 "$IT/native.log"; die "native Paper exited"; }
@@ -280,6 +314,7 @@ cmd_it7_native() {
   bench http://127.0.0.1:8123 native_send "$IT/native.json"
   native_send stop
   wait "$pid" || true
+  rm -f "$NATIVE_PID"
   exec 3>&-
   if grep -E 'Watchdog|Server thread dump' "$IT/native.log"; then die "native Paper: watchdog"; fi
 }
@@ -292,9 +327,12 @@ cmd_it7() {
   spawn_it "IT-7 $backing" "$f" --memory-backing "$backing"
   BENCH_ID=$(id_of "$f")
   bench "$(probe_url "$f")" restored_send "$f.bench"
-  if restored_log "$f" | grep -E 'Watchdog|Server thread dump'; then die "IT-7 $backing: watchdog"; fi
-  local stalls
-  stalls=$(restored_log "$f" | grep -c "Can't keep up" || true)
+  # A line logged after the bench: the log read's positive control.
+  sp exec "$BENCH_ID" "say IT7-BENCH-DONE" --expect IT7-BENCH-DONE > /dev/null || die "IT-7 $backing: say"
+  local log stalls
+  log=$(restored_log "$f" IT7-BENCH-DONE) || exit 1
+  if grep -E 'Watchdog|Server thread dump' <<< "$log"; then die "IT-7 $backing: watchdog"; fi
+  stalls=$(grep -c "Can't keep up" <<< "$log" || true)
   sp kill "$BENCH_ID" > /dev/null
   record "$f" "it7" "{bench: $(cat "$f.bench"), native: $(cat "$IT/native.json"), cant_keep_up: $stalls}"
   jq -n --slurpfile r "$f.bench" --slurpfile n "$IT/native.json" '$r[0] as $r | $n[0] as $n |
@@ -318,12 +356,14 @@ cmd_it8() {
     record "$f" it8 "{uffd_final: $(cat "$f.uffd")}"
     log "IT-8 #$i ok: load→SLP $(jq .timings_ms.load_to_slp "$f") ms, $(cat "$f.uffd")"
   done
-  local med
-  med=$(jq -r 'select(.it == "it8") | .timings_ms.load_to_slp' "$IT/results.jsonl" | median)
-  log "IT-8: $n/$n, load→SLP $(jq -r 'select(.it == "it8") | .timings_ms.load_to_slp' "$IT/results.jsonl" | stats)"
-  awk -v m="$med" 'BEGIN { exit !(m <= 250) }' || die "IT-8: load→SLP median $med ms > 250 ms"
+  # Spec IT-8: median ≤ 250 ms (it states no p95 bar).
+  local files=()
+  for i in $(seq 1 "$n"); do files+=("$IT/it8-$i.json"); done
+  slp_gate IT-8 250 "" "${files[@]}"
   # No handler thread or socket outlives its instance.
-  if sudo find /run/propel -name 'uffd.sock' | grep -q .; then die "IT-8: a uffd socket is left"; fi
+  local socks
+  socks=$(sudo find /run/propel -name 'uffd.sock')
+  [ -z "$socks" ] || die "IT-8: a uffd socket is left: $socks"
 }
 
 # Two clones; `inject` on/off. Prints the per-source comparison.
@@ -456,42 +496,44 @@ PY
   kill_checked "$f"
 }
 
-cmd_it12() {
-  local rc
-  set +e
-  env PROPEL_FAKE_PROBE="$FAKE_PROBE/azure-hyperv-nested.json" "$P" serve --memory-backing file-4k 2> "$IT/it12-a.err"
-  rc=$?
-  set -e
-  cat "$IT/it12-a.err"
-  if [ "$rc" != 8 ] || ! grep -q 'file-4k is refused on hyperv-nested' "$IT/it12-a.err"; then
-    die "IT-12: serve file-4k on hyperv-nested exits $rc"
+# `refused TAG WHAT WANT CMD…`: CMD (a `propel --json …`) must be refused with exit 8,
+# `env_unsupported` and WANT in the message. Exit 8 alone proves nothing: `not_implemented`
+# exits 8 too, and `serve` ends in it whenever its guard lets the backing through.
+refused() {
+  local tag=$1 what=$2 want=$3 rc=0
+  local err=$IT/it12-$tag.err
+  shift 3
+  "$@" 2> "$err" < /dev/null || rc=$?
+  cat "$err"
+  if [ "$rc" != 8 ] || ! jq -e --arg w "$want" '.error.code == "env_unsupported" and (.error.message | contains($w))' "$err" > /dev/null; then
+    die "IT-12: $what exits $rc with $(jq -c .error "$err" 2> /dev/null || echo "no JSON error"), not env_unsupported \"$want\""
   fi
-  set +e
-  sudo env PROPEL_FAKE_PROBE="$PWD/$FAKE_PROBE/azure-hyperv-nested.json" "$P" spawn "$SNAP" --memory-backing file-4k 2> "$IT/it12-b.err"
-  rc=$?
-  set -e
-  cat "$IT/it12-b.err"
-  [ "$rc" = 8 ] || die "IT-12: spawn file-4k on hyperv-nested exits $rc"
-  # Apple nested KVM without hugetlb: refused whatever the request but hugetlb-2m.
-  jq '.linux.hugetlb.sysfs_2m = false | .linux.hugetlb.trial = null' "$FAKE_PROBE/lima-apple-vz.json" > "$IT/apple-nohuge.json"
-  local mode
-  for mode in auto hugetlb-2m uffd file-4k; do
-    set +e
-    env PROPEL_FAKE_PROBE="$IT/apple-nohuge.json" "$P" serve --memory-backing "$mode" 2> "$IT/it12-c.err"
-    rc=$?
-    set -e
-    cat "$IT/it12-c.err"
-    [ "$rc" = 8 ] || die "IT-12: serve --memory-backing $mode on apple-vz-nested without hugetlb exits $rc"
-  done
-  log "IT-12: the guards refuse with exit 8"
+  log "IT-12: $what → env_unsupported (exit 8)"
+}
+
+cmd_it12() {
+  local hyperv=$PWD/$FAKE_PROBE/azure-hyperv-nested.json
+  refused a "serve file-4k on hyperv-nested" "--memory-backing file-4k is refused on hyperv-nested" \
+    env PROPEL_FAKE_PROBE="$hyperv" "$P" --json serve --memory-backing file-4k
+  refused b "spawn file-4k on hyperv-nested" "--memory-backing file-4k is refused on hyperv-nested" \
+    sudo env PROPEL_FAKE_PROBE="$hyperv" "$P" --json spawn "$SNAP" --memory-backing file-4k
+  # Apple nested KVM without hugetlb: hugetlb-2m is the only backing allowed there, and it's
+  # unavailable, so every request is refused, each for its own reason.
+  local apple=$IT/apple-nohuge.json mode want
+  jq '.linux.hugetlb.sysfs_2m = false | .linux.hugetlb.trial = null' "$FAKE_PROBE/lima-apple-vz.json" > "$apple"
+  while IFS='|' read -r mode want; do
+    refused "c-$mode" "serve --memory-backing $mode on apple-vz-nested without hugetlb" "$want" \
+      env PROPEL_FAKE_PROBE="$apple" "$P" --json serve --memory-backing "$mode"
+  done <<'EOF'
+auto|2 MiB hugepages are required on Apple nested KVM
+hugetlb-2m|--memory-backing hugetlb: hugetlbfs with 2 MiB pages is not available
+uffd|--memory-backing uffd is refused on apple-vz-nested
+file-4k|--memory-backing file-4k is refused on apple-vz-nested
+EOF
 }
 
 cmd_leftovers() {
-  local n
-  n=$(sudo "$P" --json ls --all | jq length)
-  [ "$n" = 0 ] || { sudo "$P" ls --all; die "$n instances left"; }
-  if pgrep -x firecracker; then die "a firecracker is left"; fi
-  if pgrep -f 'propel debug hold'; then die "a holder is left"; fi
+  if strays; then die "an instance, holder, firecracker or native Paper is left (above)"; fi
   [ -z "$(sudo ls -A "$INSTANCES" 2> /dev/null)" ] || { sudo ls -la "$INSTANCES"; die "instance dirs left"; }
   [ -z "$(sudo find /run/propel -name reserved.json)" ] || die "a reservation is left"
   grep -E '^HugePages_(Total|Free|Rsvd)' /proc/meminfo
@@ -502,6 +544,41 @@ cmd_leftovers() {
   grep -E '^HugePages_(Total|Free|Rsvd)' /proc/meminfo
   [ "$(hp Total)" = 0 ] || die "$(hp Total) hugepages left after removing every snapshot"
   log "no instance, holder, firecracker, reservation, directory or hugepage left"
+}
+
+cmd_strays() {
+  if strays; then return 0; fi
+  log "no instance, holder, firecracker or native Paper"
+}
+
+# Stops everything a failed or interrupted run left: every instance, any holder or Firecracker
+# that outlived `kill`, native Paper, the mock network. Snapshots, results and the mock CA stay.
+cmd_cleanup() {
+  sudo "$P" kill --all > /dev/null || log "propel kill --all failed; killing the processes directly"
+  if holders > /dev/null || pgrep -x firecracker > /dev/null; then
+    sudo pkill -KILL -f "$HOLDER_CMD" || true
+    sudo pkill -KILL -x firecracker || true
+    for _ in $(seq 1 50); do
+      holders > /dev/null || pgrep -x firecracker > /dev/null || break
+      sleep 0.1
+    done
+    # `kill` cleans up after a holder that died: its slot, cgroup, reservation and directory.
+    sudo "$P" kill --all > /dev/null || true
+  fi
+  if [ -s "$NATIVE_PID" ]; then
+    local pid
+    pid=$(cat "$NATIVE_PID")
+    # Only the JVM it7-native started, not whatever reused its pid since.
+    if [[ "$(ps -o args= -p "$pid" 2> /dev/null || true)" == *"paper.jar --nogui"* ]]; then
+      kill "$pid" || true
+      for _ in $(seq 1 300); do kill -0 "$pid" 2> /dev/null || break; sleep 0.1; done
+      kill -KILL "$pid" 2> /dev/null || true
+    fi
+    rm -f "$NATIVE_PID"
+  fi
+  mocknet_down
+  if strays; then die "cleanup: the above is still left"; fi
+  log "cleanup: no instance, holder, firecracker, native Paper or mock network left"
 }
 
 cmd_summary() {
@@ -534,7 +611,14 @@ cmd_summary() {
 cmd=${1:?usage: run.sh <command> [args]}
 shift
 case $cmd in
-  it7-native) cmd_it7_native "$@" ;;
-  build | it2 | it3 | it4 | it7 | it8 | it9 | it10 | it11 | it12 | leftovers | summary) "cmd_$cmd" "$@" ;;
+  it7-native)
+    preflight
+    cmd_it7_native "$@"
+    ;;
+  build | it2 | it3 | it4 | it7 | it8 | it9 | it10 | it11 | it12)
+    preflight
+    "cmd_$cmd" "$@"
+    ;;
+  leftovers | summary | strays | cleanup) "cmd_$cmd" "$@" ;;
   *) die "unknown command $cmd" ;;
 esac

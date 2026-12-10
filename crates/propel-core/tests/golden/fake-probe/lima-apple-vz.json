@@ -34,6 +34,7 @@
       "api_version": 12,
       "missing_extensions": []
     },
+    "kvm_report_ignored_msrs": null,
     "thp": "[always] madvise never",
     "uffd": {
       "features": 511,

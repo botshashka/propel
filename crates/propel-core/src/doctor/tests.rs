@@ -46,6 +46,7 @@ fn azure_runner_as_root_is_ready_on_hugetlb() {
             "hyperv_tlb_flush",
             "hugepages",
             "userfaultfd",
+            "kvm_msr_reports",
             "memory_backing",
             "assets"
         ]
@@ -354,6 +355,73 @@ fn hyperv_rows_and_uffd_rows() {
     let r = linux_report(&f, installed());
     assert_eq!(status_of(&r, "environment"), Status::Warn);
     assert!(get(&r, "environment").summary.contains("doesn't confirm"));
+}
+
+/// Warned on every nested class (the restore slowdown), noted on bare metal, skipped when the
+/// parameter is unreadable, and absent on arm64 (an x86 KVM parameter).
+#[test]
+fn kvm_msr_report_rows() {
+    let r = linux_report(&azure_amd(), installed());
+    let c = get(&r, "kvm_msr_reports");
+    assert_eq!(c.status, Status::Warn);
+    assert_eq!(c.title, "KVM MSR reports");
+    assert_eq!(
+        c.summary,
+        "on: nested KVM logs two per restore, and once they fill the console each one slows later restores"
+    );
+    assert_eq!(c.fix.as_deref(), Some("sudo propel setup"));
+    assert_eq!(
+        c.detail.as_deref(),
+        Some("/sys/module/kvm/parameters/report_ignored_msrs = Y")
+    );
+    assert!(r.ok, "a warning never fails the report");
+
+    for (sig, env) in [
+        (Some("Microsoft Hv"), EnvClass::HypervNested),
+        (Some("KVMKVMKVM"), EnvClass::KvmNested),
+        (Some("VMwareVMware"), EnvClass::OtherNested),
+    ] {
+        let mut f = aws_intel();
+        f.cpuid.as_mut().unwrap().signature = sig.map(str::to_owned);
+        let r = linux_report(&f, installed());
+        assert_eq!(r.host.env, Some(env));
+        assert_eq!(status_of(&r, "kvm_msr_reports"), Status::Warn, "{env}");
+    }
+
+    let mut f = aws_intel();
+    f.cpuid.as_mut().unwrap().hypervisor_bit = false;
+    let r = linux_report(&f, installed());
+    assert_eq!(r.host.env, Some(EnvClass::BareMetal));
+    let c = get(&r, "kvm_msr_reports");
+    assert_eq!(
+        (c.status, c.summary.as_str(), c.fix.as_deref()),
+        (
+            Status::Pass,
+            "on (only nested KVM was seen logging them on every restore)",
+            None
+        )
+    );
+
+    let mut f = azure_amd();
+    f.kvm_report_ignored_msrs = Some(false);
+    let c = get(&linux_report(&f, installed()), "kvm_msr_reports").clone();
+    assert_eq!((c.status, c.summary.as_str(), c.fix), (Status::Pass, "off", None));
+    assert!(c.detail.unwrap().ends_with(" = N"));
+
+    f.kvm_report_ignored_msrs = None;
+    let c = get(&linux_report(&f, installed()), "kvm_msr_reports").clone();
+    assert_eq!(
+        (c.status, c.summary.as_str()),
+        (Status::Skip, "unknown: the kvm module parameter isn't readable")
+    );
+    assert!(c.detail.unwrap().ends_with(" = unreadable"));
+
+    let r = linux_report(&arm(Some("microsoft"), None, None), installed());
+    assert!(
+        r.checks.iter().all(|c| c.id != "kvm_msr_reports"),
+        "{:?}",
+        r.checks
+    );
 }
 
 #[test]

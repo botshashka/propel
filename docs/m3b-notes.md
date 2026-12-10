@@ -21,7 +21,10 @@ The spec was updated to match each of these:
   after it. `kill` sends SIGTERM to the holder (after checking `/proc/<pid>/cmdline` names it and
   the instance dir), waits 10 s for the lock, then SIGKILLs it and cleans up.
 - **The backing is decided per spawn** from a quick probe (no pool trial), with the same guards;
-  `spawn --memory-backing` overrides it. The daemon decides once at start.
+  `spawn --memory-backing` overrides it. `auto` follows the snapshot's hot tier — hugetlbfs
+  means hugetlb-2m, tmpfs uffd-4k — because the build (or `snapshots warm`) put it there by the
+  host's measured decision; with no hot tier, that decision is made now, pool trial included.
+  The daemon decides once at start.
 - **The UFFD handler is one thread per instance** that serves its own faults (64 KiB blocks,
   `UFFDIO_ZEROPAGE` for all-zero ones). There is no shared worker pool.
 - **`spawn --no-inject-entropy`** turns off the STEP seed, for IT-9's "off" half.
@@ -56,8 +59,16 @@ The spec was updated to match each of these:
   every chunk verified (a bad chunk is `restore_failed` naming it).
 - **`--rebuild-stale`** rebuilds from the stale snapshot's `recipes/<recipe_hash>/recipe.json`
   and `lock.json` (the hash is re-verified), keeping its name, `max_age` and store.
-- **`KVM_EXIT_FAIL_ENTRY` is retried once** on a rebuilt slot; `capacity_exhausted` is retried
-  only under `--wait-capacity`.
+- **`KVM_EXIT_FAIL_ENTRY` is retried once** on a rebuilt slot, also when the clock step fails
+  while Firecracker is still exiting (`fc.log` names it first); `capacity_exhausted` — of the
+  slot, the pool, RAM or a hot tier being rehydrated — is waited out only under
+  `--wait-capacity`.
+- **A spawn holds what it restores from until its holders report.** It keeps `store.lock`
+  (shared), so `snapshots rm` / `prune` can't remove the snapshot before the instance records it,
+  and the hot tier's warm lock (shared, or exclusive after warming or converting it), so another
+  spawn's conversion can't unlink the file before Firecracker or the UFFD handler has mapped it.
+- **A slot is skipped when its lock is held or one of its host ports is taken**, as a build's
+  boot does; `reset` asks for its own slot and fails if it is gone.
 
 ## How the restore ITs work
 
@@ -92,8 +103,8 @@ The spec was updated to match each of these:
   once it is full (~22 VMs in) every line scrolls the whole screen on a host CPU
   (`drm_fb_helper_damage_work hogged CPU`) and load→SLP rises from ~64 ms to ~101 ms for every
   later restore. An A/B with the console quiet removed the step (median 79.0 ms, p95 86.5 ms
-  over 50). `setup --ci` turns `kvm.report_ignored_msrs` off and IT-2 checks no such line is
-  logged.
+  over 50). `propel setup` turns `kvm.report_ignored_msrs` off (and persists it in
+  `/etc/modprobe.d`), `doctor` warns while it is on, and IT-2 checks no such line is logged.
 - **DRBG state in the heap repeats across clones.** IT-9's clones differ in `/dev/urandom`,
   `NativePRNG` and `UUID.randomUUID()` with entropy injection on and off (their first
   post-restore `getrandom` already differs on x86), but a `SecureRandom.getInstance("DRBG")`

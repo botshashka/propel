@@ -145,6 +145,10 @@ pub struct HostFacts {
     pub thp: Option<String>,
     /// `dmesg` has "Using hypercall for remote TLB flush"; `None` when dmesg isn't readable.
     pub dmesg_remote_tlb_flush: Option<bool>,
+    /// `kvm.report_ignored_msrs` (x86 KVM logs every ignored guest MSR access at KERN_ERR);
+    /// `None` when the parameter is unreadable: the kvm module isn't loaded, or KVM isn't x86.
+    #[serde(default)]
+    pub kvm_report_ignored_msrs: Option<bool>,
 }
 
 /// The classification and the evidence for it.
@@ -260,6 +264,15 @@ pub fn sysfs_choice(raw: &str) -> Option<&str> {
     let start = raw.find('[')? + 1;
     let end = start + raw[start..].find(']')?;
     Some(&raw[start..end])
+}
+
+/// A kernel boolean parameter as sysfs shows it (`Y` / `N`; `1` / `0` as written).
+pub fn kernel_bool(raw: &str) -> Option<bool> {
+    match raw.trim() {
+        "Y" | "y" | "1" => Some(true),
+        "N" | "n" | "0" => Some(false),
+        _ => None,
+    }
 }
 
 /// Whether KVM can run Firecracker here: opened read-write, API 12, nothing it needs missing.

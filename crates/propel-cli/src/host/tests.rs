@@ -191,12 +191,20 @@ fn err_body(r: &Run) -> ErrorBody {
 
 #[test]
 fn doctor_on_a_ready_azure_runner() {
-    let h = Host::new(golden("azure-hyperv-nested.json"));
+    let mut h = Host::new(golden("azure-hyperv-nested.json"));
     // Assets are missing until setup runs: that's the one failure.
     let r = h.run(&["doctor"]);
     assert_eq!(r.code, 8, "{}", r.err);
     assert!(r.out.contains("✗ Runtime assets"), "{}", r.out);
     assert!(r.out.contains("fix: sudo propel setup"), "{}", r.out);
+    // A fresh runner reports ignored MSRs: a warning, with the same fix.
+    assert!(
+        r.out.contains(
+            "  ! KVM MSR reports    on: nested KVM logs two per restore, and once they fill the console each one slows later restores\n                      fix: sudo propel setup\n"
+        ),
+        "{}",
+        r.out
+    );
     assert!(
         r.out
             .ends_with("1 problem: run the fix above, then `propel doctor` again.\n"),
@@ -209,6 +217,10 @@ fn doctor_on_a_ready_azure_runner() {
     );
 
     assert_eq!(h.run(&["setup", "--ci"]).code, 0);
+    // What the real probe reads once setup turned the reports off.
+    if let HostSnapshot::Linux(f) = &mut h.probe {
+        f.kvm_report_ignored_msrs = Some(false);
+    }
     let r = h.run(&["doctor"]);
     assert_eq!(r.code, 0, "{}", r.err);
     let want = "\
@@ -219,6 +231,7 @@ Propel doctor — linux x86_64 · AMD EPYC 7763 64-Core Processor · hyperv-nest
   ✓ Hyper-V TLB flush  Hyper-V flushes guest TLBs by hypercall: 4 KiB copy-on-write memory (file-4k) is refused here
   ✓ Hugepages          2112 pages (4.1 GiB) free at peak; restored to 0
   ✓ userfaultfd        available
+  ✓ KVM MSR reports    off
   ✓ Memory backing     hugetlb-2m
 ";
     assert!(r.out.starts_with(want), "{}", r.out);
@@ -247,6 +260,13 @@ Propel doctor — linux x86_64 · AMD EPYC 7763 64-Core Processor · hyperv-nest
     assert!(
         v.out
             .contains("CPUID hypervisor \"Microsoft Hv\", DMI \"Microsoft Corporation\"")
+    );
+    assert!(
+        v.out.contains(
+            "  ✓ KVM MSR reports    off\n                      /sys/module/kvm/parameters/report_ignored_msrs = N\n"
+        ),
+        "{}",
+        v.out
     );
     assert_eq!(h.run(&["-q", "doctor"]).out, "");
 }
@@ -282,9 +302,16 @@ fn doctor_on_kvm_and_lima_hosts() {
     assert!(r.out.contains("! Runtime assets"));
     assert!(r.out.contains("fix: cargo xtask dist"));
 
+    assert!(r.out.contains("! KVM MSR reports"), "{}", r.out);
+
     let r = Host::new(golden("lima-apple-vz.json")).run(&["doctor"]);
     assert!(r.out.contains("linux aarch64 · apple-vz-nested"), "{}", r.out);
     assert!(r.out.contains("✓ Transparent hugepages  always"), "{}", r.out);
+    assert!(
+        !r.out.contains("KVM MSR reports"),
+        "an x86 KVM parameter: {}",
+        r.out
+    );
 }
 
 #[test]
@@ -461,24 +488,70 @@ fn setup_human_output() {
 }
 
 #[test]
-fn setup_ci_turns_kvm_msr_reports_off() {
+fn setup_turns_kvm_msr_reports_off_and_persists_it() {
+    use propel_core::setup::{KVM_MODPROBE_CONF, KVM_MODPROBE_PATH, KVM_REPORT_IGNORED_MSRS};
     let h = Host::new(golden("azure-hyperv-nested.json"));
-    let param = h.sysroot().join(propel_core::setup::KVM_REPORT_IGNORED_MSRS);
+    let param = h.sysroot().join(KVM_REPORT_IGNORED_MSRS);
+    let conf = h.sysroot().join(KVM_MODPROBE_PATH);
     std::fs::create_dir_all(param.parent().unwrap()).unwrap();
     std::fs::write(&param, "Y\n").unwrap();
-    let r = h.run(&["setup", "--ci"]);
+    // Plain `setup`, not only `--ci`.
+    let r = h.run(&["setup"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(
-        r.out
-            .contains("  ✓ KVM MSR reports  turned off (keeps restores off a busy console)"),
+        r.out.contains(
+            "  ✓ KVM MSR reports  turned off; modprobe.d option installed (keeps restores off a busy console)"
+        ),
         "{}",
         r.out
     );
     assert_eq!(std::fs::read_to_string(&param).unwrap(), "N\n");
+    assert_eq!(std::fs::read_to_string(&conf).unwrap(), KVM_MODPROBE_CONF);
+
     let v = json(&h.run(&["setup", "--ci", "--json"]).out);
-    assert_eq!(v["system"]["kvm_msr_reports"], "unchanged");
+    assert_eq!(
+        v["system"]["kvm_msr_reports"],
+        serde_json::json!({"runtime": "unchanged", "persisted": "unchanged"})
+    );
+    let r = h.run(&["setup"]);
+    assert!(
+        r.out.contains(
+            "  ✓ KVM MSR reports  already off; modprobe.d option already in place (keeps restores off a busy console)"
+        ),
+        "{}",
+        r.out
+    );
+
+    // A reboot turned them back on; the option is already there.
+    std::fs::write(&param, "Y\n").unwrap();
+    let r = h.run(&["setup"]);
+    assert!(
+        r.out
+            .contains("  ✓ KVM MSR reports  turned off; modprobe.d option already in place"),
+        "{}",
+        r.out
+    );
+    std::fs::write(&conf, "options kvm report_ignored_msrs=1\n").unwrap();
+    let r = h.run(&["setup"]);
+    assert!(
+        r.out
+            .contains("  ✓ KVM MSR reports  already off; modprobe.d option updated"),
+        "{}",
+        r.out
+    );
+}
+
+/// Without the KVM parameter there is nothing to turn off, and no row.
+#[test]
+fn setup_without_the_kvm_msr_parameter_has_no_msr_row() {
+    let h = Host::new(golden("azure-hyperv-nested.json"));
     let r = h.run(&["setup", "--ci"]);
-    assert!(r.out.contains("  ✓ KVM MSR reports  already off"), "{}", r.out);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(!r.out.contains("KVM MSR reports"), "{}", r.out);
+    assert_eq!(
+        json(&h.run(&["setup", "--json"]).out)["system"]["kvm_msr_reports"],
+        Value::Null
+    );
 }
 
 #[test]

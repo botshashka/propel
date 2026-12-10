@@ -21,6 +21,22 @@ fn propel(args: &[&str]) -> Run {
     }
 }
 
+/// `propel ARGS` against a test machine under `d` ([`Ctx::for_tests`]).
+fn run_in(d: &std::path::Path, args: &[&str]) -> Run {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run_with(
+        std::iter::once("propel").chain(args.iter().copied()),
+        || Ok(crate::ctx::Ctx::for_tests(d)),
+        &mut out,
+        &mut err,
+    );
+    Run {
+        code,
+        out: String::from_utf8(out).unwrap(),
+        err: String::from_utf8(err).unwrap(),
+    }
+}
+
 fn json_err(r: &Run) -> ErrorBody {
     serde_json::from_str(r.err.trim())
         .unwrap_or_else(|e| panic!("stderr is not an error body ({e}): {}", r.err))
@@ -627,8 +643,11 @@ fn cli_defaults_come_from_the_api() {
     assert_eq!(a.timeout.as_millis(), propel_proto::api::DEFAULT_READY_TIMEOUT_MS);
     let cli = Cli::try_parse_from(["propel", "exec", "i", "list"]).unwrap();
     let Cmd::Exec(a) = cli.cmd else { panic!() };
-    assert_eq!(a.idle.as_millis(), propel_proto::api::DEFAULT_EXEC_IDLE_MS);
-    assert_eq!(a.timeout.as_millis(), propel_proto::api::DEFAULT_EXEC_TIMEOUT_MS);
+    assert_eq!(a.run.idle.as_millis(), propel_proto::api::DEFAULT_EXEC_IDLE_MS);
+    assert_eq!(
+        a.run.timeout.as_millis(),
+        propel_proto::api::DEFAULT_EXEC_TIMEOUT_MS
+    );
     assert!(Cli::try_parse_from(["propel", "spawn", "s", "--count", "64"]).is_ok());
 }
 
@@ -700,14 +719,8 @@ mod ping {
     fn ping_failures_have_codes() {
         // An instance name nothing answers to.
         let d = tempfile::tempdir().unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run_with(
-            ["propel", "--json", "ping", "lp-demo"],
-            || Ok(Ctx::for_tests(d.path())),
-            &mut out,
-            &mut err,
-        );
-        assert_eq!(code, ErrorCode::NotFound.exit_code());
+        let r = run_in(d.path(), &["--json", "ping", "lp-demo"]);
+        assert_eq!(r.code, ErrorCode::NotFound.exit_code());
         assert_eq!(
             json_err(&propel(&["--json", "ping", "host:notaport"])).error.code,
             ErrorCode::InvalidArgument
@@ -893,21 +906,6 @@ mod instances {
         })
     }
 
-    fn run_in(d: &Path, args: &[&str]) -> Run {
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run_with(
-            std::iter::once("propel").chain(args.iter().copied()),
-            || Ok(Ctx::for_tests(d)),
-            &mut out,
-            &mut err,
-        );
-        Run {
-            code,
-            out: String::from_utf8(out).unwrap(),
-            err: String::from_utf8(err).unwrap(),
-        }
-    }
-
     #[test]
     fn ls_shows_live_instances_and_with_all_the_dead_ones() {
         let d = tempfile::tempdir().unwrap();
@@ -964,8 +962,12 @@ mod instances {
             crate::instances::ping_target(&ctx, "x").unwrap(),
             ["127.0.0.1:25640".parse::<std::net::SocketAddr>().unwrap()]
         );
-        // A dead instance has no control channel to exec or read logs through.
+        // A dead instance has no control channel to exec or read logs through, and its old
+        // address may be another instance's now.
         drop(_b);
+        let e = crate::instances::ping_target(&ctx, "y").unwrap_err();
+        assert_eq!(e.code(), ErrorCode::NotFound);
+        assert!(e.to_string().contains("crashed"), "{e}");
         for args in [&["exec", "y", "list"][..], &["logs", "y"]] {
             let r = run_in(d.path(), args);
             assert_eq!(r.code, ErrorCode::NotFound.exit_code(), "{args:?}: {}", r.err);
@@ -989,9 +991,16 @@ mod instances {
         assert_eq!(r.code, ErrorCode::NotFound.exit_code());
         let root = Ctx::for_tests(d.path()).store().instances();
         put(&root, inst(A, None, InstanceState::Ready), false);
+        put(&root, inst(B, None, InstanceState::Ready), false);
         let r = run_in(d.path(), &["kill", "--snapshot", "lobby"]);
-        // Not root (tests never are), or not Linux.
+        // Not root (tests never are), or not Linux: every target is tried, the error reported.
         assert_eq!(r.code, ErrorCode::EnvUnsupported.exit_code(), "{}", r.err);
+        assert_eq!(r.out, "", "nothing was killed");
+        // With --json, one document: the error.
+        let r = run_in(d.path(), &["--json", "kill", "--all"]);
+        assert_eq!(r.code, ErrorCode::EnvUnsupported.exit_code());
+        assert_eq!(r.out, "", "no list next to the error");
+        assert_eq!(json_err(&r).error.code, ErrorCode::EnvUnsupported);
     }
 
     #[test]
@@ -1006,8 +1015,9 @@ mod instances {
                 r.err
             );
         }
+        // Refused before it touches this process (tests are never root).
         let r = run_in(d.path(), &["debug", "hold", "/nonexistent"]);
-        assert_ne!(r.code, 0);
+        assert_eq!(r.code, ErrorCode::EnvUnsupported.exit_code(), "{}", r.err);
     }
 
     #[test]

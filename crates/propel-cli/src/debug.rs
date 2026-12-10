@@ -3,12 +3,11 @@
 
 use crate::cli::{
     DebugBootArgs, DebugCmd, DebugControlArgs, DebugExecArgs, DebugHoldArgs, DebugLogsArgs, DebugStepArgs,
-    EgressArg, InstanceArg,
+    EgressArg, ExecOpts, InstanceArg,
 };
 use crate::ctx::Ctx;
 use crate::{Out, line};
 use propel_core::boot;
-use propel_core::duration::HumanDuration;
 use propel_core::fc::config::VSOCK_UDS;
 use propel_core::vsock::{self, Control};
 use propel_core::{PropelError, Result};
@@ -26,12 +25,12 @@ pub fn run(ctx: &Ctx, cmd: &DebugCmd, o: Out, out: &mut dyn Write, err: &mut dyn
         DebugCmd::Exec(a) => exec(ctx, a, o, out, err),
         DebugCmd::Logs(a) => logs(ctx, a, out),
         DebugCmd::Control(a) => control(ctx, a, out),
-        DebugCmd::Hold(a) => hold_instance(a),
+        DebugCmd::Hold(a) => hold_instance(ctx, a),
     }
 }
 
 fn uds(ctx: &Ctx, a: &InstanceArg) -> Result<PathBuf> {
-    Ok(boot::find_instance_dir(&ctx.instances_dir, a.instance.as_deref())?.join(VSOCK_UDS))
+    Ok(boot::find_instance_dir(&ctx.instances_dir(), a.instance.as_deref())?.join(VSOCK_UDS))
 }
 
 fn dur(d: propel_core::duration::HumanDuration) -> Duration {
@@ -78,37 +77,13 @@ fn step(ctx: &Ctx, a: &DebugStepArgs, o: Out, out: &mut dyn Write) -> Result<()>
 }
 
 fn exec(ctx: &Ctx, a: &DebugExecArgs, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
-    exec_at(
-        &uds(ctx, &a.instance)?,
-        &ExecWhat {
-            line: a.line.as_deref(),
-            expect: a.expect.as_deref(),
-            idle: a.idle,
-            timeout: a.timeout,
-            shell: a.shell,
-            argv: &a.argv,
-        },
-        o,
-        out,
-        err,
-    )
-}
-
-/// What `exec` runs: a console line (until `expect` matches or `idle`), or a guest command.
-#[derive(Debug)]
-pub struct ExecWhat<'a> {
-    pub line: Option<&'a str>,
-    pub expect: Option<&'a str>,
-    pub idle: HumanDuration,
-    pub timeout: HumanDuration,
-    pub shell: bool,
-    pub argv: &'a [String],
+    exec_at(&uds(ctx, &a.instance)?, &a.run, o, out, err)
 }
 
 /// `exec` against the guest behind `uds`.
-pub fn exec_at(uds: &Path, a: &ExecWhat<'_>, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
+pub fn exec_at(uds: &Path, a: &ExecOpts, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
     if a.shell {
-        let r = vsock::shell_exec(uds, a.argv, dur(a.timeout))?;
+        let r = vsock::shell_exec(uds, &a.argv, dur(a.timeout))?;
         if o.json {
             crate::emit_json(out, &r)?;
         } else {
@@ -126,10 +101,11 @@ pub fn exec_at(uds: &Path, a: &ExecWhat<'_>, o: Out, out: &mut dyn Write, err: &
     }
     let expect = a
         .expect
+        .as_deref()
         .map(regex::Regex::new)
         .transpose()
         .map_err(|e| PropelError::InvalidArgument(format!("--expect: {e}")))?;
-    let line_text = a.line.expect("clap requires a line without --shell");
+    let line_text = a.line.as_deref().expect("clap requires a line without --shell");
     let r = vsock::console_exec(uds, line_text, expect.as_ref(), dur(a.idle), dur(a.timeout))?;
     if o.json {
         return crate::emit_json(out, &r);
@@ -276,7 +252,7 @@ fn boot_cmd(ctx: &Ctx, a: &DebugBootArgs, o: Out, out: &mut dyn Write, err: &mut
         });
     }
     let id = boot::debug_instance_id();
-    let dir = ctx.instances_dir.join(&id);
+    let dir = ctx.instances_dir().join(&id);
     std::fs::create_dir_all(&dir).map_err(|e| PropelError::io("create", &dir, e))?;
     let result = hold(ctx, a, server, &id, &dir, o, out, err);
     if !a.keep {
@@ -406,12 +382,19 @@ mod tests;
 
 /// `debug hold`: the instance holder `propel spawn` starts (Linux, root).
 #[cfg(target_os = "linux")]
-fn hold_instance(a: &DebugHoldArgs) -> Result<()> {
+fn hold_instance(ctx: &Ctx, a: &DebugHoldArgs) -> Result<()> {
+    // Checked before the holder takes over the process (signals, stdout).
+    if !ctx.is_root {
+        return Err(PropelError::EnvUnsupported {
+            message: "`propel debug hold` needs root (netns slots, iptables, setns)".into(),
+            remedy: Some("`propel spawn` starts holders; run it with sudo".into()),
+        });
+    }
     propel_core::instance::linux::run_holder(&a.dir, a.lock_fd)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn hold_instance(_: &DebugHoldArgs) -> Result<()> {
+fn hold_instance(_: &Ctx, _: &DebugHoldArgs) -> Result<()> {
     Err(PropelError::EnvUnsupported {
         message: "`propel debug hold` restores a Firecracker microVM, which needs Linux with KVM".into(),
         remedy: None,

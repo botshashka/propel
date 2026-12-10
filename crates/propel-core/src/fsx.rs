@@ -108,6 +108,20 @@ pub fn check_no_symlinks(base: &Path, rel: &Path) -> Result<()> {
 /// An exclusive `flock` on `path` (created with its parent). Without `wait`, returns `None`
 /// when another process holds it; with `wait`, blocks until it is free. Released on drop.
 pub fn lock_file(path: &Path, wait: bool) -> Result<Option<std::fs::File>> {
+    let how = if wait {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_EX | libc::LOCK_NB
+    };
+    flock_path(path, how)
+}
+
+/// A shared [`lock_file`], waited for: any number of holders, none alongside an exclusive one.
+pub fn lock_file_shared(path: &Path) -> Result<std::fs::File> {
+    Ok(flock_path(path, libc::LOCK_SH)?.expect("a blocking lock is always taken"))
+}
+
+fn flock_path(path: &Path, how: libc::c_int) -> Result<Option<std::fs::File>> {
     use std::os::fd::AsRawFd;
     let dir = parent_dir(path);
     std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
@@ -117,15 +131,10 @@ pub fn lock_file(path: &Path, wait: bool) -> Result<Option<std::fs::File>> {
         .write(true)
         .open(path)
         .map_err(|e| PropelError::io("open", path, e))?;
-    let how = if wait {
-        libc::LOCK_EX
-    } else {
-        libc::LOCK_EX | libc::LOCK_NB
-    };
     // SAFETY: flock on an fd we own.
     if unsafe { libc::flock(f.as_raw_fd(), how) } != 0 {
         let err = std::io::Error::last_os_error();
-        if !wait && err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        if how & libc::LOCK_NB != 0 && err.raw_os_error() == Some(libc::EWOULDBLOCK) {
             return Ok(None);
         }
         return Err(PropelError::io("lock", path, err));

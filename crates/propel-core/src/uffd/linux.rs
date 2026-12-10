@@ -13,7 +13,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -30,7 +30,6 @@ struct Counters {
     eexist: AtomicU64,
     eagain: AtomicU64,
     removes: AtomicU64,
-    other_events: AtomicU64,
     samples: Mutex<Vec<u32>>,
 }
 
@@ -71,21 +70,18 @@ fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 }
 
 /// `poll` on `fds` (`POLLIN`), restarted on `EINTR`; returns each fd's `revents`.
-fn poll_in(fds: &[RawFd], timeout: Option<Duration>) -> io::Result<Vec<i16>> {
-    let mut p: Vec<libc::pollfd> = fds
-        .iter()
-        .map(|&fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        })
-        .collect();
+fn poll_in<const N: usize>(fds: [RawFd; N], timeout: Option<Duration>) -> io::Result<[i16; N]> {
+    let mut p = fds.map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
     let ms = timeout.map_or(-1, |t| t.as_millis().min(i32::MAX as u128) as i32);
     loop {
         // SAFETY: `p` is a valid pollfd array of its length.
-        let n = unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, ms) };
+        let n = unsafe { libc::poll(p.as_mut_ptr(), N as libc::nfds_t, ms) };
         if n >= 0 {
-            return Ok(p.iter().map(|x| x.revents).collect());
+            return Ok(p.map(|x| x.revents));
         }
         if errno() != libc::EINTR {
             return Err(io::Error::last_os_error());
@@ -113,8 +109,14 @@ impl UffdServer {
         let thread = std::thread::Builder::new()
             .name("uffd".into())
             .spawn(move || {
-                if let Err(e) = serve(&listener, &stop_rx, source.as_ref(), &s, handshake_timeout) {
-                    *s.failed.lock().unwrap() = Some(e);
+                // Any end but a requested stop leaves the guest's next fault unserved: record it
+                // (a panic included) so the supervisor kills the VM instead of keeping it frozen.
+                let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    serve(&listener, &stop_rx, source.as_ref(), &s, handshake_timeout)
+                }))
+                .unwrap_or_else(|_| Err("the handler panicked".into()));
+                if let Err(e) = served {
+                    *s.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
                 }
             })
             .map_err(|e| PropelError::Internal(format!("uffd thread: {e}")))?;
@@ -138,12 +140,23 @@ impl UffdServer {
 
     /// Why the handler stopped serving, if it did.
     pub fn failed(&self) -> Option<String> {
-        self.shared.failed.lock().unwrap().clone()
+        self.shared
+            .failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Demand faults so far (cheap: no percentiles).
+    pub fn demand_faults(&self) -> u64 {
+        self.shared.counters.demand_faults.load(Ordering::Relaxed)
     }
 
     pub fn stats(&self) -> UffdStats {
         let c = &self.shared.counters;
-        let (p50, p99) = percentiles(&c.samples.lock().unwrap());
+        // Copied under the lock, sorted outside it: the serving thread never waits on a sort.
+        let samples = c.samples.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let (p50, p99) = percentiles(samples);
         let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
         UffdStats {
             demand_faults: get(&c.demand_faults),
@@ -179,7 +192,7 @@ fn handshake(
     let deadline = Instant::now() + timeout;
     let left = || deadline.saturating_duration_since(Instant::now());
     let stream = loop {
-        let ready = poll_in(&[listener.as_raw_fd(), stop.as_raw_fd()], Some(left()))
+        let ready = poll_in([listener.as_raw_fd(), stop.as_raw_fd()], Some(left()))
             .map_err(|e| format!("poll: {e}"))?;
         if ready[1] != 0 {
             return Ok(None);
@@ -200,7 +213,7 @@ fn handshake(
     let mut body = Vec::new();
     let mut uffd: Option<OwnedFd> = None;
     loop {
-        let ready = poll_in(&[stream.as_raw_fd(), stop.as_raw_fd()], Some(left()))
+        let ready = poll_in([stream.as_raw_fd(), stop.as_raw_fd()], Some(left()))
             .map_err(|e| format!("poll: {e}"))?;
         if ready[1] != 0 {
             return Ok(None);
@@ -302,6 +315,9 @@ enum Fill {
     Exists,
     /// The address space is changing: retry after draining the queue.
     Again,
+    /// No registered range covers the whole request: part of it was unregistered (a
+    /// `UFFD_EVENT_REMOVE`), and the kernel serves that part itself now.
+    Unregistered,
     /// Firecracker's memory is gone (the VM exited).
     Gone,
 }
@@ -341,6 +357,7 @@ fn fill_result(rc: i32, err: i32, count: i64, len: u64) -> std::result::Result<F
     match err {
         libc::EEXIST => Ok(Fill::Exists),
         libc::EAGAIN => Ok(Fill::Again),
+        libc::ENOENT => Ok(Fill::Unregistered),
         libc::ESRCH => Ok(Fill::Gone),
         e => Err(format!(
             "userfaultfd ioctl failed: {}",
@@ -427,17 +444,21 @@ impl Server<'_> {
         };
         let zero = crate::chunks::is_zero(data);
         let (mut at, end, mut existed) = (dst, dst + len, false);
+        // How much one ioctl covers: the rest of the block, or a page once part of it turned
+        // out unregistered.
+        let mut step = len;
         while at < end {
             let off = (at - dst) as usize;
+            let n = step.min(end - at);
             let res = if zero {
-                self.uffd.zero(at, end - at)?
+                self.uffd.zero(at, n)?
             } else {
-                self.uffd.copy(at, &data[off..])?
+                self.uffd.copy(at, &data[off..off + n as usize])?
             };
             match res {
                 Fill::Done => {
-                    self.account(zero, end - at);
-                    at = end;
+                    self.account(zero, n);
+                    at += n;
                 }
                 Fill::Partial(k) => {
                     self.account(zero, k);
@@ -448,6 +469,10 @@ impl Server<'_> {
                     existed = true;
                     at += r.page_size;
                 }
+                // Page by page from here; a page that is itself unregistered is skipped (its
+                // faulting thread was woken by the unregister and gets a fresh zero page).
+                Fill::Unregistered if step > r.page_size => step = r.page_size,
+                Fill::Unregistered => at += r.page_size,
                 // Nothing of this attempt was placed (`Partial` covers progress).
                 Fill::Again => return Ok(Served::Again),
                 Fill::Gone => return Ok(Served::Gone),
@@ -500,8 +525,8 @@ fn read_events(fd: &OwnedFd, out: &mut Vec<Event>) -> std::result::Result<bool, 
     }
 }
 
-/// The thread: handshake, then the event loop until stopped, Firecracker's memory is gone, or a
-/// fatal error.
+/// The thread: handshake, then the event loop. `Ok` only for a requested stop: every other end
+/// (Firecracker's memory gone, the uffd closed, a fatal error) is an `Err` naming it.
 fn serve(
     listener: &UnixListener,
     stop: &OwnedFd,
@@ -525,21 +550,25 @@ fn serve(
         buf: Vec::with_capacity(block_size(page) as usize),
     };
     let mut pending: Vec<(u64, Instant)> = Vec::new();
+    let mut retry: Vec<(u64, Instant)> = Vec::new();
     let mut events = Vec::new();
     loop {
         let wait = if pending.is_empty() { None } else { Some(RETRY) };
         let ready =
-            poll_in(&[uffd_fd.as_raw_fd(), stop.as_raw_fd()], wait).map_err(|e| format!("poll: {e}"))?;
+            poll_in([uffd_fd.as_raw_fd(), stop.as_raw_fd()], wait).map_err(|e| format!("poll: {e}"))?;
         if ready[1] != 0 {
             return Ok(());
         }
         if ready[0] & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Ok(());
+            return Err(format!(
+                "the userfaultfd reported an error (poll revents {:#x})",
+                ready[0]
+            ));
         }
         let t = Instant::now();
         events.clear();
         if !read_events(&uffd_fd, &mut events)? {
-            return Ok(());
+            return Err("the userfaultfd closed".into());
         }
         // Removes first: until they are read, every ioctl answers EAGAIN.
         for e in &events {
@@ -549,28 +578,29 @@ fn serve(
                     shared.counters.demand_faults.fetch_add(1, Ordering::Relaxed);
                     pending.push((addr, t));
                 }
-                Event::Other(_) => {
-                    shared.counters.other_events.fetch_add(1, Ordering::Relaxed);
-                }
+                Event::Other(_) => {}
             }
         }
-        let mut again = Vec::new();
         for (addr, since) in pending.drain(..) {
             match srv.serve(addr)? {
                 Served::Yes => {
-                    let mut s = shared.counters.samples.lock().unwrap();
+                    let mut s = shared
+                        .counters
+                        .samples
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
                     if s.len() < MAX_SAMPLES {
                         s.push(since.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
                     }
                 }
                 Served::Again => {
                     shared.counters.eagain.fetch_add(1, Ordering::Relaxed);
-                    again.push((addr, since));
+                    retry.push((addr, since));
                 }
-                Served::Gone => return Ok(()),
+                Served::Gone => return Err("Firecracker's memory is gone (its VM exited)".into()),
             }
         }
-        pending = again;
+        std::mem::swap(&mut pending, &mut retry);
     }
 }
 
@@ -600,6 +630,10 @@ mod tests {
             Ok(Fill::Again)
         );
         assert_eq!(fill_result(-1, libc::ESRCH, 0, 4096), Ok(Fill::Gone));
+        assert_eq!(
+            fill_result(-1, libc::ENOENT, -i64::from(libc::ENOENT), 65536),
+            Ok(Fill::Unregistered)
+        );
         assert!(
             fill_result(-1, libc::EINVAL, -22, 4096)
                 .unwrap_err()
@@ -758,6 +792,12 @@ mod tests {
             vm.slice() == &img[..],
             "guest memory matches the image byte for byte"
         );
+        // The handler counts a block after its ioctl has woken the faulting thread: wait for the
+        // last one to land.
+        wait_for(|| {
+            let st = srv.stats();
+            st.zero_blocks >= 32 && st.bytes_copied >= 32 * BLOCK
+        });
         let st = srv.stats();
         assert!(st.demand_faults >= 64, "{st:?}");
         assert!(st.zero_blocks >= 32, "{st:?}");
@@ -777,6 +817,43 @@ mod tests {
         assert!(vm.slice()[..BLOCK as usize].iter().all(|&b| b == 0));
         drop(srv);
         assert!(!sock.exists(), "the socket is removed");
+    }
+
+    /// A fault whose block reaches into an unregistered range (what a REMOVE leaves) is served
+    /// page by page: the registered pages get the image, the unregistered ones stay the
+    /// kernel's zero pages, and the handler keeps serving.
+    #[test]
+    fn a_block_reaching_into_an_unregistered_range_is_served_page_by_page() {
+        let len = 4 * BLOCK as usize;
+        let Some(vm) = FakeVm::new(len) else { return };
+        let d = tempfile::tempdir().unwrap();
+        let img: Vec<u8> = (0..len).map(|i| (i % 251) as u8 + 1).collect();
+        let mem = d.path().join("hot.mem");
+        std::fs::write(&mem, &img).unwrap();
+        let source: Arc<dyn PageSource> = Arc::new(MappedFile::open(&mem).unwrap());
+        let sock = d.path().join("uffd.sock");
+        let srv = UffdServer::start(&sock, source, Duration::from_secs(10)).unwrap();
+        let _keep = vm.handshake(&sock);
+        wait_for(|| srv.connected());
+        // The second half of block 1 stops being registered.
+        let half = BLOCK as usize / 2;
+        let gone = vm.base as u64 + BLOCK + half as u64;
+        let mut range = [gone, half as u64];
+        // SAFETY: UFFDIO_UNREGISTER on the test's own registered mapping.
+        assert_eq!(
+            unsafe { libc::ioctl(vm.uffd.as_raw_fd(), UFFDIO_UNREGISTER as _, range.as_mut_ptr()) },
+            0
+        );
+        let m = vm.slice();
+        let at = BLOCK as usize;
+        assert_eq!(m[at + 100], img[at + 100], "the registered half is the image");
+        assert_eq!(m[at + half - 1], img[at + half - 1]);
+        assert!(
+            m[at + half..at + 2 * half].iter().all(|&b| b == 0),
+            "the rest is zero pages"
+        );
+        assert_eq!(m[0], img[0], "other blocks are still served");
+        assert_eq!(srv.failed(), None);
     }
 
     #[test]

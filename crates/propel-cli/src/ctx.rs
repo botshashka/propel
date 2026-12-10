@@ -39,9 +39,6 @@ pub struct Ctx {
     pub payload: fn() -> Result<GuestPayload>,
     /// Replaces the lock's provider (tests).
     pub provider: Option<Box<dyn AssetProvider>>,
-    /// Where VM instance directories live (builds and debug boots): `$PROPEL_INSTANCES_DIR`,
-    /// else the store's `instances/` under the runtime dir.
-    pub instances_dir: PathBuf,
     /// The runtime dir (tmpfs: staging, hot tier, slot locks): `$PROPEL_RUN_DIR`, else
     /// `/run/propel`.
     pub run_dir: PathBuf,
@@ -107,8 +104,6 @@ impl Ctx {
             sudo_user: std::env::var("SUDO_USER").ok(),
             payload: GuestPayload::embedded,
             provider: None,
-            instances_dir: env_dir("PROPEL_INSTANCES_DIR")
-                .unwrap_or_else(|| propel_core::store::Store::new(Path::new(""), &run_dir).instances()),
             run_dir,
         })
     }
@@ -130,7 +125,6 @@ impl Ctx {
             sudo_user: None,
             payload: GuestPayload::embedded,
             provider: None,
-            instances_dir: dir.join("instances"),
             run_dir: dir.join("run"),
         }
     }
@@ -140,16 +134,22 @@ impl Ctx {
         propel_core::store::Store::new(&self.propel_home, &self.run_dir)
     }
 
+    /// Where VM instance directories live (spawned instances, builds and debug boots): the one
+    /// directory the hugepage accounting reads.
+    pub fn instances_dir(&self) -> PathBuf {
+        propel_core::store::instances_dir(&self.run_dir)
+    }
+
     pub fn probe(&self, depth: ProbeDepth) -> HostSnapshot {
         if let Some(f) = &self.fake_probe {
             return f.clone();
         }
-        real_probe(depth)
+        real_probe(depth, &self.run_dir)
     }
 }
 
 #[cfg(target_os = "linux")]
-fn real_probe(depth: ProbeDepth) -> HostSnapshot {
+fn real_probe(depth: ProbeDepth, run_dir: &Path) -> HostSnapshot {
     use propel_core::probe::{CollectOptions, collect};
     let trial = match depth {
         ProbeDepth::Quick => 0,
@@ -157,12 +157,13 @@ fn real_probe(depth: ProbeDepth) -> HostSnapshot {
     };
     HostSnapshot::Linux(Box::new(collect(CollectOptions {
         hugepage_trial_pages: trial,
+        run_dir: Some(run_dir.to_path_buf()),
         dmesg: depth == ProbeDepth::Full,
     })))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn real_probe(_depth: ProbeDepth) -> HostSnapshot {
+fn real_probe(_depth: ProbeDepth, _run_dir: &Path) -> HostSnapshot {
     HostSnapshot::Macos(propel_core::macos::collect())
 }
 

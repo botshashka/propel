@@ -268,7 +268,7 @@ pub struct SystemHot {
 #[cfg(target_os = "linux")]
 impl SystemHot {
     fn host_lock(&self) -> Result<std::fs::File> {
-        linux::lock_blocking(&self.store.run.join("hot.lock"))
+        linux::lock_blocking(&self.store.hot_lock())
     }
 
     fn pool(&self) -> crate::hugepool::Pool {
@@ -301,13 +301,10 @@ impl HotEnv for SystemHot {
         )?;
         HotFile::create(kind, path, bytes)
     }
-    fn release(&self, kind: &HotKind) {
-        if *kind == HotKind::Hugetlbfs
-            && let Ok(_l) = self.host_lock()
-        {
-            let (promised, _) = crate::instance::linux::outstanding_here(&self.store.instances(), None);
-            self.pool().release(promised);
-        }
+    /// Whatever kind was released, pages the pool grew that no hot file or live instance needs
+    /// go back: a tmpfs build's cold boots shrink what a killed hugetlb-2m instance left too.
+    fn release(&self, _: &HotKind) {
+        crate::instance::linux::release_pool(&self.store.run, 0);
     }
 }
 

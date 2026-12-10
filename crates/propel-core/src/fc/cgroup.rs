@@ -27,9 +27,16 @@ impl InstanceCgroup {
                 format!("{} is not a cgroup2 mount", root.display()),
             ));
         }
-        let path = root.join(BASE).join(id);
-        std::fs::create_dir_all(&path)?;
-        Ok(InstanceCgroup { path })
+        let cg = InstanceCgroup::of(root, id);
+        std::fs::create_dir_all(&cg.path)?;
+        Ok(cg)
+    }
+
+    /// Instance `id`'s cgroup under `root`, whether or not it exists.
+    pub fn of(root: &Path, id: &str) -> InstanceCgroup {
+        InstanceCgroup {
+            path: root.join(BASE).join(id),
+        }
     }
 
     pub fn procs(&self) -> Vec<i32> {

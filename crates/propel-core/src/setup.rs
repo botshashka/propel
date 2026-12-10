@@ -1,6 +1,7 @@
-//! `propel setup` host integration on Linux (spec §5.1): the `propel` group, the KVM udev rule and
-//! quiet ignored-MSR reports (`--ci`), and the systemd service + socket units. Every step compares before it writes and
-//! runs its reload command only on a change, so a second `setup` touches nothing.
+//! `propel setup` host integration on Linux (spec §5.1): the `propel` group, KVM's ignored-MSR
+//! reports off (now and on every later module load), the KVM udev rule (`--ci`), and the systemd
+//! service + socket units. Every step compares before it writes and runs its reload command only
+//! on a change, so a second `setup` touches nothing.
 //!
 //! Paths are rooted at [`SystemPaths::sysroot`] (`/` for real) and commands go through
 //! [`Runner`], so the whole flow is tested against a temp dir and a recording runner.
@@ -21,10 +22,14 @@ pub const SOCKET_PATH: &str = "etc/systemd/system/propel.socket";
 pub const UDEV_RULE: &str = "# Installed by `propel setup --ci`: let every user open /dev/kvm on this CI runner.\n\
 KERNEL==\"kvm\", GROUP=\"kvm\", MODE=\"0666\", OPTIONS+=\"static_node=kvm\"\n";
 
-/// KVM's "Unhandled WRMSR" reports. On a nested runner every restore logs two at KERN_ERR, which
+/// KVM's "Unhandled WRMSR" reports. On a nested host every restore logs two at KERN_ERR, which
 /// reach the framebuffer console; once it fills, each line scrolls the whole screen on the host
 /// CPU and adds 30–45 ms to every restore.
 pub const KVM_REPORT_IGNORED_MSRS: &str = "sys/module/kvm/parameters/report_ignored_msrs";
+/// Keeps the reports off across reboots and kvm module reloads.
+pub const KVM_MODPROBE_PATH: &str = "etc/modprobe.d/propel-kvm.conf";
+pub const KVM_MODPROBE_CONF: &str = "# Installed by `propel setup`: KVM's ignored-MSR reports slow restores once they fill the console.\n\
+options kvm report_ignored_msrs=0\n";
 
 /// The socket unit: the API socket, reachable by the `propel` group.
 pub fn socket_unit() -> String {
@@ -199,10 +204,26 @@ pub struct SystemReport {
     pub member_added: Option<String>,
     /// `None` without `--ci`.
     pub udev_rule: Option<Change>,
-    /// Ignored-MSR reports turned off: `None` without `--ci` or without the KVM module.
+    /// Ignored-MSR reports turned off: `None` when this kernel's KVM has no such parameter (the
+    /// module isn't loaded, or KVM isn't x86).
     #[serde(default)]
-    pub kvm_msr_reports: Option<Change>,
+    pub kvm_msr_reports: Option<MsrReports>,
     pub units: Change,
+}
+
+/// KVM's ignored-MSR reports, turned off for the running module and for every later load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MsrReports {
+    /// The live module parameter.
+    pub runtime: Change,
+    /// [`KVM_MODPROBE_PATH`].
+    pub persisted: Change,
+}
+
+impl MsrReports {
+    pub fn changed(self) -> bool {
+        self.runtime.changed() || self.persisted.changed()
+    }
 }
 
 impl SystemReport {
@@ -210,7 +231,7 @@ impl SystemReport {
         self.group.changed()
             || self.member_added.is_some()
             || self.udev_rule.is_some_and(Change::changed)
-            || self.kvm_msr_reports.is_some_and(Change::changed)
+            || self.kvm_msr_reports.is_some_and(MsrReports::changed)
             || self.units.changed()
     }
 }
@@ -306,11 +327,7 @@ pub fn integrate(paths: &SystemPaths, run: &dyn Runner, o: &IntegrateOptions) ->
         None
     };
 
-    let kvm_msr_reports = if o.ci {
-        quiet_msr_reports(&paths.path(KVM_REPORT_IGNORED_MSRS))?
-    } else {
-        None
-    };
+    let kvm_msr_reports = quiet_msr_reports(paths)?;
 
     let (s, staged) = Staged::default().ensure(&paths.path(SERVICE_PATH), &service_unit(&o.exe), 0o644)?;
     let (k, staged) = staged.ensure(&paths.path(SOCKET_PATH), &socket_unit(), 0o644)?;
@@ -330,13 +347,25 @@ pub fn integrate(paths: &SystemPaths, run: &dyn Runner, o: &IntegrateOptions) ->
     })
 }
 
-/// Turns KVM's ignored-MSR reports off (runtime only: CI runners are ephemeral). A sysfs
-/// parameter is written in place, never renamed over.
-fn quiet_msr_reports(param: &Path) -> crate::Result<Option<Change>> {
+/// Turns KVM's ignored-MSR reports off on any host whose KVM has the parameter: it only silences
+/// log lines. The live parameter covers this boot; the modprobe.d option every later load of the
+/// module (a reboot, `modprobe -r kvm`). A kernel without the parameter (arm64 KVM has none)
+/// gets neither.
+fn quiet_msr_reports(paths: &SystemPaths) -> crate::Result<Option<MsrReports>> {
+    let Some(runtime) = quiet_msr_parameter(&paths.path(KVM_REPORT_IGNORED_MSRS))? else {
+        return Ok(None);
+    };
+    let persisted = ensure_file(&paths.path(KVM_MODPROBE_PATH), KVM_MODPROBE_CONF, 0o644)?;
+    Ok(Some(MsrReports { runtime, persisted }))
+}
+
+/// The live parameter; `None` when it doesn't exist. A sysfs parameter is written in place, never
+/// renamed over.
+fn quiet_msr_parameter(param: &Path) -> crate::Result<Option<Change>> {
     let Ok(cur) = std::fs::read_to_string(param) else {
         return Ok(None);
     };
-    if matches!(cur.trim(), "N" | "0") {
+    if crate::probe::kernel_bool(&cur) == Some(false) {
         return Ok(Some(Change::Unchanged));
     }
     std::fs::write(param, "N\n").map_err(|e| PropelError::io("write", param, e))?;
@@ -406,6 +435,10 @@ mod tests {
             std::fs::read_to_string(paths.path(UDEV_RULE_PATH)).unwrap(),
             UDEV_RULE
         );
+        assert!(
+            !paths.path(KVM_MODPROBE_PATH).exists(),
+            "no KVM MSR parameter, no option"
+        );
         let svc = std::fs::read_to_string(paths.path(SERVICE_PATH)).unwrap();
         assert!(svc.contains("ExecStart=/usr/local/bin/propel serve\n"));
         assert!(
@@ -432,30 +465,123 @@ mod tests {
         assert!(r2.lines().is_empty(), "{:?}", r2.lines());
     }
 
-    #[test]
-    fn ci_turns_ignored_msr_reports_off_once() {
+    /// A sysroot whose `propel` group exists and whose KVM reports ignored MSRs (`raw`).
+    fn msr_host(raw: Option<&str>) -> (tempfile::TempDir, SystemPaths) {
         let d = tempfile::tempdir().unwrap();
         let paths = SystemPaths {
             sysroot: d.path().to_path_buf(),
         };
         std::fs::create_dir_all(paths.path("etc")).unwrap();
         std::fs::write(paths.path("etc/group"), "propel:x:990:\n").unwrap();
-        let param = paths.path(KVM_REPORT_IGNORED_MSRS);
-        std::fs::create_dir_all(param.parent().unwrap()).unwrap();
-        std::fs::write(&param, "Y\n").unwrap();
+        if let Some(raw) = raw {
+            let param = paths.path(KVM_REPORT_IGNORED_MSRS);
+            std::fs::create_dir_all(param.parent().unwrap()).unwrap();
+            std::fs::write(&param, raw).unwrap();
+        }
+        (d, paths)
+    }
 
+    #[test]
+    fn every_setup_turns_ignored_msr_reports_off_and_persists_it() {
+        for ci in [false, true] {
+            let (_d, paths) = msr_host(Some("Y\n"));
+            let param = paths.path(KVM_REPORT_IGNORED_MSRS);
+            let conf = paths.path(KVM_MODPROBE_PATH);
+
+            let r = Rec::default();
+            let rep = integrate(&paths, &r, &opts(ci, None)).unwrap();
+            assert_eq!(
+                rep.kvm_msr_reports,
+                Some(MsrReports {
+                    runtime: Change::Updated,
+                    persisted: Change::Created,
+                }),
+                "ci={ci}"
+            );
+            assert!(rep.changed());
+            assert_eq!(std::fs::read_to_string(&param).unwrap(), "N\n");
+            assert_eq!(std::fs::read_to_string(&conf).unwrap(), KVM_MODPROBE_CONF);
+            assert!(KVM_MODPROBE_CONF.ends_with("\noptions kvm report_ignored_msrs=0\n"));
+            use std::os::unix::fs::PermissionsExt;
+            let m = std::fs::metadata(&conf).unwrap().permissions().mode();
+            assert_eq!(m & 0o777, 0o644);
+            assert!(
+                !r.lines().iter().any(|l| l.contains("modprobe")),
+                "takes effect at the next load: {:?}",
+                r.lines()
+            );
+
+            let r = Rec::default();
+            let rep = integrate(&paths, &r, &opts(ci, None)).unwrap();
+            assert_eq!(
+                rep.kvm_msr_reports,
+                Some(MsrReports {
+                    runtime: Change::Unchanged,
+                    persisted: Change::Unchanged,
+                })
+            );
+            assert!(!rep.changed(), "{rep:?}");
+            assert!(r.lines().is_empty(), "{:?}", r.lines());
+        }
+    }
+
+    /// Each half is checked on its own: a reboot turns the reports back on with the option still
+    /// in place, and a hand-edited option is put back while the module stays quiet.
+    #[test]
+    fn msr_reports_repair_whichever_half_drifted() {
+        let (_d, paths) = msr_host(Some("0"));
+        let conf = paths.path(KVM_MODPROBE_PATH);
         let rep = integrate(&paths, &Rec::default(), &opts(false, None)).unwrap();
-        assert_eq!(rep.kvm_msr_reports, None, "only --ci touches the host kernel");
-        assert_eq!(std::fs::read_to_string(&param).unwrap(), "Y\n");
+        assert_eq!(
+            rep.kvm_msr_reports,
+            Some(MsrReports {
+                runtime: Change::Unchanged,
+                persisted: Change::Created,
+            }),
+            "`0` already reads as off"
+        );
 
+        std::fs::write(&conf, "options kvm report_ignored_msrs=1\n").unwrap();
+        let rep = integrate(&paths, &Rec::default(), &opts(false, None)).unwrap();
+        assert_eq!(
+            rep.kvm_msr_reports,
+            Some(MsrReports {
+                runtime: Change::Unchanged,
+                persisted: Change::Updated,
+            })
+        );
+        assert!(rep.changed());
+        assert_eq!(std::fs::read_to_string(&conf).unwrap(), KVM_MODPROBE_CONF);
+
+        std::fs::write(paths.path(KVM_REPORT_IGNORED_MSRS), "Y\n").unwrap();
+        let rep = integrate(&paths, &Rec::default(), &opts(false, None)).unwrap();
+        assert_eq!(
+            rep.kvm_msr_reports,
+            Some(MsrReports {
+                runtime: Change::Updated,
+                persisted: Change::Unchanged,
+            })
+        );
+        assert!(rep.changed());
+    }
+
+    /// No parameter (kvm not loaded, or arm64 KVM): nothing is written, not even the option.
+    #[test]
+    fn without_the_msr_parameter_nothing_is_written() {
+        let (_d, paths) = msr_host(None);
         let rep = integrate(&paths, &Rec::default(), &opts(true, None)).unwrap();
-        assert_eq!(rep.kvm_msr_reports, Some(Change::Updated));
-        assert_eq!(std::fs::read_to_string(&param).unwrap(), "N\n");
-        let rep = integrate(&paths, &Rec::default(), &opts(true, None)).unwrap();
-        assert_eq!(rep.kvm_msr_reports, Some(Change::Unchanged));
-        assert!(!rep.changed(), "{rep:?}");
-        std::fs::write(&param, "0").unwrap();
-        assert_eq!(quiet_msr_reports(&param).unwrap(), Some(Change::Unchanged));
+        assert_eq!(rep.kvm_msr_reports, None);
+        assert!(!paths.path(KVM_MODPROBE_PATH).exists());
+        assert!(!paths.path(KVM_REPORT_IGNORED_MSRS).exists());
+    }
+
+    #[test]
+    fn an_unwritable_msr_option_is_an_io_error() {
+        let (_d, paths) = msr_host(Some("Y\n"));
+        // `etc/modprobe.d` is a file, so the option's directory can't be created.
+        std::fs::write(paths.path("etc/modprobe.d"), "").unwrap();
+        let e = integrate(&paths, &Rec::default(), &opts(false, None)).unwrap_err();
+        assert!(e.to_string().contains("modprobe.d"), "{e}");
     }
 
     #[test]
@@ -465,7 +591,7 @@ mod tests {
         let param = d.path().join("report_ignored_msrs");
         std::fs::write(&param, "Y\n").unwrap();
         std::fs::set_permissions(&param, std::fs::Permissions::from_mode(0o444)).unwrap();
-        match quiet_msr_reports(&param) {
+        match quiet_msr_parameter(&param) {
             Err(e) => assert!(e.to_string().contains("report_ignored_msrs"), "{e}"),
             // Root ignores the mode bits; the write then succeeds.
             Ok(c) => assert_eq!(c, Some(Change::Updated)),
