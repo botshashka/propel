@@ -263,6 +263,19 @@ fn arm_classification_table() {
         (Some("microsoft"), Some("Microsoft Corporation"), None, ArmNested),
         (Some("kvm"), Some("Amazon EC2"), Some("c7g.large"), ArmNested),
         (None, Some("Apple Inc."), None, AppleVzNested),
+        // Lima vz: the DMI product alone is enough, even if systemd says something else.
+        (
+            Some("vm-other"),
+            None,
+            Some("Apple Virtualization Generic Platform"),
+            AppleVzNested,
+        ),
+        (
+            None,
+            Some(""),
+            Some("Apple Virtualization Generic Platform"),
+            AppleVzNested,
+        ),
         (None, Some("Amazon EC2"), Some("c7g.metal"), BareMetal),
         (None, None, None, ArmNested),
     ];

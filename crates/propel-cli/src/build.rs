@@ -190,8 +190,16 @@ pub(crate) fn on_event(
     }
 }
 
-pub fn build(c: &Client, a: &BuildArgs, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
-    let loaded = load(a)?;
+/// `propel build` of a recipe already [`load`]ed (checked before the daemon is reached: on macOS
+/// reaching it may start a VM).
+pub fn build(
+    c: &Client,
+    a: &BuildArgs,
+    loaded: Loaded,
+    o: Out,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<()> {
     let local = propel_core::resolve::uploads::local_inputs(
         &loaded.recipe,
         &loaded.dir,

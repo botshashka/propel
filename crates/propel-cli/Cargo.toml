@@ -22,6 +22,10 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[build-dependencies]
+hex.workspace = true
+sha2.workspace = true
+
 [dev-dependencies]
 propel-core = { workspace = true, features = ["testkit"] }
 propel-guest-init = { workspace = true, features = ["testkit"] }

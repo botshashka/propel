@@ -40,6 +40,10 @@ pub struct VersionInfo {
     /// sha256 of the embedded guest init, `null` for a dev build that embeds the zero-byte stub.
     pub guest_init_sha256: Option<String>,
     pub api: u32,
+    /// sha256 of the embedded `aarch64-unknown-linux-musl` `propel` a macOS client installs into
+    /// its Lima VM; absent when none is embedded (every Linux build, a dev build on macOS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_aarch64_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

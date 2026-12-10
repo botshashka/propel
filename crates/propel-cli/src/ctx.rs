@@ -46,6 +46,8 @@ pub struct Ctx {
     pub api_token: Option<String>,
     /// Start a session daemon when none answers on the default socket (root on Linux).
     pub autostart: bool,
+    /// The macOS Lima bridge (spec §5.5): `Some` on macOS, where the daemon runs in `propel-vm`.
+    pub bridge: Option<Arc<crate::lima::Bridge>>,
 }
 
 impl std::fmt::Debug for Ctx {
@@ -55,6 +57,7 @@ impl std::fmt::Debug for Ctx {
             .field("propel_home", &self.propel_home)
             .field("system", &self.system)
             .field("is_root", &self.is_root)
+            .field("bridge", &self.bridge)
             .finish_non_exhaustive()
     }
 }
@@ -92,12 +95,19 @@ impl Ctx {
         };
         let env_dir = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let run_dir = env_dir("PROPEL_RUN_DIR").unwrap_or_else(|| PathBuf::from(propel_core::store::RUN_DIR));
+        let propel_home = default_home(
+            std::env::var_os("PROPEL_HOME").map(PathBuf::from),
+            std::env::var_os("HOME").map(PathBuf::from),
+        );
         Ok(Ctx {
             fake_probe,
-            propel_home: default_home(
-                std::env::var_os("PROPEL_HOME").map(PathBuf::from),
-                std::env::var_os("HOME").map(PathBuf::from),
-            ),
+            bridge: cfg!(target_os = "macos").then(|| {
+                Arc::new(crate::lima::Bridge::real(
+                    &propel_home,
+                    env!("PROPEL_BUILD_ID_RESOLVED"),
+                ))
+            }),
+            propel_home,
             system: SystemPaths::default(),
             runner: Box::new(RealRunner),
             transport: Arc::new(UreqTransport::default()),
@@ -134,6 +144,7 @@ impl Ctx {
             run_dir: dir.join("run"),
             api_token: None,
             autostart: false,
+            bridge: None,
         }
     }
 

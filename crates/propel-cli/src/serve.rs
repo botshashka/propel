@@ -30,7 +30,7 @@ pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<(Box<HostFacts>, BackingDecisi
     let HostSnapshot::Linux(f) = ctx.probe(depth) else {
         return Err(PropelError::EnvUnsupported {
             message: "`propel serve` runs Firecracker microVMs, which needs Linux with KVM".into(),
-            remedy: Some("on macOS the Lima bridge runs the daemon (`propel vm start`, M5)".into()),
+            remedy: Some("on macOS the Lima bridge runs the daemon (`propel vm start`)".into()),
         });
     };
     let c = probe::classify(&f);
@@ -51,9 +51,11 @@ pub fn summary(f: &HostFacts) -> HostSummary {
 
 /// The instance cap when `--max-instances` isn't given (spec §3.3: `min(slots, 8)`; ≤ 6 ×
 /// 2-vCPU Paper VMs were clean on both clouds).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const DEFAULT_MAX_INSTANCES: u32 = 8;
 
 /// The daemon's instance cap: `--max-instances`, else `min(--slots, 8)`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn max_instances(a: &ServeArgs) -> u32 {
     a.max_instances
         .unwrap_or_else(|| a.slots.min(DEFAULT_MAX_INSTANCES))

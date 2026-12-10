@@ -8,14 +8,17 @@ pub mod ctx;
 pub(crate) mod debug;
 pub(crate) mod host;
 pub(crate) mod instances;
+pub mod lima;
 pub(crate) mod ping;
 pub(crate) mod serve;
 pub(crate) mod snapshots;
 #[cfg(test)]
 pub(crate) mod testkit;
+pub(crate) mod vm;
 
 use clap::Parser;
 use cli::{Cli, Cmd, InitArgs};
+use client::Client;
 pub use ctx::Ctx;
 use propel_core::recipe::{self, Plugin, Recipe};
 use propel_core::{PropelError, Result};
@@ -143,40 +146,49 @@ pub(crate) fn emit_json<T: Serialize>(out: &mut dyn Write, v: &T) -> Result<()> 
 }
 
 fn dispatch(cli: Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
-    let client = || client::Client::new(ctx, cli.global.host.as_ref());
+    use lima::Policy::{Lenient, Strict};
+    let host = cli.global.host.as_ref();
+    let client = |p, err: &mut dyn Write| client::connect(ctx, host, p, o.quiet, err);
     match &cli.cmd {
         Cmd::Version => version(o, out),
         Cmd::Init(a) => init(a, o, out),
         Cmd::Doctor => host::doctor(ctx, o, out),
         Cmd::Setup(a) => host::setup(ctx, a, o, out, err),
-        Cmd::Build(a) => build::build(&client(), a, o, out, err),
-        Cmd::Snapshots(c) => snapshots::run(&client(), c, o, out),
+        Cmd::Build(a) => {
+            let loaded = build::load(a)?;
+            build::build(&client(Strict, err)?, a, loaded, o, out, err)
+        }
+        Cmd::Snapshots(c) => snapshots::run(&client(Strict, err)?, c, o, out),
         Cmd::Serve(a) => serve::serve(ctx, a),
-        Cmd::Spawn(a) => instances::spawn(&client(), a, o, out),
-        Cmd::Reset(a) => instances::reset(&client(), a, o, out),
-        Cmd::Ls(a) => instances::ls(&client(), a, o, out),
-        Cmd::Kill(a) => instances::kill(&client(), a, o, out),
-        Cmd::Exec(a) => instances::exec(&client(), a, o, out, err),
-        Cmd::Logs(a) => instances::logs(&client(), a, o, out),
-        Cmd::Ping(a) => ping::ping(&client(), a, o, out),
+        Cmd::Spawn(a) => {
+            let req = instances::spawn_plan(a)?;
+            instances::spawn(&client(Strict, err)?, &req, o, out)
+        }
+        Cmd::Reset(a) => instances::reset(&client(Strict, err)?, a, o, out),
+        // What drains a daemon of another build still works on it.
+        Cmd::Ls(a) => instances::ls(&client(Lenient, err)?, a, o, out),
+        Cmd::Kill(a) => instances::kill(&client(Lenient, err)?, a, o, out),
+        Cmd::Exec(a) => instances::exec(&client(Strict, err)?, a, o, out, err),
+        Cmd::Logs(a) => instances::logs(&client(Strict, err)?, a, o, out),
+        // An address needs no daemon (and no VM).
+        Cmd::Ping(a) if ping::address(&a.target).is_some() => ping::ping(&Client::new(ctx, host), a, o, out),
+        Cmd::Ping(a) => ping::ping(&client(Strict, err)?, a, o, out),
         Cmd::Debug(c) => debug::run(ctx, c, o, out, err),
-        Cmd::Vm(_) if !cfg!(target_os = "macos") => Err(PropelError::EnvUnsupported {
-            message: "`propel vm` manages the macOS Lima bridge".into(),
-            remedy: Some("on Linux the daemon runs natively: `sudo propel setup`".into()),
-        }),
-        other => not_implemented(other),
+        Cmd::Vm(c) => match &ctx.bridge {
+            Some(b) => vm::run(b, c, o, out, err),
+            None => Err(PropelError::EnvUnsupported {
+                message: "`propel vm` manages the macOS Lima bridge".into(),
+                remedy: Some("on Linux the daemon runs natively: `sudo propel setup`".into()),
+            }),
+        },
     }
 }
 
-fn not_implemented(cmd: &Cmd) -> Result<()> {
-    Err(PropelError::NotImplemented {
-        feature: format!("propel {}", cmd.name()),
-        available_in: cmd.planned_in().map(str::to_owned),
-    })
-}
-
 fn version(o: Out, out: &mut dyn Write) -> Result<()> {
-    let v = propel_core::version_info(env!("PROPEL_BUILD_ID_RESOLVED"));
+    let v = propel_proto::api::VersionInfo {
+        linux_aarch64_sha256: lima::Payload::embedded().sha256.map(str::to_owned),
+        ..propel_core::version_info(env!("PROPEL_BUILD_ID_RESOLVED"))
+    };
     if o.json {
         return emit_json(out, &v);
     }
@@ -189,7 +201,15 @@ fn version(o: Out, out: &mut dyn Write) -> Result<()> {
         "propel {}\n  build       {}\n  api         v{}\n  agent       {}\n  guest-init  {init}",
         v.version, v.build_id, v.api, v.agent_sha256
     )
-    .map_err(PropelError::internal)
+    .map_err(PropelError::internal)?;
+    match (&v.linux_aarch64_sha256, cfg!(target_os = "macos")) {
+        (Some(s), _) => line(out, format!("  lima-vm     {s} (linux-aarch64 daemon)")),
+        (None, true) => line(
+            out,
+            "  lima-vm     stub (dev build; `cargo xtask dist --target aarch64-apple-darwin` embeds the daemon)",
+        ),
+        (None, false) => Ok(()),
+    }
 }
 
 #[derive(Debug, Serialize)]

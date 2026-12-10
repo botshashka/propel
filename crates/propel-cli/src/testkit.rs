@@ -62,11 +62,19 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn start() -> Daemon {
+        Daemon::serve(FakeBackend::new(), None)
+    }
+
+    /// A daemon over `fake`, listening on `unix` (a Lima VM's forwarded socket).
+    pub fn start_on(unix: &Path, fake: Arc<FakeBackend>) -> Daemon {
+        Daemon::serve(fake, Some(unix))
+    }
+
+    fn serve(fake: Arc<FakeBackend>, unix: Option<&Path>) -> Daemon {
         let dir = tempfile::tempdir().unwrap();
-        let fake = FakeBackend::new();
         let ctx = Ctx::for_tests(dir.path());
         let cfg = ListenConfig {
-            unix: ctx.run_dir.join("propel.sock"),
+            unix: unix.map_or_else(|| ctx.run_dir.join("propel.sock"), Path::to_path_buf),
             http: Some("127.0.0.1:0".parse().unwrap()),
             token_path: ctx.propel_home.join(TOKEN_FILE),
             group: None,
@@ -143,4 +151,182 @@ impl Drop for Daemon {
             let _ = t.join();
         }
     }
+}
+
+/// The contents of a fake `limactl`'s world.
+#[derive(Debug, Default)]
+pub struct LimaState {
+    pub exists: bool,
+    pub running: bool,
+    /// `limactl ARGS` per call, in order.
+    pub calls: Vec<String>,
+    /// A call containing the key fails with the error.
+    pub fail: Vec<(&'static str, propel_core::PropelError)>,
+    /// What `list` reports instead of `Running`/`Stopped`.
+    pub status: Option<&'static str>,
+    /// The build id the daemon reports once the install script ran.
+    pub installs_build: Option<String>,
+    /// How many more `start`s leave the daemon down (a VM whose daemon doesn't answer).
+    pub dead_starts: u32,
+    /// What `attach` (`vm shell`) exits with.
+    pub attach_status: i32,
+    /// The guest's API token.
+    pub token: String,
+}
+
+/// A scripted `limactl` whose VM "runs" a fake daemon on the bridge's socket: `start` serves it,
+/// `stop`/`delete` end it, the install script sets its build id. `list` answers with the real
+/// captured `limactl list --json` line (status adjusted).
+pub struct FakeLima {
+    pub state: std::sync::Mutex<LimaState>,
+    pub fake: Arc<FakeBackend>,
+    pub socket: std::path::PathBuf,
+    daemon: std::sync::Mutex<Option<Daemon>>,
+}
+
+pub const LIMA_LIST: &str = include_str!("../tests/golden/limactl-list-2.3.1.ndjson");
+
+impl FakeLima {
+    pub fn new(socket: &Path) -> Arc<FakeLima> {
+        Arc::new(FakeLima {
+            state: std::sync::Mutex::new(LimaState {
+                token: "guest-token".into(),
+                ..LimaState::default()
+            }),
+            fake: FakeBackend::new(),
+            socket: socket.to_path_buf(),
+            daemon: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// A VM that exists and runs this daemon (`build`).
+    pub fn running(socket: &Path, build: &str) -> Arc<FakeLima> {
+        let l = FakeLima::new(socket);
+        l.fake.state().build_id = Some(build.into());
+        {
+            let mut s = l.st();
+            s.exists = true;
+            s.running = true;
+        }
+        l.serve();
+        l
+    }
+
+    pub fn st(&self) -> std::sync::MutexGuard<'_, LimaState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn calls(&self) -> Vec<String> {
+        self.st().calls.clone()
+    }
+
+    /// Calls that open an SSH session (`copy`, `shell`).
+    pub fn ssh_calls(&self) -> usize {
+        self.calls()
+            .iter()
+            .filter(|c| c.starts_with("copy ") || c.starts_with("shell "))
+            .count()
+    }
+
+    pub fn serve(&self) {
+        std::fs::create_dir_all(self.socket.parent().unwrap()).unwrap();
+        let mut d = self.daemon.lock().unwrap();
+        if d.is_none() {
+            *d = Some(Daemon::start_on(&self.socket, self.fake.clone()));
+        }
+    }
+
+    pub fn halt(&self) {
+        self.daemon.lock().unwrap().take();
+    }
+}
+
+impl std::fmt::Debug for FakeLima {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeLima")
+            .field("socket", &self.socket)
+            .finish_non_exhaustive()
+    }
+}
+
+impl crate::lima::Limactl for FakeLima {
+    fn run(&self, args: &[&str]) -> propel_core::Result<String> {
+        let line = args.join(" ");
+        let (start, stop) = {
+            let mut s = self.st();
+            s.calls.push(line.clone());
+            if let Some((_, e)) = s.fail.iter().find(|(k, _)| line.contains(k)) {
+                return Err(e.clone());
+            }
+            match args[0] {
+                "list" => {
+                    if !s.exists {
+                        return Ok(String::new());
+                    }
+                    let status = s.status.unwrap_or(if s.running { "Running" } else { "Stopped" });
+                    return Ok(
+                        LIMA_LIST.replace("\"status\":\"Stopped\"", &format!("\"status\":\"{status}\""))
+                    );
+                }
+                "create" => s.exists = true,
+                "start" => s.running = true,
+                "stop" => s.running = false,
+                "delete" => {
+                    s.exists = false;
+                    s.running = false;
+                }
+                "shell" if line.contains("sudo cat") => return Ok(format!("{}\n", s.token)),
+                "shell" if line.contains(crate::lima::INSTALL_SCRIPT) => {
+                    if let Some(b) = s.installs_build.clone() {
+                        self.fake.state().build_id = Some(b);
+                    }
+                }
+                _ => {}
+            }
+            let start = args[0] == "start" && s.dead_starts == 0;
+            if args[0] == "start" {
+                s.dead_starts = s.dead_starts.saturating_sub(1);
+            }
+            (start, matches!(args[0], "stop" | "delete"))
+        };
+        if start {
+            self.serve();
+        }
+        if stop {
+            self.halt();
+        }
+        Ok(String::new())
+    }
+
+    fn attach(&self, args: &[&str]) -> propel_core::Result<i32> {
+        let mut s = self.st();
+        s.calls.push(args.join(" "));
+        Ok(s.attach_status)
+    }
+}
+
+/// A bridge to `lima`'s VM under `home`, for build `build`, polling fast.
+pub fn bridge(home: &Path, lima: Arc<FakeLima>, build: &str) -> crate::lima::Bridge {
+    let mut b = crate::lima::Bridge::new(home, lima.clone(), PAYLOAD, build);
+    b.socket = lima.socket.clone();
+    b.timing = crate::lima::Timing {
+        poll: Duration::from_millis(5),
+        probe: Duration::from_secs(5),
+        ready: Duration::from_secs(5),
+    };
+    b
+}
+
+/// A non-stub payload.
+pub const PAYLOAD: crate::lima::Payload = crate::lima::Payload {
+    bytes: b"\x7fELF fake linux-aarch64 propel",
+    sha256: Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+};
+
+/// The bridge socket under a temp `home`: `home/lima/propel-vm/sock/propel.sock`.
+pub fn lima_socket(home: &Path) -> std::path::PathBuf {
+    home.join("lima")
+        .join(crate::lima::VM)
+        .join("sock")
+        .join("propel.sock")
 }

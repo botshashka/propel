@@ -75,6 +75,7 @@ pub fn version_info(build_id: &str) -> propel_proto::api::VersionInfo {
         agent_sha256: embedded::AGENT_SHA256.to_owned(),
         guest_init_sha256: embedded::GUEST_INIT_SHA256.map(str::to_owned),
         api: propel_proto::API_VERSION,
+        linux_aarch64_sha256: None,
     }
 }
 

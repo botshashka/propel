@@ -116,7 +116,7 @@ pub enum Cmd {
     Snapshots(SnapshotsCmd),
     /// Run the daemon.
     Serve(ServeArgs),
-    /// Manage the macOS Lima bridge VM.
+    /// Manage propel-vm, the Lima VM the daemon runs in on macOS.
     #[command(subcommand)]
     Vm(VmCmd),
     /// Print version, build id and embedded artefact digests.
@@ -127,6 +127,7 @@ pub enum Cmd {
 }
 
 impl Cmd {
+    #[cfg(test)]
     pub fn name(&self) -> &'static str {
         match self {
             Cmd::Setup(_) => "setup",
@@ -145,28 +146,6 @@ impl Cmd {
             Cmd::Vm(_) => "vm",
             Cmd::Version => "version",
             Cmd::Debug(_) => "debug",
-        }
-    }
-
-    /// The milestone (spec §8) that implements a command this build doesn't; `None` once it does.
-    pub fn planned_in(&self) -> Option<&'static str> {
-        match self {
-            Cmd::Init(_)
-            | Cmd::Version
-            | Cmd::Setup(_)
-            | Cmd::Doctor
-            | Cmd::Ping(_)
-            | Cmd::Debug(_)
-            | Cmd::Build(_)
-            | Cmd::Snapshots(_)
-            | Cmd::Spawn(_)
-            | Cmd::Reset(_)
-            | Cmd::Kill(_)
-            | Cmd::Ls(_)
-            | Cmd::Exec(_)
-            | Cmd::Logs(_)
-            | Cmd::Serve(_) => None,
-            Cmd::Vm(_) => Some("M5"),
         }
     }
 }
@@ -612,15 +591,42 @@ impl ServeArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum VmCmd {
+    /// Start propel-vm and wait for its daemon (every command does this on demand).
     Start,
-    Stop,
-    Status,
-    Shell,
-    Destroy,
-    Config {
+    /// Stop propel-vm (its instances end with it).
+    Stop {
+        /// Stop it even while instances or builds run.
         #[arg(long)]
+        force: bool,
+    },
+    /// Show propel-vm and its daemon.
+    Status,
+    /// Open a shell in propel-vm (or run `-- COMMAND…` there).
+    Shell {
+        #[arg(last = true, value_name = "COMMAND")]
+        command: Vec<String>,
+    },
+    /// Delete propel-vm with everything in it (snapshots, images, the runtime).
+    Destroy {
+        /// Required: there is no undo.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show or change propel-vm's CPUs, memory and disk (it must be stopped to change them).
+    Config {
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
         cpus: Option<u32>,
-        #[arg(long, value_name = "GiB")]
+        /// Memory in GiB.
+        #[arg(long, value_name = "GiB", value_parser = clap::value_parser!(u32).range(i64::from(propel_core::macos::MIN_MEMORY_GIB)..=1024))]
         memory: Option<u32>,
+        /// Disk in GiB (it can only grow).
+        #[arg(long, value_name = "GiB", value_parser = clap::value_parser!(u32).range(i64::from(propel_core::macos::MIN_DISK_GIB)..=8192))]
+        disk: Option<u32>,
+    },
+    /// Install this build's daemon in propel-vm (done automatically when it is idle).
+    Upgrade {
+        /// Upgrade even while instances or builds run (they end).
+        #[arg(long)]
+        force: bool,
     },
 }

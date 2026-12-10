@@ -779,6 +779,7 @@ version = "0.1.0"
 dependencies = [
  "assert_cmd",
  "clap",
+ "hex",
  "jiff",
  "libc",
  "predicates",
@@ -788,6 +789,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]

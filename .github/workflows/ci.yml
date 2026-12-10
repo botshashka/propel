@@ -18,6 +18,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
 
+# The macOS client and its Lima bridge have their own workflow: macos.yml.
 jobs:
   # The repo is public: no home paths, personal emails or private-notes references (AGENTS.md),
   # in tracked files or in any commit's author, committer or message.
@@ -130,11 +131,3 @@ jobs:
           java=$(find .xtask/jdk -path '*/bin/java' -type f | head -1)
           "$java" -javaagent:guest/propel-guard-agent.jar -version 2>&1 | tee agent.out
           grep -F 'rewrote sites=8 {java/util/Timer=6, java/util/TimerTask=1, java/util/TimerThread=1}' agent.out
-
-  darwin:
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace

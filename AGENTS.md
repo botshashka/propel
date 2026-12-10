@@ -18,6 +18,7 @@ cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings
 PROPEL_UPDATE_GOLDEN=1 cargo test -p propel-core          # regenerate golden files (review the diff!)
 cargo xtask agent [--check]                              # guard agent jar (pinned Temurin, reproducible)
 cargo xtask dist [--target TRIPLE]                       # static guest init embedded into propel
+cargo xtask lima-dev / cargo xtask it --lima -- build …  # macOS: daemon into propel-vm / ITs there
 cargo-zigbuild clippy --workspace --all-targets --target aarch64-unknown-linux-musl -- -D warnings   # and x86_64
 sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r 'select(.profile.test) | .executable')" --ignored   # root-only tests (Linux)
 PROPEL=… IT=… tests/it/run.sh <build|it2|…|it6|cleanup>   # KVM ITs against propel.service (root; `build` first; see kvm-it.yml)
@@ -107,14 +108,27 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   streams the build and writes `propel.lock`; `snapshots.rs` and `instances.rs` render
   `snapshots …` and `spawn|reset|ls|kill|exec|logs`; `serve.rs` checks the host and starts the
   daemon. `--json` prints the API's own object, unchanged. `testkit.rs` runs a fake-backed
-  daemon in-process for the CLI tests.
+  daemon in-process for the CLI tests, and `FakeLima` (a scripted `limactl` that starts and stops
+  such a daemon) for the bridge's. macOS (M5): `lima.rs` is the Lima bridge, cross-platform and
+  driven through the `Limactl` trait — the embedded template (`lima/propel-vm.yaml.tmpl`), the
+  embedded linux-aarch64 `propel` (`PROPEL_LINUX_AARCH64` at build time, a zero-byte stub
+  otherwise, which `setup` refuses), `ensure` (health → start a stopped VM → `build_id`
+  handshake: an idle daemon of another build is upgraded in place, a busy one refused with
+  `version_mismatch` unless the command tolerates it) and `setup`; commands then talk to the
+  forwarded socket `~/.propel/lima/propel-vm/sock/propel.sock` with no SSH. `Ctx::bridge` is set
+  only on macOS; `client::connect` routes through it, and a bridged client drops `direct`
+  addresses. `vm.rs` is `propel vm start|stop|status|shell|destroy|config|upgrade`.
 - **`propel-guest-init`** — guest PID 1, std + libc + the `propel-proto` wire types (no async
   runtime): mounts (overlay in
   run mode, rw server drive in bake mode), raw-netlink networking, the STEP server (vsock 53), the
   control server (vsock 52), the JVM with its log store, and the zombie reaper. The `testkit`
   feature is a fake VM serving the real control and STEP code behind Firecracker's hybrid-vsock
   handshake, for host-side tests on any Unix.
-- **`xtask`** — `agent` (reproducible jar) and `dist` (guest init + propel).
+- **`xtask`** — `agent` (reproducible jar), `dist` (guest init + propel; for
+  `aarch64-apple-darwin` it builds the linux-aarch64 `propel` first and embeds it, with one
+  `PROPEL_BUILD_ID` for both), `lima-dev` (install a fresh daemon into `propel-vm`) and
+  `it --lima -- ARGS` (run `tests/it/run.sh` inside `propel-vm`). CI: `ci.yml` (Linux, KVM ITs
+  in `kvm-it.yml`) and `macos.yml` (fmt, clippy, tests and a darwin dist smoke test).
 
 ## Invariants
 

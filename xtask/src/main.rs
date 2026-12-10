@@ -6,7 +6,14 @@
 //!   `guest/agent/SHA256`. `--check` rebuilds into scratch space and fails unless the result is
 //!   byte-identical to the committed jar (the CI `agent-repro` job).
 //! - `cargo xtask dist [--target TRIPLE]`: builds the same-arch static-musl guest init, then
-//!   `propel` with it embedded (`PROPEL_GUEST_INIT`), into `<target-dir>/dist/<triple>/`.
+//!   `propel` with it embedded (`PROPEL_GUEST_INIT`), into `<target-dir>/dist/<triple>/`. For
+//!   `*-apple-darwin` it first builds the `aarch64-unknown-linux-musl` dist and embeds that
+//!   `propel` (`PROPEL_LINUX_AARCH64`): the daemon the macOS client installs into its Lima VM.
+//!   Every binary of one run gets the same `PROPEL_BUILD_ID`, so the bridge's handshake matches.
+//! - `cargo xtask lima-dev`: the `aarch64-unknown-linux-musl` dist, copied into `propel-vm` and
+//!   installed as its daemon (`systemctl restart propel.service`), for `cargo run` on a Mac.
+//! - `cargo xtask it --lima -- ARGS…`: the same, then the KVM integration suite
+//!   (`tests/it/run.sh ARGS…`) inside `propel-vm`, in one `limactl shell`.
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
@@ -41,12 +48,25 @@ enum Xtask {
         #[arg(long, value_name = "TRIPLE")]
         target: Option<String>,
     },
+    /// Cross-build the linux-aarch64 `propel` and install it as the daemon of `propel-vm`.
+    LimaDev,
+    /// Run the KVM integration suite (`tests/it/run.sh ARGS…`) inside `propel-vm`.
+    It {
+        /// Inside the macOS Lima VM (the only mode: on Linux, run `tests/it/run.sh` directly).
+        #[arg(long)]
+        lima: bool,
+        /// `run.sh` arguments, e.g. `-- build tests/it` or `-- it2 10`.
+        #[arg(last = true, required = true, value_name = "ARGS")]
+        args: Vec<String>,
+    },
 }
 
 fn main() -> Result<()> {
     match Xtask::parse() {
         Xtask::Agent { check, jdk } => agent(check, jdk),
-        Xtask::Dist { target } => dist(target),
+        Xtask::Dist { target } => dist(target).map(drop),
+        Xtask::LimaDev => lima_dev(),
+        Xtask::It { lima, args } => it(lima, &args),
     }
 }
 
@@ -383,13 +403,50 @@ fn target_dir(root: &Path) -> Result<PathBuf> {
     Ok(m.target_directory)
 }
 
-fn dist(target: Option<String>) -> Result<()> {
+/// The build id every binary of one run gets: `PROPEL_BUILD_ID`, else the short git commit
+/// (what `propel-cli/build.rs` would pick), else `dev`.
+fn build_id(root: &Path) -> String {
+    if let Some(id) = std::env::var("PROPEL_BUILD_ID").ok().filter(|s| !s.is_empty()) {
+        return id;
+    }
+    Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "dev".to_owned())
+}
+
+/// The Linux target whose `propel` a darwin build embeds (the Lima VM is aarch64).
+const LIMA_TARGET: &str = "aarch64-unknown-linux-musl";
+
+/// Where `dist` puts a target's binaries.
+fn dist_dir(target_dir: &Path, target: &str) -> PathBuf {
+    target_dir.join("dist").join(target)
+}
+
+/// Builds `target`'s dist (for darwin, the linux-aarch64 one first); returns its directory.
+fn dist(target: Option<String>) -> Result<PathBuf> {
     let root = root();
     let target = match target {
         Some(t) => t,
         None => host_triple()?,
     };
-    let target_dir = target_dir(&root)?;
+    let id = build_id(&root);
+    let payload = if target.contains("apple-darwin") {
+        Some(dist_one(&root, LIMA_TARGET, None, &id)?.join("propel"))
+    } else {
+        None
+    };
+    dist_one(&root, &target, payload.as_deref(), &id)
+}
+
+fn dist_one(root: &Path, target: &str, linux_payload: Option<&Path>, build_id: &str) -> Result<PathBuf> {
+    let target_dir = target_dir(root)?;
     let arch = target.split('-').next().context("target triple")?;
     ensure!(
         matches!(arch, "x86_64" | "aarch64"),
@@ -400,7 +457,7 @@ fn dist(target: Option<String>) -> Result<()> {
     let zig = has_zigbuild();
     let builder = |linux: bool| if linux && zig { "zigbuild" } else { "build" };
 
-    run(Command::new("cargo").current_dir(&root).args([
+    run(Command::new("cargo").current_dir(root).args([
         builder(true),
         "-p",
         "propel-guest-init",
@@ -412,37 +469,190 @@ fn dist(target: Option<String>) -> Result<()> {
     let init = target_dir.join(&guest_target).join("guest/propel-guest-init");
     ensure!(init.is_file(), "missing {}", init.display());
 
-    run(Command::new("cargo")
-        .current_dir(&root)
+    let mut cargo = Command::new("cargo");
+    cargo
+        .current_dir(root)
         .env("PROPEL_GUEST_INIT", &init)
+        .env("PROPEL_BUILD_ID", build_id)
         .args([
             builder(target.contains("linux")),
             "-p",
             "propel-cli",
             "--release",
             "--target",
-            &target,
-        ]))?;
-    let bin = target_dir.join(&target).join("release/propel");
+            target,
+        ]);
+    if let Some(p) = linux_payload {
+        cargo.env("PROPEL_LINUX_AARCH64", p);
+    }
+    run(&mut cargo)?;
+    let bin = target_dir.join(target).join("release/propel");
 
-    let out = target_dir.join("dist").join(&target);
+    let out = dist_dir(&target_dir, target);
     fs::create_dir_all(&out)?;
     fs::copy(&bin, out.join("propel"))?;
     fs::copy(&init, out.join("propel-guest-init"))?;
-    let sums = sums_line(&sha256_file(&out.join("propel"))?, "propel")
+    let mut sums = sums_line(&sha256_file(&out.join("propel"))?, "propel")
         + &sums_line(&sha256_file(&out.join("propel-guest-init"))?, "propel-guest-init");
-    fs::write(out.join("SHA256SUMS"), &sums)?;
-    print!("{}:\n{sums}", out.display());
-    if target.contains("apple-darwin") {
-        println!(
-            "note: this darwin build does not embed the linux-aarch64 propel the Lima bridge runs (spec §5.5)"
-        );
+    if let Some(p) = linux_payload {
+        sums += &sums_line(&sha256_file(p)?, "propel-linux-aarch64 (embedded)");
     }
+    fs::write(out.join("SHA256SUMS"), &sums)?;
+    print!("{} (build {build_id}):\n{sums}", out.display());
+    Ok(out)
+}
+
+// ---- lima-dev / it --lima ----------------------------------------------------------------------
+
+/// The Lima instance the macOS bridge manages.
+const LIMA_VM: &str = "propel-vm";
+/// What runs inside the VM, as root, after the upload (the same steps `propel` runs to upgrade
+/// its daemon): install, let it install its runtime and units, restart the daemon on it.
+const INSTALL_SCRIPT: &str = "set -e; install -m 0755 /tmp/propel.new /usr/local/bin/propel; \
+     ln -sf propel /usr/local/bin/ppl; rm -f /tmp/propel.new; /usr/local/bin/propel --quiet setup; \
+     systemctl restart propel.service";
+/// Unpacks the suite and runs `run.sh "$@"` from it (the repo-relative paths it uses resolve).
+const IT_SCRIPT: &str = "set -e; rm -rf /tmp/propel-it; mkdir -p /tmp/propel-it/work; \
+     tar -xzf /tmp/propel-it.tgz -C /tmp/propel-it; cd /tmp/propel-it; \
+     PROPEL=/tmp/propel-it/propel IT=/tmp/propel-it/work exec tests/it/run.sh \"$@\"";
+/// What of the repo the suite reads.
+const IT_PATHS: [&str; 2] = ["tests/it", "crates/propel-core/tests/golden/fake-probe"];
+
+/// One command of a plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Step {
+    program: String,
+    args: Vec<String>,
+    env: Vec<(String, PathBuf)>,
+}
+
+impl Step {
+    fn new(program: &str, args: &[&str]) -> Step {
+        Step {
+            program: program.to_owned(),
+            args: args.iter().map(|&a| a.to_owned()).collect(),
+            env: Vec::new(),
+        }
+    }
+
+    fn limactl(lima_home: &Path, args: &[&str]) -> Step {
+        let mut s = Step::new("limactl", args);
+        s.env.push(("LIMA_HOME".into(), lima_home.to_path_buf()));
+        s
+    }
+
+    fn command(&self) -> Command {
+        let mut c = Command::new(&self.program);
+        c.args(&self.args);
+        for (k, v) in &self.env {
+            c.env(k, v);
+        }
+        c
+    }
+}
+
+/// `LIMA_HOME` as the bridge uses it: `$PROPEL_HOME/lima`, else `~/.propel/lima`.
+fn lima_home(propel_home: Option<PathBuf>, home: Option<PathBuf>) -> Result<PathBuf> {
+    match (propel_home.filter(|p| !p.as_os_str().is_empty()), home) {
+        (Some(p), _) => Ok(p.join("lima")),
+        (None, Some(h)) => Ok(h.join(".propel/lima")),
+        (None, None) => anyhow::bail!("neither PROPEL_HOME nor HOME is set"),
+    }
+}
+
+fn lima_home_from_env() -> Result<PathBuf> {
+    lima_home(
+        std::env::var_os("PROPEL_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )
+}
+
+fn utf8(p: &Path) -> Result<&str> {
+    p.to_str()
+        .with_context(|| format!("{}: not a UTF-8 path", p.display()))
+}
+
+/// Copy `propel` into the VM and install it as the daemon: two SSH sessions.
+fn install_plan(lima_home: &Path, propel: &Path) -> Result<Vec<Step>> {
+    Ok(vec![
+        Step::limactl(
+            lima_home,
+            &["copy", utf8(propel)?, &format!("{LIMA_VM}:/tmp/propel.new")],
+        ),
+        Step::limactl(
+            lima_home,
+            &[
+                "shell",
+                "--workdir",
+                "/",
+                LIMA_VM,
+                "sudo",
+                "sh",
+                "-c",
+                INSTALL_SCRIPT,
+            ],
+        ),
+    ])
+}
+
+/// Pack the suite (and `propel`), copy it in, and run it: one `limactl shell`.
+fn it_plan(root: &Path, lima_home: &Path, dist: &Path, tgz: &Path, args: &[String]) -> Result<Vec<Step>> {
+    let mut tar = vec!["-czf", utf8(tgz)?, "-C", utf8(root)?];
+    tar.extend(IT_PATHS);
+    tar.extend(["-C", utf8(dist)?, "propel"]);
+    let mut run = vec![
+        "shell",
+        "--workdir",
+        "/",
+        LIMA_VM,
+        "sh",
+        "-c",
+        IT_SCRIPT,
+        "run.sh",
+    ];
+    run.extend(args.iter().map(String::as_str));
+    // macOS tar: no AppleDouble `._*` files in the archive.
+    let mut pack = Step::new("tar", &tar);
+    pack.env.push(("COPYFILE_DISABLE".into(), PathBuf::from("1")));
+    Ok(vec![
+        pack,
+        Step::limactl(
+            lima_home,
+            &["copy", utf8(tgz)?, &format!("{LIMA_VM}:/tmp/propel-it.tgz")],
+        ),
+        Step::limactl(lima_home, &run),
+    ])
+}
+
+fn run_plan(plan: &[Step]) -> Result<()> {
+    plan.iter().try_for_each(|s| run(&mut s.command()))
+}
+
+fn lima_dev() -> Result<()> {
+    let dist = dist(Some(LIMA_TARGET.into()))?;
+    run_plan(&install_plan(&lima_home_from_env()?, &dist.join("propel"))?)?;
+    println!("{LIMA_VM} runs the propel just built; `cargo run -- …` on this Mac talks to it.");
     Ok(())
 }
 
+fn it(lima: bool, args: &[String]) -> Result<()> {
+    ensure!(
+        lima,
+        "`cargo xtask it` runs the suite inside the macOS Lima VM (--lima); on Linux run `tests/it/run.sh` directly (AGENTS.md)"
+    );
+    let root = root();
+    let dist = dist(Some(LIMA_TARGET.into()))?;
+    let home = lima_home_from_env()?;
+    let tgz = target_dir(&root)?.join("propel-it.tgz");
+    let mut plan = install_plan(&home, &dist.join("propel"))?;
+    plan.extend(it_plan(&root, &home, &dist, &tgz, args)?);
+    run_plan(&plan)
+}
+
 // The subcommands themselves are exercised end-to-end by CI (`agent-repro` runs `agent --check`,
-// `musl` runs `dist` for both arches). These tests pin the pure helpers they rely on.
+// `musl` runs `dist` for both arches, `macos` the darwin dist). These tests pin the pure helpers
+// they rely on, and the exact command plans of `lima-dev` and `it --lima` (which need a Mac with
+// propel-vm to run for real).
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,6 +676,153 @@ mod tests {
         ] {
             assert!(Xtask::try_parse_from(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn lima_subcommands_parse() {
+        assert!(matches!(
+            Xtask::try_parse_from(["xtask", "lima-dev"]).unwrap(),
+            Xtask::LimaDev
+        ));
+        let Xtask::It { lima, args } =
+            Xtask::try_parse_from(["xtask", "it", "--lima", "--", "it2", "10"]).unwrap()
+        else {
+            panic!()
+        };
+        assert!(lima);
+        assert_eq!(args, ["it2", "10"]);
+        // run.sh arguments are required, and pass through untouched (flags included).
+        assert!(Xtask::try_parse_from(["xtask", "it", "--lima"]).is_err());
+        let Xtask::It { args, .. } =
+            Xtask::try_parse_from(["xtask", "it", "--lima", "--", "it4", "+24h", "--x"]).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(args, ["it4", "+24h", "--x"]);
+        let e = it(false, &["it2".into()]).unwrap_err().to_string();
+        assert!(e.contains("--lima") && e.contains("tests/it/run.sh"), "{e}");
+    }
+
+    #[test]
+    fn lima_home_follows_the_bridge() {
+        assert_eq!(
+            lima_home(Some("/p".into()), Some("/h".into())).unwrap(),
+            Path::new("/p/lima")
+        );
+        assert_eq!(
+            lima_home(Some("".into()), Some("/h".into())).unwrap(),
+            Path::new("/h/.propel/lima")
+        );
+        assert!(lima_home(None, None).is_err());
+        assert!(lima_home_from_env().is_ok() || std::env::var_os("HOME").is_none());
+    }
+
+    fn argv(s: &Step) -> String {
+        std::iter::once(s.program.as_str())
+            .chain(s.args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn lima_dev_installs_like_the_bridge_upgrades() {
+        let plan = install_plan(Path::new("/h/lima"), Path::new("/t/dist/propel")).unwrap();
+        assert_eq!(
+            plan.iter().map(argv).collect::<Vec<_>>(),
+            [
+                "limactl copy /t/dist/propel propel-vm:/tmp/propel.new".to_owned(),
+                format!("limactl shell --workdir / propel-vm sudo sh -c {INSTALL_SCRIPT}"),
+            ]
+        );
+        for s in &plan {
+            assert_eq!(s.env, [("LIMA_HOME".to_owned(), PathBuf::from("/h/lima"))]);
+        }
+        // The script installs, sets up and restarts, stopping at the first failure.
+        assert!(INSTALL_SCRIPT.starts_with("set -e; install -m 0755 /tmp/propel.new /usr/local/bin/propel;"));
+        assert!(INSTALL_SCRIPT.ends_with("systemctl restart propel.service"));
+        // The CLI's upgrade runs the very same script.
+        let cli = fs::read_to_string(root().join("crates/propel-cli/src/lima.rs")).unwrap();
+        let flat = |s: &str| {
+            s.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .replace("\\ ", "")
+        };
+        assert!(
+            flat(&cli).contains(&flat(INSTALL_SCRIPT)),
+            "INSTALL_SCRIPT drifted from the CLI's"
+        );
+    }
+
+    #[test]
+    fn it_lima_packs_copies_and_runs_in_one_shell() {
+        let plan = it_plan(
+            Path::new("/repo"),
+            Path::new("/h/lima"),
+            Path::new("/t/dist"),
+            Path::new("/t/it.tgz"),
+            &["it2".into(), "10".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            plan.iter().map(argv).collect::<Vec<_>>(),
+            [
+                "tar -czf /t/it.tgz -C /repo tests/it crates/propel-core/tests/golden/fake-probe -C /t/dist propel".to_owned(),
+                "limactl copy /t/it.tgz propel-vm:/tmp/propel-it.tgz".into(),
+                format!("limactl shell --workdir / propel-vm sh -c {IT_SCRIPT} run.sh it2 10"),
+            ]
+        );
+        assert_eq!(plan[0].env, [("COPYFILE_DISABLE".to_owned(), PathBuf::from("1"))]);
+        assert_eq!(
+            plan.iter()
+                .filter(|s| s.args.first().is_some_and(|a| a == "shell"))
+                .count(),
+            1
+        );
+        for p in IT_PATHS {
+            assert!(root().join(p).is_dir(), "{p}");
+        }
+        assert!(IT_SCRIPT.contains("exec tests/it/run.sh \"$@\""));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plans_refuse_non_utf8_paths() {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = Path::new(std::ffi::OsStr::from_bytes(b"/t/\xff"));
+        assert!(install_plan(Path::new("/h"), bad).is_err());
+        assert!(it_plan(bad, Path::new("/h"), Path::new("/d"), Path::new("/t.tgz"), &[]).is_err());
+    }
+
+    #[test]
+    fn plans_run_their_steps_in_order() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("log");
+        let mut step = Step::new("sh", &["-c", "echo \"$X\" >> \"$F\""]);
+        step.env.push(("X".into(), PathBuf::from("one")));
+        step.env.push(("F".into(), f.clone()));
+        let mut two = step.clone();
+        two.env[0].1 = PathBuf::from("two");
+        run_plan(&[step, two]).unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "one\ntwo\n");
+        assert!(run_plan(&[Step::new("false", &[]), Step::new("true", &[])]).is_err());
+    }
+
+    #[test]
+    fn build_ids_and_dist_dirs() {
+        let id = build_id(&root());
+        assert!(!id.is_empty());
+        assert_eq!(
+            build_id(Path::new("/")),
+            std::env::var("PROPEL_BUILD_ID")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "dev".into())
+        );
+        assert_eq!(
+            dist_dir(Path::new("/t"), LIMA_TARGET),
+            Path::new("/t/dist/aarch64-unknown-linux-musl")
+        );
     }
 
     #[test]

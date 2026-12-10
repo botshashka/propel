@@ -52,6 +52,7 @@ impl std::fmt::Display for Target {
 }
 
 /// A request's body.
+#[derive(Debug)]
 pub enum Body<'a> {
     None,
     Json(Vec<u8>),
@@ -95,6 +96,15 @@ fn io_error(
         }
     } else {
         other()
+    }
+}
+
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("host", &self.host)
+            .finish_non_exhaustive()
     }
 }
 
@@ -207,6 +217,9 @@ impl<R: BufRead> Read for Chunked<R> {
 #[derive(Debug, Clone)]
 pub struct Client {
     pub target: Target,
+    /// Through the macOS Lima bridge: the daemon's `direct` addresses are inside the VM, so they
+    /// are dropped from what the CLI shows (spec §5.5).
+    pub bridged: bool,
     /// Start `propel serve --session` when the default socket has no daemon (root only).
     autostart: Option<PathBuf>,
     /// The read/write timeout of a plain request ([`CALL_TIMEOUT`]).
@@ -236,6 +249,29 @@ fn token(ctx: &Ctx) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// The client for a daemon command: `--host`/`PROPEL_HOST` as given; otherwise, on macOS, the
+/// Lima bridge's forwarded socket once [`crate::lima::Bridge::ensure`] has the daemon up and of
+/// this build (its status lines on `err`, unless `quiet`); otherwise the local daemon socket.
+pub fn connect(
+    ctx: &Ctx,
+    host: Option<&Host>,
+    policy: crate::lima::Policy,
+    quiet: bool,
+    err: &mut dyn Write,
+) -> Result<Client> {
+    match (host, &ctx.bridge) {
+        (None, Some(b)) => {
+            b.ensure(policy, &mut |m| {
+                if !quiet {
+                    let _ = writeln!(err, "{m}");
+                }
+            })?;
+            Ok(b.client())
+        }
+        _ => Ok(Client::new(ctx, host)),
+    }
+}
+
 impl Client {
     /// The client for this command: `--host`/`PROPEL_HOST`, else the daemon socket in the run
     /// dir.
@@ -260,10 +296,26 @@ impl Client {
     pub fn with(target: Target, autostart: Option<PathBuf>) -> Client {
         Client {
             target,
+            bridged: false,
             autostart,
             timeout: CALL_TIMEOUT,
             stream_idle: STREAM_IDLE,
         }
+    }
+
+    /// The same client, marked as reaching the daemon through the Lima bridge.
+    #[must_use]
+    pub fn bridged(mut self) -> Client {
+        self.bridged = true;
+        self
+    }
+
+    /// The same client with every read and write bounded by `d` (a quick probe).
+    #[must_use]
+    pub fn with_timeout(mut self, d: Duration) -> Client {
+        self.timeout = d;
+        self.stream_idle = d;
+        self
     }
 
     /// The same client, waiting long enough for a request that may itself take `budget` (a

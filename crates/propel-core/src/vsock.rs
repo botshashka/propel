@@ -210,6 +210,7 @@ pub fn control_error(e: ControlError) -> PropelError {
         ControlErrorCode::ProtocolMismatch => PropelError::VersionMismatch {
             client: format!("control protocol {PROTOCOL}"),
             daemon: e.message,
+            remedy: None,
         },
         ControlErrorCode::Unsupported | ControlErrorCode::Internal => {
             PropelError::Internal(format!("guest: {e}"))

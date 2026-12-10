@@ -71,7 +71,7 @@ pub fn render_doctor(out: &mut dyn Write, r: &DoctorReport, verbose: bool) -> Re
     if fails == 0 && h.os == Os::Macos {
         w(
             out,
-            "This Mac meets Propel's requirements; the Lima bridge that runs servers arrives in M5.",
+            "Ready: this Mac can run Propel (the daemon runs in propel-vm, started on demand).",
         )
     } else if fails == 0 {
         let backing = r
@@ -101,7 +101,17 @@ fn assets_status(ctx: &Ctx, f: &HostFacts) -> AssetsStatus {
 pub fn doctor(ctx: &Ctx, o: Out, out: &mut dyn Write) -> Result<()> {
     let report = match ctx.probe(ProbeDepth::Full) {
         HostSnapshot::Linux(f) => doctor::linux_report(&f, assets_status(ctx, &f)),
-        HostSnapshot::Macos(m) => doctor::macos_report(&m),
+        HostSnapshot::Macos(m) => {
+            let mut r = doctor::macos_report(&m);
+            if let Some(b) = &ctx.bridge {
+                let lima_ok = r
+                    .checks
+                    .iter()
+                    .any(|c| c.id == "lima" && c.status == Status::Pass);
+                r.extend(crate::vm::doctor_checks(b, lima_ok));
+            }
+            r
+        }
     };
     if o.json {
         crate::emit_json(out, &report)?;
@@ -143,7 +153,14 @@ pub struct SetupResult {
     pub system: SystemReport,
 }
 
-fn macos_setup(m: &propel_core::macos::MacFacts, o: Out, out: &mut dyn Write) -> Result<()> {
+fn macos_setup(
+    ctx: &Ctx,
+    m: &propel_core::macos::MacFacts,
+    a: &SetupArgs,
+    o: Out,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<()> {
     let r = doctor::macos_report(m);
     if !o.json && !o.quiet {
         w(out, "Propel setup — macOS")?;
@@ -154,10 +171,23 @@ fn macos_setup(m: &propel_core::macos::MacFacts, o: Out, out: &mut dyn Write) ->
     if let Some(e) = r.failure() {
         return Err(e);
     }
-    Err(PropelError::NotImplemented {
-        feature: "this Mac meets the requirements; the macOS Lima bridge (propel-vm)".into(),
-        available_in: Some("M5".into()),
-    })
+    let b = ctx.bridge.as_ref().ok_or_else(|| PropelError::EnvUnsupported {
+        message: "the Lima bridge is part of the macOS build of propel".into(),
+        remedy: Some("run `propel setup` on the Mac itself".into()),
+    })?;
+    let quiet = o.quiet || o.json;
+    let report = b.setup(propel_core::macos::VmShape::default_for(m), a.force, &mut |msg| {
+        if !quiet {
+            let _ = writeln!(err, "  • {msg}");
+        }
+    })?;
+    if o.json {
+        return crate::emit_json(out, &report);
+    }
+    if o.quiet {
+        return Ok(());
+    }
+    crate::vm::setup_lines(&report).iter().try_for_each(|l| w(out, l))
 }
 
 /// Setup refuses a host doctor would fail on KVM: the assets would never run there.
@@ -174,7 +204,7 @@ fn require_kvm(f: &HostFacts) -> Result<()> {
 pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
     let t0 = Instant::now();
     let facts = match ctx.probe(ProbeDepth::Quick) {
-        HostSnapshot::Macos(m) => return macos_setup(&m, o, out),
+        HostSnapshot::Macos(m) => return macos_setup(ctx, &m, a, o, out, err),
         HostSnapshot::Linux(f) => f,
     };
     if !ctx.is_root {

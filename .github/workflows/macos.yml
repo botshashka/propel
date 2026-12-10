@@ -1,0 +1,121 @@
+name: macos
+
+# The macOS client and its Lima bridge (spec §5.5, §7.1) on an Apple-silicon runner. Hosted Macs
+# are M1-class without nested virtualization, so there is no Lima end-to-end here: the bridge is
+# tested against an in-process fake daemon on a temp Unix socket behind a scripted `limactl`, and
+# the darwin binary is smoke-tested with a stub `limactl` on PATH. The real-Lima run on an M3 is
+# the release checklist's manual row (spec §7.3).
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "crates/**"
+      - "lima/**"
+      - "xtask/**"
+      - "assets/**"
+      - "guest/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - ".github/actions/dist/**"
+      - ".github/workflows/macos.yml"
+  workflow_dispatch:
+
+# Superseded PR runs are cancelled; every push to main is verified to completion.
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  # fmt, clippy and every unit test on darwin: the bridge tests cover dead-socket recovery, the
+  # build-id handshake (idle auto-upgrade, busy refusal, draining), setup, every `vm` command,
+  # doctor, blob uploads and `direct`-less instances.
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: uname -a && sysctl -n machdep.cpu.brand_string && sw_vers -productVersion
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  # `cargo xtask dist --target aarch64-apple-darwin`: the client with the linux-aarch64 daemon
+  # embedded, then a smoke test of that binary.
+  dist:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/dist
+        with:
+          target: aarch64-apple-darwin
+      - name: the darwin client embeds the linux-aarch64 daemon of the same build
+        run: |
+          set -euo pipefail
+          d=target/dist/aarch64-apple-darwin
+          linux=target/dist/aarch64-unknown-linux-musl/propel
+          file "$d/propel" | tee /dev/stderr | grep 'Mach-O 64-bit executable arm64' > /dev/null
+          file "$linux" | tee /dev/stderr | grep -E 'ELF 64-bit.*aarch64.*(statically linked|static-pie linked)' > /dev/null
+          "$d/propel" version --json | tee version.json
+          jq -e --arg s "$(shasum -a 256 "$linux" | awk '{print $1}')" \
+                --arg a "$(awk '{print $1}' guest/agent/SHA256)" \
+                '.linux_aarch64_sha256 == $s and .agent_sha256 == $a and .api == 1' version.json
+          # Same build id in both: the client's handshake would otherwise upgrade forever.
+          id=$(jq -r .build_id version.json)
+          test "$id" = "$(git rev-parse --short=12 HEAD)"
+          strings "$linux" > linux.strings
+          grep -F "$id" linux.strings > /dev/null
+          "$d/propel" version > version.txt
+          grep -E '^  lima-vm     [0-9a-f]{64} \(linux-aarch64 daemon\)$' version.txt
+      - name: smoke the darwin binary (help, doctor, setup refusal, a stubbed limactl)
+        run: |
+          set -euo pipefail
+          p=$PWD/target/dist/aarch64-apple-darwin/propel
+          export PROPEL_HOME=$RUNNER_TEMP/ph
+          "$p" --help > help.txt
+          grep 'Manage propel-vm' help.txt
+          for c in start stop status shell destroy config upgrade; do "$p" vm "$c" --help > /dev/null; done
+          # The real probe: this runner is an M1, so doctor fails on the chip (exit 8).
+          code=0; "$p" doctor --json > doctor.json || code=$?
+          jq . doctor.json
+          test "$code" = 8
+          jq -e '.host.os == "macos" and (.checks[] | select(.id == "apple_silicon") | .status == "fail")' doctor.json
+          jq -e '.checks[] | select(.id == "linux_daemon") | .status == "pass"' doctor.json
+          # An M3 (fake probe) with a stub limactl that knows no VM: the bridge rows say "set up".
+          mkdir -p "$RUNNER_TEMP/bin"
+          printf '#!/bin/sh\necho "$*" >> "%s/limactl.log"\nexit 0\n' "$RUNNER_TEMP" > "$RUNNER_TEMP/bin/limactl"
+          chmod +x "$RUNNER_TEMP/bin/limactl"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          echo '{"macos":{"chip":"Apple M3 Pro","macos_version":"15.3","limactl":"limactl version 2.3.1","perf_cores":6,"memory_bytes":38654705664}}' > m3.json
+          echo '{"macos":{"chip":"Apple M2","macos_version":"15.3","limactl":"limactl version 2.3.1"}}' > m2.json
+          PROPEL_FAKE_PROBE=m3.json "$p" doctor --json | tee m3-doctor.json | jq .
+          jq -e '(.checks[] | select(.id == "propel-vm") | .status == "warn" and .fix == "propel setup") and .ok' m3-doctor.json
+          # setup on an M2 is refused before any limactl call, with the v0.2 remedy.
+          code=0; PROPEL_FAKE_PROBE=m2.json "$p" --json setup 2> setup.err || code=$?
+          cat setup.err; test "$code" = 8
+          jq -e '.error.code == "env_unsupported" and (.error.details.remedy | contains("gVisor"))' setup.err
+          # A daemon command with no VM: exit 3 and the one-line fix, no SSH (no shell/copy).
+          code=0; "$p" --json ls 2> ls.err || code=$?
+          cat ls.err "$RUNNER_TEMP/limactl.log"; test "$code" = 3
+          jq -e '.error.code == "daemon_unreachable" and (.error.message | contains("propel setup"))' ls.err
+          if grep -E '^(shell|copy) ' "$RUNNER_TEMP/limactl.log"; then echo "SSH during a command" >&2; exit 1; fi
+          # An address ping never touches the bridge.
+          : > "$RUNNER_TEMP/limactl.log"
+          code=0; "$p" ping 127.0.0.1:1 --timeout 200ms || code=$?
+          test "$code" = 5
+          test ! -s "$RUNNER_TEMP/limactl.log"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: propel-aarch64-apple-darwin
+          path: target/dist/aarch64-apple-darwin/

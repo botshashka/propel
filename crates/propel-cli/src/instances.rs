@@ -126,6 +126,17 @@ pub fn hint(v: &[Instance]) -> Option<String> {
     }
 }
 
+/// Instances as this client may use them: through the macOS bridge, `direct` addresses are
+/// inside the Lima VM, so they are dropped (spec §5.5); `host` works unchanged.
+pub fn for_client(c: &Client, mut v: Vec<Instance>) -> Vec<Instance> {
+    if c.bridged {
+        for p in v.iter_mut().flat_map(|i| i.ports.iter_mut()) {
+            p.direct = None;
+        }
+    }
+    v
+}
+
 fn emit_spawned(v: &[Instance], many: bool, o: Out, out: &mut dyn Write) -> Result<()> {
     if o.json {
         return if many {
@@ -204,7 +215,9 @@ fn bad_answer(e: serde_json::Error) -> PropelError {
     PropelError::Internal(format!("the daemon's answer: {e}"))
 }
 
-pub fn spawn(c: &Client, a: &SpawnArgs, o: Out, out: &mut dyn Write) -> Result<()> {
+/// The spawn request, checked locally before the daemon is reached (on macOS, reaching it may
+/// start a VM).
+pub fn spawn_plan(a: &SpawnArgs) -> Result<CreateInstanceRequest> {
     if let Some(n) = &a.name {
         propel_core::build::check_name(n)?;
     }
@@ -212,10 +225,13 @@ pub fn spawn(c: &Client, a: &SpawnArgs, o: Out, out: &mut dyn Write) -> Result<(
         Some(s) => s.clone(),
         None => default_snapshot(std::path::Path::new("."))?,
     };
-    let req = spawn_request(a, snapshot);
+    Ok(spawn_request(a, snapshot))
+}
+
+pub fn spawn(c: &Client, req: &CreateInstanceRequest, o: Out, out: &mut dyn Write) -> Result<()> {
     let v: Value = c
-        .patient(spawn_budget(&req))
-        .call("POST", "/v1/instances", Some(&req))?;
+        .patient(spawn_budget(req))
+        .call("POST", "/v1/instances", Some(req))?;
     let many = v.is_array();
     let v: Vec<Instance> = if many {
         serde_json::from_value(v)
@@ -223,7 +239,7 @@ pub fn spawn(c: &Client, a: &SpawnArgs, o: Out, out: &mut dyn Write) -> Result<(
         serde_json::from_value(v).map(|i| vec![i])
     }
     .map_err(bad_answer)?;
-    emit_spawned(&v, many, o, out)
+    emit_spawned(&for_client(c, v), many, o, out)
 }
 
 /// Live instances (and the exited ones with `all`).
@@ -254,7 +270,7 @@ fn snapshot_ids(c: &Client, s: &str) -> Result<Vec<String>> {
 }
 
 pub fn ls(c: &Client, a: &LsArgs, o: Out, out: &mut dyn Write) -> Result<()> {
-    let mut v = list(c, a.all)?;
+    let mut v = for_client(c, list(c, a.all)?);
     if let Some(s) = &a.snapshot {
         let ids = snapshot_ids(c, s)?;
         v.retain(|i| ids.contains(&i.snapshot));
@@ -297,7 +313,7 @@ pub fn reset(c: &Client, a: &ResetArgs, o: Out, out: &mut dyn Write) -> Result<(
         &format!("/v1/instances/{}/reset", seg(&id)),
         Some(&req),
     )?;
-    emit_spawned(&[i], false, o, out)
+    emit_spawned(&for_client(c, vec![i]), false, o, out)
 }
 
 /// The exec request a command line asks for.
