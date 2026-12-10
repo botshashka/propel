@@ -65,11 +65,38 @@ struct Fx {
     net: SlotNet,
 }
 
-/// A port base no other test (or process) is likely to use, distinct per fixture.
+/// Fixtures per test binary: [`port_base_of`] fails past it rather than reuse a live range.
+const FIXTURES: u16 = 15;
+
+/// Fixture `k`'s port base in a process with id `pid`: 400 ports (20 slots) each, all in
+/// 20000–31999, below Linux's ephemeral range (32768–60999). A fixture port in that range could
+/// already be some other test's `bind(:0)` or outgoing connection, and the pool would open
+/// without that slot. Two halves of [`FIXTURES`], picked by pid, for binaries side by side.
+fn port_base_of(pid: u32, k: u16) -> u16 {
+    assert!(
+        k < FIXTURES,
+        "more than {FIXTURES} pool fixtures: give port_base_of more room"
+    );
+    20_000 + (pid % 2) as u16 * 6_000 + k * 400
+}
+
+/// The next fixture's port base.
 fn port_base() -> u16 {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let k = NEXT.fetch_add(1, Ordering::SeqCst) as u16;
-    20_000 + (std::process::id() % 100) as u16 * 200 + k * 400 % 8_000
+    port_base_of(std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst) as u16)
+}
+
+#[test]
+fn fixture_ports_stay_below_the_ephemeral_range_and_apart() {
+    let mut bases: Vec<u16> = (0..2)
+        .flat_map(|pid| (0..FIXTURES).map(move |k| port_base_of(pid, k)))
+        .collect();
+    for b in &bases {
+        assert!((20_000..=32_000 - 400).contains(b), "{b}");
+    }
+    bases.sort_unstable();
+    assert!(bases.windows(2).all(|w| w[1] - w[0] >= 400), "{bases:?}");
+    assert!(std::panic::catch_unwind(|| port_base_of(1, FIXTURES)).is_err());
 }
 
 impl Fx {
