@@ -1,11 +1,22 @@
 use super::*;
+use crate::ui::Style;
+
+fn now() -> jiff::Timestamp {
+    "2026-12-11T14:02:00Z".parse().unwrap()
+}
 
 #[test]
 fn formatting_helpers() {
     assert_eq!(human_bytes(10), "10 B");
     assert_eq!(human_bytes(5 << 20), "5 MiB");
     assert_eq!(human_bytes(1536 << 20), "1.5 GiB");
-    assert_eq!(ls_lines(&[]), ["No snapshots. `propel build` makes one."]);
+    assert_eq!(
+        ls_lines(&[], Style::PLAIN, false, now()),
+        ["No snapshots. propel build makes one."]
+    );
+    assert_eq!(server_label("paper 26.3 #273", false), "Paper 26.3");
+    assert_eq!(server_label("paper 26.3 #273", true), "Paper 26.3 #273");
+    assert_eq!(server_label("", false), "–");
 }
 
 #[test]
@@ -19,7 +30,7 @@ fn a_manifest_this_build_cant_read_lists_as_broken() {
         "{:?}",
         r.error
     );
-    let l = ls_lines(&[r]);
+    let l = ls_lines(&[r], Style::PLAIN, false, now());
     assert!(
         l[1].contains(" broken ") && l[1].contains("unreadable manifest"),
         "{}",
@@ -41,8 +52,13 @@ fn rows_take_eligibility_and_the_hot_state_from_the_daemon() {
     let r = Row::from_api(&s);
     assert_eq!((r.eligible, r.hot), (false, HotState::Missing));
     assert_eq!(r.ineligible, ["fingerprint.host_kernel.release"]);
-    let l = ls_lines(&[r]);
-    assert!(l[1].contains(" evicted ") && l[1].contains(" no "), "{}", l[1]);
+    let l = ls_lines(std::slice::from_ref(&r), Style::PLAIN, false, now());
+    // Evicted but its disk tier is ready: it restores from disk; stale on this host.
+    assert!(
+        l[1].contains(" disk ") && l[1].ends_with("stale (fingerprint.host_kernel.release)"),
+        "{}",
+        l[1]
+    );
     s.hot_state = None;
     assert_eq!(Row::from_api(&s).hot, HotState::None);
     s.hot_state = Some("bogus".into());
@@ -92,11 +108,65 @@ fn prune_and_warm_lines() {
     }))
     .unwrap();
     assert_eq!(
-        warm_line(&w, false),
-        "snp_x is already hot (tmpfs); 0 chunks verified"
+        warm_line("x", &w, Style::PLAIN, false),
+        "✓ x  already hot  0 chunks verified · tmpfs"
     );
     assert_eq!(
-        warm_line(&w, true),
-        "snp_x is already hot (tmpfs at /run/propel/shm/hot/snp_x.mem); 0 chunks verified"
+        warm_line("x", &w, Style::PLAIN, true),
+        "✓ x  already hot  0 chunks verified · tmpfs /run/propel/shm/hot/snp_x.mem"
     );
+}
+
+#[test]
+fn the_table_shows_tiers_sizes_and_expiry_in_80_columns() {
+    let base = Row::from_api(&propel_core::daemon::fake::snapshot());
+    let p = Style::PLAIN;
+    let l = ls_lines(std::slice::from_ref(&base), p, false, now());
+    assert_eq!(l[0], "NAME     SERVER      TIER      SIZE     EXPIRES");
+    assert_eq!(l[1], "lp-demo  Paper 26.3  hot/disk  522 MiB  5d");
+    assert!(l.iter().all(|x| x.chars().count() <= 80));
+    // Every tier.
+    let mut r = base.clone();
+    r.disk = None;
+    r.disk_bytes = None;
+    assert_eq!(tier(&r), ("hot".into(), Paint::Ok));
+    assert!(
+        ls_lines(std::slice::from_ref(&r), p, false, now())[1].contains(" 2.0 GiB "),
+        "memory size without a disk tier"
+    );
+    r.hot = HotState::Missing;
+    assert_eq!(tier(&r).0, "evicted");
+    r.hot = HotState::None;
+    r.memory_mib = 0;
+    assert!(ls_lines(&[r], p, false, now())[1].contains(" –  "));
+    // Expired, and unnamed (its short id).
+    let mut r = base.clone();
+    r.expires_at = "2026-12-01T00:00:00Z".parse().unwrap();
+    r.name = None;
+    let l = ls_lines(&[r], p, false, now());
+    assert!(
+        l[1].starts_with("snp_01JF7Q3XKZ8T  ") && l[1].ends_with("expired"),
+        "{}",
+        l[1]
+    );
+    // Verbose: the full id, memory and the timestamp.
+    let v = ls_lines(std::slice::from_ref(&base), p, true, now());
+    assert_eq!(
+        v[0],
+        "ID                              NAME     SERVER           TIER      SIZE     MEM    EXPIRES"
+    );
+    assert!(v[1].ends_with("2048M  2026-12-16 14:02"), "{}", v[1]);
+    assert!(v[1].contains("Paper 26.3 #273"), "{}", v[1]);
+    let mut unnamed = base;
+    unnamed.name = None;
+    assert!(ls_lines(&[unnamed], p, true, now())[1].contains("  –  "));
+    // Colour: tiers and names painted.
+    let c = ls_lines(
+        &[Row::from_api(&propel_core::daemon::fake::snapshot())],
+        Style { color: true },
+        false,
+        now(),
+    );
+    assert!(c[1].contains("\x1b[1;32mhot/disk\x1b[0m"), "{}", c[1]);
+    assert!(c[1].starts_with("\x1b[1;97mlp-demo\x1b[0m"), "{}", c[1]);
 }

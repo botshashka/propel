@@ -20,11 +20,18 @@ sudo propel setup                  # runtime assets (Firecracker, guest kernel a
 propel init my-server --accept-eula && cd my-server   # a commented propel.toml (the flag
                                    # accepts the Minecraft EULA; it is never implied)
 propel build                       # bake + snapshot → propel.lock
-propel spawn                       # an instance id and its server on 127.0.0.1:256xx
-propel exec INSTANCE "say hi" --expect hi
-propel reset INSTANCE              # a fresh copy on the same port
-propel kill --all
+propel spawn                       # ✓ my-server-1   127.0.0.1:25600   74 ms
+propel exec "say hi" --expect hi   # the only instance needs no name
+propel logs -f                     # its Paper log
+propel reset                       # ⟳ a fresh copy on the same port, same name
+propel kill                        # ✓ Stopped my-server-1
 ```
+
+With no arguments, `build` names the snapshot after the directory and `spawn` restores the
+`propel.toml` here (else the daemon's only snapshot). Instances are named `<snapshot>-<n>` unless
+`--name` says otherwise, and `logs`, `exec`, `ping`, `reset` and `kill` take the only running
+instance when none is named; with several, they list the names to choose from. `-v` adds ids,
+backing and timings.
 
 The whole recipe can be three lines ([`docs/recipe.md`](docs/recipe.md) has every field):
 

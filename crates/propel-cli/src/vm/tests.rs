@@ -454,33 +454,35 @@ fn setup_on_a_mac_end_to_end() {
     let r = m.run(&["setup"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(
-        r.out.starts_with("Propel setup — macOS\n\n  ✓ Apple silicon"),
+        r.out
+            .starts_with(&format!("propel {} · macOS", env!("CARGO_PKG_VERSION")))
+            && r.out.contains("\n\n✓ Apple silicon"),
         "{}",
         r.out
     );
     assert!(
         r.out
-            .contains("  ✓ propel-vm  created and started (8 CPUs, 11 GiB memory, 60 GiB disk)\n"),
+            .contains("✓ propel-vm  created and started (8 CPUs, 11 GiB memory, 60 GiB disk)\n"),
         "{}",
         r.out
     );
     assert!(
-        r.out.contains("  ✓ Daemon     build b1 installed and running\n"),
+        r.out.contains("✓ Daemon     build b1 installed and running\n"),
         "{}",
         r.out
     );
-    assert!(r.out.contains(&format!(
-        "  ✓ API token  {}",
-        m.home().join("api-token").display()
-    )));
     assert!(
         r.out
-            .contains("Next: propel init --accept-eula && propel build && propel spawn")
+            .contains(&format!("✓ API token  {}", m.home().join("api-token").display()))
+    );
+    assert!(
+        r.out
+            .contains("next: propel init --accept-eula && propel build && propel spawn")
     );
     // Progress on stderr; the VM got the host's default shape (4 P-cores, 16 GiB → 10 GiB).
     assert!(
         r.err
-            .contains("  • Creating propel-vm (4 CPUs, 10 GiB memory, 60 GiB disk"),
+            .contains("· Creating propel-vm (4 CPUs, 10 GiB memory, 60 GiB disk"),
         "{}",
         r.err
     );
@@ -535,7 +537,7 @@ fn spawn_ls_and_reset_drop_direct_addresses_and_use_no_ssh() {
     assert_eq!(r.code, 0, "{}", r.err);
     assert_eq!(r.json()["ports"][0].get("direct"), None);
     let r = m.run(&["spawn", "snp_01JF7Q3XKZ8T2M4N6P8R0S2V4W"]);
-    assert!(r.out.contains("Minecraft on 127.0.0.1:"), "{}", r.out);
+    assert!(r.out.starts_with("✓ lp-demo-2   127.0.0.1:"), "{}", r.out);
     // 0 SSH (and not even `limactl list`) per command once the daemon is up.
     assert!(m.lima.calls().is_empty(), "{:?}", m.lima.calls());
     // The same daemon without the bridge keeps them.
@@ -555,7 +557,7 @@ fn a_command_starts_a_stopped_vm_with_one_status_line() {
     let m = Mac::running("b1").stopped();
     let r = m.run(&["ls"]);
     assert_eq!(r.code, 0, "{}", r.err);
-    assert_eq!(r.err, "Starting propel-vm (Lima, ~10–20 s)…\n");
+    assert_eq!(r.err, "· Starting propel-vm (Lima, ~10–20 s)…\n");
     m.lima.halt();
     m.lima.st().running = false;
     let r = m.run(&["ls", "-q"]);

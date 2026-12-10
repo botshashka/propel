@@ -3,6 +3,7 @@
 
 use crate::cli::SnapshotsCmd;
 use crate::client::{Client, seg};
+use crate::ui::{self, Cell, Paint, Spinner, Style};
 use crate::{Ctx, Out, emit_json, line};
 use propel_core::assets::installed::InstalledAssets;
 use propel_core::manifest::{Manifest, SnapshotState};
@@ -34,50 +35,95 @@ pub fn human_bytes(b: u64) -> String {
     }
 }
 
-pub fn ls_lines(rows: &[Row]) -> Vec<String> {
+/// `paper 26.3 #273` → `Paper 26.3` (the build only with `verbose`).
+pub fn server_label(server: &str, verbose: bool) -> String {
+    if server.is_empty() {
+        return "–".into();
+    }
+    let s = if verbose {
+        server
+    } else {
+        server.split(" #").next().unwrap_or(server)
+    };
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+/// Where a snapshot's memory is: `hot/disk`, `hot`, `disk` (evicted, restorable from the disk
+/// tier), `evicted` — or its state when it isn't ready.
+pub fn tier(r: &Row) -> (String, Paint) {
+    if r.state != SnapshotState::Ready.as_str() {
+        return (r.state.clone(), Paint::Error);
+    }
+    let disk = r.disk.as_ref().is_some_and(|d| d.as_str() == "ready");
+    match (r.hot, disk) {
+        (HotState::Present, true) => ("hot/disk".into(), Paint::Ok),
+        (HotState::Present, false) => ("hot".into(), Paint::Ok),
+        (_, true) => ("disk".into(), Paint::Plain),
+        (_, false) => ("evicted".into(), Paint::Warn),
+    }
+}
+
+/// The snapshot table: name (or short id), server, tier, size, time to expiry. The full id,
+/// memory, eligibility and timestamps with `verbose`.
+pub fn ls_lines(rows: &[Row], s: Style, verbose: bool, now: jiff::Timestamp) -> Vec<String> {
     if rows.is_empty() {
-        return vec!["No snapshots. `propel build` makes one.".into()];
+        return vec![format!("No snapshots. {} makes one.", s.accent("propel build"))];
     }
-    let mut v = vec![format!(
-        "{:<30} {:<16} {:<18} {:>6} {:<14} {:<16} {:<8} {}",
-        "ID", "NAME", "SERVER", "MEM", "HOT", "DISK", "ELIGIBLE", "EXPIRES"
-    )];
-    for r in rows {
-        let hot = match (r.hot, &r.hot_kind) {
-            (HotState::Present, Some(k)) => k.to_string(),
-            (HotState::Missing, _) => "evicted".to_owned(),
-            _ => "–".to_owned(),
-        };
-        let disk = match (&r.disk, r.disk_bytes) {
-            (Some(s), Some(b)) => format!("{s} {}", human_bytes(b)),
-            _ => "–".into(),
-        };
-        let expires = if r.error.is_some() {
-            r.error.clone().unwrap_or_default()
-        } else {
-            r.expires_at.strftime("%Y-%m-%d %H:%M").to_string()
-        };
-        v.push(format!(
-            "{:<30} {:<16} {:<18} {:>6} {:<14} {:<16} {:<8} {}",
-            r.id,
-            r.name.as_deref().unwrap_or("–"),
-            if r.server.is_empty() { "–" } else { &r.server },
-            if r.memory_mib == 0 {
-                "–".to_owned()
+    let cells: Vec<Vec<Cell>> = rows
+        .iter()
+        .map(|r| {
+            let (tier, paint) = tier(r);
+            let size = match r.disk_bytes {
+                Some(b) => human_bytes(b),
+                None if r.memory_mib > 0 => human_bytes(u64::from(r.memory_mib) << 20),
+                None => "–".into(),
+            };
+            let expires = if let Some(e) = &r.error {
+                Cell::new(e, Paint::Error)
+            } else if r.state == SnapshotState::Ready.as_str() && !r.eligible {
+                Cell::new(format!("stale ({})", r.ineligible.join(", ")), Paint::Warn)
+            } else if verbose {
+                Cell::plain(r.expires_at.strftime("%Y-%m-%d %H:%M").to_string())
             } else {
-                format!("{}M", r.memory_mib)
-            },
-            hot,
-            disk,
-            if r.state == SnapshotState::Ready.as_str() {
-                if r.eligible { "yes" } else { "no" }
+                let u = ui::until(r.expires_at, now);
+                let p = if u == "expired" { Paint::Warn } else { Paint::Dim };
+                Cell::new(u, p)
+            };
+            let name = r
+                .name
+                .as_deref()
+                .unwrap_or_else(|| crate::instances::short_id(&r.id));
+            let mut v = Vec::new();
+            if verbose {
+                v.push(Cell::new(&r.id, Paint::Dim));
+                v.push(Cell::new(r.name.as_deref().unwrap_or("–"), Paint::Strong));
             } else {
-                r.state.as_str()
-            },
-            expires
-        ));
-    }
-    v
+                v.push(Cell::new(name, Paint::Strong));
+            }
+            v.push(Cell::plain(server_label(&r.server, verbose)));
+            v.push(Cell::new(tier, paint));
+            v.push(Cell::plain(size));
+            if verbose {
+                v.push(Cell::plain(if r.memory_mib == 0 {
+                    "–".to_owned()
+                } else {
+                    format!("{}M", r.memory_mib)
+                }));
+            }
+            v.push(expires);
+            v
+        })
+        .collect();
+    let header: &[&str] = if verbose {
+        &["ID", "NAME", "SERVER", "TIER", "SIZE", "MEM", "EXPIRES"]
+    } else {
+        &["NAME", "SERVER", "TIER", "SIZE", "EXPIRES"]
+    };
+    ui::table(s, header, &cells)
 }
 
 /// `inspect`'s text. Host paths (hot file, images) only with `verbose`.
@@ -191,29 +237,27 @@ pub fn prune_lines(r: &PruneReport) -> Vec<String> {
     v
 }
 
-/// `warm`'s text. The hot file's path only with `verbose`.
-pub fn warm_line(r: &WarmReport, verbose: bool) -> String {
+/// `warm`'s text: `✓ lp-demo  warmed  3 chunks → hugetlbfs  120 ms`. The hot file's path only
+/// with `verbose`.
+pub fn warm_line(shown: &str, r: &WarmReport, s: Style, verbose: bool) -> String {
     let warm = r
         .timings_ms
         .get("warm")
-        .map(|ms| format!(" in {ms:.0} ms"))
+        .map(|ms| format!("  {}", s.ok(ui::ms(*ms))))
         .unwrap_or_default();
     let at = if verbose {
-        format!(" at {}", r.hot.path)
+        format!(" {}", r.hot.path)
     } else {
         String::new()
     };
-    if r.rehydrated {
-        format!(
-            "Warmed {}: {} chunks verified and written to {}{at}{warm}",
-            r.id, r.verified_chunks, r.hot.kind
-        )
-    } else {
-        format!(
-            "{} is already hot ({}{at}); {} chunks verified",
-            r.id, r.hot.kind, r.verified_chunks
-        )
-    }
+    let what = if r.rehydrated { "warmed" } else { "already hot" };
+    format!(
+        "{} {}  {what}  {} chunks verified · {}{at}{warm}",
+        s.ok("✓"),
+        s.strong(shown),
+        r.verified_chunks,
+        r.hot.kind
+    )
 }
 
 /// The daemon's answer as `T` (the prune and warm reports are JSON objects on the wire).
@@ -229,7 +273,9 @@ pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Resul
                 return emit_json(out, &v);
             }
             let rows: Vec<Row> = v.iter().map(Row::from_api).collect();
-            ls_lines(&rows).into_iter().try_for_each(|l| line(out, l))
+            ls_lines(&rows, o.style(), o.verbose > 0, jiff::Timestamp::now())
+                .into_iter()
+                .try_for_each(|l| line(out, l))
         }
         SnapshotsCmd::Inspect { snapshot } => {
             let v: Snapshot = c.get(&format!("/v1/snapshots/{}", seg(snapshot)))?;
@@ -255,9 +301,18 @@ pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Resul
             if o.quiet {
                 return Ok(());
             }
-            r.removed
-                .iter()
-                .try_for_each(|id| line(out, format!("Removed {id} ({})", human_bytes(r.freed_bytes))))
+            let s = o.style();
+            r.removed.iter().try_for_each(|id| {
+                line(
+                    out,
+                    format!(
+                        "{} Removed {} ({})",
+                        s.ok("✓"),
+                        s.strong(id),
+                        human_bytes(r.freed_bytes)
+                    ),
+                )
+            })
         }
         SnapshotsCmd::Prune {
             expired,
@@ -283,14 +338,18 @@ pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Resul
             prune_lines(&parse(v)?).into_iter().try_for_each(|l| line(out, l))
         }
         SnapshotsCmd::Warm { snapshot } => {
+            // Verifying and rehydrating gigabytes takes seconds.
+            let mut sp = Spinner::transient(o.ui, o.quiet || o.json, crate::instances::SLOW);
+            sp.set_phase(&format!("Warming {snapshot}"), "verifying chunks");
             let v: Value = c.call::<(), _>("POST", &format!("/v1/snapshots/{}/warm", seg(snapshot)), None)?;
+            sp.clear();
             if o.json {
                 return emit_json(out, &v);
             }
             if o.quiet {
                 return Ok(());
             }
-            line(out, warm_line(&parse(v)?, o.verbose > 0))
+            line(out, warm_line(snapshot, &parse(v)?, o.style(), o.verbose > 0))
         }
     }
 }

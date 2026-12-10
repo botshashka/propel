@@ -30,6 +30,14 @@ impl Run {
     }
 }
 
+/// Colour on both streams, nothing redrawn (what a test can capture).
+pub const COLOR: crate::ui::Term = crate::ui::Term {
+    color_out: true,
+    color_err: true,
+    live_err: false,
+    width: 80,
+};
+
 pub fn json(s: &str) -> Value {
     serde_json::from_str(s.trim()).unwrap_or_else(|e| panic!("not JSON ({e}): {s}"))
 }
@@ -122,6 +130,23 @@ impl Daemon {
     /// `propel ARGS` against this daemon (on its default socket).
     pub fn run(&self, args: &[&str]) -> Run {
         run_ctx(|| Ok(self.ctx()), args)
+    }
+
+    /// `propel ARGS` on a terminal that shows `term` (colour without a live spinner, say).
+    pub fn run_term(&self, args: &[&str], term: crate::ui::Term) -> Run {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = crate::run_term(
+            std::iter::once("propel").chain(args.iter().copied()),
+            term,
+            || Ok(self.ctx()),
+            &mut out,
+            &mut err,
+        );
+        Run {
+            code,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+        }
     }
 
     /// `propel ARGS` with stdout going to `out`.

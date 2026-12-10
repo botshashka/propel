@@ -60,9 +60,10 @@ jq '{id, name, cached: (.cached // false), server: .guest.server, critical_path_
 snapshot=$(jq -r .id "$OUT/build.json")
 
 step "POST /v1/instances over the Unix socket ($SOCK)"
-api POST /v1/instances "{\"snapshot\":\"$snapshot\"}" > "$OUT/instance.json"
+api POST /v1/instances "{\"snapshot\":\"$snapshot\",\"auto_name\":true}" > "$OUT/instance.json"
 instance=$(jq -r .id "$OUT/instance.json")
-jq '{id, state, slot, memory_backing, ports, clock, timings_ms}' "$OUT/instance.json"
+name=$(jq -r .name "$OUT/instance.json")
+jq '{id, name, snapshot_name, state, slot, memory_backing, ports, clock, timings_ms}' "$OUT/instance.json"
 host=$(jq -r '.ports[] | select(.role == "game") | .host' "$OUT/instance.json")
 echo "api_to_ready: $(jq .timings_ms.api_to_ready "$OUT/instance.json") ms (load→SLP $(jq .timings_ms.load_to_slp "$OUT/instance.json") ms); Minecraft on $host"
 
@@ -85,9 +86,10 @@ web POST "/v1/instances/$instance/exec" '{"line":"list","idle_ms":500}' | tee "$
 step "propel reset: a fresh copy of the snapshot in the same slot and port"
 "$PROPEL" --json reset "$instance" > "$OUT/reset.json"
 instance=$(jq -r .id "$OUT/reset.json")
-jq '{id, state, slot, ports, timings_ms}' "$OUT/reset.json"
+jq '{id, name, state, slot, ports, timings_ms}' "$OUT/reset.json"
 host2=$(jq -r '.ports[] | select(.role == "game") | .host' "$OUT/reset.json")
 [ "$host2" = "$host" ] || die "reset moved the server from $host to $host2"
+[ "$(jq -r .name "$OUT/reset.json")" = "$name" ] || die "reset renamed $name"
 "$PROPEL" ping "$host2"
 
 step "propel kill"

@@ -198,18 +198,18 @@ fn doctor_on_a_ready_azure_runner() {
     let r = h.run(&["doctor"]);
     assert_eq!(r.code, 8, "{}", r.err);
     assert!(r.out.contains("✗ Runtime assets"), "{}", r.out);
-    assert!(r.out.contains("fix: sudo propel setup"), "{}", r.out);
+    assert!(r.out.contains("hint: sudo propel setup"), "{}", r.out);
     // A fresh runner reports ignored MSRs: a warning, with the same fix.
     assert!(
         r.out.contains(
-            "  ! KVM MSR reports    on: nested KVM logs two per restore, and once they fill the console each one slows later restores\n                      fix: sudo propel setup\n"
+            "! KVM MSR reports    on: nested KVM logs two per restore, and once they fill the console each one slows later restores\n                     hint: sudo propel setup\n"
         ),
         "{}",
         r.out
     );
     assert!(
         r.out
-            .ends_with("1 problem: run the fix above, then `propel doctor` again.\n"),
+            .ends_with("1 problem: run the hints above, then propel doctor again.\n"),
         "{}",
         r.out
     );
@@ -226,20 +226,21 @@ fn doctor_on_a_ready_azure_runner() {
     let r = h.run(&["doctor"]);
     assert_eq!(r.code, 0, "{}", r.err);
     let want = "\
-Propel doctor — linux x86_64 · AMD EPYC 7763 64-Core Processor · hyperv-nested
+propel VERSION · Linux x86_64 · AMD EPYC 7763 64-Core Processor · hyperv-nested
 
-  ✓ KVM                /dev/kvm is usable (API 12)
-  ✓ Environment        nested under Hyper-V
-  ✓ Hyper-V TLB flush  Hyper-V flushes guest TLBs by hypercall: 4 KiB copy-on-write memory (file-4k) is refused here
-  ✓ Hugepages          2112 pages (4.1 GiB) free at peak; restored to 0
-  ✓ userfaultfd        available
-  ✓ KVM MSR reports    off
-  ✓ Memory backing     hugetlb-2m
-";
-    assert!(r.out.starts_with(want), "{}", r.out);
+✓ KVM                /dev/kvm is usable (API 12)
+✓ Environment        nested under Hyper-V
+✓ Hyper-V TLB flush  Hyper-V flushes guest TLBs by hypercall: 4 KiB copy-on-write memory (file-4k) is refused here
+✓ Hugepages          2112 pages (4.1 GiB) free at peak; restored to 0
+✓ userfaultfd        available
+✓ KVM MSR reports    off
+✓ Memory backing     hugetlb-2m
+"
+    .replace("VERSION", env!("CARGO_PKG_VERSION"));
+    assert!(r.out.starts_with(&want), "{}", r.out);
     assert!(
         r.out
-            .contains("  ✓ Runtime assets     installed: Firecracker 1.18.0"),
+            .contains("✓ Runtime assets     installed: Firecracker 1.18.0"),
         "{}",
         r.out
     );
@@ -265,7 +266,7 @@ Propel doctor — linux x86_64 · AMD EPYC 7763 64-Core Processor · hyperv-nest
     );
     assert!(
         v.out.contains(
-            "  ✓ KVM MSR reports    off\n                      /sys/module/kvm/parameters/report_ignored_msrs = N\n"
+            "✓ KVM MSR reports    off\n                     /sys/module/kvm/parameters/report_ignored_msrs = N\n"
         ),
         "{}",
         v.out
@@ -302,12 +303,12 @@ fn doctor_on_kvm_and_lima_hosts() {
     assert!(r.out.contains("· kvm-nested"));
     assert!(!r.out.contains("Hyper-V"));
     assert!(r.out.contains("! Runtime assets"));
-    assert!(r.out.contains("fix: cargo xtask dist"));
+    assert!(r.out.contains("hint: cargo xtask dist"));
 
     assert!(r.out.contains("! KVM MSR reports"), "{}", r.out);
 
     let r = Host::new(golden("lima-apple-vz.json")).run(&["doctor"]);
-    assert!(r.out.contains("linux aarch64 · apple-vz-nested"), "{}", r.out);
+    assert!(r.out.contains("Linux aarch64 · apple-vz-nested"), "{}", r.out);
     assert!(r.out.contains("✓ Transparent hugepages  always"), "{}", r.out);
     assert!(
         !r.out.contains("KVM MSR reports"),
@@ -330,7 +331,7 @@ fn doctor_unprivileged_and_without_kvm() {
     h.root = false;
     let r = h.run(&["doctor"]);
     assert!(r.out.contains("! KVM"), "{}", r.out);
-    assert!(r.out.contains("fix: sudo propel doctor"));
+    assert!(r.out.contains("hint: sudo propel doctor"));
     assert!(r.out.contains("– Hugepages"));
 
     f.kvm = KvmFacts::missing();
@@ -348,25 +349,32 @@ fn doctor_on_macs() {
     assert_eq!(
         r.out,
         "\
-Propel doctor — macos aarch64 · Apple M3 Pro
+propel VERSION · macOS ARCH · Apple M3 Pro
 
-  ✓ Apple silicon  Apple M3 Pro
-  ✓ macOS          15.3.1
-  ✓ Lima           limactl version 2.0.3
+✓ Apple silicon  Apple M3 Pro
+✓ macOS          15.3.1
+✓ Lima           limactl version 2.0.3
 
 Ready: this Mac can run Propel (the daemon runs in propel-vm, started on demand).
 "
-        .replace("aarch64", std::env::consts::ARCH)
+        .replace("VERSION", env!("CARGO_PKG_VERSION"))
+        .replace(
+            "ARCH",
+            match std::env::consts::ARCH {
+                "aarch64" => "arm64",
+                a => a,
+            }
+        )
     );
     let r = Host::new(mac("Apple M1", "14.6", None)).run(&["doctor"]);
     assert_eq!(r.code, 8);
     assert!(
         r.out
-            .ends_with("3 problems: run the fix above, then `propel doctor` again.\n"),
+            .ends_with("3 problems: run the hints above, then propel doctor again.\n"),
         "{}",
         r.out
     );
-    assert!(r.out.contains("fix: brew install lima"));
+    assert!(r.out.contains("hint: brew install lima"));
 }
 
 // ---- setup ----
@@ -445,50 +453,51 @@ fn setup_human_output() {
     let r = h.run(&["setup", "--ci"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(
-        r.out
-            .starts_with("Installing Propel runtime assets (Firecracker 1.18.0"),
+        r.out.starts_with(&format!(
+            "propel {} · Linux x86_64 · AMD EPYC 7763 64-Core Processor · hyperv-nested\n\n✓ Runtime assets  installed in ",
+            env!("CARGO_PKG_VERSION")
+        )),
         "{}",
         r.out
     );
-    assert!(r.out.contains("  ✓ Runtime assets  installed in "), "{}", r.out);
     assert!(r.out.contains("(4 downloads, 3 MiB)"), "{}", r.out);
     assert!(
         r.out.contains(
-            "  ✓ propel group    created; added dev (log out and back in to use propel without sudo)"
+            "✓ propel group    created; added dev (log out and back in to use propel without sudo)"
         )
     );
     assert!(
         r.out
-            .contains("  ✓ KVM access      udev rule installed (every user can open /dev/kvm)")
+            .contains("✓ KVM access      udev rule installed (every user can open /dev/kvm)")
     );
     assert!(
         r.out
-            .contains("  ✓ Daemon          systemd units installed; propel.socket enabled and listening"),
+            .contains("✓ Daemon          systemd units installed; propel.socket enabled and listening"),
         "{}",
         r.out
     );
     assert!(r.out.contains("\n\nSetup complete in "), "{}", r.out);
-    assert!(r.out.ends_with(" s. Next: propel doctor\n"));
-    assert_eq!(r.err, "  • Downloading the fakes…\n");
+    assert!(r.out.ends_with("s  next: propel doctor\n"), "{}", r.out);
+    assert_eq!(
+        r.err,
+        "· Installing runtime assets (Firecracker 1.18.0, kernel 6.1.155, Temurin 25.0.5.1+2, debian:trixie-slim)…\n\
+         · Downloading the fakes…\n"
+    );
 
     std::fs::create_dir_all(h.sysroot().join("etc")).unwrap();
     std::fs::write(h.sysroot().join("etc/group"), "propel:x:990:\n").unwrap();
     let r = h.run(&["setup", "-v"]);
     assert!(
         r.out
-            .contains("  ✓ Runtime assets  already installed — Firecracker 1.18.0"),
+            .contains("✓ Runtime assets  already installed — Firecracker 1.18.0"),
         "{}",
         r.out
     );
-    assert!(
-        r.out.contains("  ✓ propel group    exists; added dev"),
-        "{}",
-        r.out
-    );
+    assert!(r.out.contains("✓ propel group    exists; added dev"), "{}", r.out);
     assert!(!r.out.contains("KVM access"), "no udev rule without --ci");
     assert!(
         r.out
-            .contains("  ✓ Daemon          systemd units already in place; propel.socket "),
+            .contains("✓ Daemon          systemd units already in place; propel.socket "),
         "{}",
         r.out
     );
@@ -498,11 +507,7 @@ fn setup_human_output() {
 
     std::fs::write(h.sysroot().join("etc/group"), "propel:x:990:dev\n").unwrap();
     let r = h.run(&["setup"]);
-    assert!(
-        r.out.contains("  ✓ propel group    already in place"),
-        "{}",
-        r.out
-    );
+    assert!(r.out.contains("✓ propel group    already in place"), "{}", r.out);
     assert_eq!(h.run(&["-q", "setup"]).out, "");
 }
 
@@ -519,7 +524,7 @@ fn setup_turns_kvm_msr_reports_off_and_persists_it() {
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(
         r.out.contains(
-            "  ✓ KVM MSR reports  turned off; modprobe.d option installed (keeps restores off a busy console)"
+            "✓ KVM MSR reports  turned off; modprobe.d option installed (keeps restores off a busy console)"
         ),
         "{}",
         r.out
@@ -535,7 +540,7 @@ fn setup_turns_kvm_msr_reports_off_and_persists_it() {
     let r = h.run(&["setup"]);
     assert!(
         r.out.contains(
-            "  ✓ KVM MSR reports  already off; modprobe.d option already in place (keeps restores off a busy console)"
+            "✓ KVM MSR reports  already off; modprobe.d option already in place (keeps restores off a busy console)"
         ),
         "{}",
         r.out
@@ -546,7 +551,7 @@ fn setup_turns_kvm_msr_reports_off_and_persists_it() {
     let r = h.run(&["setup"]);
     assert!(
         r.out
-            .contains("  ✓ KVM MSR reports  turned off; modprobe.d option already in place"),
+            .contains("✓ KVM MSR reports  turned off; modprobe.d option already in place"),
         "{}",
         r.out
     );
@@ -554,7 +559,7 @@ fn setup_turns_kvm_msr_reports_off_and_persists_it() {
     let r = h.run(&["setup"]);
     assert!(
         r.out
-            .contains("  ✓ KVM MSR reports  already off; modprobe.d option updated"),
+            .contains("✓ KVM MSR reports  already off; modprobe.d option updated"),
         "{}",
         r.out
     );
@@ -641,7 +646,9 @@ fn setup_on_macs_checks_then_needs_the_bridge() {
     let r = Host::new(mac("Apple M4 Max", "26.1", Some("limactl version 2.1.0"))).run(&["setup"]);
     assert_eq!(r.code, 8);
     assert!(
-        r.out.starts_with("Propel setup — macOS\n\n  ✓ Apple silicon"),
+        r.out
+            .starts_with(&format!("propel {} · macOS", env!("CARGO_PKG_VERSION")))
+            && r.out.contains("\n\n✓ Apple silicon"),
         "{}",
         r.out
     );

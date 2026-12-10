@@ -46,7 +46,7 @@ use propel_proto::api::{
 };
 use propel_proto::guest::LaunchEgress;
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -127,7 +127,6 @@ impl Table {
                 record: Some(Record {
                     instance: i.clone(),
                     holder_pid: 0,
-                    snapshot_name: None,
                     clock_offset_ms: 0,
                     inject_entropy: true,
                 }),
@@ -146,6 +145,8 @@ struct Inner {
     pool: Arc<SlotPool>,
     disk: Arc<DiskJobs>,
     table: Mutex<Table>,
+    /// Auto-generated names of spawns not yet in the table (see [`Inner::claim_names`]).
+    claimed: Mutex<BTreeSet<String>>,
     builds: Mutex<BTreeMap<u64, Arc<AtomicBool>>>,
     builds_done: Condvar,
     next_build: AtomicU64,
@@ -202,6 +203,22 @@ struct Start {
 
 fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Auto-generated names held by a spawn until it returns: by then its instances are in the
+/// table (or were killed), so the names are either listed or free again.
+struct Claim<'a> {
+    inner: &'a Inner,
+    names: Vec<String>,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let mut c = guard(&self.inner.claimed);
+        for n in &self.names {
+            c.remove(n);
+        }
+    }
 }
 
 fn not_running(l: &Listed) -> PropelError {
@@ -271,6 +288,7 @@ impl Supervisor {
                 pool,
                 disk,
                 table: Mutex::new(Table::default()),
+                claimed: Mutex::new(BTreeSet::new()),
                 builds: Mutex::new(BTreeMap::new()),
                 builds_done: Condvar::new(),
                 next_build: AtomicU64::new(0),
@@ -296,6 +314,18 @@ impl Inner {
 
     fn listed(&self) -> Vec<Listed> {
         guard(&self.table).listed(self.run())
+    }
+
+    /// `count` auto-generated names (`<base>-<n>`, [`instance::auto_names`]) no live instance
+    /// and no concurrent spawn holds, claimed until the returned [`Claim`] drops: two spawns
+    /// racing never pick the same name.
+    fn claim_names(&self, base: Option<&str>, count: u32) -> Claim<'_> {
+        let mut claimed = guard(&self.claimed);
+        let listed = self.listed();
+        let live = listed.iter().filter(|l| l.live).filter_map(Listed::name);
+        let names = instance::auto_names(base, live.chain(claimed.iter().map(String::as_str)), count);
+        claimed.extend(names.iter().cloned());
+        Claim { inner: self, names }
     }
 
     fn find(&self, arg: &str) -> Result<Listed> {
@@ -935,12 +965,21 @@ impl Backend for Supervisor {
         for id in &taken {
             inner.kill_id(id);
         }
+        // Auto names come from the snapshot's name, so after the plan; held until the instances
+        // are listed.
+        let claim = (req.name.is_none() && req.auto_name)
+            .then(|| inner.claim_names(plan.m.name.as_deref(), req.count));
+        let names = match &claim {
+            Some(c) => c.names.iter().cloned().map(Some).collect(),
+            None => names,
+        };
         let specs = names
             .into_iter()
             .map(|n| inner.spec(&plan, n, None, &k))
             .collect();
         let r = inner.start_all(specs, &k);
         drop(plan);
+        drop(claim);
         r
     }
 

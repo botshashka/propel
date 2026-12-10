@@ -9,11 +9,13 @@ pub(crate) mod debug;
 pub(crate) mod host;
 pub(crate) mod instances;
 pub mod lima;
+pub(crate) mod logfilter;
 pub(crate) mod ping;
 pub(crate) mod serve;
 pub(crate) mod snapshots;
 #[cfg(test)]
 pub(crate) mod testkit;
+pub mod ui;
 pub(crate) mod vm;
 
 use clap::Parser;
@@ -22,6 +24,7 @@ use client::Client;
 pub use ctx::Ctx;
 use propel_core::recipe::{self, Plugin, Recipe};
 use propel_core::{PropelError, Result};
+use propel_proto::{ErrorCode, ErrorObject};
 use serde::Serialize;
 use std::ffi::OsString;
 use std::io::Write;
@@ -33,20 +36,56 @@ pub struct Out {
     pub json: bool,
     pub quiet: bool,
     pub verbose: u8,
+    /// What stdout and stderr can show (colour, live progress).
+    pub ui: ui::Term,
 }
 
-/// Runs `propel` with `args` (including argv[0]) on the real machine; returns the exit code.
+impl Out {
+    /// Plain output (no colour, no live progress) with these flags.
+    pub fn plain(json: bool, quiet: bool, verbose: u8) -> Out {
+        Out {
+            json,
+            quiet,
+            verbose,
+            ui: ui::Term::plain(),
+        }
+    }
+
+    /// The style for stdout.
+    pub fn style(self) -> ui::Style {
+        self.ui.out()
+    }
+}
+
+/// Runs `propel` with `args` (including argv[0]) on the real machine and terminal; returns the
+/// exit code.
 pub fn run<I, T>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> u8
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    run_with(args, Ctx::from_env, out, err)
+    run_term(args, ui::Term::detect(), Ctx::from_env, out, err)
 }
 
-/// [`run`] against an injected machine (`ctx` is built only once the arguments parse).
+/// [`run`] against an injected machine (`ctx` is built only once the arguments parse), with
+/// plain output.
 pub fn run_with<I, T>(
     args: I,
+    ctx: impl FnOnce() -> Result<Ctx>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    run_term(args, ui::Term::plain(), ctx, out, err)
+}
+
+/// [`run_with`] on a terminal that shows `term`.
+pub fn run_term<I, T>(
+    args: I,
+    term: ui::Term,
     ctx: impl FnOnce() -> Result<Ctx>,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -64,6 +103,7 @@ where
         json: cli.global.json,
         quiet: cli.global.quiet,
         verbose: cli.global.verbose,
+        ui: term,
     };
     match ctx().and_then(|ctx| dispatch(cli, &ctx, o, out, err)) {
         Ok(()) => 0,
@@ -85,11 +125,7 @@ fn clap_error(e: &clap::Error, json: bool, out: &mut dyn Write, err: &mut dyn Wr
             if json {
                 report(
                     &PropelError::InvalidArgument(clap_message(&e.render().to_string())),
-                    Out {
-                        json: true,
-                        quiet: false,
-                        verbose: 0,
-                    },
+                    Out::plain(true, false, 0),
                     err,
                 );
             } else {
@@ -115,7 +151,8 @@ fn clap_message(rendered: &str) -> String {
     }
 }
 
-/// Renders an error: the `{"error":…}` body with `--json`, else `error[code]: message`.
+/// Renders an error: the `{"error":…}` body with `--json`, else `error[code]: message` and, when
+/// there is one, a `hint:` line with the command that helps.
 pub fn report(e: &PropelError, o: Out, err: &mut dyn Write) {
     if o.json {
         let _ = writeln!(
@@ -123,16 +160,51 @@ pub fn report(e: &PropelError, o: Out, err: &mut dyn Write) {
             "{}",
             serde_json::to_string(&e.to_body()).expect("error bodies serialise")
         );
-    } else {
-        let _ = writeln!(err, "error[{}]: {e}", e.code());
-        if let PropelError::RecipeInvalid { problems, .. } = e
-            && problems.len() > 1
-        {
-            for p in problems {
-                let _ = writeln!(err, "  - {p}");
-            }
+        return;
+    }
+    let s = o.ui.err();
+    let _ = writeln!(err, "{} {e}", s.error(format!("error[{}]:", e.code())));
+    if let PropelError::RecipeInvalid { problems, .. } = e
+        && problems.len() > 1
+    {
+        for p in problems {
+            let _ = writeln!(err, "  - {p}");
         }
     }
+    if let Some(h) = hint(e) {
+        let _ = writeln!(err, "{}  {}", s.dim("hint:"), s.accent(h));
+    }
+}
+
+/// The command that helps with `e`: its `details.hint`, else one by code.
+pub fn hint(e: &PropelError) -> Option<String> {
+    let details = e.details();
+    if let Some(h) = details
+        .as_ref()
+        .and_then(|d| d.get("hint"))
+        .and_then(serde_json::Value::as_str)
+    {
+        return Some(h.to_owned());
+    }
+    match e.code() {
+        ErrorCode::SnapshotStale => Some("propel spawn --rebuild-stale".into()),
+        _ => None,
+    }
+}
+
+/// An error with a `hint` (carried in `details.hint`, so `--json` callers see it too).
+pub(crate) fn hinted(
+    code: ErrorCode,
+    message: impl Into<String>,
+    hint: &str,
+    details: serde_json::Value,
+) -> PropelError {
+    let mut d = match details {
+        serde_json::Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    };
+    d.insert("hint".into(), hint.into());
+    PropelError::Reported(ErrorObject::new(code, message).with_details(serde_json::Value::Object(d)))
 }
 
 /// One line of text output.
@@ -148,7 +220,7 @@ pub(crate) fn emit_json<T: Serialize>(out: &mut dyn Write, v: &T) -> Result<()> 
 fn dispatch(cli: Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
     use lima::Policy::{Lenient, Strict};
     let host = cli.global.host.as_ref();
-    let client = |p, err: &mut dyn Write| client::connect(ctx, host, p, o.quiet, err);
+    let client = |p, err: &mut dyn Write| client::connect(ctx, host, p, o, err);
     match &cli.cmd {
         Cmd::Version => version(o, out),
         Cmd::Init(a) => init(a, o, out),
@@ -161,17 +233,22 @@ fn dispatch(cli: Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn Writ
         Cmd::Snapshots(c) => snapshots::run(&client(Strict, err)?, c, o, out),
         Cmd::Serve(a) => serve::serve(ctx, a),
         Cmd::Spawn(a) => {
-            let req = instances::spawn_plan(a)?;
-            instances::spawn(&client(Strict, err)?, &req, o, out)
+            let snapshot = instances::spawn_plan(a, Path::new("."))?;
+            instances::spawn(&client(Strict, err)?, a, snapshot, o, out)
         }
         Cmd::Reset(a) => instances::reset(&client(Strict, err)?, a, o, out),
         // What drains a daemon of another build still works on it.
         Cmd::Ls(a) => instances::ls(&client(Lenient, err)?, a, o, out),
         Cmd::Kill(a) => instances::kill(&client(Lenient, err)?, a, o, out),
-        Cmd::Exec(a) => instances::exec(&client(Strict, err)?, a, o, out, err),
+        Cmd::Exec(a) => {
+            a.target().map_err(PropelError::InvalidArgument)?;
+            instances::exec(&client(Strict, err)?, a, o, out, err)
+        }
         Cmd::Logs(a) => instances::logs(&client(Strict, err)?, a, o, out),
         // An address needs no daemon (and no VM).
-        Cmd::Ping(a) if ping::address(&a.target).is_some() => ping::ping(&Client::new(ctx, host), a, o, out),
+        Cmd::Ping(a) if a.target.as_deref().and_then(ping::address).is_some() => {
+            ping::ping(&Client::new(ctx, host), a, o, out)
+        }
         Cmd::Ping(a) => ping::ping(&client(Strict, err)?, a, o, out),
         Cmd::Debug(c) => debug::run(ctx, c, o, out, err),
         Cmd::Vm(c) => match &ctx.bridge {
@@ -294,12 +371,19 @@ fn init(a: &InitArgs, o: Out, out: &mut dyn Write) -> Result<()> {
         if !a.accept_eula {
             w(out, "Before building, accept the Minecraft EULA (https://aka.ms/MinecraftEULA): set `eula = true`.".into())?;
         }
-        w(
-            out,
-            format!("Next: propel build {} && propel spawn {name}", a.dir.display()),
-        )?;
+        w(out, init_next(&a.dir))?;
     }
     Ok(())
+}
+
+/// `init`'s last line: `build` and `spawn` take the recipe in the current directory.
+pub(crate) fn init_next(dir: &Path) -> String {
+    let cd = if dir == Path::new(".") {
+        String::new()
+    } else {
+        format!("cd {} && ", dir.display())
+    };
+    format!("next: {cd}propel build && propel spawn")
 }
 
 /// Resolves `propel build [RECIPE]` to a file: a directory means `<dir>/propel.toml`.

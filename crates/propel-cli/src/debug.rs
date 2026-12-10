@@ -80,7 +80,8 @@ fn exec(ctx: &Ctx, a: &DebugExecArgs, o: Out, out: &mut dyn Write, err: &mut dyn
 }
 
 /// `exec` against the guest behind `uds`.
-pub fn exec_at(uds: &Path, a: &ExecOpts, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
+pub fn exec_at(uds: &Path, opts: &ExecOpts, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
+    let a = &opts.flags;
     if a.shell {
         let r = vsock::shell_exec(uds, &a.argv, dur(a.timeout))?;
         if o.json {
@@ -104,7 +105,10 @@ pub fn exec_at(uds: &Path, a: &ExecOpts, o: Out, out: &mut dyn Write, err: &mut 
         .map(regex::Regex::new)
         .transpose()
         .map_err(|e| PropelError::InvalidArgument(format!("--expect: {e}")))?;
-    let line_text = a.line.as_deref().expect("clap requires a line without --shell");
+    let line_text = opts
+        .line
+        .as_deref()
+        .expect("clap requires a line without --shell");
     let r = vsock::console_exec(uds, line_text, expect.as_ref(), dur(a.idle), dur(a.timeout))?;
     if o.json {
         return crate::emit_json(out, &r);

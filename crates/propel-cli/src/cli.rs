@@ -1,6 +1,6 @@
 //! The `propel` command tree (spec §5.1).
 
-use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use propel_core::duration::{HumanDuration, SignedDuration};
 use propel_core::net::slots::MAX_SLOTS;
 use propel_core::recipe::{DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, PORTS_PER_SLOT};
@@ -196,7 +196,7 @@ pub struct BuildArgs {
     /// The recipe, as a flag (same as the positional argument).
     #[arg(long = "recipe", value_name = "PATH", conflicts_with = "recipe")]
     pub recipe_flag: Option<PathBuf>,
-    /// Snapshot name (default: the recipe's `name`).
+    /// Snapshot name (default: the recipe's `name`, else the recipe directory's name).
     #[arg(long)]
     pub name: Option<String>,
     /// Fail if resolution would change propel.lock.
@@ -232,8 +232,10 @@ pub enum WaitArg {
 
 #[derive(Debug, Args)]
 pub struct SpawnArgs {
-    /// Snapshot id, unique id prefix, or name (default: the snapshot of ./propel.toml).
+    /// Snapshot id, unique id prefix, or name (default: the snapshot of ./propel.toml, else the
+    /// only snapshot there is).
     pub snapshot: Option<String>,
+    /// Instance name (default: `<snapshot>-<n>`, the lowest free n).
     #[arg(long)]
     pub name: Option<String>,
     #[arg(
@@ -281,12 +283,9 @@ pub struct LsArgs {
     pub snapshot: Option<String>,
 }
 
-/// What `exec` and `debug exec` run in the guest.
+/// How `exec` and `debug exec` run a line or command in the guest (everything but the line).
 #[derive(Debug, Args)]
-pub struct ExecOpts {
-    /// Console line.
-    #[arg(required_unless_present = "shell", conflicts_with = "shell")]
-    pub line: Option<String>,
+pub struct ExecFlags {
     /// Return once a logged line matches this regex (ANSI stripped).
     #[arg(long, conflicts_with = "shell")]
     pub expect: Option<String>,
@@ -301,26 +300,69 @@ pub struct ExecOpts {
     pub argv: Vec<String>,
 }
 
+/// What `debug exec` runs in the guest.
+#[derive(Debug, Args)]
+pub struct ExecOpts {
+    /// Console line.
+    #[arg(required_unless_present = "shell", conflicts_with = "shell")]
+    pub line: Option<String>,
+    #[command(flatten)]
+    pub flags: ExecFlags,
+}
+
+/// `exec [INSTANCE] LINE` or `exec [INSTANCE] --shell -- ARGV…`: the instance defaults to the only
+/// running one.
 #[derive(Debug, Args)]
 pub struct ExecArgs {
-    pub instance: String,
+    /// `[INSTANCE] LINE` (quote a line with spaces), or `[INSTANCE]` with --shell.
+    #[arg(value_name = "INSTANCE] [LINE", num_args = 0..=2)]
+    pub words: Vec<String>,
     #[command(flatten)]
-    pub run: ExecOpts,
+    pub flags: ExecFlags,
+}
+
+impl ExecArgs {
+    /// The instance (`None`: the only running one) and the console line (`None` with --shell).
+    pub fn target(&self) -> Result<(Option<&str>, Option<&str>), String> {
+        let w: Vec<&str> = self.words.iter().map(String::as_str).collect();
+        match (self.flags.shell, w.as_slice()) {
+            (true, []) => Ok((None, None)),
+            (true, [i]) => Ok((Some(i), None)),
+            (true, _) => Err(format!(
+                "--shell takes at most an INSTANCE before `--`, not {:?}",
+                self.words
+            )),
+            (false, []) => {
+                Err("a console line is required: `propel exec [INSTANCE] LINE` (or --shell -- ARGV…)".into())
+            }
+            (false, [line]) => Ok((None, Some(line))),
+            (false, [i, line]) => Ok((Some(i), Some(line))),
+            (false, _) => Err(format!(
+                "expected `[INSTANCE] LINE`, got {} words (quote a line with spaces)",
+                w.len()
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Args)]
 pub struct LogsArgs {
-    pub instance: String,
+    /// Instance id/name (default: the only running instance).
+    pub instance: Option<String>,
     #[arg(short = 'f', long)]
     pub follow: bool,
     #[arg(long, value_name = "OFFSET")]
     pub from: Option<u64>,
+    /// Every line as logged (by default an offline server's Mojang-discovery retry traces are
+    /// hidden; -v shows them too).
+    #[arg(long)]
+    pub raw: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct PingArgs {
-    /// Instance id/name, or HOST:PORT.
-    pub target: String,
+    /// Instance id/name, or HOST:PORT (default: the only running instance).
+    pub target: Option<String>,
     #[arg(long, value_name = "DUR", default_value = "5s")]
     pub timeout: HumanDuration,
 }
@@ -442,8 +484,8 @@ pub struct DebugControlArgs {
     pub timeout: HumanDuration,
 }
 
+/// Without INSTANCE, --all or --snapshot: the only running instance.
 #[derive(Debug, Args)]
-#[command(group(ArgGroup::new("which").required(true).multiple(true).args(["instances", "all", "snapshot"])))]
 pub struct KillArgs {
     pub instances: Vec<String>,
     #[arg(long, conflicts_with = "instances")]

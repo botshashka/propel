@@ -256,16 +256,15 @@ pub fn connect(
     ctx: &Ctx,
     host: Option<&Host>,
     policy: crate::lima::Policy,
-    quiet: bool,
+    o: crate::Out,
     err: &mut dyn Write,
 ) -> Result<Client> {
     match (host, &ctx.bridge) {
         (None, Some(b)) => {
-            b.ensure(policy, &mut |m| {
-                if !quiet {
-                    let _ = writeln!(err, "{m}");
-                }
-            })?;
+            // Starting or upgrading the VM takes seconds: each step is a spinner phase.
+            let mut sp = crate::ui::Spinner::new(o.ui, o.quiet, err);
+            b.ensure(policy, &mut |m| sp.step(m))?;
+            sp.finish_phase(None);
             Ok(b.client())
         }
         _ => Ok(Client::new(ctx, host)),

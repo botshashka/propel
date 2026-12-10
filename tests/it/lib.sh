@@ -199,7 +199,7 @@ timers_ok() {
 restored_log() {
   local f=$1 want=$2 id raw out
   id=$(id_of "$f")
-  raw=$(sp logs "$id") || die "$id: propel logs failed"
+  raw=$(sp logs --raw "$id") || die "$id: propel logs failed"
   out=$(strip_ansi <<< "$raw")
   if ! grep -qF -- "$want" <<< "$out"; then
     tail -20 <<< "$out" >&2
