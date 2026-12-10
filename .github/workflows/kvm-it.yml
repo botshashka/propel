@@ -655,4 +655,5 @@ jobs:
             ${{ runner.temp }}/it/*.verdict
             ${{ runner.temp }}/it/*.bench
             ${{ runner.temp }}/it/native.log
+            ${{ runner.temp }}/it/dmesg-*.log
             ${{ runner.temp }}/it/mocknet/queries.log

@@ -39,7 +39,10 @@ host_state() {
     --arg ct "$(sudo conntrack -C 2> /dev/null || echo -)" \
     --arg la "$(cut -d' ' -f1-3 /proc/loadavg)" \
     --arg procs "$(pgrep -c -f 'propel debug hold' || true) $(pgrep -c -x firecracker || true)" \
-    '{hp: $hp, cgroup: $cg, conntrack: $ct, load: $la, holders_fc: $procs, vmstat: $vm}'
+    --arg kvm "$(sudo find /sys/kernel/debug/kvm -mindepth 1 -maxdepth 1 -type d 2> /dev/null | wc -l)" \
+    --arg threads "$(ps -eLf --no-headers | wc -l)" \
+    --arg netns "$(sudo lsns -t net -n 2> /dev/null | wc -l)" \
+    '{hp: $hp, cgroup: $cg, conntrack: $ct, load: $la, holders_fc: $procs, kvm_vms: $kvm, threads: $threads, netns: $netns, vmstat: $vm}'
 }
 
 # `spawn_it TAG FILE [ARGS…]`: spawns from the IT snapshot into FILE, checking the instance JSON.
@@ -113,6 +116,7 @@ cmd_it2() {
     record "$f" it2 "{wall_ms: $(cat "$f.wall"), fc_anon_2m: $anon2m, host: $(host_state)}"
     log "IT-2 #$i ok: load→SLP $(jq .timings_ms.load_to_slp "$f") ms"
   done
+  sudo dmesg -T > "$IT/dmesg-it2.log" 2>&1 || true
   local med
   med=$(jq -r 'select(.it == "it2") | .timings_ms.load_to_slp' "$IT/results.jsonl" | median)
   log "IT-2: $n/$n, load→SLP $(jq -r 'select(.it == "it2") | .timings_ms.load_to_slp' "$IT/results.jsonl" | stats)"
