@@ -52,10 +52,10 @@ Hyper-V, 4 vCPU), full counts. Ranges are across the 4 runners.
 | API → ready (`POST /v1/instances` → ready) | median ≤ 120 ms | median **66–90 ms** |
 | snapshot critical path (bake cached) | ≤ 45 s | **34.3–43.2 s** |
 | full cold prepare (bake uncached) | ≤ 120 s | **57.3–76.2 s** |
-| UFFD fallback (forced `uffd-4k`) | IT-8 on ≥ 2 Azure runners | 3 of 4: medians 165.7–238.2 ms, and 253.2 ms on one runner. Across 5 runs, 13 of 18 runners met IT-8's 250 ms bar, so this row isn't reliably green yet |
+| UFFD fallback (forced `uffd-4k`) | IT-8 on ≥ 2 Azure runners | 3 of 4: medians 165.7–238.2 ms, and 253.2 ms on one runner. Across 6 runs, 17 of 22 runners met IT-8's 250 ms bar, so this row isn't reliably green yet |
 | correctness, MSPT parity, clock step (20/20), 4 in parallel, crash cleanup | IT-1…IT-7, IT-9…IT-12 | all pass on 4/4 runners |
 
-This is the run where every row passed. In another run, one Xeon Platinum 8573C runner measured a
+Every row passed in this run and again on the final code (run 48580169043). In another run, one Xeon Platinum 8573C runner measured a
 warm-restore median of 119.2 ms, over the 100 ms bar. The report lists every run.
 
 The JUnit example (4 tests at a time, 8 servers) measured `api_to_ready` p50 260.3 ms / p95

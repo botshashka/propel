@@ -14,14 +14,18 @@ Times are in milliseconds unless marked otherwise. The tables round them to 0.1 
 seconds. MSPT values are shown exactly as recorded. The tables were generated from the artifacts by
 script, not typed in by hand.
 
-## Result: §7.3 passed on one run, and is not reliably green yet
+## Result: §7.3 passed on two runs, and is not reliably green yet
 
-**Run 48551738921 passes every §7.3 row on 4 runners.** The other runs on this PR are covered
-[below](#all-runs-on-this-pr). Two rows sit at their bars on some GitHub hosts:
+**Run 48551738921, the run this report is built on, passes every §7.3 row on 4 runners.** So does
+run [48580169043](https://github.com/botshashka/propel/actions/runs/48580169043), on `699dc84`:
+the PR's last code change, with the daemon token fix and the setup-propel changes.
+
+The other runs on this PR are covered [below](#all-runs-on-this-pr). Two rows sit at their bars on
+some GitHub hosts:
 
 - **warm restore**: a Xeon Platinum 8573C runner measured a **119.2 ms** median in one run, over
   the 100 ms bar, and 98.6 ms in another;
-- **UFFD fallback**: IT-8 met its 250 ms median on 13 of 18 runner-runs.
+- **UFFD fallback**: IT-8 met its 250 ms median on 17 of 22 runner-runs.
 
 
 | | |
@@ -64,7 +68,7 @@ the runners' `acceptance.json` (artifact `acceptance-gate`).
 | Clock | IT-4 20/20 on ≥ 1 runner | runner 1: 10 × +24h and 10 × +30d, each with a 60 s watch. Runners 2–4 ran 3 + 3 with 20 s watches | ✅ |
 | Parallel | IT-5 on every runner | 4/4: 4 concurrent instances ladder-clean, then the chunk-gen bench, and a 5th spawn refused with `capacity_exhausted` | ✅ |
 | Prepare | snapshot critical path ≤ 45 s; full cold prepare (bake uncached, assets cached) ≤ 120 s | critical path **34.3–43.2 s**; cold prepare **57.3–76.2 s** | ✅ |
-| UFFD fallback | IT-8 on ≥ 2 Azure runners | passed on **3** Azure runners (medians 165.7, 185.7 and 238.2 ms). It missed its 250 ms bar on runner 2 (EPYC 7763) at **253.2 ms**. **Not reliably green:** 13 of 18 runner-runs across 5 runs ([below](#it-8-the-forced-uffd-daemon-sits-at-its-250-ms-bar)) | ✅ here, ⚠️ across runs |
+| UFFD fallback | IT-8 on ≥ 2 Azure runners | passed on **3** Azure runners (medians 165.7, 185.7 and 238.2 ms). It missed its 250 ms bar on runner 2 (EPYC 7763) at **253.2 ms**. **Not reliably green:** 17 of 22 runner-runs across 6 runs ([below](#it-8-the-forced-uffd-daemon-sits-at-its-250-ms-bar)) | ✅ here, ⚠️ across runs |
 | macOS bridge (manual, a maintainer's Apple M3) | `propel setup` from scratch → `prepare` → 20 × `spawn`/`ping` → `kill`; 0 new `ssh`; warm spawn median recorded | **Pending:** the maintainer verifies this before tagging ([below](#macos-bridge-manual-row)) | ⏳ |
 
 ## Per-runner results (run 48551738921)
@@ -157,7 +161,7 @@ Other evidence from the artifacts:
 ### IT-8: the forced-uffd daemon sits at its 250 ms bar
 
 The 4 KiB userfaultfd backing (`--memory-backing uffd`) is the fallback for hosts without 2 MiB
-hugepages. Across the 5 runs on this PR, 18 runners measured it. **13 passed IT-8's 250 ms
+hugepages. Across the 6 runs on this PR, 22 runners measured it. **17 passed IT-8's 250 ms
 load→SLP median bar and 5 missed it.**
 
 The misses were not tied to one CPU:
@@ -165,8 +169,8 @@ The misses were not tied to one CPU:
 | CPU | measured | misses |
 |---|---|---|
 | EPYC 7763 | 6 | 4 |
-| EPYC 9V74 | 7 | 1 (262.9 ms; every other one was ≤ 198 ms) |
-| EPYC 9V45 | 3 | 0 |
+| EPYC 9V74 | 9 | 1 (262.9 ms; every other one was ≤ 212.5 ms) |
+| EPYC 9V45 | 5 | 0 |
 | Xeon 8573C | 2 | 0 |
 
 | run | runner | CPU | IT-8 load→SLP median | p95 | fault p50 (µs) | result |
@@ -189,13 +193,17 @@ The misses were not tied to one CPU:
 | 48571632353 | 2 | AMD EPYC 9V74 80-Core Processor | 174.7 | 185.6 | 23 | pass |
 | 48571632353 | 3 | AMD EPYC 9V74 80-Core Processor | 174.5 | 189.5 | 25 | pass |
 | 48571632353 | 4 | AMD EPYC 9V74 80-Core Processor | 197.6 | 215.2 | 24.5 | pass |
+| 48580169043 | 1 | AMD EPYC 9V45 96-Core Processor | 180.3 | 203.4 | 20.5 | pass |
+| 48580169043 | 2 | AMD EPYC 9V74 80-Core Processor | 212.5 | 224 | 25 | pass |
+| 48580169043 | 3 | AMD EPYC 9V45 96-Core Processor | 156.3 | 168.7 | 20 | pass |
+| 48580169043 | 4 | AMD EPYC 9V74 80-Core Processor | 171.5 | 196 | 24 | pass |
 
 The handler's own fault service time stayed between 20 and 32 µs (p50) throughout. The variance is
 in the rest of the restore, on shared Azure hosts. Every IT-8 restore passed the whole per-restore
 ladder; only the median bar was missed.
 
 **§7.3's "IT-8 on ≥ 2 Azure runners" row is therefore not reliably green.** Measured runners
-passing IT-8, per run: 3 of 4, 3 of 4, 2 of 3, 1 of 3 and 4 of 4. The first run gated IT-8 on
+passing IT-8, per run: 3 of 4, 3 of 4, 2 of 3, 1 of 3, 4 of 4 and 4 of 4. The first run gated IT-8 on
 every runner. Commit `b53f6c3` aligned the workflow with §7.3: an IT-8 miss now fails its own
 step, but not its runner's job. IT-7 on uffd still runs after a median miss, and the `gate` job
 checks the §7.3 table as written.
@@ -408,6 +416,7 @@ bar.
 | 48559119398 | `f26e9cc` | an AWS runner stopped by an HTTP 429 before any IT, so only 3 runners measured |
 | 48566774980 | `235de8a` | a daemon race in setup on runner 1; the AWS `examples` runner had no `conntrack`; IT-8 passed on 1 of 3 |
 | 48571632353 | `4e3bd25` | the Xeon 8573C warm-restore miss; the AWS `examples` runner again had no `conntrack` |
+| **48580169043** | `699dc84` | **§7.3 passes on 4 runners** (below) |
 
 
 ### Run 48559119398 (`f26e9cc`)
@@ -464,6 +473,29 @@ fix.
 Propel treats `conntrack` as best-effort: it only flushes a kept slot's connection table between
 leases. Since commit `55fd469`, setup-propel installs the required tools strictly, and
 `conntrack` only when the mirror has it, with a warning otherwise.
+
+### Run 48580169043 (`699dc84`)
+
+Run [48580169043](https://github.com/botshashka/propel/actions/runs/48580169043) passed in full,
+`gate` included. It ran on `propel 0.1.0 build 1c5596ecab21` with the same `assets_hash`, on 4
+Azure runners: 2 × EPYC 9V45 and 2 × EPYC 9V74.
+
+| measure | range across the 4 runners |
+|---|---|
+| warm restore load→SLP median | 59.5–78.9 ms |
+| warm restore p95 | 67.5–88.2 ms |
+| API→ready median | 67.4–86.1 ms |
+| critical path | 36–38.4 s |
+| cold prepare | 59.9–67.7 s |
+| IT-8 median | 156.3–212.5 ms, on all 4 runners |
+
+IT-4 ran 20/20 on runner 1.
+
+Its `examples` job ran on Azure (EPYC 7763):
+
+- `junit-ci` had 8 spawns, 4 at once: `api_to_ready` p50 298.9 / p95 697.1 ms, `load_to_slp`
+  p50 136.9 / p95 151.7 ms;
+- `api-demo` printed `api_to_ready: 192.326791 ms (load→SLP 76.306 ms)`.
 
 **An AWS measurement of §7.3 is still outstanding.** No run here gave one.
 
