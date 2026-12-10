@@ -69,6 +69,10 @@ fn tokens_compare_in_constant_time_and_are_made_once() {
     assert!(t.chars().all(|c| c.is_ascii_hexdigit()));
     assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o640);
     assert_eq!(load_or_create_token(&p, None).unwrap(), t, "kept");
+    // A world-readable token (copied in by hand) is kept but made 0640 again.
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(load_or_create_token(&p, None).unwrap(), t);
+    assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o640);
     // An empty file gets a new token; an unreadable one is an error.
     std::fs::write(&p, "\n").unwrap();
     assert_ne!(load_or_create_token(&p, None).unwrap(), t);
@@ -233,4 +237,37 @@ fn an_idle_daemon_exits_by_itself_but_not_while_busy() {
         std::thread::sleep(Duration::from_millis(50));
     }
     d.thread.take().unwrap().join().unwrap().unwrap();
+}
+
+#[test]
+fn a_listener_that_cannot_open_shuts_the_backend_down_and_unbinds() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let cfg = ListenConfig {
+        unix: d.path().join("propel.sock"),
+        http: Some(taken.local_addr().unwrap()),
+        token_path: d.path().join("api-token"),
+        group: None,
+        idle_exit: None,
+        activation: false,
+    };
+    let fake = FakeBackend::new();
+    let e = run_until(fake.clone(), &cfg, std::future::pending(), |_| {
+        panic!("never ready")
+    })
+    .unwrap_err();
+    assert!(e.to_string().contains("bind --http"), "{e}");
+    assert_eq!(fake.state().calls, ["shutdown"]);
+    assert!(!cfg.unix.exists(), "the socket it bound is gone");
+
+    // A live daemon's socket is refused, and left alone.
+    let live = bind_unix(&cfg.unix, None).unwrap();
+    let cfg = ListenConfig { http: None, ..cfg };
+    let e = run_until(fake.clone(), &cfg, std::future::pending(), |_| {
+        panic!("never ready")
+    })
+    .unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::InUse);
+    assert!(cfg.unix.exists(), "another daemon's socket stays");
+    drop(live);
 }

@@ -29,8 +29,9 @@ struct State {
     queue: VecDeque<u64>,
     /// A turn is admitting now.
     busy: bool,
-    /// The front ticket is waiting for capacity (its last admission was refused).
-    blocked: bool,
+    /// Turns waiting for capacity (their last admission was refused). Usually the head; a
+    /// priority turn (a reset) may queue in front of it meanwhile, and may itself wait.
+    blocked: u32,
     /// Bumped on every release: a blocked head retries only after one.
     epoch: u64,
     /// Shutting down: every waiter fails.
@@ -91,14 +92,14 @@ impl Gate {
     }
 
     /// Takes a turn: queued behind earlier ones (or at the front with `priority`), until
-    /// `deadline`. Without a deadline and with a waiter blocked on capacity at the head, it
-    /// fails at once with `capacity_exhausted`.
+    /// `deadline`. Without a deadline and with any turn blocked on capacity (at the head, or
+    /// behind a priority turn), it fails at once with `capacity_exhausted`.
     pub fn turn(self: &Arc<Gate>, deadline: Option<Instant>, priority: bool) -> Result<Turn> {
         let mut g = self.lock();
         if g.closed {
             return Err(shutting_down());
         }
-        if !priority && deadline.is_none() && g.blocked {
+        if !priority && deadline.is_none() && g.blocked > 0 {
             return Err(exhausted(&format!(
                 "capacity: {} spawn(s) are already queued for it (pass a wait_capacity_ms to queue)",
                 g.queue.len()
@@ -196,17 +197,17 @@ impl Turn {
         let gate = self.gate.clone();
         let mut g = gate.lock();
         g.busy = false;
-        g.blocked = g.queue.front() == Some(&self.ticket);
+        // Blocked for the whole wait, even while a priority turn stands in front of it: a
+        // request without a deadline must still fail fast rather than queue behind it.
+        g.blocked += 1;
         gate.cv.notify_all();
         loop {
             let mine = g.queue.front() == Some(&self.ticket) && !g.busy;
             if !g.closed && mine && g.epoch != epoch {
                 g.busy = true;
-                g.blocked = false;
+                g.blocked -= 1;
                 return Ok(());
             }
-            // While a priority turn admits, this one is still the head waiting for capacity.
-            g.blocked = g.queue.front() == Some(&self.ticket);
             let passed = if g.closed {
                 true
             } else {
@@ -218,9 +219,7 @@ impl Turn {
             if passed || stop {
                 // Out of the queue without touching `busy`, which isn't ours now.
                 self.done = true;
-                if g.queue.front() == Some(&self.ticket) {
-                    g.blocked = false;
-                }
+                g.blocked -= 1;
                 g.queue.retain(|&t| t != self.ticket);
                 gate.cv.notify_all();
                 return Err(if g.closed {
@@ -240,9 +239,6 @@ impl Turn {
         }
         self.done = true;
         let mut g = self.gate.lock();
-        if g.queue.front() == Some(&self.ticket) {
-            g.blocked = false;
-        }
         g.queue.retain(|&t| t != self.ticket);
         g.busy = false;
         self.gate.cv.notify_all();

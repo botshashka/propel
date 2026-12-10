@@ -58,11 +58,25 @@ fn chown(path: &Path, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
     std::os::unix::fs::chown(path, uid, gid).map_err(|e| PropelError::io("chown", path, e))
 }
 
-/// The API token at `path`: read, or generated (32 random bytes, hex) and written `0640`
-/// `root:<gid>` on first use.
+/// Makes the token file `0640`, owned `root:<gid>` (as root): an existing one too, so a token
+/// copied in by hand never stays world-readable.
+fn protect_token(path: &Path, gid: Option<u32>) -> Result<()> {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640))
+        .map_err(|e| PropelError::io("chmod", path, e))?;
+    if gid.is_some() && crate::is_root() {
+        chown(path, Some(0), gid)?;
+    }
+    Ok(())
+}
+
+/// The API token at `path`: read, or generated (32 random bytes, hex) on first use; either way
+/// the file is `0640` `root:<gid>`.
 pub fn load_or_create_token(path: &Path, gid: Option<u32>) -> Result<String> {
     match std::fs::read_to_string(path) {
-        Ok(t) if !t.trim().is_empty() => return Ok(t.trim().to_owned()),
+        Ok(t) if !t.trim().is_empty() => {
+            protect_token(path, gid)?;
+            return Ok(t.trim().to_owned());
+        }
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(PropelError::io("read", path, e)),
@@ -72,9 +86,7 @@ pub fn load_or_create_token(path: &Path, gid: Option<u32>) -> Result<String> {
         std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
     }
     crate::fsx::write_atomic(path, format!("{token}\n").as_bytes(), 0o640)?;
-    if gid.is_some() && crate::is_root() {
-        chown(path, Some(0), gid)?;
-    }
+    protect_token(path, gid)?;
     Ok(token)
 }
 
@@ -280,6 +292,8 @@ pub fn run_until(
         .build()
         .map_err(|e| PropelError::Internal(format!("tokio runtime: {e}")))?;
     let activity = Arc::new(Activity::default());
+    // This run bound the Unix socket (so it removes it), rather than systemd or a live daemon.
+    let mut bound = false;
     let result = rt.block_on(async {
         let (sd_unix, sd_tcp) = if cfg.activation {
             systemd_listeners()
@@ -289,7 +303,11 @@ pub fn run_until(
         let activated = sd_unix.is_some();
         let unix = match sd_unix {
             Some(l) => l,
-            None => bind_unix(&cfg.unix, cfg.group)?,
+            None => {
+                let l = bind_unix(&cfg.unix, cfg.group)?;
+                bound = true;
+                l
+            }
         };
         unix.set_nonblocking(true)
             .map_err(|e| PropelError::io("listen", &cfg.unix, e))?;
@@ -362,6 +380,15 @@ pub fn run_until(
     });
     // Streams still open (a log follow) are cut, not waited for.
     rt.shutdown_timeout(Duration::from_millis(200));
+    // A listener that could not open (`--http` taken, an unreadable token) ends the daemon
+    // before it served anything: its backend (slots built, a reconcile done) goes back to
+    // baseline all the same, and the socket it bound goes.
+    if result.is_err() {
+        backend.shutdown();
+        if bound {
+            let _ = std::fs::remove_file(&cfg.unix);
+        }
+    }
     result
 }
 

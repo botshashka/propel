@@ -129,7 +129,7 @@ impl ErrorCode {
             ErrorCode::VersionMismatch => 409,     // client/daemon build conflict
             ErrorCode::Unauthorized => 401,        // the TCP listener's bearer token
             ErrorCode::DownloadFailed => 503,      // retryable infra, like infra_*
-            ErrorCode::DaemonUnreachable => 503,   // client-side only; never sent by a daemon
+            ErrorCode::DaemonUnreachable => 503,   // client-side, or a daemon shutting down
             ErrorCode::BootFailed
             | ErrorCode::RestoreFailed
             | ErrorCode::GuestCrashed

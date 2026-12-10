@@ -71,7 +71,7 @@ fn a_blocked_head_retries_after_a_release_and_others_queue_or_fail_fast() {
             r
         })
     };
-    until(|| g.lock().blocked);
+    until(|| g.lock().blocked == 1);
     // No deadline while the head is blocked: refused at once, without queueing.
     let e = g.turn(None, false).unwrap_err();
     assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
@@ -89,12 +89,12 @@ fn a_blocked_head_retries_after_a_release_and_others_queue_or_fail_fast() {
     // One unit: the head (first in line) gets it, then the second still waits.
     u.give(&g);
     head.join().unwrap().unwrap();
-    until(|| g.lock().blocked && g.waiters() == 1);
+    until(|| g.lock().blocked == 1 && g.waiters() == 1);
     u.give(&g);
     second.join().unwrap().unwrap();
     assert_eq!(*order.lock().unwrap(), ["head", "second"]);
     assert_eq!(g.waiters(), 0);
-    assert!(!g.lock().blocked && !g.lock().busy);
+    assert!(g.lock().blocked == 0 && !g.lock().busy);
 }
 
 #[test]
@@ -105,13 +105,17 @@ fn a_priority_turn_admits_ahead_of_a_blocked_head() {
         let (g, u) = (g.clone(), u.clone());
         std::thread::spawn(move || g.turn(soon(5000), false).unwrap().admit(|| u.take()))
     };
-    until(|| g.lock().blocked);
+    until(|| g.lock().blocked == 1);
     // A reset: its turn first; it frees a unit and takes it back under the same turn.
     let t = g.turn(None, true).unwrap();
+    // The head is still waiting behind it: a request without a deadline fails fast rather
+    // than queue behind both.
+    let e = g.turn(None, false).unwrap_err();
+    assert!(e.to_string().contains("already queued"), "{e}");
     u.give(&g);
     t.admit(|| u.take()).unwrap();
     // The head is still blocked: nothing was left for it.
-    until(|| g.lock().blocked && !g.lock().busy);
+    until(|| g.lock().blocked == 1 && !g.lock().busy);
     u.give(&g);
     head.join().unwrap().unwrap();
 }
@@ -125,7 +129,7 @@ fn deadlines_end_the_wait_whether_blocked_or_queued() {
     assert_eq!(code(&r), Some(propel_proto::ErrorCode::CapacityExhausted));
     assert!(t.elapsed() >= Duration::from_millis(60));
     assert_eq!(g.waiters(), 0);
-    assert!(!g.lock().blocked);
+    assert_eq!(g.lock().blocked, 0);
 
     // Queued behind a busy turn past its deadline.
     let held = g.turn(None, false).unwrap();
@@ -157,7 +161,7 @@ fn closing_fails_waiters_and_later_turns() {
         let (g, u) = (g.clone(), u.clone());
         std::thread::spawn(move || g.turn(soon(10_000), false).unwrap().admit(|| u.take()))
     };
-    until(|| g.lock().blocked);
+    until(|| g.lock().blocked == 1);
     let queued = {
         let g = g.clone();
         std::thread::spawn(move || g.turn(soon(10_000), false).map(drop))
@@ -197,11 +201,11 @@ fn a_stopped_waiter_leaves_the_queue_either_way() {
             g.turn(soon(5_000), false).and_then(|t| t.admit(|| u.take()))
         })
     });
-    until(|| gate.lock().blocked);
+    until(|| gate.lock().blocked == 1);
     flag.store(true, Ordering::SeqCst);
     let e = t.join().unwrap().unwrap_err();
     assert!(e.to_string().contains("while queued for capacity"), "{e}");
     assert_eq!(gate.waiters(), 0);
-    assert!(!gate.lock().blocked);
+    assert_eq!(gate.lock().blocked, 0);
     gate.turn(None, false).unwrap().admit(|| Ok(())).unwrap();
 }

@@ -568,6 +568,7 @@ pub struct ServeArgs {
     pub memory_backing: MemoryBackingArg,
     #[arg(long, value_enum, default_value_t = HugepagesArg::Dynamic)]
     pub hugepages: HugepagesArg,
+    /// Instances (and pre-built slots) at once [default: min(--slots, 8)].
     #[arg(long, value_name = "N")]
     pub max_instances: Option<u32>,
     #[arg(long, value_name = "N", default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_SLOTS)))]

@@ -49,6 +49,16 @@ pub fn summary(f: &HostFacts) -> HostSummary {
     }
 }
 
+/// The instance cap when `--max-instances` isn't given (spec §3.3: `min(slots, 8)`; ≤ 6 ×
+/// 2-vCPU Paper VMs were clean on both clouds).
+pub const DEFAULT_MAX_INSTANCES: u32 = 8;
+
+/// The daemon's instance cap: `--max-instances`, else `min(--slots, 8)`.
+pub fn max_instances(a: &ServeArgs) -> u32 {
+    a.max_instances
+        .unwrap_or_else(|| a.slots.min(DEFAULT_MAX_INSTANCES))
+}
+
 /// Where the daemon listens.
 pub fn listen_config(
     ctx: &Ctx,
@@ -134,7 +144,7 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
         summary: p.summary,
         backing: p.decision,
         static_hugepages: a.hugepages == crate::cli::HugepagesArg::Static,
-        max_instances: a.max_instances.unwrap_or(a.slots),
+        max_instances: max_instances(a),
         net: propel_core::net::slots::SlotNet {
             port_base: a.port_base,
             ..propel_core::net::slots::SlotNet::default()

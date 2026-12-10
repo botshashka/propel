@@ -256,6 +256,14 @@ fn serve_plans_its_listeners_and_host_summary() {
         (l.group, l.idle_exit, l.activation),
         (Some(990), Some(std::time::Duration::from_secs(90)), false)
     );
+    // The instance cap: --max-instances, else min(--slots, 8) (spec §3.3).
+    assert_eq!(crate::serve::max_instances(&args(&[])), 8);
+    assert_eq!(crate::serve::max_instances(&args(&["--slots", "32"])), 8);
+    assert_eq!(crate::serve::max_instances(&args(&["--slots", "3"])), 3);
+    assert_eq!(
+        crate::serve::max_instances(&args(&["--slots", "32", "--max-instances", "20"])),
+        20
+    );
     let l = crate::serve::listen_config(&ctx, &args(&["--http", "off"]), None).unwrap();
     assert_eq!((l.http, l.activation, l.idle_exit), (None, true, None));
     let mut bad = args(&[]);
