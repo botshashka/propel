@@ -157,7 +157,8 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          fetch() { curl -fsSL --retry 5 --retry-all-errors -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
+          # Exponential backoff over up to 10 min: the CDNs answer 429 to bursts of runners.
+          fetch() { curl -fsSL --retry 10 --retry-all-errors --retry-max-time 600 -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
           mkdir -p work/patch work/it work/it1 work/native/plugins
           fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
           fetch "$LP_URL" work/native/plugins/LuckPerms-Bukkit-5.5.71.jar "$LP_SHA256"

@@ -34,6 +34,8 @@ out=${GATE_OUT:-gate.json}
 jq -s --argjson full "$full" '
   def ran($cmd; $args): any(.passed[]; .cmd == $cmd and ($args == null or .args == $args));
   def azure: .runner | test("Microsoft");
+  # A missing number (the IT never ran) fails its bar: in jq, null <= 100 is true.
+  def le($x; $bar): $x != null and $x <= $bar;
   map({
     runner,
     cloud: (if azure then "azure" elif (.runner | test("Amazon")) then "aws" else "other" end),
@@ -44,10 +46,10 @@ jq -s --argjson full "$full" '
     warm_median_ms: .it2.load_to_slp_ms.median,
     warm_p95_ms: .it2.load_to_slp_ms.p95,
     warm_n: .it2.restores,
-    warm_ok: (.it2.load_to_slp_ms.median <= 100 and .it2.load_to_slp_ms.p95 <= 160
+    warm_ok: (le(.it2.load_to_slp_ms.median; 100) and le(.it2.load_to_slp_ms.p95; 160)
       and (($full | not) or .it2.restores == 50)),
     api_median_ms: .it2.api_to_ready_ms.median,
-    api_ok: (.it2.api_to_ready_ms.median <= 120),
+    api_ok: le(.it2.api_to_ready_ms.median; 120),
     tick_ok: ran("it7"; "hugetlb-2m"),
     clock_20: (ran("it4"; "+24h 10 60") and ran("it4"; "+30d 10 60")),
     parallel_ok: ran("it5"; null),
