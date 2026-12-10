@@ -33,8 +33,8 @@ on:
         description: "Run only these restore ITs (space-separated, e.g. \"it2 it8\"); empty runs all"
         type: string
         default: ""
-      it2_shrink:
-        description: "A/B: lane b shrinks the hugepage pool after every IT-2 kill"
+      console_ab:
+        description: "A/B: lane b keeps kernel messages off the console (dmesg -n 1)"
         type: boolean
         default: false
   push:
@@ -527,7 +527,7 @@ jobs:
         lane: [a, b]
     env:
       FULL: ${{ inputs.full && '1' || '' }}
-      IT2_SHRINK: ${{ inputs.it2_shrink && matrix.lane == 'b' && '1' || '' }}
+      CONSOLE_QUIET: ${{ inputs.console_ab && matrix.lane == 'b' && '1' || '' }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
@@ -570,7 +570,10 @@ jobs:
           cp tests/it/propel.toml work/it/
 
       - name: build the IT snapshot (mock DNS + TLS up)
-        run: tests/it/run.sh build work/it
+        run: |
+          cat /proc/sys/kernel/printk
+          if [ -n "$CONSOLE_QUIET" ]; then sudo dmesg -n 1; cat /proc/sys/kernel/printk; fi
+          tests/it/run.sh build work/it
 
       - name: IT-12 backing guards
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it12 ') }}

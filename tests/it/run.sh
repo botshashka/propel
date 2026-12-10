@@ -100,18 +100,13 @@ cmd_it2() {
     local anon2m
     anon2m=$(sudo awk '/huge/ && /kernelpagesize_kB=2048/ { for (i = 1; i <= NF; i++) if ($i ~ /^anon=/) { sub("anon=", "", $i); n += $i } } END { print n + 0 }' "/proc/$fc/numa_maps")
     kill_checked "$f"
-    if [ -n "${IT2_SHRINK:-}" ]; then
-      # A/B: hand every free page back after each kill, as a pool without linger would.
-      echo $(($(hp Total) - $(hp Free) + $(hp Rsvd))) | sudo tee /proc/sys/vm/nr_hugepages > /dev/null
-    else
-      # The kill hands the reservation back, and the pool keeps one instance's worth for the
-      # next spawn: after the first, no cycle grows or shrinks it.
-      [ "$(hp Free)" -ge 1024 ] || die "IT-2 #$i: the instance's pages aren't usable after its kill"
-      if [ -z "$pool" ]; then
-        pool=$(hp Total)
-      elif [ "$(hp Total)" != "$pool" ]; then
-        die "IT-2 #$i: the pool went from $pool to $(hp Total) pages"
-      fi
+    # The kill hands the reservation back, and the pool keeps one instance's worth for the next
+    # spawn: after the first, no cycle grows or shrinks it.
+    [ "$(hp Free)" -ge 1024 ] || die "IT-2 #$i: the instance's pages aren't usable after its kill"
+    if [ -z "$pool" ]; then
+      pool=$(hp Total)
+    elif [ "$(hp Total)" != "$pool" ]; then
+      die "IT-2 #$i: the pool went from $pool to $(hp Total) pages"
     fi
     record "$f" it2 "{wall_ms: $(cat "$f.wall"), fc_anon_2m: $anon2m, host: $(host_state)}"
     log "IT-2 #$i ok: load→SLP $(jq .timings_ms.load_to_slp "$f") ms"
