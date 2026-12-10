@@ -32,7 +32,7 @@ hypervisor vendor `Microsoft`. GitHub decides where `ubuntu-latest` runs, so the
 Azure's nested KVM under Hyper-V. **They say nothing measured about AWS.**
 
 One later run drew an AWS runner. It installed Propel, but never measured anything
-([below](#run-48559119398-an-aws-runner-that-never-reached-the-its)).
+([below](#run-48559119398-f26e9cc)).
 
 The runners came from three CPU models in this run, plus a Xeon in the earlier run:
 
@@ -56,7 +56,7 @@ the runners' `acceptance.json` (artifact `acceptance-gate`).
 | Clock | IT-4 20/20 on ≥ 1 runner | runner 1: 10 × +24h and 10 × +30d, each with a 60 s watch. Runners 2–4 ran 3 + 3 with 20 s watches | ✅ |
 | Parallel | IT-5 on every runner | 4/4: 4 concurrent instances ladder-clean, then the chunk-gen bench, and a 5th spawn refused with `capacity_exhausted` | ✅ |
 | Prepare | snapshot critical path ≤ 45 s; full cold prepare (bake uncached, assets cached) ≤ 120 s | critical path **34.3–43.2 s**; cold prepare **57.3–76.2 s** | ✅ |
-| UFFD fallback | IT-8 on ≥ 2 Azure runners | passed on **3** Azure runners (medians 165.7, 185.7 and 238.2 ms). It missed its 250 ms bar on runner 2 (EPYC 7763) at **253.2 ms** ([below](#it-8-the-forced-uffd-daemon-on-amd-epyc-7763)) | ✅ |
+| UFFD fallback | IT-8 on ≥ 2 Azure runners | passed on **3** Azure runners (medians 165.7, 185.7 and 238.2 ms). It missed its 250 ms bar on runner 2 (EPYC 7763) at **253.2 ms**. **Not reliably green:** 1 of 3 in a later run ([below](#it-8-the-forced-uffd-daemon-sits-at-its-250-ms-bar)) | ✅ here, ⚠️ across runs |
 | macOS bridge (manual, a maintainer's Apple M3) | `propel setup` from scratch → `prepare` → 20 × `spawn`/`ping` → `kill`; 0 new `ssh`; warm spawn median recorded | **Pending:** the maintainer verifies this before tagging ([below](#macos-bridge-manual-row)) | ⏳ |
 
 ## Per-runner results (run 48551738921)
@@ -146,32 +146,58 @@ Other evidence from the artifacts:
 
 ## What to know
 
-### IT-8: the forced-uffd daemon on AMD EPYC 7763
+### IT-8: the forced-uffd daemon sits at its 250 ms bar
 
 The 4 KiB userfaultfd backing (`--memory-backing uffd`) is the fallback for hosts without 2 MiB
-hugepages. In every run it was **slowest on the EPYC 7763 runners**, and it missed the
-spec's 250 ms median there three times. One 7763 runner passed:
+hugepages. Across the 4 runs on this PR, 14 runners measured it. **9 passed IT-8's 250 ms
+load→SLP median bar and 5 missed it.**
 
-| run | runner | CPU | IT-8 load→SLP median | p95 | result |
-|---|---|---|---|---|---|
-| 48551738921 | 2 | AMD EPYC 7763 | 253.2 | 270.9 | miss |
-| 48551738921 | 3 | AMD EPYC 7763 | 238.2 | 254.5 | pass |
-| 48544930287 | 1 | AMD EPYC 7763 | 269.1 | 291.8 | miss |
-| 48559119398 | 1 | AMD EPYC 7763 | 286.9 | – | miss |
-| both runs | others | EPYC 9V74 / 9V45, Xeon 8573C | 151.9–198 | 172.5–220.8 | pass |
+The misses were not tied to one CPU:
 
-Per-fault service time doesn't explain the gap: the handler's fault p50 was 20–30.5 µs on every
-CPU. The difference is in the rest of the restore. Every IT-8 restore passed the whole per-restore
+- EPYC 7763 missed in 4 of its 6 measurements;
+- EPYC 9V74 missed once, at 262.9 ms, after passing at 185.7–198 ms in the other runs;
+- EPYC 9V45 and the Xeon 8573C never missed.
+
+| run | runner | CPU | IT-8 load→SLP median | p95 | fault p50 (µs) | result |
+|---|---|---|---|---|---|---|
+| 48544930287 | 1 | AMD EPYC 7763 64-Core Processor | 269.1 | 291.8 | 28 | **miss** |
+| 48544930287 | 2 | AMD EPYC 9V74 80-Core Processor | 198 | 218.2 | 26 | pass |
+| 48544930287 | 3 | AMD EPYC 9V45 96-Core Processor | 151.9 | 188.5 | 21 | pass |
+| 48544930287 | 4 | INTEL(R) XEON(R) PLATINUM 8573C | 191.4 | 220.8 | 24 | pass |
+| 48551738921 | 1 | AMD EPYC 9V74 80-Core Processor | 185.7 | 196.7 | 25 | pass |
+| 48551738921 | 2 | AMD EPYC 7763 64-Core Processor | 253.2 | 270.9 | 30.5 | **miss** |
+| 48551738921 | 3 | AMD EPYC 7763 64-Core Processor | 238.2 | 254.5 | 29.5 | pass |
+| 48551738921 | 4 | AMD EPYC 9V45 96-Core Processor | 165.7 | 172.5 | 20 | pass |
+| 48559119398 | 1 | AMD EPYC 7763 64-Core Processor | 286.9 | 315.7 | 29.5 | **miss** |
+| 48559119398 | 2 | AMD EPYC 9V45 96-Core Processor | 197.2 | 216.1 | 21 | pass |
+| 48559119398 | 4 | AMD EPYC 9V74 80-Core Processor | 195.7 | 211.2 | 24.5 | pass |
+| 48566774980 | 2 | AMD EPYC 9V74 80-Core Processor | 262.9 | 287.9 | 32 | **miss** |
+| 48566774980 | 3 | AMD EPYC 7763 64-Core Processor | 254.1 | 277.8 | 31 | **miss** |
+| 48566774980 | 4 | AMD EPYC 7763 64-Core Processor | 222.8 | 236.5 | 29 | pass |
+
+The handler's own fault service time stayed between 20 and 32 µs (p50) throughout. The variance is
+in the rest of the restore, on shared Azure hosts. Every IT-8 restore passed the whole per-restore
 ladder; only the median bar was missed.
 
-§7.3 gates IT-8 on "≥ 2 Azure runners", and each run had 3. The first run, though, gated IT-8 on
-every runner, so it went red on the 7763 miss. Commit `b53f6c3` changed the workflow to match the
-spec. An IT-8 miss now fails its own step, but not its runner's job. IT-7 on uffd still runs after
-a median miss, and the new `gate` job checks the §7.3 table as written.
+**§7.3's "IT-8 on ≥ 2 Azure runners" row is therefore not reliably green.**
 
-Default backing is unaffected. On Azure `auto` picks `hugetlb-2m`, whose medians were 55–98.6 ms
-across both runs. **Before tagging, decide** whether the uffd median on EPYC 7763 hosts should
-stay a reported number, or should get a dedicated optimisation pass before v0.2.
+| run | IT-8 passes | result |
+|---|---|---|
+| 48544930287 | 3 of 4 | |
+| 48551738921 | 3 of 4 | the run this report is built on |
+| 48559119398 | 2 of 3 | |
+| 48566774980 | 1 of 3 | the `gate` would have failed this row even without the run's two infra failures ([below](#runs-48559119398-and-48566774980-infra-failures-and-a-daemon-race)) |
+
+The first run gated IT-8 on every runner. Commit `b53f6c3` aligned the workflow with §7.3: an
+IT-8 miss now fails its own step, but not its runner's job. IT-7 on uffd still runs after a median
+miss, and the `gate` job checks the §7.3 table as written.
+
+Default backing is unaffected. On Azure `auto` picks `hugetlb-2m`, whose medians stayed at 55–98.6
+ms in every run. **Before tagging, decide** on one of these:
+
+1. Keep the 250 ms uffd bar, and make the handler faster first.
+2. Restate the bar from these measurements.
+3. Treat the nightly UFFD row as advisory.
 
 ### Admission under parallel load
 
@@ -344,26 +370,46 @@ bar.
 
 </details>
 
-## Run 48559119398: an AWS runner that never reached the ITs
+## Runs 48559119398 and 48566774980: infra failures and a daemon race
 
-Run [48559119398](https://github.com/botshashka/propel/actions/runs/48559119398) ran on
-`f26e9cc`, a docs-only head.
+Two later runs, on heads that changed only docs and CI, failed for reasons outside the §7.3 rows.
 
-Its runner 3 was AWS: `Amazon EC2` `m8id.xlarge`, Intel Xeon 6975P-C, kernel `7.0.0-1021-aws`.
+### Run 48559119398 (`f26e9cc`)
+
+Run [48559119398](https://github.com/botshashka/propel/actions/runs/48559119398) gave runner 3 to
+AWS: `Amazon EC2` `m8id.xlarge`, Intel Xeon 6975P-C, kernel `7.0.0-1021-aws`.
 
 - `setup-propel`, `propel setup --ci` and `propel doctor` all passed there. The doctor reported
   `env: kvm-nested` from the evidence `CPUID hypervisor "KVMKVMKVM", DMI "Amazon EC2"`.
 - The suite's first step then failed. Fetching the Paper jar from `fill-data.papermc.io` got
-  HTTP 429 six times in a row, so **no IT ran**, and that runner reported no numbers.
-- The `gate` job failed this run, as it should for 3 runners.
+  HTTP 429 six times in a row, so **no IT ran** and the AWS runner reported no numbers.
+- That run also exposed a gate bug. A missing API→ready median compared as `null <= 120`, which
+  jq evaluates as true.
 
-The 3 Azure runners passed every IT except IT-8 on runner 1, the EPYC 7763
-([above](#it-8-the-forced-uffd-daemon-on-amd-epyc-7763)). Their gate rows are in that run's
-`acceptance-gate` artifact.
+Commit `beef2f7` fixed both:
 
-Commit `beef2f7` gives the payload downloads exponential backoff over up to 10 minutes. It also
-fixes a gate bug that run exposed: a missing API→ready median compared as `null <= 120`, which jq
-evaluates as true. A missing number now fails its bar.
+- the payload downloads now back off exponentially for up to 10 minutes;
+- a missing number now fails its bar.
+
+### Run 48566774980 (`235de8a`)
+
+Run [48566774980](https://github.com/botshashka/propel/actions/runs/48566774980) failed in two
+places:
+
+- **The `examples` runner never got its host tools.** On runner image `ubuntu-26.04`
+  `20261207.23.1`, apt answered `E: Package 'conntrack' has no installation candidate` in all 3
+  attempts, 20 s apart. Other runners on the same image version installed it. `setup-propel` now
+  tries 5 times over about 2.5 minutes, each attempt with a fresh index.
+- **Runner 1 found a real daemon race.** `propel setup --ci` passed and `/v1/health` answered on
+  the socket, but `/var/lib/propel/api-token` did not exist yet, so the action's check failed.
+
+  The cause: `propel serve` started serving the Unix socket before it created the API token, whose
+  write is fsynced. Since commit `a4d5ad9`, the daemon creates the token before either listener
+  serves, and `setup-propel` also waits up to 10 s for it.
+
+  This is the one Propel code change in M6. The race did not reproduce locally: the new unit test
+  failed 0 times in 15 runs against the old ordering. So that test covers the path where the token
+  can't be made, and checks the ordering only as a smoke test.
 
 **An AWS measurement of §7.3 is still outstanding.** No run here gave one.
 
