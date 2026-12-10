@@ -93,7 +93,9 @@ jobs:
         run: |
           d=target/dist/${{ matrix.target }}
           for b in "$d/propel" "$d/propel-guest-init"; do
-            file "$b" | tee /dev/stderr | grep -Eq 'statically linked|static-pie linked'
+            f=$(file "$b")
+            echo "$f"
+            grep -Eq 'statically linked|static-pie linked' <<< "$f"
           done
       - name: propel version embeds the real guest init and the pinned agent
         if: startsWith(matrix.target, 'x86_64')

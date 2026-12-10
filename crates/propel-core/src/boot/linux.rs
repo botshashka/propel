@@ -1,7 +1,8 @@
 //! A real cold boot on Linux (root + KVM). See the parent module for the sequence.
 
 use super::{
-    STATE_FILE, TAIL_LINES, Timings, boot_failure, check_extra_ports, done_secs, ms, retire_sockets,
+    STATE_FILE, SlotRelease, TAIL_LINES, Timings, boot_failure, check_extra_ports, done_secs, ms,
+    retire_sockets,
 };
 use crate::PropelError;
 use crate::fc::api::FcApi;
@@ -112,8 +113,8 @@ pub fn running(pid: u32) -> bool {
 /// and a ready instance alike: dropping it releases everything in order — the forwarder first
 /// (no client reaches a dying VM), Firecracker killed and reaped, then its UFFD handler (nothing
 /// faults any more) and its capacity reservation (its memory is free now), its cgroup, the
-/// slot's netns, the instance's sockets, the spawner thread, and the slot lock last.
-#[derive(Debug)]
+/// slot's netns (or, for a pooled slot, handing it back), the instance's sockets, the spawner
+/// thread, and the slot lock last.
 pub(crate) struct Held {
     pub(crate) forwarder: Option<Forwarder>,
     pub(crate) child: Option<Child>,
@@ -124,6 +125,20 @@ pub(crate) struct Held {
     pub(crate) dir: PathBuf,
     pub(crate) spawner: Option<Spawner>,
     pub(crate) lock: Option<SlotLock>,
+    /// A slot leased from the daemon's pool: handed back (with its forwarder) instead of torn
+    /// down, once everything that used it is gone.
+    pub(crate) release: Option<SlotRelease>,
+}
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Held")
+            .field("slot", &self.slot)
+            .field("dir", &self.dir)
+            .field("child", &self.child.as_ref().map(Child::id))
+            .field("pooled", &self.release.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Held {
@@ -139,13 +154,34 @@ impl Held {
             dir,
             spawner: None,
             lock: Some(lock),
+            release: None,
+        }
+    }
+
+    /// A guard for a slot leased from a pool: `release` hands it back when dropped.
+    pub(crate) fn leased(slot: Slot, dir: PathBuf, release: SlotRelease) -> Held {
+        Held {
+            forwarder: None,
+            child: None,
+            uffd: None,
+            admission: None,
+            cgroup: None,
+            slot,
+            dir,
+            spawner: None,
+            lock: None,
+            release: Some(release),
         }
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.forwarder.take();
+        // No new connection reaches the dying VM; a pooled forwarder stays bound.
+        let forwarder = self.forwarder.take();
+        if let Some(f) = &forwarder {
+            f.idle();
+        }
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -155,11 +191,17 @@ impl Drop for Held {
         if let Some(cg) = self.cgroup.take() {
             let _ = cg.destroy(CGROUP_DESTROY_TIMEOUT);
         }
-        SlotManager {
-            net: self.slot.net,
-            runner: &RealRunner,
+        match self.release.take() {
+            Some(release) => release(forwarder),
+            None => {
+                drop(forwarder);
+                SlotManager {
+                    net: self.slot.net,
+                    runner: &RealRunner,
+                }
+                .teardown(&self.slot);
+            }
         }
-        .teardown(&self.slot);
         retire_sockets(&self.dir);
         self.spawner.take();
         self.lock.take();
@@ -195,11 +237,7 @@ pub(crate) fn check_alive(pid: u32, dir: &Path, what: &str, tail: &[String]) -> 
         return Err(boot_failure(format!("firecracker exited {what}"), dir, tail));
     }
     if super::stop_requested() {
-        return Err(boot_failure(
-            format!("stopped by SIGINT/SIGTERM {what}"),
-            dir,
-            tail,
-        ));
+        return Err(boot_failure(super::stop_message(what), dir, tail));
     }
     Ok(())
 }
@@ -409,7 +447,7 @@ impl Instance {
             }
             if super::stop_requested() {
                 return Err(boot_failure(
-                    "stopped by SIGINT/SIGTERM while the guest powered off".into(),
+                    super::stop_message("while the guest powered off"),
                     &dir,
                     &[],
                 ));

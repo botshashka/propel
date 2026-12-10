@@ -1,0 +1,109 @@
+//! `propel serve` (spec §3.2, §5.2): the daemon. [`http`] maps the v1 API onto a [`Backend`];
+//! [`listen`] opens its listeners (the Unix socket, the token-authenticated localhost TCP port,
+//! systemd socket activation) and runs it until SIGTERM/SIGINT or idle exit; [`gate`] orders
+//! admissions FIFO. The Linux backend — the supervisor that owns every instance — lives in
+//! `supervisor` (Linux only); [`fake`] is an in-memory backend for client tests.
+
+pub mod convert;
+pub mod disk;
+pub mod gate;
+pub mod http;
+pub mod listen;
+pub mod pool;
+pub mod sweep;
+
+#[cfg(any(test, feature = "testkit"))]
+pub mod fake;
+
+#[cfg(target_os = "linux")]
+pub mod supervisor;
+
+use crate::Result;
+use crate::digest::Sha256Hex;
+use propel_proto::api::{
+    BlobCreated, BuildPhase, CreateInstanceRequest, CreateSnapshotRequest, DeleteInstanceResponse, ExecKind,
+    Health, Instance, LogEvent, PruneRequest, PruneResponse, ResetRequest, Snapshot,
+};
+use serde_json::Value;
+use std::io::Read;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+/// What the API does, behind the HTTP layer. Every method blocks (the HTTP layer runs it on
+/// tokio's blocking pool) and resolves instance and snapshot arguments itself: a full id, a
+/// unique id prefix or a name (spec §5.1).
+pub trait Backend: Send + Sync + 'static {
+    /// `GET /v1/health`: cheap, never fails.
+    fn health(&self) -> Health;
+
+    /// `HEAD /v1/blobs/sha256:{hex}`.
+    fn has_blob(&self, sha256: &Sha256Hex) -> bool;
+
+    /// `POST /v1/blobs`: stores `body`, which must hash to `sha256`.
+    fn put_blob(&self, sha256: Sha256Hex, body: &mut dyn Read) -> Result<BlobCreated>;
+
+    /// `POST /v1/snapshots`: builds (or finds cached) the requested snapshot. `progress` gets each
+    /// phase; `cancel` is set when the client goes away (every step checks it).
+    fn build(
+        &self,
+        req: CreateSnapshotRequest,
+        progress: &mut dyn FnMut(BuildPhase, String),
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Snapshot>;
+
+    /// `GET /v1/snapshots`: every snapshot, oldest first. One whose manifest can't be used is
+    /// listed as `{"id":…,"state":"broken","error":…}`, never eligible.
+    fn list_snapshots(&self) -> Result<Vec<Snapshot>>;
+
+    /// `GET /v1/snapshots/{id}`.
+    fn get_snapshot(&self, arg: &str) -> Result<Snapshot>;
+
+    /// `DELETE /v1/snapshots/{id}`: `in_use` while live instances restore from it, unless
+    /// `force`, which kills them first.
+    fn delete_snapshot(&self, arg: &str, force: bool) -> Result<PruneResponse>;
+
+    /// `POST /v1/snapshots/prune`: the prune report.
+    fn prune(&self, req: &PruneRequest) -> Result<Value>;
+
+    /// `POST /v1/snapshots/{id}/warm`: the warm report.
+    fn warm(&self, arg: &str) -> Result<Value>;
+
+    /// `POST /v1/instances`: one instance per `count`, all or nothing.
+    fn spawn(&self, req: CreateInstanceRequest) -> Result<Vec<Instance>>;
+
+    /// `GET /v1/instances`: live instances, plus the last exited ones with `all`.
+    fn list_instances(&self, all: bool) -> Vec<Instance>;
+
+    /// `GET /v1/instances/{id}`.
+    fn get_instance(&self, arg: &str) -> Result<Instance>;
+
+    /// `POST /v1/instances/{id}/reset`: killed and restored from the same snapshot in the same
+    /// slot (so the same host ports).
+    fn reset(&self, arg: &str, req: ResetRequest) -> Result<Instance>;
+
+    /// `POST /v1/instances/{id}/exec`: an `ExecResponse` or a `ShellExecResponse`.
+    fn exec(&self, arg: &str, kind: ExecKind) -> Result<Value>;
+
+    /// `GET /v1/instances/{id}/logs`: the Paper log from `from` (default: the snapshot point),
+    /// each line to `sink` until it returns `false`; with `follow`, until the instance ends or
+    /// `wanted` (polled while the log is quiet) turns false.
+    fn logs(
+        &self,
+        arg: &str,
+        from: Option<u64>,
+        follow: bool,
+        sink: &mut dyn FnMut(LogEvent) -> bool,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<()>;
+
+    /// `DELETE /v1/instances/{id}`: `not_found` unless `ignore_missing`.
+    fn kill(&self, arg: &str, ignore_missing: bool) -> Result<DeleteInstanceResponse>;
+
+    /// Whether anything runs (instances, builds, background disk tiers): an idle-exit daemon
+    /// stays up while it does.
+    fn busy(&self) -> bool;
+
+    /// Stops everything the daemon runs (spec §3.2 SIGTERM): in-flight builds cancelled, every
+    /// instance killed and reaped, the hugepage pool back to its baseline.
+    fn shutdown(&self);
+}

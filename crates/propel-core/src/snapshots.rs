@@ -24,10 +24,11 @@ use crate::{PropelError, Result};
 use hot::HotEnv;
 use jiff::Timestamp;
 use propel_proto::api::{IneligibleKind, PruneRequest, PruneResponse};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// Publishes `m` as `snapshots/<id>/manifest.json` (temp + fsync + rename + fsync dir).
@@ -188,7 +189,7 @@ pub fn find(store: &Store, arg: &str, host: Option<&HostFacts>, now: Timestamp) 
 }
 
 /// The state of a snapshot's hot tier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HotState {
     /// The file is there with the snapshot's memory size.
@@ -197,6 +198,16 @@ pub enum HotState {
     Missing,
     /// No hot tier recorded.
     None,
+}
+
+impl HotState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HotState::Present => "present",
+            HotState::Missing => "missing",
+            HotState::None => "none",
+        }
+    }
 }
 
 pub fn hot_state(m: &Manifest) -> HotState {
@@ -233,10 +244,59 @@ pub struct DiskReport {
     pub ms: f64,
 }
 
-/// §5.4 step 10: compresses `mem` (the hot file) into `mem.chunks` + `mem.index.json` and
-/// re-commits the manifest with `tiers.disk.state = ready` and the `disk_tier_ms` stat.
-pub fn write_disk_tier(store: &Store, m: &mut Manifest, mem: &Path) -> Result<DiskReport> {
-    let t = Instant::now();
+/// The lock that orders changes to snapshot `id`'s memory tiers and their manifest updates:
+/// [`ensure_hot`] prepares a hot tier under it, and a background disk tier publishes under it.
+pub fn tier_lock_path(store: &Store, id: &str) -> PathBuf {
+    store.run.join("warm").join(format!("{id}.lock"))
+}
+
+/// Marks `m`'s disk tier as being written in the background (`pending`, spec §5.4 step 10): the
+/// daemon commits a snapshot as soon as its hot tier is in place and compresses after.
+pub fn mark_disk_pending(m: &mut Manifest) {
+    m.artifacts.mem.tiers.disk = Some(DiskTier {
+        state: DiskTierState::Pending,
+        format: crate::chunks::FORMAT.into(),
+        page_bytes: crate::chunks::DEFAULT_PAGE_BYTES,
+        compression: crate::chunks::COMPRESSION.into(),
+        bytes: 0,
+        index_sha256: Sha256Hex([0; 32]),
+        extra: Map::new(),
+    });
+}
+
+/// Whether `m`'s disk tier is still to be written ([`mark_disk_pending`]).
+pub fn disk_pending(m: &Manifest) -> bool {
+    m.artifacts
+        .mem
+        .tiers
+        .disk
+        .as_ref()
+        .is_some_and(|d| d.state == DiskTierState::Pending)
+}
+
+/// A reader that fails once `cancel` is set: a background disk tier stops within one read.
+struct Cancellable<'a, R> {
+    inner: R,
+    cancel: &'a AtomicBool,
+}
+
+impl<R: std::io::Read> std::io::Read for Cancellable<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+/// The compressed chunks of `mem` (snapshot `m`'s memory) written to `snapshots/<id>/`, and the
+/// index's JSON.
+fn write_chunk_files(
+    store: &Store,
+    m: &Manifest,
+    mem: &Path,
+    cancel: &AtomicBool,
+) -> Result<(ChunkIndex, Vec<u8>)> {
     let dir = store.snapshot_dir(&m.id);
     let chunks = dir.join(store::MEM_CHUNKS);
     let index_path = dir.join(store::MEM_INDEX);
@@ -245,8 +305,14 @@ pub fn write_disk_tier(store: &Store, m: &mut Manifest, mem: &Path) -> Result<Di
     let src = std::fs::File::open(mem).map_err(|e| PropelError::io("read", mem, e))?;
     let out = std::fs::File::create(&tmp).map_err(|e| PropelError::io("write", &tmp, e))?;
     let mut w = std::io::BufWriter::with_capacity(1 << 20, out);
-    let index = crate::chunks::write_chunks(src, crate::chunks::DEFAULT_PAGE_BYTES, &mut w)
-        .map_err(|e| PropelError::Internal(format!("writing {}: {e}", chunks.display())))?;
+    let src = Cancellable { inner: src, cancel };
+    let index = crate::chunks::write_chunks(src, crate::chunks::DEFAULT_PAGE_BYTES, &mut w).map_err(|e| {
+        if cancel.load(Ordering::SeqCst) {
+            PropelError::Internal(format!("{}: the disk tier was cancelled", m.id))
+        } else {
+            PropelError::Internal(format!("writing {}: {e}", chunks.display()))
+        }
+    })?;
     drop(
         w.into_inner()
             .map_err(|e| PropelError::io("write", &tmp, e.into_error()))?,
@@ -263,24 +329,90 @@ pub fn write_disk_tier(store: &Store, m: &mut Manifest, mem: &Path) -> Result<Di
     guard.disarm();
     let json = index.to_json();
     crate::fsx::write_atomic(&index_path, &json, 0o444)?;
+    Ok((index, json))
+}
+
+/// Records a written disk tier in `m` (ready) and returns its report.
+fn record_disk_tier(m: &mut Manifest, index: &ChunkIndex, json: &[u8], t: Instant) -> DiskReport {
     m.artifacts.mem.tiers.disk = Some(DiskTier {
         state: DiskTierState::Ready,
         format: index.format.clone(),
         page_bytes: index.page_bytes,
         compression: index.compression.clone(),
         bytes: index.stored_bytes(),
-        index_sha256: Sha256Hex::of(&json),
+        index_sha256: Sha256Hex::of(json),
         extra: Map::new(),
     });
     let ms = crate::boot::ms(t.elapsed());
     m.stats.insert("disk_tier_ms".to_owned(), json!(ms));
-    write_manifest(store, m)?;
-    Ok(DiskReport {
+    DiskReport {
         bytes: index.stored_bytes(),
         stored_pages: index.pages.len() as u64,
         total_pages: index.page_count(),
         ms,
-    })
+    }
+}
+
+/// Step 10 of a build: compresses the memory file `mem` into `m`'s disk tier (zstd-1 per 2 MiB
+/// page, all-zero pages omitted) and re-commits the manifest with it ready.
+pub fn write_disk_tier(store: &Store, m: &mut Manifest, mem: &Path) -> Result<DiskReport> {
+    let t = Instant::now();
+    let (index, json) = write_chunk_files(store, m, mem, &AtomicBool::new(false))?;
+    let report = record_disk_tier(m, &index, &json, t);
+    write_manifest(store, m)?;
+    Ok(report)
+}
+
+/// The daemon's background step 10 for snapshot `id`, whose manifest says `pending`: compresses
+/// its hot file and publishes the disk tier into the manifest as it is *then* (reloaded under
+/// the tier lock, so a hot-tier change made meanwhile is kept). Stops within one read once
+/// `cancel` is set (`snapshots rm`, shutdown), leaving no chunk file behind; a snapshot removed
+/// meanwhile is `not_found`.
+pub fn finish_disk_tier(store: &Store, id: &str, cancel: &AtomicBool) -> Result<DiskReport> {
+    let t = Instant::now();
+    let m = load(store, id)?;
+    if !disk_pending(&m) {
+        return Err(PropelError::InvalidArgument(format!(
+            "{id}: its disk tier is not pending"
+        )));
+    }
+    let hot = m
+        .artifacts
+        .mem
+        .tiers
+        .hot
+        .as_ref()
+        .filter(|_| hot_state(&m) == HotState::Present)
+        .map(|h| PathBuf::from(&h.path))
+        .ok_or_else(|| {
+            PropelError::Internal(format!(
+                "{id}: its hot tier is gone before the disk tier was written"
+            ))
+        })?;
+    let dir = store.snapshot_dir(id);
+    let unpublish = || {
+        let _ = std::fs::remove_file(dir.join(store::MEM_CHUNKS));
+        let _ = std::fs::remove_file(dir.join(store::MEM_INDEX));
+    };
+    let (index, json) = write_chunk_files(store, &m, &hot, cancel)?;
+    let _l =
+        crate::fsx::lock_file(&tier_lock_path(store, id), true)?.expect("a blocking lock is always taken");
+    let mut now = match load(store, id) {
+        Ok(m) if !cancel.load(Ordering::SeqCst) => m,
+        Ok(_) => {
+            unpublish();
+            return Err(PropelError::Internal(format!(
+                "{id}: the disk tier was cancelled"
+            )));
+        }
+        Err(e) => {
+            unpublish();
+            return Err(e);
+        }
+    };
+    let report = record_disk_tier(&mut now, &index, &json, t);
+    write_manifest(store, &now)?;
+    Ok(report)
 }
 
 fn restore_err(m: &Manifest, message: impl std::fmt::Display) -> PropelError {
@@ -387,7 +519,7 @@ impl Verifier {
 }
 
 /// What `warm` did.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WarmReport {
     pub id: String,
     /// `false` when the hot tier was already present (then `warm` only verified).
@@ -522,7 +654,7 @@ pub fn ensure_hot(
         warm_ms,
         _hold: hold,
     };
-    let lock = store.run.join("warm").join(format!("{}.lock", m.id));
+    let lock = tier_lock_path(store, &m.id);
     // Present (checked under the hold: a conversion removes the old file only alone).
     let shared = crate::fsx::lock_file_shared(&lock)?;
     if let Some(h) = present(m) {
@@ -655,7 +787,7 @@ pub fn rm(store: &Store, arg: &str, host: Option<&HostFacts>, env: &dyn HotEnv) 
 }
 
 /// Why `prune` removes something.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PruneReason {
     /// An interrupted build or commit (staging dirs, bake scratch, temp files).
@@ -696,7 +828,7 @@ impl PruneReason {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Pruned {
     /// A snapshot id, or the path relative to the store home (or run dir).
     pub what: String,
@@ -747,6 +879,32 @@ impl Serialize for PruneReport {
             warnings: &self.warnings,
         }
         .serialize(s)
+    }
+}
+
+/// The `--json` shape back (what the CLI renders from the daemon's answer).
+impl<'de> Deserialize<'de> for PruneReport {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct View {
+            freed_bytes: u64,
+            #[serde(default)]
+            dry_run: bool,
+            #[serde(default)]
+            details: Vec<Pruned>,
+            #[serde(default)]
+            kept: Vec<String>,
+            #[serde(default)]
+            warnings: Vec<String>,
+        }
+        let v = View::deserialize(d)?;
+        Ok(PruneReport {
+            dry_run: v.dry_run,
+            removed: v.details,
+            freed_bytes: v.freed_bytes,
+            kept: v.kept,
+            warnings: v.warnings,
+        })
     }
 }
 
@@ -1127,6 +1285,77 @@ pub fn unusable_detail(e: &PropelError) -> String {
     }
 }
 
+impl Row {
+    /// The row of manifest `m`.
+    fn of(m: &Manifest, hot: HotState, eligible: bool, ineligible: Vec<String>) -> Row {
+        Row {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            state: m.state.to_string(),
+            created_at: m.created_at,
+            expires_at: m.expires_at,
+            server: format!(
+                "{} {} #{}",
+                m.guest.server.kind, m.guest.server.version, m.guest.server.build
+            ),
+            memory_mib: m.fingerprint.memory_mib,
+            hot,
+            hot_kind: m.artifacts.mem.tiers.hot.as_ref().map(|h| h.kind.clone()),
+            disk: m.artifacts.mem.tiers.disk.as_ref().map(|d| d.state.clone()),
+            disk_bytes: m.artifacts.mem.tiers.disk.as_ref().map(|d| d.bytes),
+            eligible,
+            ineligible,
+            error: None,
+        }
+    }
+
+    /// The row of a snapshot dir without a usable manifest.
+    fn broken(id: String, error: String) -> Row {
+        Row {
+            id,
+            name: None,
+            state: "broken".into(),
+            created_at: Timestamp::UNIX_EPOCH,
+            expires_at: Timestamp::UNIX_EPOCH,
+            server: String::new(),
+            memory_mib: 0,
+            hot: HotState::None,
+            hot_kind: None,
+            disk: None,
+            disk_bytes: None,
+            eligible: false,
+            ineligible: Vec::new(),
+            error: Some(error),
+        }
+    }
+
+    /// The row of a snapshot as the API serves it (`GET /v1/snapshots`): eligibility and the hot
+    /// tier's state are the daemon's. A manifest this build can't read is a broken row.
+    pub fn from_api(s: &propel_proto::api::Snapshot) -> Row {
+        let field = |k: &str| s.manifest.get(k).and_then(serde_json::Value::as_str);
+        let id = field("id").unwrap_or("?").to_owned();
+        if field("state") == Some("broken") {
+            return Row::broken(id, field("error").unwrap_or("unusable").to_owned());
+        }
+        match serde_json::from_value::<Manifest>(serde_json::Value::Object(s.manifest.clone())) {
+            Ok(m) => {
+                let hot = s
+                    .hot_state
+                    .as_deref()
+                    .and_then(|h| serde_json::from_value(serde_json::Value::String(h.to_owned())).ok())
+                    .unwrap_or(HotState::None);
+                Row::of(
+                    &m,
+                    hot,
+                    s.eligible,
+                    s.ineligible_reasons.iter().map(|r| r.field.clone()).collect(),
+                )
+            }
+            Err(e) => Row::broken(id, format!("unreadable manifest: {e}")),
+        }
+    }
+}
+
 /// The `snapshots ls` rows, with eligibility here.
 pub fn rows(store: &Store, host: Option<&HostFacts>, now: Timestamp) -> Result<Vec<Row>> {
     Ok(list(store)?
@@ -1134,42 +1363,14 @@ pub fn rows(store: &Store, host: Option<&HostFacts>, now: Timestamp) -> Result<V
         .map(|e| match e.manifest {
             Ok(m) => {
                 let el = eligibility(&m, host, now);
-                Row {
-                    id: m.id.clone(),
-                    name: m.name.clone(),
-                    state: m.state.to_string(),
-                    created_at: m.created_at,
-                    expires_at: m.expires_at,
-                    server: format!(
-                        "{} {} #{}",
-                        m.guest.server.kind, m.guest.server.version, m.guest.server.build
-                    ),
-                    memory_mib: m.fingerprint.memory_mib,
-                    hot: hot_state(&m),
-                    hot_kind: m.artifacts.mem.tiers.hot.as_ref().map(|h| h.kind.clone()),
-                    disk: m.artifacts.mem.tiers.disk.as_ref().map(|d| d.state.clone()),
-                    disk_bytes: m.artifacts.mem.tiers.disk.as_ref().map(|d| d.bytes),
-                    eligible: el.is_eligible(),
-                    ineligible: el.reasons.into_iter().map(|r| r.field).collect(),
-                    error: None,
-                }
+                Row::of(
+                    &m,
+                    hot_state(&m),
+                    el.is_eligible(),
+                    el.reasons.into_iter().map(|r| r.field).collect(),
+                )
             }
-            Err((_, err)) => Row {
-                id: e.id,
-                name: None,
-                state: "broken".into(),
-                created_at: Timestamp::UNIX_EPOCH,
-                expires_at: Timestamp::UNIX_EPOCH,
-                server: String::new(),
-                memory_mib: 0,
-                hot: HotState::None,
-                hot_kind: None,
-                disk: None,
-                disk_bytes: None,
-                eligible: false,
-                ineligible: Vec::new(),
-                error: Some(unusable_detail(&err)),
-            },
+            Err((_, err)) => Row::broken(e.id, unusable_detail(&err)),
         })
         .collect())
 }

@@ -52,9 +52,10 @@ check "macOS home path"   '[/]Users[/][A-Za-z0-9._-]+'
 check "Windows home path" '[A-Z]:[\\]+Users[\\]+[A-Za-z0-9._-]+'
 check "Linux home path"   '[/]home[/][A-Za-z0-9._-]+' '^[/]home[/](u|runner|user)$'
 check "private notes dir" '[a-z0-9]+[-]local[-]docs'
-# Every email must be a GitHub noreply address or a reserved example domain.
+# Every email must be a GitHub noreply address, GitHub's own web-flow committer (the merge commit
+# a `pull_request` checkout builds, a merge from the web UI) or a reserved example domain.
 check "email address"     '[A-Za-z0-9._%+-]+[@][A-Za-z0-9-]+([.][A-Za-z0-9-]+)*[.][a-z]{2,}' \
-                          '[@](users[.]noreply[.]github[.]com|example[.](com|org|net))$'
+                          '^(.*[@](users[.]noreply[.]github[.]com|example[.](com|org|net))|noreply[@]github[.]com)$'
 
 if [ "$fail" -ne 0 ]; then
   echo "privacy check failed: remove the personal data above (see AGENTS.md)" >&2

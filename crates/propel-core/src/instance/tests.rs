@@ -28,9 +28,8 @@ fn the_record_flattens_the_api_object_and_round_trips() {
     assert_eq!(back, r);
 }
 
-#[test]
-fn the_spawn_spec_round_trips_and_refuses_unknown_fields() {
-    let s = SpawnSpec {
+fn spec() -> SpawnSpec {
+    SpawnSpec {
         id: A.into(),
         name: None,
         snapshot: "snp_X".into(),
@@ -52,7 +51,12 @@ fn the_spawn_spec_round_trips_and_refuses_unknown_fields() {
         log_offset: None,
         run_dir: "/run/propel".into(),
         cgroup: true,
-    };
+    }
+}
+
+#[test]
+fn the_spawn_spec_round_trips_and_refuses_unknown_fields() {
+    let s = spec();
     let v = serde_json::to_value(&s).unwrap();
     assert_eq!(v["hot"], "/h");
     assert_eq!(serde_json::from_value::<SpawnSpec>(v.clone()).unwrap(), s);
@@ -250,24 +254,6 @@ fn ram_admission_needs_the_promise_the_others_and_headroom() {
 }
 
 #[test]
-fn a_holder_report_is_one_line_either_way() {
-    let ok = HolderReport::Ok(Box::new(record(A, None, InstanceState::Ready).instance));
-    let line = serde_json::to_string(&ok).unwrap();
-    assert!(line.starts_with("{\"ok\":{"), "{line}");
-    let back: HolderReport = serde_json::from_str(&line).unwrap();
-    assert_eq!(back.into_result().unwrap().id, A);
-    let e = PropelError::SnapshotStale {
-        id: "snp_X".into(),
-        reasons: vec![],
-    };
-    let err = HolderReport::Error(e.to_object());
-    let back: HolderReport = serde_json::from_str(&serde_json::to_string(&err).unwrap()).unwrap();
-    let e2 = back.into_result().unwrap_err();
-    assert_eq!(e2.code(), e.code());
-    assert_eq!(e2.to_string(), e.to_object().message);
-}
-
-#[test]
 fn a_held_lock_is_live_and_a_released_one_is_not() {
     let d = tempfile::tempdir().unwrap();
     assert!(!lock_held(d.path()), "no lock file");
@@ -292,6 +278,35 @@ fn dependents_are_the_live_instances_of_a_snapshot() {
     assert_eq!(dependents(root.path(), snp), [A], "B's holder is gone");
     assert!(dependents(root.path(), "snp_other").is_empty());
     assert_eq!(list_here(root.path()).len(), 2);
+}
+
+#[test]
+fn rm_force_kills_running_instances_but_not_spawns_in_flight() {
+    let snp = "snp_01JQ7Z0000000000000000000A";
+    let at = |id: &str, state, live| Listed {
+        id: id.to_owned(),
+        dir: PathBuf::from("/run/propel/instances").join(id),
+        record: Some(record(id, None, state)),
+        live,
+    };
+    let all = [
+        at(A, InstanceState::Ready, true),
+        at(B, InstanceState::Killing, true),
+        // Queued for capacity (or restoring): it holds the store until it reports.
+        at(C, InstanceState::Starting, true),
+        // Exited: nothing to kill.
+        at("ins_01JQ9Z3333333333333333333D", InstanceState::Crashed, false),
+        Listed {
+            id: "ins_01JQ9Z4444444444444444444E".into(),
+            dir: PathBuf::from("/x"),
+            record: None,
+            live: true,
+        },
+    ];
+    assert_eq!(force_victims(&all, snp), [A, B]);
+    assert!(force_victims(&all, "snp_other").is_empty());
+    // A plain rm still sees the spawn in flight as a dependent.
+    assert_eq!(dependents_in(&all, snp).count(), 3);
 }
 
 #[test]
@@ -322,4 +337,47 @@ fn the_monotonic_clock_moves_forward() {
     std::thread::sleep(std::time::Duration::from_millis(2));
     let b = mono_ns();
     assert!(a > 0 && b - a >= 2_000_000, "{a} {b}");
+}
+
+#[test]
+fn the_recorder_keeps_the_file_and_the_memory_copy_in_step() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = record(A, None, InstanceState::Starting);
+    let rec = Recorder::new(d.path(), r.clone());
+    assert_eq!(rec.dir(), d.path());
+    assert_eq!(read_record(d.path()), Some(r.clone()));
+    r.instance.state = InstanceState::Ready;
+    rec.put(&r);
+    assert_eq!(rec.clone().get(), r);
+    assert_eq!(read_record(d.path()), Some(r));
+}
+
+#[test]
+fn a_first_record_is_starting_with_the_specs_knobs() {
+    let mut s = spec();
+    s.slot = Some(5);
+    s.name = Some("lobby-1".into());
+    let r = initial_record(&s);
+    assert_eq!(r.instance.state, InstanceState::Starting);
+    assert_eq!(r.instance.slot, Some(5));
+    assert_eq!(r.instance.timings_ms.warm, Some(812.5));
+    assert_eq!(r.instance.name.as_deref(), Some("lobby-1"));
+    assert_eq!(r.holder_pid, std::process::id());
+    assert!(r.inject_entropy && r.clock_offset_ms == 0);
+    assert!(r.instance.created_at.parse::<jiff::Timestamp>().is_ok());
+}
+
+#[test]
+fn several_instances_number_their_name() {
+    assert_eq!(instance_name(Some("lobby"), 0, 1).as_deref(), Some("lobby"));
+    assert_eq!(instance_name(Some("lobby"), 2, 4).as_deref(), Some("lobby-3"));
+    assert_eq!(instance_name(None, 0, 4), None);
+}
+
+#[test]
+fn an_instances_dir_is_under_the_run_dirs_instances() {
+    assert_eq!(
+        dir_of(Path::new("/run/propel"), A),
+        crate::store::instances_dir(Path::new("/run/propel")).join(A)
+    );
 }

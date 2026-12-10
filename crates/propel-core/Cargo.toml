@@ -25,6 +25,10 @@ libc.workspace = true
 rustls.workspace = true
 tar.workspace = true
 ureq.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures-util.workspace = true
 
 [build-dependencies]
 sha2.workspace = true
@@ -34,6 +38,11 @@ hex.workspace = true
 propel-guest-init = { workspace = true, features = ["testkit"] }
 tempfile.workspace = true
 trybuild.workspace = true
+tower.workspace = true
+
+[features]
+# The in-memory daemon backend (`daemon::fake`), for the CLI's client tests.
+testkit = []
 
 [lints]
 workspace = true

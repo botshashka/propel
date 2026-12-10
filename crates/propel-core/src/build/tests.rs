@@ -322,6 +322,10 @@ struct Fx {
     hv: FakeHv,
     images: FakeImages,
     pool: Pool,
+    /// Builds defer the disk tier (the daemon's builder).
+    defer: std::cell::Cell<bool>,
+    /// Every progress message as it happens, for a thread watching a build in flight.
+    seen: Arc<Mutex<Vec<String>>>,
 }
 
 const RECIPE: &str = r#"plugins = ["./plugins", "modrinth:luckperms@5.5.71"]
@@ -370,6 +374,8 @@ impl Fx {
             hv: FakeHv::new(),
             images: FakeImages::default(),
             pool,
+            defer: std::cell::Cell::new(false),
+            seen: Arc::default(),
         }
     }
 
@@ -401,6 +407,7 @@ impl Fx {
             host: &self.host,
             hot_kind: HotKind::Tmpfs,
             hot_env: &self.pool,
+            defer_disk_tier: self.defer.get(),
         };
         let mut events = Vec::new();
         let r = b.build(
@@ -409,9 +416,13 @@ impl Fx {
                 dir: &self.dir,
                 origin: Some("proj/propel.toml"),
                 lock,
+                inputs: None,
             },
             opts,
-            &mut |p, m| events.push((p, m)),
+            &mut |p, m| {
+                self.seen.lock().unwrap().push(m.clone());
+                events.push((p, m));
+            },
         );
         (r, events)
     }
@@ -435,6 +446,7 @@ impl Fx {
             host: &self.host,
             hot_kind: HotKind::Tmpfs,
             hot_env: &self.pool,
+            defer_disk_tier: self.defer.get(),
         };
         let mut events = Vec::new();
         let r = b.rebuild(stale, &mut |p, m| events.push((p, m)));
@@ -1015,12 +1027,22 @@ fn concurrent_builds_of_one_recipe_bake_once() {
     let first = fx.build(&BuildOptions::default());
     let image = Path::new(&first.manifest.artifacts.images[1].path);
     let key = Store::image_key(&image.file_name().unwrap().to_string_lossy()).unwrap();
-    // Another build holds the key's bake lock for a moment.
+    // Another build holds the key's bake lock until this one waits for it.
     let held = crate::fsx::lock_file(&fx.store.bake_lock(&key), false)
         .unwrap()
         .unwrap();
+    let seen = Arc::clone(&fx.seen);
     let other = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(200));
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < end
+            && !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.starts_with("waiting for another build"))
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         drop(held);
     });
     let (r, events) = fx.build_with(
@@ -1128,4 +1150,78 @@ fn a_stale_snapshot_rebuilds_offline_from_its_stored_recipe() {
     let e = fx.rebuild(&first.manifest).0.unwrap_err();
     assert_eq!(e.code(), ErrorCode::NotFound);
     assert!(e.to_string().contains("rebuild it with `propel build`"), "{e}");
+}
+
+#[test]
+fn the_daemons_builds_commit_a_pending_disk_tier_and_finish_it_after() {
+    use std::sync::atomic::AtomicBool;
+    let fx = Fx::new();
+    fx.defer.set(true);
+    let b = fx.build(&BuildOptions::default());
+    let m = &b.manifest;
+    assert!(b.disk.is_none() && !b.timings_ms.contains_key("disk_tier"));
+    assert!(snapshots::disk_pending(m) && !snapshots::disk_ready(m));
+    assert_eq!(
+        snapshots::load(&fx.store, &m.id).unwrap(),
+        *m,
+        "committed pending"
+    );
+    // A cache hit while pending stays pending (the job that writes it is the caller's).
+    let again = fx.build(&BuildOptions::default());
+    assert!(again.cached && snapshots::disk_pending(&again.manifest));
+
+    // Cancelled: no chunk file is left, the manifest still says pending.
+    let e = snapshots::finish_disk_tier(&fx.store, &m.id, &AtomicBool::new(true)).unwrap_err();
+    assert!(e.to_string().contains("cancelled"), "{e}");
+    let dir = fx.store.snapshot_dir(&m.id);
+    assert!(!dir.join(store::MEM_CHUNKS).exists() && !dir.join(store::MEM_INDEX).exists());
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!names.iter().any(|n| n.contains(".tmp")), "{names:?}");
+    assert!(snapshots::disk_pending(
+        &snapshots::load(&fx.store, &m.id).unwrap()
+    ));
+
+    // Finished: ready, and a hot-tier change made meanwhile is kept (the manifest is reloaded).
+    let mut changed = snapshots::load(&fx.store, &m.id).unwrap();
+    changed.stats.insert("marker".into(), serde_json::json!(1));
+    snapshots::write_manifest(&fx.store, &changed).unwrap();
+    let r = snapshots::finish_disk_tier(&fx.store, &m.id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(r.stored_pages, 1);
+    let done = snapshots::load(&fx.store, &m.id).unwrap();
+    assert!(snapshots::disk_ready(&done) && done.stats.contains_key("marker"));
+    assert!(done.stats.contains_key("disk_tier_ms"));
+    snapshots::verify_chunks(&fx.store, &done).unwrap();
+    // Not pending any more.
+    let e = snapshots::finish_disk_tier(&fx.store, &m.id, &AtomicBool::new(false)).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::InvalidArgument, "{e}");
+
+    // A memory-only snapshot asked for durability by a deferring build is marked pending.
+    let mem = fx.build(&BuildOptions {
+        store: propel_proto::api::Store::Memory,
+        force: true,
+        ..Default::default()
+    });
+    assert!(mem.manifest.artifacts.mem.tiers.disk.is_none());
+    for e in snapshots::list(&fx.store).unwrap() {
+        if e.id != mem.manifest.id {
+            snapshots::remove(&fx.store, &e.id, None, &snapshots::hot::PlainDirs).unwrap();
+        }
+    }
+    let up = fx.build(&BuildOptions::default());
+    assert!(up.cached && snapshots::disk_pending(&up.manifest));
+    assert!(snapshots::disk_pending(
+        &snapshots::load(&fx.store, &up.manifest.id).unwrap()
+    ));
+
+    // Its hot tier gone before the job ran: nothing to compress.
+    std::fs::remove_file(&up.manifest.artifacts.mem.tiers.hot.as_ref().unwrap().path).unwrap();
+    let e = snapshots::finish_disk_tier(&fx.store, &up.manifest.id, &AtomicBool::new(false)).unwrap_err();
+    assert!(e.to_string().contains("hot tier is gone"), "{e}");
+    // Removed meanwhile: not found.
+    snapshots::remove(&fx.store, &up.manifest.id, None, &snapshots::hot::PlainDirs).unwrap();
+    let e = snapshots::finish_disk_tier(&fx.store, &up.manifest.id, &AtomicBool::new(false)).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::NotFound, "{e}");
 }

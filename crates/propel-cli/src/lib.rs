@@ -3,12 +3,16 @@
 
 pub(crate) mod build;
 pub(crate) mod cli;
+pub(crate) mod client;
 pub mod ctx;
 pub(crate) mod debug;
 pub(crate) mod host;
 pub(crate) mod instances;
 pub(crate) mod ping;
+pub(crate) mod serve;
 pub(crate) mod snapshots;
+#[cfg(test)]
+pub(crate) mod testkit;
 
 use clap::Parser;
 use cli::{Cli, Cmd, InitArgs};
@@ -139,33 +143,22 @@ pub(crate) fn emit_json<T: Serialize>(out: &mut dyn Write, v: &T) -> Result<()> 
 }
 
 fn dispatch(cli: Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
+    let client = || client::Client::new(ctx, cli.global.host.as_ref());
     match &cli.cmd {
         Cmd::Version => version(o, out),
         Cmd::Init(a) => init(a, o, out),
         Cmd::Doctor => host::doctor(ctx, o, out),
         Cmd::Setup(a) => host::setup(ctx, a, o, out, err),
-        Cmd::Build(a) => build::build(ctx, a, o, out, err),
-        Cmd::Snapshots(c) => snapshots::run(ctx, c, o, out),
-        Cmd::Serve(a) => {
-            a.validate().map_err(PropelError::InvalidArgument)?;
-            host::check_serve_backing(ctx, a)?;
-            not_implemented(&cli.cmd)
-        }
-        Cmd::Spawn(_) | Cmd::Reset(_) | Cmd::Ls(_) | Cmd::Exec(_) | Cmd::Logs(_) | Cmd::Kill(_)
-            if cli.global.host.is_some() =>
-        {
-            Err(PropelError::NotImplemented {
-                feature: format!("propel --host … {} (the daemon client)", cli.cmd.name()),
-                available_in: Some("M4".into()),
-            })
-        }
-        Cmd::Spawn(a) => instances::spawn(ctx, a, o, out, err),
-        Cmd::Reset(a) => instances::reset(ctx, a, o, out, err),
-        Cmd::Ls(a) => instances::ls(ctx, a, o, out),
-        Cmd::Kill(a) => instances::kill(ctx, a, o, out),
-        Cmd::Exec(a) => instances::exec(ctx, a, o, out, err),
-        Cmd::Logs(a) => instances::logs(ctx, a, out),
-        Cmd::Ping(a) => ping::ping(ctx, a, o, out),
+        Cmd::Build(a) => build::build(&client(), a, o, out, err),
+        Cmd::Snapshots(c) => snapshots::run(&client(), c, o, out),
+        Cmd::Serve(a) => serve::serve(ctx, a),
+        Cmd::Spawn(a) => instances::spawn(&client(), a, o, out),
+        Cmd::Reset(a) => instances::reset(&client(), a, o, out),
+        Cmd::Ls(a) => instances::ls(&client(), a, o, out),
+        Cmd::Kill(a) => instances::kill(&client(), a, o, out),
+        Cmd::Exec(a) => instances::exec(&client(), a, o, out, err),
+        Cmd::Logs(a) => instances::logs(&client(), a, o, out),
+        Cmd::Ping(a) => ping::ping(&client(), a, o, out),
         Cmd::Debug(c) => debug::run(ctx, c, o, out, err),
         Cmd::Vm(_) if !cfg!(target_os = "macos") => Err(PropelError::EnvUnsupported {
             message: "`propel vm` manages the macOS Lima bridge".into(),

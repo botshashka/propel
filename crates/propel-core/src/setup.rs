@@ -17,6 +17,10 @@ pub const DAEMON_SOCKET: &str = "/run/propel/propel.sock";
 pub const UDEV_RULE_PATH: &str = "etc/udev/rules.d/99-propel-kvm.rules";
 pub const SERVICE_PATH: &str = "etc/systemd/system/propel.service";
 pub const SOCKET_PATH: &str = "etc/systemd/system/propel.socket";
+pub const SERVICE_UNIT: &str = "propel.service";
+pub const SOCKET_UNIT: &str = "propel.socket";
+/// The link `systemctl enable propel.socket` makes.
+pub const SOCKET_WANTS_PATH: &str = "etc/systemd/system/sockets.target.wants/propel.socket";
 
 /// The standard hosted-runner rule: `/dev/kvm` usable by every user (CI only).
 pub const UDEV_RULE: &str = "# Installed by `propel setup --ci`: let every user open /dev/kvm on this CI runner.\n\
@@ -209,6 +213,9 @@ pub struct SystemReport {
     #[serde(default)]
     pub kvm_msr_reports: Option<MsrReports>,
     pub units: Change,
+    /// `propel.socket` was enabled and started by this run.
+    #[serde(default)]
+    pub socket_started: bool,
 }
 
 /// KVM's ignored-MSR reports, turned off for the running module and for every later load.
@@ -228,7 +235,8 @@ impl MsrReports {
 
 impl SystemReport {
     pub fn changed(&self) -> bool {
-        self.group.changed()
+        self.socket_started
+            || self.group.changed()
             || self.member_added.is_some()
             || self.udev_rule.is_some_and(Change::changed)
             || self.kvm_msr_reports.is_some_and(MsrReports::changed)
@@ -336,14 +344,26 @@ pub fn integrate(paths: &SystemPaths, run: &dyn Runner, o: &IntegrateOptions) ->
         (Change::Created, Change::Created) => Change::Created,
         _ => Change::Updated,
     };
-    // Installed, not enabled: `propel serve` starts the daemon.
     staged.activate(|| run.run(&["systemctl", "daemon-reload"]))?;
+    // Socket activation (spec §3.2): the first client starts the daemon. Enabled when it isn't
+    // (no `sockets.target.wants` link) or isn't listening (no socket file).
+    let socket_started = units != Change::Unchanged
+        || paths.path(SOCKET_WANTS_PATH).symlink_metadata().is_err()
+        || !paths.path(DAEMON_SOCKET.trim_start_matches('/')).exists();
+    if socket_started {
+        run.run(&["systemctl", "enable", "--now", SOCKET_UNIT])?;
+    }
+    // A running daemon picks up a changed unit (a moved binary) only on a restart.
+    if units == Change::Updated {
+        run.run(&["systemctl", "try-restart", SERVICE_UNIT])?;
+    }
     Ok(SystemReport {
         group,
         member_added,
         udev_rule,
         kvm_msr_reports,
         units,
+        socket_started,
     })
 }
 
@@ -377,6 +397,16 @@ mod tests {
     use super::*;
 
     type Rec = RecordingRunner;
+
+    /// What `systemctl enable --now propel.socket` leaves behind.
+    fn activated(paths: &SystemPaths) {
+        let wants = paths.path(SOCKET_WANTS_PATH);
+        std::fs::create_dir_all(wants.parent().unwrap()).unwrap();
+        let _ = std::os::unix::fs::symlink("../propel.socket", &wants);
+        let sock = paths.path(DAEMON_SOCKET.trim_start_matches('/'));
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        std::fs::write(sock, "").unwrap();
+    }
 
     fn opts(ci: bool, member: Option<&str>) -> IntegrateOptions {
         IntegrateOptions {
@@ -417,6 +447,7 @@ mod tests {
                 udev_rule: Some(Change::Created),
                 kvm_msr_reports: None,
                 units: Change::Created,
+                socket_started: true,
             }
         );
         assert!(rep.changed());
@@ -428,7 +459,8 @@ mod tests {
                 "udevadm control --reload-rules",
                 "udevadm trigger --name-match=kvm",
                 "udevadm settle",
-                "systemctl daemon-reload"
+                "systemctl daemon-reload",
+                "systemctl enable --now propel.socket"
             ]
         );
         assert_eq!(
@@ -457,12 +489,21 @@ mod tests {
             .mode();
         assert_eq!(m & 0o777, 0o644);
 
-        // The group now exists with the member (what groupadd/usermod would have done).
+        // The group now exists with the member (what groupadd/usermod would have done), and the
+        // socket listens.
         std::fs::write(paths.path("etc/group"), "root:x:0:\npropel:x:990:runner\n").unwrap();
+        activated(&paths);
         let r2 = Rec::default();
         let rep2 = integrate(&paths, &r2, &opts(true, Some("runner"))).unwrap();
         assert!(!rep2.changed(), "{rep2:?}");
         assert!(r2.lines().is_empty(), "{:?}", r2.lines());
+
+        // A socket that stopped listening (the unit was disabled or stopped) is started again.
+        std::fs::remove_file(paths.path(DAEMON_SOCKET.trim_start_matches('/'))).unwrap();
+        let r3 = Rec::default();
+        let rep3 = integrate(&paths, &r3, &opts(true, Some("runner"))).unwrap();
+        assert!(rep3.socket_started && rep3.changed());
+        assert_eq!(r3.lines(), ["systemctl enable --now propel.socket"]);
     }
 
     /// A sysroot whose `propel` group exists and whose KVM reports ignored MSRs (`raw`).
@@ -473,6 +514,7 @@ mod tests {
         };
         std::fs::create_dir_all(paths.path("etc")).unwrap();
         std::fs::write(paths.path("etc/group"), "propel:x:990:\n").unwrap();
+        activated(&paths);
         if let Some(raw) = raw {
             let param = paths.path(KVM_REPORT_IGNORED_MSRS);
             std::fs::create_dir_all(param.parent().unwrap()).unwrap();
@@ -611,7 +653,11 @@ mod tests {
         assert!(!paths.path(UDEV_RULE_PATH).exists());
         assert_eq!(
             r.lines(),
-            ["groupadd -f --system propel", "systemctl daemon-reload"]
+            [
+                "groupadd -f --system propel",
+                "systemctl daemon-reload",
+                "systemctl enable --now propel.socket"
+            ]
         );
     }
 
@@ -629,7 +675,14 @@ mod tests {
         let r = Rec::default();
         let rep = integrate(&paths, &r, &o).unwrap();
         assert_eq!(rep.units, Change::Updated);
-        assert_eq!(r.lines(), ["systemctl daemon-reload"]);
+        assert_eq!(
+            r.lines(),
+            [
+                "systemctl daemon-reload",
+                "systemctl enable --now propel.socket",
+                "systemctl try-restart propel.service"
+            ]
+        );
         assert_eq!(
             ensure_file(&paths.path(SOCKET_PATH), &socket_unit(), 0o644).unwrap(),
             Change::Unchanged
@@ -670,7 +723,15 @@ mod tests {
         );
         let r = Rec::default();
         assert_eq!(integrate(&paths, &r, &o).unwrap().units, Change::Updated);
-        assert_eq!(r.lines(), ["systemctl daemon-reload"], "retried");
+        assert_eq!(
+            r.lines(),
+            [
+                "systemctl daemon-reload",
+                "systemctl enable --now propel.socket",
+                "systemctl try-restart propel.service"
+            ],
+            "retried"
+        );
     }
 
     #[test]

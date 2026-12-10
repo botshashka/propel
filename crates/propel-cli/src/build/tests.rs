@@ -1,29 +1,15 @@
 use super::*;
-use propel_core::manifest::Manifest;
 use propel_proto::{ErrorBody, ErrorCode};
 
-fn ctx(dir: &Path, root: bool) -> Ctx {
-    Ctx {
-        is_root: root,
-        ..Ctx::for_tests(dir)
-    }
-}
-
-fn run(dir: &Path, root: bool, args: &[&str]) -> (u8, String, String) {
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let argv = std::iter::once("propel").chain(args.iter().copied());
-    let code = crate::run_with(argv, || Ok(ctx(dir, root)), &mut out, &mut err);
-    (
-        code,
-        String::from_utf8(out).unwrap(),
-        String::from_utf8(err).unwrap(),
-    )
+fn run(dir: &Path, _root: bool, args: &[&str]) -> (u8, String, String) {
+    let r = crate::testkit::run_ctx(|| Ok(crate::Ctx::for_tests(dir)), args);
+    (r.code, r.out, r.err)
 }
 
 const RECIPE: &str = "[server]\npaper = \"26.3\"\neula = true\n";
 
 #[test]
-fn a_valid_recipe_needs_linux_root_and_assets() {
+fn a_valid_recipe_needs_a_daemon() {
     let d = tempfile::tempdir().unwrap();
     std::fs::write(d.path().join("propel.toml"), RECIPE).unwrap();
     let p = d.path().to_str().unwrap();
@@ -42,28 +28,10 @@ fn a_valid_recipe_needs_linux_root_and_assets() {
         ],
     ] {
         let (code, out, err) = run(d.path(), false, args);
-        assert_eq!(code, 8, "{err}");
+        assert_eq!(code, 3, "{err}");
         assert!(out.is_empty());
         let body: ErrorBody = serde_json::from_str(err.trim()).unwrap();
-        assert_eq!(body.error.code, ErrorCode::EnvUnsupported);
-        let want = if cfg!(target_os = "linux") {
-            "needs root"
-        } else {
-            "needs Linux"
-        };
-        assert!(body.error.message.contains(want), "{}", body.error.message);
-    }
-    if cfg!(target_os = "linux") {
-        let (_, _, err) = run(d.path(), false, &["build", p, "--force"]);
-        assert!(err.contains(&format!("sudo propel build {p} --force")), "{err}");
-    }
-    if cfg!(target_os = "linux") {
-        let (code, _, err) = run(d.path(), true, &["build", p]);
-        assert_eq!(code, 8);
-        assert!(
-            err.contains("no runtime assets") && err.contains("sudo propel setup"),
-            "{err}"
-        );
+        assert_eq!(body.error.code, ErrorCode::DaemonUnreachable);
     }
     // The positional and the flag are the same argument.
     let (code, _, err) = run(d.path(), false, &["build", p, "--recipe", p]);
@@ -185,10 +153,28 @@ fn args(argv: &[&str]) -> BuildArgs {
 }
 
 #[test]
-fn the_command_line_maps_onto_build_options() {
-    let o = options(&args(&[]));
-    assert_eq!(o, propel_core::build::BuildOptions::default());
-    let o = options(&args(&[
+fn the_command_line_maps_onto_the_build_request() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("propel.toml"), RECIPE).unwrap();
+    let dir = d.path().to_str().unwrap();
+    let a = args(&[dir]);
+    let l = load(&a).unwrap();
+    let r = request(&a, &l, None).unwrap();
+    assert_eq!(r.name, None);
+    assert_eq!(r.store, Store::Disk);
+    assert!(!r.force && !r.locked && r.lock.is_none() && r.inputs.is_none());
+    assert_eq!(r.max_age_s, None);
+    assert_eq!(
+        r.origin.as_deref(),
+        Some(d.path().join("propel.toml").to_str().unwrap())
+    );
+    // The recipe goes as JSON with the shorthand expanded, so the daemon reads it as written.
+    let back: Recipe = serde_json::from_value(r.recipe.clone()).unwrap();
+    assert_eq!(back, l.recipe);
+    assert_eq!(r.recipe["server"]["type"], "paper");
+
+    let a = args(&[
+        dir,
         "--name",
         "lp",
         "--store",
@@ -197,38 +183,21 @@ fn the_command_line_maps_onto_build_options() {
         "--locked",
         "--max-age",
         "90m",
-    ]));
+    ]);
+    let mut l = load(&a).unwrap();
+    l.lock = Some(propel_core::daemon::fake::lock());
+    let inputs = UploadedInputs {
+        world: Some("ab".repeat(32)),
+        ..UploadedInputs::default()
+    };
+    let r = request(&a, &l, Some(inputs.clone())).unwrap();
+    assert_eq!(r.name.as_deref(), Some("lp"));
+    assert_eq!(r.store, Store::Memory);
+    assert!(r.force && r.locked);
+    assert_eq!(r.max_age_s, Some(5400));
     assert_eq!(
-        o,
-        propel_core::build::BuildOptions {
-            name: Some("lp".into()),
-            store: propel_proto::api::Store::Memory,
-            force: true,
-            locked: true,
-            max_age_s: Some(5400),
-        }
+        r.lock,
+        Some(serde_json::to_value(propel_core::daemon::fake::lock()).unwrap())
     );
-}
-
-#[test]
-fn the_sudo_remedy_repeats_the_command() {
-    assert_eq!(sudo_command(&args(&[])), "sudo propel build");
-    assert_eq!(
-        sudo_command(&args(&[
-            "my dir/propel.toml",
-            "--name",
-            "lp",
-            "--store",
-            "memory",
-            "--force",
-            "--locked",
-            "--max-age",
-            "1d",
-        ])),
-        "sudo propel build 'my dir/propel.toml' --name lp --locked --force --store memory --max-age 1d"
-    );
-    assert_eq!(
-        sudo_command(&args(&["--recipe", "it's.toml"])),
-        r"sudo propel build 'it'\''s.toml'"
-    );
+    assert_eq!(r.inputs, Some(inputs));
 }

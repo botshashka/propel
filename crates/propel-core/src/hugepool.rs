@@ -8,6 +8,20 @@
 
 use crate::{PropelError, Result};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// `propel serve --hugepages static`: the pool is the host's boot-time reservation; Propel never
+/// writes `nr_hugepages` and admits against what is free.
+static STATIC: AtomicBool = AtomicBool::new(false);
+
+/// Sets the process's pool policy (the daemon, once at startup).
+pub fn set_static(on: bool) {
+    STATIC.store(on, Ordering::SeqCst);
+}
+
+pub fn is_static() -> bool {
+    STATIC.load(Ordering::SeqCst)
+}
 
 /// One hugetlb page.
 pub const PAGE_BYTES: u64 = crate::backing::HUGEPAGE_MIB << 20;
@@ -34,6 +48,8 @@ pub fn grow_target(total: u64, usable: u64, need: u64, slack: u64) -> Option<u64
 pub struct Pool {
     pub sysfs: PathBuf,
     pub grown_file: PathBuf,
+    /// The static policy ([`set_static`]): never grown or shrunk.
+    pub fixed: bool,
 }
 
 impl Pool {
@@ -42,6 +58,7 @@ impl Pool {
         Pool {
             sysfs: PathBuf::from(crate::probe::HUGEPAGES_2M_SYSFS),
             grown_file: run_dir.join("hugepages.grown"),
+            fixed: is_static(),
         }
     }
 
@@ -88,9 +105,25 @@ impl Pool {
     /// count and its outstanding promise together, so a need computed *before* the read is never
     /// short — while one computed before the grow and checked after it would be (a VM faulting
     /// in the meantime looks like a short grant).
+    ///
+    /// Under the static policy ([`Pool::fixed`]) it never grows: `need()` must fit what is usable.
     pub fn ensure_usable(&self, need: impl Fn() -> u64, slack: u64) -> Result<()> {
         let want = need();
         let (total, free) = (self.total()?, self.usable()?);
+        if self.fixed {
+            return if free >= want {
+                Ok(())
+            } else {
+                Err(PropelError::CapacityExhausted {
+                    resource: format!(
+                        "2 MiB hugepages (the static pool of {total} is short; reserve more with hugepages= at boot)"
+                    ),
+                    need: want,
+                    available: free,
+                    retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
+                })
+            };
+        }
         let Some(target) = grow_target(total, free, want, slack) else {
             return Ok(());
         };
@@ -112,10 +145,11 @@ impl Pool {
 
     /// Hands back every page Propel grew that nothing uses now (after a hot file is removed or
     /// an instance is gone), keeping `keep` usable: what live instances were promised and haven't
-    /// consumed yet ([`crate::instance::outstanding`]). Best effort.
+    /// consumed yet ([`crate::instance::outstanding`]). Best effort; nothing under the static
+    /// policy.
     pub fn release(&self, keep: u64) {
         let grown = self.grown();
-        if grown == 0 {
+        if grown == 0 || self.fixed {
             return;
         }
         if let (Ok(total), Ok(free)) = (self.total(), self.usable()) {
@@ -148,6 +182,7 @@ mod tests {
         let pool = Pool {
             sysfs,
             grown_file: d.path().join("run/hugepages.grown"),
+            fixed: false,
         };
         (d, pool)
     }
@@ -255,6 +290,7 @@ mod tests {
         let p = Pool {
             sysfs: PathBuf::from("/nonexistent/hugepages"),
             grown_file: PathBuf::from("/nonexistent/grown"),
+            fixed: false,
         };
         assert!(p.total().is_err());
         assert!(p.usable().is_err());
@@ -266,7 +302,25 @@ mod tests {
         let p = Pool {
             sysfs: d.path().to_path_buf(),
             grown_file: d.path().join("g"),
+            fixed: false,
         };
         assert!(p.total().unwrap_err().to_string().contains("nr_hugepages"));
+    }
+
+    #[test]
+    fn a_static_pool_is_never_written_and_admits_what_is_free() {
+        let (_d, mut p) = fake(100, 40, 10);
+        p.fixed = true;
+        p.ensure_usable(|| 30, 64).unwrap();
+        let e = p.ensure_usable(|| 31, 64).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
+        assert!(e.to_string().contains("static pool of 100"), "{e}");
+        assert_eq!(p.total().unwrap(), 100, "never written");
+        std::fs::create_dir_all(p.grown_file.parent().unwrap()).unwrap();
+        std::fs::write(&p.grown_file, "50").unwrap();
+        p.release(0);
+        assert_eq!(p.total().unwrap(), 100, "nor shrunk");
+        assert!(!is_static());
+        assert!(!Pool::host(Path::new("/run/propel")).fixed);
     }
 }

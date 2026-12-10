@@ -344,16 +344,65 @@ pub fn install_stop_signals() {
     }
 }
 
-pub fn stop_requested() -> bool {
-    STOP.load(std::sync::atomic::Ordering::SeqCst)
+thread_local! {
+    /// The cancel flag of the operation this thread runs ([`with_cancel`]): a daemon build whose
+    /// client went away, or an instance being killed.
+    static CANCEL: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// The error of a long operation that a SIGINT/SIGTERM ended `what` (e.g. "before the bake").
+/// Runs `f` with `flag` as this thread's cancel flag: every [`stop_checkpoint`] (and every
+/// [`stop_requested`] poll) in it fails once the flag is set, as it would on SIGTERM. Nested
+/// calls restore the outer flag.
+pub fn with_cancel<T>(flag: std::sync::Arc<std::sync::atomic::AtomicBool>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            CANCEL.with(|c| *c.borrow_mut() = prev);
+        }
+    }
+    let _restore = Restore(CANCEL.with(|c| c.borrow_mut().replace(flag)));
+    f()
+}
+
+/// This thread's operation was cancelled ([`with_cancel`]).
+pub fn cancelled() -> bool {
+    CANCEL.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+    })
+}
+
+/// Asks every long operation in this process to stop, as SIGINT/SIGTERM does (the daemon's
+/// shutdown).
+pub fn request_stop() {
+    STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A SIGINT/SIGTERM (or [`request_stop`]) arrived, or this thread's operation was cancelled.
+pub fn stop_requested() -> bool {
+    STOP.load(std::sync::atomic::Ordering::SeqCst) || cancelled()
+}
+
+/// The error of a long operation that a SIGINT/SIGTERM or a cancel ended `what` (e.g. "before
+/// the bake").
 pub fn stopped(what: &str) -> crate::PropelError {
     crate::PropelError::BootFailed {
-        message: format!("stopped by SIGINT/SIGTERM {what}"),
+        message: stop_message(what),
         log_tail: Vec::new(),
     }
+}
+
+/// `stopped by SIGINT/SIGTERM <what>`, or `stopped (cancelled) <what>`.
+pub fn stop_message(what: &str) -> String {
+    let by = if STOP.load(std::sync::atomic::Ordering::SeqCst) {
+        "by SIGINT/SIGTERM"
+    } else {
+        "(cancelled)"
+    };
+    format!("stopped {by} {what}")
 }
 
 /// Fails with [`stopped`] once a stop was requested: a checkpoint between long steps.
@@ -364,6 +413,9 @@ pub fn stop_checkpoint(what: &str) -> crate::Result<()> {
         Ok(())
     }
 }
+
+/// Hands a pooled slot back, with its forwarder (idle).
+pub type SlotRelease = Box<dyn FnOnce(Option<crate::net::forward::Forwarder>) + Send>;
 
 #[cfg(target_os = "linux")]
 pub mod linux;

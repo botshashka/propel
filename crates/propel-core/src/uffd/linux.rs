@@ -659,7 +659,7 @@ mod tests {
                     libc::O_CLOEXEC | libc::O_NONBLOCK | UFFD_USER_MODE_ONLY,
                 ) as i32;
                 if fd < 0 {
-                    eprintln!(
+                    crate::logln!(
                         "skipped: userfaultfd unavailable ({})",
                         io::Error::last_os_error()
                     );

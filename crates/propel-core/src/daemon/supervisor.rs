@@ -1,0 +1,1148 @@
+//! The Linux daemon backend (spec §3.2): it owns every instance, each held on a thread of its
+//! own, and runs builds, the snapshot lifecycle and the background disk tiers.
+//!
+//! **Instances.** A spawn plans its snapshot once (the store held shared and the hot tier made
+//! usable and held until every restore has mapped it), then starts one thread per instance. A
+//! thread admits under a [`Turn`] of the capacity gate — a slot leased from the pre-built
+//! [`SlotPool`], then the hugepage or RAM reservation — restores, waits for the first SLP answer
+//! and holds the VM until it is killed or exits. A `KVM_EXIT_FAIL_ENTRY` (runner-images #15441)
+//! is retried once. An exited instance (`crashed`, or `failed` before it was ready) stays listed
+//! in a ring of the last [`EXITED_KEPT`]; a killed one is gone.
+//!
+//! **Kill** sets the instance's stop flag (checked by every restore step, the gate and the
+//! monitor loop) and joins its thread: when `kill` returns, the VM is reaped and its slot and
+//! reservation released. **Reset** reserves the instance's slot for its successor and takes a
+//! priority turn before it kills the old one, so the same slot and host ports go to nobody else.
+//!
+//! **Shutdown** (SIGTERM/SIGINT): the gate and pool close, builds are cancelled, disk-tier jobs
+//! stop, every instance is killed and reaped, the slots are torn down and the hugepage pool goes
+//! back to its baseline.
+
+mod reconcile;
+
+use super::Backend;
+use super::convert;
+use super::disk::DiskJobs;
+use super::gate::{Gate, Turn};
+use super::pool::{LeaseRequest, PoolConfig, Reserved, SlotPool};
+use crate::assets::installed::InstalledAssets;
+use crate::backing::BackingDecision;
+use crate::boot::{request_stop, with_cancel};
+use crate::digest::Sha256Hex;
+use crate::eligibility::HostFacts;
+use crate::instance::linux::{Ended, Prepared, admit, hold_lock, release_pool, restore};
+use crate::instance::{self, Listed, Record, Recorder, Reservation, SpawnSpec};
+use crate::manifest::Manifest;
+use crate::net::slots::{SLOT_LOCK_DIR, SlotNet};
+use crate::snapshots::{self, HotReady, hot::SystemHot};
+use crate::store::{Store, StoreLock};
+use crate::{PropelError, Result};
+use propel_proto::ErrorCode;
+use propel_proto::api::{
+    AssetsInfo, BlobCreated, BuildPhase, CreateInstanceRequest, CreateSnapshotRequest,
+    DeleteInstanceResponse, ExecKind, Health, HealthStatus, HostSummary, HugepageInfo, HugepagePolicy,
+    Instance, InstanceState, LogEvent, MemoryBackingInfo, PruneRequest, PruneResponse, ReconcileReport,
+    ResetRequest, SlotInfo, Snapshot, WaitMode,
+};
+use propel_proto::guest::LaunchEgress;
+use serde_json::Value;
+use std::collections::{BTreeMap, VecDeque};
+use std::io::Read;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Exited instances kept for `ls --all` (spec §3.2).
+pub const EXITED_KEPT: usize = 100;
+/// How long a shutdown waits for cancelled builds to stop.
+const BUILD_STOP_WAIT: Duration = Duration::from_secs(10);
+/// A control connection's timeout (exec, logs).
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What `propel serve` decided before the daemon starts.
+pub struct DaemonConfig {
+    pub store: Store,
+    pub assets: InstalledAssets,
+    /// This host's side of the snapshot fingerprint.
+    pub host: HostFacts,
+    pub summary: HostSummary,
+    /// The memory backing every restore uses (§6.2: decided once, at startup).
+    pub backing: BackingDecision,
+    /// `--hugepages static`: never grow or shrink the pool.
+    pub static_hugepages: bool,
+    /// The instance cap (`--max-instances`): the slot pool's size.
+    pub max_instances: u32,
+    pub net: SlotNet,
+    pub transport: Arc<dyn crate::assets::download::Transport>,
+    pub version: String,
+    pub build_id: String,
+    /// Place each VM in a cgroup of its own.
+    pub cgroup: bool,
+}
+
+impl std::fmt::Debug for DaemonConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonConfig")
+            .field("store", &self.store)
+            .field("backing", &self.backing)
+            .field("max_instances", &self.max_instances)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A live instance: its record and the thread that holds it.
+struct Live {
+    recorder: Recorder,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Table {
+    live: BTreeMap<String, Live>,
+    /// The last exited instances, oldest first.
+    exited: VecDeque<Instance>,
+}
+
+impl Table {
+    /// Every instance as `instance::find` resolves arguments: live ones and exited ones.
+    fn listed(&self, run: &Path) -> Vec<Listed> {
+        let dir = |id: &str| instance::dir_of(run, id);
+        let mut v: Vec<Listed> = self
+            .live
+            .iter()
+            .map(|(id, l)| Listed {
+                id: id.clone(),
+                dir: dir(id),
+                record: Some(l.recorder.get()),
+                live: true,
+            })
+            .chain(self.exited.iter().map(|i| Listed {
+                id: i.id.clone(),
+                dir: dir(&i.id),
+                record: Some(Record {
+                    instance: i.clone(),
+                    holder_pid: 0,
+                    snapshot_name: None,
+                    clock_offset_ms: 0,
+                    inject_entropy: true,
+                }),
+                live: false,
+            }))
+            .collect();
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        v
+    }
+}
+
+/// Everything the daemon's threads share.
+struct Inner {
+    cfg: DaemonConfig,
+    gate: Arc<Gate>,
+    pool: Arc<SlotPool>,
+    disk: Arc<DiskJobs>,
+    table: Mutex<Table>,
+    builds: Mutex<BTreeMap<u64, Arc<AtomicBool>>>,
+    builds_done: Condvar,
+    next_build: AtomicU64,
+    reconcile: ReconcileReport,
+    /// `nr_hugepages` once the reconcile handed back what a previous daemon grew.
+    baseline: u64,
+    shut: AtomicBool,
+    _daemon_lock: std::fs::File,
+}
+
+/// The Linux [`Backend`].
+pub struct Supervisor {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Supervisor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Supervisor")
+            .field("cfg", &self.inner.cfg)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The snapshot a spawn restores, planned once for all its instances: the store held (shared)
+/// and the hot tier held until every restore has mapped it.
+struct Plan {
+    m: Manifest,
+    hot: HotReady,
+    _store: StoreLock,
+}
+
+/// The per-instance knobs of a spawn or reset.
+#[derive(Debug, Clone, Copy)]
+struct Knobs {
+    clock_offset_ms: i64,
+    inject_entropy: bool,
+    wait_ready: bool,
+    timeout_ms: u64,
+    started_mono_ns: i64,
+    /// `wait_capacity_ms`: until when a capacity refusal is waited out.
+    deadline: Option<Instant>,
+}
+
+/// What an instance thread is handed besides its spec.
+struct Start {
+    spec: SpawnSpec,
+    recorder: Recorder,
+    lock: std::fs::File,
+    turn: Option<Turn>,
+    reserved: Option<Reserved>,
+    deadline: Option<Instant>,
+    report: mpsc::Sender<Result<Instance>>,
+}
+
+fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn not_running(l: &Listed) -> PropelError {
+    PropelError::NotFound {
+        kind: "running instance".into(),
+        id: format!("{} ({})", l.id, l.state()),
+    }
+}
+
+impl Supervisor {
+    /// Reconciles what a previous daemon left (spec §3.2), opens the slot pool and starts
+    /// building its slots, and resumes pending disk tiers.
+    pub fn start(cfg: DaemonConfig) -> Result<Supervisor> {
+        crate::hugepool::set_static(cfg.static_hugepages);
+        let daemon_lock =
+            crate::fsx::lock_file(&cfg.store.run.join("daemon.lock"), false)?.ok_or_else(|| {
+                PropelError::InUse {
+                    kind: "daemon".into(),
+                    id: cfg.store.run.display().to_string(),
+                    dependents: vec!["another `propel serve` (systemctl status propel)".into()],
+                }
+            })?;
+        let disk = DiskJobs::new(cfg.store.clone(), true);
+        let mut report = reconcile::run(&cfg.store, cfg.net);
+        report.disk_tiers_resumed = disk.resume();
+        let baseline = crate::hugepool::Pool::host(&cfg.store.run).total().unwrap_or(0);
+        let gate = Gate::new();
+        let g = gate.clone();
+        let pool = SlotPool::open(
+            PoolConfig {
+                net: cfg.net,
+                size: cfg.max_instances as usize,
+                lock_dir: PathBuf::from(SLOT_LOCK_DIR),
+                netns_dir: PathBuf::from(crate::net::slots::NETNS_DIR),
+                bind: Ipv4Addr::LOCALHOST,
+                runner: Arc::new(crate::setup::RealRunner),
+            },
+            Box::new(move || g.released()),
+        )?;
+        if pool.size() == 0 {
+            return Err(PropelError::CapacityExhausted {
+                resource: "network slots: every slot is locked or its host ports are taken".into(),
+                need: 1,
+                available: 0,
+                retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
+            });
+        }
+        let warm = pool.clone();
+        std::thread::Builder::new()
+            .name("slot-warm".into())
+            .spawn(move || warm.warm())
+            .map_err(PropelError::internal)?;
+        crate::logln!(
+            "propel serve: reconcile: {} orphan(s) killed, {} instance dir(s), {} staging, {} scratch, {} slot(s), {} hot file(s) removed; {} disk tier(s) resumed",
+            report.orphans_killed,
+            report.instances_removed,
+            report.staging_removed,
+            report.scratch_removed,
+            report.slots_torn_down,
+            report.hot_files_removed,
+            report.disk_tiers_resumed
+        );
+        Ok(Supervisor {
+            inner: Arc::new(Inner {
+                cfg,
+                gate,
+                pool,
+                disk,
+                table: Mutex::new(Table::default()),
+                builds: Mutex::new(BTreeMap::new()),
+                builds_done: Condvar::new(),
+                next_build: AtomicU64::new(0),
+                reconcile: report,
+                baseline,
+                shut: AtomicBool::new(false),
+                _daemon_lock: daemon_lock,
+            }),
+        })
+    }
+}
+
+impl Inner {
+    fn run(&self) -> &Path {
+        &self.cfg.store.run
+    }
+
+    fn hot_env(&self) -> SystemHot {
+        SystemHot {
+            store: self.cfg.store.clone(),
+        }
+    }
+
+    fn listed(&self) -> Vec<Listed> {
+        guard(&self.table).listed(self.run())
+    }
+
+    fn find(&self, arg: &str) -> Result<Listed> {
+        instance::find(&self.listed(), arg).cloned()
+    }
+
+    fn find_live(&self, arg: &str) -> Result<Listed> {
+        let l = self.find(arg)?;
+        if l.live { Ok(l) } else { Err(not_running(&l)) }
+    }
+
+    fn refuse_if_shut(&self) -> Result<()> {
+        if self.shut.load(Ordering::SeqCst) {
+            return Err(PropelError::DaemonUnreachable {
+                host: "this daemon".into(),
+                message: "it is shutting down".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The hot tier a restore needs for the daemon's backing: the backing's own filesystem, or
+    /// (uffd, which reads either) whichever is there — rehydrated onto the decision's.
+    fn hot_want(&self, m: &Manifest) -> Option<crate::manifest::HotKind> {
+        match crate::backing::hot_need(self.cfg.backing.mode) {
+            Some(k) => Some(k),
+            None if snapshots::hot_state(m) == snapshots::HotState::Present => None,
+            None => Some(self.cfg.backing.hot_kind()),
+        }
+    }
+
+    /// Resolves, checks (rebuilding a stale one with `rebuild_stale`) and warms snapshot `arg`.
+    fn plan(self: &Arc<Self>, arg: &str, rebuild_stale: bool, deadline: Option<Instant>) -> Result<Plan> {
+        let store = &self.cfg.store;
+        let lock = store.lock_shared()?;
+        let now = jiff::Timestamp::now();
+        let mut m = snapshots::find(store, arg, Some(&self.cfg.host), now)?;
+        let el = snapshots::eligibility(&m, Some(&self.cfg.host), now);
+        if !el.is_eligible() {
+            if !rebuild_stale {
+                el.into_result(&m.id)?;
+            }
+            m = self.rebuild(&m)?;
+        }
+        let want = self.hot_want(&m);
+        let env = self.hot_env();
+        let hot = retry_capacity(deadline, || {
+            snapshots::ensure_hot(store, &mut m, want.as_ref(), &env)
+        })?;
+        Ok(Plan { m, hot, _store: lock })
+    }
+
+    fn builder<'a>(
+        &'a self,
+        http: &'a crate::assets::download::Http,
+        hv: &'a crate::fc::vm::Firecracker,
+        env: &'a SystemHot,
+    ) -> crate::build::Builder<'a> {
+        crate::build::Builder {
+            store: &self.cfg.store,
+            resolver: crate::resolve::Resolver {
+                http,
+                store: &self.cfg.store,
+                endpoints: crate::resolve::Endpoints::default(),
+            },
+            hv,
+            images: &crate::build::E2fs,
+            rootfs: &self.cfg.assets.rootfs,
+            host: &self.cfg.host,
+            hot_kind: self.cfg.backing.hot_kind(),
+            hot_env: env,
+            defer_disk_tier: true,
+        }
+    }
+
+    fn hypervisor(&self) -> crate::fc::vm::Firecracker {
+        crate::fc::vm::Firecracker {
+            firecracker: self.cfg.assets.firecracker.path.clone(),
+            kernel: self.cfg.assets.kernel.path.clone(),
+            rootfs: self.cfg.assets.rootfs.path.clone(),
+            net: self.cfg.net,
+            instances: crate::store::instances_dir(self.run()),
+            cgroup: self.cfg.cgroup,
+        }
+    }
+
+    /// Runs `f` as a build: counted in `prepares_in_flight`, cancelled by `cancel` or a shutdown.
+    fn as_build<T>(&self, cancel: Arc<AtomicBool>, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.refuse_if_shut()?;
+        let n = self.next_build.fetch_add(1, Ordering::SeqCst);
+        guard(&self.builds).insert(n, cancel.clone());
+        let r = with_cancel(cancel, f);
+        guard(&self.builds).remove(&n);
+        self.builds_done.notify_all();
+        r
+    }
+
+    /// `--rebuild-stale`: a fresh snapshot of the stale one's recorded recipe.
+    fn rebuild(&self, stale: &Manifest) -> Result<Manifest> {
+        let http = crate::assets::download::Http::new(self.cfg.transport.clone());
+        let hv = self.hypervisor();
+        let env = self.hot_env();
+        let b = self.builder(&http, &hv, &env);
+        crate::logln!(
+            "propel serve: {} is stale here; rebuilding it from its recorded recipe",
+            stale.id
+        );
+        let built = self.as_build(Arc::new(AtomicBool::new(false)), || {
+            b.rebuild(stale, &mut |phase, msg| {
+                crate::logln!("propel serve: [{}] {msg}", phase.as_str())
+            })
+        })?;
+        if snapshots::disk_pending(&built.manifest) {
+            self.disk.start(&built.manifest.id);
+        }
+        Ok(built.manifest)
+    }
+
+    fn spec(&self, p: &Plan, name: Option<String>, slot: Option<u16>, k: &Knobs) -> SpawnSpec {
+        let m = &p.m;
+        SpawnSpec {
+            id: instance::instance_id(),
+            name,
+            snapshot: m.id.clone(),
+            snapshot_name: m.name.clone(),
+            firecracker: self.cfg.assets.firecracker.path.clone(),
+            vmstate: self.cfg.store.snapshot_dir(&m.id).join(crate::store::VMSTATE),
+            hot: p.hot.path.clone(),
+            memory_backing: self.cfg.backing.mode,
+            mem_mib: u32::try_from(m.artifacts.mem.bytes >> 20).unwrap_or(u32::MAX),
+            ports: m.guest.ports.iter().map(|p| p.guest).collect(),
+            egress: match m.guest.egress {
+                crate::recipe::Egress::Nat => LaunchEgress::Nat,
+                _ => LaunchEgress::None,
+            },
+            slot,
+            clock_offset_ms: k.clock_offset_ms,
+            inject_entropy: k.inject_entropy,
+            wait_ready: k.wait_ready,
+            timeout_ms: k.timeout_ms.max(1),
+            started_mono_ns: k.started_mono_ns,
+            warm_ms: p.hot.warm_ms,
+            log_offset: m
+                .stats
+                .get(crate::build::SNAPSHOT_LOG_OFFSET)
+                .and_then(Value::as_u64),
+            run_dir: self.run().to_path_buf(),
+            cgroup: self.cfg.cgroup,
+        }
+    }
+
+    /// Starts an instance thread for `spec`; its first report arrives on the returned channel.
+    fn launch(
+        self: &Arc<Self>,
+        spec: SpawnSpec,
+        turn: Option<Turn>,
+        reserved: Option<Reserved>,
+        deadline: Option<Instant>,
+    ) -> Result<(String, mpsc::Receiver<Result<Instance>>)> {
+        self.refuse_if_shut()?;
+        let dir = instance::dir_of(self.run(), &spec.id);
+        std::fs::create_dir_all(&dir).map_err(|e| PropelError::io("create", &dir, e))?;
+        let lock = hold_lock(&dir)?;
+        let recorder = Recorder::new(&dir, instance::initial_record(&spec));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let id = spec.id.clone();
+        let mut table = guard(&self.table);
+        let me = self.clone();
+        let flag = stop.clone();
+        let start = Start {
+            spec,
+            recorder: recorder.clone(),
+            lock,
+            turn,
+            reserved,
+            deadline,
+            report: tx,
+        };
+        let thread = std::thread::Builder::new()
+            .name(format!("ins-{}", &id[id.len().saturating_sub(6)..]))
+            .spawn(move || with_cancel(flag, || me.instance_main(start)))
+            .map_err(|e| {
+                let _ = std::fs::remove_dir_all(&dir);
+                PropelError::Internal(format!("instance thread: {e}"))
+            })?;
+        table.live.insert(
+            id.clone(),
+            Live {
+                recorder,
+                stop,
+                thread: Some(thread),
+            },
+        );
+        Ok((id, rx))
+    }
+
+    /// The gate turn, then a slot from the pool and the capacity reservation.
+    fn admit(
+        &self,
+        spec: &SpawnSpec,
+        dir: &Path,
+        turn: Option<Turn>,
+        deadline: Option<Instant>,
+    ) -> Result<Prepared> {
+        let t = Instant::now();
+        let turn = match turn {
+            Some(t) => t,
+            None => self.gate.turn(deadline, false)?,
+        };
+        let mut p = turn.admit(|| {
+            let lease = self.pool.lease(&LeaseRequest {
+                want: spec.slot,
+                id: &spec.id,
+                egress: spec.egress,
+            })?;
+            let a = admit(
+                self.run(),
+                dir,
+                &spec.id,
+                Reservation::for_backing(spec.memory_backing, spec.mem_mib),
+            )?;
+            let (slot, forwarder, release) = lease.into_parts();
+            Ok(Prepared::new(slot, forwarder, release, a))
+        })?;
+        p.admit_ms = crate::boot::ms(t.elapsed());
+        Ok(p)
+    }
+
+    /// An instance's thread: admit, restore (one retry of a KVM entry failure), report, hold.
+    fn instance_main(self: Arc<Self>, s: Start) {
+        let Start {
+            spec,
+            recorder,
+            lock,
+            mut turn,
+            reserved,
+            deadline,
+            report,
+        } = s;
+        let dir = recorder.dir().to_path_buf();
+        let mut kvm_retried = false;
+        let mut report = Reporter(Some(report));
+        let outcome: Option<Instance> = loop {
+            let attempt = self
+                .admit(&spec, &dir, turn.take(), deadline)
+                .and_then(|p| restore(&spec, &dir, &recorder, p));
+            let mut live = match attempt {
+                Ok(l) => l,
+                Err(e) if e.code() == ErrorCode::InfraKvmEntryFailed && !kvm_retried => {
+                    kvm_retried = true;
+                    crate::logln!("propel serve: {}: {e}; retrying once", spec.id);
+                    turn = self.gate.turn(deadline, true).ok();
+                    continue;
+                }
+                Err(e) => {
+                    let mut r = recorder.get();
+                    r.instance.state = InstanceState::Failed;
+                    r.instance.error = Some(e.to_object());
+                    recorder.put(&r);
+                    let stopped = crate::boot::stop_requested();
+                    report.send(Err(e));
+                    // A kill or a shutdown during the restore leaves nothing to list.
+                    break (!stopped).then_some(r.instance);
+                }
+            };
+            if !spec.wait_ready {
+                report.send(Ok(live.record().instance.clone()));
+            }
+            if let Err(e) = live.await_ready(&spec) {
+                if e.code() == ErrorCode::InfraKvmEntryFailed && !kvm_retried && !report.sent() {
+                    kvm_retried = true;
+                    crate::logln!("propel serve: {}: {e}; retrying once", spec.id);
+                    drop(live);
+                    turn = self.gate.turn(deadline, true).ok();
+                    continue;
+                }
+                let stopped = crate::boot::stop_requested();
+                let r = live.fail(&e);
+                report.send(Err(e));
+                break (!stopped).then_some(r.instance);
+            }
+            report.send(Ok(live.record().instance.clone()));
+            // Its slot is its own now: a reset's reservation has done its job.
+            drop(reserved);
+            match live.hold() {
+                Ended::Stopped => break None,
+                Ended::Crashed(r) => {
+                    crate::logln!(
+                        "propel serve: {} crashed: {}",
+                        spec.id,
+                        r.instance.error.as_ref().map_or("", |e| e.message.as_str())
+                    );
+                    break Some(r.instance);
+                }
+            }
+        };
+        let mut t = guard(&self.table);
+        t.live.remove(&spec.id);
+        if let Some(i) = outcome {
+            t.exited.push_back(i);
+            while t.exited.len() > EXITED_KEPT {
+                t.exited.pop_front();
+            }
+        }
+        drop(t);
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(lock);
+        // Its pages stay usable for the next spawn (growing 2 GiB costs 250–300 ms on GHA), but
+        // no more than one instance's worth idles.
+        if spec.memory_backing == propel_proto::api::MemoryBacking::Hugetlb2m {
+            release_pool(self.run(), crate::backing::pages_for(spec.mem_mib.into()));
+        }
+        self.gate.released();
+    }
+
+    /// Stops live instance `id` and waits until everything it held is released.
+    fn kill_id(&self, id: &str) {
+        let thread = {
+            let mut t = guard(&self.table);
+            t.live.get_mut(id).and_then(|l| {
+                l.stop.store(true, Ordering::SeqCst);
+                l.thread.take()
+            })
+        };
+        if let Some(h) = thread {
+            let _ = h.join();
+        }
+        guard(&self.table).live.remove(id);
+    }
+
+    /// Starts every instance of a spawn in parallel and waits for each report; all or nothing.
+    fn start_all(self: &Arc<Self>, specs: Vec<SpawnSpec>, k: &Knobs) -> Result<Vec<Instance>> {
+        let mut started = Vec::new();
+        let mut first_err = None;
+        for spec in specs {
+            match self.launch(spec, None, None, k.deadline) {
+                Ok(x) => started.push(x),
+                Err(e) => {
+                    first_err = Some(e);
+                    break;
+                }
+            }
+        }
+        let mut ok = Vec::new();
+        for (id, rx) in &started {
+            match rx.recv() {
+                Ok(Ok(i)) => ok.push(i),
+                Ok(Err(e)) => {
+                    first_err.get_or_insert(e);
+                }
+                Err(_) => {
+                    first_err.get_or_insert(PropelError::Internal(format!(
+                        "{id}: its thread ended without a report"
+                    )));
+                }
+            }
+        }
+        match first_err {
+            None => Ok(ok),
+            Some(e) => {
+                for (id, _) in &started {
+                    self.kill_id(id);
+                    // A failed sibling is part of this spawn's failure, not an instance to list.
+                    guard(&self.table).exited.retain(|i| i.id != *id);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn health(&self) -> Health {
+        let pool = crate::hugepool::Pool::host(self.run());
+        let live = guard(&self.table).live.len();
+        let reserved =
+            crate::instance::linux::outstanding_here(&crate::store::instances_dir(self.run()), None).0;
+        Health {
+            status: HealthStatus::Ok,
+            version: self.cfg.version.clone(),
+            build_id: self.cfg.build_id.clone(),
+            api: propel_proto::API_VERSION,
+            host: self.cfg.summary.clone(),
+            memory_backing: MemoryBackingInfo {
+                mode: self.cfg.backing.mode,
+                reason: self.cfg.backing.reason.clone(),
+            },
+            hugepages: HugepageInfo {
+                policy: if self.cfg.static_hugepages {
+                    HugepagePolicy::Static
+                } else {
+                    HugepagePolicy::Dynamic
+                },
+                total: pool.total().unwrap_or(0),
+                free: pool.usable().unwrap_or(0),
+                reserved,
+                baseline: self.baseline,
+            },
+            slots: SlotInfo {
+                total: u32::try_from(self.pool.size()).unwrap_or(u32::MAX),
+                used: u32::try_from(self.pool.size() - self.pool.free()).unwrap_or(u32::MAX),
+            },
+            instances: u32::try_from(live).unwrap_or(u32::MAX),
+            prepares_in_flight: u32::try_from(guard(&self.builds).len()).unwrap_or(u32::MAX),
+            assets: AssetsInfo {
+                provider: self.cfg.assets.provider.to_string(),
+                assets_hash: self.cfg.assets.assets_hash.to_string(),
+                firecracker: self.cfg.host.vmm.version.clone(),
+            },
+            pid: Some(std::process::id()),
+            max_instances: Some(self.cfg.max_instances),
+            capacity_waiters: Some(self.gate.waiters()),
+            disk_tiers_pending: Some(self.disk.pending()),
+            reconcile: Some(self.reconcile.clone()),
+        }
+    }
+}
+
+/// An instance thread's one report to the request that started it.
+struct Reporter(Option<mpsc::Sender<Result<Instance>>>);
+
+impl Reporter {
+    fn send(&mut self, r: Result<Instance>) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(r);
+        }
+    }
+
+    fn sent(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+/// Runs `f` until it succeeds or fails for good: `capacity_exhausted` is waited out (its
+/// `Retry-After`, at most what is left) until `deadline`.
+fn retry_capacity<T>(deadline: Option<Instant>, mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    loop {
+        match f() {
+            Err(e) if e.code() == ErrorCode::CapacityExhausted => {
+                let left = deadline
+                    .and_then(|d| d.checked_duration_since(Instant::now()))
+                    .filter(|d| !d.is_zero());
+                let Some(left) = left else { return Err(e) };
+                let wait = Duration::from_secs(e.retry_after_s().unwrap_or(1).into());
+                std::thread::sleep(wait.min(left));
+            }
+            other => return other,
+        }
+    }
+}
+
+impl Backend for Supervisor {
+    fn health(&self) -> Health {
+        self.inner.health()
+    }
+
+    fn has_blob(&self, sha256: &Sha256Hex) -> bool {
+        self.inner.cfg.store.blob(sha256).is_file()
+    }
+
+    fn put_blob(&self, sha256: Sha256Hex, body: &mut dyn Read) -> Result<BlobCreated> {
+        let store = &self.inner.cfg.store;
+        let _l = store.lock_shared()?;
+        use crate::assets::download::{Check, VerifyError};
+        let want = Check {
+            sha256: Some(sha256),
+            ..Check::default()
+        };
+        let (sha, bytes) = store.ingest(body, &want).map_err(|e| match e {
+            VerifyError::Mismatch(m) => PropelError::InvalidArgument(format!("blob: {m}")),
+            VerifyError::Read(e) => {
+                PropelError::InvalidArgument(format!("blob: the request body failed: {e}"))
+            }
+            VerifyError::Local(e) => e,
+        })?;
+        Ok(BlobCreated {
+            sha256: sha.to_string(),
+            bytes,
+        })
+    }
+
+    fn build(
+        &self,
+        req: CreateSnapshotRequest,
+        progress: &mut dyn FnMut(BuildPhase, String),
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Snapshot> {
+        let inner = &self.inner;
+        let origin = req.origin.as_deref();
+        let recipe = convert::recipe(&req.recipe, origin)?;
+        let lock = convert::lock(req.lock.as_ref())?;
+        let inputs = req.inputs.clone().unwrap_or_default();
+        let opts = crate::build::BuildOptions {
+            name: req.name.clone(),
+            store: req.store,
+            force: req.force,
+            locked: req.locked,
+            max_age_s: req.max_age_s,
+        };
+        let http = crate::assets::download::Http::new(inner.cfg.transport.clone());
+        let hv = inner.hypervisor();
+        let env = inner.hot_env();
+        let b = inner.builder(&http, &hv, &env);
+        let built = inner.as_build(cancel, || {
+            b.build(
+                crate::build::BuildInput {
+                    recipe: &recipe,
+                    // Local inputs come only as uploaded blobs.
+                    dir: Path::new("/nonexistent"),
+                    origin,
+                    lock: lock.as_ref(),
+                    inputs: Some(&inputs),
+                },
+                &opts,
+                progress,
+            )
+        })?;
+        if snapshots::disk_pending(&built.manifest) {
+            inner.disk.start(&built.manifest.id);
+        }
+        let mut s = convert::snapshot(
+            &inner.cfg.store,
+            &built.manifest,
+            &inner.cfg.host,
+            jiff::Timestamp::now(),
+        );
+        s.cached = built.cached;
+        s.lock = serde_json::to_value(&built.lock).ok();
+        s.lock_changed = built.lock_changed || req.lock.is_none();
+        Ok(s)
+    }
+
+    fn list_snapshots(&self) -> Result<Vec<Snapshot>> {
+        let c = &self.inner.cfg;
+        convert::list(&c.store, &c.host, jiff::Timestamp::now())
+    }
+
+    fn get_snapshot(&self, arg: &str) -> Result<Snapshot> {
+        let c = &self.inner.cfg;
+        let now = jiff::Timestamp::now();
+        let m = snapshots::find(&c.store, arg, Some(&c.host), now)?;
+        Ok(convert::snapshot(&c.store, &m, &c.host, now))
+    }
+
+    fn delete_snapshot(&self, arg: &str, force: bool) -> Result<PruneResponse> {
+        let inner = &self.inner;
+        let c = &inner.cfg;
+        let m = snapshots::find(&c.store, arg, Some(&c.host), jiff::Timestamp::now())?;
+        if force {
+            for id in instance::force_victims(&inner.listed(), &m.id) {
+                inner.kill_id(&id);
+            }
+        }
+        inner.disk.cancel(&m.id);
+        let r = c
+            .store
+            .lock_exclusive()
+            .and_then(|_l| snapshots::rm(&c.store, &m.id, Some(&c.host), &inner.hot_env()));
+        match r {
+            Ok((id, freed)) => {
+                inner.gate.released();
+                Ok(PruneResponse {
+                    removed: vec![id],
+                    freed_bytes: freed,
+                })
+            }
+            Err(e) => {
+                // Refused: its disk tier carries on.
+                if snapshots::load(&c.store, &m.id).is_ok_and(|m| snapshots::disk_pending(&m)) {
+                    inner.disk.start(&m.id);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn prune(&self, req: &PruneRequest) -> Result<Value> {
+        let inner = &self.inner;
+        let c = &inner.cfg;
+        inner.disk.cancel_all();
+        let r = c.store.lock_exclusive().and_then(|_l| {
+            snapshots::prune(
+                &c.store,
+                req,
+                Some(&c.host),
+                jiff::Timestamp::now(),
+                &inner.hot_env(),
+            )
+        });
+        inner.disk.resume();
+        inner.gate.released();
+        serde_json::to_value(r?).map_err(PropelError::internal)
+    }
+
+    fn warm(&self, arg: &str) -> Result<Value> {
+        let inner = &self.inner;
+        let c = &inner.cfg;
+        let _l = c.store.lock_exclusive()?;
+        let mut m = snapshots::find(&c.store, arg, Some(&c.host), jiff::Timestamp::now())?;
+        let r = snapshots::warm(&c.store, &mut m, &c.backing.hot_kind(), &inner.hot_env())?;
+        serde_json::to_value(r).map_err(PropelError::internal)
+    }
+
+    fn spawn(&self, req: CreateInstanceRequest) -> Result<Vec<Instance>> {
+        let inner = &self.inner;
+        inner.refuse_if_shut()?;
+        let k = Knobs {
+            clock_offset_ms: req.clock_offset_ms,
+            inject_entropy: req.inject_entropy,
+            wait_ready: req.wait == WaitMode::Ready,
+            timeout_ms: req.timeout_ms,
+            started_mono_ns: instance::mono_ns(),
+            deadline: (req.wait_capacity_ms > 0)
+                .then(|| Instant::now() + Duration::from_millis(req.wait_capacity_ms)),
+        };
+        if let Some(n) = &req.name {
+            crate::build::check_name(n)?;
+        }
+        let names: Vec<Option<String>> = (0..req.count)
+            .map(|i| instance::instance_name(req.name.as_deref(), i, req.count))
+            .collect();
+        // Names first: a conflict fails before anything is restored.
+        let taken: Vec<String> = inner
+            .listed()
+            .into_iter()
+            .filter(|l| l.live && names.iter().flatten().any(|n| l.name() == Some(n.as_str())))
+            .map(|l| l.id)
+            .collect();
+        if let Some(id) = taken.first()
+            && !req.replace
+        {
+            let l = inner.find(id)?;
+            return Err(PropelError::NameConflict {
+                name: l.name().unwrap_or_default().to_owned(),
+            });
+        }
+        let plan = inner.plan(&req.snapshot, req.rebuild_stale, k.deadline)?;
+        for id in &taken {
+            inner.kill_id(id);
+        }
+        let specs = names
+            .into_iter()
+            .map(|n| inner.spec(&plan, n, None, &k))
+            .collect();
+        let r = inner.start_all(specs, &k);
+        drop(plan);
+        r
+    }
+
+    fn list_instances(&self, all: bool) -> Vec<Instance> {
+        self.inner
+            .listed()
+            .into_iter()
+            .filter(|l| all || l.live)
+            .filter_map(|l| l.view())
+            .collect()
+    }
+
+    fn get_instance(&self, arg: &str) -> Result<Instance> {
+        let l = self.inner.find(arg)?;
+        l.view().ok_or_else(|| not_running(&l))
+    }
+
+    fn reset(&self, arg: &str, req: ResetRequest) -> Result<Instance> {
+        let inner = &self.inner;
+        inner.refuse_if_shut()?;
+        let started = instance::mono_ns();
+        let l = inner.find_live(arg)?;
+        let r = l.record.clone().ok_or_else(|| not_running(&l))?;
+        let slot = r
+            .instance
+            .slot
+            .and_then(|s| u16::try_from(s).ok())
+            .ok_or_else(|| not_running(&l))?;
+        let k = Knobs {
+            clock_offset_ms: r.clock_offset_ms,
+            inject_entropy: r.inject_entropy,
+            wait_ready: true,
+            timeout_ms: req.timeout_ms,
+            started_mono_ns: started,
+            deadline: Some(Instant::now() + Duration::from_millis(req.timeout_ms.max(1))),
+        };
+        let plan = inner.plan(&r.instance.snapshot, false, k.deadline)?;
+        let spec = inner.spec(&plan, r.instance.name.clone(), Some(slot), &k);
+        // The old instance's slot goes to its successor alone, admitted ahead of every queued
+        // spawn.
+        let turn = inner.gate.turn(k.deadline, true)?;
+        let reserved = inner.pool.reserve(slot, &spec.id)?;
+        inner.kill_id(&l.id);
+        let (_, rx) = inner.launch(spec, Some(turn), Some(reserved), k.deadline)?;
+        let i = rx.recv().unwrap_or_else(|_| {
+            Err(PropelError::Internal(
+                "the reset's thread ended without a report".into(),
+            ))
+        });
+        drop(plan);
+        i
+    }
+
+    fn exec(&self, arg: &str, kind: ExecKind) -> Result<Value> {
+        let l = self.inner.find_live(arg)?;
+        let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
+        match kind {
+            ExecKind::Console {
+                line,
+                expect,
+                idle_ms,
+                timeout_ms,
+            } => {
+                let expect = expect
+                    .as_deref()
+                    .map(regex::Regex::new)
+                    .transpose()
+                    .map_err(|e| PropelError::InvalidArgument(format!("expect: {e}")))?;
+                let r = crate::vsock::console_exec(
+                    &uds,
+                    &line,
+                    expect.as_ref(),
+                    Duration::from_millis(idle_ms),
+                    Duration::from_millis(timeout_ms),
+                )?;
+                serde_json::to_value(r).map_err(PropelError::internal)
+            }
+            ExecKind::Shell { argv, timeout_ms } => {
+                let r = crate::vsock::shell_exec(&uds, &argv, Duration::from_millis(timeout_ms))?;
+                serde_json::to_value(r).map_err(PropelError::internal)
+            }
+        }
+    }
+
+    fn logs(
+        &self,
+        arg: &str,
+        from: Option<u64>,
+        follow: bool,
+        sink: &mut dyn FnMut(LogEvent) -> bool,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let inner = &self.inner;
+        let l = inner.find_live(arg)?;
+        let id = l.id.clone();
+        let mut from =
+            from.unwrap_or_else(|| l.record.as_ref().and_then(|r| r.instance.log_offset).unwrap_or(0));
+        let (mut c, _) =
+            crate::vsock::Control::connect(&l.dir.join(crate::fc::config::VSOCK_UDS), CONTROL_TIMEOUT)?;
+        if follow {
+            let alive = || wanted() && guard(&inner.table).live.contains_key(&id);
+            c.follow(
+                from,
+                || alive().then_some(Duration::from_millis(250)),
+                |line, next| {
+                    sink(LogEvent {
+                        offset: line.offset,
+                        next,
+                        text: line.text,
+                    })
+                },
+            )?;
+            return Ok(());
+        }
+        loop {
+            let r = c.logs(from, propel_proto::control::LOGS_MAX_BYTES, CONTROL_TIMEOUT)?;
+            let n = r.lines.len();
+            let nexts: Vec<u64> = r
+                .lines
+                .iter()
+                .skip(1)
+                .map(|l| l.offset)
+                .chain(std::iter::once(r.next))
+                .collect();
+            for (line, next) in r.lines.into_iter().zip(nexts) {
+                if !sink(LogEvent {
+                    offset: line.offset,
+                    next,
+                    text: line.text,
+                }) {
+                    return Ok(());
+                }
+            }
+            if n == 0 || r.next <= from {
+                return Ok(());
+            }
+            from = r.next;
+        }
+    }
+
+    fn kill(&self, arg: &str, ignore_missing: bool) -> Result<DeleteInstanceResponse> {
+        let inner = &self.inner;
+        let l = match inner.find(arg) {
+            Ok(l) => l,
+            Err(PropelError::NotFound { .. }) if ignore_missing => {
+                return Ok(DeleteInstanceResponse {
+                    id: arg.to_owned(),
+                    state: InstanceState::Gone,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        if l.live {
+            inner.kill_id(&l.id);
+        }
+        guard(&inner.table).exited.retain(|i| i.id != l.id);
+        Ok(DeleteInstanceResponse {
+            id: l.id,
+            state: InstanceState::Gone,
+        })
+    }
+
+    fn busy(&self) -> bool {
+        let inner = &self.inner;
+        !guard(&inner.table).live.is_empty() || !guard(&inner.builds).is_empty() || inner.disk.pending() > 0
+    }
+
+    fn shutdown(&self) {
+        let inner = &self.inner;
+        inner.shut.store(true, Ordering::SeqCst);
+        request_stop();
+        inner.gate.close();
+        inner.pool.close();
+        for c in guard(&inner.builds).values() {
+            c.store(true, Ordering::SeqCst);
+        }
+        inner.disk.cancel_all();
+        let threads: Vec<JoinHandle<()>> = {
+            let mut t = guard(&inner.table);
+            t.live
+                .values_mut()
+                .filter_map(|l| {
+                    l.stop.store(true, Ordering::SeqCst);
+                    l.thread.take()
+                })
+                .collect()
+        };
+        for h in threads {
+            let _ = h.join();
+        }
+        let deadline = Instant::now() + BUILD_STOP_WAIT;
+        let mut b = guard(&inner.builds);
+        while !b.is_empty() && Instant::now() < deadline {
+            b = inner
+                .builds_done
+                .wait_timeout(b, Duration::from_millis(100))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        drop(b);
+        inner.pool.teardown();
+        release_pool(inner.run(), 0);
+        crate::logln!("propel serve: stopped");
+    }
+}

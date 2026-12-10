@@ -267,9 +267,38 @@ fn a_stop_names_the_step_it_ended() {
     }
     let e = stopped("before the bake");
     assert_eq!(e.code(), propel_proto::ErrorCode::BootFailed);
+    // By a signal (`stop_signals_set_the_flag` may hold the process-wide flag), else a cancel.
+    let m = e.to_string();
     assert!(
-        e.to_string()
-            .contains("stopped by SIGINT/SIGTERM before the bake"),
-        "{e}"
+        m.contains("stopped by SIGINT/SIGTERM before the bake")
+            || m.contains("stopped (cancelled) before the bake"),
+        "{m}"
     );
+}
+
+#[test]
+fn a_threads_cancel_flag_stops_only_its_own_operation() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let flag = Arc::new(AtomicBool::new(false));
+    let inner = Arc::new(AtomicBool::new(true));
+    with_cancel(flag.clone(), || {
+        assert!(!cancelled());
+        flag.store(true, Ordering::SeqCst);
+        assert!(cancelled() && stop_requested());
+        // Another thread doesn't see this thread's flag.
+        assert!(!std::thread::spawn(cancelled).join().unwrap());
+        if !STOP.load(Ordering::SeqCst) {
+            let e = stop_checkpoint("before the bake").unwrap_err();
+            assert!(
+                e.to_string().contains("stopped (cancelled) before the bake"),
+                "{e}"
+            );
+        }
+        // Nested: the inner flag rules inside, the outer one again after.
+        flag.store(false, Ordering::SeqCst);
+        with_cancel(inner.clone(), || assert!(cancelled()));
+        assert!(!cancelled());
+    });
+    assert!(!cancelled(), "the flag goes with the operation");
 }

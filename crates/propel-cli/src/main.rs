@@ -6,7 +6,12 @@ fn main() -> ExitCode {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    let mut out = std::io::stdout().lock();
-    let mut err = std::io::stderr().lock();
-    ExitCode::from(propel_cli::run(std::env::args_os(), &mut out, &mut err))
+    // The unlocked handles: each write takes the lock for itself. Holding `stdout().lock()` /
+    // `stderr().lock()` here for the whole run would deadlock every other thread's
+    // `print!`/`eprint!` — `propel serve` logs from its API and supervisor threads.
+    ExitCode::from(propel_cli::run(
+        std::env::args_os(),
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    ))
 }

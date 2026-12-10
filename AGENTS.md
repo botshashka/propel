@@ -20,7 +20,7 @@ cargo xtask agent [--check]                              # guard agent jar (pinn
 cargo xtask dist [--target TRIPLE]                       # static guest init embedded into propel
 cargo-zigbuild clippy --workspace --all-targets --target aarch64-unknown-linux-musl -- -D warnings   # and x86_64
 sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r 'select(.profile.test) | .executable')" --ignored   # root-only tests (Linux)
-PROPEL=… IT=… tests/it/run.sh <build|it2|it3|…|cleanup>   # restore ITs (KVM host, root; `build` first; see kvm-it.yml)
+PROPEL=… IT=… tests/it/run.sh <build|it2|…|it6|cleanup>   # KVM ITs against propel.service (root; `build` first; see kvm-it.yml)
 ```
 
 Check locally before pushing rather than iterating through GitHub Actions: cross-check both Linux
@@ -52,7 +52,10 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   through a `Runner`), `doctor` (checks → report), `tool` (the host binaries Propel runs:
   e2fsprogs, `cp`). `fsx` holds the file primitives everything shares: atomic
   `write_atomic` / `write_json` / `publish` (temp sibling + fsync + rename), `remove_any`,
-  `RemoveOnDrop`, `lock_file` / `lock_file_shared` (flock) and `check_no_symlinks`. Boot stack: `fc` (`api`: Firecracker HTTP over the API socket;
+  `RemoveOnDrop`, `lock_file` / `lock_file_shared` (flock) and `check_no_symlinks`. `log`
+  (`logln!`) is how the daemon logs: one `write(2)` per line to fd 2, never std's stderr lock —
+  `main` passes the unlocked `stdout()` / `stderr()`, since a lock held for the run deadlocks
+  every other thread's print. Boot stack: `fc` (`api`: Firecracker HTTP over the API socket;
   `config`: the cold-boot call sequence; `spawner`: a dedicated `fc-spawner` thread per
   `Spawner` that forks its VM with PDEATHSIG, `setns`, its own process group and cgroup
   placement; `cgroup`), `net` (`slots`: per-VM netns plans and the isolation rules through a
@@ -76,26 +79,35 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   for remote chunks, not yet wired to a restore), `uffd` (the native
   userfaultfd handler: Firecracker's socket handshake, one thread per instance serving
   `UFFDIO_COPY` / `UFFDIO_ZEROPAGE` by aligned 64 KiB block), `instance` (records, listing and lookup,
-  capacity reservations, the holder report). `instance::linux` is the restore sequence and its
-  lifetime: until the daemon exists, every instance is a detached `propel debug hold` process
-  that owns its VM, slot, forwarder, UFFD handler, cgroup and hugepage admission, holds
-  `holder.lock` while alive, and keeps a `crashed` record when its VM dies; `kill` signals it and
-  cleans up after one that died. A spawn keeps `store.lock` (shared) and the hot tier's warm
-  lock until its holders have reported, so neither `rm`/`prune` nor a conversion removes what
-  they restore from.
+  capacity reservations). `instance::linux` is the restore sequence and its lifetime: admission,
+  restore, the wait for SLP, then `hold` until a stop or the VM's exit (`crashed`, with the
+  logs' tails). Daemon (`daemon`): the `Backend` trait is every API operation; `http` is the
+  axum router over it (routes, NDJSON streams with keepalives, client disconnect → cancel,
+  reserved routes → 501), `listen` serves it on the Unix socket (peer credentials logged) and the
+  bearer-token TCP listener, with systemd socket activation, `--idle-exit` and SIGTERM/SIGINT;
+  `gate` is the FIFO capacity queue (`--wait-capacity`, priority turns for `reset`), `pool` the
+  pre-built slot pool, `disk` the background disk-tier jobs, `convert` / `sweep` the
+  store-side pieces. `daemon::supervisor` (Linux) is the real backend: one thread per instance
+  under `boot::with_cancel`, startup `reconcile`, shutdown back to baseline; `daemon::fake`
+  (feature `testkit`) is a scripted backend for API and CLI tests on any host. A spawn keeps
+  `store.lock` (shared) and the hot tier's warm lock until its restores have reported, even while
+  queued for capacity, so neither `rm`/`prune` nor a conversion removes what they restore from:
+  they get `in_use`.
 - **`propel-cli`** — clap tree in `cli.rs`; `lib.rs::run` is the whole program with injected
   stdout/stderr, so CLI tests run in-process. `ctx.rs::Ctx` injects the machine (probe,
   `$PROPEL_HOME`, the run dir, sysroot, runner, HTTP transport, payload, provider); `host.rs` renders
   `doctor` / `setup`. `PROPEL_FAKE_PROBE=<json>` replaces the probe (golden files in
   `propel-core/tests/golden/fake-probe/`, `PROPEL_UPDATE_GOLDEN=1` regenerates them).
   `ping.rs` is `propel ping HOST:PORT|INSTANCE`; `debug.rs` is the hidden `propel debug
-  boot|step|exec|logs|control|hold` (`boot` and `hold`, the instance holder, need Linux + root;
-  the rest only need the instance dir's `v.sock`).
-  `build.rs` runs `propel build` in-process (Linux + root + installed assets) and writes
-  `propel.lock`; `snapshots.rs` is `propel snapshots ls|inspect|rm|prune|warm` over the store;
-  `instances.rs` is `spawn|reset|ls|kill|exec|logs` (the backing is decided per spawn from a
-  quick probe, guards included; `auto` follows the snapshot's hot tier, which the host's
-  measured decision put there).
+  boot|step|exec|logs|control` (`boot` needs Linux + root; the rest only need the instance dir's
+  `v.sock`). `client.rs` is the daemon client: hand-rolled HTTP/1.1 over the Unix socket or
+  `--host http://…` (`PROPEL_API_TOKEN`), NDJSON streams, error bodies → `PropelError::Reported`
+  (so the exit code is the daemon's), and the `propel serve --session` auto-start for root
+  without systemd. `build.rs` uploads the recipe's local inputs (deduped by `HEAD /v1/blobs`),
+  streams the build and writes `propel.lock`; `snapshots.rs` and `instances.rs` render
+  `snapshots …` and `spawn|reset|ls|kill|exec|logs`; `serve.rs` checks the host and starts the
+  daemon. `--json` prints the API's own object, unchanged. `testkit.rs` runs a fake-backed
+  daemon in-process for the CLI tests.
 - **`propel-guest-init`** — guest PID 1, std + libc + the `propel-proto` wire types (no async
   runtime): mounts (overlay in
   run mode, rw server drive in bake mode), raw-netlink networking, the STEP server (vsock 53), the
@@ -129,8 +141,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
 - **`--memory-backing file-4k` is refused on `hyperv-nested` and `apple-vz-nested`**: 4 KiB
   copy-on-write there turns into remote TLB flushes (10–44 s stalls) [CF].
 - **Every Firecracker is forked on an `fc-spawner` thread**, never a pool thread: PDEATHSIG fires
-  when the forking *thread* exits, so killing the process that forked it (an instance's holder,
-  a build, a debug boot) leaves 0 VMs. The pre-exec hook
+  when the forking *thread* exits, so killing the process that forked it (the daemon, a debug
+  boot) leaves 0 VMs. The pre-exec hook
   never allocates (the process is multi-threaded).
 - **Guest identity is fixed** (`172.16.0.2`, `06:00:AC:10:00:02`, CID 3, `tap0`); isolation comes
   from one netns per VM, and the vsock socket is the relative `v.sock` in the instance dir.
@@ -141,9 +153,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   (`in_use`; `--force` kills the instances first) and `prune` keeps it.
 - **A spawn admits its worst case before it forks**: under `hot.lock`, the hugepage pool (or
   `MemAvailable` − 512 MiB) must cover the new reservation plus what every live instance may
-  still fault in. Every pool writer holds `hot.lock`, the doctor's trial included. `kill` hands
-  its reservation back but keeps one instance's worth of grown pages for the next spawn; a
-  build's cold boots and `snapshots rm` / `prune` shrink the pool.
+  still fault in. Every pool writer holds `hot.lock`, the doctor's trial included. An instance's
+  end hands its reservation back but keeps one instance's worth of grown pages for the next
+  spawn; a build's cold boots, `snapshots rm` / `prune`, reconcile and shutdown shrink the pool.
 - **Every error is a `PropelError`** with a stable `ErrorCode`; the exit code and HTTP status
   come from the code, never ad hoc.
 

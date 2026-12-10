@@ -1,15 +1,14 @@
-//! `propel doctor`, `propel setup`, and `propel serve`'s backing guard: the host-facing commands.
+//! `propel doctor` and `propel setup`: the host-facing commands.
 //! Human output is a checklist with one plain-English line per item and the exact fix command
 //! under anything that failed; `--json` prints the core report types verbatim.
 
 use crate::Out;
-use crate::cli::{MemoryBackingArg, ServeArgs, SetupArgs};
+use crate::cli::SetupArgs;
 use crate::ctx::{Ctx, HostSnapshot, ProbeDepth};
 use propel_core::assets::installed::InstalledAssets;
 use propel_core::assets::{
     AssetLock, AssetPlan, AssetStore, DownloadStats, Progress, ProviderKind, RuntimeAssets, provider_for,
 };
-use propel_core::backing::{self, BackingInput, BackingRequest};
 use propel_core::digest::Digest;
 use propel_core::doctor::{self, AssetsStatus, Check, DoctorReport, Os, Status};
 use propel_core::manifest::Arch;
@@ -317,10 +316,15 @@ fn render_setup(
         ));
     }
     rows.push((
-        "systemd units",
+        "Daemon",
         format!(
-            "{} (the daemon itself arrives in M4)",
-            change_word(r.system.units)
+            "systemd units {}; {}",
+            change_word(r.system.units),
+            if r.system.socket_started {
+                "propel.socket enabled and listening"
+            } else {
+                "propel.socket listening"
+            }
         ),
     ));
     let width = rows.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
@@ -346,27 +350,6 @@ fn render_setup(
         out,
         format!("Setup complete in {total_secs:.1} s. Next: propel doctor"),
     )
-}
-
-/// `propel serve --memory-backing X`: decides the backing before anything starts, refusing a
-/// host or request with no safe one (spec §6.2, IT-12).
-pub fn check_serve_backing(ctx: &Ctx, a: &ServeArgs) -> Result<()> {
-    let req = match a.memory_backing {
-        MemoryBackingArg::Auto => BackingRequest::Auto,
-        MemoryBackingArg::Hugetlb => BackingRequest::Hugetlb,
-        MemoryBackingArg::Uffd => BackingRequest::Uffd,
-        MemoryBackingArg::File4k => BackingRequest::File4k,
-    };
-    // Only hugetlb-2m depends on the pool's size, so only it pays for the trial.
-    let depth = match req {
-        BackingRequest::Auto | BackingRequest::Hugetlb => ProbeDepth::Backing,
-        BackingRequest::Uffd | BackingRequest::File4k => ProbeDepth::Quick,
-    };
-    let HostSnapshot::Linux(f) = ctx.probe(depth) else {
-        return Ok(());
-    };
-    let c = probe::classify(&f);
-    backing::decide(req, &BackingInput::from_facts(&f, &c)).map(|_| ())
 }
 
 #[cfg(test)]

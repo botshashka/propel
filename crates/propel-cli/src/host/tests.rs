@@ -397,15 +397,25 @@ fn setup_installs_then_reruns_without_downloading() {
             "udevadm trigger --name-match=kvm",
             "udevadm settle",
             "systemctl daemon-reload",
+            "systemctl enable --now propel.socket",
         ]
     );
     assert!(h.sysroot().join(UDEV_RULE_PATH).is_file());
     let record = json(&std::fs::read_to_string(h.home().join("runtime/assets.lock.json")).unwrap());
     assert_eq!(record["assets_hash"], hash.as_str());
 
-    // The group now exists with the member in it (setup's own groupadd/usermod, simulated).
+    // The group now exists with the member in it, and the socket listens (setup's own
+    // groupadd/usermod/systemctl, simulated).
     std::fs::create_dir_all(h.sysroot().join("etc")).unwrap();
     std::fs::write(h.sysroot().join("etc/group"), "root:x:0:\npropel:x:990:dev\n").unwrap();
+    let wants = h.sysroot().join(propel_core::setup::SOCKET_WANTS_PATH);
+    std::fs::create_dir_all(wants.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("../propel.socket", &wants).unwrap();
+    let sock = h
+        .sysroot()
+        .join(propel_core::setup::DAEMON_SOCKET.trim_start_matches('/'));
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    std::fs::write(&sock, "").unwrap();
     let r = h.run(&["setup", "--ci", "--json"]);
     let v = json(&r.out);
     assert_eq!(v["fresh"], false);
@@ -417,6 +427,7 @@ fn setup_installs_then_reruns_without_downloading() {
     assert_eq!(v["provider"], "local-build");
     assert_eq!(v["system"]["group"], "unchanged");
     assert_eq!(v["system"]["member_added"], Value::Null);
+    assert_eq!(v["system"]["socket_started"], false);
     assert_eq!(h.installs(), 1, "no second install");
     assert!(h.runner.take().is_empty(), "nothing reloads when nothing changed");
 
@@ -451,7 +462,9 @@ fn setup_human_output() {
     );
     assert!(
         r.out
-            .contains("  ✓ systemd units   installed (the daemon itself arrives in M4)")
+            .contains("  ✓ Daemon          systemd units installed; propel.socket enabled and listening"),
+        "{}",
+        r.out
     );
     assert!(r.out.contains("\n\nSetup complete in "), "{}", r.out);
     assert!(r.out.ends_with(" s. Next: propel doctor\n"));
@@ -472,7 +485,12 @@ fn setup_human_output() {
         r.out
     );
     assert!(!r.out.contains("KVM access"), "no udev rule without --ci");
-    assert!(r.out.contains("  ✓ systemd units   already in place"));
+    assert!(
+        r.out
+            .contains("  ✓ Daemon          systemd units already in place; propel.socket "),
+        "{}",
+        r.out
+    );
     assert!(r.out.contains("assets_hash sha256:"), "{}", r.out);
     assert!(r.out.contains("rootfs      "), "{}", r.out);
     assert_eq!(r.err, "");
@@ -652,7 +670,7 @@ fn serve_refuses_file_4k_where_it_stalls() {
     }
     let r = Host::new(golden("lima-apple-vz.json")).run(&["serve", "--memory-backing", "uffd"]);
     assert_eq!(r.code, 8);
-    // Where it is safe, the guard passes and serve is simply not here yet.
+    // Where it is safe, the guard passes and serve moves on to the runtime assets.
     for (name, b) in [
         ("aws-kvm-nested.json", "file-4k"),
         ("azure-hyperv-nested.json", "hugetlb"),
@@ -660,15 +678,11 @@ fn serve_refuses_file_4k_where_it_stalls() {
         ("azure-hyperv-nested.json", "auto"),
     ] {
         let r = Host::new(golden(name)).run(&["serve", "--memory-backing", b]);
-        assert!(
-            r.err
-                .contains("propel serve is not implemented in this build (planned: M4)"),
-            "{name} {b}: {}",
-            r.err
-        );
+        assert!(r.err.contains("no runtime assets under"), "{name} {b}: {}", r.err);
     }
     let r = Host::new(mac("Apple M3", "15.0", None)).run(&["serve", "--memory-backing", "file-4k"]);
-    assert!(r.err.contains("(planned: M4)"), "{}", r.err);
+    assert_eq!(r.code, 8);
+    assert!(r.err.contains("the Lima bridge runs the daemon"), "{}", r.err);
 }
 
 // ---- ctx ----

@@ -12,11 +12,13 @@ mkdir -p "$IT"
 INSTANCES=/run/propel/instances
 # The ladder's log scan (spec §7.2 ladder row 7).
 BAD_LOG='ERROR|Exception|Watchdog|Can.t keep up|netty|SQLITE_IOERR|DO NOT REPORT'
-# Process patterns (`pgrep -f`): an instance's holder (`propel debug hold <instance dir>`) and the
-# mock network's server. The brackets keep a pattern from matching a command line that contains
-# it, such as the `sudo pkill -f …` running it.
-HOLDER_CMD='[p]ropel debug hold'
+# The mock network's server (`pgrep -f`). The brackets keep the pattern from matching a command
+# line that contains it, such as the `sudo pkill -f …` running it.
 MOCKNET_CMD='[m]ocknet\.py serve'
+# The daemon under test is systemd's `propel.service`, socket-activated on SOCK as `propel setup`
+# installs it; an IT that needs other `serve` flags sets them in this runtime drop-in.
+SOCK=/run/propel/propel.sock
+DROPIN=/run/systemd/system/propel.service.d/it.conf
 # The rule `mocknet_up` puts ahead of Propel's `PROPEL-INPUT` drop (and `mocknet_down` removes).
 MOCK_ACCEPT=(-i 'pvh+' -d 198.18.0.0/24 -j ACCEPT)
 # Native Paper of `run.sh it7-native`, while it runs.
@@ -61,11 +63,47 @@ probe() { curl -fsS --max-time 10 "$(probe_url "$1")$2"; }
 
 kill_inst() { sp kill "$(id_of "$1")" > /dev/null; }
 
-# `holders [PGREP FLAGS…]`: pgrep over the instances' holder processes.
-holders() { pgrep "$@" -f "$HOLDER_CMD"; }
+# `GET /v1/health` over the daemon's socket.
+health() { sudo curl -fsS --max-time 10 --unix-socket "$SOCK" http://propel/v1/health; }
 
-# What a run can leave behind that the next one would trip over: instances Propel lists, holder
-# and Firecracker processes, a native Paper. Prints them to stderr and succeeds if there are any.
+# Waits until the daemon answers (socket activation starts it on the first request).
+daemon_wait() {
+  local _
+  for _ in $(seq 1 300); do
+    health > /dev/null 2>&1 && return 0
+    sleep 0.1
+  done
+  sudo journalctl -u propel.service -n 60 --no-pager >&2 || true
+  die "the daemon didn't answer within 30 s"
+}
+
+# `daemon_flags [SERVE FLAGS…]`: the daemon runs with these `propel serve` flags (none: the
+# unit's own command line), restarted if it ran with others. A restart kills every instance.
+daemon_flags() {
+  local want="$*" have=""
+  if [ -f "$DROPIN" ]; then have=$(sed -n 's/^# flags: //p' "$DROPIN"); fi
+  if [ "$want" = "$have" ] && systemctl is-active -q propel.service; then
+    daemon_wait
+    return 0
+  fi
+  if [ -z "$want" ]; then
+    sudo rm -f "$DROPIN"
+  else
+    sudo mkdir -p "$(dirname "$DROPIN")"
+    printf '# flags: %s\n[Service]\nExecStart=\nExecStart=%s serve %s\n' "$want" "$P" "$want" \
+      | sudo tee "$DROPIN" > /dev/null
+  fi
+  sudo systemctl daemon-reload
+  sudo systemctl restart propel.service
+  daemon_wait
+  log "daemon: propel serve ${want:-(unit defaults)} (pid $(health | jq .pid))"
+}
+
+# The daemon's main pid.
+daemon_pid() { systemctl show -p MainPID --value propel.service; }
+
+# What a run can leave behind that the next one would trip over: instances Propel lists,
+# Firecracker processes, a native Paper. Prints them to stderr and succeeds if there are any.
 strays() {
   local n found=1
   n=$(sudo "$P" --json ls --all | jq length) || die "propel ls --all failed"
@@ -73,13 +111,22 @@ strays() {
     sudo "$P" ls --all >&2
     found=0
   fi
-  holders -a >&2 && found=0
   pgrep -a -x firecracker >&2 && found=0
   if [ -s "$NATIVE_PID" ] && kill -0 "$(cat "$NATIVE_PID")" 2> /dev/null; then
     log "native Paper (pid $(cat "$NATIVE_PID")) is running"
     found=0
   fi
   return $found
+}
+
+# `disk_ready ID`: waits for the background disk tier of snapshot ID (≤ 5 min).
+disk_ready() {
+  local _
+  for _ in $(seq 1 600); do
+    sp --json snapshots inspect "$1" | jq -e '.artifacts.mem.tiers.disk.state == "ready"' > /dev/null && return 0
+    sleep 0.5
+  done
+  die "$1: the disk tier isn't ready after 5 min"
 }
 
 # Every IT starts from nothing: a failed or interrupted run's leftovers would skew it.

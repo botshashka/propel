@@ -16,6 +16,7 @@
 
 pub mod fill;
 pub mod modrinth;
+pub mod uploads;
 pub mod world;
 
 use crate::assets::download::{Fail, Http, VerifyError, download_failed};
@@ -25,6 +26,7 @@ use crate::recipe::{Build, Plugin, Recipe, ServerType, expand_path_plugin, norma
 use crate::resolved::ResolvedRecipe;
 use crate::store::{Check, Store};
 use crate::{PropelError, Result};
+use propel_proto::api::UploadedInputs;
 use std::io::Read;
 use std::path::Path;
 
@@ -73,6 +75,46 @@ pub struct Request<'a> {
     pub lock: Option<&'a Lock>,
     /// `--locked`.
     pub locked: bool,
+    /// The local inputs a client uploaded as blobs (`POST /v1/snapshots`): `path` plugins, files
+    /// and the packed world come from these instead of `dir`, which the daemon can't read.
+    pub inputs: Option<&'a UploadedInputs>,
+}
+
+/// An uploaded input's blob, which must be in the store already (`POST /v1/blobs`).
+fn uploaded_blob(store: &Store, sha: &str, what: &str) -> Result<Sha256Hex> {
+    let h: Sha256Hex = sha
+        .parse()
+        .map_err(|_| PropelError::InvalidArgument(format!("{what}: {sha:?} is not a sha256")))?;
+    if !store.blob(&h).is_file() {
+        return Err(PropelError::InvalidArgument(format!(
+            "{what}: blob sha256:{sha} was not uploaded (POST /v1/blobs first)"
+        )));
+    }
+    Ok(h)
+}
+
+/// The jars a client uploaded for `path` plugin `i`.
+fn uploaded_jars(store: &Store, inputs: &UploadedInputs, i: usize) -> Result<Vec<(String, Sha256Hex)>> {
+    let what = format!("inputs.plugins[{i}]");
+    let jars = u32::try_from(i)
+        .ok()
+        .and_then(|i| inputs.plugins.get(&i))
+        .ok_or_else(|| PropelError::InvalidArgument(format!("{what}: missing (a `path` plugin's jars)")))?;
+    jars.iter()
+        .map(|f| {
+            let plain = !f.name.is_empty()
+                && !f.name.starts_with('.')
+                && !f.name.contains(['/', '\\', '\0'])
+                && f.name.ends_with(".jar");
+            if !plain {
+                return Err(PropelError::InvalidArgument(format!(
+                    "{what}: {:?} is not a plain `.jar` file name",
+                    f.name
+                )));
+            }
+            Ok((f.name.clone(), uploaded_blob(store, &f.sha256, &what)?))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -259,6 +301,16 @@ impl Resolver<'_> {
                         sha256: *sha256,
                     });
                 }
+                Plugin::Path { path } if req.inputs.is_some() => {
+                    let inputs = req.inputs.expect("checked");
+                    for (name, sha256) in uploaded_jars(self.store, inputs, i)? {
+                        plugins.push(LockedPlugin::Path {
+                            path: path.clone(),
+                            dest: plugin_dest(&name),
+                            sha256,
+                        });
+                    }
+                }
                 Plugin::Path { path } => {
                     for jar in expand_path_plugin(req.dir, path, req.origin)? {
                         let (sha256, _) = self.store.put_blob_file(&jar)?;
@@ -278,6 +330,19 @@ impl Resolver<'_> {
         // Files and the world: always hashed from the local tree.
         let mut files = Vec::new();
         for (i, f) in r.files.iter().enumerate() {
+            if let Some(inputs) = req.inputs {
+                let what = format!("inputs.files[{i}]");
+                let sha = u32::try_from(i)
+                    .ok()
+                    .and_then(|i| inputs.files.get(&i))
+                    .ok_or_else(|| PropelError::InvalidArgument(format!("{what}: missing")))?;
+                files.push(LockedFile {
+                    src: f.src.clone(),
+                    dest: normalize_dest(&f.dest).expect("validated"),
+                    sha256: uploaded_blob(self.store, sha, &what)?,
+                });
+                continue;
+            }
             let src = crate::recipe::confine(req.dir, &f.src, &format!("files[{i}].src"), req.origin)?;
             if !src.is_file() {
                 return Err(invalid(format!(
@@ -292,9 +357,18 @@ impl Resolver<'_> {
                 sha256,
             });
         }
-        let world = match &r.world {
-            None => None,
-            Some(w) => {
+        let world = match (&r.world, req.inputs) {
+            (None, _) => None,
+            (Some(w), Some(inputs)) => {
+                let sha = inputs.world.as_deref().ok_or_else(|| {
+                    PropelError::InvalidArgument("inputs.world: missing (the packed world's blob)".into())
+                })?;
+                Some(LockedWorld {
+                    path: w.path.clone(),
+                    sha256: uploaded_blob(self.store, sha, "inputs.world")?,
+                })
+            }
+            (Some(w), None) => {
                 let root = crate::recipe::confine(req.dir, &w.path, "world.path", req.origin)?;
                 let sha256 =
                     self.store

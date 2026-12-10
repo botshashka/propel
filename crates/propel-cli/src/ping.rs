@@ -43,10 +43,10 @@ pub fn render(r: &SlpResult) -> String {
     )
 }
 
-pub fn ping(ctx: &crate::Ctx, a: &PingArgs, o: Out, out: &mut dyn Write) -> Result<()> {
+pub fn ping(c: &crate::client::Client, a: &PingArgs, o: Out, out: &mut dyn Write) -> Result<()> {
     let addrs = match address(&a.target) {
         Some(addrs) => addrs?,
-        None => crate::instances::ping_target(ctx, &a.target)?,
+        None => crate::instances::ping_target(c, &a.target)?,
     };
     let timeout = Duration::from_millis(a.timeout.as_millis().max(1));
     let r = slp::ping_any(&addrs, timeout).map_err(|e| slp_error(&a.target, timeout, e))?;

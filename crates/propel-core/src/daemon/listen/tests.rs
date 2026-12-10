@@ -1,0 +1,273 @@
+use super::*;
+use crate::daemon::fake::FakeBackend;
+use std::process::Command;
+
+#[test]
+fn the_propel_group_and_systemds_fds_are_read_from_their_sources() {
+    let g = "root:x:0:\npropel:x:990:alice\npropelx:x:5:\nbad:x:nan:\n";
+    assert_eq!(group_gid(g, "propel"), Some(990));
+    assert_eq!(group_gid(g, "bad"), None);
+    assert_eq!(group_gid(g, "nope"), None);
+    assert_eq!(inherited_fds(Some("42"), Some("2"), 42), vec![3, 4]);
+    assert!(inherited_fds(Some("41"), Some("2"), 42).is_empty(), "not ours");
+    assert!(inherited_fds(None, Some("2"), 42).is_empty());
+    assert!(inherited_fds(Some("42"), None, 42).is_empty());
+    assert!(inherited_fds(Some("42"), Some("-3"), 42).is_empty());
+    assert_eq!(inherited_fds(Some("42"), Some("999"), 42).len(), 64, "clamped");
+}
+
+#[test]
+fn systemds_sockets_are_adopted_close_on_exec_and_anything_else_is_left_alone() {
+    use std::os::fd::IntoRawFd;
+    let d = tempfile::tempdir().unwrap();
+    let unix = std::os::unix::net::UnixListener::bind(d.path().join("s.sock")).unwrap();
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_addr = tcp.local_addr().unwrap();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (u, t, x) = (unix.into_raw_fd(), tcp.into_raw_fd(), udp.into_raw_fd());
+    // A second Unix listener: only the first one is taken. On Linux, a connected stream isn't
+    // a listener (SO_ACCEPTCONN); macOS can't tell, and systemd doesn't run there.
+    let extra = std::os::unix::net::UnixListener::bind(d.path().join("t.sock")).unwrap();
+    let e = extra.into_raw_fd();
+    let (conn, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let c = conn.into_raw_fd();
+    let fds = if cfg!(target_os = "linux") {
+        vec![x, c, u, t, e]
+    } else {
+        vec![x, u, t, e]
+    };
+    let (got_unix, got_tcp) = adopt(fds);
+    let (got_unix, got_tcp) = (got_unix.unwrap(), got_tcp.unwrap());
+    let cloexec = |fd: RawFd| {
+        // SAFETY: F_GETFD on an fd this test owns (still open: the listeners own them).
+        unsafe { libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC != 0 }
+    };
+    assert!(cloexec(u) && cloexec(t));
+    // Each is the listener it was: a connection to its address is accepted on it.
+    let _c = std::os::unix::net::UnixStream::connect(d.path().join("s.sock")).unwrap();
+    got_unix.accept().unwrap();
+    let _c = std::net::TcpStream::connect(tcp_addr).unwrap();
+    got_tcp.accept().unwrap();
+    // SAFETY: the fds adopt() didn't take are still this test's to close.
+    unsafe {
+        libc::close(x);
+        libc::close(c);
+        libc::close(e);
+    }
+    assert_eq!(adopt(Vec::new()).0.map(|_| ()), None);
+}
+
+#[test]
+fn tokens_compare_in_constant_time_and_are_made_once() {
+    assert!(ct_eq(b"abc", b"abc"));
+    assert!(!ct_eq(b"abc", b"abd"));
+    assert!(!ct_eq(b"abc", b"abcd"));
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("lib/api-token");
+    let t = load_or_create_token(&p, None).unwrap();
+    assert_eq!(t.len(), 64);
+    assert!(t.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o640);
+    assert_eq!(load_or_create_token(&p, None).unwrap(), t, "kept");
+    // A world-readable token (copied in by hand) is kept but made 0640 again.
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(load_or_create_token(&p, None).unwrap(), t);
+    assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o640);
+    // An empty file gets a new token; an unreadable one is an error.
+    std::fs::write(&p, "\n").unwrap();
+    assert_ne!(load_or_create_token(&p, None).unwrap(), t);
+    let dir_as_file = d.path().join("lib");
+    assert!(load_or_create_token(&dir_as_file, None).is_err());
+}
+
+#[test]
+fn the_unix_socket_replaces_a_stale_file_but_never_a_live_daemon() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("run/propel.sock");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, "stale").unwrap();
+    let l = bind_unix(&p, None).unwrap();
+    assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o660);
+    assert_eq!(
+        family(std::os::fd::AsRawFd::as_raw_fd(&l)),
+        Some(libc::AF_UNIX as libc::sa_family_t)
+    );
+    match bind_unix(&p, None) {
+        Err(PropelError::InUse { kind, .. }) => assert_eq!(kind, "socket"),
+        other => panic!("{other:?}"),
+    }
+    drop(l);
+    // Nobody listens any more: replaced. (On macOS, std marks a new socket close-on-exec only
+    // after creating it, so a child another test forks in that window can hold the listener
+    // open a moment longer.)
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while let Err(e) = bind_unix(&p, None) {
+        assert!(std::time::Instant::now() < end, "{e}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(family(-1), None);
+}
+
+/// A daemon on a temp socket and a free TCP port, run until the returned sender fires.
+struct Running {
+    sock: PathBuf,
+    addr: SocketAddr,
+    token: String,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<Result<()>>>,
+    _d: tempfile::TempDir,
+}
+
+fn start(fake: Arc<FakeBackend>, idle_exit: Option<Duration>) -> Running {
+    let d = tempfile::tempdir().unwrap();
+    let cfg = ListenConfig {
+        unix: d.path().join("propel.sock"),
+        http: Some("127.0.0.1:0".parse().unwrap()),
+        token_path: d.path().join("api-token"),
+        group: None,
+        idle_exit,
+        activation: false,
+    };
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let c = cfg.clone();
+    let thread = std::thread::spawn(move || {
+        run_until(
+            fake,
+            &c,
+            async move {
+                let _ = stop_rx.await;
+            },
+            move |a| ready_tx.send(a).unwrap(),
+        )
+    });
+    let addr = ready_rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    Running {
+        token: std::fs::read_to_string(&cfg.token_path)
+            .unwrap()
+            .trim()
+            .to_owned(),
+        sock: cfg.unix,
+        addr,
+        stop: Some(stop_tx),
+        thread: Some(thread),
+        _d: d,
+    }
+}
+
+impl Running {
+    fn stop(mut self) -> Result<()> {
+        let _ = self.stop.take().unwrap().send(());
+        self.thread.take().unwrap().join().unwrap()
+    }
+}
+
+/// `curl -s -w '\n%{http_code}' args…`: (body, status).
+fn curl(args: &[&str]) -> (String, u16) {
+    let out = Command::new("curl")
+        .args(["-s", "-w", "\n%{http_code}"])
+        .args(args)
+        .output()
+        .expect("curl runs");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (body, code) = text.rsplit_once('\n').unwrap();
+    (body.to_owned(), code.trim().parse().unwrap())
+}
+
+#[test]
+fn curl_talks_to_the_unix_socket_and_the_token_guards_tcp() {
+    let fake = FakeBackend::new();
+    let d = start(fake.clone(), None);
+    let sock = d.sock.to_str().unwrap().to_owned();
+    // The Unix socket: no token needed.
+    let (body, code) = curl(&["--unix-socket", &sock, "http://propel/v1/health"]);
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["api"],
+        1
+    );
+    let (body, code) = curl(&[
+        "--unix-socket",
+        &sock,
+        "-X",
+        "POST",
+        "-H",
+        "content-type: application/json",
+        "-d",
+        r#"{"snapshot":"lp-demo","name":"from-curl"}"#,
+        "http://propel/v1/instances",
+    ]);
+    assert_eq!(code, 201, "{body}");
+    assert!(body.contains("\"name\":\"from-curl\""), "{body}");
+    // TCP: 401 without the token or with a wrong one, 200 with it.
+    let url = format!("http://{}/v1/health", d.addr);
+    let (body, code) = curl(&[&url]);
+    assert_eq!(code, 401, "{body}");
+    assert!(body.contains("\"code\":\"unauthorized\""), "{body}");
+    let (_, code) = curl(&["-H", "Authorization: Bearer nope", &url]);
+    assert_eq!(code, 401);
+    let auth = format!("Authorization: Bearer {}", d.token);
+    let (body, code) = curl(&["-H", &auth, &url]);
+    assert_eq!(code, 200, "{body}");
+    let (_, code) = curl(&["-H", &auth, &format!("http://{}/v1/instances/from-curl", d.addr)]);
+    assert_eq!(code, 200);
+    // Stopping shuts the backend down and removes the socket.
+    let sock_path = d.sock.clone();
+    d.stop().unwrap();
+    assert!(fake.state().calls.contains(&"shutdown".to_owned()));
+    assert!(!sock_path.exists());
+}
+
+#[test]
+fn an_idle_daemon_exits_by_itself_but_not_while_busy() {
+    let fake = FakeBackend::new();
+    fake.state().instances.push(crate::daemon::fake::instance(
+        1,
+        None,
+        crate::daemon::fake::SNAPSHOT_ID,
+    ));
+    let mut d = start(fake.clone(), Some(Duration::from_millis(1)));
+    // Busy (an instance runs): still up after a few idle checks.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!d.thread.as_ref().unwrap().is_finished());
+    fake.state().instances.clear();
+    let t = std::time::Instant::now();
+    while !d.thread.as_ref().unwrap().is_finished() {
+        assert!(t.elapsed() < Duration::from_secs(10), "never exited");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    d.thread.take().unwrap().join().unwrap().unwrap();
+}
+
+#[test]
+fn a_listener_that_cannot_open_shuts_the_backend_down_and_unbinds() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let cfg = ListenConfig {
+        unix: d.path().join("propel.sock"),
+        http: Some(taken.local_addr().unwrap()),
+        token_path: d.path().join("api-token"),
+        group: None,
+        idle_exit: None,
+        activation: false,
+    };
+    let fake = FakeBackend::new();
+    let e = run_until(fake.clone(), &cfg, std::future::pending(), |_| {
+        panic!("never ready")
+    })
+    .unwrap_err();
+    assert!(e.to_string().contains("bind --http"), "{e}");
+    assert_eq!(fake.state().calls, ["shutdown"]);
+    assert!(!cfg.unix.exists(), "the socket it bound is gone");
+
+    // A live daemon's socket is refused, and left alone.
+    let live = bind_unix(&cfg.unix, None).unwrap();
+    let cfg = ListenConfig { http: None, ..cfg };
+    let e = run_until(fake.clone(), &cfg, std::future::pending(), |_| {
+        panic!("never ready")
+    })
+    .unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::InUse);
+    assert!(cfg.unix.exists(), "another daemon's socket stays");
+    drop(live);
+}

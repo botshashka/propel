@@ -47,15 +47,15 @@ fn init_then_build_reports_the_eula_with_exit_2() {
 }
 
 #[test]
-fn not_implemented_is_exit_8_with_a_json_body_on_stderr() {
+fn no_daemon_is_exit_3_with_a_json_body_on_stderr() {
     Command::cargo_bin("propel")
         .unwrap()
         .args(["--json", "--host", "unix:/nonexistent.sock", "ls"])
         .assert()
-        .code(8)
+        .code(3)
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::starts_with(
-            "{\"error\":{\"code\":\"not_implemented\"",
+            "{\"error\":{\"code\":\"daemon_unreachable\"",
         ));
 }
 
@@ -138,4 +138,22 @@ fn doctor_probes_the_real_host() {
         "macos"
     };
     assert_eq!(v["host"]["os"], os);
+}
+
+/// `main` once held `stdout().lock()` / `stderr().lock()` for the whole run, and the daemon's
+/// first log line from an API worker thread blocked forever on the lock: every request to a
+/// socket-activated `propel serve` hung. The daemon's own lines no longer take the lock
+/// (`propel_core::log`), but any other thread's `print!` would still hang behind a held one.
+#[test]
+fn main_never_holds_the_stdio_locks() {
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs")).unwrap();
+    let code: String = src
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !code.contains(".lock()"),
+        "main.rs must not lock stdout/stderr:\n{code}"
+    );
 }

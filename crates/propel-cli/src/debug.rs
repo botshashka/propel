@@ -2,8 +2,8 @@
 //! root); the rest talk to a running guest through its instance directory's `v.sock`.
 
 use crate::cli::{
-    DebugBootArgs, DebugCmd, DebugControlArgs, DebugExecArgs, DebugHoldArgs, DebugLogsArgs, DebugStepArgs,
-    EgressArg, ExecOpts, InstanceArg,
+    DebugBootArgs, DebugCmd, DebugControlArgs, DebugExecArgs, DebugLogsArgs, DebugStepArgs, EgressArg,
+    ExecOpts, InstanceArg,
 };
 use crate::ctx::Ctx;
 use crate::{Out, line};
@@ -25,7 +25,6 @@ pub fn run(ctx: &Ctx, cmd: &DebugCmd, o: Out, out: &mut dyn Write, err: &mut dyn
         DebugCmd::Exec(a) => exec(ctx, a, o, out, err),
         DebugCmd::Logs(a) => logs(ctx, a, out),
         DebugCmd::Control(a) => control(ctx, a, out),
-        DebugCmd::Hold(a) => hold_instance(ctx, a),
     }
 }
 
@@ -379,24 +378,3 @@ fn hold(
 
 #[cfg(test)]
 mod tests;
-
-/// `debug hold`: the instance holder `propel spawn` starts (Linux, root).
-#[cfg(target_os = "linux")]
-fn hold_instance(ctx: &Ctx, a: &DebugHoldArgs) -> Result<()> {
-    // Checked before the holder takes over the process (signals, stdout).
-    if !ctx.is_root {
-        return Err(PropelError::EnvUnsupported {
-            message: "`propel debug hold` needs root (netns slots, iptables, setns)".into(),
-            remedy: Some("`propel spawn` starts holders; run it with sudo".into()),
-        });
-    }
-    propel_core::instance::linux::run_holder(&a.dir, a.lock_fd)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn hold_instance(_: &Ctx, _: &DebugHoldArgs) -> Result<()> {
-    Err(PropelError::EnvUnsupported {
-        message: "`propel debug hold` restores a Firecracker microVM, which needs Linux with KVM".into(),
-        remedy: None,
-    })
-}
