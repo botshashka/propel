@@ -67,7 +67,7 @@ impl DiskJobs {
                     },
                 );
             }
-            Err(e) => eprintln!("propel serve: {id}: disk tier not started: {e}"),
+            Err(e) => crate::logln!("propel serve: {id}: disk tier not started: {e}"),
         }
     }
 
@@ -76,12 +76,13 @@ impl DiskJobs {
             lower_priority();
         }
         match snapshots::finish_disk_tier(&self.store, id, cancel) {
-            Ok(r) => eprintln!(
+            Ok(r) => crate::logln!(
                 "propel serve: {id}: disk tier written ({} bytes, {:.0} ms)",
-                r.bytes, r.ms
+                r.bytes,
+                r.ms
             ),
             Err(_) if cancel.load(Ordering::SeqCst) => {}
-            Err(e) => eprintln!("propel serve: {id}: disk tier failed: {e}"),
+            Err(e) => crate::logln!("propel serve: {id}: disk tier failed: {e}"),
         }
         let mut g = self.lock();
         if g.get(id).is_some_and(|j| j.generation == generation) {

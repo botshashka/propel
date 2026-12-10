@@ -139,3 +139,21 @@ fn doctor_probes_the_real_host() {
     };
     assert_eq!(v["host"]["os"], os);
 }
+
+/// `main` once held `stdout().lock()` / `stderr().lock()` for the whole run, and the daemon's
+/// first log line from an API worker thread blocked forever on the lock: every request to a
+/// socket-activated `propel serve` hung. The daemon's own lines no longer take the lock
+/// (`propel_core::log`), but any other thread's `print!` would still hang behind a held one.
+#[test]
+fn main_never_holds_the_stdio_locks() {
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs")).unwrap();
+    let code: String = src
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !code.contains(".lock()"),
+        "main.rs must not lock stdout/stderr:\n{code}"
+    );
+}

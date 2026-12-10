@@ -185,7 +185,7 @@ impl axum::serve::Listener for PeerLogged {
             match self.0.accept().await {
                 Ok((s, a)) => {
                     if let Ok(c) = s.peer_cred() {
-                        eprintln!(
+                        crate::logln!(
                             "propel serve: connection from pid {} uid {} gid {}",
                             c.pid().map_or_else(|| "?".to_owned(), |p| p.to_string()),
                             c.uid(),
@@ -320,14 +320,14 @@ pub fn run_until(
                 axum::serve(l, tcp_router(backend.clone(), activity.clone(), &token)).into_future(),
             ));
             if let Some(a) = addr {
-                eprintln!(
+                crate::logln!(
                     "propel serve: http://{a} (bearer token in {})",
                     cfg.token_path.display()
                 );
             }
             tcp_addr = addr;
         }
-        eprintln!(
+        crate::logln!(
             "propel serve: listening on {}{}",
             cfg.unix.display(),
             if activated { " (socket-activated)" } else { "" }
@@ -339,14 +339,14 @@ pub fn run_until(
                 Some(d) => loop {
                     tokio::time::sleep(IDLE_CHECK).await;
                     if activity.idle_for(d) && !backend.busy() {
-                        eprintln!("propel serve: idle for {} s; exiting", d.as_secs());
+                        crate::logln!("propel serve: idle for {} s; exiting", d.as_secs());
                         break;
                     }
                 },
             }
         };
         tokio::select! {
-            () = stop => eprintln!("propel serve: stopping"),
+            () = stop => crate::logln!("propel serve: stopping"),
             () = idle => {}
         }
         // Stop accepting: the serve tasks own the listeners.

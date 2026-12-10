@@ -18,6 +18,17 @@ use std::time::Duration;
 
 /// How long the CLI waits for an auto-started session daemon's socket.
 const AUTOSTART_WAIT: Duration = Duration::from_secs(15);
+/// How long a TCP connect may take.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a plain request may wait on the daemon (each read and each write): longer than any
+/// operation the daemon answers in one piece, unless the request names a longer budget
+/// ([`Client::patient`]). A wedged daemon fails the command instead of hanging it.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long an NDJSON stream may stay silent: the daemon sends a keepalive at least every 10 s
+/// (a build's progress every 2 s, a followed log's empty line every 10 s).
+pub const STREAM_IDLE: Duration = Duration::from_secs(60);
+/// What [`Client::patient`] adds to a request's own budget.
+const PATIENCE_MARGIN: Duration = Duration::from_secs(60);
 /// A session daemon exits this long after its last instance and request.
 pub const SESSION_IDLE_EXIT: &str = "10m";
 
@@ -52,6 +63,39 @@ pub enum Body<'a> {
 pub struct Response {
     pub status: u16,
     reader: BufReader<Box<dyn Read + Send>>,
+    /// The target and the read timeout, for a timed-out read's error.
+    host: String,
+    timeout: Duration,
+}
+
+/// Whether `e` is a socket timeout (`SO_RCVTIMEO` / `SO_SNDTIMEO` expired).
+fn timed_out(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// The error for a read or write of `what` that failed with `e`: a timeout is the daemon not
+/// answering (`daemon_unreachable`, with where to look), anything else `other`.
+fn io_error(
+    host: &str,
+    what: &str,
+    timeout: Duration,
+    e: &std::io::Error,
+    other: impl FnOnce() -> PropelError,
+) -> PropelError {
+    if timed_out(e) {
+        PropelError::DaemonUnreachable {
+            host: host.to_owned(),
+            message: format!(
+                "{what}: no answer from the daemon in {} s; is it wedged? (`journalctl -u propel.service`, `systemctl status propel.service`)",
+                timeout.as_secs()
+            ),
+        }
+    } else {
+        other()
+    }
 }
 
 impl Response {
@@ -62,9 +106,15 @@ impl Response {
     /// The body as `T`.
     pub fn json<T: DeserializeOwned>(mut self) -> Result<T> {
         let mut b = Vec::new();
-        self.reader
-            .read_to_end(&mut b)
-            .map_err(|e| PropelError::Internal(format!("reading the daemon's answer: {e}")))?;
+        self.reader.read_to_end(&mut b).map_err(|e| {
+            io_error(
+                &self.host,
+                "reading the daemon's answer",
+                self.timeout,
+                &e,
+                || PropelError::Internal(format!("reading the daemon's answer: {e}")),
+            )
+        })?;
         serde_json::from_slice(&b).map_err(|e| PropelError::Internal(format!("the daemon's answer: {e}")))
     }
 
@@ -73,10 +123,15 @@ impl Response {
         let mut line = String::new();
         loop {
             line.clear();
-            let n = self
-                .reader
-                .read_line(&mut line)
-                .map_err(|e| PropelError::Internal(format!("reading the daemon's stream: {e}")))?;
+            let n = self.reader.read_line(&mut line).map_err(|e| {
+                io_error(
+                    &self.host,
+                    "reading the daemon's stream",
+                    self.timeout,
+                    &e,
+                    || PropelError::Internal(format!("reading the daemon's stream: {e}")),
+                )
+            })?;
             if n == 0 {
                 return Ok(());
             }
@@ -154,6 +209,10 @@ pub struct Client {
     pub target: Target,
     /// Start `propel serve --session` when the default socket has no daemon (root only).
     autostart: Option<PathBuf>,
+    /// The read/write timeout of a plain request ([`CALL_TIMEOUT`]).
+    timeout: Duration,
+    /// The read timeout of an NDJSON stream ([`STREAM_IDLE`]).
+    stream_idle: Duration,
 }
 
 /// The API token for a TCP target: `$PROPEL_API_TOKEN`, else `$PROPEL_HOME/api-token`, else
@@ -182,22 +241,38 @@ impl Client {
     /// dir.
     pub fn new(ctx: &Ctx, host: Option<&Host>) -> Client {
         match host {
-            Some(Host::Unix(p)) => Client {
-                target: Target::Unix(p.clone()),
-                autostart: None,
-            },
-            Some(Host::Http(a)) => Client {
-                target: Target::Tcp {
+            Some(Host::Unix(p)) => Client::with(Target::Unix(p.clone()), None),
+            Some(Host::Http(a)) => Client::with(
+                Target::Tcp {
                     addr: a.clone(),
                     token: token(ctx),
                 },
-                autostart: None,
-            },
-            None => Client {
-                target: Target::Unix(ctx.run_dir.join("propel.sock")),
-                autostart: ctx.autostart.then(|| ctx.exe.clone()),
-            },
+                None,
+            ),
+            None => Client::with(
+                Target::Unix(ctx.run_dir.join("propel.sock")),
+                ctx.autostart.then(|| ctx.exe.clone()),
+            ),
         }
+    }
+
+    /// The client for `target` with the default timeouts.
+    pub fn with(target: Target, autostart: Option<PathBuf>) -> Client {
+        Client {
+            target,
+            autostart,
+            timeout: CALL_TIMEOUT,
+            stream_idle: STREAM_IDLE,
+        }
+    }
+
+    /// The same client, waiting long enough for a request that may itself take `budget` (a
+    /// spawn's `--timeout` plus `--wait-capacity`, an exec's `--timeout`).
+    #[must_use]
+    pub fn patient(&self, budget: Duration) -> Client {
+        let mut c = self.clone();
+        c.timeout = c.timeout.max(budget.saturating_add(PATIENCE_MARGIN));
+        c
     }
 
     fn unreachable(&self, e: &std::io::Error) -> PropelError {
@@ -221,15 +296,42 @@ impl Client {
         }
     }
 
-    fn connect_once(&self) -> std::io::Result<Box<dyn Stream>> {
+    /// A connection whose reads and writes give up after `timeout`.
+    fn connect_once(&self, timeout: Duration) -> std::io::Result<Box<dyn Stream>> {
         Ok(match &self.target {
-            Target::Unix(p) => Box::new(std::os::unix::net::UnixStream::connect(p)?),
-            Target::Tcp { addr, .. } => Box::new(std::net::TcpStream::connect(addr.as_str())?),
+            Target::Unix(p) => {
+                let s = std::os::unix::net::UnixStream::connect(p)?;
+                s.set_read_timeout(Some(timeout))?;
+                s.set_write_timeout(Some(timeout))?;
+                Box::new(s)
+            }
+            Target::Tcp { addr, .. } => {
+                use std::net::ToSocketAddrs;
+                let mut last = None;
+                let mut conn = None;
+                for a in addr.as_str().to_socket_addrs()? {
+                    match std::net::TcpStream::connect_timeout(&a, CONNECT_TIMEOUT) {
+                        Ok(s) => {
+                            conn = Some(s);
+                            break;
+                        }
+                        Err(e) => last = Some(e),
+                    }
+                }
+                let s = conn.ok_or_else(|| {
+                    last.unwrap_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::NotFound, format!("{addr}: no address"))
+                    })
+                })?;
+                s.set_read_timeout(Some(timeout))?;
+                s.set_write_timeout(Some(timeout))?;
+                Box::new(s)
+            }
         })
     }
 
-    fn connect(&self) -> Result<Box<dyn Stream>> {
-        match self.connect_once() {
+    fn connect(&self, timeout: Duration) -> Result<Box<dyn Stream>> {
+        match self.connect_once(timeout) {
             Ok(s) => Ok(s),
             Err(e) => {
                 use std::io::ErrorKind::{ConnectionRefused, NotFound};
@@ -237,7 +339,7 @@ impl Client {
                     (&self.autostart, &self.target, e.kind())
                 {
                     self.start_session(exe, sock)?;
-                    return self.connect_once().map_err(|e| self.unreachable(&e));
+                    return self.connect_once(timeout).map_err(|e| self.unreachable(&e));
                 }
                 Err(self.unreachable(&e))
             }
@@ -319,10 +421,19 @@ impl Client {
         accept: &str,
         extra: &[(&str, String)],
     ) -> Result<Response> {
-        let mut s = self.connect()?;
-        let io = |e: std::io::Error| PropelError::DaemonUnreachable {
-            host: self.target.to_string(),
-            message: format!("{method} {path}: {e}"),
+        let timeout = if accept == NDJSON {
+            self.stream_idle
+        } else {
+            self.timeout
+        };
+        let mut s = self.connect(timeout)?;
+        let host = self.target.to_string();
+        let what = format!("{method} {path}");
+        let io = |e: std::io::Error| {
+            io_error(&host, &what, timeout, &e, || PropelError::DaemonUnreachable {
+                host: host.clone(),
+                message: format!("{what}: {e}"),
+            })
         };
         let mut head = format!(
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAccept: {accept}\r\nUser-Agent: propel/{}\r\n",
@@ -407,6 +518,8 @@ impl Client {
         Ok(Response {
             status,
             reader: BufReader::new(reader),
+            host,
+            timeout,
         })
     }
 

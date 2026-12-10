@@ -981,3 +981,19 @@ fn names_with_odd_characters_reach_the_daemon_as_one_segment() {
         assert!(r.error().error.message.contains(arg), "{arg}: {}", r.err);
     }
 }
+
+#[test]
+fn a_spawn_waits_as_long_as_its_restores_capacity_and_rebuild_may_take() {
+    use crate::instances::{REBUILD_BUDGET, spawn_budget};
+    use std::time::Duration;
+    let mut r = CreateInstanceRequest::new("s");
+    r.timeout_ms = 30_000;
+    assert_eq!(spawn_budget(&r), Duration::from_secs(30));
+    r.count = 4;
+    r.wait_capacity_ms = 60_000;
+    assert_eq!(spawn_budget(&r), Duration::from_secs(4 * 30 + 60));
+    r.rebuild_stale = true;
+    assert_eq!(spawn_budget(&r), Duration::from_secs(180) + REBUILD_BUDGET);
+    r.timeout_ms = u64::MAX;
+    assert_eq!(spawn_budget(&r), Duration::from_millis(u64::MAX) + REBUILD_BUDGET);
+}

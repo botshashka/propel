@@ -904,7 +904,36 @@ cmd_summary() {
   echo '```'
 }
 
+# `deadline CMD ARGS…`: the most a subcommand may take, in seconds, from its counts (a green run
+# takes a fraction of it). Past it the command fails (exit 124) instead of hanging the job, so
+# CI's diagnostics step still runs.
+deadline() {
+  local n=${2:-}
+  case $1 in
+    build) echo 900 ;;
+    it2 | it3) echo $((180 + ${n:-10} * 30)) ;;
+    it4) echo $((180 + ${3:-3} * (${4:-20} + 60))) ;;
+    it8) echo $((300 + ${n:-20} * 30)) ;;
+    it9) echo $((300 + ${n:-1} * 180)) ;;
+    it5 | it10) echo 900 ;;
+    it6) echo 2400 ;;
+    it7 | it7-native | it11) echo 600 ;;
+    *) echo 300 ;;
+  esac
+}
+
 cmd=${1:?usage: run.sh <command> [args]}
+# Re-run under `timeout` once (IT_NO_DEADLINE=1 skips it, e.g. to debug by hand). `timeout`
+# signals the whole process group: `sudo` relays the signal to the propel it runs.
+if [ -z "${IT_UNDER_DEADLINE:-}" ] && [ -z "${IT_NO_DEADLINE:-}" ]; then
+  limit=$(deadline "$@")
+  rc=0
+  IT_UNDER_DEADLINE=1 timeout --kill-after=30s "$limit" "$0" "$@" || rc=$?
+  if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
+    log "FAIL: run.sh $* exceeded its ${limit} s deadline"
+  fi
+  exit "$rc"
+fi
 shift
 case $cmd in
   it7-native)

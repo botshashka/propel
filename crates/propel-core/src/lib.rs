@@ -36,6 +36,7 @@ pub mod hugepool;
 pub mod instance;
 pub mod jcs;
 pub mod lock;
+pub mod log;
 pub mod macos;
 pub mod manifest;
 pub mod mc;

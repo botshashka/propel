@@ -104,7 +104,7 @@ pub fn plan(ctx: &Ctx, a: &ServeArgs) -> Result<Plan> {
 pub fn serve(ctx: &Ctx, a: &ServeArgs) -> Result<()> {
     let p = plan(ctx, a)?;
     for w in &p.decision.warnings {
-        eprintln!("propel serve: warning: {w}");
+        propel_core::logln!("propel serve: warning: {w}");
     }
     run(ctx, a, p)
 }
@@ -122,9 +122,10 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
     use propel_core::daemon::supervisor::{DaemonConfig, Supervisor};
     use std::sync::Arc;
     let host = propel_core::hostfp::current(&p.assets)?;
-    eprintln!(
+    propel_core::logln!(
         "propel serve: {} memory backing ({})",
-        p.decision.mode, p.decision.reason
+        p.decision.mode,
+        p.decision.reason
     );
     let sup = Supervisor::start(DaemonConfig {
         store: ctx.store(),

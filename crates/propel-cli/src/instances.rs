@@ -181,6 +181,25 @@ pub fn spawn_request(a: &SpawnArgs, snapshot: String) -> CreateInstanceRequest {
     }
 }
 
+/// How long a stale snapshot's rebuild (`--rebuild-stale`) may add to a spawn: a bake and a
+/// snapshot, downloads included.
+pub const REBUILD_BUDGET: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// How long the daemon may take to answer spawn request `r`: every restore's ready timeout (in
+/// turn, the worst case), the capacity wait, and a rebuild when one is allowed.
+pub fn spawn_budget(r: &CreateInstanceRequest) -> std::time::Duration {
+    let ms = r
+        .timeout_ms
+        .saturating_mul(u64::from(r.count))
+        .saturating_add(r.wait_capacity_ms);
+    let d = std::time::Duration::from_millis(ms);
+    if r.rebuild_stale {
+        d.saturating_add(REBUILD_BUDGET)
+    } else {
+        d
+    }
+}
+
 fn bad_answer(e: serde_json::Error) -> PropelError {
     PropelError::Internal(format!("the daemon's answer: {e}"))
 }
@@ -193,7 +212,10 @@ pub fn spawn(c: &Client, a: &SpawnArgs, o: Out, out: &mut dyn Write) -> Result<(
         Some(s) => s.clone(),
         None => default_snapshot(std::path::Path::new("."))?,
     };
-    let v: Value = c.call("POST", "/v1/instances", Some(&spawn_request(a, snapshot)))?;
+    let req = spawn_request(a, snapshot);
+    let v: Value = c
+        .patient(spawn_budget(&req))
+        .call("POST", "/v1/instances", Some(&req))?;
     let many = v.is_array();
     let v: Vec<Instance> = if many {
         serde_json::from_value(v)
@@ -270,7 +292,11 @@ pub fn reset(c: &Client, a: &ResetArgs, o: Out, out: &mut dyn Write) -> Result<(
     let req = ResetRequest {
         timeout_ms: a.timeout.as_millis().max(1),
     };
-    let i: Instance = c.call("POST", &format!("/v1/instances/{}/reset", seg(&id)), Some(&req))?;
+    let i: Instance = c.patient(std::time::Duration::from_millis(req.timeout_ms)).call(
+        "POST",
+        &format!("/v1/instances/{}/reset", seg(&id)),
+        Some(&req),
+    )?;
     emit_spawned(&[i], false, o, out)
 }
 
@@ -297,7 +323,10 @@ pub fn exec_request(a: &ExecArgs) -> ExecRequest {
 
 pub fn exec(c: &Client, a: &ExecArgs, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
     let path = format!("/v1/instances/{}/exec", seg(&a.instance));
-    let v: Value = c.call("POST", &path, Some(&exec_request(a)))?;
+    let req = exec_request(a);
+    let v: Value = c
+        .patient(std::time::Duration::from_millis(req.timeout_ms.unwrap_or(0)))
+        .call("POST", &path, Some(&req))?;
     if a.run.shell {
         let r: ShellExecResponse = serde_json::from_value(v).map_err(bad_answer)?;
         if o.json {

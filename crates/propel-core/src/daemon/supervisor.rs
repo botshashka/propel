@@ -254,7 +254,7 @@ impl Supervisor {
             .name("slot-warm".into())
             .spawn(move || warm.warm())
             .map_err(PropelError::internal)?;
-        eprintln!(
+        crate::logln!(
             "propel serve: reconcile: {} orphan(s) killed, {} instance dir(s), {} staging, {} scratch, {} slot(s), {} hot file(s) removed; {} disk tier(s) resumed",
             report.orphans_killed,
             report.instances_removed,
@@ -399,13 +399,13 @@ impl Inner {
         let hv = self.hypervisor();
         let env = self.hot_env();
         let b = self.builder(&http, &hv, &env);
-        eprintln!(
+        crate::logln!(
             "propel serve: {} is stale here; rebuilding it from its recorded recipe",
             stale.id
         );
         let built = self.as_build(Arc::new(AtomicBool::new(false)), || {
             b.rebuild(stale, &mut |phase, msg| {
-                eprintln!("propel serve: [{}] {msg}", phase.as_str())
+                crate::logln!("propel serve: [{}] {msg}", phase.as_str())
             })
         })?;
         if snapshots::disk_pending(&built.manifest) {
@@ -547,7 +547,7 @@ impl Inner {
                 Ok(l) => l,
                 Err(e) if e.code() == ErrorCode::InfraKvmEntryFailed && !kvm_retried => {
                     kvm_retried = true;
-                    eprintln!("propel serve: {}: {e}; retrying once", spec.id);
+                    crate::logln!("propel serve: {}: {e}; retrying once", spec.id);
                     turn = self.gate.turn(deadline, true).ok();
                     continue;
                 }
@@ -568,7 +568,7 @@ impl Inner {
             if let Err(e) = live.await_ready(&spec) {
                 if e.code() == ErrorCode::InfraKvmEntryFailed && !kvm_retried && !report.sent() {
                     kvm_retried = true;
-                    eprintln!("propel serve: {}: {e}; retrying once", spec.id);
+                    crate::logln!("propel serve: {}: {e}; retrying once", spec.id);
                     drop(live);
                     turn = self.gate.turn(deadline, true).ok();
                     continue;
@@ -584,7 +584,7 @@ impl Inner {
             match live.hold() {
                 Ended::Stopped => break None,
                 Ended::Crashed(r) => {
-                    eprintln!(
+                    crate::logln!(
                         "propel serve: {} crashed: {}",
                         spec.id,
                         r.instance.error.as_ref().map_or("", |e| e.message.as_str())
@@ -1149,6 +1149,6 @@ impl Backend for Supervisor {
         drop(b);
         inner.pool.teardown();
         release_pool(inner.run(), 0);
-        eprintln!("propel serve: stopped");
+        crate::logln!("propel serve: stopped");
     }
 }

@@ -52,7 +52,10 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   through a `Runner`), `doctor` (checks → report), `tool` (the host binaries Propel runs:
   e2fsprogs, `cp`). `fsx` holds the file primitives everything shares: atomic
   `write_atomic` / `write_json` / `publish` (temp sibling + fsync + rename), `remove_any`,
-  `RemoveOnDrop`, `lock_file` / `lock_file_shared` (flock) and `check_no_symlinks`. Boot stack: `fc` (`api`: Firecracker HTTP over the API socket;
+  `RemoveOnDrop`, `lock_file` / `lock_file_shared` (flock) and `check_no_symlinks`. `log`
+  (`logln!`) is how the daemon logs: one `write(2)` per line to fd 2, never std's stderr lock —
+  `main` passes the unlocked `stdout()` / `stderr()`, since a lock held for the run deadlocks
+  every other thread's print. Boot stack: `fc` (`api`: Firecracker HTTP over the API socket;
   `config`: the cold-boot call sequence; `spawner`: a dedicated `fc-spawner` thread per
   `Spawner` that forks its VM with PDEATHSIG, `setns`, its own process group and cgroup
   placement; `cgroup`), `net` (`slots`: per-VM netns plans and the isolation rules through a

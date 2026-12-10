@@ -87,22 +87,19 @@ fn the_token_is_the_env_then_propel_home_then_the_users_mirror() {
 
 #[test]
 fn unreachable_daemons_name_the_fix() {
-    let c = Client {
-        target: Target::Unix("/run/propel/propel.sock".into()),
-        autostart: None,
-    };
+    let c = Client::with(Target::Unix("/run/propel/propel.sock".into()), None);
     let e = |k: std::io::ErrorKind| c.unreachable(&std::io::Error::from(k)).to_string();
     assert!(e(std::io::ErrorKind::PermissionDenied).contains("sudo usermod -aG propel $USER"));
     assert!(e(std::io::ErrorKind::NotFound).contains("sudo systemctl start propel.socket"));
     assert!(e(std::io::ErrorKind::ConnectionRefused).contains("sudo propel setup"));
     assert!(!e(std::io::ErrorKind::Other).contains("systemctl"));
-    let t = Client {
-        target: Target::Tcp {
+    let t = Client::with(
+        Target::Tcp {
             addr: "h:1".into(),
             token: None,
         },
-        autostart: None,
-    };
+        None,
+    );
     let m = t.unreachable(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
     assert_eq!(m.code(), ErrorCode::DaemonUnreachable);
     assert!(m.to_string().contains("--http"), "{m}");
@@ -123,10 +120,7 @@ fn server(answer: &'static str) -> Client {
             let _ = s.write_all(answer.as_bytes());
         }
     });
-    Client {
-        target: Target::Tcp { addr, token: None },
-        autostart: None,
-    }
+    Client::with(Target::Tcp { addr, token: None }, None)
 }
 
 #[test]
@@ -168,10 +162,7 @@ fn a_session_daemon_that_dies_at_once_points_at_its_log() {
     std::fs::write(&exe, "#!/bin/sh\necho \"started with $*\" >&2\nexit 3\n").unwrap();
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
     let sock = d.path().join("run/propel.sock");
-    let c = Client {
-        target: Target::Unix(sock.clone()),
-        autostart: Some(exe),
-    };
+    let c = Client::with(Target::Unix(sock.clone()), Some(exe));
     let e = c.get::<Value>("/v1/health").unwrap_err();
     assert_eq!(e.code(), ErrorCode::DaemonUnreachable);
     let log = d.path().join("run/propel-serve.log");
@@ -185,10 +176,7 @@ fn a_session_daemon_that_dies_at_once_points_at_its_log() {
         )
     );
     // A binary that can't run at all.
-    let c = Client {
-        target: Target::Unix(sock),
-        autostart: Some(d.path().join("missing")),
-    };
+    let c = Client::with(Target::Unix(sock), Some(d.path().join("missing")));
     assert!(
         c.get::<Value>("/")
             .unwrap_err()
@@ -217,12 +205,180 @@ fn a_session_daemon_is_used_once_it_listens() {
     )
     .unwrap();
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let c = Client {
-        target: Target::Unix(d.path().join("propel.sock")),
-        autostart: Some(exe),
-    };
+    let c = Client::with(Target::Unix(d.path().join("propel.sock")), Some(exe));
     assert_eq!(
         c.get::<Value>("/v1/health").unwrap(),
         serde_json::json!({"up": true})
+    );
+}
+
+/// A client of a Unix socket at `dir/s.sock` with short timeouts, and the listener.
+fn quick(dir: &Path) -> (Client, std::os::unix::net::UnixListener) {
+    let sock = dir.join("s.sock");
+    let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let mut c = Client::with(Target::Unix(sock), None);
+    c.timeout = Duration::from_millis(300);
+    c.stream_idle = Duration::from_millis(300);
+    (c, l)
+}
+
+/// M4's first daemon hang, from the client's side: the socket accepts (systemd holds it, or
+/// the daemon accepted and wedged) but nothing ever answers. The command fails, naming the
+/// cause, instead of waiting forever.
+#[test]
+fn a_daemon_that_never_answers_is_unreachable_not_a_hang() {
+    let d = tempfile::tempdir().unwrap();
+    // Never accepted: the connection waits in the listen backlog, like systemd's socket.
+    let (c, _l) = quick(d.path());
+    let t = std::time::Instant::now();
+    let e = c.get::<Value>("/v1/health").unwrap_err();
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert_eq!(e.code(), ErrorCode::DaemonUnreachable);
+    let m = e.to_string();
+    assert!(m.contains("GET /v1/health: no answer from the daemon in"), "{m}");
+    assert!(m.contains("journalctl -u propel.service"), "{m}");
+    // A stream waits for its head the same way.
+    let e = c
+        .stream::<()>("POST", "/v1/snapshots", None, |_| Ok(true))
+        .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::DaemonUnreachable);
+    assert!(e.to_string().contains("POST /v1/snapshots: no answer"), "{e}");
+}
+
+/// Serves each connection with `f` on its own thread (after reading the request head).
+fn serve_unix(l: std::os::unix::net::UnixListener, f: fn(&mut std::os::unix::net::UnixStream)) {
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { return };
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                while r.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                    line.clear();
+                }
+                f(&mut s);
+            });
+        }
+    });
+}
+
+#[test]
+fn a_body_that_stops_coming_times_out() {
+    let d = tempfile::tempdir().unwrap();
+    let (c, l) = quick(d.path());
+    serve_unix(l, |s| {
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nPropel-Api: 1\r\nContent-Length: 10\r\n\r\n{\"a\"");
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    let e = c.get::<Value>("/v1/health").unwrap_err();
+    assert_eq!(e.code(), ErrorCode::DaemonUnreachable);
+    assert!(
+        e.to_string().contains("reading the daemon's answer: no answer"),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_silent_stream_times_out_and_keepalives_keep_it_open() {
+    let d = tempfile::tempdir().unwrap();
+    let (c, l) = quick(d.path());
+    // Keepalives (empty lines) every 100 ms for longer than the 300 ms idle limit, then a line.
+    serve_unix(l, |s| {
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nPropel-Api: 1\r\n\r\n");
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = s.write_all(b"\n");
+        }
+        let _ = s.write_all(b"{\"event\":\"result\"}\n");
+    });
+    let mut got = vec![];
+    c.stream::<()>("POST", "/v1/snapshots", None, |l| {
+        got.push(l.to_owned());
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(got, ["{\"event\":\"result\"}"]);
+
+    // One line, then silence: the stream fails once the idle limit passes.
+    let d = tempfile::tempdir().unwrap();
+    let (c, l) = quick(d.path());
+    serve_unix(l, |s| {
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nPropel-Api: 1\r\n\r\n{\"event\":\"progress\"}\n");
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    let mut n = 0;
+    let e = c
+        .stream::<()>("POST", "/v1/snapshots", None, |_| {
+            n += 1;
+            Ok(true)
+        })
+        .unwrap_err();
+    assert_eq!(n, 1);
+    assert_eq!(e.code(), ErrorCode::DaemonUnreachable);
+    assert!(
+        e.to_string().contains("reading the daemon's stream: no answer"),
+        "{e}"
+    );
+}
+
+#[test]
+fn other_read_errors_stay_what_they_are() {
+    let r = |kind| {
+        io_error(
+            "h",
+            "x",
+            Duration::from_secs(1),
+            &std::io::Error::from(kind),
+            || PropelError::Internal("other".into()),
+        )
+    };
+    assert_eq!(
+        r(std::io::ErrorKind::WouldBlock).code(),
+        ErrorCode::DaemonUnreachable
+    );
+    assert_eq!(
+        r(std::io::ErrorKind::TimedOut).code(),
+        ErrorCode::DaemonUnreachable
+    );
+    assert_eq!(r(std::io::ErrorKind::ConnectionReset).code(), ErrorCode::Internal);
+}
+
+#[test]
+fn patience_only_ever_grows_the_timeout() {
+    let c = Client::with(Target::Unix("/x.sock".into()), None);
+    assert_eq!((c.timeout, c.stream_idle), (CALL_TIMEOUT, STREAM_IDLE));
+    assert_eq!(c.patient(Duration::from_secs(5)).timeout, CALL_TIMEOUT);
+    assert_eq!(
+        c.patient(Duration::from_secs(3600)).timeout,
+        Duration::from_secs(3600) + PATIENCE_MARGIN
+    );
+    assert_eq!(c.patient(Duration::MAX).timeout, Duration::MAX);
+    assert_eq!(c.patient(Duration::from_secs(3600)).stream_idle, STREAM_IDLE);
+}
+
+#[test]
+fn tcp_targets_that_dont_resolve_are_unreachable() {
+    let c = Client::with(
+        Target::Tcp {
+            addr: "no-such-host.invalid:7171".into(),
+            token: None,
+        },
+        None,
+    );
+    assert_eq!(
+        c.get::<Value>("/v1/health").unwrap_err().code(),
+        ErrorCode::DaemonUnreachable
+    );
+    // No port: not an address at all.
+    let c = Client::with(
+        Target::Tcp {
+            addr: "127.0.0.1".into(),
+            token: None,
+        },
+        None,
+    );
+    assert_eq!(
+        c.get::<Value>("/v1/health").unwrap_err().code(),
+        ErrorCode::DaemonUnreachable
     );
 }
