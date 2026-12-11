@@ -92,8 +92,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   bearer-token TCP listener, with systemd socket activation, `--idle-exit` and SIGTERM/SIGINT;
   `gate` is the FIFO capacity queue (`--wait-capacity`, priority turns for `reset`), `pool` the
   pre-built slot pool (each slot's `GateHandle` kept, leased or not), `handoff` the zero-kick
-  reset (drain → `minecraft:transfer` per player → wait → hand the gate off), `disk` the background disk-tier jobs, `convert` / `sweep` the
-  store-side pieces. `daemon::supervisor` (Linux) is the real backend: one thread per instance
+  reset (drain → `minecraft:transfer` per player → wait → hand the gate off), `disk` the
+  background disk-tier jobs, `convert` / `sweep` the store-side pieces. `daemon::supervisor` (Linux) is the real backend: one thread per instance
   under `boot::with_cancel`, startup `reconcile`, shutdown back to baseline; `daemon::fake`
   (feature `testkit`) is a scripted backend for API and CLI tests on any host. A spawn keeps
   `store.lock` (shared) and the hot tier's warm lock until its restores have reported, even while
@@ -191,12 +191,17 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   come from the code, never ad hoc.
 - **A zero-kick reset never idles a gate it handed off**: with transferable players (1.20.5+,
   protocol ≥ 766) connected, `reset` drains the slot's gate *before* sending
-  `minecraft:transfer`, waits ≤ 500 ms, then `hand_off`s it (`Starting`): the old instance's
-  teardown only `release`s the gate, so the reconnects stay held until the new instance takes it
-  (`starting`) and goes `live`. A failure drops the `Handoff`, which idles a gate still handed off
-  (a restore that took it and failed releases it to idle itself). No supervisor, pool or instance lock is
-  held while it sends or waits; with no transferable player, `reset` pays nothing extra. Only a
-  valid player name and a quoted-or-plain host ever reach the console.
+  `minecraft:transfer` (all lines within 500 ms), waits ≤ 500 ms, then `hand_off`s it
+  (`Starting`): from `draining` on, the old instance's teardown only `release`s the gate (a no-op
+  while handed off), so the reconnects stay held until the new instance takes it (`starting`
+  keeps the hand-off across a retry) and goes `live`. A failure drops the `Handoff`, and the
+  lapsing `Reserved` idles it under the pool lock: a gate still handed off is idled, never
+  leased to another spawn. `reserve` refuses a slot another instance leased since, so a stale
+  reset never drains a live instance's gate. No supervisor, pool or instance lock is held while
+  it sends or waits; with no transferable player, `reset` pays nothing extra. A login is a player
+  only after its guest sent it `JOINED_AFTER` bytes (`Login Start` is unauthenticated), a name
+  two sessions claim is never sent, and only a valid player name and a quoted-or-plain host ever
+  reach the console.
 
 ## Public-Repo Privacy Hygiene
 

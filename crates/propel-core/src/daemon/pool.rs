@@ -10,9 +10,10 @@
 //! finds every slot leased is `capacity_exhausted`.
 //!
 //! `reset` keeps an instance's address: it [`SlotPool::reserve`]s the slot for the new instance
-//! before it kills the old one, so the slot it frees goes to nobody else. A zero-kick reset also
-//! drains the slot's [`SlotPool::gate`] and hands it off: the old instance's release then leaves
-//! the players' reconnects held for the new one (`daemon::handoff`).
+//! before it kills the old one, so the slot it frees goes to nobody else — only while the old
+//! instance still holds it. A zero-kick reset also drains the [`Reserved::gate`] and hands it
+//! off: the old instance's release then leaves the players' reconnects held for the new one
+//! (`daemon::handoff`), and a reservation that lapses unused idles a hand-off nobody took.
 
 use crate::net::forward::{Forwarder, GateHandle};
 use crate::net::slots::{MAX_SLOTS, Slot, SlotLock, SlotManager, SlotNet};
@@ -65,6 +66,8 @@ struct Entry {
     /// The forwarder's gate, leased or not (a reset drains it).
     gate: GateHandle,
     leased: bool,
+    /// The instance holding the lease.
+    leased_by: Option<String>,
     built: Built,
     /// The egress route the slot has now; `None` when unknown (rebuilt or a switch failed).
     egress: Option<LaunchEgress>,
@@ -150,15 +153,21 @@ impl Drop for Lease {
 pub struct Reserved {
     pool: Arc<SlotPool>,
     pub slot: u16,
+    /// The slot's gate, as it was when reserved (for a reset to drain).
+    pub gate: GateHandle,
     id: String,
 }
 
 impl Drop for Reserved {
+    /// Lapses: a hand-off its instance never took (it failed, or never started) is idled under
+    /// the pool lock, before anyone else can lease the slot and splice the held clients into
+    /// another server.
     fn drop(&mut self) {
         let mut g = self.pool.lock();
         if let Some(e) = g.entries.iter_mut().find(|e| e.slot.n == self.slot)
             && e.reserved_for.as_deref() == Some(self.id.as_str())
         {
+            e.gate.cancel_hand_off();
             e.reserved_for = None;
             drop(g);
             self.pool.cv.notify_all();
@@ -209,6 +218,7 @@ impl SlotPool {
                 gate: forwarder.handle(),
                 forwarder: Some(forwarder),
                 leased: false,
+                leased_by: None,
                 built: Built::No,
                 egress: None,
                 reserved_for: None,
@@ -364,6 +374,7 @@ impl SlotPool {
         };
         let e = &mut g.entries[i];
         e.leased = true;
+        e.leased_by = Some(req.id.to_owned());
         let (slot, built, mut egress) = (e.slot, e.built, e.egress);
         let forwarder = e.forwarder.take();
         drop(g);
@@ -430,6 +441,9 @@ impl SlotPool {
         }
         // A slot whose host ports could not be bound again stays leased: lost until restart.
         e.leased = e.forwarder.is_none();
+        if !e.leased {
+            e.leased_by = None;
+        }
         drop(g);
         self.cv.notify_all();
         if notify {
@@ -437,32 +451,31 @@ impl SlotPool {
         }
     }
 
-    /// Slot `n`'s forwarder gate, leased or not.
-    pub fn gate(&self, n: u16) -> Option<GateHandle> {
-        self.lock()
-            .entries
-            .iter()
-            .find(|e| e.slot.n == n)
-            .map(|e| e.gate.clone())
-    }
-
-    /// Keeps slot `n` (leased by an instance about to be killed) for instance `id` alone.
-    pub fn reserve(self: &Arc<Self>, n: u16, id: &str) -> Result<Reserved> {
+    /// Keeps slot `n` (leased by `from`, an instance about to be killed) for instance `id`
+    /// alone. Refused when another reservation holds it, or another instance leased it since
+    /// (`from` died, and a spawn took its slot): a reset must never drain someone else's gate.
+    pub fn reserve(self: &Arc<Self>, n: u16, id: &str, from: &str) -> Result<Reserved> {
         let mut g = self.lock();
         let e = g.entries.iter_mut().find(|e| e.slot.n == n).ok_or_else(|| {
             PropelError::InvalidArgument(format!("slot {n} is not one of this daemon's slots"))
         })?;
-        if let Some(other) = &e.reserved_for {
+        let holder = match (&e.reserved_for, &e.leased_by) {
+            (Some(other), _) => Some(other.clone()),
+            (None, Some(by)) if e.leased && by != from => Some(by.clone()),
+            _ => None,
+        };
+        if let Some(other) = holder {
             return Err(PropelError::InUse {
                 kind: crate::net::slots::SLOT_KIND.into(),
                 id: n.to_string(),
-                dependents: vec![other.clone()],
+                dependents: vec![other],
             });
         }
         e.reserved_for = Some(id.to_owned());
         Ok(Reserved {
             pool: self.clone(),
             slot: n,
+            gate: e.gate.clone(),
             id: id.to_owned(),
         })
     }

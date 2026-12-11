@@ -11,7 +11,8 @@
 //! stock `accepts-transfers=false` admits.
 //!
 //! [`transfer_host`] and [`safe_player`] gate what reaches the guest's console: only a valid
-//! player name and a plain host make a `minecraft:transfer` line ([`transfer_command`]).
+//! player name and a plain or quoted host make a `minecraft:transfer` line
+//! ([`transfer_command`]).
 
 use std::fmt;
 use std::io::{self, Read};
@@ -24,7 +25,8 @@ pub const MAX_PREFIX: usize = 2048;
 pub const SNIFF_TIMEOUT: Duration = Duration::from_secs(2);
 /// Minecraft 1.20.5: the first protocol with `ClientboundTransferPacket`.
 pub const TRANSFER_PROTOCOL: i32 = 766;
-/// The legacy (pre-1.7) Server List Ping's first byte.
+/// The legacy (pre-1.7) Server List Ping's first byte; 1.4+ follow it with `0x01`, 1.6 then with
+/// `0xFA` (`MC|PingHost`). A modern packet of length 254, 382, … starts with `0xFE` too.
 pub const LEGACY_PING: u8 = 0xFE;
 /// Vanilla's longest server address (characters).
 const MAX_ADDRESS_CHARS: usize = 255;
@@ -52,7 +54,7 @@ pub struct Handshake {
     pub address: String,
     pub port: u16,
     pub intent: Intent,
-    /// Where `next_state` sits in the prefix (one byte: 1, 2 or 3).
+    /// Where `next_state` sits in the prefix (one byte: 1, 2 or 3; a longer encoding is refused).
     state_at: usize,
 }
 
@@ -137,12 +139,15 @@ impl TimedRead for &TcpStream {
 /// (a client trickling a byte at a time gets no more than that). Leaves the read timeout unset.
 pub fn sniff(r: &mut impl TimedRead, timeout: Duration) -> Result<Prefix, SniffError> {
     let deadline = Instant::now() + timeout;
-    let mut buf = Vec::with_capacity(512);
-    let mut chunk = [0u8; MAX_PREFIX];
+    let mut buf = vec![0u8; MAX_PREFIX];
+    let mut len = 0;
     let out = loop {
-        match parse(&buf) {
-            Ok(Some(sniffed)) => break Ok(Prefix { bytes: buf, sniffed }),
-            Ok(None) if buf.len() >= MAX_PREFIX => break Err(SniffError::TooLong),
+        match parse(&buf[..len]) {
+            Ok(Some(sniffed)) => {
+                buf.truncate(len);
+                break Ok(Prefix { bytes: buf, sniffed });
+            }
+            Ok(None) if len >= MAX_PREFIX => break Err(SniffError::TooLong),
             Ok(None) => {}
             Err(e) => break Err(e),
         }
@@ -153,10 +158,9 @@ pub fn sniff(r: &mut impl TimedRead, timeout: Duration) -> Result<Prefix, SniffE
         if let Err(e) = r.set_read_timeout(Some(left)) {
             break Err(SniffError::Io(e));
         }
-        let room = MAX_PREFIX - buf.len();
-        match r.read(&mut chunk[..room]) {
+        match r.read(&mut buf[len..]) {
             Ok(0) => break Err(SniffError::Closed),
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Ok(n) => len += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
                 break Err(SniffError::Timeout);
@@ -245,7 +249,9 @@ fn parse(buf: &[u8]) -> Result<Option<Sniffed>, SniffError> {
     let Some(&first) = buf.first() else {
         return Ok(None);
     };
-    if first == LEGACY_PING {
+    // Vanilla's test: `FE`, `FE 01` or `FE 01 FA`; `FE 01 xx` is a modern packet of length 254.
+    if first == LEGACY_PING && buf.get(1).is_none_or(|&b| b == 0x01) && buf.get(2).is_none_or(|&b| b == 0xFA)
+    {
         return Ok(Some(Sniffed::Legacy));
     }
     let mut c = Cursor { buf, at: 0 };
@@ -275,6 +281,10 @@ fn parse(buf: &[u8]) -> Result<Option<Sniffed>, SniffError> {
             TRANSFER => Intent::Transfer,
             n => return Err(Need::Bad(format!("next state {n}"))),
         };
+        // Overlong (`83 00` for 3): the one-byte rewrite would leave a stray byte behind.
+        if body_at + hs.at != state_at + 1 {
+            return Err(Need::Bad("next state is not one byte".into()));
+        }
         if !hs.done() {
             return Err(Need::Bad("trailing bytes after the handshake".into()));
         }
@@ -318,7 +328,7 @@ fn parse(buf: &[u8]) -> Result<Option<Sniffed>, SniffError> {
 pub fn transfer_host(raw: &str) -> Option<String> {
     let host = raw.split('\0').next().unwrap_or_default();
     let host = host.strip_suffix('.').unwrap_or(host);
-    if host.is_empty() || host.len() > MAX_ADDRESS_CHARS {
+    if host.is_empty() || host.chars().count() > MAX_ADDRESS_CHARS {
         return None;
     }
     if host

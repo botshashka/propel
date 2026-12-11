@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import json
 import os
+import select
 import socket
 import struct
 import sys
@@ -220,12 +221,13 @@ def join(host, port, name, intent, timeout, n):
 def serve_play(c, until):
     """Answers keep-alives and pings until `until()` says stop; returns a transfer's
     (host, port) if one arrives first."""
-    c.sock.settimeout(0.2)
+    # Poll between packets only: a timeout inside one would drop the bytes read so far and
+    # desynchronise the stream (a stalled nested-virt runner can pause mid-chunk).
+    c.sock.settimeout(30)
     while not until():
-        try:
-            pid, p = c.recv()
-        except socket.timeout:
+        if not select.select([c.sock], [], [], 0.2)[0]:
             continue
+        pid, p = c.recv()
         if pid == P_TRANSFER:
             host, at = read_string(p)
             port, _ = read_varint(p, at)

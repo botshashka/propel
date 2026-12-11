@@ -184,6 +184,26 @@ fn a_legacy_ping_passes_through() {
     assert_eq!(p.sniffed, Sniffed::Legacy);
     assert_eq!(p.bytes, [0xFE, 0x01, 0xFA]);
     assert_eq!(p.login_intent(), p.bytes);
+    // 1.4–1.5 send `FE 01`, older clients `FE` alone; both are legacy whatever follows.
+    for b in [&[0xFE][..], &[0xFE, 0x01]] {
+        assert_eq!(sniff_all(b).unwrap().sniffed, Sniffed::Legacy, "{b:x?}");
+    }
+}
+
+#[test]
+fn a_handshake_whose_length_starts_with_0xfe_is_no_legacy_ping() {
+    // Lengths 254 (`FE 01`, then not `FA`) and 382 (`FE 02`): long hosts, Forge, Bungee.
+    for host_len in [246, 374] {
+        let host = "a".repeat(host_len);
+        let bytes = login(777, &host, 25565, 3, "Steve");
+        assert_eq!(bytes[0], 0xFE, "{host_len}");
+        let p = sniff_all(&bytes).unwrap();
+        let Sniffed::Login { handshake, name } = &p.sniffed else {
+            panic!("{:?}", p.sniffed)
+        };
+        assert_eq!((handshake.address.len(), name.as_str()), (host_len, "Steve"));
+        assert_eq!(p.login_intent(), login(777, &host, 25565, 2, "Steve"));
+    }
 }
 
 #[test]
@@ -199,7 +219,7 @@ fn oversized_prefixes_are_refused() {
     let mut s = Script::new(vec![Ok(b)]);
     let t = Instant::now();
     assert!(matches!(sniff(&mut s, SNIFF_TIMEOUT), Err(SniffError::TooLong)));
-    assert!(t.elapsed() < Duration::from_millis(100));
+    assert!(t.elapsed() < Duration::from_secs(1), "not at the deadline");
     assert!(!s.chunks.is_empty(), "never reads past the budget");
     // A login whose Login Start overflows the budget after a valid handshake.
     let mut b = handshake(777, b"localhost", 25565, 2);
@@ -219,6 +239,23 @@ fn malformed_prefixes_are_refused_at_once() {
     let mut p = Vec::new();
     write_varint(&mut p, 777);
     assert!(malformed(&frame(0, &p)).contains("handshake is truncated"));
+    assert!(malformed(&frame(0, &[])).contains("handshake is truncated"));
+    let mut p = Vec::new();
+    write_varint(&mut p, 777);
+    string(&mut p, b"h");
+    assert!(
+        malformed(&frame(0, &p)).contains("handshake is truncated"),
+        "no port"
+    );
+    p.extend_from_slice(&1u16.to_be_bytes());
+    assert!(
+        malformed(&frame(0, &p)).contains("handshake is truncated"),
+        "no next state"
+    );
+    // An overlong next state (3 as `83 00`): rewriting its first byte would leave the second.
+    let mut overlong = p.clone();
+    overlong.extend_from_slice(&[0x83, 0x00]);
+    assert!(malformed(&frame(0, &overlong)).contains("next state is not one byte"));
     // Bytes after next_state inside the handshake.
     let mut p = Vec::new();
     write_varint(&mut p, 777);
@@ -248,7 +285,14 @@ fn malformed_prefixes_are_refused_at_once() {
     let mut b = handshake(777, b"h", 1, 2);
     b.extend(frame(0, &[5, b'a']));
     assert!(malformed(&b).contains("Login Start is truncated"));
-    assert!(t.elapsed() < Duration::from_millis(50), "{:?}", t.elapsed());
+    let mut b = handshake(777, b"h", 1, 2);
+    b.extend(frame(0, &[0x80]));
+    assert!(
+        malformed(&b).contains("Login Start is truncated"),
+        "a cut name length"
+    );
+    // At once: well inside the sniff deadline (2 s), never waiting for more.
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
 }
 
 #[test]
@@ -399,6 +443,9 @@ fn transfer_hosts_are_plain_tokens_or_refused() {
     }
     assert_eq!(transfer_host(&"a".repeat(256)), None);
     assert!(transfer_host(&"a".repeat(255)).is_some());
+    // The limit counts characters, as vanilla's does, not bytes.
+    assert!(transfer_host(&"ü".repeat(255)).is_some());
+    assert_eq!(transfer_host(&"ü".repeat(256)), None);
 }
 
 #[test]

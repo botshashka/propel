@@ -11,8 +11,16 @@ pub fn wait_until(mut f: impl FnMut() -> bool) {
     }
 }
 
-/// A stand-in Paper: it reads each client's prefix (sent on `prefixes`), answers `welcome`, and
-/// — as Paper does after a client leaves — keeps its own half open until it is dropped.
+/// What [`FakePaper`] answers every client: `welcome`, padded past [`JOINED_AFTER`] so a login
+/// counts as a joined player once its client has read it all ([`expect_welcome`]).
+pub fn welcome() -> Vec<u8> {
+    let mut w = b"welcome".to_vec();
+    w.resize(JOINED_AFTER + 7, b'.');
+    w
+}
+
+/// A stand-in Paper: it reads each client's prefix (sent on `prefixes`), answers [`welcome`],
+/// and — as Paper does after a client leaves — keeps its own half open until it is dropped.
 pub struct FakePaper {
     pub addr: SocketAddr,
     pub prefixes: std::sync::mpsc::Receiver<Vec<u8>>,
@@ -31,9 +39,11 @@ impl FakePaper {
                 let (tx, kept) = (tx.clone(), kept.clone());
                 std::thread::spawn(move || {
                     let mut c = c;
-                    let Ok(p) = handshake_sniff(&mut c) else { return };
-                    let _ = tx.send(p);
-                    let _ = c.write_all(b"welcome");
+                    let Ok(p) = crate::mc::handshake::sniff(&mut c, Duration::from_secs(5)) else {
+                        return;
+                    };
+                    let _ = tx.send(p.bytes);
+                    let _ = c.write_all(&welcome());
                     let mut buf = [0u8; 256];
                     while matches!(c.read(&mut buf), Ok(n) if n > 0) {}
                     kept.lock().unwrap().push(c);
@@ -52,10 +62,6 @@ impl FakePaper {
             .recv_timeout(Duration::from_secs(5))
             .expect("a prefix")
     }
-}
-
-pub fn handshake_sniff(c: &mut TcpStream) -> Result<Vec<u8>, crate::mc::handshake::SniffError> {
-    crate::mc::handshake::sniff(c, Duration::from_secs(5)).map(|p| p.bytes)
 }
 
 pub fn game(ports: usize) -> Forwarder {
@@ -81,9 +87,14 @@ pub fn join(f: &Forwarder, paper: &FakePaper, protocol: i32, host: &str, name: &
 }
 
 pub fn expect_welcome(c: &mut TcpStream) {
-    let mut buf = [0u8; 7];
+    let want = welcome();
+    let mut buf = vec![0u8; want.len()];
     c.read_exact(&mut buf).unwrap();
-    assert_eq!(&buf, b"welcome");
+    assert!(
+        buf == want,
+        "not welcome: {:?}",
+        String::from_utf8_lossy(&buf[..16])
+    );
 }
 
 pub fn eof(c: &mut TcpStream) -> bool {

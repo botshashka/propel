@@ -618,8 +618,8 @@ pub struct Timings {
     /// Slot, forwarder, hugepage admission and cgroup before the fork.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admit: Option<f64>,
-    /// A zero-kick `reset`'s response: the old instance's slot draining → its players gone
-    /// (`/transfer` sent, their clients disconnected or cut at the drain timeout).
+    /// A zero-kick `reset`'s response: the old instance's slot draining → `/transfer` sent →
+    /// its players gone (their clients disconnected or cut at the drain timeout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drain: Option<f64>,
 }
@@ -674,8 +674,9 @@ pub struct Instance {
     /// Present with the `uffd-4k` backing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uffd: Option<UffdStats>,
-    /// A zero-kick `reset`'s response: the players sent `minecraft:transfer` back to this
-    /// address, held while the old instance was killed and spliced into this one.
+    /// A zero-kick `reset`'s response: the players the old instance's console sent
+    /// `minecraft:transfer` back to this address; their reconnects were held while it was
+    /// killed and spliced into this one (one that didn't follow was cut at the drain timeout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transferred: Option<u32>,
 }
@@ -819,14 +820,15 @@ mod tests {
             "memory_backing": "uffd-4k", "ports": [], "pid": 7, "created_at": "2026-12-09T14:05:44Z",
             "clock": {"offset_ms": 86400000, "target_ns": 1, "guest_wall_delta_ms": 0, "steps": 2,
                       "rng_injected": 0, "first_delta_ms": 412.5, "ur0": "00ff"},
-            "timings_ms": {"load": 3.0, "load_to_slp": 120.5, "admit": 4.25},
-            "log_offset": 51234,
+            "timings_ms": {"load": 3.0, "load_to_slp": 120.5, "admit": 4.25, "drain": 61.4},
+            "log_offset": 51234, "transferred": 2,
             "uffd": {"demand_faults": 9, "bytes_copied": 589824, "zero_blocks": 2, "eexist": 1,
                      "eagain": 0, "removes": 0, "fault_us_p50": 21.0, "fault_us_p99": 80.5}
         }));
         assert_eq!(i.uffd.as_ref().unwrap().demand_faults, 9);
         assert_eq!(i.timings_ms.load_to_slp, Some(120.5));
         assert_eq!(i.clock.unwrap().first_delta_ms, Some(412.5));
+        assert_eq!((i.transferred, i.timings_ms.drain), (Some(2), Some(61.4)));
         // Every new field is optional: an older daemon's instance still parses.
         let _: UffdStats = rt(json!({"demand_faults": 0, "bytes_copied": 0, "zero_blocks": 0,
                                      "eexist": 0, "eagain": 0, "removes": 0}));

@@ -746,18 +746,26 @@ impl Inner {
     }
 }
 
-/// A zero-kick reset's `minecraft:transfer` lines to instance `id`; what fails is logged, never
-/// fatal (that player is cut at the drain timeout, as a plain reset would).
-fn send_transfers(id: &str, uds: &Path, lines: &[String]) {
-    match crate::vsock::console_lines(uds, lines, handoff::DRAIN_TIMEOUT) {
+/// A zero-kick reset's `minecraft:transfer` lines to instance `id`, all within
+/// [`handoff::DRAIN_TIMEOUT`]; how many the console took. What fails is logged, never fatal
+/// (that player is cut at the drain timeout, as a plain reset would).
+fn send_transfers(id: &str, uds: &Path, lines: &[String]) -> usize {
+    let deadline = Instant::now() + handoff::DRAIN_TIMEOUT;
+    match crate::vsock::console_lines(uds, lines, deadline) {
         Ok(results) => {
+            let mut sent = 0;
             for (line, r) in lines.iter().zip(results) {
-                if let Err(e) = r {
-                    crate::logln!("propel serve: reset {id}: `{line}`: {e}");
+                match r {
+                    Ok(()) => sent += 1,
+                    Err(e) => crate::logln!("propel serve: reset {id}: `{line}`: {e}"),
                 }
             }
+            sent
         }
-        Err(e) => crate::logln!("propel serve: reset {id}: no transfer sent: {e}"),
+        Err(e) => {
+            crate::logln!("propel serve: reset {id}: no transfer sent: {e}");
+            0
+        }
     }
 }
 
@@ -1039,21 +1047,21 @@ impl Backend for Supervisor {
         // The old instance's slot goes to its successor alone, admitted ahead of every queued
         // spawn.
         let turn = inner.gate.turn(k.deadline, true)?;
-        let reserved = inner.pool.reserve(slot, &spec.id)?;
-        // Players connected: transfer them, and hold their reconnects for the new instance. No
-        // lock is held meanwhile (vsock round trips, then the drain).
+        // Refused if the old instance no longer holds the slot (it died, and a spawn took it).
+        let reserved = inner.pool.reserve(slot, &spec.id, &l.id)?;
+        // Players connected: transfer them, and hold their reconnects for the new instance until
+        // the reset's deadline. No lock is held meanwhile (vsock round trips, then the drain).
         let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
-        let handoff = inner.pool.gate(slot).and_then(|g| {
-            handoff::drain(
-                &g,
-                |lines| send_transfers(&l.id, &uds, lines),
-                handoff::DRAIN_TIMEOUT,
-                handoff::HOLD,
-            )
-        });
+        let handoff = handoff::drain(
+            &reserved.gate,
+            |lines| send_transfers(&l.id, &uds, lines),
+            handoff::DRAIN_TIMEOUT,
+            k.deadline.unwrap_or_else(Instant::now),
+        );
         inner.kill_id(&l.id);
-        // A failure from here drops `handoff`, which idles the gate if no restore took it over
-        // (one that did closes what it held when it fails): no held client hangs.
+        // A failure from here drops `handoff` (and, in the instance's thread, `reserved`), which
+        // idles the gate if it is still handed off: no held client hangs, and none is spliced
+        // into another instance.
         let (_, rx) = inner.launch(spec, Some(turn), Some(reserved), k.deadline)?;
         let mut i = rx.recv().unwrap_or_else(|_| {
             Err(PropelError::Internal(

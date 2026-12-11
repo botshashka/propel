@@ -220,7 +220,7 @@ fn console_lines_sends_every_line_on_one_connection_and_reports_each() {
         "list".to_owned(),
         "minecraft:transfer localhost 25600 Steve".to_owned(),
     ];
-    let r = console_lines(&vm.uds, &lines, Duration::from_secs(5)).unwrap();
+    let r = console_lines(&vm.uds, &lines, Instant::now() + Duration::from_secs(5)).unwrap();
     assert!(r.iter().all(Result::is_ok), "{r:?}");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -238,19 +238,87 @@ fn console_lines_sends_every_line_on_one_connection_and_reports_each() {
         std::thread::sleep(Duration::from_millis(10));
     }
     // Once the JVM is gone each line fails on its own; no guest at all fails the call.
-    let _ = console_lines(&vm.uds, &["stop".to_owned()], Duration::from_secs(5));
+    let _ = console_lines(
+        &vm.uds,
+        &["stop".to_owned()],
+        Instant::now() + Duration::from_secs(5),
+    );
     while vm.guest.java.running_pid().is_some() {
         assert!(Instant::now() < deadline + Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(10));
     }
-    let r = console_lines(&vm.uds, &lines, Duration::from_secs(5)).unwrap();
+    let r = console_lines(&vm.uds, &lines, Instant::now() + Duration::from_secs(5)).unwrap();
     assert_eq!(r.len(), 2);
     assert!(
         r.iter()
             .all(|r| r.as_ref().unwrap_err().code() == propel_proto::ErrorCode::GuestCrashed)
     );
     let gone = vm.uds.with_extension("gone");
-    assert!(console_lines(&gone, &lines, Duration::from_millis(100)).is_err());
+    assert!(console_lines(&gone, &lines, Instant::now() + Duration::from_millis(100)).is_err());
+}
+
+/// A relay to `real` that passes the vsock handshake and the hello through, then swallows every
+/// request: a guest whose console is wedged.
+fn wedged_after_hello(real: &Path, dir: &Path) -> std::path::PathBuf {
+    let uds = dir.join("wedged.sock");
+    let l = UnixListener::bind(&uds).unwrap();
+    let real = real.to_path_buf();
+    std::thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            let real = real.clone();
+            std::thread::spawn(move || {
+                let mut up = UnixStream::connect(&real).unwrap();
+                let mut to_host = c.try_clone().unwrap();
+                let mut from_up = up.try_clone().unwrap();
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from_up, &mut to_host);
+                });
+                let mut r = BufReader::new(c);
+                for _ in 0..2 {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    up.write_all(line.as_bytes()).unwrap();
+                }
+                let _ = std::io::copy(&mut r, &mut std::io::sink());
+            });
+        }
+    });
+    uds
+}
+
+#[test]
+fn console_lines_share_one_deadline_and_stop_after_a_timeout() {
+    let vm = fake_vm(0, 0, true);
+    let d = tempfile::tempdir().unwrap();
+    let uds = wedged_after_hello(&vm.uds, d.path());
+    let lines = ["a".to_owned(), "b".to_owned(), "c".to_owned()];
+    let t = Instant::now();
+    let r = console_lines(&uds, &lines, t + Duration::from_millis(300)).unwrap();
+    let e = t.elapsed();
+    // One line's wait, not one per line.
+    assert!(
+        e >= Duration::from_millis(250) && e < Duration::from_millis(900),
+        "{e:?}"
+    );
+    assert_eq!(r.len(), 3);
+    assert!(
+        r[0].as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("reply to `console`"),
+        "{r:?}"
+    );
+    for later in &r[1..] {
+        let e = later.as_ref().unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::Timeout);
+        assert!(e.to_string().contains("the console lines"), "{e}");
+    }
+    // A deadline already past sends nothing.
+    if let Ok(r) = console_lines(&vm.uds, &lines, Instant::now()) {
+        assert!(r.iter().all(Result::is_err), "{r:?}");
+    }
 }
 
 #[test]

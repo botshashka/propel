@@ -271,7 +271,7 @@ client_event() {
   die "the protocol client never reported $want"
 }
 
-# Spec §6.4 zero-kick reset (IT-13). A protocol client (mcjoin.py: Paper 26.3, protocol 777,
+# Spec §4.3 zero-kick reset (§7.2 IT-13). A protocol client (mcjoin.py: Paper 26.3, protocol 777,
 # offline mode) joins the instance's host address into Play. `propel reset` must send it
 # `ClientboundTransferPacket` naming that same address, hold its reconnect (intent 3 — the
 # snapshot keeps Paper's `accepts-transfers=false`, so the forwarder's rewrite to 2 is what lets
@@ -279,7 +279,9 @@ client_event() {
 # Play again, listed by the new instance, whose state is the snapshot's (PropelProbe's /bump).
 # Then N resets with nobody connected take the fast path (no drain).
 cmd_it13() {
-  local n=${1:-3} i f r c id nid host pid t0 wall gap drain ms
+  local n=${1:-3} i f r c id nid host pid='' t0 wall gap drain ms
+  # A failure (`die` exits) must not leave a protocol client behind.
+  trap '[[ -n ${pid:-} ]] && kill "$pid" 2> /dev/null; true' EXIT
   daemon_flags
   f=$IT/it13-0.json
   spawn_it "IT-13" "$f"
@@ -307,14 +309,16 @@ cmd_it13() {
     sp exec "$nid" "list" --expect "ZeroKick$i" > /dev/null || die "IT-13 #$i: the new instance doesn't list the player"
     probe "$r" /bump | jq -e '.mem == 1 and .dbBump == 1' > /dev/null || die "IT-13 #$i: the new instance isn't rolled back"
     touch "$c.stop"
-    wait "$pid" || { cat "$c" "$c.err" >&2; die "IT-13 #$i: the protocol client failed"; }
+    wait "$pid" || { pid=; cat "$c" "$c.err" >&2; die "IT-13 #$i: the protocol client failed"; }
+    pid=
     gap=$(jq -s '(map(select(.event == "play" and .n == 2))[0].t - map(select(.event == "transfer"))[0].t) * 1000 | . * 10 | round / 10' "$c")
     # Where the reconnect spent its time: from the transfer to each stage of the second join.
     log "IT-13 #$i: after the transfer: $(jq -r -s '(map(select(.event == "transfer"))[0].t) as $t0
       | map(select(.n == 2 and (.event == "stage" or .event == "play"))) | map("\(.stage // "play") +\((.t - $t0) * 1000 | round) ms") | join(", ")' "$c")"
     sp logs "$nid" --raw 2> /dev/null | strip_ansi | grep -E "ZeroKick$i|UUID of player|logged in|joined" >&2 || true
     drain=$(jq .timings_ms.drain "$r")
-    # The drain ended because the client left, not at the 500 ms timeout.
+    # The drain ended because the client left, not at the drain timeout (daemon::handoff's
+    # DRAIN_TIMEOUT, 500 ms, after the console line went out).
     jq -e '.timings_ms.drain < 450' "$r" > /dev/null || die "IT-13 #$i: the drain ran to its timeout (${drain} ms)"
     record "$r" it13 "{wall_ms: $wall, transfer_to_play_ms: $gap, transferred: .transferred}"
     log "IT-13 #$i: reset ${wall} ms wall (drain ${drain} ms, api→ready $(jq .timings_ms.api_to_ready "$r") ms); transfer → Play on $nid ${gap} ms"
@@ -337,7 +341,9 @@ cmd_it13() {
   pid=$!
   client_event "$c" '.event == "play" and .n == 1' 60
   touch "$c.stop"
-  wait "$pid" || { cat "$c" "$c.err" >&2; die "IT-13: the baseline client failed"; }
+  wait "$pid" || { pid=; cat "$c" "$c.err" >&2; die "IT-13: the baseline client failed"; }
+  pid=
+  trap - EXIT
   log "IT-13: a plain first join after a restore: $(jq -r -s '(map(select(.stage == "connected"))[0].t) as $t0
     | map(select(.event == "stage" or .event == "play")) | map("\(.stage // "play") +\((.t - $t0) * 1000 | round) ms") | join(", ")' "$c")"
   sp logs "$(id_of "$f")" --raw 2> /dev/null | strip_ansi | grep -E "ZeroKickFirst|UUID of player|logged in" >&2 || true

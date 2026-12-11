@@ -146,11 +146,7 @@ fn a_spawned_instance_lists_its_extra_ports_and_a_bad_name_never_reaches_the_dae
     assert!(lines.contains(&"  port 9000 → –".to_owned()), "{lines:?}");
     // A zero-kick reset says how many players it kept, and (verbose) how long the drain took.
     let mut r: propel_proto::api::Instance = serde_json::from_value(instance(2, Some("a"))).unwrap();
-    for (n, want) in [
-        (None, ""),
-        (Some(0), ""),
-        (Some(1), " · 1 player kept (/transfer)"),
-    ] {
+    for (n, want) in [(None, ""), (Some(0), ""), (Some(1), " · 1 player transferred")] {
         r.transferred = n;
         let lines = crate::instances::spawned_lines(&[r.clone()], crate::ui::Style::PLAIN, false, true);
         assert!(lines[0].ends_with(&format!("rolled back{want}")), "{lines:?}");
@@ -159,7 +155,7 @@ fn a_spawned_instance_lists_its_extra_ports_and_a_bad_name_never_reaches_the_dae
     r.timings_ms.drain = Some(61.4);
     let lines = crate::instances::spawned_lines(&[r], crate::ui::Style::PLAIN, true, true);
     assert!(
-        lines[0].ends_with("rolled back · 2 players kept (/transfer)"),
+        lines[0].ends_with("rolled back · 2 players transferred"),
         "{lines:?}"
     );
     assert!(lines[1].ends_with(" · drain 61 ms"), "{lines:?}");

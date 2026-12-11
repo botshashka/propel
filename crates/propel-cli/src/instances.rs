@@ -132,7 +132,7 @@ pub fn spawned_lines(v: &[Instance], s: Style, verbose: bool, reset: bool) -> Ve
             row.push_str(&format!("   {}", s.dim("rolled back")));
             if let Some(n @ 1..) = i.transferred {
                 let players = if n == 1 { "player" } else { "players" };
-                row.push_str(&s.dim(format!(" · {n} {players} kept (/transfer)")));
+                row.push_str(&s.dim(format!(" · {n} {players} transferred")));
             }
         }
         out.push(row.trim_end().to_owned());

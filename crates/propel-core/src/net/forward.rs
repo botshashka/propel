@@ -8,16 +8,21 @@
 //!   proxied connection down, so a reset slot never carries a previous guest's sessions.
 //! - **Draining** (a zero-kick `reset`): the live players' sessions stay up so the old guest can
 //!   send them `ClientboundTransferPacket`, every other session ends, and new connections — the
-//!   transferred players coming back — are held as in `Starting`. A player's client closing ends
-//!   its session at once, whatever the gate (Paper keeps its half open a while), so
-//!   [`GateHandle::wait_drained`] returns as soon as the last one left. [`GateHandle::hand_off`] then holds them across the
-//!   old guest's teardown until the new guest goes live.
+//!   transferred players coming back — are held as in `Starting`. Either side closing ends a
+//!   game-port session at once, whatever the gate (Paper keeps its half open a while after a
+//!   client leaves; a client may never send again after Paper dropped it), so
+//!   [`GateHandle::wait_drained`] returns as soon as the last player left.
+//!   [`GateHandle::hand_off`] then holds them across the old guest's teardown until the new guest
+//!   goes live.
 //!
 //! A forwarder bound with [`Options::GAME`] reads each game-port (listener 0) client's
 //! [`handshake`](crate::mc::handshake) before it admits it: garbage is refused at once and a
-//! silent client at the sniff deadline, logins are tracked as [`ConnectedPlayer`]s, and the
-//! prefix is replayed to the guest verbatim — but for a transfer's intent, rewritten to a login
-//! ([`GateHandle::set_rewrite_transfer`]). Every other port is raw TCP.
+//! silent client at the sniff deadline, and the prefix is replayed to the guest verbatim — but
+//! for a transfer's intent, rewritten to a login ([`Options::rewrite_transfer`]). A login counts
+//! as a [`ConnectedPlayer`] only once the guest has sent it [`JOINED_AFTER`] bytes: `Login Start`'s
+//! name is unauthenticated, and a client that can't finish `online-mode` encryption never gets
+//! that far, so it can't have a real player's name transferred to its own host. Every other port
+//! is raw TCP.
 //!
 //! Threads, not async: one accept thread per forwarder, one per live session direction. A dev
 //! box holds a handful of connections per slot; [`MAX_SESSIONS`] bounds the threads a local
@@ -40,6 +45,10 @@ pub const MAX_SESSIONS: usize = 256;
 /// Back-off after a failed `accept` (e.g. `EMFILE`), which would otherwise spin: the pending
 /// connection keeps the listener readable.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+/// Guest → client bytes after which a login is a player: past the `online-mode` encryption
+/// request (a few hundred bytes) and anything else a server sends before it trusts the name;
+/// a joining player gets the configuration phase's tags and its first chunks, far more.
+pub const JOINED_AFTER: usize = 16 << 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Gate {
@@ -64,18 +73,25 @@ pub struct Options {
     pub game_port: bool,
     /// How long a game-port client has to send its handshake (and `Login Start`).
     pub sniff_timeout: Duration,
+    /// Rewrite a transfer's handshake intent (3) to a login's (2) on the way to the guest, so a
+    /// transferred player needs no `accepts-transfers=true`.
+    pub rewrite_transfer: bool,
+    /// Guest → client bytes before a login counts as a player ([`JOINED_AFTER`]).
+    pub joined_after: usize,
 }
 
 impl Options {
     /// Every port raw TCP.
     pub const RAW: Options = Options {
         game_port: false,
-        sniff_timeout: handshake::SNIFF_TIMEOUT,
+        ..Options::GAME
     };
     /// Listener 0 the game port, the rest raw.
     pub const GAME: Options = Options {
         game_port: true,
         sniff_timeout: handshake::SNIFF_TIMEOUT,
+        rewrite_transfer: true,
+        joined_after: JOINED_AFTER,
     };
 }
 
@@ -86,7 +102,8 @@ pub struct Stats {
     pub refused: u64,
 }
 
-/// A player in a live game-port session, as its handshake and `Login Start` said.
+/// A player in a live game-port session, as its handshake and `Login Start` said (once the
+/// guest has accepted it: [`JOINED_AFTER`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectedPlayer {
     pub name: String,
@@ -112,6 +129,7 @@ impl ConnectedPlayer {
 struct Session {
     client: TcpStream,
     upstream: TcpStream,
+    /// Set once the guest has sent the login [`Options::joined_after`] bytes.
     player: Option<ConnectedPlayer>,
     /// Kept through a `Draining` gate: it ends when its client leaves (or at the drain timeout).
     draining: bool,
@@ -129,7 +147,8 @@ struct State {
     /// Bumped on every gate change; proxies remember theirs.
     generation: u64,
     conns: HashMap<u64, Session>,
-    /// A reset handed the gate over to its next instance: [`GateHandle::release`] leaves it be.
+    /// A reset drains the gate or handed it over to its next instance: [`GateHandle::release`]
+    /// leaves it be.
     handoff: bool,
 }
 
@@ -143,7 +162,6 @@ struct Shared {
     refused: AtomicU64,
     sessions: AtomicUsize,
     opts: Options,
-    rewrite_transfer: AtomicBool,
 }
 
 impl Shared {
@@ -229,7 +247,6 @@ impl Forwarder {
             refused: AtomicU64::new(0),
             sessions: AtomicUsize::new(0),
             opts,
-            rewrite_transfer: AtomicBool::new(true),
         });
         let addrs = listeners
             .iter()
@@ -280,15 +297,16 @@ impl GateHandle {
     /// players who can be transferred.
     /// `handoff` says whether the gate is handed off from now on.
     fn set(&self, gate: Gate, handoff: bool) {
-        self.set_if(|_| true, gate, handoff);
+        self.set_with(|_| Some((gate, handoff)));
     }
 
-    /// [`GateHandle::set`] if `cond` holds, checked under the same lock.
-    fn set_if(&self, cond: impl Fn(&State) -> bool, gate: Gate, handoff: bool) -> bool {
+    /// [`GateHandle::set`] to what `next` decides from the current state, under the same lock;
+    /// `None` leaves the gate be. Whether it changed.
+    fn set_with(&self, next: impl FnOnce(&State) -> Option<(Gate, bool)>) -> bool {
         let mut st = self.shared.lock();
-        if !cond(&st) {
+        let Some((gate, handoff)) = next(&st) else {
             return false;
-        }
+        };
         let drain = matches!(gate, Gate::Draining { .. });
         st.gate = gate;
         st.generation += 1;
@@ -307,10 +325,11 @@ impl GateHandle {
         true
     }
 
-    /// Holds new connections until [`GateHandle::live`] or `until`, whichever is first. The
-    /// caller owns the gate now: a hand-off ends (connections held for it stay held).
+    /// Holds new connections until [`GateHandle::live`] or `until`, whichever is first.
+    /// Connections held for a hand-off stay held, and the hand-off stays (a restore that fails
+    /// and retries keeps them; the reset's `Handoff` idles them if it fails for good).
     pub fn starting(&self, until: Instant) {
-        self.set(Gate::Starting { until }, false);
+        self.set_with(|st| Some((Gate::Starting { until }, st.handoff)));
     }
 
     /// `targets[i]` serves listener `i`; missing entries close their connections.
@@ -325,9 +344,10 @@ impl GateHandle {
     }
 
     /// Keeps the transferable players' sessions (see the module docs) and holds new
-    /// connections until [`GateHandle::live`] or `until`.
+    /// connections until [`GateHandle::live`] or `until`. The reset owns the gate from here: the
+    /// old instance dying meanwhile ([`GateHandle::release`]) leaves it be.
     pub fn draining(&self, until: Instant) {
-        self.set(Gate::Draining { until }, false);
+        self.set(Gate::Draining { until }, true);
     }
 
     /// Waits until every session kept by [`GateHandle::draining`] has ended or `timeout` has
@@ -360,9 +380,9 @@ impl GateHandle {
     }
 
     /// `Starting` until `until`, owned by the next instance: the old instance's teardown
-    /// ([`GateHandle::release`]) keeps every held connection for it. The next instance taking
-    /// the gate ([`GateHandle::starting`]), [`GateHandle::live`] or [`GateHandle::idle`] ends
-    /// the hand-off.
+    /// ([`GateHandle::release`]) keeps every held connection for it, and so does the next
+    /// instance's restore ([`GateHandle::starting`]) until [`GateHandle::live`] or
+    /// [`GateHandle::idle`] ends the hand-off.
     pub fn hand_off(&self, until: Instant) {
         self.set(Gate::Starting { until }, true);
     }
@@ -370,14 +390,13 @@ impl GateHandle {
     /// Idles the gate if it is still handed off (nobody took it); whether it did. A gate some
     /// instance owns again is left to it.
     pub fn cancel_hand_off(&self) -> bool {
-        self.set_if(|st| st.handoff, Gate::Idle, false)
+        self.set_with(|st| st.handoff.then_some((Gate::Idle, false)))
     }
 
-    /// An instance let go of its slot: idle, unless the gate was handed off to its successor.
+    /// An instance let go of its slot: idle, unless a reset drains it or handed it off to its
+    /// successor (checked under the same lock as the change).
     pub fn release(&self) {
-        if !self.shared.lock().handoff {
-            self.idle();
-        }
+        self.set_with(|st| (!st.handoff).then_some((Gate::Idle, false)));
     }
 
     /// Whether the gate was handed off and not yet taken live or idled.
@@ -385,7 +404,7 @@ impl GateHandle {
         self.shared.lock().handoff
     }
 
-    /// The players in live game-port sessions right now.
+    /// The players in live game-port sessions right now (each joined: [`JOINED_AFTER`]).
     pub fn players(&self) -> Vec<ConnectedPlayer> {
         let st = self.shared.lock();
         let mut v: Vec<(u64, ConnectedPlayer)> = st
@@ -395,12 +414,6 @@ impl GateHandle {
             .collect();
         v.sort_by_key(|(id, _)| *id);
         v.into_iter().map(|(_, p)| p).collect()
-    }
-
-    /// Rewrite a transfer's handshake intent (3) to a login's (2) on the way to the guest, so a
-    /// transferred player needs no `accepts-transfers=true` (on by default).
-    pub fn set_rewrite_transfer(&self, enabled: bool) {
-        self.shared.rewrite_transfer.store(enabled, Ordering::SeqCst);
     }
 
     /// Connections being proxied right now.
@@ -544,16 +557,24 @@ fn sniff(sh: &Shared, client: &TcpStream) -> Option<Prefix> {
     handshake::sniff(&mut c, sh.opts.sniff_timeout).ok()
 }
 
-fn player_of(prefix: &Prefix) -> Option<ConnectedPlayer> {
-    match &prefix.sniffed {
+fn player_of(sniffed: Sniffed) -> Option<ConnectedPlayer> {
+    match sniffed {
         Sniffed::Login { handshake, name } => Some(ConnectedPlayer {
-            name: name.clone(),
-            host: handshake.address.clone(),
+            name,
+            host: handshake.address,
             port: handshake.port,
             protocol: handshake.protocol,
         }),
         Sniffed::Legacy | Sniffed::Status(_) => None,
     }
+}
+
+/// Ends session `id` and drops its entry (a drain waiting on it wakes).
+fn end_session(sh: &Shared, id: u64) {
+    if let Some(s) = sh.lock().conns.remove(&id) {
+        s.end();
+    }
+    sh.changed.notify_all();
 }
 
 fn serve(sh: &Arc<Shared>, i: usize, client: TcpStream) {
@@ -594,7 +615,7 @@ fn serve(sh: &Arc<Shared>, i: usize, client: TcpStream) {
             Session {
                 client: c_session,
                 upstream: u_session,
-                player: prefix.as_ref().and_then(player_of),
+                player: None,
                 draining: false,
             },
         );
@@ -603,41 +624,58 @@ fn serve(sh: &Arc<Shared>, i: usize, client: TcpStream) {
     sh.proxied.fetch_add(1, Ordering::SeqCst);
     let _ = client.set_nodelay(true);
     let _ = upstream.set_nodelay(true);
-    if let Some(p) = &prefix {
-        let bytes = if sh.rewrite_transfer.load(Ordering::SeqCst) {
+    let game = prefix.is_some();
+    let mut pending = None;
+    if let Some(p) = prefix {
+        let bytes = if sh.opts.rewrite_transfer {
             p.login_intent()
         } else {
-            p.bytes.clone()
+            p.bytes
         };
         if upstream.write_all(&bytes).is_err() {
             return;
         }
+        pending = player_of(p.sniffed);
     }
     let up_sh = sh.clone();
     if let Ok(up) = std::thread::Builder::new().name("fwd-up".into()).spawn(move || {
-        pipe(c2, u2);
-        // A player's client left: the session is over, whatever the guest's half does (Paper
-        // keeps it open a while) — its record goes now, and a drain needn't wait.
-        if let Some(s) = up_sh.lock().conns.get(&id)
-            && (s.draining || s.player.is_some())
-        {
-            s.end();
+        pipe(c2, u2, |_| {});
+        // A game client left: the session is over, whatever the guest's half does (Paper keeps
+        // it open a while) — its record goes now, and a drain needn't wait.
+        if game {
+            end_session(&up_sh, id);
         }
     }) {
-        pipe(upstream, client);
+        let mut seen = 0;
+        pipe(upstream, client, |n| {
+            seen += n;
+            if seen >= sh.opts.joined_after
+                && let Some(player) = pending.take()
+                && let Some(s) = sh.lock().conns.get_mut(&id)
+            {
+                s.player = Some(player);
+            }
+        });
+        // The guest dropped a game client (a kick, a failed login): nothing more to say to it,
+        // and a client that never sends again must not keep its session (or record) alive.
+        if game {
+            end_session(sh, id);
+        }
         let _ = up.join();
     }
     drop(registered);
 }
 
 /// Copies until EOF or error, then half-closes the writer (the peer sees EOF). A failed write
-/// also shuts the reader down, so its peer stops sending into a dead session.
-fn pipe(mut from: TcpStream, mut to: TcpStream) {
+/// also shuts the reader down, so its peer stops sending into a dead session. `seen` hears of
+/// every chunk before it is written on.
+fn pipe(mut from: TcpStream, mut to: TcpStream, mut seen: impl FnMut(usize)) {
     let mut buf = [0u8; 16 << 10];
     loop {
         match from.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                seen(n);
                 if to.write_all(&buf[..n]).is_err() {
                     let _ = from.shutdown(Shutdown::Both);
                     break;

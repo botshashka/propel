@@ -8,10 +8,10 @@
 //! lines go out (a fast reconnect never races back into the old VM), sends them, waits up to
 //! [`DRAIN_TIMEOUT`] for those players' clients to leave, and hands the gate off: `Starting`,
 //! never `Idle`, so the old instance's teardown keeps the held reconnects for the new one, whose
-//! restore takes the gate over. The returned [`Handoff`] idles a gate still handed off when
-//! dropped before [`Handoff::done`] — a failed admission, a cancellation or a panic closes the
-//! held clients instead of leaving them hanging until [`HOLD`] runs out (a restore that took the
-//! gate and failed closes them itself).
+//! restore takes the gate over (and keeps the hand-off across a retry). The returned [`Handoff`]
+//! idles a gate still handed off when dropped before [`Handoff::done`] — a failed admission or
+//! restore, a cancellation or a panic closes the held clients instead of leaving them hanging
+//! until the reset's deadline. A drain whose lines all failed is a plain reset: the gate idles.
 //!
 //! No supervisor, pool or instance lock is held across [`drain`]: it sends over vsock and waits.
 
@@ -19,19 +19,17 @@ use crate::net::forward::GateHandle;
 use std::time::{Duration, Instant};
 
 /// How long the old instance's players get to follow their `/transfer` before their sessions
-/// are cut.
+/// are cut — and, separately, the budget for sending the console lines.
 pub const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
-/// How long the reconnects are held for the new instance (its restore extends it).
-pub const HOLD: Duration = Duration::from_secs(10);
 
 /// What a drain did.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Drained {
-    /// Players sent `minecraft:transfer`.
+    /// Players sent `minecraft:transfer` (lines the console took).
     pub transferred: u32,
     /// Sessions still open at the drain timeout, cut.
     pub cut: u32,
-    /// Draining → every player gone (ms).
+    /// Draining → lines sent → every player gone (ms).
     pub drain_ms: f64,
 }
 
@@ -60,21 +58,23 @@ impl Drop for Handoff {
     }
 }
 
-/// Drains `gate` for a reset: `None` when no connected player can be transferred. `send` gets
-/// every player's console line at once (one control connection) and logs what fails: a failed
-/// transfer only means that player is cut at the drain timeout, never a failed reset.
+/// Drains `gate` for a reset: `None` when no connected player can be transferred, or no line
+/// went through. `send` gets every player's console line at once (one control connection),
+/// logs what fails and returns how many the console took: a failed transfer only means that
+/// player is cut at the drain timeout, never a failed reset. Reconnects are held until `until`
+/// (the reset's deadline; the new instance's restore re-arms it).
 pub fn drain(
     gate: &GateHandle,
-    send: impl FnOnce(&[String]),
+    send: impl FnOnce(&[String]) -> usize,
     drain_timeout: Duration,
-    hold: Duration,
+    until: Instant,
 ) -> Option<Handoff> {
     if !gate.players().iter().any(|p| p.transferable()) {
         return None;
     }
     let t0 = Instant::now();
-    let until = t0 + drain_timeout + hold;
     gate.draining(until);
+    // From here on a panic or an early return idles the gate (the guard), never strands it.
     let mut handoff = Handoff {
         gate: Some(gate.clone()),
         drained: Drained {
@@ -83,16 +83,21 @@ pub fn drain(
             drain_ms: 0.0,
         },
     };
-    // Draining kept exactly the transferable players' sessions.
-    let lines: Vec<String> = gate
-        .players()
+    // Draining kept exactly the transferable players' sessions. A name two sessions claim is
+    // nobody's to send: `/transfer` picks the player by name alone.
+    let players = gate.players();
+    let lines: Vec<String> = players
         .iter()
+        .filter(|p| players.iter().filter(|q| q.name == p.name).count() == 1)
         .filter_map(|p| p.transfer_command())
         .collect();
-    handoff.drained.transferred = u32::try_from(lines.len()).unwrap_or(u32::MAX);
-    if !lines.is_empty() {
-        send(&lines);
+    let sent = if lines.is_empty() { 0 } else { send(&lines) };
+    if sent == 0 {
+        // Nobody will follow a transfer: a plain reset, nothing to hold.
+        gate.idle();
+        return None;
     }
+    handoff.drained.transferred = u32::try_from(sent).unwrap_or(u32::MAX);
     let cut = gate.wait_drained(drain_timeout);
     handoff.drained.cut = u32::try_from(cut).unwrap_or(u32::MAX);
     handoff.drained.drain_ms = crate::boot::ms(t0.elapsed());
