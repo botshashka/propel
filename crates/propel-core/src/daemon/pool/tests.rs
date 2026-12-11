@@ -279,11 +279,14 @@ fn a_reset_keeps_its_slot_against_everyone_else() {
     let pool = fx.open(2);
     pool.warm();
     let old = pool.lease(&req("ins_old")).unwrap();
-    let r = pool.reserve(0, "ins_new").unwrap();
+    let r = pool.reserve(0, "ins_new", "ins_old").unwrap();
     assert_eq!(r.slot, 0);
-    assert!(matches!(pool.reserve(0, "ins_x"), Err(PropelError::InUse { .. })));
     assert!(matches!(
-        pool.reserve(9, "ins_x"),
+        pool.reserve(0, "ins_x", "ins_old"),
+        Err(PropelError::InUse { .. })
+    ));
+    assert!(matches!(
+        pool.reserve(9, "ins_x", "ins_old"),
         Err(PropelError::InvalidArgument(_))
     ));
     drop(old);
@@ -323,7 +326,7 @@ fn a_reset_keeps_its_slot_against_everyone_else() {
 fn a_lapsed_reservation_frees_the_slot() {
     let fx = Fx::new();
     let pool = fx.open(1);
-    let r = pool.reserve(0, "ins_new").unwrap();
+    let r = pool.reserve(0, "ins_new", "ins_a").unwrap();
     assert_eq!(pool.free(), 0);
     let before = fx.released.load(Ordering::SeqCst);
     drop(r);
@@ -346,7 +349,7 @@ fn a_lease_waits_for_a_slot_being_built_and_for_its_reserved_slot() {
     let a = pool.lease(&req("ins_a")).unwrap();
     t.join().unwrap();
     // A reset's lease of its own reserved slot waits for the old instance to let go.
-    let r = pool.reserve(0, "ins_new").unwrap();
+    let r = pool.reserve(0, "ins_new", "ins_a").unwrap();
     let t = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(50));
         drop(a);
@@ -380,8 +383,12 @@ fn closing_fails_waiters_and_teardown_removes_free_slots() {
     pool.teardown();
     assert!(!fx.netns(0) && !fx.netns(1));
     assert_eq!(pool.free(), 0, "nothing to lease after teardown");
-    // The ports are unbound.
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, fx.net.slot(0).unwrap().host_port(0))).unwrap();
+    // The ports are unbound (once a child another test forks meanwhile has exec'd, closing its
+    // inherited copy of the listener).
+    let port = fx.net.slot(0).unwrap().host_port(0);
+    crate::net::forward::testutil::wait_until(|| {
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+    });
 }
 
 #[test]
@@ -424,7 +431,7 @@ fn a_stopped_lease_stops_waiting() {
 fn a_reservation_survives_its_instances_retry() {
     let fx = Fx::new();
     let pool = fx.open(2);
-    let r = pool.reserve(1, "ins_new").unwrap();
+    let r = pool.reserve(1, "ins_new", "ins_old").unwrap();
     let want1 = LeaseRequest {
         want: Some(1),
         ..req("ins_new")
@@ -436,4 +443,146 @@ fn a_reservation_survives_its_instances_retry() {
     assert_eq!(again.slot.n, 1);
     drop((again, r));
     assert_eq!(pool.free(), 2);
+}
+
+/// What `Held::drop` does with a pooled slot: release the gate, then hand the slot back.
+fn tear_down(lease: Lease) {
+    let (_, f, release) = lease.into_parts();
+    f.release();
+    release(Some(f));
+}
+
+#[test]
+fn a_zero_kick_reset_keeps_the_slots_gate_for_the_next_instance_and_a_kill_idles_it() {
+    use crate::daemon::handoff;
+    use crate::mc::handshake::wire::login;
+    use crate::net::forward::Gate;
+    use crate::net::forward::testutil::{FakePaper, connect_with, eof, expect_welcome, join, wait_until};
+    use std::time::Instant;
+
+    let fx = Fx::new();
+    let pool = fx.open(1);
+    pool.warm();
+    let want0 = |id| LeaseRequest {
+        want: Some(0),
+        ..req(id)
+    };
+    let hold = || Instant::now() + Duration::from_secs(10);
+    let port = fx.net.slot(0).unwrap().host_port(0);
+    let addr = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+
+    // A normal kill: the old instance's teardown idles the gate.
+    let a = pool.lease(&want0("ins_a")).unwrap();
+    let gate = pool.reserve(0, "ins_probe", "ins_a").unwrap().gate.clone();
+    gate.starting(Instant::now() + Duration::from_secs(30));
+    tear_down(a);
+    assert_eq!(gate.gate(), Gate::Idle);
+
+    // Reset with a player connected (happy path).
+    let paper_a = FakePaper::start();
+    let a = pool.lease(&want0("ins_a")).unwrap();
+    let (_, f, release) = a.into_parts();
+    f.live(vec![Some(paper_a.addr)]);
+    let mut steve = Some(join(&f, &paper_a, 777, "localhost", "Steve"));
+    let reserved = pool.reserve(0, "ins_b", "ins_a").unwrap();
+    let mut back = None;
+    let h = handoff::drain(
+        &reserved.gate,
+        |lines| {
+            assert_eq!(lines, [format!("minecraft:transfer localhost {port} Steve")]);
+            back = Some(connect_with(addr, &login(777, "localhost", port, 3, "Steve")));
+            steve = None;
+            lines.len()
+        },
+        Duration::from_secs(5),
+        hold(),
+    )
+    .unwrap();
+    // Kill A: its teardown keeps the reconnect held, and the slot goes to B alone.
+    f.release();
+    release(Some(f));
+    assert!(matches!(gate.gate(), Gate::Starting { .. }) && gate.handed_off());
+    wait_until(|| gate.sessions() == 1);
+    assert!(pool.lease(&want0("ins_x")).is_err());
+    let b = pool.lease(&want0("ins_b")).unwrap();
+    let (_, fb, release_b) = b.into_parts();
+    fb.starting(Instant::now() + Duration::from_secs(30));
+    let paper_b = FakePaper::start();
+    fb.live(vec![Some(paper_b.addr)]);
+    // B is live: its reservation has done its job and lapses without touching the gate.
+    drop(reserved);
+    assert!(matches!(gate.gate(), Gate::Live { .. }));
+    assert_eq!(paper_b.prefix(), login(777, "localhost", port, 2, "Steve"));
+    let mut back = back.unwrap();
+    expect_welcome(&mut back);
+    assert_eq!(h.done().transferred, 1);
+    assert_eq!(gate.players().len(), 1);
+
+    // A stale reset of A (B holds the slot now) is refused before it touches B's gate.
+    let e = pool.reserve(0, "ins_stale", "ins_a").unwrap_err();
+    assert!(
+        matches!(e, PropelError::InUse { ref dependents, .. } if dependents == &["ins_b"]),
+        "{e:?}"
+    );
+    assert!(matches!(gate.gate(), Gate::Live { .. }));
+
+    // Reset again, and the new instance's restore fails: everything held is closed.
+    let _steve2 = back;
+    let reserved = pool.reserve(0, "ins_c", "ins_b").unwrap();
+    let mut held = None;
+    let h = handoff::drain(
+        &reserved.gate,
+        |lines| {
+            held = Some(connect_with(addr, &login(777, "localhost", port, 3, "Steve")));
+            lines.len()
+        },
+        Duration::from_millis(100),
+        hold(),
+    )
+    .unwrap();
+    fb.release();
+    release_b(Some(fb));
+    let c = pool.lease(&want0("ins_c")).unwrap();
+    drop(c); // the failed admission/restore hands the slot back, still handed off
+    assert!(gate.handed_off());
+    let mut held = held.unwrap();
+    wait_until(|| gate.sessions() == 1);
+    drop(h);
+    drop(reserved);
+    assert!(eof(&mut held));
+    assert_eq!(gate.gate(), Gate::Idle);
+    wait_until(|| gate.sessions() == 0);
+}
+
+/// The reset's thread may not have dropped its `Handoff` yet when the new instance's thread
+/// lets the reservation lapse: the lapse itself idles the hand-off, before any other spawn can
+/// lease the slot and be handed the held clients.
+#[test]
+fn a_lapsed_reservation_idles_a_hand_off_nobody_took() {
+    use crate::mc::handshake::wire::login;
+    use crate::net::forward::Gate;
+    use crate::net::forward::testutil::{connect_with, eof, wait_until};
+    use std::time::Instant;
+
+    let fx = Fx::new();
+    let pool = fx.open(1);
+    pool.warm();
+    let port = fx.net.slot(0).unwrap().host_port(0);
+    let a = pool.lease(&req("ins_a")).unwrap();
+    let reserved = pool.reserve(0, "ins_b", "ins_a").unwrap();
+    let gate = reserved.gate.clone();
+    gate.hand_off(Instant::now() + Duration::from_secs(30));
+    let mut held = connect_with(
+        std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        &login(777, "localhost", port, 3, "Steve"),
+    );
+    wait_until(|| gate.sessions() == 1);
+    tear_down(a);
+    assert!(gate.handed_off());
+    drop(reserved);
+    assert!(!gate.handed_off() && gate.gate() == Gate::Idle);
+    assert!(eof(&mut held));
+    let x = pool.lease(&req("ins_x")).unwrap();
+    assert!(!gate.handed_off(), "nothing handed to an unrelated spawn");
+    drop(x);
 }

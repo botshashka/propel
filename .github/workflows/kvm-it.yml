@@ -21,7 +21,8 @@
 # the snapshot critical path on a cached bake ≤ 45 s; the disk tier rehydrates an evicted hot
 # tier byte for byte and a corrupted chunk is `restore_failed` naming it; prune GCs the store.
 #
-# The `restore` job (two runners) is spec §7.2 IT-2/3/4/7/8/9/10/11/12, driven by
+# The `restore` job (two runners) is spec §7.2 IT-2/3/4/7/8/9/10/11/12 and IT-13 (zero-kick
+# `reset`: a protocol client is transferred, held and spliced into the new instance), driven by
 # tests/it/run.sh against one snapshot of Paper + LuckPerms + PropelProbe built with `egress =
 # "nat"` through a mock network on the host (DNS + TLS, tests/it/mocknet.py). A push runs the
 # smoke counts; a dispatch with `full` runs IT-2 50× and IT-4 10× + 10× with 60 s watches.
@@ -89,7 +90,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
-          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 "
+          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 "
           if [[ ! $ONLY =~ ^[a-z0-9\ ]*$ ]]; then
             echo "::error::only: \"$ONLY\" must be IT names separated by spaces (e.g. \"it2 it8\")"
             exit 1
@@ -748,6 +749,10 @@ jobs:
       - name: IT-3 rollback
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it3 ') }}
         run: tests/it/run.sh it3 10
+
+      - name: IT-13 zero-kick reset (transfer, hold, splice; 0-player fast path)
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it13 ') }}
+        run: tests/it/run.sh it13 "$([ -n "$FULL" ] && echo 10 || echo 3)"
 
       - name: IT-9 clone entropy
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it9 ') }}

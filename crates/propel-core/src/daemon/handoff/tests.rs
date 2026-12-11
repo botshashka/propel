@@ -1,0 +1,167 @@
+use super::*;
+use crate::mc::handshake::wire::login;
+use crate::net::forward::testutil::*;
+use crate::net::forward::{Forwarder, Gate};
+use std::io::Write;
+use std::net::TcpStream;
+use std::sync::Mutex;
+
+const T: Duration = Duration::from_millis(150);
+
+fn live_game() -> (Forwarder, FakePaper) {
+    let paper = FakePaper::start();
+    let f = game(2);
+    f.live(vec![Some(paper.addr)]);
+    (f, paper)
+}
+
+fn hold() -> Instant {
+    Instant::now() + Duration::from_secs(10)
+}
+
+#[test]
+fn no_transferable_player_takes_the_fast_path() {
+    let (f, paper) = live_game();
+    let mut sent = false;
+    let mut send = |_: &[String]| {
+        sent = true;
+        1
+    };
+    // Nothing waits for the drain timeout (T); the gate is untouched.
+    let t = Instant::now();
+    assert!(drain(&f.handle(), &mut send, T, hold()).is_none());
+    assert!(t.elapsed() < T, "{:?}", t.elapsed());
+    // A pre-1.20.5 client is no reason to drain either.
+    let _old = join(&f, &paper, 765, "localhost", "Oldie");
+    assert!(drain(&f.handle(), &mut send, T, hold()).is_none());
+    assert!(!sent);
+    assert!(matches!(f.gate(), Gate::Live { .. }), "untouched");
+}
+
+#[test]
+fn players_are_transferred_held_and_released_to_the_next_instance() {
+    let (f, paper) = live_game();
+    let port = f.addrs()[0].port();
+    let steve = join(&f, &paper, 777, "localhost", "Steve");
+    let alex = join(&f, &paper, 777, "mc.example.com.", "Alex");
+    let clients = Mutex::new(vec![steve, alex]);
+    let mut lines = Vec::new();
+    let h = drain(
+        &f.handle(),
+        |l| {
+            // The gate drains before any line goes out.
+            assert!(matches!(f.gate(), Gate::Draining { .. }));
+            lines = l.to_vec();
+            // The clients follow their transfer: reconnect, then close the old session.
+            for (name, host) in [("Steve", "localhost"), ("Alex", "mc.example.com.")] {
+                let mut c = TcpStream::connect(f.addrs()[0]).unwrap();
+                c.write_all(&login(777, host, port, 3, name)).unwrap();
+                std::mem::forget(c);
+            }
+            clients.lock().unwrap().clear();
+            l.len()
+        },
+        Duration::from_secs(5),
+        hold(),
+    )
+    .expect("players to transfer");
+    assert_eq!(
+        lines,
+        [
+            format!("minecraft:transfer localhost {port} Steve"),
+            format!("minecraft:transfer mc.example.com {port} Alex"),
+        ]
+    );
+    assert_eq!(h.drained.transferred, 2);
+    assert_eq!(h.drained.cut, 0);
+    assert!(h.drained.drain_ms < 1000.0, "{}", h.drained.drain_ms);
+    assert!(f.handed_off() && matches!(f.gate(), Gate::Starting { .. }));
+    // The old instance's teardown leaves them held.
+    f.release();
+    wait_until(|| f.sessions() == 2);
+    // The new instance goes live; the reset is done.
+    let next = FakePaper::start();
+    f.live(vec![Some(next.addr)]);
+    let mut got = vec![next.prefix(), next.prefix()];
+    got.sort();
+    let mut want = vec![
+        login(777, "localhost", port, 2, "Steve"),
+        login(777, "mc.example.com.", port, 2, "Alex"),
+    ];
+    want.sort();
+    assert_eq!(got, want, "spliced in as plain logins");
+    let d = h.done();
+    assert_eq!(d.transferred, 2);
+    assert!(matches!(f.gate(), Gate::Live { .. }), "done never idles");
+    // Players again once the new guest has let them in.
+    wait_until(|| f.players().len() == 2);
+}
+
+#[test]
+fn a_failed_reset_idles_the_gate_and_an_ignored_transfer_is_cut() {
+    let (f, paper) = live_game();
+    let port = f.addrs()[0].port();
+    let mut stuck = join(&f, &paper, 777, "localhost", "Stuck");
+    let t = Instant::now();
+    let h = drain(&f.handle(), |l| l.len(), T, hold()).unwrap();
+    assert!(t.elapsed() >= T);
+    assert_eq!(h.drained.cut, 1);
+    assert_eq!(h.drained.transferred, 1);
+    assert!(h.drained.drain_ms >= 140.0);
+    assert!(eof(&mut stuck));
+    let mut held = connect_with(f.addrs()[0], &login(777, "localhost", port, 3, "Stuck"));
+    wait_until(|| f.sessions() == 1);
+    // The restore failed: dropping the hand-off closes the held client at once.
+    let t = Instant::now();
+    drop(h);
+    assert!(eof(&mut held));
+    assert!(t.elapsed() < Duration::from_millis(500));
+    assert_eq!(f.gate(), Gate::Idle);
+    assert!(!f.handed_off());
+}
+
+#[test]
+fn a_drain_whose_lines_all_failed_is_a_plain_reset() {
+    let (f, paper) = live_game();
+    let mut steve = join(&f, &paper, 777, "localhost", "Steve");
+    let t = Instant::now();
+    assert!(drain(&f.handle(), |_| 0, T, hold()).is_none());
+    assert!(t.elapsed() < T, "nobody to wait for: {:?}", t.elapsed());
+    assert!(eof(&mut steve));
+    assert_eq!(f.gate(), Gate::Idle);
+    assert!(!f.handed_off());
+}
+
+#[test]
+fn a_name_two_sessions_claim_is_never_sent() {
+    let (f, paper) = live_game();
+    let port = f.addrs()[0].port();
+    let _a = join(&f, &paper, 777, "localhost", "Steve");
+    let _b = join(&f, &paper, 777, "evil.example", "Steve");
+    let _alex = join(&f, &paper, 777, "localhost", "Alex");
+    let mut lines = Vec::new();
+    let h = drain(
+        &f.handle(),
+        |l| {
+            lines = l.to_vec();
+            l.len()
+        },
+        T,
+        hold(),
+    )
+    .unwrap();
+    assert_eq!(lines, [format!("minecraft:transfer localhost {port} Alex")]);
+    assert_eq!((h.drained.transferred, h.drained.cut), (1, 3));
+    // Nothing but duplicates: nothing sent, a plain reset.
+    let (f, paper) = live_game();
+    let _a = join(&f, &paper, 777, "localhost", "Steve");
+    let _b = join(&f, &paper, 777, "evil.example", "Steve");
+    let mut called = false;
+    let send = |_: &[String]| {
+        called = true;
+        1
+    };
+    assert!(drain(&f.handle(), send, T, hold()).is_none());
+    assert!(!called);
+    assert_eq!(f.gate(), Gate::Idle);
+}

@@ -126,6 +126,7 @@ pub fn instance(n: u32, name: Option<String>, snapshot: &str) -> Instance {
         error: None,
         log_offset: Some(0),
         uffd: None,
+        transferred: None,
     }
 }
 

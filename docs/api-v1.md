@@ -680,6 +680,23 @@ frees.
 `ports`, and `state: "ready"`. The old id is gone. Resetting an instance that isn't live is
 `404 not_found` (`running instance "<id> (<state>)" not found`).
 
+**Zero-kick.** Players connected through the `host` game port on Minecraft 1.20.5+ (protocol ≥ 766)
+are not kicked. Before the kill, the daemon holds every new connection on the slot's ports, sends
+the old instance's console `minecraft:transfer <host> <port> <player>` for each player (the host
+and port their client used; only valid player names and plain or quoted hosts are sent, within
+500 ms in all), and waits up to 500 ms more for them to disconnect. A login counts as a player
+only once its server has let it in (16 KiB sent back), and a name two connections claim is sent
+for neither, so an unauthenticated `Login Start` can't redirect a real player. Their reconnects are then held across the kill and spliced into the
+new instance once it answers SLP. The reconnect's handshake intent (transfer, `3`) is rewritten to
+a login (`2`), so Paper's default `accepts-transfers=false` admits it: no `server.properties`
+change, plugin or re-bake. Everything else is replayed byte for byte, so `online-mode=true`
+encryption stays end-to-end. Older clients are disconnected as before. A transfer that fails only
+means that player is cut at the 500 ms drain timeout; it never fails the reset, and a failed restore
+closes the held reconnects at once. The reconnects are held until the reset's `--timeout`. With
+nobody to transfer, or no transfer the console took, the reset takes the plain path at no extra
+cost. Otherwise the response also carries `transferred` (the players the console sent
+`/transfer`) and `timings_ms.drain`; the request and every other field are unchanged.
+
 #### `POST /v1/instances/{id}/exec`
 
 Runs a Paper console line, or a debug command in the guest. The instance must be live.
@@ -809,6 +826,7 @@ These routes are fixed now and answer every method with `501 not_implemented` (C
 | `error` | error object, optional | present on `failed` and `crashed` |
 | `log_offset` | integer, optional | the Paper log offset at the snapshot point. Every line from here was logged after the restore |
 | `uffd` | object, optional | present with the `uffd-4k` backing |
+| `transferred` | integer, optional | a zero-kick `reset`'s response only: the players the old instance's console sent `minecraft:transfer` (a player who didn't follow it was cut at the drain timeout) |
 
 **Port:**
 
@@ -886,7 +904,8 @@ All values are milliseconds (floats). A field is absent when its step didn't run
 | `step` | the clock step over vsock (one or two STEP rounds, including entropy injection) |
 | `slp` | from the end of the clock step to the first SLP answer on the `direct` address |
 | `load_to_slp` | from sending `PUT /snapshot/load` to the first SLP answer. This is the warm-restore acceptance metric |
-| `api_to_ready` | from the daemon receiving the spawn (or reset) request to ready, measured on `CLOCK_MONOTONIC`. It covers planning, queueing, `admit`, the restore and `slp` |
+| `api_to_ready` | from the daemon receiving the spawn (or reset) request to ready, measured on `CLOCK_MONOTONIC`. It covers planning, queueing, `admit`, the restore and `slp` (and a zero-kick reset's `drain`) |
+| `drain` | a zero-kick reset's response only: from holding the slot's new connections, through sending the console lines (≤ 500 ms), to the last transferred player gone (≤ 500 ms more; their disconnects end it early) |
 
 #### `clock`
 

@@ -42,14 +42,6 @@ fn closed(addr: SocketAddr) -> bool {
     roundtrip(addr, "x").is_err()
 }
 
-fn wait_until(mut f: impl FnMut() -> bool) {
-    let t = Instant::now();
-    while !f() {
-        assert!(t.elapsed() < Duration::from_secs(5), "condition never held");
-        std::thread::sleep(Duration::from_millis(2));
-    }
-}
-
 #[test]
 fn idle_closes_live_proxies_and_unused_ports_close() {
     let f = Forwarder::bind(Ipv4Addr::LOCALHOST, &[0, 0]).unwrap();
@@ -141,7 +133,11 @@ fn an_unreachable_target_is_refused_and_eof_propagates() {
 
 #[test]
 fn binding_a_taken_port_names_it_and_drop_stops_listening() {
-    let f = Forwarder::bind(Ipv4Addr::LOCALHOST, &[0]).unwrap();
+    // A fixed port below the ephemeral range (32768+): once dropped, no other test's `bind(0)`
+    // can take it before the connect below checks that nothing listens.
+    let f = (19_000..19_500)
+        .find_map(|p| Forwarder::bind(Ipv4Addr::LOCALHOST, &[p]).ok())
+        .expect("a free port in 19000..19500");
     let port = f.addrs()[0].port();
     let e = Forwarder::bind(Ipv4Addr::LOCALHOST, &[port]).err().unwrap();
     assert!(e.to_string().contains(&format!("bind 127.0.0.1:{port}")), "{e}");
@@ -150,13 +146,12 @@ fn binding_a_taken_port_names_it_and_drop_stops_listening() {
     let t = Instant::now();
     drop(f);
     assert!(t.elapsed() < Duration::from_millis(50), "{:?}", t.elapsed());
-    // Nothing listens any more. (Rebinding the port would race other tests' ephemeral sockets.)
-    assert_eq!(
+    // Nothing listens any more — once a child another test forks at that moment has exec'd
+    // (closing its inherited copy of the listener: sockets are close-on-exec).
+    wait_until(|| {
         TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::ConnectionRefused
-    );
+            .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused)
+    });
 }
 
 /// A gate change shuts the upstream too: a guest that never sends again must not pin the
@@ -196,4 +191,332 @@ fn sessions_beyond_the_cap_are_refused_at_once() {
     f.idle();
     wait_until(|| f.sessions() == 0);
     drop(held);
+}
+
+// ---- the game port: handshakes, players, zero-kick drains --------------------------------------
+
+use super::testutil::*;
+use crate::mc::handshake::wire::{handshake, login};
+
+#[test]
+fn the_game_port_tracks_players_until_they_leave() {
+    let paper = FakePaper::start();
+    let f = game(1);
+    f.live(vec![Some(paper.addr)]);
+    let a = join(&f, &paper, 777, "localhost", "Steve");
+    let b = join(&f, &paper, 765, "mc.example.com\0FML3\0", "Alex");
+    let players = f.players();
+    assert_eq!(players.len(), 2);
+    assert_eq!(
+        players[0],
+        ConnectedPlayer {
+            name: "Steve".into(),
+            host: "localhost".into(),
+            port: f.addrs()[0].port(),
+            protocol: 777,
+        }
+    );
+    assert_eq!(
+        players[0].transfer_command(),
+        Some(format!(
+            "minecraft:transfer localhost {} Steve",
+            f.addrs()[0].port()
+        ))
+    );
+    assert_eq!(players[1].host, "mc.example.com\0FML3\0");
+    assert!(!players[1].transferable(), "1.20.4 has no transfer");
+    // A client that leaves takes its record with it, even with the guest's half still open.
+    drop(a);
+    wait_until(|| f.players().len() == 1);
+    assert_eq!(f.players()[0].name, "Alex");
+    drop(b);
+    wait_until(|| f.players().is_empty() && f.active() == 0);
+}
+
+#[test]
+fn a_transfer_reaches_the_guest_as_a_login_unless_rewriting_is_off() {
+    let paper = FakePaper::start();
+    let f = game(1);
+    f.live(vec![Some(paper.addr)]);
+    let a = f.addrs()[0];
+    let transfer = login(777, "localhost", a.port(), 3, "Steve");
+    let mut c = connect_with(a, &transfer);
+    let seen = paper.prefix();
+    assert_eq!(seen, login(777, "localhost", a.port(), 2, "Steve"));
+    expect_welcome(&mut c);
+    let raw = Forwarder::bind_with(
+        Ipv4Addr::LOCALHOST,
+        &[0],
+        Options {
+            rewrite_transfer: false,
+            ..Options::GAME
+        },
+    )
+    .unwrap();
+    raw.live(vec![Some(paper.addr)]);
+    let transfer = login(777, "localhost", raw.addrs()[0].port(), 3, "Steve");
+    let mut c2 = connect_with(raw.addrs()[0], &transfer);
+    assert_eq!(paper.prefix(), transfer);
+    expect_welcome(&mut c2);
+}
+
+#[test]
+fn status_and_legacy_pings_and_extra_ports_pass_through_raw() {
+    let paper = FakePaper::start();
+    let f = game(2);
+    f.live(vec![Some(paper.addr), Some(echo("X:"))]);
+    let a = f.addrs()[0];
+    let mut status = handshake(777, b"localhost", a.port(), 1);
+    status.extend(crate::mc::handshake::wire::frame(0, &[]));
+    let mut c = connect_with(a, &status);
+    assert_eq!(paper.prefix(), status);
+    expect_welcome(&mut c);
+    assert!(f.players().is_empty(), "a ping is no player");
+    // Extra ports never sniff: anything goes.
+    assert_eq!(roundtrip(f.addrs()[1], "hello").unwrap(), "X:hello");
+    // A legacy ping is passed to an echo port the same way.
+    let f2 = game(1);
+    f2.live(vec![Some(echo("L:"))]);
+    let mut c = connect_with(f2.addrs()[0], &[0xFE, 0x01]);
+    let mut buf = [0u8; 4];
+    c.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"L:\xFE\x01");
+}
+
+#[test]
+fn garbage_slow_and_idle_game_port_clients_are_refused() {
+    let f = Forwarder::bind_with(
+        Ipv4Addr::LOCALHOST,
+        &[0],
+        Options {
+            sniff_timeout: Duration::from_millis(150),
+            ..Options::GAME
+        },
+    )
+    .unwrap();
+    let a = f.addrs()[0];
+    // Idle: closed at once, without waiting for a handshake.
+    let t = Instant::now();
+    let mut c = TcpStream::connect(a).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert!(eof(&mut c));
+    assert!(t.elapsed() < Duration::from_millis(100), "{:?}", t.elapsed());
+    f.live(vec![Some(echo("E:"))]);
+    // Garbage (a zero packet length): refused at once (nothing reaches the guest).
+    let t = Instant::now();
+    let mut c = connect_with(a, &[0x00]);
+    assert!(eof(&mut c));
+    assert!(t.elapsed() < Duration::from_millis(100), "{:?}", t.elapsed());
+    // Silent: dropped at the sniff deadline.
+    let t = Instant::now();
+    let mut c = TcpStream::connect(a).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert!(eof(&mut c));
+    let e = t.elapsed();
+    assert!(
+        e >= Duration::from_millis(140) && e < Duration::from_secs(2),
+        "{e:?}"
+    );
+    wait_until(|| f.sessions() == 0 && f.stats().refused == 3 && f.stats().proxied == 0);
+}
+
+#[test]
+fn a_drain_holds_reconnects_across_the_old_guests_teardown_into_the_new_one() {
+    let paper_a = FakePaper::start();
+    let paper_b = FakePaper::start();
+    let f = game(2);
+    let port = f.addrs()[0].port();
+    f.live(vec![Some(paper_a.addr), Some(echo("X:"))]);
+    let mut steve = join(&f, &paper_a, 777, "localhost", "Steve");
+    let alex = join(&f, &paper_a, 777, "127.0.0.1", "Alex");
+    let mut old = join(&f, &paper_a, 700, "localhost", "Oldie");
+    let mut extra = connect_with(f.addrs()[1], b"x");
+    let mut buf = [0u8; 3];
+    extra.read_exact(&mut buf).unwrap();
+
+    let t0 = Instant::now();
+    f.draining(t0 + Duration::from_secs(10));
+    assert!(matches!(f.gate(), Gate::Draining { .. }));
+    // Only the transferable players stay; an old client and the extra port end now.
+    assert!(eof(&mut old));
+    assert!(eof(&mut extra));
+    let names: Vec<String> = f.players().into_iter().map(|p| p.name).collect();
+    assert_eq!(names, ["Steve", "Alex"]);
+    let cmds: Vec<String> = f
+        .players()
+        .iter()
+        .filter_map(ConnectedPlayer::transfer_command)
+        .collect();
+    assert_eq!(
+        cmds,
+        [
+            format!("minecraft:transfer localhost {port} Steve"),
+            format!("minecraft:transfer 127.0.0.1 {port} Alex"),
+        ]
+    );
+    // The live sessions still carry traffic (the old guest's Transfer packet).
+    steve.write_all(b"still").unwrap();
+
+    // The players follow their transfer: they reconnect (held) and close the old session.
+    let a = f.addrs()[0];
+    let mut steve2 = connect_with(a, &login(777, "localhost", port, 3, "Steve"));
+    let mut alex2 = connect_with(a, &login(777, "127.0.0.1", port, 3, "Alex"));
+    drop(steve);
+    drop(alex);
+    let t = Instant::now();
+    assert_eq!(f.wait_drained(Duration::from_secs(5)), 0);
+    assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+    assert!(f.players().is_empty());
+    assert!(
+        !paper_a.half_open.lock().unwrap().is_empty(),
+        "the guest kept its half open"
+    );
+
+    // Hand-off: the old guest's teardown releases the gate, which stays Starting.
+    f.hand_off(t0 + Duration::from_secs(10));
+    assert!(f.handed_off());
+    f.release();
+    assert!(matches!(f.gate(), Gate::Starting { .. }));
+    // The new guest's restore takes the gate over (its own Starting); still held, and still
+    // handed off until it goes live (a retried restore keeps them).
+    f.starting(Instant::now() + Duration::from_secs(10));
+    assert!(f.handed_off());
+    std::thread::sleep(Duration::from_millis(50));
+    wait_until(|| f.sessions() == 2);
+    assert_eq!(f.active(), 0);
+    assert!(
+        paper_b.prefixes.try_recv().is_err(),
+        "nothing reached a guest yet"
+    );
+
+    // Live on the new guest: both spliced in, as plain logins.
+    f.live(vec![Some(paper_b.addr), Some(echo("Y:"))]);
+    let mut got = vec![paper_b.prefix(), paper_b.prefix()];
+    got.sort();
+    let mut want = vec![
+        login(777, "localhost", port, 2, "Steve"),
+        login(777, "127.0.0.1", port, 2, "Alex"),
+    ];
+    want.sort();
+    assert_eq!(got, want);
+    expect_welcome(&mut steve2);
+    expect_welcome(&mut alex2);
+    assert_eq!(f.players().len(), 2);
+    assert!(
+        paper_a.prefixes.try_recv().is_err(),
+        "no reconnect reached the old guest"
+    );
+}
+
+#[test]
+fn an_uncooperative_client_is_cut_at_the_drain_timeout_and_held_reconnects_stay() {
+    let paper_a = FakePaper::start();
+    let paper_b = FakePaper::start();
+    let f = game(1);
+    let port = f.addrs()[0].port();
+    f.live(vec![Some(paper_a.addr)]);
+    let mut stuck = join(&f, &paper_a, 777, "localhost", "Stuck");
+    let until = Instant::now() + Duration::from_secs(10);
+    f.draining(until);
+    let mut back = connect_with(f.addrs()[0], &login(777, "localhost", port, 3, "Other"));
+    wait_until(|| f.sessions() == 2);
+    let t = Instant::now();
+    assert_eq!(f.wait_drained(Duration::from_millis(150)), 1);
+    let e = t.elapsed();
+    assert!(
+        e >= Duration::from_millis(140) && e < Duration::from_secs(1),
+        "{e:?}"
+    );
+    assert!(eof(&mut stuck), "cut");
+    assert!(f.players().is_empty());
+    f.hand_off(until);
+    wait_until(|| f.sessions() == 1);
+    f.live(vec![Some(paper_b.addr)]);
+    assert_eq!(paper_b.prefix(), login(777, "localhost", port, 2, "Other"));
+    expect_welcome(&mut back);
+}
+
+#[test]
+fn idling_a_handed_off_gate_closes_its_held_reconnects() {
+    let f = game(1);
+    let port = f.addrs()[0].port();
+    f.starting(Instant::now() + Duration::from_secs(30));
+    let mut held = connect_with(f.addrs()[0], &login(777, "localhost", port, 3, "Steve"));
+    wait_until(|| f.sessions() == 1);
+    f.hand_off(Instant::now() + Duration::from_secs(30));
+    f.release();
+    assert!(f.handed_off() && matches!(f.gate(), Gate::Starting { .. }));
+    // A failed restore: the reset idles the gate; nobody waits for the deadline.
+    let t = Instant::now();
+    assert!(f.cancel_hand_off());
+    assert!(eof(&mut held));
+    assert!(t.elapsed() < Duration::from_millis(500));
+    assert!(!f.handed_off());
+    assert!(!f.cancel_hand_off(), "nothing left to cancel");
+    // The next instance's restore keeps the hand-off (a retried restore keeps what is held);
+    // going live ends it, and a gate live again is its instance's: cancelling leaves it be.
+    f.hand_off(Instant::now() + Duration::from_secs(30));
+    f.starting(Instant::now() + Duration::from_secs(30));
+    assert!(f.handed_off() && matches!(f.gate(), Gate::Starting { .. }));
+    f.live(vec![None]);
+    assert!(!f.handed_off() && !f.cancel_hand_off());
+    assert!(matches!(f.gate(), Gate::Live { .. }));
+    wait_until(|| f.sessions() == 0);
+    // The old instance dying mid-drain leaves the gate to the reset, whose guard idles it.
+    f.draining(Instant::now() + Duration::from_secs(30));
+    f.release();
+    assert!(f.handed_off() && matches!(f.gate(), Gate::Draining { .. }));
+    assert!(f.cancel_hand_off());
+    assert_eq!(f.gate(), Gate::Idle);
+    // Without a hand-off, a release idles at once.
+    f.starting(Instant::now() + Duration::from_secs(30));
+    f.release();
+    assert_eq!(f.gate(), Gate::Idle);
+    // Draining without a single player drains at once; a drain also ends at its deadline.
+    assert_eq!(f.wait_drained(Duration::from_secs(5)), 0);
+    f.draining(Instant::now() + Duration::from_millis(100));
+    let t = Instant::now();
+    let mut c = connect_with(f.addrs()[0], &login(777, "localhost", port, 2, "Late"));
+    assert!(eof(&mut c));
+    assert!(t.elapsed() >= Duration::from_millis(80), "{:?}", t.elapsed());
+}
+
+/// `Login Start`'s name is unauthenticated: a client that never gets past `online-mode`
+/// encryption must not be a player a reset sends `/transfer` for (to the host it named), nor
+/// keep a session once the guest has dropped it.
+#[test]
+fn a_login_the_guest_never_accepted_is_no_player_and_ends_with_the_guests_half() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = l.local_addr().unwrap();
+    let (drop_tx, drop_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        crate::mc::handshake::sniff(&mut s, Duration::from_secs(5)).unwrap();
+        // An encryption request's worth, then the login times out.
+        s.write_all(&[0x42; 300]).unwrap();
+        let _ = drop_rx.recv();
+    });
+    let f = game(1);
+    f.live(vec![Some(up)]);
+    let port = f.addrs()[0].port();
+    let mut c = connect_with(f.addrs()[0], &login(777, "evil.example", port, 2, "Victim"));
+    let mut buf = [0u8; 300];
+    c.read_exact(&mut buf).unwrap();
+    wait_until(|| f.active() == 1);
+    assert!(f.players().is_empty(), "not joined, no player");
+    // The guest drops it; the client, silent, loses its session with it.
+    drop(drop_tx);
+    assert!(eof(&mut c));
+    wait_until(|| f.active() == 0 && f.sessions() == 0);
+}
+
+#[test]
+fn a_gate_handle_drives_the_forwarder_it_came_from() {
+    let f = game(1);
+    let h = f.handle();
+    assert!(format!("{h:?}").contains("Idle"));
+    h.live(vec![Some(echo("H:"))]);
+    assert!(matches!(f.gate(), Gate::Live { .. }));
+    h.idle();
+    assert_eq!(f.gate(), Gate::Idle);
 }

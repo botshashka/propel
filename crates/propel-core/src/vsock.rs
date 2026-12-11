@@ -454,6 +454,33 @@ pub fn console_exec(
     })
 }
 
+/// Sends every line to the console over one control connection without waiting for its
+/// output: each line's own result, so one refused line doesn't stop the rest. The connect, the
+/// hello and every line share one `deadline`: past it (or after a line timed out — a wedged
+/// guest would make every later one wait too) the remaining lines fail without being sent.
+pub fn console_lines(uds: &Path, lines: &[String], deadline: Instant) -> Result<Vec<Result<()>>> {
+    let budget = deadline.saturating_duration_since(Instant::now());
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let mut ctl = Control::on(connect(uds, CONTROL_PORT, left())?)?;
+    ctl.hello(left())?;
+    let mut late = false;
+    Ok(lines
+        .iter()
+        .map(|line| {
+            let t = left();
+            if late || t.is_zero() {
+                late = true;
+                return Err(PropelError::timeout("the console lines", budget));
+            }
+            let r = ctl
+                .call::<ConsoleResult>(Op::Console { line: line.clone() }, t)
+                .map(|_| ());
+            late = matches!(r, Err(PropelError::Timeout { .. }));
+            r
+        })
+        .collect())
+}
+
 /// A debug guest command (`exec --shell`).
 pub fn shell_exec(uds: &Path, argv: &[String], timeout: Duration) -> Result<ExecResult> {
     let (mut ctl, _) = Control::connect(uds, timeout)?;
