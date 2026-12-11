@@ -76,7 +76,7 @@ fn full_recipe() -> Recipe {
     Recipe::from_toml(
         r#"plugins = ["./plugins", "modrinth:luckperms@5.5.71"]
 [server]
-paper = "26.3"
+type = "paper@26.3"
 eula = true
 [[files]]
 src = "test/config.yml"
@@ -248,7 +248,11 @@ fn locked_refuses_every_change_and_names_it() {
         "{err}"
     );
 
-    let pinned = Recipe::from_toml(&recipe.to_toml().replace("\"latest-stable\"", "272"), None).unwrap();
+    let pinned = Recipe::from_toml(
+        &recipe.to_toml().replace("\"paper@26.3\"", "\"paper@26.3#272\""),
+        None,
+    )
+    .unwrap();
     let err = resolve(&e, Fake::with(vec![]), &pinned, Some(&updated.lock), true).unwrap_err();
     assert!(
         err.to_string().contains("Paper 26.3 build 272 is not locked"),
@@ -265,7 +269,11 @@ fn a_pinned_build_different_from_the_lock_re_resolves() {
     let e = env();
     let recipe = full_recipe();
     let first = resolve(&e, online(), &recipe, None, false).unwrap();
-    let pinned = Recipe::from_toml(&recipe.to_toml().replace("\"latest-stable\"", "272"), None).unwrap();
+    let pinned = Recipe::from_toml(
+        &recipe.to_toml().replace("\"paper@26.3\"", "\"paper@26.3#272\""),
+        None,
+    )
+    .unwrap();
     let body = golden("fill/paper-26.3-build-273.json")
         .replace("\"id\":273", "\"id\":272")
         .replacen(REAL_PAPER_SHA, &Sha256Hex::of(b"272").to_string(), 1)
@@ -286,7 +294,7 @@ fn a_pinned_build_different_from_the_lock_re_resolves() {
 #[test]
 fn fill_errors_are_recipe_or_download_errors() {
     let e = env();
-    let recipe = Recipe::from_toml("[server]\npaper = \"26.3#99999\"\neula = true\n", None).unwrap();
+    let recipe = Recipe::from_toml("[server]\ntype = \"paper@26.3#99999\"\neula = true\n", None).unwrap();
     let t = Fake::with(vec![(
         format!("{FILL}/projects/paper/versions/26.3/builds/99999"),
         vec![Reply::Ok(
@@ -299,7 +307,7 @@ fn fill_errors_are_recipe_or_download_errors() {
     assert_eq!(err.code(), propel_proto::ErrorCode::RecipeInvalid);
     assert!(err.to_string().contains("Paper 26.3 has no build 99999"), "{err}");
 
-    let recipe = Recipe::from_toml("[server]\npaper = \"9.9\"\neula = true\n", None).unwrap();
+    let recipe = Recipe::from_toml("[server]\ntype = \"paper@9.9\"\neula = true\n", None).unwrap();
     let t = Fake::with(vec![(
         format!("{FILL}/projects/paper/versions/9.9/builds?channel=STABLE"),
         vec![Reply::Ok(
@@ -311,7 +319,7 @@ fn fill_errors_are_recipe_or_download_errors() {
     let err = resolve(&e, t, &recipe, None, false).unwrap_err();
     assert!(err.to_string().contains("Paper has no version \"9.9\""), "{err}");
 
-    let recipe = Recipe::from_toml("[server]\npaper = \"26.4\"\neula = true\n", None).unwrap();
+    let recipe = Recipe::from_toml("[server]\ntype = \"paper@26.4\"\neula = true\n", None).unwrap();
     let t = Fake::with(vec![(
         format!("{FILL}/projects/paper/versions/26.4/builds?channel=STABLE"),
         vec![ok(golden("fill/paper-26.4-builds-stable.json").as_bytes())],
@@ -332,7 +340,7 @@ fn fill_errors_are_recipe_or_download_errors() {
     let err = resolve(&e, t, &full_recipe(), None, false).unwrap_err();
     assert!(err.to_string().contains("unexpected Fill builds"), "{err}");
 
-    let mut pinned = Recipe::from_toml("[server]\npaper = \"26.3\"\neula = true\n", None).unwrap();
+    let mut pinned = Recipe::from_toml("[server]\ntype = \"paper@26.3\"\neula = true\n", None).unwrap();
     pinned.server.sha256 = Some(Sha256Hex([7; 32]));
     let t = Fake::with(vec![(stable_url(), vec![ok(fill_stable().as_bytes())])]);
     let err = resolve(&e, t, &pinned, None, false).unwrap_err();
@@ -342,7 +350,7 @@ fn fill_errors_are_recipe_or_download_errors() {
     );
 
     // Fill answering a pinned request with another build is a broken mirror, not a recipe error.
-    let recipe = Recipe::from_toml("[server]\npaper = \"26.3#274\"\neula = true\n", None).unwrap();
+    let recipe = Recipe::from_toml("[server]\ntype = \"paper@26.3#274\"\neula = true\n", None).unwrap();
     let t = Fake::with(vec![(
         format!("{FILL}/projects/paper/versions/26.3/builds/274"),
         vec![ok(golden("fill/paper-26.3-build-273.json").as_bytes())],
@@ -362,7 +370,7 @@ fn fill_errors_are_recipe_or_download_errors() {
     assert_eq!(err.code(), propel_proto::ErrorCode::DownloadFailed);
     assert!(err.to_string().contains("larger than 16 MiB"), "{err}");
 
-    let mut odd = Recipe::from_toml("[server]\npaper = \"26.3\"\neula = true\n", None).unwrap();
+    let mut odd = Recipe::from_toml("[server]\ntype = \"paper@26.3\"\neula = true\n", None).unwrap();
     odd.server.version = "26/3".into();
     let err = resolve(&e, Fake::with(vec![]), &odd, None, false).unwrap_err();
     assert!(err.to_string().contains("is not a Paper version"), "{err}");
@@ -375,7 +383,7 @@ fn fill_errors_are_recipe_or_download_errors() {
     let err = resolve(
         &e,
         t,
-        &Recipe::from_toml("[server]\npaper = \"26.3\"\neula = true\n", None).unwrap(),
+        &Recipe::from_toml("[server]\ntype = \"paper@26.3\"\neula = true\n", None).unwrap(),
         None,
         false,
     )
@@ -388,7 +396,7 @@ fn fill_errors_are_recipe_or_download_errors() {
 fn modrinth_and_url_errors() {
     let e = env();
     let only_lp = Recipe::from_toml(
-        "[server]\npaper = \"26.3\"\neula = true\nplugins = [\"modrinth:luckperms@5.5.71\"]\n",
+        "[server]\ntype = \"paper@26.3\"\neula = true\nplugins = [\"modrinth:luckperms@5.5.71\"]\n",
         None,
     )
     .unwrap();
@@ -479,7 +487,7 @@ fn local_input_errors() {
             (REAL_PAPER_URL.into(), vec![ok(PAPER)]),
         ])
     };
-    let base = "[server]\npaper = \"26.3\"\neula = true\n";
+    let base = "[server]\ntype = \"paper@26.3\"\neula = true\n";
     let cases = [
         (
             format!("{base}[[files]]\nsrc = \"test\"\ndest = \"x\"\n"),
@@ -508,7 +516,7 @@ fn local_input_errors() {
         assert!(err.to_string().contains(needle), "{needle}: {err}");
         assert!(err.to_string().contains("proj/propel.toml"), "{err}");
     }
-    let eula = Recipe::from_toml("[server]\npaper = \"26.3\"\neula = false\n", None).unwrap();
+    let eula = Recipe::from_toml("[server]\ntype = \"paper@26.3\"\neula = false\n", None).unwrap();
     let err = resolve(&e, Fake::with(vec![]), &eula, None, false).unwrap_err();
     assert!(err.to_string().contains("server.eula: must be true"), "{err}");
 }
@@ -589,7 +597,7 @@ fn local_inputs_must_live_in_the_recipe_dir() {
     std::fs::write(outside.path().join("secret"), b"s").unwrap();
     std::os::unix::fs::symlink(outside.path().join("secret"), e.dir.join("leak")).unwrap();
     std::os::unix::fs::symlink(outside.path(), e.dir.join("elsewhere")).unwrap();
-    let base = "[server]\npaper = \"26.3\"\neula = true\n";
+    let base = "[server]\ntype = \"paper@26.3\"\neula = true\n";
     for (text, needle) in [
         (
             format!("{base}[[files]]\nsrc = \"leak\"\ndest = \"x\"\n"),
@@ -625,7 +633,7 @@ fn a_jar_name_that_is_not_utf8_is_refused() {
         return;
     }
     let r = Recipe::from_toml(
-        "plugins = [\"./plugins\"]\n[server]\npaper = \"26.3\"\neula = true\n",
+        "plugins = [\"./plugins\"]\n[server]\ntype = \"paper@26.3\"\neula = true\n",
         None,
     )
     .unwrap();
@@ -758,7 +766,7 @@ fn a_clients_local_inputs_resolve_to_the_same_lock_on_the_daemon() {
     // Identical content is uploaded once.
     std::fs::write(local.dir.join("test/config.yml"), b"a").unwrap();
     let r = Recipe::from_toml(
-        "plugins = [\"./plugins\"]\n[server]\npaper = \"26.3\"\neula = true\n[[files]]\nsrc = \"test/config.yml\"\ndest = \"x.yml\"\n",
+        "plugins = [\"./plugins\"]\n[server]\ntype = \"paper@26.3\"\neula = true\n[[files]]\nsrc = \"test/config.yml\"\ndest = \"x.yml\"\n",
         None,
     )
     .unwrap();
@@ -785,7 +793,7 @@ fn a_clients_missing_local_inputs_are_recipe_errors() {
         let e = uploads::local_inputs(&r, &local.dir, Some("p.toml"), &scratch).unwrap_err();
         assert!(e.to_string().contains(needle), "{needle}: {e}");
     };
-    let base = "[server]\npaper = \"26.3\"\neula = true\n";
+    let base = "[server]\ntype = \"paper@26.3\"\neula = true\n";
     bad(&format!("plugins = [\"./nope\"]\n{base}"), "nope");
     bad(
         &format!("{base}[[files]]\nsrc = \"test\"\ndest = \"x.yml\"\n"),
@@ -816,7 +824,7 @@ fn a_clients_unpackable_world_names_its_recipe() {
     let scratch = local.dir.join("scratch");
     std::fs::write(local.dir.join("world.txt"), b"not a world").unwrap();
     let r = Recipe::from_toml(
-        "[server]\npaper = \"26.3\"\neula = true\n[world]\npath = \"world.txt\"\n",
+        "[server]\ntype = \"paper@26.3\"\neula = true\n[world]\npath = \"world.txt\"\n",
         None,
     )
     .unwrap();
@@ -841,7 +849,7 @@ fn a_clients_jar_without_a_utf8_name_is_a_recipe_error() {
     std::fs::create_dir_all(&plugins).unwrap();
     std::fs::write(plugins.join(std::ffi::OsStr::from_bytes(b"\xff.jar")), b"jar").unwrap();
     let r = Recipe::from_toml(
-        "plugins = [\"./odd\"]\n[server]\npaper = \"26.3\"\neula = true\n",
+        "plugins = [\"./odd\"]\n[server]\ntype = \"paper@26.3\"\neula = true\n",
         None,
     )
     .unwrap();

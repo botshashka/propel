@@ -389,7 +389,7 @@ Builds a snapshot: resolve → bake (cached) → boot → warmup → settle → 
 
 | field | type | default | |
 |---|---|---|---|
-| `recipe` | string or object | required | the `propel.toml` **text**, shorthand allowed (`[server] paper = "26.3#273"`). Or the recipe as a JSON object in the **full schema**: the object form doesn't expand shorthand. Validated for a build, `eula = true` included |
+| `recipe` | string or object | required | the `propel.toml` **text**, plugin shorthand allowed (`plugins = ["modrinth:luckperms@5.5.71"]`). Or the recipe as a JSON object in the **full schema**: the object form doesn't expand shorthand. Validated for a build, `eula = true` included |
 | `name` | string | the recipe's `name` | `[a-z0-9][a-z0-9._-]{0,62}`, not starting with `snp_` |
 | `store` | `"disk"` \| `"memory"` | `"disk"` | `disk`: the hot tier, plus a compressed disk tier written in the background. `memory`: the hot tier only, which a reboot loses |
 | `force` | bool | `false` | build anew even if an identical eligible snapshot exists |
@@ -413,7 +413,7 @@ fails with `400 invalid_argument`: `inputs.files[0]: missing`, or `blob sha256:�
 (POST /v1/blobs first)`.
 
 ```json
-{"recipe": "[server]\npaper = \"26.3#273\"\neula = true\n", "name": "lp-demo", "store": "disk"}
+{"recipe": "[server]\ntype = \"paper@26.3#273\"\neula = true\n", "name": "lp-demo", "store": "disk"}
 ```
 
 **Response (blocking):** `201` and the new Snapshot. If a cached snapshot was returned, the status
@@ -444,7 +444,10 @@ shortened):
 {"event":"progress","phase":"boot","msg":"booting the snapshot VM"}
 {"event":"progress","phase":"boot","msg":"ready in 12.4 s (Paper Done 8.1 s)"}
 {"event":"progress","phase":"warmup","msg":"[1/1] lp creategroup base"}
-{"event":"progress","phase":"settle","msg":"settling 20 s"}
+{"event":"progress","phase":"warmup","msg":"warmup join as PropelWarmup (protocol 777)"}
+{"event":"progress","phase":"warmup","msg":"joined in … ms (… packets in Play); waiting for PropelWarmup to leave"}
+{"event":"progress","phase":"warmup","msg":"PropelWarmup left; removed 4 (world/players/data/eb5abcb6-ece6-3229-9839-f210e856f29f.dat, …, usercache.json)"}
+{"event":"progress","phase":"settle","msg":"settling 3 s"}
 {"event":"progress","phase":"settle"}
 …
 {"event":"progress","phase":"prep","msg":"GC.run + drop_caches"}
@@ -997,7 +1000,7 @@ fingerprint hashes and image paths are shortened):
     "disk_mode": "ephemeral-overlay",
     "host_kernel": {"release": "7.0.0-1020-azure", "version": "#21-Ubuntu SMP PREEMPT Tue Oct 27 22:34:38 UTC 2026"},
     "memory_mib": 2048,
-    "recipe_hash": "sha256:f94e2d4e…",
+    "recipe_hash": "sha256:3e97d8c5…",
     "vcpus": 2,
     "vmm": {"name": "firecracker", "sha256": "b33f46cd…", "version": "1.18.0"}
   },
@@ -1015,14 +1018,14 @@ fingerprint hashes and image paths are shortened):
   "name": "lp-demo",
   "schema": "propel.snapshot/v1",
   "state": "ready",
-  "stats": {"boot_to_ready_ms": 12382.413, "critical_path_ms": 34341.186, "settle_ms": 20000.069, "snapshot_log_offset": 15764, "…": "…"},
+  "stats": {"boot_to_ready_ms": 12382.413, "settle_ms": 3000.069, "snapshot_log_offset": 15764, "…": "…"},
   "eligible": true,
   "ineligible_reasons": [],
   "hot_state": "present",
   "bytes": 2147530954,
   "lock": {
     "plugins": [{"dest": "plugins/LuckPerms-Bukkit-5.5.71.jar", "project": "luckperms", "source": "modrinth", "version": "5.5.71", "…": "…"}],
-    "recipe_hash": "sha256:f94e2d4e…",
+    "recipe_hash": "sha256:3e97d8c5…",
     "server": {"build": 273, "type": "paper", "version": "26.3", "url": "https://fill-data.papermc.io/v1/objects/…/paper-26.3-273.jar", "sha256": "2279e4e0…"},
     "version": 1
   }

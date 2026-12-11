@@ -38,7 +38,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   control NDJSON with its frame budget, `line` (bounded line reads), HTTP API v1 DTOs, and
   `ErrorCode` with its HTTP status / CLI exit-code mapping. Types embedding core schemas are
   generic (`Snapshot<M>`, `CreateSnapshotRequest<R>`), so proto never depends on core.
-- **`propel-core`** — domain model. `recipe` (strict `propel.toml`), `resolved` (`recipe_hash` =
+- **`propel-core`** — domain model. `recipe` (strict `propel.toml`; `[server] type =
+  "paper@26.3[#273]"` is one string, the old `paper`/`version`/`build` keys are refused with the
+  replacement), `resolved` (`recipe_hash` =
   sha256 of RFC 8785 JCS of the resolved recipe), `lock` (`propel.lock`), `manifest`
   (`propel.snapshot/v1`), `eligibility` (restore truth table), `chunks` (`propel.chunks/v1`),
   `error::PropelError`. `build.rs` verifies `guest/propel-guard-agent.jar` against
@@ -65,7 +67,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   from outside; the pool's forwarders sniff the game port's handshake (listener 0 only) to track
   `ConnectedPlayer`s and rewrite a transfer's intent 3 → 2), `vsock` (STEP on 53, control on 52),
   `mc::slp` (Server List Ping), `mc::handshake` (the bounded Handshake + Login Start sniffer, and
-  the console-safe `transfer_host` / `safe_player` / `transfer_command`),
+  the console-safe `transfer_host` / `safe_player` / `transfer_command`), `mc::join` (the
+  build's warmup join: an offline login as `PropelWarmup` through configuration into Play, at the
+  SLP's protocol, compression and Known Packs handled, bounded by one deadline),
   `console` (ANSI stripping for `--expect`), `boot` (server images, readiness,
   `boot::linux::Instance` — a booted VM whose one resource guard tears everything down in order
   on drop). Build stack: `resolve` (Fill v3, Modrinth v2, url, path, files, world → verified
@@ -76,8 +80,12 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   against restores using it), `hugepool` (2 MiB pool arithmetic and sysfs; Propel releases only the
   pages it grew), `vm` (the `RunningVm` → `PausedVm` typestate and the
   `Hypervisor` trait; `fc::vm::Firecracker` implements it on Linux), `build` (the §5.4 pipeline
-  over a `Hypervisor` and `ImageOps`, so unit tests drive it with fakes), `snapshots` (commit,
-  the hot tier in `snapshots::hot` — hugetlbfs through a shared mapping or tmpfs — the disk tier,
+  over a `Hypervisor` and `ImageOps`, so unit tests drive it with fakes; the bake writes the
+  default `bukkit.yml` (`connection-throttle: -1`) unless `[[files]]` brings one, and with
+  `snapshot.warmup_join` the snapshot boot joins once, waits for `left the game` and has the
+  guest `forget_player` before settle and prep), `snapshots` (commit,
+  the hot tier in `snapshots::hot` — hugetlbfs through a shared mapping or tmpfs; `scan_pages`
+  maps the staging file, skips holes and zero pages and copies on up to 4 threads — the disk tier,
   `warm`, `rm`, `prune`, `ensure_hot`), `hostfp` (this host's fingerprint: vmm, kernel, CPU
   identity). Restore stack: `pagesource` (the `PageSource` trait a UFFD handler serves from:
   `MappedFile` over the hot tier; `ChunkSource` reads the disk tier in place, the tested seam
@@ -133,7 +141,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
 - **`propel-guest-init`** — guest PID 1, std + libc + the `propel-proto` wire types (no async
   runtime): mounts (overlay in
   run mode, rw server drive in bake mode), raw-netlink networking, the STEP server (vsock 53), the
-  control server (vsock 52), the JVM with its log store, and the zombie reaper. The `testkit`
+  control server (vsock 52; `forget_player` deletes a player's files under `/srv/server`, its
+  fields confined by `propel_proto::control::forget_player_problem`), the JVM with its log store,
+  and the zombie reaper. The `testkit`
   feature is a fake VM serving the real control and STEP code behind Firecracker's hybrid-vsock
   handshake, for host-side tests on any Unix.
 - **`xtask`** — `agent` (reproducible jar), `dist` (guest init + propel; for
@@ -157,7 +167,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
 - **A snapshot is visible only once its `manifest.json` exists**, written last (temp + rename);
   every later change re-commits it the same way, and `rm` removes it first. Everything before
   the commit is owned by a guard, so a failed build leaves only what `prune` removes anyway.
-- **The bake key is the image content**: the server, artifacts, properties and the whole
+- **The bake key is the image content**: the server, artifacts, properties, the default files
+  the bake writes (`bukkit.yml`; their digests are in `recipe_hash` too) and the whole
   `launch.json` (heap, `run_mib`/`tmp_mib`, egress, `debug_exec`) plus `assets_hash`. The VM shape
   (except through a defaulted heap), extra ports and snapshot steps stay out: changing them
   re-snapshots, never re-bakes.

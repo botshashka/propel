@@ -100,6 +100,16 @@ pub enum Op {
         argv: Vec<String>,
         timeout_ms: u64,
     },
+    /// Removes what a player left in the server dir ([`forget_player_problem`] checks the
+    /// fields): `<uuid>.dat` and `.dat_old`, `stats/<uuid>.json` and `advancements/<uuid>.json`
+    /// under `<level>/players/` (Paper 26.3) or directly under `<level>/` (`playerdata/…`, older
+    /// versions), and the player's `usercache.json` entries. The build
+    /// runs it after its warmup join.
+    ForgetPlayer {
+        level: String,
+        uuid: String,
+        name: String,
+    },
     Flush,
 }
 
@@ -115,6 +125,7 @@ impl Op {
             Op::Prep { .. } => "prep",
             Op::Shutdown { .. } => "shutdown",
             Op::Exec { .. } => "exec",
+            Op::ForgetPlayer { .. } => "forget_player",
             Op::Flush => "flush",
         }
     }
@@ -256,7 +267,7 @@ impl DecodeError {
     }
 }
 
-const KNOWN_OPS: [&str; 9] = [
+const KNOWN_OPS: [&str; 10] = [
     "hello",
     "health",
     "console",
@@ -265,8 +276,37 @@ const KNOWN_OPS: [&str; 9] = [
     "prep",
     "shutdown",
     "exec",
+    "forget_player",
     "flush",
 ];
+
+/// Whether `name` is a vanilla player name: 1–16 of `A–Z a–z 0–9 _`, so never a target selector,
+/// a space or anything else a console line or a path could be bent with.
+pub fn is_player_name(name: &str) -> bool {
+    (1..=16).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// What is wrong with a `forget_player` request, if anything: `level` must be one directory name
+/// (no `/`, not `.` or `..`, so nothing outside the server dir is touched), `uuid` the canonical
+/// lowercase hyphenated form, `name` a vanilla player name (1–16 of `A–Z a–z 0–9 _`).
+pub fn forget_player_problem(level: &str, uuid: &str, name: &str) -> Option<String> {
+    if level.is_empty() || level == "." || level == ".." || level.len() > 255 || level.contains(['/', '\0']) {
+        return Some(format!("level {level:?} must be one directory name"));
+    }
+    let hex = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let groups: Vec<&str> = uuid.split('-').collect();
+    let shape_ok = groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12]);
+    if !shape_ok || !groups.iter().all(|g| hex(g)) {
+        return Some(format!("uuid {uuid:?} is not a lowercase hyphenated UUID"));
+    }
+    if !is_player_name(name) {
+        return Some(format!("name {name:?} is not a player name"));
+    }
+    None
+}
 
 fn bad(id: Option<u64>, message: impl Into<String>) -> DecodeError {
     DecodeError {
@@ -492,6 +532,12 @@ pub struct ShutdownResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgetPlayerResult {
+    /// What was removed, relative to the server dir (`usercache.json` when entries went).
+    pub removed: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecResult {
     pub status: i32,
     pub stdout: String,
@@ -544,6 +590,15 @@ mod tests {
                     timeout_ms: 5000,
                 },
                 json!({"id":1,"op":"exec","argv":["cat","/proc/meminfo"],"timeout_ms":5000}),
+            ),
+            (
+                Op::ForgetPlayer {
+                    level: "world".into(),
+                    uuid: "0f8a9e7c-1b2d-3e4f-8a9b-0c1d2e3f4a5b".into(),
+                    name: "PropelWarmup".into(),
+                },
+                json!({"id":1,"op":"forget_player","level":"world",
+                       "uuid":"0f8a9e7c-1b2d-3e4f-8a9b-0c1d2e3f4a5b","name":"PropelWarmup"}),
             ),
             (Op::Flush, json!({"id":1,"op":"flush"})),
         ]
@@ -716,6 +771,9 @@ mod tests {
             drop_ms: 40,
         });
         rt(ShutdownResult { exit_code: 0 });
+        rt(ForgetPlayerResult {
+            removed: vec!["world/playerdata/x.dat".into(), "usercache.json".into()],
+        });
         rt(ExecResult {
             status: 0,
             stdout: "ok\n".into(),
@@ -727,6 +785,32 @@ mod tests {
             exit_code: None,
         });
         rt(GuestMode::Bake);
+    }
+
+    #[test]
+    fn forget_player_fields_are_confined() {
+        let (u, n) = ("0f8a9e7c-1b2d-3e4f-8a9b-0c1d2e3f4a5b", "PropelWarmup");
+        assert_eq!(forget_player_problem("world", u, n), None);
+        assert_eq!(forget_player_problem("my world.v2", u, "a_B9"), None);
+        for level in ["", ".", "..", "a/b", "/abs", "../x", "x\0", &"w".repeat(256)] {
+            let p = forget_player_problem(level, u, n).unwrap();
+            assert!(p.starts_with("level "), "{level:?}: {p}");
+        }
+        for uuid in [
+            "",
+            "0F8A9E7C-1B2D-3E4F-8A9B-0C1D2E3F4A5B",
+            "0f8a9e7c1b2d3e4f8a9b0c1d2e3f4a5b",
+            "0f8a9e7c-1b2d-3e4f-8a9b-0c1d2e3f4a5g",
+            "0f8a9e7c-1b2d-3e4f-8a9b-0c1d2e3f4a5",
+            "../../../../etc/passwd-x-x-x-x",
+        ] {
+            let p = forget_player_problem("world", uuid, n).unwrap();
+            assert!(p.starts_with("uuid "), "{uuid:?}: {p}");
+        }
+        for name in ["", "a-b", "x/y", "seventeen_chars_x", "é"] {
+            let p = forget_player_problem("world", u, name).unwrap();
+            assert!(p.starts_with("name "), "{name:?}: {p}");
+        }
     }
 
     #[test]

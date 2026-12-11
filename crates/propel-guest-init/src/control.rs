@@ -6,9 +6,9 @@ use crate::java::Java;
 use crate::logstore::{LogStore, MAX_READ};
 use crate::reaper::Reaper;
 use propel_proto::control::{
-    ConsoleResult, ControlErrorCode as Code, Event, ExecResult, GuestFrame, GuestMode, HealthResult,
-    HelloResult, JavaState, LogsResult, MAX_LINE_BYTES, MemInfo, Op, PROTOCOL, PrepResult, REPLY_BUDGET,
-    Reply, Request, ShutdownResult, encoded_len, truncate_encoded,
+    ConsoleResult, ControlErrorCode as Code, Event, ExecResult, ForgetPlayerResult, GuestFrame, GuestMode,
+    HealthResult, HelloResult, JavaState, LogsResult, MAX_LINE_BYTES, MemInfo, Op, PROTOCOL, PrepResult,
+    REPLY_BUDGET, Reply, Request, ShutdownResult, encoded_len, forget_player_problem, truncate_encoded,
 };
 use propel_proto::guest::LaunchConfig;
 use propel_proto::line::{Line, read_line};
@@ -36,6 +36,57 @@ const TRUNCATED: &str = "\n[propel: output truncated]\n";
 /// Why an op failed, as its error reply carries it.
 type Fail = (Code, String);
 
+/// The server's name → UUID cache (a JSON array of `{name, uuid, expiresOn}`).
+pub const USERCACHE: &str = "usercache.json";
+
+/// Where Paper keeps a player's files under the level directory: `players/{data,stats,
+/// advancements}/` as Paper 26.3 lays them out, the top-level `playerdata/`, `stats/` and
+/// `advancements/` of older versions (both are tried, so either layout is cleaned).
+fn player_files(level: &str, uuid: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for (data, stats, adv) in [
+        ("players/data", "players/stats", "players/advancements"),
+        ("playerdata", "stats", "advancements"),
+    ] {
+        files.extend([
+            format!("{level}/{data}/{uuid}.dat"),
+            format!("{level}/{data}/{uuid}.dat_old"),
+            format!("{level}/{stats}/{uuid}.json"),
+            format!("{level}/{adv}/{uuid}.json"),
+        ]);
+    }
+    files
+}
+
+/// Drops `uuid`'s and `name`'s (any case) entries from the usercache at `path`; whether any went.
+/// A missing cache is empty; one that isn't a JSON array is left alone and reported.
+fn forget_cached(path: &std::path::Path, uuid: &str, name: &str) -> Result<bool, Fail> {
+    let text = match std::fs::read(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err((Code::Internal, format!("read {USERCACHE}: {e}"))),
+    };
+    let entries: Vec<serde_json::Value> = serde_json::from_slice(&text)
+        .map_err(|e| (Code::Internal, format!("{USERCACHE} is not a JSON array: {e}")))?;
+    let field = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
+    let kept: Vec<&serde_json::Value> = entries
+        .iter()
+        .filter(|v| {
+            !(field(v, "uuid").is_some_and(|u| u.eq_ignore_ascii_case(uuid))
+                || field(v, "name").is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        })
+        .collect();
+    if kept.len() == entries.len() {
+        return Ok(false);
+    }
+    let body = serde_json::to_vec(&kept).expect("JSON values always serialise");
+    let tmp = path.with_extension("json.propel-tmp");
+    let io = |e: io::Error| (Code::Internal, format!("write {USERCACHE}: {e}"));
+    std::fs::write(&tmp, body).map_err(io)?;
+    std::fs::rename(&tmp, path).map_err(io)?;
+    Ok(true)
+}
+
 /// Files the ops read or write, injectable for tests.
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -43,6 +94,8 @@ pub struct Paths {
     pub ov_upper: PathBuf,
     pub drop_caches: PathBuf,
     pub jcmd: PathBuf,
+    /// Paper's working directory (`forget_player` acts inside it).
+    pub server_dir: PathBuf,
 }
 
 impl Default for Paths {
@@ -52,6 +105,7 @@ impl Default for Paths {
             ov_upper: crate::mounts::OV_UPPER.into(),
             drop_caches: "/proc/sys/vm/drop_caches".into(),
             jcmd: propel_proto::guest::JCMD.into(),
+            server_dir: propel_proto::guest::SERVER_DIR.into(),
         }
     }
 }
@@ -387,6 +441,28 @@ impl Guest {
         run_captured(self.reaper, argv, Duration::from_millis(timeout_ms))
     }
 
+    /// Removes a player's files and `usercache.json` entries (see [`Op::ForgetPlayer`]); a file
+    /// that isn't there is fine. The cache is rewritten through a temp file and a rename, so
+    /// Paper never reads half of it.
+    fn forget_player(&self, level: &str, uuid: &str, name: &str) -> Result<ForgetPlayerResult, Fail> {
+        if let Some(p) = forget_player_problem(level, uuid, name) {
+            return Err((Code::BadRequest, format!("forget_player: {p}")));
+        }
+        let dir = &self.paths.server_dir;
+        let mut removed = Vec::new();
+        for rel in player_files(level, uuid) {
+            match std::fs::remove_file(dir.join(&rel)) {
+                Ok(()) => removed.push(rel),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err((Code::Internal, format!("remove {rel}: {e}"))),
+            }
+        }
+        if forget_cached(&dir.join(USERCACHE), uuid, name)? {
+            removed.push(USERCACHE.into());
+        }
+        Ok(ForgetPlayerResult { removed })
+    }
+
     /// Answers one non-streaming request.
     pub fn answer(&self, req: &Request) -> Reply {
         let id = req.id;
@@ -398,6 +474,7 @@ impl Guest {
             Op::Prep { gc, drop_caches } => reply(id, self.prep(*gc, *drop_caches)),
             Op::Shutdown { timeout_ms } => reply(id, self.shutdown(*timeout_ms)),
             Op::Exec { argv, timeout_ms } => reply(id, self.exec(argv, *timeout_ms)),
+            Op::ForgetPlayer { level, uuid, name } => reply(id, self.forget_player(level, uuid, name)),
             Op::Flush => Reply::err(id, Code::Unsupported, "flush is reserved for v0.2"),
             Op::LogsFollow { .. } => Reply::err(id, Code::Internal, "logs.follow is a stream"),
         }
@@ -858,6 +935,137 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    const WARM_UUID: &str = "0f8a9e7c-1b2d-3e4f-8a9b-0c1d2e3f4a5b";
+
+    fn forget(level: &str, uuid: &str, name: &str) -> Op {
+        Op::ForgetPlayer {
+            level: level.into(),
+            uuid: uuid.into(),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn forget_player_removes_the_players_files_and_cache_entries() {
+        let f = fixture(true, false);
+        let srv = f.dir.join("server");
+        let mut h = Host::connect(&f.guest);
+        // Nothing to remove: fine, and no usercache is created.
+        let r: ForgetPlayerResult = h.ok(forget("world", WARM_UUID, "PropelWarmup"));
+        assert!(r.removed.is_empty());
+        assert!(!srv.join(USERCACHE).exists());
+
+        let other = "11111111-2222-3333-4444-555555555555";
+        for d in [
+            "playerdata",
+            "stats",
+            "advancements",
+            "players/data",
+            "players/stats",
+            "players/advancements",
+        ] {
+            std::fs::create_dir_all(srv.join("w/").join(d)).unwrap();
+        }
+        // Both layouts: Paper 26.x's players/… and the older top-level directories.
+        let files = [
+            format!("w/players/data/{WARM_UUID}.dat"),
+            format!("w/players/data/{WARM_UUID}.dat_old"),
+            format!("w/players/stats/{WARM_UUID}.json"),
+            format!("w/players/advancements/{WARM_UUID}.json"),
+            format!("w/playerdata/{WARM_UUID}.dat"),
+            format!("w/playerdata/{WARM_UUID}.dat_old"),
+            format!("w/stats/{WARM_UUID}.json"),
+            format!("w/advancements/{WARM_UUID}.json"),
+        ];
+        for rel in files.iter().chain(&[format!("w/playerdata/{other}.dat")]) {
+            std::fs::write(srv.join(rel), b"x").unwrap();
+        }
+        let cache = serde_json::json!([
+            {"name": "Alice", "uuid": other, "expiresOn": "2027-01-01 00:00:00 +0000"},
+            {"name": "propelwarmup", "uuid": "99999999-2222-3333-4444-555555555555", "expiresOn": "x"},
+            {"name": "Renamed", "uuid": WARM_UUID.to_uppercase(), "expiresOn": "x"},
+            {"odd": true},
+        ]);
+        std::fs::write(srv.join(USERCACHE), cache.to_string()).unwrap();
+        let r: ForgetPlayerResult = h.ok(forget("w", WARM_UUID, "PropelWarmup"));
+        let mut want: Vec<String> = files.to_vec();
+        want.push(USERCACHE.into());
+        assert_eq!(r.removed, want);
+        for rel in &files {
+            assert!(!srv.join(rel).exists(), "{rel}");
+        }
+        assert!(
+            srv.join(format!("w/playerdata/{other}.dat")).exists(),
+            "other players stay"
+        );
+        let left: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(srv.join(USERCACHE)).unwrap()).unwrap();
+        assert_eq!(
+            left,
+            serde_json::json!([
+                {"name": "Alice", "uuid": other, "expiresOn": "2027-01-01 00:00:00 +0000"},
+                {"odd": true},
+            ])
+        );
+        assert!(!srv.join("usercache.json.propel-tmp").exists());
+        // Again: nothing left to remove, and the cache is not rewritten.
+        let r: ForgetPlayerResult = h.ok(forget("w", WARM_UUID, "PropelWarmup"));
+        assert!(r.removed.is_empty());
+    }
+
+    #[test]
+    fn forget_player_refuses_paths_outside_the_server_dir_and_reports_failures() {
+        let f = fixture(true, false);
+        let srv = f.dir.join("server");
+        // A file the traversal would reach.
+        std::fs::create_dir_all(f.dir.join("playerdata")).unwrap();
+        let outside = f.dir.join(format!("playerdata/{WARM_UUID}.dat"));
+        std::fs::write(&outside, b"keep").unwrap();
+        let mut h = Host::connect(&f.guest);
+        for op in [
+            forget("..", WARM_UUID, "PropelWarmup"),
+            forget("a/../..", WARM_UUID, "PropelWarmup"),
+            forget("world", "../../x", "PropelWarmup"),
+            forget("world", WARM_UUID, "../x"),
+        ] {
+            let e = h.fail(op);
+            assert_eq!(e.code, Code::BadRequest, "{e}");
+            assert!(e.message.starts_with("forget_player: "), "{e}");
+        }
+        assert!(outside.exists());
+        // A usercache that isn't an array is reported and left as it was.
+        std::fs::create_dir_all(&srv).unwrap();
+        std::fs::write(srv.join(USERCACHE), b"{}").unwrap();
+        let e = h.fail(forget("world", WARM_UUID, "PropelWarmup"));
+        assert_eq!(e.code, Code::Internal);
+        assert!(e.message.contains("usercache.json is not a JSON array"), "{e}");
+        assert_eq!(std::fs::read(srv.join(USERCACHE)).unwrap(), b"{}");
+        // An unreadable one (a directory) and an unremovable file (a non-empty directory).
+        std::fs::remove_file(srv.join(USERCACHE)).unwrap();
+        std::fs::create_dir(srv.join(USERCACHE)).unwrap();
+        let e = h.fail(forget("world", WARM_UUID, "PropelWarmup"));
+        assert!(e.message.starts_with("read usercache.json"), "{e}");
+        std::fs::create_dir_all(srv.join(format!("world/stats/{WARM_UUID}.json/x"))).unwrap();
+        let e = h.fail(forget("world", WARM_UUID, "PropelWarmup"));
+        assert!(
+            e.message
+                .starts_with(&format!("remove world/stats/{WARM_UUID}.json")),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn forget_cached_reports_a_cache_it_cannot_replace() {
+        let d = tempfile::tempdir().unwrap();
+        let cache = d.path().join(USERCACHE);
+        std::fs::write(&cache, br#"[{"name":"PropelWarmup","uuid":"x"}]"#).unwrap();
+        // The temp file's name is taken by a directory: the write fails, the cache stays.
+        std::fs::create_dir(d.path().join("usercache.json.propel-tmp")).unwrap();
+        let e = forget_cached(&cache, WARM_UUID, "PropelWarmup").unwrap_err();
+        assert!(e.1.starts_with("write usercache.json"), "{e:?}");
+        assert!(std::fs::read_to_string(&cache).unwrap().contains("PropelWarmup"));
     }
 
     #[test]

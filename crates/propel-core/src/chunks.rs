@@ -167,8 +167,8 @@ pub fn max_frame_len(page_bytes: u64) -> u64 {
 
 /// Whether every byte is zero (word-at-a-time).
 pub fn is_zero(b: &[u8]) -> bool {
-    // SAFETY: u64 has no invalid bit patterns.
-    let (pre, mid, post) = unsafe { b.align_to::<u64>() };
+    // SAFETY: u128 has no invalid bit patterns.
+    let (pre, mid, post) = unsafe { b.align_to::<u128>() };
     pre.iter().all(|&x| x == 0) && mid.iter().all(|&x| x == 0) && post.iter().all(|&x| x == 0)
 }
 

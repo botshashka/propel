@@ -284,9 +284,7 @@ sha256 = "{H1}"
         let recipe = Recipe::from_toml(
             r#"schema = 1
 [server]
-type = "paper"
-version = "26.3"
-build = "latest-stable"
+type = "paper@26.3"
 eula = true
 [[plugins]]
 source = "modrinth"
@@ -322,9 +320,7 @@ dest = "plugins/LuckPerms/config.yml"
             &format!(
                 r#"schema = 1
 [server]
-type = "paper"
-version = "26.3"
-build = "latest-stable"
+type = "paper@26.3"
 eula = true
 {extra}"#
             ),

@@ -6,7 +6,7 @@ fn run(dir: &Path, _root: bool, args: &[&str]) -> (u8, String, String) {
     (r.code, r.out, r.err)
 }
 
-const RECIPE: &str = "[server]\npaper = \"26.3\"\neula = true\n";
+const RECIPE: &str = "[server]\ntype = \"paper@26.3\"\neula = true\n";
 
 #[test]
 fn a_valid_recipe_needs_a_daemon() {
@@ -44,9 +44,9 @@ fn recipe_errors_come_first() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().to_str().unwrap();
     for (text, needle) in [
-        ("[server]\npaper = \"26.3\"\n", "eula"),
-        ("[server]\npaper = \"26.3\"\neula = false\n", "eula"),
-        ("[server]\npaper = \"26.3#x\"\neula = true\n", "26.3#x"),
+        ("[server]\ntype = \"paper@26.3\"\n", "eula"),
+        ("[server]\ntype = \"paper@26.3\"\neula = false\n", "eula"),
+        ("[server]\ntype = \"paper@26.3#x\"\neula = true\n", "26.3#x"),
     ] {
         std::fs::write(d.path().join("propel.toml"), text).unwrap();
         let (code, _, err) = run(d.path(), true, &["build", p]);
@@ -194,7 +194,7 @@ fn the_command_line_maps_onto_the_build_request() {
     // The recipe goes as JSON with the shorthand expanded, so the daemon reads it as written.
     let back: Recipe = serde_json::from_value(r.recipe.clone()).unwrap();
     assert_eq!(back, l.recipe);
-    assert_eq!(r.recipe["server"]["type"], "paper");
+    assert_eq!(r.recipe["server"]["type"], "paper@26.3");
 
     let a = args(&[
         dir,

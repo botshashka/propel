@@ -691,7 +691,7 @@ fn convert_hot(
     let result = (|| {
         let guard = RemoveOnDrop::new(&tmp);
         let mut file = env.create(kind, &tmp, m.artifacts.mem.bytes)?;
-        hot::scan_pages(Path::new(&old.path), |off, data| file.write_at(off, data))?;
+        file.fill_from(Path::new(&old.path))?;
         file.finish()?;
         std::fs::rename(&tmp, &dst).map_err(|e| PropelError::io("rename", &tmp, e))?;
         guard.disarm();

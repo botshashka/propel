@@ -279,7 +279,7 @@ fn spawn_defaults_to_the_recipes_snapshot_then_the_only_one() {
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(
         dir.join("propel.toml"),
-        "[server]\npaper = \"26.3\"\neula = true\n",
+        "[server]\ntype = \"paper@26.3\"\neula = true\n",
     )
     .unwrap();
     assert_eq!(default_snapshot(&dir).unwrap().as_deref(), Some("my-server"));
@@ -287,14 +287,14 @@ fn spawn_defaults_to_the_recipes_snapshot_then_the_only_one() {
     std::fs::create_dir(&bad).unwrap();
     std::fs::write(
         bad.join("propel.toml"),
-        "[server]\npaper = \"26.3\"\neula = true\n",
+        "[server]\ntype = \"paper@26.3\"\neula = true\n",
     )
     .unwrap();
     let e = default_snapshot(&bad).unwrap_err();
     assert!(e.to_string().contains("has no `name`"), "{e}");
     std::fs::write(
         dir.join("propel.toml"),
-        "name = \"lp-demo\"\n[server]\npaper = \"26.3\"\neula = true\n",
+        "name = \"lp-demo\"\n[server]\ntype = \"paper@26.3\"\neula = true\n",
     )
     .unwrap();
     assert_eq!(default_snapshot(&dir).unwrap().as_deref(), Some("lp-demo"));
@@ -1047,7 +1047,7 @@ fn recipe_dir(d: &Daemon) -> std::path::PathBuf {
     std::fs::write(r.join("config/extra.yml"), b"motd: hi\n").unwrap();
     std::fs::write(
         r.join("propel.toml"),
-        "name = \"lp-demo\"\nplugins = [\"./plugins\"]\n[server]\npaper = \"26.3\"\neula = true\n\
+        "name = \"lp-demo\"\nplugins = [\"./plugins\"]\n[server]\ntype = \"paper@26.3\"\neula = true\n\
          [[files]]\nsrc = \"config/extra.yml\"\ndest = \"config/extra.yml\"\n",
     )
     .unwrap();
@@ -1100,7 +1100,7 @@ fn build_uploads_local_inputs_streams_progress_and_writes_the_lock() {
     assert_eq!(inputs.plugins[&0][0].name, "a.jar");
     assert_eq!(inputs.files.len(), 1);
     assert_eq!(
-        req.recipe["server"]["version"], "26.3",
+        req.recipe["server"]["type"], "paper@26.3",
         "the recipe as JSON, expanded"
     );
 
@@ -1181,7 +1181,7 @@ fn build_failures_keep_their_codes() {
         d.calls()
     );
     // Recipe errors never reach the daemon.
-    std::fs::write(dir.join("propel.toml"), "[server]\npaper = \"26.3\"\n").unwrap();
+    std::fs::write(dir.join("propel.toml"), "[server]\ntype = \"paper@26.3\"\n").unwrap();
     let before = d.calls().len();
     assert_eq!(d.run(&["build", p]).code, 2);
     assert_eq!(d.calls().len(), before);
@@ -1224,7 +1224,7 @@ fn build_names_an_unnamed_recipe_after_its_directory() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("propel.toml"),
-        "[server]\npaper = \"26.3\"\neula = true\n",
+        "[server]\ntype = \"paper@26.3\"\neula = true\n",
     )
     .unwrap();
     let r = d.run(&["-q", "build", dir.to_str().unwrap()]);
@@ -1242,7 +1242,7 @@ fn build_names_an_unnamed_recipe_after_its_directory() {
     );
     std::fs::write(
         dir.join("propel.toml"),
-        "name = \"named\"\n[server]\npaper = \"26.3\"\neula = true\n",
+        "name = \"named\"\n[server]\ntype = \"paper@26.3\"\neula = true\n",
     )
     .unwrap();
     d.run(&["-q", "build", dir.to_str().unwrap()]);

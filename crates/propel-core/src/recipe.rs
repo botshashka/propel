@@ -4,18 +4,21 @@
 //! silently ignored key. [`Recipe::validate`] checks cross-field rules; [`Recipe::validate_for_build`]
 //! additionally requires the explicit EULA acceptance.
 //!
-//! Two spellings parse to the same [`Recipe`]: the full schema, and the minimal shorthand
+//! The server is one string, `<software>@<version>[#<build>]`, and plugins may be shorthand
+//! strings:
 //!
 //! ```toml
 //! [server]
-//! paper   = "26.3"            # or "26.3#273" (a pinned build)
+//! type    = "paper@26.3"      # latest stable; "paper@26.3#273" pins build 273
 //! eula    = true
 //! plugins = ["./plugins", "modrinth:luckperms@5.5.71"]
 //! ```
 //!
-//! [`expand_shorthand`] rewrites the shorthand into the full schema before deserialisation, so
-//! everything downstream — validation, `recipe_hash`, the lock — sees one shape. `schema` defaults
-//! to 1. `eula` is never defaulted: a recipe without it is refused with the fix.
+//! [`expand_shorthand`] rewrites the plugin shorthand into the full schema before
+//! deserialisation, so everything downstream — validation, `recipe_hash`, the lock — sees one
+//! shape; it also refuses the pre-v0.1 `paper = …` / `version` / `build` keys with the
+//! `type = "paper@…"` that replaces them. `schema` defaults to 1. `eula` is never defaulted: a
+//! recipe without it is refused with the fix.
 
 use crate::duration::HumanDuration;
 use crate::{PropelError, Result};
@@ -68,68 +71,76 @@ propel_proto::open_enum!(
     pub ServerType { Paper => "paper" }
 );
 
+/// `[server]`. In TOML (and the JSON a client sends) the software, version and build are one
+/// string, `type = "paper@26.3#273"` ([`parse_server_type`]); in memory they are separate fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ServerToml", into = "ServerToml")]
 pub struct Server {
-    #[serde(rename = "type")]
     pub kind: ServerType,
     pub version: String,
     pub build: Build,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<crate::digest::Sha256Hex>,
     /// Explicit Mojang EULA acceptance. Required; never implied.
     pub eula: bool,
     /// Merged over Propel's defaults (`online-mode=false`, `white-list=false`, `enable-rcon=false`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub properties: BTreeMap<String, PropertyValue>,
 }
 
-/// `build = 273` or `build = "latest-stable"` (resolved at build time, recorded in `propel.lock`).
+impl Server {
+    /// The `type` string: `paper@26.3`, or `paper@26.3#273` with a pinned build.
+    pub fn type_spec(&self) -> String {
+        match self.build {
+            Build::LatestStable => format!("{}@{}", self.kind, self.version),
+            Build::Number(n) => format!("{}@{}#{n}", self.kind, self.version),
+        }
+    }
+}
+
+/// `[server]` as written.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerToml {
+    #[serde(rename = "type")]
+    spec: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<crate::digest::Sha256Hex>,
+    eula: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    properties: BTreeMap<String, PropertyValue>,
+}
+
+impl TryFrom<ServerToml> for Server {
+    type Error = String;
+    fn try_from(t: ServerToml) -> std::result::Result<Server, String> {
+        let (kind, version, build) = parse_server_type(&t.spec)?;
+        Ok(Server {
+            kind,
+            version,
+            build,
+            sha256: t.sha256,
+            eula: t.eula,
+            properties: t.properties,
+        })
+    }
+}
+
+impl From<Server> for ServerToml {
+    fn from(s: Server) -> ServerToml {
+        ServerToml {
+            spec: s.type_spec(),
+            sha256: s.sha256,
+            eula: s.eula,
+            properties: s.properties,
+        }
+    }
+}
+
+/// The build of a `type = "paper@<version>[#<build>]"`: pinned, or the newest stable one
+/// (resolved at build time and recorded in `propel.lock`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Build {
     Number(u32),
     LatestStable,
-}
-
-impl Serialize for Build {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Build::Number(n) => s.serialize_u32(*n),
-            Build::LatestStable => s.serialize_str("latest-stable"),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for Build {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl serde::de::Visitor<'_> for V {
-            type Value = Build;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a build number or \"latest-stable\"")
-            }
-            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Build, E> {
-                u32::try_from(v)
-                    .map(Build::Number)
-                    .map_err(|_| E::custom("build number out of range"))
-            }
-            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Build, E> {
-                u64::try_from(v)
-                    .map_err(|_| E::custom("build number must be positive"))
-                    .and_then(|v| self.visit_u64(v))
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Build, E> {
-                if v == "latest-stable" {
-                    Ok(Build::LatestStable)
-                } else {
-                    Err(E::custom(format!(
-                        "unknown build {v:?}: expected a number or \"latest-stable\""
-                    )))
-                }
-            }
-        }
-        d.deserialize_any(V)
-    }
 }
 
 /// A `server.properties` value.
@@ -232,17 +243,28 @@ pub struct SnapshotSpec {
     pub prep: bool,
     pub max_age: HumanDuration,
     pub debug_exec: bool,
+    /// One offline join of a throwaway player before the snapshot, so a restored server's first
+    /// real join skips Paper's first-ever login and configuration (class loading, JIT). The
+    /// player's files are removed again. Default: on, unless `online-mode` or `white-list` is
+    /// on ([`Recipe::warmup_join`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warmup_join: Option<bool>,
 }
+
+/// The default `snapshot.settle`: long enough for the post-boot burst (chunk saves, plugin
+/// timers) to pass, short enough not to dominate a build.
+pub const DEFAULT_SETTLE_SECS: u64 = 3;
 
 impl Default for SnapshotSpec {
     fn default() -> Self {
         Self {
             ready: ReadyCondition::Slp,
             warmup: Vec::new(),
-            settle: HumanDuration::from_secs(20),
+            settle: HumanDuration::from_secs(DEFAULT_SETTLE_SECS),
             prep: true,
             max_age: HumanDuration::from_secs(7 * 86_400),
             debug_exec: true,
+            warmup_join: None,
         }
     }
 }
@@ -527,6 +549,7 @@ const RESERVED_LEVEL_NAMES: &[&str] = &[
     propel_proto::guest::SERVER_JAR,
     "eula.txt",
     "server.properties",
+    crate::resolved::BUKKIT_YML,
     ".propel",
     "logs",
     "libraries",
@@ -547,6 +570,20 @@ pub fn level_name(properties: &BTreeMap<String, PropertyValue>) -> String {
     properties
         .get("level-name")
         .map_or_else(|| "world".to_owned(), PropertyValue::to_string)
+}
+
+/// Whether `server.properties` key `key` is on, as Paper reads it: `Properties.load` drops the
+/// whitespace after `=`, then `Boolean.parseBoolean` takes the string `true` in any case. An
+/// absent key is `default`.
+pub fn property_on(properties: &BTreeMap<String, PropertyValue>, key: &str, default: bool) -> bool {
+    match properties.get(key) {
+        None => default,
+        Some(PropertyValue::Bool(b)) => *b,
+        Some(PropertyValue::String(s)) => s
+            .trim_start_matches([' ', '\t', '\x0c'])
+            .eq_ignore_ascii_case("true"),
+        Some(PropertyValue::Int(_)) => false,
+    }
 }
 
 /// Durations are hashed as integer milliseconds, which JCS can represent only up to 2^53.
@@ -596,6 +633,20 @@ impl Recipe {
             .map_or(default_heap_mib(self.vm.memory_mib), |h| h.mib)
     }
 
+    /// Whether the server runs in online mode (Propel's default is offline).
+    pub fn online_mode(&self) -> bool {
+        property_on(&self.server.properties, "online-mode", false)
+    }
+
+    /// `snapshot.warmup_join` with its default applied: on for an offline server that admits
+    /// anyone. An online-mode server can't take an offline join; a white-listed one would
+    /// refuse the throwaway player (unless the recipe asks for the join explicitly).
+    pub fn warmup_join(&self) -> bool {
+        self.snapshot.warmup_join.unwrap_or_else(|| {
+            !self.online_mode() && !property_on(&self.server.properties, "white-list", false)
+        })
+    }
+
     /// Structural validation; every problem is reported at once.
     pub fn validate(&self, origin: Option<&str>) -> Result<()> {
         Self::verdict(origin, self.problems())
@@ -634,7 +685,7 @@ impl Recipe {
         }
         if !self.server.kind.is_known() {
             p.push(format!(
-                "server.type: unknown {:?} (supported: {})",
+                "server.type: unknown server software {:?} (supported: {})",
                 self.server.kind.as_str(),
                 ServerType::KNOWN.join(", ")
             ));
@@ -646,16 +697,11 @@ impl Recipe {
                 Egress::KNOWN.join(", ")
             ));
         }
-        if self.server.version.trim().is_empty() {
-            p.push("server.version: must not be empty".into());
-        } else if self.server.kind == ServerType::Paper && !valid_paper_version(&self.server.version) {
+        if self.server.kind == ServerType::Paper && !valid_paper_version(&self.server.version) {
             p.push(format!(
-                "server.version: {:?} is not a Paper version (e.g. \"26.3\")",
+                "server.type: {:?} is not a Paper version (e.g. \"paper@26.3\")",
                 self.server.version
             ));
-        }
-        if self.server.build == Build::Number(0) {
-            p.push("server.build: must be ≥ 1 or \"latest-stable\"".into());
         }
         for (k, v) in &self.server.properties {
             if let PropertyValue::Int(i) = v
@@ -799,6 +845,13 @@ impl Recipe {
                 w.timeout,
             ));
         }
+        if snap.warmup_join == Some(true) && self.online_mode() {
+            p.push(
+                "snapshot.warmup_join: the warmup join is an offline login, which an online-mode \
+                 server refuses; remove it (it defaults to off with online-mode = true)"
+                    .into(),
+            );
+        }
         p.extend(duration_problem("snapshot.settle", snap.settle));
         p.extend(max_age_problem("snapshot.max_age", snap.max_age));
         p
@@ -812,25 +865,76 @@ pub const EULA_MISSING: &str = "server.eula: missing — Propel never implies th
 pub const EULA_FALSE: &str = "server.eula: must be true — accept the Minecraft EULA \
      (https://aka.ms/MinecraftEULA) by setting `eula = true` under [server]";
 
-/// The `[server] paper = "…"` shorthand: `"26.3"` (latest stable) or `"26.3#273"` (pinned).
-pub fn parse_paper_shorthand(s: &str) -> std::result::Result<(String, Build), String> {
-    let (version, build) = match s.split_once('#') {
-        None => (s, Build::LatestStable),
+/// The `[server] type` string: `<software>@<version>[#<build>]`, e.g. `"paper@26.3"` (the
+/// newest stable build) or `"paper@26.3#273"` (a pinned one). The software parses open (an
+/// unknown one is a validation problem, named as such); the version is checked by validation.
+pub fn parse_server_type(s: &str) -> std::result::Result<(ServerType, String, Build), String> {
+    const EG: &str = "e.g. \"paper@26.3\", or \"paper@26.3#273\" to pin a build";
+    let Some((software, rest)) = s.split_once('@') else {
+        return Err(if ServerType::from(s).is_known() {
+            format!("server.type: {s:?} needs a version: type = \"{s}@<version>\" ({EG})")
+        } else {
+            format!("server.type: {s:?}: expected <software>@<version>[#<build>] ({EG})")
+        });
+    };
+    if software.is_empty() {
+        return Err(format!(
+            "server.type: {s:?}: the server software is missing ({EG})"
+        ));
+    }
+    let (version, build) = match rest.split_once('#') {
+        None => (rest, Build::LatestStable),
         Some((v, b)) => match b.parse::<u32>() {
             Ok(n) if n > 0 && b.bytes().all(|c| c.is_ascii_digit()) => (v, Build::Number(n)),
             _ => {
                 return Err(format!(
-                    "server.paper: {s:?}: the build after '#' must be a number ≥ 1 (e.g. \"26.3#273\")"
+                    "server.type: {s:?}: the build after '#' must be a number ≥ 1 ({EG})"
                 ));
             }
         },
     };
-    if !valid_paper_version(version) {
-        return Err(format!(
-            "server.paper: {s:?}: expected a Paper version, e.g. \"26.3\" or \"26.3#273\""
-        ));
+    if version.is_empty() {
+        return Err(format!("server.type: {s:?}: the version is missing ({EG})"));
     }
-    Ok((version.to_owned(), build))
+    Ok((ServerType::from(software), version.to_owned(), build))
+}
+
+/// The pre-v0.1 `[server]` spellings (`paper = "26.3#273"`, or `type = "paper"` with `version`
+/// and `build`), refused with the `type = "…"` that replaces them.
+fn legacy_server_keys(server: &toml::Table) -> Option<String> {
+    use toml::Value;
+    let legacy: Vec<&str> = ["paper", "version", "build"]
+        .into_iter()
+        .filter(|k| server.contains_key(*k))
+        .collect();
+    if legacy.is_empty() {
+        return None;
+    }
+    let spec = match (server.get("paper"), server.get("version"), server.get("build")) {
+        (Some(Value::String(p)), _, _) => match p.split_once('#') {
+            Some((v, b)) => Some(format!("paper@{v}#{b}")),
+            None => Some(format!("paper@{p}")),
+        },
+        (None, Some(Value::String(v)), b) => {
+            let software = match server.get("type") {
+                Some(Value::String(t)) if !t.contains('@') => t.as_str(),
+                _ => "paper",
+            };
+            match b {
+                Some(Value::Integer(n)) => Some(format!("{software}@{v}#{n}")),
+                _ => Some(format!("{software}@{v}")),
+            }
+        }
+        _ => None,
+    };
+    let fix = spec.map_or_else(
+        || "type = \"paper@<version>\" (or \"paper@<version>#<build>\")".to_owned(),
+        |s| format!("type = \"{s}\""),
+    );
+    Some(format!(
+        "server.{}: no longer supported; the server is one string now: {fix}",
+        legacy.join(", server.")
+    ))
 }
 
 /// One `plugins = [...]` string: `modrinth:<project>@<version>`, or a local `.jar` / directory.
@@ -871,42 +975,16 @@ pub fn parse_plugin_shorthand(s: &str) -> std::result::Result<Plugin, String> {
 }
 
 /// Rewrites the shorthand spellings in a parsed `propel.toml` into the full schema: `[server]
-/// paper = …`, `[server] plugins = [...]` and string entries of a top-level `plugins` array.
-/// Returns whether anything changed; `Err` lists every shorthand problem.
+/// plugins = [...]` and string entries of a top-level `plugins` array; refuses the pre-v0.1
+/// server keys ([`legacy_server_keys`]). Returns whether anything changed; `Err` lists every
+/// problem.
 pub fn expand_shorthand(t: &mut toml::Table) -> std::result::Result<bool, Vec<String>> {
     use toml::Value;
     let mut problems = Vec::new();
     let mut changed = false;
     let mut moved_plugins = None;
     if let Some(Value::Table(server)) = t.get_mut("server") {
-        if let Some(paper) = server.remove("paper") {
-            changed = true;
-            let clash: Vec<&str> = ["type", "version", "build"]
-                .into_iter()
-                .filter(|k| server.contains_key(*k))
-                .collect();
-            if !clash.is_empty() {
-                problems.push(format!(
-                    "server.paper: is shorthand for type/version/build; remove {}",
-                    clash.join(", ")
-                ));
-            }
-            match paper.as_str().map(parse_paper_shorthand) {
-                Some(Ok((version, build))) => {
-                    server.insert("type".into(), Value::String(ServerType::Paper.as_str().into()));
-                    server.insert("version".into(), Value::String(version));
-                    server.insert(
-                        "build".into(),
-                        match build {
-                            Build::Number(n) => Value::Integer(i64::from(n)),
-                            Build::LatestStable => Value::String("latest-stable".into()),
-                        },
-                    );
-                }
-                Some(Err(e)) => problems.push(e),
-                None => problems.push("server.paper: must be a string like \"26.3\"".into()),
-            }
-        }
+        problems.extend(legacy_server_keys(server));
         if let Some(p) = server.remove("plugins") {
             changed = true;
             moved_plugins = Some(p);

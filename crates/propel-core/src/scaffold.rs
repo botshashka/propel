@@ -1,6 +1,6 @@
 //! `propel init` — the starter `propel.toml`.
 //!
-//! The template is a minimal *working* recipe (Paper `latest-stable`, offline guest, default VM
+//! The template is a minimal *working* recipe (Paper's newest stable build, offline guest, default VM
 //! shape) with the optional sections present as comments. The EULA is never implied: without
 //! `--accept-eula` the file says `eula = false` and `propel build` refuses until it is flipped.
 
@@ -61,9 +61,7 @@ schema = {schema}
 name   = "{name}"
 
 [server]
-type    = "paper"
-version = "{v}"
-build   = "latest-stable"        # or a pinned build number; the resolved build is recorded in propel.lock
+type    = "paper@{v}"             # the newest stable build; "paper@{v}#<build>" pins one (propel.lock records it)
 {eula}
 
 # [server.properties]            # merged over Propel's defaults: online-mode=false, white-list=false
@@ -88,6 +86,9 @@ egress = "none"                  # offline guest (deterministic tests); "nat" op
 [snapshot]
 ready  = "{ready}"                   # ready when a real Server List Ping answers
 settle = "{settle}"
+# warmup_join = false            # default: one throwaway offline join before the snapshot, so a
+#                                # restored server's first real join is fast (off with
+#                                # online-mode or white-list)
 "#,
         name = opts.name,
         schema = crate::recipe::RECIPE_SCHEMA,
@@ -119,6 +120,8 @@ mod tests {
         assert!(!r.server.eula);
         assert_eq!(r.server.version, "26.3");
         assert_eq!(r.server.build, Build::LatestStable);
+        assert_eq!(r.server.type_spec(), "paper@26.3");
+        assert!(r.warmup_join(), "an offline server warms its first join");
         assert_eq!(r.name.as_deref(), Some("my-plugin"));
         assert_eq!(r.vm, crate::recipe::Vm::default(), "spelled-out defaults");
         assert_eq!(r.snapshot, crate::recipe::SnapshotSpec::default());
@@ -144,7 +147,8 @@ mod tests {
                         || rest.starts_with("source")
                         || rest.starts_with("path")
                         || rest.starts_with("project")
-                        || rest.starts_with("version") =>
+                        || rest.starts_with("version")
+                        || rest.starts_with("warmup_join") =>
                 {
                     rest.to_owned()
                 }
@@ -154,6 +158,7 @@ mod tests {
             .join("\n");
         let r = Recipe::from_toml(&uncommented, None).unwrap();
         assert_eq!(r.plugins.len(), 2);
+        assert_eq!(r.snapshot.warmup_join, Some(false));
         r.validate_for_build(None).unwrap();
     }
 

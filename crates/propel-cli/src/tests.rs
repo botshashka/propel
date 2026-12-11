@@ -593,9 +593,7 @@ fn init_reports_io_failures_as_internal() {
 // ---- build (local checks) ------------------------------------------------------------------
 
 fn write_recipe(dir: &Path, extra: &str) -> PathBuf {
-    let text = format!(
-        "schema = 1\nname = \"t\"\n[server]\ntype = \"paper\"\nversion = \"26.3\"\nbuild = \"latest-stable\"\neula = true\n{extra}"
-    );
+    let text = format!("schema = 1\nname = \"t\"\n[server]\ntype = \"paper@26.3\"\neula = true\n{extra}");
     let p = dir.join("propel.toml");
     std::fs::write(&p, text).unwrap();
     p

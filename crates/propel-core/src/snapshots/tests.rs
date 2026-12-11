@@ -111,7 +111,7 @@ impl Fx {
 /// A real `recipe.json`: a resolved recipe whose only artifact is a Paper jar of digest `jar`.
 fn recipe_record(jar: Sha256Hex) -> Vec<u8> {
     let recipe =
-        crate::recipe::Recipe::from_toml("[server]\npaper = \"26.3#273\"\neula = true\n", None).unwrap();
+        crate::recipe::Recipe::from_toml("[server]\ntype = \"paper@26.3#273\"\neula = true\n", None).unwrap();
     let res = crate::resolved::Resolution {
         server_build: 273,
         server_sha256: jar,

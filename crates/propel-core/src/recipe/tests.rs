@@ -10,9 +10,7 @@ pub(crate) fn spec_example() -> String {
 name   = "lp-demo"                          # default snapshot name
 
 [server]
-type    = "paper"                           # v0.1: paper only
-version = "26.3"
-build   = 273                               # or "latest-stable": resolved at prepare, recorded in propel.lock
+type    = "paper@26.3#273"                  # v0.1: paper only; "paper@26.3" = the newest stable build (propel.lock records it)
 sha256  = "{H}"   # optional; enforced if present
 eula    = true                              # REQUIRED: explicit Mojang EULA acceptance; never implied
 
@@ -57,7 +55,8 @@ dns    = ["1.1.1.1"]                        # used only when egress = "nat"
 [snapshot]
 ready    = "slp"                            # "slp" | "log:<regex>"; both also require Paper's "Done (" line
 warmup   = [ {{ line = "lp creategroup base", expect = "successfully created", timeout = "10s" }} ]
-settle   = "20s"                            # proven default [B][CF]
+settle   = "3s"                             # the default
+warmup_join = true                          # default unless online-mode or white-list: one offline join, then its files are removed
 prep     = true                             # GC.run + drop_caches before pause (needs init_on_free=1)
 max_age  = "7d"
 debug_exec = true
@@ -66,7 +65,7 @@ debug_exec = true
 }
 
 pub(crate) fn minimal() -> &'static str {
-    "schema = 1\n[server]\ntype = \"paper\"\nversion = \"26.3\"\nbuild = \"latest-stable\"\neula = true\n"
+    "schema = 1\n[server]\ntype = \"paper@26.3\"\neula = true\n"
 }
 
 #[test]
@@ -75,6 +74,13 @@ fn parses_the_spec_example() {
     r.validate_for_build(None).unwrap();
     assert_eq!(r.name.as_deref(), Some("lp-demo"));
     assert_eq!(r.server.build, Build::Number(273));
+    assert_eq!(
+        (r.server.kind.as_str(), r.server.version.as_str()),
+        ("paper", "26.3")
+    );
+    assert_eq!(r.server.type_spec(), "paper@26.3#273");
+    assert_eq!(r.snapshot.warmup_join, Some(true));
+    assert!(r.warmup_join());
     assert_eq!(r.server.sha256, Some(H.parse().unwrap()));
     assert_eq!(r.server.properties["view-distance"], PropertyValue::Int(6));
     assert_eq!(r.server.properties["online-mode"], PropertyValue::Bool(false));
@@ -106,7 +112,7 @@ fn parses_the_spec_example() {
         r.snapshot.warmup[0].expect.as_deref(),
         Some("successfully created")
     );
-    assert_eq!(r.snapshot.settle.as_millis(), 20_000);
+    assert_eq!(r.snapshot.settle.as_millis(), 3_000);
     assert_eq!(r.snapshot.max_age.as_secs(), 604_800);
 }
 
@@ -129,6 +135,9 @@ fn defaults_apply_to_a_minimal_recipe() {
     assert_eq!(r.snapshot, SnapshotSpec::default());
     assert_eq!(r.snapshot.ready, ReadyCondition::Slp);
     assert!(r.snapshot.prep && r.snapshot.debug_exec);
+    assert_eq!(r.snapshot.settle.as_secs(), DEFAULT_SETTLE_SECS);
+    assert_eq!(r.snapshot.warmup_join, None);
+    assert!(r.warmup_join() && !r.online_mode());
 }
 
 #[test]
@@ -146,7 +155,7 @@ fn round_trips_through_toml() {
 fn round_trips_through_json_for_the_api() {
     let r = Recipe::from_toml(&spec_example(), None).unwrap();
     let json = serde_json::to_value(&r).unwrap();
-    assert_eq!(json["server"]["build"], serde_json::json!(273));
+    assert_eq!(json["server"]["type"], serde_json::json!("paper@26.3#273"));
     assert_eq!(json["snapshot"]["max_age"], serde_json::json!("7d"));
     assert_eq!(serde_json::from_value::<Recipe>(json).unwrap(), r);
 }
@@ -188,10 +197,11 @@ fn merge(base: &str, extra: &str) -> String {
 #[test]
 fn rejects_wrong_types_and_values_at_parse_time() {
     for (from, to) in [
-        ("build = \"latest-stable\"", "build = \"latest\""),
-        ("build = \"latest-stable\"", "build = -1"),
-        ("build = \"latest-stable\"", "build = 4294967296"),
-        ("build = \"latest-stable\"", "build = 1.5"),
+        ("\"paper@26.3\"", "\"paper@26.3#latest\""),
+        ("\"paper@26.3\"", "\"paper@26.3#-1\""),
+        ("\"paper@26.3\"", "\"paper@26.3#4294967296\""),
+        ("\"paper@26.3\"", "\"paper@26.3#1.5\""),
+        ("\"paper@26.3\"", "[\"paper@26.3\"]"),
         ("eula = true", "eula = \"yes\""),
         ("eula = true\n", ""),
     ] {
@@ -224,7 +234,7 @@ fn rejects_wrong_types_and_values_at_parse_time() {
 fn unknown_vocabulary_parses_but_fails_validation() {
     for (text, want) in [
         (
-            minimal().replace("type = \"paper\"", "type = \"folia\""),
+            minimal().replace("type = \"paper@26.3\"", "type = \"folia@1.21\""),
             "server.type: unknown",
         ),
         (
@@ -406,16 +416,157 @@ fn eula_false_alone_is_reported_alone() {
 }
 
 #[test]
-fn build_zero_and_empty_version_are_invalid() {
-    let r = Recipe::from_toml(
-        &minimal()
-            .replace("\"latest-stable\"", "0")
-            .replace("\"26.3\"", "\" \""),
+fn server_type_strings_parse_strictly() {
+    let ok = |s: &str| parse_server_type(s).unwrap();
+    assert_eq!(
+        ok("paper@26.3"),
+        (ServerType::Paper, "26.3".into(), Build::LatestStable)
+    );
+    assert_eq!(
+        ok("paper@26.3#273"),
+        (ServerType::Paper, "26.3".into(), Build::Number(273))
+    );
+    assert_eq!(ok("paper@1.21.11-rc3#7").1, "1.21.11-rc3");
+    // Another software parses (validation names it); so does an odd version.
+    assert_eq!(ok("folia@1.21").0, ServerType::Other("folia".into()));
+    assert_eq!(ok("paper@26@3").1, "26@3");
+    for (s, needle) in [
+        ("paper", "\"paper\" needs a version: type = \"paper@<version>\""),
+        ("26.3", "expected <software>@<version>[#<build>]"),
+        ("", "expected <software>@<version>[#<build>]"),
+        ("@26.3", "the server software is missing"),
+        ("paper@", "the version is missing"),
+        ("paper@#273", "the version is missing"),
+        ("paper@26.3#", "must be a number ≥ 1"),
+        ("paper@26.3#0", "must be a number ≥ 1"),
+        ("paper@26.3#+273", "must be a number ≥ 1"),
+        ("paper@26.3#x", "must be a number ≥ 1"),
+        ("paper@26.3#99999999999", "must be a number ≥ 1"),
+    ] {
+        let e = parse_server_type(s).unwrap_err();
+        assert!(e.starts_with("server.type: "), "{s:?}: {e}");
+        assert!(e.contains(needle), "{s:?}: {e}");
+    }
+    // A type string survives the round trip through TOML and JSON.
+    for spec in ["paper@26.3", "paper@26.3#273"] {
+        let r = Recipe::from_toml(&format!("[server]\ntype = \"{spec}\"\neula = true\n"), None).unwrap();
+        assert_eq!(r.server.type_spec(), spec);
+        assert!(
+            r.to_toml().contains(&format!("type = \"{spec}\"")),
+            "{}",
+            r.to_toml()
+        );
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["server"]["type"], spec);
+        assert_eq!(serde_json::from_value::<Recipe>(json).unwrap(), r);
+    }
+}
+
+#[test]
+fn the_pre_v0_1_server_keys_are_refused_with_their_replacement() {
+    for (server, fix) in [
+        ("paper = \"26.3\"", "type = \"paper@26.3\""),
+        ("paper = \"26.3#273\"", "type = \"paper@26.3#273\""),
+        (
+            "paper = 26",
+            "type = \"paper@<version>\" (or \"paper@<version>#<build>\")",
+        ),
+        (
+            "type = \"paper\"\nversion = \"26.3\"\nbuild = 273",
+            "type = \"paper@26.3#273\"",
+        ),
+        (
+            "type = \"paper\"\nversion = \"26.3\"\nbuild = \"latest-stable\"",
+            "type = \"paper@26.3\"",
+        ),
+        ("version = \"26.3\"", "type = \"paper@26.3\""),
+        (
+            "type = \"paper@26.3\"\nversion = \"26.4\"",
+            "type = \"paper@26.4\"",
+        ),
+        ("type = \"paper@26.3\"\nbuild = 7", "type = \"paper@<version>\""),
+    ] {
+        let text = format!("[server]\n{server}\neula = true\n");
+        let e = Recipe::from_toml(&text, Some("propel.toml")).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::RecipeInvalid);
+        let s = e.to_string();
+        assert!(
+            s.contains("no longer supported; the server is one string now"),
+            "{text}: {s}"
+        );
+        assert!(s.contains(fix), "{text}: want {fix}: {s}");
+    }
+    // Every legacy key is named.
+    let e = Recipe::from_toml(
+        "[server]\npaper = \"26.3\"\nversion = \"1\"\nbuild = 2\neula = true\n",
         None,
     )
-    .unwrap();
+    .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("server.paper, server.version, server.build: no longer supported"),
+        "{e}"
+    );
+}
+
+#[test]
+fn an_unknown_software_or_a_bad_version_is_a_validation_problem() {
+    let r = Recipe::from_toml("[server]\ntype = \"folia@1.21\"\neula = true\n", None).unwrap();
     let e = r.validate(None).unwrap_err().to_string();
-    assert!(e.contains("server.build") && e.contains("server.version"), "{e}");
+    assert!(
+        e.contains("server.type: unknown server software \"folia\" (supported: paper)"),
+        "{e}"
+    );
+    let r = Recipe::from_toml("[server]\ntype = \"paper@26/3\"\neula = true\n", None).unwrap();
+    let e = r.validate(None).unwrap_err().to_string();
+    assert!(
+        e.contains("server.type: \"26/3\" is not a Paper version (e.g. \"paper@26.3\")"),
+        "{e}"
+    );
+    let e = Recipe::from_toml("[server]\ntype = 26\neula = true\n", None).unwrap_err();
+    assert!(e.to_string().contains("expected a string"), "{e}");
+}
+
+#[test]
+fn warmup_join_defaults_from_online_mode_and_the_white_list() {
+    let r = |props: &str, snap: &str| {
+        Recipe::from_toml(
+            &format!("[server]\ntype = \"paper@26.3\"\neula = true\n[server.properties]\n{props}\n[snapshot]\n{snap}\n"),
+            None,
+        )
+        .unwrap()
+    };
+    for (props, snap, want) in [
+        ("", "", true),
+        ("\"online-mode\" = false", "", true),
+        ("\"online-mode\" = true", "", false),
+        ("\"online-mode\" = \"TRUE\"", "", false),
+        ("\"online-mode\" = \"no\"", "", true),
+        // Java's Properties drops the whitespace after `=`, but keeps what trails the value.
+        ("\"online-mode\" = \" \\ttrue\"", "", false),
+        ("\"online-mode\" = \"true \"", "", true),
+        ("\"online-mode\" = 1", "", true),
+        ("\"white-list\" = true", "", false),
+        ("\"white-list\" = true", "warmup_join = true", true),
+        ("", "warmup_join = false", false),
+    ] {
+        let rec = r(props, snap);
+        assert_eq!(rec.warmup_join(), want, "{props} / {snap}");
+        rec.validate_for_build(None).unwrap();
+    }
+    let e = r("\"online-mode\" = true", "warmup_join = true")
+        .validate_for_build(None)
+        .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("snapshot.warmup_join: the warmup join is an offline login"),
+        "{e}"
+    );
+    // Off explicitly with online mode is fine.
+    r("\"online-mode\" = true", "warmup_join = false")
+        .validate_for_build(None)
+        .unwrap();
+    assert!(property_on(&BTreeMap::new(), "x", true));
 }
 
 #[test]
@@ -511,11 +662,11 @@ fn port_problems_are_shared_with_ad_hoc_boots() {
 
 #[test]
 fn the_three_line_shorthand_is_the_minimal_recipe() {
-    let short = "[server]\npaper = \"26.3\"\neula  = true\n";
+    let short = "[server]\ntype = \"paper@26.3\"\neula  = true\n";
     let r = Recipe::from_toml(short, None).unwrap();
     assert_eq!(r, Recipe::from_toml(minimal(), None).unwrap());
     r.validate_for_build(None).unwrap();
-    let pinned = Recipe::from_toml("[server]\npaper = \"26.3#273\"\neula = true\n", None).unwrap();
+    let pinned = Recipe::from_toml("[server]\ntype = \"paper@26.3#273\"\neula = true\n", None).unwrap();
     assert_eq!(pinned.server.build, Build::Number(273));
     assert_eq!(pinned.server.version, "26.3");
     assert_eq!(pinned.server.kind, ServerType::Paper);
@@ -537,8 +688,8 @@ fn plugin_strings_expand_to_full_entries_under_server_or_top_level() {
         },
     ];
     let list = r#"["./plugins", "modrinth:luckperms@5.5.71", "build/libs/x.jar"]"#;
-    let under_server = format!("[server]\npaper = \"26.3\"\neula = true\nplugins = {list}\n");
-    let top = format!("plugins = {list}\n[server]\npaper = \"26.3\"\neula = true\n");
+    let under_server = format!("[server]\ntype = \"paper@26.3\"\neula = true\nplugins = {list}\n");
+    let top = format!("plugins = {list}\n[server]\ntype = \"paper@26.3\"\neula = true\n");
     for text in [under_server, top] {
         let r = Recipe::from_toml(&text, None).unwrap();
         assert_eq!(r.plugins, want, "{text}");
@@ -557,10 +708,11 @@ fn plugin_strings_expand_to_full_entries_under_server_or_top_level() {
 }
 
 #[test]
-fn shorthand_and_full_spelling_hash_identically() {
+fn plugin_shorthand_and_full_spelling_hash_identically() {
     use crate::resolved::{Resolution, ResolvedFile, ResolvedRecipe};
-    let short = "[server]\npaper = \"26.3#273\"\neula = true\nplugins = [\"modrinth:luckperms@5.5.71\"]\n";
-    let full = "schema = 1\n[server]\ntype = \"paper\"\nversion = \"26.3\"\nbuild = 273\neula = true\n\
+    let short =
+        "[server]\ntype = \"paper@26.3#273\"\neula = true\nplugins = [\"modrinth:luckperms@5.5.71\"]\n";
+    let full = "schema = 1\n[server]\ntype = \"paper@26.3#273\"\neula = true\n\
                 [[plugins]]\nsource = \"modrinth\"\nproject = \"luckperms\"\nversion = \"5.5.71\"\n";
     let res = Resolution {
         server_build: 273,
@@ -583,8 +735,8 @@ fn shorthand_and_full_spelling_hash_identically() {
 #[test]
 fn a_missing_eula_is_refused_with_the_fix() {
     for text in [
-        "[server]\npaper = \"26.3\"\n",
-        "schema = 1\n[server]\ntype = \"paper\"\nversion = \"26.3\"\nbuild = 1\n",
+        "[server]\ntype = \"paper@26.3\"\n",
+        "schema = 1\n[server]\ntype = \"paper@26.3#1\"\n",
     ] {
         let e = Recipe::from_toml(text, Some("x/propel.toml")).unwrap_err();
         let s = e.to_string();
@@ -595,7 +747,7 @@ fn a_missing_eula_is_refused_with_the_fix() {
         );
         assert!(s.contains("x/propel.toml"), "{s}");
     }
-    let e = Recipe::from_toml("[server]\npaper = \"26.3\"\neula = false\n", None)
+    let e = Recipe::from_toml("[server]\ntype = \"paper@26.3\"\neula = false\n", None)
         .unwrap()
         .validate_for_build(None)
         .unwrap_err();
@@ -605,7 +757,7 @@ fn a_missing_eula_is_refused_with_the_fix() {
 #[test]
 fn bad_shorthand_is_reported_all_at_once() {
     let e = Recipe::from_toml(
-        "plugins = [\"x.jar\"]\n[server]\npaper = \"26.3#x\"\ntype = \"paper\"\neula = true\nplugins = [\"modrinth:lp\", \"https://e.org/a.jar\", \"\"]\n",
+        "plugins = [\"x.jar\"]\n[server]\npaper = \"26.3#x\"\neula = true\nplugins = [\"modrinth:lp\", \"https://e.org/a.jar\", \"\"]\n",
         None,
     )
     .unwrap_err();
@@ -614,42 +766,36 @@ fn bad_shorthand_is_reported_all_at_once() {
     };
     let all = problems.join("\n");
     for needle in [
-        "remove type",
-        "the build after '#' must be a number",
+        "server.paper: no longer supported",
         "given both under [server] and at the top level",
     ] {
         assert!(all.contains(needle), "{needle}: {all}");
     }
     let cases = [
-        ("[server]\npaper = 26\neula = true\n", "must be a string"),
-        ("[server]\npaper = \"26.3#0\"\neula = true\n", "≥ 1"),
+        ("[server]\ntype = \"paper@26.3#0\"\neula = true\n", "≥ 1"),
         (
-            "[server]\npaper = \"26 3\"\neula = true\n",
-            "expected a Paper version",
+            "[server]\ntype = \"paper@#5\"\neula = true\n",
+            "the version is missing",
         ),
         (
-            "[server]\npaper = \"#5\"\neula = true\n",
-            "expected a Paper version",
-        ),
-        (
-            "[server]\npaper = \"26.3\"\neula = true\nplugins = \"x\"\n",
+            "[server]\ntype = \"paper@26.3\"\neula = true\nplugins = \"x\"\n",
             "plugins: must be a list",
         ),
         (
-            "[server]\npaper = \"26.3\"\neula = true\nplugins = [\"modrinth:lp@\"]\n",
+            "[server]\ntype = \"paper@26.3\"\neula = true\nplugins = [\"modrinth:lp@\"]\n",
             "modrinth:<project>@<exact version>",
         ),
         (
-            "[server]\npaper = \"26.3\"\neula = true\nplugins = [\"http://e.org/a.jar\"]\n",
+            "[server]\ntype = \"paper@26.3\"\neula = true\nplugins = [\"http://e.org/a.jar\"]\n",
             "needs its sha256",
         ),
         (
-            "[server]\npaper = \"26.3\"\neula = true\nplugins = [\" \"]\n",
+            "[server]\ntype = \"paper@26.3\"\neula = true\nplugins = [\" \"]\n",
             "is empty",
         ),
-        // A shorthand recipe still rejects unknown keys (after the rewrite, without spans).
+        // A plugin-shorthand recipe still rejects unknown keys (after the rewrite, without spans).
         (
-            "[server]\npaper = \"26.3\"\neula = true\ntypo = 1\n",
+            "[server]\ntype = \"paper@26.3\"\neula = true\ntypo = 1\nplugins = [\"a.jar\"]\n",
             "unknown field `typo`",
         ),
     ];
@@ -661,7 +807,7 @@ fn bad_shorthand_is_reported_all_at_once() {
 
 #[test]
 fn inputs_stay_inside_the_recipe_dir_and_off_propels_own_paths() {
-    let base = "[server]\npaper = \"26.3\"\neula = true\n";
+    let base = "[server]\ntype = \"paper@26.3\"\neula = true\n";
     let cases = [
         (
             format!("plugins = [\"../x.jar\"]\n{base}"),
@@ -697,15 +843,16 @@ fn inputs_stay_inside_the_recipe_dir_and_off_propels_own_paths() {
             "level-name: \"plugins\" is one of the server's own",
         ),
         (
+            format!("{base}[server.properties]\n\"level-name\" = \"bukkit.yml\"\n"),
+            "level-name: \"bukkit.yml\" is one of the server's own",
+        ),
+        (
             format!("{base}[server.properties]\n\"level-name\" = \"a/b\"\n"),
             "must be one directory name",
         ),
         (format!("name = \"snp_x\"\n{base}"), "must not start with `snp_`"),
-        (base.replace("26.3", "26.3?x"), "expected a Paper version"),
-        (
-            base.replace("paper = \"26.3\"", "paper = \"26.3#+273\""),
-            "must be a number",
-        ),
+        (base.replace("26.3", "26.3?x"), "is not a Paper version"),
+        (base.replace("paper@26.3", "paper@26.3#+273"), "must be a number"),
         (
             format!("plugins = [\"hangar:luckperms@5\"]\n{base}"),
             "unknown source \"hangar\"",
@@ -721,16 +868,6 @@ fn inputs_stay_inside_the_recipe_dir_and_off_propels_own_paths() {
             .unwrap_err();
         assert!(e.to_string().contains(needle), "{needle}: {e}");
     }
-    // The long form gets the same version check as the shorthand.
-    let long = "[server]\ntype = \"paper\"\nversion = \"26/3\"\nbuild = 1\neula = true\n";
-    let e = Recipe::from_toml(long, None)
-        .and_then(|r| r.validate_for_build(None))
-        .unwrap_err();
-    assert!(
-        e.to_string()
-            .contains("server.version: \"26/3\" is not a Paper version"),
-        "{e}"
-    );
     // `C:`-style single letters are paths, not schemes; `.` and plain subpaths are fine.
     assert!(matches!(
         parse_plugin_shorthand("C:x.jar"),

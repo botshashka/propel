@@ -44,6 +44,9 @@
     "view-distance": 6,
     "white-list": false
   },
+  "defaults": {
+    "bukkit.yml": "1cd64662ab1efaee5c09751a28a334e9d26a39d062bf5550aa8c83d71ff3d8e3"
+  },
   "vm": {
     "memory_mib": 2048,
     "vcpus": 2,
@@ -77,9 +80,10 @@
         "timeout_ms": 10000
       }
     ],
-    "settle_ms": 20000,
+    "settle_ms": 3000,
     "prep": true,
     "max_age_s": 604800,
-    "debug_exec": true
+    "debug_exec": true,
+    "warmup_join": true
   }
 }
