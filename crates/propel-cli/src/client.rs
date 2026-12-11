@@ -271,6 +271,27 @@ pub fn connect(
     }
 }
 
+/// [`connect`] for what only reads or ends instances (`ls`, `kill`, `ping`): `None` when the
+/// macOS bridge's VM sleeps ([`crate::lima::Bridge::ensure_awake`]), which is left asleep, as
+/// no instance can run in it. `--host` and Linux always connect.
+pub fn connect_awake(
+    ctx: &Ctx,
+    host: Option<&Host>,
+    policy: crate::lima::Policy,
+    o: crate::Out,
+    err: &mut dyn Write,
+) -> Result<Option<Client>> {
+    match (host, &ctx.bridge) {
+        (None, Some(b)) => {
+            let mut sp = crate::ui::Spinner::new(o.ui, o.quiet, err);
+            let awake = b.ensure_awake(policy, &mut |m| sp.step(m))?;
+            sp.finish_phase(None);
+            Ok(awake.map(|_| b.client()))
+        }
+        _ => Ok(Some(Client::new(ctx, host))),
+    }
+}
+
 impl Client {
     /// The client for this command: `--host`/`PROPEL_HOST`, else the daemon socket in the run
     /// dir.

@@ -8,7 +8,8 @@
 //!
 //! 1. `GET /v1/health` on the forwarded socket;
 //! 2. nothing answers: a stopped VM is started (`limactl start`, one status line on stderr), a
-//!    running one is given time, then health again;
+//!    running one is given time (and started again if it powers off meanwhile), then health
+//!    again;
 //! 3. the build-id handshake: a daemon of another build is upgraded in place when it holds no
 //!    instance and no build (the embedded linux-aarch64 `propel` is copied in and the service
 //!    restarted), and is otherwise `version_mismatch` (exit 3) — except for the commands that
@@ -17,11 +18,19 @@
 //! Steps 2–3 (and `setup`, and the `vm` commands that change the VM) run under
 //! [`Bridge::lock`], so concurrent commands start the VM or upgrade its daemon once.
 //!
-//! SSH (`limactl copy` / `limactl shell`) happens only in `setup`, an upgrade and `vm shell`.
+//! The VM sleeps when unused: its daemon runs with `--idle-exit 30m --idle-poweroff` (a systemd
+//! drop-in, [`IDLE_DROPIN`]), so after 30 minutes with no instance, build, disk tier or request
+//! it shuts down cleanly and powers the VM off, and macOS gets all of its memory back. The next
+//! command starts it again. What only reads instances (`ls`, `kill`, `ping`) never wakes a
+//! sleeping VM ([`Bridge::ensure_awake`]): nothing can run in a stopped one.
+//!
+//! SSH (`limactl copy` / `limactl shell`) happens only in `setup`, an upgrade, `vm shell` and
+//! `vm config --idle-timeout`.
 
 use crate::client::{Client, Target};
 use propel_core::daemon::listen::TOKEN_FILE;
 use propel_core::digest::Sha256Hex;
+use propel_core::duration::HumanDuration;
 use propel_core::macos::VmShape;
 use propel_core::{PropelError, Result};
 use propel_proto::api::Health;
@@ -49,12 +58,113 @@ pub const RENDERED: &str = "propel-vm.yaml";
 /// The client-side lock that serialises starting the VM, upgrading its daemon and `setup`
 /// between concurrent `propel` commands, under `LIMA_HOME` (Lima skips dot files).
 pub const BRIDGE_LOCK: &str = ".propel-bridge.lock";
-/// What runs inside the VM, as root, after the upload: install the binary (and the `ppl`
-/// alias), let it install its runtime and systemd units (idempotent: seconds once installed),
-/// and restart the daemon on the new binary.
-pub const INSTALL_SCRIPT: &str = "set -e; install -m 0755 /tmp/propel.new /usr/local/bin/propel; \
-     ln -sf propel /usr/local/bin/ppl; rm -f /tmp/propel.new; /usr/local/bin/propel --quiet setup; \
-     systemctl restart propel.service";
+/// The systemd drop-in inside the VM that sets the daemon's idle timeout ([`idle_dropin`]).
+pub const IDLE_DROPIN: &str = "/etc/systemd/system/propel.service.d/lima-idle.conf";
+/// How long the VM stays up unused by default: warm across a coding break, yet all of the Mac's
+/// memory back soon after walking away.
+pub const DEFAULT_IDLE_TIMEOUT: HumanDuration = HumanDuration::from_secs(30 * 60);
+/// The shortest idle timeout `propel vm config` accepts: below it the VM would power off
+/// between two commands.
+pub const MIN_IDLE_TIMEOUT: HumanDuration = HumanDuration::from_secs(60);
+
+/// How long the VM's daemon waits, unused, before it shuts down and powers the VM off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleTimeout {
+    /// Never: the VM runs until `propel vm stop`.
+    Off,
+    After(HumanDuration),
+}
+
+impl Default for IdleTimeout {
+    fn default() -> Self {
+        IdleTimeout::After(DEFAULT_IDLE_TIMEOUT)
+    }
+}
+
+impl std::fmt::Display for IdleTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IdleTimeout::Off => f.write_str("off"),
+            IdleTimeout::After(d) => d.fmt(f),
+        }
+    }
+}
+
+impl std::str::FromStr for IdleTimeout {
+    type Err = String;
+
+    /// `off` (or `0`), else a duration of at least [`MIN_IDLE_TIMEOUT`] (`15m`, `2h`).
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        if s.eq_ignore_ascii_case("off") || s == "0" {
+            return Ok(IdleTimeout::Off);
+        }
+        let d: HumanDuration = s.parse().map_err(|e| format!("{e} (or `off`)"))?;
+        if d.as_millis() == 0 {
+            return Ok(IdleTimeout::Off);
+        }
+        if d < MIN_IDLE_TIMEOUT {
+            return Err(format!(
+                "{s:?}: at least {MIN_IDLE_TIMEOUT} (or `off`), so the VM stays up between commands"
+            ));
+        }
+        Ok(IdleTimeout::After(d))
+    }
+}
+
+/// The [`IDLE_DROPIN`] for `t`: it overrides the unit's `ExecStart` to add `--idle-exit T
+/// --idle-poweroff`, or (`off`) records that there is no timeout, so an upgrade, which writes
+/// the default only where no drop-in exists, keeps it. No `'` or backtick: it travels in
+/// single quotes.
+pub fn idle_dropin(t: IdleTimeout) -> String {
+    let head = "# Installed by propel on macOS; change it with: propel vm config --idle-timeout DUR|off\n";
+    match t {
+        IdleTimeout::Off => format!("{head}# Idle timeout off: propel-vm runs until propel vm stop.\n"),
+        IdleTimeout::After(d) => format!(
+            "{head}# After {d} with no instance, build, disk tier or request, the daemon shuts down\n\
+             # cleanly and powers propel-vm off; the next propel command starts it again.\n\
+             [Service]\nExecStart=\nExecStart={GUEST_BIN} serve --idle-exit {d} --idle-poweroff\n"
+        ),
+    }
+}
+
+/// Shell (as root) that writes [`idle_dropin`] in place, atomically.
+fn write_idle(t: IdleTimeout) -> String {
+    let lines: Vec<String> = idle_dropin(t).lines().map(|l| format!("'{l}'")).collect();
+    format!(
+        "mkdir -p {dir}; printf '%s\\n' {lines} > {IDLE_DROPIN}.new; mv {IDLE_DROPIN}.new {IDLE_DROPIN}",
+        dir = IDLE_DROPIN.rsplit_once('/').map_or("/", |(d, _)| d),
+        lines = lines.join(" ")
+    )
+}
+
+/// Shell (as root) that makes the daemon start at boot when there is a timeout (so a VM booted
+/// by anything sleeps again when unused) or only on demand when there is none. The unit must
+/// exist: `propel setup` writes it.
+fn boot_idle(t: IdleTimeout) -> &'static str {
+    match t {
+        IdleTimeout::Off => "systemctl disable --quiet propel.service",
+        IdleTimeout::After(_) => "systemctl enable --quiet propel.service",
+    }
+}
+
+/// What `propel vm config --idle-timeout` runs inside the VM, as root: the drop-in, then the
+/// daemon restarted on it.
+pub fn idle_script(t: IdleTimeout) -> String {
+    format!(
+        "set -e; {}; systemctl daemon-reload; {}; systemctl restart propel.service",
+        write_idle(t),
+        boot_idle(t)
+    )
+}
+
+/// What runs inside the VM, as root, after the upload (`lima/install.sh`, which `cargo xtask
+/// lima-dev` runs too): install the binary (and the `ppl` alias), write the default idle drop-in
+/// ([`idle_dropin`]) unless one exists, so a setting survives upgrades, let the binary install
+/// its runtime and systemd units (idempotent: seconds once installed), enable the daemon at boot
+/// if it wrote the default drop-in (only now: on a fresh VM the unit exists only after `setup`),
+/// and restart the daemon on the new binary. Its drop-in is [`write_idle`] and its enable
+/// [`boot_idle`] of the default, as a test checks.
+pub const INSTALL_SCRIPT: &str = include_str!("../../../lima/install.sh");
 
 mod embedded {
     include!(concat!(env!("OUT_DIR"), "/linux_payload.rs"));
@@ -202,6 +312,12 @@ pub struct LimaInstance {
 impl LimaInstance {
     pub fn running(&self) -> bool {
         self.status == "Running"
+    }
+
+    /// Stopped (by its idle timeout, `propel vm stop` or a reboot of the Mac): nothing runs in
+    /// it, so nothing can be listed or killed there.
+    pub fn asleep(&self) -> bool {
+        self.status == "Stopped"
     }
 }
 
@@ -377,10 +493,24 @@ impl Bridge {
 
     /// Health, polled until it answers or `ready` runs out.
     pub fn wait_healthy(&self) -> Result<Health> {
+        self.wait(None)
+    }
+
+    /// [`Bridge::wait_healthy`]; with `restart`, a VM that stops meanwhile (it was powering off
+    /// when the command came) is started again, once.
+    fn wait(&self, mut restart: Option<&mut dyn FnMut(&str)>) -> Result<Health> {
         let t = Instant::now();
         loop {
             match self.health() {
                 Ok(h) => return Ok(h),
+                Err(_)
+                    if restart.is_some() && self.instance()?.as_ref().is_some_and(LimaInstance::asleep) =>
+                {
+                    if let Some(say) = restart.take() {
+                        say(&format!("Starting {VM} (Lima, ~10–20 s)…"));
+                    }
+                    self.start_vm()?;
+                }
                 Err(e) if t.elapsed() >= self.timing.ready => {
                     return Err(PropelError::DaemonUnreachable {
                         host: format!("unix:{}", self.socket.display()),
@@ -428,6 +558,24 @@ impl Bridge {
         {
             return Ok(h);
         }
+        self.settle(policy, say)
+    }
+
+    /// [`Bridge::ensure`], except that a sleeping VM ([`LimaInstance::asleep`]) is left asleep:
+    /// `None` then, found with one `limactl list` (no SSH, nothing started). For what only reads
+    /// or ends instances: none can run in a stopped VM.
+    pub fn ensure_awake(&self, policy: Policy, say: &mut dyn FnMut(&str)) -> Result<Option<Health>> {
+        match self.health() {
+            Ok(h) if self.current(&h) => return Ok(Some(h)),
+            Ok(_) => {}
+            Err(_) if self.instance()?.as_ref().is_some_and(LimaInstance::asleep) => return Ok(None),
+            Err(_) => {}
+        }
+        self.settle(policy, say).map(Some)
+    }
+
+    /// The daemon reached and handshaken, under [`Bridge::lock`].
+    fn settle(&self, policy: Policy, say: &mut dyn FnMut(&str)) -> Result<Health> {
         let _lock = self.lock()?;
         let h = self.reach(say)?;
         self.handshake(h, policy, say)
@@ -452,7 +600,7 @@ impl Bridge {
             }
             Some(_) => {
                 say(&format!("Waiting for the propel daemon in {VM}…"));
-                self.wait_healthy()
+                self.wait(Some(say))
             }
         }
     }
@@ -596,9 +744,18 @@ impl Bridge {
         Ok(s)
     }
 
+    /// Sets the VM's idle timeout ([`idle_script`]: one SSH session) and restarts its daemon
+    /// on it. The VM must run.
+    pub fn set_idle_timeout(&self, t: IdleTimeout) -> Result<()> {
+        self.limactl
+            .run(&["shell", "--workdir", "/", VM, "sudo", "sh", "-c", &idle_script(t)])
+            .map(drop)
+    }
+
     /// `propel setup` on macOS (spec §5.5 step 1): create and start `propel-vm`, install this
-    /// build's daemon in it, wait for the forwarded socket, mirror the token. A second run with
-    /// everything in place changes nothing (one `limactl list`, one health request).
+    /// build's daemon in it (with the default idle timeout), wait for the forwarded socket,
+    /// mirror the token. A second run with everything in place changes nothing (one `limactl
+    /// list`, one health request).
     pub fn setup(&self, shape: VmShape, force: bool, say: &mut dyn FnMut(&str)) -> Result<SetupReport> {
         let t0 = Instant::now();
         self.payload.require()?;

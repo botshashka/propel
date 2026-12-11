@@ -118,7 +118,13 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   flock, so concurrent commands start or upgrade the VM once) and `setup`; commands then talk to the
   forwarded socket `~/.propel/lima/propel-vm/sock/propel.sock` with no SSH. `Ctx::bridge` is set
   only on macOS; `client::connect` routes through it, and a bridged client drops `direct`
-  addresses. `vm.rs` is `propel vm start|stop|status|shell|destroy|config|upgrade`.
+  addresses; `client::connect_awake` (`ls`, `kill`, `ping`) leaves a stopped VM asleep
+  (`Bridge::ensure_awake`). The VM defaults to `min(6 GiB, RAM − 6 GiB)` and sleeps after 30 min
+  unused: the `lima-idle.conf` drop-in (`lima/install.sh`, the `INSTALL_SCRIPT` that setup and
+  upgrades run, writes it unless one exists, and enables the unit at boot once `setup` wrote it)
+  runs `propel serve --idle-exit 30m --idle-poweroff`, and `serve::after_exit` powers off only
+  after `listen::ExitReason::Idle`. `vm.rs` is `propel vm start|stop|status|shell|destroy|config|upgrade`
+  (`config --idle-timeout DUR|off`).
 - **`propel-guest-init`** — guest PID 1, std + libc + the `propel-proto` wire types (no async
   runtime): mounts (overlay in
   run mode, rw server drive in bake mode), raw-netlink networking, the STEP server (vsock 53), the
@@ -171,6 +177,11 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   still fault in. Every pool writer holds `hot.lock`, the doctor's trial included. An instance's
   end hands its reservation back but keeps one instance's worth of grown pages for the next
   spawn; a build's cold boots, `snapshots rm` / `prune`, reconcile and shutdown shrink the pool.
+- **Idle exit never cuts work short**: `daemon::busy_with` (every `Backend::busy`) holds the
+  daemon up while an instance lives, a build runs or a disk tier is still being written; a
+  request's backend call counts as activity until it returns, even after its client left (the
+  guard moves into the `spawn_blocking` closure, `http::blocking`); and `--idle-poweroff` powers
+  off only after `ExitReason::Idle` and a finished shutdown — never on a signal or an error.
 - **Every error is a `PropelError`** with a stable `ErrorCode`; the exit code and HTTP status
   come from the code, never ad hoc.
 

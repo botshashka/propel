@@ -217,10 +217,46 @@ pub(crate) fn emit_json<T: Serialize>(out: &mut dyn Write, v: &T) -> Result<()> 
     writeln!(out, "{s}").map_err(PropelError::internal)
 }
 
+/// What helps when the macOS VM is out of memory for another instance.
+pub(crate) const MAC_MEMORY_HINT: &str = "propel vm config --memory 11GiB";
+
+/// `e` with [`MAC_MEMORY_HINT`] when it is the bridged daemon running out of memory
+/// (`capacity_exhausted` for anything but its instance slots) and has no hint of its own.
+pub(crate) fn mac_capacity_hint(e: PropelError) -> PropelError {
+    if e.code() != ErrorCode::CapacityExhausted || hint(&e).is_some() {
+        return e;
+    }
+    let mut o = e.to_object();
+    let resource = o
+        .details
+        .as_ref()
+        .and_then(|d| d.get("resource"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if resource.starts_with("instances") || resource.starts_with("network slots") {
+        return e;
+    }
+    let mut d = match o.details.take() {
+        Some(serde_json::Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    d.insert("hint".into(), MAC_MEMORY_HINT.into());
+    o.details = Some(serde_json::Value::Object(d));
+    PropelError::Reported(o)
+}
+
 fn dispatch(cli: Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
+    let bridged = cli.global.host.is_none() && ctx.bridge.is_some();
+    let r = dispatch_cmd(&cli, ctx, o, out, err);
+    if bridged { r.map_err(mac_capacity_hint) } else { r }
+}
+
+fn dispatch_cmd(cli: &Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
     use lima::Policy::{Lenient, Strict};
     let host = cli.global.host.as_ref();
     let client = |p, err: &mut dyn Write| client::connect(ctx, host, p, o, err);
+    // What only reads or ends instances never wakes a sleeping macOS VM: none run in it.
+    let awake = |p, err: &mut dyn Write| client::connect_awake(ctx, host, p, o, err);
     match &cli.cmd {
         Cmd::Version => version(o, out),
         Cmd::Init(a) => init(a, o, out),
@@ -238,8 +274,14 @@ fn dispatch(cli: Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn Writ
         }
         Cmd::Reset(a) => instances::reset(&client(Strict, err)?, a, o, out),
         // What drains a daemon of another build still works on it.
-        Cmd::Ls(a) => instances::ls(&client(Lenient, err)?, a, o, out),
-        Cmd::Kill(a) => instances::kill(&client(Lenient, err)?, a, o, out),
+        Cmd::Ls(a) => match awake(Lenient, err)? {
+            Some(c) => instances::ls(&c, a, o, out),
+            None => instances::emit_ls(&[], o, out),
+        },
+        Cmd::Kill(a) => match awake(Lenient, err)? {
+            Some(c) => instances::kill(&c, a, o, out),
+            None => instances::kill_asleep(a, o, out),
+        },
         Cmd::Exec(a) => {
             a.target().map_err(PropelError::InvalidArgument)?;
             instances::exec(&client(Strict, err)?, a, o, out, err)
@@ -249,7 +291,10 @@ fn dispatch(cli: Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn Writ
         Cmd::Ping(a) if a.target.as_deref().and_then(ping::address).is_some() => {
             ping::ping(&Client::new(ctx, host), a, o, out)
         }
-        Cmd::Ping(a) => ping::ping(&client(Strict, err)?, a, o, out),
+        Cmd::Ping(a) => match awake(Strict, err)? {
+            Some(c) => ping::ping(&c, a, o, out),
+            None => ping::ping_asleep(a),
+        },
         Cmd::Debug(c) => debug::run(ctx, c, o, out, err),
         Cmd::Vm(c) => match &ctx.bridge {
             Some(b) => vm::run(b, c, o, out, err),

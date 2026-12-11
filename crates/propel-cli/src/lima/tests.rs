@@ -319,7 +319,11 @@ fn a_running_vm_gets_time_for_its_daemon() {
     b.ensure(Policy::Strict, &mut said.f()).unwrap();
     t.join().unwrap();
     assert!(said.any("Waiting for the propel daemon"), "{:?}", said.0);
-    assert_eq!(lima.calls(), ["list --json"], "no start for a running VM");
+    let calls = lima.calls();
+    assert!(
+        !calls.is_empty() && calls.iter().all(|c| c == "list --json"),
+        "no start for a running VM: {calls:?}"
+    );
 
     // It never does.
     lima.halt();
@@ -629,6 +633,14 @@ fn setup_creates_starts_installs_and_is_idempotent() {
     );
     assert_eq!(calls[2..4], ["list --json", "start --tty=false propel-vm"]);
     assert_eq!(lima.ssh_calls(), 3, "copy, install, token");
+    // The install writes the default idle timeout (30 min, then power off).
+    assert!(
+        lima.calls()
+            .iter()
+            .any(|c| c.contains(INSTALL_SCRIPT) && c.contains(IDLE_DROPIN)),
+        "{:?}",
+        lima.calls()
+    );
     assert!(said.any("Creating propel-vm (8 CPUs, 11 GiB memory, 60 GiB disk"));
     assert!(said.any("Installing propel b1"));
 
@@ -728,4 +740,293 @@ fn setup_notices_a_create_that_created_nothing() {
     assert_eq!(e.code(), ErrorCode::Internal);
     assert!(e.to_string().contains("isn't listed"), "{e}");
     assert_eq!(Hollow.attach(&[]).unwrap(), 0);
+}
+
+// ---- idle timeout ----
+
+#[test]
+fn idle_timeouts_parse_display_and_default_to_30m() {
+    let min = |m: u64| IdleTimeout::After(HumanDuration::from_secs(m * 60));
+    assert_eq!(IdleTimeout::default(), min(30));
+    assert_eq!(IdleTimeout::default().to_string(), "30m");
+    for (s, want) in [
+        ("off", IdleTimeout::Off),
+        ("OFF", IdleTimeout::Off),
+        ("0", IdleTimeout::Off),
+        ("0s", IdleTimeout::Off),
+        ("1m", min(1)),
+        ("15m", min(15)),
+        ("2h", min(120)),
+        ("1h30m", min(90)),
+    ] {
+        assert_eq!(s.parse::<IdleTimeout>().unwrap(), want, "{s}");
+    }
+    assert_eq!(min(90).to_string(), "1h30m");
+    assert_eq!(IdleTimeout::Off.to_string(), "off");
+    let e = "30s".parse::<IdleTimeout>().unwrap_err();
+    assert!(e.contains("at least 1m"), "{e}");
+    let e = "soon".parse::<IdleTimeout>().unwrap_err();
+    assert!(e.contains("(or `off`)"), "{e}");
+}
+
+#[test]
+fn the_idle_dropin_adds_idle_exit_and_poweroff_or_records_off() {
+    let on = idle_dropin(IdleTimeout::default());
+    assert!(
+        on.ends_with(
+            "[Service]\nExecStart=\nExecStart=/usr/local/bin/propel serve --idle-exit 30m --idle-poweroff\n"
+        ),
+        "{on}"
+    );
+    assert!(on.contains("After 30m with no instance, build, disk tier or request"));
+    let off = idle_dropin(IdleTimeout::Off);
+    assert!(
+        !off.contains("[Service]") && off.contains("Idle timeout off"),
+        "{off}"
+    );
+    // It travels in single quotes.
+    for d in [&on, &off] {
+        assert!(!d.contains('\'') && !d.contains('`'), "{d}");
+        assert!(d.lines().all(|l| !l.is_empty()));
+    }
+}
+
+/// Runs `script` with `sh`, inside `dir` instead of `/`: the drop-in directory, the binary's
+/// and the staging path moved there, and `systemctl` recorded (one line each) in `dir/log`.
+/// Like systemd, `systemctl enable|disable` fails while there is no `propel.service` unit
+/// ([`unit_in`]).
+fn sh_in(dir: &Path, script: &str) -> Vec<String> {
+    let script = moved(dir, script);
+    let log = dir.join("log");
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "systemctl() {{ echo \"systemctl $*\" >> {log}; \
+             case $1 in enable|disable) [ -e {unit} ] || {{ echo \"no unit: $*\" >&2; return 1; }};; esac; }}; \
+             {script}",
+            log = log.display(),
+            unit = unit_in(dir).display()
+        ))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    std::fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `text` with the VM's paths moved under `dir` (what [`sh_in`] runs).
+fn moved(dir: &Path, text: &str) -> String {
+    let root = dir.to_str().unwrap();
+    text.replace("/etc/systemd/system", &format!("{root}/etc"))
+        .replace("/usr/local/bin", &format!("{root}/bin"))
+        .replace("/tmp/propel.new", &format!("{root}/propel.new"))
+}
+
+fn dropin_in(dir: &Path) -> PathBuf {
+    dir.join("etc/propel.service.d/lima-idle.conf")
+}
+
+/// Where [`sh_in`] keeps the `propel.service` unit `propel setup` writes.
+fn unit_in(dir: &Path) -> PathBuf {
+    dir.join("etc/propel.service")
+}
+
+#[test]
+fn the_idle_script_writes_the_dropin_and_restarts_the_daemon() {
+    let d = tempfile::tempdir().unwrap();
+    let t = IdleTimeout::After(HumanDuration::from_secs(15 * 60));
+    std::fs::create_dir_all(d.path().join("etc")).unwrap();
+    std::fs::write(unit_in(d.path()), "").unwrap();
+    let log = sh_in(d.path(), &idle_script(t));
+    assert_eq!(
+        std::fs::read_to_string(dropin_in(d.path())).unwrap(),
+        moved(d.path(), &idle_dropin(t))
+    );
+    assert_eq!(
+        log,
+        [
+            "systemctl daemon-reload",
+            "systemctl enable --quiet propel.service",
+            "systemctl restart propel.service"
+        ]
+    );
+    // Off replaces it, and the daemon starts only on demand again.
+    std::fs::remove_file(d.path().join("log")).unwrap();
+    let log = sh_in(d.path(), &idle_script(IdleTimeout::Off));
+    assert_eq!(
+        std::fs::read_to_string(dropin_in(d.path())).unwrap(),
+        idle_dropin(IdleTimeout::Off)
+    );
+    assert_eq!(log[1], "systemctl disable --quiet propel.service");
+    assert!(!d.path().join("etc/propel.service.d/lima-idle.conf.new").exists());
+}
+
+#[test]
+fn the_install_script_is_one_line_with_the_default_idle_dropin() {
+    let s = INSTALL_SCRIPT.strip_suffix('\n').unwrap();
+    assert!(!s.contains('\n'), "one line, as the proven upgrade path ran");
+    assert!(s.starts_with("set -e; install -m 0755 /tmp/propel.new /usr/local/bin/propel;"));
+    assert!(
+        s.contains(&format!(
+            "fresh=; [ -e {IDLE_DROPIN} ] || {{ {}; fresh=1; }};",
+            write_idle(IdleTimeout::default())
+        )),
+        "the default drop-in, written only where none exists"
+    );
+    // Enabled at boot only after `setup` wrote the unit (a fresh VM has none before).
+    assert!(s.ends_with(&format!(
+        "/usr/local/bin/propel --quiet setup; systemctl daemon-reload; [ -z \"$fresh\" ] || {}; \
+         systemctl restart propel.service",
+        boot_idle(IdleTimeout::default())
+    )));
+}
+
+#[test]
+fn the_install_script_writes_the_default_dropin_once_and_keeps_a_setting() {
+    let d = tempfile::tempdir().unwrap();
+    // A fresh VM: no unit until the new binary's `setup` writes it.
+    let stage = |d: &Path| {
+        std::fs::create_dir_all(d.join("bin")).unwrap();
+        std::fs::write(
+            d.join("propel.new"),
+            format!(
+                "#!/bin/sh\necho \"propel $*\" >> {}\nmkdir -p {}; : > {}\n",
+                d.join("log").display(),
+                d.join("etc").display(),
+                unit_in(d).display()
+            ),
+        )
+        .unwrap();
+    };
+    stage(d.path());
+    let log = sh_in(d.path(), INSTALL_SCRIPT);
+    assert_eq!(
+        std::fs::read_to_string(dropin_in(d.path())).unwrap(),
+        moved(d.path(), &idle_dropin(IdleTimeout::default()))
+    );
+    assert_eq!(
+        log,
+        [
+            "propel --quiet setup",
+            "systemctl daemon-reload",
+            "systemctl enable --quiet propel.service",
+            "systemctl restart propel.service"
+        ]
+    );
+    assert!(d.path().join("bin/ppl").exists() && !d.path().join("propel.new").exists());
+    // An upgrade keeps what `vm config --idle-timeout` set (off here).
+    std::fs::write(dropin_in(d.path()), idle_dropin(IdleTimeout::Off)).unwrap();
+    std::fs::remove_file(d.path().join("log")).unwrap();
+    stage(d.path());
+    let log = sh_in(d.path(), INSTALL_SCRIPT);
+    assert_eq!(
+        std::fs::read_to_string(dropin_in(d.path())).unwrap(),
+        idle_dropin(IdleTimeout::Off)
+    );
+    assert_eq!(
+        log,
+        [
+            "propel --quiet setup",
+            "systemctl daemon-reload",
+            "systemctl restart propel.service"
+        ],
+        "no enable: the setting is kept"
+    );
+}
+
+#[test]
+fn set_idle_timeout_is_one_ssh_session() {
+    let d = tempfile::tempdir().unwrap();
+    let lima = FakeLima::running(&lima_socket(d.path()), "b1");
+    let b = bridge(d.path(), lima.clone(), "b1");
+    b.set_idle_timeout(IdleTimeout::Off).unwrap();
+    assert_eq!(
+        lima.calls(),
+        [format!(
+            "shell --workdir / propel-vm sudo sh -c {}",
+            idle_script(IdleTimeout::Off)
+        )]
+    );
+}
+
+// ---- a sleeping VM ----
+
+#[test]
+fn only_a_stopped_vm_is_asleep() {
+    let i = parse_list(LIMA_LIST, VM).unwrap().unwrap();
+    assert!(i.asleep() && !i.running());
+    for status in ["Running", "Broken", "Starting"] {
+        let i = parse_list(&LIMA_LIST.replace("Stopped", status), VM)
+            .unwrap()
+            .unwrap();
+        assert!(!i.asleep(), "{status}");
+    }
+}
+
+#[test]
+fn ensure_awake_leaves_a_sleeping_vm_asleep() {
+    let d = tempfile::tempdir().unwrap();
+    let lima = FakeLima::running(&lima_socket(d.path()), "b1");
+    let b = bridge(d.path(), lima.clone(), "b1");
+    // Running and current: one request, no limactl.
+    let mut said = Said::default();
+    assert_eq!(
+        b.ensure_awake(Policy::Lenient, &mut said.f())
+            .unwrap()
+            .unwrap()
+            .build_id,
+        "b1"
+    );
+    assert!(lima.calls().is_empty() && said.0.is_empty());
+    // Asleep: one `limactl list`, nothing started, nothing said.
+    lima.halt();
+    lima.st().running = false;
+    assert!(b.ensure_awake(Policy::Lenient, &mut said.f()).unwrap().is_none());
+    assert_eq!(lima.calls(), ["list --json"]);
+    assert!(said.0.is_empty() && !lima.st().running);
+    // Absent: setup first. Broken: not asleep, so started like any command would.
+    let absent = FakeLima::new(&lima_socket(d.path()));
+    let e = bridge(d.path(), absent, "b1")
+        .ensure_awake(Policy::Lenient, &mut |_| {})
+        .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::DaemonUnreachable);
+    lima.st().status = Some("Broken");
+    b.ensure_awake(Policy::Lenient, &mut said.f()).unwrap().unwrap();
+    assert!(lima.calls().contains(&"start --tty=false propel-vm".to_owned()));
+    // Awake on another build: the usual handshake (an idle one is upgraded).
+    lima.st().status = None;
+    lima.fake.state().build_id = Some("old".into());
+    lima.st().installs_build = Some("b1".into());
+    let h = b.ensure_awake(Policy::Lenient, &mut said.f()).unwrap().unwrap();
+    assert_eq!(h.build_id, "b1");
+    assert!(said.any("Upgrading"), "{:?}", said.0);
+}
+
+#[test]
+fn a_vm_that_powers_off_while_a_command_waits_is_started_again() {
+    let d = tempfile::tempdir().unwrap();
+    let lima = FakeLima::new(&lima_socket(d.path()));
+    lima.fake.state().build_id = Some("b1".into());
+    {
+        let mut s = lima.st();
+        s.exists = true;
+        s.running = true;
+    }
+    let b = bridge(d.path(), lima.clone(), "b1");
+    // Running, its daemon gone (shutting down for --idle-poweroff); then the VM is off.
+    let l2 = lima.clone();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        l2.st().running = false;
+    });
+    let mut said = Said::default();
+    b.ensure(Policy::Strict, &mut said.f()).unwrap();
+    t.join().unwrap();
+    assert!(said.any("Waiting for the propel daemon"), "{:?}", said.0);
+    assert!(said.any("Starting propel-vm"), "{:?}", said.0);
+    let starts = lima.calls().iter().filter(|c| c.starts_with("start")).count();
+    assert_eq!(starts, 1);
 }

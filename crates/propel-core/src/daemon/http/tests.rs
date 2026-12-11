@@ -581,6 +581,38 @@ fn error_responses_carry_the_status_body_and_retry_after() {
     assert!(wants_ndjson(&h));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn blocking_work_whose_request_went_away_stays_in_flight_until_it_returns() {
+    // A client that leaves mid-call drops the handler (and its guard), not the blocking call:
+    // idle exit must still see it until it returns.
+    let fake = FakeBackend::new();
+    let activity = Arc::new(Activity::default());
+    let app = App {
+        backend: fake,
+        activity: activity.clone(),
+    };
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started) = tokio::sync::oneshot::channel::<()>();
+    let handler = tokio::spawn(async move {
+        blocking(&app, move |_| {
+            let _ = started_tx.send(());
+            let _ = wait.recv();
+            Ok(())
+        })
+        .await
+    });
+    started.await.unwrap();
+    handler.abort();
+    let _ = handler.await;
+    assert!(!activity.idle_for(Duration::ZERO), "the blocking call still runs");
+    release.send(()).unwrap();
+    let t = Instant::now();
+    while !activity.idle_for(Duration::ZERO) {
+        assert!(t.elapsed() < Duration::from_secs(10), "the call never ended");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[test]
 fn activity_counts_requests_in_flight() {
     let a = Arc::new(Activity::default());

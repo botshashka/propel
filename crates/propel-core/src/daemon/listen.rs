@@ -24,6 +24,16 @@ pub const TOKEN_FILE: &str = "api-token";
 /// How often idle exit checks.
 const IDLE_CHECK: Duration = Duration::from_secs(1);
 
+/// Why [`run_until`] returned, once every listener served and the backend shut down cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitReason {
+    /// SIGTERM/SIGINT (or the stop future a test passes).
+    Signal,
+    /// `--idle-exit` ran out with nothing running ([`Backend::busy`] false): the only exit
+    /// after which `--idle-poweroff` powers the machine off.
+    Idle,
+}
+
 /// Where and how the daemon listens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenConfig {
@@ -272,20 +282,21 @@ async fn stop_signal() {
     }
 }
 
-/// Runs the daemon until SIGTERM/SIGINT (or idle exit), then shuts `backend` down and returns.
-/// In order (spec §3.2): stop accepting, [`Backend::shutdown`], remove the socket it bound.
-pub fn run(backend: Arc<dyn Backend>, cfg: &ListenConfig) -> Result<()> {
+/// Runs the daemon until SIGTERM/SIGINT (or idle exit), then shuts `backend` down and returns
+/// why. In order (spec §3.2): stop accepting, [`Backend::shutdown`], remove the socket it bound.
+pub fn run(backend: Arc<dyn Backend>, cfg: &ListenConfig) -> Result<ExitReason> {
     run_until(backend, cfg, stop_signal(), |_| {})
 }
 
 /// [`run`] until `stop` resolves; `ready` gets the TCP listener's address (if any) once every
-/// listener is up.
+/// listener is up. An error means the daemon never served (a listener that could not open) or
+/// its shutdown did not finish (it panicked): never an [`ExitReason`].
 pub fn run_until(
     backend: Arc<dyn Backend>,
     cfg: &ListenConfig,
     stop: impl Future<Output = ()>,
     ready: impl FnOnce(Option<SocketAddr>),
-) -> Result<()> {
+) -> Result<ExitReason> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("propel-api")
@@ -294,6 +305,8 @@ pub fn run_until(
     let activity = Arc::new(Activity::default());
     // This run bound the Unix socket (so it removes it), rather than systemd or a live daemon.
     let mut bound = false;
+    // Every listener served: from here on the backend is shut down in the run itself.
+    let mut served = false;
     let result = rt.block_on(async {
         let (sd_unix, sd_tcp) = if cfg.activation {
             systemd_listeners()
@@ -358,6 +371,7 @@ pub fn run_until(
             cfg.unix.display(),
             if activated { " (socket-activated)" } else { "" }
         );
+        served = true;
         ready(tcp_addr);
         let idle = async {
             match cfg.idle_exit {
@@ -371,27 +385,31 @@ pub fn run_until(
                 },
             }
         };
-        tokio::select! {
-            () = stop => crate::logln!("propel serve: stopping"),
-            () = idle => {}
-        }
+        let reason = tokio::select! {
+            () = stop => {
+                crate::logln!("propel serve: stopping");
+                ExitReason::Signal
+            }
+            () = idle => ExitReason::Idle,
+        };
         // Stop accepting: the serve tasks own the listeners.
         for t in &tasks {
             t.abort();
         }
         let b = backend.clone();
-        let _ = tokio::task::spawn_blocking(move || b.shutdown()).await;
+        let shut = tokio::task::spawn_blocking(move || b.shutdown()).await;
         if !activated {
             let _ = std::fs::remove_file(&cfg.unix);
         }
-        Ok(())
+        shut.map_err(|e| PropelError::Internal(format!("shutting the daemon down: {e}")))?;
+        Ok(reason)
     });
     // Streams still open (a log follow) are cut, not waited for.
     rt.shutdown_timeout(Duration::from_millis(200));
     // A listener that could not open (`--http` taken, an unreadable token) ends the daemon
     // before it served anything: its backend (slots built, a reconcile done) goes back to
     // baseline all the same, and the socket it bound goes.
-    if result.is_err() {
+    if result.is_err() && !served {
         backend.shutdown();
         if bound {
             let _ = std::fs::remove_file(&cfg.unix);

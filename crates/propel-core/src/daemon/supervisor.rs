@@ -1144,7 +1144,9 @@ impl Backend for Supervisor {
 
     fn busy(&self) -> bool {
         let inner = &self.inner;
-        !guard(&inner.table).live.is_empty() || !guard(&inner.builds).is_empty() || inner.disk.pending() > 0
+        let live = guard(&inner.table).live.len();
+        let builds = guard(&inner.builds).len();
+        super::busy_with(live, builds, inner.disk.pending())
     }
 
     fn shutdown(&self) {

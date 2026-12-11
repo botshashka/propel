@@ -76,8 +76,10 @@ pub struct VmShape {
 
 /// The most vCPUs the VM gets by default.
 pub const MAX_DEFAULT_CPUS: u32 = 8;
-/// The most memory the VM gets by default: the proven Gate A shape.
-pub const MAX_DEFAULT_MEMORY_GIB: u32 = 11;
+/// The most memory the VM gets by default: room for two 2 GiB Paper guests beside the L1's own
+/// needs, while leaving the Mac most of its RAM. The VM sleeps when unused (spec §5.5), and
+/// `propel vm config --memory 11GiB` gives it the proven Gate A shape for more at once.
+pub const MAX_DEFAULT_MEMORY_GIB: u32 = 6;
 /// What macOS keeps by default.
 pub const HOST_RESERVE_GIB: u32 = 6;
 /// The least memory the VM gets: one 2 GiB guest plus the L1's own needs.
@@ -87,7 +89,7 @@ pub const DEFAULT_DISK_GIB: u32 = 60;
 pub const MIN_DISK_GIB: u32 = 20;
 
 impl VmShape {
-    /// Spec §5.5: `min(8, performance cores)` vCPUs, `min(11 GiB, RAM − 6 GiB)` (at least
+    /// Spec §5.5: `min(8, performance cores)` vCPUs, `min(6 GiB, RAM − 6 GiB)` (at least
     /// [`MIN_MEMORY_GIB`]) and 60 GiB of disk. Unknown facts take the maximum.
     pub fn default_for(f: &MacFacts) -> VmShape {
         let cpus = f
@@ -155,13 +157,17 @@ mod tests {
             memory_gib: m,
             disk_gib: 60,
         };
-        // M3 Pro 36 GiB (6 P-cores), M3 Max 128 GiB (12 P-cores), M3 8 GiB, unknown host.
-        assert_eq!(VmShape::default_for(&f(Some(6), Some(36))), s(6, 11));
-        assert_eq!(VmShape::default_for(&f(Some(12), Some(128))), s(8, 11));
-        assert_eq!(VmShape::default_for(&f(Some(4), Some(16))), s(4, 10));
+        // M3 Pro 36 GiB (6 P-cores), M3 Max 128 GiB (12 P-cores), M3 16/12/8 GiB, unknown host.
+        assert_eq!(VmShape::default_for(&f(Some(6), Some(36))), s(6, 6));
+        assert_eq!(VmShape::default_for(&f(Some(12), Some(128))), s(8, 6));
+        assert_eq!(VmShape::default_for(&f(Some(4), Some(16))), s(4, 6));
+        assert_eq!(VmShape::default_for(&f(Some(4), Some(12))), s(4, 6));
+        // 11 GiB: RAM − 6 GiB = 5 GiB, under the cap.
+        assert_eq!(VmShape::default_for(&f(Some(4), Some(11))), s(4, 5));
+        // 8 GiB: RAM − 6 GiB is under the floor; the floor wins.
         assert_eq!(VmShape::default_for(&f(Some(4), Some(8))), s(4, 4));
-        assert_eq!(VmShape::default_for(&f(Some(0), None)), s(8, 11));
-        assert_eq!(VmShape::default_for(&f(None, Some(1 << 20))), s(8, 11));
+        assert_eq!(VmShape::default_for(&f(Some(0), None)), s(8, 6));
+        assert_eq!(VmShape::default_for(&f(None, Some(1 << 20))), s(8, 6));
         // Missing fields parse (older fake probes).
         let m: MacFacts =
             serde_json::from_str(r#"{"chip":"Apple M3","macos_version":"15.0","limactl":null}"#).unwrap();

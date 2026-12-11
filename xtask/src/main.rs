@@ -506,11 +506,10 @@ fn dist_one(root: &Path, target: &str, linux_payload: Option<&Path>, build_id: &
 
 /// The Lima instance the macOS bridge manages.
 const LIMA_VM: &str = "propel-vm";
-/// What runs inside the VM, as root, after the upload (the same steps `propel` runs to upgrade
-/// its daemon): install, let it install its runtime and units, restart the daemon on it.
-const INSTALL_SCRIPT: &str = "set -e; install -m 0755 /tmp/propel.new /usr/local/bin/propel; \
-     ln -sf propel /usr/local/bin/ppl; rm -f /tmp/propel.new; /usr/local/bin/propel --quiet setup; \
-     systemctl restart propel.service";
+/// What runs inside the VM, as root, after the upload: `lima/install.sh`, the very script
+/// `propel` runs to upgrade its daemon (install, default idle drop-in unless one exists, let it
+/// install its runtime and units, restart the daemon on it).
+const INSTALL_SCRIPT: &str = include_str!("../../lima/install.sh");
 /// Unpacks the suite and runs `run.sh "$@"` from it (the repo-relative paths it uses resolve).
 const IT_SCRIPT: &str = "set -e; rm -rf /tmp/propel-it; mkdir -p /tmp/propel-it/work; \
      tar -xzf /tmp/propel-it.tgz -C /tmp/propel-it; cd /tmp/propel-it; \
@@ -739,18 +738,16 @@ mod tests {
         }
         // The script installs, sets up and restarts, stopping at the first failure.
         assert!(INSTALL_SCRIPT.starts_with("set -e; install -m 0755 /tmp/propel.new /usr/local/bin/propel;"));
-        assert!(INSTALL_SCRIPT.ends_with("systemctl restart propel.service"));
-        // The CLI's upgrade runs the very same script.
-        let cli = fs::read_to_string(root().join("crates/propel-cli/src/lima.rs")).unwrap();
-        let flat = |s: &str| {
-            s.split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .replace("\\ ", "")
-        };
         assert!(
-            flat(&cli).contains(&flat(INSTALL_SCRIPT)),
-            "INSTALL_SCRIPT drifted from the CLI's"
+            INSTALL_SCRIPT
+                .trim_end()
+                .ends_with("systemctl restart propel.service")
+        );
+        // The CLI's upgrade runs the very same script: both include lima/install.sh.
+        let cli = fs::read_to_string(root().join("crates/propel-cli/src/lima.rs")).unwrap();
+        assert!(
+            cli.contains(r#"include_str!("../../../lima/install.sh")"#),
+            "the CLI no longer runs lima/install.sh"
         );
     }
 

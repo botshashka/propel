@@ -1,11 +1,14 @@
 //! `propel serve` (spec §3.2, §5.2): decides the memory backing once, starts the supervisor
 //! (reconcile, slot pool, background disk tiers) and serves the API until SIGTERM/SIGINT or
-//! `--idle-exit`.
+//! `--idle-exit` — after which `--idle-poweroff` powers the machine off (spec §5.5: the Lima VM
+//! sleeps when unused).
 
 use crate::cli::{HttpListen, MemoryBackingArg, ServeArgs};
 use crate::ctx::{Ctx, HostSnapshot, ProbeDepth};
 use propel_core::backing::{self, BackingDecision, BackingInput, BackingRequest};
+use propel_core::daemon::listen::ExitReason;
 use propel_core::probe::{self, HostFacts};
+use propel_core::setup::Runner;
 use propel_core::{PropelError, Result};
 use propel_proto::api::HostSummary;
 
@@ -113,6 +116,26 @@ pub fn plan(ctx: &Ctx, a: &ServeArgs) -> Result<Plan> {
     })
 }
 
+/// What `--idle-poweroff` runs: asynchronous, so the daemon exits before systemd stops it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const POWEROFF: &[&str] = &["systemctl", "poweroff", "--no-block"];
+
+/// What follows the daemon's run: its error as is; after an idle exit with `--idle-poweroff`,
+/// [`POWEROFF`] through `runner`. [`propel_core::daemon::listen::run`] returns only once the
+/// backend's shutdown finished (instances reaped, hugepages handed back, slots and the socket
+/// gone), and an idle exit happens only while nothing runs — so nothing is cut short. A signal
+/// (`systemctl stop`, Ctrl-C) or an error never powers off.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn after_exit(ended: Result<ExitReason>, a: &ServeArgs, runner: &dyn Runner) -> Result<()> {
+    match ended? {
+        ExitReason::Idle if a.idle_poweroff => {
+            propel_core::logln!("propel serve: idle; powering off (--idle-poweroff)");
+            runner.run(POWEROFF)
+        }
+        ExitReason::Idle | ExitReason::Signal => Ok(()),
+    }
+}
+
 pub fn serve(ctx: &Ctx, a: &ServeArgs) -> Result<()> {
     let p = plan(ctx, a)?;
     for w in &p.decision.warnings {
@@ -156,5 +179,9 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
         build_id: env!("PROPEL_BUILD_ID_RESOLVED").to_owned(),
         cgroup: true,
     })?;
-    propel_core::daemon::listen::run(Arc::new(sup), &p.listen)
+    after_exit(
+        propel_core::daemon::listen::run(Arc::new(sup), &p.listen),
+        a,
+        ctx.runner.as_ref(),
+    )
 }

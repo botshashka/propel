@@ -166,10 +166,17 @@ async fn blocking<T: Send + 'static>(
     f: impl FnOnce(&dyn Backend) -> crate::Result<T> + Send + 'static,
 ) -> Result<T, ApiError> {
     let b = app.backend.clone();
-    tokio::task::spawn_blocking(move || f(&*b))
-        .await
-        .map_err(|e| ApiError(PropelError::Internal(format!("handler: {e}"))))?
-        .map_err(ApiError)
+    // A blocking call can't be cancelled: it runs on after its client goes away (a `spawn`
+    // waiting for capacity, a `warm`), and counts as activity until it returns, so idle exit
+    // (and `--idle-poweroff`) never cuts it short.
+    let work = InFlight::new(&app.activity);
+    tokio::task::spawn_blocking(move || {
+        let _work = work;
+        f(&*b)
+    })
+    .await
+    .map_err(|e| ApiError(PropelError::Internal(format!("handler: {e}"))))?
+    .map_err(ApiError)
 }
 
 fn wants_ndjson(h: &HeaderMap) -> bool {
@@ -327,7 +334,11 @@ async fn create_snapshot(
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let backend = app.backend.clone();
     let (worker_tx, worker_cancel, worker_last) = (tx.clone(), cancel.clone(), last.clone());
+    // Activity until the build returns, as in [`blocking`]: a client that left cancels it, and
+    // idle exit waits for it to stop.
+    let work = InFlight::new(&app.activity);
     tokio::task::spawn_blocking(move || {
+        let _work = work;
         let r = backend.build(
             req,
             &mut |phase, msg| {

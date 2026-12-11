@@ -62,3 +62,12 @@ pub fn ping(c: &crate::client::Client, a: &PingArgs, o: Out, out: &mut dyn Write
     }
     writeln!(out, "{}", render(&r, o.style())).map_err(PropelError::internal)
 }
+
+/// `ping <INSTANCE>` or `ping` with the macOS VM asleep, answered without waking it: no
+/// instance runs there.
+pub fn ping_asleep(a: &PingArgs) -> Result<()> {
+    match a.target.as_deref() {
+        None => crate::instances::sole(&[], "propel ping <name>").map(drop),
+        Some(t) => Err(crate::instances::asleep_not_found("running instance", t)),
+    }
+}

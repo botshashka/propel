@@ -111,20 +111,33 @@ AWS/Azure split and the checks behind each row are in [`docs/acceptance-v0.1.md`
 
 ```bash
 brew install lima
-propel setup                       # one-time, a few minutes: creates propel-vm (Lima, Ubuntu
-                                   # 24.04, nested KVM), installs the daemon in it, mirrors its
-                                   # API token to ~/.propel/api-token
+propel setup                       # one-time, a few minutes
 propel init my-server --accept-eula && cd my-server && propel build && propel spawn   # as on Linux
-propel vm status                   # also: vm start | stop | shell | config | upgrade | destroy
 ```
 
-Commands reach the daemon through Lima's forward of its socket
-(`~/.propel/lima/propel-vm/sock/propel.sock`), with no SSH per command: a stopped VM is started on
-demand, and a daemon of another `propel` build is upgraded in place once it is idle. Servers listen
-on `127.0.0.1:256xx` on the Mac and the HTTP API on `127.0.0.1:7171`. Nested virtualization costs
-latency there (warm restores of ~400 ms are expected); the bridge is for developing and testing on
-a Mac, not for latency claims. M1/M2 Macs have no nested virtualization (a gVisor backend is
-planned for v0.2).
+That is all: Propel manages its Linux runtime for you. Firecracker needs Linux with KVM, so on a Mac
+the daemon runs in a small Lima VM (`propel-vm`: Ubuntu 24.04, nested KVM) that you never have to
+touch:
+
+- **It starts on demand.** The first `propel build` or `propel spawn` after a break starts it
+  (~10–20 s, with a spinner); snapshots come back from its disk.
+- **It sleeps when unused.** After 30 minutes with no server, build or command, the daemon shuts
+  down cleanly and powers the VM off, so macOS gets all of its memory back. `propel ls` and
+  `propel kill` never wake a sleeping VM (nothing can run in it).
+- **It stays small.** By default it takes at most 6 GiB of RAM (less on a Mac with under 12 GiB),
+  room for two servers at once.
+- **It keeps itself current.** A daemon of another `propel` build is upgraded in place once idle.
+
+Commands reach the daemon through Lima's forward of its socket, with no SSH per command. Servers
+listen on `127.0.0.1:256xx` on the Mac, and the HTTP API on `127.0.0.1:7171` (token in
+`~/.propel/api-token`) while the VM is awake. Nested virtualization costs latency there (warm
+restores of ~400 ms are expected); the bridge is for developing and testing on a Mac, not for
+latency claims. M1/M2 Macs have no nested virtualization (a gVisor backend is planned for v0.2).
+
+**Advanced: VM settings.** `propel vm config --memory 11GiB` gives more servers room (a spawn
+refused for memory says so); `propel vm config --idle-timeout 2h` (or `off`, e.g. for HTTP API
+clients) changes when it sleeps; `propel vm stop` puts it to sleep now and `propel vm destroy
+--force` deletes it with everything in it. `propel vm status` and `propel doctor` show its state.
 
 ## How it works
 
@@ -146,7 +159,7 @@ restore is the only way back to the snapshot, which is what makes rollback exact
 | `crates/propel-guest-init` | guest PID 1 (static musl): mounts, networking, the STEP and control servers, the JVM and its log |
 | `assets/assets.lock.toml` | every pinned runtime input (Firecracker, kernel, Temurin, Debian base image by digest) |
 | `guest/` | guest rootfs files and the Gate B guard agent (verbatim sources + committed jar) |
-| `lima/propel-vm.yaml.tmpl` | the Lima VM template of the macOS bridge |
+| `lima/` | the macOS bridge's Lima VM template and the daemon install script it (and `xtask lima-dev`) runs |
 | `examples/` | [`junit-ci`](examples/junit-ci) (JUnit 5 adapter) and [`api-demo`](examples/api-demo) (curl + CLI) |
 | `.github/actions/setup-propel` | the GitHub Action |
 | `tests/it/` | the KVM integration suite (spec §7.2), run by `kvm-it.yml` and `kvm-acceptance.yml` |

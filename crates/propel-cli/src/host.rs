@@ -96,7 +96,7 @@ pub fn render_doctor(out: &mut dyn Write, r: &DoctorReport, s: Style, verbose: b
         w(
             out,
             format!(
-                "{} this Mac can run Propel (the daemon runs in propel-vm, started on demand).",
+                "{} this Mac can run Propel (its Linux VM, propel-vm, starts on demand and sleeps when unused).",
                 s.ok("Ready:")
             ),
         )

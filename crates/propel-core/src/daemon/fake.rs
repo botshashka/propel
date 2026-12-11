@@ -56,6 +56,10 @@ pub struct FakeState {
     pub build_id: Option<String>,
     /// The builds `health` reports in flight.
     pub prepares_in_flight: u32,
+    /// The background disk tiers `health` reports still being written.
+    pub disk_tiers_pending: u32,
+    /// `shutdown` panics (once recorded): a shutdown that never finishes.
+    pub shutdown_panics: bool,
 }
 
 #[derive(Debug, Default)]
@@ -228,7 +232,7 @@ impl Backend for FakeBackend {
             pid: Some(4242),
             max_instances: Some(s.capacity),
             capacity_waiters: Some(0),
-            disk_tiers_pending: Some(0),
+            disk_tiers_pending: Some(s.disk_tiers_pending),
             reconcile: Some(propel_proto::api::ReconcileReport::default()),
         }
     }
@@ -559,12 +563,21 @@ impl Backend for FakeBackend {
     }
 
     fn busy(&self) -> bool {
-        !self.state().instances.is_empty()
+        let s = self.state();
+        super::busy_with(
+            s.instances.len(),
+            s.prepares_in_flight as usize,
+            s.disk_tiers_pending,
+        )
     }
 
     fn shutdown(&self) {
-        let mut s = self.state();
-        s.calls.push("shutdown".into());
-        s.instances.clear();
+        let panics = {
+            let mut s = self.state();
+            s.calls.push("shutdown".into());
+            s.instances.clear();
+            s.shutdown_panics
+        };
+        assert!(!panics, "the fake's shutdown panics");
     }
 }

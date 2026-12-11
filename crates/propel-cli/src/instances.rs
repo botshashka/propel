@@ -422,12 +422,42 @@ pub fn ls(c: &Client, a: &LsArgs, o: Out, out: &mut dyn Write) -> Result<()> {
         let ids = snapshot_ids(c, s)?;
         v.retain(|i| ids.contains(&i.snapshot));
     }
+    emit_ls(&v, o, out)
+}
+
+/// What `ls` prints for `v` (also with the macOS VM asleep, where `v` is empty).
+pub fn emit_ls(v: &[Instance], o: Out, out: &mut dyn Write) -> Result<()> {
     if o.json {
         return emit_json(out, &v);
     }
-    ls_lines(&v, o.style(), o.verbose > 0, jiff::Timestamp::now())
+    ls_lines(v, o.style(), o.verbose > 0, jiff::Timestamp::now())
         .into_iter()
         .try_for_each(|l| line(out, l))
+}
+
+/// `name` can't be found because the macOS VM sleeps: no instance runs in a stopped VM.
+pub fn asleep_not_found(kind: &str, name: &str) -> PropelError {
+    PropelError::NotFound {
+        kind: kind.into(),
+        id: format!("{name} ({} is asleep, so no instance runs)", crate::lima::VM),
+    }
+}
+
+/// `kill` with the macOS VM asleep, answered without waking it: nothing runs, so nothing to
+/// kill; a named instance is `not_found` unless `--ignore-missing`.
+pub fn kill_asleep(a: &KillArgs, o: Out, out: &mut dyn Write) -> Result<()> {
+    if !a.ignore_missing
+        && let Some(name) = a.instances.first()
+    {
+        return Err(asleep_not_found("instance", name));
+    }
+    if o.json {
+        emit_json(out, &Vec::<DeleteInstanceResponse>::new())
+    } else if o.quiet {
+        Ok(())
+    } else {
+        line(out, "No running instances.")
+    }
 }
 
 /// The only running instance, for a command run without an instance argument. `usage` is the
