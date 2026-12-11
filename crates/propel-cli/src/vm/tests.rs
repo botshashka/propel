@@ -177,6 +177,23 @@ fn stop_guards_running_instances() {
     let r = m.run(&["vm", "stop"]);
     assert_eq!(r.code, 2, "{}", r.err);
     assert!(r.err.contains("runs 0 instance(s) and 1 build(s);"), "{}", r.err);
+    // A disk tier still being written: stopping the VM would lose the hot tier it reads.
+    let m = Mac::running("b1");
+    m.lima.fake.state().disk_tiers_pending = 2;
+    let r = m.run(&["vm", "stop"]);
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert!(
+        r.err
+            .contains("runs 0 instance(s) and 0 build(s), writing 2 disk tier(s);"),
+        "{}",
+        r.err
+    );
+    let r = m.run(&["vm", "config", "--memory", "8"]);
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert!(r.err.contains("writing 2 disk tier(s)"), "{}", r.err);
+    assert!(!m.lima.calls().iter().any(|c| c.starts_with("stop")));
+    m.lima.fake.state().disk_tiers_pending = 0;
+    assert_eq!(m.run(&["vm", "stop"]).code, 0);
 }
 
 #[test]

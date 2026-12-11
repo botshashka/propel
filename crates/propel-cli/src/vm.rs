@@ -57,10 +57,13 @@ fn existing(b: &Bridge) -> Result<LimaInstance> {
     b.instance()?.ok_or_else(not_set_up)
 }
 
-/// What a running daemon is busy with: its instance ids and how many builds.
+/// What a running daemon is busy with: its instance ids, how many builds, and how many disk
+/// tiers it is still writing (a stopped VM loses the hot tier in `/run` they are written from,
+/// and with it the snapshot) — what keeps it from idling out too.
 fn busy(b: &Bridge) -> Option<String> {
     let h = b.health().ok()?;
-    if h.instances == 0 && h.prepares_in_flight == 0 {
+    let disk = h.disk_tiers_pending.unwrap_or(0);
+    if !propel_core::daemon::busy_with(h.instances as usize, h.prepares_in_flight as usize, disk) {
         return None;
     }
     let ids = b
@@ -70,9 +73,14 @@ fn busy(b: &Bridge) -> Option<String> {
         .map(|v| v.into_iter().map(|i| i.id).collect::<Vec<_>>().join(", "))
         .unwrap_or_default();
     Some(format!(
-        "{} instance(s) and {} build(s){}",
+        "{} instance(s) and {} build(s){}{}",
         h.instances,
         h.prepares_in_flight,
+        if disk > 0 {
+            format!(", writing {disk} disk tier(s)")
+        } else {
+            String::new()
+        },
         if ids.is_empty() {
             String::new()
         } else {

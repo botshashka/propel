@@ -793,14 +793,19 @@ fn the_idle_dropin_adds_idle_exit_and_poweroff_or_records_off() {
 
 /// Runs `script` with `sh`, inside `dir` instead of `/`: the drop-in directory, the binary's
 /// and the staging path moved there, and `systemctl` recorded (one line each) in `dir/log`.
+/// Like systemd, `systemctl enable|disable` fails while there is no `propel.service` unit
+/// ([`unit_in`]).
 fn sh_in(dir: &Path, script: &str) -> Vec<String> {
     let script = moved(dir, script);
     let log = dir.join("log");
     let out = std::process::Command::new("sh")
         .arg("-c")
         .arg(format!(
-            "systemctl() {{ echo \"systemctl $*\" >> {}; }}; {script}",
-            log.display()
+            "systemctl() {{ echo \"systemctl $*\" >> {log}; \
+             case $1 in enable|disable) [ -e {unit} ] || {{ echo \"no unit: $*\" >&2; return 1; }};; esac; }}; \
+             {script}",
+            log = log.display(),
+            unit = unit_in(dir).display()
         ))
         .output()
         .unwrap();
@@ -824,10 +829,17 @@ fn dropin_in(dir: &Path) -> PathBuf {
     dir.join("etc/propel.service.d/lima-idle.conf")
 }
 
+/// Where [`sh_in`] keeps the `propel.service` unit `propel setup` writes.
+fn unit_in(dir: &Path) -> PathBuf {
+    dir.join("etc/propel.service")
+}
+
 #[test]
 fn the_idle_script_writes_the_dropin_and_restarts_the_daemon() {
     let d = tempfile::tempdir().unwrap();
     let t = IdleTimeout::After(HumanDuration::from_secs(15 * 60));
+    std::fs::create_dir_all(d.path().join("etc")).unwrap();
+    std::fs::write(unit_in(d.path()), "").unwrap();
     let log = sh_in(d.path(), &idle_script(t));
     assert_eq!(
         std::fs::read_to_string(dropin_in(d.path())).unwrap(),
@@ -836,8 +848,8 @@ fn the_idle_script_writes_the_dropin_and_restarts_the_daemon() {
     assert_eq!(
         log,
         [
-            "systemctl enable --quiet propel.service",
             "systemctl daemon-reload",
+            "systemctl enable --quiet propel.service",
             "systemctl restart propel.service"
         ]
     );
@@ -848,7 +860,7 @@ fn the_idle_script_writes_the_dropin_and_restarts_the_daemon() {
         std::fs::read_to_string(dropin_in(d.path())).unwrap(),
         idle_dropin(IdleTimeout::Off)
     );
-    assert_eq!(log[0], "systemctl disable --quiet propel.service");
+    assert_eq!(log[1], "systemctl disable --quiet propel.service");
     assert!(!d.path().join("etc/propel.service.d/lima-idle.conf.new").exists());
 }
 
@@ -857,24 +869,35 @@ fn the_install_script_is_one_line_with_the_default_idle_dropin() {
     let s = INSTALL_SCRIPT.strip_suffix('\n').unwrap();
     assert!(!s.contains('\n'), "one line, as the proven upgrade path ran");
     assert!(s.starts_with("set -e; install -m 0755 /tmp/propel.new /usr/local/bin/propel;"));
-    assert!(s.ends_with("systemctl daemon-reload; systemctl restart propel.service"));
     assert!(
         s.contains(&format!(
-            "[ -e {IDLE_DROPIN} ] || {{ {}; }};",
+            "fresh=; [ -e {IDLE_DROPIN} ] || {{ {}; fresh=1; }};",
             write_idle(IdleTimeout::default())
         )),
         "the default drop-in, written only where none exists"
     );
+    // Enabled at boot only after `setup` wrote the unit (a fresh VM has none before).
+    assert!(s.ends_with(&format!(
+        "/usr/local/bin/propel --quiet setup; systemctl daemon-reload; [ -z \"$fresh\" ] || {}; \
+         systemctl restart propel.service",
+        boot_idle(IdleTimeout::default())
+    )));
 }
 
 #[test]
 fn the_install_script_writes_the_default_dropin_once_and_keeps_a_setting() {
     let d = tempfile::tempdir().unwrap();
+    // A fresh VM: no unit until the new binary's `setup` writes it.
     let stage = |d: &Path| {
         std::fs::create_dir_all(d.join("bin")).unwrap();
         std::fs::write(
             d.join("propel.new"),
-            format!("#!/bin/sh\necho \"propel $*\" >> {}\n", d.join("log").display()),
+            format!(
+                "#!/bin/sh\necho \"propel $*\" >> {}\nmkdir -p {}; : > {}\n",
+                d.join("log").display(),
+                d.join("etc").display(),
+                unit_in(d).display()
+            ),
         )
         .unwrap();
     };
@@ -887,9 +910,9 @@ fn the_install_script_writes_the_default_dropin_once_and_keeps_a_setting() {
     assert_eq!(
         log,
         [
-            "systemctl enable --quiet propel.service",
             "propel --quiet setup",
             "systemctl daemon-reload",
+            "systemctl enable --quiet propel.service",
             "systemctl restart propel.service"
         ]
     );
@@ -903,7 +926,15 @@ fn the_install_script_writes_the_default_dropin_once_and_keeps_a_setting() {
         std::fs::read_to_string(dropin_in(d.path())).unwrap(),
         idle_dropin(IdleTimeout::Off)
     );
-    assert_eq!(log[0], "propel --quiet setup", "no enable: the setting is kept");
+    assert_eq!(
+        log,
+        [
+            "propel --quiet setup",
+            "systemctl daemon-reload",
+            "systemctl restart propel.service"
+        ],
+        "no enable: the setting is kept"
+    );
 }
 
 #[test]

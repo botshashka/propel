@@ -127,37 +127,43 @@ pub fn idle_dropin(t: IdleTimeout) -> String {
     }
 }
 
-/// Shell (as root) that writes [`idle_dropin`] in place, atomically, and makes the daemon start
-/// at boot when there is a timeout (so a VM booted by anything sleeps again when unused) or
-/// only on demand when there is none.
+/// Shell (as root) that writes [`idle_dropin`] in place, atomically.
 fn write_idle(t: IdleTimeout) -> String {
     let lines: Vec<String> = idle_dropin(t).lines().map(|l| format!("'{l}'")).collect();
-    let boot = match t {
-        IdleTimeout::Off => "disable",
-        IdleTimeout::After(_) => "enable",
-    };
     format!(
-        "mkdir -p {dir}; printf '%s\\n' {lines} > {IDLE_DROPIN}.new; mv {IDLE_DROPIN}.new {IDLE_DROPIN}; \
-         systemctl {boot} --quiet propel.service",
+        "mkdir -p {dir}; printf '%s\\n' {lines} > {IDLE_DROPIN}.new; mv {IDLE_DROPIN}.new {IDLE_DROPIN}",
         dir = IDLE_DROPIN.rsplit_once('/').map_or("/", |(d, _)| d),
         lines = lines.join(" ")
     )
+}
+
+/// Shell (as root) that makes the daemon start at boot when there is a timeout (so a VM booted
+/// by anything sleeps again when unused) or only on demand when there is none. The unit must
+/// exist: `propel setup` writes it.
+fn boot_idle(t: IdleTimeout) -> &'static str {
+    match t {
+        IdleTimeout::Off => "systemctl disable --quiet propel.service",
+        IdleTimeout::After(_) => "systemctl enable --quiet propel.service",
+    }
 }
 
 /// What `propel vm config --idle-timeout` runs inside the VM, as root: the drop-in, then the
 /// daemon restarted on it.
 pub fn idle_script(t: IdleTimeout) -> String {
     format!(
-        "set -e; {}; systemctl daemon-reload; systemctl restart propel.service",
-        write_idle(t)
+        "set -e; {}; systemctl daemon-reload; {}; systemctl restart propel.service",
+        write_idle(t),
+        boot_idle(t)
     )
 }
 
 /// What runs inside the VM, as root, after the upload (`lima/install.sh`, which `cargo xtask
 /// lima-dev` runs too): install the binary (and the `ppl` alias), write the default idle drop-in
 /// ([`idle_dropin`]) unless one exists, so a setting survives upgrades, let the binary install
-/// its runtime and systemd units (idempotent: seconds once installed), and restart the daemon on
-/// the new binary. Its drop-in is [`write_idle`] of the default, as a test checks.
+/// its runtime and systemd units (idempotent: seconds once installed), enable the daemon at boot
+/// if it wrote the default drop-in (only now: on a fresh VM the unit exists only after `setup`),
+/// and restart the daemon on the new binary. Its drop-in is [`write_idle`] and its enable
+/// [`boot_idle`] of the default, as a test checks.
 pub const INSTALL_SCRIPT: &str = include_str!("../../../lima/install.sh");
 
 mod embedded {
