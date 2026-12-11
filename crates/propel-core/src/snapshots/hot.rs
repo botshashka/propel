@@ -7,8 +7,9 @@
 //!
 //! All-zero 2 MiB pages are never written (a fresh hot file reads as zeros), which is also how
 //! `nonzero_bytes` is counted. [`scan_pages`] reads the staging file through a read-only mapping
-//! (no copy into a buffer first), skips its holes (`SEEK_DATA`), checks pages a `u128` at a time
-//! and hands the non-zero ones to [`COPY_THREADS`] threads: the kernel zeroes every hugetlb page
+//! (no copy into a buffer first), reads only its data extents (`SEEK_DATA` / `SEEK_HOLE`: a hole
+//! read through a tmpfs mapping would allocate it), checks them a `u128` at a time and hands the
+//! non-zero ones to [`COPY_THREADS`] threads: the kernel zeroes every hugetlb page
 //! as it is first written, and that — not the copy — is most of an install, so it scales with
 //! CPUs (2 GiB on a bare-metal host: ~0.3 s on one thread, ~0.15 s on four).
 //!
@@ -100,8 +101,15 @@ impl HotFile {
         self.writer().write_at(off, data)
     }
 
+    /// Copies the non-zero data of `src` (a file of at most this one's length) into it at the
+    /// same offsets ([`scan_pages`]); returns `src`'s length and its non-zero bytes.
+    pub fn fill_from(&mut self, src: &Path) -> Result<(u64, u64)> {
+        let w = self.writer();
+        scan_pages(src, |off, data| w.write_at(off, data))
+    }
+
     /// A handle that writes from several threads at once, each to its own range.
-    pub fn writer(&mut self) -> HotWriter<'_> {
+    fn writer(&mut self) -> HotWriter<'_> {
         let to = match &mut self.inner {
             Inner::File(f) => Target::File(f),
             #[cfg(target_os = "linux")]
@@ -125,10 +133,11 @@ impl HotFile {
     }
 }
 
-/// Writes into a [`HotFile`] from several threads: [`scan_pages`] hands each page to exactly one
-/// of them, so the ranges never overlap.
+/// Writes into a [`HotFile`] from several threads. Private: its one concurrent user,
+/// [`HotFile::fill_from`], writes through [`scan_pages`], which hands each page to exactly one
+/// thread, so the ranges never overlap.
 #[derive(Debug)]
-pub struct HotWriter<'a> {
+struct HotWriter<'a> {
     path: &'a Path,
     len: u64,
     to: Target<'a>,
@@ -144,8 +153,11 @@ enum Target<'a> {
 
 impl HotWriter<'_> {
     /// Writes `data` at `off` (within the file). Concurrent calls must write disjoint ranges.
-    pub fn write_at(&self, off: u64, data: &[u8]) -> Result<()> {
-        if off + data.len() as u64 > self.len {
+    fn write_at(&self, off: u64, data: &[u8]) -> Result<()> {
+        if off
+            .checked_add(data.len() as u64)
+            .is_none_or(|end| end > self.len)
+        {
             return Err(PropelError::Internal(format!(
                 "write of {} bytes at {off} is beyond the {}-byte hot file",
                 data.len(),
@@ -229,10 +241,11 @@ impl Drop for View {
     }
 }
 
-/// The indices of the [`PAGE`]s of `f` (`len` bytes) that hold data: every page but those
-/// entirely inside a hole (`SEEK_DATA` / `SEEK_HOLE`). Every page when the filesystem can't say.
-pub fn data_pages(f: &std::fs::File, len: u64) -> Vec<u64> {
-    let all = || (0..len.div_ceil(PAGE)).collect();
+/// The byte ranges of `f` (`len` bytes) that hold data, ascending and clipped to `len`: the
+/// file without its holes (`SEEK_DATA` / `SEEK_HOLE`). The whole file when the filesystem can't
+/// say.
+pub fn data_extents(f: &std::fs::File, len: u64) -> Vec<(u64, u64)> {
+    let all = || if len == 0 { Vec::new() } else { vec![(0, len)] };
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
@@ -245,7 +258,7 @@ pub fn data_pages(f: &std::fs::File, len: u64) -> Vec<u64> {
                 Ok(r as u64)
             }
         };
-        let mut pages = Vec::new();
+        let mut extents = Vec::new();
         let mut at = 0;
         while at < len {
             let data = match seek(at, libc::SEEK_DATA) {
@@ -257,12 +270,13 @@ pub fn data_pages(f: &std::fs::File, len: u64) -> Vec<u64> {
             let Ok(hole) = seek(data, libc::SEEK_HOLE) else {
                 return all();
             };
-            let (first, end) = (data / PAGE, hole.min(len).div_ceil(PAGE));
-            let from = pages.last().map_or(first, |&l: &u64| first.max(l + 1));
-            pages.extend(from..end);
+            let end = hole.min(len);
+            if data < end {
+                extents.push((data, end));
+            }
             at = hole.max(data + 1);
         }
-        pages
+        extents
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -271,17 +285,30 @@ pub fn data_pages(f: &std::fs::File, len: u64) -> Vec<u64> {
     }
 }
 
-/// Calls `page(off, data)` for every [`PAGE`] of `src` with a non-zero byte, from up to
-/// [`COPY_THREADS`] threads (each page exactly once; a short last page is passed short). Holes
-/// are skipped unread. Returns the file's length and the non-zero bytes; the first error from
-/// `page` stops the scan and is returned.
+/// The indices of the [`PAGE`]s that `extents` ([`data_extents`]) touch, ascending, once each.
+pub fn extent_pages(extents: &[(u64, u64)]) -> Vec<u64> {
+    let mut pages: Vec<u64> = Vec::new();
+    for &(a, b) in extents {
+        let from = pages.last().map_or(a / PAGE, |&l| (a / PAGE).max(l + 1));
+        pages.extend(from..b.div_ceil(PAGE));
+    }
+    pages
+}
+
+/// Calls `page(off, data)` for the data of every [`PAGE`] of `src` with a non-zero byte, from
+/// up to [`COPY_THREADS`] threads (each page by exactly one thread). Only data extents are read:
+/// `data` is a non-zero extent's part of the page (the whole page in a file without holes; a
+/// short last page is passed short), and what is left out reads as zeros. Returns the file's
+/// length and the bytes of its non-zero pages; the first error from `page` stops the scan and is
+/// returned.
 pub fn scan_pages(src: &Path, page: impl Fn(u64, &[u8]) -> Result<()> + Sync) -> Result<(u64, u64)> {
     let f = std::fs::File::open(src).map_err(|e| PropelError::io("read", src, e))?;
     let len = f.metadata().map_err(|e| PropelError::io("read", src, e))?.len();
     if len == 0 {
         return Ok((0, 0));
     }
-    let pages = data_pages(&f, len);
+    let extents = data_extents(&f, len);
+    let pages = extent_pages(&extents);
     let view = View::map(&f, len as usize).map_err(|e| PropelError::io("map", src, e))?;
     let next = AtomicUsize::new(0);
     let nonzero = AtomicU64::new(0);
@@ -298,15 +325,25 @@ pub fn scan_pages(src: &Path, page: impl Fn(u64, &[u8]) -> Result<()> + Sync) ->
             let Some(&p) = pages.get(next.fetch_add(1, Ordering::Relaxed)) else {
                 break;
             };
-            let off = p * PAGE;
-            let data = &mem[off as usize..(off + PAGE).min(len) as usize];
-            if is_zero(data) {
-                continue;
-            }
-            nonzero.fetch_add(data.len() as u64, Ordering::Relaxed);
-            if let Err(e) = page(off, data) {
-                stop.store(true, Ordering::Relaxed);
-                failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
+            let (start, end) = (p * PAGE, ((p + 1) * PAGE).min(len));
+            // The extents that reach into this page: the first one ending after its start on.
+            let first = extents.partition_point(|&(_, b)| b <= start);
+            let mut counted = false;
+            for &(a, b) in extents[first..].iter().take_while(|&&(a, _)| a < end) {
+                let (a, b) = (a.max(start), b.min(end));
+                let data = &mem[a as usize..b as usize];
+                if is_zero(data) {
+                    continue;
+                }
+                if !counted {
+                    nonzero.fetch_add(end - start, Ordering::Relaxed);
+                    counted = true;
+                }
+                if let Err(e) = page(a, data) {
+                    stop.store(true, Ordering::Relaxed);
+                    failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
+                    return;
+                }
             }
         }
     };
@@ -345,8 +382,7 @@ pub fn install(env: &dyn HotEnv, kind: &HotKind, staging_mem: &Path, dst: &Path)
             let ta = Instant::now();
             let mut hot = env.create(kind, dst, len)?;
             alloc_ms = crate::boot::ms(ta.elapsed());
-            let w = hot.writer();
-            let counted = scan_pages(staging_mem, |off, data| w.write_at(off, data))?;
+            let counted = hot.fill_from(staging_mem)?;
             hot.finish()?;
             guard.disarm();
             let _ = std::fs::remove_file(staging_mem);
@@ -786,7 +822,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (p, _) = sparse(d.path(), 8);
         let f = std::fs::File::open(&p).unwrap();
-        let pages = data_pages(&f, 8 * PAGE);
+        let pages = extent_pages(&data_extents(&f, 8 * PAGE));
         // Linux filesystems report the holes; elsewhere every page is scanned.
         assert!(pages.contains(&0) && pages.contains(&4), "{pages:?}");
         assert!(
@@ -801,14 +837,14 @@ mod tests {
         let empty = d.path().join("hole");
         let h = std::fs::File::create(&empty).unwrap();
         h.set_len(3 * PAGE).unwrap();
-        let n = data_pages(&h, 3 * PAGE).len();
+        let n = extent_pages(&data_extents(&h, 3 * PAGE)).len();
         assert!(n == 0 || n == 3, "{n}");
-        assert!(data_pages(&h, 0).is_empty());
+        assert!(data_extents(&h, 0).is_empty());
         // A short tail page counts.
         let tail = d.path().join("tail");
         std::fs::write(&tail, vec![5u8; (PAGE + 7) as usize]).unwrap();
         let t = std::fs::File::open(&tail).unwrap();
-        assert_eq!(data_pages(&t, PAGE + 7), vec![0, 1]);
+        assert_eq!(extent_pages(&data_extents(&t, PAGE + 7)), vec![0, 1]);
     }
 
     #[test]
@@ -854,8 +890,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (src, v) = sparse(d.path(), 8);
         let mut h = HotFile::create(&HotKind::Tmpfs, &d.path().join("t/hot.mem"), 8 * PAGE).unwrap();
-        let w = h.writer();
-        let (len, nz) = scan_pages(&src, |off, data| w.write_at(off, data)).unwrap();
+        let (len, nz) = h.fill_from(&src).unwrap();
         assert_eq!((len, nz), (8 * PAGE, 2 * PAGE));
         assert!(std::fs::read(h.finish().unwrap()).unwrap() == v);
     }
@@ -880,9 +915,86 @@ mod tests {
         assert_eq!(scan_pages(&empty, |_, _| panic!("no pages")).unwrap(), (0, 0));
         // A writer refuses to write past the file, from any thread.
         let mut h = HotFile::create(&HotKind::Tmpfs, &d.path().join("small"), PAGE).unwrap();
-        let w = h.writer();
-        let e = scan_pages(&src, |off, data| w.write_at(off, data)).unwrap_err();
+        let e = h.fill_from(&src).unwrap_err();
         assert!(e.to_string().contains("beyond"), "{e}");
+        // An offset whose end overflows is beyond the file too, not a wrapped write.
+        let e = h.writer().write_at(u64::MAX, b"ab").unwrap_err();
+        assert!(e.to_string().contains("beyond"), "{e}");
+    }
+
+    /// Holes inside a page that holds data are never read: through a tmpfs mapping, reading one
+    /// would allocate it. Each data extent is passed alone, and the copy is still exact.
+    #[test]
+    fn holes_inside_a_page_are_not_read() {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        // tmpfs where the host has one (where a read fault allocates), a temp dir otherwise.
+        let d = tempfile::tempdir_in("/dev/shm")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        let p = d.path().join("mem");
+        let f = std::fs::File::create(&p).unwrap();
+        f.set_len(2 * PAGE).unwrap();
+        f.write_all_at(&[1; 3], 5).unwrap();
+        f.write_all_at(&[2], PAGE - 1).unwrap();
+        f.write_all_at(&[3; 4096], PAGE + 8192).unwrap();
+        drop(f);
+        let blocks = || std::fs::metadata(&p).unwrap().blocks();
+        let before = blocks();
+        let seen = Mutex::new(Vec::new());
+        let (len, nz) = scan_pages(&p, |off, data| {
+            seen.lock().unwrap().push((off, data.len()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((len, nz), (2 * PAGE, 2 * PAGE));
+        assert_eq!(blocks(), before, "the scan allocated a hole");
+        let mut seen = seen.into_inner().unwrap();
+        seen.sort_unstable();
+        let f = std::fs::File::open(&p).unwrap();
+        if data_extents(&f, len).len() > 1 {
+            // The filesystem reports holes: only the data extents were passed.
+            assert!(
+                seen.len() >= 3 && seen.iter().all(|&(_, n)| n < PAGE as usize),
+                "{seen:?}"
+            );
+        }
+        let mut want = vec![0u8; (2 * PAGE) as usize];
+        want[5..8].fill(1);
+        want[(PAGE - 1) as usize] = 2;
+        want[(PAGE + 8192) as usize..(PAGE + 8192 + 4096) as usize].fill(3);
+        let out = d.path().join("hot.mem");
+        let mut h = HotFile::create(&HotKind::Tmpfs, &out, 2 * PAGE).unwrap();
+        h.fill_from(&p).unwrap();
+        assert!(std::fs::read(h.finish().unwrap()).unwrap() == want);
+        // All hole: nothing is passed and nothing counts.
+        let hole = d.path().join("hole");
+        std::fs::File::create(&hole).unwrap().set_len(3 * PAGE).unwrap();
+        assert_eq!(
+            scan_pages(&hole, |_, _| panic!("a hole has no data")).unwrap(),
+            (3 * PAGE, 0)
+        );
+    }
+
+    /// A descriptor `lseek` can't search (a pipe) reports the whole file as data.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn extents_fall_back_to_the_whole_file() {
+        let mut fds = [0; 2];
+        // SAFETY: a fresh pipe; both ends are owned by the `File`s below.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        use std::os::fd::FromRawFd;
+        // SAFETY: the descriptors were just created and nothing else owns them.
+        let (r, _w) = unsafe {
+            (
+                std::fs::File::from_raw_fd(fds[0]),
+                std::fs::File::from_raw_fd(fds[1]),
+            )
+        };
+        assert_eq!(data_extents(&r, 3 * PAGE + 1), vec![(0, 3 * PAGE + 1)]);
+        assert_eq!(extent_pages(&data_extents(&r, 3 * PAGE + 1)), vec![0, 1, 2, 3]);
+        assert!(data_extents(&r, 0).is_empty());
+        // Extents sharing a page list it once.
+        assert_eq!(extent_pages(&[(0, 10), (20, 30), (PAGE, PAGE + 1)]), vec![0, 1]);
     }
 
     #[test]
