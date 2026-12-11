@@ -25,6 +25,7 @@ pub mod console;
 pub mod daemon;
 pub mod digest;
 pub mod doctor;
+pub mod durable;
 pub mod duration;
 pub mod eligibility;
 pub mod embedded;
@@ -53,6 +54,7 @@ pub mod store;
 pub mod tool;
 pub mod uffd;
 pub mod vm;
+pub mod volume;
 pub mod vsock;
 
 pub use error::{PropelError, Result};

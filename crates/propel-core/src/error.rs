@@ -104,8 +104,9 @@ pub enum PropelError {
     #[error("download of {url} failed: {message}")]
     DownloadFailed { url: String, message: String },
 
-    /// `hibernate` of an instance that can't: no volume attached, or `reason` says why.
-    #[error("instance {id} can't hibernate: {reason}")]
+    /// What a volume-backed (durable) instance can't do, or a `hibernate` of one that isn't:
+    /// `reason` says which and what to do instead.
+    #[error("instance {id}: {reason}")]
     DurableIneligible { id: String, reason: String },
 
     #[error("flush failed: {message}")]

@@ -22,8 +22,9 @@ pub mod supervisor;
 use crate::Result;
 use crate::digest::Sha256Hex;
 use propel_proto::api::{
-    BlobCreated, BuildPhase, CreateInstanceRequest, CreateSnapshotRequest, DeleteInstanceResponse, ExecKind,
-    Health, Instance, LogEvent, PruneRequest, PruneResponse, ResetRequest, Snapshot,
+    BlobCreated, BuildPhase, CreateInstanceRequest, CreateSnapshotRequest, CreateVolumeRequest,
+    DeleteInstanceResponse, DeleteVolumeResponse, ExecKind, Health, HibernatePhase, HibernateRequest,
+    Instance, LogEvent, PruneRequest, PruneResponse, ResetRequest, Snapshot, Volume, WakeRequest,
 };
 use serde_json::Value;
 use std::io::Read;
@@ -97,8 +98,37 @@ pub trait Backend: Send + Sync + 'static {
         wanted: &dyn Fn() -> bool,
     ) -> Result<()>;
 
-    /// `DELETE /v1/instances/{id}`: `not_found` unless `ignore_missing`.
+    /// `DELETE /v1/instances/{id}`: `not_found` unless `ignore_missing`. Kills the VM and
+    /// forgets the instance; a volume it had stays (only [`Backend::delete_volume`] removes one).
     fn kill(&self, arg: &str, ignore_missing: bool) -> Result<DeleteInstanceResponse>;
+
+    /// `POST /v1/instances/{id}/hibernate`: flush, snapshot and stop a volume-backed instance
+    /// (`asleep`). `progress` gets each phase. Refused while players are connected (unless
+    /// `players: kick`) or without a volume (`durable_ineligible`); a failure before the commit
+    /// leaves it `stopped`, one before the pause leaves it `ready`.
+    fn hibernate(
+        &self,
+        arg: &str,
+        req: HibernateRequest,
+        progress: &mut dyn FnMut(HibernatePhase, Option<String>),
+    ) -> Result<Instance>;
+
+    /// `POST /v1/instances/{id}/wake`: an `asleep` or `stopped` instance restored from its
+    /// committed snapshot, or cold-booted from its volume; concurrent wakes share one.
+    fn wake(&self, arg: &str, req: WakeRequest) -> Result<Instance>;
+
+    /// `POST /v1/volumes`.
+    fn create_volume(&self, req: CreateVolumeRequest) -> Result<Volume>;
+
+    /// `GET /v1/volumes`.
+    fn list_volumes(&self) -> Result<Vec<Volume>>;
+
+    /// `GET /v1/volumes/{id}`.
+    fn get_volume(&self, arg: &str) -> Result<Volume>;
+
+    /// `DELETE /v1/volumes/{id}`: `in_use` while attached to an instance, unless `force`, which
+    /// kills (or forgets) that instance first. The only way a world is deleted.
+    fn delete_volume(&self, arg: &str, force: bool) -> Result<DeleteVolumeResponse>;
 
     /// Whether anything runs (instances, builds, background disk tiers): an idle-exit daemon
     /// stays up while it does ([`busy_with`]).

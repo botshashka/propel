@@ -115,6 +115,14 @@ pub struct SpawnSpec {
     /// The store's run dir (`/run/propel`): the hot-tier lock and the pool record live there.
     pub run_dir: PathBuf,
     pub cgroup: bool,
+    /// A durable restore: the snapshot dir whose `propel.chunks/v1` disk tier the UFFD handler
+    /// serves (instead of the hot file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunks: Option<PathBuf>,
+    /// A durable instance: the volume's disk, linked as `vol.ext4` in the instance dir before
+    /// Firecracker starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_disk: Option<PathBuf>,
 }
 
 /// The instance record (`state.json`): the API object plus what a reset needs.
@@ -128,13 +136,58 @@ pub struct Record {
 }
 
 impl Record {
-    /// A `crashed` or `failed` instance is kept for `ls --all` until `kill`.
+    /// A `crashed` or `failed` instance is kept for `ls --all` until `kill`; an `asleep` or
+    /// `stopped` one (volume-backed, no VM) until `kill` too.
     pub fn is_kept(&self) -> bool {
         matches!(
             self.instance.state,
-            InstanceState::Failed | InstanceState::Crashed
+            InstanceState::Failed | InstanceState::Crashed | InstanceState::Asleep | InstanceState::Stopped
         )
     }
+}
+
+/// `$PROPEL_HOME/instances.d`: the records of volume-backed instances, which outlive the
+/// daemon (an ephemeral instance's record lives and dies with its `/run` directory).
+pub fn persisted_dir(store: &crate::store::Store) -> PathBuf {
+    store.home.join("instances.d")
+}
+
+/// Writes volume-backed instance `r`'s record (atomically) to `instances.d/<id>.json`.
+pub fn persist(store: &crate::store::Store, r: &Record) -> Result<()> {
+    if !is_instance_id(&r.instance.id) {
+        return Err(PropelError::Internal(format!(
+            "{:?} is not an instance id",
+            r.instance.id
+        )));
+    }
+    let p = persisted_dir(store).join(format!("{}.json", r.instance.id));
+    crate::fsx::write_json(&p, r, 0o644)
+}
+
+/// Every readable record in `instances.d`, oldest first.
+pub fn persisted(store: &crate::store::Store) -> Vec<Record> {
+    let Ok(rd) = std::fs::read_dir(persisted_dir(store)) else {
+        return Vec::new();
+    };
+    let mut v: Vec<Record> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let id = name.strip_suffix(".json").filter(|id| is_instance_id(id))?;
+            let r: Record = serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
+            (r.instance.id == id).then_some(r)
+        })
+        .collect();
+    v.sort_by(|a, b| a.instance.id.cmp(&b.instance.id));
+    v
+}
+
+/// Removes instance `id`'s persisted record (absent is fine).
+pub fn forget(store: &crate::store::Store, id: &str) -> Result<()> {
+    if !is_instance_id(id) {
+        return Ok(());
+    }
+    crate::fsx::remove_any(&persisted_dir(store).join(format!("{id}.json")))
 }
 
 /// One instance directory, as found.

@@ -176,8 +176,15 @@ fn truth_table_one_case_per_field() {
                 Stale,
             ),
             row(
-                "lifecycle",
-                |m, _, _, _| m.lifecycle = Lifecycle::Durable,
+                "fingerprint.disk_mode",
+                |m, _, _, _| {
+                    m.lifecycle = Lifecycle::Durable;
+                    m.fingerprint.disk_generation = Some(DiskGeneration {
+                        volume_id: "vol_1".into(),
+                        generation: 17,
+                        extra: Default::default(),
+                    });
+                },
                 Unsupported,
                 Unsup,
             ),
@@ -245,6 +252,82 @@ fn truth_table_one_case_per_field() {
         assert_eq!(err.exit_code(), 6);
         assert_eq!(err.details().unwrap()["mismatch"], json!([field]));
     }
+}
+
+/// A probe that also knows volumes.
+struct Vols(Table, HashMap<String, VolumeFacts>);
+
+impl ImageProbe for Vols {
+    fn size(&self, path: &Path) -> Option<u64> {
+        self.0.size(path)
+    }
+    fn volume(&self, id: &str) -> Option<VolumeFacts> {
+        self.1.get(id).copied()
+    }
+}
+
+fn durable(generation: u64) -> Manifest {
+    let mut m = sample();
+    m.lifecycle = Lifecycle::Durable;
+    m.fingerprint.disk_mode = DiskMode::DurableVolume;
+    m.fingerprint.disk_generation = Some(DiskGeneration {
+        volume_id: "vol_1".into(),
+        generation,
+        extra: Default::default(),
+    });
+    m
+}
+
+#[test]
+fn a_durable_snapshot_restores_only_onto_its_free_generation() {
+    let vols = |generation, leased| {
+        Vols(
+            probe(),
+            HashMap::from([("vol_1".to_owned(), VolumeFacts { generation, leased })]),
+        )
+    };
+    assert!(check(&durable(17), &host(), now(), &vols(17, false)).is_eligible());
+    for (p, here) in [
+        (
+            vols(18, false),
+            json!({"volume_id":"vol_1","generation":18,"leased":false}),
+        ),
+        (
+            vols(17, true),
+            json!({"volume_id":"vol_1","generation":17,"leased":true}),
+        ),
+        (
+            Vols(probe(), HashMap::new()),
+            json!({"volume_id":"vol_1","missing":true}),
+        ),
+    ] {
+        let e = check(&durable(17), &host(), now(), &p);
+        assert_eq!(
+            fields(&e),
+            vec![("fingerprint.disk_generation", IneligibleKind::Mismatch)]
+        );
+        assert_eq!(e.reasons[0].host, Some(here));
+        assert_eq!(
+            e.reasons[0].snapshot,
+            Some(json!({"volume_id":"vol_1","generation":17}))
+        );
+        let err = e.into_result("snp_h").unwrap_err();
+        assert_eq!(err.code(), propel_proto::ErrorCode::SnapshotStale);
+    }
+    // The default probe knows no volume.
+    assert!(!check(&durable(17), &host(), now(), &probe()).is_eligible());
+    // A durable snapshot without a generation is malformed, not stale.
+    let mut m = durable(1);
+    m.fingerprint.disk_generation = None;
+    let e = check(&m, &host(), now(), &vols(1, false));
+    assert_eq!(
+        fields(&e),
+        vec![("fingerprint.disk_generation", IneligibleKind::Unsupported)]
+    );
+    // An ephemeral snapshot carrying a generation is rule 4's alone.
+    let mut m = sample();
+    m.fingerprint.disk_generation = durable(1).fingerprint.disk_generation;
+    assert_eq!(generation_reason(&m, &vols(1, false)), None);
 }
 
 #[test]

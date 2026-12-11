@@ -51,7 +51,54 @@ fn spec() -> SpawnSpec {
         log_offset: None,
         run_dir: "/run/propel".into(),
         cgroup: true,
+        chunks: None,
+        volume_disk: None,
     }
+}
+
+#[test]
+fn volume_backed_records_persist_across_daemons() {
+    let d = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::new(&d.path().join("home"), &d.path().join("run"));
+    assert!(persisted(&store).is_empty());
+    let mut r = initial_record(&spec());
+    r.instance.volume = Some("vol_1".into());
+    r.instance.state = InstanceState::Asleep;
+    assert!(r.is_kept());
+    persist(&store, &r).unwrap();
+    let mut b = r.clone();
+    b.instance.id = "ins_01JQ9Z0000000000000000000B".into();
+    b.instance.state = InstanceState::Stopped;
+    persist(&store, &b).unwrap();
+    assert_eq!(persisted(&store), vec![r.clone(), b.clone()]);
+    // A record under another id's name, a stray file and garbage are skipped.
+    let dir = persisted_dir(&store);
+    std::fs::copy(
+        dir.join(format!("{A}.json")),
+        dir.join("ins_01JQ9Z0000000000000000000C.json"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+    std::fs::write(dir.join("ins_01JQ9Z0000000000000000000D.json"), b"{").unwrap();
+    assert_eq!(persisted(&store).len(), 2);
+    forget(&store, A).unwrap();
+    forget(&store, A).unwrap();
+    forget(&store, "../../etc/passwd").unwrap();
+    assert_eq!(persisted(&store), vec![b]);
+    let mut bad = r;
+    bad.instance.id = "../x".into();
+    assert!(persist(&store, &bad).is_err());
+}
+
+#[test]
+fn durable_spec_fields_are_optional_on_the_wire() {
+    let mut s = spec();
+    let v = serde_json::to_value(&s).unwrap();
+    assert!(v.get("chunks").is_none() && v.get("volume_disk").is_none());
+    s.chunks = Some("/var/lib/propel/snapshots/snp_H".into());
+    s.volume_disk = Some("/var/lib/propel/volumes/vol_1/disk.ext4".into());
+    let v = serde_json::to_value(&s).unwrap();
+    assert_eq!(serde_json::from_value::<SpawnSpec>(v).unwrap(), s);
 }
 
 #[test]

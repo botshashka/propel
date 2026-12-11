@@ -1,11 +1,13 @@
-//! `propel spawn | reset | ls | kill | exec | logs` and `ping <INSTANCE>` (spec §5.1, §6.4): thin
-//! clients of the daemon's `/v1/instances` routes. The daemon resolves instance and snapshot
+//! `propel spawn | reset | ls | kill | exec | logs | hibernate | wake` and `ping <INSTANCE>`
+//! (spec §5.1, §6.4): thin clients of the daemon's `/v1/instances` routes. The daemon resolves instance and snapshot
 //! arguments, holds every instance and does the retries; these commands render what it answers.
 //!
 //! An instance argument left out means the only running instance ([`pick`]); with none or
 //! several running, the error says which names there are.
 
-use crate::cli::{ExecArgs, KillArgs, LogsArgs, LsArgs, ResetArgs, SpawnArgs, WaitArg};
+use crate::cli::{
+    ExecArgs, HibernateArgs, KillArgs, LogsArgs, LsArgs, ResetArgs, SpawnArgs, WaitArg, WakeArgs,
+};
 use crate::client::{Client, Target, seg};
 use crate::logfilter::NoiseFilter;
 use crate::ui::{self, Cell, Paint, Spinner, Style};
@@ -13,8 +15,9 @@ use crate::{Out, emit_json, hinted, line};
 use propel_core::{PropelError, Result};
 use propel_proto::ErrorCode;
 use propel_proto::api::{
-    CreateInstanceRequest, DeleteInstanceResponse, ExecRequest, ExecResponse, Instance, InstanceState,
-    LogEvent, ResetRequest, ShellExecResponse, Snapshot, WaitMode,
+    CreateInstanceRequest, DeleteInstanceResponse, ExecRequest, ExecResponse, HibernateEvent,
+    HibernatePlayers, HibernateRequest, Instance, InstanceState, LogEvent, ResetRequest, ShellExecResponse,
+    Snapshot, WaitMode, WakeRequest,
 };
 use serde_json::{Value, json};
 use std::io::Write;
@@ -35,7 +38,10 @@ fn address(i: &Instance) -> &str {
 }
 
 fn is_live(i: &Instance) -> bool {
-    matches!(i.state, InstanceState::Ready | InstanceState::Starting)
+    matches!(
+        i.state,
+        InstanceState::Ready | InstanceState::Starting | InstanceState::Waking | InstanceState::Hibernating
+    )
 }
 
 /// What a human calls an instance: its name, else its id.
@@ -58,12 +64,25 @@ fn snapshot_label(i: &Instance) -> &str {
 fn state_paint(s: InstanceState) -> Paint {
     match s {
         InstanceState::Ready => Paint::Ok,
-        InstanceState::Starting => Paint::Warn,
+        InstanceState::Starting
+        | InstanceState::Waking
+        | InstanceState::Hibernating
+        | InstanceState::Stopped => Paint::Warn,
+        InstanceState::Asleep => Paint::Dim,
         _ => Paint::Error,
     }
 }
 
-/// The instance table. The id and memory backing (a VMM internal) only with `verbose`.
+/// The volume an instance writes, as a human names it.
+fn volume_label(i: &Instance) -> &str {
+    i.volume_name
+        .as_deref()
+        .or(i.volume.as_deref())
+        .map_or("–", |v| v.get(..16).unwrap_or(v))
+}
+
+/// The instance table. The id and memory backing (a VMM internal) only with `verbose`; the
+/// VOLUME column once any instance has one.
 pub fn ls_lines(v: &[Instance], s: Style, verbose: bool, now: jiff::Timestamp) -> Vec<String> {
     if v.is_empty() {
         return vec![format!(
@@ -71,6 +90,7 @@ pub fn ls_lines(v: &[Instance], s: Style, verbose: bool, now: jiff::Timestamp) -
             s.accent("propel spawn")
         )];
     }
+    let volumes = v.iter().any(|i| i.volume.is_some());
     let rows: Vec<Vec<Cell>> = v
         .iter()
         .map(|i| {
@@ -96,16 +116,26 @@ pub fn ls_lines(v: &[Instance], s: Style, verbose: bool, now: jiff::Timestamp) -
             } else {
                 snapshot_label(i)
             }));
+            if volumes {
+                r.push(Cell::plain(if verbose {
+                    i.volume.as_deref().unwrap_or("–")
+                } else {
+                    volume_label(i)
+                }));
+            }
             r.push(Cell::new(uptime, Paint::Dim));
             r
         })
         .collect();
-    let header: &[&str] = if verbose {
-        &["ID", "NAME", "STATE", "BACKING", "ADDRESS", "SNAPSHOT", "UPTIME"]
+    let mut header: Vec<&str> = if verbose {
+        vec!["ID", "NAME", "STATE", "BACKING", "ADDRESS", "SNAPSHOT", "UPTIME"]
     } else {
-        &["NAME", "STATE", "ADDRESS", "SNAPSHOT", "UPTIME"]
+        vec!["NAME", "STATE", "ADDRESS", "SNAPSHOT", "UPTIME"]
     };
-    ui::table(s, header, &rows)
+    if volumes {
+        header.insert(header.len() - 1, "VOLUME");
+    }
+    ui::table(s, &header, &rows)
 }
 
 /// Spawned (or, with `reset`, reset) instances for humans: one aligned row each — name,
@@ -240,10 +270,12 @@ pub fn only_snapshot(c: &Client) -> Result<String> {
     let all: Vec<Snapshot> = c.get("/v1/snapshots")?;
     let field = |x: &Snapshot, k: &str| x.manifest.get(k).and_then(Value::as_str).map(str::to_owned);
     let mut labels: Vec<String> = Vec::new();
-    for s in all
-        .iter()
-        .filter(|s| s.eligible && field(s, "state").as_deref() == Some("ready"))
-    {
+    // A hibernate snapshot is its instance's to wake, never one to spawn.
+    for s in all.iter().filter(|s| {
+        s.eligible
+            && field(s, "state").as_deref() == Some("ready")
+            && field(s, "lifecycle").as_deref() != Some("durable")
+    }) {
         // Every snapshot of a name is one choice: spawning by name takes the newest.
         if let Some(l) = field(s, "name").or_else(|| field(s, "id"))
             && !labels.contains(&l)
@@ -284,9 +316,13 @@ pub fn spawn_request(a: &SpawnArgs, snapshot: String) -> CreateInstanceRequest {
         replace: a.replace,
         inject_entropy: !a.no_inject_entropy,
         auto_name: a.name.is_none(),
+        volume: a.volume.clone(),
         ..CreateInstanceRequest::new(snapshot)
     }
 }
+
+/// What a volume adds to a spawn's wait: creating it (a copy of the world), then a cold boot.
+pub const VOLUME_BUDGET: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// How long a stale snapshot's rebuild (`--rebuild-stale`) may add to a spawn: a bake and a
 /// snapshot, downloads included.
@@ -299,12 +335,14 @@ pub fn spawn_budget(r: &CreateInstanceRequest) -> std::time::Duration {
         .timeout_ms
         .saturating_mul(u64::from(r.count))
         .saturating_add(r.wait_capacity_ms);
-    let d = std::time::Duration::from_millis(ms);
+    let mut d = std::time::Duration::from_millis(ms);
     if r.rebuild_stale {
-        d.saturating_add(REBUILD_BUDGET)
-    } else {
-        d
+        d = d.saturating_add(REBUILD_BUDGET);
     }
+    if r.volume.is_some() {
+        d = d.saturating_add(VOLUME_BUDGET);
+    }
+    d
 }
 
 fn bad_answer(e: serde_json::Error) -> PropelError {
@@ -363,19 +401,23 @@ fn emit_spawned(
 pub fn spawn(c: &Client, a: &SpawnArgs, snapshot: Option<String>, o: Out, out: &mut dyn Write) -> Result<()> {
     let snapshot = match snapshot {
         Some(s) => s,
+        // Re-attaching a volume needs no snapshot: the daemon says when a new one does.
+        None if a.volume.is_some() => only_snapshot(c).unwrap_or_default(),
         None => only_snapshot(c)?,
     };
     let req = spawn_request(a, snapshot);
     let mut sp = Spinner::transient(o.ui, o.quiet || o.json, SLOW);
-    let what = if req.count > 1 {
-        format!("{} × {}", req.snapshot, req.count)
-    } else {
-        req.snapshot.clone()
+    let what = match &req.volume {
+        Some(v) => format!("volume {v}"),
+        None if req.count > 1 => format!("{} × {}", req.snapshot, req.count),
+        None => req.snapshot.clone(),
     };
     sp.set_phase(
         &format!("Spawning {what}"),
         if req.rebuild_stale {
             "rebuilds it first if it is stale"
+        } else if req.volume.is_some() {
+            "restores its last hibernate, or boots the world"
         } else {
             ""
         },
@@ -724,4 +766,158 @@ pub fn kill(c: &Client, a: &KillArgs, o: Out, out: &mut dyn Write) -> Result<()>
         Some(e) => Err(e),
         None => shown,
     }
+}
+
+/// The only asleep or stopped instance, for `wake` without an argument.
+pub fn sole_sleeping(v: &[Instance]) -> Result<&Instance> {
+    let sleeping: Vec<&Instance> = v.iter().filter(|i| i.state.is_sleeping()).collect();
+    match sleeping.as_slice() {
+        [one] => Ok(one),
+        [] => Err(hinted(
+            ErrorCode::NotFound,
+            "no asleep instance",
+            "propel hibernate",
+            json!({"kind": "instance"}),
+        )),
+        many => {
+            let names: Vec<&str> = many.iter().map(|i| handle(i)).collect();
+            Err(hinted(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "{} instances are asleep: {}; name one",
+                    many.len(),
+                    names.join(", ")
+                ),
+                "propel wake <name>",
+                json!({"instances": names}),
+            ))
+        }
+    }
+}
+
+/// How long the daemon may take on a hibernate: its own timeout (drain and flush), then the
+/// snapshot and its compression.
+pub const HIBERNATE_BUDGET: Duration = Duration::from_secs(10 * 60);
+
+/// What `hibernate` prints once its instance is asleep: the phases' times, and how to wake it.
+pub fn asleep_lines(i: &Instance, s: Style, sole: bool) -> Vec<String> {
+    let t = &i.timings_ms;
+    let took = t.hibernate.map(ui::ms).unwrap_or_default();
+    let mut out = vec![
+        format!("{} {} asleep   {}", s.ok("✓"), s.strong(handle(i)), s.dim(took))
+            .trim_end()
+            .to_owned(),
+    ];
+    let parts: Vec<String> = [
+        ("drain", t.drain),
+        ("flush", t.flush),
+        ("prep", t.prep),
+        ("snapshot", t.snapshot),
+        ("compress", t.compress),
+        ("commit", t.commit),
+    ]
+    .iter()
+    .filter_map(|(k, v)| v.map(|v| format!("{k} {}", ui::ms(v))))
+    .collect();
+    if !parts.is_empty() {
+        out.push(s.dim(format!("  {}", parts.join(" · "))));
+    }
+    let wake = if sole {
+        "propel wake".to_owned()
+    } else {
+        format!("propel wake {}", handle(i))
+    };
+    out.push(s.hints(&[("wake", &wake)]));
+    out
+}
+
+pub fn hibernate(
+    c: &Client,
+    a: &HibernateArgs,
+    o: Out,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<()> {
+    let target = pick(c, a.instance.as_deref(), "propel hibernate <name>")?;
+    let req = HibernateRequest {
+        players: if a.kick {
+            HibernatePlayers::Kick
+        } else {
+            HibernatePlayers::Refuse
+        },
+        timeout_ms: a.timeout.as_millis().max(1),
+    };
+    let mut sp = Spinner::new(o.ui, o.quiet || o.json, err).layout(crate::build::LAYOUT);
+    sp.set_phase("hibernate", &target);
+    let mut end: Option<Result<Instance>> = None;
+    c.patient(Duration::from_millis(req.timeout_ms).saturating_add(HIBERNATE_BUDGET))
+        .stream(
+            "POST",
+            &format!("/v1/instances/{}/hibernate", seg(&target)),
+            Some(&req),
+            |l| {
+                let ev: HibernateEvent = serde_json::from_str(l)
+                    .map_err(|e| PropelError::Internal(format!("the daemon's hibernate stream: {e}")))?;
+                match ev {
+                    HibernateEvent::Progress { phase, msg } => {
+                        sp.advance(phase.as_str(), msg.as_deref().unwrap_or(""));
+                        Ok(true)
+                    }
+                    HibernateEvent::Result { instance } => {
+                        end = Some(Ok(*instance));
+                        Ok(false)
+                    }
+                    HibernateEvent::Error { error } => {
+                        end = Some(Err(PropelError::Reported(error)));
+                        Ok(false)
+                    }
+                }
+            },
+        )?;
+    let i = end.unwrap_or_else(|| {
+        Err(PropelError::DaemonUnreachable {
+            host: c.target.to_string(),
+            message: "the hibernate stream ended without a result (did the daemon stop?)".into(),
+        })
+    })?;
+    sp.finish_phase(None);
+    drop(sp);
+    if o.json {
+        return emit_json(out, &i);
+    }
+    if o.quiet {
+        return line(out, &i.id);
+    }
+    let sole = a.instance.is_none();
+    asleep_lines(&i, o.style(), sole)
+        .into_iter()
+        .try_for_each(|l| line(out, l))
+}
+
+/// How long a wake may take: its ready timeout, or a cold boot of the world.
+pub fn wake_budget(r: &WakeRequest) -> Duration {
+    Duration::from_millis(r.timeout_ms).max(propel_core::durable::COLD_BOOT_READY) + Duration::from_secs(60)
+}
+
+pub fn wake(c: &Client, a: &WakeArgs, o: Out, out: &mut dyn Write) -> Result<()> {
+    let target = match &a.instance {
+        Some(t) => t.clone(),
+        None => handle(sole_sleeping(&list(c, false)?)?).to_owned(),
+    };
+    let req = WakeRequest {
+        timeout_ms: a.timeout.as_millis().max(1),
+        clock_offset_ms: a.clock_offset.map(|d| d.as_millis()),
+    };
+    let mut sp = Spinner::transient(o.ui, o.quiet || o.json, SLOW);
+    sp.set_phase(
+        &format!("Waking {target}"),
+        "restores its memory, or boots its world",
+    );
+    let i: Instance = c.patient(wake_budget(&req)).call(
+        "POST",
+        &format!("/v1/instances/{}/wake", seg(&target)),
+        Some(&req),
+    )?;
+    sp.clear();
+    emit_spawned(c, &for_client(c, vec![i]), false, false, o, out)
 }

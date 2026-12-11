@@ -1,0 +1,1098 @@
+//! Volume-backed instances on the daemon (spec §2.2–§2.6): spawn with a volume, `hibernate`,
+//! `wake`, and the volumes API.
+//!
+//! A volume's instance has one thread for each VM it runs, like any instance, plus a [`Ctl`]
+//! the API reaches it through: the requests waiting for it to be ready (concurrent wakes share
+//! one restore) and a pending hibernate, which the thread picks up between two monitor ticks.
+//! Before it forks a VM that writes the volume, the thread holds the volume's lease and has
+//! advanced its generation ([`volume::Lease::advance`]). A hibernate flushes the world, pauses,
+//! snapshots and kills the VM, compresses its memory into a disk-tier-only snapshot and commits
+//! it, then the volume (`committed_snapshot`, no lease), then the instance (`asleep`, in
+//! `instances.d`). A wake restores that snapshot through userfaultfd straight from its chunks
+//! when it is still eligible (the generation rule) and cold-boots the volume otherwise.
+//!
+//! An instance without a VM (`asleep`, `stopped`) lives in [`Table::sleeping`] and in
+//! `instances.d`; `kill` forgets it and never touches the volume.
+
+use super::{CONTROL_TIMEOUT, Inner, Live, Table, guard};
+use crate::boot::{stop_requested, with_cancel};
+use crate::durable::{self, WakePath};
+use crate::instance::linux::{ColdBoot, Ended, Live as Vm, cold_boot, hold_lock, release_pool, restore};
+use crate::instance::{self, Record, Recorder, SpawnSpec};
+use crate::volume::{self, Lease, VolumeRecord};
+use crate::{PropelError, Result};
+use propel_proto::api::{
+    CreateInstanceRequest, CreateVolumeRequest, DeleteVolumeResponse, HibernatePhase, HibernatePlayers,
+    HibernateRequest, Instance, InstanceState, MemoryBacking, Timings, Volume, WaitMode, WakeRequest,
+};
+use propel_proto::control::{FLUSH_TIMEOUT, FlushResult, Op, PrepResult};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The console line a `hibernate --kick` sends.
+const KICK: &str = "kick @a The server is going to sleep";
+/// How long a kick waits for the players' sessions to end.
+const KICK_WAIT: Duration = Duration::from_secs(5);
+/// A best-effort prep before the pause (GC, drop caches).
+const PREP_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a `kill` (or a shutdown) of a ready volume-backed instance gives its flush.
+const KILL_FLUSH: Duration = Duration::from_secs(30);
+/// How often a wake that found its instance between two states looks again.
+const WAKE_POLL: Duration = Duration::from_millis(50);
+
+/// The API's handle on a volume-backed instance's thread.
+#[derive(Debug)]
+pub(super) struct Ctl {
+    /// The volume it writes.
+    pub volume: String,
+    job: Mutex<Option<Job>>,
+    /// Requests waiting for its first report (spawn, wake): `None` once it reported.
+    waiters: Mutex<Option<Vec<mpsc::Sender<Result<Instance>>>>>,
+}
+
+impl Ctl {
+    fn new(volume: String, first: mpsc::Sender<Result<Instance>>) -> Ctl {
+        Ctl {
+            volume,
+            job: Mutex::new(None),
+            waiters: Mutex::new(Some(vec![first])),
+        }
+    }
+
+    /// Waits along with the requests already waiting, unless it already reported.
+    fn wait(&self) -> Option<mpsc::Receiver<Result<Instance>>> {
+        let mut w = guard(&self.waiters);
+        let list = w.as_mut()?;
+        let (tx, rx) = mpsc::channel();
+        list.push(tx);
+        Some(rx)
+    }
+
+    /// The one report every waiter gets.
+    fn report(&self, r: &Result<Instance>) {
+        for tx in guard(&self.waiters).take().unwrap_or_default() {
+            let _ = tx.send(r.clone());
+        }
+    }
+
+    fn pending(&self) -> bool {
+        guard(&self.job).is_some()
+    }
+}
+
+#[derive(Debug)]
+struct Job {
+    req: HibernateRequest,
+    events: mpsc::Sender<Event>,
+}
+
+#[derive(Debug)]
+enum Event {
+    Phase(HibernatePhase, Option<String>),
+    Done(Box<Result<Instance>>),
+}
+
+/// What brings a volume's VM up.
+struct Boot {
+    record: Record,
+    lease: Lease,
+    vol: VolumeRecord,
+    path: WakePath,
+    timeout_ms: u64,
+    wait_ready: bool,
+    started_mono_ns: i64,
+    deadline: Option<Instant>,
+    want_slot: Option<u16>,
+    /// A failure forgets the instance (a spawn's) instead of leaving it `stopped` (a wake's).
+    forget_on_failure: bool,
+}
+
+struct Start {
+    boot: Boot,
+    recorder: Recorder,
+    lock: std::fs::File,
+    ctl: Arc<Ctl>,
+}
+
+/// How a volume's VM thread ends: the record to keep (`asleep` or `stopped`; none once killed)
+/// and the hibernate to answer once the table says so.
+struct Outcome {
+    keep: Option<Record>,
+    answer: Option<(Job, Result<Instance>)>,
+}
+
+fn state_str(s: InstanceState) -> String {
+    serde_json::to_value(s)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// The record of a VM that ended without a snapshot to restore: `stopped`, no VM details.
+fn stopped(mut r: Record, error: Option<&PropelError>) -> Record {
+    r.instance.state = InstanceState::Stopped;
+    r.instance.ports.clear();
+    r.instance.pid = None;
+    r.instance.uffd = None;
+    if let Some(e) = error {
+        r.instance.error = Some(e.to_object());
+    }
+    r
+}
+
+impl Table {
+    /// The instances attached to volume `id` (live, asleep or stopped).
+    pub(super) fn attached(&self, id: &str) -> Vec<String> {
+        let live = self
+            .live
+            .iter()
+            .filter(|(_, l)| l.durable.as_ref().is_some_and(|c| c.volume == id))
+            .map(|(i, _)| i.clone());
+        let sleeping = self
+            .sleeping
+            .iter()
+            .filter(|(_, r)| r.instance.volume.as_deref() == Some(id))
+            .map(|(i, _)| i.clone());
+        live.chain(sleeping).collect()
+    }
+}
+
+/// Reconcile (spec §2.6): every persisted record not cleanly `asleep` is `stopped` (its VM died
+/// with the previous daemon), one whose volume is gone is forgotten; every lease is released (no
+/// VM runs yet); half-made volumes go. Returns the records to keep and the counts.
+pub(super) fn reconcile(store: &crate::store::Store) -> (Vec<Record>, u32, u32) {
+    let mut kept = Vec::new();
+    let mut stopped_n = 0;
+    for r in instance::persisted(store) {
+        let Some(vol) = r.instance.volume.clone() else {
+            let _ = instance::forget(store, &r.instance.id);
+            continue;
+        };
+        if volume::load(store, &vol).is_err() {
+            let _ = instance::forget(store, &r.instance.id);
+            continue;
+        }
+        let r = if r.instance.state == InstanceState::Asleep {
+            r
+        } else {
+            stopped_n += 1;
+            let s = stopped(r, None);
+            let _ = instance::persist(store, &s);
+            s
+        };
+        kept.push(r);
+    }
+    let released = volume::release_stale(store, &|_| false);
+    volume::sweep_staging(store);
+    (kept, u32::try_from(released.len()).unwrap_or(u32::MAX), stopped_n)
+}
+
+impl Inner {
+    fn persist(&self, r: &Record) {
+        if let Err(e) = instance::persist(&self.cfg.store, r) {
+            crate::logln!("propel serve: {}: persisting the record: {e}", r.instance.id);
+        }
+    }
+
+    /// The spec of one VM of `b`: a restore of the hibernate snapshot from its chunks, or a cold
+    /// boot of the volume.
+    fn durable_spec(&self, b: &Boot, path: &WakePath) -> SpawnSpec {
+        let store = &self.cfg.store;
+        let i = &b.record.instance;
+        let template = &b.vol.template;
+        let (snapshot, vmstate, chunks, backing, log_offset, mem) = match path {
+            WakePath::Restore(m) => (
+                m.id.clone(),
+                store.snapshot_dir(&m.id).join(crate::store::VMSTATE),
+                Some(store.snapshot_dir(&m.id)),
+                MemoryBacking::Uffd4k,
+                m.stats
+                    .get(crate::build::SNAPSHOT_LOG_OFFSET)
+                    .and_then(serde_json::Value::as_u64),
+                m.artifacts.mem.bytes,
+            ),
+            WakePath::ColdBoot(_) => (
+                i.snapshot.clone(),
+                PathBuf::new(),
+                None,
+                MemoryBacking::File4k,
+                None,
+                template.artifacts.mem.bytes,
+            ),
+        };
+        SpawnSpec {
+            id: i.id.clone(),
+            name: i.name.clone(),
+            snapshot,
+            snapshot_name: None,
+            firecracker: self.cfg.assets.firecracker.path.clone(),
+            vmstate,
+            hot: PathBuf::new(),
+            memory_backing: backing,
+            mem_mib: u32::try_from(mem >> 20).unwrap_or(u32::MAX),
+            ports: durable::ports(&b.vol),
+            egress: durable::egress(&b.vol),
+            slot: b.want_slot,
+            clock_offset_ms: b.record.clock_offset_ms,
+            inject_entropy: b.record.inject_entropy,
+            wait_ready: b.wait_ready,
+            timeout_ms: b.timeout_ms.max(1),
+            started_mono_ns: b.started_mono_ns,
+            warm_ms: None,
+            log_offset,
+            run_dir: self.run().to_path_buf(),
+            cgroup: self.cfg.cgroup,
+            chunks,
+            volume_disk: Some(volume::disk(store, &b.vol.id)),
+        }
+    }
+
+    /// Starts volume `b`'s thread and lists it (`t` is the table, held); the first report
+    /// arrives on the returned channel.
+    fn start_durable(self: &Arc<Self>, t: &mut Table, b: Boot) -> Result<mpsc::Receiver<Result<Instance>>> {
+        self.refuse_if_shut()?;
+        let id = b.record.instance.id.clone();
+        let dir = instance::dir_of(self.run(), &id);
+        std::fs::create_dir_all(&dir).map_err(|e| PropelError::io("create", &dir, e))?;
+        let lock = hold_lock(&dir)?;
+        let recorder = Recorder::new(&dir, b.record.clone());
+        self.persist(&b.record);
+        let (tx, rx) = mpsc::channel();
+        let ctl = Arc::new(Ctl::new(b.vol.id.clone(), tx));
+        let stop = Arc::new(AtomicBool::new(false));
+        let me = self.clone();
+        let flag = stop.clone();
+        let start = Start {
+            boot: b,
+            recorder: recorder.clone(),
+            lock,
+            ctl: ctl.clone(),
+        };
+        let thread = std::thread::Builder::new()
+            .name(format!("vol-{}", &id[id.len().saturating_sub(6)..]))
+            .spawn(move || with_cancel(flag, || me.durable_main(start)))
+            .map_err(|e| {
+                let _ = std::fs::remove_dir_all(&dir);
+                PropelError::Internal(format!("instance thread: {e}"))
+            })?;
+        t.live.insert(
+            id,
+            Live {
+                recorder,
+                stop,
+                thread: Some(thread),
+                durable: Some(ctl),
+            },
+        );
+        Ok(rx)
+    }
+
+    /// A volume's VM thread: up (restore or cold boot), report, hold; hibernate on request.
+    fn durable_main(self: Arc<Self>, s: Start) {
+        let Start {
+            boot,
+            recorder,
+            lock,
+            ctl,
+        } = s;
+        let id = boot.record.instance.id.clone();
+        let dir = recorder.dir().to_path_buf();
+        let mut mem_backing = MemoryBacking::File4k;
+        let mut mem_mib = 0;
+        let out = match self.bring_up(&boot, &recorder, &ctl) {
+            Err(e) => {
+                let killed = stop_requested() && !self.shut.load(Ordering::SeqCst);
+                if let Err(e) = boot.lease.release() {
+                    crate::logln!("propel serve: {id}: releasing volume {}: {e}", boot.vol.id);
+                }
+                ctl.report(&Err(e.clone()));
+                if boot.forget_on_failure || killed {
+                    let _ = instance::forget(&self.cfg.store, &id);
+                    Outcome {
+                        keep: None,
+                        answer: None,
+                    }
+                } else {
+                    crate::logln!("propel serve: {id}: {e}; stopped");
+                    let r = stopped(recorder.get(), Some(&e));
+                    recorder.put(&r);
+                    self.persist(&r);
+                    Outcome {
+                        keep: Some(r),
+                        answer: None,
+                    }
+                }
+            }
+            Ok((live, spec)) => {
+                mem_backing = spec.memory_backing;
+                mem_mib = spec.mem_mib;
+                let r = live.record().clone();
+                self.persist(&r);
+                ctl.report(&Ok(r.instance));
+                self.hold_durable(live, &boot, &recorder, &ctl, spec.mem_mib)
+            }
+        };
+        drop(boot.lease);
+        let answer = {
+            let mut t = guard(&self.table);
+            t.live.remove(&id);
+            if let Some(r) = out.keep {
+                t.sleeping.insert(id.clone(), r);
+            }
+            out.answer
+        };
+        if let Some((job, r)) = answer {
+            let _ = job.events.send(Event::Done(Box::new(r)));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(lock);
+        if mem_backing == MemoryBacking::Hugetlb2m {
+            release_pool(self.run(), crate::backing::pages_for(mem_mib.into()));
+        }
+        self.gate.released();
+    }
+
+    /// Admits and starts the VM: the committed snapshot restored from its chunks, or (none
+    /// eligible, or its restore failed) the volume cold-booted. The generation advances before
+    /// each fork.
+    fn bring_up(&self, b: &Boot, recorder: &Recorder, ctl: &Ctl) -> Result<(Vm, SpawnSpec)> {
+        let id = &b.record.instance.id;
+        let dir = recorder.dir().to_path_buf();
+        let mut path = b.path.clone();
+        let boot = ColdBoot {
+            kernel: self.cfg.assets.kernel.path.clone(),
+            rootfs: self.cfg.assets.rootfs.path.clone(),
+            vcpus: b.vol.template.fingerprint.vcpus,
+        };
+        loop {
+            let mut spec = self.durable_spec(b, &path);
+            let mut r = recorder.get();
+            r.instance.snapshot.clone_from(&spec.snapshot);
+            r.instance.memory_backing = spec.memory_backing;
+            r.instance.log_offset = spec.log_offset.or(Some(0));
+            recorder.put(&r);
+            // Its previous slot (and so its address) when free, else any.
+            let p = match self.admit(&spec, &dir, None, b.deadline) {
+                Err(e) if spec.slot.is_some() && e.code() == propel_proto::ErrorCode::InUse => {
+                    spec.slot = None;
+                    self.admit(&spec, &dir, None, b.deadline)?
+                }
+                p => p?,
+            };
+            let generation = b.lease.advance(id)?;
+            let restoring = matches!(path, WakePath::Restore(_));
+            let attempt = match &path {
+                WakePath::Restore(m) => {
+                    crate::logln!(
+                        "propel serve: {id}: restoring {} onto volume {} generation {generation}",
+                        m.id,
+                        b.vol.id
+                    );
+                    restore(&spec, &dir, recorder, p)
+                }
+                WakePath::ColdBoot(why) => {
+                    crate::logln!(
+                        "propel serve: {id}: cold-booting volume {} generation {generation}: {why}",
+                        b.vol.id
+                    );
+                    cold_boot(&spec, &boot, &dir, recorder, p)
+                }
+            };
+            let fallback = |e: &PropelError| {
+                restoring && !stop_requested() && e.code() != propel_proto::ErrorCode::InUse
+            };
+            let mut live = match attempt {
+                Ok(l) => l,
+                Err(e) if fallback(&e) => {
+                    path = WakePath::ColdBoot(format!("the restore failed: {e}"));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if !spec.wait_ready {
+                ctl.report(&Ok(live.record().instance.clone()));
+            }
+            match live.await_ready(&spec) {
+                Ok(()) => return Ok((live, spec)),
+                Err(e) if fallback(&e) => {
+                    live.fail(&e);
+                    path = WakePath::ColdBoot(format!("the restored server never answered: {e}"));
+                }
+                Err(e) => {
+                    live.fail(&e);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Holds the VM until a kill, a crash, a shutdown or a hibernate that put it to sleep.
+    fn hold_durable(&self, mut live: Vm, b: &Boot, recorder: &Recorder, ctl: &Ctl, mem_mib: u32) -> Outcome {
+        let id = b.record.instance.id.clone();
+        loop {
+            match live.hold_until(&|| ctl.pending()) {
+                Ended::Stopped => {
+                    let _ = b.lease.release();
+                    if self.shut.load(Ordering::SeqCst) {
+                        // Kept for the next daemon: `stopped`, its next wake a cold boot.
+                        let r = stopped(recorder.get(), None);
+                        recorder.put(&r);
+                        self.persist(&r);
+                        return Outcome {
+                            keep: Some(r),
+                            answer: None,
+                        };
+                    }
+                    let _ = instance::forget(&self.cfg.store, &id);
+                    return Outcome {
+                        keep: None,
+                        answer: None,
+                    };
+                }
+                Ended::Crashed(r) => {
+                    crate::logln!(
+                        "propel serve: {id} crashed: {}",
+                        r.instance.error.as_ref().map_or("", |e| e.message.as_str())
+                    );
+                    let _ = b.lease.release();
+                    let s = stopped(*r, None);
+                    recorder.put(&s);
+                    self.persist(&s);
+                    return Outcome {
+                        keep: Some(s),
+                        answer: None,
+                    };
+                }
+                Ended::Interrupted(l) => {
+                    let Some(job) = guard(&ctl.job).take() else {
+                        live = *l;
+                        continue;
+                    };
+                    match self.hibernate_live(*l, &job, b, recorder, mem_mib) {
+                        Ok(r) => {
+                            let i = r.instance.clone();
+                            return Outcome {
+                                keep: Some(r),
+                                answer: Some((job, Ok(i))),
+                            };
+                        }
+                        Err((Some(l), e)) => {
+                            let _ = job.events.send(Event::Done(Box::new(Err(e))));
+                            live = *l;
+                        }
+                        Err((None, e)) => {
+                            crate::logln!(
+                                "propel serve: {id}: hibernate failed after the pause: {e}; stopped"
+                            );
+                            let _ = b.lease.release();
+                            let r = stopped(recorder.get(), Some(&e));
+                            recorder.put(&r);
+                            self.persist(&r);
+                            return Outcome {
+                                keep: Some(r),
+                                answer: Some((job, Err(e))),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Hibernates `live` (spec §2.4). An error with the VM handed back left it `ready` (refused,
+    /// or its flush failed); one without came after the pause.
+    #[allow(clippy::too_many_lines)]
+    fn hibernate_live(
+        &self,
+        mut live: Vm,
+        job: &Job,
+        b: &Boot,
+        recorder: &Recorder,
+        mem_mib: u32,
+    ) -> std::result::Result<Record, (Option<Box<Vm>>, PropelError)> {
+        let store = &self.cfg.store;
+        let t0 = Instant::now();
+        let id = live.record().instance.id.clone();
+        let deadline = t0 + Duration::from_millis(job.req.timeout_ms.max(1));
+        let phase = |p: HibernatePhase, m: Option<String>| {
+            let _ = job.events.send(Event::Phase(p, m));
+        };
+        let mut timings = Timings::default();
+
+        // 1. Players: refused, or kicked and waited out.
+        let players = live.players();
+        if !players.is_empty() {
+            if job.req.players == HibernatePlayers::Refuse {
+                let n = u32::try_from(players.len()).unwrap_or(u32::MAX);
+                return Err((Some(Box::new(live)), volume::players_connected(&id, n)));
+            }
+            let t = Instant::now();
+            phase(
+                HibernatePhase::Drain,
+                Some(format!("kicking {} player(s)", players.len())),
+            );
+            live.hold_clients(deadline);
+            if let Err(e) =
+                crate::vsock::console_lines(&live.vsock(), &[KICK.into()], Instant::now() + CONTROL_TIMEOUT)
+            {
+                crate::logln!("propel serve: hibernate {id}: kick: {e}");
+            }
+            let until = Instant::now() + KICK_WAIT;
+            while !live.players().is_empty() && Instant::now() < until {
+                std::thread::sleep(WAKE_POLL);
+            }
+            timings.drain = Some(crate::boot::ms(t.elapsed()));
+        }
+        // New connections wait from here; the old instance's end refuses them.
+        live.hold_clients(deadline);
+        live.record_mut().instance.state = InstanceState::Hibernating;
+        live.save();
+        self.persist(live.record());
+
+        // 2. Flush: the world saved and synced to the volume, or nothing happens.
+        phase(HibernatePhase::Flush, None);
+        let t = Instant::now();
+        let flushed =
+            crate::vsock::Control::connect(&live.vsock(), CONTROL_TIMEOUT).and_then(|(mut c, _)| {
+                let f: FlushResult = c.call(
+                    Op::Flush {
+                        timeout_ms: u64::try_from(FLUSH_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+                    },
+                    FLUSH_TIMEOUT + CONTROL_TIMEOUT,
+                )?;
+                Ok((c, f))
+            });
+        let (mut c, f) = match flushed {
+            Ok(x) => x,
+            Err(e) => {
+                live.open_clients();
+                live.record_mut().instance.state = InstanceState::Ready;
+                live.save();
+                self.persist(live.record());
+                return Err((Some(Box::new(live)), e));
+            }
+        };
+        timings.flush = Some(crate::boot::ms(t.elapsed()));
+        crate::logln!(
+            "propel serve: hibernate {id}: flushed ({} ms save, {} ms sync, {})",
+            f.flush_ms,
+            f.sync_ms,
+            f.mechanism
+        );
+
+        // 3. Prep (best effort): fewer live pages to compress.
+        phase(HibernatePhase::Prep, None);
+        let t = Instant::now();
+        if let Err(e) = c.call::<PrepResult>(
+            Op::Prep {
+                gc: true,
+                drop_caches: true,
+            },
+            PREP_TIMEOUT,
+        ) {
+            crate::logln!("propel serve: hibernate {id}: prep: {e}");
+        }
+        timings.prep = Some(crate::boot::ms(t.elapsed()));
+        // Where the woken instance's log starts.
+        let log_offset = c
+            .logs(u64::MAX, 1, CONTROL_TIMEOUT)
+            .map(|r| r.next)
+            .ok()
+            .or(live.record().instance.log_offset);
+        drop(c);
+
+        // 4. Pause, 5. snapshot: the VM dies either way from here.
+        let op = format!("hibernate-{}", crate::store::snapshot_id());
+        let staging = crate::vm::StagingDir::new(store.shm_staging(&op));
+        if let Err(e) = std::fs::create_dir_all(staging.path()) {
+            live.open_clients();
+            live.record_mut().instance.state = InstanceState::Ready;
+            live.save();
+            self.persist(live.record());
+            return Err((Some(Box::new(live)), PropelError::io("create", staging.path(), e)));
+        }
+        let _staging = crate::fsx::RemoveOnDrop::new(staging.path());
+        phase(HibernatePhase::Pause, None);
+        let t = Instant::now();
+        let paused = live.into_vm(mem_mib).pause().map_err(|e| (None, e))?;
+        phase(HibernatePhase::Snapshot, None);
+        let (files, _) = paused.snapshot_and_kill(&staging).map_err(|e| (None, e))?;
+        timings.snapshot = Some(crate::boot::ms(t.elapsed()));
+        // Everything the VM wrote is on the host's disk before a snapshot that depends on it
+        // commits.
+        let disk = volume::disk(store, &b.vol.id);
+        std::fs::File::open(&disk)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| (None, PropelError::io("sync", &disk, e)))?;
+
+        // 6. Compress, 7. commit: the snapshot, then the volume, then the instance. The store
+        // stays held between the first two, so no prune sees the snapshot uncommitted.
+        phase(HibernatePhase::Compress, None);
+        let t = Instant::now();
+        let held = store.lock_shared().map_err(|e| (None, e))?;
+        let v = b.lease.record().map_err(|e| (None, e))?;
+        let mut m = durable::hibernate_manifest(
+            &v,
+            v.generation,
+            &self.cfg.host,
+            &self.cfg.assets.rootfs,
+            &id,
+            log_offset,
+        );
+        let report = crate::snapshots::commit_hibernate(store, &mut m, &files.vmstate, &files.mem, &op)
+            .map_err(|e| (None, e))?;
+        timings.compress = Some(crate::boot::ms(t.elapsed()));
+        phase(
+            HibernatePhase::Commit,
+            Some(format!(
+                "{} of {} page(s), {} MiB",
+                report.stored_pages,
+                report.total_pages,
+                report.bytes >> 20
+            )),
+        );
+        let t = Instant::now();
+        b.lease.sleep(&m.id).map_err(|e| (None, e))?;
+        drop(held);
+        let previous = recorder.get().instance.snapshot;
+        let mut r = recorder.get();
+        r.instance.state = InstanceState::Asleep;
+        r.instance.snapshot.clone_from(&m.id);
+        r.instance.snapshot_name = None;
+        r.instance.ports.clear();
+        r.instance.pid = None;
+        r.instance.uffd = None;
+        r.instance.error = None;
+        r.instance.log_offset = log_offset;
+        r.instance.memory_backing = MemoryBacking::Uffd4k;
+        timings.commit = Some(crate::boot::ms(t.elapsed()));
+        timings.hibernate = Some(crate::boot::ms(t0.elapsed()));
+        r.instance.timings_ms = timings;
+        recorder.put(&r);
+        self.persist(&r);
+        crate::logln!(
+            "propel serve: hibernate {id}: asleep as {} (generation {}) in {:.1} ms",
+            m.id,
+            v.generation,
+            r.instance.timings_ms.hibernate.unwrap_or_default()
+        );
+        self.drop_superseded(&previous, &m.id);
+        Ok(r)
+    }
+
+    /// Removes `previous`, the hibernate snapshot the new one supersedes (a cleanup: a busy
+    /// store leaves it to `prune --stale`).
+    fn drop_superseded(&self, previous: &str, current: &str) {
+        let store = &self.cfg.store;
+        if previous == current
+            || !crate::snapshots::load(store, previous)
+                .is_ok_and(|m| m.lifecycle == crate::manifest::Lifecycle::Durable)
+        {
+            return;
+        }
+        let r = store
+            .lock_exclusive()
+            .and_then(|_l| crate::snapshots::rm(store, previous, Some(&self.cfg.host), &self.hot_env()));
+        if let Err(e) = r {
+            crate::logln!("propel serve: superseded hibernate snapshot {previous} kept: {e}");
+        }
+    }
+
+    /// Asks live volume-backed instance `id` to flush its world (best effort, before a kill or
+    /// a shutdown cuts it off).
+    pub(super) fn flush_before_kill(&self, id: &str) {
+        let dir = instance::dir_of(self.run(), id);
+        let ready = guard(&self.table)
+            .live
+            .get(id)
+            .is_some_and(|l| l.durable.is_some() && l.recorder.get().instance.state == InstanceState::Ready);
+        if !ready {
+            return;
+        }
+        let r = crate::vsock::Control::connect(&dir.join(crate::fc::config::VSOCK_UDS), CONTROL_TIMEOUT)
+            .and_then(|(mut c, _)| {
+                c.call::<FlushResult>(
+                    Op::Flush {
+                        timeout_ms: u64::try_from(KILL_FLUSH.as_millis()).unwrap_or(u64::MAX),
+                    },
+                    KILL_FLUSH + CONTROL_TIMEOUT,
+                )
+            });
+        if let Err(e) = r {
+            crate::logln!("propel serve: {id}: flush before the kill: {e}");
+        }
+    }
+
+    /// `spawn` with `volume`: re-attach it, or create it from `req.snapshot` first.
+    pub(super) fn spawn_volume(self: &Arc<Self>, req: CreateInstanceRequest) -> Result<Vec<Instance>> {
+        let store = &self.cfg.store;
+        let arg = req.volume.clone().unwrap_or_default();
+        if req.count != 1 {
+            return Err(PropelError::InvalidArgument(
+                "a volume has one writer: spawn --volume needs count 1".into(),
+            ));
+        }
+        if let Some(n) = &req.name {
+            crate::build::check_name(n)?;
+        }
+        let vol = match volume::find(store, &arg) {
+            Ok(v) => v,
+            Err(PropelError::NotFound { .. }) if !volume::is_volume_id(&arg) => {
+                if req.snapshot.is_empty() {
+                    return Err(PropelError::InvalidArgument(format!(
+                        "volume {arg:?} doesn't exist; name a snapshot to create it from"
+                    )));
+                }
+                volume::check_name(&arg)?;
+                let _l = store.lock_shared()?;
+                let m = crate::snapshots::find(
+                    store,
+                    &req.snapshot,
+                    Some(&self.cfg.host),
+                    jiff::Timestamp::now(),
+                )?;
+                crate::logln!("propel serve: creating volume {arg:?} from {}", m.id);
+                volume::create(
+                    store,
+                    &m,
+                    Some(&arg),
+                    propel_proto::api::DEFAULT_VOLUME_MIB,
+                    &volume::E2fsVolumes,
+                )?
+            }
+            Err(e) => return Err(e),
+        };
+        let started = instance::mono_ns();
+        let deadline =
+            (req.wait_capacity_ms > 0).then(|| Instant::now() + Duration::from_millis(req.wait_capacity_ms));
+        if let Some(n) = &req.name {
+            let taken = self.listed().into_iter().find(|l| {
+                (l.live || l.record.as_ref().is_some_and(Record::is_kept)) && l.name() == Some(n.as_str())
+            });
+            if let Some(l) = taken {
+                if !req.replace {
+                    return Err(PropelError::NameConflict { name: n.clone() });
+                }
+                self.forget_instance(&l.id);
+            }
+        }
+        let rx = {
+            let mut t = guard(&self.table);
+            let users = t.attached(&vol.id);
+            if !users.is_empty() {
+                return Err(PropelError::InUse {
+                    kind: "volume".into(),
+                    id: vol.id.clone(),
+                    dependents: users,
+                });
+            }
+            let lease = volume::acquire(store, &vol.id)?;
+            let vol = lease.record()?;
+            let path = durable::wake_path(store, &vol, InstanceState::Ready, &self.cfg.host, self.cfg.uffd);
+            let record = self.new_record(&vol, req.name.clone(), req.clock_offset_ms, req.inject_entropy);
+            self.start_durable(
+                &mut t,
+                Boot {
+                    record,
+                    lease,
+                    vol,
+                    path,
+                    timeout_ms: req.timeout_ms,
+                    wait_ready: req.wait == WaitMode::Ready,
+                    started_mono_ns: started,
+                    deadline,
+                    want_slot: None,
+                    forget_on_failure: true,
+                },
+            )?
+        };
+        let i = rx.recv().unwrap_or_else(|_| {
+            Err(PropelError::Internal(
+                "the instance's thread ended without a report".into(),
+            ))
+        })?;
+        Ok(vec![i])
+    }
+
+    /// A fresh record of a volume's new instance (`starting`).
+    fn new_record(
+        &self,
+        vol: &VolumeRecord,
+        name: Option<String>,
+        clock_offset_ms: i64,
+        inject_entropy: bool,
+    ) -> Record {
+        let spec = SpawnSpec {
+            id: instance::instance_id(),
+            name,
+            snapshot: vol.template.id.clone(),
+            snapshot_name: None,
+            firecracker: PathBuf::new(),
+            vmstate: PathBuf::new(),
+            hot: PathBuf::new(),
+            memory_backing: MemoryBacking::File4k,
+            mem_mib: 0,
+            ports: Vec::new(),
+            egress: durable::egress(vol),
+            slot: None,
+            clock_offset_ms,
+            inject_entropy,
+            wait_ready: true,
+            timeout_ms: 1,
+            started_mono_ns: 0,
+            warm_ms: None,
+            log_offset: None,
+            run_dir: self.run().to_path_buf(),
+            cgroup: false,
+            chunks: None,
+            volume_disk: None,
+        };
+        let mut r = instance::initial_record(&spec);
+        r.instance.volume = Some(vol.id.clone());
+        r.instance.volume_name.clone_from(&vol.name);
+        r
+    }
+
+    /// `wake`: an asleep or stopped instance started (one start however many ask); a waking one
+    /// waited for; a ready one returned as it is.
+    pub(super) fn wake(self: &Arc<Self>, arg: &str, req: WakeRequest) -> Result<Instance> {
+        let store = &self.cfg.store;
+        let started = instance::mono_ns();
+        let patience = Instant::now() + Duration::from_millis(req.timeout_ms.max(1)) + KILL_FLUSH;
+        let rx = loop {
+            let mut t = guard(&self.table);
+            let listed = t.listed(self.run());
+            let l = instance::find(&listed, arg)?.clone();
+            if let Some(r) = t.sleeping.get(&l.id).cloned() {
+                let vol_id = r
+                    .instance
+                    .volume
+                    .clone()
+                    .ok_or_else(|| volume::no_volume(&r.instance.id))?;
+                let lease = volume::acquire(store, &vol_id)?;
+                let vol = lease.record()?;
+                let path = durable::wake_path(store, &vol, r.instance.state, &self.cfg.host, self.cfg.uffd);
+                let mut record = r.clone();
+                record.instance.state = InstanceState::Waking;
+                record.instance.error = None;
+                record.instance.timings_ms = Timings::default();
+                record.instance.clock = None;
+                if let Some(o) = req.clock_offset_ms {
+                    record.clock_offset_ms = o;
+                }
+                record.holder_pid = std::process::id();
+                let slot = r.instance.slot.and_then(|s| u16::try_from(s).ok());
+                t.sleeping.remove(&l.id);
+                let boot = Boot {
+                    record,
+                    lease,
+                    vol,
+                    path,
+                    timeout_ms: req.timeout_ms,
+                    wait_ready: true,
+                    started_mono_ns: started,
+                    deadline: None,
+                    want_slot: slot,
+                    forget_on_failure: false,
+                };
+                match self.start_durable(&mut t, boot) {
+                    Ok(rx) => break rx,
+                    Err(e) => {
+                        t.sleeping.insert(l.id.clone(), r);
+                        return Err(e);
+                    }
+                }
+            }
+            let Some(live) = t.live.get(&l.id) else {
+                return Err(PropelError::InvalidArgument(format!(
+                    "instance {} is {}: only an asleep or stopped instance wakes",
+                    l.id,
+                    state_str(l.state())
+                )));
+            };
+            let Some(ctl) = &live.durable else {
+                return Err(PropelError::InvalidArgument(format!(
+                    "instance {} has no volume: it is never asleep",
+                    l.id
+                )));
+            };
+            if let Some(rx) = ctl.wait() {
+                break rx;
+            }
+            let r = live.recorder.get();
+            if r.instance.state == InstanceState::Ready {
+                return Ok(r.instance);
+            }
+            // Between two states (hibernating, or ending): look again shortly.
+            drop(t);
+            if Instant::now() >= patience {
+                return Err(PropelError::timeout(
+                    format!("instance {} to settle ({})", l.id, state_str(r.instance.state)),
+                    Duration::from_millis(req.timeout_ms),
+                ));
+            }
+            std::thread::sleep(WAKE_POLL);
+        };
+        rx.recv().unwrap_or_else(|_| {
+            Err(PropelError::Internal(
+                "the instance's thread ended without a report".into(),
+            ))
+        })
+    }
+
+    /// `hibernate`: hands the request to the instance's thread and relays its phases.
+    pub(super) fn hibernate(
+        &self,
+        arg: &str,
+        req: HibernateRequest,
+        progress: &mut dyn FnMut(HibernatePhase, Option<String>),
+    ) -> Result<Instance> {
+        self.refuse_if_shut()?;
+        let (tx, rx) = mpsc::channel();
+        {
+            let t = guard(&self.table);
+            let listed = t.listed(self.run());
+            let l = instance::find(&listed, arg)?;
+            let Some(live) = t.live.get(&l.id) else {
+                return match t.sleeping.get(&l.id) {
+                    Some(r) => Err(volume::not_ready(&l.id, r.instance.state)),
+                    None => Err(super::not_running(l)),
+                };
+            };
+            let Some(ctl) = &live.durable else {
+                return Err(volume::no_volume(&l.id));
+            };
+            let state = live.recorder.get().instance.state;
+            if state != InstanceState::Ready {
+                return Err(volume::not_ready(&l.id, state));
+            }
+            let mut job = guard(&ctl.job);
+            if job.is_some() {
+                return Err(PropelError::InUse {
+                    kind: "instance".into(),
+                    id: l.id.clone(),
+                    dependents: vec!["a hibernate already running".into()],
+                });
+            }
+            *job = Some(Job { req, events: tx });
+        }
+        loop {
+            match rx.recv() {
+                Ok(Event::Phase(p, m)) => progress(p, m),
+                Ok(Event::Done(r)) => return *r,
+                Err(_) => {
+                    return Err(PropelError::Internal(
+                        "the instance's thread ended without answering the hibernate".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Forgets a non-live (asleep or stopped) instance, or kills a live one (its thread then
+    /// forgets it). The volume stays.
+    pub(super) fn forget_instance(&self, id: &str) {
+        if guard(&self.table).live.contains_key(id) {
+            self.flush_before_kill(id);
+            self.kill_id(id);
+        }
+        // A hibernate that finished as the kill came in left it asleep: forgotten all the same.
+        let mut t = guard(&self.table);
+        t.sleeping.remove(id);
+        t.exited.retain(|i| i.id != id);
+        drop(t);
+        let _ = instance::forget(&self.cfg.store, id);
+    }
+
+    pub(super) fn create_volume(&self, req: CreateVolumeRequest) -> Result<Volume> {
+        let store = &self.cfg.store;
+        let _l = store.lock_shared()?;
+        let m = crate::snapshots::find(
+            store,
+            &req.from_snapshot,
+            Some(&self.cfg.host),
+            jiff::Timestamp::now(),
+        )?;
+        let size = req.size_mib.unwrap_or(propel_proto::api::DEFAULT_VOLUME_MIB);
+        let v = volume::create(store, &m, req.name.as_deref(), size, &volume::E2fsVolumes)?;
+        Ok(v.view(None))
+    }
+
+    fn volume_view(&self, v: &VolumeRecord) -> Volume {
+        let attached = guard(&self.table).attached(&v.id).into_iter().next();
+        v.view(attached)
+    }
+
+    pub(super) fn list_volumes(&self) -> Vec<Volume> {
+        volume::list(&self.cfg.store)
+            .iter()
+            .map(|v| self.volume_view(v))
+            .collect()
+    }
+
+    pub(super) fn get_volume(&self, arg: &str) -> Result<Volume> {
+        Ok(self.volume_view(&volume::find(&self.cfg.store, arg)?))
+    }
+
+    /// `DELETE /v1/volumes/{id}`: refused while attached unless `force` (which removes the
+    /// instances first); the volume's hibernate snapshots go with it.
+    pub(super) fn delete_volume(&self, arg: &str, force: bool) -> Result<DeleteVolumeResponse> {
+        let store = &self.cfg.store;
+        let v = volume::find(store, arg)?;
+        let users = guard(&self.table).attached(&v.id);
+        if !users.is_empty() && !force {
+            return Err(PropelError::InUse {
+                kind: "volume".into(),
+                id: v.id,
+                dependents: users,
+            });
+        }
+        for u in &users {
+            self.forget_instance(u);
+        }
+        // An attach that raced the kills holds the lease: `in_use`.
+        volume::rm(store, &v.id)?;
+        let snaps: Vec<String> = crate::snapshots::list(store)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(crate::snapshots::Entry::ok)
+            .filter(|m| {
+                m.lifecycle == crate::manifest::Lifecycle::Durable
+                    && m.fingerprint
+                        .disk_generation
+                        .as_ref()
+                        .is_some_and(|g| g.volume_id == v.id)
+            })
+            .map(|m| m.id)
+            .collect();
+        if !snaps.is_empty() {
+            let r = store.lock_exclusive().map(|_l| {
+                for s in &snaps {
+                    if let Err(e) = crate::snapshots::remove(store, s, None, &self.hot_env()) {
+                        crate::logln!(
+                            "propel serve: volume {} removed; its snapshot {s} kept: {e}",
+                            v.id
+                        );
+                    }
+                }
+            });
+            if let Err(e) = r {
+                crate::logln!(
+                    "propel serve: volume {} removed; its hibernate snapshots are left to prune: {e}",
+                    v.id
+                );
+            }
+        }
+        crate::logln!("propel serve: volume {} ({}) removed", v.id, v.label());
+        Ok(DeleteVolumeResponse {
+            id: v.id,
+            instances_removed: users,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

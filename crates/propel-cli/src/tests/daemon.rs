@@ -1379,3 +1379,186 @@ fn a_spawn_waits_as_long_as_its_restores_capacity_and_rebuild_may_take() {
     r.timeout_ms = u64::MAX;
     assert_eq!(spawn_budget(&r), Duration::from_millis(u64::MAX) + REBUILD_BUDGET);
 }
+
+// ---- volumes, hibernate, wake --------------------------------------------------------------
+
+#[test]
+fn volumes_create_list_inspect_and_rm() {
+    let d = Daemon::start();
+    let r = d.run(&["volumes", "ls"]);
+    assert_eq!(
+        (r.code, r.out.as_str()),
+        (0, "No volumes. propel spawn SNAPSHOT --volume NAME makes one.\n")
+    );
+    let r = d.run(&["volumes", "create", "lp-demo", "--name", "smp", "--size", "4GiB"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(
+        r.out,
+        "✓ Created volume smp (4.0 GiB) from lp-demo\n  spawn: propel spawn --volume smp\n"
+    );
+    let r = d.run(&["--json", "volumes", "create", "lp-demo"]);
+    let unnamed = r.json()["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        d.run(&["-q", "volumes", "ls"]).out,
+        format!("{}\n{unnamed}\n", fake::volume(1, None, "").id)
+    );
+    assert_eq!(
+        d.run(&["--json", "volumes", "ls"])
+            .json()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(d.run(&["volumes", "ls"]).out.starts_with("NAME "));
+    let r = d.run(&["volumes", "inspect", "smp"]);
+    assert!(r.out.starts_with("smp vol_"), "{}", r.out);
+    assert_eq!(
+        d.run(&["--json", "volumes", "inspect", "smp"]).json()["name"],
+        "smp"
+    );
+    let r = d.run(&["--json", "volumes", "inspect", "nope"]);
+    assert_eq!((r.code, r.error().error.code), (5, ErrorCode::NotFound));
+    // A taken name, a size out of range.
+    let r = d.run(&["--json", "volumes", "create", "lp-demo", "--name", "smp"]);
+    assert_eq!(r.error().error.code, ErrorCode::NameConflict);
+    assert_eq!(d.run(&["volumes", "create", "lp-demo", "--size", "0"]).code, 2);
+    assert_eq!(d.run(&["volumes", "rm", "smp"]).out, "✓ Deleted volume smp\n");
+    let r = d.run(&["--json", "volumes", "rm", &unnamed]);
+    assert_eq!(r.json(), json!({"id": unnamed, "instances_removed": []}));
+    assert_eq!(d.run(&["-q", "volumes", "rm", "nope"]).code, 5);
+    assert!(d.calls().contains(&"create_volume lp-demo".to_owned()));
+}
+
+#[test]
+fn kill_never_deletes_a_volume_and_rm_needs_force_while_attached() {
+    let d = Daemon::start();
+    let r = d.run(&["spawn", "lp-demo", "--volume", "world"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(
+        d.fake.state().last_spawn.as_ref().unwrap().volume.as_deref(),
+        Some("world")
+    );
+    // `ls` shows the VOLUME column once an instance has one.
+    let r = d.run(&["ls"]);
+    let head: Vec<&str> = r.out.lines().next().unwrap().split_whitespace().collect();
+    assert_eq!(head, ["NAME", "STATE", "ADDRESS", "SNAPSHOT", "VOLUME", "UPTIME"]);
+    assert!(r.out.lines().nth(1).unwrap().contains(" world "), "{}", r.out);
+    assert!(d.run(&["-v", "ls"]).out.contains(&fake::volume(1, None, "").id));
+    // Attached: refused, exit 6 (in_use).
+    let r = d.run(&["--json", "volumes", "rm", "world"]);
+    assert_eq!((r.code, r.error().error.code), (2, ErrorCode::InUse));
+    // Kill: the instance goes, the volume (and its world) stays, free again.
+    assert_eq!(d.run(&["kill"]).code, 0);
+    let v = d.run(&["--json", "volumes", "inspect", "world"]).json();
+    assert_eq!(
+        (v["instance"].clone(), v["lease"].clone()),
+        (Value::Null, Value::Null)
+    );
+    let calls = d.calls();
+    let killed = calls.iter().position(|c| c.starts_with("kill ")).unwrap();
+    assert!(
+        !calls[killed..].iter().any(|c| c.starts_with("delete_volume")),
+        "{calls:?}"
+    );
+    // Re-attached without a snapshot, then forced out.
+    assert_eq!(d.run(&["spawn", "--volume", "world"]).code, 0);
+    let r = d.run(&["volumes", "rm", "world", "--force"]);
+    assert_eq!(
+        r.out,
+        format!(
+            "✓ Stopped {}\n✓ Deleted volume world\n",
+            fake::instance(2, None, "").id
+        )
+    );
+    // --volume with --count is a usage error.
+    assert_eq!(
+        d.run(&["spawn", "lp-demo", "--volume", "w", "--count", "2"]).code,
+        2
+    );
+}
+
+#[test]
+fn hibernate_streams_its_phases_and_wake_brings_it_back() {
+    let d = Daemon::start();
+    d.run(&["spawn", "lp-demo", "--volume", "w", "--name", "smp"]);
+    // Reset is refused for a volume-backed instance (exit 6, the reason and what to do).
+    let r = d.run(&["--json", "reset", "smp"]);
+    assert_eq!((r.code, r.error().error.code), (6, ErrorCode::DurableIneligible));
+    // Players connected: refused unless --kick.
+    d.fake.state().players.insert(I1.into(), 1);
+    let r = d.run(&["--json", "hibernate"]);
+    assert_eq!((r.code, r.error().error.code), (2, ErrorCode::InUse));
+    let r = d.run(&["sleep", "smp", "--kick"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let lines: Vec<&str> = r.out.lines().collect();
+    assert_eq!(lines[0], "✓ smp asleep   1300 ms");
+    assert_eq!(lines[1], "  flush 40 ms · snapshot 300 ms · compress 900 ms");
+    assert_eq!(lines[2], "  wake: propel wake smp");
+    assert!(
+        d.calls().contains(&"hibernate smp players=Kick".to_owned()),
+        "{:?}",
+        d.calls()
+    );
+    // Asleep: listed by plain `ls`, and the only one `wake` picks.
+    let r = d.run(&["--json", "ls"]);
+    assert_eq!(r.json()[0]["state"], "asleep");
+    let r = d.run(&["wake", "--clock-offset", "+7d"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.out.starts_with("✓ smp"), "{}", r.out);
+    assert!(
+        d.calls()
+            .contains(&"wake smp clock_offset_ms=Some(604800000)".to_owned()),
+        "{:?}",
+        d.calls()
+    );
+    // Nothing asleep now; a --json hibernate is the instance; -q its id.
+    let r = d.run(&["--json", "wake"]);
+    assert_eq!(
+        (r.code, r.error().error.details.unwrap()["hint"].clone()),
+        (5, json!("propel hibernate"))
+    );
+    let r = d.run(&["--json", "hibernate", "smp"]);
+    assert_eq!(r.json()["state"], "asleep");
+    assert_eq!(d.run(&["-q", "wake", "smp"]).out, format!("{I1}\n"));
+    assert_eq!(d.run(&["-q", "hibernate", "smp"]).out, format!("{I1}\n"));
+    // Two asleep: wake needs a name.
+    d.run(&["spawn", "lp-demo", "--volume", "w2", "--name", "b"]);
+    d.run(&["hibernate", "b"]);
+    let r = d.run(&["--json", "wake"]);
+    assert_eq!(r.error().error.details.unwrap()["instances"], json!(["smp", "b"]));
+    // Without a volume: durable_ineligible.
+    d.run(&["spawn", "lp-demo", "--name", "plain"]);
+    let r = d.run(&["--json", "hibernate", "plain"]);
+    assert_eq!(r.error().error.code, ErrorCode::DurableIneligible);
+}
+
+#[test]
+fn a_hibernate_stream_without_a_result_is_an_error() {
+    let d = Daemon::start();
+    d.run(&["spawn", "lp-demo", "--volume", "w"]);
+    d.fake.state().fail.insert(
+        "hibernate",
+        propel_core::PropelError::FlushFailed {
+            message: "no [PropelFlush] done within 60 s".into(),
+        },
+    );
+    let r = d.run(&["--json", "hibernate"]);
+    assert_eq!((r.code, r.error().error.code), (9, ErrorCode::FlushFailed));
+}
+
+#[test]
+fn a_volume_spawn_and_a_wake_wait_for_a_cold_boot() {
+    let mut req = CreateInstanceRequest::new("s");
+    let plain = crate::instances::spawn_budget(&req);
+    req.volume = Some("w".into());
+    assert_eq!(
+        crate::instances::spawn_budget(&req),
+        plain + crate::instances::VOLUME_BUDGET
+    );
+    let w = propel_proto::api::WakeRequest::default();
+    assert_eq!(
+        crate::instances::wake_budget(&w),
+        std::time::Duration::from_secs(360)
+    );
+}

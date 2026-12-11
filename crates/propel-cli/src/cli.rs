@@ -5,8 +5,8 @@ use propel_core::duration::{HumanDuration, SignedDuration};
 use propel_core::net::slots::MAX_SLOTS;
 use propel_core::recipe::{DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, PORTS_PER_SLOT};
 use propel_proto::api::{
-    DEFAULT_EXEC_IDLE_MS, DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_READY_TIMEOUT_MS, DEFAULT_SPAWN_COUNT,
-    MAX_SPAWN_COUNT,
+    DEFAULT_EXEC_IDLE_MS, DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_HIBERNATE_TIMEOUT_MS, DEFAULT_READY_TIMEOUT_MS,
+    DEFAULT_SPAWN_COUNT, MAX_SPAWN_COUNT,
 };
 use std::fmt;
 use std::net::SocketAddr;
@@ -109,11 +109,19 @@ pub enum Cmd {
     Logs(LogsArgs),
     /// Real Server List Ping: handshake → status → ping/pong.
     Ping(PingArgs),
-    /// Stop instance(s) and release everything they hold.
+    /// Stop instance(s) and release everything they hold (a volume stays).
     Kill(KillArgs),
+    /// Save a volume-backed instance's world and memory, then stop its VM (`wake` resumes it).
+    #[command(visible_alias = "sleep")]
+    Hibernate(HibernateArgs),
+    /// Bring an asleep (or stopped) volume-backed instance back.
+    Wake(WakeArgs),
     /// Snapshot lifecycle.
     #[command(subcommand)]
     Snapshots(SnapshotsCmd),
+    /// Persistent worlds: disks that outlive every instance mounted on them.
+    #[command(subcommand)]
+    Volumes(VolumesCmd),
     /// Run the daemon.
     Serve(ServeArgs),
     /// Manage propel-vm, the Lima VM the daemon runs in on macOS.
@@ -141,7 +149,10 @@ impl Cmd {
             Cmd::Logs(_) => "logs",
             Cmd::Ping(_) => "ping",
             Cmd::Kill(_) => "kill",
+            Cmd::Hibernate(_) => "hibernate",
+            Cmd::Wake(_) => "wake",
             Cmd::Snapshots(_) => "snapshots",
+            Cmd::Volumes(_) => "volumes",
             Cmd::Serve(_) => "serve",
             Cmd::Vm(_) => "vm",
             Cmd::Version => "version",
@@ -264,6 +275,61 @@ pub struct SpawnArgs {
     /// state until the guest reseeds; for tests).
     #[arg(long)]
     pub no_inject_entropy: bool,
+    /// Mount a persistent volume (name or id) as the server dir: an existing one is re-attached,
+    /// a new name is created from the snapshot's world first.
+    #[arg(long, value_name = "NAME|ID", conflicts_with = "count")]
+    pub volume: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct HibernateArgs {
+    /// Instance id/name (default: the only running instance).
+    pub instance: Option<String>,
+    /// Kick connected players instead of refusing.
+    #[arg(long)]
+    pub kick: bool,
+    #[arg(long, value_name = "DUR", default_value_t = HumanDuration::from_millis(DEFAULT_HIBERNATE_TIMEOUT_MS))]
+    pub timeout: HumanDuration,
+}
+
+#[derive(Debug, Args)]
+pub struct WakeArgs {
+    /// Instance id/name (default: the only asleep or stopped instance).
+    pub instance: Option<String>,
+    /// Guest wall clock offset once awake, e.g. +7d.
+    #[arg(long, value_name = "DUR", allow_hyphen_values = true)]
+    pub clock_offset: Option<SignedDuration>,
+    #[arg(long, value_name = "DUR", default_value_t = READY_TIMEOUT)]
+    pub timeout: HumanDuration,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum VolumesCmd {
+    /// List volumes, their generation and the instance each is attached to.
+    Ls,
+    /// Create a volume from a snapshot's world (`spawn --volume NEW` does this too).
+    Create {
+        /// Snapshot id, unique id prefix, or name.
+        snapshot: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// Disk size in GiB (`8` or `8GiB`), at least the world's.
+        #[arg(long, value_name = "GiB", value_parser = parse_volume_gib)]
+        size: Option<u32>,
+    },
+    /// Show one volume (id, unique id prefix, or name).
+    Inspect { volume: String },
+    /// Delete a volume and its world. The only way a world is deleted.
+    Rm {
+        volume: String,
+        /// Also kill (or forget) the instance attached to it.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+fn parse_volume_gib(s: &str) -> Result<u32, String> {
+    parse_gib(s, 1, 1024)
 }
 
 #[derive(Debug, Args)]

@@ -467,6 +467,9 @@ fn thirty_s() -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateInstanceRequest {
+    /// The snapshot to restore (or, with a new `volume`, to create it from); empty only when
+    /// re-attaching an existing volume.
+    #[serde(default)]
     pub snapshot: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -921,12 +924,17 @@ pub enum HibernateEvent {
 pub struct WakeRequest {
     #[serde(default = "thirty_s")]
     pub timeout_ms: u64,
+    /// The guest clock's offset from the host's once awake (as `spawn`'s): a sleeping world
+    /// wakes at `now + offset`. Unset keeps the instance's offset (its clock never steps back).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_offset_ms: Option<i64>,
 }
 
 impl Default for WakeRequest {
     fn default() -> Self {
         WakeRequest {
             timeout_ms: DEFAULT_READY_TIMEOUT_MS,
+            clock_offset_ms: None,
         }
     }
 }
@@ -1365,7 +1373,12 @@ mod tests {
             rt(json!({"event":"error","error":{"code":"flush_failed","message":"m","retryable":false}}));
         let w: WakeRequest = serde_json::from_value(json!({})).unwrap();
         assert_eq!(w, WakeRequest::default());
-        let _: WakeRequest = rt(json!({"timeout_ms":1}));
+        let w: WakeRequest = rt(json!({"timeout_ms":1,"clock_offset_ms":604800000}));
+        assert_eq!(w.clock_offset_ms, Some(604_800_000));
+        assert_eq!(
+            serde_json::to_value(WakeRequest::default()).unwrap(),
+            json!({"timeout_ms":30000})
+        );
 
         for (st, s) in [
             (InstanceState::Hibernating, "hibernating"),

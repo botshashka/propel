@@ -18,8 +18,9 @@ use axum::routing::{any, get, head, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use propel_proto::api::{
-    API_HEADER, BuildEvent, BuildPhase, CreateInstanceRequest, CreateSnapshotRequest, ExecRequest,
-    MAX_SPAWN_COUNT, NDJSON, PruneRequest, ResetRequest, SHA256_HEADER,
+    API_HEADER, BuildEvent, BuildPhase, CreateInstanceRequest, CreateSnapshotRequest, CreateVolumeRequest,
+    ExecRequest, HibernateEvent, HibernatePhase, HibernateRequest, MAX_SPAWN_COUNT, NDJSON, PruneRequest,
+    ResetRequest, SHA256_HEADER, WakeRequest,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -224,9 +225,10 @@ pub fn router(backend: Arc<dyn Backend>, activity: Arc<Activity>) -> Router {
         .route("/v1/instances/{id}/reset", post(reset))
         .route("/v1/instances/{id}/exec", post(exec))
         .route("/v1/instances/{id}/logs", get(logs))
-        .route("/v1/instances/{id}/hibernate", any(reserved))
-        .route("/v1/volumes", any(reserved))
-        .route("/v1/volumes/{*rest}", any(reserved))
+        .route("/v1/instances/{id}/hibernate", post(hibernate))
+        .route("/v1/instances/{id}/wake", post(wake))
+        .route("/v1/volumes", post(create_volume).get(list_volumes))
+        .route("/v1/volumes/{id}", get(get_volume).delete(delete_volume))
         .route("/v1/proxies", any(reserved))
         .route("/v1/proxies/{*rest}", any(reserved))
         .fallback(not_found)
@@ -482,6 +484,95 @@ async fn exec(
     let _g = InFlight::new(&app.activity);
     let kind = req.kind().map_err(invalid)?;
     Ok(Json(blocking(&app, move |b| b.exec(&id, kind)).await?).into_response())
+}
+
+/// `hibernate`: one JSON instance, or with `Accept: application/x-ndjson` its phases as they
+/// happen (keepalives repeat the last), then `result` or `error`. A hibernate is not cancelled
+/// by its client leaving: it runs to its commit (or its rollback) either way.
+async fn hibernate(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<HibernateRequest>,
+) -> Result<Response, ApiError> {
+    let guard = InFlight::new(&app.activity);
+    if !wants_ndjson(&headers) {
+        return Ok(
+            Json(blocking(&app, move |b| b.hibernate(&id, req, &mut |_, _| {})).await?).into_response(),
+        );
+    }
+    let (tx, rx) = mpsc::channel::<Bytes>(64);
+    let last = Arc::new(Mutex::new(HibernatePhase::Drain));
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let backend = app.backend.clone();
+    let (worker_tx, worker_last) = (tx.clone(), last.clone());
+    let work = InFlight::new(&app.activity);
+    tokio::task::spawn_blocking(move || {
+        let _work = work;
+        let r = backend.hibernate(&id, req, &mut |phase, msg| {
+            *worker_last.lock().unwrap_or_else(|p| p.into_inner()) = phase;
+            let _ = worker_tx.blocking_send(ndjson_line(&HibernateEvent::Progress { phase, msg }));
+        });
+        let ev = match r {
+            Ok(instance) => HibernateEvent::Result {
+                instance: Box::new(instance),
+            },
+            Err(e) => HibernateEvent::Error { error: e.to_object() },
+        };
+        let _ = worker_tx.blocking_send(ndjson_line(&ev));
+        let _ = done_tx.send(());
+    });
+    tokio::spawn(async move {
+        let mut done_rx = done_rx;
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + KEEPALIVE, KEEPALIVE);
+        loop {
+            tokio::select! {
+                _ = &mut done_rx => break,
+                () = tx.closed() => break,
+                _ = tick.tick() => {
+                    let phase = *last.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = tx.try_send(ndjson_line(&HibernateEvent::Progress { phase, msg: None }));
+                }
+            }
+        }
+    });
+    Ok(ndjson_response(rx, guard))
+}
+
+async fn wake(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    ApiJson(req): ApiJson<WakeRequest>,
+) -> Result<Response, ApiError> {
+    let _g = InFlight::new(&app.activity);
+    Ok(Json(blocking(&app, move |b| b.wake(&id, req)).await?).into_response())
+}
+
+async fn create_volume(
+    State(app): State<App>,
+    ApiJson(req): ApiJson<CreateVolumeRequest>,
+) -> Result<Response, ApiError> {
+    let _g = InFlight::new(&app.activity);
+    Ok(created(&blocking(&app, move |b| b.create_volume(req)).await?))
+}
+
+async fn list_volumes(State(app): State<App>) -> Result<Response, ApiError> {
+    let _g = InFlight::new(&app.activity);
+    Ok(Json(blocking(&app, |b| b.list_volumes()).await?).into_response())
+}
+
+async fn get_volume(State(app): State<App>, Path(id): Path<String>) -> Result<Response, ApiError> {
+    let _g = InFlight::new(&app.activity);
+    Ok(Json(blocking(&app, move |b| b.get_volume(&id)).await?).into_response())
+}
+
+async fn delete_volume(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    ApiQuery(q): ApiQuery<ForceQuery>,
+) -> Result<Response, ApiError> {
+    let _g = InFlight::new(&app.activity);
+    Ok(Json(blocking(&app, move |b| b.delete_volume(&id, q.force)).await?).into_response())
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -1,0 +1,162 @@
+use super::*;
+use crate::manifest::tests::sample;
+use crate::store::Store;
+use crate::volume::VolumeOps;
+use std::path::Path;
+
+struct Copy;
+
+impl VolumeOps for Copy {
+    fn clone_image(&self, src: &Path, dst: &Path) -> Result<()> {
+        std::fs::copy(src, dst).map(drop).map_err(PropelError::internal)
+    }
+    fn grow(&self, _img: &Path, _mib: u64) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn store() -> (tempfile::TempDir, Store) {
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::new(&d.path().join("home"), &d.path().join("run"));
+    (d, store)
+}
+
+fn new_volume(d: &tempfile::TempDir, store: &Store, name: &str) -> VolumeRecord {
+    let img = d.path().join(format!("{name}.ext4"));
+    std::fs::write(&img, vec![1u8; 1 << 20]).unwrap();
+    let mut t = sample();
+    t.artifacts.images[1].path = img.display().to_string();
+    t.artifacts.images[1].bytes = 1 << 20;
+    volume::create(store, &t, Some(name), 8, &Copy).unwrap()
+}
+
+fn record(n: u32, state: InstanceState, vol: Option<&str>) -> Record {
+    let mut i = crate::daemon::fake::instance(n, Some(format!("i{n}")), "snp_x");
+    i.state = state;
+    i.volume = vol.map(str::to_owned);
+    Record {
+        instance: i,
+        holder_pid: 1,
+        clock_offset_ms: 0,
+        inject_entropy: true,
+    }
+}
+
+#[test]
+fn reconcile_stops_every_unclean_instance_and_releases_every_lease() {
+    let (d, store) = store();
+    let a = new_volume(&d, &store, "a");
+    let b = new_volume(&d, &store, "b");
+    // `a` was written by a VM that died with the daemon; `b` went to sleep cleanly.
+    let lease = volume::acquire(&store, &a.id).unwrap();
+    lease.advance("ins_01JQ8000000000000000000001").unwrap();
+    drop(lease);
+    let live = record(1, InstanceState::Ready, Some(&a.id));
+    let asleep = record(2, InstanceState::Asleep, Some(&b.id));
+    let waking = record(3, InstanceState::Waking, Some(&b.id));
+    let orphan = record(4, InstanceState::Asleep, Some("vol_01JQ9000000000000000000999"));
+    let plain = record(5, InstanceState::Ready, None);
+    for r in [&live, &asleep, &waking, &orphan, &plain] {
+        instance::persist(&store, r).unwrap();
+    }
+    std::fs::create_dir_all(store.home.join("volumes/.staging-x")).unwrap();
+
+    let (kept, released, stopped_n) = reconcile(&store);
+    assert_eq!((released, stopped_n), (1, 2));
+    let states: Vec<(String, InstanceState)> = kept
+        .iter()
+        .map(|r| (r.instance.id.clone(), r.instance.state))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            (live.instance.id.clone(), InstanceState::Stopped),
+            (asleep.instance.id.clone(), InstanceState::Asleep),
+            (waking.instance.id.clone(), InstanceState::Stopped),
+        ]
+    );
+    // What it decided is what the next daemon reads; the orphan and the plain one are gone.
+    let persisted: Vec<InstanceState> = instance::persisted(&store)
+        .iter()
+        .map(|r| r.instance.state)
+        .collect();
+    assert_eq!(
+        persisted,
+        [
+            InstanceState::Stopped,
+            InstanceState::Asleep,
+            InstanceState::Stopped
+        ]
+    );
+    let stopped_rec = &kept[0].instance;
+    assert!(stopped_rec.ports.is_empty() && stopped_rec.pid.is_none());
+    assert_eq!(volume::load(&store, &a.id).unwrap().lease, None);
+    assert!(!store.home.join("volumes/.staging-x").exists());
+    // A second reconcile has nothing more to do.
+    assert_eq!(reconcile(&store).1, 0);
+}
+
+#[test]
+fn concurrent_waiters_share_one_report() {
+    let (tx, rx1) = mpsc::channel();
+    let ctl = Ctl::new("vol_x".into(), tx);
+    let rx2 = ctl.wait().unwrap();
+    let rx3 = ctl.wait().unwrap();
+    assert!(!ctl.pending());
+    let i = crate::daemon::fake::instance(1, None, "snp_x");
+    ctl.report(&Ok(i.clone()));
+    for rx in [rx1, rx2, rx3] {
+        assert_eq!(rx.recv().unwrap().unwrap(), i);
+    }
+    // Once reported, a waiter gets the instance as it is, not a channel.
+    assert!(ctl.wait().is_none());
+    ctl.report(&Err(PropelError::Internal("late".into())));
+    let (tx, _rx) = mpsc::channel();
+    *guard(&ctl.job) = Some(Job {
+        req: HibernateRequest::default(),
+        events: tx,
+    });
+    assert!(ctl.pending());
+}
+
+#[test]
+fn a_stopped_record_drops_its_vm_and_keeps_the_error() {
+    let mut r = record(1, InstanceState::Hibernating, Some("vol_x"));
+    r.instance.uffd = Some(Default::default());
+    let s = stopped(r.clone(), Some(&PropelError::FlushFailed { message: "m".into() }));
+    assert_eq!(s.instance.state, InstanceState::Stopped);
+    assert!(s.instance.ports.is_empty() && s.instance.pid.is_none() && s.instance.uffd.is_none());
+    assert_eq!(
+        s.instance.error.unwrap().code,
+        propel_proto::ErrorCode::FlushFailed
+    );
+    assert_eq!(stopped(r, None).instance.error, None);
+    assert_eq!(state_str(InstanceState::Asleep), "asleep");
+}
+
+#[test]
+fn a_volume_is_attached_to_its_live_or_sleeping_instance() {
+    let mut t = Table::default();
+    let (tx, _rx) = mpsc::channel();
+    t.live.insert(
+        "ins_a".into(),
+        Live {
+            recorder: Recorder::new(
+                tempfile::tempdir().unwrap().path(),
+                record(1, InstanceState::Ready, None),
+            ),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            durable: Some(Arc::new(Ctl::new("vol_a".into(), tx))),
+        },
+    );
+    t.sleeping
+        .insert("ins_b".into(), record(2, InstanceState::Asleep, Some("vol_b")));
+    assert_eq!(t.attached("vol_a"), ["ins_a"]);
+    assert_eq!(t.attached("vol_b"), ["ins_b"]);
+    assert!(t.attached("vol_c").is_empty());
+    // Sleeping instances are listed (not live), with their state.
+    let l = t.listed(Path::new("/run/propel"));
+    assert_eq!(l.len(), 2);
+    assert_eq!(l[1].state(), InstanceState::Asleep);
+}
