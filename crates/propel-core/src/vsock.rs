@@ -212,6 +212,7 @@ pub fn control_error(e: ControlError) -> PropelError {
             daemon: e.message,
             remedy: None,
         },
+        ControlErrorCode::FlushFailed => PropelError::FlushFailed { message: e.message },
         ControlErrorCode::Unsupported | ControlErrorCode::Internal => {
             PropelError::Internal(format!("guest: {e}"))
         }

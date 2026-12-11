@@ -3,9 +3,11 @@
 //! The paths a snapshot records — drives, the vsock socket, the TAP — must be stable (§2.1
 //! absolute-path invariant): drives are content-addressed absolute paths, the vsock is the
 //! relative `v.sock` (every Firecracker runs with `cwd` = its instance directory), and the TAP is
-//! always `tap0` inside the slot's own netns.
+//! always `tap0` inside the slot's own netns. A durable boot's server drive is the relative
+//! `vol.ext4` too: a symlink in the instance directory to the volume's `disk.ext4`, so a
+//! hibernate snapshot restored in another instance directory reopens the same volume.
 
-use propel_proto::guest::{GUEST_CID, GUEST_MAC, GuestMode, kernel_cmdline};
+use propel_proto::guest::{GUEST_CID, GUEST_MAC, GuestMode, VOLUME_DRIVE, kernel_cmdline};
 /// The TAP inside every slot netns, and the vsock socket relative to the instance directory
 /// (Firecracker's cwd) — shared with the guest side of the contract.
 pub use propel_proto::guest::{TAP, VSOCK_UDS};
@@ -20,6 +22,7 @@ pub const SERIAL_LOG: &str = "serial.log";
 pub struct BootConfig {
     pub kernel: PathBuf,
     pub rootfs: PathBuf,
+    /// The server image (ignored in durable mode, whose drive is always [`VOLUME_DRIVE`]).
     pub server: PathBuf,
     pub mode: GuestMode,
     pub vcpus: u32,
@@ -50,11 +53,7 @@ impl BootConfig {
                 "/drives/rootfs",
                 json!({"drive_id": "rootfs", "path_on_host": self.rootfs, "is_root_device": true, "is_read_only": true}),
             ),
-            put(
-                "/drives/server",
-                json!({"drive_id": "server", "path_on_host": self.server, "is_root_device": false,
-                       "is_read_only": self.mode == GuestMode::Run}),
-            ),
+            put("/drives/server", self.server_drive()),
             put(
                 "/machine-config",
                 json!({"vcpu_count": self.vcpus, "mem_size_mib": self.mem_mib, "smt": false}),
@@ -67,6 +66,20 @@ impl BootConfig {
             put("/entropy", json!({})),
             put("/actions", json!({"action_type": "InstanceStart"})),
         ]
+    }
+}
+
+impl BootConfig {
+    /// `/dev/vdb`: the image read-only in a run boot, read-write in a bake; in a durable boot the
+    /// volume through the relative [`VOLUME_DRIVE`], with a write-back cache so the guest's
+    /// flush is a host `fsync`.
+    fn server_drive(&self) -> Value {
+        match self.mode {
+            GuestMode::Durable => json!({"drive_id": "server", "path_on_host": VOLUME_DRIVE,
+                "is_root_device": false, "is_read_only": false, "cache_type": "Writeback"}),
+            mode => json!({"drive_id": "server", "path_on_host": self.server, "is_root_device": false,
+                "is_read_only": mode == GuestMode::Run}),
+        }
     }
 }
 
@@ -141,6 +154,23 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .ends_with(" propel.mode=bake")
+        );
+        assert_eq!(calls[1].body["is_read_only"], true, "the root stays read-only");
+    }
+
+    #[test]
+    fn durable_boot_writes_the_volume_through_its_relative_link() {
+        let calls = cfg(GuestMode::Durable).calls();
+        assert_eq!(
+            calls[2].body,
+            json!({"drive_id":"server","path_on_host":"vol.ext4","is_root_device":false,
+                   "is_read_only":false,"cache_type":"Writeback"})
+        );
+        assert!(
+            calls[0].body["boot_args"]
+                .as_str()
+                .unwrap()
+                .ends_with(" propel.mode=durable")
         );
         assert_eq!(calls[1].body["is_read_only"], true, "the root stays read-only");
     }

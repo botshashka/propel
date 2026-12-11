@@ -4,7 +4,9 @@
 //! Run mode: `/dev/vdb` read-only (`noload`: no journal replay on a read-only image) at
 //! `/srv/paper`, an overlay with its upper layer on the `/run` tmpfs at `/srv/server`, so every
 //! runtime write lands in guest RAM and therefore inside the snapshot. Bake mode mounts
-//! `/dev/vdb` read-write directly at `/srv/server`: the bake writes the image itself.
+//! `/dev/vdb` read-write directly at `/srv/server`: the bake writes the image itself. Durable
+//! mode mounts the same way: `/dev/vdb` is the instance's persistent volume, and every write
+//! goes to it.
 
 pub use propel_proto::guest::SERVER_DEVICE;
 use propel_proto::guest::{GuestMode, LaunchVm, SERVER_DIR, SERVER_LOWER_DIR};
@@ -68,7 +70,7 @@ pub fn api() -> Vec<Mount> {
 pub fn server(mode: GuestMode) -> Mount {
     match mode {
         GuestMode::Run => m(SERVER_DEVICE, SERVER_LOWER_DIR, "ext4", MS_RDONLY, "noload"),
-        GuestMode::Bake => m(SERVER_DEVICE, SERVER_DIR, "ext4", 0, ""),
+        GuestMode::Bake | GuestMode::Durable => m(SERVER_DEVICE, SERVER_DIR, "ext4", 0, ""),
     }
 }
 
@@ -109,7 +111,7 @@ pub fn late(mode: GuestMode, vm: LaunchVm) -> Vec<Mount> {
 pub fn launch_path(mode: GuestMode) -> String {
     let dir = match mode {
         GuestMode::Run => SERVER_LOWER_DIR,
-        GuestMode::Bake => SERVER_DIR,
+        GuestMode::Bake | GuestMode::Durable => SERVER_DIR,
     };
     format!("{dir}/{}", propel_proto::guest::LAUNCH_PATH)
 }
@@ -217,6 +219,25 @@ mod tests {
         );
         assert_eq!(ov.mkdir, ["/run/ov", "/run/ov/upper", "/run/ov/work"]);
         assert_eq!(launch_path(GuestMode::Run), "/srv/paper/.propel/launch.json");
+    }
+
+    #[test]
+    fn durable_mode_mounts_the_volume_read_write_with_no_overlay() {
+        let vdb = server(GuestMode::Durable);
+        assert_eq!(
+            (vdb.source, vdb.target, vdb.flags, vdb.data.as_str()),
+            ("/dev/vdb", "/srv/server", 0, "")
+        );
+        let l = late(
+            GuestMode::Durable,
+            LaunchVm {
+                run_mib: 64,
+                tmp_mib: 8,
+            },
+        );
+        let targets: Vec<_> = l.iter().map(|m| m.target).collect();
+        assert_eq!(targets, ["/run", "/tmp"]);
+        assert_eq!(launch_path(GuestMode::Durable), "/srv/server/.propel/launch.json");
     }
 
     #[test]

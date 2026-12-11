@@ -12,6 +12,7 @@
 //! `linux` submodules touch Linux-only syscalls.
 
 pub mod control;
+pub mod flush;
 pub mod java;
 pub mod logstore;
 pub mod mounts;

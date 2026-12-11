@@ -519,6 +519,7 @@ fn assets_status_evaluation() {
         Ok(GuestPayload {
             guest_init: b"init".to_vec(),
             agent_jar: b"jar".to_vec(),
+            flush_jar: b"flush".to_vec(),
         })
     };
     let s = AssetsStatus::evaluate(&store, &lock, Arch::X86_64, payload());

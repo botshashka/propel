@@ -6,9 +6,10 @@ use crate::java::Java;
 use crate::logstore::{LogStore, MAX_READ};
 use crate::reaper::Reaper;
 use propel_proto::control::{
-    ConsoleResult, ControlErrorCode as Code, Event, ExecResult, ForgetPlayerResult, GuestFrame, GuestMode,
-    HealthResult, HelloResult, JavaState, LogsResult, MAX_LINE_BYTES, MemInfo, Op, PROTOCOL, PrepResult,
-    REPLY_BUDGET, Reply, Request, ShutdownResult, encoded_len, forget_player_problem, truncate_encoded,
+    ConsoleResult, ControlErrorCode as Code, Event, ExecResult, FLUSH_TIMEOUT, FlushResult,
+    ForgetPlayerResult, GuestFrame, GuestMode, HealthResult, HelloResult, JavaState, LogsResult,
+    MAX_LINE_BYTES, MemInfo, Op, PROTOCOL, PrepResult, REPLY_BUDGET, Reply, Request, ShutdownResult,
+    encoded_len, forget_player_problem, truncate_encoded,
 };
 use propel_proto::guest::LaunchConfig;
 use propel_proto::line::{Line, read_line};
@@ -463,6 +464,73 @@ impl Guest {
         Ok(ForgetPlayerResult { removed })
     }
 
+    /// Durable mode's `flush`: `propel:flush <nonce>` on the console, a wait (bounded by
+    /// `timeout_ms`, 0 = [`FLUSH_TIMEOUT`]) for the plugin's verdict, then `sync(2)`.
+    fn flush(&self, timeout_ms: u64) -> Result<FlushResult, Fail> {
+        if self.mode != GuestMode::Durable {
+            return Err((
+                Code::Unsupported,
+                format!(
+                    "flush needs a durable volume; this guest is in {:?} mode",
+                    self.mode
+                ),
+            ));
+        }
+        self.java_running()?;
+        let timeout = match timeout_ms {
+            0 => FLUSH_TIMEOUT,
+            ms => Duration::from_millis(ms),
+        };
+        let nonce = crate::flush::nonce();
+        let t = Instant::now();
+        let deadline = t + timeout;
+        let mut at = self.logs.end();
+        self.console_write(&format!("{} {nonce}", crate::flush::COMMAND))?;
+        loop {
+            let (lines, next) = self
+                .logs
+                .read(at, MAX_READ)
+                .map_err(|e| (Code::Internal, format!("read log: {e}")))?;
+            for l in &lines {
+                match crate::flush::outcome(&l.text, &nonce) {
+                    Some(crate::flush::Outcome::Done) => {
+                        let flush_ms = t.elapsed().as_millis() as u64;
+                        let s = Instant::now();
+                        // SAFETY: sync has no preconditions.
+                        unsafe { libc::sync() };
+                        return Ok(FlushResult {
+                            flush_ms,
+                            sync_ms: s.elapsed().as_millis() as u64,
+                            mechanism: "plugin".into(),
+                        });
+                    }
+                    Some(crate::flush::Outcome::Failed(why)) => {
+                        return Err((Code::FlushFailed, format!("the flush plugin failed: {why}")));
+                    }
+                    None => {}
+                }
+            }
+            at = next;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err((
+                    Code::FlushFailed,
+                    format!(
+                        "no `{} done {nonce}` within {} ms (is the flush plugin loaded?)",
+                        crate::flush::TAG,
+                        timeout.as_millis()
+                    ),
+                ));
+            }
+            if lines.is_empty() {
+                if self.logs.is_closed() {
+                    return Err((Code::JavaNotRunning, "the JVM exited during the flush".into()));
+                }
+                self.logs.wait_beyond(at, left);
+            }
+        }
+    }
+
     /// Answers one non-streaming request.
     pub fn answer(&self, req: &Request) -> Reply {
         let id = req.id;
@@ -475,7 +543,7 @@ impl Guest {
             Op::Shutdown { timeout_ms } => reply(id, self.shutdown(*timeout_ms)),
             Op::Exec { argv, timeout_ms } => reply(id, self.exec(argv, *timeout_ms)),
             Op::ForgetPlayer { level, uuid, name } => reply(id, self.forget_player(level, uuid, name)),
-            Op::Flush => Reply::err(id, Code::Unsupported, "flush is reserved for v0.2"),
+            Op::Flush { timeout_ms } => reply(id, self.flush(*timeout_ms)),
             Op::LogsFollow { .. } => Reply::err(id, Code::Internal, "logs.follow is a stream"),
         }
     }
@@ -1174,7 +1242,9 @@ mod tests {
             (r.id(), r.into_result::<()>().unwrap_err().code),
             (5, Code::Unsupported)
         );
-        assert_eq!(h.fail(Op::Flush).code, Code::Unsupported);
+        let e = h.fail(Op::Flush { timeout_ms: 0 });
+        assert_eq!(e.code, Code::Unsupported);
+        assert!(e.message.contains("durable"), "{e}");
         assert_eq!(
             h.fail(Op::Console { line: "x".into() }).code,
             Code::JavaNotRunning
@@ -1196,6 +1266,69 @@ mod tests {
         let mut rest = String::new();
         h.r.read_to_string(&mut rest).unwrap();
         assert_eq!(rest, "");
+    }
+
+    /// A durable-mode guest whose "server" runs `script` (reading console lines on stdin).
+    fn durable(script: &str) -> (tempfile::TempDir, Arc<Guest>) {
+        let (d, logs, java) = fake_java();
+        let java = Arc::new(java);
+        let argv: Vec<String> = ["sh", "-c", script].map(String::from).to_vec();
+        java.start(&argv, d.path(), logs.clone()).unwrap();
+        wait_for_line(&logs, "Done (");
+        let mut g = crate::testkit::guest(d.path(), logs, java, false, d.path().join("jcmd"));
+        g.mode = GuestMode::Durable;
+        (d, Arc::new(g))
+    }
+
+    const FLUSHING: &str = r#"echo "[Server thread/INFO]: Done (1.0s)!"
+while read -r l; do
+  n=${l#propel:flush }
+  echo "> $l"
+  echo "[Server thread/INFO]: [PropelFlush] done ${n}x ms=1"
+  case "$n" in
+    *) echo "[Server thread/INFO]: [PropelFlush] done $n ms=2" ;;
+  esac
+done"#;
+
+    #[test]
+    fn flush_waits_for_its_own_nonce_then_syncs() {
+        let (_d, g) = durable(FLUSHING);
+        let mut h = Host::connect(&g);
+        let r: FlushResult = h.ok(Op::Flush { timeout_ms: 0 });
+        assert_eq!(r.mechanism, "plugin");
+        // Twice: each call has its own nonce.
+        let _: FlushResult = h.ok(Op::Flush { timeout_ms: 5000 });
+    }
+
+    #[test]
+    fn flush_reports_the_plugins_failure_its_silence_and_a_dead_jvm() {
+        let (_d, g) = durable(
+            r#"echo "Done (1s)"; while read -r l; do echo "[PropelFlush] failed ${l#propel:flush }: disk full"; done"#,
+        );
+        let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 5000 });
+        assert_eq!(e.code, Code::FlushFailed);
+        assert!(e.message.contains("disk full"), "{e}");
+
+        let (_d, g) = durable(r#"echo "Done (1s)"; while read -r l; do echo "> $l"; done"#);
+        let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 300 });
+        assert_eq!(e.code, Code::FlushFailed);
+        assert!(e.message.contains("within 300 ms"), "{e}");
+
+        let (_d, g) = durable(r#"echo "Done (1s)"; read -r l; exit 0"#);
+        let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 10_000 });
+        assert!(matches!(e.code, Code::JavaNotRunning | Code::Timeout), "{e}");
+
+        let f = fixture(false, false);
+        let mut g = crate::testkit::guest(
+            &f.dir,
+            f.guest.logs.clone(),
+            f.guest.java.clone(),
+            false,
+            f.dir.join("jcmd"),
+        );
+        g.mode = GuestMode::Durable;
+        let e = Host::connect(&Arc::new(g)).fail(Op::Flush { timeout_ms: 0 });
+        assert_eq!(e.code, Code::JavaNotRunning);
     }
 
     #[test]

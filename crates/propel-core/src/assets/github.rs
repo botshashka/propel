@@ -59,6 +59,7 @@ mod tests {
             GuestPayload {
                 guest_init: b"init".to_vec(),
                 agent_jar: b"jar".to_vec(),
+                flush_jar: b"flush".to_vec(),
             },
         );
         let p = GitHubReleaseProvider;

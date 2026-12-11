@@ -70,7 +70,7 @@ pub struct Request {
     pub op: Op,
 }
 
-/// Every control operation. `flush` is reserved for v0.2; a v0.1 guest answers it `unsupported`.
+/// Every control operation. A v0.1 guest answers `flush` `unsupported`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
@@ -110,8 +110,17 @@ pub enum Op {
         uuid: String,
         name: String,
     },
-    Flush,
+    /// Durable mode only: `propel:flush <nonce>` on the console (every world saved, players
+    /// saved, on the main thread), a bounded wait for `[PropelFlush] done <nonce>` in the log,
+    /// then `sync(2)`. `timeout_ms` 0 means [`FLUSH_TIMEOUT`].
+    Flush {
+        #[serde(default)]
+        timeout_ms: u64,
+    },
 }
+
+/// The default bound on `flush`'s wait for the plugin's `done` line.
+pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl Op {
     /// The wire name of the operation.
@@ -126,7 +135,7 @@ impl Op {
             Op::Shutdown { .. } => "shutdown",
             Op::Exec { .. } => "exec",
             Op::ForgetPlayer { .. } => "forget_player",
-            Op::Flush => "flush",
+            Op::Flush { .. } => "flush",
         }
     }
 
@@ -142,7 +151,7 @@ impl Op {
 pub enum ControlErrorCode {
     /// Unparseable frame or invalid fields.
     BadRequest,
-    /// Unknown op, or a reserved op (`flush` in v0.1).
+    /// Unknown op, or one this guest's mode does not serve (`flush` outside durable mode).
     Unsupported,
     /// `hello.protocol` is not one this guest speaks.
     ProtocolMismatch,
@@ -150,6 +159,8 @@ pub enum ControlErrorCode {
     JavaNotRunning,
     /// `exec` on a snapshot built with `debug_exec = false`.
     ExecDisabled,
+    /// `flush` failed: the plugin reported an error or never answered, or `sync(2)` failed.
+    FlushFailed,
     Timeout,
     Internal,
 }
@@ -168,6 +179,7 @@ impl ControlErrorCode {
             ControlErrorCode::ProtocolMismatch => "protocol_mismatch",
             ControlErrorCode::JavaNotRunning => "java_not_running",
             ControlErrorCode::ExecDisabled => "exec_disabled",
+            ControlErrorCode::FlushFailed => "flush_failed",
             ControlErrorCode::Timeout => "timeout",
             ControlErrorCode::Internal => "internal",
         }
@@ -477,6 +489,8 @@ pub struct JavaStatus {
 pub enum GuestMode {
     Bake,
     Run,
+    /// A persistent volume mounted read-write at the server dir (no overlay).
+    Durable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -524,6 +538,15 @@ pub struct LogsResult {
 pub struct PrepResult {
     pub gc_ms: u64,
     pub drop_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlushResult {
+    /// From the console write to the plugin's `done` line.
+    pub flush_ms: u64,
+    pub sync_ms: u64,
+    /// How the server's state reached the disk (`plugin`: `propel:flush`, then `sync(2)`).
+    pub mechanism: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -600,7 +623,10 @@ mod tests {
                 json!({"id":1,"op":"forget_player","level":"world",
                        "uuid":"0f8a9e7c-1b2d-3e4f-8a9b-0c1d2e3f4a5b","name":"PropelWarmup"}),
             ),
-            (Op::Flush, json!({"id":1,"op":"flush"})),
+            (
+                Op::Flush { timeout_ms: 5000 },
+                json!({"id":1,"op":"flush","timeout_ms":5000}),
+            ),
         ]
     }
 
@@ -785,6 +811,18 @@ mod tests {
             exit_code: None,
         });
         rt(GuestMode::Bake);
+        rt(GuestMode::Durable);
+        rt(FlushResult {
+            flush_ms: 120,
+            sync_ms: 3,
+            mechanism: "plugin".into(),
+        });
+    }
+
+    #[test]
+    fn flush_timeout_defaults_to_zero_on_the_wire() {
+        let r = Request::decode(r#"{"id":4,"op":"flush"}"#).unwrap();
+        assert_eq!(r.op, Op::Flush { timeout_ms: 0 });
     }
 
     #[test]

@@ -104,6 +104,13 @@ pub enum PropelError {
     #[error("download of {url} failed: {message}")]
     DownloadFailed { url: String, message: String },
 
+    /// `hibernate` of an instance that can't: no volume attached, or `reason` says why.
+    #[error("instance {id} can't hibernate: {reason}")]
+    DurableIneligible { id: String, reason: String },
+
+    #[error("flush failed: {message}")]
+    FlushFailed { message: String },
+
     /// An error another Propel process reported over the wire (an instance holder; the daemon
     /// in M4), kept verbatim: its code, message, retryability and details.
     #[error("{}", .0.message)]
@@ -143,6 +150,8 @@ impl PropelError {
             PropelError::StepFailed { .. } => ErrorCode::StepFailed,
             PropelError::InfraKvmEntryFailed { .. } => ErrorCode::InfraKvmEntryFailed,
             PropelError::DownloadFailed { .. } => ErrorCode::DownloadFailed,
+            PropelError::DurableIneligible { .. } => ErrorCode::DurableIneligible,
+            PropelError::FlushFailed { .. } => ErrorCode::FlushFailed,
             PropelError::Reported(o) => o.code,
         }
     }
@@ -186,7 +195,11 @@ impl PropelError {
             | PropelError::InvalidArgument(_)
             | PropelError::Unauthorized { .. }
             | PropelError::StepFailed { .. }
+            | PropelError::FlushFailed { .. }
             | PropelError::InfraKvmEntryFailed { .. } => None,
+            PropelError::DurableIneligible { id, reason } => {
+                Some(json!({ "instance": id, "reason": reason }))
+            }
             PropelError::RecipeInvalid { path, problems } => {
                 Some(json!({ "path": path, "problems": problems }))
             }
@@ -402,6 +415,13 @@ mod tests {
             PropelError::DownloadFailed {
                 url: s("https://fill.papermc.io"),
                 message: s("HTTP 429"),
+            },
+            PropelError::DurableIneligible {
+                id: s("ins_1"),
+                reason: s("no volume attached"),
+            },
+            PropelError::FlushFailed {
+                message: s("no done line"),
             },
         ]
     }

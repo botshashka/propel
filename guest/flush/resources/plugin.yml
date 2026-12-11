@@ -1,0 +1,14 @@
+name: Propel
+version: 1.0.0
+main: dev.propel.flush.FlushPlugin
+api-version: '1.21'
+prefix: PropelFlush
+description: "Propel's durable flush: propel:flush <nonce> saves every world and player"
+commands:
+  flush:
+    description: "Saves every world and player, then logs done <nonce>"
+    usage: "/propel:flush <nonce>"
+    permission: propel.flush
+permissions:
+  propel.flush:
+    default: op

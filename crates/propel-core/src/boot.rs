@@ -32,7 +32,7 @@ pub const SERVER_LABEL: &str = "propel-server";
 pub fn image_mib(tree_bytes: u64, mode: GuestMode) -> u64 {
     let headroom = match mode {
         GuestMode::Bake => BAKE_HEADROOM_MIB,
-        GuestMode::Run => RUN_HEADROOM_MIB,
+        GuestMode::Run | GuestMode::Durable => RUN_HEADROOM_MIB,
     };
     crate::tool::image_mib(tree_bytes, headroom)
 }

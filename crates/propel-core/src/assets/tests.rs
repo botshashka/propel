@@ -4,6 +4,7 @@ fn payload() -> GuestPayload {
     GuestPayload {
         guest_init: b"init".to_vec(),
         agent_jar: b"jar".to_vec(),
+        flush_jar: b"flush".to_vec(),
     }
 }
 
@@ -163,6 +164,9 @@ fn assets_hash_covers_every_input() {
     p.payload.agent_jar.push(0);
     variants.push(p);
     let mut p = base.clone();
+    p.payload.flush_jar.push(0);
+    variants.push(p);
+    let mut p = base.clone();
     p.rootfs_build += 1;
     variants.push(p);
     let mut p = base.clone();
@@ -221,10 +225,12 @@ fn assets_hash_golden() {
         "guest": {
             "guest_init": crate::digest::Sha256Hex::of(b"init"),
             "guard_agent": crate::digest::Sha256Hex::of(b"jar"),
+            "flush_plugin": crate::digest::Sha256Hex::of(b"flush"),
         },
         "rootfs": {
             "guest_init": { "path": "sbin/propel-guest-init", "mode": 0o755 },
             "guard_agent": { "path": "opt/propel/propel-guard-agent.jar", "mode": 0o644 },
+            "flush_plugin": { "path": "opt/propel/propel-flush.jar", "mode": 0o644 },
             "files": {
                 "etc/hosts": {
                     "sha256": crate::digest::Sha256Hex::of(b"127.0.0.1 localhost\n127.0.1.1 propel-guest\n::1 localhost\n"),

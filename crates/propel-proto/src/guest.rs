@@ -45,6 +45,14 @@ pub const JDK_DIR: &str = "/opt/jdk";
 pub const JAVA: &str = "/opt/jdk/bin/java";
 pub const JCMD: &str = "/opt/jdk/bin/jcmd";
 pub const AGENT_JAR: &str = "/opt/propel/propel-guard-agent.jar";
+/// The flush plugin on the rootfs; durable mode links it into `<server>/plugins/` before Java
+/// starts (never in a bake or run boot, so a snapshot's image never carries it).
+pub const FLUSH_JAR: &str = "/opt/propel/propel-flush.jar";
+/// Its name under `<server>/plugins/`.
+pub const FLUSH_PLUGIN_LINK: &str = "plugins/propel-flush.jar";
+/// The durable drive, relative to the instance directory (Firecracker's cwd): a symlink to the
+/// volume's `disk.ext4`, so a snapshot restored in another instance dir finds the same volume.
+pub const VOLUME_DRIVE: &str = "vol.ext4";
 pub const JAVA_SECURITY: &str = "/opt/propel/java.security.override";
 /// The drives in Firecracker's order: the root filesystem first, the server image second.
 pub const ROOT_DEVICE: &str = "/dev/vda";
@@ -62,12 +70,13 @@ pub const MODE_TOKEN: &str = "propel.mode";
 /// Which boot the guest is in. The wire enum lives in [`crate::control::GuestMode`].
 pub use crate::control::GuestMode;
 
-/// The full cmdline for `mode`: bake appends `propel.mode=bake`; a run boot is exactly
+/// The full cmdline for `mode`: bake and durable append `propel.mode=…`; a run boot is exactly
 /// [`KERNEL_CMDLINE`].
 pub fn kernel_cmdline(mode: GuestMode) -> String {
     match mode {
         GuestMode::Run => KERNEL_CMDLINE.to_owned(),
         GuestMode::Bake => format!("{KERNEL_CMDLINE} {MODE_TOKEN}=bake"),
+        GuestMode::Durable => format!("{KERNEL_CMDLINE} {MODE_TOKEN}=durable"),
     }
 }
 
@@ -80,7 +89,12 @@ pub fn parse_mode(cmdline: &str) -> Result<GuestMode, String> {
             mode = match v {
                 "run" => GuestMode::Run,
                 "bake" => GuestMode::Bake,
-                other => return Err(format!("unknown {MODE_TOKEN}={other:?} (expected run or bake)")),
+                "durable" => GuestMode::Durable,
+                other => {
+                    return Err(format!(
+                        "unknown {MODE_TOKEN}={other:?} (expected run, bake or durable)"
+                    ));
+                }
             };
         }
     }
@@ -109,7 +123,7 @@ impl LaunchEgress {
     pub fn for_mode(mode: GuestMode, run: LaunchEgress) -> LaunchEgress {
         match mode {
             GuestMode::Bake => LaunchEgress::Nat,
-            GuestMode::Run => run,
+            GuestMode::Run | GuestMode::Durable => run,
         }
     }
 }
@@ -162,7 +176,7 @@ impl LaunchNetwork {
     /// the recipe's run egress: the recipe's nameservers, else [`BAKE_DNS`].
     pub fn resolv_conf_for(&self, mode: GuestMode) -> String {
         match mode {
-            GuestMode::Run => self.resolv_conf(),
+            GuestMode::Run | GuestMode::Durable => self.resolv_conf(),
             GuestMode::Bake if self.dns.is_empty() => nameservers(&BAKE_DNS),
             GuestMode::Bake => nameservers(&self.dns),
         }
@@ -340,8 +354,24 @@ mod tests {
             kernel_cmdline(GuestMode::Bake),
             format!("{KERNEL_CMDLINE} propel.mode=bake")
         );
-        for m in [GuestMode::Run, GuestMode::Bake] {
+        assert_eq!(
+            kernel_cmdline(GuestMode::Durable),
+            format!("{KERNEL_CMDLINE} propel.mode=durable")
+        );
+        for m in [GuestMode::Run, GuestMode::Bake, GuestMode::Durable] {
             assert_eq!(parse_mode(&kernel_cmdline(m)), Ok(m));
+        }
+    }
+
+    #[test]
+    fn egress_follows_the_recipe_except_in_a_bake() {
+        assert_eq!(
+            LaunchEgress::for_mode(GuestMode::Bake, LaunchEgress::None),
+            LaunchEgress::Nat
+        );
+        for m in [GuestMode::Run, GuestMode::Durable] {
+            assert_eq!(LaunchEgress::for_mode(m, LaunchEgress::None), LaunchEgress::None);
+            assert_eq!(LaunchEgress::for_mode(m, LaunchEgress::Nat), LaunchEgress::Nat);
         }
     }
 
@@ -453,6 +483,7 @@ mod tests {
         );
         assert_eq!(serde_json::to_value(LaunchEgress::Nat).unwrap(), "nat");
         assert_eq!(c.network.resolv_conf_for(GuestMode::Run), nat);
+        assert_eq!(c.network.resolv_conf_for(GuestMode::Durable), nat);
         assert_eq!(c.network.resolv_conf_for(GuestMode::Bake), nat);
         // An offline recipe still bakes online, through the default resolvers.
         assert_eq!(

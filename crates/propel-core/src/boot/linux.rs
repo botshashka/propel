@@ -552,8 +552,8 @@ impl ReadyWait {
         self.done_at.is_some()
             && match (self.mode, &self.log) {
                 (GuestMode::Bake, _) => true,
-                (GuestMode::Run, Some(_)) => self.log_at.is_some(),
-                (GuestMode::Run, None) => self.slp_at.is_some(),
+                (GuestMode::Run | GuestMode::Durable, Some(_)) => self.log_at.is_some(),
+                (GuestMode::Run | GuestMode::Durable, None) => self.slp_at.is_some(),
             }
     }
 
@@ -608,7 +608,7 @@ impl ReadyWait {
             if let Some(next) = self.transient(drained, dir)? {
                 self.offset = next;
             }
-            if self.mode == GuestMode::Run
+            if self.mode != GuestMode::Bake
                 && self.log.is_none()
                 && self.done_at.is_some()
                 && self.slp_at.is_none()

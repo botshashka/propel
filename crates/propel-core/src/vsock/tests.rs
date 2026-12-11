@@ -405,6 +405,7 @@ fn control_errors_map_to_propel_codes() {
         (ControlErrorCode::JavaNotRunning, E::GuestCrashed),
         (ControlErrorCode::ProtocolMismatch, E::VersionMismatch),
         (ControlErrorCode::Unsupported, E::Internal),
+        (ControlErrorCode::FlushFailed, E::FlushFailed),
         (ControlErrorCode::Internal, E::Internal),
     ] {
         let e = control_error(ControlError {
@@ -420,9 +421,9 @@ fn call_times_out_and_unsupported_ops_are_errors() {
     let vm = fake_vm(0, 0, true);
     let (mut c, _) = Control::connect(&vm.uds, Duration::from_secs(5)).unwrap();
     let e = c
-        .call::<serde_json::Value>(Op::Flush, Duration::from_secs(5))
+        .call::<serde_json::Value>(Op::Flush { timeout_ms: 0 }, Duration::from_secs(5))
         .unwrap_err();
-    assert!(e.to_string().contains("reserved for v0.2"), "{e}");
+    assert!(e.to_string().contains("needs a durable volume"), "{e}");
     // A server that never answers.
     let (a, _b) = UnixStream::pair().unwrap();
     let mut c = Control::on(a).unwrap();

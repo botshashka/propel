@@ -60,6 +60,7 @@ pub const GUEST_INIT_PATH: &str = relative(guest::GUEST_INIT);
 pub const GUEST_INIT_MODE: u32 = 0o755;
 pub const AGENT_PATH: &str = relative(guest::AGENT_JAR);
 pub const AGENT_MODE: u32 = 0o644;
+pub const FLUSH_PATH: &str = relative(guest::FLUSH_JAR);
 /// What a recipe's own `-javaagent:` must not name (a second copy of the guard agent).
 pub const AGENT_FILE_STEM: &str = "propel-guard-agent";
 pub const JAVA_SECURITY_PATH: &str = relative(guest::JAVA_SECURITY);
@@ -98,6 +99,7 @@ pub fn layout() -> serde_json::Value {
     serde_json::json!({
         "guest_init": { "path": GUEST_INIT_PATH, "mode": GUEST_INIT_MODE },
         "guard_agent": { "path": AGENT_PATH, "mode": AGENT_MODE },
+        "flush_plugin": { "path": FLUSH_PATH, "mode": AGENT_MODE },
         "files": files,
         "jdk_dir": JDK_DIR,
         "resolv_conf": RESOLV_TARGET,
@@ -336,6 +338,7 @@ pub fn overlay_payload(root: &Path, payload: &GuestPayload, as_root: bool) -> cr
         as_root,
     )?;
     put_file(root, AGENT_PATH, &payload.agent_jar, AGENT_MODE, as_root)?;
+    put_file(root, FLUSH_PATH, &payload.flush_jar, AGENT_MODE, as_root)?;
     for f in ROOTFS_FILES {
         put_file(root, f.path, f.bytes, f.mode, as_root)?;
     }

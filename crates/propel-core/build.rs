@@ -1,4 +1,5 @@
-//! Embeds the guard agent jar (verified against `guest/agent/SHA256`) and the guest init binary
+//! Embeds the guard agent jar (verified against `guest/agent/SHA256`), the durable flush plugin
+//! (against `guest/flush/SHA256`) and the guest init binary
 //! (`PROPEL_GUEST_INIT`, or a zero-byte stub).
 
 use sha2::{Digest, Sha256};
@@ -31,6 +32,24 @@ fn main() {
         );
     }
 
+    // ---- flush plugin: committed jar must match the pinned digest ----
+    let flush = root.join("guest/propel-flush.jar");
+    let flush_sha_file = root.join("guest/flush/SHA256");
+    println!("cargo:rerun-if-changed={}", flush.display());
+    println!("cargo:rerun-if-changed={}", flush_sha_file.display());
+    let flush_bytes = fs::read(&flush)
+        .unwrap_or_else(|e| panic!("read {}: {e} (run `cargo xtask flush-plugin`)", flush.display()));
+    let flush_pinned = fs::read_to_string(&flush_sha_file)
+        .unwrap_or_else(|e| panic!("read {}: {e}", flush_sha_file.display()));
+    let flush_pinned = flush_pinned.split_whitespace().next().unwrap_or_default();
+    let flush_actual = sha256_hex(&flush_bytes);
+    if flush_pinned != flush_actual {
+        panic!(
+            "guest/propel-flush.jar sha256 {flush_actual} does not match guest/flush/SHA256 {flush_pinned}; \
+             rebuild with `cargo xtask flush-plugin`"
+        );
+    }
+
     // ---- guest init: real binary from `cargo xtask dist`, else a zero-byte stub ----
     println!("cargo:rerun-if-env-changed=PROPEL_GUEST_INIT");
     let (init_path, init_sha) = match env::var_os("PROPEL_GUEST_INIT").filter(|v| !v.is_empty()) {
@@ -56,9 +75,12 @@ fn main() {
     let generated = format!(
         "pub const AGENT_JAR: &[u8] = include_bytes!({jar});\n\
          pub const AGENT_SHA256: &str = {actual:?};\n\
+         pub const FLUSH_JAR: &[u8] = include_bytes!({flush});\n\
+         pub const FLUSH_SHA256: &str = {flush_actual:?};\n\
          pub const GUEST_INIT: &[u8] = include_bytes!({init});\n\
          pub const GUEST_INIT_SHA256: Option<&str> = {init_sha_lit};\n",
         jar = lit(&jar),
+        flush = lit(&flush),
         init = lit(&init_path),
     );
     fs::write(out.join("embedded.rs"), generated).unwrap();

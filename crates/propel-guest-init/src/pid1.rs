@@ -229,7 +229,8 @@ fn power_off(mode: GuestMode, reaper: &Reaper, sigset: &libc::sigset_t) -> ! {
     // SAFETY: plain sync/umount/mount/reboot with valid C strings.
     unsafe {
         libc::sync();
-        if mode == GuestMode::Bake {
+        // A bake's image and a durable volume are written in place: leave them clean.
+        if mode != GuestMode::Run {
             let dir = server.as_c_str();
             if libc::umount2(dir.as_ptr(), 0) != 0 {
                 libc::mount(
@@ -311,6 +312,13 @@ pub fn run() -> ! {
     });
     start_control_thread(g);
 
+    if mode == GuestMode::Durable {
+        let jar = Path::new(guest::FLUSH_JAR);
+        if let Err(e) = crate::flush::link_plugin(Path::new(guest::SERVER_DIR), guest::FLUSH_PLUGIN_LINK, jar)
+        {
+            report(&logs, &format!("link the flush plugin: {e}"));
+        }
+    }
     if let Some(l) = &launch {
         match java.start(&l.java_argv(), Path::new(guest::SERVER_DIR), logs.clone()) {
             Ok(pid) => log(&format!(
