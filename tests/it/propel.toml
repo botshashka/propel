@@ -9,7 +9,7 @@ src = "ca.pem"
 dest = "plugins/PropelProbe/ca.pem"
 
 [server]
-paper = "26.3#273"
+type = "paper@26.3#273"
 eula = true
 properties = { level-seed = "propel-it" }
 

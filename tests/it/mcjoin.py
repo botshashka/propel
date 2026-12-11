@@ -7,6 +7,7 @@ stays (answering keep-alives) until the file STOP exists. Each step is a JSON li
 
   {"event": "play", "n": 1, "protocol": 777, "t": …}         joined (n = 1, then 2 after the transfer)
   {"event": "transfer", "host": "127.0.0.1", "port": 25600, "t": …}
+  {"event": "stage", "n": 1, "stage": "slp", "t": …}                the status ping starts (the first event)
   {"event": "stage", "n": 2, "stage": "connected" | "login_finished" | "configured", "t": …}
   {"event": "kicked", "reason": …}  /  {"event": "error", "error": …}  (and exit 1)
 
@@ -256,6 +257,7 @@ def main():
         return os.path.exists(a.stop)
 
     try:
+        emit(event="stage", n=1, stage="slp")
         proto = status_protocol(host, port, 10)
         if proto != PROTOCOL:
             raise RuntimeError("the server speaks protocol %d; this client's packet ids are for %d" % (proto, PROTOCOL))

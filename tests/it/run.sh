@@ -93,6 +93,8 @@ cmd_build() {
   local dir=$1
   mocknet_up
   cp "$MOCK/ca.pem" "$dir/ca.pem"
+  # IT-13 builds the same recipe without the warmup join.
+  realpath "$dir" > "$IT/recipe-dir"
   sudo "$P" --json build "$dir" > "$IT/build.json" 2> "$IT/build.err" || { cat "$IT/build.err"; die "build"; }
   cat "$IT/build.err"
   jq -c '{id, name, stats}' "$IT/build.json"
@@ -271,57 +273,121 @@ client_event() {
   die "the protocol client never reported $want"
 }
 
-# Spec §4.3 zero-kick reset (§7.2 IT-13). A protocol client (mcjoin.py: Paper 26.3, protocol 777,
-# offline mode) joins the instance's host address into Play. `propel reset` must send it
-# `ClientboundTransferPacket` naming that same address, hold its reconnect (intent 3 — the
-# snapshot keeps Paper's `accepts-transfers=false`, so the forwarder's rewrite to 2 is what lets
-# it in) while the old VM is killed and the new one restored, and splice it into the new one:
-# Play again, listed by the new instance, whose state is the snapshot's (PropelProbe's /bump).
-# Then N resets with nobody connected take the fast path (no drain).
+# `client NAME FILE [ARGS…]`: starts mcjoin.py as NAME against $host in the background, its
+# events in FILE (stop it with `touch FILE.stop`); its pid is appended to `pids`.
+client() {
+  local name=$1 c=$2
+  shift 2
+  rm -f "$c.stop"
+  python3 -I "$here/mcjoin.py" --addr "$host" --name "$name" --stop "$c.stop" "$@" > "$c" 2> "$c.err" &
+  pids+=($!)
+}
+
+# `stop_clients FILE…`: stops the clients writing FILE… and waits for every pid in `pids`.
+stop_clients() {
+  local c p
+  for c in "$@"; do touch "$c.stop"; done
+  for p in "${pids[@]}"; do
+    wait "$p" || { pids=(); cat "$@" >&2; die "IT-13: a protocol client failed"; }
+  done
+  pids=()
+}
+
+# `since FILE FROM TO`: ms in client FILE from the first event matching jq FROM to the first
+# matching TO (one decimal).
+since() {
+  jq -s "(map(select($3))[0].t - map(select($2))[0].t) * 1000 | . * 10 | round / 10" "$1"
+}
+
+# `first_join TAG`: the current instance's first join (a fresh restore), logged; sets
+# `join_slp` (SLP → Play ms) and `join_con` (connected → Play ms).
+first_join() {
+  local tag=$1 c=$IT/it13-$1.client
+  client "First$tag" "$c" --no-transfer
+  client_event "$c" '.event == "play" and .n == 1' 60
+  stop_clients "$c"
+  join_slp=$(since "$c" '.stage == "slp"' '.event == "play"')
+  join_con=$(since "$c" '.stage == "connected"' '.event == "play"')
+  log "IT-13 $tag: first join after a restore: SLP → Play ${join_slp} ms; $(jq -r -s '(map(select(.stage == "connected"))[0].t) as $t0
+    | map(select(.n == 1 and (.event == "stage" or .event == "play"))) | map("\(.stage // "play") +\((.t - $t0) * 1000 | round) ms") | join(", ")' "$c")"
+}
+
+# Spec §4.3 zero-kick reset (§7.2 IT-13), with the build's warmup join. Two protocol clients
+# (mcjoin.py: Paper 26.3, protocol 777, offline mode), Alice and Bob, join the instance's host
+# address into Play. `propel reset` must send each `ClientboundTransferPacket` naming that same
+# address, hold their reconnects (intent 3 — the snapshot keeps Paper's `accepts-transfers=false`,
+# so the forwarder's rewrite to 2 is what lets them in) while the old VM is killed and the new
+# one restored, and splice both into the new one: Play again, listed by the new instance, whose
+# state is the snapshot's (PropelProbe's /bump). Two logins from the forwarder's one address
+# within Bukkit's 4 s throttle pass only because the bake's `bukkit.yml` turns it off. Then N
+# resets with nobody connected take the fast path (no drain).
+#
+# The warmup join: the restored instance has no trace of PropelWarmup (files, usercache), and a
+# first join and a reconnect are faster than on `it-virgin`, the same recipe built with
+# `warmup_join = false` (built here, removed at the end).
 cmd_it13() {
-  local n=${1:-3} i f r c id nid host pid='' t0 wall gap drain ms
+  local n=${1:-3} i f r c a b id nid t0 wall drain ms ga gb warm virgin dir join_slp join_con
+  local -a pids=()
+  host=
   # A failure (`die` exits) must not leave a protocol client behind.
-  trap '[[ -n ${pid:-} ]] && kill "$pid" 2> /dev/null; true' EXIT
+  trap 'for p in "${pids[@]}"; do kill "$p" 2> /dev/null; done; true' EXIT
   daemon_flags
   f=$IT/it13-0.json
   spawn_it "IT-13" "$f"
   host=$(game_host "$f")
+  id=$(id_of "$f")
+  # Before anyone joins: no PropelWarmup on disk, and the bake's bukkit.yml.
+  local uuid=eb5abcb6-ece6-3229-9839-f210e856f29f
+  sp exec "$id" --shell -- sh -c "! find /srv/server -name '$uuid*' | grep . && ! grep -q PropelWarmup /srv/server/usercache.json" \
+    || die "IT-13: the restored instance has PropelWarmup's files or usercache entry"
+  sp exec "$id" --shell -- grep -q '^  connection-throttle: -1$' /srv/server/bukkit.yml \
+    || die "IT-13: bukkit.yml doesn't turn the connection throttle off"
+  sp exec "$id" --shell -- grep -q '^spawn-limits:' /srv/server/bukkit.yml \
+    || die "IT-13: Paper didn't merge its defaults into bukkit.yml"
   probe "$f" /bump | jq -e '.ok and .mem == 1' > /dev/null || die "IT-13: /bump isn't the snapshot's + 1"
   for i in $(seq 1 "$n"); do
     id=$(id_of "$f")
-    c=$IT/it13-$i.client
-    rm -f "$c.stop"
-    python3 -I "$here/mcjoin.py" --addr "$host" --name "ZeroKick$i" --stop "$c.stop" > "$c" 2> "$c.err" &
-    pid=$!
-    client_event "$c" '.event == "play" and .n == 1' 60
-    sp exec "$id" "list" --expect "ZeroKick$i" > /dev/null || die "IT-13 #$i: $id doesn't list the player"
+    a=$IT/it13-$i-alice.client
+    b=$IT/it13-$i-bob.client
+    client Alice "$a"
+    client Bob "$b"
+    client_event "$a" '.event == "play" and .n == 1' 60
+    client_event "$b" '.event == "play" and .n == 1' 60
+    if [ "$i" = 1 ]; then
+      # The instance's first joins: both into Play from a fresh restore.
+      log "IT-13: Alice's first join after a restore: SLP → Play $(since "$a" '.stage == "slp"' '.event == "play"') ms, Bob's $(since "$b" '.stage == "slp"' '.event == "play"') ms"
+    fi
+    sp exec "$id" "list" --expect "Alice.*Bob|Bob.*Alice" > /dev/null || die "IT-13 #$i: $id doesn't list both players"
     r=$IT/it13-$i.json
     t0=$(mono_ms)
     sp --json reset "$id" > "$r" 2> "$r.err" || { cat "$r.err"; die "IT-13 #$i: reset failed"; }
     wall=$(($(mono_ms) - t0))
     nid=$(id_of "$r")
     jq -e --arg id "$id" --arg host "$host" '.state == "ready" and .id != $id and .ports[0].host == $host
-      and .transferred == 1 and .timings_ms.drain > 0' "$r" > /dev/null \
-      || { jq . "$r" >&2; die "IT-13 #$i: the reset didn't transfer the player"; }
-    client_event "$c" '.event == "play" and .n == 2' 60
-    jq -e -s --arg host "$host" 'any(.[]; .event == "transfer" and "\(.host):\(.port)" == $host)' "$c" > /dev/null \
-      || { cat "$c" >&2; die "IT-13 #$i: the transfer doesn't name $host"; }
-    sp exec "$nid" "list" --expect "ZeroKick$i" > /dev/null || die "IT-13 #$i: the new instance doesn't list the player"
+      and .transferred == 2 and .timings_ms.drain > 0' "$r" > /dev/null \
+      || { jq . "$r" >&2; die "IT-13 #$i: the reset didn't transfer both players"; }
+    for c in "$a" "$b"; do
+      client_event "$c" '.event == "play" and .n == 2' 60
+      jq -e -s --arg host "$host" 'any(.[]; .event == "transfer" and "\(.host):\(.port)" == $host)' "$c" > /dev/null \
+        || { cat "$c" >&2; die "IT-13 #$i: the transfer doesn't name $host"; }
+    done
+    sp exec "$nid" "list" --expect "Alice.*Bob|Bob.*Alice" > /dev/null || die "IT-13 #$i: the new instance doesn't list both players"
+    if sp logs "$nid" --raw 2> /dev/null | grep -F 'Connection throttled'; then
+      die "IT-13 #$i: a reconnect was throttled"
+    fi
     probe "$r" /bump | jq -e '.mem == 1 and .dbBump == 1' > /dev/null || die "IT-13 #$i: the new instance isn't rolled back"
-    touch "$c.stop"
-    wait "$pid" || { pid=; cat "$c" "$c.err" >&2; die "IT-13 #$i: the protocol client failed"; }
-    pid=
-    gap=$(jq -s '(map(select(.event == "play" and .n == 2))[0].t - map(select(.event == "transfer"))[0].t) * 1000 | . * 10 | round / 10' "$c")
+    stop_clients "$a" "$b"
+    ga=$(since "$a" '.event == "transfer"' '.event == "play" and .n == 2')
+    gb=$(since "$b" '.event == "transfer"' '.event == "play" and .n == 2')
     # Where the reconnect spent its time: from the transfer to each stage of the second join.
-    log "IT-13 #$i: after the transfer: $(jq -r -s '(map(select(.event == "transfer"))[0].t) as $t0
-      | map(select(.n == 2 and (.event == "stage" or .event == "play"))) | map("\(.stage // "play") +\((.t - $t0) * 1000 | round) ms") | join(", ")' "$c")"
-    sp logs "$nid" --raw 2> /dev/null | strip_ansi | grep -E "ZeroKick$i|UUID of player|logged in|joined" >&2 || true
+    log "IT-13 #$i: Alice after the transfer: $(jq -r -s '(map(select(.event == "transfer"))[0].t) as $t0
+      | map(select(.n == 2 and (.event == "stage" or .event == "play"))) | map("\(.stage // "play") +\((.t - $t0) * 1000 | round) ms") | join(", ")' "$a")"
     drain=$(jq .timings_ms.drain "$r")
-    # The drain ended because the client left, not at the drain timeout (daemon::handoff's
-    # DRAIN_TIMEOUT, 500 ms, after the console line went out).
+    # The drain ended because the clients left, not at the drain timeout (daemon::handoff's
+    # DRAIN_TIMEOUT, 500 ms, after the console lines went out).
     jq -e '.timings_ms.drain < 450' "$r" > /dev/null || die "IT-13 #$i: the drain ran to its timeout (${drain} ms)"
-    record "$r" it13 "{wall_ms: $wall, transfer_to_play_ms: $gap, transferred: .transferred}"
-    log "IT-13 #$i: reset ${wall} ms wall (drain ${drain} ms, api→ready $(jq .timings_ms.api_to_ready "$r") ms); transfer → Play on $nid ${gap} ms"
+    record "$r" it13 "{wall_ms: $wall, transfer_to_play_ms: $ga, transfer_to_play_b_ms: $gb, transferred: .transferred}"
+    log "IT-13 #$i: reset ${wall} ms wall (drain ${drain} ms, api→ready $(jq .timings_ms.api_to_ready "$r") ms); transfer → Play on $nid: Alice ${ga} ms, Bob ${gb} ms"
     f=$r
   done
   for i in $(seq 1 "$n"); do
@@ -334,27 +400,56 @@ cmd_it13() {
     record "$r" it13z "{wall_ms: $wall}"
     f=$r
   done
-  # The baseline: a plain first join of a freshly restored instance (no transfer, no hold).
-  c=$IT/it13-first.client
-  rm -f "$c.stop"
-  python3 -I "$here/mcjoin.py" --addr "$host" --name ZeroKickFirst --stop "$c.stop" --no-transfer > "$c" 2> "$c.err" &
-  pid=$!
-  client_event "$c" '.event == "play" and .n == 1' 60
-  touch "$c.stop"
-  wait "$pid" || { pid=; cat "$c" "$c.err" >&2; die "IT-13: the baseline client failed"; }
-  pid=
-  trap - EXIT
-  log "IT-13: a plain first join after a restore: $(jq -r -s '(map(select(.stage == "connected"))[0].t) as $t0
-    | map(select(.event == "stage" or .event == "play")) | map("\(.stage // "play") +\((.t - $t0) * 1000 | round) ms") | join(", ")' "$c")"
-  sp logs "$(id_of "$f")" --raw 2> /dev/null | strip_ansi | grep -E "ZeroKickFirst|UUID of player|logged in" >&2 || true
+  # A plain first join of a freshly restored (warmed) instance: no transfer, no hold.
+  first_join warm
+  warm="$join_slp $join_con"
   kill_checked "$f"
+
+  # The baseline: the same recipe without the warmup join.
+  dir=$IT/it13-virgin
+  sudo rm -rf "$dir"
+  cp -r "$(cat "$IT/recipe-dir")" "$dir"
+  rm -f "$dir/propel.lock"
+  sed -i 's/^name = "it"$/name = "it-virgin"/' "$dir/propel.toml"
+  printf 'warmup_join = false\n' >> "$dir/propel.toml"
+  sudo "$P" --json build "$dir" > "$IT/build-virgin.json" 2> "$IT/build-virgin.err" \
+    || { cat "$IT/build-virgin.err"; die "IT-13: the it-virgin build"; }
+  jq -e '.name == "it-virgin" and (.stats | has("warmup_join_ms") | not) and .stats.bake_ms == null' "$IT/build-virgin.json" > /dev/null \
+    || { jq -c '{name, stats}' "$IT/build-virgin.json" >&2; die "IT-13: it-virgin didn't reuse the bake or joined anyway"; }
+  f=$IT/it13-v0.json
+  spawn_into "$f" it-virgin || die "IT-13: the it-virgin spawn failed"
+  first_join virgin
+  virgin="$join_slp $join_con"
+  # A reconnect into a virgin instance (Alice alone): the zero-kick path, the JVM not warmed.
+  a=$IT/it13-v-alice.client
+  client Alice "$a"
+  client_event "$a" '.event == "play" and .n == 1' 60
+  r=$IT/it13-v1.json
+  sp --json reset "$(id_of "$f")" > "$r" 2> "$r.err" || { cat "$r.err"; die "IT-13 virgin: reset failed"; }
+  client_event "$a" '.event == "play" and .n == 2' 60
+  stop_clients "$a"
+  ga=$(since "$a" '.event == "transfer"' '.event == "play" and .n == 2')
+  jq -n -c --arg runner "${RUNNER_LABEL:-local}" --argjson t "$ga" '{it: "it13v", runner: $runner, transfer_to_play_ms: $t}' >> "$IT/results.jsonl"
+  kill_checked "$r"
+  sp snapshots rm it-virgin > /dev/null
+  trap - EXIT
+
   ms=$(jq -r 'select(.it == "it13z") | .timings_ms.api_to_ready' "$IT/results.jsonl" | stats)
-  log "IT-13: $n/$n players kept across reset; transfer → Play: $(jq -r 'select(.it == "it13") | .transfer_to_play_ms' "$IT/results.jsonl" | stats)"
+  jq -n -c --arg runner "${RUNNER_LABEL:-local}" --argjson w "[${warm// /,}]" --argjson v "[${virgin// /,}]" \
+    '{it: "it13j", runner: $runner, warm_slp_to_play_ms: $w[0], warm_connect_to_play_ms: $w[1], virgin_slp_to_play_ms: $v[0], virgin_connect_to_play_ms: $v[1]}' >> "$IT/results.jsonl"
+  log "IT-13: $n/$n resets kept both players; transfer → Play: $(jq -r 'select(.it == "it13") | .transfer_to_play_ms, .transfer_to_play_b_ms' "$IT/results.jsonl" | stats)"
+  log "IT-13: virgin transfer → Play: $ga ms"
+  log "IT-13: first join SLP → Play: warmed ${warm%% *} ms, virgin ${virgin%% *} ms"
   log "IT-13: zero-kick reset api→ready: $(jq -r 'select(.it == "it13") | .timings_ms.api_to_ready' "$IT/results.jsonl" | stats)"
   log "IT-13: 0-player reset api→ready: $ms"
   # A 0-player reset pays nothing for zero-kick: it stays a restore (CI's spawn bar is 150 ms).
   awk -v m="$(sed -n 's/.*median=\([0-9.]*\).*/\1/p' <<< "$ms")" 'BEGIN { exit !(m <= 400) }' \
     || die "IT-13: the 0-player reset median ($ms) is over 400 ms"
+  # The warmup join's point: a warmed first join and reconnect beat the virgin ones.
+  awk -v w="${warm%% *}" -v v="${virgin%% *}" 'BEGIN { exit !(w < v) }' \
+    || die "IT-13: the warmed first join (${warm%% *} ms) isn't faster than the virgin one (${virgin%% *} ms)"
+  awk -v w="$(jq -r 'select(.it == "it13") | .transfer_to_play_ms' "$IT/results.jsonl" | stats | sed -n 's/.*median=\([0-9.]*\).*/\1/p')" -v v="$ga" 'BEGIN { exit !(w < v) }' \
+    || die "IT-13: the warmed reconnect isn't faster than the virgin one ($ga ms)"
 }
 
 # The mock zone after the snapshot: both answers flipped, the TLS names added.
@@ -1115,7 +1210,10 @@ cmd_summary() {
     echo "  wall ms          $(jq -r 'select(.it == "it13") | .wall_ms' "$r" | stats)"
     echo "  drain ms         $(jq -r 'select(.it == "it13") | .timings_ms.drain' "$r" | stats)"
     echo "  api→ready ms     $(jq -r 'select(.it == "it13") | .timings_ms.api_to_ready' "$r" | stats)"
-    echo "  transfer→Play ms $(jq -r 'select(.it == "it13") | .transfer_to_play_ms' "$r" | stats)"
+    echo "  transfer→Play ms $(jq -r 'select(.it == "it13") | .transfer_to_play_ms, .transfer_to_play_b_ms' "$r" | stats) (2 players)"
+    echo "  virgin transfer→Play ms $(jq -r 'select(.it == "it13v") | .transfer_to_play_ms' "$r" | stats)"
+    echo "  first join SLP→Play ms: warmed $(jq -r 'select(.it == "it13j") | .warm_slp_to_play_ms' "$r" | stats)"
+    echo "  first join SLP→Play ms: virgin $(jq -r 'select(.it == "it13j") | .virgin_slp_to_play_ms' "$r" | stats)"
     echo "it13z 0-player reset"
     echo "  wall ms          $(jq -r 'select(.it == "it13z") | .wall_ms' "$r" | stats)"
     echo "  api→ready ms     $(jq -r 'select(.it == "it13z") | .timings_ms.api_to_ready' "$r" | stats)"
@@ -1145,7 +1243,7 @@ deadline() {
     it8) echo $((300 + ${n:-20} * 30)) ;;
     it9) echo $((300 + ${n:-1} * 180)) ;;
     it5 | it10) echo 900 ;;
-    it13) echo $((240 + ${n:-3} * 60)) ;;
+    it13) echo $((480 + ${n:-3} * 60)) ;;
     it6) echo 2400 ;;
     it7 | it7-native | it11) echo 600 ;;
     *) echo 300 ;;
