@@ -618,6 +618,10 @@ pub struct Timings {
     /// Slot, forwarder, hugepage admission and cgroup before the fork.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admit: Option<f64>,
+    /// A zero-kick `reset`'s response: the old instance's slot draining → its players gone
+    /// (`/transfer` sent, their clients disconnected or cut at the drain timeout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain: Option<f64>,
 }
 
 /// The native UFFD handler's counters for one instance (spec §6.3).
@@ -670,6 +674,10 @@ pub struct Instance {
     /// Present with the `uffd-4k` backing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uffd: Option<UffdStats>,
+    /// A zero-kick `reset`'s response: the players sent `minecraft:transfer` back to this
+    /// address, held while the old instance was killed and spliced into this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transferred: Option<u32>,
 }
 
 /// `POST /v1/instances/{id}/exec`: a console line (`line`, optional `expect`) or, with

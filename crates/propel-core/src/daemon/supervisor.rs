@@ -13,6 +13,8 @@
 //! monitor loop) and joins its thread: when `kill` returns, the VM is reaped and its slot and
 //! reservation released. **Reset** reserves the instance's slot for its successor and takes a
 //! priority turn before it kills the old one, so the same slot and host ports go to nobody else.
+//! With players connected it is zero-kick ([`super::handoff`]): they are sent `/transfer`, and
+//! their reconnects held on the slot's gate across the kill and spliced into the new instance.
 //!
 //! **Shutdown** (SIGTERM/SIGINT): the gate and pool close, builds are cancelled, disk-tier jobs
 //! stop, every instance is killed and reaped, the slots are torn down and the hugepage pool goes
@@ -24,6 +26,7 @@ use super::Backend;
 use super::convert;
 use super::disk::DiskJobs;
 use super::gate::{Gate, Turn};
+use super::handoff;
 use super::pool::{LeaseRequest, PoolConfig, Reserved, SlotPool};
 use crate::assets::installed::InstalledAssets;
 use crate::backing::BackingDecision;
@@ -743,6 +746,21 @@ impl Inner {
     }
 }
 
+/// A zero-kick reset's `minecraft:transfer` lines to instance `id`; what fails is logged, never
+/// fatal (that player is cut at the drain timeout, as a plain reset would).
+fn send_transfers(id: &str, uds: &Path, lines: &[String]) {
+    match crate::vsock::console_lines(uds, lines, handoff::DRAIN_TIMEOUT) {
+        Ok(results) => {
+            for (line, r) in lines.iter().zip(results) {
+                if let Err(e) = r {
+                    crate::logln!("propel serve: reset {id}: `{line}`: {e}");
+                }
+            }
+        }
+        Err(e) => crate::logln!("propel serve: reset {id}: no transfer sent: {e}"),
+    }
+}
+
 /// An instance thread's one report to the request that started it.
 struct Reporter(Option<mpsc::Sender<Result<Instance>>>);
 
@@ -1022,14 +1040,41 @@ impl Backend for Supervisor {
         // spawn.
         let turn = inner.gate.turn(k.deadline, true)?;
         let reserved = inner.pool.reserve(slot, &spec.id)?;
+        // Players connected: transfer them, and hold their reconnects for the new instance. No
+        // lock is held meanwhile (vsock round trips, then the drain).
+        let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
+        let handoff = inner.pool.gate(slot).and_then(|g| {
+            handoff::drain(
+                &g,
+                |lines| send_transfers(&l.id, &uds, lines),
+                handoff::DRAIN_TIMEOUT,
+                handoff::HOLD,
+            )
+        });
         inner.kill_id(&l.id);
+        // A failure from here drops `handoff`, which idles the gate if no restore took it over
+        // (one that did closes what it held when it fails): no held client hangs.
         let (_, rx) = inner.launch(spec, Some(turn), Some(reserved), k.deadline)?;
-        let i = rx.recv().unwrap_or_else(|_| {
+        let mut i = rx.recv().unwrap_or_else(|_| {
             Err(PropelError::Internal(
                 "the reset's thread ended without a report".into(),
             ))
         });
         drop(plan);
+        if let (Ok(inst), Some(h)) = (&mut i, handoff) {
+            let d = h.done();
+            crate::logln!(
+                "propel serve: reset {} → {}: {} player(s) transferred, drained in {:.1} ms ({} cut), ready {:.1} ms after the request",
+                l.id,
+                inst.id,
+                d.transferred,
+                d.drain_ms,
+                d.cut,
+                inst.timings_ms.api_to_ready.unwrap_or_default()
+            );
+            inst.transferred = Some(d.transferred);
+            inst.timings_ms.drain = Some(d.drain_ms);
+        }
         i
     }
 

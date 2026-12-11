@@ -214,6 +214,46 @@ fn console_exec_after_the_jvm_exits_is_guest_crashed() {
 }
 
 #[test]
+fn console_lines_sends_every_line_on_one_connection_and_reports_each() {
+    let vm = fake_vm(0, 0, true);
+    let lines = [
+        "list".to_owned(),
+        "minecraft:transfer localhost 25600 Steve".to_owned(),
+    ];
+    let r = console_lines(&vm.uds, &lines, Duration::from_secs(5)).unwrap();
+    assert!(r.iter().all(Result::is_ok), "{r:?}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (mut c, _) = Control::connect(&vm.uds, Duration::from_secs(5)).unwrap();
+        let logs = c.logs(0, 1 << 20, Duration::from_secs(5)).unwrap();
+        let text: Vec<String> = logs.lines.into_iter().map(|l| l.text).collect();
+        if text
+            .iter()
+            .any(|l| l.ends_with("> minecraft:transfer localhost 25600 Steve"))
+        {
+            assert!(text.iter().any(|l| l.ends_with("> list")), "{text:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{text:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Once the JVM is gone each line fails on its own; no guest at all fails the call.
+    let _ = console_lines(&vm.uds, &["stop".to_owned()], Duration::from_secs(5));
+    while vm.guest.java.running_pid().is_some() {
+        assert!(Instant::now() < deadline + Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let r = console_lines(&vm.uds, &lines, Duration::from_secs(5)).unwrap();
+    assert_eq!(r.len(), 2);
+    assert!(
+        r.iter()
+            .all(|r| r.as_ref().unwrap_err().code() == propel_proto::ErrorCode::GuestCrashed)
+    );
+    let gone = vm.uds.with_extension("gone");
+    assert!(console_lines(&gone, &lines, Duration::from_millis(100)).is_err());
+}
+
+#[test]
 fn shell_exec_runs_and_is_refused_without_debug_exec() {
     let vm = fake_vm(0, 0, true);
     let r = shell_exec(

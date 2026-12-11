@@ -130,6 +130,10 @@ pub fn spawned_lines(v: &[Instance], s: Style, verbose: bool, reset: bool) -> Ve
         }
         if reset {
             row.push_str(&format!("   {}", s.dim("rolled back")));
+            if let Some(n @ 1..) = i.transferred {
+                let players = if n == 1 { "player" } else { "players" };
+                row.push_str(&s.dim(format!(" · {n} {players} kept (/transfer)")));
+            }
         }
         out.push(row.trim_end().to_owned());
         for p in i.ports.iter().skip(1) {
@@ -162,6 +166,7 @@ pub fn spawned_lines(v: &[Instance], s: Style, verbose: bool, reset: bool) -> Ve
                 ms(t.step),
                 ms(t.api_to_ready),
                 t.warm.map(|w| format!(" · warm {w:.0} ms")).unwrap_or_default()
+                    + &t.drain.map(|d| format!(" · drain {d:.0} ms")).unwrap_or_default()
             )));
         }
     }

@@ -10,9 +10,11 @@
 //! finds every slot leased is `capacity_exhausted`.
 //!
 //! `reset` keeps an instance's address: it [`SlotPool::reserve`]s the slot for the new instance
-//! before it kills the old one, so the slot it frees goes to nobody else.
+//! before it kills the old one, so the slot it frees goes to nobody else. A zero-kick reset also
+//! drains the slot's [`SlotPool::gate`] and hands it off: the old instance's release then leaves
+//! the players' reconnects held for the new one (`daemon::handoff`).
 
-use crate::net::forward::Forwarder;
+use crate::net::forward::{Forwarder, GateHandle};
 use crate::net::slots::{MAX_SLOTS, Slot, SlotLock, SlotManager, SlotNet};
 use crate::setup::Runner;
 use crate::{PropelError, Result};
@@ -60,6 +62,8 @@ struct Entry {
     _lock: SlotLock,
     /// `None` while leased (the instance holds it).
     forwarder: Option<Forwarder>,
+    /// The forwarder's gate, leased or not (a reset drains it).
+    gate: GateHandle,
     leased: bool,
     built: Built,
     /// The egress route the slot has now; `None` when unknown (rebuilt or a switch failed).
@@ -194,7 +198,7 @@ impl SlotPool {
                 Err(PropelError::InUse { .. }) => continue,
                 Err(e) => return Err(e),
             };
-            let forwarder = match Forwarder::bind(cfg.bind, &slot.host_ports()) {
+            let forwarder = match Forwarder::bind_game(cfg.bind, &slot.host_ports()) {
                 Ok(f) => f,
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
                 Err(e) => return Err(PropelError::Internal(format!("forwarder: {e}"))),
@@ -202,6 +206,7 @@ impl SlotPool {
             entries.push(Entry {
                 slot,
                 _lock: lock,
+                gate: forwarder.handle(),
                 forwarder: Some(forwarder),
                 leased: false,
                 built: Built::No,
@@ -334,7 +339,8 @@ impl SlotPool {
         g.entries[i].egress = egress;
     }
 
-    /// Leases a slot (see the module docs): built, `req.egress` set, its forwarder idle.
+    /// Leases a slot (see the module docs): built, `req.egress` set, its forwarder idle (or
+    /// holding a reset's hand-off).
     pub fn lease(self: &Arc<Self>, req: &LeaseRequest<'_>) -> Result<Lease> {
         let mut g = self.lock();
         let i = loop {
@@ -413,11 +419,13 @@ impl SlotPool {
         if built == Built::Yes {
             self.mgr().release(&slot);
         }
-        let f = f.or_else(|| Forwarder::bind(self.cfg.bind, &slot.host_ports()).ok());
+        let f = f.or_else(|| Forwarder::bind_game(self.cfg.bind, &slot.host_ports()).ok());
         let mut g = self.lock();
         let e = &mut g.entries[i];
         if let Some(f) = f {
-            f.idle();
+            // Idle, unless a reset handed its held connections to the slot's next instance.
+            f.release();
+            e.gate = f.handle();
             e.forwarder = Some(f);
         }
         // A slot whose host ports could not be bound again stays leased: lost until restart.
@@ -427,6 +435,15 @@ impl SlotPool {
         if notify {
             (self.on_release)();
         }
+    }
+
+    /// Slot `n`'s forwarder gate, leased or not.
+    pub fn gate(&self, n: u16) -> Option<GateHandle> {
+        self.lock()
+            .entries
+            .iter()
+            .find(|e| e.slot.n == n)
+            .map(|e| e.gate.clone())
     }
 
     /// Keeps slot `n` (leased by an instance about to be killed) for instance `id` alone.

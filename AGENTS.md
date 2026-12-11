@@ -61,7 +61,11 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `Spawner` that forks its VM with PDEATHSIG, `setns`, its own process group and cgroup
   placement; `cgroup`), `net` (`slots`: per-VM netns plans and the isolation rules through a
   `Runner`, plus the slot lock; `forward`: pre-bound `127.0.0.1` port blocks gated idle →
-  starting → live), `vsock` (STEP on 53, control on 52), `mc::slp` (Server List Ping),
+  starting → live, and draining for a zero-kick reset; a `GateHandle` drives a forwarder's gate
+  from outside; the pool's forwarders sniff the game port's handshake (listener 0 only) to track
+  `ConnectedPlayer`s and rewrite a transfer's intent 3 → 2), `vsock` (STEP on 53, control on 52),
+  `mc::slp` (Server List Ping), `mc::handshake` (the bounded Handshake + Login Start sniffer, and
+  the console-safe `transfer_host` / `safe_player` / `transfer_command`),
   `console` (ANSI stripping for `--expect`), `boot` (server images, readiness,
   `boot::linux::Instance` — a booted VM whose one resource guard tears everything down in order
   on drop). Build stack: `resolve` (Fill v3, Modrinth v2, url, path, files, world → verified
@@ -87,7 +91,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   reserved routes → 501), `listen` serves it on the Unix socket (peer credentials logged) and the
   bearer-token TCP listener, with systemd socket activation, `--idle-exit` and SIGTERM/SIGINT;
   `gate` is the FIFO capacity queue (`--wait-capacity`, priority turns for `reset`), `pool` the
-  pre-built slot pool, `disk` the background disk-tier jobs, `convert` / `sweep` the
+  pre-built slot pool (each slot's `GateHandle` kept, leased or not), `handoff` the zero-kick
+  reset (drain → `minecraft:transfer` per player → wait → hand the gate off), `disk` the background disk-tier jobs, `convert` / `sweep` the
   store-side pieces. `daemon::supervisor` (Linux) is the real backend: one thread per instance
   under `boot::with_cancel`, startup `reconcile`, shutdown back to baseline; `daemon::fake`
   (feature `testkit`) is a scripted backend for API and CLI tests on any host. A spawn keeps
@@ -184,6 +189,14 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   off only after `ExitReason::Idle` and a finished shutdown — never on a signal or an error.
 - **Every error is a `PropelError`** with a stable `ErrorCode`; the exit code and HTTP status
   come from the code, never ad hoc.
+- **A zero-kick reset never idles a gate it handed off**: with transferable players (1.20.5+,
+  protocol ≥ 766) connected, `reset` drains the slot's gate *before* sending
+  `minecraft:transfer`, waits ≤ 500 ms, then `hand_off`s it (`Starting`): the old instance's
+  teardown only `release`s the gate, so the reconnects stay held until the new instance takes it
+  (`starting`) and goes `live`. A failure drops the `Handoff`, which idles a gate still handed off
+  (a restore that took it and failed releases it to idle itself). No supervisor, pool or instance lock is
+  held while it sends or waits; with no transferable player, `reset` pays nothing extra. Only a
+  valid player name and a quoted-or-plain host ever reach the console.
 
 ## Public-Repo Privacy Hygiene
 

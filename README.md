@@ -33,6 +33,14 @@ With no arguments, `build` names the snapshot after the directory and `spawn` re
 instance when none is named; with several, they list the names to choose from. `-v` adds ids,
 backing and timings.
 
+`reset` is zero-kick for players on Minecraft 1.20.5+: instead of a Disconnected screen, each
+connected player gets vanilla's `minecraft:transfer` back to the address they used, and their
+reconnect is held on the same port while the old VM is killed and the new one restored, then
+spliced into it. No proxy, plugin, `server.properties` change or re-bake: the forwarder rewrites
+the reconnect's transfer intent to a plain login, so Paper's default `accepts-transfers=false`
+admits it. Older clients are disconnected as before, and a reset with nobody connected takes the
+plain path at no extra cost.
+
 The whole recipe can be three lines ([`docs/recipe.md`](docs/recipe.md) has every field):
 
 ```toml

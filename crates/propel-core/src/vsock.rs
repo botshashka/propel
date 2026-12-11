@@ -454,6 +454,19 @@ pub fn console_exec(
     })
 }
 
+/// Sends every line to the console over one control connection without waiting for its
+/// output: each line's own result, so one refused line doesn't stop the rest.
+pub fn console_lines(uds: &Path, lines: &[String], timeout: Duration) -> Result<Vec<Result<()>>> {
+    let (mut ctl, _) = Control::connect(uds, timeout)?;
+    Ok(lines
+        .iter()
+        .map(|line| {
+            ctl.call::<ConsoleResult>(Op::Console { line: line.clone() }, timeout)
+                .map(|_| ())
+        })
+        .collect())
+}
+
 /// A debug guest command (`exec --shell`).
 pub fn shell_exec(uds: &Path, argv: &[String], timeout: Duration) -> Result<ExecResult> {
     let (mut ctl, _) = Control::connect(uds, timeout)?;

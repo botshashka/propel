@@ -22,6 +22,8 @@
 #   run.sh it11                  # evicted hot tier rehydrates on spawn; a bad chunk fails it
 #   run.sh it12                  # backing guards (env_unsupported, exit 8) on faked hosts
 #   run.sh it5                   # spawn --count 4: ladders, concurrent chunk-gen, a 5th → exit 7
+#   run.sh it13 [N]              # zero-kick reset: a joined player is transferred, held and spliced
+#                                #   into the new instance, N times; then N 0-player resets
 #   run.sh it6 RECIPE_DIR        # daemon crash & cleanup (a)–(e); RECIPE_DIR is the IT recipe's
 #   run.sh leftovers             # nothing of any instance is left
 #   run.sh summary               # markdown metrics from results.jsonl
@@ -249,6 +251,89 @@ cmd_it3() {
   [ "$(snapshot_files)" = "$before" ] || { echo "$before"; snapshot_files; die "IT-3: a snapshot file changed"; }
   log "IT-3: $n/$n rolled back; vmstate, images and hot memory unchanged"
   echo "$before"
+}
+
+# `client_event FILE JQ SECS`: waits until a JSON line of mcjoin.py's output in FILE matches the
+# jq filter, failing at once when the client reports an error or a kick.
+client_event() {
+  local f=$1 want=$2 secs=$3 _
+  for _ in $(seq 1 $((secs * 20))); do
+    if [ -s "$f" ]; then
+      jq -e -s "any(.[]; $want)" "$f" > /dev/null && return 0
+      if jq -e -s 'any(.[]; .event == "error" or .event == "kicked")' "$f" > /dev/null; then
+        cat "$f" "$f.err" >&2
+        die "the protocol client failed"
+      fi
+    fi
+    sleep 0.05
+  done
+  cat "$f" "$f.err" >&2
+  die "the protocol client never reported $want"
+}
+
+# Spec §6.4 zero-kick reset (IT-13). A protocol client (mcjoin.py: Paper 26.3, protocol 777,
+# offline mode) joins the instance's host address into Play. `propel reset` must send it
+# `ClientboundTransferPacket` naming that same address, hold its reconnect (intent 3 — the
+# snapshot keeps Paper's `accepts-transfers=false`, so the forwarder's rewrite to 2 is what lets
+# it in) while the old VM is killed and the new one restored, and splice it into the new one:
+# Play again, listed by the new instance, whose state is the snapshot's (PropelProbe's /bump).
+# Then N resets with nobody connected take the fast path (no drain).
+cmd_it13() {
+  local n=${1:-3} i f r c id nid host pid t0 wall gap drain ms
+  daemon_flags
+  f=$IT/it13-0.json
+  spawn_it "IT-13" "$f"
+  host=$(game_host "$f")
+  probe "$f" /bump | jq -e '.ok and .mem == 1' > /dev/null || die "IT-13: /bump isn't the snapshot's + 1"
+  for i in $(seq 1 "$n"); do
+    id=$(id_of "$f")
+    c=$IT/it13-$i.client
+    rm -f "$c.stop"
+    python3 -I "$here/mcjoin.py" --addr "$host" --name "ZeroKick$i" --stop "$c.stop" > "$c" 2> "$c.err" &
+    pid=$!
+    client_event "$c" '.event == "play" and .n == 1' 60
+    sp exec "$id" "list" --expect "ZeroKick$i" > /dev/null || die "IT-13 #$i: $id doesn't list the player"
+    r=$IT/it13-$i.json
+    t0=$(mono_ms)
+    sp --json reset "$id" > "$r" 2> "$r.err" || { cat "$r.err"; die "IT-13 #$i: reset failed"; }
+    wall=$(($(mono_ms) - t0))
+    nid=$(id_of "$r")
+    jq -e --arg id "$id" --arg host "$host" '.state == "ready" and .id != $id and .ports[0].host == $host
+      and .transferred == 1 and .timings_ms.drain > 0' "$r" > /dev/null \
+      || { jq . "$r" >&2; die "IT-13 #$i: the reset didn't transfer the player"; }
+    client_event "$c" '.event == "play" and .n == 2' 60
+    jq -e -s --arg host "$host" 'any(.[]; .event == "transfer" and "\(.host):\(.port)" == $host)' "$c" > /dev/null \
+      || { cat "$c" >&2; die "IT-13 #$i: the transfer doesn't name $host"; }
+    sp exec "$nid" "list" --expect "ZeroKick$i" > /dev/null || die "IT-13 #$i: the new instance doesn't list the player"
+    probe "$r" /bump | jq -e '.mem == 1 and .dbBump == 1' > /dev/null || die "IT-13 #$i: the new instance isn't rolled back"
+    touch "$c.stop"
+    wait "$pid" || { cat "$c" "$c.err" >&2; die "IT-13 #$i: the protocol client failed"; }
+    gap=$(jq -s '(map(select(.event == "play" and .n == 2))[0].t - map(select(.event == "transfer"))[0].t) * 1000 | . * 10 | round / 10' "$c")
+    drain=$(jq .timings_ms.drain "$r")
+    # The drain ended because the client left, not at the 500 ms timeout.
+    jq -e '.timings_ms.drain < 450' "$r" > /dev/null || die "IT-13 #$i: the drain ran to its timeout (${drain} ms)"
+    record "$r" it13 "{wall_ms: $wall, transfer_to_play_ms: $gap, transferred: .transferred}"
+    log "IT-13 #$i: reset ${wall} ms wall (drain ${drain} ms, api→ready $(jq .timings_ms.api_to_ready "$r") ms); transfer → Play on $nid ${gap} ms"
+    f=$r
+  done
+  for i in $(seq 1 "$n"); do
+    r=$IT/it13-z$i.json
+    t0=$(mono_ms)
+    sp --json reset "$(id_of "$f")" > "$r" 2> "$r.err" || { cat "$r.err"; die "IT-13 0-player #$i: reset failed"; }
+    wall=$(($(mono_ms) - t0))
+    jq -e '.state == "ready" and (has("transferred") | not) and (.timings_ms | has("drain") | not)' "$r" > /dev/null \
+      || { jq . "$r" >&2; die "IT-13 0-player #$i: it drained"; }
+    record "$r" it13z "{wall_ms: $wall}"
+    f=$r
+  done
+  kill_checked "$f"
+  ms=$(jq -r 'select(.it == "it13z") | .timings_ms.api_to_ready' "$IT/results.jsonl" | stats)
+  log "IT-13: $n/$n players kept across reset; transfer → Play: $(jq -r 'select(.it == "it13") | .transfer_to_play_ms' "$IT/results.jsonl" | stats)"
+  log "IT-13: zero-kick reset api→ready: $(jq -r 'select(.it == "it13") | .timings_ms.api_to_ready' "$IT/results.jsonl" | stats)"
+  log "IT-13: 0-player reset api→ready: $ms"
+  # A 0-player reset pays nothing for zero-kick: it stays a restore (CI's spawn bar is 150 ms).
+  awk -v m="$(sed -n 's/.*median=\([0-9.]*\).*/\1/p' <<< "$ms")" 'BEGIN { exit !(m <= 400) }' \
+    || die "IT-13: the 0-player reset median ($ms) is over 400 ms"
 }
 
 # The mock zone after the snapshot: both answers flipped, the TLS names added.
@@ -1004,6 +1089,16 @@ cmd_summary() {
     echo "  api→ready ms    $(jq -r --arg it "$it" 'select(.it == $it) | .timings_ms.api_to_ready' "$r" | stats)"
     echo "  admit ms        $(jq -r --arg it "$it" 'select(.it == $it) | .timings_ms.admit' "$r" | stats)"
   done
+  if grep -q '"it":"it13"' "$r"; then
+    echo "it13 zero-kick reset"
+    echo "  wall ms          $(jq -r 'select(.it == "it13") | .wall_ms' "$r" | stats)"
+    echo "  drain ms         $(jq -r 'select(.it == "it13") | .timings_ms.drain' "$r" | stats)"
+    echo "  api→ready ms     $(jq -r 'select(.it == "it13") | .timings_ms.api_to_ready' "$r" | stats)"
+    echo "  transfer→Play ms $(jq -r 'select(.it == "it13") | .transfer_to_play_ms' "$r" | stats)"
+    echo "it13z 0-player reset"
+    echo "  wall ms          $(jq -r 'select(.it == "it13z") | .wall_ms' "$r" | stats)"
+    echo "  api→ready ms     $(jq -r 'select(.it == "it13z") | .timings_ms.api_to_ready' "$r" | stats)"
+  fi
   echo "STEP over all restores: $(jq -r '.timings_ms.step // empty' "$r" | stats)"
   echo "steps: $(jq -r '.clock.steps // empty' "$r" | sort | uniq -c | tr '\n' ' ')"
   echo "IT-4 |wall Δ| ms: $(jq -r 'select(.it == "it4") | .clock.guest_wall_delta_ms | fabs' "$r" | stats)"
@@ -1029,6 +1124,7 @@ deadline() {
     it8) echo $((300 + ${n:-20} * 30)) ;;
     it9) echo $((300 + ${n:-1} * 180)) ;;
     it5 | it10) echo 900 ;;
+    it13) echo $((240 + ${n:-3} * 60)) ;;
     it6) echo 2400 ;;
     it7 | it7-native | it11) echo 600 ;;
     *) echo 300 ;;
@@ -1053,7 +1149,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12)
+  build | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"
