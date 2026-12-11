@@ -103,38 +103,53 @@ fn locks_round_trip_and_keep_the_directory_owner() {
 
 #[test]
 fn the_summary_reads_well() {
+    use crate::ui::Style;
     let golden = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../propel-core/tests/golden/manifest-v1.json"
     ))
     .unwrap();
     let mut m = Manifest::from_json(&golden).unwrap();
-    let v = summary(&m, false, Some(Path::new("proj/propel.lock")), true);
-    assert_eq!(v[0], format!("Built {} (lp-demo)", m.id));
-    assert_eq!(v[1], "  bake 24.1 s  ·  boot→ready 14.7 s  ·  snapshot path –");
+    let took = std::time::Duration::from_millis(36_200);
+    let p = Style::PLAIN;
+    let v = summary(&m, false, Some(Path::new("proj/propel.lock")), took, p, true);
+    assert_eq!(v[0], "✓ lp-demo  snapshot ready  1.3 GiB  36.2s");
+    assert_eq!(v[1], format!("  id {}", m.id));
+    assert_eq!(v[2], "  bake 24.1 s  ·  boot→ready 14.7 s  ·  snapshot path –");
     assert!(
-        v[2].starts_with("  memory 2048 MiB (1360 MiB non-zero)  ·  hot hugetlbfs /run/propel/hugetlbfs/"),
+        v[3].starts_with("  memory 2048 MiB (1360 MiB non-zero)  ·  hot hugetlbfs /run/propel/hugetlbfs/"),
         "{}",
-        v[2]
+        v[3]
     );
-    let quiet = summary(&m, false, None, false);
+    assert_eq!(v[4], "  disk tier ready · 522 MiB (propel.chunks/v1)");
+    assert_eq!(v[5], "  wrote proj/propel.lock");
+    // Terse by default: the one line, and the lock as typed (`./` dropped).
+    let terse = summary(&m, false, Some(Path::new("./propel.lock")), took, p, false);
     assert_eq!(
-        quiet[2],
-        "  memory 2048 MiB (1360 MiB non-zero)  ·  hot hugetlbfs"
+        terse,
+        ["✓ lp-demo  snapshot ready  1.3 GiB  36.2s", "  wrote propel.lock"]
     );
-    assert_eq!(v[3], "  disk tier ready · 522 MiB (propel.chunks/v1)");
-    assert_eq!(v[4], "Wrote proj/propel.lock");
+    // Colour: the mark and time green, the name bold.
+    let c = summary(&m, false, None, took, Style { color: true }, false);
+    assert_eq!(
+        c[0],
+        "\x1b[1;32m✓\x1b[0m \x1b[1;97mlp-demo\x1b[0m  snapshot ready  1.3 GiB  \x1b[1;32m36.2s\x1b[0m"
+    );
     m.stats.remove("bake_ms");
     m.artifacts.mem.tiers.disk = None;
     m.artifacts.mem.tiers.hot = None;
-    let v = summary(&m, false, None, false);
-    assert!(v[1].starts_with("  bake cached"), "{}", v[1]);
-    assert!(v[2].ends_with("hot none"), "{}", v[2]);
-    assert_eq!(v[3], "  disk tier none (--store memory: lost on reboot)");
+    let v = summary(&m, false, None, took, p, true);
+    assert!(v[2].starts_with("  bake cached"), "{}", v[2]);
+    assert!(v[3].ends_with("hot none"), "{}", v[3]);
+    assert_eq!(v[4], "  disk tier none (--store memory: lost on reboot)");
+    let terse = summary(&m, false, None, took, p, false);
+    assert_eq!(terse[1], "  memory only (--store memory): lost on reboot");
+    // Cached: up to date, no time; an unnamed snapshot shows its short id.
     m.name = None;
-    let v = summary(&m, true, None, false);
-    assert_eq!(v[0], format!("{} is up to date (cached; --force rebuilds)", m.id));
-    assert_eq!(v.len(), 3);
+    let v = summary(&m, true, None, took, p, false);
+    assert_eq!(v, [format!("✓ {}  up to date (cached)", &m.id[..16])]);
+    let v = summary(&m, true, None, took, p, true);
+    assert_eq!(v.len(), 4, "{v:?}");
 }
 
 fn args(argv: &[&str]) -> BuildArgs {
@@ -160,7 +175,15 @@ fn the_command_line_maps_onto_the_build_request() {
     let a = args(&[dir]);
     let l = load(&a).unwrap();
     let r = request(&a, &l, None).unwrap();
-    assert_eq!(r.name, None);
+    // The recipe has no name: the directory's.
+    let from_dir = d
+        .path()
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(propel_core::scaffold::name_from_dir);
+    assert!(from_dir.is_some());
+    assert_eq!(r.name, from_dir);
+    assert_eq!(l.dir_name, from_dir);
     assert_eq!(r.store, Store::Disk);
     assert!(!r.force && !r.locked && r.lock.is_none() && r.inputs.is_none());
     assert_eq!(r.max_age_s, None);

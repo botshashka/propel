@@ -123,7 +123,6 @@ pub struct Record {
     #[serde(flatten)]
     pub instance: Instance,
     pub holder_pid: u32,
-    pub snapshot_name: Option<String>,
     pub clock_offset_ms: i64,
     pub inject_entropy: bool,
 }
@@ -172,7 +171,7 @@ impl Listed {
     pub fn restores_from(&self, s: &str) -> bool {
         self.record
             .as_ref()
-            .is_some_and(|r| r.instance.snapshot == s || r.snapshot_name.as_deref() == Some(s))
+            .is_some_and(|r| r.instance.snapshot == s || r.instance.snapshot_name.as_deref() == Some(s))
     }
 
     /// The API view with the reported state.
@@ -222,6 +221,7 @@ pub fn initial_record(spec: &SpawnSpec) -> Record {
             id: spec.id.clone(),
             name: spec.name.clone(),
             snapshot: spec.snapshot.clone(),
+            snapshot_name: spec.snapshot_name.clone(),
             state: InstanceState::Starting,
             slot: spec.slot.map(u32::from),
             memory_backing: spec.memory_backing,
@@ -238,7 +238,6 @@ pub fn initial_record(spec: &SpawnSpec) -> Record {
             uffd: None,
         },
         holder_pid: std::process::id(),
-        snapshot_name: spec.snapshot_name.clone(),
         clock_offset_ms: spec.clock_offset_ms,
         inject_entropy: spec.inject_entropy,
     }
@@ -254,6 +253,32 @@ pub fn instance_name(name: Option<&str>, i: u32, count: u32) -> Option<String> {
             format!("{n}-{}", i + 1)
         }
     })
+}
+
+/// The base of auto-generated instance names for an unnamed snapshot.
+pub const AUTO_NAME_BASE: &str = "srv";
+
+/// `count` auto-generated instance names, `<base>-<n>` (`base` the snapshot's name, else
+/// [`AUTO_NAME_BASE`]): the lowest `n ≥ 1` no name in `taken` holds, so numbers freed by a kill
+/// are reused. `base` is cut so every name stays a valid instance name (63 characters).
+pub fn auto_names<'a>(
+    base: Option<&str>,
+    taken: impl IntoIterator<Item = &'a str>,
+    count: u32,
+) -> Vec<String> {
+    let base = base.filter(|b| !b.is_empty()).unwrap_or(AUTO_NAME_BASE);
+    let taken: std::collections::HashSet<&str> = taken.into_iter().collect();
+    let name = |n: u64| {
+        let suffix = format!("-{n}");
+        let keep = 63usize.saturating_sub(suffix.len());
+        let b: String = base.chars().take(keep).collect();
+        format!("{b}{suffix}")
+    };
+    (1u64..)
+        .map(name)
+        .filter(|n| !taken.contains(n.as_str()))
+        .take(count as usize)
+        .collect()
 }
 
 /// Instance `id`'s directory under the run dir `run`.
@@ -469,6 +494,7 @@ pub(crate) mod testing {
                 id: id.into(),
                 name: name.map(str::to_owned),
                 snapshot: "snp_01JQ7Z0000000000000000000A".into(),
+                snapshot_name: Some("lobby".into()),
                 state,
                 slot: Some(3),
                 memory_backing: MemoryBacking::Hugetlb2m,
@@ -482,7 +508,6 @@ pub(crate) mod testing {
                 uffd: None,
             },
             holder_pid: 41,
-            snapshot_name: Some("lobby".into()),
             clock_offset_ms: 86_400_000,
             inject_entropy: true,
         }

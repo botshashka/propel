@@ -319,7 +319,7 @@ pub fn doctor_checks(b: &Bridge, lima_ok: bool) -> Vec<Check> {
 }
 
 /// `propel setup` on macOS, for humans.
-pub fn setup_lines(r: &SetupReport) -> Vec<String> {
+pub fn setup_lines(r: &SetupReport, st: crate::ui::Style) -> Vec<String> {
     let vm = match (r.created, r.started) {
         (true, _) => "created and started",
         (false, true) => "started",
@@ -347,12 +347,15 @@ pub fn setup_lines(r: &SetupReport) -> Vec<String> {
     let width = rows.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
     let mut v: Vec<String> = rows
         .iter()
-        .map(|(t, s)| format!("  ✓ {t:<width$}  {s}"))
+        .map(|(t, s)| format!("{} {t:<width$}  {s}", st.ok("✓")))
         .collect();
     v.push(String::new());
     v.push(format!(
-        "Setup complete in {:.1} s. Next: propel init --accept-eula && propel build && propel spawn",
-        r.elapsed_ms as f64 / 1e3
+        "{} in {}  {} {}",
+        st.ok("Setup complete"),
+        st.ok(format!("{:.1}s", r.elapsed_ms as f64 / 1e3)),
+        st.dim("next:"),
+        st.accent("propel init --accept-eula && propel build && propel spawn")
     ));
     v
 }

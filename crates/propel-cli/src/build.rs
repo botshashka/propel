@@ -4,6 +4,7 @@
 
 use crate::cli::{BuildArgs, StoreArg};
 use crate::client::Client;
+use crate::ui::{Layout, Spinner, Style};
 use crate::{Out, emit_json};
 use propel_core::lock::{LOCK_FILE, Lock};
 use propel_core::manifest::Manifest;
@@ -22,6 +23,16 @@ pub struct Loaded {
     pub origin: String,
     pub lock_path: PathBuf,
     pub lock: Option<Lock>,
+    /// The snapshot name when neither `--name` nor the recipe gives one: the directory's.
+    pub dir_name: Option<String>,
+}
+
+/// The snapshot name directory `dir` gives (`My Server/` → `my-server`), as `propel init` does.
+pub fn dir_name(dir: &Path) -> Option<String> {
+    let abs = std::fs::canonicalize(dir).ok()?;
+    abs.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(propel_core::scaffold::name_from_dir)
 }
 
 /// Reads `propel.lock` next to the recipe, when there is one.
@@ -64,55 +75,93 @@ pub fn load(a: &BuildArgs) -> Result<Loaded> {
     let dir = propel_core::fsx::parent_dir(&path).to_path_buf();
     let lock_path = dir.join(LOCK_FILE);
     let lock = read_lock(&lock_path)?;
+    let dir_name = if a.name.is_none() && recipe.name.is_none() {
+        dir_name(&dir)
+    } else {
+        None
+    };
     Ok(Loaded {
         origin: path.display().to_string(),
         recipe,
         dir,
         lock_path,
         lock,
+        dir_name,
     })
 }
 
-/// Human summary of a build. The hot file's path only with `verbose`.
-pub fn summary(m: &Manifest, cached: bool, lock_written: Option<&Path>, verbose: bool) -> Vec<String> {
-    let mut v = Vec::new();
-    let name = m.name.as_deref().map(|n| format!(" ({n})")).unwrap_or_default();
-    if cached {
-        v.push(format!("{}{name} is up to date (cached; --force rebuilds)", m.id));
-    } else {
-        let s = |k: &str| m.stats.get(k).and_then(serde_json::Value::as_f64);
-        let secs = |k: &str| s(k).map_or("–".to_owned(), |ms| format!("{:.1} s", ms / 1e3));
-        v.push(format!("Built {}{name}", m.id));
-        v.push(format!(
-            "  bake {}  ·  boot→ready {}  ·  snapshot path {}",
-            if m.stats.contains_key("bake_ms") {
-                secs("bake_ms")
-            } else {
-                "cached".to_owned()
-            },
-            secs("boot_to_ready_ms"),
-            secs("critical_path_ms"),
-        ));
-    }
+/// A path as a human typed it: `./propel.lock` → `propel.lock`.
+fn shown(p: &Path) -> String {
+    let p = p.strip_prefix(".").unwrap_or(p);
+    p.display().to_string()
+}
+
+/// Human summary of a build: `✓ name  snapshot ready  522 MiB  36.2s` (or `up to date
+/// (cached)`), the lock when it was written; the id, timings and tiers with `verbose`.
+pub fn summary(
+    m: &Manifest,
+    cached: bool,
+    lock_written: Option<&Path>,
+    took: std::time::Duration,
+    s: Style,
+    verbose: bool,
+) -> Vec<String> {
     let mem = &m.artifacts.mem;
-    let hot = mem.tiers.hot.as_ref().map_or("none".to_owned(), |h| {
-        if verbose {
-            format!("{} {}", h.kind, h.path)
-        } else {
-            h.kind.to_string()
+    let name = m
+        .name
+        .as_deref()
+        .unwrap_or_else(|| crate::instances::short_id(&m.id));
+    let mut v = vec![if cached {
+        format!(
+            "{} {}  up to date {}",
+            s.ok("✓"),
+            s.strong(name),
+            s.dim("(cached)")
+        )
+    } else {
+        format!(
+            "{} {}  snapshot ready  {}  {}",
+            s.ok("✓"),
+            s.strong(name),
+            crate::snapshots::human_bytes(mem.nonzero_bytes),
+            s.ok(crate::ui::elapsed(took))
+        )
+    }];
+    if verbose {
+        v.push(s.dim(format!("  id {}", m.id)));
+        if !cached {
+            let st = |k: &str| m.stats.get(k).and_then(serde_json::Value::as_f64);
+            let secs = |k: &str| st(k).map_or("–".to_owned(), |ms| format!("{:.1} s", ms / 1e3));
+            v.push(s.dim(format!(
+                "  bake {}  ·  boot→ready {}  ·  snapshot path {}",
+                if m.stats.contains_key("bake_ms") {
+                    secs("bake_ms")
+                } else {
+                    "cached".to_owned()
+                },
+                secs("boot_to_ready_ms"),
+                secs("critical_path_ms"),
+            )));
         }
-    });
-    v.push(format!(
-        "  memory {} MiB ({} MiB non-zero)  ·  hot {hot}",
-        mem.bytes >> 20,
-        mem.nonzero_bytes >> 20
-    ));
-    v.push(match &mem.tiers.disk {
-        Some(d) => format!("  disk tier {} · {} MiB ({})", d.state, d.bytes >> 20, d.format),
-        None => "  disk tier none (--store memory: lost on reboot)".to_owned(),
-    });
+        let hot = mem
+            .tiers
+            .hot
+            .as_ref()
+            .map_or("none".to_owned(), |h| format!("{} {}", h.kind, h.path));
+        v.push(s.dim(format!(
+            "  memory {} MiB ({} MiB non-zero)  ·  hot {hot}",
+            mem.bytes >> 20,
+            mem.nonzero_bytes >> 20
+        )));
+        v.push(s.dim(match &mem.tiers.disk {
+            Some(d) => format!("  disk tier {} · {} MiB ({})", d.state, d.bytes >> 20, d.format),
+            None => "  disk tier none (--store memory: lost on reboot)".to_owned(),
+        }));
+    } else if mem.tiers.disk.is_none() && !cached {
+        v.push(s.dim("  memory only (--store memory): lost on reboot"));
+    }
     if let Some(p) = lock_written {
-        v.push(format!("Wrote {}", p.display()));
+        v.push(s.dim(format!("  wrote {}", shown(p))));
     }
     v
 }
@@ -122,7 +171,7 @@ pub fn summary(m: &Manifest, cached: bool, lock_written: Option<&Path>, verbose:
 pub fn request(a: &BuildArgs, l: &Loaded, inputs: Option<UploadedInputs>) -> Result<CreateSnapshotRequest> {
     Ok(CreateSnapshotRequest {
         recipe: to_json(&l.recipe)?,
-        name: a.name.clone(),
+        name: a.name.clone().or_else(|| l.dir_name.clone()),
         store: match a.store {
             StoreArg::Disk => Store::Disk,
             StoreArg::Memory => Store::Memory,
@@ -141,18 +190,17 @@ fn to_json<T: serde::Serialize>(v: &T) -> Result<serde_json::Value> {
 }
 
 /// Uploads the blobs the daemon lacks (`HEAD` first, so a rebuild uploads nothing).
-fn upload(c: &Client, local: &LocalInputs, o: Out, err: &mut dyn Write) -> Result<()> {
+/// Uploads the inputs the daemon lacks; `--json` shows only the daemon's own progress.
+fn upload(c: &Client, local: &LocalInputs, sp: &mut Spinner<'_>, json: bool) -> Result<()> {
     for u in &local.uploads {
         let sha = u.sha256.to_string();
         if c.has_blob(&sha)? {
             continue;
         }
-        if !o.quiet && !o.json {
-            let _ = writeln!(
-                err,
-                "[upload] {} ({})",
-                u.what,
-                crate::snapshots::human_bytes(u.bytes)
+        if !json {
+            sp.advance(
+                "upload",
+                &format!("{} ({})", u.what, crate::snapshots::human_bytes(u.bytes)),
             );
         }
         c.put_blob(&sha, &u.path, u.bytes)?;
@@ -160,22 +208,19 @@ fn upload(c: &Client, local: &LocalInputs, o: Out, err: &mut dyn Write) -> Resul
     Ok(())
 }
 
-/// One line of the build's NDJSON stream: progress to stderr, the result or the error kept.
-pub(crate) fn on_event(
-    l: &str,
-    o: Out,
-    err: &mut dyn Write,
-    end: &mut Option<Result<Snapshot>>,
-) -> Result<bool> {
+/// How a build's finished phases line up: `✓ resolve  Paper 26.3 #273 …  0.8s`.
+pub const LAYOUT: Layout = Layout { phase: 8, detail: 44 };
+
+/// One line of the build's NDJSON stream: progress to the spinner, the result or the error
+/// kept.
+pub(crate) fn on_event(l: &str, sp: &mut Spinner<'_>, end: &mut Option<Result<Snapshot>>) -> Result<bool> {
     let ev: BuildEvent = serde_json::from_str(l)
         .map_err(|e| PropelError::Internal(format!("the daemon's build stream: {e}")))?;
     match ev {
         BuildEvent::Progress { phase, msg, .. } => {
             // A progress line without a message is a keepalive.
-            if let Some(m) = msg
-                && !o.quiet
-            {
-                let _ = writeln!(err, "[{}] {m}", phase.as_str());
+            if let Some(m) = msg {
+                sp.advance(phase.as_str(), &m);
             }
             Ok(true)
         }
@@ -206,11 +251,12 @@ pub fn build(
         Some(&loaded.origin),
         &std::env::temp_dir(),
     )?;
-    upload(c, &local, o, err)?;
+    let mut sp = Spinner::new(o.ui, o.quiet, err).layout(LAYOUT);
+    upload(c, &local, &mut sp, o.json)?;
     let req = request(a, &loaded, (!local.is_empty()).then(|| local.inputs.clone()))?;
     let mut end = None;
     c.stream("POST", "/v1/snapshots", Some(&req), |l| {
-        on_event(l, o, err, &mut end)
+        on_event(l, &mut sp, &mut end)
     })?;
     let s = end.unwrap_or_else(|| {
         Err(PropelError::DaemonUnreachable {
@@ -218,17 +264,27 @@ pub fn build(
             message: "the build stream ended without a result (did the daemon stop?)".into(),
         })
     })?;
-    finish(&loaded, s, o, out, err)
+    sp.finish_phase(None);
+    let took = sp.total();
+    drop(sp);
+    finish(&loaded, s, took, o, out, err)
 }
 
 /// Writes the lock the daemon resolved (when it changed) and prints the result.
-pub fn finish(l: &Loaded, s: Snapshot, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
+pub fn finish(
+    l: &Loaded,
+    s: Snapshot,
+    took: std::time::Duration,
+    o: Out,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<()> {
     let lock_written = match (&s.lock, s.lock_changed) {
         (Some(v), true) => {
             let lock: Lock = serde_json::from_value(v.clone())
                 .map_err(|e| PropelError::Internal(format!("the daemon's lock: {e}")))?;
             if let Some(w) = write_lock(&l.lock_path, &lock)? {
-                writeln!(err, "warning: {w}").map_err(PropelError::internal)?;
+                writeln!(err, "{} {w}", o.ui.err().warn("warning:")).map_err(PropelError::internal)?;
             }
             Some(l.lock_path.clone())
         }
@@ -242,7 +298,14 @@ pub fn finish(l: &Loaded, s: Snapshot, o: Out, out: &mut dyn Write, err: &mut dy
     if o.quiet {
         return writeln!(out, "{}", m.id).map_err(PropelError::internal);
     }
-    for line in summary(&m, s.cached, lock_written.as_deref(), o.verbose > 0) {
+    for line in summary(
+        &m,
+        s.cached,
+        lock_written.as_deref(),
+        took,
+        o.style(),
+        o.verbose > 0,
+    ) {
         writeln!(out, "{line}").map_err(PropelError::internal)?;
     }
     Ok(())

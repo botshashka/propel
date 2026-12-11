@@ -16,7 +16,12 @@ fn instance(n: u32, name: Option<&str>) -> Value {
     serde_json::to_value(fake::instance(n, name.map(str::to_owned), SNAPSHOT_ID)).unwrap()
 }
 
-/// A daemon with `n` instances already running (ids `I1`…).
+/// The uptime `ls` shows for the fake's instances (created 2026-12-09).
+fn uptime() -> String {
+    crate::ui::since("2026-12-09T00:00:00Z", jiff::Timestamp::now())
+}
+
+/// A daemon with `n` instances already running (ids `I1`…, names `lp-demo-1`…).
 fn with_instances(n: u32) -> Daemon {
     let d = Daemon::start();
     for _ in 0..n {
@@ -32,13 +37,14 @@ fn spawn_prints_the_daemons_instance() {
     let d = Daemon::start();
     let r = d.run(&["--json", "spawn", "lp-demo"]);
     assert_eq!(r.code, 0, "{}", r.err);
-    // The wire shape, spelled out once.
+    // The wire shape, spelled out once. The CLI asks for an auto-generated name.
     assert_eq!(
         r.json(),
         json!({
             "id": I1,
-            "name": null,
+            "name": "lp-demo-1",
             "snapshot": SNAPSHOT_ID,
+            "snapshot_name": "lp-demo",
             "state": "ready",
             "slot": 0,
             "memory_backing": "hugetlb-2m",
@@ -52,26 +58,68 @@ fn spawn_prints_the_daemons_instance() {
     assert_eq!(r.err, "");
     assert_eq!(
         d.fake.state().last_spawn.clone().unwrap(),
-        CreateInstanceRequest::new("lp-demo"),
-        "the defaults are the API's"
+        CreateInstanceRequest {
+            auto_name: true,
+            ..CreateInstanceRequest::new("lp-demo")
+        },
+        "the defaults are the API's, plus an auto name"
     );
 
     let r = d.run(&["spawn", "lp-demo", "--name", "lobby"]);
     assert_eq!(r.code, 0, "{}", r.err);
+    // Another instance runs, so the hints name this one.
     assert_eq!(
         r.out,
-        format!(
-            "✓ Spawned {I2} (lobby) in 80 ms: Minecraft on 127.0.0.1:25620\n  logs: propel logs lobby  ·  stop: propel kill lobby\n"
-        )
+        "✓ lobby   127.0.0.1:25620   80 ms\n  \
+         logs: propel logs -f lobby   reset: propel reset lobby   stop: propel kill lobby\n"
+    );
+    assert!(
+        !d.fake.state().last_spawn.clone().unwrap().auto_name,
+        "a name is a name"
     );
     let r = d.run(&["-q", "spawn", "lp-demo"]);
     assert_eq!(r.out, format!("{I3}\n"));
     let r = d.run(&["-v", "spawn", "lp-demo"]);
     assert!(
         r.out.contains(
-            "\n  hugetlb-2m · slot 3 · load→SLP 60.0 ms · load 8.0 ms · step 11.0 ms · api→ready 80.0 ms\n"
+            "\n  ins_01JQ8000000000000000000004 · hugetlb-2m · slot 3 · load→SLP 60.0 ms · load 8.0 ms · step 11.0 ms · api→ready 80.0 ms\n"
         ),
         "{}",
+        r.out
+    );
+    assert!(
+        r.out.starts_with("✓ lp-demo-3   127.0.0.1:25660   80 ms\n"),
+        "{}",
+        r.out
+    );
+}
+
+#[test]
+fn the_only_instance_needs_no_name_in_the_next_commands() {
+    let d = Daemon::start();
+    let r = d.run(&["spawn", "lp-demo"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(
+        r.out,
+        "✓ lp-demo-1   127.0.0.1:25600   80 ms\n  \
+         logs: propel logs -f   reset: propel reset   stop: propel kill\n"
+    );
+    assert_eq!(r.err, "", "a fast spawn shows no spinner off a terminal");
+    // Freed numbers are reused, and a reset keeps the name.
+    assert_eq!(d.run(&["-q", "spawn", "lp-demo", "--count", "2"]).code, 0);
+    assert_eq!(d.run(&["kill", "lp-demo-1"]).code, 0);
+    let r = d.run(&["--json", "spawn", "lp-demo"]);
+    assert_eq!(r.json()["name"], "lp-demo-1");
+    let r = d.run(&["--json", "reset", "lp-demo-1"]);
+    assert_eq!(r.json()["name"], "lp-demo-1");
+    // In colour: a green mark and time, a bold name, the address in the accent.
+    let r = d.run_term(&["spawn", "lp-demo"], crate::testkit::COLOR);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        r.out.starts_with(
+            "\x1b[1;32m✓\x1b[0m \x1b[1;97mlp-demo-4\x1b[0m   \x1b[38;5;105m127.0.0.1:25700\x1b[0m   \x1b[1;32m80 ms\x1b[0m\n"
+        ),
+        "{:?}",
         r.out
     );
 }
@@ -90,7 +138,7 @@ fn a_spawned_instance_lists_its_extra_ports_and_a_bad_name_never_reaches_the_dae
     extra.guest = 9000;
     extra.host = None;
     i.ports.push(extra);
-    let lines = crate::instances::spawned_lines(&i, false);
+    let lines = crate::instances::spawned_lines(&[i], crate::ui::Style::PLAIN, false, false);
     assert!(
         lines.contains(&"  port 8123 → 127.0.0.1:25601".to_owned()),
         "{lines:?}"
@@ -151,7 +199,7 @@ fn spawn_maps_every_flag_and_count_gives_an_array() {
     assert_eq!(v[0]["state"], "starting");
     assert_eq!(v[0]["clock"]["offset_ms"], 86_400_000);
 
-    // Humans: each instance, then one hint.
+    // Humans: one row each, then one hint.
     let r = d.run(&[
         "spawn",
         "lp-demo",
@@ -167,11 +215,11 @@ fn spawn_maps_every_flag_and_count_gives_an_array() {
     assert_eq!(
         lines,
         [
-            "✓ Restored ins_01JQ8000000000000000000003: Minecraft on 127.0.0.1:25640 (still starting; --wait ready waits for it)",
+            "✓ lp-demo-1   127.0.0.1:25640   starting",
             "  clock -3600000 ms (1 step, +0 ms from target)",
-            "✓ Restored ins_01JQ8000000000000000000004: Minecraft on 127.0.0.1:25660 (still starting; --wait ready waits for it)",
+            "✓ lp-demo-2   127.0.0.1:25660   starting",
             "  clock -3600000 ms (1 step, +0 ms from target)",
-            &format!("  list: propel ls  ·  stop: propel kill --snapshot {SNAPSHOT_ID}"),
+            "  list: propel ls   stop: propel kill --snapshot lp-demo",
         ]
     );
 }
@@ -206,28 +254,82 @@ fn spawn_failures_keep_the_daemons_code() {
 }
 
 #[test]
-fn spawn_defaults_to_the_recipes_snapshot() {
+fn spawn_defaults_to_the_recipes_snapshot_then_the_only_one() {
+    use crate::instances::default_snapshot;
     let t = tempfile::tempdir().unwrap();
-    let e = crate::instances::default_snapshot(t.path()).unwrap_err();
-    assert_eq!(e.code(), ErrorCode::InvalidArgument);
-    assert!(e.to_string().contains("no SNAPSHOT given"), "{e}");
+    // No recipe: the daemon is asked.
+    assert_eq!(default_snapshot(t.path()).unwrap(), None);
+    // A recipe without a name: the name its directory gives (what `build` names it).
+    let dir = t.path().join("My Server");
+    std::fs::create_dir(&dir).unwrap();
     std::fs::write(
-        t.path().join("propel.toml"),
+        dir.join("propel.toml"),
         "[server]\npaper = \"26.3\"\neula = true\n",
     )
     .unwrap();
-    let e = crate::instances::default_snapshot(t.path()).unwrap_err();
+    assert_eq!(default_snapshot(&dir).unwrap().as_deref(), Some("my-server"));
+    let bad = t.path().join("___");
+    std::fs::create_dir(&bad).unwrap();
+    std::fs::write(
+        bad.join("propel.toml"),
+        "[server]\npaper = \"26.3\"\neula = true\n",
+    )
+    .unwrap();
+    let e = default_snapshot(&bad).unwrap_err();
     assert!(e.to_string().contains("has no `name`"), "{e}");
     std::fs::write(
-        t.path().join("propel.toml"),
+        dir.join("propel.toml"),
         "name = \"lp-demo\"\n[server]\npaper = \"26.3\"\neula = true\n",
     )
     .unwrap();
-    assert_eq!(crate::instances::default_snapshot(t.path()).unwrap(), "lp-demo");
-    std::fs::write(t.path().join("propel.toml"), "bogus").unwrap();
+    assert_eq!(default_snapshot(&dir).unwrap().as_deref(), Some("lp-demo"));
+    std::fs::write(dir.join("propel.toml"), "bogus").unwrap();
     assert_eq!(
-        crate::instances::default_snapshot(t.path()).unwrap_err().code(),
+        default_snapshot(&dir).unwrap_err().code(),
         ErrorCode::RecipeInvalid
+    );
+    // A recipe that isn't a file is an I/O error, not "no recipe".
+    std::fs::remove_file(dir.join("propel.toml")).unwrap();
+    std::fs::create_dir(dir.join("propel.toml")).unwrap();
+    assert_eq!(default_snapshot(&dir).unwrap_err().code(), ErrorCode::Internal);
+
+    // The tests run where there is no propel.toml: `spawn` takes the daemon's only snapshot.
+    assert!(!std::path::Path::new("propel.toml").exists());
+    let d = Daemon::start();
+    let r = d.run(&["--json", "spawn"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(r.json()["snapshot"], SNAPSHOT_ID);
+    assert_eq!(d.fake.state().last_spawn.clone().unwrap().snapshot, "lp-demo");
+    // Several to choose from: their names and the hint.
+    let mut other = fake::snapshot();
+    other
+        .manifest
+        .insert("id".into(), json!("snp_01JF7Q3XKZ8T2M4N6P8R0S2V4Y"));
+    other.manifest.insert("name".into(), json!("skyblock"));
+    let mut same_name = fake::snapshot();
+    same_name
+        .manifest
+        .insert("id".into(), json!("snp_01JF7Q3XKZ8T2M4N6P8R0S2V4V"));
+    let mut stale = fake::snapshot();
+    stale.manifest.insert("name".into(), json!("stale-one"));
+    stale.eligible = false;
+    d.fake.state().snapshots.extend([other, same_name, stale]);
+    let r = d.run(&["spawn"]);
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert_eq!(
+        r.err,
+        "error[invalid_argument]: 2 snapshots could be spawned: lp-demo, skyblock\nhint:  propel spawn <name>\n"
+    );
+    let r = d.run(&["--json", "spawn"]);
+    assert_eq!(r.error().error.details.unwrap()["hint"], "propel spawn <name>");
+    // None at all.
+    d.fake.state().snapshots.clear();
+    let r = d.run(&["spawn"]);
+    assert_eq!(r.code, 5, "{}", r.err);
+    assert!(
+        r.err.ends_with("\nhint:  propel init && propel build\n"),
+        "{}",
+        r.err
     );
 }
 
@@ -239,7 +341,7 @@ fn ls_lists_the_daemons_instances() {
     let r = d.run(&["ls"]);
     assert_eq!(
         (r.code, r.out.as_str()),
-        (0, "No instances. `propel spawn` restores one.\n")
+        (0, "No instances. propel spawn restores one.\n")
     );
     assert_eq!(d.run(&["--json", "ls"]).json(), json!([]));
 
@@ -250,19 +352,47 @@ fn ls_lists_the_daemons_instances() {
     d.fake.state().exited.push(crashed.clone());
 
     let r = d.run(&["--json", "ls"]);
-    assert_eq!(r.json(), json!([instance(1, Some("a")), instance(2, None)]));
+    assert_eq!(
+        r.json(),
+        json!([instance(1, Some("a")), instance(2, Some("lp-demo-1"))])
+    );
     let r = d.run(&["ls"]);
+    let up = uptime();
     assert_eq!(
         r.out,
         format!(
-            "ID                             NAME             STATE    ADDRESS               SNAPSHOT\n\
-             {I1} a                ready    127.0.0.1:25600       {SNAPSHOT_ID}\n\
-             {I2} –                ready    127.0.0.1:25620       {SNAPSHOT_ID}\n"
+            "NAME       STATE  ADDRESS          SNAPSHOT  UPTIME\n\
+             a          ready  127.0.0.1:25600  lp-demo   {up}\n\
+             lp-demo-1  ready  127.0.0.1:25620  lp-demo   {up}\n"
         )
     );
+    assert!(r.out.lines().all(|l| l.chars().count() <= 80));
+    // -v: the ids, the backing and the snapshot's id.
     let r = d.run(&["-v", "ls"]);
-    assert!(r.out.lines().next().unwrap().contains(" BACKING "), "{}", r.out);
-    assert!(r.out.contains(" hugetlb-2m "), "{}", r.out);
+    let head = r.out.lines().next().unwrap();
+    assert!(head.starts_with("ID ") && head.contains(" BACKING "), "{}", r.out);
+    assert!(r.out.contains(&format!("{I1}  a ")), "{}", r.out);
+    assert!(
+        r.out.contains(" hugetlb-2m ") && r.out.contains(SNAPSHOT_ID),
+        "{}",
+        r.out
+    );
+    // An unnamed instance (an API spawn) is its id; one of an unnamed snapshot shows its short
+    // id; an exited one has no uptime.
+    let mut api = fake::instance(7, None, "snp_01JF7Q3XKZ8T2M4N6P8R0S2V4Z");
+    api.state = InstanceState::Failed;
+    let lines = crate::instances::ls_lines(&[api], crate::ui::Style::PLAIN, false, jiff::Timestamp::now());
+    assert_eq!(
+        lines[1],
+        "ins_01JQ8000000000000000000007  failed  127.0.0.1:25720  snp_01JF7Q3XKZ8T  –"
+    );
+    // A starting one is yellow; nothing spawned has no hint.
+    let mut starting = fake::instance(8, Some("s".into()), SNAPSHOT_ID);
+    starting.state = InstanceState::Starting;
+    let style = crate::ui::Style { color: true };
+    let lines = crate::instances::ls_lines(&[starting], style, false, jiff::Timestamp::now());
+    assert!(lines[1].contains("\x1b[33mstarting\x1b[0m"), "{lines:?}");
+    assert_eq!(crate::instances::hint(&[], true, style), None);
 
     // --all adds the exited ones; --snapshot filters by every snapshot a name or prefix means.
     let r = d.run(&["--json", "ls", "--all"]);
@@ -284,7 +414,12 @@ fn reset_restores_in_the_same_slot() {
     let d = Daemon::start();
     let r = d.run(&["--json", "reset"]);
     assert_eq!(r.code, 5, "no instance: {}", r.err);
-    assert!(r.error().error.message.contains("propel spawn"), "{}", r.err);
+    assert_eq!(r.error().error.details.unwrap()["hint"], "propel spawn");
+    let r = d.run(&["reset"]);
+    assert_eq!(
+        r.err,
+        "error[not_found]: no running instance\nhint:  propel spawn\n"
+    );
 
     d.run(&["spawn", "lp-demo", "--name", "a"]);
     let r = d.run(&["--json", "reset", "--timeout", "5s"]);
@@ -294,29 +429,30 @@ fn reset_restores_in_the_same_slot() {
     want["ports"] = instance(1, None)["ports"].clone();
     assert_eq!(r.json(), want);
     assert!(
-        d.calls().contains(&format!("reset {I1} timeout_ms=5000")),
+        d.calls().contains(&"reset a timeout_ms=5000".to_owned()),
         "{:?}",
         d.calls()
     );
 
     let r = d.run(&["reset", "a"]);
     assert_eq!(r.code, 0, "{}", r.err);
-    assert!(
-        r.out.starts_with(&format!(
-            "✓ Spawned {I3} (a) in 80 ms: Minecraft on 127.0.0.1:25600\n"
-        )),
-        "{}",
-        r.out
-    );
+    assert_eq!(r.out, "⟳ a   127.0.0.1:25600   80 ms   rolled back\n");
+    let r = d.run(&["-v", "reset", "a"]);
+    assert!(r.out.contains(" · hugetlb-2m · slot 0 · "), "{}", r.out);
+    let r = d.run(&["-q", "reset", "a"]);
+    assert_eq!(r.out.lines().count(), 1);
+    let r = d.run_term(&["reset", "a"], crate::testkit::COLOR);
+    assert!(r.out.starts_with("\x1b[38;5;105m⟳\x1b[0m "), "{:?}", r.out);
+    assert!(r.out.ends_with("\x1b[2mrolled back\x1b[0m\n"), "{:?}", r.out);
 
     d.run(&["spawn", "lp-demo"]);
     let r = d.run(&["--json", "reset"]);
     assert_eq!(r.code, 2, "{}", r.err);
-    assert!(
-        r.error().error.message.contains("name the one to reset"),
-        "{}",
-        r.err
-    );
+    let e = r.error().error;
+    assert_eq!(e.message, "2 instances are running: a, lp-demo-1; name one");
+    assert_eq!(e.details.unwrap()["instances"], json!(["a", "lp-demo-1"]));
+    let r = d.run(&["reset"]);
+    assert!(r.err.ends_with("\nhint:  propel reset <name>\n"), "{}", r.err);
     let r = d.run(&["--json", "reset", "nope"]);
     assert_eq!(r.code, 5);
 }
@@ -368,6 +504,94 @@ fn exec_runs_console_lines_and_shell_commands() {
     assert!(r.err.contains("`false x` exited with status 1"), "{}", r.err);
     let r = d.run(&["--json", "exec", "nope", "list"]);
     assert_eq!(r.code, 5);
+}
+
+#[test]
+fn exec_takes_the_only_instance_in_all_four_forms() {
+    let d = with_instances(1);
+    // `exec LINE`: the only running instance.
+    let r = d.run(&["exec", "say hi"]);
+    assert_eq!(
+        (r.code, r.out.as_str()),
+        (0, "[00:00:04 INFO]: ran say hi\n"),
+        "{}",
+        r.err
+    );
+    assert!(
+        d.calls().iter().any(|c| c.starts_with("exec lp-demo-1 Console")),
+        "{:?}",
+        d.calls()
+    );
+    // `exec INSTANCE LINE`.
+    let r = d.run(&["exec", "lp-demo-1", "list"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    // `exec --shell -- ARGV` and `exec INSTANCE --shell -- ARGV`.
+    let r = d.run(&["exec", "--shell", "--", "uname", "-r"]);
+    assert_eq!((r.code, r.out.as_str()), (0, "uname -r\n"), "{}", r.err);
+    let r = d.run(&["exec", "lp-demo-1", "--shell", "--", "id"]);
+    assert_eq!((r.code, r.out.as_str()), (0, "id\n"), "{}", r.err);
+    // Two running: the bare forms name them.
+    d.run(&["-q", "spawn", "lp-demo"]);
+    let r = d.run(&["exec", "list"]);
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert!(r.err.contains("lp-demo-1, lp-demo-2"), "{}", r.err);
+    assert!(r.err.ends_with("hint:  propel exec <name> LINE\n"), "{}", r.err);
+    let r = d.run(&["exec", "--shell", "--", "id"]);
+    assert!(
+        r.err.ends_with("hint:  propel exec <name> --shell -- ARGV…\n"),
+        "{}",
+        r.err
+    );
+    // Bad shapes never reach the daemon.
+    let before = d.calls().len();
+    let r = d.run(&["--json", "exec"]);
+    assert_eq!((r.code, r.error().error.code), (2, ErrorCode::InvalidArgument));
+    assert!(
+        r.error().error.message.contains("console line is required"),
+        "{}",
+        r.err
+    );
+    let r = d.run(&["exec", "a", "b", "--shell", "--", "id"]);
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert_eq!(d.calls().len(), before);
+}
+
+#[test]
+fn exec_words_parse_into_instance_and_line() {
+    use clap::Parser;
+    let target = |argv: &[&str]| {
+        let cli = crate::cli::Cli::try_parse_from(["propel", "exec"].into_iter().chain(argv.iter().copied()));
+        cli.map(|c| {
+            let crate::cli::Cmd::Exec(a) = c.cmd else { panic!() };
+            a.target()
+                .map(|(i, l)| (i.map(str::to_owned), l.map(str::to_owned)))
+        })
+    };
+    let s = |x: &str| Some(x.to_owned());
+    assert_eq!(target(&["list"]).unwrap(), Ok((None, s("list"))));
+    assert_eq!(target(&["srv-1", "list"]).unwrap(), Ok((s("srv-1"), s("list"))));
+    assert_eq!(target(&["--shell", "--", "id"]).unwrap(), Ok((None, None)));
+    assert_eq!(
+        target(&["srv-1", "--shell", "--", "id", "-u"]).unwrap(),
+        Ok((s("srv-1"), None))
+    );
+    assert!(
+        target(&[])
+            .unwrap()
+            .unwrap_err()
+            .contains("console line is required")
+    );
+    assert!(
+        target(&["a", "b", "--shell", "--", "id"])
+            .unwrap()
+            .unwrap_err()
+            .contains("--shell takes at most")
+    );
+    // clap itself refuses three words, --shell without ARGV, and ARGV without --shell.
+    assert!(target(&["a", "b", "c"]).is_err());
+    assert!(target(&["--shell"]).is_err());
+    assert!(target(&["a", "--", "id"]).is_err());
+    assert!(target(&["a", "--shell", "--expect", "x", "--", "id"]).is_err());
 }
 
 // ---- logs ----------------------------------------------------------------------------------
@@ -429,7 +653,57 @@ fn logs_print_the_paper_log() {
 
     let r = d.run(&["--json", "logs", "nope"]);
     assert_eq!((r.code, r.error().error.code), (5, ErrorCode::NotFound));
-    assert!(crate::instances::logs_path(&logs_args(&["x y"])).ends_with("/x%20y/logs"));
+    assert!(crate::instances::logs_path("x y", &logs_args(&[])).ends_with("/x%20y/logs"));
+    // No instance argument: the only running one.
+    let r = d.run(&["logs"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        d.calls()
+            .contains(&"logs lp-demo-1 from=None follow=false".to_owned())
+    );
+    d.run(&["-q", "spawn", "lp-demo"]);
+    let r = d.run(&["logs"]);
+    assert_eq!(r.code, 2);
+    assert!(r.err.ends_with("hint:  propel logs <name>\n"), "{}", r.err);
+}
+
+/// The real Paper 26.3 log of an offline server (see `logfilter`).
+const OFFLINE: &str =
+    include_str!("../../../propel-core/tests/golden/mc/paper-26.3-b273-offline-discovery.log");
+
+#[test]
+fn logs_hide_the_offline_discovery_noise_unless_raw_verbose_or_json() {
+    let d = with_instances(1);
+    d.fake.state().log = OFFLINE.lines().map(str::to_owned).collect();
+    let all = OFFLINE.lines().count();
+    let r = d.run(&["logs"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(!r.out.contains("UnknownHostException: discovery"), "{}", r.out);
+    assert_eq!(r.out.lines().count(), all - 68);
+    assert!(
+        r.out.contains("UnknownHostException: fill.papermc.io"),
+        "other noise stays"
+    );
+    for raw in [&["logs", "--raw"][..], &["-v", "logs"]] {
+        let r = d.run(raw);
+        assert_eq!(r.out.lines().count(), all, "{raw:?}");
+    }
+    let r = d.run(&["--json", "logs"]);
+    assert_eq!(r.out.lines().count(), all);
+    // A follow cut short by its reader ends quietly, filter and all.
+    let mut head = Head {
+        lines: 10,
+        out: Vec::new(),
+    };
+    let (code, err) = d.run_into(&["logs", "-f"], &mut head);
+    assert_eq!(code, 0, "{err}");
+    // A `Failed to connect` at the very end of the stream is held, then printed.
+    d.fake.state().log = vec![
+        "[00:00:01 INFO]: a".into(),
+        "[00:14:04 WARN]: Failed to connect".into(),
+    ];
+    let r = d.run(&["logs"]);
+    assert_eq!(r.out, "[00:00:01 INFO]: a\n[00:14:04 WARN]: Failed to connect\n");
 }
 
 fn logs_args(argv: &[&str]) -> crate::cli::LogsArgs {
@@ -488,6 +762,24 @@ fn ping_reaches_an_instances_game_port() {
 }
 
 #[test]
+fn ping_without_a_target_pings_the_only_instance() {
+    let d = with_instances(1);
+    let a = super::ping::paper(super::ping::REAL_STATUS);
+    d.fake.state().instances[0].ports[0].host = Some(a.to_string());
+    let r = d.run(&["ping"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        r.out.starts_with(&format!("✓ {a}  Paper 26.3 (protocol ")),
+        "{}",
+        r.out
+    );
+    d.run(&["-q", "spawn", "lp-demo"]);
+    let r = d.run(&["ping"]);
+    assert_eq!(r.code, 2);
+    assert!(r.err.ends_with("hint:  propel ping <name>\n"), "{}", r.err);
+}
+
+#[test]
 fn ping_through_a_remote_daemon_dials_that_host() {
     use crate::client::{Client, Target};
     let d = with_instances(1);
@@ -517,12 +809,12 @@ fn kill_removes_instances_and_reports_each() {
     assert_eq!(r.code, 0, "{}", r.err);
     assert_eq!(r.json(), json!([{"id": I1, "state": "gone"}]));
     let r = d.run(&["kill", I2]);
-    assert_eq!(r.out, format!("Killed {I2}\n"));
+    assert_eq!(r.out, format!("✓ Stopped {I2}\n"));
 
     // Every target is tried; the first failure is the exit code, after what went.
-    let r = d.run(&["kill", I3, "nope"]);
+    let r = d.run(&["kill", "lp-demo-3", "nope"]);
     assert_eq!(r.code, 5, "{}", r.err);
-    assert_eq!(r.out, format!("Killed {I3}\n"));
+    assert_eq!(r.out, "✓ Stopped lp-demo-3\n");
     assert!(r.err.starts_with("error[not_found]: "), "{}", r.err);
     let r = d.run(&["--json", "kill", "nope"]);
     assert_eq!((r.code, r.out.as_str()), (5, ""));
@@ -547,6 +839,37 @@ fn kill_removes_instances_and_reports_each() {
     assert_eq!(r.code, 5);
 }
 
+#[test]
+fn kill_without_arguments_stops_the_only_instance() {
+    let d = Daemon::start();
+    let r = d.run(&["kill"]);
+    assert_eq!((r.code, r.out.as_str()), (0, "No running instances.\n"));
+    assert_eq!(d.run(&["-q", "kill"]).out, "");
+    assert_eq!(d.run(&["--json", "kill"]).json(), json!([]));
+    d.run(&["-q", "spawn", "lp-demo", "--count", "2"]);
+    let r = d.run(&["kill"]);
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert_eq!(
+        r.err,
+        "error[invalid_argument]: 2 instances are running: lp-demo-1, lp-demo-2; name one\n\
+         hint:  propel kill <name>  or  propel kill --all\n"
+    );
+    assert_eq!(d.fake.state().instances.len(), 2, "nothing was killed");
+    let r = d.run(&["kill", "--all"]);
+    assert_eq!(r.out, "✓ Stopped lp-demo-1\n✓ Stopped lp-demo-2\n");
+    d.run(&["-q", "spawn", "lp-demo"]);
+    let r = d.run(&["kill"]);
+    assert_eq!(
+        (r.code, r.out.as_str()),
+        (0, "✓ Stopped lp-demo-1\n"),
+        "{}",
+        r.err
+    );
+    assert!(d.fake.state().instances.is_empty());
+    let r = d.run_term(&["kill", "--all"], crate::testkit::COLOR);
+    assert_eq!(r.out, "No instances to kill.\n");
+}
+
 // ---- snapshots -----------------------------------------------------------------------------
 
 #[test]
@@ -566,22 +889,23 @@ fn snapshots_ls_and_inspect_render_the_daemons_view() {
     d.fake.state().snapshots.push(broken);
     let r = d.run(&["snapshots", "ls"]);
     let lines: Vec<&str> = r.out.lines().collect();
-    assert!(
-        lines[0].starts_with("ID ") && lines[0].ends_with("EXPIRES"),
+    assert_eq!(
+        lines[0], "NAME              SERVER      TIER      SIZE     EXPIRES",
         "{}",
         r.out
     );
+    let left = crate::ui::until("2026-12-16T14:02:00Z".parse().unwrap(), jiff::Timestamp::now());
     assert_eq!(
         lines[1],
-        format!(
-            "{SNAPSHOT_ID} lp-demo          paper 26.3 #273     2048M hugetlbfs      ready 522 MiB    yes      2026-12-16 14:02"
-        )
+        format!("lp-demo           Paper 26.3  hot/disk  522 MiB  {left}")
     );
-    assert!(
-        lines[2].contains("broken") && lines[2].ends_with("no manifest"),
-        "{}",
-        lines[2]
+    assert_eq!(
+        lines[2],
+        "snp_01JF7Q3XKZ8T  –           broken    –        no manifest"
     );
+    let v = d.run(&["-v", "snapshots", "ls"]);
+    assert!(v.out.contains(&format!("{SNAPSHOT_ID}  lp-demo")), "{}", v.out);
+    assert!(v.out.contains("2026-12-16 14:02"), "{}", v.out);
 
     let r = d.run(&["--json", "snapshots", "inspect", "lp-demo"]);
     assert_eq!(r.json(), serde_json::to_value(fake::snapshot()).unwrap());
@@ -622,7 +946,7 @@ fn snapshots_rm_is_refused_while_in_use_unless_forced() {
     assert_eq!(e.details.unwrap()["dependents"], json!([I1]));
     let r = d.run(&["snapshots", "rm", "lp-demo", "--force"]);
     assert_eq!(r.code, 0, "{}", r.err);
-    assert_eq!(r.out, format!("Removed {SNAPSHOT_ID} (1.0 GiB)\n"));
+    assert_eq!(r.out, format!("✓ Removed {SNAPSHOT_ID} (1.0 GiB)\n"));
     assert!(d.fake.state().instances.is_empty(), "its instances went first");
     d.fake.state().snapshots.push(fake::snapshot());
     let r = d.run(&["--json", "snapshots", "rm", SNAPSHOT_ID]);
@@ -689,10 +1013,11 @@ fn snapshots_prune_and_warm_render_the_reports() {
     let r = d.run(&["snapshots", "warm", "lp-demo"]);
     assert_eq!(
         r.out,
-        format!("Warmed {SNAPSHOT_ID}: 3 chunks verified and written to hugetlbfs in 120 ms\n")
+        "✓ lp-demo  warmed  3 chunks verified · hugetlbfs  120 ms\n"
     );
+    assert_eq!(r.err, "", "no spinner off a terminal");
     let r = d.run(&["-v", "snapshots", "warm", "lp-demo"]);
-    assert!(r.out.contains(" at /run/propel/hugetlbfs/"), "{}", r.out);
+    assert!(r.out.contains(" hugetlbfs /run/propel/hugetlbfs/"), "{}", r.out);
     assert_eq!(d.run(&["-q", "snapshots", "warm", "lp-demo"]).out, "");
     assert_eq!(d.run(&["snapshots", "warm", "nope"]).code, 5);
 }
@@ -767,12 +1092,9 @@ fn build_uploads_local_inputs_streams_progress_and_writes_the_lock() {
     // Again: nothing to upload, the lock goes along, and the daemon says it's cached.
     let r = d.run(&["build", p, "--locked"]);
     assert_eq!(r.code, 0, "{}", r.err);
-    assert_eq!(
-        r.out.lines().next().unwrap(),
-        format!("{SNAPSHOT_ID} (lp-demo) is up to date (cached; --force rebuilds)")
-    );
+    assert_eq!(r.out, "✓ lp-demo  up to date (cached)\n");
     assert!(
-        !r.out.contains("Wrote "),
+        !r.out.contains("wrote "),
         "an unchanged lock isn't rewritten: {}",
         r.out
     );
@@ -791,13 +1113,13 @@ fn build_uploads_local_inputs_streams_progress_and_writes_the_lock() {
     let r = d.run(&["build", p, "--force"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(
-        r.out.starts_with(&format!("Built {SNAPSHOT_ID} (lp-demo)\n")),
+        r.out.starts_with("✓ lp-demo  snapshot ready  1.3 GiB  "),
         "{}",
         r.out
     );
     assert!(
         r.out
-            .ends_with(&format!("Wrote {}\n", dir.join("propel.lock").display())),
+            .ends_with(&format!("\n  wrote {}\n", dir.join("propel.lock").display())),
         "{}",
         r.out
     );
@@ -853,22 +1175,63 @@ fn build_failures_keep_their_codes() {
 #[test]
 fn a_build_stream_without_a_result_is_an_error() {
     let mut end = None;
-    let o = crate::Out {
-        json: false,
-        quiet: false,
-        verbose: 0,
-    };
     let mut err = Vec::new();
-    // A keepalive (no message) prints nothing and keeps reading.
-    let keep =
-        crate::build::on_event(r#"{"event":"progress","phase":"boot"}"#, o, &mut err, &mut end).unwrap();
-    assert!(keep && err.is_empty() && end.is_none());
-    assert_eq!(
-        crate::build::on_event("{", o, &mut err, &mut end)
-            .unwrap_err()
-            .code(),
-        ErrorCode::Internal
+    {
+        let mut sp = crate::ui::Spinner::new(crate::ui::Term::plain(), false, &mut err);
+        // A keepalive (no message) prints nothing and keeps reading.
+        let keep =
+            crate::build::on_event(r#"{"event":"progress","phase":"boot"}"#, &mut sp, &mut end).unwrap();
+        assert!(keep && end.is_none());
+        assert_eq!(
+            crate::build::on_event("{", &mut sp, &mut end).unwrap_err().code(),
+            ErrorCode::Internal
+        );
+    }
+    assert!(err.is_empty());
+    // Without a result the daemon stopped mid-build: exit 3.
+    let d = Daemon::start();
+    let dir = recipe_dir(&d);
+    d.fake.state().build_phases.clear();
+    d.fake.state().fail.insert(
+        "build",
+        propel_core::PropelError::DaemonUnreachable {
+            host: "x".into(),
+            message: "gone".into(),
+        },
     );
+    assert_eq!(d.run(&["build", dir.to_str().unwrap()]).code, 3);
+}
+
+#[test]
+fn build_names_an_unnamed_recipe_after_its_directory() {
+    let d = Daemon::start();
+    let dir = d.path().join("My Server");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("propel.toml"),
+        "[server]\npaper = \"26.3\"\neula = true\n",
+    )
+    .unwrap();
+    let r = d.run(&["-q", "build", dir.to_str().unwrap()]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(
+        d.fake.state().last_build.clone().unwrap().name.as_deref(),
+        Some("my-server")
+    );
+    // A recipe name or --name wins (and the request leaves the recipe's to the daemon).
+    let r = d.run(&["-q", "build", dir.to_str().unwrap(), "--name", "other"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(
+        d.fake.state().last_build.clone().unwrap().name.as_deref(),
+        Some("other")
+    );
+    std::fs::write(
+        dir.join("propel.toml"),
+        "name = \"named\"\n[server]\npaper = \"26.3\"\neula = true\n",
+    )
+    .unwrap();
+    d.run(&["-q", "build", dir.to_str().unwrap()]);
+    assert_eq!(d.fake.state().last_build.clone().unwrap().name, None);
 }
 
 // ---- transports and exit codes -------------------------------------------------------------
@@ -891,7 +1254,11 @@ fn every_error_code_crosses_the_wire_with_its_exit_code() {
             (code, format!("a {code} error").as_str())
         );
         let r = d.run(&["spawn", "lp-demo"]);
-        assert_eq!(r.err, format!("error[{code}]: a {code} error\n"));
+        let hint = match code {
+            ErrorCode::SnapshotStale => "hint:  propel spawn --rebuild-stale\n",
+            _ => "",
+        };
+        assert_eq!(r.err, format!("error[{code}]: a {code} error\n{hint}"));
     }
     let codes: std::collections::BTreeSet<u8> = ErrorCode::ALL.iter().map(|c| c.exit_code()).collect();
     assert_eq!(codes, (1..=10).collect(), "every exit code but 0 is reachable");
@@ -937,7 +1304,7 @@ fn http_needs_the_token_and_unix_sockets_are_explicit_too() {
     // The token comes from $PROPEL_HOME/api-token.
     let r = d.run(&["--host", &http, "--json", "ls"]);
     assert_eq!(r.code, 0, "{}", r.err);
-    assert_eq!(r.json(), json!([instance(1, None)]));
+    assert_eq!(r.json(), json!([instance(1, Some("lp-demo-1"))]));
     // $PROPEL_API_TOKEN wins; a wrong one is refused.
     let wrong = || {
         let mut c = d.ctx();

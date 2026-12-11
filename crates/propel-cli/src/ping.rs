@@ -3,6 +3,7 @@
 
 use crate::Out;
 use crate::cli::PingArgs;
+use crate::ui::Style;
 use propel_core::mc::slp::{self, SlpError, SlpResult};
 use propel_core::{PropelError, Result};
 use std::io::Write;
@@ -32,26 +33,32 @@ pub fn slp_error(target: &str, timeout: Duration, e: SlpError) -> PropelError {
     }
 }
 
-pub fn render(r: &SlpResult) -> String {
+pub fn render(r: &SlpResult, s: Style) -> String {
     let players = r
         .players
         .as_ref()
         .map_or_else(|| "?/?".to_owned(), |p| format!("{}/{}", p.online, p.max));
     format!(
-        "{}  {} (protocol {})  {players} players  {:?}  {:.1} ms",
-        r.address, r.version, r.protocol, r.motd, r.latency_ms
+        "{} {}  {} {}  {players} players  {}  {}",
+        s.ok("✓"),
+        s.accent(&r.address),
+        s.strong(&r.version),
+        s.dim(format!("(protocol {})", r.protocol)),
+        s.dim(format!("{:?}", r.motd)),
+        s.ok(format!("{:.1} ms", r.latency_ms))
     )
 }
 
 pub fn ping(c: &crate::client::Client, a: &PingArgs, o: Out, out: &mut dyn Write) -> Result<()> {
-    let addrs = match address(&a.target) {
+    let target = crate::instances::pick(c, a.target.as_deref(), "propel ping <name>")?;
+    let addrs = match address(&target) {
         Some(addrs) => addrs?,
-        None => crate::instances::ping_target(c, &a.target)?,
+        None => crate::instances::ping_target(c, &target)?,
     };
     let timeout = Duration::from_millis(a.timeout.as_millis().max(1));
-    let r = slp::ping_any(&addrs, timeout).map_err(|e| slp_error(&a.target, timeout, e))?;
+    let r = slp::ping_any(&addrs, timeout).map_err(|e| slp_error(&target, timeout, e))?;
     if o.json {
         return crate::emit_json(out, &r);
     }
-    writeln!(out, "{}", render(&r)).map_err(PropelError::internal)
+    writeln!(out, "{}", render(&r, o.style())).map_err(PropelError::internal)
 }

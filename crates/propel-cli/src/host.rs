@@ -5,6 +5,7 @@
 use crate::Out;
 use crate::cli::SetupArgs;
 use crate::ctx::{Ctx, HostSnapshot, ProbeDepth};
+use crate::ui::{Spinner, Style};
 use propel_core::assets::installed::InstalledAssets;
 use propel_core::assets::{
     AssetLock, AssetPlan, AssetStore, DownloadStats, Progress, ProviderKind, RuntimeAssets, provider_for,
@@ -24,54 +25,80 @@ fn w(out: &mut dyn Write, s: impl AsRef<str>) -> Result<()> {
     writeln!(out, "{}", s.as_ref()).map_err(PropelError::internal)
 }
 
-fn mark(s: Status) -> &'static str {
-    match s {
-        Status::Pass => "✓",
-        Status::Warn => "!",
-        Status::Fail => "✗",
-        Status::Skip => "–",
+fn mark(st: Status, s: Style) -> String {
+    match st {
+        Status::Pass => s.ok("✓"),
+        Status::Warn => s.warn("!"),
+        Status::Fail => s.error("✗"),
+        Status::Skip => s.dim("–"),
     }
 }
 
-/// The checklist, aligned. `verbose` adds each check's internals.
-pub fn render_checks(out: &mut dyn Write, checks: &[Check], verbose: bool) -> Result<()> {
+/// `propel 0.1.0 · macOS arm64 · Apple M3 Pro`: the one header `doctor` and `setup` print.
+pub fn header(os: Os, arch: &str, cpu: Option<&str>, env: Option<&str>, s: Style) -> String {
+    let (os, arch) = match (os, arch) {
+        (Os::Macos, "aarch64") => ("macOS", "arm64"),
+        (Os::Macos, a) => ("macOS", a),
+        (Os::Linux, a) => ("Linux", a),
+    };
+    let mut h = format!(
+        "{} {}",
+        s.accent(s.paint(crate::ui::Paint::Strong, "propel")),
+        env!("CARGO_PKG_VERSION")
+    );
+    h.push_str(&s.dim(format!(" · {os} {arch}")));
+    if let Some(c) = cpu {
+        h.push_str(&s.dim(format!(" · {c}")));
+    }
+    if let Some(e) = env {
+        h.push_str(&s.dim(format!(" · {e}")));
+    }
+    h
+}
+
+/// The checklist, aligned, with a `hint:` (the command that fixes it) under anything that
+/// didn't pass. `verbose` adds each check's internals.
+pub fn render_checks(out: &mut dyn Write, checks: &[Check], s: Style, verbose: bool) -> Result<()> {
     let width = checks.iter().map(|c| c.title.chars().count()).max().unwrap_or(0);
-    let pad = " ".repeat(width + 5);
+    // Under the summary column: mark, space, title, two spaces.
+    let pad = " ".repeat(width + 4);
     for c in checks {
         w(
             out,
-            format!("  {} {:<width$}  {}", mark(c.status), c.title, c.summary),
+            format!(
+                "{} {}  {}",
+                mark(c.status, s),
+                s.pad(crate::ui::Paint::Plain, &c.title, width),
+                c.summary
+            ),
         )?;
         if let Some(f) = &c.fix
             && matches!(c.status, Status::Fail | Status::Warn | Status::Skip)
         {
-            w(out, format!("{pad}fix: {f}"))?;
+            w(out, format!("{pad}{} {}", s.dim("hint:"), s.accent(f)))?;
         }
         if verbose && let Some(d) = &c.detail {
-            w(out, format!("{pad}{d}"))?;
+            w(out, format!("{pad}{}", s.dim(d)))?;
         }
     }
     Ok(())
 }
 
-pub fn render_doctor(out: &mut dyn Write, r: &DoctorReport, verbose: bool) -> Result<()> {
+pub fn render_doctor(out: &mut dyn Write, r: &DoctorReport, s: Style, verbose: bool) -> Result<()> {
     let h = &r.host;
-    let mut head = format!("Propel doctor — {} {}", h.os, h.arch);
-    if let Some(cpu) = &h.cpu {
-        head.push_str(&format!(" · {cpu}"));
-    }
-    if let Some(env) = h.env {
-        head.push_str(&format!(" · {env}"));
-    }
-    w(out, head)?;
+    let env = h.env.map(|e| e.to_string());
+    w(out, header(h.os, &h.arch, h.cpu.as_deref(), env.as_deref(), s))?;
     w(out, "")?;
-    render_checks(out, &r.checks, verbose)?;
+    render_checks(out, &r.checks, s, verbose)?;
     w(out, "")?;
     let fails = r.checks.iter().filter(|c| c.status == Status::Fail).count();
     if fails == 0 && h.os == Os::Macos {
         w(
             out,
-            "Ready: this Mac can run Propel (the daemon runs in propel-vm, started on demand).",
+            format!(
+                "{} this Mac can run Propel (the daemon runs in propel-vm, started on demand).",
+                s.ok("Ready:")
+            ),
         )
     } else if fails == 0 {
         let backing = r
@@ -79,12 +106,19 @@ pub fn render_doctor(out: &mut dyn Write, r: &DoctorReport, verbose: bool) -> Re
             .as_ref()
             .map(|b| format!(" (memory backing: {})", b.mode.as_str()))
             .unwrap_or_default();
-        w(out, format!("Ready: this host can run Propel{backing}."))
-    } else {
-        let s = if fails == 1 { "" } else { "s" };
         w(
             out,
-            format!("{fails} problem{s}: run the fix above, then `propel doctor` again."),
+            format!("{} this host can run Propel{backing}.", s.ok("Ready:")),
+        )
+    } else {
+        let p = if fails == 1 { "problem" } else { "problems" };
+        w(
+            out,
+            format!(
+                "{}: run the hints above, then {} again.",
+                s.error(format!("{fails} {p}")),
+                s.accent("propel doctor")
+            ),
         )
     }
 }
@@ -116,7 +150,7 @@ pub fn doctor(ctx: &Ctx, o: Out, out: &mut dyn Write) -> Result<()> {
     if o.json {
         crate::emit_json(out, &report)?;
     } else if !o.quiet {
-        render_doctor(out, &report, o.verbose > 0)?;
+        render_doctor(out, &report, o.style(), o.verbose > 0)?;
     }
     match report.failure() {
         Some(e) => Err(e),
@@ -124,17 +158,14 @@ pub fn doctor(ctx: &Ctx, o: Out, out: &mut dyn Write) -> Result<()> {
     }
 }
 
-/// Setup progress lines on stderr (suppressed by `--quiet`).
-struct StderrProgress<'a> {
-    err: RefCell<&'a mut dyn Write>,
-    quiet: bool,
+/// Setup progress: each step a phase of the spinner on stderr.
+struct SpinnerProgress<'a, 'w> {
+    sp: &'a RefCell<Spinner<'w>>,
 }
 
-impl Progress for StderrProgress<'_> {
+impl Progress for SpinnerProgress<'_, '_> {
     fn step(&self, msg: &str) {
-        if !self.quiet {
-            let _ = writeln!(self.err.borrow_mut(), "  • {msg}…");
-        }
+        self.sp.borrow_mut().step(msg);
     }
 }
 
@@ -163,9 +194,13 @@ fn macos_setup(
 ) -> Result<()> {
     let r = doctor::macos_report(m);
     if !o.json && !o.quiet {
-        w(out, "Propel setup — macOS")?;
+        let s = o.style();
+        w(
+            out,
+            header(Os::Macos, &r.host.arch, r.host.cpu.as_deref(), None, s),
+        )?;
         w(out, "")?;
-        render_checks(out, &r.checks, o.verbose > 0)?;
+        render_checks(out, &r.checks, s, o.verbose > 0)?;
         w(out, "")?;
     }
     if let Some(e) = r.failure() {
@@ -175,19 +210,21 @@ fn macos_setup(
         message: "the Lima bridge is part of the macOS build of propel".into(),
         remedy: Some("run `propel setup` on the Mac itself".into()),
     })?;
-    let quiet = o.quiet || o.json;
+    let mut sp = Spinner::new(o.ui, o.quiet || o.json, err);
     let report = b.setup(propel_core::macos::VmShape::default_for(m), a.force, &mut |msg| {
-        if !quiet {
-            let _ = writeln!(err, "  • {msg}");
-        }
+        sp.step(msg);
     })?;
+    sp.finish_phase(None);
+    drop(sp);
     if o.json {
         return crate::emit_json(out, &report);
     }
     if o.quiet {
         return Ok(());
     }
-    crate::vm::setup_lines(&report).iter().try_for_each(|l| w(out, l))
+    crate::vm::setup_lines(&report, o.style())
+        .iter()
+        .try_for_each(|l| w(out, l))
 }
 
 /// Setup refuses a host doctor would fail on KVM: the assets would never run there.
@@ -225,10 +262,22 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
     };
     let plan = AssetPlan::new(&lock, facts.arch, payload);
     let store = AssetStore::new(&ctx.propel_home);
-    let progress = StderrProgress {
-        err: RefCell::new(err),
-        quiet: o.quiet || o.json,
-    };
+    if !o.json && !o.quiet {
+        let env = probe::classify(&facts).env.to_string();
+        w(
+            out,
+            header(
+                Os::Linux,
+                facts.arch.as_str(),
+                facts.cpu_model.as_deref(),
+                Some(&env),
+                o.style(),
+            ),
+        )?;
+        w(out, "")?;
+    }
+    let sp = RefCell::new(Spinner::new(o.ui, o.quiet || o.json, err));
+    let progress = SpinnerProgress { sp: &sp };
 
     let installed = (!a.force)
         .then(|| InstalledAssets::read(&store))
@@ -237,12 +286,8 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
     let (runtime, downloads, fresh, provider_id) = match installed {
         Some(i) => (i.runtime(), DownloadStats::default(), false, i.provider),
         None => {
-            if !o.json && !o.quiet {
-                w(
-                    out,
-                    format!("Installing Propel runtime assets ({})", plan.summary()),
-                )?;
-            }
+            sp.borrow_mut()
+                .set_phase("Installing runtime assets", &plan.summary());
             let fallback;
             let provider = match &ctx.provider {
                 Some(p) => p.as_ref(),
@@ -256,6 +301,8 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
             (rt, stats, true, provider.kind())
         }
     };
+    sp.borrow_mut().finish_phase(None);
+    drop(sp);
     let assets_secs = t0.elapsed().as_secs_f64();
 
     let system = setup::integrate(
@@ -286,7 +333,14 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
     if o.quiet {
         return Ok(());
     }
-    render_setup(out, &result, assets_secs, elapsed.as_secs_f64(), o.verbose > 0)
+    render_setup(
+        out,
+        &result,
+        assets_secs,
+        elapsed.as_secs_f64(),
+        o.style(),
+        o.verbose > 0,
+    )
 }
 
 fn change_word(c: setup::Change) -> &'static str {
@@ -302,6 +356,7 @@ fn render_setup(
     r: &SetupResult,
     assets_secs: f64,
     total_secs: f64,
+    s: Style,
     verbose: bool,
 ) -> Result<()> {
     let assets = if r.fresh {
@@ -358,12 +413,12 @@ fn render_setup(
         ),
     ));
     let width = rows.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
-    for (t, s) in rows {
-        w(out, format!("  ✓ {t:<width$}  {s}"))?;
+    for (t, text) in rows {
+        w(out, format!("{} {t:<width$}  {text}", s.ok("✓")))?;
     }
     if verbose {
-        let pad = " ".repeat(width + 6);
-        w(out, format!("{pad}assets_hash {}", r.assets_hash))?;
+        let pad = " ".repeat(width + 4);
+        w(out, s.dim(format!("{pad}assets_hash {}", r.assets_hash)))?;
         for (role, f) in [
             ("firecracker", &r.runtime.firecracker),
             ("kernel", &r.runtime.kernel),
@@ -371,14 +426,24 @@ fn render_setup(
         ] {
             w(
                 out,
-                format!("{pad}{role:<11} {} ({} bytes)", f.path.display(), f.bytes),
+                s.dim(format!(
+                    "{pad}{role:<11} {} ({} bytes)",
+                    f.path.display(),
+                    f.bytes
+                )),
             )?;
         }
     }
     w(out, "")?;
     w(
         out,
-        format!("Setup complete in {total_secs:.1} s. Next: propel doctor"),
+        format!(
+            "{} in {}  {} {}",
+            s.ok("Setup complete"),
+            s.ok(format!("{total_secs:.1}s")),
+            s.dim("next:"),
+            s.accent("propel doctor")
+        ),
     )
 }
 

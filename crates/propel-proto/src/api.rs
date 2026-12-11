@@ -484,6 +484,11 @@ pub struct CreateInstanceRequest {
     /// Inject host entropy with the clock step (off only for tests of the guest's own reseed).
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub inject_entropy: bool,
+    /// Without a `name`: name each instance `<snapshot name>-<n>` (`srv-<n>` for an unnamed
+    /// snapshot), `n` the lowest numbers no live instance of that base holds. Off by default, so
+    /// API clients that name nothing get unnamed instances as before; the CLI turns it on.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_name: bool,
 }
 
 impl CreateInstanceRequest {
@@ -500,6 +505,7 @@ impl CreateInstanceRequest {
             rebuild_stale: false,
             replace: false,
             inject_entropy: true,
+            auto_name: false,
         }
     }
 }
@@ -641,6 +647,9 @@ pub struct Instance {
     pub id: String,
     pub name: Option<String>,
     pub snapshot: String,
+    /// The snapshot's name, when it has one (so a listing needs no second request).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_name: Option<String>,
     pub state: InstanceState,
     pub slot: Option<u32>,
     pub memory_backing: MemoryBacking,
@@ -850,8 +859,12 @@ mod tests {
         assert_eq!((r.count, r.timeout_ms, r.inject_entropy), (1, 30_000, true));
         let _: CreateInstanceRequest = rt(
             json!({"snapshot":"s","count":2,"clock_offset_ms":0,"wait":"ready",
-            "timeout_ms":30000,"wait_capacity_ms":0,"rebuild_stale":true,"replace":true,"inject_entropy":false}),
+            "timeout_ms":30000,"wait_capacity_ms":0,"rebuild_stale":true,"replace":true,"inject_entropy":false,
+            "auto_name":true}),
         );
+        // `auto_name` is off unless asked for, and never sent when off.
+        assert!(!r.auto_name);
+        assert!(!serde_json::to_string(&r).unwrap().contains("auto_name"));
         let reset: ResetRequest = serde_json::from_value(json!({})).unwrap();
         assert_eq!(reset, ResetRequest::default());
         assert!(serde_json::from_value::<ResetRequest>(json!({"timeout":1})).is_err());

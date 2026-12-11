@@ -164,11 +164,9 @@ fn no_subcommand_is_a_usage_error() {
 fn usage_errors_exit_2_and_render_json_bodies() {
     for args in [
         vec!["frobnicate"],
-        vec!["exec", "ins_1"],
         vec!["exec", "ins_1", "--shell"],
         vec!["exec", "ins_1", "list", "--shell", "--", "ls"],
         vec!["exec", "ins_1", "--", "ls"],
-        vec!["kill"],
         vec!["kill", "a", "--all"],
         vec!["-q", "-v", "version"],
         vec!["spawn", "s", "--timeout", "soon"],
@@ -182,8 +180,9 @@ fn usage_errors_exit_2_and_render_json_bodies() {
     ] {
         let r = propel(&args);
         assert_eq!(r.code, 2, "{args:?}: {}", r.err);
+        // Up front: after `--` it would be part of an exec's argv.
         let mut j = args.clone();
-        j.push("--json");
+        j.insert(0, "--json");
         let rj = propel(&j);
         assert_eq!(rj.code, 2, "{j:?}");
         let body = json_err(&rj);
@@ -422,6 +421,18 @@ fn init_scaffolds_a_recipe_that_needs_the_eula() {
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(r.out.contains("snapshot name \"my-plugin\""), "{}", r.out);
     assert!(r.out.contains("accept the Minecraft EULA"), "{}", r.out);
+    assert!(
+        r.out.ends_with(&format!(
+            "next: cd {} && propel build && propel spawn\n",
+            proj.display()
+        )),
+        "{}",
+        r.out
+    );
+    assert_eq!(
+        crate::init_next(std::path::Path::new(".")),
+        "next: propel build && propel spawn"
+    );
     let text = std::fs::read_to_string(proj.join("propel.toml")).unwrap();
     let recipe = Recipe::from_toml(&text, None).unwrap();
     assert_eq!(recipe.server.version, "26.3");
@@ -593,29 +604,13 @@ fn report_renders_both_formats() {
         problems: vec!["a".into(), "b".into()],
     };
     let mut buf = Vec::new();
-    report(
-        &e,
-        Out {
-            json: false,
-            quiet: false,
-            verbose: 0,
-        },
-        &mut buf,
-    );
+    report(&e, Out::plain(false, false, 0), &mut buf);
     assert_eq!(
         String::from_utf8(buf).unwrap(),
         "error[recipe_invalid]: invalid recipe p: a; b\n  - a\n  - b\n"
     );
     let mut buf = Vec::new();
-    report(
-        &e,
-        Out {
-            json: true,
-            quiet: false,
-            verbose: 0,
-        },
-        &mut buf,
-    );
+    report(&e, Out::plain(true, false, 0), &mut buf);
     let body: ErrorBody = serde_json::from_slice(&buf).unwrap();
     assert_eq!(
         body.error.details.unwrap()["problems"],
@@ -687,9 +682,9 @@ fn cli_defaults_come_from_the_api() {
     assert_eq!(a.timeout.as_millis(), propel_proto::api::DEFAULT_READY_TIMEOUT_MS);
     let cli = Cli::try_parse_from(["propel", "exec", "i", "list"]).unwrap();
     let Cmd::Exec(a) = cli.cmd else { panic!() };
-    assert_eq!(a.run.idle.as_millis(), propel_proto::api::DEFAULT_EXEC_IDLE_MS);
+    assert_eq!(a.flags.idle.as_millis(), propel_proto::api::DEFAULT_EXEC_IDLE_MS);
     assert_eq!(
-        a.run.timeout.as_millis(),
+        a.flags.timeout.as_millis(),
         propel_proto::api::DEFAULT_EXEC_TIMEOUT_MS
     );
     assert!(Cli::try_parse_from(["propel", "spawn", "s", "--count", "64"]).is_ok());
@@ -738,7 +733,7 @@ mod ping {
         assert_eq!(r.code, 0, "{}", r.err);
         assert!(
             r.out.starts_with(&format!(
-                "{a}  Paper 26.3 (protocol 777)  0/20 players  \"A Minecraft Server\"  "
+                "✓ {a}  Paper 26.3 (protocol 777)  0/20 players  \"A Minecraft Server\"  "
             )),
             "{}",
             r.out
@@ -756,7 +751,11 @@ mod ping {
             latency_ms: 1.0,
             total_ms: 2.0,
         };
-        assert!(crate::ping::render(&r).contains("  ?/? players  "));
+        let s = crate::ui::Style::PLAIN;
+        assert_eq!(
+            crate::ping::render(&r, s),
+            "✓ a:1  v (protocol 1)  ?/? players  \"m\"  1.0 ms"
+        );
     }
 
     #[test]

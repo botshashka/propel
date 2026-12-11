@@ -456,6 +456,48 @@ async fn instance_routes_spawn_list_reset_exec_and_kill() {
 }
 
 #[tokio::test]
+async fn auto_name_numbers_instances_after_their_snapshot_and_reuses_freed_numbers() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let spawn = |body: Value| send(&r, "POST", "/v1/instances", Some(body), &[]);
+    // Without `auto_name`, an unnamed spawn stays unnamed (the API's old behaviour).
+    let g = spawn(json!({"snapshot": "lp-demo"})).await;
+    assert_eq!(g.json()["name"], Value::Null);
+    assert_eq!(g.json()["snapshot_name"], "lp-demo");
+    let g = spawn(json!({"snapshot": "lp-demo", "auto_name": true, "count": 2})).await;
+    let names: Vec<Value> = g
+        .json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["name"].clone())
+        .collect();
+    assert_eq!(names, [json!("lp-demo-1"), json!("lp-demo-2")]);
+    // A kill frees a number; the next spawn takes the lowest free one.
+    let g = send(&r, "DELETE", "/v1/instances/lp-demo-1", None, &[]).await;
+    assert_eq!(g.json()["state"], "gone");
+    let g = spawn(json!({"snapshot": "lp-demo", "auto_name": true})).await;
+    assert_eq!(g.json()["name"], "lp-demo-1");
+    // A reset keeps the name; an explicit name wins over `auto_name`.
+    let g = send(&r, "POST", "/v1/instances/lp-demo-1/reset", None, &[]).await;
+    assert_eq!(g.json()["name"], "lp-demo-1");
+    let g = send(&r, "DELETE", "/v1/instances/lp-demo-2", None, &[]).await;
+    assert_eq!(g.status, StatusCode::OK);
+    let g = spawn(json!({"snapshot": "lp-demo", "auto_name": true, "name": "x"})).await;
+    assert_eq!(g.json()["name"], "x");
+    // An unnamed snapshot numbers `srv-<n>`.
+    let mut unnamed = crate::daemon::fake::snapshot();
+    unnamed.manifest.remove("name");
+    unnamed
+        .manifest
+        .insert("id".into(), json!("snp_01JF7Q3XKZ8T2M4N6P8R0S2V4Z"));
+    fake.state().snapshots = vec![unnamed];
+    let g = spawn(json!({"snapshot": "snp_01JF7Q3XKZ8T2M4N6P8R0S2V4Z", "auto_name": true})).await;
+    assert_eq!(g.json()["name"], "srv-1");
+    assert_eq!(g.json().get("snapshot_name"), None);
+}
+
+#[tokio::test]
 async fn logs_stream_ndjson_from_an_offset_and_errors_before_the_first_line() {
     let fake = FakeBackend::new();
     let r = app(&fake);

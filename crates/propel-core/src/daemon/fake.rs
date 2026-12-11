@@ -98,6 +98,7 @@ pub fn instance(n: u32, name: Option<String>, snapshot: &str) -> Instance {
         id: format!("ins_01JQ8000000000000000000{n:03}"),
         name,
         snapshot: snapshot.to_owned(),
+        snapshot_name: (snapshot == SNAPSHOT_ID).then(|| SNAPSHOT_NAME.to_owned()),
         state: InstanceState::Ready,
         slot: Some(slot),
         memory_backing: MemoryBacking::Hugetlb2m,
@@ -379,24 +380,25 @@ impl Backend for FakeBackend {
     fn spawn(&self, req: CreateInstanceRequest) -> Result<Vec<Instance>> {
         let mut s = self.enter("spawn", format!("spawn {} x{}", req.snapshot, req.count))?;
         s.last_spawn = Some(req.clone());
-        let snap = s
+        let found = s
             .snapshots
             .iter()
             .find(|x| snapshot_matches(x, &req.snapshot))
-            .and_then(|x| x.manifest.get("id").and_then(Value::as_str))
-            .ok_or_else(|| not_found("snapshot", &req.snapshot))?
-            .to_owned();
-        let names: Vec<Option<String>> = (0..req.count)
-            .map(|i| {
-                req.name.as_ref().map(|n| {
-                    if req.count == 1 {
-                        n.clone()
-                    } else {
-                        format!("{n}-{}", i + 1)
-                    }
-                })
-            })
-            .collect();
+            .ok_or_else(|| not_found("snapshot", &req.snapshot))?;
+        let field = |k: &str| found.manifest.get(k).and_then(Value::as_str).map(str::to_owned);
+        let snap = field("id").ok_or_else(|| not_found("snapshot", &req.snapshot))?;
+        let snap_name = field("name");
+        let names: Vec<Option<String>> = if req.name.is_none() && req.auto_name {
+            let live = s.instances.iter().filter_map(|i| i.name.as_deref());
+            crate::instance::auto_names(snap_name.as_deref(), live, req.count)
+                .into_iter()
+                .map(Some)
+                .collect()
+        } else {
+            (0..req.count)
+                .map(|i| crate::instance::instance_name(req.name.as_deref(), i, req.count))
+                .collect()
+        };
         if let Some(taken) = s
             .instances
             .iter()
@@ -424,6 +426,7 @@ impl Backend for FakeBackend {
             let n = s.next;
             s.next += 1;
             let mut i = instance(n, name, &snap);
+            i.snapshot_name.clone_from(&snap_name);
             if req.wait == WaitMode::None {
                 i.state = InstanceState::Starting;
             }
@@ -470,6 +473,7 @@ impl Backend for FakeBackend {
         let n = s.next;
         s.next += 1;
         let mut i = instance(n, old.name.clone(), &old.snapshot);
+        i.snapshot_name.clone_from(&old.snapshot_name);
         // Same slot, same ports.
         i.slot = old.slot;
         i.ports = old.ports.clone();

@@ -375,6 +375,29 @@ fn several_instances_number_their_name() {
 }
 
 #[test]
+fn auto_names_take_the_lowest_free_numbers_and_stay_valid() {
+    assert_eq!(auto_names(Some("survival"), [], 1), ["survival-1"]);
+    assert_eq!(
+        auto_names(Some("survival"), ["survival-1", "survival-3", "skyblock-2"], 3),
+        ["survival-2", "survival-4", "survival-5"]
+    );
+    // Freed numbers come back; other bases don't count.
+    assert_eq!(auto_names(Some("a"), ["a-2", "b-1"], 1), ["a-1"]);
+    // An unnamed snapshot (or an empty name) gets the default base.
+    assert_eq!(auto_names(None, ["srv-1"], 2), ["srv-2", "srv-3"]);
+    assert_eq!(auto_names(Some(""), [], 1), ["srv-1"]);
+    assert!(auto_names(Some("x"), [], 0).is_empty());
+    // A 63-character base is cut so `<base>-<n>` still passes name validation.
+    let long = "a".repeat(63);
+    for n in auto_names(Some(&long), [], 12) {
+        assert!(n.len() <= 63, "{n}");
+        crate::build::check_name(&n).unwrap();
+    }
+    let ten = auto_names(Some(&long), [], 10);
+    assert_eq!(ten[9], format!("{}-10", "a".repeat(60)));
+}
+
+#[test]
 fn an_instances_dir_is_under_the_run_dirs_instances() {
     assert_eq!(
         dir_of(Path::new("/run/propel"), A),

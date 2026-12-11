@@ -581,6 +581,7 @@ Restores `count` instances of a snapshot. The response comes once all of them ar
 |---|---|---|---|
 | `snapshot` | string | required | id, unique id prefix or name |
 | `name` | string | none | `[a-z0-9][a-z0-9._-]{0,62}`, not starting with `snp_`. With `count > 1`, the instances are named `<name>-1` … `<name>-<count>` |
+| `auto_name` | bool | `false` | without `name`: name each instance `<snapshot name>-<n>` (`srv-<n>` for an unnamed snapshot), with the lowest `n ≥ 1` no live instance holds, so a killed instance's number is reused. The daemon picks the names atomically, so concurrent spawns never collide; the base is shortened to keep a name within 63 characters. Ignored when `name` is set. The CLI sends it whenever `--name` is absent |
 | `count` | integer | `1` | `1..=64`. Anything else is `400` (`count must be in 1..=64`) |
 | `clock_offset_ms` | integer | `0` | the guest's wall clock is stepped to the host's plus this offset (may be negative) |
 | `wait` | `"ready"` \| `"none"` | `"ready"` | `ready`: answer once the server answers a Server List Ping (SLP). `none`: answer right after the restore and clock step, with `state: "starting"` |
@@ -592,7 +593,8 @@ Restores `count` instances of a snapshot. The response comes once all of them ar
 
 **Semantics:**
 
-- Names are checked first, so a conflict fails before anything is restored. Then the snapshot is
+- Names are checked first, so a conflict fails before anything is restored. A `reset` keeps the
+  name, automatic or not. Then the snapshot is
   resolved and checked for eligibility, and its hot tier is made usable (rehydrated from the disk
   tier if needed). The instances are then started in parallel. Each one takes a capacity turn,
   admits (instance cap, network slot, hugepages or RAM), restores and waits for SLP.
@@ -791,6 +793,7 @@ These routes are fixed now and answer every method with `501 not_implemented` (C
 | `id` | string | `ins_<ULID>` |
 | `name` | string \| null | |
 | `snapshot` | string | the snapshot id it was restored from |
+| `snapshot_name` | string, optional | that snapshot's name, absent for an unnamed snapshot |
 | `state` | string | see [states](#instance-states) |
 | `slot` | integer \| null | the network slot (its netns and host-port block) |
 | `memory_backing` | `"hugetlb-2m"` \| `"uffd-4k"` \| `"file-4k"` | decided once, at daemon start |
