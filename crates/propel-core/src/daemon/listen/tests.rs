@@ -114,7 +114,7 @@ struct Running {
     addr: SocketAddr,
     token: String,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<Result<()>>>,
+    thread: Option<std::thread::JoinHandle<Result<ExitReason>>>,
     _d: tempfile::TempDir,
 }
 
@@ -156,9 +156,23 @@ fn start(fake: Arc<FakeBackend>, idle_exit: Option<Duration>) -> Running {
 }
 
 impl Running {
-    fn stop(mut self) -> Result<()> {
+    fn stop(mut self) -> Result<ExitReason> {
         let _ = self.stop.take().unwrap().send(());
         self.thread.take().unwrap().join().unwrap()
+    }
+
+    /// Waits (up to 10 s) for the daemon to end by itself.
+    fn exited(mut self) -> Result<ExitReason> {
+        let t = std::time::Instant::now();
+        while !self.thread.as_ref().unwrap().is_finished() {
+            assert!(t.elapsed() < Duration::from_secs(10), "never exited");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.thread.take().unwrap().join().unwrap()
+    }
+
+    fn running(&self) -> bool {
+        !self.thread.as_ref().unwrap().is_finished()
     }
 }
 
@@ -213,7 +227,7 @@ fn curl_talks_to_the_unix_socket_and_the_token_guards_tcp() {
     assert_eq!(code, 200);
     // Stopping shuts the backend down and removes the socket.
     let sock_path = d.sock.clone();
-    d.stop().unwrap();
+    assert_eq!(d.stop().unwrap(), ExitReason::Signal);
     assert!(fake.state().calls.contains(&"shutdown".to_owned()));
     assert!(!sock_path.exists());
 }
@@ -226,17 +240,55 @@ fn an_idle_daemon_exits_by_itself_but_not_while_busy() {
         None,
         crate::daemon::fake::SNAPSHOT_ID,
     ));
-    let mut d = start(fake.clone(), Some(Duration::from_millis(1)));
+    let d = start(fake.clone(), Some(Duration::from_millis(1)));
     // Busy (an instance runs): still up after a few idle checks.
     std::thread::sleep(Duration::from_millis(2500));
-    assert!(!d.thread.as_ref().unwrap().is_finished());
+    assert!(d.running());
     fake.state().instances.clear();
-    let t = std::time::Instant::now();
-    while !d.thread.as_ref().unwrap().is_finished() {
-        assert!(t.elapsed() < Duration::from_secs(10), "never exited");
-        std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(d.exited().unwrap(), ExitReason::Idle);
+    assert_eq!(
+        fake.state().calls,
+        ["shutdown"],
+        "shut down once, before returning"
+    );
+}
+
+#[test]
+fn a_background_disk_tier_or_a_build_alone_keeps_an_idle_daemon_up() {
+    // Nothing but a disk tier being compressed: idle exit (and so --idle-poweroff) waits.
+    let fake = FakeBackend::new();
+    fake.state().disk_tiers_pending = 1;
+    let d = start(fake.clone(), Some(Duration::from_millis(1)));
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(d.running(), "a pending disk tier blocks idle exit");
+    assert!(!fake.state().calls.contains(&"shutdown".to_owned()));
+    // The disk tier is done but a build runs: still up.
+    {
+        let mut s = fake.state();
+        s.disk_tiers_pending = 0;
+        s.prepares_in_flight = 1;
     }
-    d.thread.take().unwrap().join().unwrap().unwrap();
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(d.running(), "a build in flight blocks idle exit");
+    fake.state().prepares_in_flight = 0;
+    assert_eq!(d.exited().unwrap(), ExitReason::Idle);
+}
+
+#[test]
+fn a_signal_before_idle_exit_is_a_signal_and_a_shutdown_that_panics_is_an_error() {
+    // A stop that comes first is a signal, even with idle exit armed.
+    let d = start(FakeBackend::new(), Some(Duration::from_secs(3600)));
+    assert_eq!(d.stop().unwrap(), ExitReason::Signal);
+    // A shutdown that panics never reports an exit reason (nothing powers off after it), and
+    // isn't run a second time.
+    let fake = FakeBackend::new();
+    fake.state().shutdown_panics = true;
+    let d = start(fake.clone(), Some(Duration::from_millis(1)));
+    let sock = d.sock.clone();
+    let e = d.exited().unwrap_err();
+    assert!(e.to_string().contains("shutting the daemon down"), "{e}");
+    assert_eq!(fake.state().calls, ["shutdown"]);
+    assert!(!sock.exists());
 }
 
 #[test]

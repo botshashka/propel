@@ -582,9 +582,14 @@ pub struct ServeArgs {
     /// Run as a session daemon (no systemd, no delegated cgroup).
     #[arg(long)]
     pub session: bool,
-    /// Exit after this long without instances or requests.
+    /// Exit after this long without instances, builds, disk tiers being written or requests.
     #[arg(long, value_name = "DUR")]
     pub idle_exit: Option<HumanDuration>,
+    /// After an idle exit (never a signal or an error), power the machine off with
+    /// `systemctl poweroff --no-block`, once everything is shut down: for a VM that exists only
+    /// to run this daemon (the macOS Lima VM).
+    #[arg(long, requires = "idle_exit", conflicts_with = "session")]
+    pub idle_poweroff: bool,
     #[arg(long, value_enum, default_value_t = MemoryBackingArg::Auto)]
     pub memory_backing: MemoryBackingArg,
     #[arg(long, value_enum, default_value_t = HugepagesArg::Dynamic)]
@@ -631,6 +636,28 @@ impl ServeArgs {
     }
 }
 
+/// A size in GiB: `11`, `11G`, `11GiB` (any case), within `min..=max`.
+pub fn parse_gib(s: &str, min: u32, max: u32) -> Result<u32, String> {
+    let lower = s.trim().to_ascii_lowercase();
+    let digits = lower
+        .strip_suffix("gib")
+        .or_else(|| lower.strip_suffix('g'))
+        .unwrap_or(&lower);
+    match digits.parse::<u32>() {
+        Ok(n) if (min..=max).contains(&n) => Ok(n),
+        Ok(_) => Err(format!("{s:?}: must be {min}–{max} GiB")),
+        Err(_) => Err(format!("{s:?}: expected GiB, e.g. 11 or 11GiB")),
+    }
+}
+
+fn parse_memory_gib(s: &str) -> Result<u32, String> {
+    parse_gib(s, propel_core::macos::MIN_MEMORY_GIB, 1024)
+}
+
+fn parse_disk_gib(s: &str) -> Result<u32, String> {
+    parse_gib(s, propel_core::macos::MIN_DISK_GIB, 8192)
+}
+
 #[derive(Debug, Subcommand)]
 pub enum VmCmd {
     /// Start propel-vm and wait for its daemon (every command does this on demand).
@@ -654,16 +681,20 @@ pub enum VmCmd {
         #[arg(long)]
         force: bool,
     },
-    /// Show or change propel-vm's CPUs, memory and disk (it must be stopped to change them).
+    /// Show or change propel-vm's CPUs, memory, disk and idle timeout (an idle VM is stopped
+    /// for a new shape; it starts again with the next command).
     Config {
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
         cpus: Option<u32>,
-        /// Memory in GiB.
-        #[arg(long, value_name = "GiB", value_parser = clap::value_parser!(u32).range(i64::from(propel_core::macos::MIN_MEMORY_GIB)..=1024))]
+        /// Memory in GiB (`11` or `11GiB`).
+        #[arg(long, value_name = "GiB", value_parser = parse_memory_gib)]
         memory: Option<u32>,
         /// Disk in GiB (it can only grow).
-        #[arg(long, value_name = "GiB", value_parser = clap::value_parser!(u32).range(i64::from(propel_core::macos::MIN_DISK_GIB)..=8192))]
+        #[arg(long, value_name = "GiB", value_parser = parse_disk_gib)]
         disk: Option<u32>,
+        /// Power propel-vm off after this long unused (`15m`, `30m`, `2h`; `off` never does).
+        #[arg(long, value_name = "DUR|off")]
+        idle_timeout: Option<crate::lima::IdleTimeout>,
     },
     /// Install this build's daemon in propel-vm (done automatically when it is idle).
     Upgrade {

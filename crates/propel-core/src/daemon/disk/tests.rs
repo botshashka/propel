@@ -102,3 +102,27 @@ fn cancelling_stops_a_job_and_leaves_it_pending() {
     jobs.wait();
     assert!(snapshots::disk_ready(&fx.load(A)) && snapshots::disk_ready(&fx.load(B)));
 }
+
+#[test]
+fn a_disk_tier_being_written_counts_as_pending_and_keeps_the_daemon_busy() {
+    let fx = Fx::new();
+    fx.pending(A, 2);
+    // Hold the tier lock: the job writes its chunks, then waits to commit them.
+    let held = crate::fsx::lock_file(&snapshots::tier_lock_path(&fx.store, A), true)
+        .unwrap()
+        .unwrap();
+    let jobs = DiskJobs::new(fx.store.clone(), false);
+    jobs.start(A);
+    for _ in 0..10 {
+        assert_eq!(jobs.pending(), 1);
+        // What the supervisor's `busy` sees with no instance and no build: busy, so idle exit
+        // (and --idle-poweroff after it) waits for the compression.
+        assert!(crate::daemon::busy_with(0, 0, jobs.pending()));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(held);
+    jobs.wait();
+    assert_eq!(jobs.pending(), 0);
+    assert!(!crate::daemon::busy_with(0, 0, jobs.pending()));
+    assert!(snapshots::disk_ready(&fx.load(A)));
+}

@@ -355,7 +355,7 @@ propel VERSION · macOS ARCH · Apple M3 Pro
 ✓ macOS          15.3.1
 ✓ Lima           limactl version 2.0.3
 
-Ready: this Mac can run Propel (the daemon runs in propel-vm, started on demand).
+Ready: this Mac can run Propel (its Linux VM, propel-vm, starts on demand and sleeps when unused).
 "
         .replace("VERSION", env!("CARGO_PKG_VERSION"))
         .replace(

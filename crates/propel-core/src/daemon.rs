@@ -100,10 +100,31 @@ pub trait Backend: Send + Sync + 'static {
     fn kill(&self, arg: &str, ignore_missing: bool) -> Result<DeleteInstanceResponse>;
 
     /// Whether anything runs (instances, builds, background disk tiers): an idle-exit daemon
-    /// stays up while it does.
+    /// stays up while it does ([`busy_with`]).
     fn busy(&self) -> bool;
 
     /// Stops everything the daemon runs (spec §3.2 SIGTERM): in-flight builds cancelled, every
     /// instance killed and reaped, the hugepage pool back to its baseline.
     fn shutdown(&self);
+}
+
+/// The one rule every [`Backend::busy`] applies: a live instance, a build in flight or a disk
+/// tier still being written keeps an idle-exit daemon up. Idle exit (and `--idle-poweroff`
+/// after it) never cuts any of them short.
+pub fn busy_with(live_instances: usize, builds: usize, disk_tiers_pending: u32) -> bool {
+    live_instances > 0 || builds > 0 || disk_tiers_pending > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::busy_with;
+
+    #[test]
+    fn instances_builds_and_pending_disk_tiers_each_keep_the_daemon_busy() {
+        assert!(!busy_with(0, 0, 0), "idle");
+        assert!(busy_with(1, 0, 0), "an instance");
+        assert!(busy_with(0, 1, 0), "a build");
+        assert!(busy_with(0, 0, 1), "a background disk tier alone");
+        assert!(busy_with(3, 2, 5));
+    }
 }

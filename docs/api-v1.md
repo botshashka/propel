@@ -97,10 +97,14 @@ or the token file can't be read or written, the daemon exits before serving any 
   itself. `propel serve --session` binds its own sockets and ignores `LISTEN_FDS`.
 - If the daemon binds the Unix socket itself, a stale socket file is replaced. A socket that a live
   daemon answers on is `in_use`.
-- On SIGTERM or SIGINT, or after `--idle-exit DUR` with no requests and nothing running, the daemon
-  stops accepting connections. It then cancels builds, kills every instance and returns the hugepage
-  pool to its baseline. Open streams, such as a followed log, are cut. A spawn, reset or build
-  still in flight gets `503` `daemon_unreachable` ("it is shutting down").
+- On SIGTERM or SIGINT, or after `--idle-exit DUR` with no requests and nothing running (no
+  instance, build or background disk tier), the daemon stops accepting connections. It then
+  cancels builds, kills every instance and returns the hugepage pool to its baseline. Open
+  streams, such as a followed log, are cut. A spawn, reset or build still in flight gets `503`
+  `daemon_unreachable` ("it is shutting down"). With `--idle-poweroff`, an idle exit (never a
+  signal) then runs `systemctl poweroff --no-block`: the macOS Lima VM sleeps this way after
+  30 minutes unused, so HTTP clients there see the API go away until a `propel` command (or
+  `propel vm start`) wakes it, or `propel vm config --idle-timeout off` keeps it up.
 
 ### macOS (Lima)
 

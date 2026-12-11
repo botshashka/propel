@@ -258,20 +258,47 @@ fn destroy_needs_force_and_cleans_up() {
 }
 
 #[test]
-fn config_changes_a_stopped_vm() {
+fn config_changes_the_shape_of_an_idle_vm() {
     let m = Mac::running("b1");
     // No flags: show.
     let r = m.run(&["vm", "config", "--json"]);
     assert_eq!(r.code, 0);
     assert_eq!(r.json()["cpus"], 8);
+    let changed = |m: &Mac| {
+        m.lima
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("stop") || c.starts_with("edit"))
+    };
+    // Running with an instance: refused, nothing stopped.
+    m.lima.fake.state().instances = vec![propel_core::daemon::fake::instance(1, None, "snp")];
     let r = m.run(&["vm", "config", "--cpus", "4"]);
     assert_eq!(r.code, 2);
-    assert!(r.err.contains("propel vm stop"), "{}", r.err);
-    let m = m.stopped();
+    assert!(
+        r.err.contains("runs 1 instance(s)") && r.err.contains("propel kill --all"),
+        "{}",
+        r.err
+    );
+    assert!(!changed(&m));
+    // Running and idle: stopped, then edited; the next command starts it again.
+    m.lima.fake.state().instances.clear();
+    let r = m.run(&["vm", "config", "--memory", "11GiB", "--json"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(r.json()["status"], "stopped");
+    assert!(
+        r.err.contains("Stopping propel-vm to reconfigure it")
+            && r.err.contains("it starts again with the next command"),
+        "{}",
+        r.err
+    );
+    let calls = m.lima.calls();
+    let at = |c: &str| calls.iter().position(|x| x == c).unwrap();
+    assert!(at("stop propel-vm") < at("edit --tty=false propel-vm --memory 11"));
+    // Stopped: edited as is.
     let r = m.run(&["vm", "config", "--disk", "40"]);
     assert_eq!(r.code, 2);
     assert!(r.err.contains("disks only grow"), "{}", r.err);
-    let r = m.run(&["vm", "config", "--cpus", "4", "--disk", "80"]);
+    let r = m.run(&["vm", "config", "--cpus", "4", "--disk", "80g"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(
         m.lima
@@ -285,15 +312,78 @@ fn config_changes_a_stopped_vm() {
             .calls()
             .contains(&"edit --tty=false propel-vm --memory 6".to_owned())
     );
-    // Clap bounds.
+    // Clap bounds and spellings.
     for bad in [
         &["vm", "config", "--memory", "2"][..],
+        &["vm", "config", "--memory", "2GiB"],
+        &["vm", "config", "--memory", "lots"],
         &["vm", "config", "--disk", "10"],
         &["vm", "config", "--cpus", "0"],
+        &["vm", "config", "--idle-timeout", "30s"],
+        &["vm", "config", "--idle-timeout", "soon"],
     ] {
         assert_eq!(m.run(bad).code, 2, "{bad:?}");
     }
     assert_eq!(Mac::absent().run(&["vm", "config"]).code, 5);
+}
+
+#[test]
+fn gib_values_take_a_unit_or_none() {
+    use crate::cli::parse_gib;
+    for (s, n) in [("11", 11), ("11GiB", 11), ("11gib", 11), ("11G", 11), (" 8g ", 8)] {
+        assert_eq!(parse_gib(s, 4, 1024), Ok(n), "{s}");
+    }
+    assert!(
+        parse_gib("3", 4, 1024)
+            .unwrap_err()
+            .contains("must be 4–1024 GiB")
+    );
+    assert!(parse_gib("11MB", 4, 1024).unwrap_err().contains("expected GiB"));
+    assert!(parse_gib("", 4, 1024).is_err());
+}
+
+#[test]
+fn config_sets_the_idle_timeout_inside_the_vm() {
+    use crate::lima::{IdleTimeout, idle_script};
+    let shell = |t: IdleTimeout| format!("shell --workdir / propel-vm sudo sh -c {}", idle_script(t));
+    let m = Mac::running("b1");
+    let r = m.run(&["vm", "config", "--idle-timeout", "15m"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        r.err.contains("Setting propel-vm to power off after 15m unused"),
+        "{}",
+        r.err
+    );
+    let fifteen = "15m".parse().unwrap();
+    assert!(m.lima.calls().contains(&shell(fifteen)), "{:?}", m.lima.calls());
+    assert_eq!(m.lima.ssh_calls(), 1);
+    let r = m.run(&["vm", "config", "--idle-timeout", "off", "-q"]);
+    assert_eq!((r.code, r.err.as_str()), (0, ""));
+    assert!(m.lima.calls().contains(&shell(IdleTimeout::Off)));
+    let r = m.run(&["vm", "config", "--idle-timeout", "0"]);
+    assert!(r.err.contains("idle timeout off"), "{}", r.err);
+    // Busy: refused, as the daemon's restart would end what runs.
+    m.lima.fake.state().prepares_in_flight = 1;
+    let r = m.run(&["vm", "config", "--idle-timeout", "2h"]);
+    assert_eq!(r.code, 2);
+    assert!(
+        r.err.contains("runs 0 instance(s) and 1 build(s)") && r.err.contains("restarts its daemon"),
+        "{}",
+        r.err
+    );
+    m.lima.fake.state().prepares_in_flight = 0;
+    let n = m.lima.ssh_calls();
+    // Stopped, with a new shape too: edited first, then started for the timeout.
+    let m = m.stopped();
+    let r = m.run(&["vm", "config", "--cpus", "6", "--idle-timeout", "2h", "--json"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(r.json()["status"], "running");
+    let calls = m.lima.calls();
+    let at = |c: &str| calls.iter().position(|x| x == c).unwrap();
+    let two_hours = shell("2h".parse().unwrap());
+    assert!(at("edit --tty=false propel-vm --cpus 6") < at("start --tty=false propel-vm"));
+    assert!(at("start --tty=false propel-vm") < at(&two_hours));
+    assert_eq!(m.lima.ssh_calls(), n + 1);
 }
 
 #[test]
@@ -381,7 +471,7 @@ fn doctor_adds_the_bridge_rows() {
         check(&v, VM)["summary"]
             .as_str()
             .unwrap()
-            .ends_with("(starts on demand)")
+            .ends_with("(asleep: the next command starts it)")
     );
     assert_eq!(check(&v, "daemon")["status"], "skip");
     // Running with nothing answering: a failure.
@@ -479,10 +569,10 @@ fn setup_on_a_mac_end_to_end() {
         r.out
             .contains("next: propel init --accept-eula && propel build && propel spawn")
     );
-    // Progress on stderr; the VM got the host's default shape (4 P-cores, 16 GiB → 10 GiB).
+    // Progress on stderr; the VM got the host's default shape (4 P-cores, 16 GiB → 6 GiB).
     assert!(
         r.err
-            .contains("· Creating propel-vm (4 CPUs, 10 GiB memory, 60 GiB disk"),
+            .contains("· Creating propel-vm (4 CPUs, 6 GiB memory, 60 GiB disk"),
         "{}",
         r.err
     );
@@ -555,12 +645,12 @@ fn spawn_ls_and_reset_drop_direct_addresses_and_use_no_ssh() {
 #[test]
 fn a_command_starts_a_stopped_vm_with_one_status_line() {
     let m = Mac::running("b1").stopped();
-    let r = m.run(&["ls"]);
+    let r = m.run(&["snapshots", "ls"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert_eq!(r.err, "· Starting propel-vm (Lima, ~10–20 s)…\n");
     m.lima.halt();
     m.lima.st().running = false;
-    let r = m.run(&["ls", "-q"]);
+    let r = m.run(&["snapshots", "ls", "-q"]);
     assert_eq!((r.code, r.err.as_str()), (0, ""));
 }
 
@@ -585,6 +675,109 @@ fn busy_mismatches_refuse_work_but_allow_draining() {
         r.err
     );
     assert_eq!(m.lima.fake.state().build_id.as_deref(), Some("b1"));
+}
+
+/// `ls`, `kill` and `ping` against a sleeping VM: answered from one `limactl list`, never a
+/// `limactl start` and never SSH (nothing can run in a stopped VM).
+#[test]
+fn ls_kill_and_ping_never_wake_a_sleeping_vm() {
+    let m = Mac::running("b1").stopped();
+    let none = "No instances. propel spawn restores one.\n";
+    let nothing = "No running instances.\n";
+    for (args, out) in [
+        (&["ls"][..], none),
+        (&["ls", "--all"], none),
+        (&["ls", "--snapshot", "lp-demo"], none),
+        (&["ls", "--json"], "[]\n"),
+        (&["kill"], nothing),
+        (&["kill", "--all"], nothing),
+        (&["kill", "--snapshot", "lp-demo"], nothing),
+        (&["kill", "--json"], "[]\n"),
+        (&["kill", "--all", "-q"], ""),
+        (&["kill", "lp-demo-1", "--ignore-missing"], nothing),
+        (&["kill", "a", "b", "--ignore-missing", "--json"], "[]\n"),
+    ] {
+        let r = m.run(args);
+        assert_eq!((r.code, r.out.as_str(), r.err.as_str()), (0, out, ""), "{args:?}");
+    }
+    // A named instance can't be running: not found (exit 5).
+    let r = m.run(&["kill", "lp-demo-1"]);
+    assert_eq!(r.code, 5);
+    assert!(
+        r.err
+            .contains("lp-demo-1 (propel-vm is asleep, so no instance runs)"),
+        "{}",
+        r.err
+    );
+    let r = m.run(&["ping"]);
+    assert_eq!(r.code, 5);
+    assert!(
+        r.err.contains("no running instance") && r.err.contains("propel spawn"),
+        "{}",
+        r.err
+    );
+    let r = m.run(&["ping", "lp-demo-1", "--json"]);
+    assert_eq!(r.code, 5);
+    assert_eq!(r.error().error.code, ErrorCode::NotFound);
+    let calls = m.lima.calls();
+    assert!(calls.iter().all(|c| c == "list --json"), "{calls:?}");
+    assert_eq!(m.lima.ssh_calls(), 0);
+    assert!(!m.lima.st().running, "still asleep");
+    // Even a daemon of another build in it stays asleep (no upgrade).
+    m.lima.fake.state().build_id = Some("old".into());
+    assert_eq!(m.run(&["ls"]).code, 0);
+    assert!(!m.lima.st().running);
+
+    // An explicit --host skips the bridge (and so the shortcut): its own daemon's answer.
+    let sock = format!("unix:{}", m.b.socket.display());
+    assert_eq!(m.run(&["--host", &sock, "ls"]).code, 3, "nothing listens there");
+    // Absent: setup first. Awake: the daemon answers as usual (no instance to ping).
+    assert_eq!(Mac::absent().run(&["ls"]).code, 3);
+    let m = Mac::running("b1");
+    let r = m.run(&["ping", "--json"]);
+    assert_eq!(r.code, 5);
+    assert_eq!(r.error().error.code, ErrorCode::NotFound);
+    assert!(m.lima.calls().is_empty());
+}
+
+#[test]
+fn a_mac_out_of_memory_hints_at_more_vm_memory() {
+    let m = Mac::running("b1");
+    let snap = "snp_01JF7Q3XKZ8T2M4N6P8R0S2V4W";
+    let refuse = |resource: &str| {
+        m.lima.fake.state().fail.insert(
+            "spawn",
+            PropelError::CapacityExhausted {
+                resource: resource.into(),
+                need: 1024,
+                available: 0,
+                retry_after_s: 5,
+            },
+        );
+    };
+    refuse("2 MiB hugepages (the pool grew to 0 of 1024 requested)");
+    let r = m.run(&["spawn", snap]);
+    assert_eq!(r.code, 7, "{}", r.err);
+    assert!(
+        r.err.contains("hint:  propel vm config --memory 11GiB"),
+        "{}",
+        r.err
+    );
+    let r = m.run(&["spawn", snap, "--json"]);
+    let d = r.error().error.details.unwrap();
+    assert_eq!(d["hint"], crate::MAC_MEMORY_HINT);
+    assert_eq!(d["retry_after_s"], 5, "the daemon's details are kept");
+    // Out of instance slots: more memory wouldn't help.
+    refuse("instances: all 8 of this daemon's slots are in use (propel serve --max-instances)");
+    let r = m.run(&["spawn", snap]);
+    assert_eq!(r.code, 7);
+    assert!(!r.err.contains("hint:"), "{}", r.err);
+    // Through --host it is the daemon's own error.
+    refuse("RAM for a 4 KiB guest");
+    let sock = format!("unix:{}", m.b.socket.display());
+    let r = m.run(&["--host", &sock, "spawn", snap]);
+    assert_eq!(r.code, 7);
+    assert!(!r.err.contains("hint:"), "{}", r.err);
 }
 
 #[test]

@@ -3,7 +3,9 @@
 //! and the rendering of `propel setup` on macOS.
 
 use crate::cli::VmCmd;
-use crate::lima::{Bridge, LimaInstance, PAYLOAD_FILE, Policy, RENDERED, SetupReport, VM, VmStatus};
+use crate::lima::{
+    Bridge, IdleTimeout, LimaInstance, PAYLOAD_FILE, Policy, RENDERED, SetupReport, VM, VmStatus,
+};
 use crate::{Out, emit_json, line};
 use propel_core::daemon::listen::TOKEN_FILE;
 use propel_core::doctor::{Check, Status};
@@ -33,7 +35,12 @@ pub fn run(b: &Bridge, c: &VmCmd, o: Out, out: &mut dyn Write, err: &mut dyn Wri
         VmCmd::Status => {}
         VmCmd::Shell { command } => return shell(b, command, &mut say),
         VmCmd::Destroy { force } => return destroy(b, *force, o, out, &mut say),
-        VmCmd::Config { cpus, memory, disk } => config(b, *cpus, *memory, *disk, &mut say)?,
+        VmCmd::Config {
+            cpus,
+            memory,
+            disk,
+            idle_timeout,
+        } => config(b, *cpus, *memory, *disk, *idle_timeout, &mut say)?,
         VmCmd::Upgrade { force } => upgrade(b, *force, &mut say)?,
     }
     show(&b.status()?, o, out)
@@ -153,22 +160,35 @@ fn destroy(b: &Bridge, force: bool, o: Out, out: &mut dyn Write, say: &mut dyn F
     )
 }
 
+/// `vm config`: a new shape (Lima changes a stopped VM, so an idle running one is stopped first
+/// and starts again with the next command), then the idle timeout (applied inside the VM, which
+/// is started for it).
 fn config(
     b: &Bridge,
     cpus: Option<u32>,
     memory: Option<u32>,
     disk: Option<u32>,
+    idle: Option<IdleTimeout>,
     say: &mut dyn FnMut(&str),
 ) -> Result<()> {
     let i = existing(b)?;
-    if cpus.is_none() && memory.is_none() && disk.is_none() {
-        return Ok(());
+    if cpus.is_some() || memory.is_some() || disk.is_some() {
+        reshape(b, &i, cpus, memory, disk, say)?;
     }
-    if i.running() {
-        return Err(PropelError::InvalidArgument(format!(
-            "{VM} is running; Lima changes a stopped VM: `propel vm stop`, then this again, then `propel vm start`"
-        )));
+    match idle {
+        Some(t) => set_idle(b, t, say),
+        None => Ok(()),
     }
+}
+
+fn reshape(
+    b: &Bridge,
+    i: &LimaInstance,
+    cpus: Option<u32>,
+    memory: Option<u32>,
+    disk: Option<u32>,
+    say: &mut dyn FnMut(&str),
+) -> Result<()> {
     let current = i.disk.map(|d| d >> 30);
     if let (Some(want), Some(have)) = (disk, current)
         && u64::from(want) < have
@@ -186,8 +206,38 @@ fn config(
         args.push(k);
         args.push(v);
     }
-    say(&format!("Reconfiguring {VM}…"));
+    if i.running() {
+        if let Some(what) = busy(b) {
+            return Err(PropelError::InvalidArgument(format!(
+                "{VM} runs {what}; Lima changes a stopped VM, and stopping it ends them: let them finish or `propel kill --all`, then this again"
+            )));
+        }
+        say(&format!("Stopping {VM} to reconfigure it…"));
+        b.limactl.run(&["stop", VM])?;
+    }
+    say(&format!(
+        "Reconfiguring {VM} (it starts again with the next command)…"
+    ));
     b.limactl.run(&args).map(drop)
+}
+
+/// Writes the idle timeout into the VM (started for it) and restarts its daemon on it: refused
+/// while instances or builds run, as the restart would end them.
+fn set_idle(b: &Bridge, t: IdleTimeout, say: &mut dyn FnMut(&str)) -> Result<()> {
+    if !existing(b)?.running() {
+        say(&format!("Starting {VM}…"));
+        b.limactl.run(&["start", "--tty=false", VM])?;
+    }
+    if let Some(what) = busy(b) {
+        return Err(PropelError::InvalidArgument(format!(
+            "{VM} runs {what}; a new idle timeout restarts its daemon and ends them: let them finish or `propel kill --all`, then this again"
+        )));
+    }
+    say(&match t {
+        IdleTimeout::Off => format!("Turning {VM}'s idle timeout off (it runs until `propel vm stop`)…"),
+        IdleTimeout::After(d) => format!("Setting {VM} to power off after {d} unused…"),
+    });
+    b.set_idle_timeout(t)
 }
 
 fn upgrade(b: &Bridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<()> {
@@ -289,7 +339,7 @@ pub fn doctor_checks(b: &Bridge, lima_ok: bool) -> Vec<Check> {
             VM,
             "Lima VM",
             Status::Pass,
-            format!("{} (starts on demand)", status_lines(&s)[0]),
+            format!("{} (asleep: the next command starts it)", status_lines(&s)[0]),
         ),
         other => Check::new(VM, "Lima VM", Status::Fail, format!("{VM} is {other}"))
             .fix("propel vm stop --force && propel vm start"),

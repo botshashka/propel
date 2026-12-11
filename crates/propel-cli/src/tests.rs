@@ -307,6 +307,75 @@ fn serve_plans_its_listeners_and_host_summary() {
     );
 }
 
+/// Records every command line; fails them all when `fail` is set.
+#[derive(Default)]
+struct Cmds {
+    lines: std::sync::Mutex<Vec<String>>,
+    fail: bool,
+}
+
+impl propel_core::setup::Runner for Cmds {
+    fn run(&self, argv: &[&str]) -> propel_core::Result<()> {
+        self.lines.lock().unwrap().push(argv.join(" "));
+        if self.fail {
+            return Err(PropelError::Internal("systemctl failed".into()));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn idle_poweroff_runs_only_after_an_idle_exit() {
+    use clap::Parser;
+    use propel_core::daemon::listen::ExitReason;
+    let args = |argv: &[&str]| {
+        let cli = Cli::try_parse_from(["propel", "serve"].into_iter().chain(argv.iter().copied())).unwrap();
+        let Cmd::Serve(a) = cli.cmd else { panic!() };
+        a
+    };
+    let on = args(&["--idle-exit", "30m", "--idle-poweroff"]);
+    assert!(on.idle_poweroff);
+    let after = |ended, a: &crate::cli::ServeArgs| {
+        let r = Cmds::default();
+        let res = crate::serve::after_exit(ended, a, &r);
+        (res, r.lines.into_inner().unwrap())
+    };
+    // An idle exit with the flag: one asynchronous poweroff.
+    let (res, lines) = after(Ok(ExitReason::Idle), &on);
+    res.unwrap();
+    assert_eq!(lines, ["systemctl poweroff --no-block"]);
+    // A signal, an error, or an idle exit without the flag: never.
+    let (res, lines) = after(Ok(ExitReason::Signal), &on);
+    res.unwrap();
+    assert!(lines.is_empty(), "a signal never powers off");
+    let (res, lines) = after(Err(PropelError::Internal("shutdown panicked".into())), &on);
+    assert_eq!(res.unwrap_err().code(), ErrorCode::Internal, "the error is kept");
+    assert!(lines.is_empty(), "an error never powers off");
+    let (res, lines) = after(Ok(ExitReason::Idle), &args(&["--idle-exit", "30m"]));
+    res.unwrap();
+    assert!(lines.is_empty(), "idle exit alone just exits");
+    // A poweroff that fails is the daemon's error.
+    let failing = Cmds {
+        fail: true,
+        ..Cmds::default()
+    };
+    let e = crate::serve::after_exit(Ok(ExitReason::Idle), &on, &failing).unwrap_err();
+    assert!(e.to_string().contains("systemctl failed"), "{e}");
+
+    // --idle-poweroff needs --idle-exit, and a session daemon never powers the host off.
+    for (argv, needle) in [
+        (&["serve", "--idle-poweroff"][..], "--idle-exit"),
+        (
+            &["serve", "--idle-exit", "10m", "--idle-poweroff", "--session"],
+            "--session",
+        ),
+    ] {
+        let r = propel(argv);
+        assert_eq!(r.code, 2, "{argv:?}");
+        assert!(r.err.contains(needle), "{argv:?}: {}", r.err);
+    }
+}
+
 /// Without the bridge (every non-macOS build), `propel vm` explains itself. (With it: vm/tests.rs.)
 #[test]
 fn vm_is_macos_only() {
@@ -864,3 +933,42 @@ fn instance_commands_parse_their_flags() {
 }
 
 mod daemon;
+
+#[test]
+fn the_mac_memory_hint_goes_only_on_memory_refusals_without_a_hint() {
+    let cap = |resource: &str| PropelError::CapacityExhausted {
+        resource: resource.into(),
+        need: 1,
+        available: 0,
+        retry_after_s: 5,
+    };
+    let e = mac_capacity_hint(cap("2 MiB hugepages"));
+    assert_eq!(hint(&e).as_deref(), Some(MAC_MEMORY_HINT));
+    assert_eq!(e.code(), ErrorCode::CapacityExhausted);
+    assert_eq!(e.retry_after_s(), Some(5), "still retryable after {} s", 5);
+    for slots in [
+        "instances: all 8 of this daemon's slots are in use",
+        "network slots: every slot is locked",
+    ] {
+        assert_eq!(hint(&mac_capacity_hint(cap(slots))), None, "{slots}");
+    }
+    // A hint of its own is kept; other errors pass through.
+    let own = hinted(
+        ErrorCode::CapacityExhausted,
+        "full",
+        "propel kill --all",
+        serde_json::json!({}),
+    );
+    assert_eq!(
+        hint(&mac_capacity_hint(own)).as_deref(),
+        Some("propel kill --all")
+    );
+    let other = mac_capacity_hint(PropelError::InvalidArgument("x".into()));
+    assert_eq!((other.code(), hint(&other)), (ErrorCode::InvalidArgument, None));
+    // A reported refusal without details still gets the hint.
+    let bare = PropelError::Reported(propel_proto::ErrorObject::new(
+        ErrorCode::CapacityExhausted,
+        "capacity exhausted",
+    ));
+    assert_eq!(hint(&mac_capacity_hint(bare)).as_deref(), Some(MAC_MEMORY_HINT));
+}
