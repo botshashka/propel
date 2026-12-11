@@ -418,6 +418,8 @@ cmd_it13() {
     || { jq -c '{name, stats}' "$IT/build-virgin.json" >&2; die "IT-13: it-virgin didn't reuse the bake or joined anyway"; }
   f=$IT/it13-v0.json
   spawn_into "$f" it-virgin || die "IT-13: the it-virgin spawn failed"
+  # It may be in another slot than the instances above.
+  host=$(game_host "$f")
   first_join virgin
   virgin="$join_slp $join_con"
   # A reconnect into a virgin instance (Alice alone): the zero-kick path, the JVM not warmed.
