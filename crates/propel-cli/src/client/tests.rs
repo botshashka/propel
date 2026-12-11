@@ -3,7 +3,6 @@ use propel_proto::ErrorCode;
 use serde_json::Value;
 use std::io::Cursor;
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
 
 fn unchunk(wire: &str) -> std::io::Result<String> {
     let mut c = Chunked {
@@ -155,12 +154,29 @@ fn error_bodies_and_odd_statuses_become_errors() {
     assert_eq!(c.get::<Value>("/").unwrap(), serde_json::json!({"a": 1}));
 }
 
+/// Writes an executable script from a child process: written here, its open write fd would be
+/// inherited by whatever another test thread forks meanwhile, and starting the script before
+/// that child execs fails with ETXTBSY ("Text file busy").
+fn write_exe(path: &std::path::Path, body: &str) {
+    let mut c = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "cat > \"$1.tmp\" && chmod 755 \"$1.tmp\" && mv \"$1.tmp\" \"$1\"",
+            "sh",
+        ])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+    assert!(c.wait().unwrap().success());
+}
+
 #[test]
 fn a_session_daemon_that_dies_at_once_points_at_its_log() {
     let d = tempfile::tempdir().unwrap();
     let exe = d.path().join("propel");
-    std::fs::write(&exe, "#!/bin/sh\necho \"started with $*\" >&2\nexit 3\n").unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_exe(&exe, "#!/bin/sh\necho \"started with $*\" >&2\nexit 3\n");
     let sock = d.path().join("run/propel.sock");
     let c = Client::with(Target::Unix(sock.clone()), Some(exe));
     let e = c.get::<Value>("/v1/health").unwrap_err();
@@ -190,7 +206,7 @@ fn a_session_daemon_is_used_once_it_listens() {
     // The stand-in binds the socket the client asked for and answers like a daemon.
     let d = tempfile::tempdir().unwrap();
     let exe = d.path().join("propel");
-    std::fs::write(
+    write_exe(
         &exe,
         "#!/usr/bin/env python3\n\
          import socket, sys\n\
@@ -202,9 +218,7 @@ fn a_session_daemon_is_used_once_it_listens() {
          \x20       c.close(); continue\n\
          \x20   c.sendall(b'HTTP/1.1 200 OK\\r\\nPropel-Api: 1\\r\\nContent-Length: 11\\r\\n\\r\\n{\"up\":true}')\n\
          \x20   c.close(); break\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let c = Client::with(Target::Unix(d.path().join("propel.sock")), Some(exe));
     assert_eq!(
         c.get::<Value>("/v1/health").unwrap(),

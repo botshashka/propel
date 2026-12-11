@@ -517,6 +517,25 @@ mod tests {
         dir: PathBuf,
     }
 
+    /// Writes an executable script from a child process: written here, its open write fd would
+    /// be inherited by whatever another test thread forks meanwhile, and running the script
+    /// before that child execs fails with ETXTBSY ("Text file busy").
+    fn write_exe(path: &std::path::Path, body: &str) {
+        use std::io::Write as _;
+        let mut c = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "cat > \"$1.tmp\" && chmod 755 \"$1.tmp\" && mv \"$1.tmp\" \"$1\"",
+                "sh",
+            ])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+        assert!(c.wait().unwrap().success());
+    }
+
     fn fixture(debug_exec: bool, start_java: bool) -> Fixture {
         let (d, logs, java) = fake_java();
         let dir = d.path().to_path_buf();
@@ -535,12 +554,10 @@ mod tests {
         std::fs::write(dir.join("upper/plugins/a"), [0u8; 100]).unwrap();
         std::fs::write(dir.join("upper/b"), [0u8; 23]).unwrap();
         let jcmd = dir.join("jcmd");
-        std::fs::write(
+        write_exe(
             &jcmd,
             "#!/bin/sh\n[ \"$2\" = GC.run ] && echo \"$1:\" && echo Command executed successfully\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&jcmd, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        );
         let guest = crate::testkit::guest(&dir, logs, java, debug_exec, jcmd);
         Fixture {
             _dir: d,
@@ -857,7 +874,7 @@ mod tests {
             drop_caches: false,
         });
         // jcmd failing is an error with its output.
-        std::fs::write(f.dir.join("jcmd"), "#!/bin/sh\necho boom; exit 1\n").unwrap();
+        write_exe(&f.dir.join("jcmd"), "#!/bin/sh\necho boom; exit 1\n");
         let e = h.fail(Op::Prep {
             gc: true,
             drop_caches: false,
