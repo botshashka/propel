@@ -25,6 +25,13 @@
 #   run.sh it13 [N]              # zero-kick reset: a joined player is transferred, held and spliced
 #                                #   into the new instance, N times; then N 0-player resets
 #   run.sh it6 RECIPE_DIR        # daemon crash & cleanup (a)–(e); RECIPE_DIR is the IT recipe's
+#   run.sh it14 [N]              # volumes: a cold boot and a restore in another instance dir write
+#                                #   the volume (G-DRV); N mutate → hibernate → wake cycles (+7d
+#                                #   from the 3rd), generation +1 per wake, the superseded snapshot
+#                                #   stale; a final kill → re-attach cold-boots the flushed world
+#   run.sh it15                  # 3 concurrent wakes → 1 restore; kill keeps the volume; volumes
+#                                #   rm in_use while attached; a deleted hibernate snapshot and a
+#                                #   daemon SIGKILL both cold-boot (no stale RAM)
 #   run.sh leftovers             # nothing of any instance is left
 #   run.sh summary               # markdown metrics from results.jsonl
 #   run.sh acceptance            # every metric of this run as one JSON object (acceptance.json)
@@ -1107,10 +1114,291 @@ cmd_it6() {
     e_rm: "in_use", e_rm_force: "in_use", e_queued_spawn: "ready"}' > "$IT/it6.json"
 }
 
+# ---- IT-14 / IT-15: persistent volumes, hibernate and wake ---------------------------------
+
+# `vol_json VOLUME`: the volume's API object.
+vol_json() { sp --json volumes inspect "$1"; }
+
+# `inst_json ID`: the instance's API object (asleep and stopped ones too).
+inst_json() { sp --json ls --all | jq -e --arg id "$1" '.[] | select(.id == $id)'; }
+
+# `hibernate_into FILE ID [ARGS…]`: `propel --json hibernate ID ARGS…` into FILE, checked asleep.
+hibernate_into() {
+  local f=$1 id=$2
+  shift 2
+  sudo "$P" --json hibernate "$id" "$@" > "$f" 2> "$f.err" || { cat "$f.err" >&2; die "$id: hibernate failed"; }
+  jq -e '.state == "asleep" and (.ports | length) == 0 and .timings_ms.hibernate > 0' "$f" > /dev/null \
+    || { jq . "$f" >&2; die "$id: not asleep after hibernate"; }
+}
+
+# `wake_into FILE ID [ARGS…]`: `propel --json wake ID ARGS…` into FILE, checked ready.
+wake_into() {
+  local f=$1 id=$2
+  shift 2
+  sudo "$P" --json wake "$id" "$@" > "$f" 2> "$f.err" || { cat "$f.err" >&2; die "$id: wake failed"; }
+  jq -e --arg id "$id" '.state == "ready" and .id == $id' "$f" > /dev/null || { jq . "$f" >&2; die "$id: not ready after wake"; }
+}
+
+# `restored FILE`: the instance in FILE came from its hibernate snapshot (paged from its chunks
+# through userfaultfd, clock stepped), not a cold boot.
+restored() { jq -e '.memory_backing == "uffd-4k" and .timings_ms.step != null' "$1" > /dev/null; }
+cold_booted() { jq -e '.memory_backing == "file-4k" and .timings_ms.step == null' "$1" > /dev/null; }
+
+# `asleep_ok TAG ID VOLUME SNAPSHOT GEN`: no VM, no instance dir, no hot file, the volume free
+# at GEN with SNAPSHOT committed; the snapshot disk-tier only. Prints the guest RAM held (MiB).
+asleep_ok() {
+  local tag=$1 id=$2 vol=$3 snap=$4 gen=$5 v rss
+  [ "$(fc_n)" = 0 ] || die "$tag: firecracker runs while $id is asleep"
+  sudo test ! -e "$INSTANCES/$id" || die "$tag: $INSTANCES/$id is left while asleep"
+  v=$(vol_json "$vol")
+  jq -e --arg s "$snap" --argjson g "$gen" '.lease == null and .committed_snapshot == $s and .generation == $g and .instance != null' <<< "$v" > /dev/null \
+    || { echo "$v" >&2; die "$tag: the volume isn't free at generation $gen with $snap committed"; }
+  sp --json snapshots inspect "$snap" | jq -e '.lifecycle == "durable" and .fingerprint.disk_mode == "durable-volume"
+    and .artifacts.mem.tiers.hot == null and .artifacts.mem.tiers.disk.state == "ready"' > /dev/null \
+    || die "$tag: $snap isn't a durable, disk-tier-only snapshot"
+  rss=$(ps -o rss= -C firecracker 2> /dev/null | awk '{ n += $1 } END { print int(n / 1024) }')
+  echo "${rss:-0}"
+}
+
+# `stale_ok TAG SNAPSHOT`: the superseded hibernate snapshot can't be restored: snapshot_stale
+# (exit 6) on its volume's generation.
+stale_ok() {
+  local tag=$1 snap=$2 rc=0 out
+  out=$(sudo "$P" --json spawn "$snap" 2>&1 > /dev/null) || rc=$?
+  [ "$rc" = 6 ] || { echo "$out" >&2; die "$tag: spawning superseded $snap exited $rc, not 6"; }
+  jq -e '.error.code == "snapshot_stale" and (.error.details.mismatch | index("fingerprint.disk_generation"))' <<< "$out" > /dev/null \
+    || { echo "$out" >&2; die "$tag: $snap isn't stale on fingerprint.disk_generation"; }
+}
+
+# `mounted_rw TAG ID`: the volume is the guest's server dir, read-write (G-DRV).
+mounted_rw() {
+  sp exec "$2" --shell -- sh -c 'grep " /srv/server " /proc/mounts' | grep -E '^/dev/vdb /srv/server ext4 rw' > /dev/null \
+    || die "$1: /dev/vdb isn't mounted rw at /srv/server"
+}
+
+# `marker ID TEXT`: appends TEXT to the world's marker file (through the guest's page cache).
+marker() { sp exec "$1" --shell -- sh -c "echo $2 >> /srv/server/propel-it-marker.txt" > /dev/null || die "$1: marker $2"; }
+markers() { sp exec "$1" --shell -- cat /srv/server/propel-it-marker.txt | paste -sd' '; }
+
+# No watchdog or Timer storm on the instance in FILE since its wake: the timers over WINDOW s
+# and the log since the wake.
+calm_ok() {
+  local f=$1 tag=$2 s1 s2 out bad rc=0
+  s1=$(timer_sample "$f")
+  sleep "${3:-3}"
+  s2=$(timer_sample "$f")
+  timers_ok "$(id_of "$f") ($tag)" "$s1" "$s2"
+  out=$(sp logs --raw "$(id_of "$f")" | strip_ansi) || die "$tag: propel logs failed"
+  bad=$(grep -E 'Watchdog|Can.t keep up|DO NOT REPORT' <<< "$out") || rc=$?
+  [ "$rc" -le 1 ] || die "$tag: the log scan failed (grep exit $rc)"
+  [ -z "$bad" ] || { printf '%s\n' "$bad" >&2; die "$tag: watchdog or lag lines since the wake"; }
+}
+
+cmd_it14() {
+  local n=${1:-5} vol=it14-world f id id2 i snap prev gen want_mem want_db mem r h w rss t off
+  daemon_flags
+  trap 'sp kill --all > /dev/null 2>&1; sp volumes rm --force it14-world > /dev/null 2>&1; true' EXIT
+  # 1. A new volume from the IT snapshot: created, then cold-booted from it.
+  f=$IT/it14-0.json
+  spawn_into "$f" "$SNAP" --volume "$vol" --name it14 || die "IT-14: spawn --volume failed"
+  id=$(id_of "$f")
+  jq -e '.state == "ready" and .volume_name == "it14-world"' "$f" > /dev/null || { jq . "$f" >&2; die "IT-14: not ready on its volume"; }
+  cold_booted "$f" || { jq . "$f" >&2; die "IT-14: a new volume didn't cold-boot"; }
+  log "IT-14: volume $vol created and cold-booted in $(jq .timings_ms.api_to_ready "$f") ms"
+  vol_json "$vol" | jq -e --arg id "$id" '.generation == 1 and .lease.instance == $id' > /dev/null || die "IT-14: generation 1 not leased to $id"
+  mounted_rw "IT-14 cold boot" "$id"
+  probe "$f" /bump | jq -e '.ok and .mem == 1 and .dbBump == 1' > /dev/null || die "IT-14: /bump after the cold boot"
+  marker "$id" c0
+  # 2. G-DRV across snapshot/load in another instance directory: hibernate, forget the instance
+  # (kill: the volume stays with its snapshot), re-attach it as a new instance.
+  h=$IT/it14-h0.json
+  hibernate_into "$h" "$id"
+  snap=$(jq -r .snapshot "$h")
+  rss=$(asleep_ok "IT-14 G-DRV" "$id" "$vol" "$snap" 1)
+  sp kill "$id" > /dev/null
+  vol_json "$vol" | jq -e --arg s "$snap" '.instance == null and .committed_snapshot == $s' > /dev/null || die "IT-14: kill touched the volume"
+  f=$IT/it14-1.json
+  spawn_into "$f" --volume "$vol" --name it14 || die "IT-14: re-attach failed"
+  id2=$(id_of "$f")
+  [ "$id2" != "$id" ] || die "IT-14: the re-attach reused $id's directory"
+  restored "$f" || { jq . "$f" >&2; die "IT-14: the re-attach didn't restore the committed snapshot"; }
+  mounted_rw "IT-14 restore" "$id2"
+  # Its memory came back (mem continues), and the disk under it (dbBump continues).
+  probe "$f" /bump | jq -e '.ok and .mem == 2 and .dbBump == 2' > /dev/null || die "IT-14: /bump after the restore in $INSTANCES/$id2: $(probe "$f" /state)"
+  marker "$id2" c1
+  [ "$(markers "$id2")" = "c0 c1" ] || die "IT-14: markers after the restore: $(markers "$id2")"
+  log "IT-14: G-DRV: cold boot in $id, snapshot/load in $id2: the volume written from both"
+  id=$id2
+  want_mem=2
+  want_db=2
+  prev=$snap
+  # 3. Chained cycles: mutate → hibernate → wake (one woken 7 days later).
+  for i in $(seq 1 "$n"); do
+    gen=$(vol_json "$vol" | jq .generation)
+    want_mem=$((want_mem + 1))
+    want_db=$((want_db + 1))
+    probe "$f" /bump | jq -e --argjson m "$want_mem" --argjson d "$want_db" '.ok and .mem == $m and .dbBump == $d' > /dev/null \
+      || die "IT-14 #$i: /bump before the hibernate: $(probe "$f" /state)"
+    marker "$id" "m$i"
+    sp exec "$id" "lp creategroup it14g$i" --expect "it14g$i was successfully created" --timeout 10s > /dev/null || die "IT-14 #$i: exec"
+    h=$IT/it14-h$i.json
+    hibernate_into "$h" "$id"
+    snap=$(jq -r .snapshot "$h")
+    [ "$snap" != "$prev" ] || die "IT-14 #$i: the hibernate reused $prev"
+    rss=$(asleep_ok "IT-14 #$i" "$id" "$vol" "$snap" "$gen")
+    [ "$rss" = 0 ] || die "IT-14 #$i: ${rss} MiB of guest RAM while asleep"
+    # The previous hibernate snapshot went with this one's commit.
+    if sp --json snapshots inspect "$prev" > /dev/null 2>&1; then die "IT-14 #$i: superseded $prev is left"; fi
+    w=$IT/it14-w$i.json
+    off=()
+    [ "$i" = 3 ] && off=(--clock-offset +7d)
+    t=$(mono_ms)
+    wake_into "$w" "$id" "${off[@]}"
+    t=$(($(mono_ms) - t))
+    restored "$w" || { jq . "$w" >&2; die "IT-14 #$i: the wake didn't restore $snap"; }
+    vol_json "$vol" | jq -e --argjson g $((gen + 1)) --arg id "$id" '.generation == $g and .lease.instance == $id' > /dev/null \
+      || die "IT-14 #$i: the wake didn't advance the generation to $((gen + 1))"
+    stale_ok "IT-14 #$i" "$snap"
+    f=$w
+    # From the +7d wake on, every wake keeps the offset: the world's clock never steps back.
+    if [ "$i" -ge 3 ]; then
+      jq -e '.clock.offset_ms == 604800000' "$f" > /dev/null || die "IT-14 #$i: no +7d clock"
+      local gw hw
+      gw=$(sp exec "$id" --shell -- date +%s)
+      hw=$(date +%s)
+      [ $((gw - hw - 604800)) -le 5 ] && [ $((gw - hw - 604800)) -ge -5 ] || die "IT-14 #$i: guest wall $gw isn't host $hw + 7 d"
+    fi
+    mem=$(probe "$f" /state | jq .mem)
+    [ "$mem" = "$want_mem" ] || die "IT-14 #$i: mem $mem after the wake, not $want_mem (RAM not restored)"
+    [[ "$(markers "$id")" == *" m$i" ]] || die "IT-14 #$i: markers $(markers "$id")"
+    calm_ok "$f" "IT-14 #$i" 3
+    record "$w" it14 "{cycle: $i, wake_wall_ms: $t, asleep_guest_ram_mib: $rss, generation: $((gen + 1)),
+      hibernate_ms: $(jq -c .timings_ms "$h"), clock_offset_ms: (.clock.offset_ms // 0)}"
+    log "IT-14 #$i: hibernate $(jq .timings_ms.hibernate "$h") ms (flush $(jq .timings_ms.flush "$h"), snapshot $(jq .timings_ms.snapshot "$h"), compress $(jq .timings_ms.compress "$h")); wake ${t} ms wall, api→ready $(jq .timings_ms.api_to_ready "$w") ms (ChunkSource, ${off[*]:-no offset})"
+    prev=$snap
+  done
+  # 4. Kill (the world flushed first) → re-attach: the volume cold-boots with every mutation.
+  want_db=$((want_db + 1))
+  probe "$f" /bump | jq -e --argjson d "$want_db" '.dbBump == $d' > /dev/null || die "IT-14: the last /bump"
+  marker "$id" final
+  sp kill "$id" > /dev/null
+  vol_json "$vol" | jq -e '.lease == null and .committed_snapshot == null and .instance == null' > /dev/null \
+    || die "IT-14: the killed instance's lease or snapshot survived"
+  f=$IT/it14-final.json
+  spawn_into "$f" --volume "$vol" || die "IT-14: the final re-attach failed"
+  cold_booted "$f" || { jq . "$f" >&2; die "IT-14: the final re-attach didn't cold-boot"; }
+  id=$(id_of "$f")
+  probe "$f" /state | jq -e --argjson d "$want_db" '.mem == 0 and .dbBump == $d' > /dev/null \
+    || die "IT-14: after kill → re-attach: $(probe "$f" /state) (dbBump $want_db expected)"
+  [ "$(markers "$id")" = "c0 c1 $(seq -f 'm%g' 1 "$n" | paste -sd' ') final" ] || die "IT-14: markers after the cold boot: $(markers "$id")"
+  sp exec "$id" "lp listgroups" --expect "it14g$n" --timeout 20s > /dev/null || die "IT-14: LuckPerms lost it14g$n"
+  sp kill "$id" > /dev/null
+  sp volumes rm "$vol" > /dev/null
+  if sp --json snapshots inspect "$prev" > /dev/null 2>&1; then die "IT-14: the volume's hibernate snapshot $prev outlived it"; fi
+  trap - EXIT
+  log "IT-14: hibernate ms $(jq -r 'select(.it == "it14") | .hibernate_ms.hibernate' "$IT/results.jsonl" | stats)"
+  log "IT-14: ChunkSource wake api→ready ms $(jq -r 'select(.it == "it14") | .timings_ms.api_to_ready' "$IT/results.jsonl" | stats)"
+}
+
+cmd_it15() {
+  local vol=it15-world f id h snap gen w k pid rc out
+  local -a pids=()
+  daemon_flags
+  trap 'sp kill --all > /dev/null 2>&1; sp volumes rm --force it15-world it15-b > /dev/null 2>&1; true' EXIT
+  f=$IT/it15-0.json
+  spawn_into "$f" "$SNAP" --volume "$vol" --name it15 || die "IT-15: spawn --volume failed"
+  id=$(id_of "$f")
+  probe "$f" /bump | jq -e '.dbBump == 1' > /dev/null || die "IT-15: /bump"
+  marker "$id" a
+  # (a) An attached volume can't be removed.
+  rc=0
+  out=$(sudo "$P" --json volumes rm "$vol" 2>&1 > /dev/null) || rc=$?
+  if [ "$rc" != 2 ] || ! jq -e '.error.code == "in_use"' <<< "$out" > /dev/null; then
+    echo "$out" >&2
+    die "IT-15: volumes rm while attached exited $rc"
+  fi
+  # (b) Three concurrent wakes: one restore.
+  h=$IT/it15-h1.json
+  hibernate_into "$h" "$id"
+  gen=$(vol_json "$vol" | jq .generation)
+  for k in 1 2 3; do
+    sudo "$P" --json wake "$id" > "$IT/it15-w$k.json" 2> "$IT/it15-w$k.err" &
+    pids+=($!)
+  done
+  for k in 1 2 3; do wait "${pids[$((k - 1))]}" || { cat "$IT/it15-w$k.err" >&2; die "IT-15: wake #$k failed"; }; done
+  pid=$(jq .pid "$IT/it15-w1.json")
+  for k in 1 2 3; do
+    jq -e --argjson p "$pid" --arg id "$id" '.state == "ready" and .id == $id and .pid == $p' "$IT/it15-w$k.json" > /dev/null \
+      || die "IT-15: wake #$k isn't the same VM (pid $pid)"
+  done
+  [ "$(pgrep -c -x firecracker)" = 1 ] || die "IT-15: $(pgrep -c -x firecracker) VMs after 3 wakes"
+  vol_json "$vol" | jq -e --argjson g $((gen + 1)) '.generation == $g' > /dev/null || die "IT-15: 3 wakes advanced the generation more than once"
+  restored "$IT/it15-w1.json" || die "IT-15: the shared wake didn't restore"
+  log "IT-15: 3 concurrent wakes → 1 restore (pid $pid, generation $((gen + 1)))"
+  # (c) Kill keeps the volume.
+  sp kill "$id" > /dev/null
+  vol_json "$vol" | jq -e '.instance == null and .lease == null' > /dev/null || die "IT-15: kill didn't detach the volume"
+  sudo test -s "/var/lib/propel/volumes/$(vol_json "$vol" | jq -r .id)/disk.ext4" || die "IT-15: kill removed the disk"
+  # (d) A deleted committed snapshot: the wake cold-boots the flushed world.
+  f=$IT/it15-1.json
+  spawn_into "$f" --volume "$vol" || die "IT-15: re-attach"
+  id=$(id_of "$f")
+  probe "$f" /bump | jq -e '.dbBump == 2' > /dev/null || die "IT-15: /bump after the re-attach"
+  marker "$id" d
+  h=$IT/it15-h2.json
+  hibernate_into "$h" "$id"
+  snap=$(jq -r .snapshot "$h")
+  rc=0
+  sudo "$P" --json snapshots rm "$snap" > /dev/null 2>&1 || rc=$?
+  [ "$rc" = 2 ] || die "IT-15: removing an asleep instance's snapshot without --force exited $rc"
+  sp snapshots rm --force "$snap" > /dev/null
+  inst_json "$id" | jq -e '.state == "stopped"' > /dev/null || die "IT-15: the instance isn't stopped without its snapshot"
+  w=$IT/it15-w4.json
+  wake_into "$w" "$id"
+  cold_booted "$w" || { jq . "$w" >&2; die "IT-15: no cold boot without the snapshot"; }
+  probe "$w" /state | jq -e '.mem == 0 and .dbBump == 2' > /dev/null || die "IT-15: after the cold boot: $(probe "$w" /state)"
+  [ "$(markers "$id")" = "a d" ] || die "IT-15: markers after the cold boot: $(markers "$id")"
+  log "IT-15: a deleted hibernate snapshot → cold boot in $(jq .timings_ms.api_to_ready "$w") ms, the flushed world intact"
+  # (e) SIGKILL the daemon while the instance is live, after a hibernate → wake: its committed
+  # snapshot is now stale RAM, never to be restored.
+  h=$IT/it15-h3.json
+  hibernate_into "$h" "$id"
+  w=$IT/it15-w5.json
+  wake_into "$w" "$id"
+  restored "$w" || die "IT-15: the wake before the SIGKILL didn't restore"
+  probe "$w" /bump | jq -e '.mem == 1 and .dbBump == 3' > /dev/null || die "IT-15: /bump before the SIGKILL"
+  sp exec "$id" --shell -- sync > /dev/null
+  daemon_kill9 "IT-15e"
+  health | jq -c .reconcile | tee "$IT/it15-reconcile.json"
+  jq -e '.leases_released >= 1 and .instances_stopped >= 1 and .orphans_killed == 0' "$IT/it15-reconcile.json" > /dev/null \
+    || die "IT-15: reconcile didn't release the lease and stop the instance (or killed an orphan)"
+  inst_json "$id" | jq -e '.state == "stopped"' > /dev/null || die "IT-15: not stopped after the daemon's SIGKILL"
+  vol_json "$vol" | jq -e '.lease == null' > /dev/null || die "IT-15: the lease survived reconcile"
+  w=$IT/it15-w6.json
+  wake_into "$w" "$id"
+  cold_booted "$w" || { jq . "$w" >&2; die "IT-15: the wake after the SIGKILL restored (stale RAM)"; }
+  probe "$w" /state | jq -e '.mem == 0 and .dbBump == 3' > /dev/null || die "IT-15: after the SIGKILL: $(probe "$w" /state)"
+  # (f) Removal: after the kill, and with --force while attached.
+  sp kill "$id" > /dev/null
+  sp volumes rm "$vol" > /dev/null || die "IT-15: volumes rm after the kill"
+  spawn_into "$IT/it15-b.json" "$SNAP" --volume it15-b || die "IT-15: second volume"
+  out=$(sp --json volumes rm --force it15-b) || die "IT-15: volumes rm --force"
+  jq -e --arg id "$(id_of "$IT/it15-b.json")" '.instances_removed == [$id]' <<< "$out" > /dev/null || die "IT-15: --force didn't remove its instance"
+  [ "$(fc_n)" = 0 ] || die "IT-15: firecracker left"
+  trap - EXIT
+  jq -n -c --arg runner "${RUNNER_LABEL:-local}" --slurpfile r "$IT/it15-reconcile.json" \
+    --slurpfile cold "$IT/it15-w4.json" --slurpfile kill9 "$IT/it15-w6.json" --slurpfile w "$IT/it15-w1.json" \
+    '{it: "it15", runner: $runner, concurrent_wakes: 3, restores: 1, reconcile: $r[0],
+      shared_wake_api_to_ready_ms: $w[0].timings_ms.api_to_ready,
+      cold_boot_after_snapshot_rm_ms: $cold[0].timings_ms.api_to_ready,
+      cold_boot_after_kill9_ms: $kill9[0].timings_ms.api_to_ready}' | tee -a "$IT/results.jsonl"
+}
+
 cmd_leftovers() {
   if strays; then die "an instance, firecracker or native Paper is left (above)"; fi
   [ -z "$(sudo ls -A "$INSTANCES" 2> /dev/null)" ] || { sudo ls -la "$INSTANCES"; die "instance dirs left"; }
   [ -z "$(sudo find /run/propel -name reserved.json)" ] || die "a reservation is left"
+  [ "$(sp --json volumes ls | jq length)" = 0 ] || { sp volumes ls >&2; die "volumes left"; }
   grep -E '^HugePages_(Total|Free|Rsvd)' /proc/meminfo
   # One instance's worth idles for the next spawn; removing the snapshots hands every grown
   # page back.
@@ -1214,6 +1502,17 @@ cmd_summary() {
     echo "  api→ready ms    $(jq -r --arg it "$it" 'select(.it == $it) | .timings_ms.api_to_ready' "$r" | stats)"
     echo "  admit ms        $(jq -r --arg it "$it" 'select(.it == $it) | .timings_ms.admit' "$r" | stats)"
   done
+  if grep -q '"it":"it14"' "$r"; then
+    echo "it14 volumes: hibernate → wake (ChunkSource)"
+    echo "  hibernate ms     $(jq -r 'select(.it == "it14") | .hibernate_ms.hibernate' "$r" | stats)"
+    echo "    flush ms       $(jq -r 'select(.it == "it14") | .hibernate_ms.flush' "$r" | stats)"
+    echo "    snapshot ms    $(jq -r 'select(.it == "it14") | .hibernate_ms.snapshot' "$r" | stats)"
+    echo "    compress ms    $(jq -r 'select(.it == "it14") | .hibernate_ms.compress' "$r" | stats)"
+    echo "  wake api→ready ms $(jq -r 'select(.it == "it14") | .timings_ms.api_to_ready' "$r" | stats)"
+    echo "  wake load→SLP ms  $(jq -r 'select(.it == "it14") | .timings_ms.load_to_slp' "$r" | stats)"
+    echo "  asleep guest RAM MiB $(jq -r 'select(.it == "it14") | .asleep_guest_ram_mib' "$r" | stats)"
+  fi
+  jq -r 'select(.it == "it15") | "it15: \(.concurrent_wakes) concurrent wakes → \(.restores) restore; reconcile \(.reconcile | tostring); cold boot after snapshot rm \(.cold_boot_after_snapshot_rm_ms) ms, after SIGKILL \(.cold_boot_after_kill9_ms) ms"' "$r"
   if grep -q '"it":"it13"' "$r"; then
     echo "it13 zero-kick reset"
     echo "  wall ms          $(jq -r 'select(.it == "it13") | .wall_ms' "$r" | stats)"
@@ -1253,6 +1552,8 @@ deadline() {
     it9) echo $((300 + ${n:-1} * 180)) ;;
     it5 | it10) echo 900 ;;
     it13) echo $((480 + ${n:-3} * 60)) ;;
+    it14) echo $((900 + ${n:-5} * 240)) ;;
+    it15) echo 1800 ;;
     it6) echo 2400 ;;
     it7 | it7-native | it11) echo 600 ;;
     *) echo 300 ;;
@@ -1277,7 +1578,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13)
+  build | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"
