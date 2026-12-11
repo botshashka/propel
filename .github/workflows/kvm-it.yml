@@ -172,7 +172,7 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          fetch() { curl -fsSL --retry 5 --retry-all-errors -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
+          fetch() { curl -fsSL --retry 10 --retry-all-errors --retry-max-time 600 -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
           mkdir -p work/patch work/server/plugins
           fetch "$PAPER_URL" work/server/paper.jar "$PAPER_SHA256"
           fetch "$LP_URL" work/server/plugins/LuckPerms-Bukkit-5.5.71.jar "$LP_SHA256"
@@ -573,8 +573,9 @@ jobs:
           # A missing id is 404 not_found; ?ignore_missing=true makes it 200.
           test "$(api -o /dev/null -w '%{http_code}' -X DELETE "http://propel/v1/instances/$id")" = 404
           test "$(api -o /dev/null -w '%{http_code}' -X DELETE "http://propel/v1/instances/$id?ignore_missing=true")" = 200
-          # A reserved route.
-          test "$(api -o /dev/null -w '%{http_code}' -X POST "http://propel/v1/instances/$id/hibernate")" = 501
+          # Hibernating an instance that is gone is 404; the proxy routes are still reserved (501).
+          test "$(api -o /dev/null -w '%{http_code}' -X POST "http://propel/v1/instances/$id/hibernate")" = 404
+          test "$(api -o /dev/null -w '%{http_code}' -X POST http://propel/v1/proxies)" = 501
 
       - name: IT-11 evict the hot tier, warm rehydrates byte for byte
         timeout-minutes: 10
@@ -732,7 +733,7 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          fetch() { curl -fsSL --retry 5 --retry-all-errors -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
+          fetch() { curl -fsSL --retry 10 --retry-all-errors --retry-max-time 600 -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
           mkdir -p work/patch work/it work/native/plugins
           fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
           fetch "$LP_URL" work/native/plugins/LuckPerms-Bukkit-5.5.71.jar "$LP_SHA256"
@@ -883,7 +884,7 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          fetch() { curl -fsSL --retry 5 --retry-all-errors -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
+          fetch() { curl -fsSL --retry 10 --retry-all-errors --retry-max-time 600 -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
           mkdir -p work/patch work/it
           fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
           (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
@@ -987,7 +988,7 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          fetch() { curl -fsSL --retry 5 --retry-all-errors -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
+          fetch() { curl -fsSL --retry 10 --retry-all-errors --retry-max-time 600 -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
           mkdir -p work/patch work/it
           fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
           (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
