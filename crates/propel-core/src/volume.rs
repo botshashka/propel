@@ -8,11 +8,11 @@
 //! ```
 //!
 //! **One writer, generation first.** Before a VM that writes `disk.ext4` is forked (a cold boot
-//! or a restore), its instance takes `volume.lock` ([`acquire`], non-blocking: `in_use`), then
-//! [`Lease::advance`]s the generation and records the lease, committed to disk (temp + fsync +
-//! rename + fsync of the directory). A hibernate snapshot records the generation its VM wrote,
-//! and eligibility restores it only while the volume is still at that generation and free, so no
-//! RAM snapshot is ever restored over a disk that moved on, or restored twice.
+//! or a restore), its instance takes `volume.lock` ([`acquire`]: `in_use` once [`LOCK_PATIENCE`]
+//! has passed), then [`Lease::advance`]s the generation and records the lease, committed to disk
+//! (temp + fsync + rename + fsync of the directory). A hibernate snapshot records the generation
+//! its VM wrote, and eligibility restores it only while the volume is still at that generation
+//! and free, so no RAM snapshot is ever restored over a disk that moved on, or restored twice.
 //!
 //! The host never reads a guest-written filesystem: `e2fsck` and `resize2fs` run only in
 //! [`create`], on the fresh clone before any guest has mounted it.
@@ -403,14 +403,30 @@ pub struct Lease {
     _lock: std::fs::File,
 }
 
-/// Takes volume `id`'s lock without waiting: `in_use` when another writer holds it.
+/// How long [`acquire`] retries a held lock. A writer holds it for its instance's life; a child
+/// forked between a release and its `exec` (Firecracker's spawner, any `Command`) holds the
+/// inherited descriptor's lock for a moment too, which must not read as `in_use`.
+pub const LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Takes volume `id`'s lock, retrying for [`LOCK_PATIENCE`]: `in_use` when another writer holds
+/// it.
 pub fn acquire(store: &Store, id: &str) -> Result<Lease> {
     load(store, id)?;
-    let lock = fsx::lock_file(&dir(store, id).join(LOCK), false)?.ok_or_else(|| PropelError::InUse {
-        kind: "volume".into(),
-        id: id.to_owned(),
-        dependents: vec!["the instance it is attached to".into()],
-    })?;
+    let path = dir(store, id).join(LOCK);
+    let deadline = std::time::Instant::now() + LOCK_PATIENCE;
+    let lock = loop {
+        if let Some(f) = fsx::lock_file(&path, false)? {
+            break f;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(PropelError::InUse {
+                kind: "volume".into(),
+                id: id.to_owned(),
+                dependents: vec!["the instance it is attached to".into()],
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
     Ok(Lease {
         store: store.clone(),
         id: id.to_owned(),

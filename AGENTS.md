@@ -95,7 +95,7 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `UFFDIO_COPY` / `UFFDIO_ZEROPAGE` by aligned 64 KiB block), `instance` (records, listing and lookup,
   capacity reservations; volume-backed records persist in `$PROPEL_HOME/instances.d`).
   Volumes: `volume` (`propel.volume/v1` records, `create` = reflink copy of a snapshot's server
-  image + one `resize2fs`, the non-blocking `volume.lock`, `Lease` acquire → `advance` →
+  image + one `resize2fs`, `volume.lock` (an `in_use` flock, retried for 250 ms), `Lease` acquire → `advance` →
   `sleep` / `release`, `release_stale`, `rm`), `durable` (the hibernate manifest and `wake_path`:
   restore the committed snapshot if eligible at the volume's generation, else cold-boot), and
   `snapshots::commit_hibernate` (a disk-tier-only `lifecycle: durable` snapshot).

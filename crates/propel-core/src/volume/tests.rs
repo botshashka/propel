@@ -365,3 +365,22 @@ fn a_volume_backed_instance_refuses_with_a_way_forward() {
         e
     );
 }
+
+#[test]
+fn a_lock_held_for_a_moment_is_waited_for_and_a_held_one_is_in_use() {
+    let e = env();
+    let v = create(&e.store, &e.template, None, 8, &Fake::default()).unwrap();
+    // Like a child forked between a release and its exec: the lock goes within the patience.
+    let held = acquire(&e.store, &v.id).unwrap();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(held);
+    });
+    let lease = acquire(&e.store, &v.id).unwrap();
+    t.join().unwrap();
+    let t0 = std::time::Instant::now();
+    let err = acquire(&e.store, &v.id).unwrap_err();
+    assert_eq!(err.code(), propel_proto::ErrorCode::InUse);
+    assert!(t0.elapsed() >= LOCK_PATIENCE);
+    drop(lease);
+}
