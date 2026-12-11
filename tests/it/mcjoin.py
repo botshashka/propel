@@ -7,6 +7,7 @@ stays (answering keep-alives) until the file STOP exists. Each step is a JSON li
 
   {"event": "play", "n": 1, "protocol": 777, "t": …}         joined (n = 1, then 2 after the transfer)
   {"event": "transfer", "host": "127.0.0.1", "port": 25600, "t": …}
+  {"event": "stage", "n": 2, "stage": "connected" | "login_finished" | "configured", "t": …}
   {"event": "kicked", "reason": …}  /  {"event": "error", "error": …}  (and exit 1)
 
 `t` is time.monotonic() in seconds. The packet ids are Paper 26.3's (protocol 777), from the
@@ -160,9 +161,11 @@ def frame(pid, payload=b""):
     return varint(len(body)) + body
 
 
-def join(host, port, name, intent, timeout):
-    """Logs in and configures; returns the connection once in Play (after the Login packet)."""
+def join(host, port, name, intent, timeout, n):
+    """Logs in and configures; returns the connection once in Play (after the Login packet).
+    Each stage is a `stage` event (n, name), to see where a slow join spends its time."""
     c = Conn(host, port, timeout)
+    emit(event="stage", n=n, stage="connected")
     c.send(0x00, varint(PROTOCOL) + string(host) + struct.pack(">H", port) + varint(intent))
     c.send(LS_HELLO, string(name) + offline_uuid(name))
     # Login.
@@ -171,6 +174,7 @@ def join(host, port, name, intent, timeout):
         if pid == L_COMPRESSION:
             c.threshold = read_varint(p)[0]
         elif pid == L_FINISHED:
+            emit(event="stage", n=n, stage="login_finished")
             c.send(LS_ACKNOWLEDGED)
             break
         elif pid == L_DISCONNECT:
@@ -199,6 +203,7 @@ def join(host, port, name, intent, timeout):
         elif pid == C_DISCONNECT:
             raise Kicked("configuration: %r" % p[:200])
         elif pid == C_FINISH:
+            emit(event="stage", n=n, stage="configured")
             c.send(CS_FINISH)
             break
     # Play: the Login packet means we are in.
@@ -240,6 +245,7 @@ def main():
     ap.add_argument("--name", required=True)
     ap.add_argument("--stop", required=True, help="exit once this file exists")
     ap.add_argument("--transfer-timeout", type=float, default=120.0)
+    ap.add_argument("--no-transfer", action="store_true", help="join, then stay until STOP")
     a = ap.parse_args()
     host, port = a.addr.rsplit(":", 1)
     port = int(port)
@@ -251,8 +257,12 @@ def main():
         proto = status_protocol(host, port, 10)
         if proto != PROTOCOL:
             raise RuntimeError("the server speaks protocol %d; this client's packet ids are for %d" % (proto, PROTOCOL))
-        c = join(host, port, a.name, 2, 10)
+        c = join(host, port, a.name, 2, 30, 1)
         emit(event="play", n=1, protocol=proto)
+        if a.no_transfer:
+            serve_play(c, stopped)
+            c.close()
+            return
         deadline = time.monotonic() + a.transfer_timeout
         to = serve_play(c, lambda: stopped() or time.monotonic() > deadline)
         if to is None:
@@ -260,7 +270,7 @@ def main():
         emit(event="transfer", host=to[0], port=to[1])
         # As the vanilla client does: leave, then connect where the packet says, intent 3.
         c.close()
-        c = join(to[0], to[1], a.name, 3, 30)
+        c = join(to[0], to[1], a.name, 3, 30, 2)
         emit(event="play", n=2, protocol=proto)
         serve_play(c, stopped)
         c.close()

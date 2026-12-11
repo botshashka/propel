@@ -309,6 +309,10 @@ cmd_it13() {
     touch "$c.stop"
     wait "$pid" || { cat "$c" "$c.err" >&2; die "IT-13 #$i: the protocol client failed"; }
     gap=$(jq -s '(map(select(.event == "play" and .n == 2))[0].t - map(select(.event == "transfer"))[0].t) * 1000 | . * 10 | round / 10' "$c")
+    # Where the reconnect spent its time: from the transfer to each stage of the second join.
+    log "IT-13 #$i: after the transfer: $(jq -r -s '(map(select(.event == "transfer"))[0].t) as $t0
+      | map(select(.n == 2 and (.event == "stage" or .event == "play"))) | map("\(.stage // "play") +\((.t - $t0) * 1000 | round) ms") | join(", ")' "$c")"
+    sp logs "$nid" --raw 2> /dev/null | strip_ansi | grep -E "ZeroKick$i|UUID of player|logged in|joined" >&2 || true
     drain=$(jq .timings_ms.drain "$r")
     # The drain ended because the client left, not at the 500 ms timeout.
     jq -e '.timings_ms.drain < 450' "$r" > /dev/null || die "IT-13 #$i: the drain ran to its timeout (${drain} ms)"
@@ -326,6 +330,17 @@ cmd_it13() {
     record "$r" it13z "{wall_ms: $wall}"
     f=$r
   done
+  # The baseline: a plain first join of a freshly restored instance (no transfer, no hold).
+  c=$IT/it13-first.client
+  rm -f "$c.stop"
+  python3 -I "$here/mcjoin.py" --addr "$host" --name ZeroKickFirst --stop "$c.stop" --no-transfer > "$c" 2> "$c.err" &
+  pid=$!
+  client_event "$c" '.event == "play" and .n == 1' 60
+  touch "$c.stop"
+  wait "$pid" || { cat "$c" "$c.err" >&2; die "IT-13: the baseline client failed"; }
+  log "IT-13: a plain first join after a restore: $(jq -r -s '(map(select(.stage == "connected"))[0].t) as $t0
+    | map(select(.event == "stage" or .event == "play")) | map("\(.stage // "play") +\((.t - $t0) * 1000 | round) ms") | join(", ")' "$c")"
+  sp logs "$(id_of "$f")" --raw 2> /dev/null | strip_ansi | grep -E "ZeroKickFirst|UUID of player|logged in" >&2 || true
   kill_checked "$f"
   ms=$(jq -r 'select(.it == "it13z") | .timings_ms.api_to_ready' "$IT/results.jsonl" | stats)
   log "IT-13: $n/$n players kept across reset; transfer → Play: $(jq -r 'select(.it == "it13") | .transfer_to_play_ms' "$IT/results.jsonl" | stats)"
