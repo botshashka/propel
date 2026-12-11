@@ -79,7 +79,7 @@ pub fn read_varint(r: &mut impl Read) -> Result<i32, SlpError> {
     proto("VarInt longer than 5 bytes")
 }
 
-fn write_string(out: &mut Vec<u8>, s: &str) {
+pub(crate) fn write_string(out: &mut Vec<u8>, s: &str) {
     write_varint(out, s.len() as i32);
     out.extend_from_slice(s.as_bytes());
 }
@@ -94,14 +94,20 @@ fn frame(id: i32, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Handshake (id 0) with next state 1 (status), followed by the empty status request (id 0).
-pub fn handshake_and_status_request(host: &str, port: u16) -> Vec<u8> {
+/// The Handshake packet's (id 0) payload: the protocol, the address the client dialled and the
+/// state it continues in (1 status, 2 login).
+pub(crate) fn handshake_payload(protocol: i32, host: &str, port: u16, next_state: i32) -> Vec<u8> {
     let mut hs = Vec::new();
-    write_varint(&mut hs, PING_PROTOCOL);
+    write_varint(&mut hs, protocol);
     write_string(&mut hs, host);
     hs.extend_from_slice(&port.to_be_bytes());
-    write_varint(&mut hs, 1);
-    let mut out = frame(0, &hs);
+    write_varint(&mut hs, next_state);
+    hs
+}
+
+/// Handshake (id 0) with next state 1 (status), followed by the empty status request (id 0).
+pub fn handshake_and_status_request(host: &str, port: u16) -> Vec<u8> {
+    let mut out = frame(0, &handshake_payload(PING_PROTOCOL, host, port, 1));
     out.extend(frame(0, &[]));
     out
 }

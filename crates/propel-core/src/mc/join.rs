@@ -12,18 +12,20 @@
 //! - Handshake (`next_state` 2) → Login Start (name and offline UUID);
 //! - Login: `SetCompression` (0x03) switches framing, `LoginFinished` (0x02) is answered by
 //!   `LoginAcknowledged` (0x03); custom queries and cookie requests are declined;
-//! - Configuration: `SelectKnownPacks` is echoed (the client "has" the server's packs), keep-alives
-//!   and pings answered, cookie requests declined, `FinishConfiguration` (0x03) acknowledged;
+//! - Configuration: `SelectKnownPacks` is echoed (the client "has" the server's packs), a
+//!   server resource pack (`resource-pack`) reported loaded, keep-alives and pings answered,
+//!   cookie requests declined, `FinishConfiguration` (0x03) acknowledged;
 //! - Play: the first packet means the player is in; the client reads what the server sends (the
 //!   spawn chunks) for [`PLAY_DWELL`], then closes.
 //!
-//! The packet ids it relies on are the ones every protocol from 1.20.5 to 26.3 shares; the one
-//! that moved between versions (clientbound `SelectKnownPacks`) is recognised by its shape, not its
-//! id, so a newer server's protocol number comes from its own Server List Ping. Everything is
-//! bounded: one deadline for the whole join, [`MAX_FRAME`] per packet and [`MAX_INFLATED`] per
-//! decompressed packet.
+//! The packet ids it relies on are the ones every protocol from 1.20.5 to 26.3 shares; the
+//! clientbound configuration packets that moved between versions (`SelectKnownPacks`, Add
+//! Resource Pack) are recognised by their shape, not their id, so a newer server's protocol
+//! number comes from its own Server List Ping. Everything is bounded: one deadline for the whole
+//! join (every read and write gets what is left of it), [`MAX_FRAME`] per packet and
+//! [`MAX_INFLATED`] per decompressed packet.
 
-use crate::mc::slp::{read_varint, write_varint};
+use crate::mc::slp::{handshake_payload, read_varint, write_string, write_varint};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -65,6 +67,7 @@ const CS_COOKIE_RESPONSE: i32 = 0x01;
 const CS_FINISH: i32 = 0x03;
 const CS_KEEP_ALIVE: i32 = 0x04;
 const CS_PONG: i32 = 0x05;
+const CS_RESOURCE_PACK: i32 = 0x06;
 const CS_KNOWN_PACKS: i32 = 0x07;
 
 /// `(clientbound, serverbound)` ids of the code-of-conduct exchange, for the protocols known to
@@ -223,11 +226,6 @@ pub fn uuid_string(u: &[u8; 16]) -> String {
     )
 }
 
-fn write_string(out: &mut Vec<u8>, s: &str) {
-    write_varint(out, s.len() as i32);
-    out.extend_from_slice(s.as_bytes());
-}
-
 /// A string field at the front of `cur`, advancing it; `None` if it isn't one.
 fn take_string<'a>(cur: &mut &'a [u8]) -> Option<&'a str> {
     let n = usize::try_from(read_varint(cur).ok()?).ok()?;
@@ -258,6 +256,22 @@ pub fn is_known_packs(payload: &[u8]) -> bool {
         core |= ns == "minecraft" && id == "core";
     }
     core && cur.is_empty()
+}
+
+/// The pack id of a configuration packet's payload if it is Add Resource Pack: a UUID, the
+/// pack's URL, its SHA-1 (hex, or empty), `forced` and an optional prompt (NBT text).
+pub fn resource_pack_id(payload: &[u8]) -> Option<[u8; 16]> {
+    let (id, mut cur) = payload.split_first_chunk::<16>()?;
+    let url = take_string(&mut cur)?;
+    let sha1 = take_string(&mut cur)?;
+    if !url.contains("://") || sha1.len() > 40 || !sha1.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match cur {
+        [0 | 1, 0] => Some(*id),
+        [0 | 1, 1, _, ..] => Some(*id),
+        _ => None,
+    }
 }
 
 /// The text of a disconnect reason: a JSON text component (login) or an NBT one
@@ -294,15 +308,16 @@ struct Conn {
     read_bytes: u64,
 }
 
+fn io_error(stage: Stage, e: io::Error) -> JoinError {
+    match e.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => JoinError::Timeout(stage),
+        _ => JoinError::Io { stage, error: e },
+    }
+}
+
 impl Conn {
     fn err(&self, e: io::Error) -> JoinError {
-        match e.kind() {
-            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => JoinError::Timeout(self.stage),
-            _ => JoinError::Io {
-                stage: self.stage,
-                error: e,
-            },
-        }
+        io_error(self.stage, e)
     }
 
     fn protocol(&self, message: impl Into<String>) -> JoinError {
@@ -413,9 +428,20 @@ impl Conn {
         let mut out = Vec::with_capacity(body.len() + 5);
         write_varint(&mut out, body.len() as i32);
         out.extend(body);
-        let left = self.left()?;
-        self.s.set_write_timeout(Some(left)).map_err(|e| self.err(e))?;
-        self.s.write_all(&out).map_err(|e| self.err(e))
+        // Each write gets only what is left of the deadline, so a server that drains slowly
+        // can't stretch one send past it.
+        let mut at = 0;
+        while at < out.len() {
+            let left = self.left()?;
+            self.s.set_write_timeout(Some(left)).map_err(|e| self.err(e))?;
+            match self.s.write(&out[at..]) {
+                Ok(0) => return Err(JoinError::Closed(self.stage)),
+                Ok(n) => at += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(self.err(e)),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -434,13 +460,7 @@ pub fn join(
     let t0 = Instant::now();
     let until = t0 + timeout;
     let ms = || crate::boot::ms(t0.elapsed());
-    let s = TcpStream::connect_timeout(&addr, timeout).map_err(|e| match e.kind() {
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => JoinError::Timeout(Stage::Connect),
-        _ => JoinError::Io {
-            stage: Stage::Connect,
-            error: e,
-        },
-    })?;
+    let s = TcpStream::connect_timeout(&addr, timeout).map_err(|e| io_error(Stage::Connect, e))?;
     let _ = s.set_nodelay(true);
     let mut c = Conn {
         s,
@@ -451,12 +471,10 @@ pub fn join(
     };
 
     // Login.
-    let mut hs = Vec::new();
-    write_varint(&mut hs, protocol);
-    write_string(&mut hs, &addr.ip().to_string());
-    hs.extend_from_slice(&addr.port().to_be_bytes());
-    write_varint(&mut hs, LOGIN);
-    c.send(0x00, &hs)?;
+    c.send(
+        0x00,
+        &handshake_payload(protocol, &addr.ip().to_string(), addr.port(), LOGIN),
+    )?;
     let mut hello = Vec::new();
     write_string(&mut hello, name);
     hello.extend_from_slice(&offline_uuid(name));
@@ -519,7 +537,15 @@ pub fn join(
             }
             _ if coc.is_some_and(|(cb, _)| cb == id) => c.send(coc.expect("checked").1, &[])?,
             _ if is_known_packs(&p) => c.send(CS_KNOWN_PACKS, &p)?,
-            _ => {}
+            _ => {
+                // The server waits for a final answer to its resource pack before it finishes
+                // configuration (and kicks a player who declines a required one).
+                if let Some(pack) = resource_pack_id(&p) {
+                    let mut a = pack.to_vec();
+                    write_varint(&mut a, 0); // successfully loaded
+                    c.send(CS_RESOURCE_PACK, &a)?;
+                }
+            }
         }
     }
     let configured_ms = ms();

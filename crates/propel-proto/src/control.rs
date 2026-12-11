@@ -280,6 +280,12 @@ const KNOWN_OPS: [&str; 10] = [
     "flush",
 ];
 
+/// Whether `name` is a vanilla player name: 1–16 of `A–Z a–z 0–9 _`, so never a target selector,
+/// a space or anything else a console line or a path could be bent with.
+pub fn is_player_name(name: &str) -> bool {
+    (1..=16).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// What is wrong with a `forget_player` request, if anything: `level` must be one directory name
 /// (no `/`, not `.` or `..`, so nothing outside the server dir is touched), `uuid` the canonical
 /// lowercase hyphenated form, `name` a vanilla player name (1–16 of `A–Z a–z 0–9 _`).
@@ -296,7 +302,7 @@ pub fn forget_player_problem(level: &str, uuid: &str, name: &str) -> Option<Stri
     if !shape_ok || !groups.iter().all(|g| hex(g)) {
         return Some(format!("uuid {uuid:?} is not a lowercase hyphenated UUID"));
     }
-    if name.is_empty() || name.len() > 16 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+    if !is_player_name(name) {
         return Some(format!("name {name:?} is not a player name"));
     }
     None

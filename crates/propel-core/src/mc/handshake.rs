@@ -358,9 +358,7 @@ pub fn transfer_host(raw: &str) -> Option<String> {
 /// `name` if it is a valid Minecraft player name (`[A-Za-z0-9_]`, 1–16 characters): never a
 /// target selector, a space or anything else a console line could be bent with.
 pub fn safe_player(name: &str) -> Option<&str> {
-    let ok = (1..=MAX_NAME_CHARS).contains(&name.len())
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    ok.then_some(name)
+    propel_proto::control::is_player_name(name).then_some(name)
 }
 
 /// `minecraft:transfer <host> <port> <player>` for a player on `protocol`, or `None` when the

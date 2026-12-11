@@ -18,6 +18,9 @@ pub(crate) struct Script {
     pub known_packs_id: Option<i32>,
     /// Keep-alive, ping, cookie request, an unknown packet and (for 777) the code of conduct.
     pub config_chatter: bool,
+    /// Offer a resource pack (as `resource-pack` in server.properties does) and wait for the
+    /// client's final answer before finishing configuration.
+    pub resource_pack: bool,
     /// Disconnect in configuration with this NBT reason.
     pub kick_config: Option<Vec<u8>>,
     /// Play packets sent after the join, then the server closes (or holds when `hold`).
@@ -42,6 +45,7 @@ impl Default for Script {
             kick_login: None,
             known_packs_id: Some(0x0f),
             config_chatter: false,
+            resource_pack: false,
             kick_config: None,
             play_packets: 3,
             hold: false,
@@ -121,6 +125,22 @@ pub(crate) fn known_packs(packs: &[(&str, &str, &str)]) -> Vec<u8> {
         v.extend(string(a));
         v.extend(string(b));
         v.extend(string(c));
+    }
+    v
+}
+
+/// Add Resource Pack's payload, with an NBT prompt when `prompt` is given.
+pub(crate) fn resource_pack(id: &[u8; 16], prompt: Option<&[u8]>) -> Vec<u8> {
+    let mut v = id.to_vec();
+    v.extend(string("https://example.invalid/pack.zip"));
+    v.extend(string("0123456789abcdef0123456789abcdef01234567"));
+    v.push(1); // forced
+    match prompt {
+        None => v.push(0),
+        Some(p) => {
+            v.push(1);
+            v.extend_from_slice(p);
+        }
     }
     v
 }
@@ -232,6 +252,11 @@ fn run(srv: &mut Srv, sc: &Script, seen: &Seen) {
         srv.send(id, &packs);
         let a = record(Stage::Configuration, srv.recv().unwrap());
         assert_eq!(a, (CS_KNOWN_PACKS, packs));
+    }
+    if sc.resource_pack {
+        srv.send(0x09, &resource_pack(&[0x5a; 16], None));
+        let a = record(Stage::Configuration, srv.recv().unwrap());
+        assert_eq!(a, (CS_RESOURCE_PACK, [&[0x5a; 16][..], &[0]].concat()));
     }
     if sc.config_chatter {
         srv.send(C_KEEP_ALIVE, &7i64.to_be_bytes());
@@ -629,4 +654,140 @@ fn stages_and_errors_display() {
     assert_eq!(Stage::Connect.to_string(), "connect");
     assert_eq!(code_of_conduct(777), Some((0x14, 0x09)));
     assert_eq!(code_of_conduct(774), None);
+}
+
+#[test]
+fn a_server_resource_pack_is_reported_loaded() {
+    let (r, seen) = go(Script {
+        resource_pack: true,
+        ..Script::default()
+    });
+    r.unwrap();
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|(s, id, _)| (*s, *id) == (Stage::Configuration, CS_RESOURCE_PACK))
+    );
+}
+
+#[test]
+fn resource_packs_are_recognised_by_shape() {
+    let id = [7u8; 16];
+    assert_eq!(resource_pack_id(&resource_pack(&id, None)), Some(id));
+    assert_eq!(
+        resource_pack_id(&resource_pack(&id, Some(&[0x08, 0x00, 0x01, b'x']))),
+        Some(id)
+    );
+    // An empty hash is allowed; anything but hex in it is not.
+    let with_hash = |h: &str| {
+        let mut v = id.to_vec();
+        v.extend(string("http://x/p.zip"));
+        v.extend(string(h));
+        v.extend([0, 0]);
+        v
+    };
+    assert_eq!(resource_pack_id(&with_hash("")), Some(id));
+    assert_eq!(resource_pack_id(&with_hash("not-a-sha1")), None);
+    assert_eq!(resource_pack_id(&with_hash(&"a".repeat(41))), None);
+    let mut no_url = id.to_vec();
+    no_url.extend(string("pack.zip"));
+    no_url.extend(string(""));
+    no_url.extend([0, 0]);
+    assert_eq!(resource_pack_id(&no_url), None, "not a URL");
+    // Booleans are 0 or 1; a prompt flag needs a prompt and nothing may follow its absence.
+    for tail in [&[2u8, 0][..], &[0, 2], &[0, 1], &[0, 0, 9], &[0]] {
+        let mut v = resource_pack(&id, None);
+        v.truncate(v.len() - 2);
+        v.extend_from_slice(tail);
+        assert_eq!(resource_pack_id(&v), None, "{tail:?}");
+    }
+    assert_eq!(resource_pack_id(&[0; 15]), None, "too short for its id");
+    // Other configuration packets don't pass for one.
+    assert_eq!(
+        resource_pack_id(&known_packs(&[("minecraft", "core", "26.3")])),
+        None
+    );
+    assert_eq!(resource_pack_id(&7i64.to_be_bytes()), None);
+}
+
+#[test]
+fn a_compressed_packet_never_inflates_past_its_declared_size() {
+    // Declares 9 bytes; the zlib stream holds 1 MiB of zeros (a few KiB on the wire). The client
+    // stops inflating one byte past the declared size.
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    z.write_all(&vec![0u8; 1 << 20]).unwrap();
+    let z = z.finish().unwrap();
+    let mut body = vec![0x09];
+    body.extend(z);
+    let mut frame = Vec::new();
+    write_varint(&mut frame, body.len() as i32);
+    frame.extend(body);
+    let (r, _) = go(Script {
+        garbage: Some((Stage::Configuration, frame)),
+        ..Script::default()
+    });
+    let e = r.unwrap_err();
+    assert!(e.to_string().contains("inflates to 10 bytes, not 9"), "{e}");
+}
+
+#[test]
+fn one_deadline_holds_across_a_server_that_drips_bytes() {
+    // A frame of 1000 bytes, sent one byte every 50 ms: each read makes progress, but the whole
+    // join still ends at its deadline.
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut len = Vec::new();
+        write_varint(&mut len, 1000);
+        let _ = s.write_all(&len);
+        for _ in 0..200 {
+            if s.write_all(&[0x00]).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let t = Instant::now();
+    let e = join(addr, 777, WARMUP_PLAYER, Duration::from_millis(400), PLAY_DWELL).unwrap_err();
+    assert!(matches!(e, JoinError::Timeout(Stage::Login)), "{e:?}");
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+}
+
+#[test]
+fn malformed_answers_to_queries_are_protocol_errors() {
+    let cases: Vec<(Stage, Vec<u8>, &str)> = vec![
+        // SetCompression whose threshold is a cut VarInt.
+        (Stage::Login, vec![0x02, 0x03, 0xff], "mid-packet"),
+        // A custom query whose message id is a cut VarInt.
+        (Stage::Login, vec![0x02, 0x04, 0xff], "mid-packet"),
+    ];
+    for (stage, bytes, want) in cases {
+        let (r, _) = go(Script {
+            garbage: Some((stage, bytes.clone())),
+            threshold: None,
+            ..Script::default()
+        });
+        let e = r.unwrap_err();
+        assert!(matches!(e, JoinError::Protocol { .. }), "{bytes:?}: {e:?}");
+        assert!(e.to_string().contains(want), "{bytes:?}: {e}");
+    }
+    // Compressed framing from here on: a configuration cookie request with no key, and a first
+    // Play packet that is garbled.
+    for (stage, bytes, want) in [
+        (Stage::Configuration, vec![0x02, 0x00, 0x00], "without a key"),
+        (Stage::Play, vec![0x00], "frame length 0"),
+    ] {
+        let (r, _) = go(Script {
+            garbage: Some((stage, bytes.clone())),
+            ..Script::default()
+        });
+        let e = r.unwrap_err();
+        assert!(
+            matches!(&e, JoinError::Protocol { stage: s, .. } if *s == stage),
+            "{bytes:?}: {e:?}"
+        );
+        assert!(e.to_string().contains(want), "{bytes:?}: {e}");
+    }
 }
