@@ -45,7 +45,7 @@ fn resolved(text: &str) -> ResolvedRecipe {
 
 /// The spec example's hash, pinned. If this changes, every existing snapshot's `recipe_hash`
 /// changes with it: that is a schema change and must be deliberate.
-const GOLDEN_RECIPE_HASH: &str = "sha256:dbfc5b63d088bfac4acadb30262cbbe21fa80ed7bd6c46a84a4fbaf7d88a9acb";
+const GOLDEN_RECIPE_HASH: &str = "sha256:36f71225a89fce4247dea2bd7e4a02f6b2bb8c44689327663b7ce711c7f16299";
 
 #[test]
 fn recipe_hash_is_pinned_for_the_spec_example() {
@@ -66,7 +66,8 @@ fn recipe_hash_ignores_toml_formatting_key_order_and_comments() {
 debug_exec=true
 max_age="7d"
 prep=true
-settle="20s"
+warmup_join=true
+settle="3s"
 ready="slp"
 [[snapshot.warmup]]
 timeout="10s"
@@ -110,9 +111,7 @@ source="modrinth"
 [server]
 eula=true
 sha256="{PAPER}"
-build=273
-version="26.3"
-type="paper"
+type="paper@26.3#273"
 properties={{ "view-distance"=6, "online-mode"=false }}
 "#
     ));
@@ -142,7 +141,8 @@ fn recipe_hash_changes_with_every_server_relevant_input() {
         spec_example().replace("args = []", "args = [\"-Dfoo=1\"]"),
         spec_example().replace("ports  = [8123]", "ports = [8124]"),
         spec_example().replace("egress = \"none\"", "egress = \"nat\""),
-        spec_example().replace("settle   = \"20s\"", "settle = \"21s\""),
+        spec_example().replace("settle   = \"3s\"", "settle = \"21s\""),
+        spec_example().replace("warmup_join = true", "warmup_join = false"),
         spec_example().replace("prep     = true", "prep = false"),
         spec_example().replace("max_age  = \"7d\"", "max_age = \"1d\""),
         spec_example().replace("debug_exec = true", "debug_exec = false"),
@@ -207,7 +207,8 @@ fn derives_the_exact_jvm_args_and_defaults() {
     assert_eq!(r.properties["white-list"], PropertyValue::Bool(false));
     assert_eq!(r.properties["enable-rcon"], PropertyValue::Bool(false));
     assert_eq!(r.properties["view-distance"], PropertyValue::Int(6));
-    assert_eq!(r.snapshot.settle_ms, 20_000);
+    assert_eq!(r.snapshot.settle_ms, 3_000);
+    assert!(r.snapshot.warmup_join);
     assert_eq!(r.snapshot.max_age_s, 604_800);
     assert_eq!(r.snapshot.warmup[0].timeout_ms, 10_000);
     assert_eq!(r.server.build, 273);
@@ -291,7 +292,7 @@ fn resolution_must_agree_with_the_recipe() {
                 server_build: 274,
                 ..resolution()
             },
-            "recipe pins 273, resolution found 274",
+            "recipe pins build 273, resolution found 274",
         ),
         (
             Resolution {
@@ -360,7 +361,7 @@ fn resolution_must_agree_with_the_recipe() {
     // A latest-stable recipe accepts whatever build resolution found.
     let latest = Recipe::from_toml(
         &spec_example()
-            .replace("build   = 273", "build = \"latest-stable\"")
+            .replace("paper@26.3#273", "paper@26.3")
             .replace(&format!("sha256  = \"{PAPER}\""), ""),
         None,
     )
@@ -428,7 +429,8 @@ fn the_bake_key_covers_the_image_content_and_the_assets_only() {
     assert_ne!(key, base.recipe_hash(), "the key is not the recipe hash");
     // Snapshot-only changes reuse the baked image…
     for (from, to) in [
-        ("settle   = \"20s\"", "settle   = \"5s\""),
+        ("settle   = \"3s\"", "settle   = \"5s\""),
+        ("warmup_join = true", "warmup_join = false"),
         ("ports  = [8123]", "ports  = [8123, 8124]"),
         ("vcpus      = 2", "vcpus      = 4"),
         ("max_age  = \"7d\"", "max_age  = \"1d\""),
@@ -447,10 +449,10 @@ fn the_bake_key_covers_the_image_content_and_the_assets_only() {
         ("\"view-distance\" = 6", "\"view-distance\" = 8"),
         ("run_mib    = 768", "run_mib    = 512"),
         ("debug_exec = true", "debug_exec = false"),
-        ("build   = 273", "build   = 273\n"),
+        ("sha256  = ", "\nsha256  = "),
     ] {
         let r = resolved(&spec_example().replace(from, to));
-        if from == "build   = 273" {
+        if from == "sha256  = " {
             assert_eq!(r.bake_key(&assets), key, "formatting never re-bakes");
         } else {
             assert_ne!(r.bake_key(&assets), key, "{from} → {to} must re-bake");
@@ -511,4 +513,30 @@ fn no_input_writes_into_another_or_onto_propels_files() {
         e.to_string().contains("one input cannot write into another"),
         "{e}"
     );
+}
+
+#[test]
+fn bukkit_yml_defaults_off_the_connection_throttle_unless_the_recipe_brings_one() {
+    use crate::resolved::{BUKKIT_YML, DEFAULT_BUKKIT_YML};
+    let assets: Digest = format!("sha256:{}", "ab".repeat(32)).parse().unwrap();
+    let base = resolved(&spec_example());
+    assert_eq!(
+        base.default_files().into_iter().collect::<Vec<_>>(),
+        [(BUKKIT_YML, DEFAULT_BUKKIT_YML)]
+    );
+    assert!(DEFAULT_BUKKIT_YML.ends_with("settings:\n  connection-throttle: -1\n"));
+    assert_eq!(base.server_content()["defaults"][BUKKIT_YML], DEFAULT_BUKKIT_YML);
+    // A recipe's own bukkit.yml wins: no default, and a different image.
+    let text = spec_example().replace(
+        "dest = \"plugins/LuckPerms/config.yml\"",
+        "dest = \"./bukkit.yml\"",
+    );
+    let recipe = Recipe::from_toml(&text, None).unwrap();
+    let mut res = resolution();
+    res.files[0].dest = BUKKIT_YML.into();
+    let own = ResolvedRecipe::new(&recipe, &res).unwrap();
+    assert!(own.artifacts.iter().any(|a| a.dest == BUKKIT_YML));
+    assert!(own.default_files().is_empty());
+    assert_eq!(own.server_content()["defaults"], serde_json::json!({}));
+    assert_ne!(own.bake_key(&assets), base.bake_key(&assets));
 }

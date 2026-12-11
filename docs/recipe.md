@@ -11,7 +11,7 @@ Licensed under the Apache License, Version 2.0 (see ../LICENSE-APACHE).
 - [Annotated example](#annotated-example)
 - [Parsing rules](#parsing-rules)
 - [Field reference](#field-reference)
-- [Shorthand forms](#shorthand-forms)
+- [Plugin shorthand](#plugin-shorthand)
 - [Value syntax](#value-syntax)
 - [Derived values and defaults](#derived-values-and-defaults)
 - [How inputs are resolved](#how-inputs-are-resolved)
@@ -25,12 +25,12 @@ Licensed under the Apache License, Version 2.0 (see ../LICENSE-APACHE).
 
 ```toml
 [server]
-paper = "26.3"
-eula  = true
+type = "paper@26.3"
+eula = true
 ```
 
 This builds Paper 26.3 at its newest stable build. Every other field has a default.
-`paper = "26.3#273"` pins build 273 instead.
+`type = "paper@26.3#273"` pins build 273 instead.
 
 ## Annotated example
 
@@ -41,9 +41,7 @@ schema = 1                      # must be 1 (the default)
 name   = "lp-demo"              # default snapshot name; optional
 
 [server]
-type    = "paper"               # the only server type in v0.1
-version = "26.3"
-build   = 273                   # or "latest-stable"
+type    = "paper@26.3#273"      # <software>@<version>[#<build>]; "paper@26.3": newest stable
 sha256  = "2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364"  # optional pin
 eula    = true                  # required; never implied
 
@@ -90,7 +88,8 @@ dns    = ["1.1.1.1"]            # used only when egress = "nat"
 [snapshot]
 ready      = "slp"              # "slp" | "log:<regex>"
 warmup     = [ { line = "lp creategroup base", expect = "successfully created", timeout = "10s" } ]
-settle     = "20s"
+settle     = "3s"
+warmup_join = true              # default: on unless online-mode or white-list is on
 prep       = true
 max_age    = "7d"
 debug_exec = true
@@ -107,7 +106,7 @@ The repository has real recipes in `examples/junit-ci/propel.toml`,
 
 ```text
 $ propel build
-error[recipe_invalid]: invalid recipe ./propel.toml: unknown field `settel`, expected one of `ready`, `warmup`, `settle`, `prep`, `max_age`, `debug_exec` (at byte 99)
+error[recipe_invalid]: invalid recipe ./propel.toml: unknown field `settel`, expected one of `ready`, `warmup`, `settle`, `prep`, `max_age`, `debug_exec`, `warmup_join` (at byte 99)
 ```
 
 A recipe that uses a [shorthand form](#shorthand-forms) is rewritten before it is parsed. Its
@@ -150,7 +149,7 @@ also refused (`… resolves to … through a symlink, outside the recipe directo
 | `schema` | integer | `1` | Must be `1`. |
 | `name` | string | none | The default snapshot name (`--name` overrides it). Must match `[a-z0-9][a-z0-9._-]{0,62}` and must not start with `snp_`, the snapshot id prefix. Not part of `recipe_hash`. |
 | `server` | table | required | See [`[server]`](#server). |
-| `plugins` | array of tables | `[]` | See [`[[plugins]]`](#plugins). It also takes [strings](#shorthand-forms). |
+| `plugins` | array of tables | `[]` | See [`[[plugins]]`](#plugins). It also takes [strings](#plugin-shorthand). |
 | `files` | array of tables | `[]` | See [`[[files]]`](#files). |
 | `world` | table | none | See [`[world]`](#world). |
 | `vm` | table | defaults | See [`[vm]`](#vm). |
@@ -162,16 +161,29 @@ also refused (`… resolves to … through a symlink, outside the recipe directo
 
 | Key | Type | Default | Rules |
 |---|---|---|---|
-| `type` | string | required* | `"paper"`. Any other value parses but fails validation (`server.type: unknown "…" (supported: paper)`). |
-| `version` | string | required* | A Paper version as Fill names it: non-empty, only `A-Z a-z 0-9 . _ -` (e.g. `"26.3"`, `"1.21.11-rc3"`). |
-| `build` | integer or `"latest-stable"` | required* | An integer ≥ 1 (at most 2^32 − 1), or `"latest-stable"`, which means the newest build in Fill's `STABLE` channel at resolution time. Any other string, a negative number or a float is a parse error. |
-| `paper` | string | — | Shorthand for `type`/`version`/`build`; see [Shorthand forms](#shorthand-forms). It cannot be combined with `type`, `version` or `build`. |
+| `type` | string | **required** | `"<software>@<version>"` or `"<software>@<version>#<build>"`; see below. |
 | `sha256` | string | none | Optional pin: 64 lowercase hex characters. When set, the resolved Paper jar must have exactly this sha256. |
 | `eula` | boolean | **required** | Must be present. `propel build` requires `true`. |
 | `properties` | table | `{}` | `server.properties` entries; see below. |
-| `plugins` | array | — | Shorthand: moved to the top-level `plugins`; see [Shorthand forms](#shorthand-forms). |
+| `plugins` | array | — | Shorthand: moved to the top-level `plugins`; see [Plugin shorthand](#plugin-shorthand). |
 
-\* Required unless `paper` is given.
+#### `type`
+
+| Part | Rules |
+|---|---|
+| software | Before the `@`. v0.1 builds `paper` only: any other name parses but fails validation (`server.type: unknown server software "…" (supported: paper)`). |
+| version | Between the `@` and any `#`: a Paper version as Fill names it, only `A-Z a-z 0-9 . _ -` (e.g. `26.3`, `1.21.11-rc3`). |
+| build | After an optional `#`: an integer ≥ 1 (at most 2^32 − 1). Without it, the build is Fill's newest in the `STABLE` channel at resolution time (`propel.lock` then keeps it). |
+
+| `type` | Paper | build |
+|---|---|---|
+| `"paper@26.3"` | 26.3 | the newest stable |
+| `"paper@26.3#273"` | 26.3 | 273 |
+| `"paper"`, `"paper@"`, `"@26.3"`, `"paper@26.3#"`, `"paper@26.3#0"`, `"paper@26.3#x"` | parse error (`recipe_invalid`), naming the missing or bad part |
+
+The keys of earlier pre-releases, `paper = "26.3#273"` and the separate `version` and `build`,
+are refused with the replacement spelled out:
+`server.paper: no longer supported; the server is one string now: type = "paper@26.3#273"`.
 
 #### `[server.properties]`
 
@@ -183,10 +195,25 @@ The values are merged over Propel's defaults: `online-mode = false`, `white-list
 | Value types | Boolean, integer or string. A float, array, table or date is a parse error. |
 | Integer range | \|n\| ≤ 2^53 − 1, because the resolved recipe is hashed with JCS. |
 | `server-port` | Not allowed. The guest's game port is always 25565, and Propel writes `server-port=25565` itself. |
-| `level-name` | Default `"world"`. Must be a single directory name: no `/`, not `.` or `..`, and not empty. It must not be one of `plugins`, `paper.jar`, `eula.txt`, `server.properties`, `.propel`, `logs`, `libraries`, `versions`, `cache` or `config`. |
+| `level-name` | Default `"world"`. Must be a single directory name: no `/`, not `.` or `..`, and not empty. It must not be one of `plugins`, `paper.jar`, `eula.txt`, `server.properties`, `bukkit.yml`, `.propel`, `logs`, `libraries`, `versions`, `cache` or `config`. |
 
 The baked `server.properties` contains `server-port=25565` and then every merged property in
 key order.
+
+#### `bukkit.yml`
+
+Unless a `[[files]]` entry brings its own `bukkit.yml`, the bake writes one that only turns off
+the login throttle, and Paper fills in the rest of its defaults on the first start:
+
+```yaml
+settings:
+  connection-throttle: -1
+```
+
+Bukkit's default throttle (4 s per IP) kicks the second of two logins from one address. Every
+player of a Propel server comes from the same forwarder address, so with the default a reconnect
+or a second player is kicked with `Connection throttled! Please wait before reconnecting.` A
+recipe's own `bukkit.yml` replaces this file whole.
 
 ### `[[plugins]]`
 
@@ -275,7 +302,8 @@ the recipe's `egress`.
 |---|---|---|---|
 | `ready` | string | `"slp"` | When the snapshot boot counts as ready. `"slp"`: a real Server List Ping from the host succeeds. `"log:<regex>"`: a line of the Paper log (ANSI-stripped) matches the regex, which must be non-empty and valid Rust `regex` syntax. Both also require Paper's `Done (` line. The boot has 300 s to become ready. |
 | `warmup` | array of tables | `[]` | Console commands run in order after ready; see below. |
-| `settle` | duration | `"20s"` | How long to wait after the warmup and before `prep`. `"0s"` is allowed. |
+| `settle` | duration | `"3s"` | How long to wait after the warmup (and the warmup join) and before `prep`. `"0s"` is allowed. |
+| `warmup_join` | boolean | see rules | Logs a player in once before the snapshot; see below. Default: on unless `online-mode` or `white-list` is `true`. `true` with `online-mode = true` is a validation error. |
 | `prep` | boolean | `true` | Run `GC.run` and `drop_caches` in the guest before the pause. |
 | `max_age` | duration | `"7d"` | The snapshot's lifetime. It expires at creation + `max_age`, and an expired snapshot is not eligible for restore. Must be at least `1m`. `--max-age` overrides it. |
 | `debug_exec` | boolean | `true` | Enables the guest control channel's `exec` operation (a root shell in the guest, used by `propel exec --shell`). It is written into `launch.json`. |
@@ -288,24 +316,37 @@ Each `snapshot.warmup` entry:
 | `expect` | string | none | A regex (Rust `regex` syntax) matched against the ANSI-stripped log lines the command produces. If nothing matches within `timeout`, the build fails with `expect_not_matched` (exit 4). Without `expect`, the step ends after 250 ms with no new log line, or at `timeout`. |
 | `timeout` | duration | `"10s"` | Must be greater than 0. |
 
-## Shorthand forms
+#### The warmup join
+
+A virgin Paper's first login is slow: the login, configuration and chunk-sending code runs
+interpreted, and the first player pays for its class loading and JIT (5–6 s from the handshake
+to the first Play packet on a CI runner). With `warmup_join` the build pays it instead, and every
+restore inherits a JVM that has served a login. After the `warmup` commands, the host:
+
+1. reads the server's protocol from a Server List Ping (never a hard-coded one); a server older
+   than Minecraft 1.20.5 (protocol 766) has no configuration phase to warm, so the join is
+   skipped with a progress note;
+2. logs in as the offline player `PropelWarmup`: Handshake → Login Start → Set Compression →
+   Login Success → Login Acknowledged → configuration (Known Packs echoed, keep-alives answered,
+   Finish Configuration acknowledged) → the first Play packets, which it reads for 2 s before it
+   disconnects. The whole join has 20 s;
+3. waits up to 10 s for Paper's `PropelWarmup left the game`, the line Paper logs once it has
+   saved the player;
+4. asks the guest to delete what the visit left: `<level-name>/playerdata/<uuid>.dat` and
+   `.dat_old`, `<level-name>/stats/<uuid>.json`, `<level-name>/advancements/<uuid>.json`, and
+   the player's entry in `usercache.json`;
+
+and then settles and preps as usual. Paper's in-memory user cache still holds the name, so a
+restored server writes `PropelWarmup` back into `usercache.json` (a name → UUID cache, no player
+data) the next time it saves that file: when another player's profile is cached, or on stop. A kick, a timeout or a missing `left the game` line fails
+the build with `boot_failed` and the log since the join; `warmup_join = false` builds without it.
+The join is an offline login, so an `online-mode` server refuses it, and a white-list would kick
+it: both turn the default off.
+
+## Plugin shorthand
 
 The shorthand is rewritten into the full schema before parsing. Validation, `recipe_hash` and the
 lock all see the same structure, so a shorthand recipe and its full form hash identically.
-
-### `paper = "…"`
-
-| Shorthand | Same as |
-|---|---|
-| `paper = "26.3"` | `type = "paper"`, `version = "26.3"`, `build = "latest-stable"` |
-| `paper = "26.3#273"` | `type = "paper"`, `version = "26.3"`, `build = 273` |
-
-The value must be a string. The part after `#` must be all digits and ≥ 1, and the version must be
-a valid Paper version. `paper` cannot be combined with `type`, `version` or `build`
-(`server.paper: is shorthand for type/version/build; remove …`). `sha256`, `eula` and
-`properties` can still be given next to it.
-
-### `plugins = [ "…" ]`
 
 `plugins` can be given as a list under `[server]` or at the top level, but not both. Each string
 entry is expanded:
@@ -324,8 +365,8 @@ plugins = ["./plugins", "modrinth:luckperms@5.5.71",
            { source = "url", url = "https://example.org/Foo-1.2.jar", sha256 = "<64 hex>" }]
 
 [server]
-paper = "26.3#273"
-eula  = true
+type = "paper@26.3#273"
+eula = true
 ```
 
 ## Value syntax
@@ -378,7 +419,7 @@ reads at boot. It contains the full JVM argument list, the jar (`paper.jar`) and
 
 | Input | Resolution |
 |---|---|
-| Paper | PaperMC Fill v3. A pinned build is fetched directly. `latest-stable` takes the newest build in the `STABLE` channel; if the version has none yet, the error tells you to pin one (`paper = "<v>#<build>"`). The jar is verified against Fill's sha256 and, if set, against `server.sha256`. |
+| Paper | PaperMC Fill v3. A pinned build is fetched directly. A version without `#<build>` takes the newest build in the `STABLE` channel; if the version has none yet, the error tells you to pin one (`type = "paper@<v>#<build>"`). The jar is verified against Fill's sha256 and, if set, against `server.sha256`. |
 | Modrinth | Modrinth v2, filtered to the loaders `paper`, `bukkit`, `spigot`, `folia` and `purpur`. See [Modrinth](#modrinth). |
 | URL | Downloaded and checked against the recipe's `sha256`. |
 | Path, files, world | Hashed from the local tree on every build. The client hashes them, uploads only the blobs the daemon lacks (it asks with `HEAD /v1/blobs/…` first), and sends their digests with the request. The daemon never reads your directory. |
@@ -403,13 +444,13 @@ the lock.
 resolution found, so the same inputs, and the same `recipe_hash`, can be rebuilt without asking
 Fill or Modrinth again. Commit it.
 
-This lock is real. It is for a recipe with `paper = "26.3#273"` and
+This lock is real. It is for a recipe with `type = "paper@26.3#273"` and
 `plugins = ["modrinth:luckperms@5.5.71"]`:
 
 ```toml
 # Generated by `propel build`. Do not edit; commit it for reproducible builds.
 version = 1
-recipe_hash = "sha256:f94e2d4edd03dc86803303bc8241b991727aa453db8ff1df0604497386fa4245"
+recipe_hash = "sha256:fe523f003bfb2cfc7963d7a6b98425170bd3392e7114dad7b281cdc117bcbb8e"
 
 [server]
 type = "paper"
@@ -452,9 +493,9 @@ Plugins and files are sorted by `dest`. Reordering them in the recipe changes no
 
 The lock works like `Cargo.lock` for the remote inputs:
 
-- **Paper:** the locked server is reused when `type` and `version` match, the recipe's build is
-  `latest-stable` or equals the locked build, and any `server.sha256` pin matches. So
-  `latest-stable` stays on the locked build until you delete the lock, or pin a different build.
+- **Paper:** the locked server is reused when the software and version match, the recipe names
+  no build or the locked one, and any `server.sha256` pin matches. So `"paper@26.3"` stays on the
+  locked build until you delete the lock, or pin a different build.
 - **Modrinth:** a locked entry is reused when `project` and `version` match. The blob is fetched
   from the locked URL if it is missing, and checked against the locked sha256 and sha512.
 - **URL plugins** are pinned by the recipe's own `sha256`.
@@ -512,17 +553,17 @@ The resolved recipe contains:
 | `vm` | `memory_mib`, `vcpus`, `run_mib`, `tmp_mib` |
 | `java` | `heap_mib` and the complete JVM argument list |
 | `network` | `ports`, `egress`, and `dns` (empty unless `egress = "nat"`, then defaulted) |
-| `snapshot` | `ready`, `warmup` (`line`, `expect`, `timeout_ms`), `settle_ms`, `prep`, `max_age_s`, `debug_exec` |
+| `snapshot` | `ready`, `warmup` (`line`, `expect`, `timeout_ms`), `settle_ms`, `warmup_join` (only when on), `prep`, `max_age_s`, `debug_exec` |
 
 **These do not change `recipe_hash`:**
 
 - the recipe `name`, so renaming does not invalidate a snapshot;
 - TOML formatting, comments and key order;
-- shorthand versus the full spelling;
+- plugin shorthand versus the full spelling;
 - the declaration order of plugins and files;
 - how a `dest` is spelled (`./a` and `a`);
 - how a duration or heap is spelled (`"90s"` and `"1m30s"`; `"1G"` and `"1024M"`);
-- `build = "latest-stable"` versus pinning the same build number;
+- `"paper@26.3"` versus pinning the build it resolved to (`"paper@26.3#273"`);
 - adding a `server.sha256` pin for the same jar;
 - the URL or source a jar was fetched from, when the jar and its file name are the same;
 - setting a property to the value Propel's defaults already give it;
@@ -539,7 +580,8 @@ A build has two expensive steps, and each has its own cache.
 ### Bake cache: the server image
 
 The bake assembles the server directory (`paper.jar`, `plugins/`, `[[files]]`, the world,
-`eula.txt`, `server.properties` and `.propel/launch.json`). It packs the directory into an ext4
+the default [`bukkit.yml`](#bukkityml) unless a `[[files]]` entry brings one, `eula.txt`,
+`server.properties` and `.propel/launch.json`). It packs the directory into an ext4
 image and boots it once in bake mode so Paperclip can patch the server. The image is
 content-addressed by the **bake key**:
 
@@ -548,8 +590,8 @@ bake_key = sha256(JCS(server content) ‖ assets_hash)
 ```
 
 `assets_hash` contributes its 32 raw bytes. The server content is the part of the resolved recipe
-that ends up inside the image: `recipe_schema`, `server`, `artifacts`, `properties`, and the whole
-`launch.json`. `launch.json` holds the JVM arguments (and so the heap), `egress` and `dns`,
+that ends up inside the image: `recipe_schema`, `server`, `artifacts`, `properties`, the default
+files the bake writes (`defaults`: path → content), and the whole `launch.json`. `launch.json` holds the JVM arguments (and so the heap), `egress` and `dns`,
 `run_mib` / `tmp_mib`, and `debug_exec`. The image is stored as `images/sha256-<key>.ext4`. A build
 whose key already has an image reuses it, and concurrent builds of one key bake it only once.
 `assets_hash` covers Propel's pinned runtime inputs and guest payload, so a Propel release that
@@ -567,7 +609,7 @@ changes them re-bakes everything.
 | Propel's runtime assets (`assets_hash`) | yes | yes |
 | `vm.memory_mib` when `java.heap` is set, `vm.vcpus` | no | yes |
 | `network.ports` | no | yes |
-| `snapshot.ready`, `warmup`, `settle`, `prep`, `max_age` | no | yes |
+| `snapshot.ready`, `warmup`, `settle`, `warmup_join`, `prep`, `max_age` | no | yes |
 | `name`, formatting, order, the spellings listed under [`recipe_hash`](#recipe_hash) | no | no (but see the name rule below) |
 
 ### Snapshot cache: `cached: true`
@@ -612,9 +654,9 @@ and `lock_changed`.
 `propel.toml`:
 
 - the snapshot `name` comes from `--name`, or is derived from the directory name;
-- Paper defaults to version `26.3` at `build = "latest-stable"`;
+- the server is `type = "paper@26.3"` (`--paper` picks another version), its newest stable build;
 - `[vm]`, `[network]` and `[snapshot]` show the defaults: `memory_mib = 2048`, `vcpus = 2`,
-  `egress = "none"`, `ready = "slp"`, `settle = "20s"`;
+  `egress = "none"`, `ready = "slp"`, `settle = "3s"`, and `warmup_join = false` as a comment;
 - `[server.properties]` and the `path` and `modrinth` plugin forms are included as comments;
 - `eula = false` is written unless `--accept-eula` is given, and `propel build` refuses the recipe
   until you set it to `true`;

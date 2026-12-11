@@ -77,9 +77,10 @@
         "timeout_ms": 10000
       }
     ],
-    "settle_ms": 20000,
+    "settle_ms": 3000,
     "prep": true,
     "max_age_s": 604800,
-    "debug_exec": true
+    "debug_exec": true,
+    "warmup_join": true
   }
 }

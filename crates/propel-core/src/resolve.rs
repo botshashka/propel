@@ -442,7 +442,7 @@ impl Resolver<'_> {
     ) -> Result<LockedServer> {
         let v = &r.server.version;
         if r.server.kind != ServerType::Paper || !fill::valid_version(v) {
-            return Err(invalid(format!("server.version: {v:?} is not a Paper version")));
+            return Err(invalid(format!("server.type: {v:?} is not a Paper version")));
         }
         let base = &self.endpoints.fill;
         let (url, what) = match r.server.build {
@@ -459,10 +459,10 @@ impl Resolver<'_> {
                 let e = fill::parse_error(&body).map(|e| e.error).unwrap_or_default();
                 return Err(match (e.as_str(), r.server.build) {
                     ("build_not_found", Build::Number(n)) => {
-                        invalid(format!("server.build: Paper {v} has no build {n}"))
+                        invalid(format!("server.type: Paper {v} has no build {n}"))
                     }
                     _ => invalid(format!(
-                        "server.version: Paper has no version {v:?} (versions: https://fill.papermc.io/v3/projects/paper)"
+                        "server.type: Paper has no version {v:?} (versions: https://fill.papermc.io/v3/projects/paper)"
                     )),
                 });
             }
@@ -475,7 +475,7 @@ impl Resolver<'_> {
                 let builds = fill::parse_builds(&body).map_err(bad)?;
                 fill::latest_stable(&builds).cloned().ok_or_else(|| {
                     invalid(format!(
-                        "server.build: Paper {v} has no stable build yet; pin one with paper = \"{v}#<build>\""
+                        "server.type: Paper {v} has no stable build yet; pin one with type = \"paper@{v}#<build>\""
                     ))
                 })?
             }

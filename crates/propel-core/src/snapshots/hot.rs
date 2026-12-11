@@ -6,16 +6,31 @@
 //! - **tmpfs** (UFFD backing): `/run/propel/shm/hot/<id>.mem`; from staging it is a `rename`.
 //!
 //! All-zero 2 MiB pages are never written (a fresh hot file reads as zeros), which is also how
-//! `nonzero_bytes` is counted.
+//! `nonzero_bytes` is counted. [`scan_pages`] reads the staging file through a read-only mapping
+//! (no copy into a buffer first), skips its holes (`SEEK_DATA`), checks pages a `u128` at a time
+//! and hands the non-zero ones to [`COPY_THREADS`] threads: the kernel zeroes every hugetlb page
+//! as it is first written, and that — not the copy — is most of an install, so it scales with
+//! CPUs (2 GiB on a bare-metal host: ~0.3 s on one thread, ~0.15 s on four).
+//!
+//! The 2 MiB pool is grown when the hot file is created, after the snapshot VM is gone — never
+//! ahead of (or overlapping) the boot: the snapshot VM's own memory, its staging file and the
+//! pool would then all be resident at once (a third more peak memory, which a small host or the
+//! macOS VM doesn't have), and pages grown before their file maps them are free pages that a
+//! concurrent spawn's admission may take (holding `hot.lock` from boot to install instead would
+//! stall every spawn for the whole build).
 
-use crate::chunks::{fill, is_zero};
+use crate::chunks::is_zero;
 use crate::manifest::HotKind;
 use crate::{PropelError, Result};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// The hot tier's page: one hugetlb page.
 pub const PAGE: u64 = crate::hugepool::PAGE_BYTES;
+/// The most threads [`scan_pages`] runs (fewer on a smaller host or a smaller file).
+pub const COPY_THREADS: usize = 4;
 
 /// A hot-tier file being filled. Dropping it unfinished leaves a partial file for the caller's
 /// cleanup guard to remove.
@@ -82,24 +97,20 @@ impl HotFile {
 
     /// Writes `data` at `off` (within the file).
     pub fn write_at(&mut self, off: u64, data: &[u8]) -> Result<()> {
-        if off + data.len() as u64 > self.len {
-            return Err(PropelError::Internal(format!(
-                "write of {} bytes at {off} is beyond the {}-byte hot file",
-                data.len(),
-                self.len
-            )));
-        }
-        match &mut self.inner {
-            Inner::File(f) => {
-                use std::os::unix::fs::FileExt;
-                f.write_all_at(data, off)
-                    .map_err(|e| PropelError::io("write", &self.path, e))
-            }
+        self.writer().write_at(off, data)
+    }
+
+    /// A handle that writes from several threads at once, each to its own range.
+    pub fn writer(&mut self) -> HotWriter<'_> {
+        let to = match &mut self.inner {
+            Inner::File(f) => Target::File(f),
             #[cfg(target_os = "linux")]
-            Inner::Map(m) => {
-                m.slice_mut()[off as usize..off as usize + data.len()].copy_from_slice(data);
-                Ok(())
-            }
+            Inner::Map(m) => Target::Map(m.slice_mut().as_mut_ptr() as usize, std::marker::PhantomData),
+        };
+        HotWriter {
+            path: &self.path,
+            len: self.len,
+            to,
         }
     }
 
@@ -114,42 +125,208 @@ impl HotFile {
     }
 }
 
+/// Writes into a [`HotFile`] from several threads: [`scan_pages`] hands each page to exactly one
+/// of them, so the ranges never overlap.
+#[derive(Debug)]
+pub struct HotWriter<'a> {
+    path: &'a Path,
+    len: u64,
+    to: Target<'a>,
+}
+
+#[derive(Debug)]
+enum Target<'a> {
+    File(&'a std::fs::File),
+    /// The mapping's address, borrowed mutably for `'a`.
+    #[cfg(target_os = "linux")]
+    Map(usize, std::marker::PhantomData<&'a mut [u8]>),
+}
+
+impl HotWriter<'_> {
+    /// Writes `data` at `off` (within the file). Concurrent calls must write disjoint ranges.
+    pub fn write_at(&self, off: u64, data: &[u8]) -> Result<()> {
+        if off + data.len() as u64 > self.len {
+            return Err(PropelError::Internal(format!(
+                "write of {} bytes at {off} is beyond the {}-byte hot file",
+                data.len(),
+                self.len
+            )));
+        }
+        match &self.to {
+            Target::File(f) => {
+                use std::os::unix::fs::FileExt;
+                f.write_all_at(data, off)
+                    .map_err(|e| PropelError::io("write", self.path, e))
+            }
+            #[cfg(target_os = "linux")]
+            Target::Map(base, _) => {
+                // SAFETY: `off..off + len` is inside the mapping (checked above), which outlives
+                // `'a`; writers touch disjoint ranges, so no two threads write the same bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        (*base as *mut u8).add(off as usize),
+                        data.len(),
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// What installing a hot tier did.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct HotInstall {
     pub path: PathBuf,
     pub bytes: u64,
     pub nonzero_bytes: u64,
+    /// The whole install.
     pub ms: f64,
+    /// Of it, creating the hot file: growing the 2 MiB pool for it (hugetlbfs).
+    pub alloc_ms: f64,
 }
 
-/// Reads `src` page by page, calling `page(off, data)` for every non-zero page. Returns the
-/// file's length and the non-zero bytes.
-pub fn scan_pages(src: &Path, mut page: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<(u64, u64)> {
-    let mut f = std::fs::File::open(src).map_err(|e| PropelError::io("read", src, e))?;
-    let mut buf = vec![0u8; PAGE as usize];
-    let (mut off, mut nonzero) = (0u64, 0u64);
-    loop {
-        let n = fill(&mut f, &mut buf).map_err(|e| PropelError::io("read", src, e))?;
-        if n == 0 {
-            break;
+/// A read-only shared mapping of a whole file.
+struct View {
+    ptr: *const u8,
+    len: usize,
+}
+
+// SAFETY: a read-only mapping, only ever read.
+unsafe impl Sync for View {}
+
+impl View {
+    fn map(f: &std::fs::File, len: usize) -> std::io::Result<View> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a fresh read-only mapping of `len` (> 0) bytes of an open file.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                f.as_raw_fd(),
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
         }
-        if !is_zero(&buf[..n]) {
-            nonzero += n as u64;
-            page(off, &buf[..n])?;
-        }
-        off += n as u64;
-        if n < buf.len() {
-            break;
-        }
+        Ok(View { ptr: p.cast(), len })
     }
-    Ok((off, nonzero))
+
+    fn slice(&self) -> &[u8] {
+        // SAFETY: `ptr` maps `len` bytes for as long as `self` lives.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        // SAFETY: unmapping exactly what `map` mapped.
+        unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
+    }
+}
+
+/// The indices of the [`PAGE`]s of `f` (`len` bytes) that hold data: every page but those
+/// entirely inside a hole (`SEEK_DATA` / `SEEK_HOLE`). Every page when the filesystem can't say.
+pub fn data_pages(f: &std::fs::File, len: u64) -> Vec<u64> {
+    let all = || (0..len.div_ceil(PAGE)).collect();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let seek = |from: u64, whence| {
+            // SAFETY: lseek on an open descriptor; it only moves the file offset.
+            let r = unsafe { libc::lseek(f.as_raw_fd(), from as libc::off_t, whence) };
+            if r < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(r as u64)
+            }
+        };
+        let mut pages = Vec::new();
+        let mut at = 0;
+        while at < len {
+            let data = match seek(at, libc::SEEK_DATA) {
+                Ok(d) => d,
+                // No data past `at`.
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => break,
+                Err(_) => return all(),
+            };
+            let Ok(hole) = seek(data, libc::SEEK_HOLE) else {
+                return all();
+            };
+            let (first, end) = (data / PAGE, hole.min(len).div_ceil(PAGE));
+            let from = pages.last().map_or(first, |&l: &u64| first.max(l + 1));
+            pages.extend(from..end);
+            at = hole.max(data + 1);
+        }
+        pages
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = f;
+        all()
+    }
+}
+
+/// Calls `page(off, data)` for every [`PAGE`] of `src` with a non-zero byte, from up to
+/// [`COPY_THREADS`] threads (each page exactly once; a short last page is passed short). Holes
+/// are skipped unread. Returns the file's length and the non-zero bytes; the first error from
+/// `page` stops the scan and is returned.
+pub fn scan_pages(src: &Path, page: impl Fn(u64, &[u8]) -> Result<()> + Sync) -> Result<(u64, u64)> {
+    let f = std::fs::File::open(src).map_err(|e| PropelError::io("read", src, e))?;
+    let len = f.metadata().map_err(|e| PropelError::io("read", src, e))?.len();
+    if len == 0 {
+        return Ok((0, 0));
+    }
+    let pages = data_pages(&f, len);
+    let view = View::map(&f, len as usize).map_err(|e| PropelError::io("map", src, e))?;
+    let next = AtomicUsize::new(0);
+    let nonzero = AtomicU64::new(0);
+    let stop = AtomicBool::new(false);
+    let failed: Mutex<Option<PropelError>> = Mutex::new(None);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(COPY_THREADS)
+        .min(pages.len())
+        .max(1);
+    let work = || {
+        let mem = view.slice();
+        while !stop.load(Ordering::Relaxed) {
+            let Some(&p) = pages.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                break;
+            };
+            let off = p * PAGE;
+            let data = &mem[off as usize..(off + PAGE).min(len) as usize];
+            if is_zero(data) {
+                continue;
+            }
+            nonzero.fetch_add(data.len() as u64, Ordering::Relaxed);
+            if let Err(e) = page(off, data) {
+                stop.store(true, Ordering::Relaxed);
+                failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..threads {
+            s.spawn(work);
+        }
+        work();
+    });
+    match failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        Some(e) => Err(e),
+        None => Ok((len, nonzero.into_inner())),
+    }
 }
 
 /// Moves a snapshot's staging memory file into the hot tier at `dst` (removing the staging file).
 /// A hugetlbfs file gets its pages from `env` first.
 pub fn install(env: &dyn HotEnv, kind: &HotKind, staging_mem: &Path, dst: &Path) -> Result<HotInstall> {
     let t = Instant::now();
+    let mut alloc_ms = 0.0;
     let (bytes, nonzero_bytes) = match kind {
         HotKind::Tmpfs => {
             env.check(kind)?;
@@ -165,8 +342,11 @@ pub fn install(env: &dyn HotEnv, kind: &HotKind, staging_mem: &Path, dst: &Path)
                 .map_err(|e| PropelError::io("read", staging_mem, e))?
                 .len();
             let guard = crate::fsx::RemoveOnDrop::new(dst);
+            let ta = Instant::now();
             let mut hot = env.create(kind, dst, len)?;
-            let counted = scan_pages(staging_mem, |off, data| hot.write_at(off, data))?;
+            alloc_ms = crate::boot::ms(ta.elapsed());
+            let w = hot.writer();
+            let counted = scan_pages(staging_mem, |off, data| w.write_at(off, data))?;
             hot.finish()?;
             guard.disarm();
             let _ = std::fs::remove_file(staging_mem);
@@ -178,6 +358,7 @@ pub fn install(env: &dyn HotEnv, kind: &HotKind, staging_mem: &Path, dst: &Path)
         bytes,
         nonzero_bytes,
         ms: crate::boot::ms(t.elapsed()),
+        alloc_ms,
     })
 }
 
@@ -584,6 +765,124 @@ mod tests {
             // SAFETY: unmounting what this test mounted.
             assert_eq!(unsafe { libc::umount(c.as_ptr()) }, 0);
         }
+    }
+
+    /// A sparse file: data, a hole, data again (one byte at the end of its page), a hole.
+    fn sparse(d: &Path, pages: u64) -> (PathBuf, Vec<u8>) {
+        use std::os::unix::fs::FileExt;
+        let p = d.join("sparse");
+        let f = std::fs::File::create(&p).unwrap();
+        f.set_len(pages * PAGE).unwrap();
+        f.write_all_at(&[1; 10], 3).unwrap();
+        f.write_all_at(&[2], 5 * PAGE - 1).unwrap();
+        let mut v = vec![0u8; (pages * PAGE) as usize];
+        v[3..13].fill(1);
+        v[(5 * PAGE - 1) as usize] = 2;
+        (p, v)
+    }
+
+    #[test]
+    fn holes_are_skipped_unread() {
+        let d = tempfile::tempdir().unwrap();
+        let (p, _) = sparse(d.path(), 8);
+        let f = std::fs::File::open(&p).unwrap();
+        let pages = data_pages(&f, 8 * PAGE);
+        // Linux filesystems report the holes; elsewhere every page is scanned.
+        assert!(pages.contains(&0) && pages.contains(&4), "{pages:?}");
+        assert!(
+            pages.windows(2).all(|w| w[0] < w[1]),
+            "ascending, no repeats: {pages:?}"
+        );
+        #[cfg(target_os = "linux")]
+        if pages.len() < 8 {
+            assert!(!pages.contains(&7), "the trailing hole: {pages:?}");
+        }
+        // A file that is all hole has no data pages (or, without SEEK_DATA, all of them).
+        let empty = d.path().join("hole");
+        let h = std::fs::File::create(&empty).unwrap();
+        h.set_len(3 * PAGE).unwrap();
+        let n = data_pages(&h, 3 * PAGE).len();
+        assert!(n == 0 || n == 3, "{n}");
+        assert!(data_pages(&h, 0).is_empty());
+        // A short tail page counts.
+        let tail = d.path().join("tail");
+        std::fs::write(&tail, vec![5u8; (PAGE + 7) as usize]).unwrap();
+        let t = std::fs::File::open(&tail).unwrap();
+        assert_eq!(data_pages(&t, PAGE + 7), vec![0, 1]);
+    }
+
+    #[test]
+    fn a_parallel_scan_sees_every_nonzero_page_once() {
+        let d = tempfile::tempdir().unwrap();
+        // 64 pages, every third one non-zero in a different byte.
+        let n = 64u64;
+        let mut v = vec![0u8; (n * PAGE) as usize];
+        for i in (0..n).step_by(3) {
+            v[(i * PAGE + i * 977 % PAGE) as usize] = i as u8 + 1;
+        }
+        let src = d.path().join("mem");
+        std::fs::write(&src, &v).unwrap();
+        let seen = Mutex::new(Vec::new());
+        let (len, nz) = scan_pages(&src, |off, data| {
+            assert_eq!(data.len() as u64, PAGE);
+            assert!(!is_zero(data));
+            seen.lock().unwrap().push(off);
+            Ok(())
+        })
+        .unwrap();
+        let mut seen = seen.into_inner().unwrap();
+        seen.sort_unstable();
+        let want: Vec<u64> = (0..n).step_by(3).map(|i| i * PAGE).collect();
+        assert_eq!(seen, want);
+        assert_eq!((len, nz), (n * PAGE, want.len() as u64 * PAGE));
+        // Byte for byte through the mapped writer (a regular file stands in for hugetlbfs).
+        let dst = d.path().join("out/hot.mem");
+        let r = install(&PlainDirs, &HotKind::Hugetlbfs, &src, &dst);
+        #[cfg(target_os = "linux")]
+        {
+            let r = r.unwrap();
+            assert_eq!((r.bytes, r.nonzero_bytes), (len, nz));
+            assert!(r.alloc_ms >= 0.0 && r.alloc_ms <= r.ms);
+            assert!(std::fs::read(&dst).unwrap() == v, "byte-identical");
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn a_sparse_staging_file_installs_byte_for_byte() {
+        let d = tempfile::tempdir().unwrap();
+        let (src, v) = sparse(d.path(), 8);
+        let mut h = HotFile::create(&HotKind::Tmpfs, &d.path().join("t/hot.mem"), 8 * PAGE).unwrap();
+        let w = h.writer();
+        let (len, nz) = scan_pages(&src, |off, data| w.write_at(off, data)).unwrap();
+        assert_eq!((len, nz), (8 * PAGE, 2 * PAGE));
+        assert!(std::fs::read(h.finish().unwrap()).unwrap() == v);
+    }
+
+    #[test]
+    fn the_first_error_stops_the_scan() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("mem");
+        std::fs::write(&src, vec![1u8; (40 * PAGE) as usize]).unwrap();
+        let calls = AtomicUsize::new(0);
+        let e = scan_pages(&src, |off, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err(PropelError::Internal(format!("no room at {off}")))
+        })
+        .unwrap_err();
+        assert!(e.to_string().contains("no room at"), "{e}");
+        // Each thread stops after (at most) the page it was on.
+        assert!(calls.into_inner() <= COPY_THREADS);
+        // An empty file has nothing to scan (and isn't mapped).
+        let empty = d.path().join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(scan_pages(&empty, |_, _| panic!("no pages")).unwrap(), (0, 0));
+        // A writer refuses to write past the file, from any thread.
+        let mut h = HotFile::create(&HotKind::Tmpfs, &d.path().join("small"), PAGE).unwrap();
+        let w = h.writer();
+        let e = scan_pages(&src, |off, data| w.write_at(off, data)).unwrap_err();
+        assert!(e.to_string().contains("beyond"), "{e}");
     }
 
     #[test]

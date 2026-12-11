@@ -1,6 +1,7 @@
 use super::*;
 use crate::assets::download::tests::{Fake, http, ok};
 use crate::manifest::{Arch, DiskTierState, HostKernel, Vmm};
+use crate::mc::join::tests::{Script, fake_server};
 use crate::mc::slp::SlpResult;
 use crate::resolve::Endpoints;
 use crate::resolve::tests::{
@@ -53,6 +54,14 @@ struct FakeHv {
     mem: Vec<u8>,
     fail: Cell<Fail>,
     calls: Arc<Mutex<Calls>>,
+    /// The game server each boot gets ([`fake_server`]): what it does on the warmup join.
+    game: RefCell<Script>,
+    /// Paper logs "PropelWarmup left the game" once the warmup player is gone.
+    logs_leaving: Cell<bool>,
+    /// Whether Paper saved the warmup player's files (the fake guest's server dir has them).
+    saves_player: Cell<bool>,
+    /// The protocol the boot's readiness ping saw.
+    protocol: Cell<i64>,
 }
 
 impl FakeHv {
@@ -64,9 +73,21 @@ impl FakeHv {
             mem,
             fail: Cell::new(Fail::None),
             calls: Arc::default(),
+            game: RefCell::new(Script::default()),
+            logs_leaving: Cell::new(true),
+            saves_player: Cell::new(true),
+            protocol: Cell::new(777),
         }
     }
 }
+
+/// The files Paper saves for the warmup player, as the fake guest's server dir holds them (the
+/// guest's `forget_player` reports each one it removed).
+const WARMUP_FILES: [&str; 3] = [
+    "world/playerdata/eb5abcb6-ece6-3229-9839-f210e856f29f.dat",
+    "world/stats/eb5abcb6-ece6-3229-9839-f210e856f29f.json",
+    "world/advancements/eb5abcb6-ece6-3229-9839-f210e856f29f.json",
+];
 
 #[derive(Debug)]
 struct FakeRunning {
@@ -153,6 +174,26 @@ impl Hypervisor for FakeHv {
             });
         }
         let vm = fake_vm(0, 0, true, LP_CREATED);
+        let server_dir = vm.dir.path().join("server");
+        for f in WARMUP_FILES.iter().filter(|_| self.saves_player.get()) {
+            let p = server_dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"saved").unwrap();
+        }
+        // Paper's game port: a fake server that, once the warmup player left, logs it (through
+        // the fake console, which echoes the line).
+        let guest = vm.guest.clone();
+        let leaving = self.logs_leaving.get();
+        let (game, _) = fake_server(self.game.borrow().clone(), move || {
+            if leaving {
+                let line = "PropelWarmup left the game".to_owned();
+                let req = propel_proto::control::Request {
+                    id: 1,
+                    op: propel_proto::control::Op::Console { line },
+                };
+                guest.answer(&req);
+            }
+        });
         // Like Firecracker's: an instance dir that outlives the VM, holding the vsock and logs.
         let dir = self.instances.path().join(&spec.id);
         std::fs::create_dir_all(&dir).unwrap();
@@ -163,14 +204,15 @@ impl Hypervisor for FakeHv {
             dir,
             pid: 1,
             slot: 3,
-            direct: "10.201.3.2:25565".parse().unwrap(),
+            direct: game,
             log_offset: 0,
             boot_ms: 1500.0,
             paper_done_secs: Some(1.0),
-            slp: Some(SlpResult {
-                address: "10.201.3.2:25565".into(),
+            // A log readiness never pinged: the warmup join pings for the protocol itself.
+            slp: matches!(spec.ready, Ready::Slp).then(|| SlpResult {
+                address: game.to_string(),
                 version: "Paper 26.3".into(),
-                protocol: 777,
+                protocol: self.protocol.get(),
                 players: None,
                 motd: "A Minecraft Server".into(),
                 latency_ms: 0.2,
@@ -330,7 +372,7 @@ struct Fx {
 
 const RECIPE: &str = r#"plugins = ["./plugins", "modrinth:luckperms@5.5.71"]
 [server]
-paper = "26.3"
+type = "paper@26.3"
 eula = true
 [snapshot]
 warmup = [ { line = "lp creategroup base", expect = "successfully created", timeout = "5s" } ]
@@ -514,6 +556,7 @@ fn a_cold_build_bakes_snapshots_and_commits_both_tiers() {
     assert_eq!(t["plugins/a.jar"], "a");
     assert_eq!(t["plugins/LuckPerms-Bukkit-5.5.71.jar"].as_bytes(), LP);
     assert_eq!(t["eula.txt"], "eula=true\n");
+    assert_eq!(t["bukkit.yml"], crate::resolved::DEFAULT_BUKKIT_YML);
     let props = &t["server.properties"];
     assert!(
         props.contains("server-port=25565\n") && props.contains("online-mode=false\n"),
@@ -585,6 +628,8 @@ fn a_cold_build_bakes_snapshots_and_commits_both_tiers() {
         "bake_ms",
         "boot_to_ready_ms",
         "warmup_ms",
+        "warmup_join_ms",
+        "warmup_join_play_ms",
         "settle_ms",
         "pause_ms",
         "snapshot_create_ms",
@@ -618,8 +663,25 @@ fn a_cold_build_bakes_snapshots_and_commits_both_tiers() {
         "recorded in the committed manifest"
     );
 
+    // The warmup join: joined, left, and its files are gone.
+    let msgs: Vec<&str> = events
+        .iter()
+        .filter(|(p, _)| *p == Warmup)
+        .map(|(_, m)| m.as_str())
+        .collect();
+    assert_eq!(msgs[1], "warmup join as PropelWarmup (protocol 777)", "{msgs:?}");
+    assert!(
+        msgs[2].starts_with("joined in ") && msgs[2].contains("(3 packets in Play)"),
+        "{msgs:?}"
+    );
+    assert_eq!(
+        msgs[3],
+        format!("PropelWarmup left; removed 3 ({})", WARMUP_FILES.join(", ")),
+        "{msgs:?}"
+    );
     // boot.log: the Paper log (warmup included) and the serial tail.
     let log = std::fs::read_to_string(fx.store.snapshot_dir(&m.id).join(store::BOOT_LOG)).unwrap();
+    assert!(log.contains("PropelWarmup left the game"), "{log}");
     assert!(log.contains("Done (1.0s)!"), "{log}");
     assert!(log.contains("base was successfully created"), "{log}");
     assert!(log.contains("# serial (tail)\n[    0.1] serial line"), "{log}");
@@ -786,6 +848,115 @@ fn a_failed_warmup_or_prep_kills_the_vm_and_commits_nothing() {
     assert_eq!(fx.calls().kills, 2);
     assert!(snapshots::list(&fx.store).unwrap().is_empty());
     fx.assert_clean();
+}
+
+/// The warmup join's failures fail the build like a failed warmup line (the VM is killed,
+/// nothing is committed); a protocol it doesn't speak, or `warmup_join = false`, skips it.
+#[test]
+fn the_warmup_join_fails_the_build_or_is_skipped() {
+    let fx = Fx::new();
+    let build = |text: &str| fx.build_with(online(), &fx.recipe(text), None, &BuildOptions::default());
+    let mut kills = 0;
+    let mut failed = |text: &str, want: &str| {
+        let (r, _) = build(text);
+        let e = r.unwrap_err();
+        assert_eq!(e.code(), ErrorCode::BootFailed, "{e}");
+        assert!(e.to_string().contains(want), "{e}");
+        assert!(
+            e.to_string().contains("warmup_join = false"),
+            "the fix is named: {e}"
+        );
+        kills += 1;
+        assert_eq!(fx.calls().kills, kills);
+        assert!(snapshots::list(&fx.store).unwrap().is_empty());
+        fx.assert_clean();
+        e
+    };
+
+    // Kicked: the reason is in the error, the Paper log since the join in its tail.
+    *fx.hv.game.borrow_mut() = Script {
+        kick_login: Some(r#"{"text":"You are not white-listed on this server!"}"#.into()),
+        ..Script::default()
+    };
+    let e = failed(RECIPE, "disconnected during login: You are not white-listed");
+    match e {
+        PropelError::BootFailed { log_tail, .. } => {
+            assert!(log_tail.iter().all(|l| !l.contains("Done (")), "{log_tail:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // Online mode at runtime (a plugin flipping it, say).
+    *fx.hv.game.borrow_mut() = Script {
+        online: true,
+        ..Script::default()
+    };
+    failed(RECIPE, "online mode");
+    // Joined, but Paper never logs the player leaving.
+    *fx.hv.game.borrow_mut() = Script::default();
+    fx.hv.logs_leaving.set(false);
+    let t = Instant::now();
+    failed(
+        RECIPE,
+        "Paper didn't log \"PropelWarmup left the game\" within 1 s",
+    );
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    fx.hv.logs_leaving.set(true);
+    // A log readiness has no ping to take the protocol from; one that fails is the error.
+    *fx.hv.game.borrow_mut() = Script {
+        refuse_status: true,
+        ..Script::default()
+    };
+    let log_ready = RECIPE.replace("settle = \"10ms\"", "settle = \"10ms\"\nready = \"log:Done\"");
+    failed(&log_ready, "the server list ping failed");
+
+    // An older protocol: skipped, with a progress line; the files stay (nothing joined).
+    *fx.hv.game.borrow_mut() = Script::default();
+    fx.hv.protocol.set(765);
+    let (r, events) = build(RECIPE);
+    let b = r.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|(_, m)| m == "warmup join skipped: protocol 765 predates Minecraft 1.20.5"),
+        "{events:?}"
+    );
+    assert!(!b.manifest.stats.contains_key("warmup_join_ms"));
+    assert!(events.iter().all(|(_, m)| !m.contains("removed")), "{events:?}");
+    fx.hv.protocol.set(777);
+
+    // Opted out: no join (the same snapshot otherwise, so --force).
+    let off = RECIPE.replace("prep = false", "prep = false\nwarmup_join = false");
+    let (r, events) = fx.build_with(
+        online(),
+        &fx.recipe(&off),
+        None,
+        &BuildOptions {
+            force: true,
+            ..Default::default()
+        },
+    );
+    let b = r.unwrap();
+    assert!(
+        events.iter().all(|(_, m)| !m.contains("PropelWarmup")),
+        "{events:?}"
+    );
+    assert!(!b.manifest.stats.contains_key("warmup_join_ms"));
+    // An off join is not in the recipe hash at all; an on one is.
+    let rec = b.manifest_recipe(&fx);
+    assert!(!rec.snapshot.warmup_join);
+    let json = String::from_utf8(rec.canonical_json()).unwrap();
+    assert!(!json.contains("warmup_join"), "{json}");
+    // With the log readiness and a working ping, the join takes the protocol from the ping;
+    // a server that saved nothing for the player leaves nothing to remove.
+    fx.hv.saves_player.set(false);
+    let (r, events) = build(&log_ready);
+    r.unwrap();
+    for want in [
+        "warmup join as PropelWarmup (protocol 777)",
+        "PropelWarmup left; removed 0 (nothing was saved)",
+    ] {
+        assert!(events.iter().any(|(_, m)| m == want), "{want}: {events:?}");
+    }
 }
 
 #[test]

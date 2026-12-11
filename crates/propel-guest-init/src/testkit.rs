@@ -62,6 +62,7 @@ pub fn guest(dir: &Path, logs: Arc<LogStore>, java: Arc<Java>, debug_exec: bool,
             ov_upper: dir.join("upper"),
             drop_caches: dir.join("drop_caches"),
             jcmd,
+            server_dir: dir.join("server"),
         },
         shutdown: Arc::new(Shutdown::default()),
     }

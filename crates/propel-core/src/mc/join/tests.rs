@@ -1,0 +1,632 @@
+use super::*;
+use crate::mc::slp::write_varint;
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+
+/// What the fake server does, stage by stage.
+#[derive(Debug, Clone)]
+pub(crate) struct Script {
+    /// `SetCompression` with this threshold first.
+    pub threshold: Option<i32>,
+    /// A custom query and a cookie request before `LoginFinished` (their answers are checked).
+    pub login_queries: bool,
+    /// Ask for encryption instead (an online-mode server).
+    pub online: bool,
+    /// Disconnect at login with this JSON reason.
+    pub kick_login: Option<String>,
+    /// The `SelectKnownPacks` id (0x0E up to 1.21.x, 0x0F in 26.3), or none at all.
+    pub known_packs_id: Option<i32>,
+    /// Keep-alive, ping, cookie request, an unknown packet and (for 777) the code of conduct.
+    pub config_chatter: bool,
+    /// Disconnect in configuration with this NBT reason.
+    pub kick_config: Option<Vec<u8>>,
+    /// Play packets sent after the join, then the server closes (or holds when `hold`).
+    pub play_packets: usize,
+    pub hold: bool,
+    /// Stop answering at this stage (the client must time out).
+    pub stall: Option<Stage>,
+    /// Raw bytes sent instead of the stage's first packet.
+    pub garbage: Option<(Stage, Vec<u8>)>,
+    /// The UUID `LoginFinished` assigns (the offline one when `None`).
+    pub uuid: Option<[u8; 16]>,
+    /// Server List Pings are closed unanswered.
+    pub refuse_status: bool,
+}
+
+impl Default for Script {
+    fn default() -> Self {
+        Script {
+            threshold: Some(256),
+            login_queries: false,
+            online: false,
+            kick_login: None,
+            known_packs_id: Some(0x0f),
+            config_chatter: false,
+            kick_config: None,
+            play_packets: 3,
+            hold: false,
+            stall: None,
+            garbage: None,
+            uuid: None,
+            refuse_status: false,
+        }
+    }
+}
+
+/// What the client sent: `(stage, packet id, payload)`.
+pub(crate) type Seen = Arc<Mutex<Vec<(Stage, i32, Vec<u8>)>>>;
+
+struct Srv {
+    s: TcpStream,
+    threshold: Option<usize>,
+}
+
+impl Srv {
+    fn send(&mut self, id: i32, payload: &[u8]) {
+        let mut body = Vec::new();
+        write_varint(&mut body, id);
+        body.extend_from_slice(payload);
+        let body = match self.threshold {
+            None => body,
+            Some(t) if body.len() < t => [vec![0], body].concat(),
+            Some(_) => {
+                let mut b = Vec::new();
+                write_varint(&mut b, body.len() as i32);
+                let mut z = flate2::write::ZlibEncoder::new(b, flate2::Compression::fast());
+                z.write_all(&body).unwrap();
+                z.finish().unwrap()
+            }
+        };
+        let mut out = Vec::new();
+        write_varint(&mut out, body.len() as i32);
+        out.extend(body);
+        let _ = self.s.write_all(&out);
+    }
+
+    fn recv(&mut self) -> Option<(i32, Vec<u8>)> {
+        let len = read_varint(&mut self.s).ok()?;
+        let mut frame = vec![0u8; len as usize];
+        self.s.read_exact(&mut frame).ok()?;
+        let body = match self.threshold {
+            None => frame,
+            Some(_) => {
+                let mut cur = &frame[..];
+                let size = read_varint(&mut cur).unwrap();
+                if size == 0 {
+                    cur.to_vec()
+                } else {
+                    let mut out = Vec::new();
+                    flate2::read::ZlibDecoder::new(cur).read_to_end(&mut out).unwrap();
+                    assert_eq!(out.len(), size as usize);
+                    out
+                }
+            }
+        };
+        let mut cur = &body[..];
+        let id = read_varint(&mut cur).unwrap();
+        Some((id, cur.to_vec()))
+    }
+}
+
+fn string(s: &str) -> Vec<u8> {
+    let mut v = Vec::new();
+    write_string(&mut v, s);
+    v
+}
+
+pub(crate) fn known_packs(packs: &[(&str, &str, &str)]) -> Vec<u8> {
+    let mut v = Vec::new();
+    write_varint(&mut v, packs.len() as i32);
+    for (a, b, c) in packs {
+        v.extend(string(a));
+        v.extend(string(b));
+        v.extend(string(c));
+    }
+    v
+}
+
+/// A fake Paper on 127.0.0.1 serving one connection by `script`; `on_close` runs once the
+/// client has gone (the build tests log "left the game" from it).
+pub(crate) fn fake_server(script: Script, on_close: impl FnOnce() + Send + 'static) -> (SocketAddr, Seen) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let seen: Seen = Arc::default();
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        // Server List Pings are answered (protocol 777) until a login arrives.
+        let mut srv = loop {
+            let (s, _) = l.accept().unwrap();
+            let mut srv = Srv { s, threshold: None };
+            let Some(hs) = srv.recv() else { continue };
+            if hs.1.last() == Some(&1) {
+                if script.refuse_status {
+                    continue;
+                }
+                let status = r#"{"version":{"name":"Paper 26.3","protocol":777},"description":"x"}"#;
+                let _ = srv.recv(); // status request
+                srv.send(0x00, &string(status));
+                if let Some((_, token)) = srv.recv() {
+                    srv.send(0x01, &token);
+                }
+                continue;
+            }
+            log.lock().unwrap().push((Stage::Connect, hs.0, hs.1));
+            break srv;
+        };
+        run(&mut srv, &script, &log);
+        if script.hold {
+            // Until the client hangs up.
+            let mut b = [0u8; 1024];
+            while matches!(srv.s.read(&mut b), Ok(n) if n > 0) {}
+        }
+        drop(srv);
+        on_close();
+    });
+    (addr, seen)
+}
+
+fn run(srv: &mut Srv, sc: &Script, seen: &Seen) {
+    let record = |stage, (id, p): (i32, Vec<u8>)| {
+        seen.lock().unwrap().push((stage, id, p.clone()));
+        (id, p)
+    };
+    let stall = |stage| {
+        if sc.stall == Some(stage) {
+            std::thread::sleep(Duration::from_secs(5));
+            true
+        } else {
+            false
+        }
+    };
+    // Login Start (after the handshake).
+    let Some(start) = srv.recv() else { return };
+    record(Stage::Login, start);
+    if stall(Stage::Login) {
+        return;
+    }
+    if let Some((Stage::Login, g)) = &sc.garbage {
+        let _ = srv.s.write_all(g);
+        return;
+    }
+    if sc.online {
+        srv.send(L_HELLO, &[0; 4]);
+        return;
+    }
+    if let Some(r) = &sc.kick_login {
+        srv.send(L_DISCONNECT, &string(r));
+        return;
+    }
+    if let Some(t) = sc.threshold {
+        let mut p = Vec::new();
+        write_varint(&mut p, t);
+        srv.send(L_COMPRESSION, &p);
+        srv.threshold = usize::try_from(t).ok();
+    }
+    if sc.login_queries {
+        let mut q = Vec::new();
+        write_varint(&mut q, 42);
+        q.extend(string("velocity:player_info"));
+        srv.send(L_CUSTOM_QUERY, &q);
+        let a = record(Stage::Login, srv.recv().unwrap());
+        assert_eq!(a, (LS_CUSTOM_QUERY_ANSWER, vec![42, 0]));
+        srv.send(L_COOKIE_REQUEST, &string("propel:c"));
+        let a = record(Stage::Login, srv.recv().unwrap());
+        assert_eq!(a, (LS_COOKIE_RESPONSE, [string("propel:c"), vec![0]].concat()));
+    }
+    let uuid = sc.uuid.unwrap_or_else(|| offline_uuid(WARMUP_PLAYER));
+    srv.send(L_FINISHED, &[&uuid[..], &string(WARMUP_PLAYER), &[0]].concat());
+    let Some(ack) = srv.recv() else { return };
+    record(Stage::Login, ack);
+
+    // Configuration.
+    if stall(Stage::Configuration) {
+        return;
+    }
+    if let Some((Stage::Configuration, g)) = &sc.garbage {
+        let _ = srv.s.write_all(g);
+        return;
+    }
+    srv.send(0x01, &string("minecraft:brand")); // custom payload: ignored
+    if let Some(id) = sc.known_packs_id {
+        let packs = known_packs(&[("minecraft", "core", "26.3")]);
+        srv.send(id, &packs);
+        let a = record(Stage::Configuration, srv.recv().unwrap());
+        assert_eq!(a, (CS_KNOWN_PACKS, packs));
+    }
+    if sc.config_chatter {
+        srv.send(C_KEEP_ALIVE, &7i64.to_be_bytes());
+        assert_eq!(
+            record(Stage::Configuration, srv.recv().unwrap()),
+            (CS_KEEP_ALIVE, 7i64.to_be_bytes().to_vec())
+        );
+        srv.send(C_PING, &9i32.to_be_bytes());
+        assert_eq!(
+            record(Stage::Configuration, srv.recv().unwrap()),
+            (CS_PONG, 9i32.to_be_bytes().to_vec())
+        );
+        srv.send(C_COOKIE_REQUEST, &string("k"));
+        assert_eq!(
+            record(Stage::Configuration, srv.recv().unwrap()),
+            (CS_COOKIE_RESPONSE, [string("k"), vec![0]].concat())
+        );
+        srv.send(0x0d, &[1, 2, 3]); // update tags-ish: ignored
+        srv.send(0x14, &string("Be nice."));
+        // A 777 client accepts the code of conduct; any other answers nothing.
+        let a = record(Stage::Configuration, srv.recv().unwrap());
+        assert_eq!(a.0, 0x09, "the code of conduct is accepted");
+        // A big packet the client must inflate.
+        srv.send(0x07, &vec![0x42; 100_000]);
+    }
+    if let Some(r) = &sc.kick_config {
+        srv.send(C_DISCONNECT, r);
+        return;
+    }
+    srv.send(C_FINISH, &[]);
+    let Some(ack) = srv.recv() else { return };
+    record(Stage::Configuration, ack);
+
+    // Play.
+    if stall(Stage::Play) {
+        return;
+    }
+    if let Some((Stage::Play, g)) = &sc.garbage {
+        let _ = srv.s.write_all(g);
+        return;
+    }
+    for i in 0..sc.play_packets {
+        srv.send(0x30 + i as i32, &vec![i as u8; 1000 * (i + 1)]);
+    }
+}
+
+fn go(sc: Script) -> (Result<JoinReport, JoinError>, Seen) {
+    go_for(sc, 777, Duration::from_secs(5), Duration::from_millis(300))
+}
+
+fn go_for(
+    sc: Script,
+    protocol: i32,
+    timeout: Duration,
+    dwell: Duration,
+) -> (Result<JoinReport, JoinError>, Seen) {
+    let (addr, seen) = fake_server(sc, || {});
+    (join(addr, protocol, WARMUP_PLAYER, timeout, dwell), seen)
+}
+
+#[test]
+fn md5_and_offline_uuids_match_the_reference() {
+    // RFC 1321 test suite.
+    for (input, want) in [
+        ("", "d41d8cd98f00b204e9800998ecf8427e"),
+        ("a", "0cc175b9c0f1b6a831c399e269772661"),
+        ("abc", "900150983cd24fb0d6963f7d28e17f72"),
+        ("message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+        (
+            "12345678901234567890123456789012345678901234567890123456789012345678901234567890",
+            "57edf4a22be3c955ac49da2e2107b67a",
+        ),
+    ] {
+        assert_eq!(hex::encode(md5(input.as_bytes())), want, "{input:?}");
+    }
+    // Java's UUID.nameUUIDFromBytes("OfflinePlayer:<name>"): Notch's is the widely quoted one.
+    assert_eq!(
+        uuid_string(&offline_uuid("Notch")),
+        "b50ad385-829d-3141-a216-7e7d7539ba7f"
+    );
+    assert_eq!(
+        uuid_string(&offline_uuid(WARMUP_PLAYER)),
+        "eb5abcb6-ece6-3229-9839-f210e856f29f"
+    );
+}
+
+#[test]
+fn a_join_logs_in_configures_and_reads_play_until_the_dwell_ends() {
+    let (r, seen) = go(Script {
+        login_queries: true,
+        config_chatter: true,
+        hold: true,
+        ..Script::default()
+    });
+    let r = r.unwrap();
+    assert_eq!(r.protocol, 777);
+    assert_eq!(r.name, WARMUP_PLAYER);
+    assert_eq!(r.uuid, "eb5abcb6-ece6-3229-9839-f210e856f29f");
+    assert_eq!(r.play_packets, 3);
+    // Compressed: 6000 bytes of payload in a few dozen on the wire.
+    assert!((20..6000).contains(&r.play_bytes), "{}", r.play_bytes);
+    assert!(r.login_ms <= r.configured_ms && r.configured_ms <= r.play_ms && r.play_ms <= r.total_ms);
+    // The server held the connection: the dwell ended the join, not the server.
+    assert!(r.total_ms - r.play_ms >= 250.0, "{r:?}");
+    let seen = seen.lock().unwrap();
+    // Handshake: the protocol, the address, the port, next state 2.
+    let (_, id, hs) = &seen[0];
+    assert_eq!(*id, 0);
+    let mut cur = &hs[..];
+    assert_eq!(read_varint(&mut cur).unwrap(), 777);
+    assert_eq!(take_string(&mut cur), Some("127.0.0.1"));
+    assert_eq!(cur.len(), 3);
+    assert_eq!(cur[2], 2);
+    // Login Start: the name and its offline UUID.
+    let (_, id, start) = &seen[1];
+    assert_eq!(*id, LS_HELLO);
+    assert_eq!(
+        start,
+        &[&string(WARMUP_PLAYER)[..], &offline_uuid(WARMUP_PLAYER)].concat()
+    );
+    let ids: Vec<(Stage, i32)> = seen.iter().map(|(s, i, _)| (*s, *i)).collect();
+    assert!(ids.contains(&(Stage::Login, LS_ACKNOWLEDGED)));
+    assert_eq!(ids.last(), Some(&(Stage::Configuration, CS_FINISH)));
+}
+
+#[test]
+fn joins_without_compression_and_with_every_packet_compressed() {
+    for threshold in [None, Some(-1), Some(0)] {
+        let (r, seen) = go(Script {
+            threshold,
+            config_chatter: false,
+            known_packs_id: Some(0x0e),
+            ..Script::default()
+        });
+        let r = r.unwrap_or_else(|e| panic!("{threshold:?}: {e}"));
+        assert_eq!(r.play_packets, 3, "{threshold:?}: the server closed after 3");
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|(_, id, _)| *id == CS_KNOWN_PACKS)
+        );
+    }
+}
+
+#[test]
+fn the_server_assigned_uuid_is_reported() {
+    let (r, _) = go(Script {
+        uuid: Some([0xab; 16]),
+        known_packs_id: None,
+        ..Script::default()
+    });
+    assert_eq!(r.unwrap().uuid, "abababab-abab-abab-abab-abababababab");
+}
+
+#[test]
+fn refusals_are_reported_with_their_reason() {
+    let (r, _) = go(Script {
+        online: true,
+        ..Script::default()
+    });
+    assert!(matches!(r, Err(JoinError::OnlineMode)), "{r:?}");
+    assert!(r.unwrap_err().to_string().contains("online mode"));
+
+    let (r, _) = go(Script {
+        kick_login: Some(r#"{"text":"You are not white-listed on this server!"}"#.into()),
+        ..Script::default()
+    });
+    let e = r.unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "disconnected during login: You are not white-listed on this server!"
+    );
+
+    // NBT: a compound with a "text" string.
+    let mut nbt = vec![0x0a, 0x08, 0x00, 0x04];
+    nbt.extend(b"text");
+    nbt.extend([0x00, 0x0c]);
+    nbt.extend(b"Server full!");
+    nbt.push(0);
+    let (r, _) = go(Script {
+        kick_config: Some(nbt),
+        ..Script::default()
+    });
+    let e = r.unwrap_err();
+    assert!(
+        matches!(
+            e,
+            JoinError::Kicked {
+                stage: Stage::Configuration,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+    assert_eq!(e.to_string(), "disconnected during configuration: Server full!");
+}
+
+#[test]
+fn old_protocols_are_refused_before_connecting() {
+    let e = join(
+        "127.0.0.1:9".parse().unwrap(),
+        765,
+        WARMUP_PLAYER,
+        JOIN_TIMEOUT,
+        PLAY_DWELL,
+    )
+    .unwrap_err();
+    assert!(matches!(e, JoinError::Unsupported(765)));
+    assert!(e.to_string().contains("needs 766"), "{e}");
+}
+
+#[test]
+fn a_stalled_server_times_out_at_the_stage_it_stalled() {
+    for stage in [Stage::Login, Stage::Configuration, Stage::Play] {
+        let t = Instant::now();
+        let (r, _) = go_for(
+            Script {
+                stall: Some(stage),
+                ..Script::default()
+            },
+            777,
+            Duration::from_millis(400),
+            PLAY_DWELL,
+        );
+        let e = r.unwrap_err();
+        assert!(matches!(e, JoinError::Timeout(s) if s == stage), "{stage}: {e:?}");
+        assert!(e.to_string().contains(&format!("during {stage}")), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    }
+}
+
+#[test]
+fn malformed_streams_are_protocol_errors() {
+    let cases: Vec<(Stage, Vec<u8>, &str)> = vec![
+        // A frame length of 0.
+        (Stage::Login, vec![0x00], "frame length 0"),
+        // A VarInt that never ends.
+        (Stage::Login, vec![0xff; 6], "VarInt"),
+        // An unknown login packet.
+        (Stage::Login, vec![0x01, 0x09], "unexpected login packet 0x09"),
+        // LoginFinished too short for its UUID.
+        (Stage::Login, vec![0x02, 0x02, 0x00], "without a UUID"),
+        // A cookie request with no key.
+        (Stage::Login, vec![0x01, 0x05], "without a key"),
+        // A frame longer than the protocol allows.
+        (Stage::Login, vec![0x80, 0x80, 0x80, 0x01], "frame length"),
+    ];
+    for (stage, bytes, want) in cases {
+        let (r, _) = go(Script {
+            garbage: Some((stage, bytes.clone())),
+            threshold: None,
+            ..Script::default()
+        });
+        let e = r.unwrap_err();
+        assert!(matches!(e, JoinError::Protocol { .. }), "{bytes:?}: {e:?}");
+        assert!(e.to_string().contains(want), "{bytes:?}: {e}");
+    }
+    // Compressed framing (the threshold is set before the garbage in configuration).
+    let compressed: Vec<(Vec<u8>, &str)> = vec![
+        // Claims 5 bytes, but isn't zlib.
+        (vec![0x03, 0x05, 0x01, 0x02], "bad compressed packet"),
+        // Inflates to fewer bytes than it claims.
+        (
+            {
+                let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+                z.write_all(&[0x01, 0x02]).unwrap();
+                let z = z.finish().unwrap();
+                let mut f = vec![(z.len() + 1) as u8, 0x09];
+                f.extend(z);
+                f
+            },
+            "inflates to 2 bytes, not 9",
+        ),
+        // Claims more than vanilla ever inflates.
+        (vec![0x05, 0x80, 0x80, 0x80, 0x05, 0x00], "inflated size"),
+    ];
+    for (bytes, want) in compressed {
+        let (r, _) = go(Script {
+            garbage: Some((Stage::Configuration, bytes.clone())),
+            ..Script::default()
+        });
+        let e = r.unwrap_err();
+        assert!(e.to_string().contains(want), "{bytes:?}: {e}");
+    }
+    // A packet whose id is a broken VarInt.
+    let (r, _) = go(Script {
+        garbage: Some((
+            Stage::Configuration,
+            vec![0x06, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff],
+        )),
+        ..Script::default()
+    });
+    assert!(r.unwrap_err().to_string().contains("VarInt"));
+}
+
+#[test]
+fn a_server_that_closes_is_reported_at_its_stage_but_ends_a_dwell_cleanly() {
+    let (r, _) = go(Script {
+        garbage: Some((Stage::Configuration, Vec::new())),
+        ..Script::default()
+    });
+    let e = r.unwrap_err();
+    assert!(matches!(e, JoinError::Closed(Stage::Configuration)), "{e:?}");
+    assert!(
+        e.to_string()
+            .contains("closed the connection during configuration")
+    );
+    // Nothing in Play: the join itself never completed.
+    let (r, _) = go(Script {
+        play_packets: 0,
+        ..Script::default()
+    });
+    assert!(matches!(r, Err(JoinError::Closed(Stage::Play))), "{r:?}");
+    // One packet, then the server closes: joined, and the dwell ends early.
+    let (r, _) = go_for(
+        Script {
+            play_packets: 1,
+            ..Script::default()
+        },
+        777,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+    let r = r.unwrap();
+    assert_eq!(r.play_packets, 1);
+    assert!(r.total_ms < 4000.0, "{r:?}");
+}
+
+#[test]
+fn connect_failures_are_io_errors() {
+    // A port nothing listens on.
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    drop(l);
+    let e = join(addr, 777, WARMUP_PLAYER, Duration::from_secs(2), PLAY_DWELL).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            JoinError::Io {
+                stage: Stage::Connect,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+    assert!(e.to_string().ends_with("(during connect)"), "{e}");
+}
+
+#[test]
+fn known_packs_are_recognised_by_shape() {
+    assert!(is_known_packs(&known_packs(&[("minecraft", "core", "26.3")])));
+    assert!(is_known_packs(&known_packs(&[
+        ("x", "y", "1"),
+        ("minecraft", "core", "1.21")
+    ])));
+    assert!(
+        !is_known_packs(&known_packs(&[("x", "y", "1")])),
+        "no minecraft:core"
+    );
+    assert!(!is_known_packs(&known_packs(&[])), "empty");
+    let mut trailing = known_packs(&[("minecraft", "core", "26.3")]);
+    trailing.push(0);
+    assert!(!is_known_packs(&trailing), "bytes after the list");
+    let mut short = known_packs(&[("minecraft", "core", "26.3")]);
+    short.pop();
+    assert!(!is_known_packs(&short), "a cut string");
+    assert!(!is_known_packs(&[]));
+    assert!(!is_known_packs(&[0x7f]), "too many packs");
+    assert!(!is_known_packs(&[0x01, 0x02, 0xff, 0xfe]), "not UTF-8");
+}
+
+#[test]
+fn reasons_read_as_text() {
+    assert_eq!(
+        reason_text(&string(r#"{"text":"a","extra":[{"text":"b"}]}"#)),
+        "ab"
+    );
+    assert_eq!(reason_text(&string("plain, not JSON")), "plain, not JSON");
+    assert_eq!(reason_text(&[0x0a, 0x00, 0x01]), "3 bytes");
+    let mut nbt = vec![0x0a, 0x08, 0x00, 0x09];
+    nbt.extend(b"translate");
+    nbt.extend([0x00, 0x18]);
+    nbt.extend(b"multiplayer.disconnect.x");
+    assert_eq!(reason_text(&nbt), "multiplayer.disconnect.x");
+}
+
+#[test]
+fn stages_and_errors_display() {
+    let io = JoinError::Io {
+        stage: Stage::Play,
+        error: io::Error::other("boom"),
+    };
+    assert_eq!(io.to_string(), "boom (during play)");
+    assert_eq!(Stage::Connect.to_string(), "connect");
+    assert_eq!(code_of_conduct(777), Some((0x14, 0x09)));
+    assert_eq!(code_of_conduct(774), None);
+}

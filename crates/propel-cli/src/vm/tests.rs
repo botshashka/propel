@@ -819,7 +819,7 @@ fn build_uploads_local_inputs_through_the_bridge() {
     std::fs::write(d.path().join("plugins/a.jar"), b"PK jar").unwrap();
     std::fs::write(
         d.path().join("propel.toml"),
-        "name = \"demo\"\nplugins = [\"./plugins\"]\n[server]\npaper = \"26.3\"\neula = true\n",
+        "name = \"demo\"\nplugins = [\"./plugins\"]\n[server]\ntype = \"paper@26.3\"\neula = true\n",
     )
     .unwrap();
     let r = m.run(&["build", d.path().to_str().unwrap(), "--json"]);

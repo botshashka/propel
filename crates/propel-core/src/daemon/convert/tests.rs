@@ -22,7 +22,7 @@ fn a_recipe_comes_as_toml_text_or_as_the_clis_json() {
     let json = serde_json::to_value(&from_text).unwrap();
     assert_eq!(recipe(&json, None).unwrap(), from_text);
     // Shorthand, as text.
-    let short = recipe(&json!("[server]\npaper = \"26.3\"\neula = true\n"), None).unwrap();
+    let short = recipe(&json!("[server]\ntype = \"paper@26.3\"\neula = true\n"), None).unwrap();
     assert_eq!(short.server.version, "26.3");
 
     let e = recipe(&json!({"server": {"surprise": 1}}), Some("x.toml")).unwrap_err();

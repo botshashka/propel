@@ -37,6 +37,19 @@ pub fn default_properties() -> BTreeMap<String, PropertyValue> {
     .collect()
 }
 
+/// Bukkit's config file in the server dir.
+pub const BUKKIT_YML: &str = "bukkit.yml";
+
+/// The `bukkit.yml` Propel writes unless the recipe brings its own (`[[files]]` with
+/// `dest = "bukkit.yml"`): every player reaches the guest from the one forwarder address, so
+/// Bukkit's per-IP `connection-throttle` (4 s by default) would kick a second player who joins —
+/// or a zero-kick `reset`'s reconnects — with "Connection throttled". Paper fills in every key
+/// this leaves out and writes the whole file back on its first start (the bake).
+pub const DEFAULT_BUKKIT_YML: &str = "# Written by Propel: every connection arrives from its forwarder's one address,\n\
+# so the per-IP connection throttle is off. Bring your own bukkit.yml through [[files]] to\n\
+# change it.\n\
+settings:\n  connection-throttle: -1\n";
+
 /// Concrete inputs found by resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolution {
@@ -118,6 +131,10 @@ pub struct ResolvedSnapshot {
     pub prep: bool,
     pub max_age_s: u64,
     pub debug_exec: bool,
+    /// [`Recipe::warmup_join`] (default applied). Absent when off, so a recipe without the join
+    /// hashes as it did before the field existed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub warmup_join: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,7 +202,7 @@ impl ResolvedRecipe {
             && n != res.server_build
         {
             return Err(invalid(format!(
-                "server.build: recipe pins {n}, resolution found {}",
+                "server.type: recipe pins build {n}, resolution found {}",
                 res.server_build
             )));
         }
@@ -316,6 +333,7 @@ impl ResolvedRecipe {
                 prep: snap.prep,
                 max_age_s: snap.max_age.as_secs(),
                 debug_exec: snap.debug_exec,
+                warmup_join: recipe.warmup_join(),
             },
         };
         crate::jcs::canonical_bytes(&resolved).map_err(|e| invalid(e.to_string()))?;
@@ -356,8 +374,19 @@ impl ResolvedRecipe {
         launch
     }
 
+    /// The files Propel writes with a default the recipe may replace (server-dir path → content):
+    /// [`DEFAULT_BUKKIT_YML`], unless an input lands on `bukkit.yml`.
+    pub fn default_files(&self) -> BTreeMap<&'static str, &'static str> {
+        let mut files = BTreeMap::new();
+        if !self.artifacts.iter().any(|a| a.dest == BUKKIT_YML) {
+            files.insert(BUKKIT_YML, DEFAULT_BUKKIT_YML);
+        }
+        files
+    }
+
     /// The part of the resolved recipe that ends up inside the baked server image: every input
-    /// file, the server properties, and everything [`Self::launch_config`] writes. The VM shape
+    /// file, the server properties, the [`Self::default_files`], and everything
+    /// [`Self::launch_config`] writes. The VM shape
     /// (`memory_mib`, `vcpus` — except through the heap they default), the extra ports and the
     /// snapshot steps are not in it: changing them re-snapshots but never re-bakes.
     pub fn server_content(&self) -> Value {
@@ -366,6 +395,7 @@ impl ResolvedRecipe {
             "server": self.server,
             "artifacts": self.artifacts,
             "properties": self.properties,
+            "defaults": self.default_files(),
             "launch": self.launch_config(),
         })
     }

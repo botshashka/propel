@@ -4,7 +4,7 @@ name = "junit-ci"
 plugins = ["modrinth:luckperms@5.5.71"]
 
 [server]
-paper = "26.3#273"
+type = "paper@26.3#273"
 eula = true
 
 [snapshot]

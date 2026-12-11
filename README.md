@@ -45,7 +45,7 @@ The whole recipe can be three lines ([`docs/recipe.md`](docs/recipe.md) has ever
 
 ```toml
 [server]
-paper = "26.3#273"
+type = "paper@26.3#273"
 eula = true
 ```
 

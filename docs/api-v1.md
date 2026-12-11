@@ -389,7 +389,7 @@ Builds a snapshot: resolve → bake (cached) → boot → warmup → settle → 
 
 | field | type | default | |
 |---|---|---|---|
-| `recipe` | string or object | required | the `propel.toml` **text**, shorthand allowed (`[server] paper = "26.3#273"`). Or the recipe as a JSON object in the **full schema**: the object form doesn't expand shorthand. Validated for a build, `eula = true` included |
+| `recipe` | string or object | required | the `propel.toml` **text**, plugin shorthand allowed (`plugins = ["modrinth:luckperms@5.5.71"]`). Or the recipe as a JSON object in the **full schema**: the object form doesn't expand shorthand. Validated for a build, `eula = true` included |
 | `name` | string | the recipe's `name` | `[a-z0-9][a-z0-9._-]{0,62}`, not starting with `snp_` |
 | `store` | `"disk"` \| `"memory"` | `"disk"` | `disk`: the hot tier, plus a compressed disk tier written in the background. `memory`: the hot tier only, which a reboot loses |
 | `force` | bool | `false` | build anew even if an identical eligible snapshot exists |
@@ -413,7 +413,7 @@ fails with `400 invalid_argument`: `inputs.files[0]: missing`, or `blob sha256:�
 (POST /v1/blobs first)`.
 
 ```json
-{"recipe": "[server]\npaper = \"26.3#273\"\neula = true\n", "name": "lp-demo", "store": "disk"}
+{"recipe": "[server]\ntype = \"paper@26.3#273\"\neula = true\n", "name": "lp-demo", "store": "disk"}
 ```
 
 **Response (blocking):** `201` and the new Snapshot. If a cached snapshot was returned, the status
