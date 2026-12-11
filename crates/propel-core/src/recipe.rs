@@ -572,13 +572,16 @@ pub fn level_name(properties: &BTreeMap<String, PropertyValue>) -> String {
         .map_or_else(|| "world".to_owned(), PropertyValue::to_string)
 }
 
-/// Whether `server.properties` key `key` is on, as Paper reads it (`Boolean.parseBoolean`: the
-/// string `true` in any case); an absent key is `default`.
+/// Whether `server.properties` key `key` is on, as Paper reads it: `Properties.load` drops the
+/// whitespace after `=`, then `Boolean.parseBoolean` takes the string `true` in any case. An
+/// absent key is `default`.
 pub fn property_on(properties: &BTreeMap<String, PropertyValue>, key: &str, default: bool) -> bool {
     match properties.get(key) {
         None => default,
         Some(PropertyValue::Bool(b)) => *b,
-        Some(PropertyValue::String(s)) => s.eq_ignore_ascii_case("true"),
+        Some(PropertyValue::String(s)) => s
+            .trim_start_matches([' ', '\t', '\x0c'])
+            .eq_ignore_ascii_case("true"),
         Some(PropertyValue::Int(_)) => false,
     }
 }

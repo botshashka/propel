@@ -8,7 +8,7 @@ stays (answering keep-alives) until the file STOP exists. Each step is a JSON li
   {"event": "play", "n": 1, "protocol": 777, "t": …}         joined (n = 1, then 2 after the transfer)
   {"event": "transfer", "host": "127.0.0.1", "port": 25600, "t": …}
   {"event": "stage", "n": 1, "stage": "slp", "t": …}                the status ping starts (the first event)
-  {"event": "stage", "n": 2, "stage": "connected" | "login_finished" | "configured", "t": …}
+  {"event": "stage", "n": 1 | 2, "stage": "connected" | "login_finished" | "configured", "t": …}
   {"event": "kicked", "reason": …}  /  {"event": "error", "error": …}  (and exit 1)
 
 `t` is time.monotonic() in seconds. The packet ids are Paper 26.3's (protocol 777), from the

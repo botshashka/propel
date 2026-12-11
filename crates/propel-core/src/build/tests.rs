@@ -60,6 +60,8 @@ struct FakeHv {
     logs_leaving: Cell<bool>,
     /// Whether Paper saved the warmup player's files (the fake guest's server dir has them).
     saves_player: Cell<bool>,
+    /// A directory (with a file in it) where the player's data file goes: `forget_player` fails.
+    unremovable_player: Cell<bool>,
     /// The protocol the boot's readiness ping saw.
     protocol: Cell<i64>,
 }
@@ -76,6 +78,7 @@ impl FakeHv {
             game: RefCell::new(Script::default()),
             logs_leaving: Cell::new(true),
             saves_player: Cell::new(true),
+            unremovable_player: Cell::new(false),
             protocol: Cell::new(777),
         }
     }
@@ -179,6 +182,11 @@ impl Hypervisor for FakeHv {
             let p = server_dir.join(f);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, b"saved").unwrap();
+        }
+        if self.unremovable_player.get() {
+            let p = server_dir.join(WARMUP_FILES[0]);
+            let _ = std::fs::remove_file(&p);
+            std::fs::create_dir_all(p.join("in-the-way")).unwrap();
         }
         // Paper's game port: a fake server that, once the warmup player left, logs it (through
         // the fake console, which echoes the line).
@@ -901,6 +909,10 @@ fn the_warmup_join_fails_the_build_or_is_skipped() {
     );
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     fx.hv.logs_leaving.set(true);
+    // The guest can't remove the player's files: the build fails, with the fix named.
+    fx.hv.unremovable_player.set(true);
+    failed(RECIPE, "removing PropelWarmup's files failed");
+    fx.hv.unremovable_player.set(false);
     // A log readiness has no ping to take the protocol from; one that fails is the error.
     *fx.hv.game.borrow_mut() = Script {
         refuse_status: true,
@@ -1395,4 +1407,36 @@ fn the_daemons_builds_commit_a_pending_disk_tier_and_finish_it_after() {
     snapshots::remove(&fx.store, &up.manifest.id, None, &snapshots::hot::PlainDirs).unwrap();
     let e = snapshots::finish_disk_tier(&fx.store, &up.manifest.id, &AtomicBool::new(false)).unwrap_err();
     assert_eq!(e.code(), propel_proto::ErrorCode::NotFound, "{e}");
+}
+
+#[test]
+fn a_recipes_own_bukkit_yml_is_staged_instead_of_the_default() {
+    use crate::resolved::{BUKKIT_YML, Resolution, ResolvedFile};
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::new(&d.path().join("home"), &d.path().join("run"));
+    let put = |body: &[u8]| {
+        let sha = Sha256Hex::of(body);
+        let p = store.blob(&sha);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+        sha
+    };
+    let jar = put(b"jar");
+    let mine = b"settings:\n  connection-throttle: 4000\n";
+    let text = "[server]\ntype = \"paper@26.3#273\"\neula = true\n[[files]]\nsrc = \"b.yml\"\ndest = \"./bukkit.yml\"\n";
+    let recipe = crate::recipe::Recipe::from_toml(text, None).unwrap();
+    let res = Resolution {
+        server_build: 273,
+        server_sha256: jar,
+        plugins: vec![],
+        files: vec![ResolvedFile {
+            dest: crate::recipe::normalize_dest("./bukkit.yml").unwrap(),
+            sha256: put(mine),
+        }],
+        world: None,
+    };
+    let r = ResolvedRecipe::new(&recipe, &res).unwrap();
+    let dir = d.path().join("server");
+    stage_server_dir(&store, &r, &dir).unwrap();
+    assert_eq!(std::fs::read(dir.join(BUKKIT_YML)).unwrap(), mine);
 }

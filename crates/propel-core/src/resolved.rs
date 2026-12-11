@@ -50,6 +50,18 @@ pub const DEFAULT_BUKKIT_YML: &str = "# Written by Propel: every connection arri
 # change it.\n\
 settings:\n  connection-throttle: -1\n";
 
+/// Every file Propel writes with a default the recipe may replace: server-dir path → content.
+pub const DEFAULT_FILES: &[(&str, &str)] = &[(BUKKIT_YML, DEFAULT_BUKKIT_YML)];
+
+/// The [`DEFAULT_FILES`] no artifact replaces.
+fn default_files_for(artifacts: &[Artifact]) -> BTreeMap<&'static str, &'static str> {
+    DEFAULT_FILES
+        .iter()
+        .filter(|(d, _)| !artifacts.iter().any(|a| a.dest == *d))
+        .copied()
+        .collect()
+}
+
 /// Concrete inputs found by resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolution {
@@ -145,6 +157,11 @@ pub struct ResolvedRecipe {
     /// Sorted by `dest`.
     pub artifacts: Vec<Artifact>,
     pub properties: BTreeMap<String, PropertyValue>,
+    /// The sha256 of each [`ResolvedRecipe::default_files`] entry the image gets. Snapshots are
+    /// found by `recipe_hash`, so a Propel whose defaults differ never reuses one baked with
+    /// another's. Absent when there are none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub defaults: BTreeMap<String, Sha256Hex>,
     pub vm: Vm,
     pub java: ResolvedJava,
     pub network: ResolvedNetwork,
@@ -175,6 +192,16 @@ pub fn dest_conflict(artifacts: &[Artifact]) -> Option<String> {
     for a in artifacts {
         if crate::recipe::written_by_propel(&a.dest) {
             return Some(format!("{:?} ({:?}) is written by Propel", a.dest, a.role));
+        }
+        // A default file can be replaced, never turned into a directory.
+        if let Some(d) = DEFAULT_FILES
+            .iter()
+            .find(|(d, _)| a.dest.strip_prefix(d).is_some_and(|rest| rest.starts_with('/')))
+        {
+            return Some(format!(
+                "{:?} ({:?}) is inside {:?}, a file Propel writes unless an input replaces it",
+                a.dest, a.role, d.0
+            ));
         }
         let mut parent = Path::new(&a.dest).parent();
         while let Some(p) = parent.filter(|p| !p.as_os_str().is_empty()) {
@@ -299,6 +326,10 @@ impl ResolvedRecipe {
                 build: res.server_build,
                 sha256: res.server_sha256,
             },
+            defaults: default_files_for(&artifacts)
+                .into_iter()
+                .map(|(d, body)| (d.to_owned(), Sha256Hex::of(body.as_bytes())))
+                .collect(),
             artifacts,
             properties,
             vm: recipe.vm.clone(),
@@ -375,13 +406,9 @@ impl ResolvedRecipe {
     }
 
     /// The files Propel writes with a default the recipe may replace (server-dir path → content):
-    /// [`DEFAULT_BUKKIT_YML`], unless an input lands on `bukkit.yml`.
+    /// the [`DEFAULT_FILES`] no input lands on ([`DEFAULT_BUKKIT_YML`] unless one is `bukkit.yml`).
     pub fn default_files(&self) -> BTreeMap<&'static str, &'static str> {
-        let mut files = BTreeMap::new();
-        if !self.artifacts.iter().any(|a| a.dest == BUKKIT_YML) {
-            files.insert(BUKKIT_YML, DEFAULT_BUKKIT_YML);
-        }
-        files
+        default_files_for(&self.artifacts)
     }
 
     /// The part of the resolved recipe that ends up inside the baked server image: every input

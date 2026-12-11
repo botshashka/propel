@@ -1000,14 +1000,22 @@ fn warmup_join(
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    let forgot: ForgetPlayerResult = ctl.call(
+    let forgot: ForgetPlayerResult = match ctl.call(
         Op::ForgetPlayer {
             level: crate::recipe::level_name(&r.properties),
             uuid: joined.uuid.clone(),
             name: WARMUP_PLAYER.to_owned(),
         },
         CONTROL_TIMEOUT,
-    )?;
+    ) {
+        Ok(f) => f,
+        Err(e) => {
+            return Err(failed(
+                ctl,
+                format!("removing {WARMUP_PLAYER}'s files failed: {e}"),
+            ));
+        }
+    };
     progress(
         BuildPhase::Warmup,
         format!(

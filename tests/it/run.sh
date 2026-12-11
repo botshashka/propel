@@ -306,8 +306,8 @@ first_join() {
   client "First$tag" "$c" --no-transfer
   client_event "$c" '.event == "play" and .n == 1' 60
   stop_clients "$c"
-  join_slp=$(since "$c" '.stage == "slp"' '.event == "play"')
-  join_con=$(since "$c" '.stage == "connected"' '.event == "play"')
+  join_slp=$(since "$c" '.stage == "slp"' '.event == "play"') || { cat "$c" >&2; die "IT-13 $tag: no SLP → Play in the client log"; }
+  join_con=$(since "$c" '.stage == "connected"' '.event == "play"') || { cat "$c" >&2; die "IT-13 $tag: no connected → Play in the client log"; }
   log "IT-13 $tag: first join after a restore: SLP → Play ${join_slp} ms; $(jq -r -s '(map(select(.stage == "connected"))[0].t) as $t0
     | map(select(.n == 1 and (.event == "stage" or .event == "play"))) | map("\(.stage // "play") +\((.t - $t0) * 1000 | round) ms") | join(", ")' "$c")"
 }
@@ -326,11 +326,13 @@ first_join() {
 # first join and a reconnect are faster than on `it-virgin`, the same recipe built with
 # `warmup_join = false` (built here, removed at the end).
 cmd_it13() {
-  local n=${1:-3} i f r c a b id nid t0 wall drain ms ga gb warm virgin dir join_slp join_con
+  local n=${1:-3} i f r c a b id nid t0 wall drain ms ga gb warm virgin dir join_slp join_con wmed host=
   local -a pids=()
-  host=
-  # A failure (`die` exits) must not leave a protocol client behind.
-  trap 'for p in "${pids[@]}"; do kill "$p" 2> /dev/null; done; true' EXIT
+  # A failure (`die` exits) must not leave a protocol client behind, nor (once built) it-virgin
+  # and its instances holding hugepages for the ITs after this one.
+  virgin_built=
+  trap 'for p in "${pids[@]}"; do kill "$p" 2> /dev/null; done
+    if [ -n "$virgin_built" ]; then sp snapshots rm --force it-virgin > /dev/null 2>&1; fi; true' EXIT
   daemon_flags
   f=$IT/it13-0.json
   spawn_it "IT-13" "$f"
@@ -377,8 +379,8 @@ cmd_it13() {
     fi
     probe "$r" /bump | jq -e '.mem == 1 and .dbBump == 1' > /dev/null || die "IT-13 #$i: the new instance isn't rolled back"
     stop_clients "$a" "$b"
-    ga=$(since "$a" '.event == "transfer"' '.event == "play" and .n == 2')
-    gb=$(since "$b" '.event == "transfer"' '.event == "play" and .n == 2')
+    ga=$(since "$a" '.event == "transfer"' '.event == "play" and .n == 2') || { cat "$a" >&2; die "IT-13 #$i: Alice's transfer → Play"; }
+    gb=$(since "$b" '.event == "transfer"' '.event == "play" and .n == 2') || { cat "$b" >&2; die "IT-13 #$i: Bob's transfer → Play"; }
     # Where the reconnect spent its time: from the transfer to each stage of the second join.
     log "IT-13 #$i: Alice after the transfer: $(jq -r -s '(map(select(.event == "transfer"))[0].t) as $t0
       | map(select(.n == 2 and (.event == "stage" or .event == "play"))) | map("\(.stage // "play") +\((.t - $t0) * 1000 | round) ms") | join(", ")' "$a")"
@@ -412,6 +414,7 @@ cmd_it13() {
   rm -f "$dir/propel.lock"
   sed -i 's/^name = "it"$/name = "it-virgin"/' "$dir/propel.toml"
   printf 'warmup_join = false\n' >> "$dir/propel.toml"
+  virgin_built=1
   sudo "$P" --json build "$dir" > "$IT/build-virgin.json" 2> "$IT/build-virgin.err" \
     || { cat "$IT/build-virgin.err"; die "IT-13: the it-virgin build"; }
   jq -e '.name == "it-virgin" and (.stats | has("warmup_join_ms") | not) and .stats.bake_ms == null' "$IT/build-virgin.json" > /dev/null \
@@ -430,10 +433,11 @@ cmd_it13() {
   sp --json reset "$(id_of "$f")" > "$r" 2> "$r.err" || { cat "$r.err"; die "IT-13 virgin: reset failed"; }
   client_event "$a" '.event == "play" and .n == 2' 60
   stop_clients "$a"
-  ga=$(since "$a" '.event == "transfer"' '.event == "play" and .n == 2')
+  ga=$(since "$a" '.event == "transfer"' '.event == "play" and .n == 2') || { cat "$a" >&2; die "IT-13 virgin: Alice's transfer → Play"; }
   jq -n -c --arg runner "${RUNNER_LABEL:-local}" --argjson t "$ga" '{it: "it13v", runner: $runner, transfer_to_play_ms: $t}' >> "$IT/results.jsonl"
   kill_checked "$r"
   sp snapshots rm it-virgin > /dev/null
+  virgin_built=
   trap - EXIT
 
   ms=$(jq -r 'select(.it == "it13z") | .timings_ms.api_to_ready' "$IT/results.jsonl" | stats)
@@ -450,8 +454,11 @@ cmd_it13() {
   # The warmup join's point: a warmed first join and reconnect beat the virgin ones.
   awk -v w="${warm%% *}" -v v="${virgin%% *}" 'BEGIN { exit !(w < v) }' \
     || die "IT-13: the warmed first join (${warm%% *} ms) isn't faster than the virgin one (${virgin%% *} ms)"
-  awk -v w="$(jq -r 'select(.it == "it13") | .transfer_to_play_ms' "$IT/results.jsonl" | stats | sed -n 's/.*median=\([0-9.]*\).*/\1/p')" -v v="$ga" 'BEGIN { exit !(w < v) }' \
-    || die "IT-13: the warmed reconnect isn't faster than the virgin one ($ga ms)"
+  wmed=$(jq -r 'select(.it == "it13") | .transfer_to_play_ms' "$IT/results.jsonl" | stats | sed -n 's/.*median=\([0-9.]*\).*/\1/p')
+  [ -n "$wmed" ] && [ -n "${warm%% *}" ] && [ -n "${virgin%% *}" ] && [ -n "$ga" ] \
+    || die "IT-13: a join time is missing (warmed reconnect median '$wmed', virgin '$ga')"
+  awk -v w="$wmed" -v v="$ga" 'BEGIN { exit !(w < v) }' \
+    || die "IT-13: the warmed reconnect (median $wmed ms) isn't faster than the virgin one ($ga ms)"
 }
 
 # The mock zone after the snapshot: both answers flipped, the TLS names added.

@@ -45,7 +45,7 @@ fn resolved(text: &str) -> ResolvedRecipe {
 
 /// The spec example's hash, pinned. If this changes, every existing snapshot's `recipe_hash`
 /// changes with it: that is a schema change and must be deliberate.
-const GOLDEN_RECIPE_HASH: &str = "sha256:36f71225a89fce4247dea2bd7e4a02f6b2bb8c44689327663b7ce711c7f16299";
+const GOLDEN_RECIPE_HASH: &str = "sha256:738a7a0e3754f45d275f226247c18237d4b7c449cb63899bf87610abcc779bc9";
 
 #[test]
 fn recipe_hash_is_pinned_for_the_spec_example() {
@@ -531,12 +531,46 @@ fn bukkit_yml_defaults_off_the_connection_throttle_unless_the_recipe_brings_one(
         "dest = \"plugins/LuckPerms/config.yml\"",
         "dest = \"./bukkit.yml\"",
     );
-    let recipe = Recipe::from_toml(&text, None).unwrap();
-    let mut res = resolution();
-    res.files[0].dest = BUKKIT_YML.into();
-    let own = ResolvedRecipe::new(&recipe, &res).unwrap();
+    let own = resolved(&text);
     assert!(own.artifacts.iter().any(|a| a.dest == BUKKIT_YML));
     assert!(own.default_files().is_empty());
     assert_eq!(own.server_content()["defaults"], serde_json::json!({}));
     assert_ne!(own.bake_key(&assets), base.bake_key(&assets));
+    // The defaults' digests are in the recipe hash (snapshots are found by it); none, none.
+    assert_eq!(
+        base.defaults,
+        BTreeMap::from([(
+            BUKKIT_YML.to_owned(),
+            Sha256Hex::of(DEFAULT_BUKKIT_YML.as_bytes())
+        )])
+    );
+    assert!(own.defaults.is_empty());
+    assert!(
+        !String::from_utf8(own.canonical_json())
+            .unwrap()
+            .contains("\"defaults\"")
+    );
+    let mut other = base.clone();
+    other.defaults.insert(BUKKIT_YML.to_owned(), sha(9));
+    assert_ne!(other.recipe_hash(), base.recipe_hash());
+    // A recipe.json written before the field existed still parses (no defaults).
+    let mut old: serde_json::Value = serde_json::from_slice(&own.canonical_json()).unwrap();
+    old.as_object_mut().unwrap().remove("defaults");
+    let back: ResolvedRecipe = serde_json::from_value(old).unwrap();
+    assert_eq!(back.recipe_hash(), own.recipe_hash());
+    // bukkit.yml can be replaced, never turned into a directory.
+    let text = spec_example().replace(
+        "dest = \"plugins/LuckPerms/config.yml\"",
+        "dest = \"bukkit.yml/x.yml\"",
+    );
+    let recipe = Recipe::from_toml(&text, None).unwrap();
+    let mut res = resolution();
+    res.files[0].dest = "bukkit.yml/x.yml".into();
+    let e = ResolvedRecipe::new(&recipe, &res).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::RecipeInvalid);
+    assert!(
+        e.to_string()
+            .contains("\"bukkit.yml/x.yml\" (File) is inside \"bukkit.yml\", a file Propel writes"),
+        "{e}"
+    );
 }

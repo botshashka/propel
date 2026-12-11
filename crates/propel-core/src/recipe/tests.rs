@@ -542,6 +542,9 @@ fn warmup_join_defaults_from_online_mode_and_the_white_list() {
         ("\"online-mode\" = true", "", false),
         ("\"online-mode\" = \"TRUE\"", "", false),
         ("\"online-mode\" = \"no\"", "", true),
+        // Java's Properties drops the whitespace after `=`, but keeps what trails the value.
+        ("\"online-mode\" = \" \\ttrue\"", "", false),
+        ("\"online-mode\" = \"true \"", "", true),
         ("\"online-mode\" = 1", "", true),
         ("\"white-list\" = true", "", false),
         ("\"white-list\" = true", "warmup_join = true", true),

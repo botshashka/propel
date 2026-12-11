@@ -44,6 +44,9 @@
     "view-distance": 6,
     "white-list": false
   },
+  "defaults": {
+    "bukkit.yml": "1cd64662ab1efaee5c09751a28a334e9d26a39d062bf5550aa8c83d71ff3d8e3"
+  },
   "vm": {
     "memory_mib": 2048,
     "vcpus": 2,

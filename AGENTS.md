@@ -167,7 +167,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
 - **A snapshot is visible only once its `manifest.json` exists**, written last (temp + rename);
   every later change re-commits it the same way, and `rm` removes it first. Everything before
   the commit is owned by a guard, so a failed build leaves only what `prune` removes anyway.
-- **The bake key is the image content**: the server, artifacts, properties and the whole
+- **The bake key is the image content**: the server, artifacts, properties, the default files
+  the bake writes (`bukkit.yml`; their digests are in `recipe_hash` too) and the whole
   `launch.json` (heap, `run_mib`/`tmp_mib`, egress, `debug_exec`) plus `assets_hash`. The VM shape
   (except through a defaulted heap), extra ports and snapshot steps stay out: changing them
   re-snapshots, never re-bakes.
