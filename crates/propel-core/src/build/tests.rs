@@ -84,9 +84,9 @@ impl FakeHv {
 /// The files Paper saves for the warmup player, as the fake guest's server dir holds them (the
 /// guest's `forget_player` reports each one it removed).
 const WARMUP_FILES: [&str; 3] = [
-    "world/playerdata/eb5abcb6-ece6-3229-9839-f210e856f29f.dat",
-    "world/stats/eb5abcb6-ece6-3229-9839-f210e856f29f.json",
-    "world/advancements/eb5abcb6-ece6-3229-9839-f210e856f29f.json",
+    "world/players/data/eb5abcb6-ece6-3229-9839-f210e856f29f.dat",
+    "world/players/stats/eb5abcb6-ece6-3229-9839-f210e856f29f.json",
+    "world/players/advancements/eb5abcb6-ece6-3229-9839-f210e856f29f.json",
 ];
 
 #[derive(Debug)]

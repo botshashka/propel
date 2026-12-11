@@ -101,8 +101,9 @@ pub enum Op {
         timeout_ms: u64,
     },
     /// Removes what a player left in the server dir ([`forget_player_problem`] checks the
-    /// fields): `<level>/playerdata/<uuid>.dat` and `.dat_old`, `<level>/stats/<uuid>.json`,
-    /// `<level>/advancements/<uuid>.json`, and the player's `usercache.json` entries. The build
+    /// fields): `<uuid>.dat` and `.dat_old`, `stats/<uuid>.json` and `advancements/<uuid>.json`
+    /// under `<level>/players/` (Paper 26.3) or directly under `<level>/` (`playerdata/…`, older
+    /// versions), and the player's `usercache.json` entries. The build
     /// runs it after its warmup join.
     ForgetPlayer {
         level: String,

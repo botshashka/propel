@@ -39,6 +39,25 @@ type Fail = (Code, String);
 /// The server's name → UUID cache (a JSON array of `{name, uuid, expiresOn}`).
 pub const USERCACHE: &str = "usercache.json";
 
+/// Where Paper keeps a player's files under the level directory: `players/{data,stats,
+/// advancements}/` as Paper 26.3 lays them out, the top-level `playerdata/`, `stats/` and
+/// `advancements/` of older versions (both are tried, so either layout is cleaned).
+fn player_files(level: &str, uuid: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for (data, stats, adv) in [
+        ("players/data", "players/stats", "players/advancements"),
+        ("playerdata", "stats", "advancements"),
+    ] {
+        files.extend([
+            format!("{level}/{data}/{uuid}.dat"),
+            format!("{level}/{data}/{uuid}.dat_old"),
+            format!("{level}/{stats}/{uuid}.json"),
+            format!("{level}/{adv}/{uuid}.json"),
+        ]);
+    }
+    files
+}
+
 /// Drops `uuid`'s and `name`'s (any case) entries from the usercache at `path`; whether any went.
 /// A missing cache is empty; one that isn't a JSON array is left alone and reported.
 fn forget_cached(path: &std::path::Path, uuid: &str, name: &str) -> Result<bool, Fail> {
@@ -431,12 +450,7 @@ impl Guest {
         }
         let dir = &self.paths.server_dir;
         let mut removed = Vec::new();
-        for rel in [
-            format!("{level}/playerdata/{uuid}.dat"),
-            format!("{level}/playerdata/{uuid}.dat_old"),
-            format!("{level}/stats/{uuid}.json"),
-            format!("{level}/advancements/{uuid}.json"),
-        ] {
+        for rel in player_files(level, uuid) {
             match std::fs::remove_file(dir.join(&rel)) {
                 Ok(()) => removed.push(rel),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -944,10 +958,22 @@ mod tests {
         assert!(!srv.join(USERCACHE).exists());
 
         let other = "11111111-2222-3333-4444-555555555555";
-        for d in ["playerdata", "stats", "advancements"] {
+        for d in [
+            "playerdata",
+            "stats",
+            "advancements",
+            "players/data",
+            "players/stats",
+            "players/advancements",
+        ] {
             std::fs::create_dir_all(srv.join("w/").join(d)).unwrap();
         }
+        // Both layouts: Paper 26.x's players/… and the older top-level directories.
         let files = [
+            format!("w/players/data/{WARM_UUID}.dat"),
+            format!("w/players/data/{WARM_UUID}.dat_old"),
+            format!("w/players/stats/{WARM_UUID}.json"),
+            format!("w/players/advancements/{WARM_UUID}.json"),
             format!("w/playerdata/{WARM_UUID}.dat"),
             format!("w/playerdata/{WARM_UUID}.dat_old"),
             format!("w/stats/{WARM_UUID}.json"),

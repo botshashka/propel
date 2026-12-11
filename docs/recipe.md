@@ -332,9 +332,10 @@ restore inherits a JVM that has served a login. After the `warmup` commands, the
    disconnects. The whole join has 20 s;
 3. waits up to 10 s for Paper's `PropelWarmup left the game`, the line Paper logs once it has
    saved the player;
-4. asks the guest to delete what the visit left: `<level-name>/playerdata/<uuid>.dat` and
-   `.dat_old`, `<level-name>/stats/<uuid>.json`, `<level-name>/advancements/<uuid>.json`, and
-   the player's entry in `usercache.json`;
+4. asks the guest to delete what the visit left: `<uuid>.dat` and `.dat_old` in
+   `<level-name>/players/data/`, `<uuid>.json` in `players/stats/` and `players/advancements/`
+   (Paper 26.3's layout; the older `playerdata/`, `stats/` and `advancements/` too), and the
+   player's entry in `usercache.json`;
 
 and then settles and preps as usual. Paper's in-memory user cache still holds the name, so a
 restored server writes `PropelWarmup` back into `usercache.json` (a name → UUID cache, no player
