@@ -301,6 +301,8 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `restore_failed` | 500 `*` | 9 | no | `{log_tail}` when there is one |
 | `guest_crashed` | 500 `*` | 9 | no | `{log_tail}` when there is one |
 | `step_failed` | 500 `*` | 9 | no | — |
+| `durable_ineligible` | 409 | 6 | no | — (hibernating an instance without a volume, or not `ready`; `reset` of a volume-backed instance) |
+| `flush_failed` | 500 | 9 | no | — (the guest couldn't save the world or `sync` before a hibernate; the instance stays `ready`) |
 | `infra_kvm_entry_failed` | 503 | 10 | yes | — |
 | `download_failed` | 503 `*` | 10 | yes | `{url}` |
 
@@ -338,7 +340,13 @@ Notes on where codes come from:
 | `POST /v1/instances/{id}/exec` | [ExecRequest](#post-v1instancesidexec) | `200` console or shell result | `400`, `404`, `408 timeout`, `422 expect_not_matched`, `501 env_unsupported` |
 | `GET /v1/instances/{id}/logs` | `?from=N&follow=true` | `200` NDJSON of LogEvent | `404` |
 | `DELETE /v1/instances/{id}` | `?ignore_missing=true` | `200` `{"id","state":"gone"}` | `404` |
-| *reserved v0.2* | `/v1/instances/{id}/hibernate`, `/v1/volumes…`, `/v1/proxies…` | — | `501 not_implemented` |
+| `POST /v1/instances/{id}/hibernate` | [HibernateRequest](#post-v1instancesidhibernate) | `200` Instance (`asleep`) or an NDJSON stream | `404`, `409 durable_ineligible` / `in_use` (players) / `snapshot_stale`, `500 flush_failed` |
+| `POST /v1/instances/{id}/wake` | [WakeRequest](#post-v1instancesidwake) | `200` Instance (`ready`) | `404`, `409 in_use`, `503 capacity_exhausted`, `500 boot_failed` |
+| `POST /v1/volumes` | [CreateVolumeRequest](#post-v1volumes) | `201` [Volume](#volume) | `400`, `404`, `409 name_conflict` |
+| `GET /v1/volumes` | — | `200` `[Volume]` | |
+| `GET /v1/volumes/{id}` | — | `200` Volume | `404` |
+| `DELETE /v1/volumes/{id}` | `?force=true` | `200` `{"id","instances_removed":[id]}` | `404`, `409 in_use` |
+| *reserved v0.2* | `/v1/proxies…` | — | `501 not_implemented` |
 
 ### `GET /v1/health`
 
@@ -586,7 +594,8 @@ Restores `count` instances of a snapshot. The response comes once all of them ar
 
 | field | type | default | |
 |---|---|---|---|
-| `snapshot` | string | required | id, unique id prefix or name |
+| `snapshot` | string | required without `volume` | id, unique id prefix or name |
+| `volume` | string | none | a volume id, unique id prefix or name: the instance mounts it read-write as the server directory (see [volumes](#volumes)). An existing volume is re-attached (`snapshot` may be empty); a new valid name creates it from `snapshot` (8 GiB). Requires `count: 1`; the volume must not be attached to another instance (`409 in_use`) |
 | `name` | string | none | `[a-z0-9][a-z0-9._-]{0,62}`, not starting with `snp_`. With `count > 1`, the instances are named `<name>-1` … `<name>-<count>` |
 | `auto_name` | bool | `false` | without `name`: name each instance `<snapshot name>-<n>` (`srv-<n>` for an unnamed snapshot), with the lowest `n ≥ 1` no live instance holds, so a killed instance's number is reused. The daemon picks the names atomically, so concurrent spawns never collide; the base is shortened to keep a name within 63 characters. Ignored when `name` is set. The CLI sends it whenever `--name` is absent |
 | `count` | integer | `1` | `1..=64`. Anything else is `400` (`count must be in 1..=64`) |
@@ -657,7 +666,7 @@ when `count > 1`.
 
 | query | default | |
 |---|---|---|
-| `all` | `false` | also list exited instances (`failed`, `crashed`): the last 100 are kept until killed |
+| `all` | `false` | also list exited instances (`failed`, `crashed`, `stopped`): the last 100 are kept until killed. `asleep` instances are always listed |
 
 `200` `[Instance]`, sorted by id (creation order).
 
@@ -678,6 +687,9 @@ frees.
 | field | type | default | |
 |---|---|---|---|
 | `timeout_ms` | integer | `30000` | bounds both the wait for capacity and the wait for the first SLP answer |
+
+A volume-backed instance can't be reset (`409 durable_ineligible`): its world is the volume, not
+the snapshot. Hibernate and wake it, or kill it and spawn `--volume` again.
 
 **Response:** `200` and the **new** Instance, which has a new `ins_` id, the same `name`, `slot` and
 `ports`, and `state: "ready"`. The old id is gone. Resetting an instance that isn't live is
@@ -793,19 +805,105 @@ answering.
 `200` `{"id": "ins_…", "state": "gone"}`. Deleting an exited (`failed` / `crashed`) instance removes
 it from the `?all=true` list. With `ignore_missing` and no match, `id` echoes the argument.
 
+A volume-backed instance that is `ready` saves its world first (the guest's `flush`, bounded at
+30 s). Deleting one never deletes its volume: the volume is detached and keeps its data; an
+`asleep` instance's record goes, its volume keeps the hibernate snapshot until the next attach.
+Only `DELETE /v1/volumes/{id}` removes a world.
+
+#### `POST /v1/instances/{id}/hibernate`
+
+Puts a volume-backed `ready` instance to sleep: its world is saved to the volume and its RAM to a
+hibernate snapshot on disk, then the VM exits. While asleep it holds no VM, slot or RAM.
+
+**Request (`HibernateRequest`, strict; an empty body is fine):**
+
+| field | type | default | |
+|---|---|---|---|
+| `players` | `"refuse"` \| `"kick"` | `"refuse"` | `refuse`: connected players make it `409 in_use`. `kick`: `kick @a`, then wait up to 5 s for their sessions to end |
+| `timeout_ms` | integer | `120000` | the client's budget; the daemon finishes a started hibernate even when the client leaves |
+
+**Phases**, in order: `drain` (only with players to kick), `flush` (the guest saves every world
+through the `propel-flush` plugin, then `sync`s; `flush_failed` leaves the instance `ready`),
+`prep` (GC and dropped caches, best effort), `pause`, `snapshot` (the VM state and memory are
+written, then the VM is killed: never resumed in place), `compress` (the memory as a
+`propel.chunks/v1` disk tier, zstd level 1, no hot tier), `commit` (the snapshot's `manifest.json`,
+then `volume.json`, then the instance's record). The snapshot has `lifecycle: "durable"`,
+`fingerprint.disk_mode: "durable-volume"` and the volume's `disk_generation`; the previous one is
+removed once this one is committed. A failure after `pause` leaves the instance `stopped`: its
+volume is intact and the next `wake` cold-boots it.
+
+**Response:** `200` and the Instance, `state: "asleep"`, `ports: []`, `snapshot` the new hibernate
+snapshot, `timings_ms` with `flush`, `prep`, `snapshot`, `compress`, `commit` and `hibernate` (the
+whole call). With `Accept: application/x-ndjson`, the phases stream as
+`{"event":"progress","phase":"flush"}` lines, then `{"event":"result","instance":{…}}` or
+`{"event":"error","error":{…}}`.
+
+#### `POST /v1/instances/{id}/wake`
+
+Brings an `asleep` or `stopped` instance back under the same id, preferring its previous slot (and
+host ports). Concurrent wakes of one instance share one restore and answer the same Instance; a
+wake of a `ready` instance returns it.
+
+**Request (`WakeRequest`, strict; an empty body is fine):**
+
+| field | type | default | |
+|---|---|---|---|
+| `timeout_ms` | integer | `30000` | the wait for the first SLP answer after a restore (a cold boot gets at least 300 s) |
+| `clock_offset_ms` | integer | the instance's | the guest clock's offset from the host's once awake. The world resumes at host time plus this offset |
+
+The volume's `generation` is advanced (and `volume.json` committed) before the VM is forked. If
+the volume's committed hibernate snapshot is eligible at the generation it recorded, the instance
+is **restored** from it, its memory paged in on demand from the disk tier through userfaultfd
+(`memory_backing: "uffd-4k"`, `timings_ms.step` present). Otherwise (`stopped`, the snapshot
+removed, stale or ineligible here) it **cold-boots** from the volume (`memory_backing: "file-4k"`,
+no `step`): the world is the one the last flush saved. A restore that fails falls back to a cold
+boot. A hibernate snapshot is never restored onto a volume that moved on: spawning it directly is
+`409 snapshot_stale` on `fingerprint.disk_generation`.
+
+### Volumes
+
+A volume is a persistent world disk: `$PROPEL_HOME/volumes/<vol_id>/` holds `volume.json`
+(`propel.volume/v1`, written atomically) and `disk.ext4`, a copy of a snapshot's server image
+(`cp --reflink=auto --sparse=always`, grown with `resize2fs` once, at creation). An instance
+attached to it mounts it read-write as `/srv/server`. A volume has at most one writer: the
+instance holding its lease. Killing or crashing an instance never deletes its volume; only
+`DELETE /v1/volumes/{id}` does.
+
+#### `POST /v1/volumes`
+
+**Request (`CreateVolumeRequest`, strict):**
+
+| field | type | default | |
+|---|---|---|---|
+| `from_snapshot` | string | required | the snapshot whose server image becomes the world (a normal, not a hibernate, snapshot) |
+| `name` | string | none | `[a-z0-9][a-z0-9._-]{0,62}`, not starting with `vol_`; unique (`409 name_conflict`) |
+| `size_mib` | integer | `8192` | the disk's size; at least the image's |
+
+`201` and the [Volume](#volume), `generation: 0`, unattached.
+
+#### `GET /v1/volumes`, `GET /v1/volumes/{id}`
+
+`200` `[Volume]` sorted by id, or one Volume (id, unique id prefix or name).
+
+#### `DELETE /v1/volumes/{id}`
+
+| query | default | |
+|---|---|---|
+| `force` | `false` | first kill or forget the instance attached to it (live, asleep or stopped) |
+
+Without `force`, an attached volume is `409 in_use`. Removes the volume's directory and every
+hibernate snapshot of it. `200` `{"id": "vol_…", "instances_removed": ["ins_…"]}`.
+
 ### Reserved v0.2 routes
 
-These routes are fixed now and answer every method with `501 not_implemented` (CLI exit 8):
-
-- `/v1/instances/{id}/hibernate`
-- `/v1/volumes` and `/v1/volumes/…`
-- `/v1/proxies` and `/v1/proxies/…`
+`/v1/proxies` and `/v1/proxies/…` are fixed now and answer every method with
+`501 not_implemented` (CLI exit 8):
 
 ```json
 {"error": {"code": "not_implemented",
-           "message": "POST /v1/instances/ins_x/hibernate is not implemented in this build (planned: v0.2)",
+           "message": "POST /v1/proxies is not implemented in this build (planned: v0.2)",
            "retryable": false,
-           "details": {"feature": "POST /v1/instances/ins_x/hibernate", "available_in": "v0.2"}}}
+           "details": {"feature": "POST /v1/proxies", "available_in": "v0.2"}}}
 ```
 
 ## Objects
@@ -829,6 +927,8 @@ These routes are fixed now and answer every method with `501 not_implemented` (C
 | `error` | error object, optional | present on `failed` and `crashed` |
 | `log_offset` | integer, optional | the Paper log offset at the snapshot point. Every line from here was logged after the restore |
 | `uffd` | object, optional | present with the `uffd-4k` backing |
+| `volume` | string, optional | the attached volume's id |
+| `volume_name` | string, optional | that volume's name |
 | `transferred` | integer, optional | a zero-kick `reset`'s response only: the players the old instance's console sent `minecraft:transfer` (a player who didn't follow it was cut at the drain timeout) |
 
 **Port:**
@@ -850,11 +950,18 @@ These routes are fixed now and answer every method with `501 not_implemented` (C
 | `killing` | a kill or a daemon shutdown is releasing it | yes |
 | `failed` | never became ready (restore failed, or no SLP answer within `timeout_ms`); `error` says why | only with `?all=true` |
 | `crashed` | was ready, then its VM exited or its UFFD handler failed; `error` carries the logs' tails | only with `?all=true` |
+| `hibernating` | volume-backed: a `hibernate` is saving it | yes |
+| `asleep` | volume-backed: hibernated; no VM, slot or RAM; `wake` restores it | yes |
+| `waking` | volume-backed: a `wake` is restoring or cold-booting it | yes |
+| `stopped` | volume-backed: its VM ended without a hibernate (crash, daemon restart, a failed hibernate, its snapshot removed); `wake` cold-boots it from the volume | only with `?all=true` |
 | `gone` | only in `DELETE` responses | no |
 
 Lifecycle: `starting → ready → killing → (removed)`, `starting → failed`, `ready → crashed`. A
 `reset` kills the old instance and returns a new `ready` one. A daemon restart kills every instance:
-v0.1 instances never survive a restart (see `reconcile` in Health). A failed spawn of `wait: "ready"`
+v0.1 instances never survive a restart (see `reconcile` in Health). Volume-backed instances are
+recorded in `$PROPEL_HOME/instances.d`: an `asleep` one survives a restart unchanged, any other
+becomes `stopped` and its lease is released. Their lifecycle adds `ready → hibernating → asleep →
+waking → ready`, and `stopped → waking`. A failed spawn of `wait: "ready"`
 leaves nothing listed (all or nothing). A `wait: "none"` instance that fails later is listed as
 `failed`.
 
@@ -908,6 +1015,8 @@ All values are milliseconds (floats). A field is absent when its step didn't run
 | `slp` | from the end of the clock step to the first SLP answer on the `direct` address |
 | `load_to_slp` | from sending `PUT /snapshot/load` to the first SLP answer. This is the warm-restore acceptance metric |
 | `api_to_ready` | from the daemon receiving the spawn (or reset) request to ready, measured on `CLOCK_MONOTONIC`. It covers planning, queueing, `admit`, the restore and `slp` (and a zero-kick reset's `drain`) |
+| `flush`, `prep`, `snapshot`, `compress`, `commit` | a `hibernate`'s phases |
+| `hibernate` | the whole `hibernate` call |
 | `drain` | a zero-kick reset's response only: from holding the slot's new connections, through sending the console lines (≤ 500 ms), to the last transferred player gone (≤ 500 ms more; their disconnects end it early) |
 
 #### `clock`
@@ -1036,6 +1145,21 @@ The disk tier is `pending` in that response because it is compressed in the back
 commit (Health's `disk_tiers_pending`). `lock_changed` is absent here because the request's lock
 matched.
 
+### Volume
+
+| field | type | |
+|---|---|---|
+| `id` | string | `vol_<ULID>` |
+| `name` | string, optional | |
+| `generation` | integer | advanced and committed before every VM that writes the volume is forked. A hibernate snapshot records it (`fingerprint.disk_generation`) and restores only onto it |
+| `lease` | `{instance, since}` \| null | the writer: the instance whose VM has it mounted |
+| `committed_snapshot` | string \| null | the hibernate snapshot of the last clean sleep (a hint; the generation decides) |
+| `cloned_from` | `{snapshot}`, optional | the snapshot it was created from |
+| `bytes` | integer | the disk's apparent size |
+| `created_at` | string | RFC 3339 UTC |
+| `server` | `{type, version}`, optional | the server it holds |
+| `instance` | string, optional | the instance it is attached to (live, asleep or stopped) |
+
 ### Health
 
 | field | type | |
@@ -1071,6 +1195,8 @@ clients and daemons stay compatible.
 | `slots_torn_down` | network slots left behind |
 | `hot_files_removed` | hot files without a ready snapshot |
 | `disk_tiers_resumed` | pending disk tiers whose compression restarted |
+| `leases_released` | volume leases held by an instance the previous daemon lost |
+| `instances_stopped` | volume-backed instances that weren't asleep, now `stopped` |
 
 **Captured** (`GET /v1/health` on a fresh daemon):
 
