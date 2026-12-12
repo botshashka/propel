@@ -756,10 +756,37 @@ fn propel_home_defaults() {
         assert_eq!(default_home(None, None), PathBuf::from("~/.propel"));
     } else if cfg!(windows) {
         assert_eq!(d, PathBuf::from("/home/u").join("propel"));
-        assert_eq!(default_home(None, None), PathBuf::from(".").join("propel"));
+        let h = default_home(None, None);
+        assert!(h.is_absolute() && h.ends_with("propel"), "{h:?}");
     } else {
         assert_eq!(d, PathBuf::from("/var/lib/propel"));
     }
+    use crate::ctx::{clean_token, user_home};
+    let env = |vars: &'static [(&'static str, &'static str)]| {
+        move |k: &str| {
+            vars.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| std::ffi::OsString::from(v))
+        }
+    };
+    let u = user_home(env(&[
+        ("HOME", "/home/u"),
+        ("USERPROFILE", "/p/u"),
+        ("LOCALAPPDATA", ""),
+    ]));
+    if cfg!(windows) {
+        // No LOCALAPPDATA (an SSH session): the profile's, never the working directory.
+        assert_eq!(u, Some(PathBuf::from("/p/u").join("AppData").join("Local")));
+        assert_eq!(
+            user_home(env(&[("LOCALAPPDATA", "/l")])),
+            Some(PathBuf::from("/l"))
+        );
+    } else {
+        assert_eq!(u, Some(PathBuf::from("/home/u")));
+    }
+    assert_eq!(user_home(env(&[])), None);
+    assert_eq!(clean_token("\u{FEFF}t0k\r\n").as_deref(), Some("t0k"));
+    assert_eq!(clean_token(" \r\n"), None);
 }
 
 #[test]

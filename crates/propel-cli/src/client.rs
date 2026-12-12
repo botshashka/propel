@@ -79,6 +79,10 @@ fn timed_out(e: &std::io::Error) -> bool {
     )
 }
 
+/// Where a daemon that doesn't answer logs: on its Linux host, or in the bridge's VM, which
+/// `propel vm shell` reaches (macOS, Windows).
+pub const WHERE_TO_LOOK: &str = "`journalctl -u propel.service` where it runs; on macOS and Windows, `propel vm shell -- journalctl -u propel.service`";
+
 /// The error for a read or write of `what` that failed with `e`: a timeout is the daemon not
 /// answering (`daemon_unreachable`, with where to look), anything else `other`.
 fn io_error(
@@ -92,7 +96,7 @@ fn io_error(
         PropelError::DaemonUnreachable {
             host: host.to_owned(),
             message: format!(
-                "{what}: no answer from the daemon in {} s; is it wedged? (`journalctl -u propel.service`, `systemctl status propel.service`)",
+                "{what}: no answer from the daemon in {} s; is it wedged? ({WHERE_TO_LOOK})",
                 timeout.as_secs()
             ),
         }
@@ -220,7 +224,7 @@ impl<R: BufRead> Read for Chunked<R> {
 pub struct Client {
     pub target: Target,
     /// Through a bridge (Lima, WSL2): the daemon's `direct` addresses are inside the VM, so they
-    /// are dropped from what the CLI shows (spec §5.3, §5.5).
+    /// are dropped from what the CLI shows (spec §5.5, §5.6).
     pub bridged: bool,
     /// Start `propel serve --session` when the default socket has no daemon (root only).
     autostart: Option<PathBuf>,
@@ -247,8 +251,7 @@ fn token(ctx: &Ctx) -> Option<String> {
     files
         .iter()
         .find_map(|f| std::fs::read_to_string(f).ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+        .and_then(|s| crate::ctx::clean_token(&s))
 }
 
 /// The client for a daemon command: `--host`/`PROPEL_HOST` as given; otherwise, on macOS and
@@ -364,6 +367,10 @@ impl Client {
     fn unreachable(&self, e: &std::io::Error) -> PropelError {
         use std::io::ErrorKind::{ConnectionRefused, NotFound, PermissionDenied};
         let message = match (&self.target, e.kind()) {
+            // The VM's own daemon (a bridge set it up): nothing to start or join by hand.
+            _ if self.bridged => format!(
+                "{e}: the daemon in the VM doesn't answer; see `propel vm status`, its log with `propel vm shell -- journalctl -u propel.service`, or reinstall it with `propel vm upgrade --force`"
+            ),
             (Target::Unix(p), PermissionDenied) => format!(
                 "{e}: {} belongs to root:propel; join the group (`sudo usermod -aG propel $USER`, then log in again) or use sudo",
                 p.display()

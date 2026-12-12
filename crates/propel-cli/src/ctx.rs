@@ -53,7 +53,7 @@ pub struct Ctx {
     /// Start a session daemon when none answers on the default socket (root on Linux).
     pub autostart: bool,
     /// The bridge to the daemon's VM: `Some` on macOS (Lima, `propel-vm`, spec §5.5) and Windows
-    /// (WSL2, the `propel` distro, spec §5.3); `None` on Linux, where it runs natively.
+    /// (WSL2, the `propel` distro, spec §5.6); `None` on Linux, where it runs natively.
     pub bridge: Option<Arc<dyn crate::bridge::VmBridge>>,
     /// Where a command without `--host` reaches the daemon when there is no bridge: `None` is
     /// the Unix socket in the run dir; an `ADDR` is its token-authenticated TCP listener (Windows
@@ -74,8 +74,10 @@ impl std::fmt::Debug for Ctx {
 }
 
 /// `$PROPEL_HOME`: `/var/lib/propel` for the Linux daemon (T2), `~/.propel` on macOS,
-/// `%LOCALAPPDATA%\propel` on Windows (`user_home` is `%LOCALAPPDATA%` there). A relative
-/// override is made absolute: the path ends up in systemd units and the installed record.
+/// `%LOCALAPPDATA%\propel` on Windows (`user_home` is `%LOCALAPPDATA%` there, [`user_home`]).
+/// A relative override is made absolute: the path ends up in systemd units and the installed
+/// record. With no `user_home` either, Windows' is absolute too (the current directory's
+/// `propel`), so the distro and the token never move with the working directory.
 pub fn default_home(env_home: Option<PathBuf>, user_home: Option<PathBuf>) -> PathBuf {
     if let Some(h) = env_home.filter(|h| !h.as_os_str().is_empty()) {
         return std::path::absolute(&h).unwrap_or(h);
@@ -83,9 +85,30 @@ pub fn default_home(env_home: Option<PathBuf>, user_home: Option<PathBuf>) -> Pa
     if cfg!(target_os = "macos") {
         user_home.unwrap_or_else(|| PathBuf::from("~")).join(".propel")
     } else if cfg!(windows) {
-        user_home.unwrap_or_else(|| PathBuf::from(".")).join("propel")
+        let base = user_home.unwrap_or_else(|| PathBuf::from("."));
+        std::path::absolute(&base).unwrap_or(base).join("propel")
     } else {
         PathBuf::from("/var/lib/propel")
+    }
+}
+
+/// A token as read from the environment or a file: no surrounding whitespace (a `$(cat FILE)`'s
+/// `\r\n`) or BOM (a file Notepad saved), which would end up in the `Authorization` header;
+/// `None` when nothing is left.
+pub fn clean_token(t: &str) -> Option<String> {
+    let t = t.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    (!t.is_empty()).then(|| t.to_owned())
+}
+
+/// The per-user directory `$PROPEL_HOME` defaults under: `$HOME`, or on Windows
+/// `%LOCALAPPDATA%`, else `%USERPROFILE%\AppData\Local` (an SSH session or a service may lack
+/// `LOCALAPPDATA`; never a relative path).
+pub fn user_home(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let get = |k: &str| var(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(windows) {
+        get("LOCALAPPDATA").or_else(|| get("USERPROFILE").map(|p| p.join("AppData").join("Local")))
+    } else {
+        get("HOME")
     }
 }
 
@@ -123,7 +146,7 @@ impl Ctx {
         let run_dir = env_dir("PROPEL_RUN_DIR").unwrap_or_else(|| PathBuf::from(propel_core::store::RUN_DIR));
         let propel_home = default_home(
             std::env::var_os("PROPEL_HOME").map(PathBuf::from),
-            std::env::var_os(if cfg!(windows) { "LOCALAPPDATA" } else { "HOME" }).map(PathBuf::from),
+            user_home(|k| std::env::var_os(k)),
         );
         Ok(Ctx {
             fake_probe,
@@ -141,7 +164,9 @@ impl Ctx {
             payload: GuestPayload::embedded,
             provider: None,
             run_dir,
-            api_token: std::env::var("PROPEL_API_TOKEN").ok().filter(|t| !t.is_empty()),
+            api_token: std::env::var("PROPEL_API_TOKEN")
+                .ok()
+                .and_then(|t| clean_token(&t)),
             autostart: cfg!(target_os = "linux") && propel_core::is_root(),
         })
     }

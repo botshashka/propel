@@ -100,6 +100,18 @@ fn unreachable_daemons_name_the_fix() {
     let m = t.unreachable(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
     assert_eq!(m.code(), ErrorCode::DaemonUnreachable);
     assert!(m.to_string().contains("--http"), "{m}");
+    // Through a bridge (WSL2's 127.0.0.1:7171, Lima's socket): the VM's daemon, nothing to
+    // start or join on this host.
+    for b in [t.bridged(), c.clone().bridged()] {
+        let m = b
+            .unreachable(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+            .to_string();
+        assert!(
+            m.contains("propel vm status") && m.contains("propel vm shell"),
+            "{m}"
+        );
+        assert!(!m.contains("--http") && !m.contains("sudo"), "{m}");
+    }
 }
 
 /// A TCP server answering every connection with `answer`.
@@ -254,6 +266,10 @@ fn a_daemon_that_never_answers_is_unreachable_not_a_hang() {
     let m = e.to_string();
     assert!(m.contains("GET /v1/health: no answer from the daemon in"), "{m}");
     assert!(m.contains("journalctl -u propel.service"), "{m}");
+    assert!(
+        m.contains("propel vm shell -- journalctl"),
+        "a bridged user's way in: {m}"
+    );
     // A stream waits for its head the same way.
     let e = c
         .stream::<()>("POST", "/v1/snapshots", None, |_| Ok(true))
