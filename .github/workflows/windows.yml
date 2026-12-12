@@ -53,7 +53,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: systeminfo | head -n 20 || true
       - run: cargo clippy --workspace --exclude propel-guest-init --all-targets -- -D warnings
-      - run: cargo test --workspace --exclude propel-guest-init
+      - run: cargo test --workspace --exclude propel-guest-init --no-fail-fast
 
   # The daemon the Windows client embeds: the x86_64 static-musl dist (with its guest init),
   # built on Linux, where the musl guest init builds.
