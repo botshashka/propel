@@ -33,12 +33,16 @@ matches() {
 }
 
 fail=0
-# check WHAT REGEX [ALLOWED]: ALLOWED is matched against the whole occurrence text.
+# check WHAT REGEX [ALLOWED [EXACT]]: ALLOWED is matched against the whole occurrence text in
+# lower case, EXACT against it as written (the search itself ignores case).
 check() {
-  local what=$1 re=$2 allowed=${3:-} hits
+  local what=$1 re=$2 allowed=${3:-} exact=${4:-} hits
   hits=$(matches "$re")
-  if [ -n "$allowed" ]; then
-    hits=$(printf '%s\n' "$hits" | awk -v ok="$allowed" '{ m = $0; sub(/^[^:]*:[0-9]+:/, "", m); if (tolower(m) !~ ok) print }')
+  if [ -n "$allowed$exact" ]; then
+    hits=$(printf '%s\n' "$hits" | awk -v ok="$allowed" -v cs="$exact" '{
+      m = $0; sub(/^[^:]*:[0-9]+:/, "", m)
+      if (!((ok != "" && tolower(m) ~ ok) || (cs != "" && m ~ cs))) print
+    }')
   fi
   hits=$(printf '%s\n' "$hits" | sed '/^$/d')
   if [ -n "$hits" ]; then
@@ -48,9 +52,9 @@ check() {
   fi
 }
 
-# (The search ignores case: Mojang's public `/users/profiles` endpoint, in the captured discovery
-# document IT-18's mock serves, is no home.)
-check "macOS home path"   '[/]Users[/][A-Za-z0-9._-]+' '^[/]users[/]profiles$'
+# Mojang's public endpoint, all lower case as Mojang spells it (in the captured discovery document
+# IT-18's mock serves), is no home; a macOS home is `/Users/<name>`, so any capital is flagged.
+check "macOS home path"   '[/]Users[/][A-Za-z0-9._-]+' '' '^[/]users[/]profiles$'
 check "Windows home path" '[A-Z]:[\\]+Users[\\]+[A-Za-z0-9._-]+'
 check "Linux home path"   '[/]home[/][A-Za-z0-9._-]+' '^[/]home[/](u|runner|user)$'
 check "private notes dir" '[a-z0-9]+[-]local[-]docs'
