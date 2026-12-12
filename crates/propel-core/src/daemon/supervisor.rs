@@ -23,6 +23,7 @@
 mod checkpoint;
 mod durable;
 mod reconcile;
+mod remote;
 
 use super::Backend;
 use super::convert;
@@ -49,8 +50,8 @@ use propel_proto::api::{
     CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest, DeleteInstanceResponse,
     DeleteVolumeResponse, ExecKind, Health, HealthStatus, HibernatePhase, HibernateRequest, HostSummary,
     HugepageInfo, HugepagePolicy, Instance, InstanceState, LogEvent, MemoryBackingInfo, MetadataVersion,
-    Network, PruneRequest, PruneResponse, ReconcileReport, ResetRequest, SlotInfo, Snapshot, Volume,
-    WaitMode, WakePolicy, WakeRequest,
+    Network, PruneRequest, PruneResponse, PullRequest, PushRequest, ReconcileReport, ResetRequest, SlotInfo,
+    Snapshot, Volume, WaitMode, WakePolicy, WakeRequest,
 };
 use propel_proto::guest::LaunchEgress;
 use serde_json::Value;
@@ -96,6 +97,8 @@ pub struct DaemonConfig {
     /// userfaultfd works here: a durable wake restores straight from its snapshot's chunks
     /// (without it, wakes cold-boot the volume).
     pub uffd: bool,
+    /// The object store (`--remote-url`): push, pull, lazy remote restores, leases, remote GC.
+    pub remote: Option<Arc<super::remote::Remote>>,
 }
 
 impl std::fmt::Debug for DaemonConfig {
@@ -215,10 +218,11 @@ impl std::fmt::Debug for Supervisor {
 }
 
 /// The snapshot a spawn restores, planned once for all its instances: the store held (shared)
-/// and the hot tier held until every restore has mapped it.
+/// and the hot tier held until every restore has mapped it — or, for a snapshot whose memory is
+/// only in the object store, none: each restore pages it in lazily ([`Inner::pages`]).
 struct Plan {
     m: Manifest,
-    hot: HotReady,
+    hot: Option<HotReady>,
     _store: StoreLock,
 }
 
@@ -360,6 +364,20 @@ impl Supervisor {
             groups,
             _daemon_lock: daemon_lock,
         });
+        if let Some(r) = &inner.cfg.remote {
+            r.start_renewer();
+            crate::logln!(
+                "propel serve: object store {} (prefix {:?}, {}), host {}",
+                r.cfg.store_id(),
+                r.cfg.prefix,
+                if r.cfg.credentials.is_some() {
+                    "signed"
+                } else {
+                    "anonymous"
+                },
+                r.leases.host()
+            );
+        }
         let gateways = inner.reconcile_gateways();
         if gateways > 0 {
             crate::logln!("propel serve: reconcile: {gateways} wake-on-join gateway(s) back on their slots");
@@ -458,12 +476,83 @@ impl Inner {
                 m.id
             )));
         }
+        if self.pages_remotely(&m)? {
+            return Ok(Plan {
+                m,
+                hot: None,
+                _store: lock,
+            });
+        }
         let want = self.hot_want(&m);
         let env = self.hot_env();
         let hot = retry_capacity(deadline, || {
             snapshots::ensure_hot(store, &mut m, want.as_ref(), &env)
         })?;
-        Ok(Plan { m, hot, _store: lock })
+        Ok(Plan {
+            m,
+            hot: Some(hot),
+            _store: lock,
+        })
+    }
+
+    /// Whether `m`'s memory is only in the object store (no hot file, no ready disk tier): its
+    /// restores page it in lazily through the UFFD handler, which this host must have.
+    fn pages_remotely(&self, m: &Manifest) -> Result<bool> {
+        if snapshots::hot_state(m) == snapshots::HotState::Present
+            || snapshots::disk_ready(m)
+            || crate::eligibility::remote_ready(m).is_none()
+        {
+            return Ok(false);
+        }
+        if !self.cfg.uffd {
+            return Err(PropelError::EnvUnsupported {
+                message: format!(
+                    "snapshot {}'s memory is only in the object store, and a lazy restore needs userfaultfd, which this host lacks",
+                    m.id
+                ),
+                remedy: Some(format!(
+                    "`propel snapshots pull {} --chunks` downloads it whole",
+                    m.id
+                )),
+            });
+        }
+        Ok(true)
+    }
+
+    /// A lazy remote restore's page source for one instance of `m`, opened (and its snapshot
+    /// leased) before anything is forked: a store that can't serve it fails here, with nothing
+    /// started (`remote_fetch_failed`, or `remote_store_failed` for the lease).
+    fn remote_pages(&self, m: &Manifest) -> Result<instance::Pages> {
+        let tier = crate::eligibility::remote_ready(m)
+            .ok_or_else(|| PropelError::Internal(format!("snapshot {} has no remote tier", m.id)))?;
+        let (os, policy, pin): (Arc<dyn crate::remote::ObjectStore>, _, _) = match &self.cfg.remote {
+            Some(r) if !tier.public || r.cfg.store_id() == tier.store => {
+                let lease = r.leases.acquire(&m.id)?;
+                let pin: Arc<dyn std::any::Any + Send + Sync> = Arc::new(lease);
+                (r.os.clone(), r.policy, Some(pin))
+            }
+            // A public snapshot needs no credentials (and can't be leased).
+            _ if tier.public => {
+                let cfg = crate::remote::RemoteConfig::public(&tier.store)?;
+                let policy = crate::remote::chunks::FetchPolicy::default();
+                let os = Arc::new(crate::remote::http::HttpStore::new(cfg, policy.timeout));
+                (os, policy, None)
+            }
+            _ => return Err(super::remote::no_store("a lazy remote restore")),
+        };
+        let source = crate::remote::chunks::open(&self.cfg.store, m, os, policy)?;
+        Ok(instance::Pages {
+            source: Arc::new(source),
+            pin,
+        })
+    }
+
+    /// The page source a restore of `plan` brings: a remote one when its memory isn't here.
+    fn pages(&self, plan: &Plan) -> Result<Option<instance::Pages>> {
+        match plan.hot {
+            Some(_) => Ok(None),
+            None => self.remote_pages(&plan.m).map(Some),
+        }
     }
 
     fn builder<'a>(
@@ -541,8 +630,13 @@ impl Inner {
             snapshot_name: m.name.clone(),
             firecracker: self.cfg.assets.firecracker.path.clone(),
             vmstate: self.cfg.store.snapshot_dir(&m.id).join(crate::store::VMSTATE),
-            hot: p.hot.path.clone(),
-            memory_backing: self.cfg.backing.mode,
+            hot: p.hot.as_ref().map(|h| h.path.clone()).unwrap_or_default(),
+            // A lazy remote restore is served by the UFFD handler, whatever the backing.
+            memory_backing: if p.hot.is_some() {
+                self.cfg.backing.mode
+            } else {
+                propel_proto::api::MemoryBacking::Uffd4k
+            },
             mem_mib: u32::try_from(m.artifacts.mem.bytes >> 20).unwrap_or(u32::MAX),
             ports: m.guest.ports.iter().map(|p| p.guest).collect(),
             egress: match m.guest.egress {
@@ -555,7 +649,7 @@ impl Inner {
             wait_ready: k.wait_ready,
             timeout_ms: k.timeout_ms.max(1),
             started_mono_ns: k.started_mono_ns,
-            warm_ms: p.hot.warm_ms,
+            warm_ms: p.hot.as_ref().and_then(|h| h.warm_ms),
             log_offset: m
                 .stats
                 .get(crate::build::SNAPSHOT_LOG_OFFSET)
@@ -569,6 +663,7 @@ impl Inner {
             // Past what the snapshot's guest RAM already serves (a checkpoint's), so a long poll
             // captured in it wakes on the first push.
             metadata_version: crate::checkpoint::metadata_version(m) + 1,
+            pages: None,
         }
     }
 
@@ -930,6 +1025,7 @@ impl Inner {
             capacity_waiters: Some(self.gate.waiters()),
             disk_tiers_pending: Some(self.disk.pending()),
             reconcile: Some(self.reconcile.clone()),
+            remote: self.cfg.remote.as_ref().map(|r| r.info()),
         }
     }
 }
@@ -1111,6 +1207,9 @@ impl Backend for Supervisor {
             }
         }
         inner.disk.cancel(&m.id);
+        if let Some(r) = &c.remote {
+            r.cancel_push(&m.id);
+        }
         let r = c.store.lock_exclusive().and_then(|_l| {
             // Demoted only once the store is held, so a busy store leaves them asleep; looked up
             // again, so a hibernate that committed meanwhile is refused or demoted too.
@@ -1152,6 +1251,9 @@ impl Backend for Supervisor {
         let c = &inner.cfg;
         // A request it would refuse never stops the disk tiers being written.
         snapshots::check_prune(req)?;
+        if req.remote {
+            return inner.prune_remote(req);
+        }
         inner.disk.cancel_all();
         let r = c.store.lock_exclusive().and_then(|_l| {
             snapshots::prune(
@@ -1165,6 +1267,14 @@ impl Backend for Supervisor {
         inner.disk.resume();
         inner.gate.released();
         serde_json::to_value(r?).map_err(PropelError::internal)
+    }
+
+    fn push_snapshot(&self, arg: &str, req: PushRequest) -> Result<Snapshot> {
+        self.inner.push_snapshot(arg, req)
+    }
+
+    fn pull_snapshot(&self, req: PullRequest) -> Result<(Snapshot, bool)> {
+        self.inner.pull_snapshot(req)
     }
 
     fn warm(&self, arg: &str) -> Result<Value> {
@@ -1237,11 +1347,14 @@ impl Backend for Supervisor {
         };
         let specs = names
             .into_iter()
-            .map(|n| SpawnSpec {
-                metadata: req.metadata.clone(),
-                ..inner.spec(&plan, n, None, &k)
+            .map(|n| {
+                Ok(SpawnSpec {
+                    metadata: req.metadata.clone(),
+                    pages: inner.pages(&plan)?,
+                    ..inner.spec(&plan, n, None, &k)
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         let r = inner.start_all(specs, &k);
         drop(plan);
         drop(claim);
@@ -1297,6 +1410,7 @@ impl Backend for Supervisor {
         };
         let plan = inner.plan(&r.instance.snapshot, false, k.deadline)?;
         let mut spec = inner.spec(&plan, r.instance.name.clone(), Some(slot), &k);
+        spec.pages = inner.pages(&plan)?;
         // The old instance's slot goes to its successor alone, admitted ahead of every queued
         // spawn.
         let turn = inner.gate.turn(k.deadline, true)?;
@@ -1598,7 +1712,8 @@ impl Backend for Supervisor {
         let inner = &self.inner;
         let live = guard(&inner.table).live.len() + inner.wakes_in_flight.load(Ordering::SeqCst);
         let builds = guard(&inner.builds).len();
-        super::busy_with(live, builds, inner.disk.pending()) || !inner.groups.is_empty()
+        let pushes = inner.cfg.remote.as_ref().map_or(0, |r| r.pushes_pending());
+        super::busy_with(live, builds, inner.disk.pending() + pushes) || !inner.groups.is_empty()
     }
 
     fn shutdown(&self) {
@@ -1647,6 +1762,10 @@ impl Backend for Supervisor {
                 .0;
         }
         drop(b);
+        // Every instance is gone: nothing here depends on a remote lease any more.
+        if let Some(r) = &inner.cfg.remote {
+            r.shutdown();
+        }
         inner.pool.teardown();
         inner.groups.clear();
         release_pool(inner.run(), 0);

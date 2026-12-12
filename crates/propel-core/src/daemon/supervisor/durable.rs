@@ -293,7 +293,8 @@ impl Inner {
             WakePath::Restore(m) => (
                 m.id.clone(),
                 store.snapshot_dir(&m.id).join(crate::store::VMSTATE),
-                Some(store.snapshot_dir(&m.id)),
+                // No local disk tier: the memory pages in from the object store (`pages`).
+                crate::snapshots::disk_ready(m).then(|| store.snapshot_dir(&m.id)),
                 MemoryBacking::Uffd4k,
                 m.stats
                     .get(crate::build::SNAPSHOT_LOG_OFFSET)
@@ -336,6 +337,7 @@ impl Inner {
             keep_slot: on_join(&b.record),
             metadata: b.record.metadata.clone(),
             metadata_version: b.record.metadata_version + 1,
+            pages: None,
         }
     }
 
@@ -487,6 +489,14 @@ impl Inner {
         };
         loop {
             let mut spec = self.durable_spec(b, &path);
+            // A hibernate snapshot whose memory is only in the object store pages in lazily: its
+            // source is opened (and leased) before the slot, the generation or a fork, so a
+            // store that can't serve it leaves the instance as it was.
+            if let WakePath::Restore(m) = &path
+                && spec.chunks.is_none()
+            {
+                spec.pages = Some(self.remote_pages(m)?);
+            }
             let mut r = recorder.get();
             r.instance.snapshot.clone_from(&spec.snapshot);
             r.instance.memory_backing = spec.memory_backing;
@@ -524,8 +534,15 @@ impl Inner {
                     cold_boot(&spec, &boot, &dir, recorder, p)
                 }
             };
+            // A remote fetch that failed after the fork is unrecoverable (spec §3.3): the
+            // generation moved on, so the instance stops and its next wake cold-boots.
             let fallback = |e: &PropelError| {
-                restoring && !stop_requested() && e.code() != propel_proto::ErrorCode::InUse
+                restoring
+                    && !stop_requested()
+                    && !matches!(
+                        e.code(),
+                        propel_proto::ErrorCode::InUse | propel_proto::ErrorCode::RemoteFetchFailed
+                    )
             };
             let mut live = match attempt {
                 Ok(l) => l,
@@ -828,6 +845,17 @@ impl Inner {
             v.generation,
             r.instance.timings_ms.hibernate.unwrap_or_default()
         );
+        if let Some(remote) = &self.cfg.remote {
+            remote.cancel_push(&previous);
+            if job.req.push || remote.push_on_hibernate {
+                // In the background, retried: the local tiers stay authoritative meanwhile.
+                phase(
+                    HibernatePhase::Push,
+                    Some(format!("to {}", remote.cfg.store_id())),
+                );
+                remote.push_later(&m.id);
+            }
+        }
         self.drop_superseded(&previous, &m.id);
         Ok(r)
     }
@@ -1028,6 +1056,7 @@ impl Inner {
             keep_slot: false,
             metadata: None,
             metadata_version: 1,
+            pages: None,
         };
         let mut r = instance::initial_record(&spec);
         r.instance.volume = Some(vol.id.clone());
@@ -1146,6 +1175,9 @@ impl Inner {
         progress: &mut dyn FnMut(HibernatePhase, Option<String>),
     ) -> Result<Instance> {
         self.refuse_if_shut()?;
+        if req.push {
+            crate::daemon::remote::require(self.cfg.remote.as_ref(), "`hibernate --push`")?;
+        }
         let (tx, rx) = mpsc::channel();
         {
             let t = guard(&self.table);

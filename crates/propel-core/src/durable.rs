@@ -75,6 +75,7 @@ pub fn hibernate_manifest(
     m.artifacts.mem.tiers = Tiers {
         hot: None,
         disk: None,
+        remote: None,
         extra: Map::new(),
     };
     m.stats.clear();

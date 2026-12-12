@@ -47,6 +47,7 @@ pub mod net;
 pub mod pagesource;
 pub mod probe;
 pub mod recipe;
+pub mod remote;
 pub mod resolve;
 pub mod resolved;
 pub mod scaffold;

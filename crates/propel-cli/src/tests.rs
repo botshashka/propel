@@ -285,6 +285,52 @@ fn serve_plans_its_listeners_and_host_summary() {
         crate::serve::max_instances(&args(&["--slots", "32", "--max-instances", "20"])),
         20
     );
+    // The object store: none unless --remote-url; credentials and region from the environment.
+    let none = |_: &str| None;
+    assert!(crate::serve::remote_config(&args(&[]), &none).unwrap().is_none());
+    let env = |k: &str| match k {
+        "PROPEL_REMOTE_ACCESS_KEY_ID" => Some("AKID".to_owned()),
+        "PROPEL_REMOTE_SECRET_ACCESS_KEY" => Some("secret".to_owned()),
+        "PROPEL_REMOTE_REGION" => Some("auto".to_owned()),
+        _ => None,
+    };
+    let r = crate::serve::remote_config(&args(&["--remote-url", "https://s3.example.com/bkt/pre"]), &env)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (r.store_id().as_str(), r.prefix.as_str(), r.region.as_str()),
+        ("https://s3.example.com/bkt", "pre", "auto")
+    );
+    assert!(r.credentials.is_some() && !format!("{r:?}").contains("secret"));
+    let r = crate::serve::remote_config(
+        &args(&[
+            "--remote-url",
+            "https://bkt.s3.example.com/pre",
+            "--remote-addressing",
+            "virtual",
+            "--remote-region",
+            "eu-west-1",
+        ]),
+        &none,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        (r.bucket, r.region.as_str(), r.credentials),
+        (None, "eu-west-1", None)
+    );
+    let bad = |argv: &[&str]| {
+        crate::serve::remote_config(&args(argv), &none)
+            .unwrap_err()
+            .code()
+    };
+    assert_eq!(
+        bad(&["--remote-url", "https://h/b", "--remote-addressing", "sideways"]),
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(bad(&["--remote-url", "ftp://h/b"]), ErrorCode::InvalidArgument);
+    // The store's flags need --remote-url.
+    assert!(Cli::try_parse_from(["propel", "serve", "--remote-push-hibernate"]).is_err());
     let l = crate::serve::listen_config(&ctx, &args(&["--http", "off"]), None).unwrap();
     assert_eq!((l.http, l.activation, l.idle_exit), (None, true, None));
     let mut bad = args(&[]);

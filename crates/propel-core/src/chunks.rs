@@ -70,6 +70,14 @@ impl ChunkIndex {
         self.page_bytes.min(self.total_bytes - start)
     }
 
+    /// Stored page `idx`'s entry; `None` for an omitted (all-zero) page.
+    pub fn frame(&self, idx: u64) -> Option<&ChunkEntry> {
+        self.pages
+            .binary_search_by_key(&idx, |e| e.idx)
+            .ok()
+            .map(|pos| &self.pages[pos])
+    }
+
     /// Total compressed bytes in `mem.chunks`.
     pub fn stored_bytes(&self) -> u64 {
         self.pages.last().map_or(0, |e| e.off + e.len)

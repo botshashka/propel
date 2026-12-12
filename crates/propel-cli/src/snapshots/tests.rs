@@ -170,3 +170,88 @@ fn the_table_shows_tiers_sizes_and_expiry_in_80_columns() {
     assert!(c[1].contains("\x1b[1;32mhot/disk\x1b[0m"), "{}", c[1]);
     assert!(c[1].starts_with("\x1b[1;97mlp-demo\x1b[0m"), "{}", c[1]);
 }
+
+fn with_remote(public: bool) -> Snapshot {
+    let mut s = propel_core::daemon::fake::snapshot();
+    let id = s.manifest["id"].as_str().unwrap().to_owned();
+    s.manifest["artifacts"]["mem"]["tiers"]["remote"] = propel_core::daemon::fake::remote_tier(&id, public);
+    s
+}
+
+#[test]
+fn the_tier_column_shows_a_remote_tier() {
+    let mut s = with_remote(false);
+    s.hot_state = Some("present".into());
+    assert_eq!(tier(&Row::from_api(&s)).0, "hot/disk/remote");
+    // Only remote: restores page it in, so it is restorable (plain), not evicted.
+    s.manifest["artifacts"]["mem"]["tiers"]["hot"] = Value::Null;
+    s.manifest["artifacts"]["mem"]["tiers"]["disk"] = Value::Null;
+    s.hot_state = Some("none".into());
+    assert_eq!(tier(&Row::from_api(&s)), ("remote".into(), Paint::Plain));
+    // A pending upload isn't a tier yet.
+    s.manifest["artifacts"]["mem"]["tiers"]["remote"]["state"] = "pending".into();
+    assert_eq!(tier(&Row::from_api(&s)), ("evicted".into(), Paint::Warn));
+}
+
+#[test]
+fn push_pull_and_remote_prune_lines() {
+    let s = with_remote(false);
+    let l = remote_line("Pushed", &s, Style::PLAIN).unwrap();
+    assert!(l.starts_with("✓ Pushed lp-demo → https://"), "{l}");
+    assert!(l.ends_with("(381 MiB)"), "{l}");
+    let mut p = with_remote(true);
+    p.manifest["name"] = Value::Null;
+    p.eligible = false;
+    p.ineligible_reasons = vec![propel_proto::api::IneligibleReason {
+        field: "fingerprint.host_kernel.release".into(),
+        kind: propel_proto::api::IneligibleKind::Mismatch,
+        snapshot: None,
+        host: None,
+    }];
+    let l = remote_line("Pulled", &p, Style::PLAIN).unwrap();
+    assert!(l.starts_with("✓ Pulled snp_") && l.contains(" ← "), "{l}");
+    assert!(
+        l.ends_with("; not eligible here (fingerprint.host_kernel.release)"),
+        "{l}"
+    );
+    // No remote tier recorded: no line (the JSON still says what happened).
+    assert_eq!(
+        remote_line("Pushed", &propel_core::daemon::fake::snapshot(), Style::PLAIN),
+        None
+    );
+
+    let m: Snapshot<Manifest> = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+    let i = inspect_lines(&m, false);
+    assert!(
+        i.iter()
+            .any(|x| x.starts_with("  remote    ready · 381 MiB at https://") && x.ends_with(" (public)")),
+        "{i:?}"
+    );
+
+    let r = RemotePruneResponse {
+        dry_run: true,
+        removed: vec![RemotePruned {
+            id: "snp_a".into(),
+            key: "sha256-ab/snp_a".into(),
+            reason: "expired".into(),
+            bytes: 2 << 20,
+            detail: None,
+        }],
+        kept: vec![RemotePruned {
+            id: "snp_b".into(),
+            key: "sha256-ab/snp_b".into(),
+            reason: "leased".into(),
+            bytes: 1 << 20,
+            detail: Some("by h_1".into()),
+        }],
+        freed_bytes: 2 << 20,
+    };
+    assert_eq!(
+        remote_prune_lines(&r),
+        [
+            "Would remove 1 remote snapshot(s), 2 MiB; 1 kept",
+            "  expired      sha256-ab/snp_a (2 MiB)",
+            "  kept: leased       sha256-ab/snp_b (1 MiB): by h_1",
+        ]
+    );
+}

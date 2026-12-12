@@ -358,6 +358,10 @@ pub struct HibernateArgs {
     /// Kick connected players instead of refusing.
     #[arg(long)]
     pub kick: bool,
+    /// Also upload the hibernate snapshot to the daemon's object store (in the background,
+    /// retried; the local tiers stay authoritative meanwhile).
+    #[arg(long)]
+    pub push: bool,
     #[arg(long, value_name = "DUR", default_value_t = HumanDuration::from_millis(DEFAULT_HIBERNATE_TIMEOUT_MS))]
     pub timeout: HumanDuration,
 }
@@ -701,6 +705,28 @@ pub enum SnapshotsCmd {
         /// chunk) and remove the corrupt ones.
         #[arg(long)]
         verify: bool,
+        /// Prune the daemon's object store instead: expired, superseded and interrupted remote
+        /// snapshots go; never one with an unexpired lease or that a known volume commits.
+        #[arg(long, conflicts_with_all = ["keep_expired", "keep_stale", "keep_last", "verify"])]
+        remote: bool,
+    },
+    /// Upload a snapshot to the daemon's object store (its manifest last), then record its
+    /// remote tier.
+    Push {
+        snapshot: String,
+        /// Then drop its local memory (hot file and chunks): it restores lazily from the store.
+        #[arg(long)]
+        drop_local: bool,
+    },
+    /// Fetch a snapshot's manifest, vmstate and index from the object store (never its memory:
+    /// restores page that in lazily) and commit it here.
+    Pull {
+        /// A snapshot id, `<fingerprint>/<id>` under the daemon's store, or an http(s) URL of a
+        /// snapshot's directory (read without credentials).
+        remote: String,
+        /// Also download the memory whole into a local disk tier (download-then-restore).
+        #[arg(long)]
+        chunks: bool,
     },
     /// Verify a snapshot and rehydrate its hot tier from the disk tier when it is missing.
     Warm { snapshot: String },
@@ -776,6 +802,25 @@ pub struct ServeArgs {
     /// Asleep instances whose game port stays answering (wake on join), beyond --max-instances.
     #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_ASLEEP, value_parser = clap::value_parser!(u32).range(0..=i64::from(MAX_SLOTS)))]
     pub max_asleep: u32,
+    /// S3-compatible object store for push, pull and lazy remote restores:
+    /// `https://endpoint/bucket[/prefix]` (credentials from PROPEL_REMOTE_ACCESS_KEY_ID /
+    /// PROPEL_REMOTE_SECRET_ACCESS_KEY or AWS_*, never the URL).
+    #[arg(long, value_name = "URL", env = "PROPEL_REMOTE_URL")]
+    pub remote_url: Option<String>,
+    /// The store's SigV4 region (`auto` for R2) [default: PROPEL_REMOTE_REGION, else us-east-1].
+    #[arg(long, value_name = "REGION", requires = "remote_url")]
+    pub remote_region: Option<String>,
+    /// `path`: the bucket is the URL's first path segment; `virtual`: the host names it.
+    #[arg(
+        long,
+        value_name = "path|virtual",
+        default_value = "path",
+        requires = "remote_url"
+    )]
+    pub remote_addressing: String,
+    /// Push every hibernate snapshot to the store, not only `hibernate --push`.
+    #[arg(long, requires = "remote_url")]
+    pub remote_push_hibernate: bool,
 }
 
 /// `--max-asleep`'s default.

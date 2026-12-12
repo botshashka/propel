@@ -43,6 +43,8 @@ struct Shared {
     peer_pid: AtomicU64,
     /// Why the handler stopped serving (a fatal error); the VM can't run without it.
     failed: Mutex<Option<String>>,
+    /// The page source's own error when a read failed (`remote_fetch_failed` names its chunk).
+    cause: Mutex<Option<PropelError>>,
 }
 
 /// A running handler for one instance. Dropping it stops and joins its thread and closes the
@@ -50,6 +52,7 @@ struct Shared {
 #[derive(Debug)]
 pub struct UffdServer {
     shared: Arc<Shared>,
+    source: Arc<dyn PageSource>,
     stop: OwnedFd,
     thread: Option<JoinHandle<()>>,
     path: PathBuf,
@@ -106,13 +109,14 @@ impl UffdServer {
         let (stop_rx, stop_tx) = pipe().map_err(PropelError::internal)?;
         let shared = Arc::new(Shared::default());
         let s = shared.clone();
+        let src = source.clone();
         let thread = std::thread::Builder::new()
             .name("uffd".into())
             .spawn(move || {
                 // Any end but a requested stop leaves the guest's next fault unserved: record it
                 // (a panic included) so the supervisor kills the VM instead of keeping it frozen.
                 let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    serve(&listener, &stop_rx, source.as_ref(), &s, handshake_timeout)
+                    serve(&listener, &stop_rx, src.as_ref(), &s, handshake_timeout)
                 }))
                 .unwrap_or_else(|_| Err("the handler panicked".into()));
                 if let Err(e) = served {
@@ -122,6 +126,7 @@ impl UffdServer {
             .map_err(|e| PropelError::Internal(format!("uffd thread: {e}")))?;
         Ok(UffdServer {
             shared,
+            source,
             stop: stop_tx,
             thread: Some(thread),
             path: path.to_path_buf(),
@@ -147,18 +152,29 @@ impl UffdServer {
             .clone()
     }
 
+    /// The page source's error behind [`UffdServer::failed`], when a read caused it.
+    pub fn cause(&self) -> Option<PropelError> {
+        self.shared
+            .cause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Demand faults so far (cheap: no percentiles).
     pub fn demand_faults(&self) -> u64 {
         self.shared.counters.demand_faults.load(Ordering::Relaxed)
     }
 
-    pub fn stats(&self) -> UffdStats {
+    /// The counters, and the chunk tier's with its bytes cut at `login` (the first player's
+    /// join).
+    pub fn stats(&self, login: Option<Instant>) -> UffdStats {
         let c = &self.shared.counters;
         // Copied under the lock, sorted outside it: the serving thread never waits on a sort.
         let samples = c.samples.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let (p50, p99) = percentiles(samples);
         let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
-        UffdStats {
+        let s = UffdStats {
             demand_faults: get(&c.demand_faults),
             bytes_copied: get(&c.bytes_copied),
             zero_blocks: get(&c.zero_blocks),
@@ -167,7 +183,10 @@ impl UffdServer {
             removes: get(&c.removes),
             fault_us_p50: p50,
             fault_us_p99: p99,
-        }
+            disk: None,
+            remote: None,
+        };
+        super::with_chunks(s, self.source.chunk_stats(login))
     }
 }
 
@@ -420,6 +439,7 @@ struct Server<'a> {
     regions: Vec<Region>,
     source: &'a dyn PageSource,
     counters: &'a Counters,
+    cause: &'a Mutex<Option<PropelError>>,
     buf: Vec<u8>,
 }
 
@@ -436,9 +456,11 @@ impl Server<'_> {
             Some(d) => d,
             None => {
                 self.buf.resize(n, 0);
-                self.source
-                    .read_at(src_off, &mut self.buf[..n])
-                    .map_err(|e| e.to_string())?;
+                if let Err(e) = self.source.read_at(src_off, &mut self.buf[..n]) {
+                    let why = e.to_string();
+                    *self.cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
+                    return Err(why);
+                }
                 &self.buf[..n]
             }
         };
@@ -547,6 +569,7 @@ fn serve(
         regions,
         source,
         counters: &shared.counters,
+        cause: &shared.cause,
         buf: Vec::with_capacity(block_size(page) as usize),
     };
     let mut pending: Vec<(u64, Instant)> = Vec::new();
@@ -795,10 +818,10 @@ mod tests {
         // The handler counts a block after its ioctl has woken the faulting thread: wait for the
         // last one to land.
         wait_for(|| {
-            let st = srv.stats();
+            let st = srv.stats(None);
             st.zero_blocks >= 32 && st.bytes_copied >= 32 * BLOCK
         });
-        let st = srv.stats();
+        let st = srv.stats(None);
         assert!(st.demand_faults >= 64, "{st:?}");
         assert!(st.zero_blocks >= 32, "{st:?}");
         assert_eq!(st.bytes_copied, 32 * BLOCK, "{st:?}");
@@ -813,7 +836,7 @@ mod tests {
             unsafe { libc::madvise(vm.base.cast(), BLOCK as usize, libc::MADV_DONTNEED) },
             0
         );
-        wait_for(|| srv.stats().removes == 1);
+        wait_for(|| srv.stats(None).removes == 1);
         assert!(vm.slice()[..BLOCK as usize].iter().all(|&b| b == 0));
         drop(srv);
         assert!(!sock.exists(), "the socket is removed");

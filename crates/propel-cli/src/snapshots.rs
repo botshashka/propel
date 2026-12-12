@@ -1,4 +1,4 @@
-//! `propel snapshots ls|inspect|rm|prune|warm`: clients of the daemon's `/v1/snapshots`
+//! `propel snapshots ls|inspect|rm|prune|warm|push|pull`: clients of the daemon's `/v1/snapshots`
 //! routes. `--json` prints the daemon's answer as it is.
 
 use crate::cli::SnapshotsCmd;
@@ -9,7 +9,9 @@ use propel_core::assets::installed::InstalledAssets;
 use propel_core::manifest::{Manifest, SnapshotState};
 use propel_core::snapshots::{HotState, PruneReport, Row, WarmReport};
 use propel_core::{PropelError, Result};
-use propel_proto::api::{PruneRequest, PruneResponse, Snapshot};
+use propel_proto::api::{
+    PruneRequest, PruneResponse, PullRequest, PushRequest, RemotePruneResponse, RemotePruned, Snapshot,
+};
 use serde_json::Value;
 use std::io::Write;
 
@@ -53,17 +55,33 @@ pub fn server_label(server: &str, verbose: bool) -> String {
 }
 
 /// Where a snapshot's memory is: `hot/disk`, `hot`, `disk` (evicted, restorable from the disk
-/// tier), `evicted` — or its state when it isn't ready.
+/// tier), with `/remote` when an object store holds it too (`remote` alone: restores page it in
+/// lazily), `evicted` — or its state when it isn't ready.
 pub fn tier(r: &Row) -> (String, Paint) {
     if r.state != SnapshotState::Ready.as_str() {
         return (r.state.clone(), Paint::Error);
     }
     let disk = r.disk.as_ref().is_some_and(|d| d.as_str() == "ready");
-    match (r.hot, disk) {
-        (HotState::Present, true) => ("hot/disk".into(), Paint::Ok),
-        (HotState::Present, false) => ("hot".into(), Paint::Ok),
-        (_, true) => ("disk".into(), Paint::Plain),
-        (_, false) => ("evicted".into(), Paint::Warn),
+    let remote = r.remote.as_ref().is_some_and(|d| d.as_str() == "ready");
+    let mut parts = Vec::new();
+    if r.hot == HotState::Present {
+        parts.push("hot");
+    }
+    if disk {
+        parts.push("disk");
+    }
+    if remote {
+        parts.push("remote");
+    }
+    let paint = match (r.hot, disk) {
+        (HotState::Present, _) => Paint::Ok,
+        _ if !parts.is_empty() => Paint::Plain,
+        _ => Paint::Warn,
+    };
+    if parts.is_empty() {
+        ("evicted".into(), paint)
+    } else {
+        (parts.join("/"), paint)
     }
 }
 
@@ -182,6 +200,16 @@ pub fn inspect_lines(s: &Snapshot<Manifest>, verbose: bool) -> Vec<String> {
         ),
         None => "  disk      none (memory-only)".into(),
     });
+    if let Some(r) = &mem.tiers.remote {
+        v.push(format!(
+            "  remote    {} · {} at {}/{}{}",
+            r.state,
+            human_bytes(r.bytes),
+            r.store,
+            r.key_prefix,
+            if r.public { " (public)" } else { "" }
+        ));
+    }
     v.push(format!("  recipe    {}", m.fingerprint.recipe_hash));
     if verbose {
         for i in &m.artifacts.images {
@@ -206,6 +234,51 @@ pub fn inspect_lines(s: &Snapshot<Manifest>, verbose: bool) -> Vec<String> {
             fmt(&r.host)
         ));
     }
+    v
+}
+
+/// `push` / `pull`'s line: `✓ Pushed lp-demo → https://host/bucket/snapshots/…/snp_… (381 MiB)`.
+pub fn remote_line(verb: &str, v: &Snapshot, s: Style) -> Option<String> {
+    let m = &v.manifest;
+    let id = m.get("id")?.as_str()?;
+    let shown = m.get("name").and_then(Value::as_str).unwrap_or(id);
+    let r = m.get("artifacts")?.get("mem")?.get("tiers")?.get("remote")?;
+    let at = format!("{}/{}", r.get("store")?.as_str()?, r.get("key_prefix")?.as_str()?);
+    let bytes = r.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+    let arrow = if verb == "Pulled" { "←" } else { "→" };
+    let mut l = format!(
+        "{} {verb} {} {arrow} {at} ({})",
+        s.ok("✓"),
+        s.strong(shown),
+        human_bytes(bytes)
+    );
+    if !v.eligible {
+        let fields: Vec<&str> = v.ineligible_reasons.iter().map(|r| r.field.as_str()).collect();
+        l.push_str(&format!("; not eligible here ({})", fields.join(", ")));
+    }
+    Some(l)
+}
+
+/// `prune --remote`'s text.
+pub fn remote_prune_lines(r: &RemotePruneResponse) -> Vec<String> {
+    let verb = if r.dry_run { "Would remove" } else { "Removed" };
+    let row = |p: &RemotePruned| {
+        format!(
+            "  {:<12} {} ({}){}",
+            p.reason,
+            p.key,
+            human_bytes(p.bytes),
+            p.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default()
+        )
+    };
+    let mut v = vec![format!(
+        "{verb} {} remote snapshot(s), {}; {} kept",
+        r.removed.len(),
+        human_bytes(r.freed_bytes),
+        r.kept.len()
+    )];
+    v.extend(r.removed.iter().map(row));
+    v.extend(r.kept.iter().map(|p| format!("  kept: {}", row(p).trim_start())));
     v
 }
 
@@ -322,11 +395,13 @@ pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Resul
             keep_last,
             dry_run,
             verify,
+            remote,
         } => {
             let req = PruneRequest {
                 keep_last: *keep_last,
                 dry_run: *dry_run,
                 verify: *verify,
+                remote: *remote,
                 ..PruneRequest::new(*keep_expired, *keep_stale)
             };
             let v: Value = c.call("POST", "/v1/snapshots/prune", Some(&req))?;
@@ -336,7 +411,56 @@ pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Resul
             if o.quiet {
                 return Ok(());
             }
+            if *remote {
+                return remote_prune_lines(&parse(v)?)
+                    .into_iter()
+                    .try_for_each(|l| line(out, l));
+            }
             prune_lines(&parse(v)?).into_iter().try_for_each(|l| line(out, l))
+        }
+        SnapshotsCmd::Push { snapshot, drop_local } => {
+            let mut sp = Spinner::transient(o.ui, o.quiet || o.json, crate::instances::SLOW);
+            sp.set_phase(&format!("Pushing {snapshot}"), "uploading");
+            let req = PushRequest {
+                drop_local: *drop_local,
+            };
+            let v: Snapshot = c.call(
+                "POST",
+                &format!("/v1/snapshots/{}/push", seg(snapshot)),
+                Some(&req),
+            )?;
+            sp.clear();
+            if o.json {
+                return emit_json(out, &v);
+            }
+            if o.quiet {
+                return Ok(());
+            }
+            remote_line("Pushed", &v, o.style()).map_or(Ok(()), |l| line(out, l))
+        }
+        SnapshotsCmd::Pull { remote, chunks } => {
+            let mut sp = Spinner::transient(o.ui, o.quiet || o.json, crate::instances::SLOW);
+            sp.set_phase(
+                &format!("Pulling {remote}"),
+                if *chunks {
+                    "downloading"
+                } else {
+                    "fetching the index"
+                },
+            );
+            let req = PullRequest {
+                remote: remote.clone(),
+                chunks: *chunks,
+            };
+            let v: Snapshot = c.call("POST", "/v1/snapshots/pull", Some(&req))?;
+            sp.clear();
+            if o.json {
+                return emit_json(out, &v);
+            }
+            if o.quiet {
+                return Ok(());
+            }
+            remote_line("Pulled", &v, o.style()).map_or(Ok(()), |l| line(out, l))
         }
         SnapshotsCmd::Warm { snapshot } => {
             // Verifying and rehydrating gigabytes takes seconds.

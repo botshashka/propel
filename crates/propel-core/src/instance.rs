@@ -133,6 +133,33 @@ pub struct SpawnSpec {
     /// more than its predecessor's for a reset's or a checkpoint's successor).
     #[serde(default = "first_version")]
     pub metadata_version: u64,
+    /// A page source opened before the fork (a lazy restore from an object store), served by
+    /// the UFFD handler instead of the hot file or the disk tier. Never serialised.
+    #[serde(skip)]
+    pub pages: Option<Pages>,
+}
+
+/// A [`SpawnSpec`]'s page source and what keeps it pinned (a remote lease) while the instance
+/// lives.
+#[derive(Clone)]
+pub struct Pages {
+    pub source: std::sync::Arc<dyn crate::pagesource::PageSource>,
+    pub pin: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for Pages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pages")
+            .field("source", &self.source)
+            .field("pinned", &self.pin.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for Pages {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.source, &other.source)
+    }
 }
 
 fn first_version() -> u64 {

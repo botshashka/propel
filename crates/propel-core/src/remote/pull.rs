@@ -1,0 +1,401 @@
+//! `snapshots pull` (spec §3.2): a remote snapshot committed locally with `tiers.remote` only.
+//!
+//! A pull downloads the manifest, `vmstate`, `mem.index.json` and `boot.log` (kilobytes to a few
+//! MiB), never `mem.chunks` — a restore pages that in lazily — unless `chunks` asks for the
+//! whole image (download-then-restore: the chunks become a ready disk tier). Everything is
+//! checked before the commit: the manifest's fingerprint hash, the vmstate's sha256 and size,
+//! the index against the remote tier's `index_sha256`, and the chunks against `chunks_sha256`
+//! and every frame against the index. The commit is the local rule: a staging dir renamed into
+//! place, the manifest written last.
+
+use super::{ObjectStore, RemoteConfig, StoreError, list_snapshots};
+use crate::assets::download::sha256_file;
+use crate::chunks::{ChunkIndex, ChunkReader};
+use crate::digest::Sha256Hex;
+use crate::fsx::RemoveOnDrop;
+use crate::manifest::{DiskTier, DiskTierState, Manifest, RemoteTier};
+use crate::snapshots;
+use crate::store::{self, Store};
+use crate::{PropelError, Result};
+use serde_json::Map;
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+/// Where a pulled snapshot lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    /// The store's identity ([`RemoteConfig::store_id`]), as the local remote tier records it.
+    pub store: String,
+    /// The snapshot's key prefix (no trailing `/`).
+    pub prefix: String,
+    /// Read without credentials (a plain URL).
+    pub public: bool,
+}
+
+/// What `snapshots pull` was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullRef {
+    /// `snp_…`: found by listing the daemon's store.
+    Id(String),
+    /// `<fingerprint dir>/snp_…` under the daemon's store's `snapshots/`.
+    Rel(String),
+    /// `http(s)://…/snapshots/<fingerprint dir>/snp_…[/]`: a public snapshot directory.
+    Url(String),
+}
+
+impl PullRef {
+    pub fn parse(arg: &str) -> Result<PullRef> {
+        if arg.starts_with("http://") || arg.starts_with("https://") {
+            return Ok(PullRef::Url(arg.trim_end_matches('/').to_owned()));
+        }
+        if store::is_snapshot_id(arg) {
+            return Ok(PullRef::Id(arg.to_owned()));
+        }
+        match arg.trim_matches('/').split_once('/') {
+            Some((fp, id)) if valid_fp_dir(fp) && store::is_snapshot_id(id) => {
+                Ok(PullRef::Rel(format!("{fp}/{id}")))
+            }
+            _ => Err(PropelError::InvalidArgument(format!(
+                "{arg:?} is not a snapshot id, a `<fingerprint>/<id>` key or an http(s) URL"
+            ))),
+        }
+    }
+
+    /// The snapshot id it names.
+    pub fn id(&self) -> &str {
+        match self {
+            PullRef::Id(id) => id,
+            PullRef::Rel(r) | PullRef::Url(r) => r.rsplit('/').next().unwrap_or(r),
+        }
+    }
+}
+
+/// `sha256-<64 hex>`: a fingerprint dir as push writes it.
+fn valid_fp_dir(s: &str) -> bool {
+    s.strip_prefix("sha256-")
+        .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// Finds `r` (an id or a key) in the daemon's store.
+pub fn locate(cfg: &RemoteConfig, os: &dyn ObjectStore, r: &PullRef) -> Result<Source> {
+    let prefix = match r {
+        PullRef::Url(_) => {
+            return Err(PropelError::Internal(
+                "a URL is pulled through its own store".into(),
+            ));
+        }
+        PullRef::Rel(rel) => cfg.key(&format!("{}/{rel}", super::SNAPSHOTS)),
+        PullRef::Id(id) => {
+            let found: Vec<_> = list_snapshots(cfg, os)
+                .map_err(|e| e.store_failed("listing the remote snapshots"))?
+                .into_iter()
+                .filter(|l| &l.id == id && l.has(store::MANIFEST))
+                .collect();
+            match found.as_slice() {
+                [one] => one.prefix.clone(),
+                [] => {
+                    return Err(PropelError::NotFound {
+                        kind: "remote snapshot".into(),
+                        id: id.clone(),
+                    });
+                }
+                many => {
+                    return Err(PropelError::InvalidArgument(format!(
+                        "remote snapshot {id} is under {} fingerprints ({}): pull `<fingerprint>/{id}`",
+                        many.len(),
+                        many.iter().map(|l| l.rel.as_str()).collect::<Vec<_>>().join(", ")
+                    )));
+                }
+            }
+        }
+    };
+    Ok(Source {
+        store: cfg.store_id(),
+        prefix,
+        public: false,
+    })
+}
+
+/// A public snapshot directory's source: the URL's endpoint, its path the prefix.
+pub fn public_source(url: &str) -> Result<(RemoteConfig, Source)> {
+    let cfg = RemoteConfig::public(url)?;
+    let id = url.rsplit('/').next().unwrap_or_default();
+    if !store::is_snapshot_id(id) {
+        return Err(PropelError::InvalidArgument(format!(
+            "{url:?} does not end in a snapshot id (…/snapshots/<fingerprint>/snp_…)"
+        )));
+    }
+    let src = Source {
+        store: cfg.endpoint.clone(),
+        prefix: cfg.prefix.clone(),
+        public: true,
+    };
+    Ok((cfg, src))
+}
+
+/// What a pull did.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PullReport {
+    /// Objects downloaded (names under the prefix).
+    pub downloaded: Vec<String>,
+    pub bytes: u64,
+    /// The snapshot was here already (its remote tier recorded, and its chunks if asked for).
+    pub already: bool,
+    pub ms: f64,
+}
+
+fn fetch_err(e: StoreError, what: &str) -> PropelError {
+    // A pull fetches before anything starts: the store's failure is the fetch's.
+    PropelError::RemoteFetchFailed {
+        message: format!("{what}: {e}"),
+        chunk: None,
+    }
+}
+
+fn mismatch(src: &Source, what: &str, why: String) -> PropelError {
+    PropelError::RemoteFetchFailed {
+        message: format!("{}/{what}: {why}", src.prefix),
+        chunk: None,
+    }
+}
+
+/// The remote snapshot's manifest, checked: its fingerprint hash, the id its key names and a
+/// ready remote tier.
+pub fn fetch_manifest(os: &dyn ObjectStore, src: &Source, id: &str) -> Result<(Manifest, RemoteTier)> {
+    let key = format!("{}/{}", src.prefix, store::MANIFEST);
+    let raw = os.get(&key).map_err(|e| fetch_err(e, "the remote manifest"))?;
+    let m = Manifest::from_json(&raw)?;
+    if m.id != id {
+        return Err(mismatch(
+            src,
+            store::MANIFEST,
+            format!("records the id {:?}", m.id),
+        ));
+    }
+    let tier = crate::eligibility::remote_ready(&m)
+        .cloned()
+        .ok_or_else(|| mismatch(src, store::MANIFEST, "has no ready remote tier".into()))?;
+    if tier.format != crate::chunks::FORMAT || tier.compression != crate::chunks::COMPRESSION {
+        return Err(PropelError::UnsupportedSnapshot {
+            id: m.id.clone(),
+            reasons: vec![propel_proto::api::IneligibleReason {
+                field: "artifacts.mem.tiers.remote.format".into(),
+                kind: propel_proto::api::IneligibleKind::Unsupported,
+                snapshot: Some(format!("{}+{}", tier.format, tier.compression).into()),
+                host: Some(format!("{}+{}", crate::chunks::FORMAT, crate::chunks::COMPRESSION).into()),
+            }],
+        });
+    }
+    Ok((m, tier))
+}
+
+/// Downloads `name` into `dir` (streamed); its sha256 and length.
+fn download(
+    os: &dyn ObjectStore,
+    src: &Source,
+    dir: &Path,
+    name: &str,
+    report: &mut PullReport,
+) -> std::result::Result<(Sha256Hex, u64), PropelError> {
+    let path = dir.join(name);
+    let mut f = std::fs::File::create(&path).map_err(|e| PropelError::io("create", &path, e))?;
+    let n = os
+        .get_to(&format!("{}/{name}", src.prefix), &mut f)
+        .map_err(|e| fetch_err(e, name))?;
+    f.flush().map_err(|e| PropelError::io("write", &path, e))?;
+    drop(f);
+    let sha = sha256_file(&path).map_err(|e| PropelError::io("read", &path, e))?;
+    report.downloaded.push(name.to_owned());
+    report.bytes += n;
+    Ok((sha, n))
+}
+
+/// The index at `path`, checked against `tier` and the snapshot's memory size.
+pub fn read_index(path: &Path, tier: &RemoteTier, mem_bytes: u64) -> std::result::Result<ChunkIndex, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let sha = Sha256Hex::of(&raw);
+    if sha != tier.index_sha256 {
+        return Err(format!(
+            "{} has sha256 {sha}; the manifest pins {}",
+            store::MEM_INDEX,
+            tier.index_sha256
+        ));
+    }
+    let index = ChunkIndex::from_json(&raw).map_err(|e| e.to_string())?;
+    if index.total_bytes != mem_bytes || index.page_bytes != tier.page_bytes {
+        return Err(format!(
+            "{} describes {} bytes in {}-byte pages; the snapshot's memory is {mem_bytes} in {}",
+            store::MEM_INDEX,
+            index.total_bytes,
+            index.page_bytes,
+            tier.page_bytes
+        ));
+    }
+    Ok(index)
+}
+
+/// Downloads `mem.chunks` into `dir` and checks it whole and frame by frame; the disk tier it
+/// makes.
+fn download_chunks(
+    os: &dyn ObjectStore,
+    src: &Source,
+    dir: &Path,
+    tier: &RemoteTier,
+    index: ChunkIndex,
+    report: &mut PullReport,
+) -> Result<DiskTier> {
+    let (sha, n) = download(os, src, dir, store::MEM_CHUNKS, report)?;
+    if sha != tier.chunks_sha256 || n != tier.bytes {
+        return Err(mismatch(
+            src,
+            store::MEM_CHUNKS,
+            format!(
+                "{n} bytes with sha256 {sha}; the manifest says {} with {}",
+                tier.bytes, tier.chunks_sha256
+            ),
+        ));
+    }
+    let path = dir.join(store::MEM_CHUNKS);
+    let f = std::fs::File::open(&path).map_err(|e| PropelError::io("open", &path, e))?;
+    ChunkReader::new(index, std::io::BufReader::new(f))
+        .and_then(|mut r| r.verify_frames())
+        .map_err(|e| mismatch(src, store::MEM_CHUNKS, e.to_string()))?;
+    Ok(DiskTier {
+        state: DiskTierState::Ready,
+        format: tier.format.clone(),
+        page_bytes: tier.page_bytes,
+        compression: tier.compression.clone(),
+        bytes: tier.bytes,
+        index_sha256: tier.index_sha256,
+        extra: Map::new(),
+    })
+}
+
+/// The tier as this host records it: where it pulled it from.
+fn local_tier(mut tier: RemoteTier, src: &Source) -> RemoteTier {
+    tier.store.clone_from(&src.store);
+    tier.key_prefix.clone_from(&src.prefix);
+    tier.public = src.public;
+    tier
+}
+
+/// Pulls snapshot `id` from `src` into the local store (`chunks`: the whole memory too). A
+/// snapshot already here gains what it lacks — its chunks, or the remote tier — under its tier
+/// lock; one that is a different snapshot under the same id is refused. Takes no store lock:
+/// the caller holds it (shared).
+pub fn pull(
+    store: &Store,
+    os: &dyn ObjectStore,
+    src: &Source,
+    id: &str,
+    chunks: bool,
+    cancel: &AtomicBool,
+) -> Result<(Manifest, PullReport)> {
+    let t = Instant::now();
+    let mut report = PullReport::default();
+    let (remote, tier) = fetch_manifest(os, src, id)?;
+    report.downloaded.push(store::MANIFEST.into());
+    let tier = local_tier(tier, src);
+    let cancelled = || {
+        cancel
+            .load(Ordering::SeqCst)
+            .then(|| PropelError::Internal(format!("{id}: the pull was cancelled")))
+    };
+
+    if let Ok(local) = snapshots::load(store, id) {
+        if local.fingerprint_hash != remote.fingerprint_hash
+            || local.artifacts.vmstate.sha256 != remote.artifacts.vmstate.sha256
+        {
+            return Err(PropelError::InvalidArgument(format!(
+                "a different snapshot {id} is here already: `propel snapshots rm {id}` first"
+            )));
+        }
+        let want_chunks = chunks && !snapshots::disk_ready(&local);
+        let want_tier = crate::eligibility::remote_ready(&local).is_none();
+        if !want_chunks && !want_tier {
+            report.already = true;
+            report.ms = crate::boot::ms(t.elapsed());
+            return Ok((local, report));
+        }
+        let dir = store.snapshot_dir(id);
+        let disk = if want_chunks {
+            // Into a temp sibling first: the manifest never names a disk tier that isn't whole.
+            let tmp = store.snapshot_staging(&store::op_id());
+            std::fs::create_dir_all(&tmp).map_err(|e| PropelError::io("create", &tmp, e))?;
+            let _tmp = RemoveOnDrop::new(&tmp);
+            download(os, src, &tmp, store::MEM_INDEX, &mut report)?;
+            let index = read_index(&tmp.join(store::MEM_INDEX), &tier, remote.artifacts.mem.bytes)
+                .map_err(|why| mismatch(src, store::MEM_INDEX, why))?;
+            if let Some(e) = cancelled() {
+                return Err(e);
+            }
+            let disk = download_chunks(os, src, &tmp, &tier, index, &mut report)?;
+            for name in [store::MEM_INDEX, store::MEM_CHUNKS] {
+                let (from, to) = (tmp.join(name), dir.join(name));
+                std::fs::rename(&from, &to).map_err(|e| PropelError::io("rename", &from, e))?;
+            }
+            crate::fsx::sync_dir(&dir)?;
+            Some(disk)
+        } else {
+            None
+        };
+        let _l = crate::fsx::lock_file(&snapshots::tier_lock_path(store, id), true)?
+            .expect("a blocking lock is always taken");
+        let mut now = snapshots::load(store, id)?;
+        if now.artifacts.mem.tiers.remote.is_none() {
+            now.artifacts.mem.tiers.remote = Some(tier);
+        }
+        if let Some(d) = disk {
+            now.artifacts.mem.tiers.disk = Some(d);
+        }
+        snapshots::write_manifest(store, &now)?;
+        report.ms = crate::boot::ms(t.elapsed());
+        return Ok((now, report));
+    }
+
+    let staging = store.snapshot_staging(&store::op_id());
+    std::fs::create_dir_all(&staging).map_err(|e| PropelError::io("create", &staging, e))?;
+    let guard = RemoveOnDrop::new(&staging);
+    let (sha, n) = download(os, src, &staging, store::VMSTATE, &mut report)?;
+    if sha != remote.artifacts.vmstate.sha256 || n != remote.artifacts.vmstate.bytes {
+        return Err(mismatch(
+            src,
+            store::VMSTATE,
+            format!(
+                "{n} bytes with sha256 {sha}; the manifest says {} with {}",
+                remote.artifacts.vmstate.bytes, remote.artifacts.vmstate.sha256
+            ),
+        ));
+    }
+    download(os, src, &staging, store::MEM_INDEX, &mut report)?;
+    let index = read_index(&staging.join(store::MEM_INDEX), &tier, remote.artifacts.mem.bytes)
+        .map_err(|why| mismatch(src, store::MEM_INDEX, why))?;
+    // Best effort: `snapshots inspect` shows it, nothing depends on it.
+    if download(os, src, &staging, store::BOOT_LOG, &mut report).is_err() {
+        let _ = std::fs::remove_file(staging.join(store::BOOT_LOG));
+        report.downloaded.retain(|n| n != store::BOOT_LOG);
+    }
+    if let Some(e) = cancelled() {
+        return Err(e);
+    }
+    let mut m = remote;
+    m.artifacts.mem.tiers.hot = None;
+    m.artifacts.mem.tiers.disk = if chunks {
+        Some(download_chunks(os, src, &staging, &tier, index, &mut report)?)
+    } else {
+        None
+    };
+    m.artifacts.mem.tiers.remote = Some(tier);
+    if let Some(e) = cancelled() {
+        return Err(e);
+    }
+    snapshots::commit(store, &staging, &m)?;
+    guard.disarm();
+    report.ms = crate::boot::ms(t.elapsed());
+    Ok((m, report))
+}
+
+#[cfg(test)]
+mod tests;

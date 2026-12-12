@@ -2125,3 +2125,93 @@ fn common_prefix<'a>(a: &'a str, b: &str) -> &'a str {
     let n = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
     &a[..n]
 }
+
+#[test]
+fn snapshots_push_pull_and_prune_remote() {
+    let d = Daemon::start();
+    let r = d.run(&["snapshots", "push", "lp-demo"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.out.starts_with("✓ Pushed lp-demo → "), "{}", r.out);
+    assert_eq!(
+        d.calls().last().unwrap(),
+        "push_snapshot lp-demo drop_local=false"
+    );
+    let r = d.run(&["snapshots", "ls"]);
+    assert!(r.out.contains(" hot/disk/remote "), "{}", r.out);
+    let r = d.run(&["--json", "snapshots", "push", "lp-demo", "--drop-local"]);
+    assert_eq!(r.json()["artifacts"]["mem"]["tiers"]["disk"], Value::Null);
+    let r = d.run(&["snapshots", "ls"]);
+    assert!(r.out.contains(" remote "), "{}", r.out);
+    assert_eq!(d.run(&["-q", "snapshots", "push", "lp-demo"]).out, "");
+
+    let r = d.run(&["snapshots", "pull", "snp_01JQB000000000000000000RMT"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        r.out.starts_with("✓ Pulled snp_01JQB000000000000000000RMT ← "),
+        "{}",
+        r.out
+    );
+    let r = d.run(&[
+        "--json",
+        "snapshots",
+        "pull",
+        "snp_01JQB000000000000000001RMT",
+        "--chunks",
+    ]);
+    assert_eq!(r.json()["artifacts"]["mem"]["tiers"]["disk"]["state"], "ready");
+    assert_eq!(
+        d.calls().last().unwrap(),
+        "pull_snapshot snp_01JQB000000000000000001RMT chunks=true"
+    );
+    let r = d.run(&["--json", "snapshots", "pull", "not-an-id"]);
+    assert_eq!((r.code, r.error().error.code), (2, ErrorCode::InvalidArgument));
+
+    let r = d.run(&["snapshots", "prune", "--remote", "--dry-run"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        r.out
+            .starts_with("Would remove 1 remote snapshot(s), 400 MiB; 1 kept\n"),
+        "{}",
+        r.out
+    );
+    assert_eq!(
+        d.calls().last().unwrap(),
+        r#"prune {"expired":true,"stale":true,"dry_run":true,"verify":false,"remote":true}"#
+    );
+    let r = d.run(&["--json", "snapshots", "prune", "--remote"]);
+    assert_eq!(r.json()["kept"][0]["reason"], "leased");
+    // Local-only flags don't go with --remote.
+    assert_eq!(
+        d.run(&["snapshots", "prune", "--remote", "--keep-last", "2"])
+            .code,
+        2
+    );
+    assert_eq!(d.run(&["snapshots", "prune", "--remote", "--verify"]).code, 2);
+
+    // hibernate --push asks for the background upload.
+    d.run(&["spawn", "lp-demo", "--volume", "w", "--name", "smp"]);
+    let r = d.run(&["hibernate", "smp", "--push"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        d.calls()
+            .contains(&"hibernate smp players=Refuse push".to_owned()),
+        "{:?}",
+        d.calls()
+    );
+
+    // No object store: every remote command says how to configure one.
+    d.fake.state().remote_unset = true;
+    for args in [
+        &["--json", "snapshots", "push", "lp-demo"][..],
+        &["--json", "snapshots", "pull", "snp_01JQB000000000000000000RMT"],
+        &["--json", "snapshots", "prune", "--remote"],
+    ] {
+        let r = d.run(args);
+        assert_eq!(
+            (r.code, r.error().error.code),
+            (2, ErrorCode::InvalidArgument),
+            "{args:?}"
+        );
+        assert!(r.error().error.message.contains("--remote-url"), "{args:?}");
+    }
+}
