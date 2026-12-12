@@ -340,10 +340,12 @@ restore inherits a JVM that has served a login. After the `warmup` commands, the
    (Paper 26.3's layout; the older `playerdata/`, `stats/` and `advancements/` too), and the
    player's entry in `usercache.json`;
 
-and then settles and preps as usual. Paper's in-memory user cache still holds the name, so a
-restored server writes `PropelWarmup` back into `usercache.json` (a name → UUID cache, no player
-data) the next time it saves that file: when another player's profile is cached, or on stop. A kick, a timeout or a missing `left the game` line fails
-the build with `boot_failed` and the log since the join; `warmup_join = false` builds without it.
+and then settles and preps as usual, so a freshly restored server has no `PropelWarmup` player
+file and no `usercache.json` entry. Paper's in-memory user cache still holds the name, though: a
+restored server that saves `usercache.json` again (on a graceful stop, or when it caches another
+player's profile) may write back a harmless `PropelWarmup` name → UUID line, never a player file.
+A kick, a timeout or a missing `left the game` line fails the build with `boot_failed` and the log
+since the join; `warmup_join = false` builds without it.
 The join is an offline login, so an `online-mode` server refuses it, and a white-list would kick
 it: both turn the default off. `warmup_join = true` with `white-list = true` is accepted, but the
 build then fails unless the whitelist admits the player: bring a `whitelist.json` through

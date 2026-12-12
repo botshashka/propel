@@ -277,7 +277,7 @@ pub(super) fn reconcile(store: &crate::store::Store) -> (Vec<Record>, u32, u32) 
 }
 
 impl Inner {
-    fn persist(&self, r: &Record) {
+    pub(super) fn persist(&self, r: &Record) {
         if let Err(e) = instance::persist(&self.cfg.store, r) {
             crate::logln!("propel serve: {}: persisting the record: {e}", r.instance.id);
         }
@@ -334,6 +334,8 @@ impl Inner {
             chunks,
             volume_disk: Some(volume::disk(store, &b.vol.id)),
             keep_slot: on_join(&b.record),
+            metadata: b.record.metadata.clone(),
+            metadata_version: b.record.metadata_version + 1,
         }
     }
 
@@ -372,6 +374,8 @@ impl Inner {
                 stop,
                 thread: Some(thread),
                 durable: Some(ctl),
+                ckpt: None,
+                mds_frozen: false,
             },
         );
         Ok(rx)
@@ -586,8 +590,7 @@ impl Inner {
                         r.instance.error.as_ref().map_or("", |e| e.message.as_str())
                     );
                     let _ = b.lease.release();
-                    let s = stopped(*r, None);
-                    recorder.put(&s);
+                    let s = recorder.put(&stopped(*r, None));
                     self.persist(&s);
                     return Outcome {
                         keep: Some(s),
@@ -680,9 +683,14 @@ impl Inner {
         }
         // New connections wait from here; the old instance's end refuses them.
         live.hold_clients(deadline);
-        live.record_mut().instance.state = InstanceState::Hibernating;
-        live.save();
-        self.persist(live.record());
+        {
+            // A `PUT …/metadata` in flight lands (and persists) first; later ones see
+            // `hibernating` and are refused, so none persists over the `asleep` record.
+            let _order = guard(&self.mds);
+            live.record_mut().instance.state = InstanceState::Hibernating;
+            live.save();
+            self.persist(live.record());
+        }
 
         // 2. Flush: the world saved and synced to the volume, or nothing happens.
         phase(HibernatePhase::Flush, None);
@@ -887,6 +895,9 @@ impl Inner {
         if let Some(why) = policy.problem() {
             return Err(PropelError::InvalidArgument(why));
         }
+        if let Some(m) = &req.metadata {
+            instance::check_metadata(m)?;
+        }
         let vol = match volume::find(store, &arg) {
             Ok(v) => v,
             Err(PropelError::NotFound { .. }) if !volume::is_volume_id(&arg) => {
@@ -950,6 +961,7 @@ impl Inner {
             let vol = lease.record()?;
             let path = durable::wake_path(store, &vol, InstanceState::Ready, &self.cfg.host, self.cfg.uffd);
             let mut record = self.new_record(&vol, name, req.clock_offset_ms, req.inject_entropy);
+            record.metadata.clone_from(&req.metadata);
             set_policy(&mut record, policy);
             self.start_durable(
                 &mut t,
@@ -1010,6 +1022,8 @@ impl Inner {
             chunks: None,
             volume_disk: None,
             keep_slot: false,
+            metadata: None,
+            metadata_version: 1,
         };
         let mut r = instance::initial_record(&spec);
         r.instance.volume = Some(vol.id.clone());

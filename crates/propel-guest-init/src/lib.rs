@@ -3,8 +3,9 @@
 //!
 //! In order: mount the API filesystems, the server image and the `/run` + `/tmp` tmpfs (plus the
 //! overlay in run mode); read `.propel/launch.json`; configure `lo`/`eth0` over raw rtnetlink;
-//! start the STEP helper (vsock 53) and the control channel (vsock 52); launch the JVM; then reap
-//! children forever (PID 1 must never exit). std, libc and the `propel-proto` wire types only:
+//! start the STEP helper (vsock 53), the control channel (vsock 52) and the metadata service
+//! ([`mds`]: HTTP/1.1 on `127.0.0.1:7172`, read-only, holding what the host pushes with control
+//! `mds_set`); launch the JVM; then reap children forever (PID 1 must never exit). std, libc and the `propel-proto` wire types only:
 //! no async runtime.
 //!
 //! Run as anything but PID 1 it prints its banner and exits, which is how the host checks a
@@ -15,6 +16,7 @@ pub mod control;
 pub mod flush;
 pub mod java;
 pub mod logstore;
+pub mod mds;
 pub mod mounts;
 pub mod netlink;
 #[cfg(target_os = "linux")]

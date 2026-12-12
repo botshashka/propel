@@ -86,7 +86,7 @@ egress = "none"                  # offline guest (deterministic tests); "nat" op
 [snapshot]
 ready  = "{ready}"                   # ready when a real Server List Ping answers
 settle = "{settle}"
-# warmup_join = false            # default: one throwaway offline join before the snapshot, so a
+# warmup_join = false            # default: one throwaway offline login before the snapshot, so a
 #                                # restored server's first real join is fast (off with
 #                                # online-mode or white-list)
 "#,

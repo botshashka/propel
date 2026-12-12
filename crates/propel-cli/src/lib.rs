@@ -20,7 +20,7 @@ pub(crate) mod vm;
 pub(crate) mod volumes;
 
 use clap::Parser;
-use cli::{Cli, Cmd, InitArgs};
+use cli::{Cli, Cmd, InitArgs, MetadataCmd};
 use client::Client;
 pub use ctx::Ctx;
 use propel_core::recipe::{self, Plugin, Recipe};
@@ -277,6 +277,11 @@ fn dispatch_cmd(cli: &Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn
             instances::spawn(&client(Strict, err)?, a, snapshot, o, out)
         }
         Cmd::Reset(a) => instances::reset(&client(Strict, err)?, a, o, out),
+        Cmd::Snap(a) => instances::snap(&client(Strict, err)?, a, o, out),
+        Cmd::Metadata(MetadataCmd::Set { args }) => {
+            let (target, metadata) = instances::metadata_args(args)?;
+            instances::set_metadata(&client(Strict, err)?, target, metadata, o, out)
+        }
         // What drains a daemon of another build still works on it.
         Cmd::Ls(a) => match awake(Lenient, err)? {
             Some(c) => instances::ls(&c, a, o, out),

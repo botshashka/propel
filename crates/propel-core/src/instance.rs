@@ -126,6 +126,17 @@ pub struct SpawnSpec {
     /// The instance keeps its slot after this VM (wake-on-join: its gateway once asleep).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_slot: bool,
+    /// The client's metadata the guest's metadata service serves (`{}` when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
+    /// The version that metadata is pushed at after the clock step (1 for a new instance, one
+    /// more than its predecessor's for a reset's or a checkpoint's successor).
+    #[serde(default = "first_version")]
+    pub metadata_version: u64,
+}
+
+fn first_version() -> u64 {
+    1
 }
 
 /// The instance record (`state.json`): the API object plus what a reset needs.
@@ -140,9 +151,37 @@ pub struct Record {
     /// gateway serves while it sleeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway_status: Option<serde_json::Value>,
+    /// The client's metadata, as the guest's metadata service serves it (`{}` when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
+    /// The version the guest last got (0: never pushed).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub metadata_version: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Record {
+    /// Who the instance is, as its guest's metadata service tells its plugins.
+    pub fn mds_instance(&self) -> propel_proto::mds::MdsInstance {
+        let i = &self.instance;
+        propel_proto::mds::MdsInstance {
+            id: i.id.clone(),
+            name: i.name.clone(),
+            snapshot: i.snapshot.clone(),
+            snapshot_name: i.snapshot_name.clone(),
+            slot: i.slot,
+            created_at: i.created_at.clone(),
+        }
+    }
+
+    /// The metadata to push (`{}` when the client gave none).
+    pub fn metadata_or_empty(&self) -> serde_json::Value {
+        self.metadata.clone().unwrap_or_else(|| serde_json::json!({}))
+    }
+
     /// A `crashed` or `failed` instance is kept for `ls --all` until `kill`; an `asleep` or
     /// `stopped` one (volume-backed, no VM) until `kill` too.
     pub fn is_kept(&self) -> bool {
@@ -268,9 +307,25 @@ impl Recorder {
         r
     }
 
-    pub fn put(&self, r: &Record) {
-        let _ = crate::fsx::write_json(&self.dir.join(RECORD), r, 0o644);
-        *self.shared.lock().unwrap_or_else(|p| p.into_inner()) = r.clone();
+    /// Writes `r`, keeping the metadata the recorder holds: only [`Recorder::set_mds`] changes
+    /// it, so a thread's older copy of the record never rolls back an update. Returns what it
+    /// wrote (`r` with that metadata): the copy to keep or persist.
+    pub fn put(&self, r: &Record) -> Record {
+        let mut g = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        let mut r = r.clone();
+        r.metadata = g.metadata.take();
+        r.metadata_version = g.metadata_version;
+        let _ = crate::fsx::write_json(&self.dir.join(RECORD), &r, 0o644);
+        g.clone_from(&r);
+        r
+    }
+
+    /// The metadata its guest now serves, at `version`.
+    pub fn set_mds(&self, metadata: Option<serde_json::Value>, version: u64) {
+        let mut g = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        g.metadata = metadata;
+        g.metadata_version = version;
+        let _ = crate::fsx::write_json(&self.dir.join(RECORD), &*g, 0o644);
     }
 
     pub fn get(&self) -> Record {
@@ -313,6 +368,17 @@ pub fn initial_record(spec: &SpawnSpec) -> Record {
         clock_offset_ms: spec.clock_offset_ms,
         inject_entropy: spec.inject_entropy,
         gateway_status: None,
+        metadata: spec.metadata.clone(),
+        metadata_version: 0,
+    }
+}
+
+/// `metadata` as an instance's metadata, or `invalid_argument` (over
+/// [`propel_proto::mds::MAX_METADATA_BYTES`] as JSON).
+pub fn check_metadata(metadata: &serde_json::Value) -> Result<()> {
+    match propel_proto::mds::metadata_problem(metadata) {
+        Some(p) => Err(PropelError::InvalidArgument(p)),
+        None => Ok(()),
     }
 }
 
@@ -593,6 +659,8 @@ pub(crate) mod testing {
             clock_offset_ms: 86_400_000,
             inject_entropy: true,
             gateway_status: None,
+            metadata: None,
+            metadata_version: 0,
         }
     }
 

@@ -338,6 +338,8 @@ Notes on where codes come from:
 | `GET /v1/instances` | `?all=true` | `200` `[Instance]` | |
 | `GET /v1/instances/{id}` | — | `200` Instance | `404` |
 | `POST /v1/instances/{id}/reset` | `{"timeout_ms"?}` | `200` Instance (the new one) | `404` (also an `asleep` or `stopped` one: not running), `409 durable_ineligible` (a live volume-backed one), `503 capacity_exhausted`, `500 restore_failed` |
+| `POST /v1/instances/{id}/checkpoint` | [CheckpointRequest](#post-v1instancesidcheckpoint) | `201` [CheckpointResponse](#post-v1instancesidcheckpoint) | `400`, `404` (not running), `409 durable_ineligible` (a volume-backed one) / `in_use` (players still listed), `503 capacity_exhausted`, `500 restore_failed` |
+| `PUT /v1/instances/{id}/metadata` | any JSON (≤ 64 KiB; empty body: `{}`) | `200` `{"version": n}` | `400` (too big, not JSON), `404`, `409 in_use` (not `ready`: asleep, stopped, starting) |
 | `POST /v1/instances/{id}/exec` | [ExecRequest](#post-v1instancesidexec) | `200` console or shell result | `400`, `404`, `408 timeout`, `422 expect_not_matched`, `501 env_unsupported` |
 | `GET /v1/instances/{id}/logs` | `?from=N&follow=true` | `200` NDJSON of LogEvent | `404` |
 | `DELETE /v1/instances/{id}` | `?ignore_missing=true` | `200` `{"id","state":"gone"}` | `404` |
@@ -619,6 +621,7 @@ Restores `count` instances of a snapshot. The response comes once all of them ar
 | `replace` | bool | `false` | kill live instances that already hold the requested names, once the snapshot is ready to restore. Without it, a taken name is `409 name_conflict` |
 | `inject_entropy` | bool | `true` | inject 32 bytes of host entropy with the clock step. Turn it off only to test the guest's own reseed |
 | `wake` | [WakePolicy](#wake-on-join) | on, 25 s hold, anyone | with `volume` only (`400` otherwise): the instance's wake-on-join gateway |
+| `metadata` | any JSON | `{}` | what the guest's [metadata service](#metadata-service) serves; at most 64 KiB encoded (`400` otherwise). Each instance of a `count > 1` spawn gets the same; set them apart with `PUT …/metadata` |
 
 **Semantics:**
 
@@ -724,6 +727,92 @@ closes the held reconnects at once. The reconnects are held until the reset's `-
 nobody to transfer, or no transfer the console took, the reset takes the plain path at no extra
 cost. Otherwise the response also carries `transferred` (the players the console sent
 `/transfer`) and `timings_ms.drain`; the request and every other field are unchanged.
+
+#### `POST /v1/instances/{id}/checkpoint`
+
+Snapshots a live instance **where it stands**, without kicking its players, and carries on from the
+new snapshot in the same slot: a later `reset` rolls back to this point, `POST /v1/instances` with
+the new snapshot's name starts more instances at it, and `spawn` forks start right away. Only an
+ephemeral instance can be checkpointed: a volume-backed one is `409 durable_ineligible` (its world
+is the volume; hibernate it instead).
+
+**Request (`CheckpointRequest`, strict; an empty body is fine):**
+
+| field | type | default | |
+|---|---|---|---|
+| `name` | string | `<snapshot name>-snap-<n>` | the new snapshot's name; the auto name takes the lowest free `n` and counts on from a checkpoint's base (`lobby-snap-1` → `lobby-snap-2`); `snap-<n>` for an unnamed snapshot. A build never takes a checkpoint as its cached snapshot, whatever its name |
+| `spawn` | integer | `0` | forks: `0..=64` more instances restored from the new snapshot, named `<name>-<n>`, with the instance's metadata |
+| `timeout_ms` | integer | `30000` | bounds the wait for capacity and each restore's wait for SLP |
+
+**Pipeline.** Everything is admitted **before anyone is touched**: a priority capacity turn (what the
+old VM frees goes to its successor alone), the hot tier (a hugetlbfs file is created and its pages
+taken), the staging copy of the memory, the forks' memory and free slots for them (checked, not
+held: forks that lose that room to a spawn meanwhile come back as `fork_error`). A shortfall is
+`503 capacity_exhausted` with the instance untouched. Then the slot is reserved for the successor
+and drained exactly like a [zero-kick reset](#post-v1instancesidreset): new connections held
+(with nobody to transfer too), `minecraft:transfer` sent to each 1.20.5+ player, ≤ 500 ms for
+them to leave. Once the server lists
+nobody online (≤ 5 s; otherwise `409 in_use` and the instance is left `ready`, its held
+reconnects let back in), the guest is prepped (GC, drop caches), paused, snapshotted and killed —
+never resumed. The hot tier is filled, the manifest committed (its disk tier written in the
+background, as for a build), and the successor restored from the new snapshot into the same slot
+and ports; the held reconnects are spliced into it. The forks come last.
+
+**Response:** `201` and
+
+| field | type | |
+|---|---|---|
+| `snapshot` | [Snapshot](#snapshot) | the new one: `lifecycle: "ephemeral"`, `lineage: {"kind": "checkpoint", "parent_snapshot", "instance", "metadata_version"}`, the recipe and identity of its parent, `stats.checkpoint_*_ms` |
+| `instance` | [Instance](#instance) | the successor: a new `ins_` id with the old `name`, `slot` and `ports`, `snapshot` the new one. Like a reset's, it carries `transferred` and `timings_ms.drain` when players were transferred |
+| `forks` | `[Instance]` | the forks, `[]` without `spawn` |
+| `fork_error` | [error object](#error-body), optional | the forks failed (all or none are kept); the snapshot and successor stand. The CLI exits with its code |
+| `transferred` | integer | players sent `minecraft:transfer` |
+| `timings_ms` | object | `admit`, `drain`, `prep`, `snapshot`, `hot`, `commit`, `restore`, `blink` (the slot's dark time: drain → successor ready) and `total`, in ms; each optional |
+
+**Failures.** Refused before the pause (players still listed, the guest's control channel gone, a
+stop), the instance stays `ready` and its slot's held connections are let in. After the pause, the
+VM is gone: the slot's gate is idled (held clients are closed, never left hanging), the staging
+files and an uncommitted hot tier removed, and the instance is listed (`ls --all`) as `failed`
+with the error. A committed snapshot
+whose successor fails to restore stays (`500 restore_failed`; spawn it to retry).
+
+#### `PUT /v1/instances/{id}/metadata`
+
+Replaces what a `ready` instance's guest serves on its [metadata service](#metadata-service). The
+body is the metadata itself (any JSON value, at most 64 KiB encoded; an empty body is `{}`). The
+daemon pushes it over the guest's control channel and answers once the guest serves it:
+
+```json
+{"version": 3}
+```
+
+Versions count per instance: `1` at spawn, `+1` per `PUT`, and `+1` again for a reset's or a
+checkpoint's successor (which keeps the metadata, a `PUT` during the drain included). A restore
+from a checkpoint's snapshot (its successor, its forks, a later spawn) starts past the version its
+guest RAM already serves (`lineage.metadata_version`), so a long poll captured in the snapshot
+wakes on the first push. A guest long poll waiting on the old version wakes at once. An instance
+that is not `ready` (`starting`, `asleep`, `stopped`, …), or that a reset or checkpoint is
+replacing, is `409 in_use`: metadata reaches a running guest only. A push that fails still uses
+up its version. A volume-backed instance keeps its metadata across hibernate and wake (a cold
+boot pushes it too).
+
+#### Metadata service
+
+Every guest serves read-only HTTP/1.1 on **`127.0.0.1:7172`**, inside the VM only (plugins, scripts,
+the server itself); the host never connects to it, and no guest connection to the host exists:
+the daemon pushes each change over vsock. Every `200` carries `Propel-Metadata-Version: <n>`.
+
+| request | answer |
+|---|---|
+| `GET /v1/instance` | `{"id", "name", "snapshot", "snapshot_name"?, "slot", "created_at", "version"}` (`503` before the first push) |
+| `GET /v1/metadata` | the metadata (`{}` until the first push) |
+| `GET /v1/metadata/<pointer>` | one value by JSON pointer (`404` with the version header if absent) |
+| `?wait=<version>&timeout_ms=<ms>` on the metadata routes | long poll: answers at once if the version is not `<version>`, else on the next change or after `timeout_ms` (default and maximum 30000) with the unchanged state |
+
+At most 16 connections at a time (the 17th gets `503`; a long poll holds one until it answers),
+a 4 KiB request head (`431` past it), 5 s to send it (`408` otherwise); `GET`/`HEAD` only (`405`
+otherwise). A restored clone answers with its own instance and metadata
+before it is reported ready: the push follows the clock step.
 
 #### `POST /v1/instances/{id}/exec`
 

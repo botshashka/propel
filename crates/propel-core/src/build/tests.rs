@@ -1139,6 +1139,75 @@ fn a_commit_failure_after_the_hot_copy_removes_it_and_returns_the_pages() {
 }
 
 #[test]
+fn a_checkpoint_of_the_snapshot_is_never_a_cache_hit() {
+    let fx = Fx::new();
+    let opts = BuildOptions {
+        name: Some("a".into()),
+        ..Default::default()
+    };
+    let first = fx.build(&opts);
+    // `propel snap --name <the recipe's name>`: same fingerprint, name and max_age, newer, and
+    // restorable — but mid-game.
+    let id = crate::store::snapshot_id();
+    let hot_kind = first
+        .manifest
+        .artifacts
+        .mem
+        .tiers
+        .hot
+        .as_ref()
+        .unwrap()
+        .kind
+        .clone();
+    let hot = fx.store.hot_path(&hot_kind, &id);
+    std::fs::copy(
+        &first.manifest.artifacts.mem.tiers.hot.as_ref().unwrap().path,
+        &hot,
+    )
+    .unwrap();
+    let staging = fx.store.snapshot_staging("op_ckpt");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::copy(
+        fx.store
+            .snapshot_dir(&first.manifest.id)
+            .join(crate::store::VMSTATE),
+        staging.join(crate::store::VMSTATE),
+    )
+    .unwrap();
+    let m = crate::checkpoint::manifest(
+        &first.manifest,
+        crate::checkpoint::Captured {
+            id: id.clone(),
+            name: first.manifest.name.clone().unwrap(),
+            instance: "ins_01JQ8000000000000000000001",
+            vmstate: first.manifest.artifacts.vmstate.clone(),
+            mem_bytes: first.manifest.artifacts.mem.bytes,
+            nonzero_bytes: first.manifest.artifacts.mem.nonzero_bytes,
+            hot_kind,
+            hot_path: &hot,
+            log_offset: None,
+            guest_uptime_ms: None,
+            slot: 0,
+            metadata_version: 1,
+            timings: BTreeMap::new(),
+            now: Timestamp::now(),
+        },
+    )
+    .unwrap();
+    snapshots::commit(&fx.store, &staging, &m).unwrap();
+    assert!(
+        crate::eligibility::check(&m, &fx.host, Timestamp::now(), &FsProbe).is_eligible(),
+        "the checkpoint itself is restorable"
+    );
+    let again = fx.build(&opts);
+    assert!(again.cached);
+    assert_eq!(
+        again.manifest.id, first.manifest.id,
+        "the build's own, not the checkpoint"
+    );
+}
+
+#[test]
 fn a_cache_hit_needs_the_same_name_and_lifetime() {
     let fx = Fx::new();
     let named = |n: &str, max_age_s| BuildOptions {

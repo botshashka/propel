@@ -963,3 +963,139 @@ async fn wake_on_join_policies_are_set_at_spawn_and_by_put() {
     assert_eq!(g.json()["state"], "ready");
     assert!(g.json()["wake"].get("gateway").is_none());
 }
+
+#[tokio::test]
+async fn checkpoint_route_snapshots_in_place_and_forks() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let g = send(
+        &r,
+        "POST",
+        "/v1/instances",
+        Some(json!({"snapshot": "lp-demo", "name": "a"})),
+        &[],
+    )
+    .await;
+    let old = g.json();
+    fake.state()
+        .players
+        .insert(old["id"].as_str().unwrap().to_owned(), 2);
+    // An empty body is the defaults: an auto name, no forks.
+    let g = send(&r, "POST", "/v1/instances/a/checkpoint", None, &[]).await;
+    assert_eq!(g.status, StatusCode::CREATED);
+    let v = g.json();
+    assert_eq!(v["snapshot"]["name"], "lp-demo-snap-1");
+    assert_eq!(v["snapshot"]["lineage"]["kind"], "checkpoint");
+    assert_eq!(v["snapshot"]["lineage"]["instance"], old["id"]);
+    assert_eq!(v["transferred"], 2);
+    assert_eq!(
+        (&v["instance"]["slot"], &v["instance"]["ports"]),
+        (&old["slot"], &old["ports"])
+    );
+    assert_eq!(v["instance"]["name"], "a");
+    assert_eq!(v["forks"], json!([]));
+    assert!(v.get("fork_error").is_none());
+    assert_eq!(fake.state().last_checkpoint, Some(CheckpointRequest::default()));
+    // A name and a fork; the fork restores the new snapshot.
+    let g = send(
+        &r,
+        "POST",
+        "/v1/instances/a/checkpoint",
+        Some(json!({"name": "midgame", "spawn": 1})),
+        &[],
+    )
+    .await;
+    let v = g.json();
+    assert_eq!(v["snapshot"]["name"], "midgame");
+    assert_eq!(v["forks"][0]["name"], "midgame-1");
+    assert_eq!(v["forks"][0]["snapshot"], v["snapshot"]["id"]);
+    // Refusals: a bad body, a bad name, too many forks, a missing instance.
+    for (body, code) in [
+        (json!({"bogus": 1}), "invalid_argument"),
+        (json!({"name": "no spaces"}), "invalid_argument"),
+        (json!({"spawn": 65}), "invalid_argument"),
+    ] {
+        let g = send(&r, "POST", "/v1/instances/a/checkpoint", Some(body), &[]).await;
+        assert_eq!((g.status, g.code().as_str()), (StatusCode::BAD_REQUEST, code));
+    }
+    let g = send(&r, "POST", "/v1/instances/nope/checkpoint", None, &[]).await;
+    assert_eq!(g.status, StatusCode::NOT_FOUND);
+    // A volume-backed instance: 409 durable_ineligible.
+    send(
+        &r,
+        "POST",
+        "/v1/instances",
+        Some(json!({"snapshot": "lp-demo", "name": "w", "volume": "world"})),
+        &[],
+    )
+    .await;
+    let g = send(&r, "POST", "/v1/instances/w/checkpoint", None, &[]).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::CONFLICT, "durable_ineligible")
+    );
+}
+
+#[tokio::test]
+async fn metadata_route_puts_and_versions() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let g = send(
+        &r,
+        "POST",
+        "/v1/instances",
+        Some(json!({"snapshot": "lp-demo", "name": "a", "metadata": {"team": "red"}})),
+        &[],
+    )
+    .await;
+    let id = g.json()["id"].as_str().unwrap().to_owned();
+    assert_eq!(fake.state().metadata[&id], (json!({"team": "red"}), 1));
+    let g = send(
+        &r,
+        "PUT",
+        "/v1/instances/a/metadata",
+        Some(json!({"team": "blue"})),
+        &[],
+    )
+    .await;
+    assert_eq!((g.status, g.json()), (StatusCode::OK, json!({"version": 2})));
+    assert_eq!(fake.state().metadata[&id], (json!({"team": "blue"}), 2));
+    // An empty body is `{}`; any JSON value is metadata.
+    let g = send(&r, "PUT", "/v1/instances/a/metadata", None, &[]).await;
+    assert_eq!(g.json(), json!({"version": 3}));
+    assert_eq!(fake.state().metadata[&id].0, json!({}));
+    // Too big: invalid_argument, on PUT and on spawn.
+    let big = json!({"x": "y".repeat(64 << 10)});
+    let g = send(&r, "PUT", "/v1/instances/a/metadata", Some(big.clone()), &[]).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::BAD_REQUEST, "invalid_argument")
+    );
+    let g = send(
+        &r,
+        "POST",
+        "/v1/instances",
+        Some(json!({"snapshot": "lp-demo", "metadata": big})),
+        &[],
+    )
+    .await;
+    assert_eq!(g.code(), "invalid_argument");
+    // Not JSON: refused before the backend.
+    let g = raw(
+        &r,
+        "PUT",
+        "/v1/instances/a/metadata",
+        "{",
+        &[("content-type", "application/json")],
+    )
+    .await;
+    assert_eq!(g.code(), "invalid_argument");
+    // Exited: in_use (409); missing: 404.
+    fake.state()
+        .exited
+        .push(crate::daemon::fake::instance(9, Some("gone".into()), SNAPSHOT_ID));
+    let g = send(&r, "PUT", "/v1/instances/gone/metadata", Some(json!({})), &[]).await;
+    assert_eq!((g.status, g.code().as_str()), (StatusCode::CONFLICT, "in_use"));
+    let g = send(&r, "PUT", "/v1/instances/nope/metadata", Some(json!({})), &[]).await;
+    assert_eq!(g.status, StatusCode::NOT_FOUND);
+}

@@ -20,6 +20,7 @@ pub mod assets;
 pub mod backing;
 pub mod boot;
 pub mod build;
+pub mod checkpoint;
 pub mod chunks;
 pub mod console;
 pub mod daemon;

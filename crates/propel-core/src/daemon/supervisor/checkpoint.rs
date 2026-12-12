@@ -1,0 +1,587 @@
+//! `POST /v1/instances/{id}/checkpoint` on Linux ([`crate::checkpoint`] has the rules).
+//!
+//! The request's thread admits (under a priority [`super::Turn`], so what the old VM frees goes
+//! to its successor alone), reserves the slot, drains it ([`super::handoff`]) and hands a [`Job`]
+//! to the instance's own thread, which owns the VM: it holds new connections, waits until the
+//! server lists nobody, preps, pauses, snapshots and kills it, and reports the files. The
+//! request's thread then installs the hot tier, commits the manifest, restores the successor
+//! into the reserved slot (taking over the hand-off) and starts the forks.
+//!
+//! Failure cleanup: refused before the pause, the VM is `ready` again and its gate live (held
+//! reconnects spliced back into it); after it, the dropped [`super::handoff::Handoff`] and
+//! [`super::Reserved`] idle the gate (no client hangs), and the staging files and an uncommitted
+//! hot file are removed by their guards.
+
+use super::{Inner, Knobs, guard, not_running, send_transfers};
+use crate::checkpoint::{self as rules, Captured};
+use crate::fsx::RemoveOnDrop;
+use crate::instance::linux::{Live as Vm, check_room};
+use crate::instance::{self, Reservation, SpawnSpec};
+use crate::manifest::{FileDigest, HotKind};
+use crate::snapshots::hot::{HotEnv, HotFile};
+use crate::vm::{SnapshotFiles, StagingDir};
+use crate::vsock::Control;
+use crate::{PropelError, Result};
+use propel_proto::api::{CheckpointRequest, CheckpointResponse, CheckpointTimings};
+use propel_proto::control::{HealthResult, Op, PrepResult};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long the server gets to list nobody once its players were drained.
+const PLAYERS_GONE: Duration = Duration::from_secs(5);
+const PLAYERS_POLL: Duration = Duration::from_millis(20);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+const PREP_TIMEOUT: Duration = propel_proto::control::PREP_GC_TIMEOUT;
+/// Beyond the request's own timeout: how long its thread waits for the instance's report
+/// (the snapshot of a large guest takes its time).
+const CAPTURE_GRACE: Duration = Duration::from_secs(120);
+
+/// A checkpoint handed to an instance's thread.
+#[derive(Debug)]
+pub(super) struct Job {
+    staging: PathBuf,
+    deadline: Instant,
+    done: mpsc::Sender<std::result::Result<Capture, PropelError>>,
+}
+
+impl Job {
+    /// Answers the request waiting for it; `false` when it gave up waiting (gone).
+    pub(super) fn finish(self, r: std::result::Result<Capture, PropelError>) -> bool {
+        self.done.send(r).is_ok()
+    }
+}
+
+/// What the instance's thread captured.
+#[derive(Debug)]
+pub(super) struct Capture {
+    files: SnapshotFiles,
+    log_offset: Option<u64>,
+    uptime_ms: Option<u64>,
+    prep_ms: f64,
+    snapshot_ms: f64,
+}
+
+/// An instance's checkpoint slot: the job its thread takes at its next monitor tick. Its thread
+/// closes it when it ends, so a job offered too late is refused at once (never left waiting
+/// for a thread that will not take it).
+#[derive(Debug, Clone, Default)]
+pub(super) struct Slot(Arc<Mutex<SlotState>>);
+
+#[derive(Debug, Default)]
+struct SlotState {
+    job: Option<Job>,
+    closed: bool,
+}
+
+impl Slot {
+    /// Hands `job` to the instance's thread; `Err` gives it back when that thread has ended.
+    pub(super) fn offer(&self, job: Job) -> std::result::Result<(), Job> {
+        let mut g = guard(&self.0);
+        if g.closed {
+            return Err(job);
+        }
+        g.job = Some(job);
+        Ok(())
+    }
+
+    /// Whether a job waits for the thread.
+    pub(super) fn pending(&self) -> bool {
+        guard(&self.0).job.is_some()
+    }
+
+    /// The waiting job, if any (the thread's side, or a request that gave up).
+    pub(super) fn take(&self) -> Option<Job> {
+        guard(&self.0).job.take()
+    }
+
+    /// Whether the instance's thread has ended.
+    pub(super) fn closed(&self) -> bool {
+        guard(&self.0).closed
+    }
+
+    /// The thread ends: a waiting job is dropped (its request sees its sender go) and later
+    /// offers are refused.
+    pub(super) fn close(&self) {
+        let mut g = guard(&self.0);
+        g.closed = true;
+        g.job = None;
+    }
+}
+
+/// A hot file not committed yet: removed (its pages handed back) when dropped armed.
+struct HotGuard<'a> {
+    path: Option<PathBuf>,
+    kind: HotKind,
+    env: &'a dyn HotEnv,
+}
+
+impl Drop for HotGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+            self.env.release(&self.kind);
+        }
+    }
+}
+
+fn ms(t: Instant) -> f64 {
+    crate::boot::ms(t.elapsed())
+}
+
+impl Inner {
+    /// The instance thread's side: the job run on its VM. An error with the VM handed back left
+    /// it `ready` (its clients let in again); one without came after the pause.
+    pub(super) fn capture(
+        &self,
+        live: Vm,
+        job: &Job,
+        mem_mib: u32,
+    ) -> std::result::Result<Capture, (Option<Box<Vm>>, PropelError)> {
+        let id = live.record().instance.id.clone();
+        let back = |live: Vm, e: PropelError| {
+            live.open_clients();
+            (Some(Box::new(live)), e)
+        };
+        // New connections wait from here (a drained gate is handed off already).
+        live.hold_clients(job.deadline);
+        // No player's session is in the snapshot: the server saw them all leave.
+        let until = Instant::now() + PLAYERS_GONE;
+        loop {
+            match live.status_json() {
+                Some(s) if rules::nobody_online(&s) => break,
+                _ if Instant::now() >= until => {
+                    let e = PropelError::InUse {
+                        kind: "instance".into(),
+                        id: id.clone(),
+                        dependents: vec![format!(
+                            "the server still lists players {} s after they were drained",
+                            PLAYERS_GONE.as_secs()
+                        )],
+                    };
+                    return Err(back(live, e));
+                }
+                _ => std::thread::sleep(PLAYERS_POLL),
+            }
+        }
+        let t = Instant::now();
+        let (mut c, _) = match Control::connect(&live.vsock(), CONTROL_TIMEOUT) {
+            Ok(c) => c,
+            Err(e) => return Err(back(live, e)),
+        };
+        // Best effort: fewer live pages to copy.
+        if let Err(e) = c.call::<PrepResult>(
+            Op::Prep {
+                gc: true,
+                drop_caches: true,
+            },
+            PREP_TIMEOUT + CONTROL_TIMEOUT,
+        ) {
+            crate::logln!("propel serve: checkpoint {id}: prep: {e}");
+        }
+        let prep_ms = ms(t);
+        // Where a restored instance's log starts, and the guest's clock at the snapshot point.
+        let log_offset = c.logs(u64::MAX, 1, CONTROL_TIMEOUT).map(|r| r.next).ok();
+        let uptime_ms = c
+            .call::<HealthResult>(Op::Health, CONTROL_TIMEOUT)
+            .ok()
+            .map(|h| h.uptime_ms);
+        drop(c);
+        if crate::boot::stop_requested() {
+            return Err(back(live, crate::boot::stopped("before the checkpoint's pause")));
+        }
+        // Pause, snapshot, kill: the VM is gone either way from here, never resumed.
+        let t = Instant::now();
+        let staging = StagingDir::new(&job.staging);
+        let paused = live.into_vm(mem_mib).pause().map_err(|e| (None, e))?;
+        let (files, _) = paused.snapshot_and_kill(&staging).map_err(|e| (None, e))?;
+        Ok(Capture {
+            files,
+            log_offset,
+            uptime_ms,
+            prep_ms,
+            snapshot_ms: ms(t),
+        })
+    }
+
+    /// `POST /v1/instances/{id}/checkpoint`.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn checkpoint(
+        self: &Arc<Self>,
+        arg: &str,
+        req: CheckpointRequest,
+    ) -> Result<CheckpointResponse> {
+        let t0 = Instant::now();
+        let started = instance::mono_ns();
+        self.refuse_if_shut()?;
+        rules::check_request(&req)?;
+        let l = self.find_live(arg)?;
+        let r = l.record.clone().ok_or_else(|| not_running(&l))?;
+        if let Some(v) = &r.instance.volume {
+            return Err(rules::volume_refused(
+                &l.id,
+                r.instance.volume_name.as_deref().unwrap_or(v),
+            ));
+        }
+        if r.instance.state != propel_proto::api::InstanceState::Ready {
+            return Err(not_running(&l));
+        }
+        let slot = r
+            .instance
+            .slot
+            .and_then(|s| u16::try_from(s).ok())
+            .ok_or_else(|| not_running(&l))?;
+        let job_slot = guard(&self.table)
+            .live
+            .get(&l.id)
+            .and_then(|x| x.ckpt.clone())
+            .ok_or_else(|| not_running(&l))?;
+        let deadline = Instant::now() + Duration::from_millis(req.timeout_ms.max(1));
+        let store = &self.cfg.store;
+        let env = self.hot_env();
+        let mut timings = CheckpointTimings::default();
+
+        // The store, shared, until the snapshot is committed and restored from: no `rm` or
+        // `prune` sees it half-made or removes it under its successor.
+        let _store = store.lock_shared()?;
+        let parent = crate::snapshots::load(store, &r.instance.snapshot)?;
+        let id = crate::store::snapshot_id();
+        let op = crate::store::op_id();
+        let mem_bytes = parent.artifacts.mem.bytes;
+        let mem_mib = u32::try_from(mem_bytes >> 20).unwrap_or(u32::MAX);
+
+        // 1. Admit, before anyone is touched: the hot tier (a hugetlbfs file is created now,
+        // its pages taken), the staging copy, the forks and their slots. The successor takes
+        // over its predecessor's reservation: the priority turn keeps it from anyone else.
+        let turn = self.gate.turn(Some(deadline), true)?;
+        let t = Instant::now();
+        // Named under the turn, which this checkpoint holds until its commit: two checkpoints of
+        // one parent never pick the same auto name.
+        let name = match &req.name {
+            Some(n) => n.clone(),
+            None => {
+                let all = crate::snapshots::list(store)?;
+                let names: Vec<String> = all
+                    .into_iter()
+                    .filter_map(|e| e.ok().and_then(|m| m.name))
+                    .collect();
+                rules::auto_name(parent.name.as_deref(), names.iter().map(String::as_str))
+            }
+        };
+        let kind = self.cfg.backing.hot_kind();
+        let hot_path = store.hot_path(&kind, &id);
+        let mut hot_guard = HotGuard {
+            path: Some(hot_path.clone()),
+            kind: kind.clone(),
+            env: &env,
+        };
+        let hot_file: Option<HotFile> = if kind == HotKind::Hugetlbfs {
+            Some(env.create(&kind, &hot_path, mem_bytes)?)
+        } else {
+            env.check(&kind)?;
+            None
+        };
+        let fork = Reservation::for_backing(self.cfg.backing.mode, mem_mib);
+        let (pages, ram) = rules::room(fork, req.spawn, mem_bytes);
+        check_room(self.run(), pages, ram)?;
+        let free = self.pool.free();
+        if (req.spawn as usize) > free {
+            return Err(PropelError::CapacityExhausted {
+                resource: format!(
+                    "instances: {} fork(s) asked for, {free} slot(s) free (propel serve --max-instances)",
+                    req.spawn
+                ),
+                need: u64::from(req.spawn),
+                available: free as u64,
+                retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
+            });
+        }
+        timings.admit = Some(ms(t));
+        // Where the VM's memory and state go (made now: nothing may fail between the drain and
+        // the hand-over to the instance's thread, which reopens the gate if it refuses).
+        let staging = store.shm_staging(&op);
+        std::fs::create_dir_all(&staging).map_err(|e| PropelError::io("create", &staging, e))?;
+        let _staging = RemoveOnDrop::new(&staging);
+
+        // 2. The slot for the successor alone, 3. its players drained and their reconnects held
+        // (with nobody to transfer, new connections are held all the same: handed off).
+        if job_slot.closed() {
+            return Err(not_running(&l));
+        }
+        let succ_id = instance::instance_id();
+        let reserved = self.pool.reserve(slot, &succ_id, &l.id)?;
+        let blink = Instant::now();
+        let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
+        let handoff = super::handoff::drain(
+            &reserved.gate,
+            |lines| send_transfers(&l.id, &uds, lines),
+            super::handoff::DRAIN_TIMEOUT,
+            deadline,
+        );
+        let transferred = handoff.as_ref().map_or(0, |h| h.drained.transferred);
+        timings.drain = handoff.as_ref().map(|h| h.drained.drain_ms);
+        let held = handoff
+            .is_none()
+            .then(|| super::handoff::hold(&reserved.gate, deadline));
+
+        // 4. Its metadata frozen for the successor (a PUT from here is refused, not lost), then
+        // the instance's thread pauses, snapshots and kills its VM into tmpfs staging.
+        let Some((metadata, metadata_version)) = self.freeze_mds(&l.id) else {
+            return Err(not_running(&l));
+        };
+        let (tx, rx) = mpsc::channel();
+        let job = Job {
+            staging: staging.clone(),
+            deadline,
+            done: tx,
+        };
+        if job_slot.offer(job).is_err() {
+            return Err(not_running(&l));
+        }
+        let wait = deadline.saturating_duration_since(Instant::now()) + CAPTURE_GRACE;
+        let cap = match rx.recv_timeout(wait) {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                // Refused before the pause, it is `ready` again (or it failed after, and is gone).
+                self.thaw_mds(&l.id);
+                return Err(e);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(not_running(&l)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Taken back unless its thread already runs it (then that thread lists it failed
+                // once it finds nobody waiting).
+                job_slot.take();
+                self.thaw_mds(&l.id);
+                return Err(PropelError::Internal(format!(
+                    "{}: the checkpoint didn't report within {} s",
+                    l.id,
+                    wait.as_secs()
+                )));
+            }
+        };
+        // Its thread ends right after the report: reaped, its slot left to the reservation.
+        self.kill_id(&l.id);
+        timings.prep = Some(cap.prep_ms);
+        timings.snapshot = Some(cap.snapshot_ms);
+        // From here its VM is gone: a failure before the commit lists it `failed`.
+        let failed = |e: PropelError| {
+            crate::logln!("propel serve: checkpoint of {} failed after the pause: {e}", l.id);
+            self.list_exited(propel_proto::api::Instance {
+                state: propel_proto::api::InstanceState::Failed,
+                error: Some(e.to_object()),
+                pid: None,
+                ..r.instance.clone()
+            });
+            e
+        };
+
+        // 5. The hot tier.
+        let t = Instant::now();
+        let (bytes, nonzero) = match hot_file {
+            Some(f) => crate::snapshots::hot::fill(f, &cap.files.mem).map_err(&failed)?,
+            None => {
+                let h = crate::snapshots::hot::install(&env, &kind, &cap.files.mem, &hot_path)
+                    .map_err(&failed)?;
+                (h.bytes, h.nonzero_bytes)
+            }
+        };
+        timings.hot = Some(ms(t));
+
+        // 6. The commit: the vmstate copied into the store, the manifest written last.
+        let t = Instant::now();
+        let snap_staging = store.snapshot_staging(&op);
+        std::fs::create_dir_all(&snap_staging)
+            .map_err(|e| failed(PropelError::io("create", &snap_staging, e)))?;
+        let snap_guard = RemoveOnDrop::new(&snap_staging);
+        let vmstate = snap_staging.join(crate::store::VMSTATE);
+        std::fs::copy(&cap.files.vmstate, &vmstate)
+            .map_err(|e| failed(PropelError::io("copy", &cap.files.vmstate, e)))?;
+        let vmstate_digest = FileDigest {
+            sha256: crate::assets::download::sha256_file(&vmstate)
+                .map_err(|e| failed(PropelError::io("read", &vmstate, e)))?,
+            bytes: std::fs::metadata(&vmstate)
+                .map_err(|e| failed(PropelError::io("read", &vmstate, e)))?
+                .len(),
+            extra: serde_json::Map::new(),
+        };
+        let mut stats = BTreeMap::new();
+        for (k, v) in [
+            ("admit", timings.admit),
+            ("drain", timings.drain),
+            ("prep", timings.prep),
+            ("snapshot", timings.snapshot),
+            ("hot", timings.hot),
+        ] {
+            if let Some(v) = v {
+                stats.insert(k.to_owned(), v);
+            }
+        }
+        let m = rules::manifest(
+            &parent,
+            Captured {
+                id: id.clone(),
+                name: name.clone(),
+                instance: &l.id,
+                vmstate: vmstate_digest,
+                mem_bytes: bytes,
+                nonzero_bytes: nonzero,
+                hot_kind: kind.clone(),
+                hot_path: &hot_path,
+                log_offset: cap.log_offset,
+                guest_uptime_ms: cap.uptime_ms,
+                slot,
+                metadata_version,
+                timings: stats,
+                now: jiff::Timestamp::now(),
+            },
+        )
+        .map_err(&failed)?;
+        crate::snapshots::commit(store, &snap_staging, &m).map_err(&failed)?;
+        snap_guard.disarm();
+        hot_guard.path = None;
+        if crate::snapshots::disk_pending(&m) {
+            self.disk.start(&m.id);
+        }
+        timings.commit = Some(ms(t));
+        crate::logln!(
+            "propel serve: checkpoint {} → {} ({name}): {transferred} player(s) held",
+            l.id,
+            m.id
+        );
+
+        // 7. The successor, restored from the new snapshot into the reserved slot.
+        let t = Instant::now();
+        let k = Knobs {
+            clock_offset_ms: r.clock_offset_ms,
+            inject_entropy: r.inject_entropy,
+            wait_ready: true,
+            timeout_ms: req.timeout_ms,
+            started_mono_ns: started,
+            deadline: Some(deadline),
+        };
+        let plan = self.plan(&m.id, false, Some(deadline)).map_err(&failed)?;
+        // `spec` pushes past the snapshot's own version (the frozen one).
+        let spec = SpawnSpec {
+            id: succ_id,
+            metadata: metadata.clone(),
+            ..self.spec(&plan, r.instance.name.clone(), Some(slot), &k)
+        };
+        let (_, rx) = self.launch(spec, Some(turn), Some(reserved), Some(deadline))?;
+        let mut successor = rx.recv().unwrap_or_else(|_| {
+            Err(PropelError::Internal(
+                "the checkpoint's successor ended without a report".into(),
+            ))
+        })?;
+        if let Some(h) = handoff {
+            let d = h.done();
+            successor.transferred = Some(d.transferred);
+            successor.timings_ms.drain = Some(d.drain_ms);
+        }
+        if let Some(h) = held {
+            h.done();
+        }
+        timings.restore = Some(ms(t));
+        timings.blink = Some(ms(blink));
+
+        // 8. The forks: fresh instances of the new snapshot, all or none. Their failure is
+        // reported beside what was made (the snapshot and the successor stay).
+        let mut fork_error = None;
+        let forks = if req.spawn == 0 {
+            Vec::new()
+        } else {
+            let k = Knobs {
+                wait_ready: true,
+                started_mono_ns: instance::mono_ns(),
+                ..k
+            };
+            let claim = self.claim_names(Some(&name), req.spawn);
+            let specs = claim
+                .names
+                .iter()
+                .map(|n| SpawnSpec {
+                    metadata: metadata.clone(),
+                    ..self.spec(&plan, Some(n.clone()), None, &k)
+                })
+                .collect();
+            let forks = self.start_all(specs, &k);
+            drop(claim);
+            forks.unwrap_or_else(|e| {
+                crate::logln!("propel serve: checkpoint {}: forks: {e}", m.id);
+                fork_error = Some(e.to_object());
+                Vec::new()
+            })
+        };
+        drop(plan);
+        timings.total = Some(ms(t0));
+        let snapshot = super::convert::snapshot(store, &m, &self.cfg.host, jiff::Timestamp::now());
+        crate::logln!(
+            "propel serve: checkpoint {} → {}: successor {} ready, blink {:.1} ms, {} fork(s), {:.1} ms in all",
+            l.id,
+            m.id,
+            successor.id,
+            timings.blink.unwrap_or_default(),
+            forks.len(),
+            timings.total.unwrap_or_default()
+        );
+        Ok(CheckpointResponse {
+            snapshot,
+            instance: successor,
+            forks,
+            fork_error,
+            transferred,
+            timings_ms: timings,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job() -> (Job, mpsc::Receiver<std::result::Result<Capture, PropelError>>) {
+        let (tx, rx) = mpsc::channel();
+        let job = Job {
+            staging: PathBuf::from("/x"),
+            deadline: Instant::now(),
+            done: tx,
+        };
+        (job, rx)
+    }
+
+    #[test]
+    fn a_slot_hands_one_job_to_its_thread_and_refuses_once_closed() {
+        let slot = Slot::default();
+        assert!(!slot.pending() && !slot.closed());
+        let (j, rx) = job();
+        slot.offer(j).unwrap();
+        assert!(slot.pending());
+        // The thread takes it and answers; a request that gave up makes `finish` say so.
+        let taken = slot.take().unwrap();
+        assert!(!slot.pending() && slot.take().is_none());
+        drop(rx);
+        assert!(!taken.finish(Err(PropelError::Internal("x".into()))));
+
+        // The thread ends with a job waiting: its request sees the sender go at once.
+        let (j, rx) = job();
+        slot.offer(j).unwrap();
+        slot.close();
+        assert!(slot.closed() && !slot.pending());
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        // A job offered after it ended is given back, never left for nobody.
+        let (j, _rx) = job();
+        assert!(slot.offer(j).is_err());
+        assert!(!slot.pending());
+    }
+
+    #[test]
+    fn a_finished_job_reaches_its_waiting_request() {
+        let (j, rx) = job();
+        assert!(j.finish(Err(PropelError::Internal("refused".into()))));
+        assert!(matches!(rx.recv(), Ok(Err(PropelError::Internal(m))) if m == "refused"));
+    }
+}

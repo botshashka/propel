@@ -562,6 +562,10 @@ pub struct CreateInstanceRequest {
     /// With `volume`: the wake-on-join gateway's policy (default: on, 25 s hold, no allowlist).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<WakePolicy>,
+    /// What the guest's metadata service serves each instance as `/v1/metadata` (any JSON of at
+    /// most [`crate::mds::MAX_METADATA_BYTES`]; `{}` when absent), pushed before it is ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
 }
 
 impl CreateInstanceRequest {
@@ -581,6 +585,7 @@ impl CreateInstanceRequest {
             auto_name: false,
             volume: None,
             wake: None,
+            metadata: None,
         }
     }
 }
@@ -599,6 +604,89 @@ impl Default for ResetRequest {
             timeout_ms: DEFAULT_READY_TIMEOUT_MS,
         }
     }
+}
+
+/// `POST /v1/instances/{id}/checkpoint` (`propel snap`): a mid-game snapshot of a running
+/// instance without a volume. Its players are transferred and held, the VM is paused,
+/// snapshotted and killed, and a successor restored from the new snapshot in the same slot (so
+/// a later `reset` rolls back to the checkpoint); `spawn` more instances are restored from it too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointRequest {
+    /// The new snapshot's name (default: `<snapshot name>-snap-<n>`, the lowest free `n`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Forks: more instances restored from the new snapshot (at most [`MAX_SPAWN_COUNT`]).
+    #[serde(default)]
+    pub spawn: u32,
+    /// The successor's (and each fork's) ready timeout.
+    #[serde(default = "thirty_s")]
+    pub timeout_ms: u64,
+}
+
+impl Default for CheckpointRequest {
+    fn default() -> Self {
+        CheckpointRequest {
+            name: None,
+            spawn: 0,
+            timeout_ms: DEFAULT_READY_TIMEOUT_MS,
+        }
+    }
+}
+
+/// Where a checkpoint's time went (ms).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CheckpointTimings {
+    /// The capacity admission: the new hot tier, the staging copy and the forks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admit: Option<f64>,
+    /// Draining → `/transfer` sent → every player gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain: Option<f64>,
+    /// The guest's `prep` (GC + drop caches), after the server saw its players leave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prep: Option<f64>,
+    /// Pause → snapshot written → VM killed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<f64>,
+    /// The memory into the hot tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot: Option<f64>,
+    /// The vmstate copied, the manifest committed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<f64>,
+    /// The successor's restore → ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<f64>,
+    /// What a held player waits: the drain's start → the successor ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blink: Option<f64>,
+    /// The request → its answer (forks included).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<f64>,
+}
+
+/// The answer to a checkpoint: the new snapshot, the successor in the old instance's slot, and
+/// the forks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckpointResponse<S = Snapshot> {
+    pub snapshot: S,
+    pub instance: Instance,
+    #[serde(default)]
+    pub forks: Vec<Instance>,
+    /// Why the forks failed (none were kept); the snapshot and the successor stand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_error: Option<ErrorObject>,
+    /// Players sent `minecraft:transfer` and held for the successor.
+    pub transferred: u32,
+    #[serde(default)]
+    pub timings_ms: CheckpointTimings,
+}
+
+/// `PUT /v1/instances/{id}/metadata`'s answer: the version the guest now serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetadataVersion {
+    pub version: u64,
 }
 
 /// One line of `GET /v1/instances/{id}/logs` (NDJSON): the Paper log line at byte `offset`
@@ -1785,5 +1873,57 @@ mod tests {
                 .get("volume")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn checkpoint_request_defaults_and_refuses_unknown_fields() {
+        let r: CheckpointRequest = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(r, CheckpointRequest::default());
+        assert_eq!(
+            (r.spawn, r.timeout_ms, r.name.as_deref()),
+            (0, DEFAULT_READY_TIMEOUT_MS, None)
+        );
+        assert_eq!(
+            serde_json::to_value(&r).unwrap(),
+            json!({"spawn": 0, "timeout_ms": 30_000})
+        );
+        let r: CheckpointRequest = rt(json!({"name": "midgame", "spawn": 2, "timeout_ms": 5000}));
+        assert_eq!(r.name.as_deref(), Some("midgame"));
+        assert!(serde_json::from_value::<CheckpointRequest>(json!({"fork": 1})).is_err());
+    }
+
+    #[test]
+    fn checkpoint_response_and_metadata_version_wire_shapes() {
+        let snapshot = json!({"id": "snp_b", "name": "midgame", "eligible": true, "ineligible_reasons": []});
+        let instance = json!({
+            "id": "ins_b", "name": "a", "snapshot": "snp_b", "state": "ready", "slot": 0, "pid": null,
+            "memory_backing": "hugetlb-2m", "ports": [], "timings_ms": {},
+            "created_at": "2026-12-12T00:00:00Z"
+        });
+        // Bare: no forks, no fork error, no timings.
+        let r: CheckpointResponse = serde_json::from_value(json!({
+            "snapshot": snapshot, "instance": instance, "transferred": 0
+        }))
+        .unwrap();
+        assert!(r.forks.is_empty() && r.fork_error.is_none());
+        assert_eq!(r.timings_ms, CheckpointTimings::default());
+        let wire = serde_json::to_value(&r).unwrap();
+        assert!(wire.get("fork_error").is_none());
+        assert_eq!(wire["timings_ms"], json!({}));
+        // Full: every timing, a fork error.
+        let full: CheckpointResponse = rt(json!({
+            "snapshot": snapshot, "instance": instance, "forks": [instance], "transferred": 2,
+            "fork_error": {"code": "capacity_exhausted", "message": "no room", "retryable": true},
+            "timings_ms": {"admit": 1.0, "drain": 2.0, "prep": 3.0, "snapshot": 4.0, "hot": 5.0,
+                           "commit": 6.0, "restore": 7.0, "blink": 8.0, "total": 9.0}
+        }));
+        assert_eq!(full.fork_error.unwrap().code, ErrorCode::CapacityExhausted);
+        let v: MetadataVersion = rt(json!({"version": 3}));
+        assert_eq!(v.version, 3);
+        // `metadata` on a spawn: absent unless given.
+        let mut c = CreateInstanceRequest::new("s");
+        assert!(serde_json::to_value(&c).unwrap().get("metadata").is_none());
+        c.metadata = Some(json!({"k": 1}));
+        assert_eq!(serde_json::to_value(&c).unwrap()["metadata"], json!({"k": 1}));
     }
 }

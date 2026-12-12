@@ -380,12 +380,10 @@ pub fn install(env: &dyn HotEnv, kind: &HotKind, staging_mem: &Path, dst: &Path)
                 .len();
             let guard = crate::fsx::RemoveOnDrop::new(dst);
             let ta = Instant::now();
-            let mut hot = env.create(kind, dst, len)?;
+            let hot = env.create(kind, dst, len)?;
             alloc_ms = crate::boot::ms(ta.elapsed());
-            let counted = hot.fill_from(staging_mem)?;
-            hot.finish()?;
+            let counted = fill(hot, staging_mem)?;
             guard.disarm();
-            let _ = std::fs::remove_file(staging_mem);
             counted
         }
     };
@@ -396,6 +394,16 @@ pub fn install(env: &dyn HotEnv, kind: &HotKind, staging_mem: &Path, dst: &Path)
         ms: crate::boot::ms(t.elapsed()),
         alloc_ms,
     })
+}
+
+/// Copies a snapshot's staging memory file into `hot` (created ahead, its pages already
+/// admitted: a checkpoint creates it before it drains anyone), finishes it and removes the
+/// staging file. `(bytes, nonzero bytes)`. A failure leaves `hot`'s file for the caller to remove.
+pub fn fill(mut hot: HotFile, staging_mem: &Path) -> Result<(u64, u64)> {
+    let counted = hot.fill_from(staging_mem)?;
+    hot.finish()?;
+    let _ = std::fs::remove_file(staging_mem);
+    Ok(counted)
 }
 
 /// Whether a hot file is present with the snapshot's memory size.

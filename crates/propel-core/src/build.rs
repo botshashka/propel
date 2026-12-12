@@ -459,7 +459,7 @@ impl Builder<'_> {
     }
 
     /// The newest ready snapshot with this fingerprint, name and `max_age_s` that is eligible
-    /// here and restorable.
+    /// here and restorable, never a checkpoint.
     fn cached(&self, fp_hash: &Digest, eff: &Effective) -> Result<Option<Manifest>> {
         let now = Timestamp::now();
         Ok(snapshots::list(self.store)?
@@ -467,6 +467,8 @@ impl Builder<'_> {
             .filter_map(snapshots::Entry::ok)
             .filter(|m| m.fingerprint_hash == *fp_hash && m.state == SnapshotState::Ready)
             .filter(|m| m.name == eff.name && m.max_age_s == eff.max_age_s)
+            // A checkpoint shares its parent's fingerprint, but its RAM is mid-game.
+            .filter(|m| !crate::checkpoint::is_checkpoint(m))
             .filter(|m| crate::eligibility::check(m, self.host, now, &FsProbe).is_eligible())
             .min_by(snapshots::newest_first))
     }

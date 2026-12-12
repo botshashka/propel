@@ -22,9 +22,10 @@ pub mod supervisor;
 use crate::Result;
 use crate::digest::Sha256Hex;
 use propel_proto::api::{
-    BlobCreated, BuildPhase, CreateInstanceRequest, CreateSnapshotRequest, CreateVolumeRequest,
-    DeleteInstanceResponse, DeleteVolumeResponse, ExecKind, Health, HibernatePhase, HibernateRequest,
-    Instance, LogEvent, PruneRequest, PruneResponse, ResetRequest, Snapshot, Volume, WakePolicy, WakeRequest,
+    BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, CreateInstanceRequest,
+    CreateSnapshotRequest, CreateVolumeRequest, DeleteInstanceResponse, DeleteVolumeResponse, ExecKind,
+    Health, HibernatePhase, HibernateRequest, Instance, LogEvent, MetadataVersion, PruneRequest,
+    PruneResponse, ResetRequest, Snapshot, Volume, WakePolicy, WakeRequest,
 };
 use serde_json::Value;
 use std::io::Read;
@@ -82,6 +83,17 @@ pub trait Backend: Send + Sync + 'static {
     /// `POST /v1/instances/{id}/reset`: killed and restored from the same snapshot in the same
     /// slot (so the same host ports).
     fn reset(&self, arg: &str, req: ResetRequest) -> Result<Instance>;
+
+    /// `POST /v1/instances/{id}/checkpoint` (`propel snap`): a running instance without a volume
+    /// snapshotted mid-game with its players held (zero-kick), a successor restored from the new
+    /// snapshot in its slot, and `spawn` forks. A volume-backed one is `durable_ineligible`; a
+    /// capacity shortfall is refused before any player is touched.
+    fn checkpoint(&self, arg: &str, req: CheckpointRequest) -> Result<CheckpointResponse>;
+
+    /// `PUT /v1/instances/{id}/metadata`: what the running guest's metadata service serves from
+    /// now on (pushed over vsock, its long polls woken); the new version. `in_use` for an
+    /// instance without a running VM, `invalid_argument` over 64 KiB.
+    fn set_metadata(&self, arg: &str, metadata: Value) -> Result<MetadataVersion>;
 
     /// `POST /v1/instances/{id}/exec`: an `ExecResponse` or a `ShellExecResponse`.
     fn exec(&self, arg: &str, kind: ExecKind) -> Result<Value>;

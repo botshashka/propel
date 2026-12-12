@@ -113,7 +113,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
-          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it16 it18 upgrade "
+          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it16 it17 it18 upgrade "
           if [[ ! $ONLY =~ ^[a-z0-9\ ]*$ ]]; then
             echo "::error::only: \"$ONLY\" must be IT names separated by spaces (e.g. \"it2 it8\")"
             exit 1
@@ -1103,7 +1103,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it16 ') || contains(format(' {0} ', inputs.only), ' it18 ') }}
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it16 ') || contains(format(' {0} ', inputs.only), ' it17 ') || contains(format(' {0} ', inputs.only), ' it18 ') }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
@@ -1159,6 +1159,10 @@ jobs:
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it16 ') }}
         run: tests/it/run.sh it16
 
+      - name: IT-17 snap (checkpoint with 2 players, reset/fork/spawn at it), warmup scrub, metadata service
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it17 ') }}
+        run: tests/it/run.sh it17
+
       - name: IT-18 online mode end to end (spawn, zero-kick reset, wake on join, +24h)
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it18 ') }}
         run: tests/it/run.sh it18
@@ -1175,8 +1179,8 @@ jobs:
           systemctl status propel.socket propel.service --no-pager
           sudo journalctl -u propel.service -n 400 --no-pager
           cat /run/systemd/system/propel.service.d/it.conf
-          tail -n 20 "$IT"/it16-*.err "$IT"/it18-*.err "$IT"/*.client.err
-          tail -n 40 "$IT"/it16-*.client "$IT"/it18-*.client
+          tail -n 20 "$IT"/it16-*.err "$IT"/it17-*.err "$IT"/it18-*.err "$IT"/*.client.err
+          tail -n 40 "$IT"/it16-*.client "$IT"/it17-*.client "$IT"/it18-*.client
           tail -n 40 "$IT"/mocknet/ygg.log "$IT"/mocknet/serve.log
           sudo find /var/lib/propel/volumes /var/lib/propel/instances.d -maxdepth 2 2> /dev/null
           sudo sh -c 'cat /var/lib/propel/volumes/*/volume.json' 2> /dev/null
@@ -1193,7 +1197,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "### gateway ITs (IT-16, IT-18) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
+            echo "### gateway ITs (IT-16, IT-17, IT-18) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
             tests/it/run.sh summary
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7

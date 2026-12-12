@@ -1,4 +1,4 @@
-//! `propel spawn | reset | ls | kill | exec | logs | hibernate | wake` and `ping <INSTANCE>`
+//! `propel spawn | reset | snap | metadata set | ls | kill | exec | logs | hibernate | wake` and `ping <INSTANCE>`
 //! (spec §5.1, §6.4): thin clients of the daemon's `/v1/instances` routes. The daemon resolves instance and snapshot
 //! arguments, holds every instance and does the retries; these commands render what it answers.
 //!
@@ -6,7 +6,7 @@
 //! several running, the error says which names there are.
 
 use crate::cli::{
-    ExecArgs, HibernateArgs, KillArgs, LogsArgs, LsArgs, ResetArgs, SpawnArgs, WaitArg, WakeArgs,
+    ExecArgs, HibernateArgs, KillArgs, LogsArgs, LsArgs, ResetArgs, SnapArgs, SpawnArgs, WaitArg, WakeArgs,
 };
 use crate::client::{Client, Target, seg};
 use crate::logfilter::NoiseFilter;
@@ -15,9 +15,10 @@ use crate::{Out, emit_json, hinted, line};
 use propel_core::{PropelError, Result};
 use propel_proto::ErrorCode;
 use propel_proto::api::{
-    CreateInstanceRequest, DEFAULT_WAKE_HOLD_MS, DeleteInstanceResponse, ExecRequest, ExecResponse,
-    HibernateEvent, HibernatePlayers, HibernateRequest, Instance, InstanceState, LogEvent, ResetRequest,
-    ShellExecResponse, Snapshot, WaitMode, WakePolicy, WakeRequest,
+    CheckpointRequest, CheckpointResponse, CreateInstanceRequest, DEFAULT_WAKE_HOLD_MS,
+    DeleteInstanceResponse, ExecRequest, ExecResponse, HibernateEvent, HibernatePlayers, HibernateRequest,
+    Instance, InstanceState, LogEvent, MetadataVersion, ResetRequest, ShellExecResponse, Snapshot, WaitMode,
+    WakePolicy, WakeRequest,
 };
 use serde_json::{Value, json};
 use std::io::Write;
@@ -336,6 +337,7 @@ pub fn spawn_request(a: &SpawnArgs, snapshot: String) -> Result<CreateInstanceRe
         auto_name: a.name.is_none(),
         volume: a.volume.clone(),
         wake,
+        metadata: a.metadata.as_deref().map(parse_metadata).transpose()?,
         ..CreateInstanceRequest::new(snapshot)
     })
 }
@@ -597,6 +599,183 @@ pub fn reset(c: &Client, a: &ResetArgs, o: Out, out: &mut dyn Write) -> Result<(
     )?;
     sp.clear();
     emit_spawned(c, &for_client(c, vec![i]), false, true, o, out)
+}
+
+/// `--metadata` and `metadata set`'s value: inline JSON, or `@FILE` (`@-`: stdin). The daemon
+/// checks its size.
+pub fn parse_metadata(arg: &str) -> Result<Value> {
+    let (text, from) = match arg.strip_prefix('@') {
+        Some("-") => (read_metadata(std::io::stdin(), "stdin")?, "stdin".to_owned()),
+        Some(path) => {
+            let f = std::fs::File::open(path)
+                .map_err(|e| PropelError::InvalidArgument(format!("reading metadata from {path}: {e}")))?;
+            (read_metadata(f, path)?, path.to_owned())
+        }
+        None => (arg.to_owned(), "the argument".to_owned()),
+    };
+    serde_json::from_str(&text)
+        .map_err(|e| PropelError::InvalidArgument(format!("metadata in {from} is not JSON: {e}")))
+}
+
+/// The most a metadata file or stdin may hold: room for a pretty-printed document whose compact
+/// form fits the daemon's 64 KiB, never an unbounded read (`@/dev/zero`).
+const METADATA_READ_MAX: usize = 16 * propel_proto::mds::MAX_METADATA_BYTES;
+
+/// Reads metadata text from `r` (`from` names it), at most [`METADATA_READ_MAX`] bytes.
+fn read_metadata(r: impl std::io::Read, from: &str) -> Result<String> {
+    let mut s = String::new();
+    std::io::Read::read_to_string(&mut r.take(METADATA_READ_MAX as u64 + 1), &mut s)
+        .map_err(|e| PropelError::InvalidArgument(format!("reading metadata from {from}: {e}")))?;
+    if s.len() > METADATA_READ_MAX {
+        return Err(PropelError::InvalidArgument(format!(
+            "metadata in {from} is over {} KiB",
+            METADATA_READ_MAX >> 10
+        )));
+    }
+    Ok(s)
+}
+
+/// `metadata set [INSTANCE] JSON|@FILE`: clap gives one or two values.
+pub fn metadata_args(args: &[String]) -> Result<(Option<&str>, Value)> {
+    match args {
+        [v] => Ok((None, parse_metadata(v)?)),
+        [i, v] => Ok((Some(i), parse_metadata(v)?)),
+        _ => Err(PropelError::InvalidArgument(
+            "usage: propel metadata set [INSTANCE] JSON|@FILE".into(),
+        )),
+    }
+}
+
+pub fn set_metadata(
+    c: &Client,
+    arg: Option<&str>,
+    metadata: Value,
+    o: Out,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let target = pick(c, arg, "propel metadata set <name> JSON")?;
+    let v: MetadataVersion = c.call(
+        "PUT",
+        &format!("/v1/instances/{}/metadata", seg(&target)),
+        Some(&metadata),
+    )?;
+    if o.json {
+        return emit_json(out, &v);
+    }
+    if o.quiet {
+        return line(out, v.version.to_string());
+    }
+    let s = o.style();
+    line(
+        out,
+        format!(
+            "{} {}   {}",
+            s.ok("✓"),
+            s.strong(&target),
+            s.dim(format!("metadata version {}", v.version))
+        ),
+    )
+}
+
+/// What `snap` printed: the snapshot, the instance that carries on, and the forks.
+pub fn snapped_lines(r: &CheckpointResponse, s: Style, verbose: bool) -> Vec<String> {
+    let field = |k| r.snapshot.manifest.get(k).and_then(Value::as_str).unwrap_or("–");
+    let id = field("id");
+    let name = r
+        .snapshot
+        .manifest
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(id);
+    let mut out = vec![format!(
+        "{} {}   {}{}",
+        s.ok("✓"),
+        s.strong(name),
+        s.dim(format!("snapshot of {}", handle(&r.instance))),
+        r.timings_ms
+            .blink
+            .map(|b| s.dim(format!(" · {} blink", ui::ms(b))))
+            .unwrap_or_default()
+    )];
+    let mut row = format!(
+        "{} {}   {}",
+        s.accent("⟳"),
+        s.strong(handle(&r.instance)),
+        s.accent(address(&r.instance))
+    );
+    row.push_str(&format!("   {}", s.dim("carries on")));
+    if r.transferred > 0 {
+        let players = if r.transferred == 1 { "player" } else { "players" };
+        row.push_str(&s.dim(format!(" · {} {players} transferred", r.transferred)));
+    }
+    out.push(row);
+    if !r.forks.is_empty() {
+        out.extend(spawned_lines(&r.forks, s, false, false));
+    }
+    if verbose {
+        let t = &r.timings_ms;
+        out.push(s.dim(format!(
+            "  {} · admit {} · drain {} · prep {} · snapshot {} · hot {} · commit {} · restore {} · total {}",
+            id,
+            ms(t.admit),
+            ms(t.drain),
+            ms(t.prep),
+            ms(t.snapshot),
+            ms(t.hot),
+            ms(t.commit),
+            ms(t.restore),
+            ms(t.total)
+        )));
+    }
+    out.push(s.hints(&[
+        ("rollback", &format!("propel reset {}", handle(&r.instance))),
+        ("spawn", &format!("propel spawn {name}")),
+    ]));
+    out
+}
+
+pub fn snap(c: &Client, a: &SnapArgs, o: Out, out: &mut dyn Write) -> Result<()> {
+    let target = pick(c, a.instance.as_deref(), "propel snap <name>")?;
+    let req = CheckpointRequest {
+        name: a.name.clone(),
+        spawn: a.fork,
+        timeout_ms: a.timeout.as_millis().max(1),
+    };
+    let mut sp = Spinner::transient(o.ui, o.quiet || o.json, SLOW);
+    sp.set_phase(&format!("Snapshotting {target}"), "players stay connected");
+    // Draining, the snapshot and the disk tier's start come on top of the restores.
+    let budget = Duration::from_millis(req.timeout_ms)
+        .saturating_mul(2)
+        .saturating_add(Duration::from_secs(120));
+    let mut r: CheckpointResponse = c.patient(budget).call(
+        "POST",
+        &format!("/v1/instances/{}/checkpoint", seg(&target)),
+        Some(&req),
+    )?;
+    sp.clear();
+    let mut v = for_client(c, std::iter::once(r.instance).chain(r.forks).collect());
+    r.forks = v.split_off(1);
+    r.instance = v.remove(0);
+    if o.json {
+        emit_json(out, &r)?;
+    } else if o.quiet {
+        let id = r
+            .snapshot
+            .manifest
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        line(out, id)?;
+    } else {
+        snapped_lines(&r, o.style(), o.verbose > 0)
+            .into_iter()
+            .try_for_each(|l| line(out, l))?;
+    }
+    // The snapshot and the instance that carries on are there; the forks are not.
+    match r.fork_error {
+        Some(e) => Err(PropelError::Reported(e)),
+        None => Ok(()),
+    }
 }
 
 /// The exec request a command line asks for (`line`: the console line, `None` with --shell).
