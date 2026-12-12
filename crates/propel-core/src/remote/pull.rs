@@ -191,16 +191,46 @@ pub fn fetch_manifest(os: &dyn ObjectStore, src: &Source, id: &str) -> Result<(M
     Ok((m, tier))
 }
 
-/// Downloads `name` into `dir` (streamed); its sha256 and length.
+/// What a small object (`mem.index.json`, `boot.log`) may take on disk.
+const SMALL_OBJECT_LIMIT: u64 = 64 << 20;
+
+/// A writer that refuses to grow past `left` bytes: a store (or a public URL) that serves more
+/// than the manifest says never fills the disk.
+struct Limited<W> {
+    inner: W,
+    left: u64,
+}
+
+impl<W: Write> Write for Limited<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() as u64 > self.left {
+            return Err(std::io::Error::other("more bytes than the manifest says"));
+        }
+        let n = self.inner.write(buf)?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Downloads `name` into `dir` (streamed, at most `limit` bytes); its sha256 and length.
 fn download(
     os: &dyn ObjectStore,
     src: &Source,
     dir: &Path,
     name: &str,
+    limit: u64,
     report: &mut PullReport,
 ) -> std::result::Result<(Sha256Hex, u64), PropelError> {
     let path = dir.join(name);
-    let mut f = std::fs::File::create(&path).map_err(|e| PropelError::io("create", &path, e))?;
+    let f = std::fs::File::create(&path).map_err(|e| PropelError::io("create", &path, e))?;
+    let mut f = Limited {
+        inner: f,
+        left: limit,
+    };
     let n = os
         .get_to(&format!("{}/{name}", src.prefix), &mut f)
         .map_err(|e| fetch_err(e, name))?;
@@ -246,7 +276,7 @@ fn download_chunks(
     index: ChunkIndex,
     report: &mut PullReport,
 ) -> Result<DiskTier> {
-    let (sha, n) = download(os, src, dir, store::MEM_CHUNKS, report)?;
+    let (sha, n) = download(os, src, dir, store::MEM_CHUNKS, tier.bytes, report)?;
     if sha != tier.chunks_sha256 || n != tier.bytes {
         return Err(mismatch(
             src,
@@ -320,24 +350,19 @@ pub fn pull(
             return Ok((local, report));
         }
         let dir = store.snapshot_dir(id);
+        // Into a temp sibling first: the manifest never names a disk tier that isn't whole, and
+        // the files move in only under the tier lock (below).
+        let tmp = store.snapshot_staging(&store::op_id());
+        let _tmp = RemoveOnDrop::new(&tmp);
         let disk = if want_chunks {
-            // Into a temp sibling first: the manifest never names a disk tier that isn't whole.
-            let tmp = store.snapshot_staging(&store::op_id());
             std::fs::create_dir_all(&tmp).map_err(|e| PropelError::io("create", &tmp, e))?;
-            let _tmp = RemoveOnDrop::new(&tmp);
-            download(os, src, &tmp, store::MEM_INDEX, &mut report)?;
+            download(os, src, &tmp, store::MEM_INDEX, SMALL_OBJECT_LIMIT, &mut report)?;
             let index = read_index(&tmp.join(store::MEM_INDEX), &tier, remote.artifacts.mem.bytes)
                 .map_err(|why| mismatch(src, store::MEM_INDEX, why))?;
             if let Some(e) = cancelled() {
                 return Err(e);
             }
-            let disk = download_chunks(os, src, &tmp, &tier, index, &mut report)?;
-            for name in [store::MEM_INDEX, store::MEM_CHUNKS] {
-                let (from, to) = (tmp.join(name), dir.join(name));
-                std::fs::rename(&from, &to).map_err(|e| PropelError::io("rename", &from, e))?;
-            }
-            crate::fsx::sync_dir(&dir)?;
-            Some(disk)
+            Some(download_chunks(os, src, &tmp, &tier, index, &mut report)?)
         } else {
             None
         };
@@ -347,7 +372,16 @@ pub fn pull(
         if now.artifacts.mem.tiers.remote.is_none() {
             now.artifacts.mem.tiers.remote = Some(tier);
         }
-        if let Some(d) = disk {
+        // A disk tier made (or being made) meanwhile stays; ours goes with the temp dir.
+        if let Some(d) = disk
+            && !snapshots::disk_ready(&now)
+            && !snapshots::disk_pending(&now)
+        {
+            for name in [store::MEM_INDEX, store::MEM_CHUNKS] {
+                let (from, to) = (tmp.join(name), dir.join(name));
+                std::fs::rename(&from, &to).map_err(|e| PropelError::io("rename", &from, e))?;
+            }
+            crate::fsx::sync_dir(&dir)?;
             now.artifacts.mem.tiers.disk = Some(d);
         }
         snapshots::write_manifest(store, &now)?;
@@ -358,7 +392,14 @@ pub fn pull(
     let staging = store.snapshot_staging(&store::op_id());
     std::fs::create_dir_all(&staging).map_err(|e| PropelError::io("create", &staging, e))?;
     let guard = RemoveOnDrop::new(&staging);
-    let (sha, n) = download(os, src, &staging, store::VMSTATE, &mut report)?;
+    let (sha, n) = download(
+        os,
+        src,
+        &staging,
+        store::VMSTATE,
+        remote.artifacts.vmstate.bytes,
+        &mut report,
+    )?;
     if sha != remote.artifacts.vmstate.sha256 || n != remote.artifacts.vmstate.bytes {
         return Err(mismatch(
             src,
@@ -369,11 +410,27 @@ pub fn pull(
             ),
         ));
     }
-    download(os, src, &staging, store::MEM_INDEX, &mut report)?;
+    download(
+        os,
+        src,
+        &staging,
+        store::MEM_INDEX,
+        SMALL_OBJECT_LIMIT,
+        &mut report,
+    )?;
     let index = read_index(&staging.join(store::MEM_INDEX), &tier, remote.artifacts.mem.bytes)
         .map_err(|why| mismatch(src, store::MEM_INDEX, why))?;
     // Best effort: `snapshots inspect` shows it, nothing depends on it.
-    if download(os, src, &staging, store::BOOT_LOG, &mut report).is_err() {
+    if download(
+        os,
+        src,
+        &staging,
+        store::BOOT_LOG,
+        SMALL_OBJECT_LIMIT,
+        &mut report,
+    )
+    .is_err()
+    {
         let _ = std::fs::remove_file(staging.join(store::BOOT_LOG));
         report.downloaded.retain(|n| n != store::BOOT_LOG);
     }

@@ -76,7 +76,8 @@ fn an_unexpired_lease_keeps_even_an_expired_snapshot_and_names_its_hosts() {
     assert_eq!(reasons(&r).1, [(B, "leased")]);
     assert_eq!(r.kept[0].detail.as_deref(), Some("leased by h_aa"));
     // Once it lapses, the snapshot and its lease go.
-    let later: Timestamp = "2026-12-12T12:06:00Z".parse().unwrap();
+    // (TTL, then the SKEW grace for another host's clock.)
+    let later: Timestamp = "2026-12-12T12:11:00Z".parse().unwrap();
     let r = prune(&cfg, &os, &Known::default(), later, false).unwrap();
     assert_eq!(reasons(&r).0, [(B, "expired")]);
     assert!(os.keys().is_empty(), "{:?}", os.keys());
@@ -195,4 +196,72 @@ fn store_failures_end_the_prune() {
     let e = prune(&testkit::cfg(), &os, &Known::default(), now(), false).unwrap_err();
     assert!(e.to_string().contains("removing"), "{e}");
     assert_eq!(os.keys().len(), 5);
+}
+
+/// A store that writes a lease on `id` right after the first listing of its leases: a host
+/// that starts paging from it (or pushing it) between the judgement and the deletes.
+#[derive(Debug)]
+struct LeasedMidway {
+    inner: MemStore,
+    id: &'static str,
+    listed: std::sync::atomic::AtomicU32,
+}
+
+impl crate::remote::RangeGet for LeasedMidway {
+    fn get_range(&self, key: &str, off: u64, len: u64) -> std::result::Result<Vec<u8>, StoreError> {
+        self.inner.get_range(key, off, len)
+    }
+}
+
+impl ObjectStore for LeasedMidway {
+    fn get(&self, key: &str) -> std::result::Result<Vec<u8>, StoreError> {
+        self.inner.get(key)
+    }
+    fn get_to(&self, key: &str, dst: &mut dyn std::io::Write) -> std::result::Result<u64, StoreError> {
+        self.inner.get_to(key, dst)
+    }
+    fn put(
+        &self,
+        key: &str,
+        body: &mut dyn std::io::Read,
+        len: u64,
+        sha256: &crate::digest::Sha256Hex,
+    ) -> std::result::Result<(), StoreError> {
+        self.inner.put(key, body, len, sha256)
+    }
+    fn head(&self, key: &str) -> std::result::Result<Option<u64>, StoreError> {
+        self.inner.head(key)
+    }
+    fn delete(&self, key: &str) -> std::result::Result<(), StoreError> {
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> std::result::Result<Vec<crate::remote::ObjectInfo>, StoreError> {
+        let out = self.inner.list(prefix);
+        if prefix == lease_prefix(&testkit::cfg(), self.id)
+            && self.listed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+        {
+            lease::put(&testkit::cfg(), &self.inner, self.id, "h_late", now()).unwrap();
+        }
+        out
+    }
+}
+
+#[test]
+fn a_lease_taken_after_the_judgement_still_keeps_the_snapshot() {
+    let os = LeasedMidway {
+        inner: MemStore::new(),
+        id: B,
+        listed: Default::default(),
+    };
+    pushed(&os.inner, B, |m| {
+        m.expires_at = "2026-12-01T00:00:00Z".parse().unwrap()
+    });
+    let before = os.inner.keys();
+    let r = prune(&testkit::cfg(), &os, &Known::default(), now(), false).unwrap();
+    assert_eq!(reasons(&r), (vec![], vec![(B, "leased")]));
+    assert_eq!(r.kept[0].detail.as_deref(), Some("leased by h_late"));
+    assert!(
+        before.iter().all(|k| os.inner.object(k).is_some()),
+        "nothing removed"
+    );
 }

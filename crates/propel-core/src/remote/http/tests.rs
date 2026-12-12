@@ -236,6 +236,17 @@ fn lists_through_real_continuation_pages() {
 }
 
 #[test]
+fn a_listing_that_repeats_its_token_is_refused_not_paged_forever() {
+    let srv = Server::start(vec![
+        Reply::captured(LIST1_HEADERS, LIST1.as_bytes()),
+        Reply::captured(LIST1_HEADERS, LIST1.as_bytes()),
+    ]);
+    let e = srv.store(false).list("pre/csv/").unwrap_err();
+    assert!(e.to_string().contains("repeats its continuation token"), "{e}");
+    assert_eq!(srv.seen().len(), 2);
+}
+
+#[test]
 fn a_real_no_such_key_is_not_found_and_other_errors_keep_s3s_code() {
     let srv = Server::start(vec![
         Reply::captured(NO_SUCH_KEY_HEADERS, NO_SUCH_KEY.as_bytes()),
@@ -391,6 +402,7 @@ fn head_reads_the_size_and_a_missing_object_is_none() {
         ),
         Reply::status(404, b""),
         Reply::status(500, b""),
+        Reply::captured("HTTP/1.1 200 OK\nX-Head: 1", b""),
     ]);
     let s = srv.store(false);
     assert_eq!(s.head("a").unwrap(), Some(41673));
@@ -399,6 +411,8 @@ fn head_reads_the_size_and_a_missing_object_is_none() {
         s.head("c").unwrap_err(),
         StoreError::Status { status: 500, .. }
     ));
+    let e = s.head("d").unwrap_err();
+    assert!(e.to_string().contains("without a Content-Length"), "{e}");
     assert!(srv.seen().iter().all(|r| r.method == "HEAD"));
 }
 

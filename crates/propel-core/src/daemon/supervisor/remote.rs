@@ -57,7 +57,7 @@ impl Inner {
         let _l = store.lock_shared()?;
         // This push does what a background one would: one upload at a time.
         r.cancel_push(&m.id);
-        let (m, report) = crate::remote::push::push(store, &r.cfg, &*r.os, &m.id, &AtomicBool::new(false))?;
+        let (m, report) = r.push(store, &m.id, &AtomicBool::new(false))?;
         if !report.already {
             crate::logln!(
                 "propel serve: {}: pushed to {} ({} objects, {} bytes, {:.0} ms)",
@@ -69,15 +69,8 @@ impl Inner {
             );
         }
         if req.drop_local {
-            let deps = self.live_dependents(&m.id);
-            if !deps.is_empty() {
-                return Err(PropelError::InUse {
-                    kind: "snapshot".into(),
-                    id: m.id.clone(),
-                    dependents: deps,
-                });
-            }
-            let freed = snapshots::drop_local_memory(store, &m.id, &self.hot_env())?;
+            let freed =
+                snapshots::drop_local_memory(store, &m.id, &self.hot_env(), &|| self.live_dependents(&m.id))?;
             crate::logln!(
                 "propel serve: {}: local memory dropped ({freed} bytes); it restores from {}",
                 m.id,

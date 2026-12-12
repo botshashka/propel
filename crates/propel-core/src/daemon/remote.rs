@@ -4,7 +4,10 @@
 //! A background push (a hibernate's `push`, or `--remote-push-hibernate`) waits for its
 //! snapshot's disk tier, then uploads it; a store that fails is retried with backoff
 //! ([`RETRY_MIN`] → [`RETRY_MAX`]) until it answers or the job is cancelled (`snapshots rm`, a
-//! prune, shutdown). Meanwhile the local tiers stay authoritative, and the job keeps the daemon
+//! prune, shutdown) — a cancel stops it inside an upload too. A push that can never succeed (the
+//! store holds other objects under its keys) is dropped, not retried. Every push leases its
+//! snapshot while it uploads, so remote GC elsewhere never takes an upload in progress for an
+//! interrupted one. Meanwhile the local tiers stay authoritative, and the job keeps the daemon
 //! up (`busy()`), as a pending disk tier does.
 
 use crate::remote::chunks::FetchPolicy;
@@ -48,15 +51,17 @@ impl std::fmt::Debug for Remote {
     }
 }
 
-/// A stop flag a sleeping thread wakes for.
+/// A stop flag a sleeping thread wakes for (and a push polls, `flag`).
 #[derive(Debug, Default)]
 struct Stop {
     stopped: Mutex<bool>,
     cv: Condvar,
+    flag: AtomicBool,
 }
 
 impl Stop {
     fn stop(&self) {
+        self.flag.store(true, Ordering::SeqCst);
         *self.stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.cv.notify_all();
     }
@@ -100,7 +105,7 @@ impl Remote {
         retry_min: Duration,
     ) -> Arc<Remote> {
         let leases = Arc::new(Leases::new(cfg.clone(), os.clone(), host));
-        let pushes = PushJobs::new(store.clone(), cfg.clone(), os.clone(), retry_min);
+        let pushes = PushJobs::new(store.clone(), cfg.clone(), os.clone(), leases.clone(), retry_min);
         Arc::new(Remote {
             cfg,
             os,
@@ -144,9 +149,40 @@ impl Remote {
         }
     }
 
+    /// Pushes snapshot `id` now (see [`crate::remote::push::push`]), leasing it meanwhile so no
+    /// remote prune takes the upload for an interrupted one.
+    pub fn push(
+        &self,
+        store: &Store,
+        id: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(crate::manifest::Manifest, crate::remote::push::PushReport)> {
+        push_leased(store, &self.cfg, &*self.os, &self.leases, id, cancel)
+    }
+
     /// Starts snapshot `id`'s background push (once per snapshot).
     pub fn push_later(&self, id: &str) {
         self.pushes.start(id);
+    }
+
+    /// The daemon's start with `--remote-push-hibernate`: the background pushes a previous
+    /// daemon left unfinished (they live in memory only) start again — every one of `committed`
+    /// (the volumes' hibernate snapshots) still here without a ready remote tier. Returns how
+    /// many started.
+    pub fn resume_pushes(&self, committed: impl IntoIterator<Item = String>) -> u32 {
+        if !self.push_on_hibernate {
+            return 0;
+        }
+        let mut n = 0;
+        for id in committed {
+            if snapshots::load(&self.pushes.store, &id)
+                .is_ok_and(|m| crate::eligibility::remote_ready(&m).is_none())
+            {
+                self.push_later(&id);
+                n += 1;
+            }
+        }
+        n
     }
 
     /// Background pushes running or waiting to retry.
@@ -177,6 +213,18 @@ impl Remote {
     }
 }
 
+fn push_leased(
+    store: &Store,
+    cfg: &RemoteConfig,
+    os: &dyn ObjectStore,
+    leases: &Arc<Leases>,
+    id: &str,
+    cancel: &AtomicBool,
+) -> Result<(crate::manifest::Manifest, crate::remote::push::PushReport)> {
+    let _lease = leases.acquire(id)?;
+    crate::remote::push::push(store, cfg, os, id, cancel)
+}
+
 #[derive(Debug)]
 struct Job {
     generation: u64,
@@ -189,17 +237,25 @@ struct PushJobs {
     store: Store,
     cfg: RemoteConfig,
     os: Arc<dyn ObjectStore>,
+    leases: Arc<Leases>,
     jobs: Mutex<BTreeMap<String, Job>>,
     next: AtomicU64,
     retry_min: Duration,
 }
 
 impl PushJobs {
-    fn new(store: Store, cfg: RemoteConfig, os: Arc<dyn ObjectStore>, retry_min: Duration) -> Arc<PushJobs> {
+    fn new(
+        store: Store,
+        cfg: RemoteConfig,
+        os: Arc<dyn ObjectStore>,
+        leases: Arc<Leases>,
+        retry_min: Duration,
+    ) -> Arc<PushJobs> {
         Arc::new(PushJobs {
             store,
             cfg,
             os,
+            leases,
             jobs: Mutex::new(BTreeMap::new()),
             next: AtomicU64::new(0),
             retry_min,
@@ -237,7 +293,6 @@ impl PushJobs {
     }
 
     fn run(&self, id: &str, stop: &Stop, generation: u64) {
-        let cancel = AtomicBool::new(false);
         let mut delay = self.retry_min;
         loop {
             if stop.is_stopped() {
@@ -256,7 +311,11 @@ impl PushJobs {
                     break;
                 }
             }
-            match crate::remote::push::push(&self.store, &self.cfg, &*self.os, id, &cancel) {
+            let pushed = push_leased(&self.store, &self.cfg, &*self.os, &self.leases, id, &stop.flag);
+            if stop.is_stopped() {
+                break;
+            }
+            match pushed {
                 Ok((_, r)) => {
                     crate::logln!(
                         "propel serve: {id}: pushed to {} ({} bytes, {:.0} ms)",

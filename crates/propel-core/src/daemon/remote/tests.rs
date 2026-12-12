@@ -189,3 +189,97 @@ fn a_stop_wakes_a_sleeper() {
     assert!(h.join().unwrap());
     assert!(s.is_stopped());
 }
+
+#[test]
+fn a_push_leases_its_snapshot_while_it_uploads() {
+    let (_d, s) = testkit::store();
+    testkit::commit(&s);
+    let os = Arc::new(MemStore::new());
+    os.set_put_delay(Duration::from_millis(30));
+    let r = remote(&s, &os, Duration::from_millis(5));
+    r.push_later(ID);
+    let lease = crate::remote::lease_key(&testkit::cfg(), ID, "h_0123456789abcdef");
+    wait_for("the lease", || os.object(&lease).is_some());
+    assert!(
+        !os.keys().iter().any(|k| k.ends_with("/manifest.json")),
+        "leased before the manifest"
+    );
+    wait_for("the push", || r.pushes_pending() == 0);
+    assert!(os.keys().iter().any(|k| k.ends_with("/manifest.json")));
+    assert!(os.object(&lease).is_none(), "released with the push");
+    // The foreground push leases too.
+    let (_d2, s2) = testkit::store();
+    testkit::commit(&s2);
+    let os2 = Arc::new(MemStore::new());
+    let r2 = remote(&s2, &os2, RETRY_MIN);
+    r2.push(&s2, ID, &AtomicBool::new(false)).unwrap();
+    assert!(os2.log().iter().any(|l| l.method == "PUT" && l.key == lease));
+    assert!(os2.object(&lease).is_none());
+}
+
+#[test]
+fn a_push_the_store_refuses_for_good_is_dropped_not_retried() {
+    let (_d, s) = testkit::store();
+    let local = testkit::commit(&s);
+    let os = Arc::new(MemStore::new());
+    let prefix = crate::remote::snapshot_prefix(&testkit::cfg(), &local.fingerprint_hash, ID);
+    os.insert(
+        &format!("{prefix}/vmstate"),
+        b"someone else's",
+        jiff::Timestamp::now(),
+    );
+    let r = remote(&s, &os, Duration::from_millis(5));
+    r.push_later(ID);
+    wait_for("the job to end", || r.pushes_pending() == 0);
+    let heads = os
+        .log()
+        .iter()
+        .filter(|l| l.method == "HEAD" && l.key.ends_with("/vmstate"))
+        .count();
+    assert_eq!(heads, 1, "tried once");
+}
+
+#[test]
+fn cancelling_stops_a_push_that_is_uploading() {
+    let (_d, s) = testkit::store();
+    testkit::commit(&s);
+    let os = Arc::new(MemStore::new());
+    let r = remote(&s, &os, Duration::from_millis(5));
+    // The lease goes up at once; then every upload is slow.
+    let lease = crate::remote::lease_key(&testkit::cfg(), ID, "h_0123456789abcdef");
+    os.set_put_delay(Duration::from_millis(300));
+    r.push_later(ID);
+    wait_for("the lease", || os.object(&lease).is_some());
+    std::thread::sleep(Duration::from_millis(400));
+    let t = Instant::now();
+    r.cancel_push(ID);
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert_eq!(r.pushes_pending(), 0);
+    assert!(!os.keys().iter().any(|k| k.ends_with("/manifest.json")));
+}
+
+#[test]
+fn a_restart_resumes_the_hibernate_pushes_a_previous_daemon_left() {
+    let (_d, s) = testkit::store();
+    testkit::commit(&s);
+    let os = Arc::new(MemStore::new());
+    // Without --remote-push-hibernate nothing is pushed on its own.
+    let off = remote(&s, &os, RETRY_MIN);
+    assert_eq!(off.resume_pushes([ID.to_owned()]), 0);
+    assert_eq!(off.pushes_pending(), 0);
+    let on = Remote::with_retry(
+        &s,
+        testkit::cfg(),
+        os.clone(),
+        "h_0123456789abcdef".into(),
+        FetchPolicy::default(),
+        true,
+        RETRY_MIN,
+    );
+    // A snapshot that is gone is skipped; one not yet in the store is pushed again.
+    assert_eq!(on.resume_pushes(["snp_gone".to_owned(), ID.to_owned()]), 1);
+    wait_for("the push", || on.pushes_pending() == 0);
+    assert!(os.keys().iter().any(|k| k.ends_with("/manifest.json")));
+    // Pushed: a later start leaves it be.
+    assert_eq!(on.resume_pushes([ID.to_owned()]), 0);
+}

@@ -19,8 +19,16 @@ fn a_lease_pins_for_its_ttl() {
     assert_eq!(v["expires_at"], "2026-12-12T10:05:00Z");
     assert!(LeaseBody::pins(&raw, now));
     assert!(
-        !LeaseBody::pins(&raw, "2026-12-12T10:05:00Z".parse().unwrap()),
-        "expired at its instant"
+        LeaseBody::pins(&raw, "2026-12-12T10:09:59Z".parse().unwrap()),
+        "a reader whose clock runs up to SKEW ahead still sees it pin"
+    );
+    assert!(
+        !LeaseBody::pins(&raw, "2026-12-12T10:10:00Z".parse().unwrap()),
+        "expired SKEW past its expires_at"
+    );
+    assert!(
+        LeaseBody::pins(br#"{"expires_at":"9999-12-31T23:59:59Z"}"#, now),
+        "no overflow at the end of time"
     );
     assert!(
         LeaseBody::pins(b"not json", now),
@@ -30,7 +38,7 @@ fn a_lease_pins_for_its_ttl() {
         LeaseBody::pins(br#"{"expires_at":"2099-01-01T00:00:00Z"}"#, now),
         "only expires_at is needed"
     );
-    assert_eq!((TTL.as_secs(), RENEW.as_secs()), (300, 60));
+    assert_eq!((TTL.as_secs(), RENEW.as_secs(), SKEW.as_secs()), (300, 60, 300));
 }
 
 #[test]
@@ -114,4 +122,24 @@ fn release_all_deletes_every_held_lease() {
         m.keys().is_empty(),
         "a guard dropped after release_all is a no-op"
     );
+}
+
+/// A release's DELETE and a concurrent first acquire's PUT are ordered by the lock: whichever
+/// way they interleave, a held lease is in the store.
+#[test]
+fn a_release_racing_an_acquire_never_deletes_the_new_lease() {
+    let m = Arc::new(MemStore::new());
+    let l = Arc::new(Leases::new(testkit::cfg(), m.clone(), "h_00".into()));
+    for _ in 0..200 {
+        let a = l.acquire(SNAP).unwrap();
+        let l2 = l.clone();
+        let t = std::thread::spawn(move || l2.acquire(SNAP).unwrap());
+        drop(a);
+        let b = t.join().unwrap();
+        assert_eq!(l.held(), [SNAP]);
+        assert!(m.get(&key("h_00")).is_ok(), "the held lease is in the store");
+        drop(b);
+        assert!(l.held().is_empty());
+        assert!(m.get(&key("h_00")).is_err());
+    }
 }

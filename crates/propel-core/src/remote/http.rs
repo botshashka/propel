@@ -332,13 +332,14 @@ impl ObjectStore for HttpStore {
         let mut resp = req.call().map_err(|e| Self::transport(key, e))?;
         match resp.status().as_u16() {
             404 => Ok(None),
-            s if (200..300).contains(&s) => Ok(Some(
-                resp.headers()
-                    .get("content-length")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0),
-            )),
+            // No (readable) length is no answer: a push must never take it for an empty object.
+            s if (200..300).contains(&s) => resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse().ok())
+                .map(Some)
+                .ok_or_else(|| Self::transport(key, "a HEAD answer without a Content-Length")),
             _ => Err(Self::status_error(key, &mut resp)),
         }
     }
@@ -360,6 +361,7 @@ impl ObjectStore for HttpStore {
     fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StoreError> {
         let mut out = Vec::new();
         let mut token: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
         loop {
             let mut q = vec![
                 ("list-type".to_owned(), "2".to_owned()),
@@ -387,6 +389,13 @@ impl ObjectStore for HttpStore {
                 parse_list(&String::from_utf8_lossy(&body)).map_err(|e| Self::transport(prefix, e))?;
             out.extend(page);
             match next {
+                // A store that hands a token back again would page forever.
+                Some(t) if !seen.insert(t.clone()) => {
+                    return Err(Self::transport(
+                        prefix,
+                        format!("the listing repeats its continuation token {t:?}"),
+                    ));
+                }
                 Some(t) => token = Some(t),
                 None => break,
             }

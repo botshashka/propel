@@ -149,7 +149,26 @@ pub fn prune(
             Err(r) => r,
         };
         if !dry_run {
-            remove(l, os, cfg, &leases)?;
+            // Leases again, right before the deletes: a host that started paging from it (or
+            // pushing it) since the first read keeps it.
+            let again = super::lease::read(cfg, os, &l.id, now)
+                .map_err(|e| store_err(e, &format!("reading the leases on {}", l.id)))?;
+            let hosts: Vec<&str> = again
+                .iter()
+                .filter(|(_, p)| *p)
+                .map(|(h, _)| h.as_str())
+                .collect();
+            if !hosts.is_empty() {
+                out.kept.push(RemotePruned {
+                    id: l.id.clone(),
+                    key: l.rel.clone(),
+                    reason: "leased".into(),
+                    bytes: l.bytes(),
+                    detail: Some(format!("leased by {}", hosts.join(", "))),
+                });
+                continue;
+            }
+            remove(l, os, cfg, &again)?;
         }
         out.freed_bytes += l.bytes();
         out.removed.push(RemotePruned {

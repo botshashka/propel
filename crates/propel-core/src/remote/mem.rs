@@ -31,6 +31,8 @@ struct State {
     corrupt: Vec<String>,
     /// Range GETs take this long first.
     delay: Duration,
+    /// PUTs take this long before they read their body.
+    put_delay: Duration,
     /// PUTs fail with this status while set.
     refuse_puts: Option<u16>,
     /// DELETEs fail with this status while set.
@@ -70,6 +72,11 @@ impl MemStore {
     /// Range GETs wait `d` before they answer.
     pub fn set_delay(&self, d: Duration) {
         self.lock().delay = d;
+    }
+
+    /// PUTs wait `d` before they read their body (a slow upload).
+    pub fn set_put_delay(&self, d: Duration) {
+        self.lock().put_delay = d;
     }
 
     /// PUTs answer `status` (`None`: they succeed again).
@@ -189,6 +196,10 @@ impl ObjectStore for MemStore {
     }
 
     fn put(&self, key: &str, body: &mut dyn Read, len: u64, sha256: &Sha256Hex) -> Result<(), StoreError> {
+        let wait = self.lock().put_delay;
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
         let mut st = self.begin("PUT", key, None)?;
         if let Some(status) = st.refuse_puts {
             return Err(StoreError::Status {

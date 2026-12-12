@@ -1315,11 +1315,11 @@ fn dropping_local_memory_needs_a_ready_remote_tier_and_keeps_the_index() {
     let env = Counting::default();
     let dir = fx.store.snapshot_dir(&m.id);
     // No remote tier (or one still uploading): refused, nothing touched.
-    let e = drop_local_memory(&fx.store, &m.id, &env).unwrap_err();
+    let e = drop_local_memory(&fx.store, &m.id, &env, &Vec::new).unwrap_err();
     assert_eq!(e.code(), ErrorCode::InvalidArgument, "{e}");
     m.artifacts.mem.tiers.remote = Some(remote_tier(RemoteTierState::Pending));
     write_manifest(&fx.store, &m).unwrap();
-    assert!(drop_local_memory(&fx.store, &m.id, &env).is_err());
+    assert!(drop_local_memory(&fx.store, &m.id, &env, &Vec::new).is_err());
     assert!(dir.join(store::MEM_CHUNKS).exists() && fx.store.shm_hot(&m.id).exists());
     let row = &rows(&fx.store, Some(&host_for(&m)), now()).unwrap()[0];
     assert_eq!(row.remote, Some(RemoteTierState::Pending));
@@ -1330,7 +1330,7 @@ fn dropping_local_memory_needs_a_ready_remote_tier_and_keeps_the_index() {
     m.artifacts.mem.tiers.disk.as_mut().unwrap().state = DiskTierState::Pending;
     write_manifest(&fx.store, &m).unwrap();
     assert!(
-        drop_local_memory(&fx.store, &m.id, &env)
+        drop_local_memory(&fx.store, &m.id, &env, &Vec::new)
             .unwrap_err()
             .to_string()
             .contains("still being written")
@@ -1338,8 +1338,13 @@ fn dropping_local_memory_needs_a_ready_remote_tier_and_keeps_the_index() {
     m.artifacts.mem.tiers.disk = disk;
     write_manifest(&fx.store, &m).unwrap();
 
+    // A live instance restoring from it, found under the tier lock: in_use, nothing touched.
+    let e = drop_local_memory(&fx.store, &m.id, &env, &|| vec!["i-1".into()]).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InUse, "{e}");
+    assert!(dir.join(store::MEM_CHUNKS).exists() && fx.store.shm_hot(&m.id).exists());
+
     let chunks = std::fs::metadata(dir.join(store::MEM_CHUNKS)).unwrap().len();
-    let freed = drop_local_memory(&fx.store, &m.id, &env).unwrap();
+    let freed = drop_local_memory(&fx.store, &m.id, &env, &Vec::new).unwrap();
     assert!(freed > chunks, "the hot file and mem.chunks: {freed}");
     assert!(!dir.join(store::MEM_CHUNKS).exists() && !fx.store.shm_hot(&m.id).exists());
     assert!(
@@ -1350,7 +1355,7 @@ fn dropping_local_memory_needs_a_ready_remote_tier_and_keeps_the_index() {
     assert!(after.artifacts.mem.tiers.hot.is_none() && after.artifacts.mem.tiers.disk.is_none());
     assert_eq!(*env.released.borrow(), [HotKind::Tmpfs]);
     // Idempotent: nothing left to drop.
-    assert_eq!(drop_local_memory(&fx.store, &m.id, &env).unwrap(), 0);
+    assert_eq!(drop_local_memory(&fx.store, &m.id, &env, &Vec::new).unwrap(), 0);
 
     // Only remote now: never lost, eligible where the daemon's store is the tier's, else a
     // store mismatch.

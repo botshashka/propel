@@ -297,3 +297,55 @@ fn read_index_checks_its_pin_and_its_shape() {
     t.index_sha256 = Sha256Hex::of(b"[]");
     assert!(read_index(&path, &t, 1).is_err(), "not an index");
 }
+
+#[test]
+fn a_store_serving_more_than_the_manifest_says_is_cut_off() {
+    let (_d, s, os, src) = remote();
+    os.tamper(&format!("{}/vmstate", src.prefix), |b| {
+        b.extend(vec![0u8; 1 << 20])
+    });
+    let e = pull(&s, &os, &src, ID, false, &no()).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::RemoteFetchFailed, "{e}");
+    assert!(e.to_string().contains("vmstate"), "{e}");
+    assert!(snapshots::load(&s, ID).is_err(), "nothing committed");
+
+    // The writer itself: up to its limit, not a byte past it.
+    let mut w = Limited {
+        inner: Vec::new(),
+        left: 4,
+    };
+    w.write_all(b"abcd").unwrap();
+    assert!(w.write_all(b"e").is_err());
+    w.flush().unwrap();
+    assert_eq!(w.inner, b"abcd");
+}
+
+#[test]
+fn chunks_pulled_for_a_snapshot_that_gained_a_disk_tier_meanwhile_are_discarded() {
+    let (_d, s, os, src) = remote();
+    pull(&s, &os, &src, ID, false, &no()).unwrap();
+    // A snapshot already here with a ready disk tier: the chunks aren't wanted at all.
+    let (_d2, s2) = testkit::store();
+    testkit::commit(&s2);
+    let before = std::fs::read(s2.snapshot_dir(ID).join("mem.chunks")).unwrap();
+    let (m, _) = pull(&s2, &os, &src, ID, true, &no()).unwrap();
+    assert!(snapshots::disk_ready(&m));
+    assert_eq!(
+        std::fs::read(s2.snapshot_dir(ID).join("mem.chunks")).unwrap(),
+        before
+    );
+    // A disk tier being written when the pull commits stays (its files are someone else's).
+    let mut now = snapshots::load(&s, ID).unwrap();
+    snapshots::mark_disk_pending(&mut now);
+    snapshots::write_manifest(&s, &now).unwrap();
+    let (m, _) = pull(&s, &os, &src, ID, true, &no()).unwrap();
+    assert!(snapshots::disk_pending(&m), "left to its writer");
+    assert!(
+        !s.snapshot_dir(ID).join("mem.chunks").exists(),
+        "nothing renamed in"
+    );
+    assert!(
+        std::fs::read_dir(s.snapshots_dir().join(store::STAGING)).map_or(true, |mut d| d.next().is_none()),
+        "the temp dir is gone"
+    );
+}

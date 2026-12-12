@@ -6,7 +6,12 @@
 //! upload in progress (or an interrupted one, which remote GC removes once it is old). Objects
 //! are never overwritten: an object already there with the expected size is an earlier,
 //! interrupted push of the same snapshot (each PUT is atomic and its payload sha256 signed), so
-//! a retried push resumes where it stopped.
+//! a retried push resumes where it stopped; one there with another size, or a manifest that
+//! describes another snapshot, refuses the push for good (`invalid_argument`: no retry can
+//! succeed). Right before the manifest, every object is checked again (HEAD, its size), so a
+//! remote prune that removed an old, interrupted upload meanwhile fails the push instead of
+//! publishing a manifest without its objects; the daemon also leases the snapshot while it
+//! pushes, which remote GC keeps.
 
 use super::{ObjectStore, RemoteConfig, StoreError, snapshot_prefix};
 use crate::assets::download::sha256_file;
@@ -137,26 +142,40 @@ pub fn push(
                 && crate::eligibility::remote_ready(&theirs)
                     .is_some_and(|r| r.index_sha256 == tier.index_sha256);
             if !same {
-                return Err(PropelError::RemoteStoreFailed {
-                    message: format!(
+                return Err(not_pushable(
+                    &m,
+                    &format!(
                         "{manifest_key} exists and describes a different snapshot; remote objects are never overwritten"
                     ),
-                });
+                ));
             }
             report.skipped.push(store::MANIFEST.into());
         }
         Ok(None) => {
+            let mut sent = Vec::new();
             for name in &super::OBJECTS[..super::OBJECTS.len() - 1] {
                 if cancel.load(Ordering::SeqCst) {
-                    return Err(PropelError::Internal(format!("{id}: the push was cancelled")));
+                    return Err(cancelled(id));
                 }
-                upload(
-                    os,
-                    &dir.join(name),
-                    &format!("{prefix}/{name}"),
-                    name,
-                    &mut report,
-                )?;
+                let key = format!("{prefix}/{name}");
+                if let Some(len) = upload(os, &m, &dir.join(name), &key, name, cancel, &mut report)? {
+                    sent.push((key, len));
+                }
+            }
+            // Still all there (a remote prune may have taken an old, interrupted upload's
+            // objects meanwhile): the manifest never goes up without them.
+            for (key, len) in &sent {
+                match os.head(key) {
+                    Ok(Some(n)) if n == *len => {}
+                    Ok(got) => {
+                        return Err(PropelError::RemoteStoreFailed {
+                            message: format!(
+                                "{key} went away during the push ({got:?} bytes, not {len}); a retry uploads it again"
+                            ),
+                        });
+                    }
+                    Err(e) => return Err(store_err(e, &format!("checking {key} again"))),
+                }
             }
             let body = remote.to_json_pretty();
             super::put_bytes(os, &manifest_key, &body).map_err(|e| store_err(e, "uploading the manifest"))?;
@@ -175,37 +194,72 @@ pub fn push(
     Ok((now, report))
 }
 
-/// Uploads `path` as `key` unless an object of its size is there already. A missing
-/// `boot.log` is skipped (an old snapshot may have none); every other file must exist.
-fn upload(os: &dyn ObjectStore, path: &Path, key: &str, name: &str, report: &mut PushReport) -> Result<()> {
+fn cancelled(id: &str) -> PropelError {
+    PropelError::Internal(format!("{id}: the push was cancelled"))
+}
+
+/// A file read that fails once `cancel` is set: a cancelled push stops inside an upload (a
+/// `mem.chunks` of gigabytes), not only between objects.
+struct Cancellable<'a, R> {
+    inner: R,
+    cancel: &'a AtomicBool,
+}
+
+impl<R: std::io::Read> std::io::Read for Cancellable<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.load(Ordering::SeqCst) {
+            // Not `Interrupted`: readers retry that.
+            return Err(std::io::Error::other("the push was cancelled"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+/// Uploads `path` as `key` unless an object of its size is there already; its size, or `None`
+/// for a missing `boot.log` (skipped: an old snapshot may have none). Every other file must
+/// exist.
+fn upload(
+    os: &dyn ObjectStore,
+    m: &Manifest,
+    path: &Path,
+    key: &str,
+    name: &str,
+    cancel: &AtomicBool,
+    report: &mut PushReport,
+) -> Result<Option<u64>> {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == store::BOOT_LOG => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == store::BOOT_LOG => return Ok(None),
         Err(e) => return Err(PropelError::io("read", path, e)),
     };
     let len = meta.len();
     match os.head(key) {
         Ok(Some(n)) if n == len => {
             report.skipped.push(name.to_owned());
-            return Ok(());
+            return Ok(Some(len));
         }
         Ok(Some(n)) => {
-            return Err(PropelError::RemoteStoreFailed {
-                message: format!(
+            return Err(not_pushable(
+                m,
+                &format!(
                     "{key} exists with {n} bytes, not this snapshot's {len}; remote objects are never overwritten"
                 ),
-            });
+            ));
         }
         Ok(None) => {}
         Err(e) => return Err(store_err(e, &format!("checking {name}"))),
     }
     let sha = sha256_file(path).map_err(|e| PropelError::io("read", path, e))?;
-    let mut f = std::fs::File::open(path).map_err(|e| PropelError::io("open", path, e))?;
-    os.put(key, &mut f, len, &sha)
-        .map_err(|e| store_err(e, &format!("uploading {name}")))?;
+    let f = std::fs::File::open(path).map_err(|e| PropelError::io("open", path, e))?;
+    let mut r = Cancellable { inner: f, cancel };
+    let put = os.put(key, &mut r, len, &sha);
+    if cancel.load(Ordering::SeqCst) {
+        return Err(cancelled(&m.id));
+    }
+    put.map_err(|e| store_err(e, &format!("uploading {name}")))?;
     report.uploaded.push(name.to_owned());
     report.bytes += len;
-    Ok(())
+    Ok(Some(len))
 }
 
 #[cfg(test)]

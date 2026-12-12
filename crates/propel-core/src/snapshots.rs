@@ -848,10 +848,24 @@ pub fn evict_hot(store: &Store, id: &str, env: &dyn HotEnv) -> Result<Option<u64
 /// is ready — the manifest is re-committed without the hot and disk tiers first (a restore then
 /// pages from the store), then the hot file and `mem.chunks` go. `mem.index.json` stays: a lazy
 /// restore reads it locally (pinned by the remote tier's `index_sha256`). Waits for the tier
-/// lock. The caller refuses while a live instance restores from it. Returns the bytes freed.
-pub fn drop_local_memory(store: &Store, id: &str, env: &dyn HotEnv) -> Result<u64> {
+/// lock, then refuses `in_use` while `dependents` (asked under it, so no restore that waited for
+/// it is missed) names a live instance restoring from it. Returns the bytes freed.
+pub fn drop_local_memory(
+    store: &Store,
+    id: &str,
+    env: &dyn HotEnv,
+    dependents: &dyn Fn() -> Vec<String>,
+) -> Result<u64> {
     let _l =
         crate::fsx::lock_file(&tier_lock_path(store, id), true)?.expect("a blocking lock is always taken");
+    let deps = dependents();
+    if !deps.is_empty() {
+        return Err(PropelError::InUse {
+            kind: "snapshot".into(),
+            id: id.into(),
+            dependents: deps,
+        });
+    }
     let mut m = load(store, id)?;
     if crate::eligibility::remote_ready(&m).is_none() {
         return Err(PropelError::InvalidArgument(format!(

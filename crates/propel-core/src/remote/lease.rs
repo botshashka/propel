@@ -1,7 +1,8 @@
 //! Remote pins (spec §3.2): `leases/<snapshot_id>/<host_id>` `{"expires_at": …}`, written while
 //! any instance on this host pages from (or was restored from) a remote snapshot, renewed every
 //! [`RENEW`], good for [`TTL`], and deleted when the last such instance ends. Remote GC keeps a
-//! snapshot with any unexpired lease, so a host that dies keeps it pinned for at most `TTL`.
+//! snapshot with any lease that hasn't been expired for [`SKEW`] by GC's clock (the writer's
+//! clock set `expires_at`), so a host that dies keeps it pinned for at most `TTL + SKEW`.
 
 use super::{ObjectStore, RemoteConfig, StoreError, lease_key, lease_prefix, put_bytes};
 use crate::Result;
@@ -15,6 +16,10 @@ use std::time::Duration;
 pub const TTL: Duration = Duration::from_secs(300);
 /// How often a held lease is renewed.
 pub const RENEW: Duration = Duration::from_secs(60);
+/// How far apart two hosts' clocks may be: a lease pins until this long past its `expires_at`
+/// on the reader's clock, so a writer whose clock runs behind never sees its fresh lease
+/// collected.
+pub const SKEW: Duration = Duration::from_secs(300);
 
 /// A lease object's body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,10 +41,14 @@ impl LeaseBody {
         }
     }
 
-    /// Whether a lease object's raw body still pins at `now`. One that doesn't parse pins (GC
-    /// never deletes on a guess); it is only ever this host's own write or an operator's.
+    /// Whether a lease object's raw body still pins at `now` (the reader's clock): until
+    /// [`SKEW`] past its `expires_at`. One that doesn't parse pins (GC never deletes on a
+    /// guess); it is only ever this host's own write or an operator's.
     pub fn pins(raw: &[u8], now: Timestamp) -> bool {
-        serde_json::from_slice::<LeaseBody>(raw).map_or(true, |b| b.expires_at > now)
+        let skew = SignedDuration::try_from(SKEW).expect("a small duration");
+        serde_json::from_slice::<LeaseBody>(raw).map_or(true, |b| {
+            b.expires_at.checked_add(skew).map_or(true, |until| until > now)
+        })
     }
 }
 
@@ -146,11 +155,13 @@ impl Leases {
             return;
         }
         held.remove(snapshot);
-        drop(held);
+        // Deleted under the lock, as `acquire` writes under it: a concurrent first acquire's
+        // PUT can't land before this DELETE and be removed by it.
         if let Err(e) = self.os.delete(&lease_key(&self.cfg, snapshot, &self.host)) {
             // It lapses within TTL anyway.
             crate::logln!("propel serve: warning: removing the lease on {snapshot}: {e}");
         }
+        drop(held);
     }
 
     /// Rewrites every held lease (the renewer calls it every [`RENEW`]). Failures are logged:

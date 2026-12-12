@@ -151,8 +151,9 @@ impl RemoteChunks {
 }
 
 /// Frames fetched so far, at their `mem.chunks` offsets in a sparse file that is unlinked as
-/// soon as it is open (only the handle names it). A failed write or read turns it off: the
-/// frame is fetched again instead, never served unverified.
+/// soon as it is open (only the handle names it). A frame whose write failed is not kept, and
+/// one that reads back short or fails its sha256 is forgotten: either is fetched again, never
+/// served unverified.
 #[derive(Debug)]
 pub struct Spill {
     file: std::fs::File,

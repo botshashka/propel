@@ -115,7 +115,7 @@ fn an_object_of_another_size_is_never_overwritten() {
     let prefix = snapshot_prefix(&cfg, &local.fingerprint_hash, ID);
     super::super::put_bytes(&m, &format!("{prefix}/vmstate"), b"someone else's").unwrap();
     let e = push(&s, &cfg, &m, ID, &no()).unwrap_err();
-    assert_eq!(e.code(), ErrorCode::RemoteStoreFailed);
+    assert_eq!(e.code(), ErrorCode::InvalidArgument, "no retry can succeed");
     assert!(e.to_string().contains("never overwritten"), "{e}");
     assert_eq!(m.object(&format!("{prefix}/vmstate")).unwrap(), b"someone else's");
     assert!(
@@ -227,4 +227,120 @@ fn a_cancelled_push_stops_between_objects() {
     let e = push(&s, &testkit::cfg(), &m, ID, &AtomicBool::new(true)).unwrap_err();
     assert!(e.to_string().contains("cancelled"), "{e}");
     assert!(m.keys().is_empty());
+}
+
+/// A store that runs `on_put` when `mem.chunks` is uploaded (after reading part of it).
+type Hook = Box<dyn Fn(&MemStore) + Send + Sync>;
+
+struct Hooked {
+    inner: MemStore,
+    on_put: Hook,
+}
+
+impl std::fmt::Debug for Hooked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hooked").finish_non_exhaustive()
+    }
+}
+
+impl crate::remote::RangeGet for Hooked {
+    fn get_range(&self, key: &str, off: u64, len: u64) -> std::result::Result<Vec<u8>, StoreError> {
+        self.inner.get_range(key, off, len)
+    }
+}
+
+impl ObjectStore for Hooked {
+    fn get(&self, key: &str) -> std::result::Result<Vec<u8>, StoreError> {
+        self.inner.get(key)
+    }
+    fn get_to(&self, key: &str, dst: &mut dyn std::io::Write) -> std::result::Result<u64, StoreError> {
+        self.inner.get_to(key, dst)
+    }
+    fn put(
+        &self,
+        key: &str,
+        body: &mut dyn std::io::Read,
+        len: u64,
+        sha256: &Sha256Hex,
+    ) -> std::result::Result<(), StoreError> {
+        if key.ends_with("/mem.chunks") {
+            let mut first = [0u8; 1];
+            body.read_exact(&mut first).unwrap();
+            (self.on_put)(&self.inner);
+            let mut rest = Vec::new();
+            body.read_to_end(&mut rest).map_err(|e| StoreError::Transport {
+                key: key.into(),
+                message: e.to_string(),
+            })?;
+            let mut all = first.to_vec();
+            all.extend(rest);
+            return self.inner.put(key, &mut &all[..], len, sha256);
+        }
+        self.inner.put(key, body, len, sha256)
+    }
+    fn head(&self, key: &str) -> std::result::Result<Option<u64>, StoreError> {
+        self.inner.head(key)
+    }
+    fn delete(&self, key: &str) -> std::result::Result<(), StoreError> {
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> std::result::Result<Vec<crate::remote::ObjectInfo>, StoreError> {
+        self.inner.list(prefix)
+    }
+}
+
+#[test]
+fn a_cancel_stops_a_push_inside_an_upload() {
+    let (_d, s) = testkit::store();
+    testkit::commit(&s);
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let c = cancel.clone();
+    let os = Hooked {
+        inner: MemStore::new(),
+        on_put: Box::new(move |_: &MemStore| c.store(true, Ordering::SeqCst)),
+    };
+    let e = push(&s, &testkit::cfg(), &os, ID, &cancel).unwrap_err();
+    assert!(e.to_string().contains("cancelled"), "{e}");
+    assert!(
+        !os.inner
+            .keys()
+            .iter()
+            .any(|k| k.ends_with("/mem.chunks") || k.ends_with("/manifest.json")),
+        "{:?}",
+        os.inner.keys()
+    );
+}
+
+#[test]
+fn an_object_removed_during_the_push_fails_it_before_the_manifest() {
+    let (_d, s) = testkit::store();
+    testkit::commit(&s);
+    // A remote prune takes the (old-looking) vmstate while mem.chunks uploads.
+    let os = Hooked {
+        inner: MemStore::new(),
+        on_put: Box::new(|m: &MemStore| {
+            let k = m.keys().into_iter().find(|k| k.ends_with("/vmstate")).unwrap();
+            m.delete(&k).unwrap();
+        }),
+    };
+    let e = push(&s, &testkit::cfg(), &os, ID, &no()).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::RemoteStoreFailed, "a retry uploads it again");
+    assert!(e.to_string().contains("went away"), "{e}");
+    assert!(!os.inner.keys().iter().any(|k| k.ends_with("/manifest.json")));
+    assert!(
+        snapshots::load(&s, ID)
+            .unwrap()
+            .artifacts
+            .mem
+            .tiers
+            .remote
+            .is_none()
+    );
+    // The retry (the hook is harmless now: vmstate is gone already) re-uploads it.
+    let os2 = MemStore::new();
+    for k in os.inner.keys() {
+        os2.insert(&k, &os.inner.object(&k).unwrap(), jiff::Timestamp::now());
+    }
+    let (_, r) = push(&s, &testkit::cfg(), &os2, ID, &no()).unwrap();
+    assert!(r.uploaded.contains(&"vmstate".to_owned()), "{r:?}");
 }

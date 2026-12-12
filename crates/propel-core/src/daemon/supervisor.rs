@@ -377,6 +377,13 @@ impl Supervisor {
                 },
                 r.leases.host()
             );
+            let committed = crate::volume::list(&inner.cfg.store)
+                .into_iter()
+                .filter_map(|v| v.committed_snapshot);
+            let resumed = r.resume_pushes(committed);
+            if resumed > 0 {
+                crate::logln!("propel serve: reconcile: {resumed} hibernate push(es) resumed");
+            }
         }
         let gateways = inner.reconcile_gateways();
         if gateways > 0 {
