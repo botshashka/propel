@@ -58,9 +58,16 @@ fn git_build_id(root: &Path) -> String {
 fn linux_payload() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let mut rs = String::new();
-    for (env_var, name, stub) in [
-        ("PROPEL_LINUX_AARCH64", "LINUX_AARCH64", "linux-aarch64.stub"),
-        ("PROPEL_LINUX_X86_64", "LINUX_X86_64", "linux-x86_64.stub"),
+    // With each ELF's `e_machine`: an aarch64 daemon given as the x86_64 one would only fail
+    // inside the distro.
+    for (env_var, name, stub, machine) in [
+        (
+            "PROPEL_LINUX_AARCH64",
+            "LINUX_AARCH64",
+            "linux-aarch64.stub",
+            0xB7u16,
+        ),
+        ("PROPEL_LINUX_X86_64", "LINUX_X86_64", "linux-x86_64.stub", 0x3E),
     ] {
         println!("cargo:rerun-if-env-changed={env_var}");
         let (path, sha) = match env::var_os(env_var).filter(|v| !v.is_empty()) {
@@ -71,6 +78,13 @@ fn linux_payload() {
                 assert!(
                     bytes.starts_with(b"\x7fELF"),
                     "{env_var}={} is not an ELF binary",
+                    p.display()
+                );
+                let got = bytes.get(18..20).map(|m| u16::from_le_bytes([m[0], m[1]]));
+                assert_eq!(
+                    got,
+                    Some(machine),
+                    "{env_var}={} is an ELF for another machine (e_machine {got:x?}, want {machine:#x})",
                     p.display()
                 );
                 (

@@ -593,14 +593,15 @@ fn dist(target: Option<String>) -> Result<PathBuf> {
         None => host_triple()?,
     };
     let id = build_id(&root);
+    ensure!(
+        !target.contains("windows") || target.starts_with("x86_64"),
+        "{target}: the Windows client is x86_64 only (its WSL2 daemon is x86_64)"
+    );
     let payload = match bridge_payload(&target) {
         Some((linux, var)) => {
             let prebuilt = std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from);
             let bin = match prebuilt {
-                Some(p) => {
-                    ensure!(p.is_file(), "{var}={}: no such file", p.display());
-                    p
-                }
+                Some(p) => prebuilt_payload(&p, var, &id)?,
                 None => dist_one(&root, linux, None, &id)?.join("propel"),
             };
             Some((bin, var))
@@ -613,6 +614,24 @@ fn dist(target: Option<String>) -> Result<PathBuf> {
         payload.as_ref().map(|(p, v)| (p.as_path(), *v)),
         &id,
     )
+}
+
+/// A prebuilt daemon given in `var`, made absolute (cargo runs the CLI's `build.rs` elsewhere),
+/// and refused unless it is of this build (`id` is in its bytes, as in every `propel`): a
+/// client whose embedded daemon reports another build would reinstall it on every command,
+/// then refuse it.
+fn prebuilt_payload(p: &Path, var: &str, id: &str) -> Result<PathBuf> {
+    let p = p
+        .canonicalize()
+        .with_context(|| format!("{var}={}", p.display()))?;
+    ensure!(p.is_file(), "{var}={}: not a file", p.display());
+    let bytes = fs::read(&p).with_context(|| format!("{var}={}", p.display()))?;
+    ensure!(
+        bytes.windows(id.len()).any(|w| w == id.as_bytes()),
+        "{var}={} is not build {id}: build it with the same PROPEL_BUILD_ID (or unset {var} to build it here)",
+        p.display()
+    );
+    Ok(p)
 }
 
 fn dist_one(
@@ -663,6 +682,11 @@ fn dist_one(
         "--target",
         target,
     ]);
+    // Only the payload this target embeds: one exported in the shell for another target never
+    // ends up in this binary.
+    cargo
+        .env_remove("PROPEL_LINUX_AARCH64")
+        .env_remove("PROPEL_LINUX_X86_64");
     if let Some((p, var)) = linux_payload {
         cargo.env(var, p);
     }
@@ -1042,6 +1066,20 @@ mod tests {
         assert_eq!(bridge_payload("x86_64-unknown-linux-musl"), None);
         assert_eq!(exe_name("x86_64-pc-windows-msvc"), "propel.exe");
         assert_eq!(exe_name("aarch64-apple-darwin"), "propel");
+        assert!(dist(Some("aarch64-pc-windows-msvc".into())).is_err());
+    }
+
+    #[test]
+    fn a_prebuilt_daemon_must_be_this_build() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("propel");
+        fs::write(&bin, b"\x7fELF...build-abc123def456...").unwrap();
+        let p = prebuilt_payload(&bin, "PROPEL_LINUX_X86_64", "abc123def456").unwrap();
+        assert!(p.is_absolute());
+        let e = prebuilt_payload(&bin, "PROPEL_LINUX_X86_64", "0123456789ab").unwrap_err();
+        assert!(e.to_string().contains("is not build 0123456789ab"), "{e}");
+        assert!(prebuilt_payload(&d.path().join("missing"), "V", "x").is_err());
+        assert!(prebuilt_payload(d.path(), "V", "x").is_err(), "a directory");
     }
 
     #[test]
