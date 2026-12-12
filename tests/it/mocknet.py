@@ -14,7 +14,10 @@ on every query, so a test flips answers while a snapshot sleeps. Every other nam
 (`right.pem`/`wrong.pem` + key) on every connection.
 
 The session server (IT-18) is the part of Mojang's an online-mode Paper and a client use:
-`POST /session/minecraft/join` (the client: its profile joins a server hash),
+`GET /minecraft/client` (authlib's service discovery, `-Dminecraft.api.discovery.host=` that
+URL: discovery-prod.json, the real document captured from
+https://discovery.minecraftservices.com/minecraft/client, with every Mojang host rewritten to
+this server), `POST /session/minecraft/join` (the client: its profile joins a server hash),
 `GET /session/minecraft/hasJoined?username=&serverId=` (the server: 200 and the profile once
 joined, else 204) and `GET /publickeys` (no keys). Its leaf (`ygg.pem`, IP SAN 198.18.0.13) is
 made from the CA on start; every request is a JSON line in STATE_DIR/ygg.log. Needs root (port
@@ -38,6 +41,17 @@ UPSTREAM = ("1.1.1.1", 53)
 ZONE = "it.test"
 TLS = {"198.18.0.11": "right", "198.18.0.12": "wrong"}
 YGG_IP = "198.18.0.13"
+# The hosts in the captured discovery document that the mock stands in for.
+MOJANG_HOSTS = ("https://sessionserver.mojang.com", "https://api.minecraftservices.com", "https://api.mojang.com")
+
+
+def discovery():
+    """The captured production discovery document, its Mojang endpoints pointed at the mock."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "discovery-prod.json")) as f:
+        text = f.read()
+    for host in MOJANG_HOSTS:
+        text = text.replace(host, "https://" + YGG_IP)
+    return json.loads(text)
 
 
 def zone(state):
@@ -139,6 +153,8 @@ def serve(state):
             from urllib.parse import parse_qs, urlparse
 
             u = urlparse(self.path)
+            if u.path == "/minecraft/client":
+                return self.reply(200, discovery())
             if u.path == "/publickeys":
                 return self.reply(200, {"profilePropertyKeys": [], "playerCertificateKeys": []})
             if u.path != "/session/minecraft/hasJoined":

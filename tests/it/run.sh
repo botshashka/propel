@@ -1612,10 +1612,8 @@ properties = { level-seed = "propel-it", online-mode = true, enforce-secure-prof
 
 [java]
 args = [
-  "-Dminecraft.api.auth.host=https://198.18.0.13",
-  "-Dminecraft.api.account.host=https://198.18.0.13",
-  "-Dminecraft.api.session.host=https://198.18.0.13",
-  "-Dminecraft.api.services.host=https://198.18.0.13",
+  # authlib 10 finds every Mojang service through one discovery document.
+  "-Dminecraft.api.discovery.host=https://198.18.0.13/minecraft/client",
   "-Djavax.net.ssl.trustStore=/srv/server/propel-it-truststore.p12",
   "-Djavax.net.ssl.trustStorePassword=changeit",
 ]
@@ -1629,6 +1627,8 @@ TOML
   jq -e '.state == "ready" and .name == "it-online"' "$IT/it18-build.json" > /dev/null || die "IT-18: no it-online snapshot"
   snap=$(jq -r .id "$IT/it18-build.json")
   disk_ready "$snap"
+  grep -F '"path": "/minecraft/client", "status": 200' "$MOCK/ygg.log" > /dev/null \
+    || { cat "$MOCK/ygg.log" >&2; die "IT-18: Paper never fetched the mock's service discovery"; }
   : > "$MOCK/ygg.log"
   # (1) + (2): a plain spawn, then a zero-kick reset with the player online.
   f=$IT/it18-1.json
