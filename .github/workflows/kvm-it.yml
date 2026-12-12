@@ -121,6 +121,20 @@ jobs:
         with:
           name: propel-kvm-it
           path: target/dist/${{ env.TARGET }}/propel
+      # Paper and LuckPerms once, for every job: five jobs fetching them at once get 429s.
+      - name: download the payload jars
+        run: |
+          set -euo pipefail
+          mkdir -p inputs
+          for u in "$PAPER_URL" "$LP_URL"; do
+            curl -fsSL --retry 10 --retry-all-errors --retry-max-time 600 -o "inputs/$(basename "$u")" "$u"
+          done
+          echo "$PAPER_SHA256  inputs/$(basename "$PAPER_URL")" | sha256sum -c -
+          echo "$LP_SHA256  inputs/$(basename "$LP_URL")" | sha256sum -c -
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kvm-it-inputs
+          path: inputs/
 
   boot:
     needs: build
@@ -131,6 +145,10 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: propel-kvm-it
+      - uses: actions/download-artifact@v8
+        with:
+          name: kvm-it-inputs
+          path: inputs
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -172,7 +190,7 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          fetch() { curl -fsSL --retry 10 --retry-all-errors --retry-max-time 600 -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
+          fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
           mkdir -p work/patch work/server/plugins
           fetch "$PAPER_URL" work/server/paper.jar "$PAPER_SHA256"
           fetch "$LP_URL" work/server/plugins/LuckPerms-Bukkit-5.5.71.jar "$LP_SHA256"
@@ -410,6 +428,10 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: propel-kvm-it
+      - uses: actions/download-artifact@v8
+        with:
+          name: kvm-it-inputs
+          path: inputs
 
       - name: runner
         timeout-minutes: 10
@@ -699,6 +721,10 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: propel-kvm-it
+      - uses: actions/download-artifact@v8
+        with:
+          name: kvm-it-inputs
+          path: inputs
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -733,7 +759,7 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          fetch() { curl -fsSL --retry 10 --retry-all-errors --retry-max-time 600 -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
+          fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
           mkdir -p work/patch work/it work/native/plugins
           fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
           fetch "$LP_URL" work/native/plugins/LuckPerms-Bukkit-5.5.71.jar "$LP_SHA256"
@@ -852,6 +878,10 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: propel-kvm-it
+      - uses: actions/download-artifact@v8
+        with:
+          name: kvm-it-inputs
+          path: inputs
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -884,7 +914,7 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          fetch() { curl -fsSL --retry 10 --retry-all-errors --retry-max-time 600 -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
+          fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
           mkdir -p work/patch work/it
           fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
           (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
@@ -956,6 +986,10 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: propel-kvm-it
+      - uses: actions/download-artifact@v8
+        with:
+          name: kvm-it-inputs
+          path: inputs
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -988,7 +1022,7 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          fetch() { curl -fsSL --retry 10 --retry-all-errors --retry-max-time 600 -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
+          fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
           mkdir -p work/patch work/it
           fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
           (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
