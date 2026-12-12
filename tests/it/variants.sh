@@ -261,12 +261,21 @@ reach() {
   esac
 }
 
+# `groups_chain`: PROPEL-GROUPS's rules, empty while the chain doesn't exist yet (the daemon makes
+# it with the host's isolation chains, on the first `nat` lease or network); a failed read dies.
+groups_chain() {
+  local all
+  all=$(sudo iptables -w -S) || die "iptables -S failed"
+  grep -q -- '^-N PROPEL-GROUPS$' <<< "$all" || return 0
+  sudo iptables -w -S PROPEL-GROUPS || die "iptables -S PROPEL-GROUPS failed"
+}
+
 # `slot_rules N…`: what a network put in place for slots N…: the host chain's rules naming one
 # of them (its veth or its address) and the group routes (proto 201) in their netns, one per
 # line. A failed read dies, so "no rules" never means "couldn't look".
 slot_rules() {
   local n host
-  host=$(sudo iptables -w -S PROPEL-GROUPS) || die "iptables -S PROPEL-GROUPS failed"
+  host=$(groups_chain) || die "PROPEL-GROUPS couldn't be read"
   for n in "$@"; do
     grep -E -- "(pvh$n|10\.201\.$n\.[0-9]+)([^0-9]|$)" <<< "$host" || true
     sudo ip -n "propel-s$n" route show proto 201 || die "ip route in propel-s$n failed"
@@ -289,7 +298,7 @@ some_rules() {
 # `host_chain_empty`: PROPEL-GROUPS holds no rule (a failed read dies).
 host_chain_empty() {
   local host
-  host=$(sudo iptables -w -S PROPEL-GROUPS) || die "iptables -S PROPEL-GROUPS failed"
+  host=$(groups_chain) || die "PROPEL-GROUPS couldn't be read"
   ! grep -qv '^-N' <<< "$host"
 }
 
