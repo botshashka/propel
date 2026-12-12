@@ -213,6 +213,19 @@ pub fn spawned_lines(v: &[Instance], s: Style, verbose: bool, reset: bool) -> Ve
 pub fn hint(v: &[Instance], sole: bool, s: Style) -> Option<String> {
     match v {
         [] => None,
+        // A volume-backed instance is never reset (its world lives on): it hibernates.
+        [one] if one.volume.is_some() => {
+            let h = if sole {
+                String::new()
+            } else {
+                format!(" {}", handle(one))
+            };
+            Some(s.hints(&[
+                ("logs", &format!("propel logs -f{h}")),
+                ("sleep", &format!("propel hibernate{h}")),
+                ("stop", &format!("propel kill{h}")),
+            ]))
+        }
         [_] if sole => Some(s.hints(&[
             ("logs", "propel logs -f"),
             ("reset", "propel reset"),

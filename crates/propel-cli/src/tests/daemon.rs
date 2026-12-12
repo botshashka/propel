@@ -4,7 +4,7 @@
 use crate::testkit::{Daemon, json, run_ctx};
 use propel_core::daemon::fake::{self, SNAPSHOT_ID};
 use propel_proto::ErrorCode;
-use propel_proto::api::{CreateInstanceRequest, InstanceState, WaitMode};
+use propel_proto::api::{CreateInstanceRequest, InstanceState, PruneResponse, WaitMode};
 use propel_proto::error::ErrorObject;
 use serde_json::{Value, json};
 
@@ -409,6 +409,17 @@ fn ls_lists_the_daemons_instances() {
     let lines = crate::instances::ls_lines(&[starting], style, false, jiff::Timestamp::now());
     assert!(lines[1].contains("\x1b[33mstarting\x1b[0m"), "{lines:?}");
     assert_eq!(crate::instances::hint(&[], true, style), None);
+    // A volume-backed one hibernates; `reset` would refuse it.
+    let mut durable = fake::instance(9, Some("w".into()), SNAPSHOT_ID);
+    durable.volume = Some("vol_1".into());
+    let plain = crate::ui::Style::PLAIN;
+    let h = crate::instances::hint(std::slice::from_ref(&durable), true, plain).unwrap();
+    assert!(!h.contains("reset") && h.contains("propel hibernate "), "{h}");
+    let h = crate::instances::hint(&[durable], false, plain).unwrap();
+    assert!(
+        h.contains("propel hibernate w ") && h.contains("propel kill w"),
+        "{h}"
+    );
 
     // --all adds the exited ones; --snapshot filters by every snapshot a name or prefix means.
     let r = d.run(&["--json", "ls", "--all"]);
@@ -944,7 +955,8 @@ fn snapshots_ls_and_inspect_render_the_daemons_view() {
     d.fake.state().snapshots[0].hot_state = Some("missing".into());
     let r = d.run(&["snapshots", "inspect", "lp-demo"]);
     assert!(
-        r.out.contains("(evicted: `propel snapshots warm` restores it)"),
+        r.out
+            .contains("(evicted: `propel snapshots warm lp-demo` restores it)"),
         "{}",
         r.out
     );
@@ -972,6 +984,20 @@ fn snapshots_rm_is_refused_while_in_use_unless_forced() {
     );
     d.fake.state().snapshots.push(fake::snapshot());
     assert_eq!(d.run(&["-q", "snapshots", "rm", "lp-demo"]).out, "");
+    let two = PruneResponse {
+        removed: vec!["snp_a".into(), "snp_b".into()],
+        freed_bytes: 3 << 20,
+    };
+    let plain = crate::ui::Style::PLAIN;
+    assert_eq!(
+        crate::snapshots::rm_lines(&two, plain),
+        ["✓ Removed snp_a", "✓ Removed snp_b", "  3 MiB freed"]
+    );
+    let none = PruneResponse {
+        removed: vec![],
+        freed_bytes: 0,
+    };
+    assert!(crate::snapshots::rm_lines(&none, plain).is_empty());
     assert_eq!(d.run(&["snapshots", "rm", "lp-demo"]).code, 5);
 }
 

@@ -169,6 +169,10 @@ pub fn inspect_lines(s: &Snapshot<Manifest>, verbose: bool) -> Vec<String> {
             "not eligible here"
         }
     )];
+    let evicted = format!(
+        "evicted: `propel snapshots warm {}` restores it",
+        m.name.as_deref().unwrap_or(&m.id)
+    );
     let g = &m.guest.server;
     v.push(format!(
         "  server    {} {} #{} (protocol {})",
@@ -196,7 +200,7 @@ pub fn inspect_lines(s: &Snapshot<Manifest>, verbose: bool) -> Vec<String> {
             // The daemon's view: the hot file is on its host.
             match s.hot_state.as_deref() {
                 Some("present") => "present",
-                _ => "evicted: `propel snapshots warm` restores it",
+                _ => &*evicted,
             }
         ),
         None => "  hot       none".into(),
@@ -320,6 +324,24 @@ pub fn prune_lines(r: &PruneReport) -> Vec<String> {
     v
 }
 
+/// `rm`'s text: one line per snapshot removed, the freed size (the request's total) once.
+pub fn rm_lines(r: &PruneResponse, s: Style) -> Vec<String> {
+    match r.removed.as_slice() {
+        [] => Vec::new(),
+        [one] => vec![format!(
+            "{} Removed {} ({})",
+            s.ok("✓"),
+            s.strong(one),
+            human_bytes(r.freed_bytes)
+        )],
+        many => many
+            .iter()
+            .map(|id| format!("{} Removed {}", s.ok("✓"), s.strong(id)))
+            .chain([format!("  {} freed", human_bytes(r.freed_bytes))])
+            .collect(),
+    }
+}
+
 /// `warm`'s text: `✓ lp-demo  warmed  3 chunks → hugetlbfs  120 ms`. The hot file's path only
 /// with `verbose`.
 pub fn warm_line(shown: &str, r: &WarmReport, s: Style, verbose: bool) -> String {
@@ -384,18 +406,7 @@ pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Resul
             if o.quiet {
                 return Ok(());
             }
-            let s = o.style();
-            r.removed.iter().try_for_each(|id| {
-                line(
-                    out,
-                    format!(
-                        "{} Removed {} ({})",
-                        s.ok("✓"),
-                        s.strong(id),
-                        human_bytes(r.freed_bytes)
-                    ),
-                )
-            })
+            rm_lines(&r, o.style()).iter().try_for_each(|l| line(out, l))
         }
         SnapshotsCmd::Prune {
             keep_expired,

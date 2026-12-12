@@ -38,7 +38,7 @@ pub enum PropelError {
     #[error("unauthorized: {message}")]
     Unauthorized { message: String },
 
-    #[error("timed out after {after_ms} ms waiting for {what}")]
+    #[error("timed out after {} waiting for {what}", human_ms(*.after_ms))]
     Timeout { what: String, after_ms: u64 },
 
     #[error("expectation {expect:?} not matched")]
@@ -127,6 +127,23 @@ pub enum PropelError {
     /// in M4), kept verbatim: its code, message, retryability and details.
     #[error("{}", .0.message)]
     Reported(ErrorObject),
+}
+
+/// `after_ms` as a person reads it: `500 ms`, `2.5 s`, `30 s`, `2 min`, `1 min 30 s`.
+pub fn human_ms(ms: u64) -> String {
+    match ms {
+        0..1_000 => format!("{ms} ms"),
+        1_000..60_000 if ms.is_multiple_of(1_000) => format!("{} s", ms / 1_000),
+        1_000..60_000 => format!("{:.1} s", ms as f64 / 1e3),
+        _ => {
+            let (m, s) = (ms / 60_000, (ms % 60_000) / 1_000);
+            if s == 0 {
+                format!("{m} min")
+            } else {
+                format!("{m} min {s} s")
+            }
+        }
+    }
 }
 
 fn unit_suffix(unit: &str) -> String {
@@ -355,6 +372,26 @@ pub fn is_timeout(e: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeouts_read_in_the_units_people_use() {
+        assert_eq!(human_ms(0), "0 ms");
+        assert_eq!(human_ms(999), "999 ms");
+        assert_eq!(human_ms(1_000), "1 s");
+        assert_eq!(human_ms(2_500), "2.5 s");
+        assert_eq!(human_ms(59_000), "59 s");
+        assert_eq!(human_ms(60_000), "1 min");
+        assert_eq!(human_ms(90_000), "1 min 30 s");
+        assert_eq!(human_ms(600_000), "10 min");
+        let e = PropelError::Timeout {
+            what: "the server's SLP".into(),
+            after_ms: 120_000,
+        };
+        assert_eq!(
+            e.to_string(),
+            "timed out after 2 min waiting for the server's SLP"
+        );
+    }
     use propel_proto::api::IneligibleKind;
 
     fn reason(field: &str) -> IneligibleReason {

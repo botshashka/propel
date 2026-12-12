@@ -102,7 +102,7 @@ impl Gate {
         }
         if !priority && deadline.is_none() && g.blocked > 0 {
             return Err(exhausted(&format!(
-                "capacity: {} spawn(s) are already queued for it (pass a wait_capacity_ms to queue)",
+                "capacity: {} spawn(s) are already queued for it (queue behind them with --wait-capacity DUR)",
                 g.queue.len()
             )));
         }

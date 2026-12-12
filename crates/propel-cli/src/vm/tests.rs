@@ -651,8 +651,7 @@ fn vm_needs_the_bridge() {
     let r = run_ctx(|| Ok(Ctx::for_tests(d.path())), &["vm", "status"]);
     assert_eq!(r.code, 8);
     assert!(
-        r.err
-            .starts_with("error[env_unsupported]: environment unsupported: `propel vm`"),
+        r.err.starts_with("error[env_unsupported]: `propel vm`"),
         "{}",
         r.err
     );

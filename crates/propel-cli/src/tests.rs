@@ -591,8 +591,7 @@ fn vm_is_macos_only() {
         let r = run_in(d.path(), sub);
         assert_eq!(r.code, 8, "{sub:?}");
         assert!(
-            r.err
-                .starts_with("error[env_unsupported]: environment unsupported: `propel vm`"),
+            r.err.starts_with("error[env_unsupported]: `propel vm`"),
             "{}",
             r.err
         );
@@ -1213,6 +1212,13 @@ fn instance_commands_parse_their_flags() {
     let cli = Cli::try_parse_from(["propel", "checkpoint"]).unwrap();
     let Cmd::Snap(a) = cli.cmd else { panic!() };
     assert_eq!((a.fork, a.timeout.as_millis(), a.name), (0, 30_000, None));
+    // `--fork` alone is one fork; an instance after it is still the instance.
+    let cli = Cli::try_parse_from(["propel", "snap", "a", "--fork"]).unwrap();
+    let Cmd::Snap(a) = cli.cmd else { panic!() };
+    assert_eq!((a.fork, a.instance.as_deref()), (1, Some("a")));
+    let cli = Cli::try_parse_from(["propel", "snap", "--fork", "3", "a"]).unwrap();
+    let Cmd::Snap(a) = cli.cmd else { panic!() };
+    assert_eq!((a.fork, a.instance.as_deref()), (3, Some("a")));
     // The backing is the daemon's (`serve --memory-backing`), not a spawn's.
     assert!(Cli::try_parse_from(["propel", "spawn", "s", "--memory-backing", "uffd"]).is_err());
     let cli = Cli::try_parse_from(["propel", "spawn", "s", "--no-inject-entropy", "--wait", "none"]).unwrap();
@@ -1272,4 +1278,33 @@ fn the_mac_memory_hint_goes_only_on_memory_refusals_without_a_hint() {
         "capacity exhausted",
     ));
     assert_eq!(hint(&mac_capacity_hint(bare)).as_deref(), Some(MAC_MEMORY_HINT));
+}
+
+#[test]
+fn an_error_line_never_restates_its_code() {
+    use crate::after_code;
+    assert_eq!(after_code("internal", "internal error: boom"), "boom");
+    assert_eq!(after_code("invalid_argument", "invalid argument: --x"), "--x");
+    assert_eq!(
+        after_code("env_unsupported", "environment unsupported: no KVM"),
+        "no KVM"
+    );
+    assert_eq!(after_code("boot_failed", "boot failed: exit 1"), "exit 1");
+    // Anything else, or nothing after the prefix, is the message as it is.
+    assert_eq!(
+        after_code("timeout", "timed out after 2 s"),
+        "timed out after 2 s"
+    );
+    assert_eq!(after_code("internal", "internal error: "), "internal error: ");
+    assert_eq!(
+        after_code("not_found", "instance \"x\" not found"),
+        "instance \"x\" not found"
+    );
+    let mut err = Vec::new();
+    crate::report(
+        &propel_core::PropelError::Internal("boom".into()),
+        crate::Out::plain(false, false, 0),
+        &mut err,
+    );
+    assert_eq!(String::from_utf8(err).unwrap(), "error[internal]: boom\n");
 }

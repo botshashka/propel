@@ -167,7 +167,14 @@ pub fn report(e: &PropelError, o: Out, err: &mut dyn Write) {
         return;
     }
     let s = o.ui.err();
-    let _ = writeln!(err, "{} {e}", s.error(format!("error[{}]:", e.code())));
+    let code = e.code().to_string();
+    let message = e.to_string();
+    let _ = writeln!(
+        err,
+        "{} {}",
+        s.error(format!("error[{code}]:")),
+        after_code(&code, &message)
+    );
     if let PropelError::RecipeInvalid { problems, .. } = e
         && problems.len() > 1
     {
@@ -178,6 +185,28 @@ pub fn report(e: &PropelError, o: Out, err: &mut dyn Write) {
     if let Some(h) = hint(e) {
         let _ = writeln!(err, "{}  {}", s.dim("hint:"), s.accent(h));
     }
+}
+
+/// `message` without a leading restatement of `code` (`internal error: `, `environment
+/// unsupported: `), which `error[code]:` already says.
+pub(crate) fn after_code<'a>(code: &str, message: &'a str) -> &'a str {
+    let words = code.replace('_', " ");
+    let alias = match code {
+        "env_unsupported" => Some("environment unsupported"),
+        _ => None,
+    };
+    for p in [Some(words.as_str()), alias].into_iter().flatten() {
+        for tail in [": ", " error: "] {
+            if let Some(rest) = message
+                .strip_prefix(p)
+                .and_then(|m| m.strip_prefix(tail))
+                .filter(|r| !r.is_empty())
+            {
+                return rest;
+            }
+        }
+    }
+    message
 }
 
 /// The command that helps with `e`: its `details.hint`, else one by code.

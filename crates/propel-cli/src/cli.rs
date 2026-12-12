@@ -347,11 +347,13 @@ pub struct SnapArgs {
     /// The new snapshot's name (default: `<snapshot>-snap-<n>`, the lowest free n).
     #[arg(long)]
     pub name: Option<String>,
-    /// Also restore N more instances from the new snapshot.
+    /// Also restore N more instances from the new snapshot (`--fork` alone: one).
     #[arg(
         long,
         value_name = "N",
         default_value_t = 0,
+        num_args = 0..=1,
+        default_missing_value = "1",
         value_parser = clap::value_parser!(u32).range(0..=i64::from(MAX_SPAWN_COUNT))
     )]
     pub fork: u32,
