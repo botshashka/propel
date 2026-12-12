@@ -5,6 +5,10 @@
 //!   (`guest/agent/jdk.toml`, downloaded and sha256-verified into `.xtask/`), and writes
 //!   `guest/agent/SHA256`. `--check` rebuilds into scratch space and fails unless the result is
 //!   byte-identical to the committed jar (the CI `agent-repro` job).
+//! - `cargo xtask flush-plugin [--check] [--jdk JAVA_HOME]`: the same for
+//!   `guest/propel-flush.jar` (durable mode's flush plugin) from `guest/flush/src` and
+//!   `resources`, compiled against the compile-only Bukkit stubs in `guest/flush/stubs` (never
+//!   packaged), with the agent's pinned JDK; the sha256 goes to `guest/flush/SHA256`.
 //! - `cargo xtask dist [--target TRIPLE]`: builds the same-arch static-musl guest init, then
 //!   `propel` with it embedded (`PROPEL_GUEST_INIT`), into `<target-dir>/dist/<triple>/`. For
 //!   `*-apple-darwin` it first builds the `aarch64-unknown-linux-musl` dist and embeds that
@@ -29,12 +33,25 @@ use std::process::Command;
 const JAR_DATE: &str = "2026-01-01T00:00:00Z";
 const JAR_PATH: &str = "guest/propel-guard-agent.jar";
 const AGENT_DIR: &str = "guest/agent";
+const FLUSH_JAR_PATH: &str = "guest/propel-flush.jar";
+const FLUSH_DIR: &str = "guest/flush";
+/// The flush plugin's class files target the oldest JDK a supported server runs on.
+const FLUSH_RELEASE: &str = "21";
 
 #[derive(Parser)]
 #[command(name = "cargo xtask")]
 enum Xtask {
     /// Reproducibly build the guard agent jar with the pinned JDK.
     Agent {
+        /// Rebuild into scratch space and fail unless it is byte-identical to the committed jar.
+        #[arg(long)]
+        check: bool,
+        /// Build with this JAVA_HOME instead of downloading the pinned JDK.
+        #[arg(long, value_name = "JAVA_HOME")]
+        jdk: Option<PathBuf>,
+    },
+    /// Reproducibly build the durable flush plugin jar with the pinned JDK.
+    FlushPlugin {
         /// Rebuild into scratch space and fail unless it is byte-identical to the committed jar.
         #[arg(long)]
         check: bool,
@@ -64,6 +81,7 @@ enum Xtask {
 fn main() -> Result<()> {
     match Xtask::parse() {
         Xtask::Agent { check, jdk } => agent(check, jdk),
+        Xtask::FlushPlugin { check, jdk } => flush_plugin(check, jdk),
         Xtask::Dist { target } => dist(target).map(drop),
         Xtask::LimaDev => lima_dev(),
         Xtask::It { lima, args } => it(lima, &args),
@@ -188,40 +206,142 @@ fn agent(check: bool, jdk: Option<PathBuf>) -> Result<()> {
     }
     run(&mut jar)?;
 
-    let built = sha256_file(&jar_out)?;
-    let committed_jar = root.join(JAR_PATH);
-    let sha_file = agent_dir.join("SHA256");
+    publish_jar(
+        &root,
+        check,
+        &jar_out,
+        JAR_PATH,
+        &agent_dir.join("SHA256"),
+        &pin,
+        "agent",
+    )
+}
+
+/// `--check`: the rebuilt jar must equal the committed one and its `SHA256` pin; otherwise the
+/// rebuilt jar and its pin replace them.
+fn publish_jar(
+    root: &Path,
+    check: bool,
+    jar_out: &Path,
+    jar_path: &str,
+    sha_file: &Path,
+    pin: &JdkPin,
+    what: &str,
+) -> Result<()> {
+    let built = sha256_file(jar_out)?;
+    let committed_jar = root.join(jar_path);
+    let sha_name = sha_file
+        .strip_prefix(root)
+        .unwrap_or(sha_file)
+        .display()
+        .to_string();
+    let file_name = Path::new(jar_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(jar_path);
     if check {
         let committed = sha256_file(&committed_jar).context("committed jar")?;
-        let pinned = match parse_sums(&fs::read_to_string(&sha_file)?)?.as_slice() {
+        let pinned = match parse_sums(&fs::read_to_string(sha_file)?)?.as_slice() {
             [(sha, _)] => sha.clone(),
-            other => anyhow::bail!(
-                "guest/agent/SHA256 must hold exactly one line, not {}",
-                other.len()
-            ),
+            other => anyhow::bail!("{sha_name} must hold exactly one line, not {}", other.len()),
         };
         ensure!(
             pinned == committed,
-            "guest/agent/SHA256 ({pinned}) does not match {JAR_PATH} ({committed})"
+            "{sha_name} ({pinned}) does not match {jar_path} ({committed})"
         );
         ensure!(
             built == committed,
-            "agent rebuild is NOT byte-identical: rebuilt {built}, committed {committed} (JDK {})",
+            "{what} rebuild is NOT byte-identical: rebuilt {built}, committed {committed} (JDK {})",
             pin.runtime_version
         );
-        println!("agent-repro OK: {built} (JDK {})", pin.runtime_version);
+        println!("{what}-repro OK: {built} (JDK {})", pin.runtime_version);
     } else {
         let before = sha256_file(&committed_jar).ok();
-        fs::copy(&jar_out, &committed_jar)?;
-        fs::write(&sha_file, sums_line(&built, "propel-guard-agent.jar"))?;
+        fs::copy(jar_out, &committed_jar)?;
+        fs::write(sha_file, sums_line(&built, file_name))?;
         let note = if before.as_deref() == Some(built.as_str()) {
             "unchanged"
         } else {
             "UPDATED"
         };
-        println!("{JAR_PATH}: {built} ({note}; JDK {})", pin.runtime_version);
+        println!("{jar_path}: {built} ({note}; JDK {})", pin.runtime_version);
     }
     Ok(())
+}
+
+/// Builds `guest/propel-flush.jar`: `src/**/*.java` against `stubs/` (resolved through
+/// `-sourcepath`, `-implicit:none`, so no stub class is emitted), plus `resources/`, stored with
+/// a fixed date like the agent.
+fn flush_plugin(check: bool, jdk: Option<PathBuf>) -> Result<()> {
+    let root = root();
+    let dir = root.join(FLUSH_DIR);
+    let pin: JdkPin = toml::from_str(&fs::read_to_string(root.join(AGENT_DIR).join("jdk.toml"))?)
+        .context("guest/agent/jdk.toml")?;
+    let java_home = match jdk {
+        Some(h) => h,
+        None => ensure_jdk(&root, &pin)?,
+    };
+    verify_jdk(&java_home, &pin)?;
+
+    let sources = sorted_files(&dir.join("src"), Some("java"))?;
+    ensure!(!sources.is_empty(), "no plugin sources under {FLUSH_DIR}/src");
+    let resources = sorted_files(&dir.join("resources"), None)?;
+    ensure!(
+        resources.iter().any(|r| r == "plugin.yml"),
+        "{FLUSH_DIR}/resources must hold plugin.yml"
+    );
+
+    let scratch = root.join(".xtask/flush-build");
+    if scratch.exists() {
+        fs::remove_dir_all(&scratch)?;
+    }
+    let classes = scratch.join("classes");
+    fs::create_dir_all(&classes)?;
+    let mut javac = Command::new(java_home.join("bin/javac"));
+    javac
+        .current_dir(dir.join("src"))
+        .args([
+            "--release",
+            FLUSH_RELEASE,
+            "-Xlint:all",
+            "-Werror",
+            "-implicit:none",
+            "-sourcepath",
+        ])
+        .arg(dir.join("stubs"))
+        .arg("-d")
+        .arg(&classes)
+        .args(&sources);
+    run(&mut javac)?;
+    let class_files = sorted_files(&classes, Some("class"))?;
+    ensure!(
+        class_files.iter().all(|c| c.starts_with("dev/propel/flush/")),
+        "stub classes leaked into the plugin: {class_files:?}"
+    );
+
+    let jar_out = scratch.join("propel-flush.jar");
+    let mut jar = Command::new(java_home.join("bin/jar"));
+    jar.arg("--create")
+        .arg(format!("--file={}", jar_out.display()))
+        .arg(format!("--manifest={}", dir.join("MANIFEST.MF").display()))
+        .arg(format!("--date={JAR_DATE}"))
+        .arg("--no-compress");
+    for c in &class_files {
+        jar.arg("-C").arg(&classes).arg(c);
+    }
+    for r in &resources {
+        jar.arg("-C").arg(dir.join("resources")).arg(r);
+    }
+    run(&mut jar)?;
+    publish_jar(
+        &root,
+        check,
+        &jar_out,
+        FLUSH_JAR_PATH,
+        &dir.join("SHA256"),
+        &pin,
+        "flush-plugin",
+    )
 }
 
 /// T8: the agent ships byte-identical to Gate B's sources; any rewrite reopens Gate B. The pin
@@ -665,10 +785,18 @@ mod tests {
             Xtask::Agent { check: true, jdk: Some(p) } if p == Path::new("/opt/jdk")
         ));
         assert!(matches!(
+            Xtask::try_parse_from(["xtask", "flush-plugin", "--check"]).unwrap(),
+            Xtask::FlushPlugin {
+                check: true,
+                jdk: None
+            }
+        ));
+        assert!(matches!(
             Xtask::try_parse_from(["xtask", "dist"]).unwrap(),
             Xtask::Dist { target: None }
         ));
         for bad in [
+            &["xtask", "flush-plugin", "--chek"][..],
             &["xtask", "agent", "--chek"][..],
             &["xtask", "agent", "--jdk"],
             &["xtask", "nope"],

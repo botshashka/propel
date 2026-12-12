@@ -213,6 +213,11 @@ pub struct ReconcileReport {
     pub hot_files_removed: u32,
     /// Disk tiers left pending, compressing again.
     pub disk_tiers_resumed: u32,
+    /// Volume leases whose instance did not survive the restart.
+    pub leases_released: u32,
+    /// Volume-backed instances whose VM died with the old daemon (or mid-hibernate): `stopped`,
+    /// so their next wake cold-boots from the volume.
+    pub instances_stopped: u32,
 }
 
 // ---- snapshots -----------------------------------------------------------------------------
@@ -462,6 +467,9 @@ fn thirty_s() -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateInstanceRequest {
+    /// The snapshot to restore (or, with a new `volume`, to create it from); empty only when
+    /// re-attaching an existing volume.
+    #[serde(default)]
     pub snapshot: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -489,6 +497,11 @@ pub struct CreateInstanceRequest {
     /// API clients that name nothing get unnamed instances as before; the CLI turns it on.
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto_name: bool,
+    /// A persistent volume (`vol_…` id or name) mounted read-write as the server dir. An
+    /// existing one is re-attached (restored from its hibernate snapshot, or cold-booted); a new
+    /// valid name creates it from `snapshot`'s server image. Needs `count` 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
 }
 
 impl CreateInstanceRequest {
@@ -506,6 +519,7 @@ impl CreateInstanceRequest {
             replace: false,
             inject_entropy: true,
             auto_name: false,
+            volume: None,
         }
     }
 }
@@ -544,6 +558,14 @@ pub enum InstanceState {
     Gone,
     Failed,
     Crashed,
+    /// Volume-backed: flushing and snapshotting (`POST …/hibernate`).
+    Hibernating,
+    /// Volume-backed: no VM; a committed snapshot matches the volume's generation.
+    Asleep,
+    /// Volume-backed: restoring (or cold-booting) on `POST …/wake`.
+    Waking,
+    /// Volume-backed: no VM and no eligible snapshot; the next wake cold-boots the volume.
+    Stopped,
 }
 
 impl InstanceState {
@@ -555,7 +577,16 @@ impl InstanceState {
             InstanceState::Gone => "gone",
             InstanceState::Failed => "failed",
             InstanceState::Crashed => "crashed",
+            InstanceState::Hibernating => "hibernating",
+            InstanceState::Asleep => "asleep",
+            InstanceState::Waking => "waking",
+            InstanceState::Stopped => "stopped",
         }
+    }
+
+    /// Whether the instance has no VM and waits for a `wake` (`asleep`, `stopped`).
+    pub fn is_sleeping(self) -> bool {
+        matches!(self, InstanceState::Asleep | InstanceState::Stopped)
     }
 }
 
@@ -622,6 +653,24 @@ pub struct Timings {
     /// its players gone (their clients disconnected or cut at the drain timeout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drain: Option<f64>,
+    /// `hibernate`: the guest's `flush` (plugin save + `sync`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flush: Option<f64>,
+    /// `hibernate`: the guest's `prep` (GC + drop caches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prep: Option<f64>,
+    /// `hibernate`: pause → snapshot written → VM killed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<f64>,
+    /// `hibernate`: guest memory → `propel.chunks/v1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compress: Option<f64>,
+    /// `hibernate`: manifest, then `volume.json`, then the instance record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<f64>,
+    /// `hibernate`: the request → `asleep`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hibernate: Option<f64>,
 }
 
 /// The native UFFD handler's counters for one instance (spec §6.3).
@@ -679,6 +728,12 @@ pub struct Instance {
     /// killed and spliced into this one (one that didn't follow was cut at the drain timeout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transferred: Option<u32>,
+    /// The persistent volume (`vol_…`) mounted as the server dir; absent for a sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
+    /// The volume's name, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_name: Option<String>,
 }
 
 /// `POST /v1/instances/{id}/exec`: a console line (`line`, optional `expect`) or, with
@@ -770,6 +825,186 @@ pub struct ShellExecResponse {
 pub struct DeleteInstanceResponse {
     pub id: String,
     pub state: InstanceState,
+}
+
+/// What `hibernate` does with connected players.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HibernatePlayers {
+    /// Refuse (`in_use`) while anyone is connected.
+    #[default]
+    Refuse,
+    /// `kick @a`, then wait for their sessions to end.
+    Kick,
+}
+
+/// Default `timeout_ms` of `hibernate`.
+pub const DEFAULT_HIBERNATE_TIMEOUT_MS: u64 = 120_000;
+
+fn two_min() -> u64 {
+    DEFAULT_HIBERNATE_TIMEOUT_MS
+}
+
+/// `POST /v1/instances/{id}/hibernate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HibernateRequest {
+    #[serde(default)]
+    pub players: HibernatePlayers,
+    #[serde(default = "two_min")]
+    pub timeout_ms: u64,
+}
+
+impl Default for HibernateRequest {
+    fn default() -> Self {
+        HibernateRequest {
+            players: HibernatePlayers::Refuse,
+            timeout_ms: DEFAULT_HIBERNATE_TIMEOUT_MS,
+        }
+    }
+}
+
+/// A `hibernate` step, in order (NDJSON `progress` events).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HibernatePhase {
+    Drain,
+    Flush,
+    Prep,
+    Pause,
+    Snapshot,
+    Compress,
+    Commit,
+}
+
+impl HibernatePhase {
+    pub const ALL: [HibernatePhase; 7] = [
+        HibernatePhase::Drain,
+        HibernatePhase::Flush,
+        HibernatePhase::Prep,
+        HibernatePhase::Pause,
+        HibernatePhase::Snapshot,
+        HibernatePhase::Compress,
+        HibernatePhase::Commit,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HibernatePhase::Drain => "drain",
+            HibernatePhase::Flush => "flush",
+            HibernatePhase::Prep => "prep",
+            HibernatePhase::Pause => "pause",
+            HibernatePhase::Snapshot => "snapshot",
+            HibernatePhase::Compress => "compress",
+            HibernatePhase::Commit => "commit",
+        }
+    }
+}
+
+/// One NDJSON line of `POST …/hibernate` with `Accept: application/x-ndjson`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum HibernateEvent {
+    Progress {
+        phase: HibernatePhase,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        msg: Option<String>,
+    },
+    Result {
+        instance: Box<Instance>,
+    },
+    Error {
+        error: ErrorObject,
+    },
+}
+
+/// `POST /v1/instances/{id}/wake`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WakeRequest {
+    #[serde(default = "thirty_s")]
+    pub timeout_ms: u64,
+    /// The guest clock's offset from the host's once awake (as `spawn`'s): a sleeping world
+    /// wakes at `now + offset`. Unset keeps the instance's offset (its clock never steps back).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_offset_ms: Option<i64>,
+}
+
+impl Default for WakeRequest {
+    fn default() -> Self {
+        WakeRequest {
+            timeout_ms: DEFAULT_READY_TIMEOUT_MS,
+            clock_offset_ms: None,
+        }
+    }
+}
+
+// ---- volumes -------------------------------------------------------------------------------
+
+/// Default `size_mib` of a new volume.
+pub const DEFAULT_VOLUME_MIB: u64 = 8192;
+
+/// The single writer holding a volume: the instance whose VM has it mounted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeLease {
+    pub instance: String,
+    pub since: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClonedFrom {
+    pub snapshot: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeServer {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub version: String,
+}
+
+/// A persistent world disk (`GET /v1/volumes/{id}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Volume {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Advanced (and committed) before every VM that writes the volume is forked: a hibernate
+    /// snapshot restores only onto the generation it recorded.
+    pub generation: u64,
+    pub lease: Option<VolumeLease>,
+    /// The hibernate snapshot of the last clean sleep (a hint: the generation decides).
+    pub committed_snapshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloned_from: Option<ClonedFrom>,
+    /// The disk's apparent size.
+    pub bytes: u64,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<VolumeServer>,
+    /// The instance the volume is attached to (live, asleep or stopped), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+}
+
+/// `POST /v1/volumes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateVolumeRequest {
+    pub from_snapshot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_mib: Option<u64>,
+}
+
+/// `DELETE /v1/volumes/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteVolumeResponse {
+    pub id: String,
+    /// Instances `force` killed or forgot first.
+    #[serde(default)]
+    pub instances_removed: Vec<String>,
 }
 
 #[cfg(test)]
@@ -1018,8 +1253,13 @@ mod tests {
             "assets":{"provider":"local-build","assets_hash":"sha256:00","firecracker":"1.18.0"},
             "pid":42,"max_instances":8,"capacity_waiters":0,"disk_tiers_pending":1,
             "reconcile":{"orphans_killed":0,"instances_removed":4,"staging_removed":1,"scratch_removed":0,
-                "slots_torn_down":2,"hot_files_removed":0,"disk_tiers_resumed":1}}));
-        assert_eq!(h.reconcile.unwrap().instances_removed, 4);
+                "slots_torn_down":2,"hot_files_removed":0,"disk_tiers_resumed":1,
+                "leases_released":1,"instances_stopped":1}}));
+        let rec = h.reconcile.unwrap();
+        assert_eq!(
+            (rec.instances_removed, rec.leases_released, rec.instances_stopped),
+            (4, 1, 1)
+        );
         let _: ReconcileReport = serde_json::from_value(json!({})).unwrap();
     }
 
@@ -1092,5 +1332,76 @@ mod tests {
         for p in BuildPhase::ALL {
             assert_eq!(serde_json::to_value(p).unwrap(), serde_json::json!(p.as_str()));
         }
+    }
+
+    #[test]
+    fn volumes_hibernate_and_wake_have_their_wire_shapes() {
+        let v: Volume = rt(json!({"id":"vol_1","name":"smp","generation":17,
+            "lease":{"instance":"ins_1","since":"2026-12-11T10:00:00Z"},
+            "committed_snapshot":"snp_1","cloned_from":{"snapshot":"snp_t"},"bytes":8589934592u64,
+            "created_at":"2026-12-11T09:00:00Z","server":{"type":"paper","version":"26.3"},
+            "instance":"ins_1"}));
+        assert_eq!(v.lease.unwrap().instance, "ins_1");
+        let bare: Volume = rt(json!({"id":"vol_2","generation":0,"lease":null,
+            "committed_snapshot":null,"bytes":1,"created_at":"t"}));
+        assert_eq!(bare.name, None);
+        let c: CreateVolumeRequest = rt(json!({"from_snapshot":"web","name":"smp","size_mib":4096}));
+        assert_eq!(c.size_mib, Some(4096));
+        let e =
+            serde_json::from_value::<CreateVolumeRequest>(json!({"from_snapshot":"x","sz":1})).unwrap_err();
+        assert!(e.to_string().contains("unknown field"), "{e}");
+        let _: DeleteVolumeResponse = rt(json!({"id":"vol_1","instances_removed":["ins_1"]}));
+
+        let h: HibernateRequest = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(h, HibernateRequest::default());
+        assert_eq!(h.timeout_ms, DEFAULT_HIBERNATE_TIMEOUT_MS);
+        let k: HibernateRequest = rt(json!({"players":"kick","timeout_ms":5}));
+        assert_eq!(k.players, HibernatePlayers::Kick);
+        assert!(serde_json::from_value::<HibernateRequest>(json!({"push":true})).is_err());
+        for p in HibernatePhase::ALL {
+            assert_eq!(serde_json::to_value(p).unwrap(), p.as_str());
+        }
+        let ev: HibernateEvent = rt(json!({"event":"progress","phase":"compress"}));
+        assert_eq!(
+            ev,
+            HibernateEvent::Progress {
+                phase: HibernatePhase::Compress,
+                msg: None
+            }
+        );
+        let _: HibernateEvent =
+            rt(json!({"event":"error","error":{"code":"flush_failed","message":"m","retryable":false}}));
+        let w: WakeRequest = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(w, WakeRequest::default());
+        let w: WakeRequest = rt(json!({"timeout_ms":1,"clock_offset_ms":604800000}));
+        assert_eq!(w.clock_offset_ms, Some(604_800_000));
+        assert_eq!(
+            serde_json::to_value(WakeRequest::default()).unwrap(),
+            json!({"timeout_ms":30000})
+        );
+
+        for (st, s) in [
+            (InstanceState::Hibernating, "hibernating"),
+            (InstanceState::Asleep, "asleep"),
+            (InstanceState::Waking, "waking"),
+            (InstanceState::Stopped, "stopped"),
+        ] {
+            assert_eq!(st.as_str(), s);
+            assert_eq!(serde_json::to_value(st).unwrap(), s);
+        }
+        assert!(InstanceState::Asleep.is_sleeping() && InstanceState::Stopped.is_sleeping());
+        assert!(!InstanceState::Waking.is_sleeping() && !InstanceState::Ready.is_sleeping());
+
+        let mut r = CreateInstanceRequest::new("web");
+        r.volume = Some("smp".into());
+        let wire = serde_json::to_value(&r).unwrap();
+        assert_eq!(wire["volume"], "smp");
+        assert_eq!(serde_json::from_value::<CreateInstanceRequest>(wire).unwrap(), r);
+        assert!(
+            serde_json::to_value(CreateInstanceRequest::new("web"))
+                .unwrap()
+                .get("volume")
+                .is_none()
+        );
     }
 }

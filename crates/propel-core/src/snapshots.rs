@@ -59,6 +59,45 @@ pub fn commit(store: &Store, staging: &Path, m: &Manifest) -> Result<PathBuf> {
     Ok(dst)
 }
 
+/// A hibernate's steps 7–8 (spec §2.4): the paused VM's `vmstate` and memory `mem` (tmpfs
+/// staging) become snapshot `m` with a disk tier only — the memory compressed into
+/// `propel.chunks/v1` beside a copy of the vmstate in `snapshots/.staging/<op>` — committed like
+/// any snapshot (renamed into place, the manifest written last). `m` brings its identity,
+/// fingerprint and guest; this fills in its artifacts. Before the commit nothing is visible, and
+/// a failure leaves nothing behind.
+pub fn commit_hibernate(
+    store: &Store,
+    m: &mut Manifest,
+    vmstate: &Path,
+    mem: &Path,
+    op: &str,
+) -> Result<DiskReport> {
+    let t = Instant::now();
+    let staging = store.snapshot_staging(op);
+    std::fs::create_dir_all(&staging).map_err(|e| PropelError::io("create", &staging, e))?;
+    let guard = RemoveOnDrop::new(&staging);
+    let dst = staging.join(store::VMSTATE);
+    std::fs::copy(vmstate, &dst).map_err(|e| PropelError::io("copy", vmstate, e))?;
+    m.artifacts.vmstate = crate::manifest::FileDigest {
+        sha256: sha256_file(&dst).map_err(|e| PropelError::io("read", &dst, e))?,
+        bytes: std::fs::metadata(&dst)
+            .map_err(|e| PropelError::io("read", &dst, e))?
+            .len(),
+        extra: Map::new(),
+    };
+    m.artifacts.mem.bytes = std::fs::metadata(mem)
+        .map_err(|e| PropelError::io("read", mem, e))?
+        .len();
+    m.artifacts.mem.tiers.hot = None;
+    let (index, json) = write_chunk_files(&staging, m, mem, &AtomicBool::new(false))?;
+    m.artifacts.mem.nonzero_bytes = index.pages.len() as u64 * index.page_bytes;
+    let report = record_disk_tier(m, &index, &json, t);
+    m.seal()?;
+    commit(store, &staging, m)?;
+    guard.disarm();
+    Ok(report)
+}
+
 /// Why a snapshot dir has no usable manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unusable {
@@ -150,9 +189,10 @@ pub fn newest_first(a: &Manifest, b: &Manifest) -> std::cmp::Ordering {
     b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id))
 }
 
-/// The eligibility of `m` here ([`crate::eligibility::check_here`] on the real filesystem).
-pub fn eligibility(m: &Manifest, host: Option<&HostFacts>, now: Timestamp) -> Eligibility {
-    crate::eligibility::check_here(m, host, now, &FsProbe)
+/// The eligibility of `m` here ([`crate::eligibility::check_here`] on the real filesystem and the
+/// store's volumes).
+pub fn eligibility(store: &Store, m: &Manifest, host: Option<&HostFacts>, now: Timestamp) -> Eligibility {
+    crate::eligibility::check_here(m, host, now, &crate::volume::StoreProbe(store))
 }
 
 /// Resolves a snapshot argument (spec §5.1): an exact id, a unique id prefix (at least `snp_`
@@ -183,7 +223,7 @@ pub fn find(store: &Store, arg: &str, host: Option<&HostFacts>, now: Timestamp) 
     named.sort_by(newest_first);
     let pick = named
         .iter()
-        .position(|m| eligibility(m, host, now).is_eligible())
+        .position(|m| eligibility(store, m, host, now).is_eligible())
         .unwrap_or(0);
     named.into_iter().nth(pick).ok_or_else(|| not_found(arg))
 }
@@ -292,12 +332,11 @@ impl<R: std::io::Read> std::io::Read for Cancellable<'_, R> {
 /// The compressed chunks of `mem` (snapshot `m`'s memory) written to `snapshots/<id>/`, and the
 /// index's JSON.
 fn write_chunk_files(
-    store: &Store,
+    dir: &Path,
     m: &Manifest,
     mem: &Path,
     cancel: &AtomicBool,
 ) -> Result<(ChunkIndex, Vec<u8>)> {
-    let dir = store.snapshot_dir(&m.id);
     let chunks = dir.join(store::MEM_CHUNKS);
     let index_path = dir.join(store::MEM_INDEX);
     let tmp = crate::fsx::temp_sibling(&chunks);
@@ -357,7 +396,7 @@ fn record_disk_tier(m: &mut Manifest, index: &ChunkIndex, json: &[u8], t: Instan
 /// page, all-zero pages omitted) and re-commits the manifest with it ready.
 pub fn write_disk_tier(store: &Store, m: &mut Manifest, mem: &Path) -> Result<DiskReport> {
     let t = Instant::now();
-    let (index, json) = write_chunk_files(store, m, mem, &AtomicBool::new(false))?;
+    let (index, json) = write_chunk_files(&store.snapshot_dir(&m.id), m, mem, &AtomicBool::new(false))?;
     let report = record_disk_tier(m, &index, &json, t);
     write_manifest(store, m)?;
     Ok(report)
@@ -394,7 +433,7 @@ pub fn finish_disk_tier(store: &Store, id: &str, cancel: &AtomicBool) -> Result<
         let _ = std::fs::remove_file(dir.join(store::MEM_CHUNKS));
         let _ = std::fs::remove_file(dir.join(store::MEM_INDEX));
     };
-    let (index, json) = write_chunk_files(store, &m, &hot, cancel)?;
+    let (index, json) = write_chunk_files(&store.snapshot_dir(id), &m, &hot, cancel)?;
     let _l =
         crate::fsx::lock_file(&tier_lock_path(store, id), true)?.expect("a blocking lock is always taken");
     let mut now = match load(store, id) {
@@ -1033,10 +1072,24 @@ pub fn prune(
     // 2. Snapshots. One a live instance restores from is kept whatever else holds (its memory is
     // mapped or served; `reset` restores it again).
     let instances = crate::instance::list_here(&store.instances());
+    // A volume's committed hibernate snapshot (and an asleep instance's) is its RAM: kept whatever
+    // else holds, as `rm` refuses it (`rm --force` is the way to drop it).
+    let volumes = crate::volume::list(store);
+    let asleep: Vec<crate::instance::Record> = crate::instance::persisted(store)
+        .into_iter()
+        .filter(|r| r.instance.state == propel_proto::api::InstanceState::Asleep)
+        .collect();
     let in_use = |id: &str| -> Vec<String> {
-        crate::instance::dependents_in(&instances, id)
-            .map(|l| l.id.clone())
-            .collect()
+        let live = crate::instance::dependents_in(&instances, id).map(|l| l.id.clone());
+        let vols = volumes
+            .iter()
+            .filter(|v| v.committed_snapshot.as_deref() == Some(id))
+            .map(|v| format!("volume {}", v.label()));
+        let sleeping = asleep
+            .iter()
+            .filter(|r| r.instance.snapshot == id)
+            .map(|r| r.instance.id.clone());
+        live.chain(vols).chain(sleeping).collect()
     };
     let mut survivors: Vec<Manifest> = Vec::new();
     let mut verifier = Verifier::default();
@@ -1060,7 +1113,7 @@ pub fn prune(
                 continue;
             }
         };
-        let el = eligibility(&m, host, now);
+        let el = eligibility(store, &m, host, now);
         let has = |k: IneligibleKind| el.reasons.iter().any(|r| r.kind == k);
         let unsupported = has(IneligibleKind::Unsupported);
         let verdict: Option<(PruneReason, Option<String>)> = if m.state == SnapshotState::Invalid {
@@ -1115,7 +1168,12 @@ pub fn prune(
     // 3. --keep-last N per name (unnamed snapshots group by recipe).
     if let Some(n) = req.keep_last {
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (i, m) in survivors.iter().enumerate() {
+        // Hibernate snapshots are retired by their volume's generation, never by count.
+        for (i, m) in survivors
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.lifecycle != crate::manifest::Lifecycle::Durable)
+        {
             let key = m
                 .name
                 .clone()
@@ -1362,7 +1420,7 @@ pub fn rows(store: &Store, host: Option<&HostFacts>, now: Timestamp) -> Result<V
         .into_iter()
         .map(|e| match e.manifest {
             Ok(m) => {
-                let el = eligibility(&m, host, now);
+                let el = eligibility(store, &m, host, now);
                 Row::of(
                     &m,
                     hot_state(&m),

@@ -7,3 +7,4 @@
 # Example build output and the locks example runs write next to their recipes
 /examples/junit-ci/target/
 /examples/*/propel.lock
+*.profraw

@@ -55,7 +55,7 @@ fn object(m: &Manifest) -> Map<String, Value> {
 /// Snapshot `m` as the API serves it: the manifest, its eligibility on `host`, where its hot
 /// tier is and the bytes it occupies.
 pub fn snapshot(store: &Store, m: &Manifest, host: &HostFacts, now: Timestamp) -> Snapshot {
-    let el = snapshots::eligibility(m, Some(host), now);
+    let el = snapshots::eligibility(store, m, Some(host), now);
     let mut s = Snapshot::new(object(m), el.is_eligible(), el.reasons);
     s.hot_state = Some(snapshots::hot_state(m).as_str().to_owned());
     s.bytes = Some(snapshots::snapshot_bytes(store, m));

@@ -17,6 +17,7 @@ pub(crate) mod snapshots;
 pub(crate) mod testkit;
 pub mod ui;
 pub(crate) mod vm;
+pub(crate) mod volumes;
 
 use clap::Parser;
 use cli::{Cli, Cmd, InitArgs};
@@ -267,6 +268,9 @@ fn dispatch_cmd(cli: &Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn
             build::build(&client(Strict, err)?, a, loaded, o, out, err)
         }
         Cmd::Snapshots(c) => snapshots::run(&client(Strict, err)?, c, o, out),
+        Cmd::Volumes(c) => volumes::run(&client(Strict, err)?, c, o, out),
+        Cmd::Hibernate(a) => instances::hibernate(&client(Strict, err)?, a, o, out, err),
+        Cmd::Wake(a) => instances::wake(&client(Strict, err)?, a, o, out),
         Cmd::Serve(a) => serve::serve(ctx, a),
         Cmd::Spawn(a) => {
             let snapshot = instances::spawn_plan(a, Path::new("."))?;

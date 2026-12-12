@@ -51,7 +51,54 @@ fn spec() -> SpawnSpec {
         log_offset: None,
         run_dir: "/run/propel".into(),
         cgroup: true,
+        chunks: None,
+        volume_disk: None,
     }
+}
+
+#[test]
+fn volume_backed_records_persist_across_daemons() {
+    let d = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::new(&d.path().join("home"), &d.path().join("run"));
+    assert!(persisted(&store).is_empty());
+    let mut r = initial_record(&spec());
+    r.instance.volume = Some("vol_1".into());
+    r.instance.state = InstanceState::Asleep;
+    assert!(r.is_kept());
+    persist(&store, &r).unwrap();
+    let mut b = r.clone();
+    b.instance.id = "ins_01JQ9Z0000000000000000000B".into();
+    b.instance.state = InstanceState::Stopped;
+    persist(&store, &b).unwrap();
+    assert_eq!(persisted(&store), vec![r.clone(), b.clone()]);
+    // A record under another id's name, a stray file and garbage are skipped.
+    let dir = persisted_dir(&store);
+    std::fs::copy(
+        dir.join(format!("{A}.json")),
+        dir.join("ins_01JQ9Z0000000000000000000C.json"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+    std::fs::write(dir.join("ins_01JQ9Z0000000000000000000D.json"), b"{").unwrap();
+    assert_eq!(persisted(&store).len(), 2);
+    forget(&store, A).unwrap();
+    forget(&store, A).unwrap();
+    forget(&store, "../../etc/passwd").unwrap();
+    assert_eq!(persisted(&store), vec![b]);
+    let mut bad = r;
+    bad.instance.id = "../x".into();
+    assert!(persist(&store, &bad).is_err());
+}
+
+#[test]
+fn durable_spec_fields_are_optional_on_the_wire() {
+    let mut s = spec();
+    let v = serde_json::to_value(&s).unwrap();
+    assert!(v.get("chunks").is_none() && v.get("volume_disk").is_none());
+    s.chunks = Some("/var/lib/propel/snapshots/snp_H".into());
+    s.volume_disk = Some("/var/lib/propel/volumes/vol_1/disk.ext4".into());
+    let v = serde_json::to_value(&s).unwrap();
+    assert_eq!(serde_json::from_value::<SpawnSpec>(v).unwrap(), s);
 }
 
 #[test]
@@ -307,6 +354,28 @@ fn rm_force_kills_running_instances_but_not_spawns_in_flight() {
     assert!(force_victims(&all, "snp_other").is_empty());
     // A plain rm still sees the spawn in flight as a dependent.
     assert_eq!(dependents_in(&all, snp).count(), 3);
+}
+
+#[test]
+fn a_volumes_cold_boot_never_holds_its_template() {
+    let snp = "snp_01JQ7Z0000000000000000000A";
+    let vol = |backing| {
+        let mut r = record(A, None, InstanceState::Ready);
+        r.instance.volume = Some("vol_01JQ7Z0000000000000000000A".into());
+        r.instance.memory_backing = backing;
+        Listed {
+            id: A.to_owned(),
+            dir: PathBuf::from("/x"),
+            record: Some(r),
+            live: true,
+        }
+    };
+    let cold = [vol(propel_proto::api::MemoryBacking::File4k)];
+    assert_eq!(dependents_in(&cold, snp).count(), 0);
+    assert!(force_victims(&cold, snp).is_empty());
+    // A restore from its hibernate snapshot reads it.
+    let restored = [vol(propel_proto::api::MemoryBacking::Uffd4k)];
+    assert_eq!(force_victims(&restored, snp), [A]);
 }
 
 #[test]

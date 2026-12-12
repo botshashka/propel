@@ -1,0 +1,442 @@
+use super::*;
+use crate::manifest::tests::sample;
+use std::cell::RefCell;
+
+/// Copies and grows with plain file operations, recording what it was asked.
+#[derive(Default)]
+struct Fake {
+    calls: RefCell<Vec<String>>,
+    fail_grow: bool,
+}
+
+impl VolumeOps for Fake {
+    fn clone_image(&self, src: &Path, dst: &Path) -> Result<()> {
+        self.calls.borrow_mut().push(format!("clone {}", src.display()));
+        std::fs::copy(src, dst)
+            .map(drop)
+            .map_err(|e| PropelError::io("copy", src, e))
+    }
+    fn grow(&self, img: &Path, mib: u64) -> Result<()> {
+        self.calls.borrow_mut().push(format!("grow {mib}"));
+        if self.fail_grow {
+            return Err(PropelError::Internal("resize2fs failed".into()));
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(img)
+            .and_then(|f| f.set_len(mib << 20))
+            .map_err(|e| PropelError::io("grow", img, e))
+    }
+}
+
+struct Env {
+    _d: tempfile::TempDir,
+    store: Store,
+    template: Manifest,
+}
+
+fn env() -> Env {
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::new(&d.path().join("home"), &d.path().join("run"));
+    let img = d.path().join("server.ext4");
+    std::fs::write(&img, vec![7u8; 3 << 20]).unwrap();
+    let mut template = sample();
+    let server = template
+        .artifacts
+        .images
+        .iter_mut()
+        .find(|i| i.role == ImageRole::Server)
+        .unwrap();
+    server.path = img.display().to_string();
+    server.bytes = 3 << 20;
+    Env {
+        _d: d,
+        store,
+        template,
+    }
+}
+
+#[test]
+fn create_clones_the_server_image_grows_it_and_starts_at_generation_zero() {
+    let e = env();
+    let ops = Fake::default();
+    let v = create(&e.store, &e.template, Some("smp"), 16, &ops).unwrap();
+    assert!(is_volume_id(&v.id));
+    assert_eq!(
+        ops.calls.borrow().as_slice(),
+        [
+            format!("clone {}", e.template.artifacts.images[1].path),
+            "grow 16".into()
+        ]
+    );
+    assert_eq!(
+        (v.generation, v.lease.clone(), v.committed_snapshot.clone()),
+        (0, None, None)
+    );
+    assert_eq!(v.bytes, 16 << 20);
+    assert_eq!(v.cloned_from.as_ref().unwrap().snapshot, e.template.id);
+    assert_eq!(v.server.as_ref().unwrap().kind, "paper");
+    assert_eq!(v.template, e.template);
+    let disk_bytes = std::fs::read(disk(&e.store, &v.id)).unwrap();
+    assert_eq!(&disk_bytes[..4], &[7, 7, 7, 7]);
+    assert_eq!(load(&e.store, &v.id).unwrap(), v);
+    // Nothing of the staging dir is left (the names lock stays).
+    let names: Vec<_> = std::fs::read_dir(e.store.home.join("volumes"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n != NAMES_LOCK)
+        .collect();
+    assert_eq!(names, std::slice::from_ref(&v.id));
+    let view = v.view(Some("ins_x".into()));
+    assert_eq!(
+        (view.id.as_str(), view.instance.as_deref()),
+        (v.id.as_str(), Some("ins_x"))
+    );
+    assert_eq!(v.label(), "smp");
+}
+
+#[test]
+fn create_refuses_bad_names_sizes_templates_and_cleans_up_a_failure() {
+    let e = env();
+    let ops = Fake::default();
+    let first = create(&e.store, &e.template, None, 8, &ops).unwrap();
+    assert_eq!(first.label(), first.id);
+    create(&e.store, &e.template, Some("smp"), 8, &ops).unwrap();
+    let code = |r: Result<VolumeRecord>| r.unwrap_err().code();
+    use propel_proto::ErrorCode as C;
+    assert_eq!(
+        code(create(&e.store, &e.template, Some("smp"), 8, &ops)),
+        C::NameConflict
+    );
+    assert_eq!(
+        code(create(&e.store, &e.template, Some("Bad Name"), 8, &ops)),
+        C::InvalidArgument
+    );
+    assert_eq!(
+        code(create(&e.store, &e.template, Some("vol_x"), 8, &ops)),
+        C::InvalidArgument
+    );
+    assert_eq!(
+        code(create(&e.store, &e.template, None, 2, &ops)),
+        C::InvalidArgument
+    );
+    assert_eq!(
+        code(create(&e.store, &e.template, None, MAX_MIB + 1, &ops)),
+        C::InvalidArgument
+    );
+    let mut durable = e.template.clone();
+    durable.lifecycle = Lifecycle::Durable;
+    assert_eq!(
+        code(create(&e.store, &durable, None, 8, &ops)),
+        C::InvalidArgument
+    );
+    let mut imageless = e.template.clone();
+    imageless.artifacts.images.retain(|i| i.role != ImageRole::Server);
+    assert_eq!(
+        code(create(&e.store, &imageless, None, 8, &ops)),
+        C::InvalidArgument
+    );
+    let mut gone = e.template.clone();
+    gone.artifacts.images[1].path = "/nonexistent/propel.ext4".into();
+    assert_eq!(code(create(&e.store, &gone, None, 8, &ops)), C::NotFound);
+    let failing = Fake {
+        fail_grow: true,
+        ..Fake::default()
+    };
+    assert_eq!(
+        code(create(&e.store, &e.template, None, 8, &failing)),
+        C::Internal
+    );
+    assert_eq!(list(&e.store).len(), 2, "the failed creation left nothing");
+    assert_eq!(sweep_staging(&e.store), 0);
+    std::fs::create_dir_all(e.store.home.join("volumes/.staging-vol_x")).unwrap();
+    assert_eq!(sweep_staging(&e.store), 1);
+}
+
+#[test]
+fn find_resolves_ids_prefixes_and_names() {
+    let e = env();
+    let ops = Fake::default();
+    let a = create(&e.store, &e.template, Some("smp"), 8, &ops).unwrap();
+    let b = create(&e.store, &e.template, Some("lobby"), 8, &ops).unwrap();
+    assert_eq!(find(&e.store, &a.id).unwrap().id, a.id);
+    assert_eq!(find(&e.store, "lobby").unwrap().id, b.id);
+    assert_eq!(find(&e.store, &a.id[..14]).unwrap().id, a.id, "a unique prefix");
+    // Both were made in the same millisecond or close: their shared prefix is ambiguous.
+    let shared: String =
+        a.id.chars()
+            .zip(b.id.chars())
+            .take_while(|(x, y)| x == y)
+            .map(|p| p.0)
+            .collect();
+    if shared.len() >= 8 {
+        assert_eq!(
+            find(&e.store, &shared).unwrap_err().code(),
+            propel_proto::ErrorCode::InvalidArgument
+        );
+    }
+    assert_eq!(
+        find(&e.store, "nope").unwrap_err().code(),
+        propel_proto::ErrorCode::NotFound
+    );
+    assert_eq!(
+        find(&e.store, "vol_ZZZZZZ").unwrap_err().code(),
+        propel_proto::ErrorCode::NotFound
+    );
+    assert_eq!(
+        load(&e.store, "x").unwrap_err().code(),
+        propel_proto::ErrorCode::NotFound
+    );
+    let missing = crate::store::new_id(ID_PREFIX);
+    assert_eq!(
+        load(&e.store, &missing).unwrap_err().code(),
+        propel_proto::ErrorCode::NotFound
+    );
+    // A corrupt or foreign record is an internal error, and the listing skips it.
+    std::fs::write(record_path(&e.store, &b.id), b"{").unwrap();
+    assert_eq!(
+        load(&e.store, &b.id).unwrap_err().code(),
+        propel_proto::ErrorCode::Internal
+    );
+    let mut other = a.clone();
+    other.schema = "propel.volume/v9".into();
+    save(&e.store, &other).unwrap();
+    assert!(
+        load(&e.store, &a.id)
+            .unwrap_err()
+            .to_string()
+            .contains("propel.volume/v9")
+    );
+    assert!(list(&e.store).is_empty());
+}
+
+#[test]
+fn the_lease_advances_before_write_and_is_single_writer() {
+    let e = env();
+    let v = create(&e.store, &e.template, None, 8, &Fake::default()).unwrap();
+    assert_eq!(
+        facts(&e.store, &v.id),
+        Some(VolumeFacts {
+            generation: 0,
+            leased: false
+        })
+    );
+    let lease = acquire(&e.store, &v.id).unwrap();
+    assert_eq!(lease.id(), v.id);
+    // One writer: a second acquire (another thread or process) is refused.
+    let e2 = acquire(&e.store, &v.id).unwrap_err();
+    assert_eq!(e2.code(), propel_proto::ErrorCode::InUse);
+    assert_eq!(lease.advance("ins_a").unwrap(), 1);
+    let r = load(&e.store, &v.id).unwrap();
+    assert_eq!(
+        (r.generation, r.lease.as_ref().unwrap().instance.as_str()),
+        (1, "ins_a")
+    );
+    assert_eq!(
+        facts(&e.store, &v.id),
+        Some(VolumeFacts {
+            generation: 1,
+            leased: true
+        })
+    );
+    let probe = StoreProbe(&e.store);
+    assert_eq!(probe.volume(&v.id), facts(&e.store, &v.id));
+    assert_eq!(probe.size(&disk(&e.store, &v.id)), Some(8 << 20));
+    lease.sleep("snp_h").unwrap();
+    let r = lease.record().unwrap();
+    assert_eq!(
+        (r.generation, r.lease.clone(), r.committed_snapshot.as_deref()),
+        (1, None, Some("snp_h"))
+    );
+    assert_eq!(lease.advance("ins_a").unwrap(), 2);
+    lease.release().unwrap();
+    let r = lease.record().unwrap();
+    assert_eq!(
+        (r.generation, r.lease.clone(), r.committed_snapshot.clone()),
+        (2, None, None)
+    );
+    drop(lease);
+    // A lease that never advanced (its wake refused before the fork) keeps the committed
+    // snapshot: the disk is still the one it was taken with.
+    let lease = acquire(&e.store, &v.id).unwrap();
+    assert!(!lease.advanced());
+    lease.sleep("snp_h2").unwrap();
+    drop(lease);
+    let lease = acquire(&e.store, &v.id).unwrap();
+    lease.release().unwrap();
+    assert_eq!(
+        lease.record().unwrap().committed_snapshot.as_deref(),
+        Some("snp_h2")
+    );
+    lease.advance("ins_a").unwrap();
+    assert!(lease.advanced());
+    lease.release().unwrap();
+    assert_eq!(lease.record().unwrap().committed_snapshot, None);
+    drop(lease);
+    acquire(&e.store, &v.id).unwrap();
+    assert_eq!(
+        acquire(&e.store, "vol_nope").unwrap_err().code(),
+        propel_proto::ErrorCode::NotFound
+    );
+}
+
+#[test]
+fn reconcile_releases_only_dead_writers_leases() {
+    let e = env();
+    let ops = Fake::default();
+    let a = create(&e.store, &e.template, None, 8, &ops).unwrap();
+    let b = create(&e.store, &e.template, None, 8, &ops).unwrap();
+    let c = create(&e.store, &e.template, None, 8, &ops).unwrap();
+    for (v, ins) in [(&a, "ins_dead"), (&b, "ins_live"), (&c, "ins_held")] {
+        acquire(&e.store, &v.id).unwrap().advance(ins).unwrap();
+    }
+    let held = acquire(&e.store, &c.id).unwrap();
+    let released = release_stale(&e.store, &|i| i == "ins_live");
+    assert_eq!(released, std::slice::from_ref(&a.id));
+    assert_eq!(load(&e.store, &a.id).unwrap().lease, None);
+    assert_eq!(
+        load(&e.store, &a.id).unwrap().generation,
+        1,
+        "the generation stays moved"
+    );
+    assert!(load(&e.store, &b.id).unwrap().lease.is_some());
+    assert!(
+        load(&e.store, &c.id).unwrap().lease.is_some(),
+        "a held lock is skipped"
+    );
+    drop(held);
+}
+
+#[test]
+fn rm_refuses_a_held_volume_and_removes_the_rest() {
+    let e = env();
+    let v = create(&e.store, &e.template, None, 8, &Fake::default()).unwrap();
+    let lease = acquire(&e.store, &v.id).unwrap();
+    assert_eq!(
+        rm(&e.store, &v.id).unwrap_err().code(),
+        propel_proto::ErrorCode::InUse
+    );
+    drop(lease);
+    assert_eq!(rm(&e.store, &v.id).unwrap(), 8 << 20);
+    assert!(!dir(&e.store, &v.id).exists());
+    // Nothing of it is left behind, staging included.
+    assert_eq!(sweep_staging(&e.store), 0);
+    assert_eq!(
+        rm(&e.store, &v.id).unwrap_err().code(),
+        propel_proto::ErrorCode::NotFound
+    );
+    assert!(list(&Store::new(Path::new("/nonexistent/propel"), Path::new("/x"))).is_empty());
+    assert_eq!(
+        sweep_staging(&Store::new(Path::new("/nonexistent/propel"), Path::new("/x"))),
+        0
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn e2fs_volumes_clone_sparse_and_grow_a_real_image() {
+    let (Ok(mke2fs), Ok(_), Ok(_)) = (
+        crate::tool::e2fsprogs("mke2fs"),
+        crate::tool::e2fsprogs("e2fsck"),
+        crate::tool::e2fsprogs("resize2fs"),
+    ) else {
+        return; // e2fsprogs is a documented host requirement; CI has it
+    };
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("src.ext4");
+    let args: Vec<String> = ["-q", "-F", "-t", "ext4", &src.display().to_string(), "8M"]
+        .map(String::from)
+        .to_vec();
+    crate::tool::run(&mke2fs, &args, &[0]).unwrap();
+    let dst = d.path().join("dst.ext4");
+    E2fsVolumes.clone_image(&src, &dst).unwrap();
+    E2fsVolumes.grow(&dst, 16).unwrap();
+    assert_eq!(std::fs::metadata(&dst).unwrap().len(), 16 << 20);
+    assert!(E2fsVolumes.clone_image(&d.path().join("missing"), &dst).is_err());
+    assert!(E2fsVolumes.grow(&d.path().join("missing"), 16).is_err());
+}
+
+#[test]
+fn a_volume_backed_instance_refuses_with_a_way_forward() {
+    use propel_proto::ErrorCode;
+    use propel_proto::api::InstanceState;
+    let e = reset_refused("ins_a", "world");
+    assert_eq!(e.code(), ErrorCode::DurableIneligible);
+    let m = e.to_string();
+    assert!(m.starts_with("instance ins_a: it writes volume world"), "{m}");
+    assert!(
+        m.contains("propel hibernate") && m.contains("propel spawn --volume world"),
+        "{m}"
+    );
+    let e = no_volume("ins_a");
+    assert_eq!(e.code(), ErrorCode::DurableIneligible);
+    assert!(e.to_string().contains("spawn it with `--volume NAME`"));
+    let e = not_ready("ins_a", InstanceState::Asleep);
+    assert_eq!(e.code(), ErrorCode::DurableIneligible);
+    assert_eq!(
+        e.to_string(),
+        "instance ins_a: is asleep; only a ready instance hibernates"
+    );
+    let e = players_connected("ins_a", 2);
+    assert_eq!(e.code(), ErrorCode::InUse);
+    assert!(
+        e.to_string().contains("2 connected player(s); pass --kick"),
+        "{}",
+        e
+    );
+}
+
+#[test]
+fn a_lock_held_for_a_moment_is_waited_for_and_a_held_one_is_in_use() {
+    let e = env();
+    let v = create(&e.store, &e.template, None, 8, &Fake::default()).unwrap();
+    // Like a child forked between a release and its exec: the lock goes within the patience.
+    let held = acquire(&e.store, &v.id).unwrap();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(held);
+    });
+    let lease = acquire(&e.store, &v.id).unwrap();
+    t.join().unwrap();
+    let t0 = std::time::Instant::now();
+    let err = acquire(&e.store, &v.id).unwrap_err();
+    assert_eq!(err.code(), propel_proto::ErrorCode::InUse);
+    assert!(t0.elapsed() >= LOCK_PATIENCE);
+    drop(lease);
+}
+
+/// Clones like [`Fake`], but another creation publishes `name` while this one copies.
+struct Racing<'a> {
+    store: &'a Store,
+    template: &'a Manifest,
+    name: &'a str,
+}
+
+impl VolumeOps for Racing<'_> {
+    fn clone_image(&self, src: &Path, dst: &Path) -> Result<()> {
+        create(self.store, self.template, Some(self.name), 8, &Fake::default())?;
+        Fake::default().clone_image(src, dst)
+    }
+    fn grow(&self, img: &Path, mib: u64) -> Result<()> {
+        Fake::default().grow(img, mib)
+    }
+}
+
+#[test]
+fn two_creations_of_one_name_publish_one_volume() {
+    let e = env();
+    let racing = Racing {
+        store: &e.store,
+        template: &e.template,
+        name: "w",
+    };
+    let err = create(&e.store, &e.template, Some("w"), 8, &racing).unwrap_err();
+    assert_eq!(err.code(), propel_proto::ErrorCode::NameConflict);
+    let named: Vec<_> = list(&e.store)
+        .into_iter()
+        .filter(|v| v.name.as_deref() == Some("w"))
+        .collect();
+    assert_eq!(named.len(), 1);
+    // The loser's staging directory went with it.
+    assert_eq!(sweep_staging(&e.store), 0);
+}

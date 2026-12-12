@@ -32,6 +32,12 @@
 # The `daemon` job is spec §7.2 IT-5 (4 parallel instances, a 5th refused) and IT-6 (the
 # daemon SIGKILLed mid-build in each phase and with 4 instances, SIGTERM, a dead Firecracker, a
 # spawn racing `snapshots rm`) on the same snapshot.
+#
+# The `durable` job is IT-14 and IT-15 (persistent volumes, `hibernate` / `wake`) on the same
+# snapshot: the volume written from a cold boot and from a `snapshot/load` in another instance
+# directory; 5 chained mutate → hibernate → wake cycles (one +7d) restored from the disk tier
+# through userfaultfd with 0 MiB of guest RAM while asleep; concurrent wakes coalescing; a deleted
+# hibernate snapshot and a SIGKILLed daemon both cold-booting the flushed world.
 name: kvm-it
 
 on:
@@ -42,7 +48,7 @@ on:
         type: boolean
         default: false
       only:
-        description: "Run only these restore ITs (space-separated, e.g. \"it2 it8\"); empty runs all"
+        description: "Run only these ITs (space-separated, e.g. \"it2 it8\"); empty runs all"
         type: string
         default: ""
   push:
@@ -90,7 +96,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
-          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 "
+          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 "
           if [[ ! $ONLY =~ ^[a-z0-9\ ]*$ ]]; then
             echo "::error::only: \"$ONLY\" must be IT names separated by spaces (e.g. \"it2 it8\")"
             exit 1
@@ -115,6 +121,20 @@ jobs:
         with:
           name: propel-kvm-it
           path: target/dist/${{ env.TARGET }}/propel
+      # Paper and LuckPerms once, for every job: five jobs fetching them at once get 429s.
+      - name: download the payload jars
+        run: |
+          set -euo pipefail
+          mkdir -p inputs
+          for u in "$PAPER_URL" "$LP_URL"; do
+            curl -fsSL --retry 10 --retry-all-errors --retry-max-time 600 -o "inputs/$(basename "$u")" "$u"
+          done
+          echo "$PAPER_SHA256  inputs/$(basename "$PAPER_URL")" | sha256sum -c -
+          echo "$LP_SHA256  inputs/$(basename "$LP_URL")" | sha256sum -c -
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kvm-it-inputs
+          path: inputs/
 
   boot:
     needs: build
@@ -125,6 +145,10 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: propel-kvm-it
+      - uses: actions/download-artifact@v8
+        with:
+          name: kvm-it-inputs
+          path: inputs
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -166,7 +190,7 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          fetch() { curl -fsSL --retry 5 --retry-all-errors -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
+          fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
           mkdir -p work/patch work/server/plugins
           fetch "$PAPER_URL" work/server/paper.jar "$PAPER_SHA256"
           fetch "$LP_URL" work/server/plugins/LuckPerms-Bukkit-5.5.71.jar "$LP_SHA256"
@@ -404,6 +428,10 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: propel-kvm-it
+      - uses: actions/download-artifact@v8
+        with:
+          name: kvm-it-inputs
+          path: inputs
 
       - name: runner
         timeout-minutes: 10
@@ -567,8 +595,9 @@ jobs:
           # A missing id is 404 not_found; ?ignore_missing=true makes it 200.
           test "$(api -o /dev/null -w '%{http_code}' -X DELETE "http://propel/v1/instances/$id")" = 404
           test "$(api -o /dev/null -w '%{http_code}' -X DELETE "http://propel/v1/instances/$id?ignore_missing=true")" = 200
-          # A reserved route.
-          test "$(api -o /dev/null -w '%{http_code}' -X POST "http://propel/v1/instances/$id/hibernate")" = 501
+          # Hibernating an instance that is gone is 404; the proxy routes are still reserved (501).
+          test "$(api -o /dev/null -w '%{http_code}' -X POST "http://propel/v1/instances/$id/hibernate")" = 404
+          test "$(api -o /dev/null -w '%{http_code}' -X POST http://propel/v1/proxies)" = 501
 
       - name: IT-11 evict the hot tier, warm rehydrates byte for byte
         timeout-minutes: 10
@@ -692,6 +721,10 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: propel-kvm-it
+      - uses: actions/download-artifact@v8
+        with:
+          name: kvm-it-inputs
+          path: inputs
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -726,7 +759,7 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          fetch() { curl -fsSL --retry 5 --retry-all-errors -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
+          fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
           mkdir -p work/patch work/it work/native/plugins
           fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
           fetch "$LP_URL" work/native/plugins/LuckPerms-Bukkit-5.5.71.jar "$LP_SHA256"
@@ -845,6 +878,10 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: propel-kvm-it
+      - uses: actions/download-artifact@v8
+        with:
+          name: kvm-it-inputs
+          path: inputs
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -877,7 +914,7 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          fetch() { curl -fsSL --retry 5 --retry-all-errors -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
+          fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
           mkdir -p work/patch work/it
           fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
           (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
@@ -932,6 +969,112 @@ jobs:
         if: always()
         with:
           name: kvm-it-daemon
+          path: |
+            ${{ runner.temp }}/it/*.json
+            ${{ runner.temp }}/it/*.jsonl
+            ${{ runner.temp }}/it/*.err
+            ${{ runner.temp }}/it/*.log
+            ${{ runner.temp }}/it/*.txt
+
+  durable:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it14 ') || contains(format(' {0} ', inputs.only), ' it15 ') }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: propel-kvm-it
+      - uses: actions/download-artifact@v8
+        with:
+          name: kvm-it-inputs
+          path: inputs
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: runner
+        timeout-minutes: 10
+        run: |
+          chmod +x propel
+          ./propel version
+          echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
+          ls -l /dev/kvm
+          # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
+          apt_install() {
+            for i in 1 2 3; do
+              sudo apt-get -qq update && sudo apt-get -qq install -y "$@" > /dev/null && return 0
+              echo "apt attempt $i failed; retrying"; sleep 20
+            done
+            return 1
+          }
+          apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
+          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          {
+            echo "PROPEL=$PWD/propel"
+            echo "IT=$RUNNER_TEMP/it"
+            echo "RUNNER_LABEL=durable/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
+          } >> "$GITHUB_ENV"
+
+      - name: payload (recipe + PropelProbe)
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
+          mkdir -p work/patch work/it
+          fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
+          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
+          bash tests/fixtures/probe/build.sh work/patch work/it/PropelProbe.jar x86_64
+          cp tests/it/propel.toml work/it/
+
+      - name: build the IT snapshot (mock DNS + TLS up)
+        run: tests/it/run.sh build work/it
+
+      - name: IT-14 volumes; 5 hibernate → wake cycles (G-DRV, +7d, 0 MiB asleep)
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it14 ') }}
+        run: tests/it/run.sh it14 5
+
+      - name: IT-15 coalesced wakes, kill keeps the volume, no stale RAM after a SIGKILL
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it15 ') }}
+        run: tests/it/run.sh it15
+
+      - name: nothing left
+        run: tests/it/run.sh leftovers
+
+      - name: diagnostics
+        timeout-minutes: 10
+        if: failure() || cancelled()
+        run: |
+          set +e
+          tests/it/run.sh strays
+          systemctl status propel.socket propel.service --no-pager
+          sudo journalctl -u propel.service -n 400 --no-pager
+          cat /run/systemd/system/propel.service.d/it.conf
+          tail -20 "$IT"/it14-*.err "$IT"/it15-*.err
+          sudo find /var/lib/propel/volumes /var/lib/propel/instances.d -maxdepth 2 2> /dev/null
+          sudo sh -c 'cat /var/lib/propel/volumes/*/volume.json' 2> /dev/null
+          for d in /run/propel/instances/*; do
+            echo "== $d"; sudo ls -la "$d"; sudo cat "$d/state.json"; echo
+            sudo tail -40 "$d/fc.log"; sudo tail -60 "$d/serial.log"
+          done
+          grep -E 'HugePages|Hugetlb|MemAvailable' /proc/meminfo
+          sudo ip netns list
+          sudo find /run/propel /var/lib/propel/snapshots -maxdepth 2 | head -80
+
+      - name: summary
+        timeout-minutes: 5
+        if: always()
+        run: |
+          {
+            echo "### durable ITs (IT-14, IT-15) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
+            tests/it/run.sh summary
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: kvm-it-durable
           path: |
             ${{ runner.temp }}/it/*.json
             ${{ runner.temp }}/it/*.jsonl

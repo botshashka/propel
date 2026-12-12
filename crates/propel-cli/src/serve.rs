@@ -92,6 +92,8 @@ pub fn listen_config(
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct Plan {
     pub decision: BackingDecision,
+    /// userfaultfd works here: durable wakes page their memory from the disk tier's chunks.
+    pub uffd: bool,
     pub summary: HostSummary,
     pub assets: propel_core::assets::installed::InstalledAssets,
     pub listen: propel_core::daemon::listen::ListenConfig,
@@ -108,7 +110,10 @@ pub fn plan(ctx: &Ctx, a: &ServeArgs) -> Result<Plan> {
             remedy: Some("sudo systemctl start propel.socket (installed by `sudo propel setup`)".into()),
         });
     }
+    let uffd =
+        BackingInput::from_facts(&facts, &probe::classify(&facts)).uffd != backing::UffdUse::Unavailable;
     Ok(Plan {
+        uffd,
         assets: crate::snapshots::installed_assets(ctx)?,
         summary: summary(&facts),
         listen: listen_config(ctx, a, propel_core::daemon::listen::propel_gid())?,
@@ -178,6 +183,7 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
         version: propel_core::VERSION.to_owned(),
         build_id: env!("PROPEL_BUILD_ID_RESOLVED").to_owned(),
         cgroup: true,
+        uffd: p.uffd,
     })?;
     after_exit(
         propel_core::daemon::listen::run(Arc::new(sup), &p.listen),

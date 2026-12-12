@@ -130,8 +130,13 @@ impl PageSource for MappedFile {
     }
 }
 
+/// Decompressed pages a [`ChunkSource`] keeps (32 MiB of 2 MiB pages). A restoring guest faults
+/// in 64 KiB blocks from a few pages at a time: with one page cached, faults alternating between
+/// two pages decompressed each again and again (~4800 decodes for ~130 pages, ~8 s to SLP).
+pub const CHUNK_CACHE_PAGES: usize = 16;
+
 /// The disk tier read in place: each stored 2 MiB page is verified (sha256) and decompressed
-/// once, then served from a one-page cache; omitted pages read as zeros.
+/// once, then served from an LRU of [`CHUNK_CACHE_PAGES`] pages; omitted pages read as zeros.
 pub struct ChunkSource<R> {
     total: u64,
     page_bytes: u64,
@@ -140,8 +145,34 @@ pub struct ChunkSource<R> {
 
 struct ChunkState<R> {
     reader: ChunkReader<R>,
-    cached: Option<u64>,
-    buf: Vec<u8>,
+    /// `(page index, its bytes)`, the most recently used last.
+    pages: Vec<(u64, Vec<u8>)>,
+    /// Pages verified and decompressed so far.
+    decoded: u64,
+}
+
+impl<R: Read + Seek> ChunkState<R> {
+    /// Page `idx`'s bytes, decoded unless cached; evicts the least recently used page.
+    fn page(&mut self, idx: u64, page_bytes: u64) -> Result<&[u8]> {
+        let len = self.reader.index().page_len(idx) as usize;
+        if let Some(i) = self.pages.iter().position(|(p, _)| *p == idx) {
+            let hit = self.pages.remove(i);
+            self.pages.push(hit);
+        } else {
+            let mut buf = if self.pages.len() >= CHUNK_CACHE_PAGES {
+                self.pages.remove(0).1
+            } else {
+                vec![0; page_bytes as usize]
+            };
+            self.reader
+                .read_page(idx, &mut buf[..len])
+                .map_err(|e| e.into_propel())?;
+            self.decoded += 1;
+            self.pages.push((idx, buf));
+        }
+        let (_, buf) = self.pages.last().expect("just pushed");
+        Ok(&buf[..len])
+    }
 }
 
 impl<R> std::fmt::Debug for ChunkSource<R> {
@@ -162,10 +193,15 @@ impl<R: Read + Seek> ChunkSource<R> {
             page_bytes,
             inner: Mutex::new(ChunkState {
                 reader,
-                cached: None,
-                buf: vec![0; page_bytes as usize],
+                pages: Vec::with_capacity(CHUNK_CACHE_PAGES),
+                decoded: 0,
             }),
         })
+    }
+
+    /// Pages verified and decompressed so far (each cache miss).
+    pub fn decoded(&self) -> u64 {
+        self.inner.lock().expect("chunk source lock").decoded
     }
 }
 
@@ -189,21 +225,13 @@ impl<R: Read + Seek + Send> PageSource for ChunkSource<R> {
     fn read_at(&self, mut off: u64, dst: &mut [u8]) -> Result<()> {
         check_range(self, off, dst.len())?;
         let mut st = self.inner.lock().expect("chunk source lock");
-        let st = &mut *st;
         let mut done = 0;
         while done < dst.len() {
             let idx = off / self.page_bytes;
             let at = (off % self.page_bytes) as usize;
-            let len = st.reader.index().page_len(idx) as usize;
-            if st.cached != Some(idx) {
-                st.cached = None;
-                st.reader
-                    .read_page(idx, &mut st.buf[..len])
-                    .map_err(|e| e.into_propel())?;
-                st.cached = Some(idx);
-            }
-            let n = (len - at).min(dst.len() - done);
-            dst[done..done + n].copy_from_slice(&st.buf[at..at + n]);
+            let page = st.page(idx, self.page_bytes)?;
+            let n = (page.len() - at).min(dst.len() - done);
+            dst[done..done + n].copy_from_slice(&page[at..at + n]);
             done += n;
             off += n as u64;
         }
@@ -282,6 +310,32 @@ mod tests {
         assert!(src.read_at(v.len() as u64 - 1, &mut [0u8; 2]).is_err());
         assert!(src.read_at(u64::MAX, &mut [0u8; 1]).is_err());
         assert!(format!("{src:?}").contains("page_bytes: 4096"));
+    }
+
+    #[test]
+    fn interleaved_faults_decode_each_page_once_until_it_is_evicted() {
+        let pages = CHUNK_CACHE_PAGES + 1;
+        let v: Vec<u8> = (0..pages * 4096).map(|i| (i / 4096 + 1) as u8).collect();
+        let src = chunked(&v, 4096);
+        let mut buf = [0u8; 1024];
+        // Two pages, block by block, alternating: 2 decodes, not 8.
+        for block in 0..4 {
+            for page in [0u64, 1] {
+                src.read_at(page * 4096 + block * 1024, &mut buf).unwrap();
+                assert_eq!(buf, [page as u8 + 1; 1024]);
+            }
+        }
+        assert_eq!(src.decoded(), 2);
+        // Filling the cache evicts the least recently used page (0) only.
+        for page in 2..pages as u64 {
+            src.read_at(page * 4096, &mut buf).unwrap();
+        }
+        assert_eq!(src.decoded(), pages as u64);
+        src.read_at(4096, &mut buf).unwrap();
+        assert_eq!(src.decoded(), pages as u64, "page 1 is still cached");
+        src.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, [1; 1024]);
+        assert_eq!(src.decoded(), pages as u64 + 1, "page 0 was evicted");
     }
 
     #[test]

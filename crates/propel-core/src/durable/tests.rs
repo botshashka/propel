@@ -1,0 +1,240 @@
+use super::*;
+use crate::digest::Sha256Hex;
+use crate::manifest::tests::sample;
+use crate::volume::{self, VolumeOps};
+use std::path::Path;
+
+struct Copy;
+
+impl VolumeOps for Copy {
+    fn clone_image(&self, src: &Path, dst: &Path) -> crate::Result<()> {
+        std::fs::copy(src, dst)
+            .map(drop)
+            .map_err(crate::PropelError::internal)
+    }
+    fn grow(&self, _img: &Path, _mib: u64) -> crate::Result<()> {
+        Ok(())
+    }
+}
+
+fn host() -> HostFacts {
+    let f = sample().fingerprint;
+    HostFacts {
+        vmm: f.vmm,
+        host_kernel: f.host_kernel,
+        cpu_fingerprint: f.cpu_fingerprint,
+        arch: crate::manifest::Arch::X86_64,
+        assets_hash: f.assets_hash,
+    }
+}
+
+struct Env {
+    d: tempfile::TempDir,
+    store: Store,
+    vol: VolumeRecord,
+    rootfs: InstalledFile,
+}
+
+fn env() -> Env {
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::new(&d.path().join("home"), &d.path().join("run"));
+    let img = d.path().join("server.ext4");
+    std::fs::write(&img, vec![1u8; 1 << 20]).unwrap();
+    let mut t = sample();
+    t.artifacts.images[1].path = img.display().to_string();
+    t.artifacts.images[1].bytes = 1 << 20;
+    let vol = volume::create(&store, &t, Some("smp"), 8, &Copy).unwrap();
+    let rootfs_path = d.path().join("rootfs.ext4");
+    std::fs::write(&rootfs_path, b"root").unwrap();
+    let rootfs = InstalledFile {
+        sha256: Sha256Hex::of(b"root"),
+        bytes: 4,
+        path: rootfs_path,
+    };
+    Env {
+        d,
+        store,
+        vol,
+        rootfs,
+    }
+}
+
+/// Hibernates `e.vol` at its current generation: a committed snapshot and the volume pointing
+/// at it, as a hibernate leaves them.
+fn hibernate(e: &Env) -> Manifest {
+    let lease = volume::acquire(&e.store, &e.vol.id).unwrap();
+    let g = lease.advance("ins_01JQ9Z0000000000000000000A").unwrap();
+    let v = lease.record().unwrap();
+    let mut m = hibernate_manifest(
+        &v,
+        g,
+        &host(),
+        &e.rootfs,
+        "ins_01JQ9Z0000000000000000000A",
+        Some(42),
+    );
+    let vmstate = e.d.path().join("vmstate");
+    std::fs::write(&vmstate, b"state").unwrap();
+    let mem = e.d.path().join("mem");
+    let mut bytes = vec![0u8; 4 << 20];
+    bytes[3 << 20] = 9;
+    std::fs::write(&mem, bytes).unwrap();
+    crate::snapshots::commit_hibernate(&e.store, &mut m, &vmstate, &mem, &crate::store::op_id()).unwrap();
+    lease.sleep(&m.id).unwrap();
+    m
+}
+
+#[test]
+fn the_hibernate_manifest_binds_the_snapshot_to_the_volume_generation() {
+    let e = env();
+    let m = hibernate_manifest(&e.vol, 7, &host(), &e.rootfs, "ins_x", None);
+    assert!(crate::store::is_snapshot_id(&m.id));
+    assert_ne!(m.id, e.vol.template.id);
+    assert_eq!((m.name.clone(), m.lifecycle.clone()), (None, Lifecycle::Durable));
+    assert_eq!(m.fingerprint.disk_mode, DiskMode::DurableVolume);
+    let g = m.fingerprint.disk_generation.as_ref().unwrap();
+    assert_eq!((g.volume_id.as_str(), g.generation), (e.vol.id.as_str(), 7));
+    assert_eq!(m.artifacts.images.len(), 1);
+    assert_eq!(m.artifacts.images[0].role, ImageRole::Rootfs);
+    assert_eq!(m.max_age_s, HIBERNATE_MAX_AGE_S);
+    assert_eq!(m.stats[STAT_VOLUME], json!(e.vol.id));
+    assert!(!m.stats.contains_key(crate::build::SNAPSHOT_LOG_OFFSET));
+    assert_eq!(m.extra["lineage"]["kind"], "hibernate");
+    assert_eq!(ports(&e.vol), [25565, 8123]);
+    assert_eq!(egress(&e.vol), LaunchEgress::None);
+    let mut nat = e.vol.clone();
+    nat.template.guest.egress = crate::recipe::Egress::Nat;
+    assert_eq!(egress(&nat), LaunchEgress::Nat);
+}
+
+#[test]
+fn a_committed_snapshot_is_disk_tier_only_and_restorable_from_chunks() {
+    let e = env();
+    let m = hibernate(&e);
+    let loaded = crate::snapshots::load(&e.store, &m.id).unwrap();
+    assert_eq!(loaded, m);
+    assert!(m.artifacts.mem.tiers.hot.is_none());
+    let disk = m.artifacts.mem.tiers.disk.as_ref().unwrap();
+    assert_eq!(disk.state, crate::manifest::DiskTierState::Ready);
+    assert_eq!(m.artifacts.mem.bytes, 4 << 20);
+    assert_eq!(
+        m.artifacts.mem.nonzero_bytes,
+        2 << 20,
+        "one 2 MiB page holds data"
+    );
+    assert_eq!(m.stats[crate::build::SNAPSHOT_LOG_OFFSET], json!(42));
+    // The chunks serve the memory back, page for page.
+    let src = crate::pagesource::ChunkSource::open(&e.store.snapshot_dir(&m.id)).unwrap();
+    use crate::pagesource::PageSource;
+    assert_eq!(src.len(), 4 << 20);
+    let mut buf = vec![0u8; 4096];
+    src.read_at(3 << 20, &mut buf).unwrap();
+    assert_eq!(buf[0], 9);
+    // Nothing is left in staging.
+    assert_eq!(
+        std::fs::read_dir(e.store.snapshot_staging("x").parent().unwrap())
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn a_wake_restores_only_the_committed_eligible_snapshot() {
+    let e = env();
+    let h = host();
+    let cold = |p: WakePath| match p {
+        WakePath::ColdBoot(why) => why,
+        WakePath::Restore(m) => panic!("restored {}", m.id),
+    };
+    // A fresh volume has nothing to restore.
+    let why = cold(wake_path(&e.store, &e.vol, InstanceState::Asleep, &h, true));
+    assert!(why.contains("no committed"), "{why}");
+    let m = hibernate(&e);
+    let v = volume::load(&e.store, &e.vol.id).unwrap();
+    match wake_path(&e.store, &v, InstanceState::Asleep, &h, true) {
+        WakePath::Restore(r) => assert_eq!(r.id, m.id),
+        WakePath::ColdBoot(why) => panic!("{why}"),
+    }
+    assert!(cold(wake_path(&e.store, &v, InstanceState::Stopped, &h, true)).contains("stopped"));
+    assert!(cold(wake_path(&e.store, &v, InstanceState::Asleep, &h, false)).contains("userfaultfd"));
+    // Another host: ineligible.
+    let mut other = h.clone();
+    other.host_kernel.release = "other".into();
+    assert!(cold(wake_path(&e.store, &v, InstanceState::Asleep, &other, true)).contains("not eligible"));
+    // The generation moved (a writer advanced it): stale, never restored.
+    let lease = volume::acquire(&e.store, &e.vol.id).unwrap();
+    lease.advance("ins_01JQ9Z0000000000000000000B").unwrap();
+    drop(lease);
+    let moved = volume::load(&e.store, &e.vol.id).unwrap();
+    let why = cold(wake_path(&e.store, &moved, InstanceState::Asleep, &h, true));
+    assert!(why.contains("fingerprint.disk_generation"), "{why}");
+    // A deleted snapshot falls back to a cold boot.
+    std::fs::remove_dir_all(e.store.snapshot_dir(&m.id)).unwrap();
+    let why = cold(wake_path(&e.store, &v, InstanceState::Asleep, &h, true));
+    assert!(why.contains(&m.id), "{why}");
+}
+
+#[test]
+fn prune_retires_hibernate_snapshots_by_generation_never_by_count() {
+    let e = env();
+    let first = hibernate(&e);
+    let second = hibernate(&e);
+    let store = &e.store;
+    let prune = |req: &propel_proto::api::PruneRequest| {
+        crate::snapshots::prune(
+            store,
+            req,
+            Some(&host()),
+            Timestamp::now(),
+            &crate::snapshots::hot::PlainDirs,
+        )
+        .unwrap()
+    };
+    let removed = |r: &crate::snapshots::PruneReport| -> Vec<String> {
+        r.removed
+            .iter()
+            .filter(|p| p.what.starts_with("snp_") || p.what.contains("snp_"))
+            .map(|p| p.what.clone())
+            .collect()
+    };
+    // --keep-last never counts them: both survive (the first is stale, but only --stale says so).
+    let r = prune(&propel_proto::api::PruneRequest {
+        keep_last: Some(1),
+        ..Default::default()
+    });
+    assert!(removed(&r).is_empty(), "{:?}", r.removed);
+    // --stale removes the superseded one (its generation moved on) and keeps the committed one.
+    let r = prune(&propel_proto::api::PruneRequest {
+        stale: true,
+        ..Default::default()
+    });
+    let gone = removed(&r);
+    assert!(gone.iter().any(|w| w.contains(&first.id)), "{gone:?}");
+    assert!(!gone.iter().any(|w| w.contains(&second.id)), "{gone:?}");
+    assert!(crate::snapshots::load(store, &second.id).is_ok());
+    // On another host (an upgrade moved the kernel) the committed one is stale, yet the volume
+    // still names it: kept, with a warning, as `rm` refuses it.
+    let mut other = host();
+    other.host_kernel.release = "other".into();
+    let r = crate::snapshots::prune(
+        store,
+        &propel_proto::api::PruneRequest {
+            stale: true,
+            ..Default::default()
+        },
+        Some(&other),
+        Timestamp::now(),
+        &crate::snapshots::hot::PlainDirs,
+    )
+    .unwrap();
+    assert!(removed(&r).is_empty(), "{:?}", r.removed);
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains(&second.id) && w.contains("volume")),
+        "{:?}",
+        r.warnings
+    );
+    assert!(crate::snapshots::load(store, &second.id).is_ok());
+}

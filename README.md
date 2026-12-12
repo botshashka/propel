@@ -41,6 +41,28 @@ the reconnect's transfer intent to a plain login, so Paper's default `accepts-tr
 admits it. Older clients are disconnected as before, and a reset with nobody connected takes the
 plain path at no extra cost.
 
+### Persistent worlds (volumes)
+
+A volume keeps a world across instances. `spawn --volume` mounts one read-write as the server
+directory, creating it from the snapshot the first time; `hibernate` (alias `sleep`) saves the
+world and the server's RAM to disk and frees the VM, and `wake` brings the same instance back
+where it left off, its memory paged in on demand:
+
+```bash
+propel spawn --volume survival     # a new volume from this snapshot; cold-boots it
+propel hibernate survival-1        # ✓ survival-1 asleep: flush → snapshot → compress → commit
+propel wake survival-1             # restored from its hibernate snapshot, same ports
+propel kill survival-1             # the world stays on the volume
+propel spawn --volume survival     # re-attached: cold-boots the saved world
+propel volumes ls                  # NAME  SERVER  GEN  SIZE  INSTANCE  HIBERNATE
+propel volumes rm survival         # the only way to delete a world
+```
+
+An asleep instance holds no VM, slot or RAM and survives a daemon restart. A volume has one writer
+at a time; its generation advances before every VM that writes it is forked, so a hibernate
+snapshot never restores onto a disk that moved on (it cold-boots instead). `reset` refuses
+volume-backed instances.
+
 The whole recipe can be three lines ([`docs/recipe.md`](docs/recipe.md) has every field):
 
 ```toml
@@ -92,8 +114,9 @@ AWS/Azure split and the checks behind each row are in [`docs/acceptance-v0.1.md`
   differ per clone (acceptance IT-9).
 - A spawn is not cancelled when its client goes away: the instance it made stays live until it is
   killed. Give spawns a `name` to find them again, or `propel kill --all` at the end of a CI job.
-- Parallel spawns are admitted one after another (see above). Durable state, instances that
-  survive a daemon restart and cross-host snapshots are not in v0.1.
+- Parallel spawns are admitted one after another (see above). Only volume-backed instances
+  survive a daemon restart (asleep ones as they were, others cold-boot on `wake`); cross-host
+  snapshots are not supported yet.
 
 ## Use it from tests and CI
 
@@ -166,12 +189,12 @@ restore is the only way back to the snapshot, which is what makes rollback exact
 | `crates/propel-cli` | the `propel` binary, including the macOS Lima bridge |
 | `crates/propel-guest-init` | guest PID 1 (static musl): mounts, networking, the STEP and control servers, the JVM and its log |
 | `assets/assets.lock.toml` | every pinned runtime input (Firecracker, kernel, Temurin, Debian base image by digest) |
-| `guest/` | guest rootfs files and the Gate B guard agent (verbatim sources + committed jar) |
+| `guest/` | guest rootfs files, the Gate B guard agent (verbatim sources + committed jar) and the `propel-flush` plugin durable mode loads |
 | `lima/` | the macOS bridge's Lima VM template and the daemon install script it (and `xtask lima-dev`) runs |
 | `examples/` | [`junit-ci`](examples/junit-ci) (JUnit 5 adapter) and [`api-demo`](examples/api-demo) (curl + CLI) |
 | `.github/actions/setup-propel` | the GitHub Action |
 | `tests/it/` | the KVM integration suite (spec §7.2), run by `kvm-it.yml` and `kvm-acceptance.yml` |
-| `xtask/` | `cargo xtask agent`, `dist`, `lima-dev`, `it --lima` |
+| `xtask/` | `cargo xtask agent`, `flush-plugin`, `dist`, `lima-dev`, `it --lima` |
 
 ## Develop
 
@@ -181,6 +204,7 @@ cargo run -p propel-cli -- doctor           # what this host supports, with a fi
 cargo xtask dist                            # static guest init + propel with it embedded → target/dist/<triple>/
 sudo target/dist/<triple>/propel setup      # Linux: install runtime assets and the daemon from that build
 cargo xtask agent --check                   # the guard agent jar rebuilds byte-identically (CI: agent-repro)
+cargo xtask flush-plugin --check            # the flush plugin jar too (CI: agent-repro)
 ```
 
 On a Mac (with `cargo-zigbuild` and `zig` for the Linux cross-build):

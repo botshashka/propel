@@ -6,8 +6,12 @@
 //! 3. the host's `vmm.{name,version,sha256}`, `host_kernel.{release,version}`, `cpu_fingerprint`,
 //!    `arch` and `assets_hash` equal the fingerprint's;
 //! 4. `lifecycle`, `disk_mode`, `boot_memory` and `disk_generation` are values this build restores
-//!    (v0.1: `ephemeral`, `ephemeral-overlay`, `anon-4k`, `null`), and every other enum value
+//!    — `ephemeral` with `ephemeral-overlay` and no generation, or `durable` with
+//!    `durable-volume` and a generation; `anon-4k` boot memory — and every other enum value
 //!    (image roles, memory tiers, server type, egress, ports) is one this build knows;
+//!    a durable snapshot restores only onto its volume's exact generation, with no lease held
+//!    (`disk_generation`, a mismatch: `snapshot_stale`). Every VM that writes a volume advances
+//!    its generation first, so a hibernate snapshot can never be restored twice;
 //! 5. every `artifacts.images[*].path` exists with the recorded size;
 //! 6. the memory is somewhere: a ready disk tier, or the hot file with the memory's size.
 //!
@@ -37,10 +41,23 @@ pub struct HostFacts {
     pub assets_hash: Digest,
 }
 
+/// What the generation rule reads of a volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeFacts {
+    pub generation: u64,
+    /// A writer holds it (`volume.json`'s `lease`).
+    pub leased: bool,
+}
+
 /// How image presence/size is observed (a real filesystem, or a table in tests).
 pub trait ImageProbe {
     /// Size in bytes, or `None` if the path does not exist / is not a regular file.
     fn size(&self, path: &Path) -> Option<u64>;
+
+    /// Volume `id`'s generation and lease; `None` when it doesn't exist (or isn't readable).
+    fn volume(&self, _id: &str) -> Option<VolumeFacts> {
+        None
+    }
 }
 
 /// [`ImageProbe`] over the local filesystem.
@@ -126,6 +143,27 @@ pub fn memory_reason(m: &Manifest, probe: &dyn ImageProbe) -> Option<IneligibleR
     ))
 }
 
+/// The generation rule: a durable snapshot restores only onto the generation it recorded, with
+/// the volume free. A volume that is gone, has moved on or is held is a `mismatch` (so
+/// `snapshot_stale`).
+pub fn generation_reason(m: &Manifest, probe: &dyn ImageProbe) -> Option<IneligibleReason> {
+    let g = m.fingerprint.disk_generation.as_ref()?;
+    if m.lifecycle != Lifecycle::Durable || m.fingerprint.disk_mode != DiskMode::DurableVolume {
+        return None; // a malformed layout is rule 4's
+    }
+    let here = match probe.volume(&g.volume_id) {
+        Some(v) if v.generation == g.generation && !v.leased => return None,
+        Some(v) => json!({"volume_id": g.volume_id, "generation": v.generation, "leased": v.leased}),
+        None => json!({"volume_id": g.volume_id, "missing": true}),
+    };
+    Some(reason(
+        "fingerprint.disk_generation",
+        IneligibleKind::Mismatch,
+        Some(json!({"volume_id": g.volume_id, "generation": g.generation})),
+        Some(here),
+    ))
+}
+
 /// Whether `now` is at or past the snapshot's expiry.
 pub fn is_expired(m: &Manifest, now: Timestamp) -> bool {
     now >= m.expires_at
@@ -180,6 +218,7 @@ pub fn check_here(
         compare_host(&mut r, f, host);
     }
     unsupported_values(&mut r, m);
+    r.extend(generation_reason(m, probe));
     for (i, img) in m.artifacts.images.iter().enumerate() {
         let field = format!("artifacts.images[{i}].path");
         match probe.size(Path::new(&img.path)) {
@@ -249,15 +288,23 @@ fn unsupported_values(r: &mut Vec<IneligibleReason>, m: &Manifest) {
             Some(supported),
         ));
     };
-    if m.lifecycle != Lifecycle::Ephemeral {
-        unsupported("lifecycle", json!(m.lifecycle), json!([Lifecycle::Ephemeral]));
-    }
-    if f.disk_mode != DiskMode::EphemeralOverlay {
-        unsupported(
-            "fingerprint.disk_mode",
-            json!(f.disk_mode),
-            json!([DiskMode::EphemeralOverlay]),
-        );
+    // The two layouts this build restores: an ephemeral overlay, or a durable volume pinned to
+    // a generation.
+    let layout = match m.lifecycle {
+        Lifecycle::Ephemeral => Some(DiskMode::EphemeralOverlay),
+        Lifecycle::Durable => Some(DiskMode::DurableVolume),
+        _ => None,
+    };
+    match layout {
+        None => unsupported(
+            "lifecycle",
+            json!(m.lifecycle),
+            json!([Lifecycle::Ephemeral, Lifecycle::Durable]),
+        ),
+        Some(mode) if f.disk_mode != mode => {
+            unsupported("fingerprint.disk_mode", json!(f.disk_mode), json!([mode]));
+        }
+        Some(_) => {}
     }
     if f.boot_memory != BootMemory::Anon4k {
         unsupported(
@@ -266,8 +313,14 @@ fn unsupported_values(r: &mut Vec<IneligibleReason>, m: &Manifest) {
             json!([BootMemory::Anon4k]),
         );
     }
-    if let Some(g) = &f.disk_generation {
-        unsupported("fingerprint.disk_generation", json!(g), Value::Null);
+    match (&f.disk_generation, m.lifecycle == Lifecycle::Durable) {
+        (Some(g), false) => unsupported("fingerprint.disk_generation", json!(g), Value::Null),
+        (None, true) => unsupported(
+            "fingerprint.disk_generation",
+            Value::Null,
+            json!("{volume_id, generation}"),
+        ),
+        _ => {}
     }
     let mut unknown = |field: String, value: &str, known: &[&str]| {
         unsupported(&field, json!(value), json!(known));

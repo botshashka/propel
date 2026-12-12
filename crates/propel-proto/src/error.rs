@@ -33,11 +33,15 @@ pub enum ErrorCode {
     StepFailed,
     InfraKvmEntryFailed,
     DownloadFailed,
+    /// The instance can't hibernate (no volume, or a guest without the flush plugin).
+    DurableIneligible,
+    /// The guest could not get the server's state onto the volume.
+    FlushFailed,
 }
 
 impl ErrorCode {
     /// Every code, in declaration order.
-    pub const ALL: [ErrorCode; 22] = [
+    pub const ALL: [ErrorCode; 24] = [
         ErrorCode::Internal,
         ErrorCode::InvalidArgument,
         ErrorCode::RecipeInvalid,
@@ -60,6 +64,8 @@ impl ErrorCode {
         ErrorCode::StepFailed,
         ErrorCode::InfraKvmEntryFailed,
         ErrorCode::DownloadFailed,
+        ErrorCode::DurableIneligible,
+        ErrorCode::FlushFailed,
     ];
 
     /// The wire string (`"snapshot_stale"`, …).
@@ -87,6 +93,8 @@ impl ErrorCode {
             ErrorCode::StepFailed => "step_failed",
             ErrorCode::InfraKvmEntryFailed => "infra_kvm_entry_failed",
             ErrorCode::DownloadFailed => "download_failed",
+            ErrorCode::DurableIneligible => "durable_ineligible",
+            ErrorCode::FlushFailed => "flush_failed",
         }
     }
 
@@ -101,14 +109,15 @@ impl ErrorCode {
             ErrorCode::DaemonUnreachable | ErrorCode::VersionMismatch | ErrorCode::Unauthorized => 3,
             ErrorCode::Timeout | ErrorCode::ExpectNotMatched => 4,
             ErrorCode::NotFound => 5,
-            ErrorCode::SnapshotStale | ErrorCode::UnsupportedSnapshot => 6,
+            ErrorCode::SnapshotStale | ErrorCode::UnsupportedSnapshot | ErrorCode::DurableIneligible => 6,
             ErrorCode::CapacityExhausted => 7,
             // Completed: a feature this build doesn't have is an unsupported environment.
             ErrorCode::EnvUnsupported | ErrorCode::NotImplemented => 8,
             ErrorCode::BootFailed
             | ErrorCode::RestoreFailed
             | ErrorCode::GuestCrashed
-            | ErrorCode::StepFailed => 9,
+            | ErrorCode::StepFailed
+            | ErrorCode::FlushFailed => 9,
             ErrorCode::InfraKvmEntryFailed | ErrorCode::DownloadFailed => 10,
         }
     }
@@ -118,7 +127,10 @@ impl ErrorCode {
         match self {
             ErrorCode::InvalidArgument => 400,
             ErrorCode::NotFound => 404,
-            ErrorCode::InUse | ErrorCode::NameConflict | ErrorCode::SnapshotStale => 409,
+            ErrorCode::InUse
+            | ErrorCode::NameConflict
+            | ErrorCode::SnapshotStale
+            | ErrorCode::DurableIneligible => 409,
             ErrorCode::RecipeInvalid | ErrorCode::ExpectNotMatched => 422,
             ErrorCode::Timeout => 408,
             ErrorCode::EnvUnsupported | ErrorCode::NotImplemented => 501,
@@ -133,7 +145,8 @@ impl ErrorCode {
             ErrorCode::BootFailed
             | ErrorCode::RestoreFailed
             | ErrorCode::GuestCrashed
-            | ErrorCode::StepFailed => 500,
+            | ErrorCode::StepFailed
+            | ErrorCode::FlushFailed => 500,
         }
     }
 
@@ -198,7 +211,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     /// The full mapping, row by row. Spec §5.1 (exit) / §5.2 (status); `*` = a row the spec leaves open, completed here.
-    const TABLE: [(ErrorCode, &str, u8, u16, bool); 22] = [
+    const TABLE: [(ErrorCode, &str, u8, u16, bool); 24] = [
         (ErrorCode::Internal, "internal", 1, 500, false),
         (ErrorCode::InvalidArgument, "invalid_argument", 2, 400, false),
         (ErrorCode::RecipeInvalid, "recipe_invalid", 2, 422, false),
@@ -233,6 +246,8 @@ mod tests {
             true,
         ),
         (ErrorCode::DownloadFailed, "download_failed", 10, 503, true), // * status
+        (ErrorCode::DurableIneligible, "durable_ineligible", 6, 409, false),
+        (ErrorCode::FlushFailed, "flush_failed", 9, 500, false),
     ];
 
     #[test]

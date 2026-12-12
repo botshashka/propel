@@ -126,6 +126,8 @@ jobs:
           key: jdk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('guest/agent/jdk.toml') }}
       - name: rebuild the guard agent with the pinned Temurin and require byte identity
         run: cargo xtask agent --check
+      - name: rebuild the flush plugin with the same JDK and require byte identity
+        run: cargo xtask flush-plugin --check
       - name: the agent installs and rewrites java.util.Timer (sites=8)
         run: |
           java=$(find .xtask/jdk -path '*/bin/java' -type f | head -1)

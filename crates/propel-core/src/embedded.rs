@@ -2,6 +2,7 @@
 //!
 //! - [`AGENT_JAR`]: `guest/propel-guard-agent.jar`; the build fails unless its sha256 equals the
 //!   first token of `guest/agent/SHA256`.
+//! - [`FLUSH_JAR`]: `guest/propel-flush.jar`, checked the same way against `guest/flush/SHA256`.
 //! - [`GUEST_INIT`]: the static-musl `propel-guest-init` named by `PROPEL_GUEST_INIT` at build
 //!   time (`cargo xtask dist`), or zero bytes in a plain `cargo build`.
 
@@ -39,6 +40,15 @@ mod tests {
         assert_eq!(AGENT_SHA256, pinned_sha());
         // A jar is a zip: local file header magic.
         assert_eq!(&AGENT_JAR[..4], b"PK\x03\x04");
+    }
+
+    #[test]
+    fn embedded_flush_plugin_matches_the_committed_pin() {
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../../guest/flush/SHA256");
+        let pinned = std::fs::read_to_string(p).unwrap();
+        assert_eq!(Sha256Hex::of(FLUSH_JAR).to_string(), FLUSH_SHA256);
+        assert_eq!(Some(FLUSH_SHA256), pinned.split_whitespace().next());
+        assert_eq!(&FLUSH_JAR[..4], b"PK\x03\x04");
     }
 
     #[test]

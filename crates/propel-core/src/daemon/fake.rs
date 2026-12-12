@@ -6,11 +6,12 @@ use super::Backend;
 use crate::digest::Sha256Hex;
 use crate::{PropelError, Result};
 use propel_proto::api::{
-    AssetsInfo, BlobCreated, BuildPhase, CreateInstanceRequest, CreateSnapshotRequest,
-    DeleteInstanceResponse, EnvClass, ExecKind, ExecResponse, Health, HealthStatus, HostSummary,
-    HugepageInfo, HugepagePolicy, Instance, InstancePort, InstanceState, LogEvent, MemoryBacking,
-    MemoryBackingInfo, PortProto, PortRole, PruneRequest, PruneResponse, ResetRequest, ShellExecResponse,
-    SlotInfo, Snapshot, Timings, WaitMode,
+    AssetsInfo, BlobCreated, BuildPhase, ClonedFrom, CreateInstanceRequest, CreateSnapshotRequest,
+    CreateVolumeRequest, DeleteInstanceResponse, DeleteVolumeResponse, EnvClass, ExecKind, ExecResponse,
+    Health, HealthStatus, HibernatePhase, HibernatePlayers, HibernateRequest, HostSummary, HugepageInfo,
+    HugepagePolicy, Instance, InstancePort, InstanceState, LogEvent, MemoryBacking, MemoryBackingInfo,
+    PortProto, PortRole, PruneRequest, PruneResponse, ResetRequest, ShellExecResponse, SlotInfo, Snapshot,
+    Timings, Volume, VolumeLease, VolumeServer, WaitMode, WakeRequest,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -60,6 +61,13 @@ pub struct FakeState {
     pub disk_tiers_pending: u32,
     /// `shutdown` panics (once recorded): a shutdown that never finishes.
     pub shutdown_panics: bool,
+    pub volumes: Vec<Volume>,
+    /// Players connected to each instance (by id): `hibernate` refuses them unless kicking.
+    pub players: BTreeMap<String, u32>,
+    /// The next volume's number.
+    pub next_volume: u32,
+    /// Restores (and cold boots) `wake` performed.
+    pub wakes: u32,
 }
 
 #[derive(Debug, Default)]
@@ -127,6 +135,29 @@ pub fn instance(n: u32, name: Option<String>, snapshot: &str) -> Instance {
         log_offset: Some(0),
         uffd: None,
         transferred: None,
+        volume: None,
+        volume_name: None,
+    }
+}
+
+/// Fake volume `n`, cloned from `snapshot`.
+pub fn volume(n: u32, name: Option<String>, snapshot: &str) -> Volume {
+    Volume {
+        id: format!("vol_01JQ9000000000000000000{n:03}"),
+        name,
+        generation: 0,
+        lease: None,
+        committed_snapshot: None,
+        cloned_from: Some(ClonedFrom {
+            snapshot: snapshot.to_owned(),
+        }),
+        bytes: propel_proto::api::DEFAULT_VOLUME_MIB << 20,
+        created_at: "2026-12-09T00:00:00Z".into(),
+        server: Some(VolumeServer {
+            kind: "paper".into(),
+            version: "26.3".into(),
+        }),
+        instance: None,
     }
 }
 
@@ -167,6 +198,32 @@ impl FakeBackend {
     }
 }
 
+/// Attaches `arg` (an existing volume, or a new one named `arg` cloned from `snapshot`) to
+/// `instance`: one writer at a time.
+fn attach(s: &mut FakeState, arg: &str, snapshot: &str, instance: &str) -> Result<Volume> {
+    if find_volume(&mut s.volumes, arg).is_none() {
+        crate::volume::check_name(arg)?;
+        let n = s.next_volume + 1;
+        s.next_volume = n;
+        s.volumes.push(volume(n, Some(arg.to_owned()), snapshot));
+    }
+    let v = find_volume(&mut s.volumes, arg).expect("present");
+    if let Some(other) = &v.instance {
+        return Err(PropelError::InUse {
+            kind: "volume".into(),
+            id: v.id.clone(),
+            dependents: vec![other.clone()],
+        });
+    }
+    v.instance = Some(instance.to_owned());
+    v.generation += 1;
+    v.lease = Some(VolumeLease {
+        instance: instance.to_owned(),
+        since: now(),
+    });
+    Ok(v.clone())
+}
+
 fn not_found(kind: &str, id: &str) -> PropelError {
     PropelError::NotFound {
         kind: kind.into(),
@@ -184,6 +241,33 @@ fn find_instance<'a>(all: &'a [Instance], arg: &str) -> Option<&'a Instance> {
                 .collect();
             (hits.len() == 1).then(|| hits[0])
         })
+}
+
+fn find_volume<'a>(all: &'a mut [Volume], arg: &str) -> Option<&'a mut Volume> {
+    let hits: Vec<usize> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.id == arg || v.name.as_deref() == Some(arg))
+        .map(|(n, _)| n)
+        .collect();
+    let at = match hits.as_slice() {
+        [one] => Some(*one),
+        _ => {
+            let pre: Vec<usize> = all
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| arg.len() >= 8 && v.id.starts_with(arg))
+                .map(|(n, _)| n)
+                .collect();
+            (pre.len() == 1).then(|| pre[0])
+        }
+    };
+    at.map(|n| &mut all[n])
+}
+
+/// The fake's clock: an RFC 3339 instant that sorts after every fixture's.
+fn now() -> String {
+    "2026-12-10T00:00:00Z".into()
 }
 
 fn snapshot_matches(s: &Snapshot, arg: &str) -> bool {
@@ -385,6 +469,11 @@ impl Backend for FakeBackend {
     fn spawn(&self, req: CreateInstanceRequest) -> Result<Vec<Instance>> {
         let mut s = self.enter("spawn", format!("spawn {} x{}", req.snapshot, req.count))?;
         s.last_spawn = Some(req.clone());
+        if req.volume.is_some() && req.count != 1 {
+            return Err(PropelError::InvalidArgument(
+                "--volume attaches one instance: count must be 1".into(),
+            ));
+        }
         let found = s
             .snapshots
             .iter()
@@ -394,7 +483,12 @@ impl Backend for FakeBackend {
         let snap = field("id").ok_or_else(|| not_found("snapshot", &req.snapshot))?;
         let snap_name = field("name");
         let names: Vec<Option<String>> = if req.name.is_none() && req.auto_name {
-            let live = s.instances.iter().filter_map(|i| i.name.as_deref());
+            // Asleep and stopped instances keep their names, as on the daemon.
+            let live = s
+                .instances
+                .iter()
+                .chain(s.exited.iter().filter(|i| i.state.is_sleeping()))
+                .filter_map(|i| i.name.as_deref());
             crate::instance::auto_names(snap_name.as_deref(), live, req.count)
                 .into_iter()
                 .map(Some)
@@ -446,6 +540,11 @@ impl Backend for FakeBackend {
                     ur0: None,
                 });
             }
+            if let Some(arg) = req.volume.as_deref() {
+                let v = attach(&mut s, arg, &snap, &i.id)?;
+                i.volume = Some(v.id);
+                i.volume_name = v.name;
+            }
             s.instances.push(i.clone());
             out.push(i);
         }
@@ -456,9 +555,8 @@ impl Backend for FakeBackend {
         let mut s = self.state();
         s.calls.push(format!("list_instances all={all}"));
         let mut v = s.instances.clone();
-        if all {
-            v.extend(s.exited.iter().cloned());
-        }
+        // Asleep and stopped instances are listed like live ones; crashed ones only with `all`.
+        v.extend(s.exited.iter().filter(|i| all || i.state.is_sleeping()).cloned());
         v
     }
 
@@ -475,6 +573,12 @@ impl Backend for FakeBackend {
         let old = find_instance(&s.instances, arg)
             .cloned()
             .ok_or_else(|| not_found("instance", arg))?;
+        if let Some(v) = &old.volume {
+            return Err(crate::volume::reset_refused(
+                &old.id,
+                old.volume_name.as_deref().unwrap_or(v),
+            ));
+        }
         let n = s.next;
         s.next += 1;
         let mut i = instance(n, old.name.clone(), &old.snapshot);
@@ -550,6 +654,15 @@ impl Backend for FakeBackend {
             Some(id) => {
                 s.instances.retain(|i| i.id != id);
                 s.exited.retain(|i| i.id != id);
+                // The volume stays: only `delete_volume` removes one.
+                for v in s
+                    .volumes
+                    .iter_mut()
+                    .filter(|v| v.instance.as_deref() == Some(&id))
+                {
+                    v.instance = None;
+                    v.lease = None;
+                }
                 Ok(DeleteInstanceResponse {
                     id,
                     state: InstanceState::Gone,
@@ -561,6 +674,172 @@ impl Backend for FakeBackend {
             }),
             None => Err(not_found("instance", arg)),
         }
+    }
+
+    fn hibernate(
+        &self,
+        arg: &str,
+        req: HibernateRequest,
+        progress: &mut dyn FnMut(HibernatePhase, Option<String>),
+    ) -> Result<Instance> {
+        let mut s = self.enter("hibernate", format!("hibernate {arg} players={:?}", req.players))?;
+        let Some(i) = find_instance(&s.instances, arg).cloned() else {
+            // As the daemon: an asleep or stopped instance is there, just not ready.
+            return match find_instance(&s.exited, arg) {
+                Some(x) if x.state.is_sleeping() => Err(crate::volume::not_ready(&x.id, x.state)),
+                _ => Err(not_found("instance", arg)),
+            };
+        };
+        let Some(vol) = i.volume.clone() else {
+            return Err(crate::volume::no_volume(&i.id));
+        };
+        if i.state != InstanceState::Ready {
+            return Err(crate::volume::not_ready(&i.id, i.state));
+        }
+        let players = s.players.get(&i.id).copied().unwrap_or(0);
+        if players > 0 && req.players == HibernatePlayers::Refuse {
+            return Err(crate::volume::players_connected(&i.id, players));
+        }
+        for p in HibernatePhase::ALL {
+            if p != HibernatePhase::Drain || players > 0 {
+                progress(p, None);
+            }
+        }
+        s.players.remove(&i.id);
+        let n = s.next;
+        s.next += 1;
+        let snap = format!("snp_01JQA000000000000000000{n:03}");
+        let v = find_volume(&mut s.volumes, &vol).ok_or_else(|| not_found("volume", &vol))?;
+        v.lease = None;
+        v.committed_snapshot = Some(snap.clone());
+        let mut asleep = i.clone();
+        asleep.state = InstanceState::Asleep;
+        asleep.snapshot = snap;
+        asleep.snapshot_name = None;
+        asleep.pid = None;
+        asleep.ports.clear();
+        asleep.timings_ms = Timings {
+            flush: Some(40.0),
+            snapshot: Some(300.0),
+            compress: Some(900.0),
+            hibernate: Some(1300.0),
+            ..Timings::default()
+        };
+        s.instances.retain(|x| x.id != i.id);
+        s.exited.push(asleep.clone());
+        Ok(asleep)
+    }
+
+    fn wake(&self, arg: &str, req: WakeRequest) -> Result<Instance> {
+        let mut s = self.enter(
+            "wake",
+            format!("wake {arg} clock_offset_ms={:?}", req.clock_offset_ms),
+        )?;
+        if let Some(live) = find_instance(&s.instances, arg).cloned() {
+            if live.volume.is_none() {
+                return Err(PropelError::InvalidArgument(format!(
+                    "instance {} has no volume: it is never asleep",
+                    live.id
+                )));
+            }
+            // Already awake (or woken by a concurrent call): the same instance.
+            return Ok(live);
+        }
+        let i = find_instance(&s.exited, arg)
+            .cloned()
+            .ok_or_else(|| not_found("instance", arg))?;
+        if !i.state.is_sleeping() {
+            return Err(PropelError::InvalidArgument(format!(
+                "instance {} is {}, not asleep or stopped",
+                i.id,
+                serde_json::to_value(i.state)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            )));
+        }
+        let vol = i.volume.clone().ok_or_else(|| crate::volume::no_volume(&i.id))?;
+        let v = find_volume(&mut s.volumes, &vol).ok_or_else(|| not_found("volume", &vol))?;
+        v.generation += 1;
+        v.lease = Some(VolumeLease {
+            instance: i.id.clone(),
+            since: now(),
+        });
+        let restore = i.state == InstanceState::Asleep && v.committed_snapshot.is_some();
+        v.committed_snapshot = None;
+        let slot = i.slot.unwrap_or(0);
+        let mut w = instance(slot + 1, i.name.clone(), &i.snapshot);
+        w.id.clone_from(&i.id);
+        w.snapshot_name.clone_from(&i.snapshot_name);
+        w.volume = i.volume.clone();
+        w.volume_name = i.volume_name.clone();
+        if !restore {
+            w.timings_ms = Timings {
+                api_to_ready: Some(20_000.0),
+                ..Timings::default()
+            };
+        }
+        s.wakes += 1;
+        s.exited.retain(|x| x.id != i.id);
+        s.instances.push(w.clone());
+        Ok(w)
+    }
+
+    fn create_volume(&self, req: CreateVolumeRequest) -> Result<Volume> {
+        let mut s = self.enter("create_volume", format!("create_volume {}", req.from_snapshot))?;
+        let snap = s
+            .snapshots
+            .iter()
+            .find(|x| snapshot_matches(x, &req.from_snapshot))
+            .and_then(|x| x.manifest.get("id").and_then(Value::as_str).map(str::to_owned))
+            .ok_or_else(|| not_found("snapshot", &req.from_snapshot))?;
+        if let Some(name) = &req.name {
+            crate::volume::check_name(name)?;
+            if s.volumes.iter().any(|v| v.name.as_ref() == Some(name)) {
+                return Err(PropelError::NameConflict { name: name.clone() });
+            }
+        }
+        let n = s.next_volume + 1;
+        s.next_volume = n;
+        let mut v = volume(n, req.name, &snap);
+        if let Some(mib) = req.size_mib {
+            v.bytes = mib << 20;
+        }
+        s.volumes.push(v.clone());
+        Ok(v)
+    }
+
+    fn list_volumes(&self) -> Result<Vec<Volume>> {
+        Ok(self.enter("list_volumes", "list_volumes".into())?.volumes.clone())
+    }
+
+    fn get_volume(&self, arg: &str) -> Result<Volume> {
+        let mut s = self.enter("get_volume", format!("get_volume {arg}"))?;
+        find_volume(&mut s.volumes, arg)
+            .map(|v| v.clone())
+            .ok_or_else(|| not_found("volume", arg))
+    }
+
+    fn delete_volume(&self, arg: &str, force: bool) -> Result<DeleteVolumeResponse> {
+        let mut s = self.enter("delete_volume", format!("delete_volume {arg} force={force}"))?;
+        let v = find_volume(&mut s.volumes, arg)
+            .map(|v| v.clone())
+            .ok_or_else(|| not_found("volume", arg))?;
+        let users: Vec<String> = v.instance.iter().cloned().collect();
+        if !users.is_empty() && !force {
+            return Err(PropelError::InUse {
+                kind: "volume".into(),
+                id: v.id,
+                dependents: users,
+            });
+        }
+        s.instances.retain(|i| !users.contains(&i.id));
+        s.exited.retain(|i| !users.contains(&i.id));
+        s.volumes.retain(|x| x.id != v.id);
+        Ok(DeleteVolumeResponse {
+            id: v.id,
+            instances_removed: users,
+        })
     }
 
     fn busy(&self) -> bool {

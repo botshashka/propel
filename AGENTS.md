@@ -17,6 +17,7 @@ cargo test -p propel-core recipe::                       # one module
 cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings   # CI gates
 PROPEL_UPDATE_GOLDEN=1 cargo test -p propel-core          # regenerate golden files (review the diff!)
 cargo xtask agent [--check]                              # guard agent jar (pinned Temurin, reproducible)
+cargo xtask flush-plugin [--check]                       # durable mode's flush plugin jar (same JDK)
 cargo xtask dist [--target TRIPLE]                       # static guest init embedded into propel
 cargo xtask lima-dev / cargo xtask it --lima -- build …  # macOS: daemon into propel-vm / ITs there
 cargo-zigbuild clippy --workspace --all-targets --target aarch64-unknown-linux-musl -- -D warnings   # and x86_64
@@ -88,21 +89,31 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   maps the staging file, skips holes and zero pages and copies on up to 4 threads — the disk tier,
   `warm`, `rm`, `prune`, `ensure_hot`), `hostfp` (this host's fingerprint: vmm, kernel, CPU
   identity). Restore stack: `pagesource` (the `PageSource` trait a UFFD handler serves from:
-  `MappedFile` over the hot tier; `ChunkSource` reads the disk tier in place, the tested seam
-  for remote chunks, not yet wired to a restore), `uffd` (the native
+  `MappedFile` over the hot tier; `ChunkSource` reads the disk tier in place: a `wake` restores
+  from it), `uffd` (the native
   userfaultfd handler: Firecracker's socket handshake, one thread per instance serving
   `UFFDIO_COPY` / `UFFDIO_ZEROPAGE` by aligned 64 KiB block), `instance` (records, listing and lookup,
-  capacity reservations). `instance::linux` is the restore sequence and its lifetime: admission,
+  capacity reservations; volume-backed records persist in `$PROPEL_HOME/instances.d`).
+  Volumes: `volume` (`propel.volume/v1` records, `create` = reflink copy of a snapshot's server
+  image + one `resize2fs`, `volume.lock` (an `in_use` flock, retried for 250 ms), `Lease` acquire → `advance` →
+  `sleep` / `release`, `release_stale`, `rm`), `durable` (the hibernate manifest and `wake_path`:
+  restore the committed snapshot if eligible at the volume's generation, else cold-boot), and
+  `snapshots::commit_hibernate` (a disk-tier-only `lifecycle: durable` snapshot).
+  `instance::linux` is the restore sequence and its lifetime: admission,
   restore, the wait for SLP, then `hold` until a stop or the VM's exit (`crashed`, with the
   logs' tails). Daemon (`daemon`): the `Backend` trait is every API operation; `http` is the
   axum router over it (routes, NDJSON streams with keepalives, client disconnect → cancel,
-  reserved routes → 501), `listen` serves it on the Unix socket (peer credentials logged) and the
+  `/v1/proxies` → 501), `listen` serves it on the Unix socket (peer credentials logged) and the
   bearer-token TCP listener, with systemd socket activation, `--idle-exit` and SIGTERM/SIGINT;
   `gate` is the FIFO capacity queue (`--wait-capacity`, priority turns for `reset`), `pool` the
   pre-built slot pool (each slot's `GateHandle` kept, leased or not), `handoff` the zero-kick
   reset (drain → `minecraft:transfer` per player → wait → hand the gate off), `disk` the
   background disk-tier jobs, `convert` / `sweep` the store-side pieces. `daemon::supervisor` (Linux) is the real backend: one thread per instance
-  under `boot::with_cancel`, startup `reconcile`, shutdown back to baseline; `daemon::fake`
+  under `boot::with_cancel`, startup `reconcile`, shutdown back to baseline;
+  `daemon::supervisor::durable` is the volume-backed side: `spawn --volume`, `hibernate`
+  (flush → prep → pause → snapshot → compress → commit, then the superseded snapshot goes),
+  `wake` (concurrent wakes share one `Ctl` report), kill's flush, the volume routes and the
+  reconcile of `instances.d` (non-asleep → `stopped`, stale leases released); `daemon::fake`
   (feature `testkit`) is a scripted backend for API and CLI tests on any host. A spawn keeps
   `store.lock` (shared) and the hot tier's warm lock until its restores have reported, even while
   queued for capacity, so neither `rm`/`prune` nor a conversion removes what they restore from:
@@ -142,11 +153,15 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   runtime): mounts (overlay in
   run mode, rw server drive in bake mode), raw-netlink networking, the STEP server (vsock 53), the
   control server (vsock 52; `forget_player` deletes a player's files under `/srv/server`, its
-  fields confined by `propel_proto::control::forget_player_problem`), the JVM with its log store,
+  fields confined by `propel_proto::control::forget_player_problem`; `flush` asks the
+  `propel-flush` plugin to save every world, then `syncfs`es the volume), durable mode (`/dev/vdb`, the
+  volume, mounted rw at `/srv/server`; `guest/propel-flush.jar` linked into `plugins/` only
+  then), the JVM with its log store,
   and the zombie reaper. The `testkit`
   feature is a fake VM serving the real control and STEP code behind Firecracker's hybrid-vsock
   handshake, for host-side tests on any Unix.
-- **`xtask`** — `agent` (reproducible jar), `dist` (guest init + propel; for
+- **`xtask`** — `agent` (reproducible jar), `flush-plugin` (the same for
+  `guest/propel-flush.jar` from `guest/flush/`, against compile-only Bukkit stubs), `dist` (guest init + propel; for
   `aarch64-apple-darwin` it builds the linux-aarch64 `propel` first and embeds it, with one
   `PROPEL_BUILD_ID` for both), `lima-dev` (install a fresh daemon into `propel-vm`) and
   `it --lima -- ARGS` (run `tests/it/run.sh` inside `propel-vm`). CI: `ci.yml` (Linux, KVM ITs
@@ -213,6 +228,21 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   only after its guest sent it `JOINED_AFTER` bytes (`Login Start` is unauthenticated), a name
   two sessions claim is never sent, and only a valid player name and a quoted-or-plain host ever
   reach the console.
+- **A volume is deleted only by `volumes rm` / `DELETE /v1/volumes/{id}`**: `kill`, a crash, a
+  failed hibernate, reconcile and `snapshots rm --force` detach it or stop its instance, never
+  remove it. `reset` refuses a volume-backed instance (`durable_ineligible`).
+- **Advance before write:** a VM that writes a volume is forked only after `volume.lock` is held,
+  `generation += 1`, the lease is taken and `volume.json` is committed. A hibernate snapshot
+  records the generation (`fingerprint.disk_generation`) and restores only onto it, so stale RAM
+  is never restored onto a disk that moved on: it cold-boots instead.
+- **A hibernate commits in order:** the snapshot's `manifest.json`, then `volume.json`, then the
+  instance's record, all under a shared `store.lock` taken before the pause; the superseded
+  hibernate snapshot is removed only after. A failure before the pause (the flush, a busy store)
+  leaves the instance `ready`; one after it, before the commit, leaves it `stopped`, its volume
+  intact. A wake refused before its fork leaves an `asleep` instance asleep.
+- **A committed hibernate snapshot is kept:** `snapshots rm` refuses one an `asleep` instance
+  wakes from (`--force` leaves it `stopped`), and `prune` (any flag) keeps one a volume's
+  `committed_snapshot` or an `asleep` record names.
 
 ## Public-Repo Privacy Hygiene
 

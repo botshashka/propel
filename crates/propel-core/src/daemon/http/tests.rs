@@ -85,13 +85,7 @@ async fn health_and_the_api_header_on_every_response() {
 #[tokio::test]
 async fn reserved_v02_routes_are_not_implemented() {
     let r = app(&FakeBackend::new());
-    for (m, uri) in [
-        ("POST", "/v1/instances/ins_x/hibernate"),
-        ("GET", "/v1/volumes"),
-        ("POST", "/v1/volumes/v1/attach"),
-        ("DELETE", "/v1/proxies"),
-        ("GET", "/v1/proxies/p/routes"),
-    ] {
+    for (m, uri) in [("DELETE", "/v1/proxies"), ("GET", "/v1/proxies/p/routes")] {
         let g = send(&r, m, uri, None, &[]).await;
         assert_eq!(g.status, StatusCode::NOT_IMPLEMENTED, "{m} {uri}");
         assert_eq!(g.code(), "not_implemented");
@@ -622,4 +616,231 @@ fn activity_counts_requests_in_flight() {
     assert!(!a.idle_for(Duration::ZERO));
     drop(g);
     assert!(a.idle_for(Duration::ZERO));
+}
+
+#[tokio::test]
+async fn volume_routes_create_list_inspect_and_refuse_removing_one_attached() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let g = send(&r, "GET", "/v1/volumes", None, &[]).await;
+    assert_eq!((g.status, g.json()), (StatusCode::OK, json!([])));
+    let g = send(
+        &r,
+        "POST",
+        "/v1/volumes",
+        Some(json!({"from_snapshot": "lp-demo", "name": "smp", "size_mib": 4096})),
+        &[],
+    )
+    .await;
+    assert_eq!(g.status, StatusCode::CREATED);
+    let v = g.json();
+    assert_eq!(
+        (v["name"].as_str(), v["generation"].as_u64()),
+        (Some("smp"), Some(0))
+    );
+    assert_eq!(v["bytes"], 4096u64 << 20);
+    assert_eq!(v["cloned_from"]["snapshot"], SNAPSHOT_ID);
+    let id = v["id"].as_str().unwrap().to_owned();
+    // A name twice, a bad name, an unknown snapshot, an unknown field.
+    for (body, status, code) in [
+        (
+            json!({"from_snapshot": "lp-demo", "name": "smp"}),
+            StatusCode::CONFLICT,
+            "name_conflict",
+        ),
+        (
+            json!({"from_snapshot": "lp-demo", "name": "vol_x"}),
+            StatusCode::BAD_REQUEST,
+            "invalid_argument",
+        ),
+        (
+            json!({"from_snapshot": "nope"}),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            json!({"from_snapshot": "lp-demo", "size": 1}),
+            StatusCode::BAD_REQUEST,
+            "invalid_argument",
+        ),
+    ] {
+        let g = send(&r, "POST", "/v1/volumes", Some(body.clone()), &[]).await;
+        assert_eq!((g.status, g.code().as_str()), (status, code), "{body}");
+    }
+    let g = send(&r, "GET", "/v1/volumes/smp", None, &[]).await;
+    assert_eq!(g.json()["id"], id.as_str());
+    assert_eq!(
+        send(&r, "GET", "/v1/volumes/nope", None, &[]).await.status,
+        StatusCode::NOT_FOUND
+    );
+    // Attached: the volume is in use until its instance is killed, and the kill keeps it.
+    let g = send(
+        &r,
+        "POST",
+        "/v1/instances",
+        Some(json!({"snapshot": "lp-demo", "volume": "smp"})),
+        &[],
+    )
+    .await;
+    assert_eq!(g.status, StatusCode::CREATED);
+    let ins = g.json()["id"].as_str().unwrap().to_owned();
+    assert_eq!(g.json()["volume"], id.as_str());
+    let g = send(&r, "DELETE", "/v1/volumes/smp", None, &[]).await;
+    assert_eq!((g.status, g.code().as_str()), (StatusCode::CONFLICT, "in_use"));
+    assert_eq!(g.json()["error"]["details"]["dependents"], json!([ins]));
+    assert_eq!(
+        send(&r, "DELETE", &format!("/v1/instances/{ins}"), None, &[])
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let g = send(&r, "GET", "/v1/volumes/smp", None, &[]).await;
+    assert_eq!(
+        (g.status, g.json()["lease"].clone()),
+        (StatusCode::OK, Value::Null)
+    );
+    let g = send(&r, "DELETE", "/v1/volumes/smp", None, &[]).await;
+    assert_eq!(g.json(), json!({"id": id, "instances_removed": []}));
+    assert_eq!(
+        send(&r, "GET", "/v1/volumes/smp", None, &[]).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn delete_volume_force_removes_the_instance_attached() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let g = send(
+        &r,
+        "POST",
+        "/v1/instances",
+        Some(json!({"snapshot": "lp-demo", "volume": "w"})),
+        &[],
+    )
+    .await;
+    let ins = g.json()["id"].as_str().unwrap().to_owned();
+    let g = send(&r, "DELETE", "/v1/volumes/w?force=true", None, &[]).await;
+    assert_eq!(g.status, StatusCode::OK);
+    assert_eq!(g.json()["instances_removed"], json!([ins]));
+    assert!(fake.state().instances.is_empty());
+    let g = send(&r, "DELETE", "/v1/volumes/w?forse=1", None, &[]).await;
+    assert_eq!(g.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn hibernate_streams_its_phases_and_wake_brings_the_instance_back() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let g = send(
+        &r,
+        "POST",
+        "/v1/instances",
+        Some(json!({"snapshot": "lp-demo", "volume": "w"})),
+        &[],
+    )
+    .await;
+    let ins = g.json()["id"].as_str().unwrap().to_owned();
+    // A volume-backed instance refuses a reset.
+    let g = send(&r, "POST", &format!("/v1/instances/{ins}/reset"), None, &[]).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::CONFLICT, "durable_ineligible")
+    );
+    assert!(
+        g.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--volume w")
+    );
+    // Players connected: refused, unless kicking.
+    fake.state().players.insert(ins.clone(), 2);
+    let uri = format!("/v1/instances/{ins}/hibernate");
+    let g = send(&r, "POST", &uri, None, &[]).await;
+    assert_eq!((g.status, g.code().as_str()), (StatusCode::CONFLICT, "in_use"));
+    let g = send(
+        &r,
+        "POST",
+        &uri,
+        Some(json!({"players": "kick"})),
+        &[("accept", NDJSON)],
+    )
+    .await;
+    assert_eq!(g.headers[header::CONTENT_TYPE], NDJSON);
+    let lines = g.lines();
+    let phases: Vec<&str> = lines.iter().filter_map(|l| l["phase"].as_str()).collect();
+    assert_eq!(
+        phases,
+        [
+            "drain", "flush", "prep", "pause", "snapshot", "compress", "commit"
+        ]
+    );
+    let last = lines.last().unwrap();
+    assert_eq!(
+        (last["event"].as_str(), last["instance"]["state"].as_str()),
+        (Some("result"), Some("asleep"))
+    );
+    // Asleep: listed (without `all` too), and hibernating again is refused: it isn't ready.
+    let g = send(&r, "GET", "/v1/instances", None, &[]).await;
+    assert_eq!(g.json()[0]["state"], "asleep");
+    let g = send(&r, "POST", &uri, None, &[("accept", NDJSON)]).await;
+    let last = g.lines().last().unwrap().clone();
+    assert_eq!(
+        (last["event"].as_str(), last["error"]["code"].as_str()),
+        (Some("error"), Some("durable_ineligible"))
+    );
+    let g = send(
+        &r,
+        "POST",
+        &format!("/v1/instances/{ins}/wake"),
+        Some(json!({"clock_offset_ms": 604_800_000})),
+        &[],
+    )
+    .await;
+    assert_eq!(g.status, StatusCode::OK);
+    assert_eq!(
+        (g.json()["id"].as_str(), g.json()["state"].as_str()),
+        (Some(ins.as_str()), Some("ready"))
+    );
+    let v = send(&r, "GET", "/v1/volumes/w", None, &[]).await.json();
+    assert_eq!(
+        (v["generation"].as_u64(), v["lease"]["instance"].as_str()),
+        (Some(2), Some(ins.as_str()))
+    );
+    // Waking an awake instance is the same instance, with no second restore.
+    let g = send(&r, "POST", &format!("/v1/instances/{ins}/wake"), None, &[]).await;
+    assert_eq!(g.json()["id"], ins.as_str());
+    assert_eq!(fake.state().wakes, 1);
+    // An instance without a volume can't hibernate, and a bad body is a 400.
+    let g = send(
+        &r,
+        "POST",
+        "/v1/instances",
+        Some(json!({"snapshot": "lp-demo"})),
+        &[],
+    )
+    .await;
+    let plain = g.json()["id"].as_str().unwrap().to_owned();
+    let g = send(&r, "POST", &format!("/v1/instances/{plain}/hibernate"), None, &[]).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::CONFLICT, "durable_ineligible")
+    );
+    let g = send(
+        &r,
+        "POST",
+        &format!("/v1/instances/{plain}/hibernate"),
+        Some(json!({"players": "stay"})),
+        &[],
+    )
+    .await;
+    assert_eq!(g.status, StatusCode::BAD_REQUEST);
+    // Nor wake: it is never asleep.
+    let g = send(&r, "POST", &format!("/v1/instances/{plain}/wake"), None, &[]).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::BAD_REQUEST, "invalid_argument")
+    );
+    let g = send(&r, "POST", "/v1/instances/nope/wake", None, &[]).await;
+    assert_eq!(g.status, StatusCode::NOT_FOUND);
 }

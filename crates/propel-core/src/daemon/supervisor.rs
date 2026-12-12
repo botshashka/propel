@@ -20,6 +20,7 @@
 //! stop, every instance is killed and reaped, the slots are torn down and the hugepage pool goes
 //! back to its baseline.
 
+mod durable;
 mod reconcile;
 
 use super::Backend;
@@ -42,10 +43,11 @@ use crate::store::{Store, StoreLock};
 use crate::{PropelError, Result};
 use propel_proto::ErrorCode;
 use propel_proto::api::{
-    AssetsInfo, BlobCreated, BuildPhase, CreateInstanceRequest, CreateSnapshotRequest,
-    DeleteInstanceResponse, ExecKind, Health, HealthStatus, HostSummary, HugepageInfo, HugepagePolicy,
-    Instance, InstanceState, LogEvent, MemoryBackingInfo, PruneRequest, PruneResponse, ReconcileReport,
-    ResetRequest, SlotInfo, Snapshot, WaitMode,
+    AssetsInfo, BlobCreated, BuildPhase, CreateInstanceRequest, CreateSnapshotRequest, CreateVolumeRequest,
+    DeleteInstanceResponse, DeleteVolumeResponse, ExecKind, Health, HealthStatus, HibernatePhase,
+    HibernateRequest, HostSummary, HugepageInfo, HugepagePolicy, Instance, InstanceState, LogEvent,
+    MemoryBackingInfo, PruneRequest, PruneResponse, ReconcileReport, ResetRequest, SlotInfo, Snapshot,
+    Volume, WaitMode, WakeRequest,
 };
 use propel_proto::guest::LaunchEgress;
 use serde_json::Value;
@@ -85,6 +87,9 @@ pub struct DaemonConfig {
     pub build_id: String,
     /// Place each VM in a cgroup of its own.
     pub cgroup: bool,
+    /// userfaultfd works here: a durable wake restores straight from its snapshot's chunks
+    /// (without it, wakes cold-boot the volume).
+    pub uffd: bool,
 }
 
 impl std::fmt::Debug for DaemonConfig {
@@ -102,6 +107,8 @@ struct Live {
     recorder: Recorder,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// A volume-backed instance's control block.
+    durable: Option<Arc<durable::Ctl>>,
 }
 
 #[derive(Default)]
@@ -109,6 +116,8 @@ struct Table {
     live: BTreeMap<String, Live>,
     /// The last exited instances, oldest first.
     exited: VecDeque<Instance>,
+    /// Volume-backed instances without a VM (`asleep`, `stopped`), as in `instances.d`.
+    sleeping: BTreeMap<String, Record>,
 }
 
 impl Table {
@@ -133,6 +142,12 @@ impl Table {
                     clock_offset_ms: 0,
                     inject_entropy: true,
                 }),
+                live: false,
+            }))
+            .chain(self.sleeping.iter().map(|(id, r)| Listed {
+                id: id.clone(),
+                dir: dir(id),
+                record: Some(r.clone()),
                 live: false,
             }))
             .collect();
@@ -246,6 +261,9 @@ impl Supervisor {
             })?;
         let disk = DiskJobs::new(cfg.store.clone(), true);
         let mut report = reconcile::run(&cfg.store, cfg.net);
+        let (sleeping, released, stopped) = durable::reconcile(&cfg.store);
+        report.leases_released = released;
+        report.instances_stopped = stopped;
         report.disk_tiers_resumed = disk.resume();
         let baseline = crate::hugepool::Pool::host(&cfg.store.run).total().unwrap_or(0);
         let gate = Gate::new();
@@ -275,22 +293,29 @@ impl Supervisor {
             .spawn(move || warm.warm())
             .map_err(PropelError::internal)?;
         crate::logln!(
-            "propel serve: reconcile: {} orphan(s) killed, {} instance dir(s), {} staging, {} scratch, {} slot(s), {} hot file(s) removed; {} disk tier(s) resumed",
+            "propel serve: reconcile: {} orphan(s) killed, {} instance dir(s), {} staging, {} scratch, {} slot(s), {} hot file(s) removed; {} disk tier(s) resumed; {} volume lease(s) released, {} instance(s) stopped, {} asleep or stopped kept",
             report.orphans_killed,
             report.instances_removed,
             report.staging_removed,
             report.scratch_removed,
             report.slots_torn_down,
             report.hot_files_removed,
-            report.disk_tiers_resumed
+            report.disk_tiers_resumed,
+            report.leases_released,
+            report.instances_stopped,
+            sleeping.len()
         );
+        let table = Table {
+            sleeping: sleeping.into_iter().map(|r| (r.instance.id.clone(), r)).collect(),
+            ..Table::default()
+        };
         Ok(Supervisor {
             inner: Arc::new(Inner {
                 cfg,
                 gate,
                 pool,
                 disk,
-                table: Mutex::new(Table::default()),
+                table: Mutex::new(table),
                 claimed: Mutex::new(BTreeSet::new()),
                 builds: Mutex::new(BTreeMap::new()),
                 builds_done: Condvar::new(),
@@ -319,13 +344,17 @@ impl Inner {
         guard(&self.table).listed(self.run())
     }
 
-    /// `count` auto-generated names (`<base>-<n>`, [`instance::auto_names`]) no live instance
-    /// and no concurrent spawn holds, claimed until the returned [`Claim`] drops: two spawns
+    /// `count` auto-generated names (`<base>-<n>`, [`instance::auto_names`]) no live (or
+    /// sleeping) instance and no concurrent spawn holds, claimed until the returned [`Claim`] drops: two spawns
     /// racing never pick the same name.
     fn claim_names(&self, base: Option<&str>, count: u32) -> Claim<'_> {
         let mut claimed = guard(&self.claimed);
         let listed = self.listed();
-        let live = listed.iter().filter(|l| l.live).filter_map(Listed::name);
+        // An asleep or stopped instance keeps its name too: `wake survival-1` must stay one.
+        let live = listed
+            .iter()
+            .filter(|l| l.live || l.record.as_ref().is_some_and(|r| r.instance.state.is_sleeping()))
+            .filter_map(Listed::name);
         let names = instance::auto_names(base, live.chain(claimed.iter().map(String::as_str)), count);
         claimed.extend(names.iter().cloned());
         Claim { inner: self, names }
@@ -366,12 +395,18 @@ impl Inner {
         let lock = store.lock_shared()?;
         let now = jiff::Timestamp::now();
         let mut m = snapshots::find(store, arg, Some(&self.cfg.host), now)?;
-        let el = snapshots::eligibility(&m, Some(&self.cfg.host), now);
+        let el = snapshots::eligibility(store, &m, Some(&self.cfg.host), now);
         if !el.is_eligible() {
-            if !rebuild_stale {
+            if !rebuild_stale || m.lifecycle == crate::manifest::Lifecycle::Durable {
                 el.into_result(&m.id)?;
             }
             m = self.rebuild(&m)?;
+        }
+        if m.lifecycle == crate::manifest::Lifecycle::Durable {
+            return Err(PropelError::InvalidArgument(format!(
+                "snapshot {} is a hibernate snapshot: `propel wake` its instance instead",
+                m.id
+            )));
         }
         let want = self.hot_want(&m);
         let env = self.hot_env();
@@ -477,6 +512,8 @@ impl Inner {
                 .and_then(Value::as_u64),
             run_dir: self.run().to_path_buf(),
             cgroup: self.cfg.cgroup,
+            chunks: None,
+            volume_disk: None,
         }
     }
 
@@ -521,6 +558,7 @@ impl Inner {
                 recorder,
                 stop,
                 thread: Some(thread),
+                durable: None,
             },
         );
         Ok((id, rx))
@@ -615,7 +653,7 @@ impl Inner {
             // Its slot is its own now: a reset's reservation has done its job.
             drop(reserved);
             match live.hold() {
-                Ended::Stopped => break None,
+                Ended::Stopped | Ended::Interrupted(_) => break None,
                 Ended::Crashed(r) => {
                     crate::logln!(
                         "propel serve: {} crashed: {}",
@@ -899,16 +937,48 @@ impl Backend for Supervisor {
         let inner = &self.inner;
         let c = &inner.cfg;
         let m = snapshots::find(&c.store, arg, Some(&c.host), jiff::Timestamp::now())?;
+        // An asleep instance wakes from it: `--force` leaves it `stopped` (its wake cold-boots).
+        let asleep = || -> Vec<String> {
+            guard(&inner.table)
+                .sleeping
+                .values()
+                .filter(|r| r.instance.snapshot == m.id && r.instance.state == InstanceState::Asleep)
+                .map(|r| r.instance.id.clone())
+                .collect()
+        };
+        let refuse = |dependents: Vec<String>| PropelError::InUse {
+            kind: "snapshot".into(),
+            id: m.id.clone(),
+            dependents,
+        };
+        let first = asleep();
+        if !first.is_empty() && !force {
+            return Err(refuse(first));
+        }
         if force {
             for id in instance::force_victims(&inner.listed(), &m.id) {
-                inner.kill_id(&id);
+                inner.forget_instance(&id);
             }
         }
         inner.disk.cancel(&m.id);
-        let r = c
-            .store
-            .lock_exclusive()
-            .and_then(|_l| snapshots::rm(&c.store, &m.id, Some(&c.host), &inner.hot_env()));
+        let r = c.store.lock_exclusive().and_then(|_l| {
+            // Demoted only once the store is held, so a busy store leaves them asleep; looked up
+            // again, so a hibernate that committed meanwhile is refused or demoted too.
+            let now = asleep();
+            if !now.is_empty() && !force {
+                return Err(refuse(now));
+            }
+            for id in &now {
+                let mut t = guard(&inner.table);
+                if let Some(r) = t.sleeping.get_mut(id) {
+                    r.instance.state = InstanceState::Stopped;
+                    let r = r.clone();
+                    drop(t);
+                    let _ = instance::persist(&c.store, &r);
+                }
+            }
+            snapshots::rm(&c.store, &m.id, Some(&c.host), &inner.hot_env())
+        });
         match r {
             Ok((id, freed)) => {
                 inner.gate.released();
@@ -957,6 +1027,12 @@ impl Backend for Supervisor {
     fn spawn(&self, req: CreateInstanceRequest) -> Result<Vec<Instance>> {
         let inner = &self.inner;
         inner.refuse_if_shut()?;
+        if req.volume.is_some() {
+            return inner.spawn_volume(req);
+        }
+        if req.snapshot.is_empty() {
+            return Err(PropelError::InvalidArgument("spawn needs a snapshot".into()));
+        }
         let k = Knobs {
             clock_offset_ms: req.clock_offset_ms,
             inject_entropy: req.inject_entropy,
@@ -1013,7 +1089,7 @@ impl Backend for Supervisor {
         self.inner
             .listed()
             .into_iter()
-            .filter(|l| all || l.live)
+            .filter(|l| all || l.live || l.record.as_ref().is_some_and(|r| r.instance.state.is_sleeping()))
             .filter_map(|l| l.view())
             .collect()
     }
@@ -1029,6 +1105,12 @@ impl Backend for Supervisor {
         let started = instance::mono_ns();
         let l = inner.find_live(arg)?;
         let r = l.record.clone().ok_or_else(|| not_running(&l))?;
+        if let Some(v) = &r.instance.volume {
+            return Err(crate::volume::reset_refused(
+                &l.id,
+                r.instance.volume_name.as_deref().unwrap_or(v),
+            ));
+        }
         let slot = r
             .instance
             .slot
@@ -1185,14 +1267,42 @@ impl Backend for Supervisor {
             }
             Err(e) => return Err(e),
         };
-        if l.live {
-            inner.kill_id(&l.id);
-        }
-        guard(&inner.table).exited.retain(|i| i.id != l.id);
+        // A volume-backed instance's world is flushed first; its volume stays either way.
+        inner.forget_instance(&l.id);
         Ok(DeleteInstanceResponse {
             id: l.id,
             state: InstanceState::Gone,
         })
+    }
+
+    fn hibernate(
+        &self,
+        arg: &str,
+        req: HibernateRequest,
+        progress: &mut dyn FnMut(HibernatePhase, Option<String>),
+    ) -> Result<Instance> {
+        self.inner.hibernate(arg, req, progress)
+    }
+
+    fn wake(&self, arg: &str, req: WakeRequest) -> Result<Instance> {
+        self.inner.refuse_if_shut()?;
+        self.inner.wake(arg, req)
+    }
+
+    fn create_volume(&self, req: CreateVolumeRequest) -> Result<Volume> {
+        self.inner.create_volume(req)
+    }
+
+    fn list_volumes(&self) -> Result<Vec<Volume>> {
+        Ok(self.inner.list_volumes())
+    }
+
+    fn get_volume(&self, arg: &str) -> Result<Volume> {
+        self.inner.get_volume(arg)
+    }
+
+    fn delete_volume(&self, arg: &str, force: bool) -> Result<DeleteVolumeResponse> {
+        self.inner.delete_volume(arg, force)
     }
 
     fn busy(&self) -> bool {
@@ -1205,9 +1315,22 @@ impl Backend for Supervisor {
     fn shutdown(&self) {
         let inner = &self.inner;
         inner.shut.store(true, Ordering::SeqCst);
-        request_stop();
         inner.gate.close();
         inner.pool.close();
+        // Volume-backed instances save their worlds before their VMs go (in parallel, bounded),
+        // and before the stop flag: every held VM ends on it, which would cut the flush off.
+        let durable: Vec<String> = guard(&inner.table)
+            .live
+            .iter()
+            .filter(|(_, l)| l.durable.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        std::thread::scope(|s| {
+            for id in &durable {
+                s.spawn(move || inner.flush_before_kill(id));
+            }
+        });
+        request_stop();
         for c in guard(&inner.builds).values() {
             c.store(true, Ordering::SeqCst);
         }
