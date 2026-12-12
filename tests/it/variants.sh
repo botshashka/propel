@@ -401,10 +401,13 @@ cmd_it22net() {
   kill_inst "$fb"
   no_rules "IT-22d: rules left for the killed backend's slot" "$bs"
   routes=$(sudo ip -n "propel-s$ps" route show proto 201) || die "IT-22d: ip route in the proxy's netns failed"
-  ! grep -Eq '(^| )172\.16\.1\.1( |$)' <<< "$routes" || die "IT-22d: the proxy still routes the killed backend's service address"
-  grep -Eq '(^| )172\.16\.1\.2( |$)' <<< "$routes" || die "IT-22d: the proxy lost the remaining backend's route"
+  # Group routes lead to a backend's slot address (its service address is DNATed to it).
+  ! grep -Eq "^10\\.201\\.$bs\\.2( |\$)" <<< "$routes" || die "IT-22d: the proxy still routes to the killed backend's slot"
+  grep -Eq "^10\\.201\\.$os\\.2( |\$)" <<< "$routes" || die "IT-22d: the proxy lost the remaining backend's route"
   some_rules "IT-22d: the remaining backend's rules went too" "$os"
-  sp --json network inspect it22 | jq -e '.members[1].slot == null' > /dev/null || die "IT-22d: the killed backend still has a slot"
+  # The killed backend left the network; the other keeps its service address.
+  sp --json network inspect it22 | jq -e --arg o "$o" '.members | length == 2 and .[1].instance == $o and .[1].address == "172.16.1.2:25565"' > /dev/null \
+    || { sp --json network inspect it22 >&2; die "IT-22d: the killed backend is still a member, or the other moved"; }
   ! reach "$np" 172.16.1.1:25565 || die "IT-22d: the service address answers with its backend gone"
   reach "$np" 172.16.1.2:25565 || die "IT-22d: the remaining backend's service address went with the kill"
   sp network rm it22 > /dev/null
