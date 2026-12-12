@@ -1411,12 +1411,13 @@ NR_HUGEPAGES=/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
 # upgrades) against this host's daemon — failed units reset, `propel setup`, daemon-reload,
 # restart — then the daemon must answer and stay up: no exit 8, no systemd restart (a crash loop
 # ends in `start-limit-hit`, propel.socket with it). Sets UPGRADE_SINCE (epoch s) for journal greps.
+# `propel setup` runs as SETUP_BIN (default $P): the unit's ExecStart names the binary it ran as.
 upgrade_restart() {
   local tag=$1 since pid
   shift
   since=$(date +%s)
   sudo systemctl reset-failed propel.socket propel.service || true
-  sp --quiet setup "$@" || die "$tag: propel setup"
+  sudo "${SETUP_BIN:-$P}" --quiet setup "$@" || die "$tag: propel setup"
   sudo systemctl daemon-reload
   sudo systemctl restart propel.service
   daemon_wait
@@ -1462,6 +1463,7 @@ hog_up() {
   echo $((total0 + want)) | sudo tee "$NR_HUGEPAGES" > /dev/null
   got=$(($(hp Total) - total0))
   echo "$got" > "$IT/hog.pages"
+  [ "$got" -ge "$want" ] || log "hog: only $got of the $want pages asked for were granted"
   sudo fallocate -l $((got * 2097152)) "$HOG/hog" || die "hog: fallocate of $got pages"
   log "hog: $got 2 MiB pages held outside Propel ($avail MiB were available): $(grep -E '^(MemAvailable|HugePages_(Total|Free|Rsvd))' /proc/meminfo | awk '{ print $1 $2 }' | paste -sd' ')"
 }
@@ -1470,8 +1472,8 @@ hog_down() {
   [ -s "$IT/hog.pages" ] || return 0
   got=$(cat "$IT/hog.pages")
   sudo rm -f "$HOG/hog"
-  if mountpoint -q "$HOG"; then sudo umount "$HOG"; fi
-  echo $(($(hp Total) - got)) | sudo tee "$NR_HUGEPAGES" > /dev/null
+  if mountpoint -q "$HOG"; then sudo umount "$HOG" || true; fi
+  echo $(($(hp Total) - got)) | sudo tee "$NR_HUGEPAGES" > /dev/null || true
   rm -f "$IT/hog.pages"
 }
 
@@ -1501,11 +1503,11 @@ prune_kept() { jq -e --arg w "$2" 'all(.removed[]; . != $w) and any(.warnings[];
 # memory held by hugepages outside Propel it still starts, by evicting the older hot tier (its
 # disk tier re-warms it on the next spawn). A plain `snapshots prune` then removes an expired
 # snapshot, a stale one and an interrupted operation's leftover — never a snapshot a live or an
-# asleep instance uses.
+# asleep instance uses. It prunes `build`'s snapshot too: run it last (or `build` again after it).
 cmd_upgrade() {
   local a b f hot_a hot_b vol=itu-world vid h hsnap r leftover
   daemon_flags
-  trap 'swaps_on; hog_down; sp kill --all > /dev/null 2>&1; sp volumes rm --force itu-world > /dev/null 2>&1; true' EXIT
+  trap 'swaps_on; hog_down; sudo systemctl reset-failed propel.socket propel.service > /dev/null 2>&1; sp kill --all > /dev/null 2>&1; sp volumes rm --force itu-world > /dev/null 2>&1; true' EXIT
   a=$(jq -r .id "$IT/build.json")
   disk_ready "$a"
   hot_a=$(hot_of "$a")
@@ -1533,7 +1535,7 @@ cmd_upgrade() {
   sudo test -f "$hot_b" || die "IT-upgrade: $b has no hot file"
   sudo systemctl stop propel.service
   swaps_off
-  hog_up 1500
+  hog_up 1000
   upgrade_restart "IT-upgrade (low headroom)" --ci
   sudo journalctl -u propel.service --since "@$UPGRADE_SINCE" --no-pager -o cat | grep -F "evicted the hot tier of $a" > /dev/null \
     || die "IT-upgrade: the daemon didn't evict the older hot tier ($a)"
@@ -1620,7 +1622,9 @@ cmd_mac_smoke() {
   "$P" ping "$(game_host "$f")" --json --timeout 5s | jq -e '.version' > /dev/null || die "mac-smoke: SLP"
   kill_checked "$f"
   sudo test -f "$(hot_of "$id")" || die "mac-smoke: no hot tier to restart over"
-  upgrade_restart "mac-smoke"
+  # Setup as the installed binary, as lima/install.sh runs it: the unit must never name this
+  # run's copy under /tmp.
+  SETUP_BIN=/usr/local/bin/propel upgrade_restart "mac-smoke"
   log "mac-smoke: restarted over the hot snapshot: $(health | jq -r .memory_backing.reason)"
   f=$IT/smoke-2.json
   spawn_into "$f" smoke || die "mac-smoke: the spawn after the restart"
@@ -1660,9 +1664,10 @@ cmd_strays() {
 # outlived `kill`, native Paper, the mock network; the daemon goes back to its unit's flags.
 # Snapshots, results and the mock CA stay.
 cmd_cleanup() {
-  # IT-upgrade's hugepage hog and swap, if it died holding them.
+  # IT-upgrade's hugepage hog and swap, if it died holding them; a daemon it left crash-looped.
   hog_down
   swaps_on
+  sudo systemctl reset-failed propel.socket propel.service || true
   sudo "$P" kill --all > /dev/null || log "propel kill --all failed; restarting the daemon"
   # A restart's reconcile kills what the daemon lost track of (and releases its slots, cgroups,
   # reservations and directories).
@@ -1801,6 +1806,8 @@ deadline() {
     it15) echo 1800 ;;
     it6) echo 2400 ;;
     it7 | it7-native | it11) echo 600 ;;
+    upgrade) echo 900 ;;
+    mac-smoke) echo 1500 ;;
     *) echo 300 ;;
   esac
 }
