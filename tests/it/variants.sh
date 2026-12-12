@@ -144,7 +144,7 @@ v22_variant() {
   jq -e --arg t "$title" --arg k "$k" '(.version | contains($t)) and ($k == "velocity" or .protocol == 777)' <<< "$slp" > /dev/null \
     || { echo "$slp" >&2; die "IT-22 $k: SLP isn't $title (26.3, protocol 777)"; }
   if [ "$k" = velocity ]; then
-    sp exec "$id" "velocity version" --expect "Velocity" --timeout 10s > /dev/null || die "IT-22 velocity: exec"
+    sp exec "$id" "velocity info" --expect "Velocity Contributors" --timeout 10s > /dev/null || die "IT-22 velocity: exec"
   else
     # Play: a real offline login through configuration.
     c=$IT/it22-$k-join.client
