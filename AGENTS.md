@@ -93,7 +93,7 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   sha256 TOFU), Fabric Meta + Maven `.sha256` + Mojang (`resolve::fabric`, `resolve::mojang`),
   custom jars and seeds, Modrinth v2 per loader, url, path, files, world → verified blobs +
   `propel.lock`; a Paperclip's vanilla jar is seeded from its `download-context`, so its bake runs
-  with egress none; `resolve::world` is the deterministic tar), `store` (the `$PROPEL_HOME`
+  with egress none unless a plugin may fetch its libraries; `resolve::world` is the deterministic tar), `store` (the `$PROPEL_HOME`
   / `/run/propel` layout, content-addressed blobs, snapshot and instance ids, `store.lock`: builds
   and spawns share it, `rm`/`prune`/`warm` take it alone; `run/locks/bake-<key>.lock` makes
   concurrent builds of one image bake it once; `run/warm/<id>.lock` orders preparing a hot tier
@@ -133,7 +133,7 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `gate` is the FIFO capacity queue (`--wait-capacity`, priority turns for `reset`), `pool` the
   pre-built slot pool (each slot's `GateHandle` kept, leased or not; slots *kept* by a
   wake-on-join instance across its VMs, grown past `size` up to `--max-asleep` gateways), `handoff` the zero-kick
-  reset (drain → `minecraft:transfer` per player → wait → hand the gate off), `disk` the
+  reset (drain → `minecraft:transfer` per player, `transfer` on a vanilla dispatcher (`transfer_verb`) → wait → hand the gate off), `disk` the
   background disk-tier jobs, `convert` / `sweep` the store-side pieces. `daemon::supervisor` (Linux) is the real backend: one thread per instance
   under `boot::with_cancel`, startup `reconcile`, shutdown back to baseline;
   `daemon::supervisor::durable` is the volume-backed side: `spawn --volume`, `hibernate`

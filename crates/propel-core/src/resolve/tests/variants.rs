@@ -137,8 +137,8 @@ fn folia_seeds_its_paperclip_and_runs_only_folia_supported_plugins() {
         Sha256Hex::of(VANILLA)
     ));
     assert!(
-        out.resolved.bake_offline(),
-        "the seeded Paperclip patches offline"
+        !out.resolved.bake_offline(),
+        "seeded, but a plugin keeps the bake online"
     );
 
     // A plugin that doesn't declare folia-supported is refused, naming it.

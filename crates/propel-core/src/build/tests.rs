@@ -1986,9 +1986,22 @@ mod variants {
 
     #[test]
     fn paper_bakes_offline_when_seeded_and_online_when_not() {
-        // Managed: the seeded Paperclip patches offline.
+        // A plugin keeps the bake online: LuckPerms fetches its libraries on its first start.
         let fx = Fx::new();
         let (r, events) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+        r.unwrap();
+        assert_eq!(fx.calls().bake_egress, [LaunchEgress::Nat]);
+        assert!(
+            bake_line(&events).starts_with("baking (Paper starts once; egress nat; "),
+            "{events:?}"
+        );
+
+        // Managed with no plugin: the seeded Paperclip patches offline.
+        let fx = Fx::new();
+        let recipe = fx.recipe(
+            "[server]\ntype = \"paper@26.3\"\neula = true\n[snapshot]\nsettle = \"10ms\"\nprep = false\n",
+        );
+        let (r, events) = fx.build_with(online(), &recipe, None, &BuildOptions::default());
         let b = r.unwrap();
         assert_eq!(fx.calls().bake_egress, [LaunchEgress::None]);
         assert!(

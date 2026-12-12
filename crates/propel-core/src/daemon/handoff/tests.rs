@@ -1,4 +1,5 @@
 use super::*;
+use crate::mc::handshake::TRANSFER_NAMESPACED as NS;
 use crate::mc::handshake::wire::login;
 use crate::net::forward::testutil::*;
 use crate::net::forward::{Forwarder, Gate};
@@ -29,11 +30,11 @@ fn no_transferable_player_takes_the_fast_path() {
     };
     // Nothing waits for the drain timeout (T); the gate is untouched.
     let t = Instant::now();
-    assert!(drain(&f.handle(), &mut send, T, hold()).is_none());
+    assert!(drain(&f.handle(), NS, &mut send, T, hold()).is_none());
     assert!(t.elapsed() < T, "{:?}", t.elapsed());
     // A pre-1.20.5 client is no reason to drain either.
     let _old = join(&f, &paper, 765, "localhost", "Oldie");
-    assert!(drain(&f.handle(), &mut send, T, hold()).is_none());
+    assert!(drain(&f.handle(), NS, &mut send, T, hold()).is_none());
     assert!(!sent);
     assert!(matches!(f.gate(), Gate::Live { .. }), "untouched");
 }
@@ -48,6 +49,7 @@ fn players_are_transferred_held_and_released_to_the_next_instance() {
     let mut lines = Vec::new();
     let h = drain(
         &f.handle(),
+        NS,
         |l| {
             // The gate drains before any line goes out.
             assert!(matches!(f.gate(), Gate::Draining { .. }));
@@ -103,7 +105,7 @@ fn a_failed_reset_idles_the_gate_and_an_ignored_transfer_is_cut() {
     let port = f.addrs()[0].port();
     let mut stuck = join(&f, &paper, 777, "localhost", "Stuck");
     let t = Instant::now();
-    let h = drain(&f.handle(), |l| l.len(), T, hold()).unwrap();
+    let h = drain(&f.handle(), NS, |l| l.len(), T, hold()).unwrap();
     assert!(t.elapsed() >= T);
     assert_eq!(h.drained.cut, 1);
     assert_eq!(h.drained.transferred, 1);
@@ -176,7 +178,7 @@ fn a_drain_whose_lines_all_failed_is_a_plain_reset() {
     let (f, paper) = live_game();
     let mut steve = join(&f, &paper, 777, "localhost", "Steve");
     let t = Instant::now();
-    assert!(drain(&f.handle(), |_| 0, T, hold()).is_none());
+    assert!(drain(&f.handle(), NS, |_| 0, T, hold()).is_none());
     assert!(t.elapsed() < T, "nobody to wait for: {:?}", t.elapsed());
     assert!(eof(&mut steve));
     assert_eq!(f.gate(), Gate::Idle);
@@ -193,6 +195,7 @@ fn a_name_two_sessions_claim_is_never_sent() {
     let mut lines = Vec::new();
     let h = drain(
         &f.handle(),
+        NS,
         |l| {
             lines = l.to_vec();
             l.len()
@@ -212,7 +215,7 @@ fn a_name_two_sessions_claim_is_never_sent() {
         called = true;
         1
     };
-    assert!(drain(&f.handle(), send, T, hold()).is_none());
+    assert!(drain(&f.handle(), NS, send, T, hold()).is_none());
     assert!(!called);
     assert_eq!(f.gate(), Gate::Idle);
 }
@@ -220,14 +223,12 @@ fn a_name_two_sessions_claim_is_never_sent() {
 #[test]
 fn only_a_minecraft_server_transfers_its_players() {
     use crate::recipe::ServerType;
-    for k in [
-        ServerType::Paper,
-        ServerType::Folia,
-        ServerType::Purpur,
-        ServerType::Fabric,
-        ServerType::Vanilla,
-    ] {
-        assert!(super::transfers(&k), "{k}");
+    for k in [ServerType::Paper, ServerType::Folia, ServerType::Purpur] {
+        assert_eq!(super::transfer_verb(&k), Some(NS), "{k}");
     }
-    assert!(!super::transfers(&ServerType::Velocity));
+    // A vanilla dispatcher has no namespaced aliases.
+    for k in [ServerType::Fabric, ServerType::Vanilla] {
+        assert_eq!(super::transfer_verb(&k), Some("transfer"), "{k}");
+    }
+    assert_eq!(super::transfer_verb(&ServerType::Velocity), None);
 }

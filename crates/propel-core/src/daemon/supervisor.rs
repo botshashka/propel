@@ -1306,16 +1306,15 @@ impl Backend for Supervisor {
         // the reset's deadline. No lock is held meanwhile (vsock round trips, then the drain).
         let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
         // A proxy has no `transfer` to send: a plain reset, its players kicked with the old VM.
-        let handoff = handoff::transfers(&plan.m.guest.server.kind)
-            .then(|| {
-                handoff::drain(
-                    &reserved.gate,
-                    |lines| send_transfers(&l.id, &uds, lines),
-                    handoff::DRAIN_TIMEOUT,
-                    k.deadline.unwrap_or_else(Instant::now),
-                )
-            })
-            .flatten();
+        let handoff = handoff::transfer_verb(&plan.m.guest.server.kind).and_then(|verb| {
+            handoff::drain(
+                &reserved.gate,
+                verb,
+                |lines| send_transfers(&l.id, &uds, lines),
+                handoff::DRAIN_TIMEOUT,
+                k.deadline.unwrap_or_else(Instant::now),
+            )
+        });
         // Its metadata as of now (a PUT during the drain included), at the next version.
         let (metadata, version) = inner
             .freeze_mds(&l.id)

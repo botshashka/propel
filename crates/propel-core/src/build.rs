@@ -763,8 +763,9 @@ impl Builder<'_> {
         progress(
             BuildPhase::Boot,
             format!(
-                "ready in {:.1} s (Paper Done {:.1} s)",
+                "ready in {:.1} s ({} Done {:.1} s)",
                 h.boot_ms / 1e3,
+                r.server.kind.title(),
                 h.paper_done_secs.unwrap_or_default()
             ),
         );

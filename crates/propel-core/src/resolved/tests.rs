@@ -775,13 +775,31 @@ fn bake_offline_follows_the_server_type() {
     )
     .unwrap();
     assert!(!purpur.bake_offline());
-    // An unknown (newer) type never claims an offline bake.
-    purpur.server.kind = ServerType::Other("forge".into());
+    // A seeded Paperclip is offline until a plugin comes along: plugins fetch their libraries.
     purpur.artifacts.push(Artifact {
         role: ArtifactRole::Seed,
         dest: "cache/x.jar".into(),
         sha256: sha(1),
     });
+    assert!(purpur.bake_offline());
+    let plugin = Artifact {
+        role: ArtifactRole::Plugin,
+        dest: "plugins/lp.jar".into(),
+        sha256: sha(2),
+    };
+    purpur.artifacts.push(plugin.clone());
+    assert!(!purpur.bake_offline());
+    purpur.artifacts.pop();
+    let mut velocity = variant(
+        "[server]\ntype = \"velocity\"\njar = \"v.jar\"\n",
+        &bare(ServerType::Velocity, "", None),
+    )
+    .unwrap();
+    assert!(velocity.bake_offline());
+    velocity.artifacts.push(plugin);
+    assert!(!velocity.bake_offline());
+    // An unknown (newer) type never claims an offline bake.
+    purpur.server.kind = ServerType::Other("forge".into());
     assert!(!purpur.bake_offline());
 }
 

@@ -573,13 +573,18 @@ impl ResolvedRecipe {
     /// Whether the bake runs offline: everything the server's first start needs is in the
     /// image. A Paperclip (managed, or custom with `seed_files`) finds its vanilla jar seeded;
     /// Velocity and a vanilla jar download nothing; Fabric's launcher downloads the game and its
-    /// libraries (verified after the bake), and an unseeded custom Paper jar may patch.
+    /// libraries (verified after the bake), and an unseeded custom Paper jar may patch. A
+    /// plugin keeps the bake online: many fetch their own libraries on their first start
+    /// (LuckPerms downloads its storage drivers and disables itself without them).
     pub fn bake_offline(&self) -> bool {
-        let seeded = self.artifacts.iter().any(|a| a.role == ArtifactRole::Seed);
+        let has = |role| self.artifacts.iter().any(|a| a.role == role);
+        if has(ArtifactRole::Plugin) {
+            return false;
+        }
         match &self.server.kind {
             ServerType::Fabric => false,
             ServerType::Velocity | ServerType::Vanilla => true,
-            k if k.paper_family() => seeded,
+            k if k.paper_family() => has(ArtifactRole::Seed),
             _ => false,
         }
     }

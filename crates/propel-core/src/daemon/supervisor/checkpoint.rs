@@ -315,16 +315,15 @@ impl Inner {
         let blink = Instant::now();
         let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
         // A proxy has no `transfer` to send: its players are cut (by the hold below).
-        let handoff = super::handoff::transfers(&parent.guest.server.kind)
-            .then(|| {
-                super::handoff::drain(
-                    &reserved.gate,
-                    |lines| send_transfers(&l.id, &uds, lines),
-                    super::handoff::DRAIN_TIMEOUT,
-                    deadline,
-                )
-            })
-            .flatten();
+        let handoff = super::handoff::transfer_verb(&parent.guest.server.kind).and_then(|verb| {
+            super::handoff::drain(
+                &reserved.gate,
+                verb,
+                |lines| send_transfers(&l.id, &uds, lines),
+                super::handoff::DRAIN_TIMEOUT,
+                deadline,
+            )
+        });
         let transferred = handoff.as_ref().map_or(0, |h| h.drained.transferred);
         timings.drain = handoff.as_ref().map(|h| h.drained.drain_ms);
         let held = handoff

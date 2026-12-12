@@ -214,11 +214,11 @@ are refused with the replacement spelled out:
 | `[server.properties]` | yes | yes | yes | refused (`[server.velocity]`) |
 | `plugins` | yes | only plugins whose `plugin.yml` or `paper-plugin.yml` says `folia-supported: true` (else `recipe_invalid`: Folia would skip them silently) | refused (`mods`) | yes (Velocity plugins) |
 | `mods` | refused | refused | yes | refused |
-| bake egress | none: Paperclip's vanilla jar is seeded from the jar's own download context | none (same) | `nat`: Fabric's launcher downloads the game and its libraries, which are verified against the lock after the bake | none |
+| bake egress | none: Paperclip's vanilla jar is seeded from the jar's own download context; `nat` with any plugin (many fetch their libraries on first start) | none (same; `nat` with a plugin) | `nat`: Fabric's launcher downloads the game and its libraries, which are verified against the lock after the bake | none; `nat` with a plugin |
 | ready | SLP and `Done (` | SLP and `Done (` | SLP and `Done (` (no Paper timing) | SLP and `Done (` |
 | `warmup_join` | as configured | as configured | as configured | always off (a proxy has no world) |
 | volumes (`spawn --volume`) | yes (the flush plugin) | refused, `durable_ineligible` (Folia has no save to trust) | yes (`save-all flush`, then `Saved the game`) | refused, `durable_ineligible` (stateless) |
-| zero-kick `reset` / `snap` | transfers the players | transfers the players | transfers the players | no transfer: its players are kicked |
+| zero-kick `reset` / `snap` | transfers the players (`minecraft:transfer`) | transfers the players | transfers the players (plain `transfer`: vanilla has no namespaced commands) | no transfer: its players are kicked |
 
 #### `[server.velocity]`
 
@@ -364,8 +364,11 @@ Anything else is passed through unchanged. See
 | `egress` | `"none"` or `"nat"` | `"none"` | `none` gives an offline guest, whose resolver is a dead local nameserver that fails on the first try. `nat` routes outbound connections through the host. In either mode the guest can never open a connection to the host or to another slot. Any other value parses but fails validation. |
 | `dns` | array of strings | `[]` | IPv4 addresses only (the guest network is IPv4-only); names and IPv6 addresses are refused. Used only when `egress = "nat"`, where an empty list means `["1.1.1.1"]`. With `egress = "none"` it is ignored and does not affect any hash. |
 
-The bake boot always has egress, because Paperclip downloads the vanilla jar. It uses the recipe's
-`dns`, or `1.1.1.1` and `8.8.8.8` if the recipe has none. The snapshot boot and every restore use
+The bake boot has egress unless the server needs nothing from the network: a Paperclip whose
+vanilla jar is seeded and Velocity bake offline when the recipe has no plugins (a plugin may fetch
+its libraries on its first start, as LuckPerms does); Fabric and an unseeded custom Paper jar
+always bake online (the table above). An online bake uses the recipe's `dns`, or `1.1.1.1` and
+`8.8.8.8` if the recipe has none. The snapshot boot and every restore use
 the recipe's `egress`.
 
 ### `[snapshot]`
@@ -420,7 +423,9 @@ The join is an offline login, so an `online-mode` server refuses it, and a white
 it: both turn the default off. `warmup_join = true` with `white-list = true` is accepted, but the
 build then fails unless the whitelist admits the player: bring a `whitelist.json` through
 `[[files]]` that lists `PropelWarmup` with its offline UUID,
-`eb5abcb6-ece6-3229-9839-f210e856f29f`.
+`eb5abcb6-ece6-3229-9839-f210e856f29f`. A backend behind Velocity's modern forwarding
+(`proxies.velocity.enabled` in `config/paper-global.yml`) refuses every direct login, so its
+recipe sets `warmup_join = false`.
 
 ## Plugin shorthand
 
@@ -500,7 +505,7 @@ reads at boot. It contains the full JVM argument list, the jar (`paper.jar`) and
 
 | Input | Resolution |
 |---|---|
-| Paper, Folia | PaperMC Fill v3. A pinned build is fetched directly. A version without `#<build>` takes the newest build in the `STABLE` channel; if the version has none yet, the error tells you to pin one (`type = "paper@<v>#<build>"`). The jar is verified against Fill's sha256 and, if set, against `server.sha256`. Its vanilla jar (named with its sha256 in the jar's `META-INF/download-context`) is downloaded on the host and seeded into `cache/`, so the bake runs without egress. |
+| Paper, Folia | PaperMC Fill v3. A pinned build is fetched directly. A version without `#<build>` takes the newest build in the `STABLE` channel; if the version has none yet, the error tells you to pin one (`type = "paper@<v>#<build>"`). The jar is verified against Fill's sha256 and, if set, against `server.sha256`. Its vanilla jar (named with its sha256 in the jar's `META-INF/download-context`) is downloaded on the host and seeded into `cache/`, so the bake runs without egress unless a plugin needs it. |
 | Velocity | Fill v3 as above; a version without `#<build>` takes the newest `STABLE` or `RECOMMENDED` build (`BETA` builds are never picked). |
 | Purpur | Purpur API v2. Only `SUCCESS` builds count; the newest one without `#<build>`. Purpur publishes an md5 only: it is checked on download, and the sha256 Propel computes is pinned in the lock (trust on first use; pin `server.sha256` to choose). The vanilla jar is seeded as for Paper. |
 | Fabric | Fabric Meta v2 picks the loader (the newest stable without `+<loader>`) and the installer; the server launcher comes from the Meta `server/jar` endpoint, which publishes no checksum (trust on first use, then the lock), and each library's sha256 from Fabric Maven's `.sha256` files. Mojang's version manifest gives the vanilla jar's sha1, checked on download. The launcher downloads the game and libraries at the bake; after it, every library and the vanilla jar in the image is checked against the lock (`download_failed` on a mismatch). |

@@ -717,9 +717,9 @@ the snapshot. Hibernate and wake it, or kill it and spawn `--volume` again.
 
 **Zero-kick.** Players connected through the `host` game port on Minecraft 1.20.5+ (protocol ≥ 766)
 are not kicked. Before the kill, the daemon holds every new connection on the slot's ports, sends
-the old instance's console `minecraft:transfer <host> <port> <player>` for each player (the host
-and port their client used; only valid player names and plain or quoted hosts are sent, within
-500 ms in all), and waits up to 500 ms more for them to disconnect. A login counts as a player
+the old instance's console `minecraft:transfer <host> <port> <player>` for each player (plain
+`transfer` on Fabric and a vanilla jar, which have no namespaced commands; the host and port their
+client used; only valid player names and plain or quoted hosts are sent, within 500 ms in all), and waits up to 500 ms more for them to disconnect. A login counts as a player
 only once its server has let it in (16 KiB sent back), and a name two connections claim is sent
 for neither, so an unauthenticated `Login Start` can't redirect a real player. Their reconnects are then held across the kill and spliced into the
 new instance once it answers SLP. The reconnect's handshake intent (transfer, `3`) is rewritten to
