@@ -13,7 +13,9 @@
 //!    (`disk_generation`, a mismatch: `snapshot_stale`). Every VM that writes a volume advances
 //!    its generation first, so a hibernate snapshot can never be restored twice;
 //! 5. every `artifacts.images[*].path` exists with the recorded size;
-//! 6. the memory is somewhere: a ready disk tier, or the hot file with the memory's size.
+//! 6. the memory is somewhere: a ready disk tier, the hot file with the memory's size, or a ready
+//!    remote tier this host can read (its store is the daemon's, whose credentials it has, or
+//!    it is public); a remote tier on another store is a `mismatch` (`snapshot_stale`).
 //!
 //! `recipe_hash`, `memory_mib` and `vcpus` describe the snapshot itself, not the host, and are not
 //! compared here.
@@ -21,7 +23,7 @@
 use crate::digest::Digest;
 use crate::manifest::{
     Arch, BootMemory, DiskMode, DiskTierState, HostKernel, HotKind, ImageRole, Lifecycle, Manifest,
-    SnapshotState, Vmm,
+    RemoteTier, RemoteTierState, SnapshotState, Vmm,
 };
 use crate::recipe::{Egress, ServerType};
 use crate::{PropelError, Result};
@@ -56,6 +58,17 @@ pub trait ImageProbe {
 
     /// Volume `id`'s generation and lease; `None` when it doesn't exist (or isn't readable).
     fn volume(&self, _id: &str) -> Option<VolumeFacts> {
+        None
+    }
+
+    /// Whether this host can page `tier` in: a public one always, another one only through
+    /// the daemon's own store (whose credentials it holds).
+    fn remote(&self, tier: &RemoteTier) -> bool {
+        tier.public
+    }
+
+    /// The daemon's store (as tiers record it), for a refusal's message.
+    fn remote_store(&self) -> Option<String> {
         None
     }
 }
@@ -119,8 +132,20 @@ fn reason(
     }
 }
 
-/// Rule 6, which needs no host: `Some` when a memory-only snapshot's hot file is gone (a disk
-/// tier in a state this build doesn't know is rule 4's to report, not this one's).
+/// A ready remote tier, if the snapshot has one.
+pub fn remote_ready(m: &Manifest) -> Option<&RemoteTier> {
+    m.artifacts
+        .mem
+        .tiers
+        .remote
+        .as_ref()
+        .filter(|r| r.state == RemoteTierState::Ready)
+}
+
+/// Rule 6, which needs no host: `Some` when the memory is nowhere this host can read — a
+/// memory-only snapshot's hot file is gone, or its only copy is a remote tier on a store this
+/// host has no credentials for (a disk or remote tier in a state this build doesn't know is
+/// rule 4's to report, not this one's).
 pub fn memory_reason(m: &Manifest, probe: &dyn ImageProbe) -> Option<IneligibleReason> {
     let mem = &m.artifacts.mem;
     if mem
@@ -134,6 +159,20 @@ pub fn memory_reason(m: &Manifest, probe: &dyn ImageProbe) -> Option<IneligibleR
     let hot = mem.tiers.hot.as_ref();
     if hot.is_some_and(|h| probe.size(Path::new(&h.path)) == Some(mem.bytes)) {
         return None;
+    }
+    if mem.tiers.remote.as_ref().is_some_and(|r| !r.state.is_known()) {
+        return None;
+    }
+    if let Some(r) = remote_ready(m) {
+        if probe.remote(r) {
+            return None;
+        }
+        return Some(reason(
+            "artifacts.mem.tiers.remote.store",
+            IneligibleKind::Mismatch,
+            Some(json!(r.store)),
+            Some(probe.remote_store().map_or(Value::Null, |s| json!(s))),
+        ));
     }
     Some(reason(
         "artifacts.mem.tiers",
@@ -355,6 +394,13 @@ fn unsupported_values(r: &mut Vec<IneligibleReason>, m: &Manifest) {
             "artifacts.mem.tiers.disk.state".into(),
             d.state.as_str(),
             DiskTierState::KNOWN,
+        );
+    }
+    if let Some(r) = tiers.remote.as_ref().filter(|r| !r.state.is_known()) {
+        unknown(
+            "artifacts.mem.tiers.remote.state".into(),
+            r.state.as_str(),
+            RemoteTierState::KNOWN,
         );
     }
     let g = &m.guest;

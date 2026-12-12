@@ -306,9 +306,11 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `flush_failed` | 500 | 9 | no | — (the guest couldn't save the world or `syncfs` it before a hibernate; the instance stays `ready`) |
 | `infra_kvm_entry_failed` | 503 | 10 | yes | — |
 | `download_failed` | 503 `*` | 10 | yes | `{url}` |
+| `remote_fetch_failed` | 503 | 10 | yes | `{chunk}` when one chunk failed (its index in `mem.index.json`): a remote tier couldn't be read within the fetch policy (3 attempts per chunk, a corrupt frame retried once, 2 s per request, 10 s of stalls — chunk loads' wait beyond 100 ms — in all) |
+| `remote_store_failed` | 503 | 10 | yes | — (the object store refused or failed a push, a pull's listing, a lease or a remote prune) |
 
 Every 503 (`daemon_unreachable`, `capacity_exhausted`, `infra_kvm_entry_failed`,
-`download_failed`) carries `Retry-After`. Exit code 0 means success. The exit codes 1–10 are all
+`download_failed`, `remote_fetch_failed`, `remote_store_failed`) carries `Retry-After`. Exit code 0 means success. The exit codes 1–10 are all
 used.
 
 Notes on where codes come from:
@@ -332,8 +334,10 @@ Notes on where codes come from:
 | `GET /v1/snapshots` | — | `200` `[Snapshot]` | |
 | `GET /v1/snapshots/{id}` | — | `200` Snapshot | `404` |
 | `DELETE /v1/snapshots/{id}` | `?force=true` | `200` `{"removed":[id],"freed_bytes"}` | `409 in_use`, `404` |
-| `POST /v1/snapshots/prune` | [PruneRequest](#post-v1snapshotsprune) | `200` prune report | `400`, `409 in_use` |
+| `POST /v1/snapshots/prune` | [PruneRequest](#post-v1snapshotsprune) | `200` prune report (remote: [RemotePruneResponse](#remote-gc)) | `400`, `409 in_use`, `503 remote_store_failed` |
 | `POST /v1/snapshots/{id}/warm` | — | `200` warm report | `404`, `409 in_use`, `500 restore_failed` |
+| `POST /v1/snapshots/{id}/push` | [PushRequest](#post-v1snapshotsidpush) | `200` Snapshot | `400` (no object store, no disk tier), `404`, `409 in_use` (`drop_local` while live instances restore from it), `503 remote_store_failed` |
+| `POST /v1/snapshots/pull` | [PullRequest](#post-v1snapshotspull) | `201` Snapshot (new here), `200` Snapshot (already here) | `400` (no object store for an id, a different snapshot under that id here), `404`, `503 remote_store_failed` / `remote_fetch_failed` |
 | `POST /v1/instances` | [CreateInstanceRequest](#post-v1instances) | `201` Instance (`count: 1`) or `[Instance]` (`count > 1`) | `400`, `404`, `409 snapshot_stale` / `unsupported_snapshot` / `name_conflict` / `in_use`, `503 capacity_exhausted` / `infra_kvm_entry_failed`, `500 restore_failed` / `step_failed` |
 | `GET /v1/instances` | `?all=true` | `200` `[Instance]` | |
 | `GET /v1/instances/{id}` | — | `200` Instance | `404` |
@@ -344,7 +348,7 @@ Notes on where codes come from:
 | `GET /v1/instances/{id}/logs` | `?from=N&follow=true` | `200` NDJSON of LogEvent | `404` |
 | `DELETE /v1/instances/{id}` | `?ignore_missing=true` | `200` `{"id","state":"gone"}` | `404` |
 | `POST /v1/instances/{id}/hibernate` | [HibernateRequest](#post-v1instancesidhibernate) | `200` Instance (`asleep`) or an NDJSON stream | `404`, `409 durable_ineligible` / `in_use` (players) / `snapshot_stale`, `500 flush_failed` |
-| `POST /v1/instances/{id}/wake` | [WakeRequest](#post-v1instancesidwake) | `200` Instance (`ready`) | `400` (an instance without a volume, or a `failed`/`crashed` one), `404`, `408 timeout` (it never settled out of `hibernating`), `409 in_use`, `503 capacity_exhausted`, `500 boot_failed` |
+| `POST /v1/instances/{id}/wake` | [WakeRequest](#post-v1instancesidwake) | `200` Instance (`ready`) | `400` (an instance without a volume, or a `failed`/`crashed` one), `404`, `408 timeout` (it never settled out of `hibernating`), `409 in_use`, `503 capacity_exhausted` / `remote_fetch_failed` / `remote_store_failed`, `500 boot_failed` |
 | `PUT /v1/instances/{id}/wake` | [WakePolicy](#wake-on-join) | `200` Instance | `400` (a bad policy), `404`, `409 durable_ineligible` (an instance without a volume) |
 | `POST /v1/volumes` | [CreateVolumeRequest](#post-v1volumes) | `201` [Volume](#volume) | `400`, `404`, `409 name_conflict` |
 | `GET /v1/volumes` | — | `200` `[Volume]` | |
@@ -510,6 +514,7 @@ captured examples under [Errors](#errors).
 | `keep_last` | integer | none | keep the newest N snapshots of each name (unnamed ones group by recipe). `0` is `400` |
 | `dry_run` | bool | `false` | report what would be removed and change nothing |
 | `verify` | bool | `false` | verify every snapshot's files in full (sha256 of the vmstate, the images and each disk-tier chunk) and remove the corrupt ones |
+| `remote` | bool | `false` | prune the daemon's [object store](#object-store) instead of the local store ([remote GC](#remote-gc)). Takes only `dry_run`: `keep_last`, `verify` and `keep_*` with it are `400` |
 
 A prune always removes the leftovers of interrupted operations, snapshot directories without a
 usable manifest, `invalid` and lost snapshots (memory-only with the hot file gone), orphan hot files,
@@ -600,6 +605,102 @@ memory-only and its hot tier is gone.
   }
 }
 ```
+
+### Object store
+
+`propel serve --remote-url URL` (or `PROPEL_REMOTE_URL`) gives the daemon an S3-compatible object
+store (AWS S3, Cloudflare R2, MinIO, …) to push snapshots to, pull them from and page their
+memory in from lazily. `URL` is `http(s)://host[:port]/bucket[/prefix]` (path-style, the default)
+or, with `--remote-addressing virtual`, `http(s)://bucket.host[:port][/prefix]`. The region is
+`--remote-region`, else `PROPEL_REMOTE_REGION`, else `AWS_REGION`, else `us-east-1` (R2: `auto`).
+Requests are signed with SigV4 when the daemon's environment has `PROPEL_REMOTE_ACCESS_KEY_ID` /
+`PROPEL_REMOTE_SECRET_ACCESS_KEY` (else `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, and
+`AWS_SESSION_TOKEN`), and anonymous otherwise. Credentials are never written to a manifest, a
+record or a log: a remote tier records only the store's endpoint and bucket. `--remote-push-hibernate`
+pushes every hibernate snapshot in the background.
+
+**Layout** under the prefix:
+
+```
+snapshots/<fingerprint_hash as sha256-…>/<id>/vmstate
+                                            /mem.index.json
+                                            /mem.chunks       propel.chunks/v1, the disk tier's bytes
+                                            /boot.log
+                                            /manifest.json    uploaded last
+leases/<id>/<host_id>                       {"expires_at", "snapshot", "host"}
+```
+
+Objects are immutable: a push never rewrites one that is there with the right size, and a remote
+snapshot is visible only once its `manifest.json` exists, so a listing without one is an
+interrupted upload. A host restoring from a remote tier holds a **lease** (`h_` + 16 hex digits,
+random, kept in `$PROPEL_HOME/remote-host-id`) for as long as an instance pages from it: written
+before the restore, rewritten every 60 s with a 5 min expiry, deleted when its last instance ends.
+
+**Lazy restore.** A snapshot whose memory is only remote (`tiers.remote` ready, no hot or disk
+tier) restores with `memory_backing: "uffd-4k"`: the native userfaultfd handler pages each 2 MiB
+chunk in with a Range GET on a pool of 4 keep-alive connections, verifies its sha256 against the
+local `mem.index.json`, decompresses it and keeps 16 chunks in an LRU. Every fetched frame is
+also kept in an unlinked spill file on the store's disk, so a chunk is fetched once however often
+the guest comes back to it. Each request gets 2 s; a chunk gets 3 attempts (50 → 400 ms backoff,
+a corrupt frame retried once); and an instance's stalls — each chunk load's wait beyond 100 ms —
+get 10 s in all. Then:
+
+| failure | result |
+|---|---|
+| before the VM is forked (the lease, the index, `mem.chunks` missing) | `503 remote_fetch_failed` (`remote_store_failed` for the lease); nothing started, an `asleep` instance stays asleep, its volume's generation unmoved |
+| after the fork, a durable instance | the VM is killed, the instance is `stopped` with `remote_fetch_failed`; its generation moved on, so the snapshot is never retried and the next `wake` cold-boots the volume |
+| after the fork, an ephemeral instance | the VM is killed, the instance is `crashed` with `remote_fetch_failed` and `details.chunk` |
+| the store unreachable at a hibernate's push | the local disk tier stays authoritative; the push is retried in the background (1 s → 60 s) and holds `--idle-exit` off |
+
+#### `POST /v1/snapshots/{id}/push`
+
+Uploads the snapshot (its `vmstate`, `mem.index.json`, disk tier `mem.chunks` and `boot.log`,
+then its `manifest.json`) and records `artifacts.mem.tiers.remote` locally. It waits for a disk
+tier still being written; a snapshot without one (`store: "memory"`) is `400`. Pushing a snapshot that is already there uploads only what is
+missing; a different snapshot under the same id is refused.
+
+**Request (`PushRequest`, strict; an empty body is fine):**
+
+| field | type | default | |
+|---|---|---|---|
+| `drop_local` | bool | `false` | once the remote tier is ready, remove the local hot tier and `mem.chunks` (`mem.index.json` stays: a lazy restore verifies each chunk against it). `409 in_use` while a live instance restores from the snapshot |
+
+**Response:** `200` and the [Snapshot](#snapshot).
+
+#### `POST /v1/snapshots/pull`
+
+Fetches a remote snapshot's manifest, `vmstate`, `mem.index.json` and `boot.log`, verifies them
+against the manifest, and commits it locally with its remote tier (and, with `chunks`, a disk tier).
+A snapshot already here gains what it lacks.
+
+**Request (`PullRequest`, strict):**
+
+| field | type | default | |
+|---|---|---|---|
+| `remote` | string | required | a snapshot id (found by listing the store), `sha256-…/<id>` under the store's `snapshots/`, or an `http(s)://` URL of a snapshot's directory, read without credentials (a public tier: any host restores from it, no lease) |
+| `chunks` | bool | `false` | also download `mem.chunks` whole and verify it (download-then-restore) |
+
+**Response:** `201` and the [Snapshot](#snapshot) when it is new here, `200` when it was here
+already.
+
+#### Remote GC
+
+`POST /v1/snapshots/prune` with `{"remote": true}` lists the store and removes, manifest first,
+then its leases and objects:
+
+| `reason` | |
+|---|---|
+| `expired` | past its `expires_at` |
+| `superseded` | a hibernate snapshot of a volume here that commits another one now |
+| `incomplete` | no manifest an hour after its last upload (an interrupted push) |
+
+and keeps (`kept`, with why): `leased` (an unexpired lease, from any host), `committed` (a volume's
+or asleep instance's snapshot here), `live` (a live instance restores from it), `uploading` (no
+manifest yet), `unknown` (a manifest this build can't read) and `current`.
+
+**Response (`RemotePruneResponse`):** `{dry_run, removed: [RemotePruned], kept: [RemotePruned],
+freed_bytes}`, where `RemotePruned` is `{id, key, reason, bytes, detail?}` and `key` is
+`sha256-…/<id>`.
 
 ### Instances
 
@@ -929,6 +1030,7 @@ hibernate snapshot on disk, then the VM exits. While asleep it holds no VM, slot
 |---|---|---|---|
 | `players` | `"refuse"` \| `"kick"` | `"refuse"` | `refuse`: connected players make it `409 in_use`. `kick`: `kick @a`, then wait up to 5 s for their sessions to end |
 | `timeout_ms` | integer | `120000` | the client's budget; the daemon finishes a started hibernate even when the client leaves |
+| `push` | bool | `false` | once committed, push the snapshot to the [object store](#object-store) in the background (`400` without one). A failed upload is retried, never undoing the hibernate |
 
 **Phases**, in order: `drain` (only with players to kick), `flush` (the guest saves every world
 — the `propel-flush` plugin on Paper and Purpur, `save-all flush` until `Saved the game` then a
@@ -936,7 +1038,8 @@ hibernate snapshot on disk, then the VM exits. While asleep it holds no VM, slot
 `prep` (GC and dropped caches, best effort), `pause`, `snapshot` (the VM state and memory are
 written, then the VM is killed: never resumed in place), `compress` (the memory as a
 `propel.chunks/v1` disk tier, zstd level 1, no hot tier), `commit` (the snapshot's `manifest.json`,
-then `volume.json`, then the instance's record). The snapshot has `lifecycle: "durable"`,
+then `volume.json`, then the instance's record), and `push` (only with `push` or
+`--remote-push-hibernate`: the background upload is queued). The snapshot has `lifecycle: "durable"`,
 `fingerprint.disk_mode: "durable-volume"` and the volume's `disk_generation`; the previous one is
 removed once this one is committed. A failure before `pause` (the flush, a store a `prune` holds
 for longer than the budget) leaves the instance `ready`; one after it leaves the instance
@@ -1252,6 +1355,21 @@ counters, refreshed while the instance runs.
 | `eagain` | faults deferred because the kernel answered `EAGAIN` |
 | `removes` | `UFFD_EVENT_REMOVE` events (none without a balloon device) |
 | `fault_us_p50`, `fault_us_p99` | optional: from event read to served, in microseconds |
+| `disk` | optional: a restore from the local disk tier (`propel.chunks/v1` read in place): its chunk counters, below |
+| `remote` | optional: a lazy restore from a remote tier: the same counters |
+
+The chunk counters (`ChunkStats`), so a local and a remote wake compare on one host:
+
+| field | |
+|---|---|
+| `bytes_before_login` | optional: compressed bytes read before the first player joined (sent `JOINED_AFTER` bytes by the guest) |
+| `bytes_total` | compressed bytes read |
+| `requests` | chunk reads (Range GETs for `remote`), retries included |
+| `retries` | reads repeated after a failed one |
+| `chunk_failures` | failed reads: a transport error, a timeout, a frame that failed its sha256 |
+| `stalls_over_100ms` | chunk loads that kept a fault waiting over 100 ms |
+| `fault_wait_ms_p50`, `fault_wait_ms_p99` | optional: a chunk load's wait, in milliseconds |
+| `prefetch` | `{chunks, useful, wasted}`: chunks loaded ahead of a fault (none yet) |
 
 ### Snapshot
 
@@ -1283,6 +1401,13 @@ values when they differ. `kind` is one of:
 | `image_missing` | a drive image is gone |
 | `image_size_mismatch` | a drive image has the wrong size |
 | `memory_lost` | memory-only, and its hot file is gone: it can never be restored |
+
+A snapshot whose memory is only in an object store other than the daemon's (and not public) is
+`mismatch` on `artifacts.mem.tiers.remote.store`, the daemon's store as `host`.
+
+**`artifacts.mem.tiers.remote`** (absent unless pushed or pulled): `{state: "pending" | "ready",
+store, key_prefix, format, page_bytes, compression, index_sha256, chunks_sha256, bytes, public?}`.
+`store` is the endpoint and bucket (`https://host/bucket`), or the base URL of a public pull.
 | `host_unknown` | this host's fingerprint can't be known (no Linux host with installed runtime assets) |
 
 **Captured** `POST /v1/snapshots` → `201` (a rebuild of a recipe whose image was cached; the
@@ -1397,6 +1522,7 @@ matched.
 | `capacity_waiters` | integer, optional | spawns queued for capacity (`wait_capacity_ms`) |
 | `disk_tiers_pending` | integer, optional | disk tiers still being written in the background |
 | `reconcile` | object, optional | what the startup reconcile cleaned up after the previous daemon (below) |
+| `remote` | object, optional | the [object store](#object-store), absent without one: `{store, prefix, signed, host_id, pushes_pending, leases}` (`pushes_pending`: background pushes queued or waiting to retry; `leases`: the remote leases this host renews) |
 
 The optional fields are always sent by the v0.1 daemon. They are optional only so that older
 clients and daemons stay compatible.

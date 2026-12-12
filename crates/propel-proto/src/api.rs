@@ -201,6 +201,9 @@ pub struct Health {
     /// What the startup reconcile cleaned up after the previous daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconcile: Option<ReconcileReport>,
+    /// The object store remote tiers page from (`propel serve --remote-url`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteInfo>,
 }
 
 /// What a daemon's startup reconcile found of a previous daemon (spec §3.2): v0.1 instances never
@@ -454,6 +457,10 @@ pub struct PruneRequest {
     pub keep_last: Option<u32>,
     pub dry_run: bool,
     pub verify: bool,
+    /// Prune the daemon's object store instead of the local store (remote GC): a remote snapshot
+    /// goes only with no unexpired lease and while no known volume commits it.
+    #[serde(skip_serializing_if = "is_false")]
+    pub remote: bool,
 }
 
 impl PruneRequest {
@@ -491,6 +498,73 @@ impl PruneRequest {
             None
         }
     }
+}
+
+/// `POST /v1/snapshots/{id}/push`: the snapshot's disk tier, vmstate, index and boot log
+/// uploaded to the daemon's object store, its manifest last.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PushRequest {
+    /// Once the remote tier is committed, drop the local memory tiers (hot file and
+    /// `mem.chunks`): the snapshot then restores lazily from the store. `in_use` while a live
+    /// instance restores from it.
+    #[serde(skip_serializing_if = "is_false")]
+    pub drop_local: bool,
+}
+
+/// `POST /v1/snapshots/pull`: a snapshot's manifest, vmstate, index and boot log fetched from
+/// the object store (or a public URL), committed locally with its remote tier only.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PullRequest {
+    /// A snapshot id, `<fingerprint_hash>/<id>` under the daemon's store, or an `http(s)://`
+    /// URL of a snapshot's directory (read without credentials).
+    pub remote: String,
+    /// Also download `mem.chunks` whole into a local disk tier (download-then-restore).
+    #[serde(skip_serializing_if = "is_false")]
+    pub chunks: bool,
+}
+
+/// `POST /v1/snapshots/prune` with `remote: true`: what the remote GC removed and what it kept.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemotePruneResponse {
+    pub dry_run: bool,
+    pub removed: Vec<RemotePruned>,
+    pub kept: Vec<RemotePruned>,
+    pub freed_bytes: u64,
+}
+
+/// One remote snapshot the GC judged: its id, `<fingerprint_hash>/<id>` key and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePruned {
+    pub id: String,
+    pub key: String,
+    /// `expired`, `superseded`, `incomplete` (removed); `leased`, `committed`, `live`,
+    /// `current`, `unknown` (kept).
+    pub reason: String,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// The daemon's object store (`Health.remote`): where it pushes, pulls and leases.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteInfo {
+    /// The store's identity as manifests record it (endpoint and bucket; never credentials).
+    pub store: String,
+    /// The key prefix under the bucket.
+    pub prefix: String,
+    /// Whether requests are signed (SigV4) or anonymous.
+    pub signed: bool,
+    /// This host's lease name (`leases/<snapshot>/<host_id>`).
+    pub host_id: String,
+    /// Background uploads in flight or waiting to retry.
+    #[serde(default)]
+    pub pushes_pending: u32,
+    /// Remote leases this host renews.
+    #[serde(default)]
+    pub leases: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -851,6 +925,49 @@ pub struct UffdStats {
     pub fault_us_p50: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fault_us_p99: Option<f64>,
+    /// Served from the local disk tier (`propel.chunks/v1` read in place): its paging counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<ChunkStats>,
+    /// Served from a remote tier (`RemoteChunks`, Range GETs on the object store): the same
+    /// counters, so a local and a remote wake compare on one host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<ChunkStats>,
+}
+
+/// What a chunked memory source (`uffd.disk`, `uffd.remote`) did for one instance.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ChunkStats {
+    /// Compressed bytes read before the first player joined (the forwarder's `JOINED_AFTER`
+    /// signal); `None` until one has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_before_login: Option<u64>,
+    /// Compressed bytes read so far.
+    pub bytes_total: u64,
+    /// Chunk reads (Range GETs for a remote tier), retries included.
+    pub requests: u64,
+    /// Reads repeated after a failed one.
+    pub retries: u64,
+    /// Reads that failed: a transport error, a timeout or a frame that failed its sha256.
+    pub chunk_failures: u64,
+    /// Chunk loads (fetch, verify, decompress) that kept a fault waiting over 100 ms.
+    pub stalls_over_100ms: u64,
+    /// A chunk load's wait, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_wait_ms_p50: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_wait_ms_p99: Option<f64>,
+    #[serde(default)]
+    pub prefetch: PrefetchStats,
+}
+
+/// Chunks loaded ahead of a fault (none yet: prefetch ships behind its own gate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PrefetchStats {
+    pub chunks: u64,
+    /// Prefetched chunks a fault later read.
+    pub useful: u64,
+    /// Prefetched chunks evicted unread.
+    pub wasted: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1015,6 +1132,10 @@ pub struct HibernateRequest {
     pub players: HibernatePlayers,
     #[serde(default = "two_min")]
     pub timeout_ms: u64,
+    /// Push the committed snapshot to the daemon's object store in the background (the local
+    /// disk tier stays authoritative; a failed upload is retried, never undoing the hibernate).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub push: bool,
 }
 
 impl Default for HibernateRequest {
@@ -1022,6 +1143,7 @@ impl Default for HibernateRequest {
         HibernateRequest {
             players: HibernatePlayers::Refuse,
             timeout_ms: DEFAULT_HIBERNATE_TIMEOUT_MS,
+            push: false,
         }
     }
 }
@@ -1037,10 +1159,12 @@ pub enum HibernatePhase {
     Snapshot,
     Compress,
     Commit,
+    /// The background upload to the object store was queued (`push`).
+    Push,
 }
 
 impl HibernatePhase {
-    pub const ALL: [HibernatePhase; 7] = [
+    pub const ALL: [HibernatePhase; 8] = [
         HibernatePhase::Drain,
         HibernatePhase::Flush,
         HibernatePhase::Prep,
@@ -1048,6 +1172,7 @@ impl HibernatePhase {
         HibernatePhase::Snapshot,
         HibernatePhase::Compress,
         HibernatePhase::Commit,
+        HibernatePhase::Push,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -1059,6 +1184,7 @@ impl HibernatePhase {
             HibernatePhase::Snapshot => "snapshot",
             HibernatePhase::Compress => "compress",
             HibernatePhase::Commit => "commit",
+            HibernatePhase::Push => "push",
         }
     }
 }
@@ -1455,6 +1581,80 @@ mod tests {
         // Every new field is optional: an older daemon's instance still parses.
         let _: UffdStats = rt(json!({"demand_faults": 0, "bytes_copied": 0, "zero_blocks": 0,
                                      "eexist": 0, "eagain": 0, "removes": 0}));
+    }
+
+    #[test]
+    fn a_chunked_restore_carries_its_paging_counters() {
+        let u: UffdStats = rt(
+            json!({"demand_faults": 3, "bytes_copied": 196608, "zero_blocks": 0,
+            "eexist": 0, "eagain": 0, "removes": 0,
+            "remote": {"bytes_before_login": 1048576, "bytes_total": 2097152, "requests": 4,
+                       "retries": 1, "chunk_failures": 1, "stalls_over_100ms": 0,
+                       "fault_wait_ms_p50": 2.5, "fault_wait_ms_p99": 9.0,
+                       "prefetch": {"chunks": 0, "useful": 0, "wasted": 0}}}),
+        );
+        let r = u.remote.unwrap();
+        assert_eq!(
+            (r.bytes_before_login, r.requests, r.retries),
+            (Some(1048576), 4, 1)
+        );
+        assert_eq!(u.disk, None);
+        // Before any login there is no cut, and `prefetch` defaults when absent.
+        let d: ChunkStats = serde_json::from_value(json!({"bytes_total": 0, "requests": 0,
+            "retries": 0, "chunk_failures": 0, "stalls_over_100ms": 0}))
+        .unwrap();
+        assert_eq!(d, ChunkStats::default());
+        let v = serde_json::to_value(&d).unwrap();
+        assert!(v.get("bytes_before_login").is_none() && v.get("fault_wait_ms_p50").is_none());
+        let _: UffdStats = rt(json!({"demand_faults": 0, "bytes_copied": 0, "zero_blocks": 0,
+            "eexist": 0, "eagain": 0, "removes": 0, "disk": serde_json::to_value(&d).unwrap()}));
+    }
+
+    #[test]
+    fn push_pull_and_remote_prune_are_strict_and_quiet_by_default() {
+        let p: PushRequest = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(p, PushRequest::default());
+        assert_eq!(serde_json::to_value(&p).unwrap(), json!({}));
+        let _: PushRequest = rt(json!({"drop_local": true}));
+        assert!(serde_json::from_value::<PushRequest>(json!({"drop": true})).is_err());
+
+        let l: PullRequest = rt(json!({"remote": "snp_1"}));
+        assert!(!l.chunks);
+        let _: PullRequest = rt(json!({"remote": "https://cdn.example.com/s/fp/snp_1", "chunks": true}));
+        assert!(serde_json::from_value::<PullRequest>(json!({"remote": "x", "url": "y"})).is_err());
+
+        let g: RemotePruneResponse = rt(json!({"dry_run": true,
+            "removed": [{"id": "snp_1", "key": "fp/snp_1", "reason": "expired", "bytes": 10}],
+            "kept": [{"id": "snp_2", "key": "fp/snp_2", "reason": "leased", "bytes": 5,
+                      "detail": "host-a until 2026-12-12T10:00:00Z"}],
+            "freed_bytes": 10}));
+        assert_eq!(
+            g.kept[0].detail.as_deref(),
+            Some("host-a until 2026-12-12T10:00:00Z")
+        );
+        assert_eq!(
+            serde_json::from_value::<RemotePruneResponse>(json!({})).unwrap(),
+            RemotePruneResponse::default()
+        );
+
+        let p: PruneRequest = rt(json!({"dry_run": false, "verify": false, "remote": true}));
+        assert!(p.remote);
+        assert!(
+            !serde_json::to_string(&PruneRequest::default())
+                .unwrap()
+                .contains("remote")
+        );
+    }
+
+    #[test]
+    fn health_reports_its_object_store_without_credentials() {
+        let i: RemoteInfo = rt(json!({"store": "https://s3.example.com/bkt", "prefix": "propel",
+            "signed": true, "host_id": "h-0123456789abcdef", "pushes_pending": 1, "leases": 2}));
+        assert_eq!((i.pushes_pending, i.leases), (1, 2));
+        let o: RemoteInfo = serde_json::from_value(json!({"store": "s", "prefix": "",
+            "signed": false, "host_id": "h"}))
+        .unwrap();
+        assert_eq!((o.pushes_pending, o.leases), (0, 0));
     }
 
     #[test]
@@ -1906,7 +2106,10 @@ mod tests {
         assert_eq!(h.timeout_ms, DEFAULT_HIBERNATE_TIMEOUT_MS);
         let k: HibernateRequest = rt(json!({"players":"kick","timeout_ms":5}));
         assert_eq!(k.players, HibernatePlayers::Kick);
-        assert!(serde_json::from_value::<HibernateRequest>(json!({"push":true})).is_err());
+        // `push` is sent only when set, so an older daemon never sees it unasked.
+        let p: HibernateRequest = rt(json!({"players":"refuse","timeout_ms":5,"push":true}));
+        assert!(p.push && !serde_json::to_string(&k).unwrap().contains("push"));
+        assert!(serde_json::from_value::<HibernateRequest>(json!({"upload":true})).is_err());
         for p in HibernatePhase::ALL {
             assert_eq!(serde_json::to_value(p).unwrap(), p.as_str());
         }

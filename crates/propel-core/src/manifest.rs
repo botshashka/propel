@@ -180,10 +180,44 @@ pub struct DiskTier {
     pub extra: Extra,
 }
 
+open_enum!(
+    /// `pending` while an upload runs (never committed remotely before it is `ready`).
+    pub RemoteTierState { Pending => "pending", Ready => "ready" }
+);
+
+/// v0.2: the memory in an object store (`propel.chunks/v1`, the disk tier's format), paged in by
+/// Range GETs. Where it is, never how to authenticate: credentials stay with the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteTier {
+    pub state: RemoteTierState,
+    /// The store's identity: its endpoint and bucket (`https://host/bucket`), or the base URL a
+    /// public snapshot was pulled from.
+    pub store: String,
+    /// The snapshot's key prefix in the store (`<prefix>/snapshots/<fingerprint_hash>/<id>`).
+    pub key_prefix: String,
+    pub format: String,
+    pub page_bytes: u64,
+    pub compression: String,
+    /// `mem.index.json`'s sha256 (the index pins every chunk's).
+    pub index_sha256: Sha256Hex,
+    /// `mem.chunks`' sha256, checked by a whole download.
+    pub chunks_sha256: Sha256Hex,
+    /// `mem.chunks` bytes.
+    pub bytes: u64,
+    /// Read without credentials (a plain `http(s)://` URL): any host can page it in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public: bool,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tiers {
     pub hot: Option<HotTier>,
     pub disk: Option<DiskTier>,
+    /// v0.2: absent unless the snapshot was pushed to (or pulled from) an object store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteTier>,
     #[serde(flatten)]
     pub extra: Extra,
 }

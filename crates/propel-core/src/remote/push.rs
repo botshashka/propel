@@ -1,0 +1,212 @@
+//! `snapshots push` (spec §3.2): a snapshot's disk tier uploaded to the object store,
+//! immutably and manifest last, then recorded locally as `tiers.remote`.
+//!
+//! The upload order mirrors the local commit rule: `vmstate`, `mem.index.json`, `mem.chunks`,
+//! `boot.log`, and only then `manifest.json`, so a remote snapshot without a manifest is an
+//! upload in progress (or an interrupted one, which remote GC removes once it is old). Objects
+//! are never overwritten: an object already there with the expected size is an earlier,
+//! interrupted push of the same snapshot (each PUT is atomic and its payload sha256 signed), so
+//! a retried push resumes where it stopped.
+
+use super::{ObjectStore, RemoteConfig, StoreError, snapshot_prefix};
+use crate::assets::download::sha256_file;
+use crate::digest::Sha256Hex;
+use crate::manifest::{Manifest, RemoteTier, RemoteTierState};
+use crate::snapshots;
+use crate::store::{self, Store};
+use crate::{PropelError, Result};
+use serde_json::Map;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+/// What a push did.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PushReport {
+    /// The snapshot's key prefix in the store.
+    pub key_prefix: String,
+    /// Objects uploaded now (names under the prefix), in order.
+    pub uploaded: Vec<String>,
+    /// Objects an earlier push already left there.
+    pub skipped: Vec<String>,
+    /// Bytes uploaded now.
+    pub bytes: u64,
+    /// The snapshot was already pushed to this store: nothing was sent.
+    pub already: bool,
+    pub ms: f64,
+}
+
+/// The remote tier `m` gets once its disk tier is in `cfg`'s store at `prefix`.
+fn remote_tier(
+    m: &Manifest,
+    cfg: &RemoteConfig,
+    prefix: &str,
+    chunks_sha256: Sha256Hex,
+) -> Result<RemoteTier> {
+    let disk = m
+        .artifacts
+        .mem
+        .tiers
+        .disk
+        .as_ref()
+        .filter(|_| snapshots::disk_ready(m))
+        .ok_or_else(|| not_pushable(m, "it has no ready disk tier"))?;
+    Ok(RemoteTier {
+        state: RemoteTierState::Ready,
+        store: cfg.store_id(),
+        key_prefix: prefix.to_owned(),
+        format: disk.format.clone(),
+        page_bytes: disk.page_bytes,
+        compression: disk.compression.clone(),
+        index_sha256: disk.index_sha256,
+        chunks_sha256,
+        bytes: disk.bytes,
+        public: false,
+        extra: Map::new(),
+    })
+}
+
+fn not_pushable(m: &Manifest, why: &str) -> PropelError {
+    PropelError::InvalidArgument(format!("snapshot {} can't be pushed: {why}", m.id))
+}
+
+/// Whether `m` already records a ready remote tier in `cfg`'s store.
+pub fn pushed_to(m: &Manifest, cfg: &RemoteConfig) -> bool {
+    crate::eligibility::remote_ready(m).is_some_and(|r| !r.public && r.store == cfg.store_id())
+}
+
+/// The manifest as the store keeps it: the remote tier only (a host that pulls it has neither
+/// this host's hot file nor its disk tier).
+pub fn remote_manifest(m: &Manifest, tier: RemoteTier) -> Manifest {
+    let mut r = m.clone();
+    r.artifacts.mem.tiers.hot = None;
+    r.artifacts.mem.tiers.disk = None;
+    r.artifacts.mem.tiers.remote = Some(tier);
+    r
+}
+
+fn store_err(e: StoreError, doing: &str) -> PropelError {
+    e.store_failed(doing)
+}
+
+/// Pushes snapshot `id`'s disk tier (which must be ready) to `os`, then records its remote tier
+/// in the local manifest (under the tier lock, so a hot- or disk-tier change made meanwhile is
+/// kept). Stops between objects once `cancel` is set. The store's failures are
+/// `remote_store_failed` and leave the local snapshot as it was.
+pub fn push(
+    store: &Store,
+    cfg: &RemoteConfig,
+    os: &dyn ObjectStore,
+    id: &str,
+    cancel: &AtomicBool,
+) -> Result<(Manifest, PushReport)> {
+    let t = Instant::now();
+    let m = snapshots::load(store, id)?;
+    let prefix = snapshot_prefix(cfg, &m.fingerprint_hash, id);
+    let mut report = PushReport {
+        key_prefix: prefix.clone(),
+        ..PushReport::default()
+    };
+    if pushed_to(&m, cfg) {
+        report.already = true;
+        return Ok((m, report));
+    }
+    if snapshots::disk_pending(&m) {
+        return Err(not_pushable(&m, "its disk tier is still being written"));
+    }
+    let dir = store.snapshot_dir(id);
+    let chunks = dir.join(store::MEM_CHUNKS);
+    // Checks the disk tier is ready before hashing anything.
+    remote_tier(&m, cfg, &prefix, Sha256Hex([0; 32]))?;
+    let chunks_sha256 = sha256_file(&chunks).map_err(|e| PropelError::io("read", &chunks, e))?;
+    let tier = remote_tier(&m, cfg, &prefix, chunks_sha256)?;
+    let remote = remote_manifest(&m, tier.clone());
+    let manifest_key = format!("{prefix}/{}", store::MANIFEST);
+
+    match os.head(&manifest_key) {
+        Ok(Some(_)) => {
+            // Immutable: a manifest there is this snapshot's, pushed before (from this host's
+            // copy or another's), or someone else's object we must not overwrite.
+            let theirs = os
+                .get(&manifest_key)
+                .map_err(|e| store_err(e, "reading the remote manifest"))?;
+            let theirs = Manifest::from_json(&theirs)?;
+            let same = theirs.id == m.id
+                && theirs.fingerprint_hash == m.fingerprint_hash
+                && theirs.artifacts.vmstate.sha256 == m.artifacts.vmstate.sha256
+                && crate::eligibility::remote_ready(&theirs)
+                    .is_some_and(|r| r.index_sha256 == tier.index_sha256);
+            if !same {
+                return Err(PropelError::RemoteStoreFailed {
+                    message: format!(
+                        "{manifest_key} exists and describes a different snapshot; remote objects are never overwritten"
+                    ),
+                });
+            }
+            report.skipped.push(store::MANIFEST.into());
+        }
+        Ok(None) => {
+            for name in &super::OBJECTS[..super::OBJECTS.len() - 1] {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(PropelError::Internal(format!("{id}: the push was cancelled")));
+                }
+                upload(
+                    os,
+                    &dir.join(name),
+                    &format!("{prefix}/{name}"),
+                    name,
+                    &mut report,
+                )?;
+            }
+            let body = remote.to_json_pretty();
+            super::put_bytes(os, &manifest_key, &body).map_err(|e| store_err(e, "uploading the manifest"))?;
+            report.uploaded.push(store::MANIFEST.into());
+            report.bytes += body.len() as u64;
+        }
+        Err(e) => return Err(store_err(e, "checking the remote manifest")),
+    }
+
+    let _l = crate::fsx::lock_file(&snapshots::tier_lock_path(store, id), true)?
+        .expect("a blocking lock is always taken");
+    let mut now = snapshots::load(store, id)?;
+    now.artifacts.mem.tiers.remote = Some(tier);
+    snapshots::write_manifest(store, &now)?;
+    report.ms = crate::boot::ms(t.elapsed());
+    Ok((now, report))
+}
+
+/// Uploads `path` as `key` unless an object of its size is there already. A missing
+/// `boot.log` is skipped (an old snapshot may have none); every other file must exist.
+fn upload(os: &dyn ObjectStore, path: &Path, key: &str, name: &str, report: &mut PushReport) -> Result<()> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == store::BOOT_LOG => return Ok(()),
+        Err(e) => return Err(PropelError::io("read", path, e)),
+    };
+    let len = meta.len();
+    match os.head(key) {
+        Ok(Some(n)) if n == len => {
+            report.skipped.push(name.to_owned());
+            return Ok(());
+        }
+        Ok(Some(n)) => {
+            return Err(PropelError::RemoteStoreFailed {
+                message: format!(
+                    "{key} exists with {n} bytes, not this snapshot's {len}; remote objects are never overwritten"
+                ),
+            });
+        }
+        Ok(None) => {}
+        Err(e) => return Err(store_err(e, &format!("checking {name}"))),
+    }
+    let sha = sha256_file(path).map_err(|e| PropelError::io("read", path, e))?;
+    let mut f = std::fs::File::open(path).map_err(|e| PropelError::io("open", path, e))?;
+    os.put(key, &mut f, len, &sha)
+        .map_err(|e| store_err(e, &format!("uploading {name}")))?;
+    report.uploaded.push(name.to_owned());
+    report.bytes += len;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

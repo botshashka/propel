@@ -1065,6 +1065,7 @@ pub fn hibernate(
             HibernatePlayers::Refuse
         },
         timeout_ms: a.timeout.as_millis().max(1),
+        push: a.push,
     };
     let mut sp = Spinner::new(o.ui, o.quiet || o.json, err).layout(crate::build::LAYOUT);
     sp.set_phase("hibernate", &target);

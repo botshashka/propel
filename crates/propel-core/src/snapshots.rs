@@ -269,9 +269,10 @@ pub fn disk_ready(m: &Manifest) -> bool {
 }
 
 /// A snapshot that can never be restored again: memory-only and its hot file is gone
-/// ([`crate::eligibility::memory_reason`]).
+/// ([`crate::eligibility::memory_reason`]). A ready remote tier is somewhere, whichever store
+/// holds it (a host without its credentials finds it stale, not lost).
 pub fn is_lost(m: &Manifest) -> bool {
-    crate::eligibility::memory_reason(m, &FsProbe).is_some()
+    crate::eligibility::remote_ready(m).is_none() && crate::eligibility::memory_reason(m, &FsProbe).is_some()
 }
 
 /// What writing the disk tier did.
@@ -843,6 +844,43 @@ pub fn evict_hot(store: &Store, id: &str, env: &dyn HotEnv) -> Result<Option<u64
     Ok(Some(crate::hugepool::pages_for_bytes(bytes)))
 }
 
+/// `snapshots push --drop-local`: snapshot `id`'s memory leaves this host once its remote tier
+/// is ready — the manifest is re-committed without the hot and disk tiers first (a restore then
+/// pages from the store), then the hot file and `mem.chunks` go. `mem.index.json` stays: a lazy
+/// restore reads it locally (pinned by the remote tier's `index_sha256`). Waits for the tier
+/// lock. The caller refuses while a live instance restores from it. Returns the bytes freed.
+pub fn drop_local_memory(store: &Store, id: &str, env: &dyn HotEnv) -> Result<u64> {
+    let _l =
+        crate::fsx::lock_file(&tier_lock_path(store, id), true)?.expect("a blocking lock is always taken");
+    let mut m = load(store, id)?;
+    if crate::eligibility::remote_ready(&m).is_none() {
+        return Err(PropelError::InvalidArgument(format!(
+            "snapshot {id} has no ready remote tier: push it before dropping its local memory"
+        )));
+    }
+    if disk_pending(&m) {
+        return Err(PropelError::InvalidArgument(format!(
+            "snapshot {id}: its disk tier is still being written"
+        )));
+    }
+    let hot = m.artifacts.mem.tiers.hot.take();
+    let had_disk = m.artifacts.mem.tiers.disk.take().is_some();
+    if hot.is_none() && !had_disk {
+        return Ok(0);
+    }
+    write_manifest(store, &m)?;
+    let mut freed = 0;
+    if let Some(h) = hot {
+        freed += remove_hot_file(store, Path::new(&h.path), &h.kind, env);
+    }
+    let chunks = store.snapshot_dir(id).join(store::MEM_CHUNKS);
+    if let Ok(md) = std::fs::metadata(&chunks) {
+        remove_any(&chunks)?;
+        freed += md.len();
+    }
+    Ok(freed)
+}
+
 /// The daemon's start with less than `want` pages free beyond its hot snapshots (`free`):
 /// evicts the oldest hugetlbfs hot tiers that have a ready disk tier until `want` is free, so
 /// Propel's own cache never keeps an instance (or the daemon) from starting. Never a
@@ -1144,6 +1182,12 @@ pub fn check_prune(req: &PruneRequest) -> Result<()> {
     if req.keep_last == Some(0) {
         return Err(PropelError::InvalidArgument(
             "--keep-last must be at least 1 (`propel snapshots rm` removes a snapshot outright)".into(),
+        ));
+    }
+    if req.remote && (req.keep_last.is_some() || req.verify || req.keep_expired || req.keep_stale) {
+        return Err(PropelError::InvalidArgument(
+            "a remote prune takes only `dry_run`: `keep_last`, `verify` and `keep_*` judge the local store"
+                .into(),
         ));
     }
     match req.contradiction() {
@@ -1454,6 +1498,9 @@ pub struct Row {
     pub hot_kind: Option<HotKind>,
     pub disk: Option<DiskTierState>,
     pub disk_bytes: Option<u64>,
+    /// The remote tier's state (`ready`: in an object store).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<crate::manifest::RemoteTierState>,
     pub eligible: bool,
     /// The fields that make it ineligible here (`host` when this host can't be known).
     pub ineligible: Vec<String>,
@@ -1487,6 +1534,7 @@ impl Row {
             hot_kind: m.artifacts.mem.tiers.hot.as_ref().map(|h| h.kind.clone()),
             disk: m.artifacts.mem.tiers.disk.as_ref().map(|d| d.state.clone()),
             disk_bytes: m.artifacts.mem.tiers.disk.as_ref().map(|d| d.bytes),
+            remote: m.artifacts.mem.tiers.remote.as_ref().map(|r| r.state.clone()),
             eligible,
             ineligible,
             error: None,
@@ -1507,6 +1555,7 @@ impl Row {
             hot_kind: None,
             disk: None,
             disk_bytes: None,
+            remote: None,
             eligible: false,
             ineligible: Vec::new(),
             error: Some(error),

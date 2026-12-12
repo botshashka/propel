@@ -1,0 +1,492 @@
+# shellcheck shell=bash disable=SC2024 # outputs belong to the runner user, not root
+# shellcheck disable=SC2154,SC2153 # run.sh sets `here` and SNAP
+# IT-19a/b (remote paging), sourced by tests/it/run.sh: an S3-compatible store (objstore.py, SigV4)
+# in its own network namespace behind `tc netem` 4 Gbit / 1.5 ms each way, the daemon pushing to,
+# pulling from and paging in from it (`propel serve --remote-url`).
+#
+#   run.sh it19a [N]   wake → Play on one volume, N rounds of three arms: local (the hibernate
+#                      snapshot's chunks on disk), lazy (only in the store: paged in by Range GETs)
+#                      and download-then-restore (`snapshots pull --chunks`, then a local wake).
+#                      Lazy's median must beat download-then-restore's; uffd.disk / uffd.remote
+#                      telemetry populated (bytes before login cut at the first join).
+#   run.sh it19b       failures: a corrupt chunk after ready → crashed (remote_fetch_failed, its
+#                      chunk named, fetched twice); on a volume → stopped, the next wake cold-boots
+#                      the world; a store outage mid-session → the same; a missing chunk file or
+#                      index → refused before the fork (asleep, generation kept); the lease while
+#                      an instance pages from the store, gone after; remote GC keeps leased and
+#                      committed snapshots and removes expired and superseded ones.
+
+S3_NS=pit-s3
+S3_HOST_IF=pits0
+S3_NS_IF=pits1
+# A /30 clear of Propel's slot ranges (172.16.x guests, 10.201.x slot links).
+S3_HOST_IP=10.250.0.1
+S3_IP=10.250.0.2
+S3_PORT=9000
+S3_URL=http://$S3_IP:$S3_PORT
+S3_BUCKET=propel-it
+S3_PREFIX=ci
+S3_KEY=propel-it
+S3_DIR=$IT/objstore
+REMOTE_URL=$S3_URL/$S3_BUCKET/$S3_PREFIX
+# Each direction: 1.5 ms, 4 Gbit (the paging measurements' shaped link).
+S3_SHAPE=(delay 1.5ms rate 4gbit limit 100000)
+OBJSTORE_CMD='[o]bjstore\.py --listen'
+
+# Starts the store (idempotent): its netns, the shaped veth pair, the server with a fresh-once
+# secret in $S3_DIR/secret.
+objstore_up() {
+  mkdir -p "$S3_DIR"
+  [ -s "$S3_DIR/secret" ] || head -c 30 /dev/urandom | base64 | tr -d '/+=\n' > "$S3_DIR/secret"
+  [ -e "/run/netns/$S3_NS" ] || sudo ip netns add "$S3_NS"
+  ip link show "$S3_HOST_IF" > /dev/null 2>&1 \
+    || sudo ip link add "$S3_HOST_IF" type veth peer name "$S3_NS_IF" netns "$S3_NS"
+  sudo ip addr replace "$S3_HOST_IP/30" dev "$S3_HOST_IF"
+  sudo ip link set "$S3_HOST_IF" up
+  sudo ip -n "$S3_NS" link set lo up
+  sudo ip -n "$S3_NS" addr replace "$S3_IP/30" dev "$S3_NS_IF"
+  sudo ip -n "$S3_NS" link set "$S3_NS_IF" up
+  sudo tc qdisc replace dev "$S3_HOST_IF" root netem "${S3_SHAPE[@]}"
+  sudo ip netns exec "$S3_NS" tc qdisc replace dev "$S3_NS_IF" root netem "${S3_SHAPE[@]}"
+  if ! pgrep -f "$OBJSTORE_CMD" > /dev/null; then
+    sudo ip netns exec "$S3_NS" setsid nohup python3 -I "$here/objstore.py" --listen "$S3_IP:$S3_PORT" \
+      --root "$S3_DIR/data" --access-key "$S3_KEY" --secret-file "$S3_DIR/secret" > "$S3_DIR/serve.log" 2>&1 < /dev/null &
+    for _ in $(seq 1 50); do grep -q serving "$S3_DIR/serve.log" 2> /dev/null && break; sleep 0.1; done
+    grep -q serving "$S3_DIR/serve.log" || { cat "$S3_DIR/serve.log"; die "objstore didn't start"; }
+  fi
+  s3ctl reset > /dev/null
+  log "objstore: $REMOTE_URL (SigV4), shaped ${S3_SHAPE[*]} each way; $(ping -c 5 -i 0.2 -q "$S3_IP" | tail -1)"
+}
+
+# Undoes `objstore_up` (the data under $S3_DIR stays for the diagnostics). Idempotent.
+objstore_down() {
+  if pgrep -f "$OBJSTORE_CMD" > /dev/null; then
+    sudo pkill -f "$OBJSTORE_CMD" || true
+    for _ in $(seq 1 50); do pgrep -f "$OBJSTORE_CMD" > /dev/null || break; sleep 0.1; done
+    if pgrep -f "$OBJSTORE_CMD" > /dev/null; then sudo pkill -KILL -f "$OBJSTORE_CMD" || true; fi
+  fi
+  if [ -e "/run/netns/$S3_NS" ]; then sudo ip netns del "$S3_NS"; fi
+  if ip link show "$S3_HOST_IF" > /dev/null 2>&1; then sudo ip link del "$S3_HOST_IF"; fi
+}
+
+# `s3ctl OP[?QUERY]`: a fault switch (objstore.py's /__ctl/); `s3get OP`: its state, log, listing.
+s3ctl() { curl -fsS --max-time 10 -X POST "$S3_URL/__ctl/$1"; }
+s3get() { curl -fsS --max-time 30 "$S3_URL/__ctl/$1"; }
+# `s3ls REL`: the objects under <bucket>/<prefix>/REL, as [{"key", "size"}].
+s3ls() { s3get "ls?prefix=$S3_BUCKET/$S3_PREFIX/$1"; }
+
+# The daemon with the store: its URL, its credentials in the unit's environment.
+remote_daemon() {
+  DAEMON_ENV="PROPEL_REMOTE_ACCESS_KEY_ID=$S3_KEY PROPEL_REMOTE_SECRET_ACCESS_KEY=$(cat "$S3_DIR/secret")" \
+    daemon_flags --remote-url "$REMOTE_URL" --remote-region us-east-1
+  health | jq -e --arg s "$S3_URL/$S3_BUCKET" --arg p "$S3_PREFIX" \
+    '.remote.store == $s and .remote.prefix == $p and .remote.signed == true and (.remote.host_id | startswith("h_"))' > /dev/null \
+    || { health | jq .remote >&2; die "the daemon doesn't report the store"; }
+}
+
+snap_json() { sp --json snapshots inspect "$1"; }
+
+# `push_wait ID`: waits (≤ 5 min) for snapshot ID's remote tier and for no background push left.
+push_wait() {
+  local _
+  for _ in $(seq 1 600); do
+    if snap_json "$1" | jq -e '.artifacts.mem.tiers.remote.state == "ready"' > /dev/null \
+      && health | jq -e '.remote.pushes_pending == 0' > /dev/null; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  health | jq .remote >&2
+  die "$1: no ready remote tier after 5 min"
+}
+
+# `drop_local ID`: `snapshots push ID --drop-local`: its memory only in the store now, its
+# manifest there (uploaded last).
+drop_local() {
+  local id=$1
+  sp --json snapshots push "$id" --drop-local > "$IT/push-$id.json" 2> "$IT/push-$id.err" \
+    || { cat "$IT/push-$id.err" >&2; die "$id: push --drop-local failed"; }
+  jq -e '.artifacts.mem.tiers.hot == null and .artifacts.mem.tiers.disk == null
+    and .artifacts.mem.tiers.remote.state == "ready" and (.artifacts.mem.tiers.remote | has("public") | not)' "$IT/push-$id.json" > /dev/null \
+    || { jq .artifacts.mem.tiers "$IT/push-$id.json" >&2; die "$id: its memory isn't remote-only"; }
+  sudo test ! -e "/var/lib/propel/snapshots/$id/mem.chunks" || die "$id: mem.chunks is left after --drop-local"
+  s3ls snapshots/ | jq -e --arg id "$id" '[.[].key | select(test("/" + $id + "/(manifest\\.json|vmstate|mem\\.index\\.json|mem\\.chunks)$"))] | length == 4' > /dev/null \
+    || { s3ls snapshots/ >&2; die "$id: the store doesn't hold its manifest, vmstate, index and chunks"; }
+}
+
+# `remote_dir ID`: where the store keeps snapshot ID's objects on disk (its remote tier's key prefix).
+remote_dir() {
+  local k
+  k=$(snap_json "$1" | jq -r '.artifacts.mem.tiers.remote.key_prefix // empty')
+  [ -n "$k" ] || die "$1: no remote tier"
+  echo "$S3_DIR/data/$S3_BUCKET/$k"
+}
+
+# `lease_gone ID`: waits (≤ 10 s) until no lease on snapshot ID is left in the store.
+lease_gone() {
+  local _
+  for _ in $(seq 1 50); do
+    [ "$(s3ls "leases/$1/" | jq length)" = 0 ] && return 0
+    sleep 0.2
+  done
+  s3ls "leases/$1/" >&2
+  die "$1: a lease outlived its instance"
+}
+
+# `await_play FILE SECS`: waits (polling every 20 ms) for mcjoin.py's Play in FILE.
+await_play() {
+  local c=$1 _
+  for _ in $(seq 1 $(($2 * 50))); do
+    grep -q '"event": "play"' "$c" 2> /dev/null && return 0
+    if grep -qE '"event": "(error|kicked)"' "$c" 2> /dev/null; then
+      cat "$c" "$c.err" >&2
+      die "the protocol client failed"
+    fi
+    sleep 0.02
+  done
+  cat "$c" "$c.err" >&2
+  die "the protocol client didn't reach Play in $2 s"
+}
+
+# `tele_wait ID TIER OUT`: the instance's object into OUT once its `uffd.TIER` counters have their
+# login cut (refreshed every second while it runs).
+tele_wait() {
+  local id=$1 tier=$2 out=$3 _
+  for _ in $(seq 1 100); do
+    inst_json "$id" > "$out" && jq -e --arg t "$tier" '.uffd[$t].bytes_before_login != null' "$out" > /dev/null && return 0
+    sleep 0.2
+  done
+  jq .uffd "$out" >&2
+  die "$id: uffd.$tier never got its bytes_before_login"
+}
+
+# `tele_ok TAG FILE TIER`: the chunk tier's telemetry is populated and consistent.
+tele_ok() {
+  jq -e --arg t "$3" '.uffd[$t] | . != null and .bytes_total > 0 and .requests > 0 and .bytes_before_login != null
+    and .bytes_before_login > 0 and .bytes_before_login <= .bytes_total and .fault_wait_ms_p50 != null
+    and .fault_wait_ms_p99 != null and .retries >= 0 and .chunk_failures >= 0 and .stalls_over_100ms >= 0
+    and (.prefetch | has("chunks") and has("useful") and has("wasted"))' "$2" > /dev/null \
+    || { jq .uffd "$2" >&2; die "$1: uffd.$3 isn't populated"; }
+}
+
+# `state_within ID STATE SECS`: waits until instance ID is listed in STATE.
+state_within() {
+  local _
+  for _ in $(seq 1 $(($3 * 5))); do
+    inst_json "$1" 2> /dev/null | jq -e --arg s "$2" '.state == $s' > /dev/null && return 0
+    sleep 0.2
+  done
+  inst_json "$1" >&2 || true
+  die "$1: not $2 within $3 s"
+}
+
+# `fault_more ID`: in the background, makes the guest touch memory it hasn't since the restore:
+# a heap walk (a full GC over the whole old generation), every cached small file, and a join.
+# Their pids go to FAULT_PIDS: `fault_done` waits for them alone (a bare `wait` would also wait
+# for the object store, a child of this shell too).
+FAULT_PIDS=()
+fault_more() {
+  local id=$1 f=$2
+  (
+    timeout 60 sudo "$P" exec "$id" "spark heapsummary" --timeout 50s > /dev/null 2>&1 || true
+    timeout 60 sudo "$P" exec "$id" --shell -- sh -c 'find / -xdev -type f -size -8M -exec cat {} + > /dev/null 2>&1; true' > /dev/null 2>&1 || true
+  ) &
+  FAULT_PIDS+=("$!")
+  ( timeout 60 python3 -I "$here/mcjoin.py" --addr "$(game_host "$f")" --name Faulter --stop "$IT/never" --no-transfer > /dev/null 2>&1 || true ) &
+  FAULT_PIDS+=("$!")
+}
+
+fault_done() {
+  [ "${#FAULT_PIDS[@]}" = 0 ] || wait "${FAULT_PIDS[@]}" || true
+  FAULT_PIDS=()
+}
+
+# `refused_wake TAG ID`: `propel wake ID` must fail with remote_fetch_failed (exit 10).
+refused_wake() {
+  local rc=0 out
+  out=$(sudo "$P" --json wake "$2" 2>&1 > /dev/null) || rc=$?
+  if [ "$rc" != 10 ] || ! jq -e '.error.code == "remote_fetch_failed"' <<< "$out" > /dev/null; then
+    echo "$out" >&2
+    die "$1: wake exited $rc, not remote_fetch_failed (10)"
+  fi
+  echo "$out"
+}
+
+# `it19_down VOLUME…`: an IT's end (or failure): its instances killed, its volumes removed.
+it19_down() {
+  local v
+  sp kill --all > /dev/null 2>&1 || true
+  for v in "$@"; do sp volumes rm --force "$v" > /dev/null 2>&1 || true; done
+  s3ctl reset > /dev/null 2>&1 || true
+}
+
+# Median of the numbers in FILE (one per line).
+median() { sort -g "$1" | awk '{a[NR]=$1} END { if (NR == 0) print "null"; else print (NR % 2) ? a[(NR + 1) / 2] : (a[NR / 2] + a[NR / 2 + 1]) / 2 }'; }
+
+cmd_it19a() {
+  local n=${1:-${IT19_RUNS:-10}} vol=it19a-world f id h snap i arm w c s t0 wk pl wall cb tier slp
+  local host=''
+  # shellcheck disable=SC2034 # client() and stop_clients() use it
+  local -a pids=()
+  objstore_up
+  remote_daemon
+  trap 'it19_down it19a-world' EXIT
+  for arm in local lazy dtr; do : > "$IT/it19a-$arm.ms"; done
+  f=$IT/it19a-0.json
+  spawn_into "$f" "$SNAP" --volume "$vol" --name it19a || die "IT-19a: spawn --volume failed"
+  id=$(id_of "$f")
+  cold_booted "$f" || { jq . "$f" >&2; die "IT-19a: a new volume didn't cold-boot"; }
+  marker "$id" a0
+  for i in $(seq 1 "$n"); do
+    for arm in local lazy dtr; do
+      h=$IT/it19a-h-$arm-$i.json
+      case $arm in
+        local) hibernate_into "$h" "$id" ;;
+        lazy)
+          # The hibernate's own background push, then the local tiers dropped.
+          hibernate_into "$h" "$id" --push
+          push_wait "$(jq -r .snapshot "$h")"
+          drop_local "$(jq -r .snapshot "$h")"
+          ;;
+        dtr)
+          hibernate_into "$h" "$id"
+          drop_local "$(jq -r .snapshot "$h")"
+          ;;
+      esac
+      snap=$(jq -r .snapshot "$h")
+      cb=$(snap_json "$snap" | jq '.artifacts.mem.tiers.disk.bytes // .artifacts.mem.tiers.remote.bytes')
+      w=$IT/it19a-w-$arm-$i.json
+      c=$IT/it19a-c-$arm-$i.client
+      s3ctl reset > /dev/null
+      t0=$(mono_ms)
+      pl=0
+      if [ "$arm" = dtr ]; then
+        sp --json snapshots pull "$snap" --chunks > "$IT/it19a-pull-$i.json" 2> "$IT/it19a-pull-$i.err" \
+          || { cat "$IT/it19a-pull-$i.err" >&2; die "IT-19a #$i: pull --chunks failed"; }
+        pl=$(($(mono_ms) - t0))
+        jq -e '.artifacts.mem.tiers.disk.state == "ready" and .artifacts.mem.tiers.remote.state == "ready"' "$IT/it19a-pull-$i.json" > /dev/null \
+          || die "IT-19a #$i: the pull didn't make a ready disk tier"
+      fi
+      wake_into "$w" "$id"
+      wk=$(($(mono_ms) - t0 - pl))
+      restored "$w" || { jq . "$w" >&2; die "IT-19a $arm #$i: the wake didn't restore $snap"; }
+      # shellcheck disable=SC2034 # client() connects to it
+      host=$(game_host "$w")
+      client "Joiner$i" "$c" --no-transfer
+      await_play "$c" 120
+      wall=$(($(mono_ms) - t0))
+      tier=disk
+      [ "$arm" = lazy ] && tier=remote
+      s=$w.stats
+      tele_wait "$id" "$tier" "$s"
+      tele_ok "IT-19a $arm #$i" "$s" "$tier"
+      if [ "$arm" = lazy ]; then
+        jq -e '.uffd.disk == null' "$s" > /dev/null || die "IT-19a lazy #$i: paged from a local disk tier"
+      else
+        jq -e '.uffd.remote == null' "$s" > /dev/null || die "IT-19a $arm #$i: paged from the store"
+      fi
+      stop_clients "$c"
+      slp=$(since "$c" '.stage == "slp"' '.event == "play"')
+      echo "$wall" >> "$IT/it19a-$arm.ms"
+      record "$s" it19a "{arm: \"$arm\", round: $i, wall_ms: $wall, wake_ms: $wk, pull_ms: $pl, slp_to_play_ms: $slp,
+        chunks_bytes: $cb, store: $(s3get state | jq -c '{requests, bytes_sent}')}"
+      log "IT-19a $arm #$i: wake → Play ${wall} ms (pull ${pl}, wake ${wk}, SLP → Play ${slp} ms); uffd.$tier $(jq -c --arg t "$tier" '.uffd[$t] | {bytes_before_login, bytes_total, requests, retries, fault_wait_ms_p50, fault_wait_ms_p99}' "$s") of ${cb} chunk bytes"
+    done
+  done
+  sp kill "$id" > /dev/null
+  sp volumes rm "$vol" > /dev/null
+  trap - EXIT
+  local ml mz md
+  ml=$(median "$IT/it19a-local.ms")
+  mz=$(median "$IT/it19a-lazy.ms")
+  md=$(median "$IT/it19a-dtr.ms")
+  jq -n --argjson l "$ml" --argjson z "$mz" --argjson d "$md" --arg runner "${RUNNER_LABEL:-local}" \
+    '{it: "it19a-verdict", runner: $runner, local_median_ms: $l, lazy_median_ms: $z, download_then_restore_median_ms: $d, lazy_beats_dtr: ($z < $d)}' \
+    | tee "$IT/it19a.json" >> "$IT/results.jsonl"
+  for arm in local lazy dtr; do log "IT-19a $arm wake → Play ms $(stats < "$IT/it19a-$arm.ms")"; done
+  jq -e '.lazy_beats_dtr' "$IT/it19a.json" > /dev/null \
+    || die "IT-19a: lazy remote (median ${mz} ms) doesn't beat download-then-restore (median ${md} ms)"
+}
+
+cmd_it19b() {
+  local vol=it19b-world sid hid f e id h s1 s2 s3 s4 w out idx off chunk gen fake mpath fdir r pr what
+  objstore_up
+  remote_daemon
+  trap 'it19_down it19b-world' EXIT
+  hid=$(health | jq -r .remote.host_id)
+  sid=$(snap_json "$SNAP" | jq -r .id)
+  # The IT snapshot's memory only in the store: its spawns page it in lazily.
+  drop_local "$sid"
+
+  # (5) A lazy instance leases its snapshot while it lives.
+  f=$IT/it19b-lease.json
+  spawn_into "$f" "$SNAP" || die "IT-19b: a lazy spawn failed"
+  jq -e '.state == "ready" and .memory_backing == "uffd-4k"' "$f" > /dev/null || { jq . "$f" >&2; die "IT-19b: the lazy spawn isn't a uffd restore"; }
+  s3ls "leases/$sid/" | jq -e --arg k "$S3_BUCKET/$S3_PREFIX/leases/$sid/$hid" 'map(.key) == [$k]' > /dev/null \
+    || { s3ls leases/ >&2; die "IT-19b: no lease $sid/$hid while the instance lives"; }
+  health | jq -e '.remote.leases == 1' > /dev/null || die "IT-19b: health doesn't count the lease"
+  "$P" --json ping "$(game_host "$f")" > /dev/null || die "IT-19b: SLP on the lazy instance"
+  kill_inst "$f"
+  lease_gone "$sid"
+  health | jq -e '.remote.leases == 0' > /dev/null || die "IT-19b: health still counts a lease"
+  log "IT-19b (5): lease leases/$sid/$hid while the lazy instance lived, removed with it"
+
+  # (1) Every chunk corrupt after ready: the first fault's frame is fetched twice (the retry from
+  # the origin), then the instance crashes with remote_fetch_failed naming that chunk.
+  f=$IT/it19b-corrupt.json
+  spawn_into "$f" "$SNAP" || die "IT-19b: the second lazy spawn failed"
+  id=$(id_of "$f")
+  idx=$(remote_dir "$sid")/mem.index.json
+  s3ctl reset > /dev/null
+  s3ctl "set?corrupt=$sid/mem.chunks" > /dev/null
+  fault_more "$id" "$f"
+  state_within "$id" crashed 90
+  s3ctl "set?corrupt=" > /dev/null
+  inst_json "$id" > "$IT/it19b-crashed.json"
+  fault_done
+  jq -e '.error.code == "remote_fetch_failed" and (.error.details.chunk | type == "number")' "$IT/it19b-crashed.json" > /dev/null \
+    || { jq .error "$IT/it19b-crashed.json" >&2; die "IT-19b: the crash isn't remote_fetch_failed with its chunk"; }
+  chunk=$(jq .error.details.chunk "$IT/it19b-crashed.json")
+  off=$(sudo jq --argjson c "$chunk" '[.pages[] | select(.idx == $c)][0].off // empty' "$idx")
+  [ -n "$off" ] || die "IT-19b: the error names chunk $chunk, which the index doesn't have"
+  s3get log > "$IT/it19b-corrupt-log.json"
+  # The store flips a corrupt GET's first byte: the failed chunk starts the ranges it was in.
+  jq -e --arg r "bytes=$off-" '[.[] | select(.corrupted and (.range | startswith($r)))] | length >= 2' "$IT/it19b-corrupt-log.json" > /dev/null \
+    || { jq -c '.[] | select(.corrupted)' "$IT/it19b-corrupt-log.json" | head -20 >&2; die "IT-19b: chunk $chunk (at $off) wasn't fetched again after a corrupt frame"; }
+  [ "$(fc_n)" = 0 ] || die "IT-19b: a VM outlived the crash"
+  lease_gone "$sid"
+  s3ctl reset > /dev/null
+  log "IT-19b (1): chunk $chunk (@ $off) corrupt on $(jq --arg r "bytes=$off-" '[.[] | select((.range // "") | startswith($r))] | length' "$IT/it19b-corrupt-log.json") fetches → crashed: $(jq -r .error.message "$IT/it19b-crashed.json")"
+
+  # (2) On a volume: a corrupt chunk while waking → stopped; the next wake cold-boots the world.
+  f=$IT/it19b-0.json
+  spawn_into "$f" "$SNAP" --volume "$vol" --name it19b || die "IT-19b: spawn --volume failed"
+  id=$(id_of "$f")
+  cold_booted "$f" || die "IT-19b: a new volume didn't cold-boot"
+  marker "$id" b1
+  h=$IT/it19b-h1.json
+  hibernate_into "$h" "$id" --push
+  s1=$(jq -r .snapshot "$h")
+  push_wait "$s1"
+  drop_local "$s1"
+  gen=$(vol_json "$vol" | jq .generation)
+  s3ctl "set?corrupt=$s1/mem.chunks" > /dev/null
+  out=$(refused_wake "IT-19b (2)" "$id")
+  state_within "$id" stopped 30
+  inst_json "$id" | jq -e '.error.code == "remote_fetch_failed"' > /dev/null || die "IT-19b (2): stopped without remote_fetch_failed"
+  # The generation moved on at the wake: that snapshot is never restored again.
+  vol_json "$vol" | jq -e --argjson g $((gen + 1)) '.generation == $g and .lease == null' > /dev/null || die "IT-19b (2): the volume isn't free at generation $((gen + 1))"
+  [ "$(fc_n)" = 0 ] || die "IT-19b (2): a VM outlived the failed wake"
+  s3ctl reset > /dev/null
+  w=$IT/it19b-w2.json
+  wake_into "$w" "$id"
+  cold_booted "$w" || { jq . "$w" >&2; die "IT-19b (2): the next wake didn't cold-boot"; }
+  [ "$(markers "$id")" = b1 ] || die "IT-19b (2): markers after the cold boot: $(markers "$id")"
+  log "IT-19b (2): corrupt chunk on wake → stopped ($(jq -r .error.message <<< "$out")); next wake cold-booted, the world intact"
+
+  # (3) The store goes away mid-session, after writes: stopped; the next wake cold-boots them.
+  marker "$id" b2
+  h=$IT/it19b-h2.json
+  hibernate_into "$h" "$id" --push
+  s2=$(jq -r .snapshot "$h")
+  push_wait "$s2"
+  drop_local "$s2"
+  w=$IT/it19b-w3.json
+  wake_into "$w" "$id"
+  restored "$w" || { jq . "$w" >&2; die "IT-19b (3): the wake didn't page in $s2"; }
+  for _ in $(seq 1 25); do inst_json "$id" | jq -e '.uffd.remote.requests > 0' > /dev/null && break; sleep 0.2; done
+  inst_json "$id" | jq -e '.uffd.remote.requests > 0' > /dev/null || die "IT-19b (3): the wake didn't page from the store"
+  s3ls "leases/$s2/" | jq -e 'length == 1' > /dev/null || die "IT-19b (3): no lease on $s2 while awake"
+  sp exec "$id" --shell -- sh -c 'echo b3 >> /srv/server/propel-it-marker.txt; sync' > /dev/null || die "IT-19b (3): marker b3"
+  s3ctl "set?outage=reset" > /dev/null
+  fault_more "$id" "$w"
+  state_within "$id" stopped 90
+  fault_done
+  inst_json "$id" > "$IT/it19b-outage.json"
+  jq -e '.error.code == "remote_fetch_failed"' "$IT/it19b-outage.json" > /dev/null \
+    || { jq .error "$IT/it19b-outage.json" >&2; die "IT-19b (3): stopped without remote_fetch_failed"; }
+  s3ctl "set?outage=off" > /dev/null
+  # Its lease couldn't be deleted while the store was down: it lapses within the lease TTL (5 min);
+  # (6) wants $s2 judged on its own, so it goes now.
+  if [ "$(s3ls "leases/$s2/" | jq length)" != 0 ]; then
+    log "IT-19b (3): the lease on $s2 outlived the outage (it lapses within 5 min); removing it"
+    sudo rm -rf "$S3_DIR/data/$S3_BUCKET/$S3_PREFIX/leases/$s2"
+  fi
+  w=$IT/it19b-w4.json
+  wake_into "$w" "$id"
+  cold_booted "$w" || { jq . "$w" >&2; die "IT-19b (3): the wake after the outage didn't cold-boot"; }
+  [ "$(markers "$id")" = "b1 b2 b3" ] || die "IT-19b (3): markers after the cold boot: $(markers "$id")"
+  log "IT-19b (3): outage mid-session → stopped ($(jq -r .error.message "$IT/it19b-outage.json")); cold boot kept b1 b2 b3"
+
+  # (4) A fetch that fails before the fork: refused, nothing started, still asleep, the
+  # generation kept — the chunk file missing, then the index.
+  marker "$id" b4
+  h=$IT/it19b-h3.json
+  hibernate_into "$h" "$id" --push
+  s3=$(jq -r .snapshot "$h")
+  push_wait "$s3"
+  drop_local "$s3"
+  gen=$(vol_json "$vol" | jq .generation)
+  for what in mem.chunks mem.index.json; do
+    s3ctl "set?missing=$s3/$what" > /dev/null
+    [ "$what" = mem.chunks ] || sudo rm -f "/var/lib/propel/snapshots/$s3/mem.index.json"
+    refused_wake "IT-19b (4) $what" "$id" > "$IT/it19b-prefork-$what.err"
+    inst_json "$id" | jq -e '.state == "asleep"' > /dev/null || die "IT-19b (4) $what: not asleep after a refused wake"
+    vol_json "$vol" | jq -e --argjson g "$gen" '.generation == $g and .lease == null' > /dev/null \
+      || die "IT-19b (4) $what: the refused wake moved the generation past $gen"
+    [ "$(fc_n)" = 0 ] || die "IT-19b (4) $what: a VM started"
+  done
+  s3ctl "set?missing=" > /dev/null
+  w=$IT/it19b-w5.json
+  wake_into "$w" "$id"
+  restored "$w" || { jq . "$w" >&2; die "IT-19b (4): the wake once the store answers didn't restore $s3"; }
+  sudo test -s "/var/lib/propel/snapshots/$s3/mem.index.json" || die "IT-19b (4): the index wasn't fetched again"
+  [ "$(markers "$id")" = "b1 b2 b3 b4" ] || die "IT-19b (4): markers after the restore: $(markers "$id")"
+  log "IT-19b (4): a missing chunk file or index → refused before the fork, asleep at generation $gen; restored once back"
+
+  # (6) Remote GC: a leased snapshot and a committed one stay; expired and superseded ones go.
+  h=$IT/it19b-h4.json
+  hibernate_into "$h" "$id" --push
+  s4=$(jq -r .snapshot "$h")
+  push_wait "$s4"
+  lease_gone "$s3"
+  e=$IT/it19b-gc.json
+  spawn_into "$e" "$SNAP" || die "IT-19b (6): a lazy spawn failed"
+  fake=snp_00000000000000000000EXP1RD
+  # An expired snapshot in the store: the IT snapshot's manifest under another id, beside it (the
+  # fingerprint hash leaves the id and the expiry out).
+  mpath=$(remote_dir "$sid")/manifest.json
+  fdir=$(dirname "$(dirname "$mpath")")/$fake
+  sudo mkdir -p "$fdir"
+  sudo jq --arg f "$fake" '.id = $f | .created_at = "2000-12-31T00:00:00Z" | .expires_at = "2001-01-01T00:00:00Z"
+    | if .artifacts.mem.tiers.remote then .artifacts.mem.tiers.remote.key_prefix |= sub("/[^/]+$"; "/" + $f) else . end' "$mpath" \
+    | sudo tee "$fdir/manifest.json" > /dev/null
+  printf vmstate | sudo tee "$fdir/vmstate" > /dev/null
+  for pr in dry real; do
+    r=$IT/it19b-prune-$pr.json
+    if [ "$pr" = dry ]; then sp --json snapshots prune --remote --dry-run > "$r"; else sp --json snapshots prune --remote > "$r"; fi
+    jq -e --arg sid "$sid" --arg s4 "$s4" --arg fake "$fake" --arg s1 "$s1" --arg s2 "$s2" --arg s3 "$s3" '
+      def reason($id; $l): (.[$l][] | select(.id == $id) | .reason) // null;
+      reason($sid; "kept") == "leased" and reason($s4; "kept") == "committed" and reason($fake; "removed") == "expired"
+      and reason($s1; "removed") == "superseded" and reason($s2; "removed") == "superseded" and reason($s3; "removed") == "superseded"
+      and .freed_bytes > 0' "$r" > /dev/null || { jq . "$r" >&2; die "IT-19b (6): prune --remote ($pr) judged wrongly"; }
+  done
+  jq -e '.dry_run == true' "$IT/it19b-prune-dry.json" > /dev/null || die "IT-19b (6): the dry run isn't one"
+  s3ls snapshots/ > "$IT/it19b-after-gc.json"
+  jq -e --arg sid "$sid" --arg s4 "$s4" --arg fake "$fake" --arg s1 "$s1" --arg s2 "$s2" --arg s3 "$s3" '
+    def has_id($id): any(.[].key; contains("/" + $id + "/"));
+    has_id($sid) and has_id($s4) and (has_id($fake) | not) and (has_id($s1) | not) and (has_id($s2) | not) and (has_id($s3) | not)' \
+    "$IT/it19b-after-gc.json" > /dev/null || { jq -r '.[].key' "$IT/it19b-after-gc.json" >&2; die "IT-19b (6): the store after prune --remote"; }
+  log "IT-19b (6): prune --remote kept $sid (leased) and $s4 (committed), removed $fake (expired) and $s1 $s2 $s3 (superseded), $(jq .freed_bytes "$IT/it19b-prune-real.json") bytes"
+  kill_inst "$e"
+  sp kill "$id" > /dev/null
+  sp volumes rm "$vol" > /dev/null
+  trap - EXIT
+  jq -nc --arg runner "${RUNNER_LABEL:-local}" --argjson chunk "$chunk" --slurpfile c "$IT/it19b-crashed.json" --slurpfile g "$IT/it19b-prune-real.json" \
+    '{it: "it19b", runner: $runner, corrupt_chunk: $chunk, crash_error: $c[0].error.message, gc_removed: ($g[0].removed | map({id, reason})), gc_kept: ($g[0].kept | map({id, reason}))}' \
+    >> "$IT/results.jsonl"
+  # The crashed instance stays listed (`ls --all`) until the daemon restarts; the job's next
+  # step (`leftovers`) wants none. A restart without the store also deletes nothing: no lease is held.
+  DAEMON_ENV='' daemon_flags
+  objstore_down
+}

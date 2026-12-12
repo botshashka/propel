@@ -173,6 +173,19 @@ pub fn decode(m: &[u8; MSG_BYTES]) -> Event {
     }
 }
 
+/// `s` with its page source's chunk-tier counters (`disk` or `remote`) filled in.
+pub fn with_chunks(
+    mut s: propel_proto::api::UffdStats,
+    c: Option<(crate::pagesource::ChunkTier, propel_proto::api::ChunkStats)>,
+) -> propel_proto::api::UffdStats {
+    match c {
+        Some((crate::pagesource::ChunkTier::Disk, c)) => s.disk = Some(c),
+        Some((crate::pagesource::ChunkTier::Remote, c)) => s.remote = Some(c),
+        None => {}
+    }
+    s
+}
+
 /// p50 and p99 of latency samples (microseconds).
 pub fn percentiles(mut s: Vec<u32>) -> (Option<f64>, Option<f64>) {
     if s.is_empty() {
@@ -194,6 +207,21 @@ mod tests {
     /// `Vec<GuestRegionUffdMapping>`, field order as declared, the deprecated duplicate included):
     /// one 2 GiB region of 4 KiB pages.
     const V1_18_HANDSHAKE: &str = r#"[{"base_host_virt_addr":140028090105856,"size":2147483648,"offset":0,"page_size":4096,"page_size_kib":4096}]"#;
+
+    #[test]
+    fn chunk_stats_land_under_their_tier() {
+        use crate::pagesource::ChunkTier;
+        use propel_proto::api::{ChunkStats, UffdStats};
+        let c = ChunkStats {
+            bytes_total: 7,
+            ..ChunkStats::default()
+        };
+        let s = with_chunks(UffdStats::default(), Some((ChunkTier::Disk, c.clone())));
+        assert_eq!((s.disk.as_ref(), s.remote.as_ref()), (Some(&c), None));
+        let s = with_chunks(UffdStats::default(), Some((ChunkTier::Remote, c.clone())));
+        assert_eq!((s.disk.as_ref(), s.remote.as_ref()), (None, Some(&c)));
+        assert_eq!(with_chunks(UffdStats::default(), None), UffdStats::default());
+    }
 
     #[test]
     fn parses_firecracker_1_18_handshake_shape() {

@@ -10,9 +10,18 @@
 
 use crate::chunks::{ChunkIndex, ChunkReader};
 use crate::{PropelError, Result};
+use propel_proto::api::ChunkStats;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Which chunked tier a source pages from (`uffd.disk` or `uffd.remote`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkTier {
+    Disk,
+    Remote,
+}
 
 /// A guest memory image, read at byte offsets.
 pub trait PageSource: Send + Sync + std::fmt::Debug {
@@ -30,6 +39,148 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
     fn mapped(&self, _off: u64, _len: usize) -> Option<&[u8]> {
         None
     }
+
+    /// A chunked source's paging counters, `bytes_before_login` cut at `login` (when the first
+    /// player joined); `None` for a mapped file.
+    fn chunk_stats(&self, _login: Option<Instant>) -> Option<(ChunkTier, ChunkStats)> {
+        None
+    }
+}
+
+/// A chunk load that kept a fault waiting this long is a stall.
+pub const STALL: Duration = Duration::from_millis(100);
+/// Samples a [`Telemetry`] keeps (reads, waits): a 4 GiB guest has 2 Ki chunks.
+const MAX_TELEMETRY: usize = 1 << 16;
+
+/// What a chunked source counts ([`ChunkStats`]): every read with its time, so the bytes read
+/// before a login can be cut once the login is known.
+#[derive(Debug, Default)]
+pub struct Telemetry {
+    inner: Mutex<Counts>,
+}
+
+#[derive(Debug, Default)]
+struct Counts {
+    /// `(when, compressed bytes)` of each successful read.
+    reads: Vec<(Instant, u64)>,
+    bytes: u64,
+    requests: u64,
+    retries: u64,
+    failures: u64,
+    stalls: u64,
+    /// Each chunk load's wait, in microseconds.
+    waits: Vec<u32>,
+}
+
+impl Telemetry {
+    fn counts(&self) -> std::sync::MutexGuard<'_, Counts> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// One read (a request) of `bytes` compressed bytes that succeeded.
+    pub fn read(&self, bytes: u64) {
+        let mut c = self.counts();
+        c.bytes += bytes;
+        if c.reads.len() < MAX_TELEMETRY {
+            c.reads.push((Instant::now(), bytes));
+        }
+    }
+
+    /// One request sent (or file read).
+    pub fn request(&self) {
+        self.counts().requests += 1;
+    }
+
+    pub fn retry(&self) {
+        self.counts().retries += 1;
+    }
+
+    /// One read that failed (a transport error or a frame that failed its check).
+    pub fn failure(&self) {
+        self.counts().failures += 1;
+    }
+
+    /// One chunk load (its reads, retries, verification and decompression) took `d`.
+    pub fn wait(&self, d: Duration) {
+        let mut c = self.counts();
+        if d > STALL {
+            c.stalls += 1;
+        }
+        if c.waits.len() < MAX_TELEMETRY {
+            c.waits.push(d.as_micros().min(u128::from(u32::MAX)) as u32);
+        }
+    }
+
+    /// The counters now; `bytes_before_login` sums the reads before `login`.
+    pub fn stats(&self, login: Option<Instant>) -> ChunkStats {
+        let c = self.counts();
+        let (p50, p99) = crate::uffd::percentiles(c.waits.clone());
+        ChunkStats {
+            bytes_before_login: login.map(|at| c.reads.iter().filter(|(t, _)| *t < at).map(|(_, b)| b).sum()),
+            bytes_total: c.bytes,
+            requests: c.requests,
+            retries: c.retries,
+            chunk_failures: c.failures,
+            stalls_over_100ms: c.stalls,
+            fault_wait_ms_p50: p50.map(|us| us / 1000.0),
+            fault_wait_ms_p99: p99.map(|us| us / 1000.0),
+            prefetch: Default::default(),
+        }
+    }
+}
+
+/// Decoded 2 MiB pages, least recently used evicted first: what [`ChunkSource`] and
+/// `RemoteChunks` serve faults from (a restoring guest faults in 64 KiB blocks from a few pages at
+/// a time).
+#[derive(Debug)]
+pub struct PageCache {
+    cap: usize,
+    /// `(page index, its bytes)`, the most recently used last.
+    pages: Vec<(u64, Vec<u8>)>,
+}
+
+impl PageCache {
+    pub fn new(cap: usize) -> PageCache {
+        PageCache {
+            cap: cap.max(1),
+            pages: Vec::with_capacity(cap.max(1)),
+        }
+    }
+
+    /// Page `idx`'s first `len` bytes, `load`ed into a (recycled) buffer of `page_bytes` on a
+    /// miss. A failed load caches nothing.
+    pub fn get(
+        &mut self,
+        idx: u64,
+        len: usize,
+        page_bytes: usize,
+        load: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<&[u8]> {
+        if let Some(i) = self.pages.iter().position(|(p, _)| *p == idx) {
+            let hit = self.pages.remove(i);
+            self.pages.push(hit);
+        } else {
+            let mut buf = if self.pages.len() >= self.cap {
+                self.pages.remove(0).1
+            } else {
+                vec![0; page_bytes]
+            };
+            buf.resize(page_bytes.max(len), 0);
+            load(&mut buf[..len])?;
+            self.pages.push((idx, buf));
+        }
+        let (_, buf) = self.pages.last().expect("just pushed");
+        Ok(&buf[..len])
+    }
+
+    /// Pages cached now.
+    pub fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
 }
 
 fn out_of_range(what: &dyn std::fmt::Debug, off: u64, len: usize, total: u64) -> PropelError {
@@ -38,7 +189,7 @@ fn out_of_range(what: &dyn std::fmt::Debug, off: u64, len: usize, total: u64) ->
     ))
 }
 
-fn check_range(src: &dyn PageSource, off: u64, len: usize) -> Result<()> {
+pub(crate) fn check_range(src: &dyn PageSource, off: u64, len: usize) -> Result<()> {
     match off.checked_add(len as u64) {
         Some(end) if end <= src.len() => Ok(()),
         _ => Err(out_of_range(src, off, len, src.len())),
@@ -141,38 +292,14 @@ pub struct ChunkSource<R> {
     total: u64,
     page_bytes: u64,
     inner: Mutex<ChunkState<R>>,
+    telemetry: Telemetry,
 }
 
 struct ChunkState<R> {
     reader: ChunkReader<R>,
-    /// `(page index, its bytes)`, the most recently used last.
-    pages: Vec<(u64, Vec<u8>)>,
+    cache: PageCache,
     /// Pages verified and decompressed so far.
     decoded: u64,
-}
-
-impl<R: Read + Seek> ChunkState<R> {
-    /// Page `idx`'s bytes, decoded unless cached; evicts the least recently used page.
-    fn page(&mut self, idx: u64, page_bytes: u64) -> Result<&[u8]> {
-        let len = self.reader.index().page_len(idx) as usize;
-        if let Some(i) = self.pages.iter().position(|(p, _)| *p == idx) {
-            let hit = self.pages.remove(i);
-            self.pages.push(hit);
-        } else {
-            let mut buf = if self.pages.len() >= CHUNK_CACHE_PAGES {
-                self.pages.remove(0).1
-            } else {
-                vec![0; page_bytes as usize]
-            };
-            self.reader
-                .read_page(idx, &mut buf[..len])
-                .map_err(|e| e.into_propel())?;
-            self.decoded += 1;
-            self.pages.push((idx, buf));
-        }
-        let (_, buf) = self.pages.last().expect("just pushed");
-        Ok(&buf[..len])
-    }
 }
 
 impl<R> std::fmt::Debug for ChunkSource<R> {
@@ -193,9 +320,10 @@ impl<R: Read + Seek> ChunkSource<R> {
             page_bytes,
             inner: Mutex::new(ChunkState {
                 reader,
-                pages: Vec::with_capacity(CHUNK_CACHE_PAGES),
+                cache: PageCache::new(CHUNK_CACHE_PAGES),
                 decoded: 0,
             }),
+            telemetry: Telemetry::default(),
         })
     }
 
@@ -225,17 +353,48 @@ impl<R: Read + Seek + Send> PageSource for ChunkSource<R> {
     fn read_at(&self, mut off: u64, dst: &mut [u8]) -> Result<()> {
         check_range(self, off, dst.len())?;
         let mut st = self.inner.lock().expect("chunk source lock");
+        let ChunkState {
+            reader,
+            cache,
+            decoded,
+        } = &mut *st;
+        let tm = &self.telemetry;
         let mut done = 0;
         while done < dst.len() {
             let idx = off / self.page_bytes;
             let at = (off % self.page_bytes) as usize;
-            let page = st.page(idx, self.page_bytes)?;
+            let len = reader.index().page_len(idx) as usize;
+            let page = cache.get(idx, len, self.page_bytes as usize, |buf| {
+                let t = Instant::now();
+                let frame = reader.index().frame(idx).map(|e| e.len);
+                if frame.is_some() {
+                    tm.request();
+                }
+                match reader.read_page(idx, buf) {
+                    Ok(_) => {
+                        if let Some(n) = frame {
+                            tm.read(n);
+                            tm.wait(t.elapsed());
+                        }
+                        *decoded += 1;
+                        Ok(())
+                    }
+                    Err(e) => {
+                        tm.failure();
+                        Err(e.into_propel())
+                    }
+                }
+            })?;
             let n = (page.len() - at).min(dst.len() - done);
             dst[done..done + n].copy_from_slice(&page[at..at + n]);
             done += n;
             off += n as u64;
         }
         Ok(())
+    }
+
+    fn chunk_stats(&self, login: Option<Instant>) -> Option<(ChunkTier, ChunkStats)> {
+        Some((ChunkTier::Disk, self.telemetry.stats(login)))
     }
 }
 
@@ -367,5 +526,113 @@ mod tests {
         std::fs::write(d.path().join(crate::store::MEM_INDEX), b"{}").unwrap();
         assert!(ChunkSource::open(d.path()).is_err());
         assert!(ChunkSource::open(&d.path().join("none")).is_err());
+    }
+    #[test]
+    fn the_disk_tier_counts_like_the_remote_one() {
+        let v = image();
+        let src = chunked(&v, 4096);
+        let mut buf = vec![0u8; v.len()];
+        src.read_at(0, &mut buf).unwrap();
+        let (tier, st) = src.chunk_stats(None).unwrap();
+        assert_eq!(tier, ChunkTier::Disk);
+        assert_eq!(st.requests, 3, "a read per stored page; the zero page is free");
+        assert!(st.bytes_total > 0);
+        assert_eq!((st.retries, st.chunk_failures), (0, 0));
+        assert!(st.fault_wait_ms_p50.is_some());
+        assert_eq!(st.bytes_before_login, None);
+        let (_, after) = src.chunk_stats(Some(Instant::now())).unwrap();
+        assert_eq!(after.bytes_before_login, Some(st.bytes_total));
+        assert!(
+            MappedFile::open(&std::env::current_exe().unwrap())
+                .unwrap()
+                .chunk_stats(None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_failed_disk_read_counts_as_a_chunk_failure() {
+        let v = image();
+        let mut out = Vec::new();
+        let index = crate::chunks::write_chunks(&v[..], 4096, &mut out).unwrap();
+        out[0] ^= 0xFF;
+        let src = ChunkSource::new(index, std::io::Cursor::new(out)).unwrap();
+        assert!(src.read_at(0, &mut [0u8; 8]).is_err());
+        assert_eq!(src.chunk_stats(None).unwrap().1.chunk_failures, 1);
+    }
+
+    #[test]
+    fn telemetry_counts_stalls_retries_and_cuts_bytes_at_the_login() {
+        let t = Telemetry::default();
+        t.request();
+        t.read(100);
+        t.wait(Duration::from_millis(5));
+        let login = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        t.request();
+        t.retry();
+        t.failure();
+        t.request();
+        t.read(50);
+        t.wait(STALL + Duration::from_millis(1));
+        let s = t.stats(Some(login));
+        assert_eq!(
+            (
+                s.bytes_before_login,
+                s.bytes_total,
+                s.requests,
+                s.retries,
+                s.chunk_failures,
+                s.stalls_over_100ms
+            ),
+            (Some(100), 150, 3, 1, 1, 1)
+        );
+        assert!(s.fault_wait_ms_p99.unwrap() > 100.0, "{s:?}");
+        assert!(s.fault_wait_ms_p50.unwrap() >= 5.0, "{s:?}");
+        assert_eq!(
+            s.prefetch,
+            propel_proto::api::PrefetchStats::default(),
+            "no prefetch yet"
+        );
+        let empty = Telemetry::default().stats(None);
+        assert_eq!((empty.fault_wait_ms_p50, empty.bytes_total), (None, 0));
+    }
+
+    #[test]
+    fn the_page_cache_keeps_the_most_recent_pages_and_caches_no_failure() {
+        let mut c = PageCache::new(2);
+        assert!(c.is_empty());
+        let mut loads = 0;
+        let mut get = |c: &mut PageCache, idx: u64, ok: bool| {
+            c.get(idx, 4, 8, |b| {
+                loads += 1;
+                b.fill(idx as u8);
+                if ok {
+                    Ok(())
+                } else {
+                    Err(PropelError::Internal("load failed".into()))
+                }
+            })
+            .map(<[u8]>::to_vec)
+        };
+        assert_eq!(get(&mut c, 1, true).unwrap(), [1; 4]);
+        assert_eq!(get(&mut c, 2, true).unwrap(), [2; 4]);
+        assert_eq!(get(&mut c, 1, true).unwrap(), [1; 4], "a hit");
+        assert_eq!(
+            get(&mut c, 3, true).unwrap(),
+            [3; 4],
+            "evicts 2, the least recent"
+        );
+        assert_eq!(c.len(), 2);
+        assert!(get(&mut c, 4, false).is_err());
+        assert_eq!(
+            c.len(),
+            1,
+            "the failed load's buffer was evicted, nothing cached for it"
+        );
+        assert_eq!(get(&mut c, 1, true).unwrap(), [1; 4]);
+        drop(get);
+        assert_eq!(loads, 5);
+        assert_eq!(PageCache::new(0).cap, 1, "never empty");
     }
 }

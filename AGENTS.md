@@ -117,10 +117,28 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   tier is ready, never a hot-only one), `hostfp` (this host's fingerprint: vmm, kernel, CPU
   identity). Restore stack: `pagesource` (the `PageSource` trait a UFFD handler serves from:
   `MappedFile` over the hot tier; `ChunkSource` reads the disk tier in place: a `wake` restores
-  from it), `uffd` (the native
+  from it; both chunked sources share the `PageCache` LRU and the `Telemetry` behind
+  `Instance.uffd.disk|remote`, `bytes_before_login` cut at the forwarder's first player,
+  `GateHandle::first_joined`), `uffd` (the native
   userfaultfd handler: Firecracker's socket handshake, one thread per instance serving
   `UFFDIO_COPY` / `UFFDIO_ZEROPAGE` by aligned 64 KiB block), `instance` (records, listing and lookup,
   capacity reservations; volume-backed records persist in `$PROPEL_HOME/instances.d`).
+  Remote tiers (M8a): `remote` (`RemoteConfig` from `--remote-url` / `PROPEL_REMOTE_*`, path or
+  virtual-host addressing, credentials from the environment only; the `RangeGet` / `ObjectStore`
+  traits and the layout `<prefix>/snapshots/<fp>/<id>/…`, `<prefix>/leases/<id>/<host_id>`;
+  `host_id` in `$PROPEL_HOME/remote-host-id`): `sigv4` (signing, checked against AWS's documented
+  vectors), `http::HttpStore` (ureq, a keep-alive pool of 4, Range GET, PUT with
+  `x-amz-content-sha256`, HEAD, DELETE, ListObjectsV2; tested against captured S3 responses in
+  `tests/golden/s3/`), `mem::MemStore` (in-memory, scripted faults), `chunks::RemoteChunks` (a
+  `PageSource` over Range GETs: `FetchPolicy` 3 attempts, a corrupt frame retried once, 2 s
+  per request, 50 → 400 ms backoff, a 10 s budget of stalls (each load's wait past 100 ms),
+  then `remote_fetch_failed` with the chunk; a `Spill` (an unlinked sparse file) keeps fetched
+  frames so each chunk is fetched once; `open` re-fetches a missing index and HEADs `mem.chunks` before any fork), `push`
+  (immutable objects, the manifest last, then `tiers.remote` recorded locally), `pull` (an id,
+  `<fp>/<id>` or a public URL; verified before the commit; `--chunks` downloads the disk tier),
+  `lease` (5 min TTL, renewed every 60 s, refcounted per snapshot), `gc` (remote prune).
+  `snapshots::drop_local_memory` drops the hot tier and `mem.chunks` once the remote tier is
+  ready (the index stays).
   Volumes: `volume` (`propel.volume/v1` records, `create` = reflink copy of a snapshot's server
   image + one `resize2fs`, `volume.lock` (an `in_use` flock, retried for 250 ms), `Lease` acquire → `advance` →
   `sleep` / `release`, `release_stale`, `rm`), `durable` (the hibernate manifest and `wake_path`:
@@ -144,7 +162,13 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   reconcile of `instances.d` (non-asleep → `stopped`, stale leases released), and wake on join
   (`gateway`: the kept slot's forwarder `Sleeping` on the status captured at ready and before the
   pause, persisted in the record; `wake_hook` runs `wake` on a thread; `reconcile_gateways`
-  re-binds them at start; `PUT …/wake` sets the `WakePolicy`); `daemon::supervisor::checkpoint`
+  re-binds them at start; `PUT …/wake` sets the `WakePolicy`); `daemon::remote` is the daemon's store (`Remote`: the lease renewer thread, background
+  `PushJobs` retried 1 s → 60 s and counted in `busy`, `Health.remote`);
+  `daemon::supervisor::remote` is push (`drop_local` refused `in_use` while instances restore
+  from it), pull and `prune --remote`; a spawn, reset or wake of a remote-only snapshot opens
+  `RemoteChunks` (and its lease) into `SpawnSpec.pages` before admitting or advancing anything,
+  and a hibernate with `push` (or `--remote-push-hibernate`) queues a push after its commit.
+  `daemon::supervisor::checkpoint`
   is `snap` (`POST …/checkpoint`, rules in the portable `checkpoint` module: names, admission
   sizes, the manifest with its `lineage`): admit under a priority turn (a hugetlbfs hot file
   created up front) → reserve the slot → `handoff::drain` → a `Job` to the instance's own thread
@@ -171,7 +195,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   (so the exit code is the daemon's), and the `propel serve --session` auto-start for root
   without systemd. `build.rs` uploads the recipe's local inputs (deduped by `HEAD /v1/blobs`),
   streams the build and writes `propel.lock`; `snapshots.rs` and `instances.rs` render
-  `snapshots …` and `spawn|reset|snap|metadata set|ls|kill|exec|logs` (`--metadata` and `metadata set` take `JSON` or `@FILE`); `serve.rs` checks the host (evicting its
+  `snapshots …` (`push [--drop-local]`, `pull [--chunks]`, `prune --remote`; TIER shows
+  `remote`) and `spawn|reset|snap|metadata set|ls|kill|exec|logs` (`--metadata` and `metadata set` take `JSON` or `@FILE`); `serve.rs` checks the host (evicting its
   own disk-backed hot tiers when they alone leave too little for an instance) and starts the
   daemon. `--json` prints the API's own object, unchanged. `testkit.rs` runs a fake-backed
   daemon in-process for the CLI tests, and `FakeLima` (a scripted `limactl` that starts and stops
@@ -213,7 +238,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `aarch64-apple-darwin` it builds the linux-aarch64 `propel` first and embeds it, with one
   `PROPEL_BUILD_ID` for both), `lima-dev` (install a fresh daemon into `propel-vm`) and
   `it --lima -- ARGS` (run `tests/it/run.sh` inside `propel-vm`; `tests/it/variants.sh` holds
-  IT-22, IT-22d (network) and IT-14-fabric; `mac-smoke` is `it --lima --
+  IT-22, IT-22d (network) and IT-14-fabric; `tests/it/remote.sh` holds IT-19a/b against
+  `tests/it/objstore.py`, a stdlib S3 subset with fault switches in its own netns behind netem; `mac-smoke` is `it --lima --
   mac-smoke`, the macOS pre-release check). CI: `ci.yml` (Linux, KVM ITs
   in `kvm-it.yml`) and `macos.yml` (fmt, clippy, tests and a darwin dist smoke test).
 
@@ -323,6 +349,21 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   dropped); a backend never reaches the proxy or
   another backend, a non-member reaches nobody, and the rules come down before a member's slot
   goes back to the pool. Networks are in memory: a daemon's start and end flush `PROPEL-GROUPS`.
+- **A remote snapshot is visible only once its `manifest.json` is in the store**, uploaded after
+  every other object; objects are never rewritten (a push skips one already there at its size),
+  and a manifest under an id that describes another snapshot is refused, never overwritten. A
+  remote tier records the store's endpoint and bucket, never credentials, which come only from
+  the daemon's environment.
+- **A remote fetch never restores unverified memory:** every chunk is checked against the local
+  `mem.index.json` (pinned by `tiers.remote.index_sha256`). A failure before the fork (the
+  lease, the index, `mem.chunks`) starts nothing and moves no generation; one after it kills the
+  VM — a durable instance is `stopped` and cold-boots on its next wake (never retried from the
+  snapshot), an ephemeral one is `crashed` with `remote_fetch_failed` and the chunk.
+- **A leased remote snapshot is never collected:** a host paging from one keeps a lease (written
+  before the restore, renewed every 60 s, 5 min TTL, deleted with its last instance); remote GC
+  keeps any snapshot with an unexpired lease from any host, and a volume's committed or a live
+  instance's snapshot here; it deletes a manifest before its objects. A failed push never undoes
+  a hibernate: the local disk tier stays authoritative.
 - **Every server type has its own durability:** Folia (no save to trust) and Velocity (stateless)
   are refused a volume (`durable_ineligible`); Fabric flushes with `save-all flush`; a proxy's
   `reset`/`snap` transfers nobody (its players are kicked).

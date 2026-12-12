@@ -63,6 +63,9 @@ const IMAGE_TMP_PREFIX: &str = ".tmp-";
 pub struct Store {
     pub home: PathBuf,
     pub run: PathBuf,
+    /// The daemon's object store, as remote tiers record it (`https://host/bucket`): a remote
+    /// tier there is readable here (eligibility rule 6).
+    pub remote: Option<String>,
 }
 
 impl Store {
@@ -70,7 +73,14 @@ impl Store {
         Store {
             home: home.to_path_buf(),
             run: run.to_path_buf(),
+            remote: None,
         }
+    }
+
+    /// This store with the daemon's object store (its [`crate::remote::RemoteConfig::store_id`]).
+    pub fn with_remote(mut self, store_id: Option<String>) -> Store {
+        self.remote = store_id;
+        self
     }
 
     pub fn blobs_dir(&self) -> PathBuf {

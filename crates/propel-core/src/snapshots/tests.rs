@@ -1290,3 +1290,87 @@ fn a_failed_eviction_keeps_what_was_already_evicted() {
     assert_eq!(load(s, &b.id).unwrap(), b);
     assert_eq!(load(s, &c.id).unwrap(), c);
 }
+
+fn remote_tier(state: crate::manifest::RemoteTierState) -> crate::manifest::RemoteTier {
+    crate::manifest::RemoteTier {
+        state,
+        store: "https://s3.example.com/bkt".into(),
+        key_prefix: "propel/snapshots/fp/x".into(),
+        format: crate::chunks::FORMAT.into(),
+        page_bytes: PAGE,
+        compression: crate::chunks::COMPRESSION.into(),
+        index_sha256: Sha256Hex([1; 32]),
+        chunks_sha256: Sha256Hex([2; 32]),
+        bytes: 1,
+        public: false,
+        extra: Default::default(),
+    }
+}
+
+#[test]
+fn dropping_local_memory_needs_a_ready_remote_tier_and_keeps_the_index() {
+    use crate::manifest::RemoteTierState;
+    let fx = Fx::new();
+    let mut m = fx.with_disk(Some("lp"), 1, 1);
+    let env = Counting::default();
+    let dir = fx.store.snapshot_dir(&m.id);
+    // No remote tier (or one still uploading): refused, nothing touched.
+    let e = drop_local_memory(&fx.store, &m.id, &env).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidArgument, "{e}");
+    m.artifacts.mem.tiers.remote = Some(remote_tier(RemoteTierState::Pending));
+    write_manifest(&fx.store, &m).unwrap();
+    assert!(drop_local_memory(&fx.store, &m.id, &env).is_err());
+    assert!(dir.join(store::MEM_CHUNKS).exists() && fx.store.shm_hot(&m.id).exists());
+    let row = &rows(&fx.store, Some(&host_for(&m)), now()).unwrap()[0];
+    assert_eq!(row.remote, Some(RemoteTierState::Pending));
+
+    // A disk tier still being written is waited for, never cut short.
+    m.artifacts.mem.tiers.remote = Some(remote_tier(RemoteTierState::Ready));
+    let disk = m.artifacts.mem.tiers.disk.clone();
+    m.artifacts.mem.tiers.disk.as_mut().unwrap().state = DiskTierState::Pending;
+    write_manifest(&fx.store, &m).unwrap();
+    assert!(
+        drop_local_memory(&fx.store, &m.id, &env)
+            .unwrap_err()
+            .to_string()
+            .contains("still being written")
+    );
+    m.artifacts.mem.tiers.disk = disk;
+    write_manifest(&fx.store, &m).unwrap();
+
+    let chunks = std::fs::metadata(dir.join(store::MEM_CHUNKS)).unwrap().len();
+    let freed = drop_local_memory(&fx.store, &m.id, &env).unwrap();
+    assert!(freed > chunks, "the hot file and mem.chunks: {freed}");
+    assert!(!dir.join(store::MEM_CHUNKS).exists() && !fx.store.shm_hot(&m.id).exists());
+    assert!(
+        dir.join(store::MEM_INDEX).exists(),
+        "a remote restore reads the index locally"
+    );
+    let after = load(&fx.store, &m.id).unwrap();
+    assert!(after.artifacts.mem.tiers.hot.is_none() && after.artifacts.mem.tiers.disk.is_none());
+    assert_eq!(*env.released.borrow(), [HotKind::Tmpfs]);
+    // Idempotent: nothing left to drop.
+    assert_eq!(drop_local_memory(&fx.store, &m.id, &env).unwrap(), 0);
+
+    // Only remote now: never lost, eligible where the daemon's store is the tier's, else a
+    // store mismatch.
+    assert!(!is_lost(&after));
+    let row = &rows(&fx.store, Some(&host_for(&m)), now()).unwrap()[0];
+    assert_eq!(
+        (row.remote.clone(), row.disk.clone()),
+        (Some(RemoteTierState::Ready), None)
+    );
+    assert_eq!(row.ineligible, ["artifacts.mem.tiers.remote.store"]);
+    let there = fx
+        .store
+        .clone()
+        .with_remote(Some("https://s3.example.com/bkt".into()));
+    let row = &rows(&there, Some(&host_for(&m)), now()).unwrap()[0];
+    assert!(row.eligible, "{:?}", row.ineligible);
+    let v = serde_json::to_value(row).unwrap();
+    assert_eq!(v["remote"], "ready");
+    // Without a ready remote tier the same snapshot is lost.
+    let mut pending = after.clone();
+    pending.artifacts.mem.tiers.remote = Some(remote_tier(RemoteTierState::Pending));
+    assert!(is_lost(&pending));
+}

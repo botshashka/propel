@@ -1,0 +1,299 @@
+use super::*;
+use crate::remote::mem::MemStore;
+use crate::remote::snapshot_prefix;
+use crate::remote::testkit::{self, ID};
+use propel_proto::ErrorCode;
+
+fn no() -> AtomicBool {
+    AtomicBool::new(false)
+}
+
+/// A store holding [`testkit::commit`]'s snapshot, pushed from another host; this host's store
+/// empty. Returns (this store, the object store, the source).
+fn remote() -> (tempfile::TempDir, Store, MemStore, Source) {
+    let (_d, other) = testkit::store();
+    let m = testkit::commit(&other);
+    let os = MemStore::new();
+    crate::remote::push::push(&other, &testkit::cfg(), &os, ID, &no()).unwrap();
+    let (d, s) = testkit::store();
+    let src = Source {
+        store: testkit::cfg().store_id(),
+        prefix: snapshot_prefix(&testkit::cfg(), &m.fingerprint_hash, ID),
+        public: false,
+    };
+    (d, s, os, src)
+}
+
+fn fp_dir() -> String {
+    format!("sha256-{}", "ab".repeat(32))
+}
+
+#[test]
+fn refs_are_ids_keys_or_urls() {
+    assert_eq!(PullRef::parse(ID).unwrap(), PullRef::Id(ID.into()));
+    let rel = format!("{}/{ID}", fp_dir());
+    assert_eq!(
+        PullRef::parse(&format!("/{rel}/")).unwrap(),
+        PullRef::Rel(rel.clone())
+    );
+    let url = format!("https://cdn.example.com/x/snapshots/{rel}/");
+    let r = PullRef::parse(&url).unwrap();
+    assert_eq!(r, PullRef::Url(url.trim_end_matches('/').into()));
+    for r in [PullRef::Id(ID.into()), PullRef::Rel(rel), r] {
+        assert_eq!(r.id(), ID);
+    }
+    for bad in [
+        "lp-demo",
+        "sha256-ab/snp_x",
+        &format!("{}/x", fp_dir()),
+        &format!("sha256-{}/{ID}", "AB".repeat(32)),
+    ] {
+        assert_eq!(
+            PullRef::parse(bad).unwrap_err().code(),
+            ErrorCode::InvalidArgument,
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn pulls_manifest_vmstate_and_index_never_the_chunks() {
+    let (_d, s, os, src) = remote();
+    os.clear_log();
+    let (m, r) = pull(&s, &os, &src, ID, false, &no()).unwrap();
+    assert_eq!(
+        r.downloaded,
+        ["manifest.json", "vmstate", "mem.index.json", "boot.log"]
+    );
+    assert!(!r.already);
+    assert!(
+        !os.log().iter().any(|l| l.key.ends_with("mem.chunks")),
+        "never mem.chunks"
+    );
+    let dir = s.snapshot_dir(ID);
+    assert!(dir.join("vmstate").exists() && dir.join("mem.index.json").exists());
+    assert!(!dir.join("mem.chunks").exists());
+    let tiers = &m.artifacts.mem.tiers;
+    assert_eq!(
+        (tiers.hot.as_ref(), tiers.disk.as_ref()),
+        (None, None),
+        "the remote tier only"
+    );
+    let t = tiers.remote.as_ref().unwrap();
+    assert_eq!(
+        (t.store.as_str(), t.key_prefix.as_str(), t.public),
+        (src.store.as_str(), src.prefix.as_str(), false)
+    );
+    assert_eq!(snapshots::load(&s, ID).unwrap(), m, "committed");
+    // Again: already here.
+    os.clear_log();
+    let (_, r) = pull(&s, &os, &src, ID, false, &no()).unwrap();
+    assert!(r.already);
+    assert_eq!(os.log().len(), 1, "the manifest only");
+}
+
+#[test]
+fn chunks_pulls_the_whole_memory_into_a_disk_tier() {
+    let (_d, s, os, src) = remote();
+    let (m, r) = pull(&s, &os, &src, ID, true, &no()).unwrap();
+    assert!(r.downloaded.contains(&"mem.chunks".to_owned()));
+    assert!(snapshots::disk_ready(&m));
+    assert!(crate::eligibility::remote_ready(&m).is_some());
+    let restored = crate::pagesource::ChunkSource::open(&s.snapshot_dir(ID)).unwrap();
+    let mut img = vec![0; testkit::image().len()];
+    crate::pagesource::PageSource::read_at(&restored, 0, &mut img).unwrap();
+    assert_eq!(img, testkit::image());
+}
+
+#[test]
+fn a_lazy_pull_gains_its_chunks_later() {
+    let (_d, s, os, src) = remote();
+    pull(&s, &os, &src, ID, false, &no()).unwrap();
+    let (m, r) = pull(&s, &os, &src, ID, true, &no()).unwrap();
+    assert!(!r.already);
+    assert_eq!(r.downloaded, ["manifest.json", "mem.index.json", "mem.chunks"]);
+    assert!(snapshots::disk_ready(&m));
+    assert!(s.snapshot_dir(ID).join("mem.chunks").exists());
+    let (_, r) = pull(&s, &os, &src, ID, true, &no()).unwrap();
+    assert!(r.already);
+}
+
+#[test]
+fn a_local_snapshot_gains_the_remote_tier_and_a_different_one_is_refused() {
+    let (_d, s, os, src) = remote();
+    testkit::commit(&s);
+    let (m, r) = pull(&s, &os, &src, ID, false, &no()).unwrap();
+    assert!(!r.already);
+    assert!(snapshots::disk_ready(&m), "its own disk tier kept");
+    assert!(m.artifacts.mem.tiers.remote.is_some());
+    let mut other = snapshots::load(&s, ID).unwrap();
+    other.artifacts.vmstate.sha256 = crate::digest::Sha256Hex([1; 32]);
+    snapshots::write_manifest(&s, &other).unwrap();
+    let e = pull(&s, &os, &src, ID, false, &no()).unwrap_err();
+    assert!(e.to_string().contains("different snapshot"), "{e}");
+}
+
+#[test]
+fn everything_is_verified_before_the_commit() {
+    type Tamper = fn(&mut Vec<u8>);
+    let cases: [(&str, Tamper); 3] = [
+        ("vmstate", |b| b[0] ^= 1),
+        ("mem.index.json", |b| b.push(b' ')),
+        ("mem.chunks", |b| b[0] ^= 1),
+    ];
+    for (name, f) in cases {
+        let (_d, s, os, src) = remote();
+        os.tamper(&format!("{}/{name}", src.prefix), f);
+        let e = pull(&s, &os, &src, ID, true, &no()).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::RemoteFetchFailed, "{name}: {e}");
+        assert!(e.to_string().contains(name), "{name}: {e}");
+        assert!(snapshots::load(&s, ID).is_err(), "{name}: nothing committed");
+        assert!(
+            std::fs::read_dir(s.snapshots_dir().join(store::STAGING))
+                .map_or(true, |mut d| d.next().is_none())
+        );
+    }
+}
+
+#[test]
+fn a_frame_that_doesnt_match_its_index_is_caught_with_a_matching_whole_file_hash() {
+    // A store whose manifest pins the tampered chunks' sha256: only the per-frame check sees it.
+    let (_d, s, os, src) = remote();
+    let key = format!("{}/mem.chunks", src.prefix);
+    os.tamper(&key, |b| b[0] ^= 1);
+    let raw = os.object(&format!("{}/manifest.json", src.prefix)).unwrap();
+    let mut m = Manifest::from_json(&raw).unwrap();
+    m.artifacts.mem.tiers.remote.as_mut().unwrap().chunks_sha256 = Sha256Hex::of(&os.object(&key).unwrap());
+    os.insert(
+        &format!("{}/manifest.json", src.prefix),
+        &m.to_json_pretty(),
+        jiff::Timestamp::now(),
+    );
+    let e = pull(&s, &os, &src, ID, true, &no()).unwrap_err();
+    assert!(e.to_string().contains("corrupt"), "{e}");
+}
+
+#[test]
+fn the_manifest_must_be_this_snapshot_with_a_ready_remote_tier() {
+    let (_d, s, os, src) = remote();
+    let key = format!("{}/manifest.json", src.prefix);
+    let good = os.object(&key).unwrap();
+    let e = pull(&s, &os, &src, "snp_01JF7Q3XKZ8T2M4N6P8R0S2V4X", false, &no()).unwrap_err();
+    assert!(e.to_string().contains("records the id"), "{e}");
+
+    let mut m = Manifest::from_json(&good).unwrap();
+    m.artifacts.mem.tiers.remote.as_mut().unwrap().state = crate::manifest::RemoteTierState::Pending;
+    os.insert(&key, &m.to_json_pretty(), jiff::Timestamp::now());
+    assert!(
+        pull(&s, &os, &src, ID, false, &no())
+            .unwrap_err()
+            .to_string()
+            .contains("no ready remote tier")
+    );
+
+    let mut m = Manifest::from_json(&good).unwrap();
+    m.artifacts.mem.tiers.remote.as_mut().unwrap().compression = "zstd-19".into();
+    os.insert(&key, &m.to_json_pretty(), jiff::Timestamp::now());
+    let e = pull(&s, &os, &src, ID, false, &no()).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::UnsupportedSnapshot, "{e}");
+
+    os.insert(&key, b"{not json", jiff::Timestamp::now());
+    assert!(pull(&s, &os, &src, ID, false, &no()).is_err());
+    os.delete(&key).unwrap();
+    let e = pull(&s, &os, &src, ID, false, &no()).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::RemoteFetchFailed);
+    assert!(e.to_string().contains("no such object"), "{e}");
+}
+
+#[test]
+fn a_missing_boot_log_is_no_failure() {
+    let (_d, s, os, src) = remote();
+    os.delete(&format!("{}/boot.log", src.prefix)).unwrap();
+    let (_, r) = pull(&s, &os, &src, ID, false, &no()).unwrap();
+    assert!(!r.downloaded.contains(&"boot.log".to_owned()));
+    assert!(!s.snapshot_dir(ID).join("boot.log").exists());
+}
+
+#[test]
+fn a_cancelled_pull_commits_nothing() {
+    let (_d, s, os, src) = remote();
+    let e = pull(&s, &os, &src, ID, false, &AtomicBool::new(true)).unwrap_err();
+    assert!(e.to_string().contains("cancelled"), "{e}");
+    assert!(snapshots::load(&s, ID).is_err());
+}
+
+#[test]
+fn locate_finds_an_id_by_listing_or_takes_a_key() {
+    let (_d, _s, os, src) = remote();
+    let cfg = testkit::cfg();
+    assert_eq!(locate(&cfg, &os, &PullRef::Id(ID.into())).unwrap(), src);
+    let rel = src.prefix.rsplit_once("/snapshots/").unwrap().1.to_owned();
+    assert_eq!(locate(&cfg, &os, &PullRef::Rel(rel)).unwrap(), src);
+    let e = locate(&cfg, &os, &PullRef::Id("snp_01JF7Q3XKZ8T2M4N6P8R0S2V4X".into())).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::NotFound);
+    assert!(locate(&cfg, &os, &PullRef::Url("https://x/y".into())).is_err());
+    // The same id under two fingerprints: ambiguous.
+    let other = format!("pre/snapshots/sha256-{}/{ID}/manifest.json", "cd".repeat(32));
+    os.insert(&other, b"{}", jiff::Timestamp::now());
+    let e = locate(&cfg, &os, &PullRef::Id(ID.into())).unwrap_err();
+    assert!(e.to_string().contains("2 fingerprints"), "{e}");
+    os.set_outage(true);
+    assert_eq!(
+        locate(&cfg, &os, &PullRef::Id(ID.into())).unwrap_err().code(),
+        ErrorCode::RemoteStoreFailed
+    );
+}
+
+#[test]
+fn a_public_url_is_its_own_store() {
+    let url = format!("https://cdn.example.com/x/snapshots/{}/{ID}", fp_dir());
+    let (cfg, src) = public_source(&url).unwrap();
+    assert_eq!(cfg.endpoint, "https://cdn.example.com");
+    assert_eq!(
+        src,
+        Source {
+            store: "https://cdn.example.com".into(),
+            prefix: format!("x/snapshots/{}/{ID}", fp_dir()),
+            public: true,
+        }
+    );
+    assert!(public_source("https://cdn.example.com/x/y").is_err());
+}
+
+#[test]
+fn read_index_checks_its_pin_and_its_shape() {
+    let (_d, s) = testkit::store();
+    let m = testkit::commit(&s);
+    let path = s.snapshot_dir(ID).join(store::MEM_INDEX);
+    let tier = |m: &Manifest| crate::manifest::RemoteTier {
+        state: crate::manifest::RemoteTierState::Ready,
+        store: String::new(),
+        key_prefix: String::new(),
+        format: crate::chunks::FORMAT.into(),
+        page_bytes: testkit::PAGE,
+        compression: crate::chunks::COMPRESSION.into(),
+        index_sha256: m.artifacts.mem.tiers.disk.as_ref().unwrap().index_sha256,
+        chunks_sha256: Sha256Hex([0; 32]),
+        bytes: 0,
+        public: false,
+        extra: Map::new(),
+    };
+    let t = tier(&m);
+    read_index(&path, &t, m.artifacts.mem.bytes).unwrap();
+    assert!(read_index(&path, &t, 1).unwrap_err().contains("describes"));
+    let mut wrong = t.clone();
+    wrong.page_bytes = 2 << 20;
+    assert!(read_index(&path, &wrong, m.artifacts.mem.bytes).is_err());
+    wrong = t.clone();
+    wrong.index_sha256 = Sha256Hex([0; 32]);
+    assert!(
+        read_index(&path, &wrong, m.artifacts.mem.bytes)
+            .unwrap_err()
+            .contains("pins")
+    );
+    assert!(read_index(&s.home.join("missing"), &t, 1).is_err());
+    std::fs::write(&path, b"[]").unwrap();
+    let mut t = t;
+    t.index_sha256 = Sha256Hex::of(b"[]");
+    assert!(read_index(&path, &t, 1).is_err(), "not an index");
+}

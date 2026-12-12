@@ -11,8 +11,9 @@ use propel_proto::api::{
     DeleteInstanceResponse, DeleteVolumeResponse, EnvClass, ExecKind, ExecResponse, Health, HealthStatus,
     HibernatePhase, HibernatePlayers, HibernateRequest, HostSummary, HugepageInfo, HugepagePolicy, Instance,
     InstancePort, InstanceState, LogEvent, MemoryBacking, MemoryBackingInfo, MetadataVersion, Network,
-    PortProto, PortRole, PruneRequest, PruneResponse, ResetRequest, ShellExecResponse, SlotInfo, Snapshot,
-    Timings, Volume, VolumeLease, VolumeServer, WaitMode, WakePolicy, WakeRequest,
+    PortProto, PortRole, PruneRequest, PruneResponse, PullRequest, PushRequest, ResetRequest,
+    ShellExecResponse, SlotInfo, Snapshot, Timings, Volume, VolumeLease, VolumeServer, WaitMode, WakePolicy,
+    WakeRequest,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -75,6 +76,40 @@ pub struct FakeState {
     pub last_checkpoint: Option<CheckpointRequest>,
     /// Set: a checkpoint's forks fail with this (the snapshot and successor still succeed).
     pub fork_error: Option<propel_proto::error::ErrorObject>,
+    /// The daemon has no object store: push, pull and `prune --remote` are refused.
+    pub remote_unset: bool,
+    /// Background pushes `health` reports.
+    pub pushes_pending: u32,
+}
+
+/// The store the fake's remote tiers name.
+pub const REMOTE_STORE: &str = "https://objects.example.com/propel";
+
+/// The remote tier the fake records on a push or pull.
+pub fn remote_tier(id: &str, public: bool) -> Value {
+    let mut t = serde_json::json!({
+        "state": "ready",
+        "store": REMOTE_STORE,
+        "key_prefix": format!("snapshots/sha256-{}/{id}", "ab".repeat(32)),
+        "format": crate::chunks::FORMAT,
+        "page_bytes": crate::chunks::DEFAULT_PAGE_BYTES,
+        "compression": crate::chunks::COMPRESSION,
+        "index_sha256": "cd".repeat(32),
+        "chunks_sha256": "ef".repeat(32),
+        "bytes": 381u64 << 20,
+    });
+    if public {
+        t["public"] = Value::Bool(true);
+    }
+    t
+}
+
+fn tiers_mut(s: &mut Snapshot) -> Option<&mut serde_json::Map<String, Value>> {
+    s.manifest
+        .get_mut("artifacts")?
+        .get_mut("mem")?
+        .get_mut("tiers")?
+        .as_object_mut()
 }
 
 #[derive(Debug, Default)]
@@ -369,6 +404,14 @@ impl Backend for FakeBackend {
             capacity_waiters: Some(0),
             disk_tiers_pending: Some(s.disk_tiers_pending),
             reconcile: Some(propel_proto::api::ReconcileReport::default()),
+            remote: (!s.remote_unset).then(|| propel_proto::api::RemoteInfo {
+                store: REMOTE_STORE.into(),
+                prefix: String::new(),
+                signed: true,
+                host_id: "h_0123456789abcdef".into(),
+                pushes_pending: s.pushes_pending,
+                leases: 0,
+            }),
         }
     }
 
@@ -482,6 +525,30 @@ impl Backend for FakeBackend {
             format!("prune {}", serde_json::to_string(req).unwrap_or_default()),
         )?);
         crate::snapshots::check_prune(req)?;
+        if req.remote {
+            if self.state().remote_unset {
+                return Err(crate::daemon::remote::no_store("`snapshots prune --remote`"));
+            }
+            let r = propel_proto::api::RemotePruneResponse {
+                dry_run: req.dry_run,
+                removed: vec![propel_proto::api::RemotePruned {
+                    id: "snp_01JQA000000000000000000XPD".into(),
+                    key: format!("sha256-{}/snp_01JQA000000000000000000XPD", "ab".repeat(32)),
+                    reason: "expired".into(),
+                    bytes: 400 << 20,
+                    detail: Some("expired at 2026-11-01T00:00:00Z".into()),
+                }],
+                kept: vec![propel_proto::api::RemotePruned {
+                    id: SNAPSHOT_ID.into(),
+                    key: format!("sha256-{}/{SNAPSHOT_ID}", "ab".repeat(32)),
+                    reason: "leased".into(),
+                    bytes: 381 << 20,
+                    detail: Some("leased by h_0123456789abcdef".into()),
+                }],
+                freed_bytes: 400 << 20,
+            };
+            return serde_json::to_value(r).map_err(PropelError::internal);
+        }
         // The real report type, so the wire shape is the real one.
         let r = crate::snapshots::PruneReport {
             dry_run: req.dry_run,
@@ -496,6 +563,92 @@ impl Backend for FakeBackend {
             warnings: Vec::new(),
         };
         serde_json::to_value(r).map_err(PropelError::internal)
+    }
+
+    fn push_snapshot(&self, arg: &str, req: PushRequest) -> Result<Snapshot> {
+        let mut s = self.enter(
+            "push_snapshot",
+            format!("push_snapshot {arg} drop_local={}", req.drop_local),
+        )?;
+        if s.remote_unset {
+            return Err(crate::daemon::remote::no_store("`snapshots push`"));
+        }
+        let Some(pos) = s.snapshots.iter().position(|x| snapshot_matches(x, arg)) else {
+            return Err(not_found("snapshot", arg));
+        };
+        let id = s.snapshots[pos].manifest["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let deps: Vec<String> = s
+            .instances
+            .iter()
+            .filter(|i| i.snapshot == id)
+            .map(|i| i.id.clone())
+            .collect();
+        if req.drop_local && !deps.is_empty() {
+            return Err(PropelError::InUse {
+                kind: "snapshot".into(),
+                id,
+                dependents: deps,
+            });
+        }
+        let snap = &mut s.snapshots[pos];
+        if let Some(t) = tiers_mut(snap) {
+            t.insert("remote".into(), remote_tier(&id, false));
+            if req.drop_local {
+                t.insert("hot".into(), Value::Null);
+                t.insert("disk".into(), Value::Null);
+            }
+        }
+        if req.drop_local {
+            snap.hot_state = Some("none".into());
+        }
+        Ok(snap.clone())
+    }
+
+    fn pull_snapshot(&self, req: PullRequest) -> Result<(Snapshot, bool)> {
+        let mut s = self.enter(
+            "pull_snapshot",
+            format!("pull_snapshot {} chunks={}", req.remote, req.chunks),
+        )?;
+        let r = crate::remote::pull::PullRef::parse(&req.remote)?;
+        let public = matches!(r, crate::remote::pull::PullRef::Url(_));
+        if s.remote_unset && !public {
+            return Err(crate::daemon::remote::no_store("`snapshots pull` of an id"));
+        }
+        let id = r.id().to_owned();
+        if let Some(pos) = s.snapshots.iter().position(|x| x.manifest["id"] == id.as_str()) {
+            let snap = &mut s.snapshots[pos];
+            if let Some(t) = tiers_mut(snap) {
+                t.entry("remote").or_insert_with(|| remote_tier(&id, public));
+            }
+            return Ok((snap.clone(), false));
+        }
+        if id != SNAPSHOT_ID && !id.ends_with("RMT") {
+            return Err(not_found("remote snapshot", &id));
+        }
+        let mut snap = snapshot();
+        snap.manifest.insert("id".into(), Value::String(id.clone()));
+        snap.manifest.insert("name".into(), Value::Null);
+        if let Some(t) = tiers_mut(&mut snap) {
+            t.insert("hot".into(), Value::Null);
+            t.insert(
+                "disk".into(),
+                if req.chunks {
+                    serde_json::json!({"state": "ready", "format": crate::chunks::FORMAT,
+                        "page_bytes": crate::chunks::DEFAULT_PAGE_BYTES,
+                        "compression": crate::chunks::COMPRESSION, "bytes": 381u64 << 20,
+                        "index_sha256": "cd".repeat(32)})
+                } else {
+                    Value::Null
+                },
+            );
+            t.insert("remote".into(), remote_tier(&id, public));
+        }
+        snap.hot_state = Some("none".into());
+        s.snapshots.push(snap.clone());
+        Ok((snap, true))
     }
 
     fn warm(&self, arg: &str) -> Result<Value> {
@@ -885,7 +1038,14 @@ impl Backend for FakeBackend {
         req: HibernateRequest,
         progress: &mut dyn FnMut(HibernatePhase, Option<String>),
     ) -> Result<Instance> {
-        let mut s = self.enter("hibernate", format!("hibernate {arg} players={:?}", req.players))?;
+        let push = if req.push { " push" } else { "" };
+        let mut s = self.enter(
+            "hibernate",
+            format!("hibernate {arg} players={:?}{push}", req.players),
+        )?;
+        if req.push && s.remote_unset {
+            return Err(crate::daemon::remote::no_store("`hibernate --push`"));
+        }
         let Some(i) = find_instance(&s.instances, arg).cloned() else {
             // As the daemon: an asleep or stopped instance is there, just not ready.
             return match find_instance(&s.exited, arg) {
@@ -904,7 +1064,9 @@ impl Backend for FakeBackend {
             return Err(crate::volume::players_connected(&i.id, players));
         }
         for p in HibernatePhase::ALL {
-            if p != HibernatePhase::Drain || players > 0 {
+            let skip =
+                (p == HibernatePhase::Drain && players == 0) || (p == HibernatePhase::Push && !req.push);
+            if !skip {
                 progress(p, None);
             }
         }
@@ -1128,7 +1290,7 @@ impl Backend for FakeBackend {
         super::busy_with(
             s.instances.len(),
             s.prepares_in_flight as usize,
-            s.disk_tiers_pending,
+            s.disk_tiers_pending + s.pushes_pending,
         )
     }
 

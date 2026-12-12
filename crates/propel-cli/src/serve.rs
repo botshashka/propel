@@ -164,6 +164,8 @@ pub struct Plan {
 /// assets.
 pub fn plan(ctx: &Ctx, a: &ServeArgs) -> Result<Plan> {
     a.validate().map_err(PropelError::InvalidArgument)?;
+    // A store URL or credentials that can't work are refused before anything starts.
+    remote_config(a, &|k| std::env::var(k).ok())?;
     let (facts, decision) = decide(ctx, a)?;
     if !ctx.is_root {
         return Err(PropelError::EnvUnsupported {
@@ -202,6 +204,46 @@ pub fn after_exit(ended: Result<ExitReason>, a: &ServeArgs, runner: &dyn Runner)
     }
 }
 
+/// The daemon's object store from `--remote-url` (or `PROPEL_REMOTE_URL`) and the
+/// environment's credentials; `None` without a URL.
+pub fn remote_config(
+    a: &ServeArgs,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<propel_core::remote::RemoteConfig>> {
+    let Some(url) = a.remote_url.as_deref().filter(|u| !u.is_empty()) else {
+        return Ok(None);
+    };
+    let addressing: propel_core::remote::Addressing = a.remote_addressing.parse()?;
+    propel_core::remote::RemoteConfig::from_env(url, addressing, a.remote_region.as_deref(), env).map(Some)
+}
+
+/// The daemon's [`propel_core::daemon::remote::Remote`]: the store over HTTP, this host's lease
+/// name from `$PROPEL_HOME`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn remote(
+    ctx: &Ctx,
+    a: &ServeArgs,
+    store: &propel_core::store::Store,
+) -> Result<Option<std::sync::Arc<propel_core::daemon::remote::Remote>>> {
+    let Some(cfg) = remote_config(a, &|k| std::env::var(k).ok())? else {
+        return Ok(None);
+    };
+    let policy = propel_core::remote::chunks::FetchPolicy::default();
+    let os = std::sync::Arc::new(propel_core::remote::http::HttpStore::new(
+        cfg.clone(),
+        policy.timeout,
+    ));
+    let host = propel_core::remote::host_id(&ctx.propel_home)?;
+    Ok(Some(propel_core::daemon::remote::Remote::new(
+        store,
+        cfg,
+        os,
+        host,
+        policy,
+        a.remote_push_hibernate,
+    )))
+}
+
 pub fn serve(ctx: &Ctx, a: &ServeArgs) -> Result<()> {
     // Before the supervisor's threads start talking to VMs (reconcile re-binds gateways).
     propel_core::daemon::listen::ignore_sigpipe();
@@ -230,8 +272,11 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
         p.decision.mode,
         p.decision.reason
     );
+    let store = ctx.store();
+    let remote = remote(ctx, a, &store)?;
+    let store = store.with_remote(remote.as_ref().map(|r| r.cfg.store_id()));
     let sup = Supervisor::start(DaemonConfig {
-        store: ctx.store(),
+        store,
         assets: p.assets,
         host,
         summary: p.summary,
@@ -248,6 +293,7 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
         build_id: env!("PROPEL_BUILD_ID_RESOLVED").to_owned(),
         cgroup: true,
         uffd: p.uffd,
+        remote,
     })?;
     after_exit(
         propel_core::daemon::listen::run(Arc::new(sup), &p.listen),

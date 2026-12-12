@@ -302,12 +302,19 @@ fn restore_failure(message: String, dir: &Path) -> PropelError {
 fn check_restoring(held: &Held, pid: u32, what: &str) -> Result<()> {
     check_alive(pid, &held.dir, what, &[]).map_err(|e| relabel(e, restore_failed))?;
     match held.uffd.as_ref().and_then(UffdServer::failed) {
-        Some(why) => Err(restore_failure(
-            format!("the UFFD handler failed {what}: {why}"),
-            &held.dir,
-        )),
+        Some(why) => Err(remote_cause(held)
+            .unwrap_or_else(|| restore_failure(format!("the UFFD handler failed {what}: {why}"), &held.dir))),
         None => Ok(()),
     }
+}
+
+/// The page source's `remote_fetch_failed` behind a failed UFFD handler: it names the chunk,
+/// which explains the VM's end better than the handler's stop.
+fn remote_cause(held: &Held) -> Option<PropelError> {
+    held.uffd
+        .as_ref()
+        .and_then(UffdServer::cause)
+        .filter(|e| e.code() == propel_proto::ErrorCode::RemoteFetchFailed)
 }
 
 /// Pushes the metadata service's state ([`crate::vsock::mds_set`]) at `spec.metadata_version`
@@ -363,9 +370,11 @@ pub fn restore(spec: &SpawnSpec, dir: &Path, recorder: &Recorder, mut p: Prepare
     if spec.memory_backing == MemoryBacking::Uffd4k {
         // A durable wake pages its memory straight out of the disk tier's chunks: nothing of an
         // asleep instance stays in RAM.
-        let source: Arc<dyn PageSource> = match &spec.chunks {
-            Some(chunks) => Arc::new(ChunkSource::open(chunks)?),
-            None => Arc::new(MappedFile::open(&spec.hot)?),
+        // A lazy remote restore's source was opened before the fork (`spec.pages`).
+        let source: Arc<dyn PageSource> = match (&spec.pages, &spec.chunks) {
+            (Some(p), _) => p.source.clone(),
+            (None, Some(chunks)) => Arc::new(ChunkSource::open(chunks)?),
+            (None, None) => Arc::new(MappedFile::open(&spec.hot)?),
         };
         held.uffd = Some(UffdServer::start(
             &dir.join(crate::uffd::SOCKET),
@@ -410,7 +419,9 @@ pub fn restore(spec: &SpawnSpec, dir: &Path, recorder: &Recorder, mut p: Prepare
             "/snapshot/load",
             &load_body(&spec.vmstate, spec.memory_backing, &spec.hot),
         )
-        .map_err(|e| restore_failure(e.to_string(), dir))?;
+        // Firecracker touches guest memory while it loads (device state): a remote chunk that
+        // couldn't be fetched fails the load, and is the reason, not the load's EAGAIN.
+        .map_err(|e| remote_cause(&held).unwrap_or_else(|| restore_failure(e.to_string(), dir)))?;
     let load = t_load.elapsed();
     check_restoring(&held, pid, "during the snapshot load")?;
 
@@ -666,16 +677,16 @@ impl Live {
         let Some(u) = &self.held.uffd else {
             return false;
         };
-        if self
-            .record
-            .instance
-            .uffd
-            .as_ref()
-            .is_some_and(|s| s.demand_faults == u.demand_faults())
-        {
+        if self.record.instance.uffd.as_ref().is_some_and(|s| {
+            s.demand_faults == u.demand_faults()
+                && s.remote
+                    .as_ref()
+                    .or(s.disk.as_ref())
+                    .is_none_or(|c| c.bytes_before_login.is_some() || self.first_joined().is_none())
+        }) {
             return false;
         }
-        let s = Some(u.stats());
+        let s = Some(u.stats(self.first_joined()));
         let changed = s != self.record.instance.uffd;
         self.record.instance.uffd = s;
         changed
@@ -715,7 +726,8 @@ impl Live {
                     (None, Some(e)) => format!("the UFFD handler failed: {e}"),
                     (None, None) => unreachable!(),
                 };
-                let e = relabel(boot_failure(why, &self.held.dir, &[]), guest_crashed);
+                let e = remote_cause(&self.held)
+                    .unwrap_or_else(|| relabel(boot_failure(why, &self.held.dir, &[]), guest_crashed));
                 self.refresh_stats();
                 self.record.instance.state = InstanceState::Crashed;
                 self.record.instance.error = Some(e.to_object());
@@ -749,6 +761,14 @@ impl Live {
     /// The instance's `v.sock` (control on 52).
     pub fn vsock(&self) -> PathBuf {
         self.held.dir.join(config::VSOCK_UDS)
+    }
+
+    /// When the first player joined it (its forwarder's [`crate::net::forward::JOINED_AFTER`]).
+    fn first_joined(&self) -> Option<Instant> {
+        self.held
+            .forwarder
+            .as_ref()
+            .and_then(|f| f.handle().first_joined())
     }
 
     /// The players its slot's forwarder has spliced in.

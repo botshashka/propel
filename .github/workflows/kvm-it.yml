@@ -47,6 +47,15 @@
 # (HTTPS, the IT CA in the JVM's truststore): an encrypting client reaches Play on a spawn, after
 # a zero-kick reset, through the gateway and on a +24h restore.
 #
+# The `remote` job is IT-19a and IT-19b (remote paging) on the same snapshot, against an
+# S3-compatible store with SigV4 (tests/it/objstore.py) in its own network namespace behind `tc
+# netem` 4 Gbit / 1.5 ms each way: wake → Play of one volume from a local disk tier, lazily from
+# the store (Range GETs through userfaultfd) and after a whole download, 10 rounds each, lazy's
+# median below the download's; then a corrupt chunk (an ephemeral instance crashes naming it, a
+# volume's instance stops and its next wake cold-boots the world), an outage mid-session, a
+# missing chunk file or index refused before the fork (still asleep, generation kept), the lease
+# a lazy instance holds, and `snapshots prune --remote`.
+#
 # The `upgrade` job is IT-upgrade: the upgrade sequence (lima/install.sh's: `reset-failed`,
 # `propel setup`, restart) restarts the daemon with a 2 GiB hot snapshot in its hugetlbfs and
 # its disk tier committed; the hot pages count as Propel's, the daemon starts first time and a
@@ -113,7 +122,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
-          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it16 it17 it18 it22 it22net it14fabric upgrade "
+          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it16 it17 it18 it22 it22net it14fabric it19a it19b upgrade "
           if [[ ! $ONLY =~ ^[a-z0-9\ ]*$ ]]; then
             echo "::error::only: \"$ONLY\" must be IT names separated by spaces (e.g. \"it2 it8\")"
             exit 1
@@ -1408,6 +1417,123 @@ jobs:
             ${{ runner.temp }}/it/*.client
             ${{ runner.temp }}/it/it22/*/propel.toml
             ${{ runner.temp }}/it/it22/*/propel.lock
+
+  remote:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it19a ') || contains(format(' {0} ', inputs.only), ' it19b ') }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: propel-kvm-it
+      - uses: actions/download-artifact@v8
+        with:
+          name: kvm-it-inputs
+          path: inputs
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: runner
+        timeout-minutes: 10
+        run: |
+          chmod +x propel
+          ./propel version
+          echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
+          ls -l /dev/kvm
+          # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
+          apt_install() {
+            for i in 1 2 3; do
+              sudo apt-get -qq update && sudo apt-get -qq install -y "$@" > /dev/null && return 0
+              echo "apt attempt $i failed; retrying"; sleep 20
+            done
+            return 1
+          }
+          apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
+          # IT-19's shaped link (tc netem).
+          sudo modprobe sch_netem || { apt_install "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem; }
+          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          {
+            echo "PROPEL=$PWD/propel"
+            echo "IT=$RUNNER_TEMP/it"
+            echo "RUNNER_LABEL=remote/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
+          } >> "$GITHUB_ENV"
+
+      - name: payload (recipe + PropelProbe)
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
+          mkdir -p work/patch work/it
+          fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
+          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
+          bash tests/fixtures/probe/build.sh work/patch work/it/PropelProbe.jar x86_64
+          cp tests/it/propel.toml work/it/
+
+      - name: build the IT snapshot (mock DNS + TLS up)
+        run: tests/it/run.sh build work/it
+
+      - name: IT-19a wake → Play from local, lazy remote and download-then-restore (10 rounds)
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it19a ') }}
+        run: tests/it/run.sh it19a 10
+
+      - name: IT-19b corrupt chunk, outage, pre-fork failure, leases, prune --remote
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it19b ') }}
+        run: tests/it/run.sh it19b
+
+      - name: nothing left
+        run: tests/it/run.sh leftovers
+
+      - name: diagnostics
+        timeout-minutes: 10
+        if: failure() || cancelled()
+        run: |
+          set +e
+          tests/it/run.sh strays
+          systemctl status propel.socket propel.service --no-pager
+          sudo journalctl -u propel.service -n 400 --no-pager
+          # The drop-in holds the store's credentials: everything but them.
+          sudo grep -v '^Environment=PROPEL_REMOTE_SECRET' /run/systemd/system/propel.service.d/it.conf
+          tail -n 40 "$IT"/it19*.err "$IT"/push-*.err "$IT"/*.client.err
+          tail -n 60 "$IT"/objstore/serve.log
+          curl -fsS --max-time 5 http://10.250.0.2:9000/__ctl/state | jq -c 'del(.log)'
+          curl -fsS --max-time 5 http://10.250.0.2:9000/__ctl/log | jq -c '.[]' | tail -n 80
+          curl -fsS --max-time 5 'http://10.250.0.2:9000/__ctl/ls?prefix=propel-it/' | jq -r '.[] | "\(.size)\t\(.key)"'
+          sudo tc -s qdisc show dev pits0; sudo ip netns exec pit-s3 tc -s qdisc show dev pits1
+          sudo find /var/lib/propel/volumes /var/lib/propel/instances.d -maxdepth 2 2> /dev/null
+          sudo sh -c 'cat /var/lib/propel/volumes/*/volume.json' 2> /dev/null
+          for d in /run/propel/instances/*; do
+            echo "== $d"; sudo ls -la "$d"; sudo cat "$d/state.json"; echo
+            sudo tail -n 40 "$d/fc.log"; sudo tail -n 60 "$d/serial.log"
+          done
+          grep -E 'HugePages|Hugetlb|MemAvailable' /proc/meminfo
+          sudo ip netns list
+          sudo find /run/propel /var/lib/propel/snapshots -maxdepth 2 | head -80
+
+      - name: summary
+        timeout-minutes: 5
+        if: always()
+        run: |
+          {
+            echo "### remote paging ITs (IT-19a, IT-19b) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
+            tests/it/run.sh summary
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: kvm-it-remote
+          path: |
+            ${{ runner.temp }}/it/*.json
+            ${{ runner.temp }}/it/*.jsonl
+            ${{ runner.temp }}/it/*.err
+            ${{ runner.temp }}/it/*.log
+            ${{ runner.temp }}/it/*.txt
+            ${{ runner.temp }}/it/*.ms
+            ${{ runner.temp }}/it/*.client
+            ${{ runner.temp }}/it/objstore/serve.log
 
   upgrade:
     needs: build
