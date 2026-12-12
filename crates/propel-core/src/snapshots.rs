@@ -1110,6 +1110,16 @@ impl Plan<'_> {
     }
 }
 
+/// Why a snapshot is stale: every reason it can't restore here but its expiry, which is
+/// `keep_expired`'s alone to keep (an expired snapshot is ineligible too).
+fn stale_fields(el: &crate::eligibility::Eligibility) -> Vec<&str> {
+    el.reasons
+        .iter()
+        .filter(|r| r.kind != IneligibleKind::Expired)
+        .map(|r| r.field.as_str())
+        .collect()
+}
+
 /// `snapshots prune`. Always removes leftovers of interrupted operations, snapshot dirs without
 /// a manifest or with a malformed one, `invalid` and lost (memory-only, hot file gone)
 /// snapshots, orphan hot files and unreferenced recipes, images and blobs; expired and stale
@@ -1216,8 +1226,10 @@ pub fn prune(
             ))
         } else if req.removes_expired() && crate::eligibility::is_expired(&m, now) {
             Some((PruneReason::Expired, Some(format!("expired {}", m.expires_at))))
-        } else if req.removes_stale() && host.is_some() && !el.is_eligible() {
-            let fields: Vec<&str> = el.reasons.iter().map(|r| r.field.as_str()).collect();
+        } else if let Some(fields) = (req.removes_stale() && host.is_some())
+            .then(|| stale_fields(&el))
+            .filter(|f| !f.is_empty())
+        {
             Some((PruneReason::Stale, Some(fields.join(", "))))
         } else if req.verify {
             let mut problems = verifier.files(store, &m);

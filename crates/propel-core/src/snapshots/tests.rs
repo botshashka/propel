@@ -788,6 +788,14 @@ fn prune_flags_remove_expired_stale_superseded_and_corrupt() {
     let r = prune(s, &keep, Some(&host), late, &PlainDirs).unwrap();
     assert!(r.removed.iter().all(|p| p.reason != PruneReason::Expired));
     assert_eq!(r.kept.len(), 2);
+    // An expired snapshot can't restore either, but that alone doesn't make it stale:
+    // `--keep-expired` keeps it while stale ones still go.
+    let r = prune(s, &PruneRequest::new(true, false), Some(&host), late, &PlainDirs).unwrap();
+    let snaps: Vec<_> = r.removed.iter().filter(|p| p.what.starts_with("snp_")).collect();
+    assert_eq!(snaps.len(), 1, "{:?}", r.removed);
+    assert_eq!((&snaps[0].what, snaps[0].reason), (&u2.id, PruneReason::Stale));
+    assert!(!snaps[0].detail.as_deref().unwrap().contains("expires_at"));
+    assert_eq!(r.kept, std::slice::from_ref(&a3.id));
     for bad in [
         PruneRequest {
             expired: true,
