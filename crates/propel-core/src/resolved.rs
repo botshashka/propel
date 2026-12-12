@@ -545,6 +545,8 @@ impl ResolvedRecipe {
     pub fn launch_config(&self) -> LaunchConfig {
         let mut launch = LaunchConfig::new(self.java.args.clone());
         launch.server = self.server.kind.guest();
+        // Velocity refuses Minecraft's `--nogui` (`nogui is not a recognized option`).
+        launch.java.server_args = launch.server.server_args();
         launch.network = LaunchNetwork {
             egress: match self.network.egress {
                 Egress::Nat => LaunchEgress::Nat,

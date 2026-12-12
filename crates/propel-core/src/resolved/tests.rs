@@ -619,6 +619,8 @@ fn a_velocity_recipe_has_no_properties_and_a_generated_velocity_toml() {
     assert!(r.bake_offline(), "Velocity downloads nothing");
     let launch = r.launch_config();
     assert_eq!(launch.server, propel_proto::guest::GuestServer::Velocity);
+    assert!(launch.java.server_args.is_empty(), "Velocity refuses --nogui");
+    assert_eq!(launch.java_argv().last().map(String::as_str), Some("paper.jar"));
     assert_eq!(launch.network.bake, LaunchEgress::None);
     // The overrides are image content: they change both identities.
     let other = variant(&VELOCITY.replace("<green>hi", "bye"), &res).unwrap();
