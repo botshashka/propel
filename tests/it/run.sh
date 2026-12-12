@@ -32,6 +32,14 @@
 #   run.sh it15                  # 3 concurrent wakes → 1 restore; kill keeps the volume; volumes
 #                                #   rm in_use while attached; a deleted hibernate snapshot and a
 #                                #   daemon SIGKILL both cold-boot (no stale RAM)
+#   run.sh upgrade               # IT-upgrade: the upgrade sequence restarts the daemon over a hot
+#                                #   snapshot (counted as Propel's; a spawn at once); with memory
+#                                #   held outside Propel it evicts the older of two hot tiers to
+#                                #   start; a plain prune removes expired, stale and leftovers but
+#                                #   never what a live or an asleep instance uses
+#   run.sh mac-smoke             # the macOS pre-release smoke, inside propel-vm (`cargo xtask
+#                                #   mac-smoke`): build, spawn, upgrade restart over the hot
+#                                #   snapshot, spawn, reset, prune, cleanup
 #   run.sh leftovers             # nothing of any instance is left
 #   run.sh summary               # markdown metrics from results.jsonl
 #   run.sh acceptance            # every metric of this run as one JSON object (acceptance.json)
@@ -1395,6 +1403,239 @@ cmd_it15() {
       cold_boot_after_kill9_ms: $kill9[0].timings_ms.api_to_ready}' | tee -a "$IT/results.jsonl"
 }
 
+# ---- IT-upgrade: restarts and upgrades with hot snapshots in place ---------------------------
+
+NR_HUGEPAGES=/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+
+# `upgrade_restart TAG [SETUP FLAGS…]`: the upgrade sequence of lima/install.sh (how propel-vm
+# upgrades) against this host's daemon — failed units reset, `propel setup`, daemon-reload,
+# restart — then the daemon must answer and stay up: no exit 8, no systemd restart (a crash loop
+# ends in `start-limit-hit`, propel.socket with it). Sets UPGRADE_SINCE (epoch s) for journal greps.
+upgrade_restart() {
+  local tag=$1 since pid
+  shift
+  since=$(date +%s)
+  sudo systemctl reset-failed propel.socket propel.service || true
+  sp --quiet setup "$@" || die "$tag: propel setup"
+  sudo systemctl daemon-reload
+  sudo systemctl restart propel.service
+  daemon_wait
+  pid=$(daemon_pid)
+  sleep 2
+  if [ "$(daemon_pid)" != "$pid" ] || ! systemctl is-active -q propel.service; then
+    sudo journalctl -u propel.service --since "@$since" --no-pager >&2
+    die "$tag: the daemon didn't stay up"
+  fi
+  if systemctl is-failed -q propel.socket; then die "$tag: propel.socket failed"; fi
+  if sudo journalctl -u propel.service --since "@$since" --no-pager | grep -E 'status=8|could be freed of' >&2; then
+    die "$tag: the daemon refused to start at least once"
+  fi
+  sudo journalctl -u propel.service --since "@$since" --no-pager -o cat | grep -E 'evicted' >&2 || true
+  UPGRADE_SINCE=$since
+}
+
+# `hot_of ID`: the hot tier's path snapshot ID records ("null" without one).
+hot_of() { sp --json snapshots inspect "$1" | jq -r '.artifacts.mem.tiers.hot.path'; }
+
+# `tamper ID JQ [reseal]`: edits snapshot ID's manifest with JQ (resealed after a fingerprint edit).
+tamper() {
+  local man=/var/lib/propel/snapshots/$1/manifest.json
+  sudo jq "$2" "$man" | sudo tee "$man.it" > /dev/null
+  sudo mv "$man.it" "$man"
+  if [ "${3:-}" = reseal ]; then reseal "$man"; fi
+}
+
+# Hugepages held outside Propel (an administrator's reservation, another hugetlbfs user): one
+# file on a private hugetlbfs mount. `hog_up LEAVE_MIB` grows the pool by what's available but
+# LEAVE_MIB and fills it; `hog_down` gives it all back.
+HOG=$IT/hog
+hog_up() {
+  local leave=$1 avail want total0 got
+  sync
+  echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+  avail=$(awk '$1 == "MemAvailable:" { print int($2 / 1024) }' /proc/meminfo)
+  want=$(((avail - leave) / 2))
+  [ "$want" -gt 0 ] || die "hog: only $avail MiB available"
+  sudo mkdir -p "$HOG"
+  mountpoint -q "$HOG" || sudo mount -t hugetlbfs -o pagesize=2M propel-it-hog "$HOG"
+  total0=$(hp Total)
+  echo $((total0 + want)) | sudo tee "$NR_HUGEPAGES" > /dev/null
+  got=$(($(hp Total) - total0))
+  echo "$got" > "$IT/hog.pages"
+  sudo fallocate -l $((got * 2097152)) "$HOG/hog" || die "hog: fallocate of $got pages"
+  log "hog: $got 2 MiB pages held outside Propel ($avail MiB were available): $(grep -E '^(MemAvailable|HugePages_(Total|Free|Rsvd))' /proc/meminfo | awk '{ print $1 $2 }' | paste -sd' ')"
+}
+hog_down() {
+  local got
+  [ -s "$IT/hog.pages" ] || return 0
+  got=$(cat "$IT/hog.pages")
+  sudo rm -f "$HOG/hog"
+  if mountpoint -q "$HOG"; then sudo umount "$HOG"; fi
+  echo $(($(hp Total) - got)) | sudo tee "$NR_HUGEPAGES" > /dev/null
+  rm -f "$IT/hog.pages"
+}
+
+# Swap off while memory is hogged, so the pool can't grow by paging the runner out and the
+# low-headroom start is the same every run; `swaps_on` turns back on what was on.
+swaps_off() {
+  swapon --show=NAME --noheadings > "$IT/swaps" || true
+  sudo swapoff -a
+}
+swaps_on() {
+  local s
+  [ -f "$IT/swaps" ] || return 0
+  while read -r s; do
+    if [ -n "$s" ]; then sudo swapon "$s" || true; fi
+  done < "$IT/swaps"
+  rm -f "$IT/swaps"
+}
+
+# `pruned FILE WHAT REASON`: the prune report in FILE removes WHAT for REASON.
+pruned() { jq -e --arg w "$2" --arg r "$3" 'any(.details[]; .what == $w and .reason == $r)' "$1" > /dev/null; }
+# `prune_kept FILE ID`: the report keeps ID, with a warning naming it (something uses it).
+prune_kept() { jq -e --arg w "$2" 'all(.removed[]; . != $w) and any(.warnings[]; contains($w))' "$1" > /dev/null; }
+
+# IT-upgrade: the daemon restarts through the upgrade sequence with a hot snapshot in
+# /run/propel/hugetlbfs and its disk tier committed: it counts the hot pages as its own, starts
+# first time and restores from that snapshot at once. With a second hot snapshot and the rest of
+# memory held by hugepages outside Propel it still starts, by evicting the older hot tier (its
+# disk tier re-warms it on the next spawn). A plain `snapshots prune` then removes an expired
+# snapshot, a stale one and an interrupted operation's leftover — never a snapshot a live or an
+# asleep instance uses.
+cmd_upgrade() {
+  local a b f hot_a hot_b vol=itu-world vid h hsnap r leftover
+  daemon_flags
+  trap 'swaps_on; hog_down; sp kill --all > /dev/null 2>&1; sp volumes rm --force itu-world > /dev/null 2>&1; true' EXIT
+  a=$(jq -r .id "$IT/build.json")
+  disk_ready "$a"
+  hot_a=$(hot_of "$a")
+  sudo test -f "$hot_a" || die "IT-upgrade: $a has no hot file"
+  # 1. The upgrade sequence over the hot snapshot.
+  upgrade_restart "IT-upgrade" --ci
+  sudo test -f "$hot_a" || die "IT-upgrade: the restart removed $hot_a"
+  health | jq -e '.memory_backing.mode == "hugetlb-2m" and (.memory_backing.reason | contains("held by Propel"))' > /dev/null \
+    || { health | jq -c .memory_backing >&2; die "IT-upgrade: the backing doesn't count the hot snapshot"; }
+  log "IT-upgrade: restarted over $(hot_pages) hot pages: $(health | jq -r .memory_backing.reason)"
+  # 2. A spawn right after it restores the hot tier as it is.
+  f=$IT/itu-1.json
+  spawn_into "$f" "$a" || die "IT-upgrade: the spawn after the restart"
+  jq -e '.state == "ready" and (.timings_ms.warm // 0) == 0' "$f" > /dev/null \
+    || { jq . "$f" >&2; die "IT-upgrade: not ready from the hot tier"; }
+  ladder "$f" itu1
+  kill_checked "$f"
+  record "$f" itu
+  # 3. Low headroom: a second hot snapshot (on the cached bake), the rest held outside Propel.
+  sp --json build "$(cat "$IT/recipe-dir")" --force > "$IT/itu-build2.json" 2> "$IT/itu-build2.err" \
+    || { cat "$IT/itu-build2.err"; die "IT-upgrade: the second build"; }
+  b=$(jq -r .id "$IT/itu-build2.json")
+  disk_ready "$b"
+  hot_b=$(hot_of "$b")
+  sudo test -f "$hot_b" || die "IT-upgrade: $b has no hot file"
+  sudo systemctl stop propel.service
+  swaps_off
+  hog_up 1500
+  upgrade_restart "IT-upgrade (low headroom)" --ci
+  sudo journalctl -u propel.service --since "@$UPGRADE_SINCE" --no-pager -o cat | grep -F "evicted the hot tier of $a" > /dev/null \
+    || die "IT-upgrade: the daemon didn't evict the older hot tier ($a)"
+  sudo test ! -e "$hot_a" || die "IT-upgrade: $hot_a is still there"
+  sudo test -f "$hot_b" || die "IT-upgrade: the newer hot tier ($hot_b) went too"
+  sp --json snapshots inspect "$a" | jq -e '.artifacts.mem.tiers.hot == null and .artifacts.mem.tiers.disk.state == "ready" and .eligible' > /dev/null \
+    || die "IT-upgrade: $a isn't a disk-tier snapshot that can restore"
+  swaps_on
+  f=$IT/itu-2.json
+  spawn_into "$f" "$b" || die "IT-upgrade: the spawn with memory held outside Propel"
+  kill_checked "$f"
+  hog_down
+  log "IT-upgrade: the low-headroom start evicted $a's hot tier and kept $b's"
+  # The evicted one re-warms from its disk tier.
+  f=$IT/itu-3.json
+  spawn_into "$f" "$a" || die "IT-upgrade: the spawn of the evicted snapshot"
+  jq -e '.state == "ready" and .timings_ms.warm > 0' "$f" > /dev/null || { jq . "$f" >&2; die "IT-upgrade: $a wasn't re-warmed"; }
+  sudo test -f "$hot_a" || die "IT-upgrade: $a's hot tier wasn't re-warmed"
+  ladder "$f" itu3
+  kill_checked "$f"
+  # 4. A plain prune. Asleep: a volume's instance from b, hibernated, its snapshot expired.
+  f=$IT/itu-vol.json
+  spawn_into "$f" "$b" --volume "$vol" --name itu || die "IT-upgrade: spawn --volume"
+  vid=$(id_of "$f")
+  h=$IT/itu-h.json
+  hibernate_into "$h" "$vid"
+  hsnap=$(jq -r .snapshot "$h")
+  tamper "$hsnap" '.expires_at = "2000-01-01T00:00:00Z"'
+  # Live: an instance of b, and b stale (another Firecracker, as after an upgrade).
+  f=$IT/itu-live.json
+  spawn_into "$f" "$b" || die "IT-upgrade: the live instance"
+  tamper "$b" '.fingerprint.vmm.version = "1.0.0"' reseal
+  # Expired: a. And an interrupted operation's leftover.
+  tamper "$a" '.expires_at = "2000-01-01T00:00:00Z"'
+  leftover=/var/lib/propel/snapshots/.staging/op_itupgrade
+  sudo mkdir -p "$leftover"
+  echo x | sudo tee "$leftover/vmstate" > /dev/null
+  r=$IT/itu-prune-dry.json
+  sp --json snapshots prune --dry-run > "$r"
+  pruned "$r" "$a" expired || { jq . "$r" >&2; die "IT-upgrade: a plain prune doesn't remove the expired $a"; }
+  pruned "$r" snapshots/.staging/op_itupgrade leftover || { jq . "$r" >&2; die "IT-upgrade: the leftover isn't pruned"; }
+  prune_kept "$r" "$b" || { jq . "$r" >&2; die "IT-upgrade: the live instance's stale $b isn't kept"; }
+  prune_kept "$r" "$hsnap" || { jq . "$r" >&2; die "IT-upgrade: the asleep instance's $hsnap isn't kept"; }
+  sp --json snapshots prune --dry-run --keep-expired | jq -e --arg a "$a" 'all(.removed[]; . != $a)' > /dev/null \
+    || die "IT-upgrade: --keep-expired removes $a"
+  r=$IT/itu-prune.json
+  sp --json snapshots prune > "$r"
+  jq -c '{removed, warnings}' "$r" >&2
+  if sp --json snapshots inspect "$a" > /dev/null 2>&1; then die "IT-upgrade: $a survived the prune"; fi
+  sudo test ! -e "$leftover" || die "IT-upgrade: the leftover survived the prune"
+  sp --json snapshots inspect "$b" > /dev/null || die "IT-upgrade: the prune removed $b under a live instance"
+  sp --json snapshots inspect "$hsnap" > /dev/null || die "IT-upgrade: the prune removed $hsnap under an asleep instance"
+  probe "$f" /state > /dev/null || die "IT-upgrade: the live instance didn't survive the prune"
+  # Once nothing uses it, the stale one goes; the asleep instance's stays.
+  kill_checked "$f"
+  r=$IT/itu-prune2.json
+  sp --json snapshots prune > "$r"
+  pruned "$r" "$b" stale || { jq . "$r" >&2; die "IT-upgrade: the stale $b wasn't pruned once unused"; }
+  sp --json snapshots inspect "$hsnap" > /dev/null || die "IT-upgrade: $hsnap went with an asleep instance on it"
+  sp kill "$vid" > /dev/null
+  sp volumes rm "$vol" > /dev/null
+  trap - EXIT
+  log "IT-upgrade: a plain prune removed the expired, the stale and the leftover, and kept what live and asleep instances use"
+}
+
+# ---- mac-smoke: the macOS pre-release check, inside propel-vm --------------------------------
+
+# `cargo xtask mac-smoke` (= `cargo xtask it --lima -- mac-smoke`) on an Apple M3+ Mac: the xtask
+# installs this build into propel-vm through lima/install.sh — the upgrade path, over the
+# previous run's hot snapshot if one is left — and this runs inside it: build → spawn → the
+# upgrade sequence again with the hot snapshot in place → spawn → zero-kick reset → a plain
+# prune → cleanup.
+cmd_mac_smoke() {
+  local dir=$IT/smoke f g id t0
+  t0=$(mono_ms)
+  mkdir -p "$dir"
+  printf '%s\n' 'name = "smoke"' '' '[server]' 'type = "paper@26.3#273"' 'eula = true' > "$dir/propel.toml"
+  sp --json build "$dir" > "$IT/smoke-build.json" 2> "$IT/smoke-build.err" || { cat "$IT/smoke-build.err"; die "mac-smoke: build"; }
+  id=$(jq -r .id "$IT/smoke-build.json")
+  disk_ready "$id"
+  log "mac-smoke: built $id (cached: $(jq -r '.cached // false' "$IT/smoke-build.json"))"
+  f=$IT/smoke-1.json
+  spawn_into "$f" smoke || die "mac-smoke: spawn"
+  "$P" ping "$(game_host "$f")" --json --timeout 5s | jq -e '.version' > /dev/null || die "mac-smoke: SLP"
+  kill_checked "$f"
+  sudo test -f "$(hot_of "$id")" || die "mac-smoke: no hot tier to restart over"
+  upgrade_restart "mac-smoke"
+  log "mac-smoke: restarted over the hot snapshot: $(health | jq -r .memory_backing.reason)"
+  f=$IT/smoke-2.json
+  spawn_into "$f" smoke || die "mac-smoke: the spawn after the restart"
+  g=$IT/smoke-reset.json
+  sp --json reset "$(id_of "$f")" > "$g" 2> "$g.err" || { cat "$g.err" >&2; die "mac-smoke: reset"; }
+  jq -e '.state == "ready"' "$g" > /dev/null || { jq . "$g" >&2; die "mac-smoke: not ready after the reset"; }
+  "$P" ping "$(game_host "$g")" --json --timeout 5s > /dev/null || die "mac-smoke: SLP after the reset"
+  kill_checked "$g"
+  sp --json snapshots prune > "$IT/smoke-prune.json" || die "mac-smoke: prune"
+  sp --json snapshots inspect "$id" > /dev/null || die "mac-smoke: the prune removed a current snapshot"
+  sp snapshots rm "$id" > /dev/null
+  sp --json snapshots prune > /dev/null
+  log "mac-smoke: passed in $((($(mono_ms) - t0) / 1000)) s"
+}
+
 cmd_leftovers() {
   if strays; then die "an instance, firecracker or native Paper is left (above)"; fi
   [ -z "$(sudo ls -A "$INSTANCES" 2> /dev/null)" ] || { sudo ls -la "$INSTANCES"; die "instance dirs left"; }
@@ -1419,6 +1660,9 @@ cmd_strays() {
 # outlived `kill`, native Paper, the mock network; the daemon goes back to its unit's flags.
 # Snapshots, results and the mock CA stay.
 cmd_cleanup() {
+  # IT-upgrade's hugepage hog and swap, if it died holding them.
+  hog_down
+  swaps_on
   sudo "$P" kill --all > /dev/null || log "propel kill --all failed; restarting the daemon"
   # A restart's reconcile kills what the daemon lost track of (and releases its slots, cgroups,
   # reservations and directories).
@@ -1579,11 +1823,15 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15)
+  build | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | upgrade)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"
     jq -nc --arg cmd "$cmd" --arg args "$*" --argjson ms $(($(mono_ms) - t0)) '{cmd: $cmd, args: $args, ms: $ms}' >> "$IT/passed.jsonl"
+    ;;
+  mac-smoke)
+    preflight
+    cmd_mac_smoke "$@"
     ;;
   leftovers | summary | strays | cleanup | recover | acceptance) "cmd_$cmd" "$@" ;;
   *) die "unknown command $cmd" ;;

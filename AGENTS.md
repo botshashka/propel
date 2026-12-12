@@ -20,9 +20,10 @@ cargo xtask agent [--check]                              # guard agent jar (pinn
 cargo xtask flush-plugin [--check]                       # durable mode's flush plugin jar (same JDK)
 cargo xtask dist [--target TRIPLE]                       # static guest init embedded into propel
 cargo xtask lima-dev / cargo xtask it --lima -- build …  # macOS: daemon into propel-vm / ITs there
+cargo xtask mac-smoke                                    # macOS pre-release smoke (upgrade over a hot snapshot, reset, prune)
 cargo-zigbuild clippy --workspace --all-targets --target aarch64-unknown-linux-musl -- -D warnings   # and x86_64
 sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r 'select(.profile.test) | .executable')" --ignored   # root-only tests (Linux)
-PROPEL=… IT=… tests/it/run.sh <build|it2|…|it6|cleanup>   # KVM ITs against propel.service (root; `build` first; see kvm-it.yml)
+PROPEL=… IT=… tests/it/run.sh <build|it2|…|it15|upgrade|cleanup>   # KVM ITs against propel.service (root; `build` first; see kvm-it.yml)
 ```
 
 Check locally before pushing rather than iterating through GitHub Actions: cross-check both Linux
@@ -79,7 +80,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   and spawns share it, `rm`/`prune`/`warm` take it alone; `run/locks/bake-<key>.lock` makes
   concurrent builds of one image bake it once; `run/warm/<id>.lock` orders preparing a hot tier
   against restores using it), `hugepool` (2 MiB pool arithmetic and sysfs; Propel releases only the
-  pages it grew), `vm` (the `RunningVm` → `PausedVm` typestate and the
+  pages it grew; `files_pages` counts what its own hot files hold: the probe and `backing` credit
+  those towards the one-snapshot-plus-one-instance need, so a restart never refuses over its own
+  cache), `vm` (the `RunningVm` → `PausedVm` typestate and the
   `Hypervisor` trait; `fc::vm::Firecracker` implements it on Linux), `build` (the §5.4 pipeline
   over a `Hypervisor` and `ImageOps`, so unit tests drive it with fakes; the bake writes the
   default `bukkit.yml` (`connection-throttle: -1`) unless `[[files]]` brings one, and with
@@ -87,7 +90,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   guest `forget_player` before settle and prep), `snapshots` (commit,
   the hot tier in `snapshots::hot` — hugetlbfs through a shared mapping or tmpfs; `scan_pages`
   maps the staging file, skips holes and zero pages and copies on up to 4 threads — the disk tier,
-  `warm`, `rm`, `prune`, `ensure_hot`), `hostfp` (this host's fingerprint: vmm, kernel, CPU
+  `warm`, `rm`, `prune` (expired and stale by default; `keep_expired` / `keep_stale`), `ensure_hot`,
+  `make_hot_headroom`: a tight `serve` start evicts the oldest idle hugetlbfs hot tiers whose disk
+  tier is ready, never a hot-only one), `hostfp` (this host's fingerprint: vmm, kernel, CPU
   identity). Restore stack: `pagesource` (the `PageSource` trait a UFFD handler serves from:
   `MappedFile` over the hot tier; `ChunkSource` reads the disk tier in place: a `wake` restores
   from it), `uffd` (the native
@@ -130,7 +135,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   (so the exit code is the daemon's), and the `propel serve --session` auto-start for root
   without systemd. `build.rs` uploads the recipe's local inputs (deduped by `HEAD /v1/blobs`),
   streams the build and writes `propel.lock`; `snapshots.rs` and `instances.rs` render
-  `snapshots …` and `spawn|reset|ls|kill|exec|logs`; `serve.rs` checks the host and starts the
+  `snapshots …` and `spawn|reset|ls|kill|exec|logs`; `serve.rs` checks the host (evicting its
+  own disk-backed hot tiers when they alone leave too little for an instance) and starts the
   daemon. `--json` prints the API's own object, unchanged. `testkit.rs` runs a fake-backed
   daemon in-process for the CLI tests, and `FakeLima` (a scripted `limactl` that starts and stops
   such a daemon) for the bridge's. macOS (M5): `lima.rs` is the Lima bridge, cross-platform and
@@ -139,7 +145,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   otherwise, which `setup` refuses), `ensure` (health → start a stopped VM → `build_id`
   handshake: an idle daemon of another build is upgraded in place, a busy one refused with
   `version_mismatch` unless the command tolerates it; all but the first step under a client
-  flock, so concurrent commands start or upgrade the VM once) and `setup`; commands then talk to the
+  flock, so concurrent commands start or upgrade the VM once; a failed `propel.service` ends the
+  wait after `Timing::diagnose` with its journal tail) and `setup`; commands then talk to the
   forwarded socket `~/.propel/lima/propel-vm/sock/propel.sock` with no SSH. `Ctx::bridge` is set
   only on macOS; `client::connect` routes through it, and a bridged client drops `direct`
   addresses; `client::connect_awake` (`ls`, `kill`, `ping`) leaves a stopped VM asleep
@@ -148,7 +155,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   upgrades run, writes it unless one exists, and enables the unit at boot once `setup` wrote it)
   runs `propel serve --idle-exit 30m --idle-poweroff`, and `serve::after_exit` powers off only
   after `listen::ExitReason::Idle`. `vm.rs` is `propel vm start|stop|status|shell|destroy|config|upgrade`
-  (`config --idle-timeout DUR|off`).
+  (`config --idle-timeout DUR|off`; `upgrade --force` reinstalls a daemon that doesn't answer,
+  starting a stopped VM, and the install script `reset-failed`s the units before its restart).
 - **`propel-guest-init`** — guest PID 1, std + libc + the `propel-proto` wire types (no async
   runtime): mounts (overlay in
   run mode, rw server drive in bake mode), raw-netlink networking, the STEP server (vsock 53), the
@@ -164,7 +172,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `guest/propel-flush.jar` from `guest/flush/`, against compile-only Bukkit stubs), `dist` (guest init + propel; for
   `aarch64-apple-darwin` it builds the linux-aarch64 `propel` first and embeds it, with one
   `PROPEL_BUILD_ID` for both), `lima-dev` (install a fresh daemon into `propel-vm`) and
-  `it --lima -- ARGS` (run `tests/it/run.sh` inside `propel-vm`). CI: `ci.yml` (Linux, KVM ITs
+  `it --lima -- ARGS` (run `tests/it/run.sh` inside `propel-vm`; `mac-smoke` is `it --lima --
+  mac-smoke`, the macOS pre-release check). CI: `ci.yml` (Linux, KVM ITs
   in `kvm-it.yml`) and `macos.yml` (fmt, clippy, tests and a darwin dist smoke test).
 
 ## Invariants
@@ -213,6 +222,10 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   request's backend call counts as activity until it returns, even after its client left (the
   guard moves into the `spawn_blocking` closure, `http::blocking`); and `--idle-poweroff` powers
   off only after `ExitReason::Idle` and a finished shutdown — never on a signal or an error.
+- **Propel's own cache never refuses a start**: the pages its hugetlbfs hot files hold count
+  towards the backing's need, and when they alone leave too little for one instance, `serve`
+  evicts the oldest idle hot tiers whose disk tier is ready (never a hot-only one, never one a
+  live instance or a warm holds); only a host short even counting them exits 8.
 - **Every error is a `PropelError`** with a stable `ErrorCode`; the exit code and HTTP status
   come from the code, never ad hoc.
 - **A zero-kick reset never idles a gate it handed off**: with transferable players (1.20.5+,
