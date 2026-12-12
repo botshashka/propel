@@ -8,8 +8,8 @@ use crate::reaper::Reaper;
 use propel_proto::control::{
     ConsoleResult, ControlErrorCode as Code, Event, ExecResult, FLUSH_TIMEOUT, FlushResult,
     ForgetPlayerResult, GuestFrame, GuestMode, HealthResult, HelloResult, JavaState, LogsResult,
-    MAX_LINE_BYTES, MemInfo, Op, PROTOCOL, PrepResult, REPLY_BUDGET, Reply, Request, ShutdownResult,
-    encoded_len, forget_player_problem, truncate_encoded,
+    MAX_LINE_BYTES, MdsSetResult, MemInfo, Op, PROTOCOL, PrepResult, REPLY_BUDGET, Reply, Request,
+    ShutdownResult, encoded_len, forget_player_problem, truncate_encoded,
 };
 use propel_proto::guest::LaunchConfig;
 use propel_proto::line::{Line, read_line};
@@ -157,6 +157,8 @@ pub struct Guest {
     pub started: Instant,
     pub paths: Paths,
     pub shutdown: Arc<Shutdown>,
+    /// The metadata service's state: `mds_set` writes it, the HTTP server reads it.
+    pub mds: Arc<crate::mds::Mds>,
 }
 
 /// `MemTotal`/`MemFree`/`MemAvailable` in bytes.
@@ -549,7 +551,17 @@ impl Guest {
             Op::Exec { argv, timeout_ms } => reply(id, self.exec(argv, *timeout_ms)),
             Op::ForgetPlayer { level, uuid, name } => reply(id, self.forget_player(level, uuid, name)),
             Op::Flush { timeout_ms } => reply(id, self.flush(*timeout_ms)),
-            Op::MdsSet { .. } => Reply::err(id, Code::Unsupported, "mds_set is not served yet"),
+            Op::MdsSet {
+                version,
+                instance,
+                metadata,
+            } => reply(
+                id,
+                self.mds
+                    .set(*version, instance.clone(), metadata.clone())
+                    .map(|version| MdsSetResult { version })
+                    .map_err(|e| (Code::BadRequest, format!("mds_set: {e}"))),
+            ),
             Op::LogsFollow { .. } => Reply::err(id, Code::Internal, "logs.follow is a stream"),
         }
     }
@@ -783,6 +795,42 @@ mod tests {
         );
         assert_eq!(health.ov_upper_bytes, 123);
         assert_eq!(health.java.state, JavaState::Running);
+    }
+
+    #[test]
+    fn mds_set_stores_the_state_and_refuses_oversized_metadata() {
+        use propel_proto::mds::{MAX_METADATA_BYTES, MdsInstance};
+        let f = fixture(false, false);
+        let mut h = Host::connect(&f.guest);
+        let instance = MdsInstance {
+            id: "ins_1".into(),
+            name: None,
+            snapshot: "snp_1".into(),
+            snapshot_name: None,
+            slot: Some(0),
+            created_at: "2026-12-12T00:00:00Z".into(),
+        };
+        let set = |version, metadata| Op::MdsSet {
+            version,
+            instance: instance.clone(),
+            metadata,
+        };
+        let r: MdsSetResult = h.ok(set(1, serde_json::json!({"match": 7})));
+        assert_eq!(r, MdsSetResult { version: 1 });
+        let s = f.guest.mds.snapshot();
+        assert_eq!((s.version, s.instance.as_ref()), (1, Some(&instance)));
+        assert_eq!(*s.metadata, serde_json::json!({"match": 7}));
+        let file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(f.dir.join(crate::testkit::MDS_STATE_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(file["version"], 1);
+
+        let big = serde_json::json!({"x": "x".repeat(MAX_METADATA_BYTES)});
+        let e = h.fail(set(2, big));
+        assert_eq!(e.code, Code::BadRequest);
+        assert!(e.message.starts_with("mds_set: metadata is"), "{}", e.message);
+        assert_eq!(h.fail(set(0, serde_json::json!({}))).code, Code::BadRequest);
+        assert_eq!(f.guest.mds.snapshot().version, 1, "refused sets change nothing");
     }
 
     #[test]

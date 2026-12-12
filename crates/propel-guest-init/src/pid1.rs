@@ -1,10 +1,11 @@
-//! PID 1 proper (spec §4.2), Linux only: the order of operations, the vsock listeners and the
-//! reap / power-off loop. Everything it calls is tested in its own module; this file is the
+//! PID 1 proper (spec §4.2), Linux only: the order of operations, the vsock listeners, the
+//! metadata service's listener and the reap / power-off loop. Everything it calls is tested in its own module; this file is the
 //! wiring, exercised end to end by the KVM integration run.
 
 use crate::control::{Guest, Paths, Shutdown};
 use crate::java::Java;
 use crate::logstore::{LogStore, MEMORY_ROTATE_AT, ROTATE_AT};
+use crate::mds::Mds;
 use crate::mounts;
 use crate::netlink::linux::{Rtnl, ifindex};
 use crate::reaper::{Mode, Reaper};
@@ -300,6 +301,7 @@ pub fn run() -> ! {
     start_step_thread();
     let java = Arc::new(Java::new(reaper));
     let shutdown = Arc::new(Shutdown::default());
+    let mds = Arc::new(Mds::new(Some(propel_proto::mds::STATE_FILE.into())));
     let g = Arc::new(Guest {
         mode,
         launch: launch.clone(),
@@ -309,8 +311,15 @@ pub fn run() -> ! {
         started,
         paths: Paths::default(),
         shutdown: shutdown.clone(),
+        mds: mds.clone(),
     });
     start_control_thread(g);
+    // Before the JVM, so a plugin finds it at once (it answers 503 / version 0 until the host's
+    // first `mds_set`). Never fatal: the server runs without it.
+    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, propel_proto::mds::PORT));
+    if let Err(e) = crate::mds::start(addr, mds) {
+        report(&logs, &format!("metadata service on {addr}: {e}"));
+    }
 
     if mode == GuestMode::Durable {
         let jar = Path::new(guest::FLUSH_JAR);

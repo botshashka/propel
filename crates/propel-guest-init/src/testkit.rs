@@ -6,6 +6,7 @@
 use crate::control::{Guest, Paths, Shutdown};
 use crate::java::Java;
 use crate::logstore::{LogStore, MAX_READ, ROTATE_AT};
+use crate::mds::Mds;
 use crate::reaper::{Mode, Reaper};
 use crate::step::{Clock, StepSys};
 use propel_proto::control::GuestMode;
@@ -46,7 +47,11 @@ pub fn wait_for_line(logs: &LogStore, needle: &str) -> u64 {
     }
 }
 
-/// A run-mode [`Guest`] whose files live under `dir` and whose `jcmd` is `jcmd`.
+/// Where a test guest under `dir` keeps the metadata service's state file.
+pub const MDS_STATE_FILE: &str = "metadata.json";
+
+/// A run-mode [`Guest`] whose files live under `dir` and whose `jcmd` is `jcmd`. Its metadata
+/// service state is fresh (version 0) and written to `dir/`[`MDS_STATE_FILE`].
 pub fn guest(dir: &Path, logs: Arc<LogStore>, java: Arc<Java>, debug_exec: bool, jcmd: PathBuf) -> Guest {
     let mut launch = LaunchConfig::new(vec!["-Xmx1G".into()]);
     launch.debug_exec = debug_exec;
@@ -65,6 +70,7 @@ pub fn guest(dir: &Path, logs: Arc<LogStore>, java: Arc<Java>, debug_exec: bool,
             server_dir: dir.join("server"),
         },
         shutdown: Arc::new(Shutdown::default()),
+        mds: Arc::new(Mds::new(Some(dir.join(MDS_STATE_FILE)))),
     }
 }
 
@@ -104,6 +110,9 @@ pub struct FakeVm {
     pub uds: PathBuf,
     pub guest: Arc<Guest>,
     pub clock: Arc<FakeClock>,
+    /// The guest's metadata service state (the same as `guest.mds`): what the host pushed with
+    /// `mds_set`, for host-side tests to assert on ([`Mds::snapshot`]).
+    pub mds: Arc<Mds>,
 }
 
 /// The stand-in server: prints Paper's Done line, answers each console line with the real
@@ -172,10 +181,12 @@ pub fn fake_vm(lag_ns: i64, refuse_first: u32, debug_exec: bool, lp_line: &str) 
             });
         }
     });
+    let mds = guest.mds.clone();
     FakeVm {
         dir: d,
         uds,
         guest,
         clock,
+        mds,
     }
 }
