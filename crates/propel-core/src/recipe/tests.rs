@@ -56,7 +56,7 @@ dns    = ["1.1.1.1"]                        # used only when egress = "nat"
 ready    = "slp"                            # "slp" | "log:<regex>"; both also require Paper's "Done (" line
 warmup   = [ {{ line = "lp creategroup base", expect = "successfully created", timeout = "10s" }} ]
 settle   = "3s"                             # the default
-warmup_join = true                          # default unless online-mode or white-list: one offline login through configuration
+warmup_join = true                          # default unless online-mode or white-list: one offline join, then its files are removed
 prep     = true                             # GC.run + drop_caches before pause (needs init_on_free=1)
 max_age  = "7d"
 debug_exec = true

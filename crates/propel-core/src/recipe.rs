@@ -244,10 +244,9 @@ pub struct SnapshotSpec {
     pub max_age: HumanDuration,
     pub debug_exec: bool,
     /// One offline join of a throwaway player before the snapshot, so a restored server's first
-    /// real join skips Paper's first-ever login and configuration (class loading, JIT). The join
-    /// stops at `FinishConfiguration`, before Play, so Paper places no player and saves nothing;
-    /// the build still scrubs the player's files. Default: on, unless `online-mode` or
-    /// `white-list` is on ([`Recipe::warmup_join`]).
+    /// real join skips Paper's first-ever login and configuration (class loading, JIT). The
+    /// player's files are removed again. Default: on, unless `online-mode` or `white-list` is
+    /// on ([`Recipe::warmup_join`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warmup_join: Option<bool>,
 }

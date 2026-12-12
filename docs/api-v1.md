@@ -457,8 +457,8 @@ shortened):
 {"event":"progress","phase":"boot","msg":"ready in 12.4 s (Paper Done 8.1 s)"}
 {"event":"progress","phase":"warmup","msg":"[1/1] lp creategroup base"}
 {"event":"progress","phase":"warmup","msg":"warmup join as PropelWarmup (protocol 777)"}
-{"event":"progress","phase":"warmup","msg":"configured in … ms (logged in at … ms); closed before Play"}
-{"event":"progress","phase":"warmup","msg":"scrubbed PropelWarmup: nothing was saved"}
+{"event":"progress","phase":"warmup","msg":"joined in … ms (… packets in Play); waiting for PropelWarmup to leave"}
+{"event":"progress","phase":"warmup","msg":"PropelWarmup left; removed 4 (world/players/data/eb5abcb6-ece6-3229-9839-f210e856f29f.dat, …, usercache.json)"}
 {"event":"progress","phase":"settle","msg":"settling 3 s"}
 {"event":"progress","phase":"settle"}
 …

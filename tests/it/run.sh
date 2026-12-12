@@ -37,7 +37,8 @@
 #                                #   daemon restart keeping the gateway
 #   run.sh it17                  # snap with 2 players: transferred, the successor/a reset/a fork/a
 #                                #   fresh spawn at the checkpoint, a volume refused; no warmup trace
-#                                #   after a stop; 2 clones' metadata, a long poll woken < 200 ms
+#                                #   on a restore, no warmup player file after a stop; 2 clones'
+#                                #   metadata, a long poll woken < 200 ms
 #   run.sh it18                  # online mode against a mock session server: Play on a spawn, a
 #                                #   zero-kick reset, a wake on join and a +24h restore
 #   run.sh upgrade               # IT-upgrade: the upgrade sequence restarts the daemon over a hot
@@ -482,8 +483,8 @@ cmd_it13() {
     || die "IT-13: a join time is missing (warmed reconnect median '$wmed', virgin '$ga')"
   awk -v w="$wmed" -v v="$ga" 'BEGIN { exit !(w < v) }' \
     || die "IT-13: the warmed reconnect (median $wmed ms) isn't faster than the virgin one ($ga ms)"
-  # A warmup join that stops at FinishConfiguration still leaves both sub-second (only the
-  # config → Play transition stays cold).
+  # The full warmup join into Play (its dwell warms C2 and the Play, chunk and Netty paths) leaves
+  # both sub-second.
   awk -v w="${warm%% *}" -v r="$wmed" 'BEGIN { exit !(w < 1000 && r < 1000) }' \
     || die "IT-13: the warmed first join (${warm%% *} ms) or reconnect (median $wmed ms) isn't sub-second"
 }
@@ -1712,6 +1713,14 @@ mds() {
 mds_body() { sed '1,/^\r$/d'; }
 mds_version() { tr -d '\r' | sed -n 's/^Propel-Metadata-Version: //Ip'; }
 
+# `offline_uuid NAME`: the offline-mode UUID (v3 of "OfflinePlayer:NAME"), as Paper names its files.
+offline_uuid() {
+  local h
+  h=$(printf 'OfflinePlayer:%s' "$1" | md5sum | cut -c1-32)
+  h=${h:0:12}3${h:13:3}$(printf '%x' $(((16#${h:16:1} & 3) | 8)))${h:17}
+  echo "${h:0:8}-${h:8:4}-${h:12:4}-${h:16:4}-${h:20:12}"
+}
+
 # `half_open PORT`: host sockets on PORT neither listening nor closed (TIME-WAIT is closed).
 half_open() {
   sudo ss -Htan "( sport = :$1 or dport = :$1 )" | grep -cv -e '^LISTEN' -e '^TIME-WAIT' || true
@@ -1741,13 +1750,14 @@ drops() {
 # spliced into the successor (same slot and address), whose state is the checkpoint's; a reset of
 # the successor, the fork and a fresh `spawn midgame` all start at the checkpoint, not the
 # recipe's snapshot; no half-open socket is left; a volume-backed instance is refused.
-# (b) The build's warmup join (FinishConfiguration only) leaves nothing: no PropelWarmup files
-# and no usercache entry, even after a graceful stop that saved a real player.
+# (b) The build's warmup join (into Play, then scrubbed) leaves nothing on a fresh restore: no
+# PropelWarmup files and no usercache entry; after a real player joined and a graceful stop, that
+# player's files are saved and still no PropelWarmup player file exists.
 # (c) Two clones with their own metadata, served inside each guest on 127.0.0.1:7172; a long
 # poll wakes on `metadata set` within 200 ms; a reset re-pushes (version + 1); no guest → host
 # connection, and the service isn't reachable from the host.
 cmd_it17() {
-  local f s succ fork g r a b id sid host port rc v uuid=eb5abcb6-ece6-3229-9839-f210e856f29f
+  local f s succ fork g r a b id sid host port rc v carol uuid=eb5abcb6-ece6-3229-9839-f210e856f29f
   local c1 c2 lp lpid t0 woke d0 out ip
   local -a pids=()
   trap 'for p in "${pids[@]}"; do kill "$p" 2> /dev/null; done
@@ -1831,24 +1841,32 @@ cmd_it17() {
   # (b) -----------------------------------------------------------------------------------------
   f=$IT/it17-b.json
   spawn_it "IT-17" "$f"
-  host=$(game_host "$f")
   id=$(id_of "$f")
+  # Freshly restored: the scrub before the snapshot left no PropelWarmup file and no usercache
+  # entry (nothing has saved usercache.json since).
+  out=$(sp exec "$id" --shell -- sh -c "find /srv/server -name '$uuid*'; grep -l PropelWarmup /srv/server/usercache.json 2> /dev/null || true")
+  [ -z "$out" ] || die "IT-17: a fresh restore has a PropelWarmup trace: $out"
+  carol=$(offline_uuid Carol)
   a=$IT/it17-carol.client
   client Carol "$a" --no-transfer
   client_event "$a" '.event == "play" and .n == 1' 60
   stop_clients "$a"
-  # A graceful stop saves usercache.json and every player's files; the VM stays up for the check.
+  # A graceful stop saves every player's files; the VM stays up for the check.
   sp exec "$id" stop > /dev/null 2>&1 || true
   # shellcheck disable=SC2016 # expanded by the guest's bash
   sp exec "$id" --shell --timeout 60s -- bash -c 'for _ in $(seq 1 500); do
       for c in /proc/[0-9]*/comm; do [ "$(cat "$c" 2> /dev/null)" = java ] && continue 2; done; exit 0
     done; exit 1' > /dev/null || die "IT-17: the server didn't stop"
-  sp exec "$id" --shell -- grep -q '"Carol"' /srv/server/usercache.json \
-    || die "IT-17: the stop didn't save usercache.json (no Carol)"
-  out=$(sp exec "$id" --shell -- sh -c "find /srv/server -name '$uuid*'; grep -l PropelWarmup /srv/server/usercache.json || true")
-  [ -z "$out" ] || die "IT-17: PropelWarmup left a trace after the stop: $out"
+  # Carol's files are on disk (Paper 26.3's players/data or the legacy playerdata)...
+  out=$(sp exec "$id" --shell -- find /srv/server \( -path '*/players/data/*' -o -path '*/playerdata/*' \) -name "$carol.dat")
+  [ -n "$out" ] || die "IT-17: the stop didn't save Carol's player data ($carol.dat)"
+  # ...and none of PropelWarmup's: data, stats or advancements, new or legacy layout. (Paper's
+  # in-memory user cache may write a name → UUID line for it to usercache.json: no player file.)
+  out=$(sp exec "$id" --shell -- find /srv/server \( -path '*/players/*' -o -path '*/playerdata/*' \
+    -o -path '*/stats/*' -o -path '*/advancements/*' \) -name "$uuid*")
+  [ -z "$out" ] || die "IT-17: PropelWarmup's player files after the stop: $out"
   kill_inst "$f"
-  log "IT-17 (b): no PropelWarmup file or usercache entry after a graceful stop (Carol's saved)"
+  log "IT-17 (b): a fresh restore has no PropelWarmup file or usercache entry; after a graceful stop Carol's data is saved and no PropelWarmup player file exists"
 
   # (c) -----------------------------------------------------------------------------------------
   d0=$(drops)

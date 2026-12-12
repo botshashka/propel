@@ -75,9 +75,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `mc::slp` (Server List Ping), `mc::handshake` (the bounded Handshake + Login Start sniffer, the gateway's own
   answers — `serve_status`, `legacy_status`, `login_disconnect`, `asleep_status` — and
   the console-safe `transfer_host` / `safe_player` / `transfer_command`), `mc::join` (the
-  build's warmup join: an offline login as `PropelWarmup` through configuration, closed the
-  moment the server sends `FinishConfiguration` (never acknowledged, so Paper never places the
-  player), at the SLP's protocol, compression and Known Packs handled, bounded by one deadline),
+  build's warmup join: an offline login as `PropelWarmup` through configuration into Play, at the
+  SLP's protocol, compression and Known Packs handled, bounded by one deadline),
   `console` (ANSI stripping for `--expect`), `boot` (server images, readiness,
   `boot::linux::Instance` — a booted VM whose one resource guard tears everything down in order
   on drop). Build stack: `resolve` (Fill v3, Modrinth v2, url, path, files, world → verified
@@ -92,8 +91,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `Hypervisor` trait; `fc::vm::Firecracker` implements it on Linux), `build` (the §5.4 pipeline
   over a `Hypervisor` and `ImageOps`, so unit tests drive it with fakes; the bake writes the
   default `bukkit.yml` (`connection-throttle: -1`) unless `[[files]]` brings one, and with
-  `snapshot.warmup_join` the snapshot boot joins once through configuration and has the guest
-  `forget_player` (a defensive scrub) before settle and prep), `snapshots` (commit,
+  `snapshot.warmup_join` the snapshot boot joins once, waits for `left the game` and has the
+  guest `forget_player` before settle and prep), `snapshots` (commit,
   the hot tier in `snapshots::hot` — hugetlbfs through a shared mapping or tmpfs; `scan_pages`
   maps the staging file, skips holes and zero pages and copies on up to 4 threads — the disk tier,
   `warm`, `rm`, `prune` (expired and stale by default; `keep_expired` / `keep_stale`), `ensure_hot`,
