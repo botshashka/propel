@@ -792,7 +792,7 @@ impl Resolver<'_> {
                 build.id, d.checksums.sha256
             )));
         }
-        progress(format!("  {title} {v} build {} ({} bytes)", build.id, d.size));
+        progress(format!("{title} {v} build {} ({} bytes)", build.id, d.size));
         // The size is checked on download through the sha256 (Fill's size is the same object's).
         Ok(LockedServer {
             kind: kind.clone(),
@@ -879,7 +879,7 @@ impl Resolver<'_> {
             )));
         }
         progress(format!(
-            "  Purpur {v} build {id} (sha256 {sha256}, pinned in propel.lock)"
+            "Purpur {v} build {id} (sha256 {sha256}, pinned in propel.lock)"
         ));
         Ok(LockedServer {
             kind: ServerType::Purpur,
@@ -1014,7 +1014,7 @@ impl Resolver<'_> {
         }
         let vanilla = self.mojang_server(game, progress, invalid, downloads)?;
         progress(format!(
-            "  Fabric {game} loader {loader} installer {installer} ({} libraries)",
+            "Fabric {game} loader {loader} installer {installer} ({} libraries)",
             libraries.len()
         ));
         Ok(LockedServer {
@@ -1138,7 +1138,7 @@ impl Resolver<'_> {
     }
 
     fn download_blob(&self, url: &str, check: &Check, progress: &mut dyn FnMut(String)) -> Result<Sha256Hex> {
-        progress(format!("  downloading {url}"));
+        progress(format!("downloading {url}"));
         let r = self
             .http
             .download_with(url, &[], |body| self.store.ingest(body, check));

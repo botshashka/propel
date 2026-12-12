@@ -526,9 +526,9 @@ fn exec_runs_console_lines_and_shell_commands() {
     let r = d.run(&["exec", I1, "--shell", "--", "uname", "-r"]);
     assert_eq!((r.code, r.out.as_str()), (0, "uname -r\n"));
     let r = d.run(&["exec", I1, "--shell", "--", "false", "x"]);
+    // The child's status is the command's, with no error line of Propel's own.
     assert_eq!(r.code, 1);
-    assert_eq!(r.out, "false x\n");
-    assert!(r.err.contains("`false x` exited with status 1"), "{}", r.err);
+    assert_eq!((r.out.as_str(), r.err.as_str()), ("false x\n", ""));
     let r = d.run(&["--json", "exec", "nope", "list"]);
     assert_eq!(r.code, 5);
 }
@@ -692,6 +692,82 @@ fn logs_print_the_paper_log() {
     let r = d.run(&["logs"]);
     assert_eq!(r.code, 2);
     assert!(r.err.ends_with("hint:  propel logs <name>\n"), "{}", r.err);
+}
+
+#[test]
+fn a_follow_ends_with_its_instance_and_fails_when_it_crashed() {
+    let d = with_instances(1);
+    let end = |state: InstanceState, error: Option<ErrorObject>| {
+        let fake = d.fake.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let mut s = fake.state();
+            let mut i = s.instances.remove(0);
+            i.state = state;
+            i.error = error;
+            s.exited.push(i);
+        })
+    };
+    let t = end(
+        InstanceState::Crashed,
+        Some(ErrorObject::new(ErrorCode::GuestCrashed, "the JVM exited 137")),
+    );
+    let r = d.run(&["logs", "-f", I1]);
+    t.join().unwrap();
+    assert_eq!(r.code, ErrorCode::GuestCrashed.exit_code(), "{}", r.err);
+    assert!(r.out.ends_with("[00:00:03 INFO]: left\n"), "{}", r.out);
+    assert!(r.err.contains("the JVM exited 137"), "{}", r.err);
+
+    // Crashed with no error recorded: still a failure, named.
+    d.fake.state().exited.clear();
+    d.run(&["-q", "spawn", "lp-demo"]);
+    let id = d.fake.state().instances[0].id.clone();
+    let t = end(InstanceState::Failed, None);
+    let r = d.run(&["logs", "-f", &id]);
+    t.join().unwrap();
+    assert_eq!(r.code, ErrorCode::GuestCrashed.exit_code(), "{}", r.err);
+    assert!(r.err.contains(" failed"), "{}", r.err);
+
+    // Stopped (a kill): the follow just ends.
+    d.fake.state().exited.clear();
+    d.run(&["-q", "spawn", "lp-demo"]);
+    let id = d.fake.state().instances[0].id.clone();
+    let t = end(InstanceState::Stopped, None);
+    let r = d.run(&["logs", "-f", &id]);
+    t.join().unwrap();
+    assert_eq!(r.code, 0, "{}", r.err);
+}
+
+#[test]
+fn a_spawn_that_rewarmed_its_snapshot_says_so() {
+    let mut i = fake::instance(1, Some("a".into()), SNAPSHOT_ID);
+    i.timings_ms.warm = Some(1830.0);
+    let plain = crate::ui::Style::PLAIN;
+    let lines = crate::instances::spawned_lines(std::slice::from_ref(&i), plain, false, false);
+    assert!(lines[0].ends_with("warmed from disk in 1830 ms"), "{lines:?}");
+    // Verbose shows it among the timings instead.
+    let lines = crate::instances::spawned_lines(&[i], plain, true, false);
+    assert!(!lines[0].contains("warmed from disk"), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains(" · warm 1830 ms")), "{lines:?}");
+
+    // The spinner asks for the snapshot's hot tier first (an evicted one is re-warmed).
+    let d = Daemon::start();
+    let r = d.run(&["spawn", "lp-demo"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        d.calls().iter().any(|c| c.starts_with("get_snapshot")),
+        "{:?}",
+        d.calls()
+    );
+}
+
+#[test]
+fn ls_quiet_prints_one_id_per_line() {
+    let d = with_instances(2);
+    let r = d.run(&["-q", "ls"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let ids: Vec<String> = d.fake.state().instances.iter().map(|i| i.id.clone()).collect();
+    assert_eq!(r.out, format!("{}\n{}\n", ids[0], ids[1]));
 }
 
 /// The real Paper 26.3 log of an offline server (see `logfilter`).

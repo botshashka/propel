@@ -1024,8 +1024,8 @@ impl Backend for FakeBackend {
             }
             offset = next;
         }
-        // A follow ends when its client is gone.
-        while follow && wanted() {
+        // A follow ends when its client is gone, or the instance ended.
+        while follow && wanted() && find_instance(&self.state().instances, arg).is_some() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         Ok(())

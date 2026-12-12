@@ -684,13 +684,8 @@ impl VmBridge for WslBridge {
             args.push("--exec");
             args.extend(command.iter().map(String::as_str));
         }
-        match self.wslctl.attach(&args)? {
-            0 => Ok(()),
-            n => Err(PropelError::Internal(format!(
-                "`wsl.exe {}` exited with status {n}",
-                show_args(&args)
-            ))),
-        }
+        crate::exit_with(self.wslctl.attach(&args)?);
+        Ok(())
     }
 
     /// WSL2 sizes the VM all its distros share from `.wslconfig`: nothing to change here.

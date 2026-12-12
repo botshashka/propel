@@ -90,13 +90,7 @@ pub fn exec_at(uds: &Path, opts: &ExecOpts, o: Out, out: &mut dyn Write, err: &m
             write!(out, "{}", r.stdout).map_err(PropelError::internal)?;
             write!(err, "{}", r.stderr).map_err(PropelError::internal)?;
         }
-        if r.status != 0 {
-            return Err(PropelError::Internal(format!(
-                "`{}` exited with status {}",
-                a.argv.join(" "),
-                r.status
-            )));
-        }
+        crate::exit_with(r.status);
         return Ok(());
     }
     let expect = a

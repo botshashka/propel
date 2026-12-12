@@ -265,10 +265,13 @@ fn a_daemon_that_never_answers_is_unreachable_not_a_hang() {
     assert_eq!(e.code(), ErrorCode::DaemonUnreachable);
     let m = e.to_string();
     assert!(m.contains("GET /v1/health: no answer from the daemon in"), "{m}");
+    assert!(m.contains("in 300 ms; is it wedged?"), "{m}");
     assert!(m.contains("journalctl -u propel.service"), "{m}");
-    assert!(
+    // A bridged user's way in is through the VM; a Linux user's is the host's journal.
+    assert_eq!(
         m.contains("propel vm shell -- journalctl"),
-        "a bridged user's way in: {m}"
+        cfg!(any(target_os = "macos", target_os = "windows")),
+        "{m}"
     );
     // A stream waits for its head the same way.
     let e = c

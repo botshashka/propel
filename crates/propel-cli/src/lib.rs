@@ -109,12 +109,27 @@ where
         verbose: cli.global.verbose,
         ui: term,
     };
+    CHILD_EXIT.with(|c| c.set(None));
     match ctx().and_then(|ctx| dispatch(cli, &ctx, o, out, err)) {
-        Ok(()) => 0,
+        Ok(()) => CHILD_EXIT.with(std::cell::Cell::take).unwrap_or(0),
         Err(e) => {
             report(&e, o, err);
             e.exit_code()
         }
+    }
+}
+
+thread_local! {
+    /// The status a command that ran a child (`vm shell`, `exec --shell`) passes on.
+    static CHILD_EXIT: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Ends the command with a child's exit `status`, as a shell would: its own output already
+/// said what went wrong, so no `error[…]` line follows. A status outside 1–255 (a signal) is 1.
+pub(crate) fn exit_with(status: i32) {
+    if status != 0 {
+        let code = u8::try_from(status).ok().filter(|&c| c != 0).unwrap_or(1);
+        CHILD_EXIT.with(|c| c.set(Some(code)));
     }
 }
 

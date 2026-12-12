@@ -163,6 +163,13 @@ pub fn spawned_lines(v: &[Instance], s: Style, verbose: bool, reset: bool) -> Ve
         } else if let Some(ms) = t.api_to_ready {
             row.push_str(&format!("   {}", s.ok(ui::ms(ms))));
         }
+        if let Some(w) = t.warm.filter(|_| !verbose) {
+            // Its hot tier had been evicted: this spawn re-warmed it from the disk tier.
+            row.push_str(&format!(
+                "   {}",
+                s.dim(format!("warmed from disk in {}", ui::ms(w)))
+            ));
+        }
         if reset {
             row.push_str(&format!("   {}", s.dim("rolled back")));
             if let Some(n @ 1..) = i.transferred {
@@ -467,9 +474,17 @@ pub fn spawn(c: &Client, a: &SpawnArgs, snapshot: Option<String>, o: Out, out: &
         None if req.count > 1 => format!("{} × {}", req.snapshot, req.count),
         None => req.snapshot.clone(),
     };
+    // An evicted hot tier is re-warmed from disk first: said, as it takes seconds.
+    let cold = req.volume.is_none()
+        && !o.quiet
+        && !o.json
+        && c.get::<Snapshot>(&format!("/v1/snapshots/{}", seg(&req.snapshot)))
+            .is_ok_and(|x| x.hot_state.as_deref().is_some_and(|h| h != "present"));
     sp.set_phase(
         &format!("Spawning {what}"),
-        if req.rebuild_stale {
+        if cold {
+            "warming its memory from disk first"
+        } else if req.rebuild_stale {
             "rebuilds it first if it is stale"
         } else if req.volume.is_some() {
             "restores its last hibernate, or boots the world"
@@ -531,6 +546,10 @@ pub fn ls(c: &Client, a: &LsArgs, o: Out, out: &mut dyn Write) -> Result<()> {
 pub fn emit_ls(v: &[Instance], o: Out, out: &mut dyn Write) -> Result<()> {
     if o.json {
         return emit_json(out, &v);
+    }
+    if o.quiet {
+        // One id per line, for scripts (`propel kill $(propel ls -q)`).
+        return v.iter().try_for_each(|i| line(out, &i.id));
     }
     ls_lines(v, o.style(), o.verbose > 0, jiff::Timestamp::now())
         .into_iter()
@@ -833,13 +852,7 @@ pub fn exec(c: &Client, a: &ExecArgs, o: Out, out: &mut dyn Write, err: &mut dyn
             write!(out, "{}", r.stdout).map_err(PropelError::internal)?;
             write!(err, "{}", r.stderr).map_err(PropelError::internal)?;
         }
-        if r.status != 0 {
-            return Err(PropelError::Internal(format!(
-                "`{}` exited with status {}",
-                a.flags.argv.join(" "),
-                r.status
-            )));
-        }
+        crate::exit_with(r.status);
         return Ok(());
     }
     let r: ExecResponse = serde_json::from_value(v).map_err(bad_answer)?;
@@ -904,7 +917,30 @@ pub fn logs(c: &Client, a: &LogsArgs, o: Out, out: &mut dyn Write) -> Result<()>
     if open && let Some(held) = filter.as_mut().and_then(NoiseFilter::finish) {
         write_or_stop(out, &held)?;
     }
+    if a.follow && open {
+        // The follow ended with the instance: a crash is the command's failure too, so a
+        // script watching `logs -f` sees it.
+        return followed_to_the_end(c, &target);
+    }
     Ok(())
+}
+
+/// After a `logs -f` that ran until instance `target` ended: its error when it crashed or
+/// failed, else nothing (a `kill`, a `hibernate`).
+fn followed_to_the_end(c: &Client, target: &str) -> Result<()> {
+    let Ok(i) = c.get::<Instance>(&format!("/v1/instances/{}", seg(target))) else {
+        return Ok(());
+    };
+    if !matches!(i.state, InstanceState::Crashed | InstanceState::Failed) {
+        return Ok(());
+    }
+    Err(match i.error {
+        Some(e) => PropelError::Reported(e),
+        None => PropelError::GuestCrashed {
+            message: format!("instance {} {}", i.name.as_deref().unwrap_or(&i.id), i.state),
+            log_tail: Vec::new(),
+        },
+    })
 }
 
 /// `ping <INSTANCE>`: a running instance's forwarded game port. Through a daemon on another host

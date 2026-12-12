@@ -79,9 +79,13 @@ fn timed_out(e: &std::io::Error) -> bool {
     )
 }
 
-/// Where a daemon that doesn't answer logs: on its Linux host, or in the bridge's VM, which
-/// `propel vm shell` reaches (macOS, Windows).
-pub const WHERE_TO_LOOK: &str = "`journalctl -u propel.service` where it runs; on macOS and Windows, `propel vm shell -- journalctl -u propel.service`";
+/// Where a daemon that doesn't answer logs: in the bridge's VM, which `propel vm shell` reaches
+/// (macOS, Windows), or on the Linux host it runs on.
+pub const WHERE_TO_LOOK: &str = if cfg!(any(target_os = "macos", target_os = "windows")) {
+    "its log: `propel vm shell -- journalctl -u propel.service`"
+} else {
+    "its log: `journalctl -u propel.service` on the host it runs on"
+};
 
 /// The error for a read or write of `what` that failed with `e`: a timeout is the daemon not
 /// answering (`daemon_unreachable`, with where to look), anything else `other`.
@@ -96,8 +100,8 @@ fn io_error(
         PropelError::DaemonUnreachable {
             host: host.to_owned(),
             message: format!(
-                "{what}: no answer from the daemon in {} s; is it wedged? ({WHERE_TO_LOOK})",
-                timeout.as_secs()
+                "{what}: no answer from the daemon in {}; is it wedged? (see {WHERE_TO_LOOK})",
+                propel_core::error::human_ms(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
             ),
         }
     } else {

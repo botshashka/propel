@@ -447,13 +447,8 @@ impl VmBridge for Bridge {
     fn shell(&self, command: &[String]) -> Result<()> {
         let mut args = vec!["shell", "--workdir", "/", VM];
         args.extend(command.iter().map(String::as_str));
-        match self.limactl.attach(&args)? {
-            0 => Ok(()),
-            n => Err(PropelError::Internal(format!(
-                "`limactl {}` exited with status {n}",
-                args.join(" ")
-            ))),
-        }
+        crate::exit_with(self.limactl.attach(&args)?);
+        Ok(())
     }
 
     /// Lima changes a stopped VM, so an idle running one is stopped first and starts again with
