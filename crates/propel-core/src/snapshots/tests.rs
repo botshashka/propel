@@ -166,6 +166,7 @@ impl HotEnv for Counting {
         assert!(self.mounts.get() > 0, "create before mount");
         if self.refuse {
             return Err(PropelError::CapacityExhausted {
+                unit: "pages".into(),
                 resource: "hugepages".into(),
                 need: bytes,
                 available: 0,
@@ -1445,4 +1446,34 @@ fn a_manifest_naming_an_image_outside_the_store_is_malformed() {
         .find(|e| e.id == m.id)
         .unwrap();
     assert!(matches!(entry.manifest, Err((Unusable::Malformed, _))));
+}
+
+#[test]
+fn a_running_daemon_evicts_one_idle_hot_tier_of_either_kind_never_its_own_or_a_live_ones() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let mut a = fx.with_disk(Some("a"), 1, 1);
+    let b = fx.with_disk(Some("b"), 2, 2);
+    let mut c = fx.with_disk(Some("c"), 3, 3);
+    let mut only = fx.snapshot(Some("m"), 4, 4);
+    let ha = on_hugetlbfs(&fx, &mut a);
+    let hc = on_hugetlbfs(&fx, &mut c);
+    on_hugetlbfs(&fx, &mut only);
+    let _live = live_instance(s, &c);
+    let env = Counting::default();
+    assert!(hot_ready_as(&a, Some(&HotKind::Hugetlbfs)) && hot_ready_as(&a, None));
+    assert!(!hot_ready_as(&a, Some(&HotKind::Tmpfs)));
+    assert!(hot_ready_as(&b, Some(&HotKind::Tmpfs)));
+
+    // a is the oldest, but the operation itself restores from it: b (tmpfs, RAM) goes.
+    let ev = evict_one(s, &[a.id.as_str()], &env).unwrap();
+    assert_eq!(ev.id, b.id);
+    assert_eq!(load(s, &b.id).unwrap().artifacts.mem.tiers.hot, None);
+    assert!(!hot_ready_as(&load(s, &b.id).unwrap(), None));
+    // Then a; c is live and the memory-only one is all it has: nothing more.
+    assert_eq!(evict_one(s, &[], &env).unwrap().id, a.id);
+    assert!(!ha.exists() && hc.exists());
+    assert_eq!(evict_one(s, &[], &env), None);
+    assert_eq!(load(s, &only.id).unwrap(), only);
+    assert_eq!(*env.released.borrow(), [HotKind::Tmpfs, HotKind::Hugetlbfs]);
 }

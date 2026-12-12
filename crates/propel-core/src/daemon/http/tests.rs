@@ -565,6 +565,7 @@ async fn a_followed_log_ends_when_its_client_goes_away() {
 #[test]
 fn error_responses_carry_the_status_body_and_retry_after() {
     let r = ApiError(PropelError::CapacityExhausted {
+        unit: "pages".into(),
         resource: "pool".into(),
         need: 2,
         available: 1,

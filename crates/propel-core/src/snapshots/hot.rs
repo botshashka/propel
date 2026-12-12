@@ -514,7 +514,7 @@ pub struct SystemHot {
 pub fn tmpfs_admits(meminfo: &str, outstanding: u64, bytes: u64) -> Result<()> {
     let avail = crate::instance::mem_available(meminfo)
         .ok_or_else(|| PropelError::Internal("/proc/meminfo has no MemAvailable".into()))?;
-    crate::instance::ram_admits(avail, outstanding, bytes)
+    crate::instance::ram_admits(avail, outstanding, bytes, crate::instance::RamUse::TmpfsHot)
 }
 
 #[cfg(target_os = "linux")]
@@ -543,10 +543,14 @@ impl HotEnv for SystemHot {
             if self.admit_ram {
                 // Held until the file exists, like a sandbox's admission.
                 let _l = self.host_lock()?;
-                let meminfo = std::fs::read_to_string("/proc/meminfo")
-                    .map_err(|e| PropelError::io("read", Path::new("/proc/meminfo"), e))?;
-                let outstanding = crate::instance::linux::outstanding_here(&self.store.instances(), None).1;
-                tmpfs_admits(&meminfo, outstanding, bytes)?;
+                let (pages, ram) = crate::instance::linux::outstanding_here(&self.store.instances(), None);
+                crate::instance::admit_ram(
+                    &self.pool(),
+                    pages,
+                    ram,
+                    bytes,
+                    crate::instance::RamUse::TmpfsHot,
+                )?;
             }
             return HotFile::create(kind, path, bytes);
         }
@@ -557,6 +561,7 @@ impl HotEnv for SystemHot {
         let instances = self.store.instances();
         self.pool().ensure_usable(
             || need + crate::instance::linux::outstanding_here(&instances, None).0,
+            || crate::instance::linux::outstanding_here(&instances, None).1,
             crate::backing::POOL_SLACK_PAGES,
         )?;
         HotFile::create(kind, path, bytes)

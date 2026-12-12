@@ -1237,6 +1237,7 @@ mod daemon;
 #[test]
 fn the_mac_memory_hint_goes_only_on_memory_refusals_without_a_hint() {
     let cap = |resource: &str| PropelError::CapacityExhausted {
+        unit: "pages".into(),
         resource: resource.into(),
         need: 1,
         available: 0,

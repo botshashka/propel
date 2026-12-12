@@ -1012,6 +1012,7 @@ fn capacity_errors_get_the_wslconfig_hint() {
     p.wsl.fake.state().fail.insert(
         "spawn",
         PropelError::CapacityExhausted {
+            unit: "MiB".into(),
             resource: "memory".into(),
             need: 1,
             available: 0,

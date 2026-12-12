@@ -137,7 +137,14 @@ struct Table {
     exited: VecDeque<Instance>,
     /// Volume-backed instances without a VM (`asleep`, `stopped`), as in `instances.d`.
     sleeping: BTreeMap<String, Record>,
+    /// Instances the user killed, newest last (at most [`KILLED_KEPT`]): a reset or checkpoint
+    /// in flight never brings up a successor to one of them.
+    killed: VecDeque<String>,
 }
+
+/// How many killed instance ids [`Table::killed`] remembers: far more than resets and
+/// checkpoints can have in flight.
+const KILLED_KEPT: usize = 1024;
 
 impl Table {
     /// Every instance as `instance::find` resolves arguments: live ones and exited ones.
@@ -258,6 +265,14 @@ struct Start {
     ckpt: checkpoint::Slot,
 }
 
+/// A successor's start refused: the user killed its predecessor while it was being replaced.
+fn killed_meanwhile(pred: &str) -> PropelError {
+    PropelError::NotFound {
+        kind: "instance".into(),
+        id: format!("{pred} (killed while it was being replaced)"),
+    }
+}
+
 fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -337,6 +352,7 @@ impl Supervisor {
         pool.before_release(Box::new(move |n| gr.detach_slot(n)));
         if pool.size() == 0 {
             return Err(PropelError::CapacityExhausted {
+                unit: "slots".into(),
                 resource: "network slots: every slot is locked or its host ports are taken".into(),
                 need: 1,
                 available: 0,
@@ -485,7 +501,13 @@ impl Inner {
     }
 
     /// Resolves, checks (rebuilding a stale one with `rebuild_stale`) and warms snapshot `arg`.
-    fn plan(self: &Arc<Self>, arg: &str, rebuild_stale: bool, deadline: Option<Instant>) -> Result<Plan> {
+    fn plan(
+        self: &Arc<Self>,
+        arg: &str,
+        rebuild_stale: bool,
+        deadline: Option<Instant>,
+        count: u32,
+    ) -> Result<Plan> {
         let store = &self.cfg.store;
         let lock = store.lock_shared()?;
         let now = jiff::Timestamp::now();
@@ -514,8 +536,22 @@ impl Inner {
         }
         let want = self.hot_want(&m);
         let env = self.hot_env();
+        // Admitted before a warm: a refused spawn never spends seconds rehydrating a hot tier
+        // (and pinning it) for instances that can't run.
+        if count > 0 && !snapshots::hot_ready_as(&m, want.as_ref()) {
+            retry_capacity(deadline, || {
+                instance::with_eviction(
+                    || self.precheck(&m, want.as_ref(), count),
+                    || self.evict_idle_hot(&[m.id.as_str()]),
+                )
+            })?;
+        }
+        let id = m.id.clone();
         let hot = retry_capacity(deadline, || {
-            snapshots::ensure_hot(store, &mut m, want.as_ref(), &env)
+            instance::with_eviction(
+                || snapshots::ensure_hot(store, &mut m, want.as_ref(), &env),
+                || self.evict_idle_hot(&[id.as_str()]),
+            )
         })?;
         let gvisor = self.gvisor_restore(&m)?;
         Ok(Plan {
@@ -524,6 +560,27 @@ impl Inner {
             gvisor,
             _store: lock,
         })
+    }
+
+    /// Whether `count` instances of `m` fit beside the hot tier their restore makes first
+    /// (warmed as `want`, or the backing's kind): checked, the pool grown for both, nothing
+    /// reserved.
+    fn precheck(&self, m: &Manifest, want: Option<&crate::manifest::HotKind>, count: u32) -> Result<()> {
+        let mem = m.artifacts.mem.bytes;
+        let kind = want.cloned().unwrap_or(crate::manifest::HotKind::Tmpfs);
+        let (hot_pages, hot_ram) = if kind == crate::manifest::HotKind::Hugetlbfs {
+            (crate::hugepool::pages_for_bytes(mem), 0)
+        } else {
+            (0, mem)
+        };
+        let mem_mib = match &self.cfg.gvisor {
+            Some(_) => m.fingerprint.memory_mib,
+            None => u32::try_from(mem >> 20).unwrap_or(u32::MAX),
+        };
+        let each = Reservation::for_backing(self.cfg.backing.mode, mem_mib);
+        let (pages, ram) = crate::checkpoint::room(each, count, hot_ram);
+        let what = instance::RamUse::of(&each).unwrap_or(instance::RamUse::TmpfsHot);
+        crate::instance::linux::check_room(self.run(), hot_pages + pages, ram, what, None).map(drop)
     }
 
     /// Whether `m`'s memory is only in the object store (no hot file, no ready disk tier): its
@@ -769,8 +826,14 @@ impl Inner {
         turn: Option<Turn>,
         reserved: Option<Reserved>,
         deadline: Option<Instant>,
+        successor_of: Option<&str>,
     ) -> Result<(String, mpsc::Receiver<Result<Instance>>)> {
         self.refuse_if_shut()?;
+        if let Some(pred) = successor_of
+            && guard(&self.table).killed.iter().any(|k| k == pred)
+        {
+            return Err(killed_meanwhile(pred));
+        }
         let dir = instance::dir_of(self.run(), &spec.id);
         std::fs::create_dir_all(&dir).map_err(|e| PropelError::io("create", &dir, e))?;
         let lock = hold_lock(&dir)?;
@@ -779,6 +842,15 @@ impl Inner {
         let (tx, rx) = mpsc::channel();
         let id = spec.id.clone();
         let mut table = guard(&self.table);
+        // Checked again under the table lock the kill takes too: a successor never comes up
+        // after its predecessor was killed.
+        if let Some(pred) = successor_of
+            && table.killed.iter().any(|k| k == pred)
+        {
+            drop(table);
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(killed_meanwhile(pred));
+        }
         let me = self.clone();
         let flag = stop.clone();
         let ckpt = checkpoint::Slot::default();
@@ -833,11 +905,16 @@ impl Inner {
                 egress: spec.egress,
                 keep: spec.keep_slot,
             })?;
-            let a = admit(
-                self.run(),
-                dir,
-                &spec.id,
-                Reservation::for_backing(spec.memory_backing, spec.mem_mib),
+            let a = instance::with_eviction(
+                || {
+                    admit(
+                        self.run(),
+                        dir,
+                        &spec.id,
+                        Reservation::for_backing(spec.memory_backing, spec.mem_mib),
+                    )
+                },
+                || self.evict_idle_hot(&[spec.snapshot.as_str()]),
             )?;
             let (slot, forwarder, release) = lease.into_parts();
             Ok(Prepared::new(slot, forwarder, release, a))
@@ -1013,6 +1090,26 @@ impl Inner {
         Some((r.metadata, r.metadata_version))
     }
 
+    /// Short of room: drops the oldest idle hot tier ([`snapshots::evict_one`]) but those in
+    /// `except` (what the operation restores from). Whether one went.
+    fn evict_idle_hot(&self, except: &[&str]) -> bool {
+        let store = &self.cfg.store;
+        let Ok(_store) = store.lock_shared() else {
+            return false;
+        };
+        match snapshots::evict_one(store, except, &self.hot_env()) {
+            Some(e) => {
+                crate::logln!(
+                    "propel serve: evicted the idle hot tier of {} ({} MiB) to make room; it re-warms from its disk tier",
+                    e.id,
+                    e.pages * crate::backing::HUGEPAGE_MIB
+                );
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Lets `PUT …/metadata` reach live instance `id` again (a checkpoint refused before its
     /// pause).
     fn thaw_mds(&self, id: &str) {
@@ -1041,7 +1138,7 @@ impl Inner {
         let mut started = Vec::new();
         let mut first_err = None;
         for spec in specs {
-            match self.launch(spec, None, None, k.deadline) {
+            match self.launch(spec, None, None, k.deadline, None) {
                 Ok(x) => started.push(x),
                 Err(e) => {
                     first_err = Some(e);
@@ -1448,7 +1545,7 @@ impl Backend for Supervisor {
                 name: l.name().unwrap_or_default().to_owned(),
             });
         }
-        let plan = inner.plan(&req.snapshot, req.rebuild_stale, k.deadline)?;
+        let plan = inner.plan(&req.snapshot, req.rebuild_stale, k.deadline, req.count)?;
         for id in &taken {
             inner.kill_id(id);
         }
@@ -1524,7 +1621,8 @@ impl Backend for Supervisor {
             started_mono_ns: started,
             deadline: Some(Instant::now() + Duration::from_millis(req.timeout_ms.max(1))),
         };
-        let plan = inner.plan(&r.instance.snapshot, false, k.deadline)?;
+        // No pre-check: the old instance's reservation goes to its successor.
+        let plan = inner.plan(&r.instance.snapshot, false, k.deadline, 0)?;
         let mut spec = inner.spec(&plan, r.instance.name.clone(), Some(slot), &k);
         spec.pages = inner.pages(&plan)?;
         // The old instance's slot goes to its successor alone, admitted ahead of every queued
@@ -1560,7 +1658,7 @@ impl Backend for Supervisor {
         // into another instance.
         let succ = spec.id.clone();
         let (_, rx) = inner
-            .launch(spec, Some(turn), Some(reserved), k.deadline)
+            .launch(spec, Some(turn), Some(reserved), k.deadline, Some(&l.id))
             .inspect_err(|_| {
                 // Never started, and its predecessor is gone: neither is a member any more.
                 inner.groups.forget(&succ);
@@ -1762,6 +1860,14 @@ impl Backend for Supervisor {
             }
             Err(e) => return Err(e),
         };
+        // A reset or checkpoint replacing it now never brings up its successor.
+        {
+            let mut t = guard(&inner.table);
+            t.killed.push_back(l.id.clone());
+            while t.killed.len() > KILLED_KEPT {
+                t.killed.pop_front();
+            }
+        }
         // A volume-backed instance's world is flushed first; its volume stays either way.
         inner.forget_instance(&l.id);
         // Gone for good: it leaves its network (whose rules for it came down with its slot).

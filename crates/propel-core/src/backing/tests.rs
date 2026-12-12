@@ -301,7 +301,7 @@ fn spec_rows_with_their_messages() {
     .unwrap_err();
     assert_eq!(
         e.details().unwrap(),
-        serde_json::json!({"resource": "hugepages", "need": 2112, "available": 100, "retry_after_s": 1})
+        serde_json::json!({"resource": "hugepages", "unit": "pages", "need": 2112, "available": 100, "retry_after_s": 1})
     );
     let e = decide(
         BackingRequest::Hugetlb,

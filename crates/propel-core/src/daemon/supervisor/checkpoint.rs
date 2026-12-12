@@ -270,8 +270,44 @@ impl Inner {
                 rules::auto_name(parent.name.as_deref(), names.iter().map(String::as_str))
             }
         };
+        // Slots first (the cheapest refusal), then RAM for the staging copy (and a tmpfs hot
+        // tier, and 4 KiB forks), then the pool grown for the hot tier and hugepage forks —
+        // never past that RAM — with idle hot tiers evicted on a shortfall (never the parent's).
+        let free = self.pool.free();
+        if (req.spawn as usize) > free {
+            return Err(PropelError::CapacityExhausted {
+                unit: "slots".into(),
+                resource: format!(
+                    "instances: {} fork(s) asked for, {free} slot(s) free (propel serve --max-instances)",
+                    req.spawn
+                ),
+                need: u64::from(req.spawn),
+                available: free as u64,
+                retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
+            });
+        }
         let kind = self.cfg.backing.hot_kind();
         let hot_path = store.hot_path(&kind, &id);
+        let fork = Reservation::for_backing(self.cfg.backing.mode, mem_mib);
+        let (fork_pages, fork_ram) = rules::room(fork, req.spawn, 0);
+        let (hot_pages, hot_ram) = if kind == HotKind::Hugetlbfs {
+            (crate::hugepool::pages_for_bytes(mem_bytes), 0)
+        } else {
+            (0, mem_bytes)
+        };
+        let hold = (req.spawn > 0).then(|| rules::forks_reservation(fork, req.spawn));
+        let placeholder = instance::with_eviction(
+            || {
+                check_room(
+                    self.run(),
+                    hot_pages + fork_pages,
+                    mem_bytes + hot_ram + fork_ram,
+                    instance::RamUse::CheckpointStaging,
+                    hold,
+                )
+            },
+            || self.evict_idle_hot(&[parent.id.as_str()]),
+        )?;
         let mut hot_guard = HotGuard {
             path: Some(hot_path.clone()),
             kind: kind.clone(),
@@ -283,21 +319,6 @@ impl Inner {
             env.check(&kind)?;
             None
         };
-        let fork = Reservation::for_backing(self.cfg.backing.mode, mem_mib);
-        let (pages, ram) = rules::room(fork, req.spawn, mem_bytes);
-        check_room(self.run(), pages, ram)?;
-        let free = self.pool.free();
-        if (req.spawn as usize) > free {
-            return Err(PropelError::CapacityExhausted {
-                resource: format!(
-                    "instances: {} fork(s) asked for, {free} slot(s) free (propel serve --max-instances)",
-                    req.spawn
-                ),
-                need: u64::from(req.spawn),
-                available: free as u64,
-                retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
-            });
-        }
         timings.admit = Some(ms(t));
         // Where the VM's memory and state go (made now: nothing may fail between the drain and
         // the hand-over to the instance's thread, which reopens the gate if it refuses).
@@ -465,7 +486,7 @@ impl Inner {
             started_mono_ns: started,
             deadline: Some(deadline),
         };
-        let plan = self.plan(&m.id, false, Some(deadline)).map_err(&failed)?;
+        let plan = self.plan(&m.id, false, Some(deadline), 0).map_err(&failed)?;
         // `spec` pushes past the snapshot's own version (the frozen one).
         let spec = SpawnSpec {
             id: succ_id,
@@ -476,7 +497,7 @@ impl Inner {
         let succ = spec.id.clone();
         self.groups.rename(&l.id, &succ);
         let (_, rx) = self
-            .launch(spec, Some(turn), Some(reserved), Some(deadline))
+            .launch(spec, Some(turn), Some(reserved), Some(deadline), Some(&l.id))
             .inspect_err(|_| {
                 // Never started: the member is the instance again (listed `failed`).
                 self.groups.rename(&succ, &l.id);
@@ -517,6 +538,8 @@ impl Inner {
                     ..self.spec(&plan, Some(n.clone()), None, &k)
                 })
                 .collect();
+            // The forks take over the room held for them.
+            drop(placeholder);
             let forks = self.start_all(specs, &k);
             drop(claim);
             forks.unwrap_or_else(|e| {

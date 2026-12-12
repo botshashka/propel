@@ -715,21 +715,97 @@ pub fn outstanding(live: &[Reservation], consumed: &dyn Fn(&Reservation) -> u64)
     })
 }
 
-/// Whether RAM admits a new 4 KiB guest (or gVisor sandbox) of `bytes`: `MemAvailable` must cover it, every live
-/// guest's unconsumed promise and the headroom.
-pub fn ram_admits(mem_available: u64, outstanding: u64, bytes: u64) -> Result<()> {
+/// What a RAM admission is for: each refusal names its own resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RamUse {
+    /// A 4 KiB guest's anonymous (UFFD) or copy-on-write (file-4k) memory.
+    Guest4k,
+    /// A gVisor sandbox's whole memory.
+    Sandbox,
+    /// A checkpoint's (`snap`) staging copy of the memory, and its 4 KiB forks.
+    CheckpointStaging,
+    /// A hibernate's staging copy of the memory.
+    HibernateStaging,
+    /// A build: its bake VM and the snapshot boot's staging copy.
+    Build,
+    /// A tmpfs hot tier (gVisor's restores read it).
+    TmpfsHot,
+}
+
+impl RamUse {
+    pub fn resource(self) -> &'static str {
+        match self {
+            RamUse::Guest4k => "4 KiB guest RAM",
+            RamUse::Sandbox => "gVisor sandbox RAM",
+            RamUse::CheckpointStaging => "checkpoint staging RAM",
+            RamUse::HibernateStaging => "hibernate staging RAM",
+            RamUse::Build => "build RAM",
+            RamUse::TmpfsHot => "tmpfs hot tier RAM",
+        }
+    }
+
+    /// The RAM use of an instance's reservation (`None`: hugepages).
+    pub fn of(r: &Reservation) -> Option<RamUse> {
+        match r {
+            Reservation::Hugepages { .. } => None,
+            Reservation::Ram { .. } => Some(RamUse::Guest4k),
+            Reservation::Sandbox { .. } => Some(RamUse::Sandbox),
+        }
+    }
+}
+
+/// Whether RAM admits `bytes` more for `what`: `MemAvailable` must cover it, every live guest's
+/// unconsumed promise and the headroom. A refusal counts MiB and says what it is made of.
+pub fn ram_admits(mem_available: u64, outstanding: u64, bytes: u64, what: RamUse) -> Result<()> {
     let need = bytes + outstanding + (RAM_HEADROOM_MIB << 20);
     if mem_available >= need {
         return Ok(());
     }
     Err(PropelError::CapacityExhausted {
-        resource:
-            "RAM for a 4 KiB guest or a gVisor sandbox (its whole memory, plus every live guest's unconsumed share and headroom)"
-                .into(),
-        need: need >> 20,
+        unit: "MiB".into(),
+        resource: format!(
+            "{} ({} MiB for it, {} MiB live guests haven't touched yet, {RAM_HEADROOM_MIB} MiB headroom)",
+            what.resource(),
+            bytes.div_ceil(1 << 20),
+            outstanding.div_ceil(1 << 20),
+        ),
+        need: need.div_ceil(1 << 20),
         available: mem_available >> 20,
         retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
     })
+}
+
+/// A RAM admission against `sys`'s host: first the pool hands back the grown hugepages nothing
+/// holds beyond `keep_pages` (live instances' unconsumed promises) — pages a killed instance
+/// left in the pool still count as used in `MemAvailable` — then `bytes` for `what` must fit
+/// beside `ram_outstanding` and the headroom ([`ram_admits`]).
+pub fn admit_ram(
+    sys: &dyn crate::hugepool::PoolSys,
+    keep_pages: u64,
+    ram_outstanding: u64,
+    bytes: u64,
+    what: RamUse,
+) -> Result<()> {
+    crate::hugepool::release(sys, keep_pages);
+    let avail = sys
+        .mem_available()
+        .ok_or_else(|| PropelError::Internal("/proc/meminfo has no MemAvailable".into()))?;
+    ram_admits(avail, ram_outstanding, bytes, what)
+}
+
+/// Runs `attempt`; while it is refused for capacity and `evict` frees something (an idle hot
+/// tier whose disk tier is ready, never the one being restored), tries again. Propel's own
+/// cache never refuses work: only a host short even without it does.
+pub fn with_eviction<T>(
+    mut attempt: impl FnMut() -> Result<T>,
+    mut evict: impl FnMut() -> bool,
+) -> Result<T> {
+    loop {
+        match attempt() {
+            Err(e) if e.code() == propel_proto::ErrorCode::CapacityExhausted && evict() => {}
+            other => return other,
+        }
+    }
 }
 
 /// `MemAvailable` from `/proc/meminfo`, in bytes.

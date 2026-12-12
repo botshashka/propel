@@ -69,9 +69,11 @@ pub enum PropelError {
         reasons: Vec<IneligibleReason>,
     },
 
-    #[error("capacity exhausted: {resource} needs {need}, {available} available")]
+    #[error("capacity exhausted: {resource} needs {need}{}, {available}{} available", unit_suffix(.unit), unit_suffix(.unit))]
     CapacityExhausted {
         resource: String,
+        /// What `need` and `available` count (`pages`, `MiB`, `slots`, …); empty for none.
+        unit: String,
         need: u64,
         available: u64,
         retry_after_s: u32,
@@ -125,6 +127,14 @@ pub enum PropelError {
     /// in M4), kept verbatim: its code, message, retryability and details.
     #[error("{}", .0.message)]
     Reported(ErrorObject),
+}
+
+fn unit_suffix(unit: &str) -> String {
+    if unit.is_empty() {
+        String::new()
+    } else {
+        format!(" {unit}")
+    }
 }
 
 fn mismatch_list(reasons: &[IneligibleReason]) -> String {
@@ -241,11 +251,12 @@ impl PropelError {
             }
             PropelError::CapacityExhausted {
                 resource,
+                unit,
                 need,
                 available,
                 retry_after_s,
             } => Some(
-                json!({ "resource": resource, "need": need, "available": available, "retry_after_s": retry_after_s }),
+                json!({ "resource": resource, "unit": unit, "need": need, "available": available, "retry_after_s": retry_after_s }),
             ),
             PropelError::EnvUnsupported { remedy, .. } => remedy.as_ref().map(|r| json!({ "remedy": r })),
             PropelError::NotImplemented {
@@ -405,6 +416,7 @@ mod tests {
                 reasons: vec![reason("fingerprint.disk_mode")],
             },
             PropelError::CapacityExhausted {
+                unit: s("pages"),
                 resource: s("hugepages"),
                 need: 1024,
                 available: 512,
@@ -578,6 +590,7 @@ mod tests {
     #[test]
     fn retry_after_and_optional_details() {
         let cap = PropelError::CapacityExhausted {
+            unit: "slots".into(),
             resource: "slots".into(),
             need: 1,
             available: 0,
@@ -620,6 +633,7 @@ mod tests {
     #[test]
     fn a_reported_error_round_trips_verbatim() {
         let original = PropelError::CapacityExhausted {
+            unit: "pages".into(),
             resource: "2 MiB hugepages".into(),
             need: 1024,
             available: 3,

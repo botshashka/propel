@@ -46,6 +46,7 @@ pub struct Gate {
 
 fn exhausted(why: &str) -> PropelError {
     PropelError::CapacityExhausted {
+        unit: "instances".into(),
         resource: why.to_owned(),
         need: 1,
         available: 0,

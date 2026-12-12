@@ -764,6 +764,7 @@ impl Backend for FakeBackend {
             .saturating_sub(u32::try_from(s.instances.len()).unwrap_or(u32::MAX));
         if req.count > free {
             return Err(PropelError::CapacityExhausted {
+                unit: "instances".into(),
                 resource: "instances (--max-instances)".into(),
                 need: u64::from(req.count),
                 available: u64::from(free),
@@ -873,6 +874,7 @@ impl Backend for FakeBackend {
             .saturating_sub(u32::try_from(s.instances.len()).unwrap_or(u32::MAX));
         if req.spawn > free {
             return Err(PropelError::CapacityExhausted {
+                unit: "instances".into(),
                 resource: "instances (--max-instances)".into(),
                 need: u64::from(req.spawn),
                 available: u64::from(free),

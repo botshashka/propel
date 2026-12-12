@@ -1000,6 +1000,7 @@ fn a_mac_out_of_memory_hints_at_more_vm_memory() {
         m.lima.fake.state().fail.insert(
             "spawn",
             PropelError::CapacityExhausted {
+                unit: "pages".into(),
                 resource: resource.into(),
                 need: 1024,
                 available: 0,

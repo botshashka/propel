@@ -279,6 +279,7 @@ pub fn decide(req: BackingRequest, i: &BackingInput) -> Result<BackingDecision, 
         BackingRequest::Hugetlb => match verdict {
             HugetlbVerdict::Ok(reason) => ok(MemoryBacking::Hugetlb2m, reason, vec![]),
             HugetlbVerdict::Short { free, .. } => Err(PropelError::CapacityExhausted {
+                unit: "pages".into(),
                 resource: "hugepages".into(),
                 need: i.need_pages,
                 available: free,
