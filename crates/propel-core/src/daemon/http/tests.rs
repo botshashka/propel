@@ -1099,3 +1099,122 @@ async fn metadata_route_puts_and_versions() {
     let g = send(&r, "PUT", "/v1/instances/nope/metadata", Some(json!({})), &[]).await;
     assert_eq!(g.status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn network_routes_create_list_inspect_and_delete_a_group() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let g = send(&r, "GET", "/v1/networks", None, &[]).await;
+    assert_eq!((g.status, g.json()), (StatusCode::OK, json!([])));
+    for name in ["proxy", "lobby"] {
+        let g = send(
+            &r,
+            "POST",
+            "/v1/instances",
+            Some(json!({"snapshot": "lp-demo", "name": name})),
+            &[],
+        )
+        .await;
+        assert_eq!(g.status, StatusCode::CREATED);
+    }
+    let body = json!({"name": "hub", "members": [
+        {"instance": "proxy", "role": "proxy"},
+        {"instance": "lobby", "role": "backend", "service": "lobby"}]});
+    let g = send(&r, "POST", "/v1/networks", Some(body.clone()), &[]).await;
+    assert_eq!(g.status, StatusCode::CREATED);
+    let n = g.json();
+    assert_eq!(n["name"], "hub");
+    assert_eq!(n["members"][1]["address"], "172.16.1.1:25565");
+    assert_eq!(n["members"][0]["slot"], 0);
+    assert_eq!(n["members"][1]["slot"], 1);
+    let id = n["id"].as_str().unwrap().to_owned();
+    // A name twice, a missing instance, a backend without a service, an unknown field.
+    for (body, status, code) in [
+        (body.clone(), StatusCode::CONFLICT, "name_conflict"),
+        (
+            json!({"name": "x", "members": [{"instance": "nope", "role": "proxy"},
+                {"instance": "lobby", "role": "backend", "service": "l"}]}),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            json!({"name": "x", "members": [{"instance": "proxy", "role": "proxy"},
+                {"instance": "lobby", "role": "backend"}]}),
+            StatusCode::BAD_REQUEST,
+            "invalid_argument",
+        ),
+        (
+            json!({"name": "x", "members": [], "z": 1}),
+            StatusCode::BAD_REQUEST,
+            "invalid_argument",
+        ),
+    ] {
+        let g = send(&r, "POST", "/v1/networks", Some(body.clone()), &[]).await;
+        assert_eq!((g.status, g.code().as_str()), (status, code), "{body}");
+    }
+    let g = send(&r, "GET", "/v1/networks", None, &[]).await;
+    assert_eq!(g.json().as_array().unwrap().len(), 1);
+    let g = send(&r, "GET", "/v1/networks/hub", None, &[]).await;
+    assert_eq!(g.json()["id"], id.as_str());
+    // A unique id prefix resolves; one two networks share is ambiguous (400).
+    for name in ["proxy2", "lobby2"] {
+        let g = send(
+            &r,
+            "POST",
+            "/v1/instances",
+            Some(json!({"snapshot": "lp-demo", "name": name})),
+            &[],
+        )
+        .await;
+        assert_eq!(g.status, StatusCode::CREATED);
+    }
+    let g = send(
+        &r,
+        "POST",
+        "/v1/networks",
+        Some(json!({"name": "hub2", "members": [
+            {"instance": "proxy2", "role": "proxy"},
+            {"instance": "lobby2", "role": "backend", "service": "lobby"}]})),
+        &[],
+    )
+    .await;
+    assert_eq!(g.status, StatusCode::CREATED);
+    let id2 = g.json()["id"].as_str().unwrap().to_owned();
+    let shared = id.bytes().zip(id2.bytes()).take_while(|(a, b)| a == b).count();
+    assert!(shared >= "net_".len() + 4, "{id} {id2}");
+    let g = send(&r, "GET", &format!("/v1/networks/{}", &id[..shared]), None, &[]).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::BAD_REQUEST, "invalid_argument")
+    );
+    let g = send(&r, "GET", &format!("/v1/networks/{}", &id[..=shared]), None, &[]).await;
+    assert_eq!(g.json()["id"], id.as_str());
+    let g = send(&r, "DELETE", "/v1/networks/hub2", None, &[]).await;
+    assert_eq!(g.status, StatusCode::OK);
+    // Killing a member takes its rules down: it is listed without a slot.
+    let g = send(&r, "DELETE", "/v1/instances/lobby", None, &[]).await;
+    assert_eq!(g.status, StatusCode::OK);
+    let g = send(&r, "GET", &format!("/v1/networks/{id}"), None, &[]).await;
+    assert_eq!(g.json()["members"][1]["slot"], Value::Null);
+    let g = send(&r, "DELETE", "/v1/networks/hub", None, &[]).await;
+    assert_eq!(
+        (g.status, g.json()["id"].as_str()),
+        (StatusCode::OK, Some(id.as_str()))
+    );
+    let g = send(&r, "GET", "/v1/networks/hub", None, &[]).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::NOT_FOUND, "not_found")
+    );
+    let g = send(&r, "DELETE", "/v1/networks/hub", None, &[]).await;
+    assert_eq!(g.status, StatusCode::NOT_FOUND);
+    let calls = fake.state().calls.clone();
+    for c in [
+        "create_network hub",
+        "list_networks",
+        "get_network hub",
+        "delete_network hub",
+    ] {
+        assert!(calls.iter().any(|x| x == c), "{c}: {calls:?}");
+    }
+}

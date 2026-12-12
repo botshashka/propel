@@ -261,6 +261,12 @@ pub fn create(
             template.id
         )));
     }
+    if let Some(reason) = durable_refusal(&template.guest.server.kind) {
+        return Err(PropelError::DurableIneligible {
+            id: template.id.clone(),
+            reason: reason.into(),
+        });
+    }
     let image = template
         .artifacts
         .images
@@ -362,6 +368,24 @@ pub fn check_name(n: &str) -> Result<()> {
 }
 
 // ---- what a volume-backed instance refuses -----------------------------------------------------
+
+/// Why a server type can't run on a volume: durable mode flushes the live world before every
+/// hibernate, and these have no flush to trust (spec D7/D8).
+pub fn durable_refusal(kind: &crate::recipe::ServerType) -> Option<&'static str> {
+    use crate::recipe::ServerType;
+    match kind {
+        ServerType::Folia => Some(
+            "is a Folia snapshot: Folia saves its worlds on each region's own thread, and a \
+             plugin's save is a no-op there, so a hibernate can't flush them; run Folia \
+             ephemeral (no --volume)",
+        ),
+        ServerType::Velocity => Some(
+            "is a Velocity snapshot: a proxy has no world for a volume to keep; run it ephemeral \
+             (no --volume)",
+        ),
+        _ => None,
+    }
+}
 
 /// `reset` of an instance that writes volume `label`: a reset would throw its world away.
 pub fn reset_refused(instance: &str, label: &str) -> PropelError {

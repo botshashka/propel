@@ -11,7 +11,7 @@
 //! stock `accepts-transfers=false` admits.
 //!
 //! [`transfer_host`] and [`safe_player`] gate what reaches the guest's console: only a valid
-//! player name and a plain or quoted host make a `minecraft:transfer` line
+//! player name and a plain or quoted host make a `transfer` line
 //! ([`transfer_command`]).
 //!
 //! The wake-on-join gateway answers what it can without a server: [`serve_status`] (a Server
@@ -370,16 +370,23 @@ pub fn safe_player(name: &str) -> Option<&str> {
     propel_proto::control::is_player_name(name).then_some(name)
 }
 
-/// `minecraft:transfer <host> <port> <player>` for a player on `protocol`, or `None` when the
-/// client predates transfers (< 1.20.5), the port is 0, or the host or name is unsafe. The
+/// The vanilla `transfer` command as Bukkit's console knows it (Paper and its forks): the
 /// namespaced command never hits a plugin's alias.
-pub fn transfer_command(protocol: i32, raw_host: &str, port: u16, name: &str) -> Option<String> {
+pub const TRANSFER_NAMESPACED: &str = "minecraft:transfer";
+/// The same command on a vanilla dispatcher (Fabric, a vanilla jar), which registers no
+/// namespaced aliases: `minecraft:transfer` is `Unknown or incomplete command` there.
+pub const TRANSFER_PLAIN: &str = "transfer";
+
+/// `<verb> <host> <port> <player>` (`verb` one of [`TRANSFER_NAMESPACED`], [`TRANSFER_PLAIN`])
+/// for a player on `protocol`, or `None` when the client predates transfers (< 1.20.5), the
+/// port is 0, or the host or name is unsafe.
+pub fn transfer_command(verb: &str, protocol: i32, raw_host: &str, port: u16, name: &str) -> Option<String> {
     if protocol < TRANSFER_PROTOCOL || port == 0 {
         return None;
     }
     let host = transfer_host(raw_host)?;
     let name = safe_player(name)?;
-    Some(format!("minecraft:transfer {host} {port} {name}"))
+    Some(format!("{verb} {host} {port} {name}"))
 }
 
 /// How long a client the gateway answers itself has for the rest of its exchange (a status

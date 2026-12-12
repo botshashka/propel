@@ -222,6 +222,7 @@ fn boot_plan(a: &DebugBootArgs) -> Result<Server> {
             } else {
                 a.dns.clone()
             },
+            ..LaunchNetwork::default()
         },
     };
     let mut launch = LaunchConfig::new(propel_core::resolved::jvm_args(heap, &a.java_args));
@@ -295,7 +296,7 @@ fn hold(
             let _ = writeln!(err, "{s}");
         }
     };
-    let (image, run_egress) = match server {
+    let (image, run_network) = match server {
         Server::Dir { launch, out: img } => {
             let img = img.unwrap_or_else(|| dir.join("server.ext4"));
             progress(
@@ -304,9 +305,9 @@ fn hold(
             );
             let mib = boot::build_server_image(&a.server, &img, mode, &launch)?;
             progress(err, format!("  {mib} MiB ext4"));
-            (img, launch.network.egress)
+            (img, launch.network)
         }
-        Server::Image => (a.server.clone(), boot::read_launch(&a.server)?.network.egress),
+        Server::Image => (a.server.clone(), boot::read_launch(&a.server)?.network),
     };
     let spec = BootSpec {
         firecracker: assets.firecracker.path.clone(),
@@ -318,8 +319,8 @@ fn hold(
         mem_mib: a.memory_mib,
         net: SlotNet::default(),
         slot: a.slot,
-        // The image's launch config records the run egress, which the slot must match.
-        egress: LaunchEgress::for_mode(mode, run_egress),
+        // The image's launch config records the egress, which the slot must match.
+        egress: LaunchEgress::for_mode(mode, &run_network),
         extra_ports: a.ports.clone(),
         dir: dir.to_path_buf(),
         id: id.to_owned(),

@@ -206,14 +206,18 @@ pub struct ConnectedPlayer {
 }
 
 impl ConnectedPlayer {
-    /// The console line that transfers this player back to the address it used, or `None`
-    /// when it can't be transferred (an older client, an unsafe name or host).
-    pub fn transfer_command(&self) -> Option<String> {
-        handshake::transfer_command(self.protocol, &self.host, self.port, &self.name)
+    /// The console line (`verb`: see [`handshake::transfer_command`]) that transfers this player
+    /// back to the address it used, or `None` when it can't be transferred (an older client, an
+    /// unsafe name or host).
+    pub fn transfer_command(&self, verb: &str) -> Option<String> {
+        handshake::transfer_command(verb, self.protocol, &self.host, self.port, &self.name)
     }
 
+    /// Whether this player could follow a transfer: its client protocol, name and host allow
+    /// one. Not whether the server has a transfer command — `transfer_verb` decides that (a
+    /// Velocity proxy has none), so callers ask it first.
     pub fn transferable(&self) -> bool {
-        self.transfer_command().is_some()
+        self.transfer_command(handshake::TRANSFER_PLAIN).is_some()
     }
 }
 

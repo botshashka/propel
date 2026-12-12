@@ -23,9 +23,10 @@ use crate::Result;
 use crate::digest::Sha256Hex;
 use propel_proto::api::{
     BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, CreateInstanceRequest,
-    CreateSnapshotRequest, CreateVolumeRequest, DeleteInstanceResponse, DeleteVolumeResponse, ExecKind,
-    Health, HibernatePhase, HibernateRequest, Instance, LogEvent, MetadataVersion, PruneRequest,
-    PruneResponse, ResetRequest, Snapshot, Volume, WakePolicy, WakeRequest,
+    CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest, DeleteInstanceResponse,
+    DeleteVolumeResponse, ExecKind, Health, HibernatePhase, HibernateRequest, Instance, LogEvent,
+    MetadataVersion, Network, PruneRequest, PruneResponse, ResetRequest, Snapshot, Volume, WakePolicy,
+    WakeRequest,
 };
 use serde_json::Value;
 use std::io::Read;
@@ -146,6 +147,18 @@ pub trait Backend: Send + Sync + 'static {
     /// `DELETE /v1/volumes/{id}`: `in_use` while attached to an instance, unless `force`, which
     /// kills (or forgets) that instance first. The only way a world is deleted.
     fn delete_volume(&self, arg: &str, force: bool) -> Result<DeleteVolumeResponse>;
+
+    /// `POST /v1/networks`: a one-way network group over running instances (docs/api-v1.md#network-groups).
+    fn create_network(&self, req: CreateNetworkRequest) -> Result<Network>;
+
+    /// `GET /v1/networks`.
+    fn list_networks(&self) -> Result<Vec<Network>>;
+
+    /// `GET /v1/networks/{id}`.
+    fn get_network(&self, arg: &str) -> Result<Network>;
+
+    /// `DELETE /v1/networks/{id}`: its rules come down; its members keep running.
+    fn delete_network(&self, arg: &str) -> Result<Network>;
 
     /// Whether anything runs (instances, builds, background disk tiers): an idle-exit daemon
     /// stays up while it does ([`busy_with`]).

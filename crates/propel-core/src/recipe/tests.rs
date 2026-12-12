@@ -73,9 +73,9 @@ fn parses_the_spec_example() {
     let r = Recipe::from_toml(&spec_example(), Some("propel.toml")).unwrap();
     r.validate_for_build(None).unwrap();
     assert_eq!(r.name.as_deref(), Some("lp-demo"));
-    assert_eq!(r.server.build, Build::Number(273));
+    assert_eq!(r.server.build(), Some(&Build::Number(273)));
     assert_eq!(
-        (r.server.kind.as_str(), r.server.version.as_str()),
+        (r.server.kind.as_str(), r.server.version().unwrap()),
         ("paper", "26.3")
     );
     assert_eq!(r.server.type_spec(), "paper@26.3#273");
@@ -234,7 +234,7 @@ fn rejects_wrong_types_and_values_at_parse_time() {
 fn unknown_vocabulary_parses_but_fails_validation() {
     for (text, want) in [
         (
-            minimal().replace("type = \"paper@26.3\"", "type = \"folia@1.21\""),
+            minimal().replace("type = \"paper@26.3\"", "type = \"forge@1.21\""),
             "server.type: unknown",
         ),
         (
@@ -428,10 +428,16 @@ fn server_type_strings_parse_strictly() {
     );
     assert_eq!(ok("paper@1.21.11-rc3#7").1, "1.21.11-rc3");
     // Another software parses (validation names it); so does an odd version.
-    assert_eq!(ok("folia@1.21").0, ServerType::Other("folia".into()));
+    assert_eq!(ok("forge@1.21").0, ServerType::Other("forge".into()));
+    assert_eq!(ok("folia@26.3").0, ServerType::Folia);
+    assert_eq!(ok("fabric@26.3+0.20.1").2, Build::Loader("0.20.1".into()));
     assert_eq!(ok("paper@26@3").1, "26@3");
     for (s, needle) in [
         ("paper", "\"paper\" needs a version: type = \"paper@<version>\""),
+        (
+            "vanilla",
+            "\"vanilla\" needs a custom jar: jar = \"<path>\" or url + sha256",
+        ),
         ("26.3", "expected <software>@<version>[#<build>]"),
         ("", "expected <software>@<version>[#<build>]"),
         ("@26.3", "the server software is missing"),
@@ -511,10 +517,13 @@ fn the_pre_v0_1_server_keys_are_refused_with_their_replacement() {
 
 #[test]
 fn an_unknown_software_or_a_bad_version_is_a_validation_problem() {
-    let r = Recipe::from_toml("[server]\ntype = \"folia@1.21\"\neula = true\n", None).unwrap();
+    let r = Recipe::from_toml("[server]\ntype = \"forge@1.21\"\neula = true\n", None).unwrap();
     let e = r.validate(None).unwrap_err().to_string();
     assert!(
-        e.contains("server.type: unknown server software \"folia\" (supported: paper)"),
+        e.contains(
+            "server.type: unknown server software \"forge\" (supported: paper, folia, purpur, \
+             fabric, velocity, vanilla)"
+        ),
         "{e}"
     );
     let r = Recipe::from_toml("[server]\ntype = \"paper@26/3\"\neula = true\n", None).unwrap();
@@ -667,8 +676,8 @@ fn the_three_line_shorthand_is_the_minimal_recipe() {
     assert_eq!(r, Recipe::from_toml(minimal(), None).unwrap());
     r.validate_for_build(None).unwrap();
     let pinned = Recipe::from_toml("[server]\ntype = \"paper@26.3#273\"\neula = true\n", None).unwrap();
-    assert_eq!(pinned.server.build, Build::Number(273));
-    assert_eq!(pinned.server.version, "26.3");
+    assert_eq!(pinned.server.build(), Some(&Build::Number(273)));
+    assert_eq!(pinned.server.version(), Some("26.3"));
     assert_eq!(pinned.server.kind, ServerType::Paper);
     assert_eq!(pinned.schema, RECIPE_SCHEMA, "schema defaults to 1");
 }
@@ -715,14 +724,11 @@ fn plugin_shorthand_and_full_spelling_hash_identically() {
     let full = "schema = 1\n[server]\ntype = \"paper@26.3#273\"\neula = true\n\
                 [[plugins]]\nsource = \"modrinth\"\nproject = \"luckperms\"\nversion = \"5.5.71\"\n";
     let res = Resolution {
-        server_build: 273,
-        server_sha256: H.parse().unwrap(),
         plugins: vec![ResolvedFile {
             dest: "plugins/LuckPerms-Bukkit-5.5.71.jar".into(),
             sha256: H.parse().unwrap(),
         }],
-        files: vec![],
-        world: None,
+        ..Resolution::paper(273, H.parse().unwrap())
     };
     let h = |t: &str| {
         ResolvedRecipe::new(&Recipe::from_toml(t, None).unwrap(), &res)
@@ -923,5 +929,551 @@ fn the_restore_it_recipe_is_valid() {
     assert_eq!(
         r.server.properties["level-seed"],
         PropertyValue::String("propel-it".into())
+    );
+}
+
+// ---- server variants ---------------------------------------------------------------------------
+
+/// Parses `text` (which must parse) and returns its validation problems, joined.
+fn problems_of(text: &str) -> String {
+    let r = Recipe::from_toml(text, None).unwrap_or_else(|e| panic!("{text}: {e}"));
+    match r.validate(None) {
+        Ok(()) => String::new(),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// `text` is refused at parse time; the error.
+fn parse_error(text: &str) -> String {
+    Recipe::from_toml(text, None).unwrap_err().to_string()
+}
+
+#[test]
+fn server_type_helpers_describe_each_software() {
+    use propel_proto::guest::GuestServer as G;
+    let all = [
+        ServerType::Paper,
+        ServerType::Folia,
+        ServerType::Purpur,
+        ServerType::Fabric,
+        ServerType::Velocity,
+        ServerType::Vanilla,
+    ];
+    let rows: Vec<_> = all
+        .iter()
+        .map(|k| {
+            (
+                k.paper_family(),
+                k.is_proxy(),
+                k.managed(),
+                k.takes_plugins(),
+                k.takes_mods(),
+                k.guest(),
+                k.title(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (true, false, true, true, false, G::Paper, "Paper".to_owned()),
+            (true, false, true, true, false, G::Folia, "Folia".to_owned()),
+            (true, false, true, true, false, G::Purpur, "Purpur".to_owned()),
+            (false, false, true, false, true, G::Fabric, "Fabric".to_owned()),
+            (false, true, true, true, false, G::Velocity, "Velocity".to_owned()),
+            (
+                false,
+                false,
+                false,
+                false,
+                false,
+                G::Vanilla,
+                "Vanilla".to_owned()
+            ),
+        ]
+    );
+    let other = ServerType::Other("forge".into());
+    assert_eq!(other.guest(), G::Paper);
+    assert_eq!(other.title(), "Forge");
+    assert!(!other.managed() && !other.takes_plugins() && !other.takes_mods());
+    assert_eq!(ServerType::Other(String::new()).title(), "");
+}
+
+#[test]
+fn managed_variants_parse_with_their_build_or_loader() {
+    let fabric = Recipe::from_toml(
+        "[server]\ntype = \"fabric@26.3+0.20.1\"\ninstaller = \"1.1.2\"\neula = true\n\
+         mods = [\"modrinth:lithium@0.1\"]\n",
+        None,
+    )
+    .unwrap();
+    fabric.validate_for_build(None).unwrap();
+    assert_eq!(fabric.server.kind, ServerType::Fabric);
+    assert_eq!(fabric.server.version(), Some("26.3"));
+    assert_eq!(fabric.server.build(), Some(&Build::Loader("0.20.1".into())));
+    assert_eq!(fabric.server.type_spec(), "fabric@26.3+0.20.1");
+    assert_eq!(fabric.server.installer.as_deref(), Some("1.1.2"));
+    assert_eq!(fabric.mods.len(), 1);
+    assert!(fabric.plugins.is_empty());
+    assert!(!fabric.server.is_custom());
+    for (spec, kind) in [
+        ("folia@26.3", ServerType::Folia),
+        ("purpur@26.3#2662", ServerType::Purpur),
+        ("velocity@3.5.1", ServerType::Velocity),
+        ("fabric@26.3", ServerType::Fabric),
+    ] {
+        let text = if kind == ServerType::Velocity {
+            format!("[server]\ntype = \"{spec}\"\n")
+        } else {
+            format!("[server]\ntype = \"{spec}\"\neula = true\n")
+        };
+        let r = Recipe::from_toml(&text, None).unwrap();
+        r.validate_for_build(None).unwrap();
+        assert_eq!(r.server.kind, kind);
+        assert_eq!(r.server.type_spec(), spec);
+        assert!(r.server.eula_accepted());
+    }
+    let e = parse_error("[server]\ntype = \"fabric@26.3+\"\neula = true\n");
+    assert!(e.contains("the loader after '+' is missing"), "{e}");
+}
+
+#[test]
+fn a_custom_jar_takes_a_bare_type_and_jar_or_url() {
+    let jar = Recipe::from_toml(
+        "[server]\ntype = \"paper\"\njar = \"server/my-fork.jar\"\neula = true\n",
+        None,
+    )
+    .unwrap();
+    jar.validate_for_build(None).unwrap();
+    assert_eq!(jar.server.source, ServerSource::Jar("server/my-fork.jar".into()));
+    assert!(jar.server.is_custom());
+    assert_eq!(jar.server.type_spec(), "paper");
+    assert_eq!((jar.server.version(), jar.server.build()), (None, None));
+
+    let text = format!(
+        "[server]\ntype = \"vanilla\"\nurl = \"https://example.org/server.jar\"\nsha256 = \"{H}\"\neula = true\n\
+         seed_files = [{{ dest = \"libraries/x.jar\", url = \"https://example.org/x.jar\", sha256 = \"{H}\" }}]\n"
+    );
+    let url = Recipe::from_toml(&text, None).unwrap();
+    url.validate_for_build(None).unwrap();
+    assert_eq!(url.server.kind, ServerType::Vanilla);
+    assert_eq!(
+        url.server.source,
+        ServerSource::Url("https://example.org/server.jar".into())
+    );
+    assert_eq!(url.server.type_spec(), "vanilla");
+    assert_eq!(url.server.seed_files[0].dest, "libraries/x.jar");
+
+    let velocity =
+        Recipe::from_toml("[server]\ntype = \"velocity\"\njar = \"velocity.jar\"\n", None).unwrap();
+    velocity.validate_for_build(None).unwrap();
+    assert!(velocity.server.eula_accepted(), "a proxy needs no EULA");
+
+    for (text, needle) in [
+        (
+            "[server]\ntype = \"paper@26.3\"\njar = \"x.jar\"\neula = true\n",
+            "a custom jar (jar or url) takes a bare type: type = \"paper\" (one of paper, vanilla, velocity)",
+        ),
+        (
+            "[server]\ntype = \"paper\"\njar = \"x.jar\"\nurl = \"https://e.org/x.jar\"\neula = true\n",
+            "server: give either jar or url, not both",
+        ),
+        (
+            "[server]\ntype = \"paper\"\neula = true\n",
+            "or a custom jar: jar = \"<path>\" or url + sha256",
+        ),
+        (
+            "[server]\ntype = \"paper\"\njar = \"x.jar\"\neula = true\nflavor = 1\n",
+            "unknown field `flavor`",
+        ),
+    ] {
+        let e = parse_error(text);
+        assert!(e.contains(needle), "{needle}: {e}");
+    }
+}
+
+#[test]
+fn custom_jars_are_validated() {
+    for (text, needle) in [
+        (
+            "[server]\ntype = \"paper\"\njar = \" \"\neula = true\n",
+            "server.jar: must not be empty",
+        ),
+        (
+            "[server]\ntype = \"paper\"\njar = \"../x.jar\"\neula = true\n",
+            "server.jar: \"../x.jar\" must be a relative path inside the recipe directory",
+        ),
+        (
+            "[server]\ntype = \"paper\"\nurl = \"ftp://e.org/x.jar\"\neula = true\n",
+            "server.url: must be http(s)",
+        ),
+        (
+            "[server]\ntype = \"paper\"\nurl = \"https://e.org/x.jar\"\neula = true\n",
+            "server.sha256: required with url",
+        ),
+        (
+            "[server]\ntype = \"folia\"\njar = \"x.jar\"\neula = true\n",
+            "server.type: a custom jar runs as one of paper, vanilla, velocity (a Folia fork with \
+             its own jar is type = \"paper\"), not Folia",
+        ),
+        (
+            "[server]\ntype = \"purpur\"\njar = \"x.jar\"\neula = true\n",
+            "not Purpur",
+        ),
+        (
+            "[server]\ntype = \"fabric\"\njar = \"x.jar\"\neula = true\n",
+            "not Fabric",
+        ),
+        (
+            "[server]\ntype = \"paper\"\njar = \"x.jar\"\ninstaller = \"1.1.2\"\neula = true\n",
+            "server.installer: only fabric takes an installer version",
+        ),
+        (
+            "[server]\ntype = \"forge\"\njar = \"x.jar\"\neula = true\n",
+            "unknown server software \"forge\"",
+        ),
+    ] {
+        let p = problems_of(text);
+        assert!(p.contains(needle), "{needle}: {p}");
+    }
+    // An unknown software is reported once, not again as a bad custom type.
+    let p = problems_of("[server]\ntype = \"forge\"\njar = \"x.jar\"\neula = true\n");
+    assert!(!p.contains("custom jar runs as"), "{p}");
+}
+
+#[test]
+fn managed_versions_builds_loaders_and_installers_are_checked() {
+    for (text, needle) in [
+        (
+            "[server]\ntype = \"vanilla@26.3\"\neula = true\n",
+            "server.type: Vanilla has no managed builds; a vanilla server runs a custom jar",
+        ),
+        (
+            "[server]\ntype = \"velocity@3/5\"\n",
+            "server.type: \"3/5\" is not a Velocity version (e.g. \"velocity@3.5.1\")",
+        ),
+        (
+            "[server]\ntype = \"folia@26/3\"\neula = true\n",
+            "is not a Folia version (e.g. \"folia@26.3\")",
+        ),
+        (
+            "[server]\ntype = \"paper@26.3+0.20.1\"\neula = true\n",
+            "server.type: \"+0.20.1\" names a Fabric loader; Paper pins a build with \"#<build>\"",
+        ),
+        (
+            "[server]\ntype = \"fabric@26.3#5\"\neula = true\n",
+            "server.type: Fabric has no build numbers; pin its loader with \
+             \"fabric@26.3+<loader>\" (not \"#5\")",
+        ),
+        (
+            "[server]\ntype = \"fabric@26.3+0/1\"\neula = true\n",
+            "server.type: \"0/1\" is not a Fabric loader version",
+        ),
+        (
+            "[server]\ntype = \"fabric@26.3\"\ninstaller = \"1/2\"\neula = true\n",
+            "server.installer: \"1/2\" is not a Fabric installer version",
+        ),
+        (
+            "[server]\ntype = \"purpur@26.3\"\ninstaller = \"1.1.2\"\neula = true\n",
+            "server.installer: only fabric takes an installer version",
+        ),
+        (
+            "[server]\ntype = \"fabric\"\njar = \"x.jar\"\ninstaller = \"1.1.2\"\neula = true\n",
+            "server.installer: a custom jar has no installer",
+        ),
+    ] {
+        let p = problems_of(text);
+        assert!(p.contains(needle), "{needle}: {p}");
+    }
+}
+
+#[test]
+fn seed_files_belong_to_a_custom_jar_and_are_checked() {
+    let seed = |dest: &str, url: &str| format!("{{ dest = \"{dest}\", url = \"{url}\", sha256 = \"{H}\" }}");
+    let managed = format!(
+        "[server]\ntype = \"paper@26.3\"\neula = true\nseed_files = [{}]\n",
+        seed("cache/x.jar", "https://e.org/x.jar")
+    );
+    let p = problems_of(&managed);
+    assert!(
+        p.contains("server.seed_files: only a custom jar (jar or url) takes seed files"),
+        "{p}"
+    );
+    let custom = format!(
+        "[server]\ntype = \"paper\"\njar = \"p.jar\"\neula = true\nseed_files = [{}, {}, {}, {}, {}, {}]\n",
+        seed("cache/a.jar", "ftp://e.org/a.jar"),
+        seed("../a.jar", "https://e.org/a.jar"),
+        seed("eula.txt", "https://e.org/a.jar"),
+        seed("paper.jar", "https://e.org/a.jar"),
+        seed("cache/b.jar", "https://e.org/b.jar"),
+        seed("./cache//b.jar", "https://e.org/b.jar"),
+    );
+    let p = problems_of(&custom);
+    for needle in [
+        "server.seed_files[0].url: must be http(s)",
+        "server.seed_files[1].dest: must be a relative path inside the server dir",
+        "server.seed_files[2].dest: \"eula.txt\" is written by Propel",
+        "server.seed_files[3].dest: \"paper.jar\" is written by Propel",
+        "server.seed_files[5].dest: duplicate \"cache/b.jar\"",
+    ] {
+        assert!(p.contains(needle), "{needle}: {p}");
+    }
+    assert!(!p.contains("seed_files[4]"), "{p}");
+    let e = parse_error(&format!(
+        "[server]\ntype = \"paper\"\njar = \"p.jar\"\neula = true\n\
+         seed_files = [{{ dest = \"a\", url = \"https://e.org/a\", sha256 = \"{H}\", mode = 1 }}]\n"
+    ));
+    assert!(e.contains("unknown field `mode`"), "{e}");
+}
+
+#[test]
+fn velocity_takes_its_own_config_and_none_of_a_minecraft_servers() {
+    let ok = Recipe::from_toml(
+        r#"[server]
+type = "velocity@3.5.1"
+plugins = ["modrinth:luckperms@5.5.71"]
+[server.velocity]
+motd = "hi"
+online-mode = true
+forwarding_secret_file = "secret.txt"
+[server.velocity.servers]
+lobby = "172.16.1.1:25565"
+try = ["lobby"]
+"#,
+        None,
+    )
+    .unwrap();
+    ok.validate_for_build(None).unwrap();
+    assert_eq!(ok.server.forwarding_secret_file.as_deref(), Some("secret.txt"));
+    assert!(
+        !ok.server.velocity.contains_key(SECRET_FILE_KEY),
+        "taken out of the table"
+    );
+    assert!(ok.online_mode(), "a proxy's online-mode is its velocity.toml's");
+    assert!(!ok.warmup_join(), "a proxy has no world to join");
+    let offline = Recipe::from_toml("[server]\ntype = \"velocity@3.5.1\"\n", None).unwrap();
+    assert!(!offline.online_mode());
+    let not_bool = Recipe::from_toml(
+        "[server]\ntype = \"velocity@3.5.1\"\n[server.velocity]\nonline-mode = \"yes\"\n",
+        None,
+    )
+    .unwrap();
+    assert!(!not_bool.online_mode());
+
+    let p = problems_of(
+        r#"[server]
+type = "velocity@3.5.1"
+eula = true
+[server.properties]
+motd = "x"
+[server.velocity]
+bind = "0.0.0.0:1"
+forwarding-secret-file = "f"
+forwarding-secret = "s"
+config-version = "2.9"
+try = ["lobby"]
+when = 1979-05-27T07:32:00Z
+big = 9007199254740993
+nan = nan
+list = [1, 9007199254740993]
+forwarding_secret_file = "../secret"
+[server.velocity.advanced]
+deep = 1979-05-27
+[world]
+path = "w"
+[snapshot]
+warmup_join = true
+"#,
+    );
+    for needle in [
+        "server.eula: Velocity is a proxy, not a Minecraft server",
+        "server.properties: Velocity has no server.properties; configure it under [server.velocity]",
+        "server.velocity.bind: set by Propel — the proxy always listens on 0.0.0.0:25565",
+        "server.velocity.forwarding-secret-file: set by Propel",
+        "server.velocity.forwarding-secret: set by Propel",
+        "server.velocity.config-version: set by Propel",
+        "server.velocity.try: belongs under servers",
+        "server.velocity.when: a date-time is not a velocity.toml value",
+        "server.velocity.advanced.deep: a date-time",
+        "server.velocity.big: 9007199254740993 is out of range",
+        "server.velocity.list[1]: 9007199254740993 is out of range",
+        "server.velocity.nan: NaN is not a finite number",
+        "server.velocity.forwarding_secret_file: \"../secret\" must be a relative path",
+        "world: Velocity is a proxy and has no world; remove [world]",
+        "snapshot.warmup_join: Velocity is a proxy, with no world to join",
+    ] {
+        assert!(p.contains(needle), "{needle}: {p}");
+    }
+    assert!(!p.contains("level-name"), "no world-name checks for a proxy: {p}");
+    assert!(!p.contains("list[0]"), "{p}");
+    let e =
+        parse_error("[server]\ntype = \"velocity@3.5.1\"\n[server.velocity]\nforwarding_secret_file = 3\n");
+    assert!(
+        e.contains("server.velocity.forwarding_secret_file: must be a path string"),
+        "{e}"
+    );
+}
+
+#[test]
+fn velocity_config_is_refused_on_a_minecraft_server_and_cross_type_lists_too() {
+    for (text, needle) in [
+        (
+            "[server]\ntype = \"paper@26.3\"\neula = true\n[server.velocity]\nmotd = \"x\"\n",
+            "server.velocity: only a velocity proxy takes [server.velocity], not Paper",
+        ),
+        (
+            "[server]\ntype = \"paper@26.3\"\neula = true\n[server.velocity]\nforwarding_secret_file = \"s\"\n",
+            "server.velocity: only a velocity proxy takes",
+        ),
+        (
+            "[server]\ntype = \"fabric@26.3\"\neula = true\nplugins = [\"modrinth:luckperms@5.5.71\"]\n",
+            "plugins: Fabric loads mods, not plugins; use mods = […]",
+        ),
+        (
+            "[server]\ntype = \"vanilla\"\njar = \"v.jar\"\neula = true\nplugins = [\"./plugins\"]\n",
+            "plugins: Vanilla loads no plugins",
+        ),
+        (
+            "[server]\ntype = \"paper@26.3\"\neula = true\nmods = [\"modrinth:lithium@1\"]\n",
+            "mods: only fabric loads mods, not Paper",
+        ),
+        (
+            "[server]\ntype = \"velocity@3.5.1\"\nmods = [\"./mods\"]\n",
+            "mods: only fabric loads mods, not Velocity",
+        ),
+    ] {
+        let p = problems_of(text);
+        assert!(p.contains(needle), "{needle}: {p}");
+    }
+}
+
+#[test]
+fn mods_have_the_plugins_shorthand_and_its_checks() {
+    let under = Recipe::from_toml(
+        "[server]\ntype = \"fabric@26.3\"\neula = true\nmods = [\"./mods\", \"modrinth:lithium@0.15.0\"]\n",
+        None,
+    )
+    .unwrap();
+    let top = Recipe::from_toml(
+        "mods = [\"./mods\", \"modrinth:lithium@0.15.0\"]\n[server]\ntype = \"fabric@26.3\"\neula = true\n",
+        None,
+    )
+    .unwrap();
+    assert_eq!(under, top);
+    assert_eq!(
+        under.mods,
+        [
+            Plugin::Path {
+                path: "./mods".into()
+            },
+            Plugin::Modrinth {
+                project: "lithium".into(),
+                version: "0.15.0".into()
+            }
+        ]
+    );
+    let e =
+        parse_error("mods = [\"./a\"]\n[server]\ntype = \"fabric@26.3\"\neula = true\nmods = [\"./b\"]\n");
+    assert!(
+        e.contains("mods: given both under [server] and at the top level; keep one"),
+        "{e}"
+    );
+    let e = parse_error("[server]\ntype = \"fabric@26.3\"\neula = true\nmods = \"./a\"\n");
+    assert!(e.contains("mods: must be a list"), "{e}");
+    let e = parse_error("[server]\ntype = \"fabric@26.3\"\neula = true\nmods = [\"https://e.org/a.jar\"]\n");
+    assert!(
+        e.contains("mods[0]: plugin \"https://e.org/a.jar\": a URL plugin needs its sha256"),
+        "{e}"
+    );
+    let p = problems_of(&format!(
+        "[server]\ntype = \"fabric@26.3\"\neula = true\n\
+         [[mods]]\nsource = \"modrinth\"\nproject = \" \"\nversion = \"1\"\n\
+         [[mods]]\nsource = \"url\"\nurl = \"ftp://e.org/a.jar\"\nsha256 = \"{H}\"\n\
+         [[mods]]\nsource = \"path\"\npath = \" \"\n\
+         [[mods]]\nsource = \"path\"\npath = \"/abs\"\n"
+    ));
+    for needle in [
+        "mods[0]: modrinth needs project and an exact version",
+        "mods[1].url: must be http(s)",
+        "mods[2].path: must not be empty",
+        "mods[3].path: \"/abs\" must be a relative path",
+    ] {
+        assert!(p.contains(needle), "{needle}: {p}");
+    }
+    // A top-level non-list `mods` nothing rewrote is the deserializer's to refuse.
+    let e = parse_error("mods = 3\n[server]\ntype = \"fabric@26.3\"\neula = true\n");
+    assert!(e.contains("invalid type"), "{e}");
+}
+
+#[test]
+fn the_eula_rules_follow_the_type() {
+    // A proxy needs no `eula` key at parse time, a Minecraft server does.
+    Recipe::from_toml("[server]\ntype = \"velocity@3.5.1\"\n", None).unwrap();
+    Recipe::from_toml("[server]\ntype = \"velocity\"\njar = \"v.jar\"\n", None).unwrap();
+    // With no [server] table there is nothing to check: the deserializer names what's missing.
+    for (text, needle) in [
+        ("schema = 1\n", "missing field `server`"),
+        ("server = 3\n", "expected struct ServerToml"),
+    ] {
+        let e = parse_error(text);
+        assert!(!e.contains(EULA_MISSING), "{e}");
+        assert!(e.contains(needle), "{e}");
+    }
+    for text in [
+        "[server]\ntype = \"fabric@26.3\"\n",
+        "[server]\ntype = \"vanilla\"\njar = \"v.jar\"\n",
+        "[server]\ntype = 3\n",
+    ] {
+        let e = parse_error(text);
+        assert!(e.contains(EULA_MISSING), "{text}: {e}");
+    }
+    // eula = false is a problem only for a build.
+    let r = Recipe::from_toml("[server]\ntype = \"folia@26.3\"\neula = false\n", None).unwrap();
+    r.validate(None).unwrap();
+    assert!(!r.server.eula_accepted());
+    let e = r.validate_for_build(None).unwrap_err().to_string();
+    assert!(e.contains(EULA_FALSE), "{e}");
+    // A proxy is buildable without one.
+    Recipe::from_toml("[server]\ntype = \"velocity@3.5.1\"\n", None)
+        .unwrap()
+        .validate_for_build(None)
+        .unwrap();
+}
+
+#[test]
+fn variant_recipes_round_trip_through_toml_and_json() {
+    for text in [
+        "[server]\ntype = \"fabric@26.3+0.20.1\"\ninstaller = \"1.1.2\"\neula = true\n\
+         mods = [\"modrinth:lithium@0.15.0\"]\n"
+            .to_owned(),
+        "[server]\ntype = \"paper\"\njar = \"fork.jar\"\neula = true\n".to_owned(),
+        format!(
+            "[server]\ntype = \"vanilla\"\nurl = \"https://e.org/s.jar\"\nsha256 = \"{H}\"\neula = true\n\
+             seed_files = [{{ dest = \"a/b.jar\", url = \"https://e.org/b.jar\", sha256 = \"{H}\" }}]\n"
+        ),
+        "[server]\ntype = \"velocity@3.5.1\"\n[server.velocity]\nmotd = \"m\"\n\
+         forwarding_secret_file = \"s.txt\"\n[server.velocity.servers]\nlobby = \"172.16.1.1:25565\"\n"
+            .to_owned(),
+        "[server]\ntype = \"velocity@3.5.1\"\n".to_owned(),
+        "[server]\ntype = \"purpur@26.3#2662\"\neula = true\n".to_owned(),
+    ] {
+        let r = Recipe::from_toml(&text, None).unwrap();
+        let back = Recipe::from_toml(&r.to_toml(), None).unwrap();
+        assert_eq!(back, r, "{}", r.to_toml());
+        let json = serde_json::to_value(&r).unwrap();
+        let from_json: Recipe = serde_json::from_value(json).unwrap();
+        assert_eq!(from_json, r);
+    }
+    // A velocity table holding only the secret's file still round-trips it.
+    let r = Recipe::from_toml(
+        "[server]\ntype = \"velocity@3.5.1\"\n[server.velocity]\nforwarding_secret_file = \"s\"\n",
+        None,
+    )
+    .unwrap();
+    assert!(r.server.velocity.is_empty());
+    assert!(
+        r.to_toml().contains("forwarding_secret_file = \"s\""),
+        "{}",
+        r.to_toml()
     );
 }

@@ -113,7 +113,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
-          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it16 it17 it18 upgrade "
+          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it16 it17 it18 it22 it22net it14fabric upgrade "
           if [[ ! $ONLY =~ ^[a-z0-9\ ]*$ ]]; then
             echo "::error::only: \"$ONLY\" must be IT names separated by spaces (e.g. \"it2 it8\")"
             exit 1
@@ -1212,6 +1212,202 @@ jobs:
             ${{ runner.temp }}/it/*.txt
             ${{ runner.temp }}/it/*.client
             ${{ runner.temp }}/it/mocknet/ygg.log
+
+  variants:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it22 ') || contains(format(' {0} ', inputs.only), ' it14fabric ') }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: propel-kvm-it
+      - uses: actions/download-artifact@v8
+        with:
+          name: kvm-it-inputs
+          path: inputs
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: runner
+        timeout-minutes: 10
+        run: |
+          chmod +x propel
+          ./propel version
+          echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
+          ls -l /dev/kvm
+          # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
+          apt_install() {
+            for i in 1 2 3; do
+              sudo apt-get -qq update && sudo apt-get -qq install -y "$@" > /dev/null && return 0
+              echo "apt attempt $i failed; retrying"; sleep 20
+            done
+            return 1
+          }
+          apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
+          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          {
+            echo "PROPEL=$PWD/propel"
+            echo "IT=$RUNNER_TEMP/it"
+            echo "RUNNER_LABEL=variants/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
+          } >> "$GITHUB_ENV"
+
+      - name: payload (recipe + PropelProbe)
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
+          mkdir -p work/patch work/it
+          fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
+          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
+          bash tests/fixtures/probe/build.sh work/patch work/it/PropelProbe.jar x86_64
+          cp work/patch/paper.jar work/it/
+
+      - name: IT-22 (a–c) server variants (folia, purpur, fabric, custom paper, velocity)
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it22 ') }}
+        run: tests/it/run.sh it22 work/it
+
+      - name: IT-14-fabric durable Fabric (10× mutate → hibernate → wake, save-all flush)
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it14fabric ') }}
+        run: tests/it/run.sh it14fabric 10
+
+      - name: nothing left
+        run: tests/it/run.sh leftovers
+
+      - name: diagnostics
+        timeout-minutes: 10
+        if: failure() || cancelled()
+        run: |
+          set +e
+          tests/it/run.sh strays
+          systemctl status propel.socket propel.service --no-pager
+          sudo journalctl -u propel.service -n 400 --no-pager
+          cat /run/systemd/system/propel.service.d/it.conf
+          tail -n 40 "$IT"/it22-*.err "$IT"/it14f-*.err "$IT"/*.client.err
+          tail -n 40 "$IT"/*.client
+          sudo find "$IT"/it22 -name propel.lock -exec sh -c 'echo "== $1"; cat "$1"' _ {} \;
+          sudo find /var/lib/propel/volumes /var/lib/propel/instances.d -maxdepth 2 2> /dev/null
+          sudo sh -c 'cat /var/lib/propel/volumes/*/volume.json' 2> /dev/null
+          for d in /run/propel/instances/*; do
+            echo "== $d"; sudo ls -la "$d"; sudo cat "$d/state.json"; echo
+            sudo tail -n 40 "$d/fc.log"; sudo tail -n 60 "$d/serial.log"
+          done
+          grep -E 'HugePages|Hugetlb|MemAvailable' /proc/meminfo
+          sudo ip netns list
+          sudo find /run/propel /var/lib/propel/snapshots -maxdepth 2 | head -80
+
+      - name: summary
+        timeout-minutes: 5
+        if: always()
+        run: |
+          {
+            echo "### variant ITs (IT-22 a–c, IT-14-fabric) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
+            tests/it/run.sh summary
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: kvm-it-variants
+          path: |
+            ${{ runner.temp }}/it/*.json
+            ${{ runner.temp }}/it/*.jsonl
+            ${{ runner.temp }}/it/*.err
+            ${{ runner.temp }}/it/*.log
+            ${{ runner.temp }}/it/*.txt
+            ${{ runner.temp }}/it/*.client
+            ${{ runner.temp }}/it/it22/*/propel.toml
+            ${{ runner.temp }}/it/it22/*/propel.lock
+
+  network:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it22net ') }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: propel-kvm-it
+
+      - name: runner
+        timeout-minutes: 10
+        run: |
+          chmod +x propel
+          ./propel version
+          echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
+          ls -l /dev/kvm
+          # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
+          apt_install() {
+            for i in 1 2 3; do
+              sudo apt-get -qq update && sudo apt-get -qq install -y "$@" > /dev/null && return 0
+              echo "apt attempt $i failed; retrying"; sleep 20
+            done
+            return 1
+          }
+          apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
+          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          {
+            echo "PROPEL=$PWD/propel"
+            echo "IT=$RUNNER_TEMP/it"
+            echo "RUNNER_LABEL=network/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
+          } >> "$GITHUB_ENV"
+
+      # Its recipes are managed (Fill): no payload, no Java on the runner.
+      - name: IT-22d network group (Velocity → Paper, one way)
+        run: tests/it/run.sh it22net
+
+      - name: nothing left
+        run: tests/it/run.sh leftovers
+
+      - name: diagnostics
+        timeout-minutes: 10
+        if: failure() || cancelled()
+        run: |
+          set +e
+          tests/it/run.sh strays
+          systemctl status propel.socket propel.service --no-pager
+          sudo journalctl -u propel.service -n 400 --no-pager
+          cat /run/systemd/system/propel.service.d/it.conf
+          tail -n 40 "$IT"/it22*.err "$IT"/*.client.err
+          tail -n 40 "$IT"/*.client
+          sudo iptables -w -S PROPEL-FORWARD; sudo iptables -w -S PROPEL-GROUPS
+          for n in $(sudo ip netns list | awk '{print $1}'); do
+            echo "== $n"; sudo ip -n "$n" route; sudo ip netns exec "$n" iptables -w -t nat -S; sudo ip netns exec "$n" iptables -w -S
+          done
+          sudo find /var/lib/propel/volumes /var/lib/propel/instances.d -maxdepth 2 2> /dev/null
+          sudo sh -c 'cat /var/lib/propel/volumes/*/volume.json' 2> /dev/null
+          for d in /run/propel/instances/*; do
+            echo "== $d"; sudo ls -la "$d"; sudo cat "$d/state.json"; echo
+            sudo tail -n 40 "$d/fc.log"; sudo tail -n 60 "$d/serial.log"
+          done
+          grep -E 'HugePages|Hugetlb|MemAvailable' /proc/meminfo
+          sudo ip netns list
+          sudo find /run/propel /var/lib/propel/snapshots -maxdepth 2 | head -80
+
+      - name: summary
+        timeout-minutes: 5
+        if: always()
+        run: |
+          {
+            echo "### network group IT (IT-22d) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
+            tests/it/run.sh summary
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: kvm-it-network
+          path: |
+            ${{ runner.temp }}/it/*.json
+            ${{ runner.temp }}/it/*.jsonl
+            ${{ runner.temp }}/it/*.err
+            ${{ runner.temp }}/it/*.log
+            ${{ runner.temp }}/it/*.txt
+            ${{ runner.temp }}/it/*.client
+            ${{ runner.temp }}/it/it22/*/propel.toml
+            ${{ runner.temp }}/it/it22/*/propel.lock
 
   upgrade:
     needs: build

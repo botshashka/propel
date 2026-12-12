@@ -72,14 +72,16 @@ fn locks_round_trip_and_keep_the_directory_owner() {
     let lock = Lock {
         version: propel_core::lock::LOCK_VERSION,
         recipe_hash: propel_core::digest::Digest([7; 32]),
-        server: propel_core::lock::LockedServer {
-            kind: propel_core::recipe::ServerType::Paper,
-            version: "26.3".into(),
-            build: 273,
-            url: "https://fill-data.papermc.io/v1/objects/x/paper-26.3-273.jar".into(),
-            sha256: propel_core::digest::Sha256Hex([1; 32]),
-        },
+        server: propel_core::lock::LockedServer::managed(
+            propel_core::recipe::ServerType::Paper,
+            "26.3",
+            Some(273),
+            "https://fill-data.papermc.io/v1/objects/x/paper-26.3-273.jar",
+            propel_core::digest::Sha256Hex([1; 32]),
+        ),
         plugins: vec![],
+        mods: Vec::new(),
+        secret: None,
         files: vec![],
         world: None,
     };

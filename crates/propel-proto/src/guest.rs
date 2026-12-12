@@ -37,6 +37,11 @@ pub const PAPER_LOG: &str = "/run/paper.out";
 /// Written by the STEP helper once the clock is stepped.
 pub const READY_FILE: &str = "/run/propel-ready";
 pub const RESOLV_CONF: &str = "/run/resolv.conf";
+/// `/etc/hosts` is a symlink to this, which init writes per boot ([`hosts`]).
+pub const HOSTS: &str = "/run/hosts";
+/// The entries every guest's `/etc/hosts` carries: without `localhost` and the guest's own name,
+/// Paper's `getLocalHost` stalls for minutes offline [A f9].
+pub const HOSTS_BASE: &str = "127.0.0.1 localhost\n127.0.1.1 propel-guest\n::1 localhost\n";
 
 /// The guest root filesystem layout the host builds and init relies on (`assets::rootfs` derives
 /// its relative paths from these).
@@ -118,12 +123,75 @@ pub enum LaunchEgress {
 }
 
 impl LaunchEgress {
-    /// The egress a boot in `mode` gets: a bake always has it (Paperclip downloads the vanilla
-    /// jar); a run boot gets the recipe's.
-    pub fn for_mode(mode: GuestMode, run: LaunchEgress) -> LaunchEgress {
+    /// The egress a boot in `mode` gets: a bake the image's bake egress ([`LaunchNetwork::bake`]:
+    /// `nat` unless its server needs nothing from the network), a run boot the recipe's.
+    pub fn for_mode(mode: GuestMode, net: &LaunchNetwork) -> LaunchEgress {
         match mode {
-            GuestMode::Bake => LaunchEgress::Nat,
-            GuestMode::Run | GuestMode::Durable => run,
+            GuestMode::Bake => net.bake,
+            GuestMode::Run | GuestMode::Durable => net.egress,
+        }
+    }
+
+    fn is_nat(&self) -> bool {
+        *self == LaunchEgress::Nat
+    }
+
+    fn nat() -> LaunchEgress {
+        LaunchEgress::Nat
+    }
+}
+
+/// The server software an image starts: what its console, its flush and its `/etc/hosts` are.
+/// Absent from `launch.json` for Paper, so a Paper image's launch config reads as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestServer {
+    #[default]
+    Paper,
+    Folia,
+    Purpur,
+    Fabric,
+    Vanilla,
+    Velocity,
+}
+
+/// How a durable guest saves its world before a hibernate (spec §2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushMechanism {
+    /// The `propel-flush` plugin: `World#save(true)` on the main thread.
+    Plugin,
+    /// Vanilla's console `save-all flush`, acknowledged by `Saved the game`.
+    SaveAll,
+}
+
+impl GuestServer {
+    pub fn is_paper(&self) -> bool {
+        *self == GuestServer::Paper
+    }
+
+    /// The console line that stops the server: Velocity has no `stop`.
+    pub fn stop_command(&self) -> &'static str {
+        match self {
+            GuestServer::Velocity => "shutdown",
+            _ => "stop",
+        }
+    }
+
+    /// How a durable volume's world is flushed; `None`: it can't be (Folia's `World#save` writes
+    /// nothing and it has no `save-all`; Velocity has no world).
+    pub fn flush(&self) -> Option<FlushMechanism> {
+        match self {
+            GuestServer::Paper | GuestServer::Purpur => Some(FlushMechanism::Plugin),
+            GuestServer::Fabric | GuestServer::Vanilla => Some(FlushMechanism::SaveAll),
+            GuestServer::Folia | GuestServer::Velocity => None,
+        }
+    }
+
+    /// Arguments after `-jar <jar>`: Velocity takes none.
+    pub fn server_args(&self) -> Vec<String> {
+        match self {
+            GuestServer::Velocity => Vec::new(),
+            _ => default_server_args(),
         }
     }
 }
@@ -152,7 +220,7 @@ fn default_server_args() -> Vec<String> {
     vec!["--nogui".into()]
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchNetwork {
     #[serde(default)]
@@ -160,6 +228,24 @@ pub struct LaunchNetwork {
     /// Nameservers when `egress = nat`; ignored (and must be empty) offline.
     #[serde(default)]
     pub dns: Vec<Ipv4Addr>,
+    /// The bake's egress: `nat` (the default, absent from the JSON) unless the image's server
+    /// needs nothing from the network at its first start (a seeded Paperclip, Velocity).
+    #[serde(
+        default = "LaunchEgress::nat",
+        skip_serializing_if = "LaunchEgress::is_nat",
+        rename = "bake_egress"
+    )]
+    pub bake: LaunchEgress,
+}
+
+impl Default for LaunchNetwork {
+    fn default() -> Self {
+        LaunchNetwork {
+            egress: LaunchEgress::None,
+            dns: Vec::new(),
+            bake: LaunchEgress::Nat,
+        }
+    }
 }
 
 impl LaunchNetwork {
@@ -172,11 +258,13 @@ impl LaunchNetwork {
         }
     }
 
-    /// The bake boot always has egress (§5.4: Paperclip downloads the vanilla jar), whatever
-    /// the recipe's run egress: the recipe's nameservers, else [`BAKE_DNS`].
+    /// A bake with egress (an unseeded Paperclip, Fabric's launcher), whatever the recipe's
+    /// run egress, resolves through the recipe's nameservers, else [`BAKE_DNS`]; an offline bake
+    /// gets the offline config.
     pub fn resolv_conf_for(&self, mode: GuestMode) -> String {
         match mode {
             GuestMode::Run | GuestMode::Durable => self.resolv_conf(),
+            GuestMode::Bake if self.bake == LaunchEgress::None => Self::default().resolv_conf(),
             GuestMode::Bake if self.dns.is_empty() => nameservers(&BAKE_DNS),
             GuestMode::Bake => nameservers(&self.dns),
         }
@@ -232,6 +320,9 @@ pub struct LaunchConfig {
     /// Whether the control channel's `exec` op (a root shell) is enabled.
     #[serde(default)]
     pub debug_exec: bool,
+    /// The server software (absent: Paper).
+    #[serde(default, skip_serializing_if = "GuestServer::is_paper")]
+    pub server: GuestServer,
 }
 
 /// An invalid `launch.json`.
@@ -258,7 +349,20 @@ impl LaunchConfig {
             network: LaunchNetwork::default(),
             vm: LaunchVm::default(),
             debug_exec: false,
+            server: GuestServer::Paper,
         }
+    }
+
+    /// `/run/hosts` of a boot in `mode`: [`HOSTS_BASE`], plus the guest's own address for a
+    /// Velocity with egress, whose reverse lookups would otherwise leave the guest (spec §5.4.5).
+    pub fn hosts(&self, mode: GuestMode) -> String {
+        let mut h = HOSTS_BASE.to_owned();
+        if self.server == GuestServer::Velocity
+            && LaunchEgress::for_mode(mode, &self.network) == LaunchEgress::Nat
+        {
+            h.push_str(&format!("{GUEST_IP} {GUEST_HOSTNAME}\n"));
+        }
+        h
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, LaunchError> {
@@ -365,14 +469,62 @@ mod tests {
 
     #[test]
     fn egress_follows_the_recipe_except_in_a_bake() {
-        assert_eq!(
-            LaunchEgress::for_mode(GuestMode::Bake, LaunchEgress::None),
-            LaunchEgress::Nat
-        );
+        let mut net = LaunchNetwork::default();
+        assert_eq!(LaunchEgress::for_mode(GuestMode::Bake, &net), LaunchEgress::Nat);
+        net.bake = LaunchEgress::None;
+        assert_eq!(LaunchEgress::for_mode(GuestMode::Bake, &net), LaunchEgress::None);
         for m in [GuestMode::Run, GuestMode::Durable] {
-            assert_eq!(LaunchEgress::for_mode(m, LaunchEgress::None), LaunchEgress::None);
-            assert_eq!(LaunchEgress::for_mode(m, LaunchEgress::Nat), LaunchEgress::Nat);
+            net.egress = LaunchEgress::None;
+            assert_eq!(LaunchEgress::for_mode(m, &net), LaunchEgress::None);
+            net.egress = LaunchEgress::Nat;
+            assert_eq!(LaunchEgress::for_mode(m, &net), LaunchEgress::Nat);
         }
+    }
+
+    #[test]
+    fn the_server_software_picks_console_verbs_flush_and_args() {
+        use GuestServer::*;
+        for s in [Paper, Folia, Purpur, Fabric, Vanilla] {
+            assert_eq!(s.stop_command(), "stop");
+            assert_eq!(s.server_args(), ["--nogui"]);
+        }
+        assert_eq!(Velocity.stop_command(), "shutdown");
+        assert!(Velocity.server_args().is_empty());
+        assert_eq!(Paper.flush(), Some(FlushMechanism::Plugin));
+        assert_eq!(Purpur.flush(), Some(FlushMechanism::Plugin));
+        assert_eq!(Fabric.flush(), Some(FlushMechanism::SaveAll));
+        assert_eq!(Vanilla.flush(), Some(FlushMechanism::SaveAll));
+        assert_eq!(Folia.flush(), None);
+        assert_eq!(Velocity.flush(), None);
+        assert!(Paper.is_paper() && !Fabric.is_paper());
+        // Paper is the default and stays out of the JSON; the others are named.
+        let mut c = sample();
+        assert!(!String::from_utf8(c.to_json()).unwrap().contains("\"server\""));
+        c.server = Velocity;
+        let j = String::from_utf8(c.to_json()).unwrap();
+        assert!(j.contains("\"server\": \"velocity\""), "{j}");
+        assert_eq!(LaunchConfig::parse(j.as_bytes()).unwrap().server, Velocity);
+    }
+
+    #[test]
+    fn hosts_are_the_base_entries_plus_a_velocity_guest_with_egress() {
+        let mut c = sample();
+        assert_eq!(c.hosts(GuestMode::Run), HOSTS_BASE);
+        assert!(HOSTS_BASE.contains("127.0.0.1 localhost\n"));
+        c.server = GuestServer::Velocity;
+        assert_eq!(c.hosts(GuestMode::Run), HOSTS_BASE, "offline: nothing to add");
+        c.network.egress = LaunchEgress::Nat;
+        c.network.dns = vec![Ipv4Addr::new(1, 1, 1, 1)];
+        let h = c.hosts(GuestMode::Run);
+        assert!(
+            h.starts_with(HOSTS_BASE) && h.ends_with("172.16.0.2 propel-guest\n"),
+            "{h}"
+        );
+        // Its bake runs offline: nothing added there.
+        c.network.bake = LaunchEgress::None;
+        assert_eq!(c.hosts(GuestMode::Bake), HOSTS_BASE);
+        c.server = GuestServer::Paper;
+        assert_eq!(c.hosts(GuestMode::Run), HOSTS_BASE);
     }
 
     #[test]
@@ -489,6 +641,23 @@ mod tests {
         assert_eq!(
             LaunchNetwork::default().resolv_conf_for(GuestMode::Bake),
             "nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n"
+        );
+        // Unless its bake is offline (a seeded Paperclip): then it gets the offline config.
+        c.network.bake = LaunchEgress::None;
+        assert_eq!(
+            c.network.resolv_conf_for(GuestMode::Bake),
+            "nameserver 127.0.0.1\noptions timeout:1 attempts:1\n"
+        );
+        let j = String::from_utf8(c.to_json()).unwrap();
+        assert!(j.contains("\"bake_egress\": \"none\""), "{j}");
+        assert_eq!(
+            LaunchConfig::parse(j.as_bytes()).unwrap().network.bake,
+            LaunchEgress::None
+        );
+        assert!(
+            !String::from_utf8(sample().to_json())
+                .unwrap()
+                .contains("bake_egress")
         );
     }
 

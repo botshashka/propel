@@ -22,10 +22,25 @@ use std::time::{Duration, Instant};
 /// are cut — and, separately, the budget for sending the console lines.
 pub const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// The console command that sends `kind`'s players elsewhere, or `None` for a server without
+/// one. Bukkit's console (Paper and its forks) takes the namespaced `minecraft:transfer`, which
+/// no plugin's alias shadows; a vanilla dispatcher (Fabric, a vanilla jar, an unknown type)
+/// knows only `transfer`. Velocity has no `transfer` command (a proxy's console says `This
+/// command does not exist.`): a reset or checkpoint of a proxy cuts its players instead, as a
+/// reset with no transferable player does.
+pub fn transfer_verb(kind: &crate::recipe::ServerType) -> Option<&'static str> {
+    use crate::mc::handshake::{TRANSFER_NAMESPACED, TRANSFER_PLAIN};
+    match kind {
+        k if k.is_proxy() => None,
+        k if k.paper_family() => Some(TRANSFER_NAMESPACED),
+        _ => Some(TRANSFER_PLAIN),
+    }
+}
+
 /// What a drain did.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Drained {
-    /// Players sent `minecraft:transfer` (lines the console took).
+    /// Players sent a `transfer` (lines the console took).
     pub transferred: u32,
     /// Sessions still open at the drain timeout, cut.
     pub cut: u32,
@@ -59,12 +74,13 @@ impl Drop for Handoff {
 }
 
 /// Drains `gate` for a reset: `None` when no connected player can be transferred, or no line
-/// went through. `send` gets every player's console line at once (one control connection),
+/// went through. Each line is `verb` ([`transfer_verb`]) and its arguments; `send` gets every player's console line at once (one control connection),
 /// logs what fails and returns how many the console took: a failed transfer only means that
 /// player is cut at the drain timeout, never a failed reset. Reconnects are held until `until`
 /// (the reset's deadline; the new instance's restore re-arms it).
 pub fn drain(
     gate: &GateHandle,
+    verb: &str,
     send: impl FnOnce(&[String]) -> usize,
     drain_timeout: Duration,
     until: Instant,
@@ -89,7 +105,7 @@ pub fn drain(
     let lines: Vec<String> = players
         .iter()
         .filter(|p| players.iter().filter(|q| q.name == p.name).count() == 1)
-        .filter_map(|p| p.transfer_command())
+        .filter_map(|p| p.transfer_command(verb))
         .collect();
     let sent = if lines.is_empty() { 0 } else { send(&lines) };
     if sent == 0 {

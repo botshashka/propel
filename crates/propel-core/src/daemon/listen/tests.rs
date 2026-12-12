@@ -377,3 +377,15 @@ fn a_token_that_cannot_be_made_stops_the_daemon_and_the_first_answer_finds_the_t
     let _ = stop_tx.send(());
     thread.join().unwrap().unwrap();
 }
+
+#[test]
+fn the_daemon_ignores_sigpipe() {
+    super::ignore_sigpipe();
+    // SAFETY: a query (null new action) into a zeroed sigaction.
+    let old = unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        assert_eq!(libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut old), 0);
+        old
+    };
+    assert_eq!(old.sa_sigaction, libc::SIG_IGN);
+}

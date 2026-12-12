@@ -280,6 +280,15 @@ pub struct UploadedInputs {
     /// The sha256 of the world directory's deterministic tar.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub world: Option<String>,
+    /// `mods[i]` (a `path` mod) → its jars, as for `plugins`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub mods: BTreeMap<u32, Vec<UploadedFile>>,
+    /// The sha256 of a custom server's local `jar`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_jar: Option<String>,
+    /// The sha256 of Velocity's `forwarding_secret_file`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forwarding_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1331,6 +1340,61 @@ pub struct DeleteVolumeResponse {
     pub instances_removed: Vec<String>,
 }
 
+// ---- network groups (docs/api-v1.md#network-groups) ----------------------------------------
+
+/// A member's part in a network group: a proxy opens connections, a backend takes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkRole {
+    Proxy,
+    Backend,
+}
+
+/// One member of `POST /v1/networks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkMemberSpec {
+    /// An instance id, id prefix or name: a running instance.
+    pub instance: String,
+    pub role: NetworkRole,
+    /// A backend's service name (`lobby`): its stable address in the proxies' netns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+}
+
+/// `POST /v1/networks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateNetworkRequest {
+    pub name: String,
+    pub members: Vec<NetworkMemberSpec>,
+}
+
+/// A member as the daemon holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkMember {
+    /// The instance id (a reset's or checkpoint's successor takes it over).
+    pub instance: String,
+    pub role: NetworkRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    /// A backend's service address, `172.16.1.<k>:25565`, as its proxies reach it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// The slot the member's VM runs in now; `None` while it has none (killed, asleep, starting):
+    /// its rules are down meanwhile.
+    pub slot: Option<u32>,
+}
+
+/// `GET /v1/networks/{id}`: a one-way network group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Network {
+    pub id: String,
+    pub name: String,
+    pub members: Vec<NetworkMember>,
+    pub created_at: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1821,6 +1885,21 @@ mod tests {
             serde_json::from_value::<CreateVolumeRequest>(json!({"from_snapshot":"x","sz":1})).unwrap_err();
         assert!(e.to_string().contains("unknown field"), "{e}");
         let _: DeleteVolumeResponse = rt(json!({"id":"vol_1","instances_removed":["ins_1"]}));
+
+        let c: CreateNetworkRequest = rt(json!({"name":"hub","members":[
+            {"instance":"proxy","role":"proxy"},
+            {"instance":"lobby","role":"backend","service":"lobby"}]}));
+        assert_eq!(c.members[1].role, NetworkRole::Backend);
+        assert_eq!(c.members[0].service, None);
+        assert!(
+            serde_json::from_value::<CreateNetworkRequest>(json!({"name":"x","members":[],"z":1})).is_err()
+        );
+        assert!(serde_json::from_value::<NetworkMemberSpec>(json!({"instance":"a","role":"relay"})).is_err());
+        let n: Network = rt(json!({"id":"net_1","name":"hub","created_at":"t","members":[
+            {"instance":"ins_1","role":"backend","service":"lobby","address":"172.16.1.1:25565","slot":3},
+            {"instance":"ins_2","role":"proxy","slot":null}]}));
+        assert_eq!(n.members[0].slot, Some(3));
+        assert_eq!(n.members[1].address, None);
 
         let h: HibernateRequest = serde_json::from_value(json!({})).unwrap();
         assert_eq!(h, HibernateRequest::default());

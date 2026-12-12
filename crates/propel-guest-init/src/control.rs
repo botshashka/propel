@@ -11,7 +11,7 @@ use propel_proto::control::{
     MAX_LINE_BYTES, MdsSetResult, MemInfo, Op, PROTOCOL, PrepResult, REPLY_BUDGET, Reply, Request,
     ShutdownResult, encoded_len, forget_player_problem, truncate_encoded,
 };
-use propel_proto::guest::LaunchConfig;
+use propel_proto::guest::{FlushMechanism, GuestServer, LaunchConfig};
 use propel_proto::line::{Line, read_line};
 use serde::Serialize;
 use std::io::{self, BufReader, Read, Write};
@@ -30,6 +30,9 @@ pub const EXEC_CAPTURE: usize = 256 << 10;
 pub const EXEC_DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// How often an idle `logs.follow` checks that the host is still there.
 pub const FOLLOW_POLL: Duration = Duration::from_millis(250);
+/// How long a vanilla flush waits for its tick barrier (`list`'s answer) once `Saved the game`
+/// is logged: the world is on disk by then, so a lapse only logs and goes on to `syncfs`.
+pub const BARRIER_BUDGET: Duration = Duration::from_secs(2);
 /// `prep`'s `jcmd GC.run` limit.
 pub const GC_TIMEOUT: Duration = propel_proto::control::PREP_GC_TIMEOUT;
 const TRUNCATED: &str = "\n[propel: output truncated]\n";
@@ -421,14 +424,15 @@ impl Guest {
         }
         self.java_running()?;
         self.shutdown.request();
-        self.console_write("stop")?;
+        let stop = self.server().stop_command();
+        self.console_write(stop)?;
         let exit_code = self
             .java
             .wait_exit(Duration::from_millis(timeout_ms))
             .ok_or_else(|| {
                 (
                     Code::Timeout,
-                    format!("the JVM did not exit within {timeout_ms} ms of `stop`"),
+                    format!("the JVM did not exit within {timeout_ms} ms of `{stop}`"),
                 )
             })?;
         Ok(ShutdownResult { exit_code })
@@ -466,9 +470,15 @@ impl Guest {
         Ok(ForgetPlayerResult { removed })
     }
 
-    /// Durable mode's `flush`: `propel:flush <nonce>` on the console, a wait (bounded by
-    /// `timeout_ms`, 0 = [`FLUSH_TIMEOUT`]) for the plugin's verdict, then `syncfs(2)` of the
-    /// volume (a writeback error is `flush_failed`).
+    /// The server software this guest runs (Paper without a launch config).
+    fn server(&self) -> GuestServer {
+        self.launch.as_ref().map(|l| l.server).unwrap_or_default()
+    }
+
+    /// Durable mode's `flush`: the server's save on the console — `propel:flush <nonce>` for
+    /// the plugin, `save-all flush` on Fabric — a wait (bounded by `timeout_ms`, 0 =
+    /// [`FLUSH_TIMEOUT`]) for its acknowledgement, then `syncfs(2)` of the volume (a writeback
+    /// error is `flush_failed`). A server with no live save (Folia, Velocity) is `unsupported`.
     fn flush(&self, timeout_ms: u64) -> Result<FlushResult, Fail> {
         if self.mode != GuestMode::Durable {
             return Err((
@@ -479,6 +489,12 @@ impl Guest {
                 ),
             ));
         }
+        let Some(mechanism) = self.server().flush() else {
+            return Err((
+                Code::Unsupported,
+                format!("{:?} has no live world save to flush with", self.server()),
+            ));
+        };
         self.java_running()?;
         let timeout = match timeout_ms {
             0 => FLUSH_TIMEOUT,
@@ -488,28 +504,41 @@ impl Guest {
         let t = Instant::now();
         let deadline = t + timeout;
         let mut at = self.logs.end();
-        self.console_write(&format!("{} {nonce}", crate::flush::COMMAND))?;
+        let (line, name) = match mechanism {
+            FlushMechanism::Plugin => (format!("{} {nonce}", crate::flush::COMMAND), "plugin"),
+            FlushMechanism::SaveAll => (crate::flush::SAVE_ALL.to_owned(), "save-all"),
+        };
+        self.console_write(&line)?;
+        // A vanilla save, once `Saved the game`: the flush time, waiting for the tick barrier.
+        let mut saved_ms = None;
+        // The barrier's own deadline, once the save is done: a `list` answer a mod rewrites (or
+        // never logs) must not fail a flush whose world is already on disk.
+        let mut barrier_deadline: Option<Instant> = None;
         loop {
             let (lines, next) = self
                 .logs
                 .read(at, MAX_READ)
                 .map_err(|e| (Code::Internal, format!("read log: {e}")))?;
+            let mut done = false;
             for l in &lines {
-                match crate::flush::outcome(&l.text, &nonce) {
+                let verdict = match (mechanism, saved_ms) {
+                    (FlushMechanism::Plugin, _) => crate::flush::outcome(&l.text, &nonce),
+                    (FlushMechanism::SaveAll, None) => {
+                        if crate::flush::saved(&l.text) {
+                            saved_ms = Some(t.elapsed().as_millis() as u64);
+                            barrier_deadline = Some(deadline.min(Instant::now() + BARRIER_BUDGET));
+                            self.console_write(crate::flush::BARRIER)?;
+                        }
+                        None
+                    }
+                    (FlushMechanism::SaveAll, Some(_)) => {
+                        crate::flush::listed(&l.text).then_some(crate::flush::Outcome::Done)
+                    }
+                };
+                match verdict {
                     Some(crate::flush::Outcome::Done) => {
-                        let flush_ms = t.elapsed().as_millis() as u64;
-                        let s = Instant::now();
-                        crate::flush::sync_fs(&self.paths.server_dir).map_err(|e| {
-                            (
-                                Code::FlushFailed,
-                                format!("syncfs {}: {e}", self.paths.server_dir.display()),
-                            )
-                        })?;
-                        return Ok(FlushResult {
-                            flush_ms,
-                            sync_ms: s.elapsed().as_millis() as u64,
-                            mechanism: "plugin".into(),
-                        });
+                        done = true;
+                        break;
                     }
                     Some(crate::flush::Outcome::Failed(why)) => {
                         return Err((Code::FlushFailed, format!("the flush plugin failed: {why}")));
@@ -517,16 +546,49 @@ impl Guest {
                     None => {}
                 }
             }
+            if !done && barrier_deadline.is_some_and(|b| Instant::now() >= b) {
+                let _ = writeln!(
+                    io::stderr(),
+                    "propel-guest-init: flush: saved, but no `{}` answer within {} ms; syncing anyway",
+                    crate::flush::BARRIER,
+                    BARRIER_BUDGET.as_millis()
+                );
+                done = true;
+            }
+            if done {
+                let flush_ms = saved_ms.unwrap_or_else(|| t.elapsed().as_millis() as u64);
+                let s = Instant::now();
+                crate::flush::sync_fs(&self.paths.server_dir).map_err(|e| {
+                    (
+                        Code::FlushFailed,
+                        format!("syncfs {}: {e}", self.paths.server_dir.display()),
+                    )
+                })?;
+                return Ok(FlushResult {
+                    flush_ms,
+                    sync_ms: s.elapsed().as_millis() as u64,
+                    mechanism: name.into(),
+                });
+            }
             at = next;
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = barrier_deadline
+                .unwrap_or(deadline)
+                .saturating_duration_since(Instant::now());
             if left.is_zero() {
+                let what = match mechanism {
+                    FlushMechanism::Plugin => {
+                        format!("`{} done {nonce}`", crate::flush::TAG)
+                    }
+                    // Once saved, the barrier's lapse is a success above, never a timeout.
+                    FlushMechanism::SaveAll => format!("`{}`", crate::flush::SAVED),
+                };
+                let hint = match mechanism {
+                    FlushMechanism::Plugin => " (is the flush plugin loaded?)",
+                    FlushMechanism::SaveAll => "",
+                };
                 return Err((
                     Code::FlushFailed,
-                    format!(
-                        "no `{} done {nonce}` within {} ms (is the flush plugin loaded?)",
-                        crate::flush::TAG,
-                        timeout.as_millis()
-                    ),
+                    format!("no {what} within {} ms{hint}", timeout.as_millis()),
                 ));
             }
             if lines.is_empty() {
@@ -1392,6 +1454,99 @@ done"#;
         g.mode = GuestMode::Durable;
         let e = Host::connect(&Arc::new(g)).fail(Op::Flush { timeout_ms: 0 });
         assert_eq!(e.code, Code::JavaNotRunning);
+    }
+
+    /// [`durable`] with `server` in its launch config.
+    fn durable_as(script: &str, server: GuestServer) -> (tempfile::TempDir, Arc<Guest>) {
+        let (d, g) = durable(script);
+        let mut g = Arc::into_inner(g).unwrap();
+        let mut launch = g
+            .launch
+            .clone()
+            .unwrap_or_else(|| LaunchConfig::new(vec!["-Xmx1G".into()]));
+        launch.server = server;
+        g.launch = Some(launch);
+        (d, Arc::new(g))
+    }
+
+    /// A vanilla console: `save-all flush` logs the save, a chat line imitating it first.
+    const SAVING: &str = r#"echo "[12:00:00] [Server thread/INFO]: Done (0.6s)! For help, type \"help\""
+while read -r l; do
+  echo "[12:00:01] [Server thread/INFO]: <Bob> Saved the game"
+  if [ "$l" = "save-all flush" ]; then
+    echo "[12:00:01] [Server thread/INFO]: System chat: Saving the game (this may take a moment!)"
+    echo "[12:00:01] [Server thread/INFO]: System chat: Saved the game"
+  fi
+  if [ "$l" = list ]; then
+    echo "[12:00:01] [Server thread/INFO]: <Bob> There are 9 of a max of 20 players online"
+    echo "[12:00:02] [Server thread/WARN]: Can't keep up! Is the server overloaded? Running 2309ms or 46 ticks behind"
+    echo "[12:00:02] [Server thread/INFO]: System chat: There are 0 of a max of 20 players online: "
+  fi
+done"#;
+
+    #[test]
+    fn a_fabric_flush_is_save_all_acknowledged_by_saved_the_game() {
+        let (_d, g) = durable_as(SAVING, GuestServer::Fabric);
+        let r: FlushResult = Host::connect(&g).ok(Op::Flush { timeout_ms: 5000 });
+        assert_eq!(r.mechanism, "save-all");
+        // Saved, but `list`'s answer never matches (a mod rewrites it): the save is on disk, so
+        // the barrier's lapse is still a flush, after its budget — not the whole timeout.
+        let (_d, g) = durable_as(
+            r#"echo "Done (1s)"; while read -r l; do [ "$l" = "save-all flush" ] && echo "[12:00:01] [Server thread/INFO]: System chat: Saved the game"; [ "$l" = list ] && echo "[12:00:01] [Server thread/INFO]: System chat: Online: nobody"; done"#,
+            GuestServer::Fabric,
+        );
+        let t = Instant::now();
+        let r: FlushResult = Host::connect(&g).ok(Op::Flush { timeout_ms: 30_000 });
+        assert_eq!(r.mechanism, "save-all");
+        let took = t.elapsed();
+        assert!(
+            took >= BARRIER_BUDGET && took < BARRIER_BUDGET + Duration::from_secs(5),
+            "{took:?}"
+        );
+        // A timeout shorter than the budget bounds the barrier too.
+        let (_d, g) = durable_as(
+            r#"echo "Done (1s)"; while read -r l; do [ "$l" = "save-all flush" ] && echo "[12:00:01] [Server thread/INFO]: System chat: Saved the game"; done"#,
+            GuestServer::Fabric,
+        );
+        let t = Instant::now();
+        let r: FlushResult = Host::connect(&g).ok(Op::Flush { timeout_ms: 300 });
+        assert_eq!(r.mechanism, "save-all");
+        assert!(t.elapsed() < BARRIER_BUDGET, "{:?}", t.elapsed());
+        // No acknowledgement: flush_failed naming the line it waited for.
+        let (_d, g) = durable_as(
+            r#"echo "Done (1s)"; while read -r l; do echo "> $l"; done"#,
+            GuestServer::Fabric,
+        );
+        let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 300 });
+        assert_eq!(e.code, Code::FlushFailed);
+        assert!(e.message.contains("`Saved the game` within 300 ms"), "{e}");
+        assert!(!e.message.contains("plugin"), "{e}");
+    }
+
+    #[test]
+    fn folia_and_velocity_have_no_flush() {
+        for s in [GuestServer::Folia, GuestServer::Velocity] {
+            let (_d, g) = durable_as(SAVING, s);
+            let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 300 });
+            assert_eq!(e.code, Code::Unsupported, "{s:?}");
+            assert!(e.message.contains("no live world save"), "{e}");
+        }
+    }
+
+    #[test]
+    fn velocity_stops_with_shutdown() {
+        let (_d, g) = durable_as(
+            r#"echo "Done (0.6s)!"; while read -r l; do echo "> $l"; [ "$l" = shutdown ] && exit 0; done"#,
+            GuestServer::Velocity,
+        );
+        let r: ShutdownResult = Host::connect(&g).ok(Op::Shutdown { timeout_ms: 5000 });
+        assert_eq!(r.exit_code, 0);
+        let (_d, g) = durable_as(
+            r#"echo "Done (0.6s)!"; while read -r l; do echo "> $l"; done"#,
+            GuestServer::Velocity,
+        );
+        let e = Host::connect(&g).fail(Op::Shutdown { timeout_ms: 300 });
+        assert!(e.message.contains("of `shutdown`"), "{e}");
     }
 
     #[test]

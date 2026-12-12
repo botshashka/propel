@@ -7,12 +7,12 @@ use crate::digest::Sha256Hex;
 use crate::{PropelError, Result};
 use propel_proto::api::{
     AssetsInfo, BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, CheckpointTimings,
-    ClonedFrom, CreateInstanceRequest, CreateSnapshotRequest, CreateVolumeRequest, DeleteInstanceResponse,
-    DeleteVolumeResponse, EnvClass, ExecKind, ExecResponse, Health, HealthStatus, HibernatePhase,
-    HibernatePlayers, HibernateRequest, HostSummary, HugepageInfo, HugepagePolicy, Instance, InstancePort,
-    InstanceState, LogEvent, MemoryBacking, MemoryBackingInfo, MetadataVersion, PortProto, PortRole,
-    PruneRequest, PruneResponse, ResetRequest, ShellExecResponse, SlotInfo, Snapshot, Timings, Volume,
-    VolumeLease, VolumeServer, WaitMode, WakePolicy, WakeRequest,
+    ClonedFrom, CreateInstanceRequest, CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest,
+    DeleteInstanceResponse, DeleteVolumeResponse, EnvClass, ExecKind, ExecResponse, Health, HealthStatus,
+    HibernatePhase, HibernatePlayers, HibernateRequest, HostSummary, HugepageInfo, HugepagePolicy, Instance,
+    InstancePort, InstanceState, LogEvent, MemoryBacking, MemoryBackingInfo, MetadataVersion, Network,
+    PortProto, PortRole, PruneRequest, PruneResponse, ResetRequest, ShellExecResponse, SlotInfo, Snapshot,
+    Timings, Volume, VolumeLease, VolumeServer, WaitMode, WakePolicy, WakeRequest,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -80,6 +80,17 @@ pub struct FakeState {
 #[derive(Debug, Default)]
 pub struct FakeBackend {
     state: Mutex<FakeState>,
+    /// The real registry, over a runner that runs nothing.
+    groups: std::sync::OnceLock<crate::net::groups::Groups>,
+}
+
+/// Runs nothing: the fake's network groups keep their state, not rules.
+struct Quiet;
+
+impl crate::setup::Runner for Quiet {
+    fn run(&self, _: &[&str]) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The fake snapshot's API object: the golden manifest, eligible, its hot tier present.
@@ -97,14 +108,16 @@ pub fn lock() -> crate::lock::Lock {
     crate::lock::Lock {
         version: crate::lock::LOCK_VERSION,
         recipe_hash: crate::digest::Digest([7; 32]),
-        server: crate::lock::LockedServer {
-            kind: crate::recipe::ServerType::Paper,
-            version: "26.3".into(),
-            build: 273,
-            url: "https://fill-data.papermc.io/v1/objects/x/paper-26.3-273.jar".into(),
-            sha256: Sha256Hex([1; 32]),
-        },
+        server: crate::lock::LockedServer::managed(
+            crate::recipe::ServerType::Paper,
+            "26.3",
+            Some(273),
+            "https://fill-data.papermc.io/v1/objects/x/paper-26.3-273.jar",
+            Sha256Hex([1; 32]),
+        ),
         plugins: Vec::new(),
+        mods: Vec::new(),
+        secret: None,
         files: Vec::new(),
         world: None,
     }
@@ -188,6 +201,13 @@ impl FakeBackend {
                 ],
                 ..FakeState::default()
             }),
+            groups: std::sync::OnceLock::new(),
+        })
+    }
+
+    fn groups(&self) -> &crate::net::groups::Groups {
+        self.groups.get_or_init(|| {
+            crate::net::groups::Groups::new(crate::net::slots::SlotNet::default(), Arc::new(Quiet))
         })
     }
 
@@ -832,6 +852,9 @@ impl Backend for FakeBackend {
         let all: Vec<Instance> = s.instances.iter().chain(&s.exited).cloned().collect();
         match find_instance(&all, arg).map(|i| i.id.clone()) {
             Some(id) => {
+                if let Some(slot) = all.iter().find(|i| i.id == id).and_then(|i| i.slot) {
+                    self.groups().detach_slot(slot as u16);
+                }
                 s.instances.retain(|i| i.id != id);
                 s.exited.retain(|i| i.id != id);
                 // The volume stays: only `delete_volume` removes one.
@@ -1057,6 +1080,47 @@ impl Backend for FakeBackend {
             id: v.id,
             instances_removed: users,
         })
+    }
+
+    fn create_network(&self, req: CreateNetworkRequest) -> Result<Network> {
+        let s = self.enter("create_network", format!("create_network {}", req.name))?;
+        // As the daemon: a member is running (any live state), or volume-backed and asleep or
+        // stopped (its wake attaches it); the ready ones are attached in their slots.
+        let live = s.instances.clone();
+        let sleeping: Vec<Instance> = s
+            .exited
+            .iter()
+            .filter(|i| i.state.is_sleeping() && i.volume.is_some())
+            .cloned()
+            .collect();
+        drop(s);
+        let g = self.groups();
+        for i in live.iter().filter(|i| i.state == InstanceState::Ready) {
+            if let Some(n) = i.slot {
+                g.attach(&i.id, n as u16);
+            }
+        }
+        g.create(&req, &|arg| {
+            find_instance(&live, arg)
+                .or_else(|| find_instance(&sleeping, arg))
+                .map(|i| i.id.clone())
+                .ok_or_else(|| not_found("running instance", arg))
+        })
+    }
+
+    fn list_networks(&self) -> Result<Vec<Network>> {
+        drop(self.enter("list_networks", "list_networks".into())?);
+        Ok(self.groups().list())
+    }
+
+    fn get_network(&self, arg: &str) -> Result<Network> {
+        drop(self.enter("get_network", format!("get_network {arg}"))?);
+        self.groups().get(arg)
+    }
+
+    fn delete_network(&self, arg: &str) -> Result<Network> {
+        drop(self.enter("delete_network", format!("delete_network {arg}"))?);
+        self.groups().delete(arg)
     }
 
     fn busy(&self) -> bool {

@@ -2,8 +2,21 @@
 //! addressed blob, the [`Lock`] that records how, and the [`ResolvedRecipe`] whose hash names the
 //! result.
 //!
-//! - **Paper** via Fill v3 ([`fill`]): a pinned build, or the newest `STABLE` one; the jar is
-//!   verified against Fill's sha256 (and the recipe's `server.sha256`, when pinned).
+//! - **Paper, Folia, Velocity** via Fill v3 ([`fill`]): a pinned build, or the newest `STABLE`
+//!   one (Velocity: `STABLE` or `RECOMMENDED`, never `BETA`); the jar is verified against Fill's
+//!   sha256 and size (and the recipe's `server.sha256`, when pinned).
+//! - **Purpur** via its v2 API ([`purpur`]): only a `SUCCESS` build; the md5 Purpur publishes is
+//!   checked on download and the sha256 pinned on first resolve.
+//! - **The Paperclips** (Paper, Folia, Purpur) carry the vanilla jar they patch in
+//!   `META-INF/download-context`: it is fetched and verified on the host and seeded into
+//!   `cache/`, so their bake needs no network.
+//! - **Fabric** via Fabric Meta v2 ([`fabric`]) and Mojang's piston-meta ([`mojang`]): stable
+//!   game, loader and installer; the launcher's sha256 is pinned on first resolve, the libraries'
+//!   come from Meta (and the loader's Maven `.sha256` sidecar), the vanilla jar's is computed
+//!   from Mojang's sha1-checked download. The launcher downloads them in the bake, which keeps
+//!   egress; the build checks every file it wrote against the lock afterwards.
+//! - **A custom jar**: a local `jar` (hashed like a `path` plugin) or a `url` with its required
+//!   `sha256`, plus its `seed_files`.
 //! - **Modrinth** ([`modrinth`]): an exact version → the primary jar, verified by size + sha512.
 //! - **URL**: the recipe's sha256 is required and verified.
 //! - **Path**: a `.jar`, or every `*.jar` of a directory; **files** and the **world** directory
@@ -14,16 +27,22 @@
 //! refuses any change to the lock — a remote input that isn't locked, or a local file whose hash
 //! moved — so CI builds exactly what was committed.
 
+pub mod fabric;
 pub mod fill;
 pub mod modrinth;
+pub mod mojang;
+pub mod purpur;
 pub mod uploads;
 pub mod world;
 
-use crate::assets::download::{Fail, Http, VerifyError, download_failed};
+use crate::assets::download::{Fail, Http, VerifyError, download_failed, parse_hex};
 use crate::digest::{Digest, Sha256Hex};
-use crate::lock::{LOCK_VERSION, Lock, LockedFile, LockedPlugin, LockedServer, LockedWorld};
-use crate::recipe::{Build, Plugin, Recipe, ServerType, expand_path_plugin, normalize_dest};
-use crate::resolved::ResolvedRecipe;
+use crate::lock::{
+    LOCK_VERSION, Lock, LockedFile, LockedPlugin, LockedSecret, LockedServer, LockedVanilla, LockedWorld,
+    paperclip_seed,
+};
+use crate::recipe::{Build, Plugin, Recipe, ServerSource, ServerType, expand_path_plugin, normalize_dest};
+use crate::resolved::{Library, ResolvedRecipe, maven_path};
 use crate::store::{Check, Store};
 use crate::{PropelError, Result};
 use propel_proto::api::UploadedInputs;
@@ -45,6 +64,11 @@ enum ApiReply {
 pub struct Endpoints {
     pub fill: String,
     pub modrinth: String,
+    pub purpur: String,
+    pub fabric_meta: String,
+    pub fabric_maven: String,
+    /// Mojang's version manifest.
+    pub mojang: String,
 }
 
 impl Default for Endpoints {
@@ -52,6 +76,10 @@ impl Default for Endpoints {
         Endpoints {
             fill: fill::BASE.into(),
             modrinth: modrinth::BASE.into(),
+            purpur: purpur::BASE.into(),
+            fabric_meta: fabric::META.into(),
+            fabric_maven: fabric::MAVEN.into(),
+            mojang: mojang::MANIFEST.into(),
         }
     }
 }
@@ -93,13 +121,23 @@ fn uploaded_blob(store: &Store, sha: &str, what: &str) -> Result<Sha256Hex> {
     Ok(h)
 }
 
-/// The jars a client uploaded for `path` plugin `i`.
-fn uploaded_jars(store: &Store, inputs: &UploadedInputs, i: usize) -> Result<Vec<(String, Sha256Hex)>> {
-    let what = format!("inputs.plugins[{i}]");
+/// The jars a client uploaded for `path` plugin (or mod, `key`) `i`.
+fn uploaded_jars(
+    store: &Store,
+    inputs: &UploadedInputs,
+    key: &str,
+    i: usize,
+) -> Result<Vec<(String, Sha256Hex)>> {
+    let what = format!("inputs.{key}[{i}]");
+    let map = if key == "mods" {
+        &inputs.mods
+    } else {
+        &inputs.plugins
+    };
     let jars = u32::try_from(i)
         .ok()
-        .and_then(|i| inputs.plugins.get(&i))
-        .ok_or_else(|| PropelError::InvalidArgument(format!("{what}: missing (a `path` plugin's jars)")))?;
+        .and_then(|i| map.get(&i))
+        .ok_or_else(|| PropelError::InvalidArgument(format!("{what}: missing (a `path` entry's jars)")))?;
     jars.iter()
         .map(|f| {
             // The same names the client uploads (`expand_path_plugin`): `.jar` in any case.
@@ -136,8 +174,22 @@ pub fn url_file_name(url: &str) -> Option<String> {
     ok.then(|| name.to_owned())
 }
 
-fn plugin_dest(file: &str) -> String {
-    format!("plugins/{file}")
+/// Plugins or mods: where they go and which Modrinth versions fit.
+struct JarKind<'a> {
+    /// `plugins` or `mods` (the recipe key).
+    key: &'a str,
+    loaders: &'a [&'a str],
+    game_versions: Vec<&'a str>,
+    /// How a missing Modrinth version is described (`Paper/Bukkit`, `Velocity`, `Fabric 26.3`).
+    label: String,
+    /// What a locked Modrinth pin must have been resolved for to be reused.
+    target: crate::lock::ModrinthTarget,
+}
+
+impl JarKind<'_> {
+    fn dest(&self, file: &str) -> String {
+        format!("{}/{file}", self.key)
+    }
 }
 
 /// Reads an API response of at most [`MAX_API_BODY`] bytes: a longer one is an error, never a
@@ -159,26 +211,34 @@ fn read_body(r: impl Read) -> std::result::Result<Vec<u8>, VerifyError> {
 /// A one-line description of the first way `new` differs from `old`.
 pub fn lock_diff(old: &Lock, new: &Lock) -> String {
     if old.server != new.server {
+        let (o, n) = (&old.server, &new.server);
+        if o.spec() == n.spec() && o.sha256 == n.sha256 {
+            return format!("server: {} — its vanilla jar or libraries changed", n.spec());
+        }
         return format!(
-            "server: locked Paper {} build {} ({}), now build {} ({})",
-            old.server.version, old.server.build, old.server.sha256, new.server.build, new.server.sha256
+            "server: locked {} ({}), now {} ({})",
+            o.spec(),
+            o.sha256,
+            n.spec(),
+            n.sha256
         );
     }
-    for p in &new.plugins {
-        match old.plugins.iter().find(|o| o.dest() == p.dest()) {
-            None => return format!("{} is not locked", p.dest()),
-            Some(o) if o != p => {
-                return format!("{}: locked sha256 {}, now {}", p.dest(), o.sha256(), p.sha256());
+    for (olds, news) in [(&old.plugins, &new.plugins), (&old.mods, &new.mods)] {
+        for p in news {
+            match olds.iter().find(|o| o.dest() == p.dest()) {
+                None => return format!("{} is not locked", p.dest()),
+                Some(o) if o != p => {
+                    return format!("{}: locked sha256 {}, now {}", p.dest(), o.sha256(), p.sha256());
+                }
+                Some(_) => {}
             }
-            Some(_) => {}
+        }
+        if let Some(o) = olds.iter().find(|o| !news.iter().any(|p| p.dest() == o.dest())) {
+            return format!("{} is locked but no longer in the recipe", o.dest());
         }
     }
-    if let Some(o) = old
-        .plugins
-        .iter()
-        .find(|o| !new.plugins.iter().any(|p| p.dest() == o.dest()))
-    {
-        return format!("{} is locked but no longer in the recipe", o.dest());
+    if old.secret != new.secret {
+        return "server.velocity.forwarding_secret_file: the secret changed".into();
     }
     if old.files != new.files {
         for f in &new.files {
@@ -220,108 +280,83 @@ impl Resolver<'_> {
         }
         let mut downloads = 0;
 
-        // Paper.
-        let reusable = req.lock.map(|l| &l.server).filter(|l| {
-            l.kind == r.server.kind
-                && l.version == r.server.version
-                && match r.server.build {
-                    Build::LatestStable => true,
-                    Build::Number(n) => n == l.build,
-                }
-                && r.server.sha256.is_none_or(|s| s == l.sha256)
-        });
-        let server = match reusable {
-            Some(l) => l.clone(),
-            None if req.locked => {
-                return Err(stale(format!(
-                    "Paper {} {} is not locked",
-                    r.server.version,
-                    match r.server.build {
-                        Build::Number(n) => format!("build {n}"),
-                        Build::LatestStable => "latest-stable".into(),
-                    }
-                )));
-            }
-            None => self.fill(r, progress, &invalid)?,
+        // The server.
+        let server = self.server(req, progress, &invalid, &stale, &mut downloads)?;
+        for f in &r.server.seed_files {
+            let check = Check {
+                sha256: Some(f.sha256),
+                ..Check::default()
+            };
+            downloads += self.ensure_blob(&f.url, &check, progress)?;
+        }
+        let secret = match &r.server.forwarding_secret_file {
+            None => None,
+            Some(path) => Some(LockedSecret {
+                path: path.clone(),
+                sha256: self.local_input(
+                    req,
+                    path,
+                    req.inputs.map(|i| i.forwarding_secret.as_deref()),
+                    &format!("server.velocity.{}", crate::recipe::SECRET_FILE_KEY),
+                    "inputs.forwarding_secret",
+                )?,
+            }),
         };
-        let check = Check {
-            sha256: Some(server.sha256),
-            ..Check::default()
-        };
-        downloads += self.ensure_blob(&server.url, &check, progress)?;
 
-        // Plugins, in recipe order.
-        let mut plugins = Vec::new();
-        for (i, p) in r.plugins.iter().enumerate() {
-            match p {
-                Plugin::Modrinth { project, version } => {
-                    let locked = req
-                        .lock
-                        .and_then(|l| l.plugins.iter().find(|l| l.resolves(p)))
-                        .cloned();
-                    let entry = match locked {
-                        Some(l) => l,
-                        None if req.locked => {
-                            return Err(stale(format!("modrinth:{project}@{version} is not locked")));
-                        }
-                        None => {
-                            downloads += 1;
-                            self.modrinth(i, project, version, progress, &invalid)?
-                        }
-                    };
-                    if let LockedPlugin::Modrinth {
-                        url, sha512, sha256, ..
-                    } = &entry
-                    {
-                        let check = Check {
-                            sha256: Some(*sha256),
-                            sha512: Some(*sha512),
-                            size: None,
-                        };
-                        downloads += self.ensure_blob(url, &check, progress)?;
-                    }
-                    plugins.push(entry);
-                }
-                Plugin::Url { url, sha256 } => {
-                    let file = url_file_name(url).ok_or_else(|| {
-                        invalid(format!(
-                            "plugins[{i}].url: {url:?} does not end in a plugin jar file name (…/Name-1.0.jar)"
-                        ))
-                    })?;
-                    let check = Check {
-                        sha256: Some(*sha256),
-                        ..Check::default()
-                    };
-                    downloads += self.ensure_blob(url, &check, progress)?;
-                    plugins.push(LockedPlugin::Url {
-                        url: url.clone(),
-                        dest: plugin_dest(&file),
-                        sha256: *sha256,
-                    });
-                }
-                Plugin::Path { path } if req.inputs.is_some() => {
-                    let inputs = req.inputs.expect("checked");
-                    for (name, sha256) in uploaded_jars(self.store, inputs, i)? {
-                        plugins.push(LockedPlugin::Path {
-                            path: path.clone(),
-                            dest: plugin_dest(&name),
-                            sha256,
-                        });
-                    }
-                }
-                Plugin::Path { path } => {
-                    for jar in expand_path_plugin(req.dir, path, req.origin)? {
-                        let (sha256, _) = self.store.put_blob_file(&jar)?;
-                        let name = jar.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-                            invalid(format!("plugins[{i}]: {} has no UTF-8 file name", jar.display()))
-                        })?;
-                        plugins.push(LockedPlugin::Path {
-                            path: path.clone(),
-                            dest: plugin_dest(name),
-                            sha256,
-                        });
-                    }
-                }
+        // Plugins and mods, in recipe order.
+        let kind = &r.server.kind;
+        let version = r.server.version().unwrap_or_default();
+        let plugin_kind = JarKind {
+            key: "plugins",
+            loaders: match kind {
+                ServerType::Folia => &modrinth::FOLIA_LOADERS,
+                ServerType::Velocity => &modrinth::VELOCITY_LOADERS,
+                _ => &modrinth::SERVER_LOADERS,
+            },
+            game_versions: Vec::new(),
+            label: match kind {
+                ServerType::Folia => "Folia".into(),
+                ServerType::Velocity => "Velocity".into(),
+                _ => "Paper/Bukkit".into(),
+            },
+            target: crate::lock::ModrinthTarget::plugins(kind),
+        };
+        let plugins = self.jars(
+            req,
+            &plugin_kind,
+            &r.plugins,
+            req.lock.map(|l| &l.plugins),
+            progress,
+            &invalid,
+            &stale,
+            &mut downloads,
+        )?;
+        let mod_kind = JarKind {
+            key: "mods",
+            loaders: &modrinth::FABRIC_LOADERS,
+            game_versions: vec![version],
+            label: format!("Fabric {version}"),
+            target: crate::lock::ModrinthTarget::mods(version),
+        };
+        let mods = self.jars(
+            req,
+            &mod_kind,
+            &r.mods,
+            req.lock.map(|l| &l.mods),
+            progress,
+            &invalid,
+            &stale,
+            &mut downloads,
+        )?;
+        if *kind == ServerType::Folia {
+            for p in &plugins {
+                crate::jar::folia_supported(&self.store.blob(&p.sha256())).map_err(|why| {
+                    invalid(format!(
+                        "plugins: {} can't run on Folia: {why} (Folia loads only plugins whose \
+                         plugin.yml or paper-plugin.yml says folia-supported: true)",
+                        p.dest()
+                    ))
+                })?;
             }
         }
 
@@ -390,7 +425,9 @@ impl Resolver<'_> {
             recipe_hash: Digest([0; 32]),
             server,
             plugins,
+            mods,
             files,
+            secret,
             world,
         };
         lock.canonicalize();
@@ -434,22 +471,270 @@ impl Resolver<'_> {
         }
     }
 
+    /// A 2xx body, else `download_failed`.
+    fn api_ok(&self, url: &str) -> Result<Vec<u8>> {
+        match self.api_get(url)? {
+            ApiReply::Ok(b) => Ok(b),
+            ApiReply::Status(status, _) => Err(download_failed(url, format!("HTTP {status}"))),
+        }
+    }
+
+    /// The sha256 of a recipe-relative local input: the client's uploaded blob, or the file
+    /// itself, put into the store.
+    fn local_input(
+        &self,
+        req: &Request,
+        path: &str,
+        uploaded: Option<Option<&str>>,
+        what: &str,
+        input: &str,
+    ) -> Result<Sha256Hex> {
+        match uploaded {
+            Some(Some(sha)) => uploaded_blob(self.store, sha, input),
+            Some(None) => Err(PropelError::InvalidArgument(format!("{input}: missing"))),
+            None => {
+                let full = crate::recipe::confine(req.dir, path, what, req.origin)?;
+                if !full.is_file() {
+                    return Err(PropelError::recipe_invalid(
+                        req.origin,
+                        format!("{what}: {} is not a file", full.display()),
+                    ));
+                }
+                Ok(self.store.put_blob_file(&full)?.0)
+            }
+        }
+    }
+
+    /// The recipe's server: locked, resolved from its project, or the custom jar; its jar (and a
+    /// Paperclip's or Fabric's vanilla jar) in the store.
+    fn server(
+        &self,
+        req: &Request,
+        progress: &mut dyn FnMut(String),
+        invalid: &dyn Fn(String) -> PropelError,
+        stale: &dyn Fn(String) -> PropelError,
+        downloads: &mut u32,
+    ) -> Result<LockedServer> {
+        let s = &req.recipe.server;
+        let custom = |jar: Option<String>, url: String, sha256: Sha256Hex| LockedServer {
+            kind: s.kind.clone(),
+            version: String::new(),
+            build: None,
+            loader: None,
+            installer: None,
+            jar,
+            url,
+            md5: None,
+            sha256,
+            vanilla: None,
+            libraries: Vec::new(),
+        };
+        match &s.source {
+            ServerSource::Jar(path) => {
+                let sha256 = self.local_input(
+                    req,
+                    path,
+                    req.inputs.map(|i| i.server_jar.as_deref()),
+                    "server.jar",
+                    "inputs.server_jar",
+                )?;
+                if let Some(pin) = s.sha256
+                    && pin != sha256
+                {
+                    return Err(invalid(format!(
+                        "server.sha256: the recipe pins {pin}, but server.jar {path:?} is {sha256}"
+                    )));
+                }
+                return Ok(custom(Some(path.clone()), String::new(), sha256));
+            }
+            ServerSource::Url(url) => {
+                let sha256 = s.sha256.expect("validated: url needs sha256");
+                let check = Check {
+                    sha256: Some(sha256),
+                    ..Check::default()
+                };
+                *downloads += self.ensure_blob(url, &check, progress)?;
+                return Ok(custom(None, url.clone(), sha256));
+            }
+            ServerSource::Managed { .. } => {}
+        }
+        let reusable = req
+            .lock
+            .map(|l| &l.server)
+            .filter(|l| crate::lock::check_server(l, s).is_ok() && s.sha256.is_none_or(|x| x == l.sha256));
+        let mut server = match reusable {
+            Some(l) => l.clone(),
+            None if req.locked => return Err(stale(format!("{} is not locked", s.type_spec()))),
+            None => match s.kind {
+                ServerType::Purpur => self.purpur(req.recipe, progress, invalid, downloads)?,
+                ServerType::Fabric => self.fabric(req.recipe, progress, invalid, downloads)?,
+                _ => self.fill(req.recipe, progress, invalid)?,
+            },
+        };
+        let check = Check {
+            sha256: Some(server.sha256),
+            md5: server.md5.as_deref().and_then(parse_hex),
+            ..Check::default()
+        };
+        *downloads += self.ensure_blob(&server.url, &check, progress)?;
+        if s.kind.paper_family() && server.vanilla.is_none() {
+            server.vanilla = Some(self.paperclip_vanilla(&server)?);
+        }
+        if let Some(v) = &server.vanilla {
+            let check = Check {
+                sha256: Some(v.sha256),
+                sha1: v.sha1.as_deref().and_then(parse_hex),
+                ..Check::default()
+            };
+            *downloads += self.ensure_blob(&v.url, &check, progress)?;
+        }
+        Ok(server)
+    }
+
+    /// The vanilla jar a Paperclip patches, from its `META-INF/download-context`.
+    fn paperclip_vanilla(&self, server: &LockedServer) -> Result<LockedVanilla> {
+        let bad = |m: String| download_failed(&server.url, m);
+        let ctx = crate::jar::download_context(&self.store.blob(&server.sha256))
+            .map_err(bad)?
+            .ok_or_else(|| {
+                bad(format!(
+                    "the jar has no {} (not a Paperclip)",
+                    crate::jar::DOWNLOAD_CONTEXT
+                ))
+            })?;
+        let seed = paperclip_seed(&server.version);
+        if format!("cache/{}", ctx.file) != seed {
+            return Err(bad(format!(
+                "its download context names {:?}, not the {seed} Propel seeds",
+                ctx.file
+            )));
+        }
+        Ok(LockedVanilla {
+            url: ctx.url,
+            sha1: None,
+            sha256: ctx.sha256,
+        })
+    }
+
+    /// Plugins or mods, in recipe order.
+    #[allow(clippy::too_many_arguments)]
+    fn jars(
+        &self,
+        req: &Request,
+        kind: &JarKind,
+        list: &[Plugin],
+        locked: Option<&Vec<LockedPlugin>>,
+        progress: &mut dyn FnMut(String),
+        invalid: &dyn Fn(String) -> PropelError,
+        stale: &dyn Fn(String) -> PropelError,
+        downloads: &mut u32,
+    ) -> Result<Vec<LockedPlugin>> {
+        let key = kind.key;
+        let mut out = Vec::new();
+        for (i, p) in list.iter().enumerate() {
+            match p {
+                Plugin::Modrinth { project, version } => {
+                    let locked = locked
+                        .and_then(|l| l.iter().find(|l| l.resolves(p, &kind.target)))
+                        .cloned();
+                    let entry = match locked {
+                        Some(l) => l,
+                        None if req.locked => {
+                            return Err(stale(format!("modrinth:{project}@{version} is not locked")));
+                        }
+                        None => {
+                            *downloads += 1;
+                            self.modrinth(i, kind, project, version, progress, invalid)?
+                        }
+                    };
+                    if let LockedPlugin::Modrinth {
+                        url, sha512, sha256, ..
+                    } = &entry
+                    {
+                        let check = Check {
+                            sha256: Some(*sha256),
+                            sha512: Some(*sha512),
+                            ..Check::default()
+                        };
+                        *downloads += self.ensure_blob(url, &check, progress)?;
+                    }
+                    out.push(entry);
+                }
+                Plugin::Url { url, sha256 } => {
+                    let file = url_file_name(url).ok_or_else(|| {
+                        invalid(format!(
+                            "{key}[{i}].url: {url:?} does not end in a jar file name (…/Name-1.0.jar)"
+                        ))
+                    })?;
+                    let check = Check {
+                        sha256: Some(*sha256),
+                        ..Check::default()
+                    };
+                    *downloads += self.ensure_blob(url, &check, progress)?;
+                    out.push(LockedPlugin::Url {
+                        url: url.clone(),
+                        dest: kind.dest(&file),
+                        sha256: *sha256,
+                    });
+                }
+                Plugin::Path { path } if req.inputs.is_some() => {
+                    let inputs = req.inputs.expect("checked");
+                    for (name, sha256) in uploaded_jars(self.store, inputs, key, i)? {
+                        out.push(LockedPlugin::Path {
+                            path: path.clone(),
+                            dest: kind.dest(&name),
+                            sha256,
+                        });
+                    }
+                }
+                Plugin::Path { path } => {
+                    for jar in expand_path_plugin(req.dir, path, req.origin)? {
+                        let (sha256, _) = self.store.put_blob_file(&jar)?;
+                        let name = jar.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+                            invalid(format!("{key}[{i}]: {} has no UTF-8 file name", jar.display()))
+                        })?;
+                        out.push(LockedPlugin::Path {
+                            path: path.clone(),
+                            dest: kind.dest(name),
+                            sha256,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Paper, Folia or Velocity from Fill v3.
     fn fill(
         &self,
         r: &Recipe,
         progress: &mut dyn FnMut(String),
         invalid: &dyn Fn(String) -> PropelError,
     ) -> Result<LockedServer> {
-        let v = &r.server.version;
-        if r.server.kind != ServerType::Paper || !fill::valid_version(v) {
-            return Err(invalid(format!("server.type: {v:?} is not a Paper version")));
+        let kind = &r.server.kind;
+        let title = kind.title();
+        let project = match kind {
+            ServerType::Paper => fill::PAPER,
+            ServerType::Folia => fill::FOLIA,
+            ServerType::Velocity => fill::VELOCITY,
+            other => return Err(PropelError::internal(format!("{other} is not on Fill"))),
+        };
+        let v = r.server.version().unwrap_or_default();
+        let build_req = r.server.build().cloned().unwrap_or(Build::LatestStable);
+        if !fill::valid_version(v) {
+            return Err(invalid(format!("server.type: {v:?} is not a {title} version")));
         }
+        let channels = fill::release_channels(project);
         let base = &self.endpoints.fill;
-        let (url, what) = match r.server.build {
-            Build::Number(n) => (fill::build_url(base, v, n), format!("Paper {v} build {n}")),
-            Build::LatestStable => (
-                fill::stable_builds_url(base, v),
-                format!("Paper {v} latest-stable"),
+        let (url, what) = match build_req {
+            Build::Number(n) => (
+                fill::build_url(base, project, v, n),
+                format!("{title} {v} build {n}"),
+            ),
+            _ => (
+                fill::release_builds_url(base, project, v),
+                format!("{title} {v} latest {}", channels.join("/")),
             ),
         };
         progress(format!("Resolving {what} (Fill v3)"));
@@ -457,87 +742,375 @@ impl Resolver<'_> {
             ApiReply::Ok(b) => b,
             ApiReply::Status(404, body) => {
                 let e = fill::parse_error(&body).map(|e| e.error).unwrap_or_default();
-                return Err(match (e.as_str(), r.server.build) {
+                return Err(match (e.as_str(), &build_req) {
                     ("build_not_found", Build::Number(n)) => {
-                        invalid(format!("server.type: Paper {v} has no build {n}"))
+                        invalid(format!("server.type: {title} {v} has no build {n}"))
                     }
                     _ => invalid(format!(
-                        "server.type: Paper has no version {v:?} (versions: https://fill.papermc.io/v3/projects/paper)"
+                        "server.type: {title} has no version {v:?} (versions: \
+                         https://fill.papermc.io/v3/projects/{project})"
                     )),
                 });
             }
             ApiReply::Status(status, _) => return Err(download_failed(&url, format!("HTTP {status}"))),
         };
         let bad = |m: String| download_failed(&url, m);
-        let build = match r.server.build {
+        let build = match build_req {
             Build::Number(_) => fill::parse_build(&body).map_err(bad)?,
-            Build::LatestStable => {
+            _ => {
                 let builds = fill::parse_builds(&body).map_err(bad)?;
-                fill::latest_stable(&builds).cloned().ok_or_else(|| {
+                fill::latest(&builds, channels).cloned().ok_or_else(|| {
                     invalid(format!(
-                        "server.type: Paper {v} has no stable build yet; pin one with type = \"paper@{v}#<build>\""
+                        "server.type: {title} {v} has no {} build yet; pin one with \
+                         type = \"{kind}@{v}#<build>\"",
+                        channels.join(" or ")
                     ))
                 })?
             }
         };
-        if let Build::Number(n) = r.server.build
-            && build.id != n
-        {
-            return Err(bad(format!(
-                "asked for build {n}, Fill answered build {}",
-                build.id
-            )));
+        if let Build::Number(n) = build_req {
+            if build.id != n {
+                return Err(bad(format!(
+                    "asked for build {n}, Fill answered build {}",
+                    build.id
+                )));
+            }
+            if *kind == ServerType::Velocity && !channels.contains(&build.channel.as_str()) {
+                return Err(invalid(format!(
+                    "server.type: Velocity {v} build {n} is a {} build; Propel runs {} builds",
+                    build.channel,
+                    channels.join(" or ")
+                )));
+            }
         }
         let d = build.server().map_err(bad)?;
         if let Some(pin) = r.server.sha256
             && pin != d.checksums.sha256
         {
             return Err(invalid(format!(
-                "server.sha256: the recipe pins {pin}, but Paper {v} build {} is {}",
+                "server.sha256: the recipe pins {pin}, but {title} {v} build {} is {}",
                 build.id, d.checksums.sha256
             )));
         }
-        progress(format!("  Paper {v} build {} ({} bytes)", build.id, d.size));
+        progress(format!("  {title} {v} build {} ({} bytes)", build.id, d.size));
+        // The size is checked on download through the sha256 (Fill's size is the same object's).
         Ok(LockedServer {
-            kind: ServerType::Paper,
-            version: v.clone(),
-            build: build.id,
+            kind: kind.clone(),
+            version: v.to_owned(),
+            build: Some(build.id),
+            loader: None,
+            installer: None,
+            jar: None,
             url: d.url.clone(),
+            md5: None,
             sha256: d.checksums.sha256,
+            vanilla: None,
+            libraries: Vec::new(),
+        })
+    }
+
+    /// Purpur from its v2 API: a `SUCCESS` build, md5-checked, its sha256 pinned.
+    fn purpur(
+        &self,
+        r: &Recipe,
+        progress: &mut dyn FnMut(String),
+        invalid: &dyn Fn(String) -> PropelError,
+        downloads: &mut u32,
+    ) -> Result<LockedServer> {
+        let v = r.server.version().unwrap_or_default();
+        if !fill::valid_version(v) {
+            return Err(invalid(format!("server.type: {v:?} is not a Purpur version")));
+        }
+        let pinned = match r.server.build() {
+            Some(Build::Number(n)) => Some(*n),
+            _ => None,
+        };
+        let base = &self.endpoints.purpur;
+        let url = purpur::build_url(base, v, pinned);
+        progress(format!(
+            "Resolving Purpur {v} {} (Purpur v2)",
+            pinned.map_or("latest".into(), |n| format!("build {n}"))
+        ));
+        let body = match self.api_get(&url)? {
+            ApiReply::Ok(b) => b,
+            ApiReply::Status(404, body) => {
+                let e = purpur::parse_error(&body).map(|e| e.error).unwrap_or_default();
+                return Err(match (e.as_str(), pinned) {
+                    ("build not found", Some(n)) => {
+                        invalid(format!("server.type: Purpur {v} has no build {n}"))
+                    }
+                    _ => invalid(format!(
+                        "server.type: Purpur has no version {v:?} (versions: {base})"
+                    )),
+                });
+            }
+            ApiReply::Status(status, _) => return Err(download_failed(&url, format!("HTTP {status}"))),
+        };
+        let bad = |m: String| download_failed(&url, m);
+        let build = purpur::parse_build(&body).map_err(bad)?;
+        let id = build.id().map_err(bad)?;
+        if pinned.is_some_and(|n| n != id) || build.version != v {
+            return Err(bad(format!(
+                "asked for {v} {}, Purpur answered {} build {id}",
+                pinned.map_or("latest".into(), |n| format!("build {n}")),
+                build.version
+            )));
+        }
+        if !build.succeeded() {
+            return Err(invalid(format!(
+                "server.type: Purpur {v} build {id} is a failed build (result {:?}); pin a \
+                 successful one with type = \"purpur@{v}#<build>\"",
+                build.result
+            )));
+        }
+        let md5 = build.md5().map_err(bad)?;
+        let jar = purpur::download_url(base, v, id);
+        let check = Check {
+            md5: Some(md5),
+            ..Check::default()
+        };
+        let sha256 = self.download_blob(&jar, &check, progress)?;
+        *downloads += 1;
+        if let Some(pin) = r.server.sha256
+            && pin != sha256
+        {
+            return Err(invalid(format!(
+                "server.sha256: the recipe pins {pin}, but Purpur {v} build {id} is {sha256}"
+            )));
+        }
+        progress(format!(
+            "  Purpur {v} build {id} (sha256 {sha256}, pinned in propel.lock)"
+        ));
+        Ok(LockedServer {
+            kind: ServerType::Purpur,
+            version: v.to_owned(),
+            build: Some(id),
+            loader: None,
+            installer: None,
+            jar: None,
+            url: jar,
+            md5: Some(build.md5.to_ascii_lowercase()),
+            sha256,
+            vanilla: None,
+            libraries: Vec::new(),
+        })
+    }
+
+    /// Fabric: stable game, loader and installer from Fabric Meta; the launcher, the libraries it
+    /// downloads, and the vanilla jar.
+    fn fabric(
+        &self,
+        r: &Recipe,
+        progress: &mut dyn FnMut(String),
+        invalid: &dyn Fn(String) -> PropelError,
+        downloads: &mut u32,
+    ) -> Result<LockedServer> {
+        let game = r.server.version().unwrap_or_default();
+        if !fill::valid_version(game) {
+            return Err(invalid(format!(
+                "server.type: {game:?} is not a Minecraft version"
+            )));
+        }
+        let meta = &self.endpoints.fabric_meta;
+        progress(format!("Resolving Fabric {game} (Fabric Meta v2)"));
+        let versions = |what: &str| -> Result<Vec<fabric::Version>> {
+            let url = fabric::versions_url(meta, what);
+            fabric::parse_versions(&self.api_ok(&url)?).map_err(|m| download_failed(&url, m))
+        };
+        let pick = |list: &[fabric::Version], what: &str, pinned: Option<&str>| -> Result<String> {
+            match pinned {
+                None => fabric::latest_stable(list)
+                    .map(|v| v.version.clone())
+                    .ok_or_else(|| invalid(format!("Fabric Meta lists no stable {what}"))),
+                Some(p) => match list.iter().find(|v| v.version == p) {
+                    None => Err(invalid(format!("server.type: Fabric has no {what} {p:?}"))),
+                    Some(v) if !v.stable => Err(invalid(format!(
+                        "server.type: Fabric {what} {p} is not stable (Propel runs stable ones)"
+                    ))),
+                    Some(v) => Ok(v.version.clone()),
+                },
+            }
+        };
+        pick(&versions("game")?, "game version", Some(game))?;
+        let loader = match r.server.build() {
+            Some(Build::Loader(l)) => {
+                if !fill::valid_version(l) {
+                    return Err(invalid(format!(
+                        "server.type: {l:?} is not a Fabric loader version"
+                    )));
+                }
+                l.clone()
+            }
+            _ => pick(&versions("loader")?, "loader", None)?,
+        };
+        let pair = fabric::pair_url(meta, game, &loader);
+        match self.api_get(&pair)? {
+            ApiReply::Ok(b) => {
+                let p = fabric::parse_pair(&b).map_err(|m| download_failed(&pair, m))?;
+                if !p.loader.stable {
+                    return Err(invalid(format!(
+                        "server.type: Fabric loader {loader} is not stable (Propel runs stable ones)"
+                    )));
+                }
+            }
+            ApiReply::Status(400 | 404, body) => {
+                return Err(invalid(match fabric::refusal(&body) {
+                    fabric::Refusal::UnknownGame => {
+                        format!("server.type: Fabric has no loader for Minecraft {game}")
+                    }
+                    fabric::Refusal::Other(m) => {
+                        format!("server.type: Fabric loader {loader:?} for {game}: {m}")
+                    }
+                }));
+            }
+            ApiReply::Status(status, _) => return Err(download_failed(&pair, format!("HTTP {status}"))),
+        }
+        if let Some(i) = &r.server.installer
+            && !fill::valid_version(i)
+        {
+            return Err(invalid(format!(
+                "server.installer: {i:?} is not a Fabric installer version"
+            )));
+        }
+        let installer = pick(
+            &versions("installer")?,
+            "installer",
+            r.server.installer.as_deref(),
+        )?;
+        let json_url = fabric::server_json_url(meta, game, &loader);
+        let json =
+            fabric::parse_server_json(&self.api_ok(&json_url)?).map_err(|m| download_failed(&json_url, m))?;
+        let mut libraries = Vec::with_capacity(json.libraries.len());
+        for lib in json.libraries {
+            if maven_path(&lib.name).is_none() {
+                return Err(download_failed(
+                    &json_url,
+                    format!("library {:?} is not Maven coordinates", lib.name),
+                ));
+            }
+            let sha256 = match lib.sha256 {
+                Some(h) => h,
+                None => {
+                    let url =
+                        fabric::sidecar_url(&self.endpoints.fabric_maven, &lib.name).expect("checked above");
+                    fabric::parse_sidecar(&self.api_ok(&url)?).map_err(|m| download_failed(&url, m))?
+                }
+            };
+            libraries.push(Library {
+                name: lib.name,
+                sha256,
+            });
+        }
+        libraries.sort();
+        let launcher = fabric::launcher_url(meta, game, &loader, &installer);
+        let sha256 = self.download_blob(&launcher, &Check::default(), progress)?;
+        *downloads += 1;
+        if let Some(pin) = r.server.sha256
+            && pin != sha256
+        {
+            return Err(invalid(format!(
+                "server.sha256: the recipe pins {pin}, but the Fabric launcher is {sha256}"
+            )));
+        }
+        let vanilla = self.mojang_server(game, progress, invalid, downloads)?;
+        progress(format!(
+            "  Fabric {game} loader {loader} installer {installer} ({} libraries)",
+            libraries.len()
+        ));
+        Ok(LockedServer {
+            kind: ServerType::Fabric,
+            version: game.to_owned(),
+            build: None,
+            loader: Some(loader),
+            installer: Some(installer),
+            jar: None,
+            url: launcher,
+            md5: None,
+            sha256,
+            vanilla: Some(vanilla),
+            libraries,
+        })
+    }
+
+    /// Minecraft `game`'s vanilla server jar from Mojang: sha1- and size-checked, sha256 pinned.
+    fn mojang_server(
+        &self,
+        game: &str,
+        progress: &mut dyn FnMut(String),
+        invalid: &dyn Fn(String) -> PropelError,
+        downloads: &mut u32,
+    ) -> Result<LockedVanilla> {
+        let url = &self.endpoints.mojang;
+        let manifest = mojang::parse_manifest(&self.api_ok(url)?).map_err(|m| download_failed(url, m))?;
+        let entry = manifest
+            .find(game)
+            .ok_or_else(|| invalid(format!("server.type: Mojang has no Minecraft version {game:?}")))?;
+        let doc = self.api_ok(&entry.url)?;
+        if !mojang::sha1_is(&doc, &entry.sha1) {
+            return Err(download_failed(
+                &entry.url,
+                "the version document's sha1 is not the manifest's",
+            ));
+        }
+        let v = mojang::parse_version(&doc).map_err(|m| download_failed(&entry.url, m))?;
+        let server = v
+            .downloads
+            .server
+            .ok_or_else(|| invalid(format!("server.type: Minecraft {game} has no server download")))?;
+        let sha1 = parse_hex(&server.sha1)
+            .ok_or_else(|| download_failed(&entry.url, format!("{:?} is not a sha1", server.sha1)))?;
+        let check = Check {
+            sha1: Some(sha1),
+            size: Some(server.size),
+            ..Check::default()
+        };
+        let sha256 = self.download_blob(&server.url, &check, progress)?;
+        *downloads += 1;
+        Ok(LockedVanilla {
+            url: server.url,
+            sha1: Some(server.sha1.to_ascii_lowercase()),
+            sha256,
         })
     }
 
     fn modrinth(
         &self,
         i: usize,
+        kind: &JarKind,
         project: &str,
         version: &str,
         progress: &mut dyn FnMut(String),
         invalid: &dyn Fn(String) -> PropelError,
     ) -> Result<LockedPlugin> {
+        let key = kind.key;
         if !modrinth::valid_project(project) {
             return Err(invalid(format!(
-                "plugins[{i}].project: {project:?} is not a Modrinth project id or slug"
+                "{key}[{i}].project: {project:?} is not a Modrinth project id or slug"
             )));
         }
         progress(format!("Resolving modrinth:{project}@{version}"));
-        let url = modrinth::versions_url(&self.endpoints.modrinth, project);
+        let url = modrinth::versions_url_for(
+            &self.endpoints.modrinth,
+            project,
+            kind.loaders,
+            &kind.game_versions,
+        );
         let body = match self.api_get(&url)? {
             ApiReply::Ok(b) => b,
             ApiReply::Status(404, _) => {
                 return Err(invalid(format!(
-                    "plugins[{i}]: Modrinth has no project {project:?}"
+                    "{key}[{i}]: Modrinth has no project {project:?}"
                 )));
             }
             ApiReply::Status(status, _) => return Err(download_failed(&url, format!("HTTP {status}"))),
         };
         let versions = modrinth::parse_versions(&body).map_err(|m| download_failed(&url, m))?;
-        let p =
-            modrinth::pick(&versions, project, version).map_err(|m| invalid(format!("plugins[{i}]: {m}")))?;
+        let p = modrinth::pick_for(&versions, project, version, &kind.label)
+            .map_err(|m| invalid(format!("{key}[{i}]: {m}")))?;
         let check = Check {
-            sha256: None,
             sha512: Some(p.sha512),
             size: Some(p.size),
+            ..Check::default()
         };
         let sha256 = self.download_blob(&p.url, &check, progress)?;
         Ok(LockedPlugin::Modrinth {
@@ -546,8 +1119,10 @@ impl Resolver<'_> {
             version_id: p.version_id,
             url: p.url,
             sha512: p.sha512,
-            dest: plugin_dest(&p.filename),
+            dest: kind.dest(&p.filename),
             sha256,
+            loader: kind.target.loader.clone(),
+            game_version: kind.target.game_version.clone(),
         })
     }
 

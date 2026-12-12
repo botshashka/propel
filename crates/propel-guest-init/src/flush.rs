@@ -1,7 +1,9 @@
-//! Durable mode's flush (spec §2.3): the `propel-flush` plugin, linked into the server's
-//! `plugins/` before the JVM starts, saves every world and the players on the main thread when the
-//! console says `propel:flush <nonce>`, and logs `[PropelFlush] done <nonce> ms=<n>` (or
-//! `[PropelFlush] failed <nonce>: <why>`). Init waits for that line, then `syncfs(2)`s the volume.
+//! Durable mode's flush (spec §2.3). On Paper and Purpur, the `propel-flush` plugin, linked into
+//! the server's `plugins/` before the JVM starts, saves every world and the players on the main
+//! thread when the console says `propel:flush <nonce>`, and logs `[PropelFlush] done <nonce>
+//! ms=<n>` (or `[PropelFlush] failed <nonce>: <why>`). On Fabric (vanilla), the console's
+//! `save-all flush` saves synchronously and logs `Saved the game` ([`saved`]). Init waits for
+//! that line, then `syncfs(2)`s the volume.
 
 use std::io;
 use std::path::Path;
@@ -11,6 +13,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const TAG: &str = "[PropelFlush]";
 /// The console command (`<plugin name>:<command>`).
 pub const COMMAND: &str = "propel:flush";
+
+/// Vanilla's flush command and its acknowledgement.
+pub const SAVE_ALL: &str = "save-all flush";
+pub const SAVED: &str = "Saved the game";
+/// The tick barrier after a vanilla save: `save-all flush` blocks the tick it runs in, so the
+/// next tick may log `Can't keep up!` — and with the VM paused right after `Saved the game`, it
+/// would log it after the wake instead. `list` answers on that next tick, after its overload check.
+/// The save is already on disk by then, so the barrier is best effort: an answer that never comes
+/// (a mod rewriting `list`) lapses after `control::BARRIER_BUDGET` and the flush still succeeds.
+pub const BARRIER: &str = "list";
 
 /// What the plugin said about one nonce.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +54,35 @@ pub fn outcome(line: &str, nonce: &str) -> Option<Outcome> {
         "failed" => Some(Outcome::Failed(after.trim_start_matches(':').trim().to_owned())),
         _ => None,
     }
+}
+
+/// How vanilla 26.x logs a console command's feedback: `[10:23:16] [Server thread/INFO]: System
+/// chat: Saved the game` (captured from Fabric 26.3).
+const SYSTEM_CHAT: &str = "System chat: ";
+
+/// Whether `line` is the server's own `Saved the game`: the whole message after one `[…]: ` log
+/// header (vanilla's `[12:00:00] [Server thread/INFO]: ` included), bare or as vanilla's
+/// `System chat: ` feedback, so no player's chat line counts.
+pub fn saved(line: &str) -> bool {
+    message(line).is_some_and(|m| m == SAVED)
+}
+
+/// Whether `line` is `list`'s answer, `There are 0 of a max of 20 players online: ` (captured
+/// from Fabric 26.3, after `System chat: `), on the same terms as [`saved`].
+pub fn listed(line: &str) -> bool {
+    message(line).is_some_and(|m| m.starts_with("There are ") && m.contains(" players online"))
+}
+
+/// A server log line's message: what follows one leading `[…]: ` header, without vanilla's
+/// `System chat: ` prefix.
+fn message(line: &str) -> Option<String> {
+    let line = strip_csi(line);
+    if !line.starts_with('[') {
+        return None;
+    }
+    let at = line.find("]: ")?;
+    let msg = line[at + 3..].trim_end();
+    Some(msg.strip_prefix(SYSTEM_CHAT).unwrap_or(msg).to_owned())
 }
 
 /// `s` without its ANSI CSI sequences (`ESC [ … final byte`).
@@ -159,6 +200,52 @@ mod tests {
             "[Other] done abc",
         ] {
             assert_eq!(outcome(no, "abc"), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn saved_matches_only_the_servers_own_line() {
+        for yes in [
+            "[12:00:00] [Server thread/INFO]: Saved the game",
+            "[12:00:00 INFO]: Saved the game",
+            "\u{1b}[0m[12:00:00] [Server thread/INFO]: Saved the game\u{1b}[0m",
+            "[12:00:00] [Server thread/INFO]: Saved the game  ",
+            // Fabric 26.3's own line, captured.
+            "[10:23:16] [Server thread/INFO]: System chat: Saved the game",
+        ] {
+            assert!(saved(yes), "{yes}");
+        }
+        for no in [
+            "Saved the game",
+            "[12:00:00] [Server thread/INFO]: <Bob> Saved the game",
+            "[12:00:00] [Server thread/INFO]: <Bob> ]: Saved the game",
+            "[12:00:00] [Server thread/INFO]: [Server] Saved the game",
+            "[12:00:00] [Server thread/INFO]: Saving the game (this may take a moment!)",
+            "[12:00:00] [Server thread/INFO]: Saved the game!",
+            "x [12:00:00 INFO]: Saved the game",
+            "[12:00:00] [Server thread/INFO]: System chat: Saving the game (this may take a moment!)",
+            "[12:00:00] [Server thread/INFO]: <Bob> System chat: Saved the game",
+            "[12:00:00] [Server thread/INFO]: System chat: System chat: Saved the game",
+        ] {
+            assert!(!saved(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn listed_matches_only_the_servers_list_answer() {
+        for yes in [
+            // Fabric 26.3's own line, captured.
+            "[10:23:30] [Server thread/INFO]: System chat: There are 0 of a max of 20 players online: ",
+            "[12:00:00 INFO]: There are 1 of a max of 20 players online: Steve",
+        ] {
+            assert!(listed(yes), "{yes}");
+        }
+        for no in [
+            "There are 0 of a max of 20 players online: ",
+            "[12:00:00] [Server thread/INFO]: <Bob> There are 0 of a max of 20 players online",
+            "[12:00:00] [Server thread/INFO]: System chat: There are no players",
+        ] {
+            assert!(!listed(no), "{no}");
         }
     }
 

@@ -24,15 +24,10 @@ pub struct RootfsFile {
     pub bytes: &'static [u8],
 }
 
-/// `guest/rootfs/`, embedded. `/etc/hosts` is mandatory: without it Paper's `getLocalHost`
-/// stalls for minutes offline [A f9]. `java.security.override` sets the positive *and* negative
-/// DNS cache TTL to 0 (`-Dsun.net.inetaddr.negative.ttl` is silently ignored [B]).
+/// `guest/rootfs/`, embedded. `java.security.override` sets the positive *and* negative DNS
+/// cache TTL to 0 (`-Dsun.net.inetaddr.negative.ttl` is silently ignored [B]). `/etc/hosts` is
+/// a link to [`HOSTS_TARGET`].
 pub const ROOTFS_FILES: &[RootfsFile] = &[
-    RootfsFile {
-        path: "etc/hosts",
-        mode: 0o644,
-        bytes: include_bytes!("../../../../guest/rootfs/etc/hosts"),
-    },
     RootfsFile {
         path: "etc/hostname",
         mode: 0o644,
@@ -67,6 +62,11 @@ pub const JAVA_SECURITY_PATH: &str = relative(guest::JAVA_SECURITY);
 pub const JDK_DIR: &str = relative(guest::JDK_DIR);
 /// `/etc/resolv.conf` → `/run/resolv.conf`, which the guest init writes per boot (§4.2).
 pub const RESOLV_TARGET: &str = guest::RESOLV_CONF;
+/// `/etc/hosts` → `/run/hosts`, likewise: the mandatory base entries (without them Paper's
+/// `getLocalHost` stalls for minutes offline [A f9]) and what a boot adds (spec §5.4.5).
+pub const HOSTS_TARGET: &str = guest::HOSTS;
+/// The links the root carries into `/run`, which the guest init fills per boot.
+pub const RUN_LINKS: &[(&str, &str)] = &[("etc/resolv.conf", RESOLV_TARGET), ("etc/hosts", HOSTS_TARGET)];
 /// Mount points the guest init needs on the read-only root (§4.1), with their modes.
 pub const MOUNT_POINTS: &[(&str, u32)] = &[
     ("proc", 0o555),
@@ -103,6 +103,7 @@ pub fn layout() -> serde_json::Value {
         "files": files,
         "jdk_dir": JDK_DIR,
         "resolv_conf": RESOLV_TARGET,
+        "hosts": HOSTS_TARGET,
         "mount_points": MOUNT_POINTS,
         "debris": DEBRIS,
         "mke2fs": { "flags": MKE2FS_FLAGS, "extended": MKE2FS_EXTENDED, "headroom_mib": HEADROOM_MIB },
@@ -342,10 +343,12 @@ pub fn overlay_payload(root: &Path, payload: &GuestPayload, as_root: bool) -> cr
     for f in ROOTFS_FILES {
         put_file(root, f.path, f.bytes, f.mode, as_root)?;
     }
-    let resolv = resolve_in_root(root, Path::new("etc/resolv.conf"))?;
-    remove_any(&resolv)?;
-    std::os::unix::fs::symlink(RESOLV_TARGET, &resolv).map_err(|e| PropelError::io("symlink", &resolv, e))?;
-    chown_root(&resolv, as_root)?;
+    for (link, target) in RUN_LINKS {
+        let at = resolve_in_root(root, Path::new(link))?;
+        remove_any(&at)?;
+        std::os::unix::fs::symlink(target, &at).map_err(|e| PropelError::io("symlink", &at, e))?;
+        chown_root(&at, as_root)?;
+    }
     for (dir, mode) in MOUNT_POINTS {
         let d = resolve_in_root(root, Path::new(dir))?;
         // The guest mounts over these, so each must be a real directory: anything else there

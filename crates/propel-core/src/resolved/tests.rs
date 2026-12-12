@@ -9,8 +9,6 @@ fn sha(n: u8) -> Sha256Hex {
 
 fn resolution() -> Resolution {
     Resolution {
-        server_build: 273,
-        server_sha256: PAPER.parse().unwrap(),
         plugins: vec![
             ResolvedFile {
                 dest: "plugins/LuckPerms-Bukkit-5.5.71.jar".into(),
@@ -30,6 +28,7 @@ fn resolution() -> Resolution {
             sha256: sha(4),
         }],
         world: Some(sha(5)),
+        ..Resolution::paper(273, PAPER.parse().unwrap())
     }
 }
 
@@ -211,7 +210,7 @@ fn derives_the_exact_jvm_args_and_defaults() {
     assert!(r.snapshot.warmup_join);
     assert_eq!(r.snapshot.max_age_s, 604_800);
     assert_eq!(r.snapshot.warmup[0].timeout_ms, 10_000);
-    assert_eq!(r.server.build, 273);
+    assert_eq!(r.server.build, Some(273));
     let roles: Vec<_> = r.artifacts.iter().map(|a| (a.role, a.dest.as_str())).collect();
     assert_eq!(
         roles,
@@ -288,16 +287,18 @@ fn resolution_must_agree_with_the_recipe() {
     let recipe = Recipe::from_toml(&spec_example(), None).unwrap();
     let cases: Vec<(Resolution, &str)> = vec![
         (
-            Resolution {
-                server_build: 274,
-                ..resolution()
+            {
+                let mut r = resolution();
+                r.server.build = Some(274);
+                r
             },
-            "recipe pins build 273, resolution found 274",
+            "recipe pins build 273, resolution found Some(274)",
         ),
         (
-            Resolution {
-                server_sha256: sha(7),
-                ..resolution()
+            {
+                let mut r = resolution();
+                r.server.sha256 = sha(7);
+                r
             },
             "server.sha256: recipe pins",
         ),
@@ -366,16 +367,14 @@ fn resolution_must_agree_with_the_recipe() {
         None,
     )
     .unwrap();
-    let r = ResolvedRecipe::new(
-        &latest,
-        &Resolution {
-            server_build: 280,
-            server_sha256: sha(8),
-            ..resolution()
-        },
-    )
+    let r = ResolvedRecipe::new(&latest, &{
+        let mut r = resolution();
+        r.server.build = Some(280);
+        r.server.sha256 = sha(8);
+        r
+    })
     .unwrap();
-    assert_eq!((r.server.build, r.server.sha256), (280, sha(8)));
+    assert_eq!((r.server.build, r.server.sha256), (Some(280), sha(8)));
 }
 
 /// Readable companion to `GOLDEN_RECIPE_HASH`: the resolved spec example, pretty-printed. A diff
@@ -522,7 +521,7 @@ fn bukkit_yml_defaults_off_the_connection_throttle_unless_the_recipe_brings_one(
     let base = resolved(&spec_example());
     assert_eq!(
         base.default_files().into_iter().collect::<Vec<_>>(),
-        [(BUKKIT_YML, DEFAULT_BUKKIT_YML)]
+        [(BUKKIT_YML, DEFAULT_BUKKIT_YML.to_owned())]
     );
     assert!(DEFAULT_BUKKIT_YML.ends_with("settings:\n  connection-throttle: -1\n"));
     assert_eq!(base.server_content()["defaults"][BUKKIT_YML], DEFAULT_BUKKIT_YML);
@@ -572,5 +571,390 @@ fn bukkit_yml_defaults_off_the_connection_throttle_unless_the_recipe_brings_one(
         e.to_string()
             .contains("\"bukkit.yml/x.yml\" (File) is inside \"bukkit.yml\", a file Propel writes"),
         "{e}"
+    );
+}
+
+// ---- server variants ---------------------------------------------------------------------------
+
+/// A resolution of `kind` `version` with jar `sha(10)` and nothing else.
+fn bare(kind: ServerType, version: &str, build: Option<u32>) -> Resolution {
+    let mut r = Resolution::paper(1, sha(10));
+    r.server.kind = kind;
+    r.server.version = version.into();
+    r.server.build = build;
+    r
+}
+
+fn variant(text: &str, res: &Resolution) -> Result<ResolvedRecipe> {
+    ResolvedRecipe::new(&Recipe::from_toml(text, None).unwrap(), res)
+}
+
+const VELOCITY: &str = "[server]\ntype = \"velocity@3.5.1\"\n[server.velocity]\nmotd = \"<green>hi\"\n";
+
+fn assets() -> Digest {
+    format!("sha256:{}", "ab".repeat(32)).parse().unwrap()
+}
+
+#[test]
+fn a_velocity_recipe_has_no_properties_and_a_generated_velocity_toml() {
+    let res = bare(ServerType::Velocity, "3.5.1", Some(500));
+    let r = variant(VELOCITY, &res).unwrap();
+    assert!(r.properties.is_empty(), "a proxy has no server.properties");
+    assert_eq!(r.server.kind, ServerType::Velocity);
+    let v = r.velocity.as_ref().expect("velocity.toml as JSON");
+    assert_eq!(v["motd"], "<green>hi");
+    assert_eq!(v["online-mode"], false);
+    assert_eq!(r.defaults.keys().collect::<Vec<_>>(), [VELOCITY_TOML]);
+    let files = r.default_files();
+    assert_eq!(files.keys().copied().collect::<Vec<_>>(), [VELOCITY_TOML]);
+    assert_eq!(
+        r.defaults[VELOCITY_TOML],
+        Sha256Hex::of(files[VELOCITY_TOML].as_bytes())
+    );
+    assert!(
+        files[VELOCITY_TOML].contains("<green>hi"),
+        "{}",
+        files[VELOCITY_TOML]
+    );
+    assert!(r.bake_offline(), "Velocity downloads nothing");
+    let launch = r.launch_config();
+    assert_eq!(launch.server, propel_proto::guest::GuestServer::Velocity);
+    assert!(launch.java.server_args.is_empty(), "Velocity refuses --nogui");
+    assert_eq!(launch.java_argv().last().map(String::as_str), Some("paper.jar"));
+    assert_eq!(launch.network.bake, LaunchEgress::None);
+    // The overrides are image content: they change both identities.
+    let other = variant(&VELOCITY.replace("<green>hi", "bye"), &res).unwrap();
+    assert_ne!(other.recipe_hash(), r.recipe_hash());
+    assert_ne!(other.bake_key(&assets()), r.bake_key(&assets()));
+    // The JSON shape round-trips with the velocity document in it.
+    let back: ResolvedRecipe = serde_json::from_slice(&r.canonical_json()).unwrap();
+    assert_eq!(back.recipe_hash(), r.recipe_hash());
+    // A Minecraft server has none.
+    let paper = resolved(&spec_example());
+    assert!(paper.velocity.is_none());
+    assert!(
+        !String::from_utf8(paper.canonical_json())
+            .unwrap()
+            .contains("\"velocity\"")
+    );
+}
+
+#[test]
+fn a_forwarding_secret_is_an_artifact_only_with_its_recipe_file() {
+    let text = format!("{VELOCITY}forwarding_secret_file = \"secret.txt\"\n");
+    let mut res = bare(ServerType::Velocity, "3.5.1", Some(500));
+    let e = variant(&text, &res).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::Internal);
+    assert!(
+        e.to_string()
+            .contains("resolution forwarding secret does not match the recipe"),
+        "{e}"
+    );
+    res.secret = Some(sha(11));
+    let r = variant(&text, &res).unwrap();
+    assert!(r.artifacts.contains(&Artifact {
+        role: ArtifactRole::Secret,
+        dest: FORWARDING_SECRET.into(),
+        sha256: sha(11),
+    }));
+    let e = variant(VELOCITY, &res).unwrap_err();
+    assert!(e.to_string().contains("forwarding secret does not match"), "{e}");
+    // Another secret is another image.
+    res.secret = Some(sha(12));
+    assert_ne!(
+        variant(&text, &res).unwrap().bake_key(&assets()),
+        r.bake_key(&assets())
+    );
+    // Only the secret itself may land on forwarding.secret.
+    let art = |role, dest: &str| Artifact {
+        role,
+        dest: dest.into(),
+        sha256: sha(1),
+    };
+    assert_eq!(
+        dest_conflict(&[art(ArtifactRole::Secret, FORWARDING_SECRET)]),
+        None
+    );
+    for set in [
+        [art(ArtifactRole::File, FORWARDING_SECRET)],
+        [art(ArtifactRole::Seed, FORWARDING_SECRET)],
+        [art(ArtifactRole::Secret, VELOCITY_TOML)],
+    ] {
+        let got = dest_conflict(&set).unwrap();
+        assert!(got.contains("is written by Propel"), "{got}");
+    }
+}
+
+#[test]
+fn seeds_and_mods_are_artifacts_of_their_own() {
+    // A Paperclip with its vanilla seed bakes offline; without, it may patch online.
+    let mut res = bare(ServerType::Folia, "26.3", Some(30));
+    let folia = "[server]\ntype = \"folia@26.3\"\neula = true\n";
+    let unseeded = variant(folia, &res).unwrap();
+    assert!(!unseeded.bake_offline());
+    assert_eq!(unseeded.launch_config().network.bake, LaunchEgress::Nat);
+    assert_eq!(
+        unseeded.launch_config().server,
+        propel_proto::guest::GuestServer::Folia
+    );
+    assert_eq!(unseeded.defaults.keys().collect::<Vec<_>>(), [BUKKIT_YML]);
+    res.seeds.push(ResolvedFile {
+        dest: "cache/mojang_26.3.jar".into(),
+        sha256: sha(13),
+    });
+    let seeded = variant(folia, &res).unwrap();
+    assert!(seeded.artifacts.contains(&Artifact {
+        role: ArtifactRole::Seed,
+        dest: "cache/mojang_26.3.jar".into(),
+        sha256: sha(13),
+    }));
+    assert!(seeded.bake_offline());
+    assert_eq!(seeded.launch_config().network.bake, LaunchEgress::None);
+    assert_ne!(seeded.bake_key(&assets()), unseeded.bake_key(&assets()));
+
+    // Fabric: mods under mods/, no bukkit.yml, an online bake.
+    let fabric =
+        "[server]\ntype = \"fabric@26.3+0.20.1\"\neula = true\nmods = [\"modrinth:lithium@0.15.0\"]\n";
+    let mut res = bare(ServerType::Fabric, "26.3", None);
+    res.server.loader = Some("0.20.1".into());
+    res.mods.push(ResolvedFile {
+        dest: "mods/lithium.jar".into(),
+        sha256: sha(14),
+    });
+    let r = variant(fabric, &res).unwrap();
+    assert!(r.artifacts.contains(&Artifact {
+        role: ArtifactRole::Mod,
+        dest: "mods/lithium.jar".into(),
+        sha256: sha(14),
+    }));
+    assert!(
+        r.defaults.is_empty() && r.default_files().is_empty(),
+        "Fabric reads no bukkit.yml"
+    );
+    assert!(!r.bake_offline());
+    let launch = r.launch_config();
+    assert_eq!(launch.server, propel_proto::guest::GuestServer::Fabric);
+    assert_eq!(launch.network.bake, LaunchEgress::Nat);
+    for bad in ["mods/a/b.jar", "plugins/lithium.jar", "mods/"] {
+        res.mods[0].dest = bad.into();
+        let e = variant(fabric, &res).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::Internal);
+        assert!(
+            e.to_string()
+                .contains(&format!("Mod dest {bad:?} must be mods/<file>")),
+            "{e}"
+        );
+    }
+}
+
+#[test]
+fn bake_offline_follows_the_server_type() {
+    // A vanilla custom jar downloads nothing; a custom Paper jar unseeded may.
+    let vanilla = variant(
+        "[server]\ntype = \"vanilla\"\njar = \"v.jar\"\neula = true\n",
+        &bare(ServerType::Vanilla, "", None),
+    )
+    .unwrap();
+    assert!(vanilla.bake_offline());
+    assert_eq!(
+        vanilla.launch_config().server,
+        propel_proto::guest::GuestServer::Vanilla
+    );
+    assert!(vanilla.defaults.is_empty(), "vanilla reads no bukkit.yml");
+    let custom_paper = variant(
+        "[server]\ntype = \"paper\"\njar = \"p.jar\"\neula = true\n",
+        &bare(ServerType::Paper, "", None),
+    )
+    .unwrap();
+    assert!(!custom_paper.bake_offline());
+    assert_eq!(
+        custom_paper.launch_config().server,
+        propel_proto::guest::GuestServer::Paper
+    );
+    let mut purpur = variant(
+        "[server]\ntype = \"purpur@26.3\"\neula = true\n",
+        &bare(ServerType::Purpur, "26.3", Some(2662)),
+    )
+    .unwrap();
+    assert!(!purpur.bake_offline());
+    // A seeded Paperclip is offline until a plugin comes along: plugins fetch their libraries.
+    purpur.artifacts.push(Artifact {
+        role: ArtifactRole::Seed,
+        dest: "cache/x.jar".into(),
+        sha256: sha(1),
+    });
+    assert!(purpur.bake_offline());
+    let plugin = Artifact {
+        role: ArtifactRole::Plugin,
+        dest: "plugins/lp.jar".into(),
+        sha256: sha(2),
+    };
+    purpur.artifacts.push(plugin.clone());
+    assert!(!purpur.bake_offline());
+    purpur.artifacts.pop();
+    // So does a plugin jar a file or seed puts in place; a plugin's own data does not.
+    for (role, dest, offline) in [
+        (ArtifactRole::File, "plugins/LuckPerms.jar", false),
+        (ArtifactRole::Seed, "plugins/Seeded.jar", false),
+        (ArtifactRole::File, "plugins/LuckPerms/config.yml", true),
+        (ArtifactRole::File, "plugins/LuckPerms/libs/h2.jar", true),
+        (ArtifactRole::File, "config/plugins/x.jar", true),
+    ] {
+        purpur.artifacts.push(Artifact {
+            role,
+            dest: dest.into(),
+            sha256: sha(3),
+        });
+        assert_eq!(purpur.bake_offline(), offline, "{dest}");
+        purpur.artifacts.pop();
+    }
+    let mut velocity = variant(
+        "[server]\ntype = \"velocity\"\njar = \"v.jar\"\n",
+        &bare(ServerType::Velocity, "", None),
+    )
+    .unwrap();
+    assert!(velocity.bake_offline());
+    velocity.artifacts.push(plugin);
+    assert!(!velocity.bake_offline());
+    // An unknown (newer) type never claims an offline bake.
+    purpur.server.kind = ServerType::Other("forge".into());
+    assert!(!purpur.bake_offline());
+}
+
+#[test]
+fn a_resolution_for_another_server_is_an_internal_error() {
+    let folia = "[server]\ntype = \"folia@26.3\"\neula = true\n";
+    for (res, needle) in [
+        (
+            bare(ServerType::Paper, "26.3", Some(1)),
+            "resolution is for paper@26.3, the recipe for folia@26.3",
+        ),
+        (
+            bare(ServerType::Folia, "26.4", Some(1)),
+            "resolution is for folia@26.4, the recipe for folia@26.3",
+        ),
+    ] {
+        let e = variant(folia, &res).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::Internal);
+        assert!(e.to_string().contains(needle), "{needle}: {e}");
+    }
+    // A custom jar's resolution has no version.
+    let e = variant(
+        "[server]\ntype = \"paper\"\njar = \"p.jar\"\neula = true\n",
+        &bare(ServerType::Paper, "26.3", None),
+    )
+    .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("resolution is for paper@26.3, the recipe for paper"),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_pinned_loader_must_match() {
+    let text = "[server]\ntype = \"fabric@26.3+0.20.1\"\neula = true\n";
+    let mut res = bare(ServerType::Fabric, "26.3", None);
+    let e = variant(text, &res).unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("server.type: recipe pins loader 0.20.1, resolution found None"),
+        "{e}"
+    );
+    res.server.loader = Some("0.20.0".into());
+    let e = variant(text, &res).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::RecipeInvalid);
+    assert!(
+        e.to_string()
+            .contains("recipe pins loader 0.20.1, resolution found Some(\"0.20.0\")"),
+        "{e}"
+    );
+    // The latest loader takes whichever resolution found; it is in the resolved server.
+    let r = variant("[server]\ntype = \"fabric@26.3\"\neula = true\n", &res).unwrap();
+    assert_eq!(r.server.loader.as_deref(), Some("0.20.0"));
+}
+
+#[test]
+fn maven_paths_take_plain_coordinates_only() {
+    assert_eq!(
+        maven_path("net.fabricmc:fabric-loader:0.20.1").as_deref(),
+        Some("net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar")
+    );
+    assert_eq!(
+        maven_path("org.lwjgl:lwjgl:3.3.3:natives-linux").as_deref(),
+        Some("org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-linux.jar")
+    );
+    assert_eq!(
+        maven_path("a:b+c:1_2-3").as_deref(),
+        Some("a/b+c/1_2-3/b+c-1_2-3.jar")
+    );
+    for bad in [
+        "",
+        "a:b",
+        "a:b:c:d:e",
+        "a::c",
+        "a:b:..",
+        "a:.:c",
+        "a/b:c:d",
+        "a:b:c d",
+        "a:b:c:",
+        "a:b:1\\2",
+    ] {
+        assert_eq!(maven_path(bad), None, "{bad:?}");
+    }
+    let lib = Library {
+        name: "org.ow2.asm:asm:9.9".into(),
+        sha256: sha(1),
+    };
+    assert_eq!(
+        lib.maven_path().as_deref(),
+        Some("org/ow2/asm/asm/9.9/asm-9.9.jar")
+    );
+}
+
+#[test]
+fn a_fabric_server_json_carries_its_launcher_vanilla_and_libraries() {
+    let mut res = bare(ServerType::Fabric, "26.3", None);
+    res.server.loader = Some("0.20.1".into());
+    res.server.installer = Some("1.1.2".into());
+    res.server.vanilla = Some(sha(20));
+    res.server.libraries = vec![Library {
+        name: "net.fabricmc:fabric-loader:0.20.1".into(),
+        sha256: sha(21),
+    }];
+    let r = variant("[server]\ntype = \"fabric@26.3\"\neula = true\n", &res).unwrap();
+    let json = serde_json::to_value(&r.server).unwrap();
+    assert_eq!(json["loader"], "0.20.1");
+    assert_eq!(json["installer"], "1.1.2");
+    assert!(json.get("build").is_none(), "{json}");
+    assert_eq!(json["libraries"][0]["name"], "net.fabricmc:fabric-loader:0.20.1");
+    // Every pinned piece of the launcher's install is identity.
+    let base = r.recipe_hash();
+    let mut other = res.clone();
+    other.server.libraries[0].sha256 = sha(22);
+    assert_ne!(
+        variant("[server]\ntype = \"fabric@26.3\"\neula = true\n", &other)
+            .unwrap()
+            .recipe_hash(),
+        base
+    );
+    let mut other = res.clone();
+    other.server.vanilla = Some(sha(23));
+    assert_ne!(
+        variant("[server]\ntype = \"fabric@26.3\"\neula = true\n", &other)
+            .unwrap()
+            .recipe_hash(),
+        base
+    );
+    // A custom jar has no version in its JSON.
+    let custom = variant(
+        "[server]\ntype = \"vanilla\"\njar = \"v.jar\"\neula = true\n",
+        &bare(ServerType::Vanilla, "", None),
+    )
+    .unwrap();
+    let json = serde_json::to_value(&custom.server).unwrap();
+    assert!(
+        json.get("version").is_none() && json.get("loader").is_none(),
+        "{json}"
     );
 }

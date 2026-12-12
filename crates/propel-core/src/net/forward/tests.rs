@@ -217,7 +217,7 @@ fn the_game_port_tracks_players_until_they_leave() {
         }
     );
     assert_eq!(
-        players[0].transfer_command(),
+        players[0].transfer_command(crate::mc::handshake::TRANSFER_NAMESPACED),
         Some(format!(
             "minecraft:transfer localhost {} Steve",
             f.addrs()[0].port()
@@ -345,7 +345,7 @@ fn a_drain_holds_reconnects_across_the_old_guests_teardown_into_the_new_one() {
     let cmds: Vec<String> = f
         .players()
         .iter()
-        .filter_map(ConnectedPlayer::transfer_command)
+        .filter_map(|p| p.transfer_command(crate::mc::handshake::TRANSFER_NAMESPACED))
         .collect();
     assert_eq!(
         cmds,

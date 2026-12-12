@@ -473,22 +473,47 @@ fn only_real_player_names_reach_the_console() {
 #[test]
 fn transfer_commands_need_1_20_5_and_safe_inputs() {
     assert_eq!(
-        transfer_command(777, "localhost", 25600, "Steve").as_deref(),
+        transfer_command(TRANSFER_NAMESPACED, 777, "localhost", 25600, "Steve").as_deref(),
         Some("minecraft:transfer localhost 25600 Steve")
     );
     assert_eq!(
-        transfer_command(TRANSFER_PROTOCOL, "::1", 25600, "Steve").as_deref(),
+        transfer_command(TRANSFER_NAMESPACED, TRANSFER_PROTOCOL, "::1", 25600, "Steve").as_deref(),
         Some("minecraft:transfer \"::1\" 25600 Steve")
     );
     assert_eq!(
-        transfer_command(TRANSFER_PROTOCOL - 1, "localhost", 25600, "Steve"),
+        transfer_command(
+            TRANSFER_NAMESPACED,
+            TRANSFER_PROTOCOL - 1,
+            "localhost",
+            25600,
+            "Steve"
+        ),
         None
     );
-    assert_eq!(transfer_command(-1, "localhost", 25600, "Steve"), None);
-    assert_eq!(transfer_command(777, "localhost", 0, "Steve"), None);
-    assert_eq!(transfer_command(777, "localhost\nstop", 25600, "Steve"), None);
-    assert_eq!(transfer_command(777, "localhost", 25600, "@a"), None);
-    assert_eq!(transfer_command(777, "localhost", 25600, "Steve\nstop"), None);
+    assert_eq!(
+        transfer_command(TRANSFER_NAMESPACED, -1, "localhost", 25600, "Steve"),
+        None
+    );
+    assert_eq!(
+        transfer_command(TRANSFER_NAMESPACED, 777, "localhost", 0, "Steve"),
+        None
+    );
+    assert_eq!(
+        transfer_command(TRANSFER_NAMESPACED, 777, "localhost\nstop", 25600, "Steve"),
+        None
+    );
+    assert_eq!(
+        transfer_command(TRANSFER_NAMESPACED, 777, "localhost", 25600, "@a"),
+        None
+    );
+    assert_eq!(
+        transfer_command(TRANSFER_NAMESPACED, 777, "localhost", 25600, "Steve\nstop"),
+        None
+    );
+    assert_eq!(
+        transfer_command(TRANSFER_PLAIN, 777, "localhost", 25600, "Steve").as_deref(),
+        Some("transfer localhost 25600 Steve")
+    );
 }
 
 /// A scripted client for the gateway's own answers: reads from `r`, records what is written.

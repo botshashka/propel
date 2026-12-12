@@ -112,13 +112,7 @@ impl Fx {
 fn recipe_record(jar: Sha256Hex) -> Vec<u8> {
     let recipe =
         crate::recipe::Recipe::from_toml("[server]\ntype = \"paper@26.3#273\"\neula = true\n", None).unwrap();
-    let res = crate::resolved::Resolution {
-        server_build: 273,
-        server_sha256: jar,
-        plugins: Vec::new(),
-        files: Vec::new(),
-        world: None,
-    };
+    let res = crate::resolved::Resolution::paper(273, jar);
     ResolvedRecipe::new(&recipe, &res).unwrap().canonical_json()
 }
 

@@ -182,6 +182,17 @@ fn the_pool_skips_slots_held_elsewhere_and_binds_the_rest() {
 fn warming_builds_every_slot_and_a_lease_reuses_it() {
     let fx = Fx::new();
     let pool = fx.open(2);
+    let before = Arc::new(Mutex::new(Vec::new()));
+    let b = before.clone();
+    let r = fx.runner.clone();
+    pool.before_release(Box::new(move |n| {
+        // Before the slot forgets its guest: network groups' rules come down first.
+        assert_eq!(r.count("conntrack -F"), b.lock().unwrap().len());
+        b.lock().unwrap().push(n);
+        true
+    }));
+    // Set once.
+    pool.before_release(Box::new(|_| panic!("replaced")));
     pool.warm();
     assert!(fx.netns(0) && fx.netns(1));
     assert_eq!(fx.runner.count("netns add"), 2);
@@ -204,6 +215,25 @@ fn warming_builds_every_slot_and_a_lease_reuses_it() {
     drop(pool.lease(&req("ins_b")).unwrap());
     assert_eq!(fx.released.load(Ordering::SeqCst), 1);
     assert_eq!(pool.free(), 2);
+    assert_eq!(*before.lock().unwrap(), [0, 0]);
+}
+
+#[test]
+fn a_slot_whose_group_rules_may_still_be_up_is_torn_down_and_rebuilt() {
+    let fx = Fx::new();
+    let pool = fx.open(1);
+    pool.before_release(Box::new(|_| false));
+    pool.warm();
+    fx.runner.clear();
+    drop(pool.lease(&req("ins_a")).unwrap());
+    // Not merely released (its conntrack table flushed): the netns goes, rules and all.
+    assert!(!fx.netns(0));
+    assert_eq!(fx.runner.count("conntrack -F"), 0);
+    assert_eq!(fx.runner.count("netns del"), 1);
+    assert_eq!(pool.free(), 1);
+    fx.runner.clear();
+    drop(pool.lease(&req("ins_b")).unwrap());
+    assert_eq!(fx.runner.count("netns add"), 1, "rebuilt before its next guest");
 }
 
 #[test]
@@ -495,6 +525,7 @@ fn a_zero_kick_reset_keeps_the_slots_gate_for_the_next_instance_and_a_kill_idles
     let mut back = None;
     let h = handoff::drain(
         &reserved.gate,
+        crate::mc::handshake::TRANSFER_NAMESPACED,
         |lines| {
             assert_eq!(lines, [format!("minecraft:transfer localhost {port} Steve")]);
             back = Some(connect_with(addr, &login(777, "localhost", port, 3, "Steve")));
@@ -539,6 +570,7 @@ fn a_zero_kick_reset_keeps_the_slots_gate_for_the_next_instance_and_a_kill_idles
     let mut held = None;
     let h = handoff::drain(
         &reserved.gate,
+        crate::mc::handshake::TRANSFER_NAMESPACED,
         |lines| {
             held = Some(connect_with(addr, &login(777, "localhost", port, 3, "Steve")));
             lines.len()

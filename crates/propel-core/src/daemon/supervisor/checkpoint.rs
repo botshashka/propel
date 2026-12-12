@@ -314,12 +314,16 @@ impl Inner {
         let reserved = self.pool.reserve(slot, &succ_id, &l.id)?;
         let blink = Instant::now();
         let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
-        let handoff = super::handoff::drain(
-            &reserved.gate,
-            |lines| send_transfers(&l.id, &uds, lines),
-            super::handoff::DRAIN_TIMEOUT,
-            deadline,
-        );
+        // A proxy has no `transfer` to send: its players are cut (by the hold below).
+        let handoff = super::handoff::transfer_verb(&parent.guest.server.kind).and_then(|verb| {
+            super::handoff::drain(
+                &reserved.gate,
+                verb,
+                |lines| send_transfers(&l.id, &uds, lines),
+                super::handoff::DRAIN_TIMEOUT,
+                deadline,
+            )
+        });
         let transferred = handoff.as_ref().map_or(0, |h| h.drained.transferred);
         timings.drain = handoff.as_ref().map(|h| h.drained.drain_ms);
         let held = handoff
@@ -468,7 +472,15 @@ impl Inner {
             metadata: metadata.clone(),
             ..self.spec(&plan, r.instance.name.clone(), Some(slot), &k)
         };
-        let (_, rx) = self.launch(spec, Some(turn), Some(reserved), Some(deadline))?;
+        // Its network group's member is the successor from now on.
+        let succ = spec.id.clone();
+        self.groups.rename(&l.id, &succ);
+        let (_, rx) = self
+            .launch(spec, Some(turn), Some(reserved), Some(deadline))
+            .inspect_err(|_| {
+                // Never started: the member is the instance again (listed `failed`).
+                self.groups.rename(&succ, &l.id);
+            })?;
         let mut successor = rx.recv().unwrap_or_else(|_| {
             Err(PropelError::Internal(
                 "the checkpoint's successor ended without a report".into(),

@@ -57,12 +57,31 @@ pub fn valid_project(p: &str) -> bool {
     !p.is_empty() && p.len() <= 64 && p.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
 }
 
+/// Loaders whose plugins Folia may run (each jar is checked for `folia-supported` too).
+pub const FOLIA_LOADERS: [&str; 1] = ["folia"];
+/// Velocity's plugins.
+pub const VELOCITY_LOADERS: [&str; 1] = ["velocity"];
+/// Fabric's mods (filtered by game version too).
+pub const FABRIC_LOADERS: [&str; 1] = ["fabric"];
+
+/// The Paper-family plugin versions of `project`.
 pub fn versions_url(base: &str, project: &str) -> String {
-    let loaders: Vec<String> = SERVER_LOADERS.iter().map(|l| format!("%22{l}%22")).collect();
-    format!(
-        "{base}/project/{project}/version?loaders=%5B{}%5D",
-        loaders.join(",")
-    )
+    versions_url_for(base, project, &SERVER_LOADERS, &[])
+}
+
+/// The versions of `project` for one of `loaders` (and, when given, one of `game_versions`).
+pub fn versions_url_for(base: &str, project: &str, loaders: &[&str], game_versions: &[&str]) -> String {
+    let list = |xs: &[&str]| {
+        xs.iter()
+            .map(|l| format!("%22{l}%22"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let mut url = format!("{base}/project/{project}/version?loaders=%5B{}%5D", list(loaders));
+    if !game_versions.is_empty() {
+        url += &format!("&game_versions=%5B{}%5D", list(game_versions));
+    }
+    url
 }
 
 pub fn parse_versions(body: &[u8]) -> Result<Vec<Version>, String> {
@@ -85,6 +104,11 @@ fn normalise(n: &str, loaders: &[String]) -> String {
 
 /// Picks the version a recipe names and its primary jar.
 pub fn pick(versions: &[Version], project: &str, want: &str) -> Result<Picked, String> {
+    pick_for(versions, project, want, "Paper/Bukkit")
+}
+
+/// [`pick`], naming the kind of version (`Velocity`, `Fabric 26.3`) when there is none.
+pub fn pick_for(versions: &[Version], project: &str, want: &str, kind: &str) -> Result<Picked, String> {
     let exact: Vec<&Version> = versions
         .iter()
         .filter(|v| v.version_number == want || v.id == want)
@@ -108,7 +132,7 @@ pub fn pick(versions: &[Version], project: &str, want: &str) -> Result<Picked, S
                 .map(|v| v.version_number.as_str())
                 .collect();
             return Err(format!(
-                "modrinth: {project} has no Paper/Bukkit version {want:?} (newest: {})",
+                "modrinth: {project} has no {kind} version {want:?} (newest: {})",
                 if near.is_empty() {
                     "none".to_owned()
                 } else {
@@ -166,11 +190,64 @@ mod tests {
     use super::*;
 
     fn golden() -> Vec<Version> {
-        let p = format!(
-            "{}/tests/golden/modrinth/luckperms-versions-server.json",
-            env!("CARGO_MANIFEST_DIR")
-        );
+        golden_of("luckperms-versions-server.json")
+    }
+
+    fn golden_of(file: &str) -> Vec<Version> {
+        let p = format!("{}/tests/golden/modrinth/{file}", env!("CARGO_MANIFEST_DIR"));
         parse_versions(&std::fs::read(p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn parses_real_modrinth_velocity_response_shape() {
+        // `GET /project/luckperms/version?loaders=["velocity"]`, captured verbatim.
+        let vs = golden_of("luckperms-versions-velocity.json");
+        assert_eq!(vs.len(), 6);
+        assert!(vs.iter().all(|v| v.loaders == ["velocity"]));
+        assert_eq!(vs[1].version_number, "v5.5.71-velocity");
+        for want in ["5.5.71", "v5.5.71", "v5.5.71-velocity", "tamnmXad"] {
+            let p = pick_for(&vs, "luckperms", want, "Velocity").unwrap();
+            assert_eq!(p.version_id, "tamnmXad", "{want}");
+            assert_eq!(p.filename, "LuckPerms-Velocity-5.5.71.jar");
+            assert_eq!(
+                p.url,
+                "https://cdn.modrinth.com/data/Vebnzrzj/versions/tamnmXad/LuckPerms-Velocity-5.5.71.jar"
+            );
+        }
+        // A Bukkit suffix is not one of these versions' loaders.
+        let e = pick_for(&vs, "luckperms", "v5.5.71-bukkit", "Velocity").unwrap_err();
+        assert!(
+            e.contains("no Velocity version \"v5.5.71-bukkit\" (newest: v5.5.95-velocity"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn parses_real_modrinth_fabric_response_shape() {
+        // `GET /project/lithium/version?loaders=["fabric"]&game_versions=["26.3"]`: versions
+        // name their game version, and the loader suffix is one of several loaders.
+        let vs = golden_of("lithium-versions-fabric-26.3.json");
+        assert!(vs.iter().all(|v| v.loaders.iter().any(|l| l == "fabric")));
+        assert!(vs.iter().all(|v| v.game_versions.iter().any(|g| g == "26.3")));
+        let p = pick_for(&vs, "lithium", "mc26.3-0.26.5", "Fabric 26.3").unwrap();
+        assert_eq!(
+            (p.version_id.as_str(), p.version_number.as_str()),
+            ("rdd6X1L9", "mc26.3-0.26.5-fabric")
+        );
+        assert_eq!(p.filename, "lithium-fabric-0.26.5+mc26.3.jar");
+        assert_eq!(
+            pick_for(&vs, "lithium", "mc26.3-0.26.5-fabric", "Fabric 26.3")
+                .unwrap()
+                .version_id,
+            "rdd6X1L9"
+        );
+        // One version number across game versions (why a lock records the game version).
+        let vs = golden_of("ferrite-core-versions-fabric-26.3.json");
+        assert_eq!(vs.len(), 1);
+        assert!(vs[0].game_versions.len() > 1);
+        let p = pick_for(&vs, "ferrite-core", "9.0.0", "Fabric 26.3").unwrap();
+        assert_eq!(p.filename, "ferritecore-9.0.0-fabric.jar");
+        assert!(p.size > 0);
     }
 
     #[test]
@@ -276,6 +353,23 @@ mod tests {
                 && !valid_project("a/b")
                 && !valid_project("a?b")
                 && !valid_project(&"x".repeat(65))
+        );
+    }
+
+    #[test]
+    fn loader_and_game_version_filters() {
+        assert_eq!(
+            versions_url_for(BASE, "ferrite-core", &FABRIC_LOADERS, &["26.3"]),
+            "https://api.modrinth.com/v2/project/ferrite-core/version?loaders=%5B%22fabric%22%5D&game_versions=%5B%2226.3%22%5D"
+        );
+        assert_eq!(
+            versions_url_for(BASE, "luckperms", &VELOCITY_LOADERS, &[]),
+            "https://api.modrinth.com/v2/project/luckperms/version?loaders=%5B%22velocity%22%5D"
+        );
+        let e = pick_for(&[], "x", "1", "Velocity").unwrap_err();
+        assert!(
+            e.contains("x has no Velocity version \"1\" (newest: none)"),
+            "{e}"
         );
     }
 }

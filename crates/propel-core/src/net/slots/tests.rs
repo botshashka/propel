@@ -118,10 +118,14 @@ fn egress_toggles_the_netns_default_route_and_nat_needs_host_rules_once() {
             "sysctl -qw net.ipv4.ip_forward=1".to_owned(),
             "iptables -w -t nat -C POSTROUTING -s 10.201.0.0/16 ! -d 10.201.0.0/16 -j MASQUERADE".into(),
             "iptables -w -t nat -I POSTROUTING -s 10.201.0.0/16 ! -d 10.201.0.0/16 -j MASQUERADE".into(),
+            // The groups' chain exists before anything jumps to it.
+            "iptables -w -t filter -N PROPEL-GROUPS".into(),
             // The first failed check rebuilds the whole chain, in order.
-            format!("iptables -w -t filter -C PROPEL-FORWARD -o pvh+ {est} -j ACCEPT"),
+            "iptables -w -t filter -C PROPEL-FORWARD -j PROPEL-GROUPS".into(),
             "iptables -w -t filter -N PROPEL-FORWARD".into(),
             "iptables -w -t filter -F PROPEL-FORWARD".into(),
+            "iptables -w -t filter -A PROPEL-FORWARD -j PROPEL-GROUPS".into(),
+            "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -o pvh+ -j DROP".into(),
             format!("iptables -w -t filter -A PROPEL-FORWARD -o pvh+ {est} -j ACCEPT"),
             "iptables -w -t filter -A PROPEL-FORWARD -o pvh+ -j DROP".into(),
             "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -j ACCEPT".into(),
@@ -138,7 +142,7 @@ fn egress_toggles_the_netns_default_route_and_nat_needs_host_rules_once() {
         ]
     );
 
-    // Everything already present: only the checks run.
+    // Everything already present: only the checks run (and the groups' `-N`, a no-op).
     let r = rec(&[]);
     let m = SlotManager {
         net: SlotNet::default(),
@@ -146,7 +150,11 @@ fn egress_toggles_the_netns_default_route_and_nat_needs_host_rules_once() {
     };
     m.ensure_host_nat().unwrap();
     assert!(
-        r.log.borrow().iter().skip(1).all(|l| l.contains(" -C ")),
+        r.log
+            .borrow()
+            .iter()
+            .skip(1)
+            .all(|l| l.contains(" -C ") || l.ends_with("-N PROPEL-GROUPS")),
         "{:?}",
         r.lines()
     );
@@ -185,8 +193,13 @@ fn host_filter_rules_drop_new_connections_into_slots_and_onto_the_host() {
     assert_eq!(
         rules,
         [
+            // Network groups' connections (their own chain), ahead of everything else.
+            "iptables -w -t filter -A PROPEL-FORWARD -j PROPEL-GROUPS",
+            // Any other slot-to-slot packet, even of an established flow (a group's link that
+            // came down): dropped ahead of the replies' accept.
+            "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -o pvh+ -j DROP",
             "iptables -w -t filter -A PROPEL-FORWARD -o pvh+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-            // Slot-to-slot and anything else not a reply: dropped before the accept below.
+            // Anything else into a slot not a reply (the LAN): dropped before the accept below.
             "iptables -w -t filter -A PROPEL-FORWARD -o pvh+ -j DROP",
             "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -j ACCEPT",
             "iptables -w -t filter -A PROPEL-INPUT -i pvh+ -m conntrack ! --ctstate RELATED,ESTABLISHED -j DROP",
@@ -230,6 +243,8 @@ fn host_nat_removal_deletes_duplicates_and_the_chains() {
             "iptables -w -t filter -X PROPEL-FORWARD",
             "iptables -w -t filter -F PROPEL-INPUT",
             "iptables -w -t filter -X PROPEL-INPUT",
+            "iptables -w -t filter -F PROPEL-GROUPS",
+            "iptables -w -t filter -X PROPEL-GROUPS",
         ]
     );
     assert!(log.last().unwrap().contains("-t nat -D POSTROUTING"));

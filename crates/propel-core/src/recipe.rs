@@ -48,6 +48,9 @@ pub struct Recipe {
     pub server: Server,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<Plugin>,
+    /// Fabric mods, installed into `mods/` (the same sources as `plugins`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mods: Vec<Plugin>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<FileCopy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,8 +71,94 @@ fn schema_v1() -> u32 {
 
 propel_proto::open_enum!(
     /// Open so a newer snapshot's server type reads as unsupported; a recipe rejects `Other`.
-    pub ServerType { Paper => "paper" }
+    pub ServerType {
+        Paper => "paper",
+        Folia => "folia",
+        Purpur => "purpur",
+        Fabric => "fabric",
+        Velocity => "velocity",
+        Vanilla => "vanilla",
+    }
 );
+
+/// The software a bare `type` (a custom jar) may name.
+pub const CUSTOM_TYPES: &[&str] = &["paper", "vanilla", "velocity"];
+
+impl ServerType {
+    /// Paper and its forks: Bukkit plugins, `bukkit.yml`, Paperclip's `download-context`.
+    pub fn paper_family(&self) -> bool {
+        matches!(self, ServerType::Paper | ServerType::Folia | ServerType::Purpur)
+    }
+
+    /// A proxy, not a Minecraft server: no EULA, no `server.properties`, no world.
+    pub fn is_proxy(&self) -> bool {
+        *self == ServerType::Velocity
+    }
+
+    /// Whether Propel resolves it from its project's API (`<type>@<version>`).
+    pub fn managed(&self) -> bool {
+        matches!(
+            self,
+            ServerType::Paper
+                | ServerType::Folia
+                | ServerType::Purpur
+                | ServerType::Fabric
+                | ServerType::Velocity
+        )
+    }
+
+    /// Whether `plugins = […]` applies.
+    pub fn takes_plugins(&self) -> bool {
+        self.paper_family() || self.is_proxy()
+    }
+
+    /// Whether `mods = […]` applies.
+    pub fn takes_mods(&self) -> bool {
+        *self == ServerType::Fabric
+    }
+
+    /// The guest's view of it (console verbs, flush, hosts).
+    pub fn guest(&self) -> propel_proto::guest::GuestServer {
+        use propel_proto::guest::GuestServer as G;
+        match self {
+            ServerType::Folia => G::Folia,
+            ServerType::Purpur => G::Purpur,
+            ServerType::Fabric => G::Fabric,
+            ServerType::Velocity => G::Velocity,
+            ServerType::Vanilla => G::Vanilla,
+            ServerType::Paper | ServerType::Other(_) => G::Paper,
+        }
+    }
+
+    /// Its name in messages: `Paper`, `Folia`, ….
+    pub fn title(&self) -> String {
+        let s = self.as_str();
+        let mut c = s.chars();
+        c.next()
+            .map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
+    }
+}
+
+/// Where the server jar comes from: a project's API, or the recipe's own jar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerSource {
+    /// `type = "<software>@<version>[#<build>|+<loader>]"`.
+    Managed { version: String, build: Build },
+    /// `jar = "<path>"`: a local jar, relative to the recipe (uploaded as a blob).
+    Jar(String),
+    /// `url = "https://…"` with the required `sha256`.
+    Url(String),
+}
+
+/// A file a custom server's bake needs and must not download (`seed_files`): fetched and
+/// verified on the host, placed at `dest` before the first start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeedFile {
+    pub dest: String,
+    pub url: String,
+    pub sha256: crate::digest::Sha256Hex,
+}
 
 /// `[server]`. In TOML (and the JSON a client sends) the software, version and build are one
 /// string, `type = "paper@26.3#273"` ([`parse_server_type`]); in memory they are separate fields.
@@ -77,22 +166,62 @@ propel_proto::open_enum!(
 #[serde(try_from = "ServerToml", into = "ServerToml")]
 pub struct Server {
     pub kind: ServerType,
-    pub version: String,
-    pub build: Build,
+    pub source: ServerSource,
     pub sha256: Option<crate::digest::Sha256Hex>,
-    /// Explicit Mojang EULA acceptance. Required; never implied.
-    pub eula: bool,
+    /// Fabric's installer (the server launcher) version; latest stable when absent.
+    pub installer: Option<String>,
+    /// Explicit Mojang EULA acceptance: required for a Minecraft server, refused for Velocity.
+    /// Never implied.
+    pub eula: Option<bool>,
     /// Merged over Propel's defaults (`online-mode=false`, `white-list=false`, `enable-rcon=false`).
     pub properties: BTreeMap<String, PropertyValue>,
+    /// `[server.velocity]` without `forwarding_secret_file`: merged over Propel's `velocity.toml`.
+    pub velocity: toml::Table,
+    /// `[server.velocity] forwarding_secret_file`: a recipe file installed as `forwarding.secret`.
+    pub forwarding_secret_file: Option<String>,
+    pub seed_files: Vec<SeedFile>,
 }
 
+/// The `[server.velocity]` key naming the forwarding secret's file.
+pub const SECRET_FILE_KEY: &str = "forwarding_secret_file";
+
 impl Server {
-    /// The `type` string: `paper@26.3`, or `paper@26.3#273` with a pinned build.
+    /// The `type` string: `paper@26.3`, `paper@26.3#273`, `fabric@26.3+0.20.1`, or a custom
+    /// jar's bare `paper`.
     pub fn type_spec(&self) -> String {
-        match self.build {
-            Build::LatestStable => format!("{}@{}", self.kind, self.version),
-            Build::Number(n) => format!("{}@{}#{n}", self.kind, self.version),
+        match &self.source {
+            ServerSource::Managed { version, build } => match build {
+                Build::LatestStable => format!("{}@{version}", self.kind),
+                Build::Number(n) => format!("{}@{version}#{n}", self.kind),
+                Build::Loader(l) => format!("{}@{version}+{l}", self.kind),
+            },
+            ServerSource::Jar(_) | ServerSource::Url(_) => self.kind.to_string(),
         }
+    }
+
+    /// The managed version (`26.3`), `None` for a custom jar.
+    pub fn version(&self) -> Option<&str> {
+        match &self.source {
+            ServerSource::Managed { version, .. } => Some(version),
+            _ => None,
+        }
+    }
+
+    /// The managed build request, `None` for a custom jar.
+    pub fn build(&self) -> Option<&Build> {
+        match &self.source {
+            ServerSource::Managed { build, .. } => Some(build),
+            _ => None,
+        }
+    }
+
+    pub fn is_custom(&self) -> bool {
+        !matches!(self.source, ServerSource::Managed { .. })
+    }
+
+    /// Whether the EULA is accepted (`eula = true`), or not needed (Velocity).
+    pub fn eula_accepted(&self) -> bool {
+        self.kind.is_proxy() || self.eula == Some(true)
     }
 }
 
@@ -103,43 +232,103 @@ struct ServerToml {
     #[serde(rename = "type")]
     spec: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    jar: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     sha256: Option<crate::digest::Sha256Hex>,
-    eula: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    installer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    eula: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     properties: BTreeMap<String, PropertyValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    velocity: Option<toml::Table>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    seed_files: Vec<SeedFile>,
 }
 
 impl TryFrom<ServerToml> for Server {
     type Error = String;
     fn try_from(t: ServerToml) -> std::result::Result<Server, String> {
-        let (kind, version, build) = parse_server_type(&t.spec)?;
+        let custom = t.jar.is_some() || t.url.is_some();
+        let (kind, source) = if t.spec.contains('@') || !custom {
+            if custom {
+                return Err(format!(
+                    "server.type: {:?}: a custom jar (jar or url) takes a bare type: type = \"{}\" \
+                     (one of {})",
+                    t.spec,
+                    t.spec.split('@').next().unwrap_or_default(),
+                    CUSTOM_TYPES.join(", ")
+                ));
+            }
+            let (kind, version, build) = parse_server_type(&t.spec)?;
+            (kind, ServerSource::Managed { version, build })
+        } else {
+            let source = match (t.jar, t.url) {
+                (Some(j), None) => ServerSource::Jar(j),
+                (None, Some(u)) => ServerSource::Url(u),
+                _ => return Err("server: give either jar or url, not both".into()),
+            };
+            (ServerType::from(t.spec.as_str()), source)
+        };
+        let mut velocity = t.velocity.unwrap_or_default();
+        let forwarding_secret_file = match velocity.remove(SECRET_FILE_KEY) {
+            None => None,
+            Some(toml::Value::String(f)) => Some(f),
+            Some(_) => {
+                return Err(format!(
+                    "server.velocity.{SECRET_FILE_KEY}: must be a path string"
+                ));
+            }
+        };
         Ok(Server {
             kind,
-            version,
-            build,
+            source,
             sha256: t.sha256,
+            installer: t.installer,
             eula: t.eula,
             properties: t.properties,
+            velocity,
+            forwarding_secret_file,
+            seed_files: t.seed_files,
         })
     }
 }
 
 impl From<Server> for ServerToml {
     fn from(s: Server) -> ServerToml {
+        let spec = s.type_spec();
+        let (jar, url) = match s.source {
+            ServerSource::Managed { .. } => (None, None),
+            ServerSource::Jar(j) => (Some(j), None),
+            ServerSource::Url(u) => (None, Some(u)),
+        };
+        let mut velocity = s.velocity;
+        if let Some(f) = s.forwarding_secret_file {
+            velocity.insert(SECRET_FILE_KEY.into(), toml::Value::String(f));
+        }
         ServerToml {
-            spec: s.type_spec(),
+            spec,
+            jar,
+            url,
             sha256: s.sha256,
+            installer: s.installer,
             eula: s.eula,
             properties: s.properties,
+            velocity: (!velocity.is_empty()).then_some(velocity),
+            seed_files: s.seed_files,
         }
     }
 }
 
-/// The build of a `type = "paper@<version>[#<build>]"`: pinned, or the newest stable one
-/// (resolved at build time and recorded in `propel.lock`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The build of a `type = "<software>@<version>[#<build>|+<loader>]"`: pinned, or the newest
+/// stable one (resolved at build time and recorded in `propel.lock`). Fabric pins its loader.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Build {
     Number(u32),
+    Loader(String),
     LatestStable,
 }
 
@@ -541,7 +730,13 @@ fn within(base: &Path, full: &Path, what: &str, rel: &str, origin: Option<&str>)
 const OUTSIDE: &str = "must be a relative path inside the recipe directory (no absolute path or `..`)";
 
 /// Server-dir paths Propel writes itself: no input may write them, or anything under them.
-pub const PROPEL_WRITES: &[&str] = &["eula.txt", "server.properties", ".propel"];
+pub const PROPEL_WRITES: &[&str] = &[
+    "eula.txt",
+    "server.properties",
+    ".propel",
+    crate::resolved::VELOCITY_TOML,
+    crate::resolved::FORWARDING_SECRET,
+];
 
 /// The `level-name` values that would put the world over one of the server's own files.
 const RESERVED_LEVEL_NAMES: &[&str] = &[
@@ -556,6 +751,8 @@ const RESERVED_LEVEL_NAMES: &[&str] = &[
     "versions",
     "cache",
     "config",
+    "mods",
+    ".fabric",
 ];
 
 /// Whether `dest` (normalized) is, or is under, one of [`PROPEL_WRITES`].
@@ -610,6 +807,8 @@ impl Recipe {
         })?;
         if let Some(toml::Value::Table(server)) = table.get("server")
             && !server.contains_key("eula")
+            && !matches!(server.get("type"), Some(toml::Value::String(t))
+                if ServerType::from(t.split('@').next().unwrap_or_default()).is_proxy())
         {
             return Err(PropelError::recipe_invalid(origin, EULA_MISSING));
         }
@@ -635,13 +834,23 @@ impl Recipe {
 
     /// Whether the server runs in online mode (Propel's default is offline).
     pub fn online_mode(&self) -> bool {
+        if self.server.kind.is_proxy() {
+            return matches!(
+                self.server.velocity.get("online-mode"),
+                Some(toml::Value::Boolean(true))
+            );
+        }
         property_on(&self.server.properties, "online-mode", false)
     }
 
     /// `snapshot.warmup_join` with its default applied: on for an offline server that admits
     /// anyone. An online-mode server can't take an offline join; a white-listed one would
-    /// refuse the throwaway player (unless the recipe asks for the join explicitly).
+    /// refuse the throwaway player (unless the recipe asks for the join explicitly). A proxy
+    /// has no world to join: always off.
     pub fn warmup_join(&self) -> bool {
+        if self.server.kind.is_proxy() {
+            return false;
+        }
         self.snapshot.warmup_join.unwrap_or_else(|| {
             !self.online_mode() && !property_on(&self.server.properties, "white-list", false)
         })
@@ -655,7 +864,7 @@ impl Recipe {
     /// [`Self::validate`] plus the explicit EULA acceptance `propel build` requires (reported first).
     pub fn validate_for_build(&self, origin: Option<&str>) -> Result<()> {
         let mut p = self.problems();
-        if !self.server.eula {
+        if !self.server.kind.is_proxy() && self.server.eula != Some(true) {
             p.insert(0, EULA_FALSE.to_owned());
         }
         Self::verdict(origin, p)
@@ -697,12 +906,7 @@ impl Recipe {
                 Egress::KNOWN.join(", ")
             ));
         }
-        if self.server.kind == ServerType::Paper && !valid_paper_version(&self.server.version) {
-            p.push(format!(
-                "server.type: {:?} is not a Paper version (e.g. \"paper@26.3\")",
-                self.server.version
-            ));
-        }
+        p.extend(self.server_problems());
         for (k, v) in &self.server.properties {
             if let PropertyValue::Int(i) = v
                 && i.unsigned_abs() > crate::jcs::MAX_SAFE_INTEGER
@@ -718,7 +922,9 @@ impl Recipe {
             ));
         }
         let level = level_name(&self.server.properties);
-        if normalize_dest(&level).is_none_or(|n| n != level) || level.contains('/') {
+        if self.server.kind.is_proxy() {
+            // No world: `[server.properties]` is refused above.
+        } else if normalize_dest(&level).is_none_or(|n| n != level) || level.contains('/') {
             p.push(format!(
                 "server.properties.level-name: {level:?} must be one directory name inside the server dir"
             ));
@@ -728,25 +934,27 @@ impl Recipe {
                  directories; pick another world name"
             ));
         }
-        for (i, pl) in self.plugins.iter().enumerate() {
-            match pl {
-                Plugin::Modrinth { project, version } => {
-                    if project.trim().is_empty() || version.trim().is_empty() {
-                        p.push(format!(
-                            "plugins[{i}]: modrinth needs project and an exact version"
-                        ));
+        for (what, list) in [("plugins", &self.plugins), ("mods", &self.mods)] {
+            for (i, pl) in list.iter().enumerate() {
+                match pl {
+                    Plugin::Modrinth { project, version } => {
+                        if project.trim().is_empty() || version.trim().is_empty() {
+                            p.push(format!(
+                                "{what}[{i}]: modrinth needs project and an exact version"
+                            ));
+                        }
                     }
-                }
-                Plugin::Url { url, .. } => {
-                    if !url.starts_with("https://") && !url.starts_with("http://") {
-                        p.push(format!("plugins[{i}].url: must be http(s)"));
+                    Plugin::Url { url, .. } => {
+                        if !is_http(url) {
+                            p.push(format!("{what}[{i}].url: must be http(s)"));
+                        }
                     }
-                }
-                Plugin::Path { path } => {
-                    if path.trim().is_empty() {
-                        p.push(format!("plugins[{i}].path: must not be empty"));
-                    } else if !is_confined(path) {
-                        p.push(format!("plugins[{i}].path: {path:?} {OUTSIDE}"));
+                    Plugin::Path { path } => {
+                        if path.trim().is_empty() {
+                            p.push(format!("{what}[{i}].path: must not be empty"));
+                        } else if !is_confined(path) {
+                            p.push(format!("{what}[{i}].path: {path:?} {OUTSIDE}"));
+                        }
                     }
                 }
             }
@@ -772,7 +980,9 @@ impl Recipe {
             }
         }
         if let Some(w) = &self.world {
-            if w.path.trim().is_empty() {
+            if self.server.kind.is_proxy() {
+                p.push("world: Velocity is a proxy and has no world; remove [world]".into());
+            } else if w.path.trim().is_empty() {
                 p.push("world.path: must not be empty".into());
             } else if !is_confined(&w.path) {
                 p.push(format!("world.path: {:?} {OUTSIDE}", w.path));
@@ -845,7 +1055,13 @@ impl Recipe {
                 w.timeout,
             ));
         }
-        if snap.warmup_join == Some(true) && self.online_mode() {
+        if snap.warmup_join == Some(true) && self.server.kind.is_proxy() {
+            p.push(
+                "snapshot.warmup_join: Velocity is a proxy, with no world to join; remove it \
+                 (it is off for velocity)"
+                    .into(),
+            );
+        } else if snap.warmup_join == Some(true) && self.online_mode() {
             p.push(
                 "snapshot.warmup_join: the warmup join is an offline login, which an online-mode \
                  server refuses; remove it (it defaults to off with online-mode = true)"
@@ -856,6 +1072,207 @@ impl Recipe {
         p.extend(max_age_problem("snapshot.max_age", snap.max_age));
         p
     }
+
+    /// `[server]`'s per-type rules: what each software takes and refuses.
+    fn server_problems(&self) -> Vec<String> {
+        let mut p = Vec::new();
+        let s = &self.server;
+        let kind = &s.kind;
+        if !kind.is_known() {
+            return p; // Reported once, as unknown software.
+        }
+        let title = kind.title();
+        match &s.source {
+            ServerSource::Managed { version, build } => {
+                if !kind.managed() {
+                    p.push(format!(
+                        "server.type: {kind:?} has no managed builds; a {kind} server runs a custom \
+                         jar: type = \"{kind}\" with jar = \"<path>\" or url + sha256"
+                    ));
+                } else if !valid_paper_version(version) {
+                    p.push(format!(
+                        "server.type: {version:?} is not a {title} version (e.g. \"{kind}@{eg}\")",
+                        eg = if kind.is_proxy() { "3.5.1" } else { "26.3" }
+                    ));
+                }
+                match build {
+                    Build::Loader(l) if *kind != ServerType::Fabric => p.push(format!(
+                        "server.type: \"+{l}\" names a Fabric loader; {title} pins a build with \
+                         \"#<build>\""
+                    )),
+                    Build::Number(n) if *kind == ServerType::Fabric => p.push(format!(
+                        "server.type: Fabric has no build numbers; pin its loader with \
+                         \"fabric@{version}+<loader>\" (not \"#{n}\")"
+                    )),
+                    Build::Loader(l) if !valid_paper_version(l) => {
+                        p.push(format!("server.type: {l:?} is not a Fabric loader version"));
+                    }
+                    _ => {}
+                }
+                if !s.seed_files.is_empty() {
+                    p.push(
+                        "server.seed_files: only a custom jar (jar or url) takes seed files; \
+                         Propel seeds a managed server itself"
+                            .into(),
+                    );
+                }
+            }
+            ServerSource::Jar(j) => {
+                if j.trim().is_empty() {
+                    p.push("server.jar: must not be empty".into());
+                } else if !is_confined(j) {
+                    p.push(format!("server.jar: {j:?} {OUTSIDE}"));
+                }
+            }
+            ServerSource::Url(u) => {
+                if !is_http(u) {
+                    p.push("server.url: must be http(s)".into());
+                }
+                if s.sha256.is_none() {
+                    p.push("server.sha256: required with url — Propel runs only a jar it can verify".into());
+                }
+            }
+        }
+        if s.is_custom() && !CUSTOM_TYPES.contains(&kind.as_str()) {
+            p.push(format!(
+                "server.type: a custom jar runs as one of {} (a {title} fork with its own jar is \
+                 type = \"paper\"), not {kind:?}",
+                CUSTOM_TYPES.join(", ")
+            ));
+        }
+        let mut seeds = BTreeSet::new();
+        for (i, f) in s.seed_files.iter().enumerate() {
+            if !is_http(&f.url) {
+                p.push(format!("server.seed_files[{i}].url: must be http(s)"));
+            }
+            match normalize_dest(&f.dest) {
+                None => p.push(format!(
+                    "server.seed_files[{i}].dest: must be a relative path inside the server dir"
+                )),
+                Some(d) if written_by_propel(&d) || d == propel_proto::guest::SERVER_JAR => {
+                    p.push(format!("server.seed_files[{i}].dest: {d:?} is written by Propel"));
+                }
+                Some(d) if !seeds.insert(d.clone()) => {
+                    p.push(format!("server.seed_files[{i}].dest: duplicate {d:?}"));
+                }
+                Some(_) => {}
+            }
+        }
+        if s.installer.is_some() && *kind != ServerType::Fabric {
+            p.push("server.installer: only fabric takes an installer version".into());
+        } else if let Some(i) = &s.installer {
+            if s.is_custom() {
+                p.push("server.installer: a custom jar has no installer".into());
+            } else if !valid_paper_version(i) {
+                p.push(format!(
+                    "server.installer: {i:?} is not a Fabric installer version"
+                ));
+            }
+        }
+        if kind.is_proxy() {
+            if s.eula.is_some() {
+                p.push(
+                    "server.eula: Velocity is a proxy, not a Minecraft server — it has no EULA \
+                     to accept; remove eula"
+                        .into(),
+                );
+            }
+            if !s.properties.is_empty() {
+                p.push(
+                    "server.properties: Velocity has no server.properties; configure it under \
+                     [server.velocity]"
+                        .into(),
+                );
+            }
+            p.extend(velocity_problems(&s.velocity));
+            if let Some(f) = &s.forwarding_secret_file
+                && !is_confined(f)
+            {
+                p.push(format!("server.velocity.{SECRET_FILE_KEY}: {f:?} {OUTSIDE}"));
+            }
+        } else if !s.velocity.is_empty() || s.forwarding_secret_file.is_some() {
+            p.push(format!(
+                "server.velocity: only a velocity proxy takes [server.velocity], not {kind:?}"
+            ));
+        }
+        if !self.plugins.is_empty() && !kind.takes_plugins() {
+            p.push(match kind {
+                ServerType::Fabric => "plugins: Fabric loads mods, not plugins; use mods = […]".into(),
+                _ => format!("plugins: {title} loads no plugins"),
+            });
+        }
+        if !self.mods.is_empty() && !kind.takes_mods() {
+            p.push(format!("mods: only fabric loads mods, not {kind:?}"));
+        }
+        p
+    }
+}
+
+/// `[server.velocity]` keys Propel owns: the listener, the secret's file, the schema version.
+const VELOCITY_OWNED: &[(&str, &str)] = &[
+    ("bind", "the proxy always listens on 0.0.0.0:25565 in the guest"),
+    (
+        "forwarding-secret-file",
+        "give the file as forwarding_secret_file = \"<path>\"; Propel installs it",
+    ),
+    (
+        "forwarding-secret",
+        "give the secret as forwarding_secret_file = \"<path>\"",
+    ),
+    (
+        "config-version",
+        "Propel writes the config version its velocity.toml matches",
+    ),
+];
+
+/// What `[server.velocity]` may not say: Propel's own keys, a top-level `try` (it belongs under
+/// `[servers]`), values `recipe_hash` cannot carry.
+fn velocity_problems(t: &toml::Table) -> Vec<String> {
+    let mut p = Vec::new();
+    for (k, why) in VELOCITY_OWNED {
+        if t.contains_key(*k) {
+            p.push(format!("server.velocity.{k}: set by Propel — {why}"));
+        }
+    }
+    if t.contains_key("try") {
+        p.push("server.velocity.try: belongs under servers — [server.velocity.servers] try = [\"…\"]".into());
+    }
+    fn walk(path: &str, v: &toml::Value, p: &mut Vec<String>) {
+        match v {
+            toml::Value::Datetime(_) => {
+                p.push(format!(
+                    "server.velocity.{path}: a date-time is not a velocity.toml value"
+                ));
+            }
+            toml::Value::Integer(i) if i.unsigned_abs() > crate::jcs::MAX_SAFE_INTEGER => {
+                p.push(format!(
+                    "server.velocity.{path}: {i} is out of range (|n| ≤ 2^53 − 1)"
+                ));
+            }
+            toml::Value::Float(f) if !f.is_finite() => {
+                p.push(format!("server.velocity.{path}: {f} is not a finite number"));
+            }
+            toml::Value::Array(a) => {
+                for (i, x) in a.iter().enumerate() {
+                    walk(&format!("{path}[{i}]"), x, p);
+                }
+            }
+            toml::Value::Table(t) => {
+                for (k, x) in t {
+                    walk(&format!("{path}.{k}"), x, p);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (k, v) in t {
+        walk(k, v, &mut p);
+    }
+    p
+}
+
+fn is_http(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
 }
 
 /// `[server]` without `eula`: the problem names the fix.
@@ -866,13 +1283,20 @@ pub const EULA_FALSE: &str = "server.eula: must be true — accept the Minecraft
      (https://aka.ms/MinecraftEULA) by setting `eula = true` under [server]";
 
 /// The `[server] type` string: `<software>@<version>[#<build>]`, e.g. `"paper@26.3"` (the
-/// newest stable build) or `"paper@26.3#273"` (a pinned one). The software parses open (an
-/// unknown one is a validation problem, named as such); the version is checked by validation.
+/// newest stable build) or `"paper@26.3#273"` (a pinned one); Fabric pins its loader instead,
+/// `"fabric@26.3+0.20.1"`. The software parses open (an unknown one is a validation problem,
+/// named as such); the version is checked by validation.
 pub fn parse_server_type(s: &str) -> std::result::Result<(ServerType, String, Build), String> {
     const EG: &str = "e.g. \"paper@26.3\", or \"paper@26.3#273\" to pin a build";
     let Some((software, rest)) = s.split_once('@') else {
-        return Err(if ServerType::from(s).is_known() {
-            format!("server.type: {s:?} needs a version: type = \"{s}@<version>\" ({EG})")
+        let kind = ServerType::from(s);
+        return Err(if kind.managed() {
+            format!(
+                "server.type: {s:?} needs a version: type = \"{s}@<version>\" ({EG}), or a \
+                 custom jar: jar = \"<path>\" or url + sha256"
+            )
+        } else if kind.is_known() {
+            format!("server.type: {s:?} needs a custom jar: jar = \"<path>\" or url + sha256")
         } else {
             format!("server.type: {s:?}: expected <software>@<version>[#<build>] ({EG})")
         });
@@ -883,7 +1307,15 @@ pub fn parse_server_type(s: &str) -> std::result::Result<(ServerType, String, Bu
         ));
     }
     let (version, build) = match rest.split_once('#') {
-        None => (rest, Build::LatestStable),
+        None => match rest.split_once('+') {
+            None => (rest, Build::LatestStable),
+            Some((_, "")) => {
+                return Err(format!(
+                    "server.type: {s:?}: the loader after '+' is missing (e.g. \"fabric@26.3+0.20.1\")"
+                ));
+            }
+            Some((v, l)) => (v, Build::Loader(l.to_owned())),
+        },
         Some((v, b)) => match b.parse::<u32>() {
             Ok(n) if n > 0 && b.bytes().all(|c| c.is_ascii_digit()) => (v, Build::Number(n)),
             _ => {
@@ -982,36 +1414,44 @@ pub fn expand_shorthand(t: &mut toml::Table) -> std::result::Result<bool, Vec<St
     use toml::Value;
     let mut problems = Vec::new();
     let mut changed = false;
-    let mut moved_plugins = None;
-    if let Some(Value::Table(server)) = t.get_mut("server") {
+    if let Some(Value::Table(server)) = t.get("server") {
         problems.extend(legacy_server_keys(server));
-        if let Some(p) = server.remove("plugins") {
+    }
+    for key in ["plugins", "mods"] {
+        let mut moved = None;
+        if let Some(Value::Table(server)) = t.get_mut("server")
+            && let Some(p) = server.remove(key)
+        {
             changed = true;
-            moved_plugins = Some(p);
+            moved = Some(p);
         }
-    }
-    if let Some(p) = moved_plugins {
-        if t.contains_key("plugins") {
-            problems.push("plugins: given both under [server] and at the top level; keep one".into());
-        } else {
-            t.insert("plugins".into(), p);
-        }
-    }
-    match t.get_mut("plugins") {
-        Some(Value::Array(items)) => {
-            for (i, item) in items.iter_mut().enumerate() {
-                let Value::String(s) = item else { continue };
-                changed = true;
-                match parse_plugin_shorthand(s) {
-                    Ok(p) => {
-                        *item = Value::try_from(&p).expect("plugins serialise to TOML");
-                    }
-                    Err(e) => problems.push(format!("plugins[{i}]: {e}")),
-                }
+        if let Some(p) = moved {
+            if t.contains_key(key) {
+                problems.push(format!(
+                    "{key}: given both under [server] and at the top level; keep one"
+                ));
+            } else {
+                t.insert(key.into(), p);
             }
         }
-        Some(_) if changed => problems.push("plugins: must be a list".into()),
-        _ => {}
+        let mut any = false;
+        match t.get_mut(key) {
+            Some(Value::Array(items)) => {
+                for (i, item) in items.iter_mut().enumerate() {
+                    let Value::String(s) = item else { continue };
+                    any = true;
+                    match parse_plugin_shorthand(s) {
+                        Ok(p) => {
+                            *item = Value::try_from(&p).expect("plugins serialise to TOML");
+                        }
+                        Err(e) => problems.push(format!("{key}[{i}]: {e}")),
+                    }
+                }
+            }
+            Some(_) if changed => problems.push(format!("{key}: must be a list")),
+            _ => {}
+        }
+        changed |= any;
     }
     if problems.is_empty() {
         Ok(changed)

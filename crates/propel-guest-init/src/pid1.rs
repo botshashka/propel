@@ -174,12 +174,18 @@ fn network(launch: Option<&LaunchConfig>, mode: GuestMode) -> io::Result<()> {
     let name = guest::GUEST_HOSTNAME;
     // SAFETY: valid buffer of the stated length.
     crate::cvt(unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) })?;
-    // Without a launch config a run boot is offline; a bake is always online.
+    // Without a launch config a run boot is offline; a bake is online.
     let resolv = launch
         .map(|l| l.network.clone())
         .unwrap_or_default()
         .resolv_conf_for(mode);
     std::fs::write(guest::RESOLV_CONF, resolv)
+}
+
+/// `/run/hosts` (`/etc/hosts` links to it): the base entries, whatever else failed.
+fn hosts(launch: Option<&LaunchConfig>, mode: GuestMode) -> io::Result<()> {
+    let h = launch.map_or_else(|| guest::HOSTS_BASE.to_owned(), |l| l.hosts(mode));
+    std::fs::write(guest::HOSTS, h)
 }
 
 fn block_sigchld() -> libc::sigset_t {
@@ -280,6 +286,9 @@ pub fn run() -> ! {
     if let Err(e) = mounts::linux::apply(&mounts::late(mode, vm)) {
         errors.push(e.to_string());
     }
+    if let Err(e) = hosts(launch.as_ref(), mode) {
+        errors.push(format!("write {}: {e}", guest::HOSTS));
+    }
     if let Err(e) = network(launch.as_ref(), mode) {
         errors.push(format!("network: {e}"));
     }
@@ -321,7 +330,10 @@ pub fn run() -> ! {
         report(&logs, &format!("metadata service on {addr}: {e}"));
     }
 
-    if mode == GuestMode::Durable {
+    // Only a server the plugin flushes gets it (Fabric saves through its console).
+    let plugin =
+        launch.as_ref().map(|l| l.server).unwrap_or_default().flush() == Some(guest::FlushMechanism::Plugin);
+    if mode == GuestMode::Durable && plugin {
         let jar = Path::new(guest::FLUSH_JAR);
         if let Err(e) = crate::flush::link_plugin(Path::new(guest::SERVER_DIR), guest::FLUSH_PLUGIN_LINK, jar)
         {

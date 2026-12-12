@@ -540,6 +540,10 @@ impl Inner {
             }
             match live.await_ready(&spec) {
                 Ok(()) => {
+                    // Its network group's rules, before anyone hears it is ready.
+                    if let Some(n) = live.record().instance.slot {
+                        self.groups.attach(id, n as u16);
+                    }
                     // What its gateway serves should it stop without a hibernate.
                     if on_join(live.record())
                         && let Some(s) = live.status_json()

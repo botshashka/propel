@@ -23,7 +23,7 @@ cargo xtask lima-dev / cargo xtask it --lima -- build …  # macOS: daemon into 
 cargo xtask mac-smoke                                    # macOS pre-release smoke (upgrade over a hot snapshot, reset, prune)
 cargo-zigbuild clippy --workspace --all-targets --target aarch64-unknown-linux-musl -- -D warnings   # and x86_64
 sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r 'select(.profile.test) | .executable')" --ignored   # root-only tests (Linux)
-PROPEL=… IT=… tests/it/run.sh <build|it2|…|it15|upgrade|cleanup>   # KVM ITs against propel.service (root; `build` first; see kvm-it.yml)
+PROPEL=… IT=… tests/it/run.sh <build|it2|…|it22|it22net|it14fabric|upgrade|cleanup>   # KVM ITs against propel.service (root; `build` first; see kvm-it.yml)
 ```
 
 Check locally before pushing rather than iterating through GitHub Actions: cross-check both Linux
@@ -44,7 +44,12 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   generic (`Snapshot<M>`, `CreateSnapshotRequest<R>`), so proto never depends on core.
 - **`propel-core`** — domain model. `recipe` (strict `propel.toml`; `[server] type =
   "paper@26.3[#273]"` is one string, the old `paper`/`version`/`build` keys are refused with the
-  replacement), `resolved` (`recipe_hash` =
+  replacement; `ServerType` paper/folia/purpur/fabric (`+loader`)/velocity managed, or a bare
+  paper/vanilla/velocity with `jar` or `url` + `sha256` and `seed_files`; `eula` required for
+  Minecraft servers and refused for Velocity, `[server.properties]` vs `[server.velocity]`,
+  `plugins` vs Fabric's `mods`), `velocity` (the generated `velocity.toml` with Propel's defaults
+  and the recipe's table merged over it), `jar` (a minimal zip reader: Paperclip's
+  `download-context`, bundled `libraries.list`, Folia's `folia-supported`), `resolved` (`recipe_hash` =
   sha256 of RFC 8785 JCS of the resolved recipe), `lock` (`propel.lock`), `manifest`
   (`propel.snapshot/v1`), `eligibility` (restore truth table), `chunks` (`propel.chunks/v1`),
   `error::PropelError`. `build.rs` verifies `guest/propel-guard-agent.jar` against
@@ -67,7 +72,14 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `Spawner` that forks its VM with PDEATHSIG, `setns`, its own process group and cgroup
   placement; `cgroup`), `net` (`slots`: per-VM netns plans and the isolation rules through a
   `Runner`, plus the slot lock; `forward`: pre-bound `127.0.0.1` port blocks gated idle →
-  starting → live, and draining for a zero-kick reset; a `GateHandle` drives a forwarder's gate
+  starting → live, and draining for a zero-kick reset; `groups`: network groups' rules — a proxy
+  netns DNATs `172.16.1.<k>:25565` to its backend's slot and accepts only those DNATed
+  connections, routes both ways (`proto 201`), and the host `PROPEL-GROUPS` chain (jumped to from
+  the top of `PROPEL-FORWARD`, followed by a `pvh+` → `pvh+` drop) accepts the proxy's connections
+  and their replies, interface-bound, so a link's removal (its conntrack entries deleted too) cuts
+  its open connections; `Groups` is the daemon's in-memory registry,
+  attached on ready, detached by the pool's `before_release`, renamed to a reset's or
+  checkpoint's successor, forgotten on a kill; a `GateHandle` drives a forwarder's gate
   from outside; the pool's forwarders sniff the game port's handshake (listener 0 only) to track
   `ConnectedPlayer`s and rewrite a transfer's intent 3 → 2; `Sleeping` is the wake-on-join
   gateway: cached status, one coalesced wake per admitted login, held logins replayed or sent a
@@ -79,8 +91,11 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   SLP's protocol, compression and Known Packs handled, bounded by one deadline),
   `console` (ANSI stripping for `--expect`), `boot` (server images, readiness,
   `boot::linux::Instance` — a booted VM whose one resource guard tears everything down in order
-  on drop). Build stack: `resolve` (Fill v3, Modrinth v2, url, path, files, world → verified
-  blobs + `propel.lock`; `resolve::world` is the deterministic tar), `store` (the `$PROPEL_HOME`
+  on drop). Build stack: `resolve` (Fill v3 for paper/folia/velocity, Purpur v2 (md5 checked,
+  sha256 TOFU), Fabric Meta + Maven `.sha256` + Mojang (`resolve::fabric`, `resolve::mojang`),
+  custom jars and seeds, Modrinth v2 per loader, url, path, files, world → verified blobs +
+  `propel.lock`; a Paperclip's vanilla jar is seeded from its `download-context`, so its bake runs
+  with egress none unless a plugin may fetch its libraries; `resolve::world` is the deterministic tar), `store` (the `$PROPEL_HOME`
   / `/run/propel` layout, content-addressed blobs, snapshot and instance ids, `store.lock`: builds
   and spawns share it, `rm`/`prune`/`warm` take it alone; `run/locks/bake-<key>.lock` makes
   concurrent builds of one image bake it once; `run/warm/<id>.lock` orders preparing a hot tier
@@ -89,7 +104,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   those towards the one-snapshot-plus-one-instance need, so a restart never refuses over its own
   cache), `vm` (the `RunningVm` → `PausedVm` typestate and the
   `Hypervisor` trait; `fc::vm::Firecracker` implements it on Linux), `build` (the §5.4 pipeline
-  over a `Hypervisor` and `ImageOps`, so unit tests drive it with fakes; the bake writes the
+  over a `Hypervisor` and `ImageOps`, so unit tests drive it with fakes; the bake's egress per type
+  (`ResolvedRecipe::bake_offline`), and after a Fabric bake `verify_fabric` checks every library and
+  the vanilla jar extracted from the image against the lock; the bake writes the
   default `bukkit.yml` (`connection-throttle: -1`) unless `[[files]]` brings one, and with
   `snapshot.warmup_join` the snapshot boot joins once, waits for `left the game` and has the
   guest `forget_player` before settle and prep), `snapshots` (commit,
@@ -113,12 +130,12 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   restore, the wait for SLP, then `hold` until a stop or the VM's exit (`crashed`, with the
   logs' tails). Daemon (`daemon`): the `Backend` trait is every API operation; `http` is the
   axum router over it (routes, NDJSON streams with keepalives, client disconnect → cancel,
-  `/v1/proxies` → 501), `listen` serves it on the Unix socket (peer credentials logged) and the
-  bearer-token TCP listener, with systemd socket activation, `--idle-exit` and SIGTERM/SIGINT;
+  `/v1/proxies` → 501, `/v1/networks`), `listen` serves it on the Unix socket (peer credentials logged) and the
+  bearer-token TCP listener, with systemd socket activation, `--idle-exit` and SIGTERM/SIGINT (SIGPIPE ignored: `main` restores its default for the CLI);
   `gate` is the FIFO capacity queue (`--wait-capacity`, priority turns for `reset`), `pool` the
   pre-built slot pool (each slot's `GateHandle` kept, leased or not; slots *kept* by a
   wake-on-join instance across its VMs, grown past `size` up to `--max-asleep` gateways), `handoff` the zero-kick
-  reset (drain → `minecraft:transfer` per player → wait → hand the gate off), `disk` the
+  reset (drain → `minecraft:transfer` per player, `transfer` on a vanilla dispatcher (`transfer_verb`) → wait → hand the gate off), `disk` the
   background disk-tier jobs, `convert` / `sweep` the store-side pieces. `daemon::supervisor` (Linux) is the real backend: one thread per instance
   under `boot::with_cancel`, startup `reconcile`, shutdown back to baseline;
   `daemon::supervisor::durable` is the volume-backed side: `spawn --volume`, `hibernate`
@@ -146,7 +163,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `$PROPEL_HOME`, the run dir, sysroot, runner, HTTP transport, payload, provider); `host.rs` renders
   `doctor` / `setup`. `PROPEL_FAKE_PROBE=<json>` replaces the probe (golden files in
   `propel-core/tests/golden/fake-probe/`, `PROPEL_UPDATE_GOLDEN=1` regenerates them).
-  `ping.rs` is `propel ping HOST:PORT|INSTANCE`; `debug.rs` is the hidden `propel debug
+  `ping.rs` is `propel ping HOST:PORT|INSTANCE`; `networks.rs` is `propel network
+  create|ls|inspect|rm`; `debug.rs` is the hidden `propel debug
   boot|step|exec|logs|control` (`boot` needs Linux + root; the rest only need the instance dir's
   `v.sock`). `client.rs` is the daemon client: hand-rolled HTTP/1.1 over the Unix socket or
   `--host http://…` (`PROPEL_API_TOKEN`), NDJSON streams, error bodies → `PropelError::Reported`
@@ -177,10 +195,13 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   starting a stopped VM, and the install script `reset-failed`s the units before its restart).
 - **`propel-guest-init`** — guest PID 1, std + libc + the `propel-proto` wire types (no async
   runtime): mounts (overlay in
-  run mode, rw server drive in bake mode), raw-netlink networking, the STEP server (vsock 53), the
+  run mode, rw server drive in bake mode), raw-netlink networking (`/etc/hosts` is a link to the
+  `/run/hosts` it writes), the STEP server (vsock 53), the
   control server (vsock 52; `forget_player` deletes a player's files under `/srv/server`, its
   fields confined by `propel_proto::control::forget_player_problem`; `flush` asks the
-  `propel-flush` plugin to save every world, then `syncfs`es the volume), durable mode (`/dev/vdb`, the
+  `propel-flush` plugin to save every world — Fabric: `save-all flush` until `Saved the game`, then `list` as a best-effort tick barrier (2 s);
+  Folia and Velocity: unsupported — then `syncfs`es the volume; `shutdown` sends the type's stop
+  command), durable mode (`/dev/vdb`, the
   volume, mounted rw at `/srv/server`; `guest/propel-flush.jar` linked into `plugins/` only
   then), the JVM with its log store, `mds` (the metadata service on `127.0.0.1:7172`: a
   thread per connection, at most 16, bounded heads and read timeouts, long polls on a condvar,
@@ -191,7 +212,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `guest/propel-flush.jar` from `guest/flush/`, against compile-only Bukkit stubs), `dist` (guest init + propel; for
   `aarch64-apple-darwin` it builds the linux-aarch64 `propel` first and embeds it, with one
   `PROPEL_BUILD_ID` for both), `lima-dev` (install a fresh daemon into `propel-vm`) and
-  `it --lima -- ARGS` (run `tests/it/run.sh` inside `propel-vm`; `mac-smoke` is `it --lima --
+  `it --lima -- ARGS` (run `tests/it/run.sh` inside `propel-vm`; `tests/it/variants.sh` holds
+  IT-22, IT-22d (network) and IT-14-fabric; `mac-smoke` is `it --lima --
   mac-smoke`, the macOS pre-release check). CI: `ci.yml` (Linux, KVM ITs
   in `kvm-it.yml`) and `macos.yml` (fmt, clippy, tests and a darwin dist smoke test).
 
@@ -226,7 +248,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   never allocates (the process is multi-threaded).
 - **Guest identity is fixed** (`172.16.0.2`, `06:00:AC:10:00:02`, CID 3, `tap0`); isolation comes
   from one netns per VM, and the vsock socket is the relative `v.sock` in the instance dir.
-- **A guest never opens a connection to the host or another slot**, whatever its egress: the
+- **A guest never opens a connection to the host or another slot** (a network group's proxy →
+  backend path aside, below), whatever its egress: the
   netns drops new connections from `tap0` into the slot range, and the host's `PROPEL-FORWARD` /
   `PROPEL-INPUT` chains drop new ones from `pvh+`.
 - **A snapshot a live instance restores from is never removed**: `snapshots rm` refuses it
@@ -237,7 +260,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   end hands its reservation back but keeps one instance's worth of grown pages for the next
   spawn; a build's cold boots, `snapshots rm` / `prune`, reconcile and shutdown shrink the pool.
 - **Idle exit never cuts work short**: `daemon::busy_with` (every `Backend::busy`) holds the
-  daemon up while an instance lives, a build runs or a disk tier is still being written; a
+  daemon up while an instance lives, a build runs or a disk tier is still being written (and the
+  supervisor's while a network exists: networks live in memory alone); a
   request's backend call counts as activity until it returns, even after its client left (the
   guard moves into the `spawn_blocking` closure, `http::blocking`); and `--idle-poweroff` powers
   off only after `ExitReason::Idle` and a finished shutdown — never on a signal or an error.
@@ -292,6 +316,16 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   is `+1`, its metadata re-read once the instance is frozen: `Live::mds_frozen` refuses a `PUT`
   meanwhile with `in_use`, never loses it); a restore from a checkpoint starts past the version
   its guest RAM serves (`lineage.metadata_version`), and a failed push still uses its version up.
+- **Network groups are the only inter-slot path, and one way:** a group's proxy reaches its
+  backends' game port through their service address only (`--ctstate DNAT --ctorigdst
+  172.16.1.<k>`, on the host only `pvh<n>` → `pvh<m>`, `10.201.<n>.2` →
+  `10.201.<m>.2:25565` and its replies: every other slot-to-slot packet, established or not, is
+  dropped); a backend never reaches the proxy or
+  another backend, a non-member reaches nobody, and the rules come down before a member's slot
+  goes back to the pool. Networks are in memory: a daemon's start and end flush `PROPEL-GROUPS`.
+- **Every server type has its own durability:** Folia (no save to trust) and Velocity (stateless)
+  are refused a volume (`durable_ineligible`); Fabric flushes with `save-all flush`; a proxy's
+  `reset`/`snap` transfers nobody (its players are kicked).
 - **A committed hibernate snapshot is kept:** `snapshots rm` refuses one an `asleep` instance
   wakes from (`--force` leaves it `stopped`), and `prune` (any flag) keeps one a volume's
   `committed_snapshot` or an `asleep` record names.

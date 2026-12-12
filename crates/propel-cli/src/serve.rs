@@ -203,6 +203,8 @@ pub fn after_exit(ended: Result<ExitReason>, a: &ServeArgs, runner: &dyn Runner)
 }
 
 pub fn serve(ctx: &Ctx, a: &ServeArgs) -> Result<()> {
+    // Before the supervisor's threads start talking to VMs (reconcile re-binds gateways).
+    propel_core::daemon::listen::ignore_sigpipe();
     let p = plan(ctx, a)?;
     for w in &p.decision.warnings {
         propel_core::logln!("propel serve: warning: {w}");
