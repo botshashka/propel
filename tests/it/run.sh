@@ -308,7 +308,7 @@ stop_clients() {
   local c p
   for c in "$@"; do touch "$c.stop"; done
   for p in "${pids[@]}"; do
-    wait "$p" || { pids=(); cat "$@" >&2; die "IT-13: a protocol client failed"; }
+    wait "$p" || { pids=(); cat "$@" >&2; die "a protocol client failed"; }
   done
   pids=()
 }
@@ -1459,10 +1459,12 @@ ready_within() {
 # it; (e) a daemon restart while asleep brings the gateway back on the same port, and a join
 # wakes it.
 cmd_it16() {
-  local vol=it16-world f id h snap gen addr p p50 p99 rss c k j w t hold_ms host=
+  local vol=it16-world f id h snap gen addr p p50 p99 rss c k j w t hold_ms co host=
   local -a pids=()
   daemon_flags
-  trap 'sp kill --all > /dev/null 2>&1; sp volumes rm --force it16-world > /dev/null 2>&1; true' EXIT
+  # A failure must not leave a protocol client behind either.
+  trap 'for p in "${pids[@]}"; do kill "$p" 2> /dev/null; done
+    sp kill --all > /dev/null 2>&1; sp volumes rm --force it16-world > /dev/null 2>&1; true' EXIT
   f=$IT/it16-0.json
   spawn_into "$f" "$SNAP" --volume "$vol" --name it16 || die "IT-16: spawn --volume failed"
   id=$(id_of "$f")
@@ -1494,13 +1496,16 @@ cmd_it16() {
   [ "$(fc_n)" = 1 ] || die "IT-16b: $(fc_n) VMs after 4 logins"
   vol_json "$vol" | jq -e --argjson g $((gen + 1)) '.generation == $g' > /dev/null || die "IT-16b: the generation didn't advance exactly once"
   j=$(inst_json "$id")
-  jq -e '.state == "ready" and .memory_backing == "uffd-4k" and .wake.stats.count == 1 and .wake.stats.coalesced == 3
-    and .wake.stats.held_max == 4 and .wake.stats.last_ms > 0 and .wake.gateway == null' <<< "$j" > /dev/null \
-    || { jq . <<< "$j" >&2; die "IT-16b: not one restore that held all 4"; }
+  # Every login that came while it woke joined that one wake (one that came once it was live, on
+  # a fast host, just connects).
+  jq -e '.state == "ready" and .memory_backing == "uffd-4k" and .wake.stats.count == 1 and .wake.stats.held_max >= 2
+    and .wake.stats.coalesced == .wake.stats.held_max - 1 and .wake.stats.last_ms > 0 and .wake.gateway == null' <<< "$j" > /dev/null \
+    || { jq . <<< "$j" >&2; die "IT-16b: not one restore that held the logins"; }
   if sp logs --raw "$id" | grep -F 'Connection throttled' > /dev/null; then die "IT-16b: a login was throttled"; fi
   stop_clients "$IT"/it16-b-*.client
   w=$(jq .wake.stats.last_ms <<< "$j")
-  log "IT-16b: 4 concurrent logins → 1 wake (restore, login → live ${w} ms), 3 coalesced, all in Play, generation $((gen + 1))"
+  co=$(jq .wake.stats.coalesced <<< "$j")
+  log "IT-16b: 4 concurrent logins → 1 wake (restore, login → live ${w} ms), ${co} coalesced, all in Play, generation $((gen + 1))"
   # (c) No hibernate snapshot: the held login gets the cold-boot message at the 5 s hold.
   h=$IT/it16-h2.json
   hibernate_into "$h" "$id" --kick
@@ -1569,9 +1574,9 @@ cmd_it16() {
   sp volumes rm "$vol" > /dev/null
   trap - EXIT
   jq -n -c --arg runner "${RUNNER_LABEL:-local}" --slurpfile p "$IT/it16-pings.json" \
-    --argjson p50 "$p50" --argjson p99 "$p99" --argjson wake "$w" --argjson hold "$hold_ms" \
+    --argjson p50 "$p50" --argjson p99 "$p99" --argjson wake "$w" --argjson hold "$hold_ms" --argjson co "$co" \
     '{it: "it16", runner: $runner, asleep_pings: ($p[0].ms | length), pong_p50_ms: $p50, pong_p99_ms: $p99,
-      asleep_firecrackers: 0, asleep_guest_ram_mib: 0, concurrent_logins: 4, wakes: 1, coalesced: 3,
+      asleep_firecrackers: 0, asleep_guest_ram_mib: 0, concurrent_logins: 4, wakes: 1, coalesced: $co,
       join_wake_ms: $wake, cold_boot_disconnect_ms: $hold, status: $p[0].status.version}' | tee -a "$IT/results.jsonl"
 }
 
@@ -1585,7 +1590,9 @@ cmd_it18() {
   local dir=$IT/it18-recipe src ca=$MOCK/ca.pem f id c r snap vol=it18-world h joins host=
   local -a pids=()
   daemon_flags
-  trap 'sp kill --all > /dev/null 2>&1; sp volumes rm --force it18-world > /dev/null 2>&1; sp snapshots rm --force it-online > /dev/null 2>&1; true' EXIT
+  trap 'for p in "${pids[@]}"; do kill "$p" 2> /dev/null; done
+    sp kill --all > /dev/null 2>&1; sp volumes rm --force it18-world > /dev/null 2>&1
+    sp snapshots rm --force it-online > /dev/null 2>&1; true' EXIT
   mocknet_up
   src=$(cat "$IT/recipe-dir")
   [ -f "${JAVA_HOME:-}/lib/security/cacerts" ] || die "IT-18 needs a JDK's keytool and cacerts (JAVA_HOME)"

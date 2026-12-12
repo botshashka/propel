@@ -129,10 +129,17 @@ def serve(state):
     lock = threading.Lock()
 
     class Ygg(http.server.BaseHTTPRequestHandler):
+        # Each connection's TLS handshake runs in its own thread under this deadline (not in
+        # `accept`, where one silent client would stall every other).
+        timeout = 10
+
         def log_message(self, *_):
             pass
 
         def reply(self, code, body=None):
+            # Logged before the answer: the IT reads the log as soon as the server acted on it.
+            with lock, open(os.path.join(state, "ygg.log"), "a") as log:
+                log.write(json.dumps({"method": self.command, "path": self.path, "status": code}) + "\n")
             data = json.dumps(body).encode() if body is not None else b""
             self.send_response(code)
             if body is not None:
@@ -140,8 +147,6 @@ def serve(state):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
-            with lock, open(os.path.join(state, "ygg.log"), "a") as log:
-                log.write(json.dumps({"method": self.command, "path": self.path, "status": code}) + "\n")
 
         def do_POST(self):
             if self.path != "/session/minecraft/join":
@@ -183,7 +188,7 @@ def serve(state):
     ygg = http.server.ThreadingHTTPServer((YGG_IP, 443), Ygg)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(os.path.join(state, "ygg.pem"), os.path.join(state, "ygg.key"))
-    ygg.socket = ctx.wrap_socket(ygg.socket, server_side=True)
+    ygg.socket = ctx.wrap_socket(ygg.socket, server_side=True, do_handshake_on_connect=False)
 
     socketserver.ThreadingUDPServer.allow_reuse_address = True
     socketserver.ThreadingTCPServer.allow_reuse_address = True
@@ -223,14 +228,13 @@ def ca(state):
 
 
 def ygg_leaf(state):
-    """The session server's leaf: valid a month from now, for its IP and a name."""
+    """The session server's leaf, issued afresh on every start (a kept state dir must never
+    serve an expired one): valid a month from now, for its IP and a name."""
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
     from cryptography.x509.oid import NameOID
 
-    if os.path.exists(os.path.join(state, "ygg.pem")):
-        return
     with open(os.path.join(state, "ca.pem"), "rb") as f:
         ca_cert = x509.load_pem_x509_certificate(f.read())
     with open(os.path.join(state, "ca.key"), "rb") as f:
