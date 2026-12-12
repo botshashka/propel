@@ -30,15 +30,76 @@ pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<(Box<HostFacts>, BackingDecisi
         BackingRequest::Auto | BackingRequest::Hugetlb => ProbeDepth::Backing,
         BackingRequest::Uffd | BackingRequest::File4k => ProbeDepth::Quick,
     };
-    let HostSnapshot::Linux(f) = ctx.probe(depth) else {
+    let HostSnapshot::Linux(mut f) = ctx.probe(depth) else {
         return Err(PropelError::EnvUnsupported {
             message: "`propel serve` runs Firecracker microVMs, which needs Linux with KVM".into(),
             remedy: Some("on macOS the Lima bridge runs the daemon (`propel vm start`)".into()),
         });
     };
+    if depth == ProbeDepth::Backing
+        && ctx.is_root
+        && let Some((free, want)) = headroom_short(&f)
+        && !make_headroom(ctx, free, want).is_empty()
+        && let HostSnapshot::Linux(again) = ctx.probe(depth)
+    {
+        f = again;
+    }
     let c = probe::classify(&f);
     let d = backing::decide(req, &BackingInput::from_facts(&f, &c))?;
     Ok((f, d))
+}
+
+/// `(free, want)` when the probe's trial could free fewer pages than one instance needs
+/// ([`backing::instance_pool_pages`]) beyond what Propel's hot snapshots hold, though the host
+/// passes counting them: a restart with hot snapshots in place, on a host whose memory they
+/// fill. `None` without a trial or hot pages, or on a host short anyway.
+pub fn headroom_short(f: &HostFacts) -> Option<(u64, u64)> {
+    let h = &f.hugetlb;
+    let t = h.trial.as_ref().filter(|_| h.trial_error.is_none())?;
+    let want = backing::instance_pool_pages();
+    let hot = h.propel_hot_pages.unwrap_or(0);
+    // A host short even counting its hot snapshots is refused either way: evicting them
+    // wouldn't change that, only cost their hot tiers.
+    let enough = t.free_after + hot >= backing::min_pool_pages();
+    (hot > 0 && enough && t.free_after < want).then_some((t.free_after, want))
+}
+
+/// Evicts the oldest hot tiers that have a ready disk tier until `want` pages are free
+/// ([`propel_core::snapshots::make_hot_headroom`]), so Propel's own hot cache never keeps the
+/// daemon (or an instance) from starting; each is re-warmed from its disk tier on demand.
+/// Only while no other daemon runs (`run/daemon.lock`, held meanwhile); best effort: a start
+/// still short after it is logged.
+pub fn make_headroom(ctx: &Ctx, free: u64, want: u64) -> Vec<propel_core::snapshots::Evictable> {
+    let store = ctx.store();
+    let Ok(Some(_daemon)) = propel_core::fsx::lock_file(&store.daemon_lock(), false) else {
+        return Vec::new();
+    };
+    #[cfg(target_os = "linux")]
+    let env = propel_core::snapshots::hot::SystemHot { store: store.clone() };
+    #[cfg(not(target_os = "linux"))]
+    let env = propel_core::snapshots::hot::PlainDirs;
+    match propel_core::snapshots::make_hot_headroom(&store, free, want, &env) {
+        Ok(evicted) => {
+            for e in &evicted {
+                propel_core::logln!(
+                    "propel serve: evicted the hot tier of {} ({} 2 MiB pages; re-warmed from its disk tier on demand): only {free} of the {want} pages an instance needs were free",
+                    e.id,
+                    e.pages
+                );
+            }
+            let have = free + evicted.iter().map(|e| e.pages).sum::<u64>();
+            if have < want {
+                propel_core::logln!(
+                    "propel serve: warning: only {have} of the {want} 2 MiB pages an instance needs are free; the rest is held by hot tiers that can't be evicted (memory-only, in use, or without a ready disk tier): spawns are refused until `propel snapshots rm` frees them"
+                );
+            }
+            evicted
+        }
+        Err(e) => {
+            propel_core::logln!("propel serve: warning: no hot tier evicted ({e})");
+            Vec::new()
+        }
+    }
 }
 
 /// The `Health.host` summary of probed facts.

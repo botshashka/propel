@@ -576,14 +576,22 @@ pub enum SnapshotsCmd {
         #[arg(long)]
         force: bool,
     },
-    /// Remove leftovers, broken and unrestorable snapshots, and unreferenced recipes, images and
-    /// blobs; the flags remove more.
+    /// Remove leftovers, broken, unrestorable, expired and stale snapshots, and unreferenced
+    /// recipes, images and blobs. Never one a live instance, a volume or an asleep instance uses.
     Prune {
-        /// Also remove snapshots past their `expires_at`.
-        #[arg(long)]
+        /// Keep snapshots past their `expires_at`.
+        #[arg(long, conflicts_with = "expired")]
+        keep_expired: bool,
+        /// Keep stale snapshots: ones this host can't restore for a reason other than expiry
+        /// (a kernel, CPU or Propel upgrade changed the fingerprint, an image is missing or
+        /// changed, a volume moved on).
+        #[arg(long, conflicts_with = "stale")]
+        keep_stale: bool,
+        /// Expired snapshots are removed by default now; accepted so scripts keep working.
+        #[arg(long, hide = true)]
         expired: bool,
-        /// Also remove snapshots this host can't restore (fingerprint mismatch).
-        #[arg(long)]
+        /// Stale snapshots are removed by default now; accepted so scripts keep working.
+        #[arg(long, hide = true)]
         stale: bool,
         /// Keep only the newest N snapshots of each name (unnamed ones group by recipe).
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]

@@ -252,12 +252,10 @@ impl Supervisor {
     pub fn start(cfg: DaemonConfig) -> Result<Supervisor> {
         crate::hugepool::set_static(cfg.static_hugepages);
         let daemon_lock =
-            crate::fsx::lock_file(&cfg.store.run.join("daemon.lock"), false)?.ok_or_else(|| {
-                PropelError::InUse {
-                    kind: "daemon".into(),
-                    id: cfg.store.run.display().to_string(),
-                    dependents: vec!["another `propel serve` (systemctl status propel)".into()],
-                }
+            crate::fsx::lock_file(&cfg.store.daemon_lock(), false)?.ok_or_else(|| PropelError::InUse {
+                kind: "daemon".into(),
+                id: cfg.store.run.display().to_string(),
+                dependents: vec!["another `propel serve` (systemctl status propel)".into()],
             })?;
         let disk = DiskJobs::new(cfg.store.clone(), true);
         let mut report = reconcile::run(&cfg.store, cfg.net);
@@ -1000,6 +998,8 @@ impl Backend for Supervisor {
     fn prune(&self, req: &PruneRequest) -> Result<Value> {
         let inner = &self.inner;
         let c = &inner.cfg;
+        // A request it would refuse never stops the disk tiers being written.
+        snapshots::check_prune(req)?;
         inner.disk.cancel_all();
         let r = c.store.lock_exclusive().and_then(|_l| {
             snapshots::prune(

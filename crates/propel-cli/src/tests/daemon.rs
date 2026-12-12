@@ -1012,6 +1012,27 @@ fn snapshots_prune_and_warm_render_the_reports() {
         r.out,
         "Removed 1 item(s), 1 MiB; 1 snapshot(s) kept\n  unreferenced   images/sha256-ab.ext4 (1 MiB)\n"
     );
+    // Plain prune removes expired and stale snapshots (asked for explicitly too, so a daemon
+    // that predates the default does the same); `--keep-*` opt out.
+    assert_eq!(
+        d.calls().last().unwrap(),
+        r#"prune {"expired":true,"stale":true,"dry_run":false,"verify":false}"#
+    );
+    d.run(&["snapshots", "prune", "--keep-stale", "--keep-expired"]);
+    assert_eq!(
+        d.calls().last().unwrap(),
+        r#"prune {"expired":false,"stale":false,"keep_expired":true,"keep_stale":true,"dry_run":false,"verify":false}"#
+    );
+    d.run(&["snapshots", "prune", "--keep-stale"]);
+    assert_eq!(
+        d.calls().last().unwrap(),
+        r#"prune {"expired":true,"stale":false,"keep_stale":true,"dry_run":false,"verify":false}"#
+    );
+    // The old flags, now the default, contradict their opt-outs.
+    let r = d.run(&["snapshots", "prune", "--stale", "--keep-stale"]);
+    assert_eq!(r.code, 2, "{}", r.err);
+    let r = d.run(&["snapshots", "prune", "--expired", "--keep-expired"]);
+    assert_eq!(r.code, 2, "{}", r.err);
     assert_eq!(d.run(&["-q", "snapshots", "prune"]).out, "");
 
     let r = d.run(&["--json", "snapshots", "warm", "lp-demo"]);

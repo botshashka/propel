@@ -10,8 +10,11 @@ use std::process::Command;
 #[derive(Debug, Clone, Default)]
 pub struct CollectOptions {
     /// Trial-grow the 2 MiB pool until this many pages are free, then restore it. Needs root;
-    /// `0` skips the trial.
+    /// `0` skips the trial. Pages Propel's hot snapshots hold in `run_dir/hugetlbfs` count
+    /// towards it ([`crate::backing::trial_pages`]).
     pub hugepage_trial_pages: u64,
+    /// The free pages the trial tries for however many hot snapshots hold (one instance's room).
+    pub hugepage_floor_pages: u64,
     /// The run dir whose `hot.lock` the trial holds: without it, a spawn's admission could grow
     /// the pool between the trial's read and its restore, and the restore would take those
     /// pages back from under the admitted instance.
@@ -53,7 +56,11 @@ pub fn collect(opts: CollectOptions) -> HostFacts {
             product_name: read_trim("/sys/class/dmi/id/product_name").filter(|s| !s.is_empty()),
         },
         detect_virt: detect_virt(),
-        hugetlb: hugetlb(is_root, opts.hugepage_trial_pages, opts.run_dir.as_deref()),
+        hugetlb: hugetlb(
+            is_root,
+            (opts.hugepage_trial_pages, opts.hugepage_floor_pages),
+            opts.run_dir.as_deref(),
+        ),
         uffd: uffd(),
         thp: read_trim("/sys/kernel/mm/transparent_hugepage/enabled"),
         dmesg_remote_tlb_flush,
@@ -213,7 +220,36 @@ impl Drop for DeferSignals {
     }
 }
 
-fn hugetlb(is_root: bool, need: u64, run_dir: Option<&Path>) -> HugetlbFacts {
+/// `HUGETLBFS_MAGIC` (`<linux/magic.h>`).
+const HUGETLBFS_MAGIC: i64 = 0x9584_58f6;
+
+/// Pages the hot files in Propel's hugetlbfs mount `dir` hold; `None` when `dir` isn't a mounted
+/// hugetlbfs (a plain directory holds no hugepages).
+fn propel_hot_pages(dir: &Path) -> Option<u64> {
+    let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: statfs fills the zeroed struct from a NUL-terminated path.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    // `f_type` is `i64` on glibc x86_64 and `u64` on musl/aarch64: both hold the magic.
+    #[allow(clippy::unnecessary_cast)]
+    let magic = st.f_type as i64;
+    (magic == HUGETLBFS_MAGIC).then(|| crate::hugepool::files_pages(dir))
+}
+
+/// Writes the dirty page cache back, drops the clean cache and compacts memory, so a short grow
+/// can find contiguous 2 MiB blocks it couldn't before. Whether the kernel took either request.
+fn reclaim() -> bool {
+    // SAFETY: sync(2) takes nothing and can't fail.
+    unsafe { libc::sync() };
+    let dropped = std::fs::write("/proc/sys/vm/drop_caches", "3").is_ok();
+    let compacted = std::fs::write("/proc/sys/vm/compact_memory", "1").is_ok();
+    dropped || compacted
+}
+
+/// `(need, floor)`: [`CollectOptions::hugepage_trial_pages`] and `hugepage_floor_pages`.
+fn hugetlb(is_root: bool, (need, floor): (u64, u64), run_dir: Option<&Path>) -> HugetlbFacts {
     let fs_listed = std::fs::read_to_string("/proc/filesystems").is_ok_and(|s| {
         s.lines()
             .any(|l| l.split_whitespace().last() == Some("hugetlbfs"))
@@ -225,6 +261,8 @@ fn hugetlb(is_root: bool, need: u64, run_dir: Option<&Path>) -> HugetlbFacts {
         let resv = read_u64(dir.join("resv_hugepages")).unwrap_or(0);
         read_u64(dir.join("free_hugepages")).map(|f| crate::hugepool::usable(f, resv))
     };
+    let hot_dir = run_dir.map(|r| crate::store::Store::new(Path::new(""), r).hugetlbfs());
+    let hot = || hot_dir.as_deref().and_then(propel_hot_pages);
     let mut f = HugetlbFacts {
         fs_listed,
         sysfs_2m,
@@ -232,12 +270,16 @@ fn hugetlb(is_root: bool, need: u64, run_dir: Option<&Path>) -> HugetlbFacts {
         free_hugepages: free(),
         trial: None,
         trial_error: None,
+        propel_hot_pages: hot(),
     };
     if !(is_root && sysfs_2m && need > 0) {
         return f;
     }
-    let _pool_lock =
-        match run_dir.map(|r| crate::snapshots::hot::linux::lock_blocking(&crate::store::hot_lock_path(r))) {
+    let mut reclaimed = false;
+    loop {
+        let pool_lock = match run_dir
+            .map(|r| crate::snapshots::hot::linux::lock_blocking(&crate::store::hot_lock_path(r)))
+        {
             Some(Err(e)) => {
                 f.trial_error = Some(e.to_string());
                 return f;
@@ -245,44 +287,64 @@ fn hugetlb(is_root: bool, need: u64, run_dir: Option<&Path>) -> HugetlbFacts {
             Some(Ok(l)) => Some(l),
             None => None,
         };
-    // Re-read under the lock: an admission may have grown the pool since.
-    f.nr_hugepages = read_u64(&nr);
-    f.free_hugepages = free();
-    let (Some(baseline), Some(free_before)) = (f.nr_hugepages, f.free_hugepages) else {
-        f.trial_error = Some(format!("{} unreadable", dir.display()));
-        return f;
-    };
-    if free_before >= need {
+        // Re-read under the lock: an admission may have grown the pool since, a build may have
+        // added a hot file.
+        f.nr_hugepages = read_u64(&nr);
+        f.free_hugepages = free();
+        f.propel_hot_pages = hot();
+        let (Some(baseline), Some(free_before)) = (f.nr_hugepages, f.free_hugepages) else {
+            f.trial_error = Some(format!("{} unreadable", dir.display()));
+            return f;
+        };
+        let want = crate::backing::trial_pages(need, f.propel_hot_pages.unwrap_or(0), floor);
+        if free_before >= want {
+            f.trial = Some(HugepageTrial {
+                baseline,
+                free_before,
+                requested: baseline,
+                granted: baseline,
+                free_after: free_before,
+                restored: true,
+                reclaimed,
+            });
+            return f;
+        }
+        // The trial measures whether `want` fits: no slack.
+        let requested = crate::hugepool::grow_target(baseline, free_before, want, 0).unwrap_or(baseline);
+        let (grown, granted, free_after, restored) = {
+            let _deferred = DeferSignals::new();
+            let grown = std::fs::write(&nr, requested.to_string());
+            let granted = read_u64(&nr).unwrap_or(0);
+            let free_after = free().unwrap_or(0);
+            let restored = granted == baseline
+                || (std::fs::write(&nr, baseline.to_string()).is_ok() && read_u64(&nr) == Some(baseline));
+            (grown, granted, free_after, restored)
+        };
+        // Short: memory may only be fragmented (a page cache full of a rootfs just built).
+        // Reclaim once and measure again — with the pool back at its baseline, signals
+        // delivered and `hot.lock` released meanwhile, since writing the dirty cache back can
+        // take long.
+        if free_after < want && restored && !reclaimed {
+            drop(pool_lock);
+            if reclaim() {
+                reclaimed = true;
+                continue;
+            }
+        }
+        if let Err(e) = grown {
+            f.trial_error = Some(format!("write {}: {e}", nr.display()));
+        }
         f.trial = Some(HugepageTrial {
             baseline,
             free_before,
-            requested: baseline,
-            granted: baseline,
-            free_after: free_before,
-            restored: true,
+            requested,
+            granted,
+            free_after,
+            restored,
+            reclaimed,
         });
         return f;
     }
-    // The trial measures whether `need` fits: no slack.
-    let requested = crate::hugepool::grow_target(baseline, free_before, need, 0).unwrap_or(baseline);
-    let _deferred = DeferSignals::new();
-    let grown = std::fs::write(&nr, requested.to_string());
-    let granted = read_u64(&nr).unwrap_or(0);
-    let free_after = free().unwrap_or(0);
-    let restored = granted == baseline
-        || (std::fs::write(&nr, baseline.to_string()).is_ok() && read_u64(&nr) == Some(baseline));
-    if let Err(e) = grown {
-        f.trial_error = Some(format!("write {}: {e}", nr.display()));
-    }
-    f.trial = Some(HugepageTrial {
-        baseline,
-        free_before,
-        requested,
-        granted,
-        free_after,
-        restored,
-    });
-    f
 }
 
 #[repr(C)]
@@ -362,6 +424,13 @@ mod tests {
         assert!(!f.kernel_release.is_empty());
         assert_eq!(f.arch, Arch::host().unwrap());
         assert!(f.hugetlb.trial.is_none());
+        // No hot tier is mounted on a test host (or it is a real daemon's, holding whole pages).
+        assert!(propel_hot_pages(Path::new("/nonexistent/hugetlbfs")).is_none());
+        assert_eq!(
+            propel_hot_pages(&std::env::temp_dir()),
+            None,
+            "tmp is not hugetlbfs"
+        );
         assert_eq!(read_u64(Path::new(HUGEPAGES_2M).join("nr_hugepages")), before);
         if f.kvm.access != KvmAccess::Ok {
             assert_eq!(f.kvm.api_version, None);

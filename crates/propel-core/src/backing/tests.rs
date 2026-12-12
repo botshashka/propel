@@ -55,6 +55,7 @@ fn input_with(env: EnvClass, tlb: bool, pool: Pool, uffd: UffdUse) -> BackingInp
             _ => PoolMeasure::Unmeasured,
         },
         need_pages: min_pool_pages(),
+        hot_pages: 0,
         uffd,
     }
 }
@@ -65,6 +66,76 @@ fn pool_arithmetic() {
     assert_eq!(pages_for(2049), 1025);
     assert_eq!(pages_for(1), 1);
     assert_eq!(min_pool_pages(), 2 * 1024 + 64);
+    assert_eq!(instance_pool_pages(), 1024 + 64);
+    // Hot pages count towards the need, but the trial always looks for one instance's room.
+    assert_eq!(trial_pages(2112, 0, 1088), 2112);
+    assert_eq!(trial_pages(2112, 1024, 1088), 1088);
+    assert_eq!(trial_pages(2112, 4096, 1088), 1088);
+    assert_eq!(trial_pages(2112, 100, 1088), 2012);
+    assert_eq!(trial_pages(100, 0, 1088), 100, "the floor never exceeds the need");
+}
+
+/// The 6 GiB Apple M3 `propel-vm` upgrade: a 2 GiB hot snapshot (1024 pages) sat in
+/// `/run/propel/hugetlbfs` and the trial could free only 1111 more. Before, the daemon refused
+/// to start (exit 8, five times, then `start-limit-hit`); the hot pages are Propel's own.
+#[test]
+fn a_restart_with_a_hot_snapshot_counts_its_pages() {
+    let f = |free, hot| {
+        let mut f = crate::probe::tests::arm(Some("apple"), None, None);
+        f.hugetlb.trial = Some(crate::probe::HugepageTrial {
+            baseline: 1024,
+            free_before: 0,
+            requested: 1024 + 1088,
+            granted: 1024 + free,
+            free_after: free,
+            restored: true,
+            reclaimed: false,
+        });
+        f.hugetlb.propel_hot_pages = hot;
+        f
+    };
+    let m3 = f(1111, Some(1024));
+    let i = BackingInput::from_facts(&m3, &classify(&m3));
+    assert_eq!((i.env, i.hot_pages), (AppleVzNested, 1024));
+    let d = decide(BackingRequest::Auto, &i).unwrap();
+    assert_eq!(d.mode, MemoryBacking::Hugetlb2m);
+    assert_eq!(
+        d.reason,
+        "hugetlbfs available; 1111 2 MiB pages free after growing the pool (plus 1024 held by Propel's hot snapshots)"
+    );
+    // The same host without the credit: the bug.
+    let before = f(1111, None);
+    let e = decide(
+        BackingRequest::Auto,
+        &BackingInput::from_facts(&before, &classify(&before)),
+    )
+    .unwrap_err();
+    assert_eq!(e.exit_code(), 8);
+    assert!(
+        e.to_string()
+            .contains("only 1111 2 MiB pages could be freed of the 2112 one snapshot + one instance need"),
+        "{e}"
+    );
+    // A host truly short even with its hot snapshot still refuses cleanly, naming both counts.
+    let short = f(900, Some(1024));
+    let i = BackingInput::from_facts(&short, &classify(&short));
+    assert_eq!(
+        hugetlb_verdict(&i),
+        HugetlbVerdict::Short {
+            free: 1924,
+            reason: "only 900 2 MiB pages could be freed (plus 1024 held by Propel's hot snapshots) of the 2112 one snapshot + one instance need".into()
+        }
+    );
+    let e = decide(BackingRequest::Auto, &i).unwrap_err();
+    assert_eq!(e.exit_code(), 8);
+    assert!(
+        e.to_string().contains("plus 1024 held by Propel's hot snapshots"),
+        "{e}"
+    );
+    match decide(BackingRequest::Hugetlb, &i).unwrap_err() {
+        PropelError::CapacityExhausted { need, available, .. } => assert_eq!((need, available), (2112, 1924)),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// Every combination of env × TLB-flush bit × pool × uffd × request, against the rules of
@@ -278,6 +349,7 @@ fn inputs_come_from_the_probe() {
             hugetlb_available: true,
             pool: PoolMeasure::Free(2112),
             need_pages: 2112,
+            hot_pages: 0,
             uffd: UffdUse::Usable,
         }
     );

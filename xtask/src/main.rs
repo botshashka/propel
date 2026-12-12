@@ -18,6 +18,10 @@
 //!   installed as its daemon (`systemctl restart propel.service`), for `cargo run` on a Mac.
 //! - `cargo xtask it --lima -- ARGS…`: the same, then the KVM integration suite
 //!   (`tests/it/run.sh ARGS…`) inside `propel-vm`, in one `limactl shell`.
+//! - `cargo xtask mac-smoke`: `it --lima -- mac-smoke`, the macOS pre-release check on an Apple
+//!   M3+ Mac: this build installed through `lima/install.sh` (the upgrade path), then build →
+//!   spawn → the upgrade sequence over the hot snapshot → spawn → zero-kick reset → a plain
+//!   `prune` → cleanup inside `propel-vm`.
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
@@ -76,6 +80,9 @@ enum Xtask {
         #[arg(last = true, required = true, value_name = "ARGS")]
         args: Vec<String>,
     },
+    /// The macOS pre-release smoke: `it --lima -- mac-smoke` (build, spawn, an upgrade over the
+    /// hot snapshot, spawn, reset, prune, cleanup inside `propel-vm`).
+    MacSmoke,
 }
 
 fn main() -> Result<()> {
@@ -85,6 +92,7 @@ fn main() -> Result<()> {
         Xtask::Dist { target } => dist(target).map(drop),
         Xtask::LimaDev => lima_dev(),
         Xtask::It { lima, args } => it(lima, &args),
+        Xtask::MacSmoke => it(true, &mac_smoke_args()),
     }
 }
 
@@ -754,6 +762,11 @@ fn lima_dev() -> Result<()> {
     Ok(())
 }
 
+/// `run.sh` arguments of `cargo xtask mac-smoke`.
+fn mac_smoke_args() -> Vec<String> {
+    vec!["mac-smoke".into()]
+}
+
 fn it(lima: bool, args: &[String]) -> Result<()> {
     ensure!(
         lima,
@@ -826,6 +839,12 @@ mod tests {
             panic!()
         };
         assert_eq!(args, ["it4", "+24h", "--x"]);
+        assert!(matches!(
+            Xtask::try_parse_from(["xtask", "mac-smoke"]).unwrap(),
+            Xtask::MacSmoke
+        ));
+        assert_eq!(mac_smoke_args(), ["mac-smoke"]);
+        assert!(Xtask::try_parse_from(["xtask", "mac-smoke", "--", "it2"]).is_err());
         let e = it(false, &["it2".into()]).unwrap_err().to_string();
         assert!(e.contains("--lima") && e.contains("tests/it/run.sh"), "{e}");
     }

@@ -429,6 +429,209 @@ fn upgrade_current_idle_busy_and_forced() {
     assert_eq!(m.run(&["vm", "upgrade"]).code, 8);
 }
 
+/// The 6 GiB M3 upgrade that crash-looped `propel.service` into `start-limit-hit`: a plain
+/// `vm upgrade` reports it within seconds (systemd's view and the log), and `--force` repairs it
+/// at once — no 120 s health poll, a stopped VM started first.
+#[test]
+fn upgrade_force_repairs_a_dead_daemon_without_waiting() {
+    let journal = [
+        "propel serve: only 1111 2 MiB pages could be freed of the 2112 one snapshot + one instance need",
+        "propel.service: Start request repeated too quickly.",
+    ];
+    let mut m = Mac::running("old");
+    m.b.timing.ready = std::time::Duration::from_secs(120);
+    m.lima.crash(&journal);
+    let t = std::time::Instant::now();
+    let r = m.run(&["vm", "upgrade", "--json"]);
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(30),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(r.error().error.code, ErrorCode::DaemonUnreachable, "{}", r.err);
+    let msg = r.error().error.message;
+    assert!(
+        msg.contains("propel.socket failed (service-start-limit-hit)"),
+        "{msg}"
+    );
+    assert!(msg.contains("only 1111 2 MiB pages"), "{msg}");
+    assert!(msg.contains("propel vm upgrade --force"), "{msg}");
+    // Any other command says the same, as fast.
+    let t = std::time::Instant::now();
+    let r = m.run(&["spawn", "x"]);
+    assert!(t.elapsed() < std::time::Duration::from_secs(30));
+    assert!(r.err.contains("start-limit-hit"), "{}", r.err);
+
+    let t = std::time::Instant::now();
+    let r = m.run(&["vm", "upgrade", "--force", "--json"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(r.json()["daemon"]["build_id"], "b1");
+    assert!(
+        r.err
+            .contains("Reinstalling the propel daemon in propel-vm (build b1)…"),
+        "{}",
+        r.err
+    );
+    assert!(
+        r.err.contains("✓ The daemon in propel-vm runs build b1"),
+        "{}",
+        r.err
+    );
+    assert!(!m.lima.st().crashed);
+    // Repaired: the next command just works.
+    assert_eq!(m.run(&["ls"]).code, 0);
+    // Current: `--force` has nothing to do.
+    let n = m.lima.ssh_calls();
+    let r = m.run(&["vm", "upgrade", "--force"]);
+    assert!(r.err.contains("already runs build b1"), "{}", r.err);
+    assert_eq!(m.lima.ssh_calls(), n);
+
+    // A stopped VM whose daemon dies at every boot: started, then reinstalled right away.
+    let mut m = Mac::running("old").stopped();
+    m.b.timing.ready = std::time::Duration::from_secs(120);
+    m.lima.crash(&journal);
+    let t = std::time::Instant::now();
+    let r = m.run(&["vm", "upgrade", "--force"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        t.elapsed()
+    );
+    assert!(r.err.contains("Starting propel-vm…"), "{}", r.err);
+    let calls = m.lima.calls();
+    let at = |c: &str| calls.iter().position(|x| x.starts_with(c)).unwrap();
+    assert!(at("start --tty=false propel-vm") < at("copy "));
+    assert!(at("copy ") < at("shell --workdir / propel-vm sudo sh -c set -e; install"));
+    // An absent VM can't be repaired: setup creates it.
+    let r = Mac::absent().run(&["vm", "upgrade", "--force", "--json"]);
+    assert_eq!(r.error().error.code, ErrorCode::NotFound, "{}", r.err);
+    assert!(r.err.contains("propel setup"), "{}", r.err);
+}
+
+/// `vm` messages on a live spinner: phases (`…`) get a timer, the rest is printed above it.
+#[test]
+fn vm_progress_on_a_live_spinner() {
+    let (buf, mut sp) = live_spinner();
+    crate::vm::progress(&mut sp, &crate::lima::upgrading(Some("a"), "b1"));
+    assert_eq!(
+        sp.phase(),
+        Some("Upgrading the propel daemon in propel-vm (build a → b1)")
+    );
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    crate::vm::progress(&mut sp, "✓ The daemon in propel-vm runs build b1");
+    assert_eq!(sp.phase(), None);
+    crate::vm::progress(&mut sp, "Starting propel-vm…");
+    crate::vm::progress(&mut sp, "The daemon in propel-vm already runs build b1.");
+    assert_eq!(sp.phase(), None, "an informational line ends the phase");
+    sp.clear();
+    let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        text.contains("Upgrading the propel daemon in propel-vm (build a → b1)"),
+        "{text}"
+    );
+    assert!(text.contains("The daemon in propel-vm runs build b1"), "{text}");
+    assert!(text.contains("already runs build b1."), "{text}");
+}
+
+/// A terminal's stderr (and stdout, the same terminal) in a test.
+#[derive(Clone, Default)]
+struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Buf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Buf {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+fn live_term() -> crate::ui::Term {
+    crate::ui::Term {
+        live_err: true,
+        ..crate::ui::Term::plain()
+    }
+}
+
+/// A live spinner drawing into the returned buffer.
+fn live_spinner() -> (Buf, crate::ui::Spinner<'static>) {
+    let buf = Buf::default();
+    let sp = crate::ui::Spinner::live(
+        Box::new(buf.clone()),
+        live_term(),
+        std::time::Duration::from_millis(5),
+        std::time::Duration::ZERO,
+    );
+    (buf, sp)
+}
+
+/// `vm` on a terminal: a phase that fails isn't shown as done (the error follows it), and
+/// `vm destroy`'s result is printed once the spinner is gone, on a line of its own.
+#[test]
+fn vm_on_a_live_spinner_never_marks_a_failure_done() {
+    use crate::cli::VmCmd;
+    let o = crate::Out {
+        ui: live_term(),
+        ..crate::Out::plain(false, false, 0)
+    };
+    let mut m = Mac::running("old");
+    m.b.timing.ready = std::time::Duration::from_secs(60);
+    m.b.timing.diagnose = std::time::Duration::from_millis(50);
+    m.lima.crash(&["exit 8"]);
+    let (buf, mut sp) = live_spinner();
+    let e = crate::vm::run_on(
+        &mut sp,
+        &m.b,
+        &VmCmd::Upgrade { force: false },
+        o,
+        &mut buf.clone(),
+        &mut std::io::sink(),
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::DaemonUnreachable);
+    drop(sp);
+    let text = buf.text();
+    assert!(!text.contains('✓'), "{text}");
+
+    let m = Mac::running("b1");
+    let (buf, mut sp) = live_spinner();
+    crate::vm::run_on(
+        &mut sp,
+        &m.b,
+        &VmCmd::Destroy { force: true },
+        o,
+        &mut buf.clone(),
+        &mut std::io::sink(),
+    )
+    .unwrap();
+    drop(sp);
+    let text = buf.text();
+    let done = text.find("✓ Deleting propel-vm").expect(&text);
+    let result = text
+        .find("Deleted propel-vm. `propel setup` creates it again.\n")
+        .expect(&text);
+    assert!(done < result, "{text}");
+    // On a line of its own: after the finished phase and the cursor shown again.
+    assert!(
+        text[..result].trim_end_matches("\u{1b}[?25h").ends_with('\n'),
+        "{text:?}"
+    );
+    assert!(text.ends_with("creates it again.\n"), "{text:?}");
+}
+
 #[test]
 fn vm_needs_the_bridge() {
     let d = tempfile::tempdir().unwrap();
@@ -687,7 +890,7 @@ fn busy_mismatches_refuse_work_but_allow_draining() {
     let r = m.run(&["ls"]);
     assert!(
         r.err
-            .contains("Upgrading the propel daemon in propel-vm: build old → b1"),
+            .contains("Upgrading the propel daemon in propel-vm (build old → b1)"),
         "{}",
         r.err
     );

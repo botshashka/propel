@@ -691,9 +691,11 @@ fn prune_flags_remove_expired_stale_superseded_and_corrupt() {
     b[0] ^= 1;
     crate::fsx::chmod(&chunks, 0o644).unwrap();
     std::fs::write(&chunks, &b).unwrap();
+    // (Stale ones kept: a tampered image of another size makes its snapshot stale too.)
     let req = PruneRequest {
         verify: true,
         dry_run: true,
+        keep_stale: true,
         ..Default::default()
     };
     let r = prune(s, &req, Some(&host), now(), &PlainDirs).unwrap();
@@ -724,11 +726,11 @@ fn prune_flags_remove_expired_stale_superseded_and_corrupt() {
         detail(&r, &u2.id)
     );
 
-    // --stale needs the host; with it, a fingerprint mismatch is stale.
+    // Stale snapshots go by default (`--stale` only says so explicitly); it needs the host,
+    // and with it a fingerprint mismatch is stale.
     let mut other = host.clone();
     other.cpu_fingerprint = Digest([0xee; 32]);
     let req = PruneRequest {
-        stale: true,
         dry_run: true,
         ..Default::default()
     };
@@ -737,6 +739,27 @@ fn prune_flags_remove_expired_stale_superseded_and_corrupt() {
             .unwrap()
             .removed
             .is_empty()
+    );
+    // `--keep-stale` keeps them.
+    let keep = PruneRequest {
+        dry_run: true,
+        ..PruneRequest::new(false, true)
+    };
+    let r = prune(s, &keep, Some(&other), now(), &PlainDirs).unwrap();
+    assert!(
+        r.removed.iter().all(|p| !p.what.starts_with("snp_")),
+        "{:?}",
+        r.removed
+    );
+    let explicit = PruneRequest {
+        stale: Some(true),
+        ..req.clone()
+    };
+    assert_eq!(
+        prune(s, &explicit, Some(&other), now(), &PlainDirs)
+            .unwrap()
+            .removed,
+        prune(s, &req, Some(&other), now(), &PlainDirs).unwrap().removed
     );
     let r = prune(s, &req, Some(&other), now(), &PlainDirs).unwrap();
     let stale: Vec<_> = r.removed.iter().filter(|p| p.what.starts_with("snp_")).collect();
@@ -750,19 +773,46 @@ fn prune_flags_remove_expired_stale_superseded_and_corrupt() {
             .contains("fingerprint.cpu_fingerprint")
     );
 
-    // --expired.
+    // Expired snapshots go by default too, unless `--keep-expired`; a request that both asks
+    // for and keeps them is refused.
     let late: Timestamp = "2027-01-01T00:00:00Z".parse().unwrap();
-    let req = PruneRequest {
-        expired: true,
-        ..Default::default()
-    };
+    // (u2's tampered image makes it stale: kept here, to see expiry alone.)
+    let req = PruneRequest::new(false, true);
     assert!(
         prune(s, &req, Some(&host), now(), &PlainDirs)
             .unwrap()
             .removed
             .is_empty()
     );
-    let r = prune(s, &req, Some(&host), late, &PlainDirs).unwrap();
+    let keep = PruneRequest::new(true, true);
+    let r = prune(s, &keep, Some(&host), late, &PlainDirs).unwrap();
+    assert!(r.removed.iter().all(|p| p.reason != PruneReason::Expired));
+    assert_eq!(r.kept.len(), 2);
+    // An expired snapshot can't restore either, but that alone doesn't make it stale:
+    // `--keep-expired` keeps it while stale ones still go.
+    let r = prune(s, &PruneRequest::new(true, false), Some(&host), late, &PlainDirs).unwrap();
+    let snaps: Vec<_> = r.removed.iter().filter(|p| p.what.starts_with("snp_")).collect();
+    assert_eq!(snaps.len(), 1, "{:?}", r.removed);
+    assert_eq!((&snaps[0].what, snaps[0].reason), (&u2.id, PruneReason::Stale));
+    assert!(!snaps[0].detail.as_deref().unwrap().contains("expires_at"));
+    assert_eq!(r.kept, std::slice::from_ref(&a3.id));
+    for bad in [
+        PruneRequest {
+            expired: Some(true),
+            keep_expired: true,
+            ..Default::default()
+        },
+        PruneRequest {
+            stale: Some(true),
+            keep_stale: true,
+            ..Default::default()
+        },
+    ] {
+        let e = prune(s, &bad, Some(&host), late, &PlainDirs).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::InvalidArgument);
+        assert!(e.to_string().contains("contradict"), "{e}");
+    }
+    let r = prune(s, &PruneRequest::default(), Some(&host), late, &PlainDirs).unwrap();
     assert!(r.removed.iter().any(|p| p.reason == PruneReason::Expired));
     assert!(r.kept.is_empty());
     assert!(list(s).unwrap().is_empty());
@@ -835,8 +885,8 @@ fn prune_spares_unsupported_snapshots_and_refuses_keep_last_zero() {
     let host = host_for(&m);
     let late: Timestamp = "2027-01-01T00:00:00Z".parse().unwrap();
     let req = PruneRequest {
-        expired: true,
-        stale: true,
+        expired: Some(true),
+        stale: Some(true),
         verify: true,
         ..Default::default()
     };
@@ -961,7 +1011,7 @@ fn a_snapshot_a_live_instance_restores_from_is_neither_removed_nor_pruned() {
     assert!(r.removed.is_empty(), "{:?}", r.removed);
     let late = now() + jiff::SignedDuration::from_hours(24 * 365);
     let req = PruneRequest {
-        expired: true,
+        expired: Some(true),
         ..Default::default()
     };
     let r = prune(s, &req, Some(&host), late, &PlainDirs).unwrap();
@@ -1055,4 +1105,194 @@ fn ensure_hot_uses_rehydrates_or_converts_the_hot_tier() {
     std::fs::remove_file(fx.store.shm_hot(&lost.id)).unwrap();
     let e = ensure_hot(&fx.store, &mut lost, None, &env).unwrap_err();
     assert_eq!(e.code(), ErrorCode::RestoreFailed);
+}
+
+/// Moves `m`'s hot tier onto "hugetlbfs" (the store's hugetlbfs dir, plain files here).
+fn on_hugetlbfs(fx: &Fx, m: &mut Manifest) -> PathBuf {
+    let tmpfs = fx.store.shm_hot(&m.id);
+    let huge = fx.store.hugetlb_hot(&m.id);
+    std::fs::create_dir_all(huge.parent().unwrap()).unwrap();
+    std::fs::rename(&tmpfs, &huge).unwrap();
+    let h = m.artifacts.mem.tiers.hot.as_mut().unwrap();
+    h.kind = HotKind::Hugetlbfs;
+    h.path = huge.to_string_lossy().into_owned();
+    write_manifest(&fx.store, m).unwrap();
+    huge
+}
+
+#[test]
+fn only_disk_backed_idle_hugetlbfs_hot_tiers_are_evictable_oldest_first() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let mut old = fx.with_disk(Some("a"), 1, 1);
+    let mut new = fx.with_disk(Some("b"), 2, 2);
+    let mut busy = fx.with_disk(Some("c"), 3, 3);
+    // Memory-only: its hot tier is all it has.
+    let mut memory_only = fx.snapshot(Some("d"), 4, 4);
+    // On tmpfs: holds no hugepages.
+    let _tmpfs = fx.with_disk(Some("e"), 5, 5);
+    for m in [&mut old, &mut new, &mut busy, &mut memory_only] {
+        on_hugetlbfs(&fx, m);
+    }
+    let _held = live_instance(s, &busy);
+    let pages = crate::hugepool::pages_for_bytes(old.artifacts.mem.bytes);
+    assert_eq!(pages, 4);
+    assert_eq!(
+        evictable_hot(s),
+        [
+            Evictable {
+                id: old.id.clone(),
+                pages
+            },
+            Evictable {
+                id: new.id.clone(),
+                pages
+            }
+        ]
+    );
+}
+
+#[test]
+fn a_tight_start_evicts_the_oldest_disk_backed_hot_tiers_until_one_instance_fits() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let mut a = fx.with_disk(Some("a"), 1, 1);
+    let mut b = fx.with_disk(Some("b"), 2, 2);
+    let mut c = fx.with_disk(Some("c"), 3, 3);
+    let mut only = fx.snapshot(Some("m"), 4, 4);
+    let ha = on_hugetlbfs(&fx, &mut a);
+    let hb = on_hugetlbfs(&fx, &mut b);
+    let hc = on_hugetlbfs(&fx, &mut c);
+    let ho = on_hugetlbfs(&fx, &mut only);
+    let env = Counting::default();
+
+    // Room already: nothing goes.
+    assert!(make_hot_headroom(s, 10, 10, &env).unwrap().is_empty());
+    assert!(ha.exists());
+
+    // 2 free, 7 wanted: a (4 pages) is not enough, b too (the oldest two); c stays.
+    let ev = make_hot_headroom(s, 2, 7, &env).unwrap();
+    assert_eq!(
+        ev.iter().map(|e| (e.id.as_str(), e.pages)).collect::<Vec<_>>(),
+        [(a.id.as_str(), 4), (b.id.as_str(), 4)]
+    );
+    assert!(!ha.exists() && !hb.exists() && hc.exists() && ho.exists());
+    assert_eq!(*env.released.borrow(), [HotKind::Hugetlbfs, HotKind::Hugetlbfs]);
+    // The manifests no longer record a hot tier; the disk tier restores them (re-warmed on
+    // demand), so neither is lost or pruned.
+    for m in [&a, &b] {
+        let on_disk = load(s, &m.id).unwrap();
+        assert_eq!(on_disk.artifacts.mem.tiers.hot, None);
+        assert_eq!(hot_state(&on_disk), HotState::None);
+        assert!(disk_ready(&on_disk) && !is_lost(&on_disk));
+    }
+    let mut back = load(s, &a.id).unwrap();
+    let r = ensure_hot(s, &mut back, Some(&HotKind::Tmpfs), &env).unwrap();
+    assert!(r.warm_ms.is_some(), "re-warmed from the disk tier");
+    drop(r);
+
+    // Even everything evictable falls short: c goes too, the memory-only one never.
+    let ev = make_hot_headroom(s, 0, 1000, &env).unwrap();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].id, c.id);
+    assert!(!hc.exists() && ho.exists());
+    assert_eq!(load(s, &only.id).unwrap(), only);
+    assert!(make_hot_headroom(s, 0, 1000, &env).unwrap().is_empty());
+}
+
+#[test]
+fn eviction_skips_a_tier_someone_holds_and_waits_for_no_store() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let mut a = fx.with_disk(Some("a"), 1, 1);
+    let ha = on_hugetlbfs(&fx, &mut a);
+    // A restore preparing or mapping it holds the tier lock: skipped, not waited for.
+    let hold = crate::fsx::lock_file_shared(&tier_lock_path(s, &a.id)).unwrap();
+    assert_eq!(evict_hot(s, &a.id, &PlainDirs).unwrap(), None);
+    assert!(make_hot_headroom(s, 0, 10, &PlainDirs).unwrap().is_empty());
+    assert!(ha.exists());
+    drop(hold);
+    // A prune or rm holding the store: in_use, nothing touched. (Locks are retried: a
+    // concurrent test's fork keeps a copy of one just released until its exec.)
+    let excl = retry(|| s.lock_exclusive().ok());
+    let e = make_hot_headroom(s, 0, 10, &PlainDirs).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InUse);
+    drop(excl);
+    assert!(ha.exists());
+    assert_eq!(retry(|| evict_hot(s, &a.id, &PlainDirs).unwrap()), 4);
+    // Gone already: nothing more to evict.
+    assert_eq!(evict_hot(s, &a.id, &PlainDirs).unwrap(), None);
+    assert!(evict_hot(s, "snap_missing", &PlainDirs).is_err());
+}
+
+/// `f` until it returns something, for up to 2 s: a lock a concurrent test's fork may still
+/// hold a copy of until its exec.
+fn retry<T>(mut f: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..200 {
+        if let Some(t) = f() {
+            return t;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    f().expect("still held after 2 s")
+}
+
+#[test]
+fn eviction_leaves_what_it_cannot_judge_or_free() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    // A value this build doesn't know: left exactly as it is.
+    let mut future = fx.with_disk(Some("f"), 1, 1);
+    let hf = on_hugetlbfs(&fx, &mut future);
+    future.lifecycle = crate::manifest::Lifecycle::Other("forever".into());
+    write_manifest(s, &future).unwrap();
+    assert!(evictable_hot(s).is_empty());
+    assert_eq!(evict_hot(s, &future.id, &PlainDirs).unwrap(), None);
+    assert!(hf.exists());
+    assert_eq!(load(s, &future.id).unwrap(), future);
+    // A recorded path outside the hot dirs: never removed, so its record stays too.
+    let mut odd = fx.with_disk(Some("o"), 2, 2);
+    let ho = on_hugetlbfs(&fx, &mut odd);
+    let elsewhere = fx.store.home.join("elsewhere.mem");
+    std::fs::rename(&ho, &elsewhere).unwrap();
+    odd.artifacts.mem.tiers.hot.as_mut().unwrap().path = elsewhere.to_string_lossy().into_owned();
+    write_manifest(s, &odd).unwrap();
+    assert_eq!(evict_hot(s, &odd.id, &PlainDirs).unwrap(), None);
+    assert!(make_hot_headroom(s, 0, 1000, &PlainDirs).unwrap().is_empty());
+    assert!(elsewhere.exists());
+    assert_eq!(load(s, &odd.id).unwrap(), odd);
+}
+
+/// A failure partway (a manifest that can't be re-committed) ends the eviction with what was
+/// already evicted, reported, and the rest untouched.
+#[test]
+fn a_failed_eviction_keeps_what_was_already_evicted() {
+    // Root ignores the mode that makes the re-commit fail.
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fx = Fx::new();
+    let s = &fx.store;
+    let mut a = fx.with_disk(Some("a"), 1, 1);
+    let mut b = fx.with_disk(Some("b"), 2, 2);
+    let mut c = fx.with_disk(Some("c"), 3, 3);
+    let ha = on_hugetlbfs(&fx, &mut a);
+    let hb = on_hugetlbfs(&fx, &mut b);
+    let hc = on_hugetlbfs(&fx, &mut c);
+    let dir = s.snapshot_dir(&b.id);
+    crate::fsx::chmod(&dir, 0o555).unwrap();
+    let ev = make_hot_headroom(s, 0, 1000, &PlainDirs);
+    crate::fsx::chmod(&dir, 0o755).unwrap();
+    let ev = ev.unwrap();
+    assert_eq!(
+        ev,
+        [Evictable {
+            id: a.id.clone(),
+            pages: 4
+        }]
+    );
+    assert!(!ha.exists() && hb.exists() && hc.exists());
+    assert_eq!(load(s, &b.id).unwrap(), b);
+    assert_eq!(load(s, &c.id).unwrap(), c);
 }

@@ -45,7 +45,7 @@ const WAKE_POLL: Duration = Duration::from_millis(50);
 /// How long a hibernate waits for the store a `prune`/`rm` holds alone (its VM still `ready`).
 const STORE_PATIENCE: Duration = Duration::from_secs(30);
 /// How long the removal of a superseded hibernate snapshot waits for the store (a cleanup:
-/// `prune --stale` removes what it leaves).
+/// a plain `prune` removes what it leaves, as stale).
 const SUPERSEDED_PATIENCE: Duration = Duration::from_secs(5);
 
 /// The API's handle on a volume-backed instance's thread.
@@ -724,7 +724,7 @@ impl Inner {
     }
 
     /// Removes `previous`, the hibernate snapshot the new one supersedes (a cleanup: a busy
-    /// store leaves it to `prune --stale`).
+    /// store leaves it to a plain `prune`, as stale).
     fn drop_superseded(&self, previous: &str, current: &str) {
         let store = &self.cfg.store;
         if previous == current

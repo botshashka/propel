@@ -307,6 +307,138 @@ fn serve_plans_its_listeners_and_host_summary() {
     );
 }
 
+/// A 6 GiB Apple M3 `propel-vm` restarting with hot snapshots in `/run/propel/hugetlbfs`: the
+/// daemon starts, and when they leave less than one instance's room it evicts the oldest whose
+/// disk tier can re-warm it; a host short even counting them is still refused (exit 8).
+#[test]
+fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
+    let lima = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../propel-core/tests/golden/fake-probe/lima-apple-vz.json"
+    );
+    let golden = include_str!("../../propel-core/tests/golden/manifest-v1.json");
+    let d = tempfile::tempdir().unwrap();
+    let facts = |free: u64, hot: u64| {
+        let crate::ctx::HostSnapshot::Linux(mut f) = crate::ctx::load_fake_probe(Path::new(lima)).unwrap()
+        else {
+            panic!()
+        };
+        f.hugetlb.propel_hot_pages = Some(hot);
+        f.hugetlb.trial = Some(propel_core::probe::HugepageTrial {
+            baseline: hot,
+            free_before: 0,
+            requested: hot + 1088,
+            granted: hot + free,
+            free_after: free,
+            restored: true,
+            reclaimed: false,
+        });
+        crate::ctx::HostSnapshot::Linux(f)
+    };
+    let ctx = |free, hot, root| {
+        let mut c = Ctx::for_tests(d.path());
+        c.fake_probe = Some(facts(free, hot));
+        c.is_root = root;
+        c
+    };
+    let args = || {
+        use clap::Parser;
+        let Cmd::Serve(a) = Cli::try_parse_from(["propel", "serve"]).unwrap().cmd else {
+            panic!()
+        };
+        a
+    };
+    // The committed 2 GiB snapshot of the golden manifest, hot on "hugetlbfs" (a plain file).
+    let store = ctx(0, 0, true).store();
+    let mut m: propel_core::manifest::Manifest = serde_json::from_str(golden).unwrap();
+    let hot = store.hugetlb_hot(&m.id);
+    m.artifacts.mem.tiers.hot.as_mut().unwrap().path = hot.to_string_lossy().into_owned();
+    std::fs::create_dir_all(store.snapshot_dir(&m.id)).unwrap();
+    std::fs::create_dir_all(store.hugetlbfs()).unwrap();
+    std::fs::File::create(&hot)
+        .unwrap()
+        .set_len(m.artifacts.mem.bytes)
+        .unwrap();
+    propel_core::snapshots::write_manifest(&store, &m).unwrap();
+
+    // The upgrade that failed: 1024 hot pages + 1111 free. Enough room: nothing evicted.
+    let (f, dec) = crate::serve::decide(&ctx(1111, 1024, true), &args()).unwrap();
+    assert_eq!(dec.mode, propel_proto::api::MemoryBacking::Hugetlb2m);
+    assert_eq!(crate::serve::headroom_short(&f), None);
+    assert!(hot.exists());
+
+    // Truly short: refused cleanly, the hot tier kept (evicting it would change nothing).
+    let short = ctx(900, 1024, true);
+    let crate::ctx::HostSnapshot::Linux(sf) = short.probe(crate::ctx::ProbeDepth::Backing) else {
+        panic!()
+    };
+    assert_eq!(crate::serve::headroom_short(&sf), None);
+    let e = crate::serve::decide(&short, &args()).unwrap_err();
+    assert_eq!(e.exit_code(), 8);
+    assert!(
+        e.to_string().contains("plus 1024 held by Propel's hot snapshots"),
+        "{e}"
+    );
+    assert!(hot.exists());
+
+    // Two hot snapshots' worth and 500 free: the host passes, but no instance would fit.
+    let tight = ctx(500, 2048, true);
+    let crate::ctx::HostSnapshot::Linux(tf) = tight.probe(crate::ctx::ProbeDepth::Backing) else {
+        panic!()
+    };
+    assert_eq!(crate::serve::headroom_short(&tf), Some((500, 1088)));
+    // Not root (refused next anyway) or a daemon already running: nothing is touched.
+    crate::serve::decide(&ctx(500, 2048, false), &args()).unwrap();
+    let running = propel_core::fsx::lock_file(&store.daemon_lock(), false)
+        .unwrap()
+        .unwrap();
+    crate::serve::decide(&tight, &args()).unwrap();
+    assert!(hot.exists());
+    drop(running);
+    // (Retried while a concurrent test's fork may still hold the daemon lock's fd.)
+    for _ in 0..200 {
+        let (_, dec) = crate::serve::decide(&tight, &args()).unwrap();
+        assert_eq!(dec.mode, propel_proto::api::MemoryBacking::Hugetlb2m);
+        if !hot.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!hot.exists(), "evicted");
+    let after = propel_core::snapshots::load(&store, &m.id).unwrap();
+    assert_eq!(after.artifacts.mem.tiers.hot, None);
+    assert!(
+        propel_core::snapshots::disk_ready(&after),
+        "re-warmed from its disk tier"
+    );
+    // Nothing left to evict: the decision stands on the probe.
+    assert!(crate::serve::make_headroom(&tight, 500, 1088).is_empty());
+    // A store a prune holds: a warning, nothing evicted, the daemon still starts. (Retried: a
+    // concurrent test's fork can hold the shared lock just released until its exec.)
+    let held = (0..200)
+        .find_map(|_| {
+            store
+                .lock_exclusive()
+                .inspect_err(|_| std::thread::sleep(std::time::Duration::from_millis(10)))
+                .ok()
+        })
+        .expect("the store lock");
+    assert!(crate::serve::make_headroom(&tight, 500, 1088).is_empty());
+    drop(held);
+    // `--memory-backing uffd` doesn't measure the pool: no eviction either.
+    use clap::Parser;
+    let Cmd::Serve(u) = Cli::try_parse_from(["propel", "serve", "--memory-backing", "uffd"])
+        .unwrap()
+        .cmd
+    else {
+        panic!()
+    };
+    assert!(
+        crate::serve::decide(&tight, &u).is_err(),
+        "uffd is refused on apple-vz-nested"
+    );
+}
+
 /// Records every command line; fails them all when `fail` is set.
 #[derive(Default)]
 struct Cmds {

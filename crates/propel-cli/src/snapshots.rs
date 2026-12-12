@@ -315,18 +315,19 @@ pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Resul
             })
         }
         SnapshotsCmd::Prune {
-            expired,
-            stale,
+            keep_expired,
+            keep_stale,
+            expired: _,
+            stale: _,
             keep_last,
             dry_run,
             verify,
         } => {
             let req = PruneRequest {
-                expired: *expired,
-                stale: *stale,
                 keep_last: *keep_last,
                 dry_run: *dry_run,
                 verify: *verify,
+                ..PruneRequest::new(*keep_expired, *keep_stale)
             };
             let v: Value = c.call("POST", "/v1/snapshots/prune", Some(&req))?;
             if o.json {

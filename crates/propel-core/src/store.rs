@@ -167,6 +167,10 @@ impl Store {
     pub fn hot_lock(&self) -> PathBuf {
         hot_lock_path(&self.run)
     }
+    /// Held by the one running daemon (`propel serve`) for its lifetime.
+    pub fn daemon_lock(&self) -> PathBuf {
+        self.run.join("daemon.lock")
+    }
     pub fn lock_file(&self) -> PathBuf {
         self.home.join("store.lock")
     }

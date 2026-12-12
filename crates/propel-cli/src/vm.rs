@@ -6,19 +6,76 @@ use crate::cli::VmCmd;
 use crate::lima::{
     Bridge, IdleTimeout, LimaInstance, PAYLOAD_FILE, Policy, RENDERED, SetupReport, VM, VmStatus,
 };
+use crate::ui::Spinner;
 use crate::{Out, emit_json, line};
 use propel_core::daemon::listen::TOKEN_FILE;
 use propel_core::doctor::{Check, Status};
 use propel_core::{PropelError, Result};
 use propel_proto::api::Instance;
 use std::io::Write;
+use std::time::Duration;
 
 pub fn run(b: &Bridge, c: &VmCmd, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
-    let mut say = |m: &str| {
-        if !o.quiet {
+    // On a terminal, what takes a while (starting the VM, an upgrade's `propel --quiet setup`
+    // and restart) is a live spinner phase with a timer; elsewhere, one line per message.
+    // `vm shell` hands the terminal over: no spinner there.
+    let shell = matches!(c, VmCmd::Shell { .. });
+    let mut sp = Spinner::transient(o.ui, o.quiet || o.json || shell, Duration::ZERO);
+    run_on(&mut sp, b, c, o, out, err)
+}
+
+/// [`run`] on spinner `sp` (tests inject a live one drawing into a buffer).
+pub(crate) fn run_on(
+    sp: &mut Spinner<'_>,
+    b: &Bridge,
+    c: &VmCmd,
+    o: Out,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<()> {
+    let r = run_with(b, c, &mut |m: &str| {
+        if sp.is_live() {
+            progress(sp, m);
+        } else if !o.quiet {
             let _ = writeln!(err, "{m}");
         }
-    };
+    });
+    // A failed phase isn't shown as done: the error follows it.
+    if r.is_ok() {
+        sp.finish_phase(None);
+    }
+    sp.clear();
+    match r? {
+        Done::Status(s) => show(&s, o, out),
+        Done::Destroyed(d) => show_destroyed(&d, o, out),
+        Done::Rendered => Ok(()),
+    }
+}
+
+/// What [`run_with`] leaves to render once the spinner is gone.
+enum Done {
+    /// The VM's status once the command is done.
+    Status(VmStatus),
+    Destroyed(Destroyed),
+    /// `vm shell`: rendered by the shell itself.
+    Rendered,
+}
+
+/// A `say` message on a live spinner: one ending in `…` is the next phase (the previous one
+/// finished), a `✓ …` or `warning: …` line is printed as it is, anything else is printed above
+/// the spinner (and ends the phase it reports on).
+pub fn progress(sp: &mut Spinner<'_>, m: &str) {
+    if m.ends_with('…') || m.starts_with("✓ ") || m.starts_with("warning: ") {
+        sp.step(m);
+    } else {
+        sp.finish_phase(None);
+        sp.println(m);
+    }
+}
+
+/// [`run`] without the rendering ([`Done`]).
+fn run_with(b: &Bridge, c: &VmCmd, say: &mut dyn FnMut(&str)) -> Result<Done> {
+    let mut say = say;
     // What changes the VM waits for any start, upgrade or setup in flight (`vm start` locks
     // inside `ensure`; `status` changes nothing).
     let _lock = match c {
@@ -33,8 +90,8 @@ pub fn run(b: &Bridge, c: &VmCmd, o: Out, out: &mut dyn Write, err: &mut dyn Wri
         }
         VmCmd::Stop { force } => stop(b, *force, &mut say)?,
         VmCmd::Status => {}
-        VmCmd::Shell { command } => return shell(b, command, &mut say),
-        VmCmd::Destroy { force } => return destroy(b, *force, o, out, &mut say),
+        VmCmd::Shell { command } => return shell(b, command, &mut say).map(|()| Done::Rendered),
+        VmCmd::Destroy { force } => return destroy(b, *force, &mut say).map(Done::Destroyed),
         VmCmd::Config {
             cpus,
             memory,
@@ -43,7 +100,7 @@ pub fn run(b: &Bridge, c: &VmCmd, o: Out, out: &mut dyn Write, err: &mut dyn Wri
         } => config(b, *cpus, *memory, *disk, *idle_timeout, &mut say)?,
         VmCmd::Upgrade { force } => upgrade(b, *force, &mut say)?,
     }
-    show(&b.status()?, o, out)
+    b.status().map(Done::Status)
 }
 
 fn not_set_up() -> PropelError {
@@ -129,7 +186,7 @@ struct Destroyed {
     deleted: bool,
 }
 
-fn destroy(b: &Bridge, force: bool, o: Out, out: &mut dyn Write, say: &mut dyn FnMut(&str)) -> Result<()> {
+fn destroy(b: &Bridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<Destroyed> {
     if !force {
         return Err(PropelError::InvalidArgument(format!(
             "this deletes {VM} with every snapshot, image and instance in it, with no undo: `propel vm destroy --force`"
@@ -151,16 +208,19 @@ fn destroy(b: &Bridge, force: bool, o: Out, out: &mut dyn Write, say: &mut dyn F
             Err(e) => return Err(PropelError::io("remove", &p, e)),
         }
     }
-    let r = Destroyed { name: VM, deleted };
+    Ok(Destroyed { name: VM, deleted })
+}
+
+fn show_destroyed(d: &Destroyed, o: Out, out: &mut dyn Write) -> Result<()> {
     if o.json {
-        return emit_json(out, &r);
+        return emit_json(out, d);
     }
     if o.quiet {
         return Ok(());
     }
     line(
         out,
-        if deleted {
+        if d.deleted {
             format!("Deleted {VM}. `propel setup` creates it again.")
         } else {
             format!("{VM} doesn't exist; nothing to delete.")
@@ -248,26 +308,46 @@ fn set_idle(b: &Bridge, t: IdleTimeout, say: &mut dyn FnMut(&str)) -> Result<()>
     b.set_idle_timeout(t)
 }
 
+/// `vm upgrade`: this build's daemon, installed and restarted. Without `--force` the daemon must
+/// answer first (a stopped VM is started, a crashed daemon is reported within seconds, see
+/// [`Bridge::reach`]) and be idle. `--force` is also the repair: it never waits on a daemon
+/// that doesn't answer — a stopped VM is started, then this build is reinstalled at once, which
+/// resets systemd's failed units and restarts the daemon.
 fn upgrade(b: &Bridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<()> {
     b.payload.require()?;
-    let h = b.reach(say)?;
-    if h.build_id == b.build_id && h.api == propel_proto::API_VERSION {
-        say(&format!("The daemon in {VM} already runs build {}.", h.build_id));
+    let current =
+        |h: &propel_proto::api::Health| h.build_id == b.build_id && h.api == propel_proto::API_VERSION;
+    let from = if force {
+        if !existing(b)?.running() {
+            say(&format!("Starting {VM}…"));
+            b.start_vm()?;
+        }
+        match b.health() {
+            Ok(h) if current(&h) => None,
+            Ok(h) => Some(Some(h.build_id)),
+            Err(_) => Some(None),
+        }
+    } else {
+        let h = b.reach(say)?;
+        if current(&h) {
+            None
+        } else if let Some(what) = busy(b) {
+            return Err(PropelError::VersionMismatch {
+                client: b.build_id.clone(),
+                daemon: h.build_id,
+                remedy: Some(format!(
+                    "{VM} runs {what}; upgrading restarts the daemon and ends them: `propel vm upgrade --force`"
+                )),
+            });
+        } else {
+            Some(Some(h.build_id))
+        }
+    };
+    let Some(from) = from else {
+        say(&format!("The daemon in {VM} already runs build {}.", b.build_id));
         return Ok(());
-    }
-    if !force && let Some(what) = busy(b) {
-        return Err(PropelError::VersionMismatch {
-            client: b.build_id.clone(),
-            daemon: h.build_id,
-            remedy: Some(format!(
-                "{VM} runs {what}; upgrading restarts the daemon and ends them: `propel vm upgrade --force`"
-            )),
-        });
-    }
-    say(&format!(
-        "Upgrading the propel daemon in {VM}: build {} → {}…",
-        h.build_id, b.build_id
-    ));
+    };
+    say(&crate::lima::upgrading(from.as_deref(), &b.build_id));
     b.upgrade(say).map(drop)
 }
 

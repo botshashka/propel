@@ -31,6 +31,20 @@ pub fn pages_for_bytes(bytes: u64) -> u64 {
     bytes.div_ceil(PAGE_BYTES)
 }
 
+/// Pages the regular files directly in `dir` take on hugetlbfs: what Propel's hot snapshots hold
+/// in its mount (each file's pages are allocated or reserved). 0 when `dir` can't be read.
+pub fn files_pages(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| e.metadata().ok())
+                .filter(std::fs::Metadata::is_file)
+                .map(|m| pages_for_bytes(m.len()))
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
 /// Pages a new mapping can take: `free_hugepages` still counts the pages reserved by mappings
 /// that haven't faulted them yet (every unwritten page of a hot file), so those are taken.
 pub fn usable(free: u64, resv: u64) -> u64 {
@@ -206,6 +220,28 @@ mod tests {
         assert_eq!(
             Pool::host(Path::new("/run/propel")).grown_file,
             Path::new("/run/propel/hugepages.grown")
+        );
+    }
+
+    #[test]
+    fn files_pages_counts_whole_pages_of_regular_files_only() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(files_pages(d.path()), 0);
+        assert_eq!(files_pages(&d.path().join("missing")), 0);
+        std::fs::File::create(d.path().join("a.mem"))
+            .unwrap()
+            .set_len(1024 * PAGE_BYTES)
+            .unwrap();
+        std::fs::File::create(d.path().join("b.mem.tmp"))
+            .unwrap()
+            .set_len(PAGE_BYTES + 1)
+            .unwrap();
+        std::fs::create_dir(d.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("a.mem"), d.path().join("link")).unwrap();
+        assert_eq!(
+            files_pages(d.path()),
+            1024 + 2,
+            "a directory or a symlink holds none"
         );
     }
 

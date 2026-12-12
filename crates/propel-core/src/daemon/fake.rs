@@ -431,6 +431,7 @@ impl Backend for FakeBackend {
             "prune",
             format!("prune {}", serde_json::to_string(req).unwrap_or_default()),
         )?);
+        crate::snapshots::check_prune(req)?;
         // The real report type, so the wire shape is the real one.
         let r = crate::snapshots::PruneReport {
             dry_run: req.dry_run,

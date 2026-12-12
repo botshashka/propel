@@ -38,6 +38,15 @@
 # directory; 5 chained mutate → hibernate → wake cycles (one +7d) restored from the disk tier
 # through userfaultfd with 0 MiB of guest RAM while asleep; concurrent wakes coalescing; a deleted
 # hibernate snapshot and a SIGKILLed daemon both cold-booting the flushed world.
+#
+# The `upgrade` job is IT-upgrade: the upgrade sequence (lima/install.sh's: `reset-failed`,
+# `propel setup`, restart) restarts the daemon with a 2 GiB hot snapshot in its hugetlbfs and
+# its disk tier committed; the hot pages count as Propel's, the daemon starts first time and a
+# spawn right after restores from it. With a second hot snapshot and the rest of memory held by
+# hugepages outside Propel (swap off), the restart evicts the older hot tier (only one whose disk
+# tier is ready) instead of exiting 8, and that snapshot re-warms on its next spawn. A plain
+# `snapshots prune` removes an expired snapshot, a stale one and a staging leftover, and keeps
+# what a live and an asleep instance use.
 name: kvm-it
 
 on:
@@ -96,7 +105,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
-          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 "
+          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 upgrade "
           if [[ ! $ONLY =~ ^[a-z0-9\ ]*$ ]]; then
             echo "::error::only: \"$ONLY\" must be IT names separated by spaces (e.g. \"it2 it8\")"
             exit 1
@@ -386,9 +395,9 @@ jobs:
           sudo iptables -L -nv | head -40
           d=$(cat instance.dir)
           sudo ls -la "$d"
-          sudo tail -50 "$d/fc.log"; sudo tail -80 "$d/serial.log"
+          sudo tail -n 50 "$d/fc.log"; sudo tail -n 80 "$d/serial.log"
           sudo env PROPEL_INSTANCE_DIR="$d" timeout 20 ./propel debug control '{"op":"health"}'
-          sudo env PROPEL_INSTANCE_DIR="$d" timeout 20 ./propel debug logs | tail -60
+          sudo env PROPEL_INSTANCE_DIR="$d" timeout 20 ./propel debug logs | tail -n 60
           sudo timeout 15 ./propel ping 10.201.0.2:25565
           sudo timeout 20 tcpdump -ni pvh0 -c 20 'tcp port 25565' & sleep 1; ./propel ping 10.201.0.2:25565 --timeout 3s; wait
 
@@ -667,7 +676,7 @@ jobs:
           sudo journalctl -u propel.service -n 200 --no-pager
           cat build*.err warm*.err
           sudo ls -laR /var/lib/propel/snapshots /var/lib/propel/images /run/propel 2>&1 | head -80
-          for d in /run/propel/instances/*; do sudo tail -40 "$d/fc.log"; sudo tail -80 "$d/serial.log"; done
+          for d in /run/propel/instances/*; do sudo tail -n 40 "$d/fc.log"; sudo tail -n 80 "$d/serial.log"; done
           grep -E 'HugePages|Hugetlb' /proc/meminfo
 
       - name: summary
@@ -838,12 +847,12 @@ jobs:
           cat /run/systemd/system/propel.service.d/it.conf
           for d in /run/propel/instances/*; do
             echo "== $d"; sudo ls -la "$d"; sudo cat "$d/state.json"; echo
-            sudo tail -40 "$d/fc.log"; sudo tail -60 "$d/serial.log"
+            sudo tail -n 40 "$d/fc.log"; sudo tail -n 60 "$d/serial.log"
           done
           grep -E 'HugePages|Hugetlb|MemAvailable' /proc/meminfo
           sudo iptables -L PROPEL-INPUT -nv
-          cat "$IT"/mocknet/serve.log; tail -40 "$IT"/mocknet/queries.log
-          tail -80 "$IT"/native.log
+          cat "$IT"/mocknet/serve.log; tail -n 40 "$IT"/mocknet/queries.log
+          tail -n 80 "$IT"/native.log
           sudo find /run/propel -maxdepth 3 | head -60
 
       - name: summary
@@ -944,10 +953,10 @@ jobs:
           systemctl status propel.socket propel.service --no-pager
           sudo journalctl -u propel.service -n 400 --no-pager
           cat /run/systemd/system/propel.service.d/it.conf
-          tail -20 "$IT"/it6a-*.err
+          tail -n 20 "$IT"/it6a-*.err
           for d in /run/propel/instances/*; do
             echo "== $d"; sudo ls -la "$d"; sudo cat "$d/state.json"; echo
-            sudo tail -40 "$d/fc.log"; sudo tail -60 "$d/serial.log"
+            sudo tail -n 40 "$d/fc.log"; sudo tail -n 60 "$d/serial.log"
           done
           grep -E 'HugePages|Hugetlb|MemAvailable' /proc/meminfo
           sudo ip netns list
@@ -1052,12 +1061,12 @@ jobs:
           systemctl status propel.socket propel.service --no-pager
           sudo journalctl -u propel.service -n 400 --no-pager
           cat /run/systemd/system/propel.service.d/it.conf
-          tail -20 "$IT"/it14-*.err "$IT"/it15-*.err
+          tail -n 20 "$IT"/it14-*.err "$IT"/it15-*.err
           sudo find /var/lib/propel/volumes /var/lib/propel/instances.d -maxdepth 2 2> /dev/null
           sudo sh -c 'cat /var/lib/propel/volumes/*/volume.json' 2> /dev/null
           for d in /run/propel/instances/*; do
             echo "== $d"; sudo ls -la "$d"; sudo cat "$d/state.json"; echo
-            sudo tail -40 "$d/fc.log"; sudo tail -60 "$d/serial.log"
+            sudo tail -n 40 "$d/fc.log"; sudo tail -n 60 "$d/serial.log"
           done
           grep -E 'HugePages|Hugetlb|MemAvailable' /proc/meminfo
           sudo ip netns list
@@ -1075,6 +1084,109 @@ jobs:
         if: always()
         with:
           name: kvm-it-durable
+          path: |
+            ${{ runner.temp }}/it/*.json
+            ${{ runner.temp }}/it/*.jsonl
+            ${{ runner.temp }}/it/*.err
+            ${{ runner.temp }}/it/*.log
+            ${{ runner.temp }}/it/*.txt
+
+  upgrade:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' upgrade ') }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: propel-kvm-it
+      - uses: actions/download-artifact@v8
+        with:
+          name: kvm-it-inputs
+          path: inputs
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: runner
+        timeout-minutes: 10
+        run: |
+          chmod +x propel
+          ./propel version
+          echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
+          ls -l /dev/kvm
+          # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
+          apt_install() {
+            for i in 1 2 3; do
+              sudo apt-get -qq update && sudo apt-get -qq install -y "$@" > /dev/null && return 0
+              echo "apt attempt $i failed; retrying"; sleep 20
+            done
+            return 1
+          }
+          apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
+          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          {
+            echo "PROPEL=$PWD/propel"
+            echo "IT=$RUNNER_TEMP/it"
+            echo "RUNNER_LABEL=upgrade/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
+          } >> "$GITHUB_ENV"
+
+      - name: payload (recipe + PropelProbe)
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
+          mkdir -p work/patch work/it
+          fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
+          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
+          bash tests/fixtures/probe/build.sh work/patch work/it/PropelProbe.jar x86_64
+          cp tests/it/propel.toml work/it/
+
+      - name: build the IT snapshot (mock DNS + TLS up)
+        run: tests/it/run.sh build work/it
+
+      - name: IT-upgrade restarts over hot snapshots; low-headroom eviction; plain prune
+        timeout-minutes: 30
+        run: tests/it/run.sh upgrade
+
+      - name: nothing left
+        run: tests/it/run.sh leftovers
+
+      - name: diagnostics
+        timeout-minutes: 10
+        if: failure() || cancelled()
+        run: |
+          set +e
+          tests/it/run.sh strays
+          systemctl status propel.socket propel.service --no-pager
+          sudo journalctl -u propel.service -n 400 --no-pager
+          cat /run/systemd/system/propel.service.d/it.conf
+          tail -n 20 "$IT"/itu-*.err
+          sudo find /var/lib/propel/volumes /var/lib/propel/instances.d -maxdepth 2 2> /dev/null
+          sudo ls -la /run/propel/hugetlbfs
+          cat /proc/swaps; mount | grep hugetlbfs
+          for d in /run/propel/instances/*; do
+            echo "== $d"; sudo ls -la "$d"; sudo cat "$d/state.json"; echo
+            sudo tail -n 40 "$d/fc.log"; sudo tail -n 60 "$d/serial.log"
+          done
+          grep -E 'HugePages|Hugetlb|MemAvailable' /proc/meminfo
+          sudo ip netns list
+          sudo find /run/propel /var/lib/propel/snapshots -maxdepth 2 | head -80
+
+      - name: summary
+        timeout-minutes: 5
+        if: always()
+        run: |
+          {
+            echo "### upgrade IT (IT-upgrade) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
+            tests/it/run.sh summary
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: kvm-it-upgrade
           path: |
             ${{ runner.temp }}/it/*.json
             ${{ runner.temp }}/it/*.jsonl

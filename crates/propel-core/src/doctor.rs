@@ -257,13 +257,28 @@ fn hugepages_check(f: &HostFacts, c: &probe::Classification) -> Check {
         Status::Warn
     };
     let ch = |status, summary: String| check("hugepages", "Hugepages", status, summary);
-    let detail = format!(
+    let hot = input.hot_pages;
+    let mut detail = format!(
         "nr_hugepages={:?} free={:?}; need {} free pages for 1 snapshot + 1 instance of {} MiB",
         h.nr_hugepages,
         h.free_hugepages,
         input.need_pages,
         crate::recipe::DEFAULT_MEMORY_MIB
     );
+    if hot > 0 {
+        detail.push_str(&format!(
+            "; Propel's hot snapshots hold {hot} pages ({}) in its hugetlbfs, which count towards it",
+            gib(hot)
+        ));
+    }
+    if h.trial.as_ref().is_some_and(|t| t.reclaimed) {
+        detail.push_str("; the trial dropped the page cache and compacted memory to find them");
+    }
+    let held = if hot > 0 {
+        format!(" + {hot} held by Propel's hot snapshots")
+    } else {
+        String::new()
+    };
     if let Some(t) = h.trial.as_ref().filter(|t| !t.restored) {
         return ch(
             Status::Fail,
@@ -290,9 +305,14 @@ fn hugepages_check(f: &HostFacts, c: &probe::Classification) -> Check {
         HugetlbVerdict::Short { free, .. } => ch(
             short,
             format!(
-                "only {free} of {} pages ({}) could be freed: memory is short or fragmented",
+                "only {free} of {} pages ({}) could be freed{}: memory is short or fragmented",
                 input.need_pages,
-                gib(free)
+                gib(free),
+                if hot > 0 {
+                    format!(", {hot} of them held by Propel's hot snapshots")
+                } else {
+                    String::new()
+                }
             ),
         )
         .detail(detail),
@@ -306,7 +326,7 @@ fn hugepages_check(f: &HostFacts, c: &probe::Classification) -> Check {
             Some(t) => ch(
                 Status::Pass,
                 format!(
-                    "{} pages ({}) free at peak; restored to {}",
+                    "{} pages ({}) free at peak{held}; restored to {}",
                     t.free_after,
                     gib(t.free_after),
                     t.baseline
