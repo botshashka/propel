@@ -66,6 +66,8 @@ EOF
       printf '\n[[files]]\nsrc = "paper-global.yml"\ndest = "config/paper-global.yml"\n'
     fi
     printf '\n[server]\n%s\neula = true\nproperties = { level-seed = "propel-it" }\n' "$server"
+    # Modern forwarding refuses a direct login, the warmup join's included.
+    [ "$k" = backend ] && printf '\n[snapshot]\nwarmup_join = false\n'
   } > "$d/propel.toml"
 }
 
