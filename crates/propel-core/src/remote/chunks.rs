@@ -14,12 +14,14 @@
 //! the chunk, and the UFFD handler stops: the supervisor kills the VM (`crashed`, or `stopped`
 //! for a volume, whose next wake cold-boots).
 //!
-//! **One fetch per chunk:** the guest faults 64 KiB blocks across many 2 MiB pages at once, so
-//! the decompressed LRU alone re-reads a page many times over (a local disk wake on a CI runner:
-//! 7899 loads of ~800 chunks). Each verified frame is therefore also kept in a [`Spill`]: a
-//! sparse, already-unlinked file on the store's disk at the frame's `mem.chunks` offset. A page
-//! the LRU dropped is re-read from it (re-verified, then decompressed): no second request, no
-//! RAM held, and nothing left behind by a crash.
+//! **One fetch per chunk:** the UFFD handler serves a whole chunk per fault
+//! ([`PageSource::block_size`] is `page_bytes`), so each chunk is normally fetched, verified and
+//! decompressed once (served at 64 KiB, a CI runner's local disk wake loaded ~800 chunks 7899
+//! times). A chunk read again later (a fault queued before its block was copied, a retry after
+//! `EAGAIN`) comes from the LRU, or else from a [`Spill`]: each verified frame is kept in a
+//! sparse, already-unlinked file on the store's disk at its `mem.chunks` offset and re-read
+//! from there (re-verified, then decompressed): no second request, no RAM held, and nothing
+//! left behind by a crash.
 //!
 //! **Concurrency:** the UFFD handler serves one instance's faults on one thread, so demand
 //! fetches are serial per instance and share the store's keep-alive pool; nothing prefetches
@@ -410,6 +412,10 @@ impl PageSource for RemoteChunks {
             off += n as u64;
         }
         Ok(())
+    }
+
+    fn block_size(&self) -> u64 {
+        self.page_bytes
     }
 
     fn chunk_stats(&self, login: Option<Instant>) -> Option<(ChunkTier, ChunkStats)> {

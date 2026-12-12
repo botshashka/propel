@@ -121,7 +121,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `Instance.uffd.disk|remote`, `bytes_before_login` cut at the forwarder's first player,
   `GateHandle::first_joined`), `uffd` (the native
   userfaultfd handler: Firecracker's socket handshake, one thread per instance serving
-  `UFFDIO_COPY` / `UFFDIO_ZEROPAGE` by aligned 64 KiB block), `instance` (records, listing and lookup,
+  `UFFDIO_COPY` / `UFFDIO_ZEROPAGE` by the source's `block_size`, aligned in the memory file:
+  64 KiB for the hot tier, a whole 2 MiB chunk for the disk and remote tiers, zero and data
+  runs of 64 KiB blocks one ioctl each), `instance` (records, listing and lookup,
   capacity reservations; volume-backed records persist in `$PROPEL_HOME/instances.d`).
   Remote tiers (M8a): `remote` (`RemoteConfig` from `--remote-url` / `PROPEL_REMOTE_*`, path or
   virtual-host addressing, credentials from the environment only; the `RangeGet` / `ObjectStore`

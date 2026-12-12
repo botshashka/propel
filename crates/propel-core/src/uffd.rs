@@ -10,12 +10,20 @@
 //! connection open (it never closes it). The uffd was created `O_NONBLOCK | O_CLOEXEC` with
 //! `UFFD_FEATURE_EVENT_REMOVE`, every region registered in MISSING mode.
 //!
-//! **Faults.** A fault is served as the aligned [`BLOCK`] (64 KiB, the granularity proven in
-//! [CF]) around it, clipped to its region. The kernel's answers: a full copy wakes the range; a
-//! partial one (a page in the block already present) returns the bytes done, and the rest is
-//! resumed page by page, skipping (and waking) present pages; `EAGAIN` with nothing done means
-//! the address space is changing (a pending `UFFD_EVENT_REMOVE`), so the fault is retried after
-//! the queue is drained; `ESRCH` means Firecracker's memory is gone (the VM exited).
+//! **Faults.** A fault is served as the block around it — the source's
+//! [`PageSource::block_size`](crate::pagesource::PageSource::block_size), aligned in the memory
+//! file and clipped to its region: [`BLOCK`] (64 KiB, the granularity proven in [CF]) for a
+//! mapped hot file, a whole 2 MiB chunk for the disk and remote tiers, which verify and
+//! decompress a chunk at a time anyway (served at 64 KiB, a wake decompressed each chunk ~10
+//! times). Within a block, each run of all-zero [`BLOCK`]s is one `UFFDIO_ZEROPAGE` and each
+//! run of data one `UFFDIO_COPY`, so a chunk never costs more memory than 64 KiB blocks did. A
+//! block once served is remembered: a later fault in it (queued before the copy woke its
+//! thread) is served as its one page, so a 2 MiB block never costs 512 `EEXIST`s. The kernel's
+//! answers: a full copy wakes the range; a partial one (a page already present) returns the
+//! bytes done, and the rest is resumed after skipping (and waking) the present page; `EAGAIN`
+//! with nothing done means the address space is changing (a pending `UFFD_EVENT_REMOVE`), so
+//! the fault is retried after the queue is drained; `ESRCH` means Firecracker's memory is gone
+//! (the VM exited).
 //!
 //! **Lifecycle.** One thread per instance; [`linux::UffdServer`] stops and joins it on drop (a
 //! pipe wakes its `poll`), closing the uffd and the socket. A fatal error is recorded for the
@@ -52,16 +60,29 @@ impl Region {
         addr >= self.base_host_virt_addr && addr < self.end()
     }
 
-    /// The block to serve for a fault at `addr`: `(dst, len, src_offset)`, the aligned
-    /// `block` around it clipped to the region (`block` is a multiple of the page size).
+    /// The block to serve for a fault at `addr` (within the region): `(dst, len, src_offset)`,
+    /// the `block` around it aligned **in the memory file** (so a 2 MiB block is exactly one
+    /// chunk, wherever Firecracker mapped the region) and clipped to the region. `block` is a
+    /// multiple of the page size, not necessarily a power of two.
     pub fn block_for(&self, addr: u64, block: u64) -> (u64, u64, u64) {
-        let start = (addr & !(block - 1)).max(self.base_host_virt_addr);
-        let end = ((addr & !(block - 1)) + block).min(self.end());
+        let off = self.offset + (addr - self.base_host_virt_addr);
+        let aligned = off / block * block;
+        let start = aligned.max(self.offset);
+        let end = aligned.saturating_add(block).min(self.offset + self.size);
         (
-            start,
+            self.base_host_virt_addr + (start - self.offset),
             end - start,
-            self.offset + (start - self.base_host_virt_addr),
+            start,
         )
+    }
+
+    /// Which of the region's blocks of `block` bytes holds `addr` (the index of its file-aligned
+    /// block, counted from the region's first), and how many blocks the region touches.
+    pub fn block_index(&self, addr: u64, block: u64) -> (usize, usize) {
+        let first = self.offset / block;
+        let last = (self.offset + self.size - 1) / block;
+        let at = (self.offset + (addr - self.base_host_virt_addr)) / block;
+        ((at - first) as usize, (last - first + 1) as usize)
     }
 
     /// The page holding `addr`.
@@ -92,7 +113,11 @@ pub fn parse_regions(bytes: &[u8], source_len: u64) -> Result<Option<Vec<Region>
                 r.page_size
             )));
         }
-        if r.size == 0 || r.size % r.page_size != 0 || r.base_host_virt_addr % r.page_size != 0 {
+        if r.size == 0
+            || r.size % r.page_size != 0
+            || r.base_host_virt_addr % r.page_size != 0
+            || r.offset % r.page_size != 0
+        {
             return Err(bad(format!("region {r:?} is not page-aligned")));
         }
         if r.base_host_virt_addr.checked_add(r.size).is_none()
@@ -106,9 +131,26 @@ pub fn parse_regions(bytes: &[u8], source_len: u64) -> Result<Option<Vec<Region>
     Ok(Some(regions))
 }
 
-/// The block size for regions of `page_size`: [`BLOCK`], or the page when pages are larger.
-pub fn block_size(page_size: u64) -> u64 {
-    BLOCK.max(page_size)
+/// The block a fault is served as: the source's `source_block`, rounded up to a whole number of
+/// the region's pages.
+pub fn block_size(source_block: u64, page_size: u64) -> u64 {
+    source_block.max(1).next_multiple_of(page_size)
+}
+
+/// A served block split into runs: `(offset, len, all_zero)`, each run whole [`BLOCK`]s (or
+/// pages, when they are larger) of one kind, adjacent runs of different kinds. Every all-zero
+/// run becomes one `UFFDIO_ZEROPAGE` and every data run one `UFFDIO_COPY`.
+pub fn runs(data: &[u8], page_size: u64) -> Vec<(usize, usize, bool)> {
+    let unit = BLOCK.max(page_size) as usize;
+    let mut out: Vec<(usize, usize, bool)> = Vec::new();
+    for (i, part) in data.chunks(unit).enumerate() {
+        let zero = crate::chunks::is_zero(part);
+        match out.last_mut() {
+            Some((_, len, z)) if *z == zero => *len += part.len(),
+            _ => out.push((i * unit, part.len(), zero)),
+        }
+    }
+    out
 }
 
 /// The `_IOC` encoding shared by x86_64 and aarch64 (asm-generic): dir, size, type 0xAA, nr.
@@ -255,19 +297,21 @@ mod tests {
         assert!(e("[]", 1).contains("no memory regions"));
         assert!(e("{\"x\":1}", 1).contains("handshake"));
         assert!(e(&r(4096, 4096, 0, 4096), 4095).contains("beyond"));
-        assert!(e(&r(4096, 4096, u64::MAX, 4096), 1 << 40).contains("beyond"));
+        assert!(e(&r(4096, 4096, u64::MAX - 4095, 4096), 1 << 40).contains("beyond"));
         assert!(e(&r(4096, 4096, 0, 3000), 1 << 20).contains("power of two"));
         assert!(e(&r(4096, 4096, 0, 2048), 1 << 20).contains("power of two"));
         assert!(e(&r(4097, 4096, 0, 4096), 1 << 20).contains("page-aligned"));
         assert!(e(&r(4096, 0, 0, 4096), 1 << 20).contains("page-aligned"));
         assert!(e(&r(4096, 6000, 0, 4096), 1 << 20).contains("page-aligned"));
+        assert!(e(&r(4096, 4096, 100, 4096), 1 << 20).contains("page-aligned"));
         assert!(e(&r(u64::MAX - 4095, 8192, 0, 4096), 1 << 20).contains("beyond"));
         let err = parse_regions(b"[]", 1).unwrap_err();
         assert_eq!(err.code(), propel_proto::ErrorCode::RestoreFailed);
     }
 
     #[test]
-    fn blocks_are_aligned_and_clipped_to_their_region() {
+    fn blocks_are_aligned_in_the_file_and_clipped_to_their_region() {
+        // Mapped at 0x13000, its bytes at file offset 0x5000..0x25000.
         let r = Region {
             base_host_virt_addr: 0x1_0000 + 0x3000,
             size: 0x2_0000,
@@ -275,21 +319,88 @@ mod tests {
             page_size: 4096,
         };
         assert!(r.contains(r.base_host_virt_addr) && !r.contains(r.end()));
-        // A fault in the first, partial block: clipped at the region's start.
-        assert_eq!(r.block_for(0x1_3100, BLOCK), (0x1_3000, 0xD000, 0x5000));
-        // A whole block in the middle.
-        assert_eq!(
-            r.block_for(0x2_4444, BLOCK),
-            (0x2_0000, 0x1_0000, 0x5000 + 0xD000)
-        );
-        // The last block, clipped at the region's end (0x33000).
-        assert_eq!(
-            r.block_for(0x3_2FFF, BLOCK),
-            (0x3_0000, 0x3000, 0x5000 + 0x1_D000)
-        );
+        // A fault in the first, partial block (file 0x0..0x10000): clipped at the region's start.
+        assert_eq!(r.block_for(0x1_3100, BLOCK), (0x1_3000, 0xB000, 0x5000));
+        // A whole block in the middle: file 0x10000..0x20000, at 0x1E000 in memory.
+        assert_eq!(r.block_for(0x2_4444, BLOCK), (0x1_E000, 0x1_0000, 0x1_0000));
+        // The last block, clipped at the region's end (file 0x25000, memory 0x33000).
+        assert_eq!(r.block_for(0x3_2FFF, BLOCK), (0x2_E000, 0x5000, 0x2_0000));
         assert_eq!(r.page_of(0x2_4444), 0x2_4000);
-        assert_eq!(block_size(4096), BLOCK);
-        assert_eq!(block_size(2 << 20), 2 << 20);
+        assert_eq!(
+            (r.block_index(0x1_3100, BLOCK), r.block_index(0x3_2FFF, BLOCK)),
+            ((0, 3), (2, 3))
+        );
+        assert_eq!(block_size(BLOCK, 4096), BLOCK);
+        assert_eq!(block_size(BLOCK, 2 << 20), 2 << 20);
+        assert_eq!(block_size(2 << 20, 4096), 2 << 20);
+        assert_eq!(block_size(6 << 10, 4096), 8 << 10, "whole pages");
+        assert_eq!(block_size(0, 4096), 4096);
+    }
+
+    #[test]
+    fn a_2mib_chunk_is_one_block_wherever_the_region_is_mapped() {
+        const CHUNK: u64 = 2 << 20;
+        // Mapped 64 KiB past a 2 MiB boundary (anonymous memory need not be 2 MiB aligned), the
+        // file from 0: a fault anywhere in chunk 1 serves exactly chunk 1.
+        let r = Region {
+            base_host_virt_addr: 0x7f00_0001_0000,
+            size: 8 << 20,
+            offset: 0,
+            page_size: 4096,
+        };
+        let in_chunk1 = r.base_host_virt_addr + CHUNK + 0x1_2345;
+        assert_eq!(
+            r.block_for(in_chunk1, CHUNK),
+            (r.base_host_virt_addr + CHUNK, CHUNK, CHUNK)
+        );
+        assert_eq!(r.block_index(in_chunk1, CHUNK), (1, 4));
+        // A region whose file range starts and ends mid-chunk (x86's second region at a
+        // non-chunk offset): its first and last blocks are clipped to it.
+        let r = Region {
+            base_host_virt_addr: 0x1000_0000,
+            size: 3 << 20,
+            offset: CHUNK + (1 << 20),
+            page_size: 4096,
+        };
+        assert_eq!(r.block_for(0x1000_0000, CHUNK), (0x1000_0000, 1 << 20, 3 << 20));
+        assert_eq!(
+            r.block_for(0x1000_0000 + (2 << 20), CHUNK),
+            (0x1000_0000 + (1 << 20), CHUNK, 4 << 20)
+        );
+        assert_eq!(r.block_index(r.end() - 1, CHUNK), (1, 2));
+        // A non-power-of-two block (a chunk index's page_bytes need only be whole pages).
+        let r = Region {
+            base_host_virt_addr: 0x10_0000,
+            size: 0x10_000,
+            offset: 0,
+            page_size: 4096,
+        };
+        assert_eq!(r.block_for(0x10_4000, 0x3000), (0x10_3000, 0x3000, 0x3000));
+        assert_eq!(r.block_for(0x10_F000, 0x3000), (0x10_F000, 0x1000, 0xF000));
+    }
+
+    #[test]
+    fn a_block_splits_into_zero_and_data_runs() {
+        let b = BLOCK as usize;
+        assert_eq!(runs(&[], 4096), []);
+        assert_eq!(runs(&vec![0u8; 32 * b], 4096), [(0, 32 * b, true)]);
+        let mut v = vec![0u8; 5 * b + 4096];
+        v[b + 7] = 1; // block 1 data
+        v[2 * b] = 1; // block 2 data
+        v[5 * b + 100] = 1; // the short tail data
+        assert_eq!(
+            runs(&v, 4096),
+            [
+                (0, b, true),
+                (b, 2 * b, false),
+                (3 * b, 2 * b, true),
+                (5 * b, 4096, false)
+            ]
+        );
+        // Larger pages are the unit.
+        let mut v = vec![0u8; 3 << 21];
+        v[(2 << 21) + 1] = 1;
+        assert_eq!(runs(&v, 2 << 20), [(0, 2 << 21, true), (2 << 21, 2 << 20, false)]);
     }
 
     #[test]

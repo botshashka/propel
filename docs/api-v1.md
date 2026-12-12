@@ -1350,7 +1350,7 @@ counters, refreshed while the instance runs.
 |---|---|
 | `demand_faults` | page-fault events served |
 | `bytes_copied` | bytes served with `UFFDIO_COPY` |
-| `zero_blocks` | blocks served with `UFFDIO_ZEROPAGE` (all-zero in the snapshot) |
+| `zero_blocks` | 64 KiB blocks served with `UFFDIO_ZEROPAGE` (all-zero in the snapshot) |
 | `eexist` | faults whose block was already (partly) present |
 | `eagain` | faults deferred because the kernel answered `EAGAIN` |
 | `removes` | `UFFD_EVENT_REMOVE` events (none without a balloon device) |

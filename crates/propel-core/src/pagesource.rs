@@ -40,6 +40,16 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// How much the UFFD handler serves per fault (aligned in the image): [`BLOCK`] for a
+    /// mapped file, whose reads cost nothing; a chunked source's whole page, which it verifies
+    /// and decompresses at once anyway, so each chunk is loaded once per restore rather than
+    /// once per 64 KiB.
+    ///
+    /// [`BLOCK`]: crate::uffd::BLOCK
+    fn block_size(&self) -> u64 {
+        crate::uffd::BLOCK
+    }
+
     /// A chunked source's paging counters, `bytes_before_login` cut at `login` (when the first
     /// player joined); `None` for a mapped file.
     fn chunk_stats(&self, _login: Option<Instant>) -> Option<(ChunkTier, ChunkStats)> {
@@ -130,8 +140,9 @@ impl Telemetry {
 }
 
 /// Decoded 2 MiB pages, least recently used evicted first: what [`ChunkSource`] and
-/// `RemoteChunks` serve faults from (a restoring guest faults in 64 KiB blocks from a few pages at
-/// a time).
+/// `RemoteChunks` serve reads from. The UFFD handler reads a whole page per fault, so a page is
+/// normally loaded once; the cache absorbs the odd later read of one (a fault queued before its
+/// block was copied, a retry after `EAGAIN`).
 #[derive(Debug)]
 pub struct PageCache {
     cap: usize,
@@ -281,9 +292,11 @@ impl PageSource for MappedFile {
     }
 }
 
-/// Decompressed pages a [`ChunkSource`] keeps (32 MiB of 2 MiB pages). A restoring guest faults
-/// in 64 KiB blocks from a few pages at a time: with one page cached, faults alternating between
-/// two pages decompressed each again and again (~4800 decodes for ~130 pages, ~8 s to SLP).
+/// Decompressed pages a [`ChunkSource`] keeps (32 MiB of 2 MiB pages). Served in 64 KiB blocks,
+/// a restoring guest faulted into a few pages at a time, decompressing each again and again
+/// (one page cached: ~4800 decodes for ~130 pages; sixteen: still ~10 per page on a CI wake).
+/// Whole-page blocks ([`PageSource::block_size`]) load each page once; the cache stays for the
+/// reads that come back to one.
 pub const CHUNK_CACHE_PAGES: usize = 16;
 
 /// The disk tier read in place: each stored 2 MiB page is verified (sha256) and decompressed
@@ -393,6 +406,10 @@ impl<R: Read + Seek + Send> PageSource for ChunkSource<R> {
         Ok(())
     }
 
+    fn block_size(&self) -> u64 {
+        self.page_bytes
+    }
+
     fn chunk_stats(&self, login: Option<Instant>) -> Option<(ChunkTier, ChunkStats)> {
         Some((ChunkTier::Disk, self.telemetry.stats(login)))
     }
@@ -469,6 +486,21 @@ mod tests {
         assert!(src.read_at(v.len() as u64 - 1, &mut [0u8; 2]).is_err());
         assert!(src.read_at(u64::MAX, &mut [0u8; 1]).is_err());
         assert!(format!("{src:?}").contains("page_bytes: 4096"));
+    }
+
+    #[test]
+    fn a_chunked_source_is_served_a_chunk_per_fault_a_mapped_file_64_kib() {
+        let v = image();
+        assert_eq!(chunked(&v, 4096).block_size(), 4096);
+        assert_eq!(chunked(&v, 8192).block_size(), 8192);
+        let m = MappedFile::open(&std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(m.block_size(), crate::uffd::BLOCK);
+        // A whole-chunk read decodes the chunk once, the zero one not at all.
+        let src = chunked(&v, 8192);
+        let mut buf = vec![0u8; 8192];
+        src.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, v[..8192]);
+        assert_eq!(src.chunk_stats(None).unwrap().1.requests, 1);
     }
 
     #[test]

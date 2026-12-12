@@ -24,7 +24,7 @@ fn remote(policy: FetchPolicy) -> (Arc<MemStore>, RemoteChunks) {
 
 fn read_all(src: &RemoteChunks) -> Result<Vec<u8>> {
     let mut out = vec![0u8; src.len() as usize];
-    // Faults come in 64 KiB blocks; the fixture's pages are 4 KiB, so a block spans pages.
+    // Reads that straddle the fixture's 4 KiB pages.
     for (i, c) in out.chunks_mut(3000).enumerate() {
         src.read_at(i as u64 * 3000, c)?;
     }
@@ -413,4 +413,24 @@ fn a_spilled_frame_that_changed_is_fetched_again() {
     let f = d.path().join("file");
     std::fs::write(&f, b"x").unwrap();
     assert!(Spill::create(&f.join("op")).is_err());
+}
+
+#[test]
+fn faults_are_served_a_whole_chunk_at_a_time_one_request_each() {
+    let (m, src, img) = many_pages();
+    assert_eq!(src.block_size(), PAGE, "a chunk per fault, not 64 KiB");
+    // What the UFFD handler does with that block size: one read of the whole chunk around a
+    // fault, for faults spread over more chunks than the LRU holds. No spill: each chunk is
+    // still fetched exactly once.
+    let pages = img.len() as u64 / PAGE;
+    let mut buf = vec![0u8; PAGE as usize];
+    for p in (0..pages).rev() {
+        src.read_at(p * PAGE, &mut buf).unwrap();
+        assert!(
+            buf[..] == img[(p * PAGE) as usize..][..PAGE as usize],
+            "chunk {p}"
+        );
+    }
+    assert_eq!(gets(&m), pages as usize);
+    assert_eq!(src.chunk_stats(None).unwrap().1.requests, pages);
 }

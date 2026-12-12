@@ -2,8 +2,8 @@
 //! module for the protocol.
 
 use super::{
-    Event, MAX_SAMPLES, MSG_BYTES, Region, UFFDIO_COPY, UFFDIO_UNREGISTER, UFFDIO_WAKE, UFFDIO_ZEROPAGE,
-    block_size, decode, parse_regions, percentiles,
+    BLOCK, Event, MAX_SAMPLES, MSG_BYTES, Region, UFFDIO_COPY, UFFDIO_UNREGISTER, UFFDIO_WAKE,
+    UFFDIO_ZEROPAGE, block_size, decode, parse_regions, percentiles, runs,
 };
 use crate::pagesource::PageSource;
 use crate::{PropelError, Result};
@@ -26,7 +26,8 @@ const RETRY: Duration = Duration::from_millis(1);
 struct Counters {
     demand_faults: AtomicU64,
     bytes_copied: AtomicU64,
-    zero_blocks: AtomicU64,
+    /// Bytes placed with `UFFDIO_ZEROPAGE` (reported in 64 KiB `zero_blocks`).
+    bytes_zeroed: AtomicU64,
     eexist: AtomicU64,
     eagain: AtomicU64,
     removes: AtomicU64,
@@ -177,7 +178,7 @@ impl UffdServer {
         let s = UffdStats {
             demand_faults: get(&c.demand_faults),
             bytes_copied: get(&c.bytes_copied),
-            zero_blocks: get(&c.zero_blocks),
+            zero_blocks: get(&c.bytes_zeroed).div_ceil(BLOCK),
             eexist: get(&c.eexist),
             eagain: get(&c.eagain),
             removes: get(&c.removes),
@@ -437,20 +438,59 @@ enum Served {
 struct Server<'a> {
     uffd: Uffd<'a>,
     regions: Vec<Region>,
+    /// Per region, which of its blocks were served whole (one bit per block).
+    served: Vec<Vec<u64>>,
+    /// The block a fault is served as ([`block_size`] of the source's and the region's page).
+    blocks: Vec<u64>,
     source: &'a dyn PageSource,
     counters: &'a Counters,
     cause: &'a Mutex<Option<PropelError>>,
     buf: Vec<u8>,
 }
 
-impl Server<'_> {
+impl<'a> Server<'a> {
+    fn new(
+        uffd: Uffd<'a>,
+        regions: Vec<Region>,
+        source: &'a dyn PageSource,
+        counters: &'a Counters,
+        cause: &'a Mutex<Option<PropelError>>,
+    ) -> Server<'a> {
+        let blocks: Vec<u64> = regions
+            .iter()
+            .map(|r| block_size(source.block_size(), r.page_size))
+            .collect();
+        let served = regions
+            .iter()
+            .zip(&blocks)
+            .map(|(r, &b)| vec![0u64; r.block_index(r.base_host_virt_addr, b).1.div_ceil(64)])
+            .collect();
+        let max = blocks.iter().copied().max().unwrap_or(BLOCK);
+        Server {
+            uffd,
+            regions,
+            served,
+            blocks,
+            source,
+            counters,
+            cause,
+            buf: Vec::with_capacity(max as usize),
+        }
+    }
+
     fn serve(&mut self, addr: u64) -> std::result::Result<Served, String> {
-        let r = *self
+        let i = self
             .regions
             .iter()
-            .find(|r| r.contains(addr))
+            .position(|r| r.contains(addr))
             .ok_or_else(|| format!("fault at {addr:#x} outside every guest region"))?;
-        let (dst, len, src_off) = r.block_for(addr, block_size(r.page_size));
+        let r = self.regions[i];
+        let (bit, _) = r.block_index(addr, self.blocks[i]);
+        let whole = self.served[i][bit / 64] & (1 << (bit % 64)) == 0;
+        // A fault in a block already served was queued before the copy woke its thread: serve
+        // its one page (normally `EEXIST`, then a wake), never the whole block again.
+        let block = if whole { self.blocks[i] } else { r.page_size };
+        let (dst, len, src_off) = r.block_for(addr, block);
         let n = len as usize;
         let data: &[u8] = match self.source.mapped(src_off, n) {
             Some(d) => d,
@@ -464,40 +504,20 @@ impl Server<'_> {
                 &self.buf[..n]
             }
         };
-        let zero = crate::chunks::is_zero(data);
-        let (mut at, end, mut existed) = (dst, dst + len, false);
-        // How much one ioctl covers: the rest of the block, or a page once part of it turned
-        // out unregistered.
-        let mut step = len;
-        while at < end {
-            let off = (at - dst) as usize;
-            let n = step.min(end - at);
-            let res = if zero {
-                self.uffd.zero(at, n)?
-            } else {
-                self.uffd.copy(at, &data[off..off + n as usize])?
-            };
-            match res {
-                Fill::Done => {
-                    self.account(zero, n);
-                    at += n;
-                }
-                Fill::Partial(k) => {
-                    self.account(zero, k);
-                    at += k;
-                }
-                Fill::Exists => {
-                    // Present already (another vCPU's block): skip the page.
-                    existed = true;
-                    at += r.page_size;
-                }
-                // Page by page from here; a page that is itself unregistered is skipped (its
-                // faulting thread was woken by the unregister and gets a fresh zero page).
-                Fill::Unregistered if step > r.page_size => step = r.page_size,
-                Fill::Unregistered => at += r.page_size,
-                // Nothing of this attempt was placed (`Partial` covers progress).
-                Fill::Again => return Ok(Served::Again),
-                Fill::Gone => return Ok(Served::Gone),
+        let mut existed = false;
+        for (off, n, zero) in runs(data, r.page_size) {
+            let run = &data[off..off + n];
+            match fill_run(
+                &self.uffd,
+                self.counters,
+                &r,
+                dst + off as u64,
+                run,
+                zero,
+                &mut existed,
+            )? {
+                Served::Yes => {}
+                other => return Ok(other),
             }
         }
         if existed {
@@ -505,15 +525,10 @@ impl Server<'_> {
             // The faulting page may be one that was present: make sure its thread runs.
             let _ = self.uffd.range_op(UFFDIO_WAKE, r.page_of(addr), r.page_size);
         }
-        Ok(Served::Yes)
-    }
-
-    fn account(&self, zero: bool, bytes: u64) {
-        if zero {
-            self.counters.zero_blocks.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.counters.bytes_copied.fetch_add(bytes, Ordering::Relaxed);
+        if whole {
+            self.served[i][bit / 64] |= 1 << (bit % 64);
         }
+        Ok(Served::Yes)
     }
 
     /// A `UFFD_EVENT_REMOVE` (only a balloon causes one): the range stops being served, so a
@@ -521,6 +536,65 @@ impl Server<'_> {
     fn remove(&self, start: u64, end: u64) {
         let _ = self.uffd.range_op(UFFDIO_UNREGISTER, start, end - start);
         self.counters.removes.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Places one run of a block (`data`, all zeros when `zero`) at `dst` in region `r`: one ioctl
+/// for the whole run, resumed past a page already present (`EEXIST`), page by page once part of
+/// it turns out unregistered.
+fn fill_run(
+    uffd: &Uffd<'_>,
+    counters: &Counters,
+    r: &Region,
+    dst: u64,
+    data: &[u8],
+    zero: bool,
+    existed: &mut bool,
+) -> std::result::Result<Served, String> {
+    let end = dst + data.len() as u64;
+    let mut at = dst;
+    // How much one ioctl covers: the rest of the run, or a page once part of it turned out
+    // unregistered.
+    let mut step = data.len() as u64;
+    while at < end {
+        let off = (at - dst) as usize;
+        let n = step.min(end - at);
+        let res = if zero {
+            uffd.zero(at, n)?
+        } else {
+            uffd.copy(at, &data[off..off + n as usize])?
+        };
+        match res {
+            Fill::Done => {
+                account(counters, zero, n);
+                at += n;
+            }
+            Fill::Partial(k) => {
+                account(counters, zero, k);
+                at += k;
+            }
+            Fill::Exists => {
+                // Present already (another vCPU's fault): skip the page.
+                *existed = true;
+                at += r.page_size;
+            }
+            // Page by page from here; a page that is itself unregistered is skipped (its
+            // faulting thread was woken by the unregister and gets a fresh zero page).
+            Fill::Unregistered if step > r.page_size => step = r.page_size,
+            Fill::Unregistered => at += r.page_size,
+            // Nothing of this attempt was placed (`Partial` covers progress).
+            Fill::Again => return Ok(Served::Again),
+            Fill::Gone => return Ok(Served::Gone),
+        }
+    }
+    Ok(Served::Yes)
+}
+
+fn account(counters: &Counters, zero: bool, bytes: u64) {
+    if zero {
+        counters.bytes_zeroed.fetch_add(bytes, Ordering::Relaxed);
+    } else {
+        counters.bytes_copied.fetch_add(bytes, Ordering::Relaxed);
     }
 }
 
@@ -563,15 +637,13 @@ fn serve(
         .peer_pid
         .store(u64::from(peer_pid(&stream)), Ordering::SeqCst);
     shared.connected.store(true, Ordering::SeqCst);
-    let page = regions.iter().map(|r| r.page_size).max().unwrap_or(4096);
-    let mut srv = Server {
-        uffd: Uffd { fd: &uffd_fd },
+    let mut srv = Server::new(
+        Uffd { fd: &uffd_fd },
         regions,
         source,
-        counters: &shared.counters,
-        cause: &shared.cause,
-        buf: Vec::with_capacity(block_size(page) as usize),
-    };
+        &shared.counters,
+        &shared.cause,
+    );
     let mut pending: Vec<(u64, Instant)> = Vec::new();
     let mut retry: Vec<(u64, Instant)> = Vec::new();
     let mut events = Vec::new();
@@ -877,6 +949,200 @@ mod tests {
         );
         assert_eq!(m[0], img[0], "other blocks are still served");
         assert_eq!(srv.failed(), None);
+    }
+
+    /// A chunked source that records every read (offset, length) the handler makes.
+    #[derive(Debug)]
+    struct Counting {
+        inner: crate::pagesource::ChunkSource<std::io::Cursor<Vec<u8>>>,
+        reads: Mutex<Vec<(u64, usize)>>,
+    }
+
+    impl PageSource for Counting {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+        fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<()> {
+            self.reads.lock().unwrap().push((off, dst.len()));
+            self.inner.read_at(off, dst)
+        }
+        fn block_size(&self) -> u64 {
+            self.inner.block_size()
+        }
+    }
+
+    const CHUNK: usize = 2 << 20;
+
+    /// Four chunks and a 192 KiB tail: chunk 0 data, chunk 1 all zero (omitted from the
+    /// disk tier), chunk 2 alternating 64 KiB zero and data blocks, chunk 3 data, the tail data.
+    fn chunked_image() -> (Vec<u8>, Counting) {
+        let len = 4 * CHUNK + (192 << 10);
+        let b = BLOCK as usize;
+        let img: Vec<u8> = (0..len)
+            .map(|i| match i / CHUNK {
+                1 => 0,
+                2 if (i / b).is_multiple_of(2) => 0,
+                _ => (i % 251) as u8 + 1,
+            })
+            .collect();
+        let mut out = Vec::new();
+        let index = crate::chunks::write_chunks(&img[..], CHUNK as u64, &mut out).unwrap();
+        let inner = crate::pagesource::ChunkSource::new(index, std::io::Cursor::new(out)).unwrap();
+        assert_eq!(inner.block_size(), CHUNK as u64);
+        (
+            img,
+            Counting {
+                inner,
+                reads: Mutex::new(Vec::new()),
+            },
+        )
+    }
+
+    /// The disk tier's 2 MiB chunks are served whole: one read and decompression per chunk
+    /// however many threads fault into it, a tail clipped to the region, zero runs by zeropage.
+    #[test]
+    fn serves_whole_chunks_from_a_chunked_source() {
+        let (img, src) = chunked_image();
+        let len = img.len();
+        let Some(vm) = FakeVm::new(len) else { return };
+        let src = Arc::new(src);
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("uffd.sock");
+        let srv = UffdServer::start(&sock, src.clone(), Duration::from_secs(10)).unwrap();
+        let _keep = vm.handshake(&sock);
+        wait_for(|| srv.connected());
+        let base = vm.base as usize;
+        std::thread::scope(|s| {
+            for k in 0..4 {
+                s.spawn(move || {
+                    // SAFETY: the mapping outlives the scope.
+                    let m = unsafe { std::slice::from_raw_parts(base as *const u8, len) };
+                    let mut sum = 0u64;
+                    for i in (k * 4096..len).step_by(4 * 4096) {
+                        sum += u64::from(m[i]);
+                    }
+                    sum
+                });
+            }
+        });
+        assert!(vm.slice() == &img[..], "guest memory matches the image");
+        let reads = src.reads.lock().unwrap().clone();
+        let whole: Vec<_> = reads.iter().filter(|(_, n)| *n > 4096).copied().collect();
+        // Each chunk read once, whole (the tail clipped to the image), whatever the faults.
+        let mut chunks: Vec<_> = whole.clone();
+        chunks.sort_unstable();
+        assert_eq!(
+            chunks,
+            [
+                (0, CHUNK),
+                (CHUNK as u64, CHUNK),
+                (2 * CHUNK as u64, CHUNK),
+                (3 * CHUNK as u64, CHUNK),
+                (4 * CHUNK as u64, 192 << 10)
+            ],
+            "{reads:?}"
+        );
+        // Anything else was a fault queued before its block landed: one page each.
+        assert!(
+            reads.iter().all(|(_, n)| *n == 4096 || *n >= 192 << 10),
+            "{reads:?}"
+        );
+        assert_eq!(src.inner.decoded(), 5, "each chunk loaded once");
+        let (_, cs) = src.inner.chunk_stats(None).unwrap();
+        assert_eq!(cs.requests, 4, "the zero chunk costs no read");
+        wait_for(|| {
+            let st = srv.stats(None);
+            st.bytes_copied >= (2 * CHUNK + CHUNK / 2 + (192 << 10)) as u64
+        });
+        let st = srv.stats(None);
+        assert_eq!(
+            st.bytes_copied,
+            (2 * CHUNK + CHUNK / 2 + (192 << 10)) as u64,
+            "{st:?}"
+        );
+        // Chunk 1's 32 blocks and chunk 2's 16 zero ones.
+        assert_eq!(st.zero_blocks, 48, "{st:?}");
+        assert!(st.demand_faults >= 5, "{st:?}");
+        assert_eq!(srv.failed(), None);
+    }
+
+    /// A 2 MiB block with pages already present (here placed by hand, as another vCPU's fault
+    /// would) is resumed past each one, copy and zeropage alike; a later fault in a served block
+    /// reads and tries just its page.
+    #[test]
+    fn a_whole_chunk_resumes_past_present_pages_and_a_stale_fault_costs_one_page() {
+        let (img, src) = chunked_image();
+        let len = img.len();
+        let Some(vm) = FakeVm::new(len) else { return };
+        let region = Region {
+            base_host_virt_addr: vm.base as u64,
+            size: len as u64,
+            offset: 0,
+            page_size: 4096,
+        };
+        let uffd = Uffd { fd: &vm.uffd };
+        let marker = vec![0xEEu8; 4096];
+        // A present page in the middle of data chunk 0 and of zero chunk 1.
+        let (p0, p1) = (
+            vm.base as u64 + 5 * 4096,
+            vm.base as u64 + CHUNK as u64 + 9 * 4096,
+        );
+        assert_eq!(uffd.copy(p0, &marker), Ok(Fill::Done));
+        assert_eq!(uffd.copy(p1, &marker), Ok(Fill::Done));
+        let counters = Counters::default();
+        let cause = Mutex::new(None);
+        let mut srv = Server::new(uffd, vec![region], &src, &counters, &cause);
+        assert_eq!(srv.blocks, [CHUNK as u64]);
+        assert_eq!(srv.served, [vec![0u64; 1]], "5 blocks, one word");
+        for c in 0..5u64 {
+            let fault = vm.base as u64 + c * CHUNK as u64 + 3 * 4096 + 17;
+            assert_eq!(srv.serve(fault), Ok(Served::Yes), "chunk {c}");
+        }
+        assert_eq!(srv.served[0][0], 0b1_1111);
+        assert_eq!(counters.eexist.load(Ordering::Relaxed), 2);
+        let mut want = img.clone();
+        want[5 * 4096..6 * 4096].fill(0xEE);
+        want[CHUNK + 9 * 4096..CHUNK + 10 * 4096].fill(0xEE);
+        assert!(
+            vm.slice() == &want[..],
+            "the present pages are kept, the rest served"
+        );
+        assert_eq!(src.reads.lock().unwrap().len(), 5);
+        // A fault left over in a served block: its page alone, which exists (then a wake).
+        assert_eq!(
+            srv.serve(vm.base as u64 + 2 * CHUNK as u64 + 100),
+            Ok(Served::Yes)
+        );
+        assert_eq!(src.reads.lock().unwrap().last(), Some(&(2 * CHUNK as u64, 4096)));
+        assert_eq!(counters.eexist.load(Ordering::Relaxed), 3);
+        assert!(
+            srv.serve(vm.base as u64 + len as u64)
+                .unwrap_err()
+                .contains("outside")
+        );
+    }
+
+    /// A source that fails its reads names its error for the supervisor.
+    #[test]
+    fn a_failed_chunk_read_is_recorded_as_the_cause() {
+        let (img, _) = chunked_image();
+        let mut out = Vec::new();
+        let index = crate::chunks::write_chunks(&img[..], CHUNK as u64, &mut out).unwrap();
+        out[10] ^= 0xFF;
+        let src = crate::pagesource::ChunkSource::new(index, std::io::Cursor::new(out)).unwrap();
+        let Some(vm) = FakeVm::new(img.len()) else { return };
+        let region = Region {
+            base_host_virt_addr: vm.base as u64,
+            size: img.len() as u64,
+            offset: 0,
+            page_size: 4096,
+        };
+        let (counters, cause) = (Counters::default(), Mutex::new(None));
+        let mut srv = Server::new(Uffd { fd: &vm.uffd }, vec![region], &src, &counters, &cause);
+        let e = srv.serve(vm.base as u64).unwrap_err();
+        assert!(e.contains("corrupt"), "{e}");
+        assert!(cause.lock().unwrap().is_some());
+        assert_eq!(srv.served[0][0], 0, "nothing marked served");
     }
 
     #[test]
