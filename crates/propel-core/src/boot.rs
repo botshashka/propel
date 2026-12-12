@@ -329,6 +329,7 @@ pub fn ms(d: Duration) -> f64 {
 
 static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn on_stop(_: libc::c_int) {
     STOP.store(true, std::sync::atomic::Ordering::SeqCst);
 }
@@ -336,6 +337,8 @@ extern "C" fn on_stop(_: libc::c_int) {
 /// Routes SIGINT and SIGTERM to [`stop_requested`] (the handler only sets a flag), so a held
 /// boot or a log follow ends cleanly.
 pub fn install_stop_signals() {
+    // On Windows, Ctrl-C ends the process (nothing there holds a VM).
+    #[cfg(unix)]
     // SAFETY: a plain sigaction with an async-signal-safe handler.
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();

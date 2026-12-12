@@ -9,9 +9,11 @@
 //! Test builds (and the `testkit` feature) print through `eprint!` instead, so the test
 //! harness captures the lines of in-process daemons.
 
+#[cfg(unix)]
 use std::os::fd::RawFd;
 
 /// Writes all of `buf` to `fd`, retrying partial writes and `EINTR`.
+#[cfg(unix)]
 pub fn write_fd(fd: RawFd, mut buf: &[u8]) -> std::io::Result<()> {
     while !buf.is_empty() {
         // SAFETY: write(2) from a live slice of the length we pass.
@@ -42,11 +44,13 @@ pub fn render(args: std::fmt::Arguments<'_>) -> String {
 /// the daemon.
 pub fn line(args: std::fmt::Arguments<'_>) {
     let s = render(args);
-    if cfg!(any(test, feature = "testkit")) {
-        eprint!("{s}");
-    } else {
+    #[cfg(unix)]
+    if !cfg!(any(test, feature = "testkit")) {
         let _ = write_fd(libc::STDERR_FILENO, s.as_bytes());
+        return;
     }
+    // Tests, and Windows (which runs no daemon).
+    eprint!("{s}");
 }
 
 /// `eprintln!` for the daemon: [`line`] with `format!` arguments.
@@ -57,7 +61,7 @@ macro_rules! logln {
     };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::Read;

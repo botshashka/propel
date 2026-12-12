@@ -10,7 +10,9 @@ use propel_core::assets::{
 };
 use propel_core::macos::MacFacts;
 use propel_core::probe::{HostFacts, KvmAccess, KvmFacts};
-use propel_core::setup::{Runner, UDEV_RULE_PATH};
+use propel_core::setup::Runner;
+#[cfg(unix)]
+use propel_core::setup::UDEV_RULE_PATH;
 use propel_core::{PropelError, Result};
 use propel_proto::{ErrorBody, ErrorCode};
 use serde_json::Value;
@@ -30,7 +32,7 @@ fn golden(name: &str) -> HostSnapshot {
 fn linux(name: &str) -> HostFacts {
     match golden(name) {
         HostSnapshot::Linux(f) => *f,
-        HostSnapshot::Macos(_) => unreachable!(),
+        HostSnapshot::Macos(_) | HostSnapshot::Windows(_) => unreachable!(),
     }
 }
 
@@ -402,6 +404,7 @@ Ready: this Mac can run Propel (its Linux VM, propel-vm, starts on demand and sl
 
 // ---- setup ----
 
+#[cfg(unix)]
 #[test]
 fn setup_installs_then_reruns_without_downloading() {
     let h = Host::new(golden("azure-hyperv-nested.json"));

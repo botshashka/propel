@@ -27,7 +27,6 @@ use crate::manifest::HotKind;
 use crate::{PropelError, Result};
 use sha2::{Digest as _, Sha256};
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 pub const RUN_DIR: &str = "/run/propel";
@@ -188,7 +187,7 @@ impl Store {
     /// Shared hold on the store (a build): any number at once, never alongside an exclusive one.
     pub fn lock_shared(&self) -> Result<StoreLock> {
         self.lock(
-            libc::LOCK_SH,
+            crate::fsx::LockKind::Shared,
             "a running `propel snapshots rm`/`prune`/`warm` (wait for it to finish, then re-run)",
         )
     }
@@ -196,12 +195,12 @@ impl Store {
     /// Exclusive hold (rm, prune, warm): staging dirs are only removed while no build runs.
     pub fn lock_exclusive(&self) -> Result<StoreLock> {
         self.lock(
-            libc::LOCK_EX,
+            crate::fsx::LockKind::Exclusive,
             "a running `propel build` or snapshot command (wait for it to finish, then re-run)",
         )
     }
 
-    fn lock(&self, how: libc::c_int, holder: &str) -> Result<StoreLock> {
+    fn lock(&self, how: crate::fsx::LockKind, holder: &str) -> Result<StoreLock> {
         let path = self.lock_file();
         let dir = crate::fsx::parent_dir(&path);
         std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
@@ -217,12 +216,8 @@ impl Store {
                 },
                 _ => PropelError::io("open", &path, e),
             })?;
-        // SAFETY: flock on an fd we own.
-        if unsafe { libc::flock(f.as_raw_fd(), how | libc::LOCK_NB) } != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
-                return Err(PropelError::io("lock", &path, err));
-            }
+        let taken = crate::fsx::try_lock(&f, how, false).map_err(|e| PropelError::io("lock", &path, e))?;
+        if !taken {
             return Err(PropelError::InUse {
                 kind: "store".into(),
                 id: self.home.display().to_string(),
@@ -318,7 +313,25 @@ pub struct StoreLock {
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
+/// `N` (≤ 256) random bytes from the kernel. On Windows (the client, which mints no ids or tokens
+/// a daemon trusts) they are SipHash outputs of a counter under std's per-process random keys,
+/// which std seeds from the system RNG (`ProcessPrng`).
+#[cfg(windows)]
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    use std::hash::{BuildHasher, Hasher};
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let keys = std::hash::RandomState::new();
+    let mut b = [0u8; N];
+    for chunk in b.chunks_mut(8) {
+        let mut h = keys.build_hasher();
+        h.write_u64(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        chunk.copy_from_slice(&h.finish().to_le_bytes()[..chunk.len()]);
+    }
+    b
+}
+
 /// `N` (≤ 256) random bytes from the kernel.
+#[cfg(unix)]
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     const { assert!(N <= 256, "getentropy fills at most 256 bytes") };
     let mut b = [0u8; N];

@@ -1,5 +1,6 @@
 use super::*;
 use crate::testkit::{FakeLima, LIMA_LIST, PAYLOAD, bridge, lima_socket};
+use propel_core::duration::HumanDuration;
 use propel_core::macos::VmShape;
 use propel_proto::ErrorCode;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};

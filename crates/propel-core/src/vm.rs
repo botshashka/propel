@@ -26,10 +26,13 @@ pub struct Exited {
 
 impl Exited {
     pub fn from_status(st: std::process::ExitStatus) -> Exited {
-        use std::os::unix::process::ExitStatusExt;
+        #[cfg(unix)]
+        let signal = std::os::unix::process::ExitStatusExt::signal(&st);
+        #[cfg(not(unix))]
+        let signal = None;
         Exited {
             code: st.code(),
-            signal: st.signal(),
+            signal,
         }
     }
 }

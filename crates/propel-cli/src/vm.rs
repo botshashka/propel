@@ -1,21 +1,19 @@
-//! `propel vm start|stop|status|shell|destroy|config|upgrade` (spec §5.1, §5.5): managing
-//! `propel-vm`, the Lima VM the daemon runs in on macOS; plus the bridge's rows of `propel doctor`
-//! and the rendering of `propel setup` on macOS.
+//! `propel vm start|stop|status|shell|destroy|config|upgrade` (spec §5.1, §5.3, §5.5): managing
+//! the VM the daemon runs in — `propel-vm` (Lima) on macOS, the `propel` WSL2 distro on Windows —
+//! through its [`VmBridge`]; plus the bridge's rows of `propel doctor` and the rendering of
+//! `propel setup` there.
 
+use crate::bridge::{IdleTimeout, Machine, Policy, SetupReport, VmBridge, VmStatus};
 use crate::cli::VmCmd;
-use crate::lima::{
-    Bridge, IdleTimeout, LimaInstance, PAYLOAD_FILE, Policy, RENDERED, SetupReport, VM, VmStatus,
-};
 use crate::ui::Spinner;
 use crate::{Out, emit_json, line};
-use propel_core::daemon::listen::TOKEN_FILE;
 use propel_core::doctor::{Check, Status};
 use propel_core::{PropelError, Result};
 use propel_proto::api::Instance;
 use std::io::Write;
 use std::time::Duration;
 
-pub fn run(b: &Bridge, c: &VmCmd, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
+pub fn run(b: &dyn VmBridge, c: &VmCmd, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
     // On a terminal, what takes a while (starting the VM, an upgrade's `propel --quiet setup`
     // and restart) is a live spinner phase with a timer; elsewhere, one line per message.
     // `vm shell` hands the terminal over: no spinner there.
@@ -27,7 +25,7 @@ pub fn run(b: &Bridge, c: &VmCmd, o: Out, out: &mut dyn Write, err: &mut dyn Wri
 /// [`run`] on spinner `sp` (tests inject a live one drawing into a buffer).
 pub(crate) fn run_on(
     sp: &mut Spinner<'_>,
-    b: &Bridge,
+    b: &dyn VmBridge,
     c: &VmCmd,
     o: Out,
     out: &mut dyn Write,
@@ -55,7 +53,7 @@ pub(crate) fn run_on(
 /// What [`run_with`] leaves to render once the spinner is gone.
 enum Done {
     /// The VM's status once the command is done.
-    Status(VmStatus),
+    Status(Box<VmStatus>),
     Destroyed(Destroyed),
     /// `vm shell`: rendered by the shell itself.
     Rendered,
@@ -74,7 +72,7 @@ pub fn progress(sp: &mut Spinner<'_>, m: &str) {
 }
 
 /// [`run`] without the rendering ([`Done`]).
-fn run_with(b: &Bridge, c: &VmCmd, say: &mut dyn FnMut(&str)) -> Result<Done> {
+fn run_with(b: &dyn VmBridge, c: &VmCmd, say: &mut dyn FnMut(&str)) -> Result<Done> {
     let mut say = say;
     // What changes the VM waits for any start, upgrade or setup in flight (`vm start` locks
     // inside `ensure`; `status` changes nothing).
@@ -100,24 +98,24 @@ fn run_with(b: &Bridge, c: &VmCmd, say: &mut dyn FnMut(&str)) -> Result<Done> {
         } => config(b, *cpus, *memory, *disk, *idle_timeout, &mut say)?,
         VmCmd::Upgrade { force } => upgrade(b, *force, &mut say)?,
     }
-    b.status().map(Done::Status)
+    b.status().map(|s| Done::Status(Box::new(s)))
 }
 
-fn not_set_up() -> PropelError {
+fn not_set_up(b: &dyn VmBridge) -> PropelError {
     PropelError::NotFound {
-        kind: "Lima VM".into(),
-        id: format!("{VM} (run `propel setup` to create it)"),
+        kind: b.kind().into(),
+        id: format!("{} (run `propel setup` to create it)", b.name()),
     }
 }
 
-fn existing(b: &Bridge) -> Result<LimaInstance> {
-    b.instance()?.ok_or_else(not_set_up)
+fn existing(b: &dyn VmBridge) -> Result<Machine> {
+    b.machine()?.ok_or_else(|| not_set_up(b))
 }
 
 /// What a running daemon is busy with: its instance ids, how many builds, and how many disk
 /// tiers it is still writing (a stopped VM loses the hot tier in `/run` they are written from,
 /// and with it the snapshot) and pushes it still has pending — what keeps it from idling out too.
-fn busy(b: &Bridge) -> Option<String> {
+pub fn busy(b: &dyn VmBridge) -> Option<String> {
     let h = b.health().ok()?;
     let disk = h.disk_tiers_pending.unwrap_or(0);
     let pushes = h.pushes_pending();
@@ -130,7 +128,7 @@ fn busy(b: &Bridge) -> Option<String> {
     }
     let ids = b
         .client()
-        .with_timeout(b.timing.probe)
+        .with_timeout(b.timing().probe)
         .get::<Vec<Instance>>("/v1/instances")
         .map(|v| v.into_iter().map(|i| i.id).collect::<Vec<_>>().join(", "))
         .unwrap_or_default();
@@ -156,38 +154,31 @@ fn busy(b: &Bridge) -> Option<String> {
     ))
 }
 
-fn stop(b: &Bridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<()> {
+fn stop(b: &dyn VmBridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<()> {
+    let vm = b.name();
     let i = existing(b)?;
-    if !i.running() {
+    if !i.running {
         return Ok(());
     }
     if !force && let Some(what) = busy(b) {
         return Err(PropelError::InvalidArgument(format!(
-            "{VM} runs {what}; stopping it ends them: `propel vm stop --force`"
+            "{vm} runs {what}; stopping it ends them: `propel vm stop --force`"
         )));
     }
-    say(&format!("Stopping {VM}…"));
-    b.limactl.run(&["stop", VM]).map(drop)
+    say(&format!("Stopping {vm}…"));
+    b.stop_vm()
 }
 
-fn shell(b: &Bridge, command: &[String], say: &mut dyn FnMut(&str)) -> Result<()> {
+fn shell(b: &dyn VmBridge, command: &[String], say: &mut dyn FnMut(&str)) -> Result<()> {
     {
         // Held while starting only: the session itself may last for hours.
         let _lock = b.lock()?;
-        if !existing(b)?.running() {
-            say(&format!("Starting {VM}…"));
-            b.limactl.run(&["start", "--tty=false", VM])?;
+        if !existing(b)?.running {
+            say(&format!("Starting {}…", b.name()));
+            b.start_vm()?;
         }
     }
-    let mut args = vec!["shell", "--workdir", "/", VM];
-    args.extend(command.iter().map(String::as_str));
-    match b.limactl.attach(&args)? {
-        0 => Ok(()),
-        n => Err(PropelError::Internal(format!(
-            "`limactl {}` exited with status {n}",
-            args.join(" ")
-        ))),
-    }
+    b.shell(command)
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -196,29 +187,26 @@ struct Destroyed {
     deleted: bool,
 }
 
-fn destroy(b: &Bridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<Destroyed> {
+fn destroy(b: &dyn VmBridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<Destroyed> {
+    let vm = b.name();
     if !force {
         return Err(PropelError::InvalidArgument(format!(
-            "this deletes {VM} with every snapshot, image and instance in it, with no undo: `propel vm destroy --force`"
+            "this deletes {vm} with every snapshot, image and instance in it, with no undo: `propel vm destroy --force`"
         )));
     }
-    let deleted = b.instance()?.is_some();
+    let deleted = b.machine()?.is_some();
     if deleted {
-        say(&format!("Deleting {VM}…"));
-        b.limactl.run(&["delete", "--force", VM])?;
+        say(&format!("Deleting {vm}…"));
+        b.delete_vm()?;
     }
-    for p in [
-        b.home.join(TOKEN_FILE),
-        b.home.join(PAYLOAD_FILE),
-        b.lima_home.join(RENDERED),
-    ] {
+    for p in b.local_files() {
         match std::fs::remove_file(&p) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(PropelError::io("remove", &p, e)),
         }
     }
-    Ok(Destroyed { name: VM, deleted })
+    Ok(Destroyed { name: vm, deleted })
 }
 
 fn show_destroyed(d: &Destroyed, o: Out, out: &mut dyn Write) -> Result<()> {
@@ -231,9 +219,9 @@ fn show_destroyed(d: &Destroyed, o: Out, out: &mut dyn Write) -> Result<()> {
     line(
         out,
         if d.deleted {
-            format!("Deleted {VM}. `propel setup` creates it again.")
+            format!("Deleted {}. `propel setup` creates it again.", d.name)
         } else {
-            format!("{VM} doesn't exist; nothing to delete.")
+            format!("{} doesn't exist; nothing to delete.", d.name)
         },
     )
 }
@@ -242,7 +230,7 @@ fn show_destroyed(d: &Destroyed, o: Out, out: &mut dyn Write) -> Result<()> {
 /// and starts again with the next command), then the idle timeout (applied inside the VM, which
 /// is started for it).
 fn config(
-    b: &Bridge,
+    b: &dyn VmBridge,
     cpus: Option<u32>,
     memory: Option<u32>,
     disk: Option<u32>,
@@ -251,7 +239,7 @@ fn config(
 ) -> Result<()> {
     let i = existing(b)?;
     if cpus.is_some() || memory.is_some() || disk.is_some() {
-        reshape(b, &i, cpus, memory, disk, say)?;
+        b.reshape(&i, cpus, memory, disk, say)?;
     }
     match idle {
         Some(t) => set_idle(b, t, say),
@@ -259,61 +247,22 @@ fn config(
     }
 }
 
-fn reshape(
-    b: &Bridge,
-    i: &LimaInstance,
-    cpus: Option<u32>,
-    memory: Option<u32>,
-    disk: Option<u32>,
-    say: &mut dyn FnMut(&str),
-) -> Result<()> {
-    let current = i.disk.map(|d| d >> 30);
-    if let (Some(want), Some(have)) = (disk, current)
-        && u64::from(want) < have
-    {
-        return Err(PropelError::InvalidArgument(format!(
-            "{VM}'s disk is {have} GiB and Lima disks only grow: --disk {want} is too small"
-        )));
-    }
-    let values: Vec<(&str, String)> = [("--cpus", cpus), ("--memory", memory), ("--disk", disk)]
-        .into_iter()
-        .filter_map(|(k, v)| v.map(|v| (k, v.to_string())))
-        .collect();
-    let mut args = vec!["edit", "--tty=false", VM];
-    for (k, v) in &values {
-        args.push(k);
-        args.push(v);
-    }
-    if i.running() {
-        if let Some(what) = busy(b) {
-            return Err(PropelError::InvalidArgument(format!(
-                "{VM} runs {what}; Lima changes a stopped VM, and stopping it ends them: let them finish or `propel kill --all`, then this again"
-            )));
-        }
-        say(&format!("Stopping {VM} to reconfigure it…"));
-        b.limactl.run(&["stop", VM])?;
-    }
-    say(&format!(
-        "Reconfiguring {VM} (it starts again with the next command)…"
-    ));
-    b.limactl.run(&args).map(drop)
-}
-
 /// Writes the idle timeout into the VM (started for it) and restarts its daemon on it: refused
 /// while instances or builds run, as the restart would end them.
-fn set_idle(b: &Bridge, t: IdleTimeout, say: &mut dyn FnMut(&str)) -> Result<()> {
-    if !existing(b)?.running() {
-        say(&format!("Starting {VM}…"));
-        b.limactl.run(&["start", "--tty=false", VM])?;
+fn set_idle(b: &dyn VmBridge, t: IdleTimeout, say: &mut dyn FnMut(&str)) -> Result<()> {
+    let vm = b.name();
+    if !existing(b)?.running {
+        say(&format!("Starting {vm}…"));
+        b.start_vm()?;
     }
     if let Some(what) = busy(b) {
         return Err(PropelError::InvalidArgument(format!(
-            "{VM} runs {what}; a new idle timeout restarts its daemon and ends them: let them finish or `propel kill --all`, then this again"
+            "{vm} runs {what}; a new idle timeout restarts its daemon and ends them: let them finish or `propel kill --all`, then this again"
         )));
     }
     say(&match t {
-        IdleTimeout::Off => format!("Turning {VM}'s idle timeout off (it runs until `propel vm stop`)…"),
-        IdleTimeout::After(d) => format!("Setting {VM} to power off after {d} unused…"),
+        IdleTimeout::Off => format!("Turning {vm}'s idle timeout off (it runs until `propel vm stop`)…"),
+        IdleTimeout::After(d) => format!("Setting {vm} to power off after {d} unused…"),
     });
     b.set_idle_timeout(t)
 }
@@ -323,13 +272,13 @@ fn set_idle(b: &Bridge, t: IdleTimeout, say: &mut dyn FnMut(&str)) -> Result<()>
 /// [`Bridge::reach`]) and be idle. `--force` is also the repair: it never waits on a daemon
 /// that doesn't answer — a stopped VM is started, then this build is reinstalled at once, which
 /// resets systemd's failed units and restarts the daemon.
-fn upgrade(b: &Bridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<()> {
-    b.payload.require()?;
-    let current =
-        |h: &propel_proto::api::Health| h.build_id == b.build_id && h.api == propel_proto::API_VERSION;
+fn upgrade(b: &dyn VmBridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<()> {
+    b.require_payload()?;
+    let vm = b.name();
+    let current = |h: &propel_proto::api::Health| b.current(h);
     let from = if force {
-        if !existing(b)?.running() {
-            say(&format!("Starting {VM}…"));
+        if !existing(b)?.running {
+            say(&format!("Starting {vm}…"));
             b.start_vm()?;
         }
         match b.health() {
@@ -343,10 +292,10 @@ fn upgrade(b: &Bridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<()> {
             None
         } else if let Some(what) = busy(b) {
             return Err(PropelError::VersionMismatch {
-                client: b.build_id.clone(),
+                client: b.build_id().to_owned(),
                 daemon: h.build_id,
                 remedy: Some(format!(
-                    "{VM} runs {what}; upgrading restarts the daemon and ends them: `propel vm upgrade --force`"
+                    "{vm} runs {what}; upgrading restarts the daemon and ends them: `propel vm upgrade --force`"
                 )),
             });
         } else {
@@ -354,23 +303,26 @@ fn upgrade(b: &Bridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<()> {
         }
     };
     let Some(from) = from else {
-        say(&format!("The daemon in {VM} already runs build {}.", b.build_id));
+        say(&format!(
+            "The daemon in {vm} already runs build {}.",
+            b.build_id()
+        ));
         return Ok(());
     };
-    say(&crate::lima::upgrading(from.as_deref(), &b.build_id));
+    say(&b.upgrading(from.as_deref(), b.build_id()));
     b.upgrade(say).map(drop)
 }
 
 /// `vm status` (and what the other `vm` commands print when done).
 pub fn status_lines(s: &VmStatus) -> Vec<String> {
     if s.status == "absent" {
-        return vec![format!("{VM} is not set up: `propel setup` creates it.")];
+        return vec![format!("{} is not set up: `propel setup` creates it.", s.name)];
     }
     let shape = match (s.cpus, s.memory_gib, s.disk_gib) {
         (Some(c), Some(m), Some(d)) => format!("  ·  {c} CPUs, {m} GiB memory, {d} GiB disk"),
         _ => String::new(),
     };
-    let mut v = vec![format!("{VM}  {}{shape}", s.status)];
+    let mut v = vec![format!("{}  {}{shape}", s.name, s.status)];
     match (&s.daemon, &s.daemon_error) {
         (Some(d), _) => v.push(format!(
             "  daemon  propel {} (build {}{}), {} instance(s), {} build(s) running",
@@ -383,9 +335,31 @@ pub fn status_lines(s: &VmStatus) -> Vec<String> {
         (None, Some(e)) => v.push(format!("  daemon  not answering: {e}")),
         (None, None) => v.push("  daemon  starts with the VM (any propel command starts it)".into()),
     }
-    v.push(format!("  socket  {}", s.socket.display()));
+    if let Some(b) = s.daemon.as_ref().and_then(|d| d.backend.as_deref()) {
+        v.push(format!("  backend {}", backend_line(b)));
+    }
+    if let Some(p) = &s.socket {
+        v.push(format!("  socket  {}", p.display()));
+    }
+    if let Some(a) = &s.api {
+        v.push(format!("  api     {a}"));
+    }
     v
 }
+
+/// What runs instances in a WSL2 distro, for humans: KVM there means Windows gave WSL2 nested
+/// virtualization.
+pub fn backend_line(b: &str) -> String {
+    match b {
+        "firecracker" => "firecracker (KVM in WSL2: nested virtualization is on)".into(),
+        "gvisor" => format!("gvisor (no /dev/kvm in WSL2; {NESTED_HINT} for Firecracker)"),
+        other => other.to_owned(),
+    }
+}
+
+/// How Windows gives WSL2 `/dev/kvm`.
+pub const NESTED_HINT: &str =
+    "set `nestedVirtualization=true` under [wsl2] in %UserProfile%\\.wslconfig, then `wsl --shutdown`";
 
 fn show(s: &VmStatus, o: Out, out: &mut dyn Write) -> Result<()> {
     if o.json {
@@ -397,49 +371,61 @@ fn show(s: &VmStatus, o: Out, out: &mut dyn Write) -> Result<()> {
     status_lines(s).into_iter().try_for_each(|l| line(out, l))
 }
 
-/// The bridge's rows of `propel doctor` on macOS: the embedded daemon, the VM and its daemon.
-/// No side effects: nothing is started.
-pub fn doctor_checks(b: &Bridge, lima_ok: bool) -> Vec<Check> {
-    let mut v = vec![match b.payload.sha256 {
-        Some(sha) if b.payload.present() => Check::new(
+/// The bridge's rows of `propel doctor` on macOS and Windows: the embedded daemon, the VM and
+/// its daemon (and, on WSL2, the backend it chose). No side effects: nothing is started.
+pub fn doctor_checks(b: &dyn VmBridge, tool_ok: bool) -> Vec<Check> {
+    let (vm, kind, payload) = (b.name(), b.kind(), b.payload());
+    let mut v = vec![match payload.sha256 {
+        Some(sha) if payload.present() => Check::new(
             "linux_daemon",
             "Linux daemon",
             Status::Pass,
             format!("embedded (sha256 {})", &sha[..12.min(sha.len())]),
         ),
-        _ if b.payload.present() => Check::new("linux_daemon", "Linux daemon", Status::Pass, "embedded"),
+        _ if payload.present() => Check::new("linux_daemon", "Linux daemon", Status::Pass, "embedded"),
         _ => Check::new(
             "linux_daemon",
             "Linux daemon",
             Status::Warn,
-            "dev build: no linux-aarch64 daemon embedded, so setup and upgrades can't install one",
+            format!(
+                "dev build: no {} daemon embedded, so setup and upgrades can't install one",
+                b.arch()
+            ),
         )
-        .fix("cargo xtask dist --target aarch64-apple-darwin"),
+        .fix(format!("cargo xtask dist --target {}", b.dist_target())),
     }];
-    if !lima_ok {
-        v.push(Check::new(VM, "Lima VM", Status::Skip, "needs Lima (above)"));
-        v.push(Check::new("daemon", "Daemon", Status::Skip, "needs the Lima VM"));
+    if !tool_ok {
+        v.push(Check::new(
+            vm,
+            kind,
+            Status::Skip,
+            format!("needs {} (above)", b.tool()),
+        ));
+        v.push(Check::new(
+            "daemon",
+            "Daemon",
+            Status::Skip,
+            format!("needs the {kind}"),
+        ));
         return v;
     }
     let s = match b.status() {
         Ok(s) => s,
         Err(e) => {
-            v.push(Check::new(VM, "Lima VM", Status::Fail, e.to_string()));
+            v.push(Check::new(vm, kind, Status::Fail, e.to_string()));
             return v;
         }
     };
     v.push(match s.status.as_str() {
-        "absent" => {
-            Check::new(VM, "Lima VM", Status::Warn, format!("{VM} is not set up")).fix("propel setup")
-        }
-        "running" => Check::new(VM, "Lima VM", Status::Pass, status_lines(&s)[0].clone()),
+        "absent" => Check::new(vm, kind, Status::Warn, format!("{vm} is not set up")).fix("propel setup"),
+        "running" => Check::new(vm, kind, Status::Pass, status_lines(&s)[0].clone()),
         "stopped" => Check::new(
-            VM,
-            "Lima VM",
+            vm,
+            kind,
             Status::Pass,
             format!("{} (asleep: the next command starts it)", status_lines(&s)[0]),
         ),
-        other => Check::new(VM, "Lima VM", Status::Fail, format!("{VM} is {other}"))
+        other => Check::new(vm, kind, Status::Fail, format!("{vm} is {other}"))
             .fix("propel vm stop --force && propel vm start"),
     });
     v.push(match (&s.daemon, &s.daemon_error) {
@@ -455,7 +441,8 @@ pub fn doctor_checks(b: &Bridge, lima_ok: bool) -> Vec<Check> {
             Status::Warn,
             format!(
                 "build {}, not this propel's {} (upgraded automatically once idle)",
-                d.build_id, b.build_id
+                d.build_id,
+                b.build_id()
             ),
         )
         .fix("propel vm upgrade"),
@@ -463,10 +450,19 @@ pub fn doctor_checks(b: &Bridge, lima_ok: bool) -> Vec<Check> {
             .fix("propel vm stop --force && propel vm start"),
         (None, None) => Check::new("daemon", "Daemon", Status::Skip, "starts with the VM"),
     });
+    match s.daemon.as_ref().and_then(|d| d.backend.as_deref()) {
+        Some("gvisor") => v.push(
+            Check::new("backend", "Backend", Status::Warn, backend_line("gvisor"))
+                .detail("gVisor has no page sharing (~1.5 GiB per Paper instance, each admitted at its whole memory) and restores in ~230–400 ms; Firecracker needs /dev/kvm in the distro.")
+                .fix(NESTED_HINT),
+        ),
+        Some(other) => v.push(Check::new("backend", "Backend", Status::Pass, backend_line(other))),
+        None => {}
+    }
     v
 }
 
-/// `propel setup` on macOS, for humans.
+/// `propel setup` on macOS and Windows, for humans.
 pub fn setup_lines(r: &SetupReport, st: crate::ui::Style) -> Vec<String> {
     let vm = match (r.created, r.started) {
         (true, _) => "created and started",
@@ -478,7 +474,7 @@ pub fn setup_lines(r: &SetupReport, st: crate::ui::Style) -> Vec<String> {
         _ => String::new(),
     };
     let rows = [
-        (VM, format!("{vm}{shape}")),
+        (r.vm.name, format!("{vm}{shape}")),
         (
             "Daemon",
             if r.installed {
@@ -492,7 +488,11 @@ pub fn setup_lines(r: &SetupReport, st: crate::ui::Style) -> Vec<String> {
             format!("{} (for http://127.0.0.1:7171)", r.token.display()),
         ),
     ];
-    let width = rows.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
+    let mut rows = rows.to_vec();
+    if let Some(b) = r.vm.daemon.as_ref().and_then(|d| d.backend.as_deref()) {
+        rows.insert(2, ("Backend", backend_line(b)));
+    }
+    let width = rows.iter().map(|(t, _)| t.chars().count()).max().unwrap_or(0);
     let mut v: Vec<String> = rows
         .iter()
         .map(|(t, s)| format!("{} {t:<width$}  {s}", st.ok("✓")))
@@ -508,5 +508,5 @@ pub fn setup_lines(r: &SetupReport, st: crate::ui::Style) -> Vec<String> {
     v
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

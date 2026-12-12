@@ -1,6 +1,7 @@
 //! `propel vm …`, macOS `doctor`/`setup`, and daemon commands through the bridge: the whole CLI
 //! against a fake `limactl` whose VM runs a fake daemon on the bridge's socket.
 
+use crate::bridge::VmBridge;
 use crate::ctx::{Ctx, HostSnapshot};
 use crate::lima::{Bridge, Payload, VM};
 use crate::testkit::{FakeLima, PAYLOAD, Run, bridge, lima_socket, run_ctx};
@@ -854,7 +855,7 @@ fn setup_on_a_mac_end_to_end() {
         macos_version: Some("14.6".into()),
         ..match mac_facts("Apple M3", Some("limactl version 2.3.1")) {
             HostSnapshot::Macos(f) => f,
-            HostSnapshot::Linux(_) => unreachable!(),
+            HostSnapshot::Linux(_) | HostSnapshot::Windows(_) => unreachable!(),
         }
     }));
     let r = m.run(&["setup", "--json"]);

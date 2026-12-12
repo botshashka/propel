@@ -172,6 +172,7 @@ fn write_exe(path: &std::path::Path, body: &str) {
     assert!(c.wait().unwrap().success());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_session_daemon_that_dies_at_once_points_at_its_log() {
     let d = tempfile::tempdir().unwrap();
@@ -226,6 +227,7 @@ fn a_session_daemon_is_used_once_it_listens() {
     );
 }
 
+#[cfg(unix)]
 /// A client of a Unix socket at `dir/s.sock` with short timeouts, and the listener.
 fn quick(dir: &Path) -> (Client, std::os::unix::net::UnixListener) {
     let sock = dir.join("s.sock");
@@ -236,6 +238,7 @@ fn quick(dir: &Path) -> (Client, std::os::unix::net::UnixListener) {
     (c, l)
 }
 
+#[cfg(unix)]
 /// M4's first daemon hang, from the client's side: the socket accepts (systemd holds it, or
 /// the daemon accepted and wedged) but nothing ever answers. The command fails, naming the
 /// cause, instead of waiting forever.
@@ -259,6 +262,7 @@ fn a_daemon_that_never_answers_is_unreachable_not_a_hang() {
     assert!(e.to_string().contains("POST /v1/snapshots: no answer"), "{e}");
 }
 
+#[cfg(unix)]
 /// Serves each connection with `f` on its own thread (after reading the request head).
 fn serve_unix(l: std::os::unix::net::UnixListener, f: fn(&mut std::os::unix::net::UnixStream)) {
     std::thread::spawn(move || {
@@ -276,6 +280,7 @@ fn serve_unix(l: std::os::unix::net::UnixListener, f: fn(&mut std::os::unix::net
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn a_body_that_stops_coming_times_out() {
     let d = tempfile::tempdir().unwrap();
@@ -292,6 +297,7 @@ fn a_body_that_stops_coming_times_out() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_silent_stream_times_out_and_keepalives_keep_it_open() {
     let d = tempfile::tempdir().unwrap();

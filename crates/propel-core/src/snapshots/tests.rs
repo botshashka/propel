@@ -1296,6 +1296,7 @@ fn eviction_leaves_what_it_cannot_judge_or_free() {
     assert_eq!(load(s, &odd.id).unwrap(), odd);
 }
 
+#[cfg(unix)]
 /// A failure partway (a manifest that can't be re-committed) ends the eviction with what was
 /// already evicted, reported, and the rest untouched.
 #[test]

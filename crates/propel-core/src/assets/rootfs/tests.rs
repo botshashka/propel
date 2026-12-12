@@ -2,6 +2,7 @@ use super::*;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::process::Command;
 
+#[cfg(unix)]
 fn mode(p: &Path) -> u32 {
     fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777
 }
@@ -125,6 +126,7 @@ fn resolves_paths_the_way_the_guest_would() {
     assert!(e.to_string().contains("unsafe path"), "{e}");
 }
 
+#[cfg(unix)]
 #[test]
 fn applies_a_layer_with_links_and_ownership() {
     let d = tempfile::tempdir().unwrap();
@@ -385,6 +387,7 @@ fn mke2fs_packs_the_tree() {
     assert!(e.to_string().contains("failed (exit status: 1): mke2fs:"), "{e}");
 }
 
+#[cfg(unix)]
 /// A layer's symlink where a mount point belongs is replaced by a real directory: chmod-ing it
 /// would follow the link out of the build root.
 #[test]

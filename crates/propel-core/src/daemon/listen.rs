@@ -2,6 +2,9 @@
 //! each connection's peer credentials logged), the localhost TCP port behind a bearer token,
 //! systemd socket activation (`LISTEN_FDS`), and the run loop that ends on SIGTERM/SIGINT or
 //! idle exit and then shuts the backend down.
+//!
+//! The daemon runs on Linux (and the Unix socket parts build on any Unix); on Windows only the
+//! TCP listener exists, which is what the CLI's tests serve their fake daemon on there.
 
 use super::Backend;
 use super::http::{Activity, ApiError, router};
@@ -11,13 +14,14 @@ use axum::http::{HeaderValue, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::fd::{FromRawFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 /// The first fd systemd passes (`SD_LISTEN_FDS_START`).
+#[cfg(unix)]
 pub const LISTEN_FDS_START: RawFd = 3;
 /// The API token's file name (in `$PROPEL_HOME`).
 pub const TOKEN_FILE: &str = "api-token";
@@ -65,14 +69,13 @@ pub fn propel_gid() -> Option<u32> {
 }
 
 fn chown(path: &Path, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
-    std::os::unix::fs::chown(path, uid, gid).map_err(|e| PropelError::io("chown", path, e))
+    crate::fsx::lchown(path, uid, gid).map_err(|e| PropelError::io("chown", path, e))
 }
 
 /// Makes the token file `0640`, owned `root:<gid>` (as root): an existing one too, so a token
 /// copied in by hand never stays world-readable.
 fn protect_token(path: &Path, gid: Option<u32>) -> Result<()> {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640))
-        .map_err(|e| PropelError::io("chmod", path, e))?;
+    crate::fsx::chmod(path, 0o640)?;
     if gid.is_some() && crate::is_root() {
         chown(path, Some(0), gid)?;
     }
@@ -100,6 +103,7 @@ pub fn load_or_create_token(path: &Path, gid: Option<u32>) -> Result<String> {
     Ok(token)
 }
 
+#[cfg(unix)]
 /// The fds systemd passed this process (`LISTEN_PID` must be ours).
 pub fn inherited_fds(listen_pid: Option<&str>, listen_fds: Option<&str>, pid: u32) -> Vec<RawFd> {
     if listen_pid.and_then(|p| p.trim().parse::<u32>().ok()) != Some(pid) {
@@ -109,6 +113,7 @@ pub fn inherited_fds(listen_pid: Option<&str>, listen_fds: Option<&str>, pid: u3
     (LISTEN_FDS_START..LISTEN_FDS_START + n.clamp(0, 64)).collect()
 }
 
+#[cfg(unix)]
 /// The address family of `fd` if it is a listening stream socket (`None` for anything else: a
 /// datagram socket, a connected one, not a socket at all).
 fn family(fd: RawFd) -> Option<libc::sa_family_t> {
@@ -132,6 +137,7 @@ fn family(fd: RawFd) -> Option<libc::sa_family_t> {
     }
 }
 
+#[cfg(unix)]
 /// Listeners systemd passed: the Unix one and the TCP one, if any. Each is made close-on-exec
 /// (systemd passes them inheritable; no Firecracker may hold the API socket).
 fn systemd_listeners() -> (
@@ -145,6 +151,7 @@ fn systemd_listeners() -> (
     ))
 }
 
+#[cfg(unix)]
 /// Takes ownership of the listening sockets `fds`: the first Unix one and the first TCP one,
 /// close-on-exec. Any other fd is left alone.
 fn adopt(
@@ -172,6 +179,7 @@ fn adopt(
     (unix, tcp)
 }
 
+#[cfg(unix)]
 /// Binds the Unix socket at `path`: a stale file is replaced, a live daemon's is `in_use`. Mode
 /// `0660`, owned `root:<gid>` (as root).
 pub fn bind_unix(path: &Path, gid: Option<u32>) -> Result<std::os::unix::net::UnixListener> {
@@ -187,17 +195,18 @@ pub fn bind_unix(path: &Path, gid: Option<u32>) -> Result<std::os::unix::net::Un
         std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
     }
     let l = std::os::unix::net::UnixListener::bind(path).map_err(|e| PropelError::io("bind", path, e))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
-        .map_err(|e| PropelError::io("chmod", path, e))?;
+    crate::fsx::chmod(path, 0o660)?;
     if gid.is_some() && crate::is_root() {
         chown(path, Some(0), gid)?;
     }
     Ok(l)
 }
 
+#[cfg(unix)]
 /// A Unix listener that logs each connection's peer credentials.
 struct PeerLogged(tokio::net::UnixListener);
 
+#[cfg(unix)]
 impl axum::serve::Listener for PeerLogged {
     type Io = tokio::net::UnixStream;
     type Addr = tokio::net::unix::SocketAddr;
@@ -267,7 +276,16 @@ pub fn tcp_router(backend: Arc<dyn Backend>, activity: Arc<Activity>, token: &st
     router(backend, activity).layer(axum::middleware::from_fn_with_state(token, require_token))
 }
 
+/// Waits for Ctrl-C (Windows has no SIGTERM).
+#[cfg(not(unix))]
+async fn stop_signal() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Waits for SIGTERM or SIGINT.
+#[cfg(unix)]
 async fn stop_signal() {
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt()))
@@ -295,6 +313,7 @@ pub fn run(backend: Arc<dyn Backend>, cfg: &ListenConfig) -> Result<ExitReason> 
 /// counts death by SIGPIPE as a clean exit. Ignored, that write fails with `EPIPE` instead.
 pub fn ignore_sigpipe() {
     // SAFETY: SIG_IGN is a valid disposition; changing one is async-signal-safe and process-wide.
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
@@ -316,28 +335,43 @@ pub fn run_until(
         .map_err(|e| PropelError::Internal(format!("tokio runtime: {e}")))?;
     let activity = Arc::new(Activity::default());
     // This run bound the Unix socket (so it removes it), rather than systemd or a live daemon.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut bound = false;
     // Every listener served: from here on the backend is shut down in the run itself.
     let mut served = false;
     let result = rt.block_on(async {
-        let (sd_unix, sd_tcp) = if cfg.activation {
-            systemd_listeners()
-        } else {
-            (None, None)
+        #[cfg(unix)]
+        let (unix, sd_tcp, activated) = {
+            let (sd_unix, sd_tcp) = if cfg.activation {
+                systemd_listeners()
+            } else {
+                (None, None)
+            };
+            let activated = sd_unix.is_some();
+            let unix = match sd_unix {
+                Some(l) => l,
+                None => {
+                    let l = bind_unix(&cfg.unix, cfg.group)?;
+                    bound = true;
+                    l
+                }
+            };
+            unix.set_nonblocking(true)
+                .map_err(|e| PropelError::io("listen", &cfg.unix, e))?;
+            let unix = tokio::net::UnixListener::from_std(unix)
+                .map_err(|e| PropelError::io("listen", &cfg.unix, e))?;
+            (unix, sd_tcp, activated)
         };
-        let activated = sd_unix.is_some();
-        let unix = match sd_unix {
-            Some(l) => l,
+        #[cfg(not(unix))]
+        let (sd_tcp, activated) = match cfg.http {
+            Some(_) => (None::<std::net::TcpListener>, false),
             None => {
-                let l = bind_unix(&cfg.unix, cfg.group)?;
-                bound = true;
-                l
+                return Err(PropelError::EnvUnsupported {
+                    message: "on Windows the daemon listens on TCP only".into(),
+                    remedy: Some("--http 127.0.0.1:7171".into()),
+                });
             }
         };
-        unix.set_nonblocking(true)
-            .map_err(|e| PropelError::io("listen", &cfg.unix, e))?;
-        let unix =
-            tokio::net::UnixListener::from_std(unix).map_err(|e| PropelError::io("listen", &cfg.unix, e))?;
         let tcp = match (sd_tcp, cfg.http) {
             (Some(l), _) => Some(l),
             (None, Some(addr)) => Some(std::net::TcpListener::bind(addr).map_err(|e| {
@@ -363,6 +397,7 @@ pub fn run_until(
         };
         let mut tasks = Vec::new();
         let mut tcp_addr = None;
+        #[cfg(unix)]
         tasks.push(tokio::spawn(
             axum::serve(PeerLogged(unix), router(backend.clone(), activity.clone())).into_future(),
         ));
@@ -378,6 +413,7 @@ pub fn run_until(
             }
             tcp_addr = addr;
         }
+        #[cfg(unix)]
         crate::logln!(
             "propel serve: listening on {}{}",
             cfg.unix.display(),
@@ -430,5 +466,5 @@ pub fn run_until(
     result
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

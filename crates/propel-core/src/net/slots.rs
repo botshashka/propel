@@ -21,7 +21,6 @@ use propel_proto::guest::{GAME_PORT, GUEST_GATEWAY, GUEST_IP, GUEST_PREFIX_LEN, 
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 /// The `kind` of a slot's `in_use` error: a boot tries the next slot on it.
@@ -182,12 +181,9 @@ impl Slot {
             .write(true)
             .open(&path)
             .map_err(|e| PropelError::io("open", &path, e))?;
-        // SAFETY: flock on an fd we own.
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
-                return Err(PropelError::io("lock", &path, err));
-            }
+        let taken = crate::fsx::try_lock(&f, crate::fsx::LockKind::Exclusive, false)
+            .map_err(|e| PropelError::io("lock", &path, e))?;
+        if !taken {
             let mut holder = String::new();
             let _ = f.read_to_string(&mut holder);
             let holder = match holder.trim() {

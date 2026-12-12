@@ -166,9 +166,7 @@ impl HotWriter<'_> {
         }
         match &self.to {
             Target::File(f) => {
-                use std::os::unix::fs::FileExt;
-                f.write_all_at(data, off)
-                    .map_err(|e| PropelError::io("write", self.path, e))
+                crate::fsx::write_all_at(f, data, off).map_err(|e| PropelError::io("write", self.path, e))
             }
             #[cfg(target_os = "linux")]
             Target::Map(base, _) => {
@@ -209,6 +207,18 @@ struct View {
 unsafe impl Sync for View {}
 
 impl View {
+    /// On Windows (never a hot tier's host: only tests reach it there) a copy of the file.
+    #[cfg(not(unix))]
+    fn map(f: &std::fs::File, len: usize) -> std::io::Result<View> {
+        let mut b = vec![0u8; len].into_boxed_slice();
+        crate::fsx::read_exact_at(f, &mut b, 0)?;
+        Ok(View {
+            ptr: Box::into_raw(b).cast::<u8>().cast_const(),
+            len,
+        })
+    }
+
+    #[cfg(unix)]
     fn map(f: &std::fs::File, len: usize) -> std::io::Result<View> {
         use std::os::fd::AsRawFd;
         // SAFETY: a fresh read-only mapping of `len` (> 0) bytes of an open file.
@@ -237,7 +247,13 @@ impl View {
 impl Drop for View {
     fn drop(&mut self) {
         // SAFETY: unmapping exactly what `map` mapped.
-        unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
+        #[cfg(unix)]
+        unsafe {
+            libc::munmap(self.ptr as *mut libc::c_void, self.len)
+        };
+        // SAFETY: the box `map` leaked, of `len` bytes.
+        #[cfg(not(unix))]
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.ptr.cast_mut(), self.len)) });
     }
 }
 
@@ -846,6 +862,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     /// A sparse file: data, a hole, data again (one byte at the end of its page), a hole.
     fn sparse(d: &Path, pages: u64) -> (PathBuf, Vec<u8>) {
         use std::os::unix::fs::FileExt;
@@ -860,6 +877,7 @@ mod tests {
         (p, v)
     }
 
+    #[cfg(unix)]
     #[test]
     fn holes_are_skipped_unread() {
         let d = tempfile::tempdir().unwrap();
@@ -928,6 +946,7 @@ mod tests {
         assert!(r.is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_sparse_staging_file_installs_byte_for_byte() {
         let d = tempfile::tempdir().unwrap();
@@ -965,6 +984,7 @@ mod tests {
         assert!(e.to_string().contains("beyond"), "{e}");
     }
 
+    #[cfg(unix)]
     /// Holes inside a page that holds data are never read: through a tmpfs mapping, reading one
     /// would allocate it. Each data extent is passed alone, and the copy is still exact.
     #[test]

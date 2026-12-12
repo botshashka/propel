@@ -69,6 +69,7 @@ impl Check {
 pub enum Os {
     Linux,
     Macos,
+    Windows,
 }
 
 impl Os {
@@ -76,6 +77,7 @@ impl Os {
         match self {
             Os::Linux => "linux",
             Os::Macos => "macos",
+            Os::Windows => "windows",
         }
     }
 }
@@ -204,6 +206,9 @@ pub struct DoctorReport {
     pub facts: Option<HostFacts>,
     /// Raw requirement values (macOS).
     pub macos: Option<MacFacts>,
+    /// Raw requirement values (Windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<crate::windows::WinFacts>,
 }
 
 impl DoctorReport {
@@ -219,6 +224,7 @@ impl DoctorReport {
             assets: None,
             facts: None,
             macos: None,
+            windows: None,
         }
     }
 
@@ -713,6 +719,92 @@ pub fn macos_report(m: &MacFacts) -> DoctorReport {
     };
     DoctorReport {
         macos: Some(m.clone()),
+        ..DoctorReport::new(host, checks)
+    }
+}
+
+/// The Windows client's requirements (spec §5.3): Windows 11 on x86_64 and WSL ≥ 2.0; the
+/// bridge's rows (the distro, its daemon and backend) are added by the CLI.
+pub fn windows_report(w: &crate::windows::WinFacts) -> DoctorReport {
+    use crate::windows::{self as win, MIN_WIN11_BUILD, MIN_WSL, MIN_WSL2_BUILD};
+    let mut checks = Vec::new();
+    let build = w.windows_version.as_deref().and_then(win::build_of);
+    checks.push(match (build, w.windows_version.as_deref()) {
+        (Some(b), Some(v)) if b >= MIN_WIN11_BUILD => {
+            check("windows", "Windows", Status::Pass, format!("Windows 11 ({v})"))
+        }
+        (Some(b), Some(v)) if b >= MIN_WSL2_BUILD => check(
+            "windows",
+            "Windows",
+            Status::Warn,
+            format!("Windows 10 ({v}): WSL2 has no nested virtualization here, so the daemon runs gVisor"),
+        )
+        .detail("Firecracker in WSL2 needs /dev/kvm, which Windows 11 gives WSL2 (nestedVirtualization=true in .wslconfig). gVisor has no page sharing (~1.5 GiB per Paper instance).")
+        .fix("upgrade to Windows 11 for Firecracker"),
+        (_, v) => check(
+            "windows",
+            "Windows",
+            Status::Fail,
+            format!(
+                "{}: WSL2 needs Windows 10 build {MIN_WSL2_BUILD} or later (Windows 11 for Firecracker)",
+                v.unwrap_or("unknown version")
+            ),
+        )
+        .fix("update Windows (Settings → Windows Update)"),
+    });
+    checks.push(if w.arch == "x86_64" {
+        check("x86_64", "x86_64", Status::Pass, "x86_64")
+    } else {
+        check(
+            "x86_64",
+            "x86_64",
+            Status::Fail,
+            format!("{}: the daemon Propel installs into WSL2 is x86_64-only", w.arch),
+        )
+        .fix("use an x86_64 Windows PC, a Mac, or a Linux host with KVM")
+    });
+    let v = w.wsl.as_deref().and_then(win::wsl_version);
+    checks.push(match (v, w.wsl.as_deref()) {
+        (Some(v), Some(s)) if v >= MIN_WSL => check("wsl", "WSL", Status::Pass, s.to_owned()),
+        (Some(_), Some(s)) => check(
+            "wsl",
+            "WSL",
+            Status::Fail,
+            format!("{s}: Propel needs WSL {}.{} or later", MIN_WSL.0, MIN_WSL.1),
+        )
+        .fix("wsl --update"),
+        (None, Some(s)) => check(
+            "wsl",
+            "WSL",
+            Status::Fail,
+            format!(
+                "can't read the WSL version from {s:?}; Propel needs WSL {}.{} or later",
+                MIN_WSL.0, MIN_WSL.1
+            ),
+        )
+        .fix("wsl --update"),
+        (_, None) if w.wsl_exe => check(
+            "wsl",
+            "WSL",
+            Status::Fail,
+            "WSL is not installed (or is the old inbox WSL without `wsl --version`)",
+        )
+        .fix("wsl --install --no-distribution (as administrator), reboot, then `propel setup`"),
+        (_, None) => check("wsl", "WSL", Status::Fail, "wsl.exe is not available")
+            .fix("enable the Windows Subsystem for Linux: wsl --install --no-distribution (as administrator), then reboot"),
+    });
+    let host = DoctorHost {
+        os: Os::Windows,
+        arch: w.arch.clone(),
+        kernel: w.windows_version.clone(),
+        cpu: None,
+        env: None,
+        evidence: None,
+        hyperv_remote_tlb_flush: None,
+        root: false,
+    };
+    DoctorReport {
+        windows: Some(w.clone()),
         ..DoctorReport::new(host, checks)
     }
 }

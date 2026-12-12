@@ -399,12 +399,13 @@ fn quiet_msr_parameter(param: &Path) -> crate::Result<Option<Change>> {
     Ok(Some(Change::Updated))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
     type Rec = RecordingRunner;
 
+    #[cfg(unix)]
     /// What `systemctl enable --now propel.socket` leaves behind.
     fn activated(paths: &SystemPaths) {
         let wants = paths.path(SOCKET_WANTS_PATH);
@@ -437,6 +438,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn first_run_installs_everything_and_second_run_changes_nothing() {
         let d = tempfile::tempdir().unwrap();
@@ -533,6 +535,7 @@ mod tests {
         (d, paths)
     }
 
+    #[cfg(unix)]
     #[test]
     fn every_setup_turns_ignored_msr_reports_off_and_persists_it() {
         for ci in [false, true] {
@@ -636,6 +639,7 @@ mod tests {
         assert!(e.to_string().contains("modprobe.d"), "{e}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_unwritable_msr_parameter_is_an_io_error() {
         use std::os::unix::fs::PermissionsExt;

@@ -180,12 +180,11 @@ impl Spill {
 
     /// Frame `f`, when kept and still what the index says.
     fn get(&mut self, f: &Frame) -> Option<Vec<u8>> {
-        use std::os::unix::fs::FileExt;
         if !self.have.contains(&f.idx) {
             return None;
         }
         let mut b = vec![0u8; f.len as usize];
-        match self.file.read_exact_at(&mut b, f.off) {
+        match crate::fsx::read_exact_at(&self.file, &mut b, f.off) {
             Ok(()) if Sha256Hex::of(&b) == f.sha256 => Some(b),
             _ => {
                 self.have.remove(&f.idx);
@@ -195,8 +194,7 @@ impl Spill {
     }
 
     fn put(&mut self, f: &Frame, b: &[u8]) {
-        use std::os::unix::fs::FileExt;
-        if self.file.write_all_at(b, f.off).is_ok() {
+        if crate::fsx::write_all_at(&self.file, b, f.off).is_ok() {
             self.have.insert(f.idx);
         }
     }

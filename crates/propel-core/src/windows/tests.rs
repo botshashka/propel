@@ -1,0 +1,116 @@
+use super::*;
+
+fn utf16(text: &str, bom: bool) -> Vec<u8> {
+    let mut v = if bom { vec![0xFF, 0xFE] } else { Vec::new() };
+    v.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    v
+}
+
+/// `wsl --list --verbose` on an English Windows: a header, `*` on the default, `\r\n` lines.
+const LIST: &str = "  NAME            STATE           VERSION\r\n* Ubuntu-24.04    Running         2\r\n  propel          Stopped         2\r\n  legacy          Stopped         1\r\n";
+
+#[test]
+fn output_is_decoded_from_utf16_or_utf8() {
+    let want = "  NAME  STATE\r\n";
+    assert_eq!(decode_output(&utf16(want, true)), want, "UTF-16LE with a BOM");
+    assert_eq!(decode_output(&utf16(want, false)), want, "UTF-16LE without one");
+    assert_eq!(decode_output(want.as_bytes()), want, "UTF-8");
+    let mut bom8 = vec![0xEF, 0xBB, 0xBF];
+    bom8.extend_from_slice("Grüße".as_bytes());
+    assert_eq!(decode_output(&bom8), "Grüße");
+    assert_eq!(
+        decode_output("Grüße".as_bytes()),
+        "Grüße",
+        "non-ASCII UTF-8 isn't UTF-16"
+    );
+    assert_eq!(decode_output(&utf16("Wird ausgeführt", false)), "Wird ausgeführt");
+    assert_eq!(decode_output(b""), "");
+    assert_eq!(decode_output(b"x"), "x", "one byte: no pair to judge");
+    assert_eq!(decode_output(b"abc\0"), "abc", "stray NULs dropped");
+    // An odd trailing byte of UTF-16 is dropped with the pair it doesn't complete.
+    let mut odd = utf16("ok", false);
+    odd.push(b'!');
+    assert_eq!(decode_output(&odd), "ok");
+}
+
+#[test]
+fn the_verbose_list_is_read_by_position() {
+    let d = parse_list_verbose(&decode_output(&utf16(LIST, false)));
+    assert_eq!(d.len(), 3, "{d:?}");
+    assert_eq!(
+        d[0],
+        WslDistro {
+            name: "Ubuntu-24.04".into(),
+            state: "Running".into(),
+            version: 2,
+            default: true,
+        }
+    );
+    assert!(d[0].running() && !d[0].stopped());
+    assert_eq!((d[1].name.as_str(), d[1].default), ("propel", false));
+    assert!(d[1].stopped() && !d[1].running());
+    assert_eq!(d[2].version, 1);
+    // `\r\r\n` (seen through some consoles) and a localized state of several words.
+    let de = "  NAME      STATUS            VERSION\r\r\n* propel    Wird ausgeführt   2\r\r\n";
+    let d = parse_list_verbose(de);
+    assert_eq!((d[0].state.as_str(), d[0].default), ("Wird ausgeführt", true));
+    // No distros: a message, no rows.
+    assert!(parse_list_verbose("Windows Subsystem for Linux has no installed distributions.\r\n").is_empty());
+    // Not a version (3), too few fields: skipped.
+    assert!(parse_list_verbose("  x Running 3\r\n  y 2\r\n\r\n").is_empty());
+}
+
+#[test]
+fn the_quiet_list_is_names() {
+    assert_eq!(
+        parse_list_quiet(&decode_output(&utf16("Ubuntu-24.04\r\npropel\r\n\r\n", true))),
+        ["Ubuntu-24.04", "propel"]
+    );
+    assert!(parse_list_quiet("There are no running distributions.\r\n").is_empty());
+}
+
+#[test]
+fn versions_are_read_in_any_language() {
+    assert_eq!(wsl_version("WSL version: 2.3.26.0"), Some((2, 3)));
+    assert_eq!(wsl_version("WSL-Version: 2.0.14.0"), Some((2, 0)));
+    assert_eq!(wsl_version("Version de WSL : 2.4.4.0"), Some((2, 4)));
+    assert_eq!(wsl_version("WSL version: v1.2.5.0"), Some((1, 2)));
+    assert_eq!(wsl_version("Usage: wsl.exe [Argument]"), None);
+    assert_eq!(wsl_version(""), None);
+    assert_eq!(
+        windows_version("\r\nMicrosoft Windows [Version 10.0.22631.4602]\r\n").as_deref(),
+        Some("10.0.22631.4602")
+    );
+    assert_eq!(
+        windows_version("Microsoft Windows [Versión 10.0.26100.2605]").as_deref(),
+        Some("10.0.26100.2605")
+    );
+    assert_eq!(windows_version("Microsoft Windows [Version 10.0]"), None);
+    assert_eq!(windows_version("Microsoft Windows [Version x.y.z]"), None);
+    assert_eq!(windows_version("no brackets"), None);
+    assert_eq!(build_of("10.0.22631.4602"), Some(22631));
+    assert_eq!(build_of("10.0"), None);
+    assert_eq!(build_of("10.0.x"), None);
+}
+
+#[test]
+fn facts_round_trip_and_collect_runs_anywhere() {
+    let f = WinFacts {
+        windows_version: Some("10.0.26100.2605".into()),
+        arch: "x86_64".into(),
+        wsl_exe: true,
+        wsl: Some("WSL version: 2.3.26.0".into()),
+        cpus: None,
+    };
+    let j = serde_json::to_value(&f).unwrap();
+    assert_eq!(j.get("cpus"), None, "skipped when unknown");
+    assert_eq!(serde_json::from_value::<WinFacts>(j).unwrap(), f);
+    let c = collect();
+    assert_eq!(c.arch, std::env::consts::ARCH);
+    assert!(c.cpus.is_some_and(|n| n > 0));
+    if cfg!(windows) {
+        assert!(c.windows_version.as_deref().and_then(build_of).is_some(), "{c:?}");
+    } else {
+        assert_eq!(c.windows_version, None, "no `cmd /c ver` here");
+    }
+}

@@ -49,8 +49,8 @@ pub fn read_lock(path: &Path) -> Result<Option<Lock>> {
 /// warning (the build itself succeeded).
 pub fn write_lock(path: &Path, lock: &Lock) -> Result<Option<String>> {
     propel_core::fsx::write_atomic(path, lock.to_toml().as_bytes(), 0o644)?;
-    let dir = propel_core::fsx::parent_dir(path);
-    if let Ok(md) = std::fs::metadata(dir) {
+    #[cfg(unix)]
+    if let Ok(md) = std::fs::metadata(propel_core::fsx::parent_dir(path)) {
         use std::os::unix::fs::MetadataExt;
         let ours = std::fs::metadata(path).map(|f| (f.uid(), f.gid())).ok();
         if md.uid() != 0

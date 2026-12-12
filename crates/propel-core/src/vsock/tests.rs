@@ -6,7 +6,7 @@ use super::*;
 use propel_guest_init::testkit::{self, FakeVm};
 use propel_proto::control::{HealthResult, JavaState};
 use std::io::BufRead;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::Ordering;
 
 /// The real LuckPerms line (ANSI inside the group name), replayed by the stand-in server.

@@ -18,7 +18,14 @@ use propel_proto::vsock::{
     CONTROL_PORT, STEP_PORT, decode_connect_reply, encode_connect, read_handshake_line,
 };
 use std::io::{self, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
+/// A guest channel's connection: Firecracker's hybrid vsock (a Unix socket) or, on gVisor, TCP.
+/// Every caller only reads, writes, sets timeouts and shuts down, which are the same socket
+/// calls on either. (On Windows, which runs no guest, only the TCP kind exists.)
+#[cfg(unix)]
+pub type Stream = std::os::unix::net::UnixStream;
+/// See the Unix variant.
+#[cfg(not(unix))]
+pub type Stream = std::net::TcpStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -59,10 +66,8 @@ pub fn tcp_endpoint(path: &Path) -> io::Result<Option<std::net::SocketAddr>> {
         })
 }
 
-/// A TCP connection to a gVisor guest's control listener, as a [`UnixStream`]: every caller
-/// only reads, writes, sets timeouts and shuts down, which are the same socket calls on either.
-/// Only the control port exists there (no STEP: a sandbox's clock is the host's).
-fn tcp_connect(addr: std::net::SocketAddr, port: u32, io_timeout: Duration) -> io::Result<UnixStream> {
+/// A TCP connection to a gVisor guest's control listener, as a [`Stream`]. Only the control port exists there (no STEP: a sandbox's clock is the host's).
+fn tcp_connect(addr: std::net::SocketAddr, port: u32, io_timeout: Duration) -> io::Result<Stream> {
     if port != CONTROL_PORT {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -71,15 +76,33 @@ fn tcp_connect(addr: std::net::SocketAddr, port: u32, io_timeout: Duration) -> i
     }
     let s = std::net::TcpStream::connect_timeout(&addr, io_timeout)?;
     s.set_nodelay(true)?;
-    Ok(UnixStream::from(std::os::fd::OwnedFd::from(s)))
+    #[cfg(unix)]
+    return Ok(Stream::from(std::os::fd::OwnedFd::from(s)));
+    #[cfg(not(unix))]
+    Ok(s)
+}
+
+/// A connection to Firecracker's hybrid vsock socket (none on Windows, which runs no guest).
+#[cfg(unix)]
+fn hybrid(uds: &Path) -> io::Result<Stream> {
+    Stream::connect(uds)
+}
+
+/// See the Unix variant.
+#[cfg(not(unix))]
+fn hybrid(uds: &Path) -> io::Result<Stream> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("{}: hybrid vsock needs a Unix socket", uds.display()),
+    ))
 }
 
 /// One attempt: connect and complete the handshake, or say why not.
-fn try_connect(uds: &Path, port: u32, io_timeout: Duration) -> io::Result<UnixStream> {
+fn try_connect(uds: &Path, port: u32, io_timeout: Duration) -> io::Result<Stream> {
     if let Some(addr) = tcp_endpoint(uds)? {
         return tcp_connect(addr, port, io_timeout);
     }
-    let mut s = UnixStream::connect(uds)?;
+    let mut s = hybrid(uds)?;
     s.set_read_timeout(Some(io_timeout))?;
     s.set_write_timeout(Some(io_timeout))?;
     s.write_all(encode_connect(port).as_bytes())?;
@@ -99,7 +122,7 @@ pub fn connect_with(
     timeout: Duration,
     retry: Duration,
     abort: impl Fn() -> Result<()>,
-) -> Result<UnixStream> {
+) -> Result<Stream> {
     let t0 = Instant::now();
     loop {
         let left = timeout.saturating_sub(t0.elapsed());
@@ -130,14 +153,14 @@ pub fn connect_with(
 }
 
 /// Opens a stream to guest `port`, retrying every [`CONNECT_RETRY`] until `timeout`.
-pub fn connect(uds: &Path, port: u32, timeout: Duration) -> Result<UnixStream> {
+pub fn connect(uds: &Path, port: u32, timeout: Duration) -> Result<Stream> {
     connect_with(uds, port, timeout, CONNECT_RETRY, || Ok(()))
 }
 
 // ---- STEP (port 53) --------------------------------------------------------------------------
 
 /// Sends one STEP on `s` and reads the reply.
-pub fn step_on(s: &mut UnixStream, req: &StepRequest, timeout: Duration) -> Result<StepReady> {
+pub fn step_on(s: &mut Stream, req: &StepRequest, timeout: Duration) -> Result<StepReady> {
     let fail = |m: String| PropelError::StepFailed { message: m };
     s.set_read_timeout(Some(timeout))
         .map_err(|e| fail(e.to_string()))?;
@@ -289,15 +312,15 @@ fn io_err(e: io::Error) -> PropelError {
 /// A connection to the control channel. Requests are answered in order.
 #[derive(Debug)]
 pub struct Control {
-    r: BufReader<UnixStream>,
-    w: UnixStream,
+    r: BufReader<Stream>,
+    w: Stream,
     next_id: u64,
     /// A frame cut short by a read timeout: the rest arrives with the next read.
     pending: Vec<u8>,
 }
 
 impl Control {
-    pub fn on(stream: UnixStream) -> Result<Control> {
+    pub fn on(stream: Stream) -> Result<Control> {
         let w = stream.try_clone().map_err(io_err)?;
         Ok(Control {
             r: BufReader::new(stream),
@@ -572,5 +595,5 @@ pub fn shell_exec(uds: &Path, argv: &[String], timeout: Duration) -> Result<Exec
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

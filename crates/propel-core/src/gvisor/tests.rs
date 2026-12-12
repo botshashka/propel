@@ -333,6 +333,7 @@ fn only_port_52_exposes_the_control_server() {
     assert!(!exposes_control(std::iter::empty()));
 }
 
+#[cfg(unix)]
 fn launch() -> propel_proto::guest::LaunchConfig {
     let mut c = propel_proto::guest::LaunchConfig::new(vec!["-Xms1G".into(), "-Xmx1G".into()]);
     c.vm.run_mib = 77;
@@ -340,6 +341,7 @@ fn launch() -> propel_proto::guest::LaunchConfig {
     c
 }
 
+#[cfg(unix)]
 fn launch_tree(base: &Path) -> PathBuf {
     let launch = launch();
     let p = base.join("srv/server").join(propel_proto::guest::LAUNCH_PATH);
@@ -348,6 +350,7 @@ fn launch_tree(base: &Path) -> PathBuf {
     p
 }
 
+#[cfg(unix)]
 #[test]
 fn launch_json_is_read_from_a_root_without_following_a_link() {
     let d = tempfile::tempdir().unwrap();

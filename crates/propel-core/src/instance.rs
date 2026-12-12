@@ -49,6 +49,20 @@ pub fn is_instance_id(s: &str) -> bool {
 
 /// `CLOCK_MONOTONIC` in ns: one clock for every process on this boot, never stepped, so
 /// intervals measured from a request's receipt survive a wall-clock step.
+#[cfg(windows)]
+pub fn mono_ns() -> i64 {
+    // The tick count: monotonic since boot, shared by every process (ms resolution).
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTickCount64() -> u64;
+    }
+    // SAFETY: no arguments, no preconditions.
+    let ms = unsafe { GetTickCount64() };
+    i64::try_from(ms).unwrap_or(i64::MAX / 1_000_000) * 1_000_000
+}
+
+/// `CLOCK_MONOTONIC` in ns (see the Windows variant).
+#[cfg(unix)]
 pub fn mono_ns() -> i64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -516,13 +530,11 @@ pub fn list(root: &Path, is_live: &dyn Fn(&Path) -> bool) -> Vec<Listed> {
 /// Whether an instance's holder still runs: it holds `holder.lock` (exclusively) for its whole
 /// life. A shared, non-blocking probe never disturbs it.
 pub fn lock_held(dir: &Path) -> bool {
-    use std::os::fd::AsRawFd;
     let Ok(f) = std::fs::File::open(dir.join(HOLDER_LOCK)) else {
         return false;
     };
-    // SAFETY: flock on an fd we own; dropping `f` releases the probe's own shared lock.
-    let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
-    r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+    // Dropping `f` releases the probe's own shared lock.
+    crate::fsx::try_lock(&f, crate::fsx::LockKind::Shared, false).is_ok_and(|taken| !taken)
 }
 
 /// Every instance under `root` with its real liveness.

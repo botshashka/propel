@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// How long the CLI waits for an auto-started session daemon's socket.
+#[cfg(unix)]
 const AUTOSTART_WAIT: Duration = Duration::from_secs(15);
 /// How long a TCP connect may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -30,6 +31,7 @@ pub const STREAM_IDLE: Duration = Duration::from_secs(60);
 /// What [`Client::patient`] adds to a request's own budget.
 const PATIENCE_MARGIN: Duration = Duration::from_secs(60);
 /// A session daemon exits this long after its last instance and request.
+#[cfg(unix)]
 pub const SESSION_IDLE_EXIT: &str = "10m";
 
 trait Stream: Read + Write + Send {}
@@ -217,8 +219,8 @@ impl<R: BufRead> Read for Chunked<R> {
 #[derive(Debug, Clone)]
 pub struct Client {
     pub target: Target,
-    /// Through the macOS Lima bridge: the daemon's `direct` addresses are inside the VM, so they
-    /// are dropped from what the CLI shows (spec §5.5).
+    /// Through a bridge (Lima, WSL2): the daemon's `direct` addresses are inside the VM, so they
+    /// are dropped from what the CLI shows (spec §5.3, §5.5).
     pub bridged: bool,
     /// Start `propel serve --session` when the default socket has no daemon (root only).
     autostart: Option<PathBuf>,
@@ -249,13 +251,14 @@ fn token(ctx: &Ctx) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// The client for a daemon command: `--host`/`PROPEL_HOST` as given; otherwise, on macOS, the
-/// Lima bridge's forwarded socket once [`crate::lima::Bridge::ensure`] has the daemon up and of
-/// this build (its status lines on `err`, unless `quiet`); otherwise the local daemon socket.
+/// The client for a daemon command: `--host`/`PROPEL_HOST` as given; otherwise, on macOS and
+/// Windows, the bridge's endpoint (Lima's forwarded socket, WSL2's forwarded `127.0.0.1:7171`)
+/// once [`crate::bridge::VmBridge::ensure`] has the daemon up and of this build (its status
+/// lines on `err`, unless `quiet`); otherwise the local daemon socket.
 pub fn connect(
     ctx: &Ctx,
     host: Option<&Host>,
-    policy: crate::lima::Policy,
+    policy: crate::bridge::Policy,
     o: crate::Out,
     err: &mut dyn Write,
 ) -> Result<Client> {
@@ -272,12 +275,12 @@ pub fn connect(
 }
 
 /// [`connect`] for what only reads or ends instances (`ls`, `kill`, `ping`): `None` when the
-/// macOS bridge's VM sleeps ([`crate::lima::Bridge::ensure_awake`]), which is left asleep, as
+/// bridge's VM sleeps ([`crate::bridge::VmBridge::ensure_awake`]), which is left asleep, as
 /// no instance can run in it. `--host` and Linux always connect.
 pub fn connect_awake(
     ctx: &Ctx,
     host: Option<&Host>,
-    policy: crate::lima::Policy,
+    policy: crate::bridge::Policy,
     o: crate::Out,
     err: &mut dyn Write,
 ) -> Result<Option<Client>> {
@@ -294,8 +297,19 @@ pub fn connect_awake(
 
 impl Client {
     /// The client for this command: `--host`/`PROPEL_HOST`, else the daemon socket in the run
-    /// dir.
+    /// dir (or [`Ctx::local_http`]).
     pub fn new(ctx: &Ctx, host: Option<&Host>) -> Client {
+        if host.is_none()
+            && let Some(addr) = &ctx.local_http
+        {
+            return Client::with(
+                Target::Tcp {
+                    addr: addr.clone(),
+                    token: token(ctx),
+                },
+                None,
+            );
+        }
         match host {
             Some(Host::Unix(p)) => Client::with(Target::Unix(p.clone()), None),
             Some(Host::Http(a)) => Client::with(
@@ -323,7 +337,7 @@ impl Client {
         }
     }
 
-    /// The same client, marked as reaching the daemon through the Lima bridge.
+    /// The same client, marked as reaching the daemon through a bridge.
     #[must_use]
     pub fn bridged(mut self) -> Client {
         self.bridged = true;
@@ -371,11 +385,22 @@ impl Client {
     /// A connection whose reads and writes give up after `timeout`.
     fn connect_once(&self, timeout: Duration) -> std::io::Result<Box<dyn Stream>> {
         Ok(match &self.target {
+            #[cfg(unix)]
             Target::Unix(p) => {
                 let s = std::os::unix::net::UnixStream::connect(p)?;
                 s.set_read_timeout(Some(timeout))?;
                 s.set_write_timeout(Some(timeout))?;
                 Box::new(s)
+            }
+            #[cfg(not(unix))]
+            Target::Unix(p) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!(
+                        "{}: this propel reaches daemons over TCP only (`--host http://ADDR`)",
+                        p.display()
+                    ),
+                ));
             }
             Target::Tcp { addr, .. } => {
                 use std::net::ToSocketAddrs;
@@ -418,8 +443,18 @@ impl Client {
         }
     }
 
+    /// No session daemons on Windows (the daemon runs in WSL2).
+    #[cfg(not(unix))]
+    fn start_session(&self, exe: &Path, _sock: &Path) -> Result<()> {
+        Err(PropelError::EnvUnsupported {
+            message: format!("{} can't run a daemon on Windows", exe.display()),
+            remedy: Some("propel setup (the daemon runs in WSL2)".into()),
+        })
+    }
+
     /// No systemd socket: `propel serve --session --idle-exit 10m` in the background (its log in
     /// the run dir), then wait for its socket.
+    #[cfg(unix)]
     fn start_session(&self, exe: &Path, sock: &Path) -> Result<()> {
         use std::os::unix::process::CommandExt;
         let dir = propel_core::fsx::parent_dir(sock);

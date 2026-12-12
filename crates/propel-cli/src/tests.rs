@@ -71,10 +71,12 @@ fn version_json_reports_the_pinned_agent() {
         .collect();
     let payload = crate::lima::Payload::embedded().sha256;
     assert_eq!(v.linux_aarch64_sha256.as_deref(), payload);
+    let x64 = crate::bridge::Payload::embedded_x86_64().sha256;
+    assert_eq!(v.linux_x86_64_sha256.as_deref(), x64);
     assert_eq!(
         keys.len(),
-        5 + usize::from(payload.is_some()),
-        "exactly {{version, build_id, agent_sha256, guest_init_sha256, api}} (+ linux_aarch64_sha256 when embedded): {keys:?}"
+        5 + usize::from(payload.is_some()) + usize::from(x64.is_some()),
+        "exactly {{version, build_id, agent_sha256, guest_init_sha256, api}} (+ linux_aarch64_sha256 / linux_x86_64_sha256 when embedded): {keys:?}"
     );
     // Global flags work before the subcommand too.
     assert_eq!(propel(&["--json", "version"]).out, r.out);
@@ -101,15 +103,31 @@ fn version_human_lists_every_digest() {
         (None, true) => assert!(r.out.contains("  lima-vm     stub (dev build;"), "{}", r.out),
         (None, false) => assert!(!r.out.contains("lima-vm"), "{}", r.out),
     }
-    // Only macOS builds bridge to a Lima VM.
+    match (crate::bridge::Payload::embedded_x86_64().sha256, cfg!(windows)) {
+        (Some(s), _) => assert!(
+            r.out
+                .contains(&format!("  wsl-vm      {s} (linux-x86_64 daemon)"))
+        ),
+        (None, true) => assert!(r.out.contains("  wsl-vm      stub (dev build;"), "{}", r.out),
+        (None, false) => assert!(!r.out.contains("wsl-vm"), "{}", r.out),
+    }
+    // Only macOS builds bridge to a Lima VM, and Windows builds to the WSL distro.
     let ctx = crate::ctx::Ctx::from_env().unwrap();
-    assert_eq!(ctx.bridge.is_some(), cfg!(target_os = "macos"));
+    assert_eq!(ctx.bridge.is_some(), cfg!(any(target_os = "macos", windows)));
+    assert_eq!(ctx.local_http.is_some(), cfg!(windows));
     if let Some(b) = &ctx.bridge {
-        assert!(
-            b.socket.ends_with(".propel/lima/propel-vm/sock/propel.sock")
-                || std::env::var_os("PROPEL_HOME").is_some()
-        );
-        assert_eq!(b.build_id, env!("PROPEL_BUILD_ID_RESOLVED"));
+        let endpoint = b.endpoint().to_string();
+        if cfg!(windows) {
+            assert_eq!((b.name(), endpoint.as_str()), ("propel", "http://127.0.0.1:7171"));
+        } else {
+            assert!(
+                endpoint.ends_with(".propel/lima/propel-vm/sock/propel.sock")
+                    || std::env::var_os("PROPEL_HOME").is_some(),
+                "{endpoint}"
+            );
+            assert_eq!(b.name(), "propel-vm");
+        }
+        assert_eq!(b.build_id(), env!("PROPEL_BUILD_ID_RESOLVED"));
     }
 }
 

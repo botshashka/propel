@@ -617,6 +617,7 @@ fn reordering_the_recipe_leaves_the_lock_alone() {
     assert!(!again.lock_changed);
 }
 
+#[cfg(unix)]
 #[test]
 fn local_inputs_must_live_in_the_recipe_dir() {
     let e = env();
@@ -651,6 +652,7 @@ fn local_inputs_must_live_in_the_recipe_dir() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_jar_name_that_is_not_utf8_is_refused() {
     use std::os::unix::ffi::OsStrExt;

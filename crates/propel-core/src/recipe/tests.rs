@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(unix)]
 use crate::digest::Sha256Hex;
 
 const H: &str = "2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364";
@@ -588,6 +589,7 @@ fn names() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn path_plugins_accept_a_jar_or_a_directory_of_jars() {
     let dir = tempfile::tempdir().unwrap();
@@ -896,6 +898,7 @@ fn inputs_stay_inside_the_recipe_dir_and_off_propels_own_paths() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn confine_follows_symlinks() {
     let d = tempfile::tempdir().unwrap();
@@ -1476,4 +1479,24 @@ fn variant_recipes_round_trip_through_toml_and_json() {
         "{}",
         r.to_toml()
     );
+}
+
+#[test]
+fn destinations_are_canonical_with_forward_slashes() {
+    assert_eq!(
+        normalize_dest("./config//paper.yml/").as_deref(),
+        Some("config/paper.yml")
+    );
+    for bad in ["", ".", "../x", "a/../../x", "/etc/x"] {
+        assert_eq!(normalize_dest(bad), None, "{bad:?}");
+    }
+    if cfg!(windows) {
+        // A recipe written on Windows means the same file, and hashes the same.
+        assert_eq!(
+            normalize_dest("config\\paper.yml").as_deref(),
+            Some("config/paper.yml")
+        );
+        assert_eq!(normalize_dest("C:\\x"), None);
+        assert_eq!(normalize_dest("\\x"), None);
+    }
 }

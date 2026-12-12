@@ -8,7 +8,8 @@
 //!   [`tool`]: the host tools Propel runs (e2fsprogs, `cp`).
 //! - [`embedded`]: build-time artefacts (guard agent jar, guest init).
 //! - [`probe`]: host facts and environment classification, [`backing`]: the memory-backing
-//!   decision, [`doctor`]: both as `propel doctor` checks, [`macos`]: the macOS requirements.
+//!   decision, [`doctor`]: both as `propel doctor` checks, [`macos`] / [`windows`]: the macOS
+//!   and Windows clients' requirements.
 //! - [`assets`]: the pinned runtime assets, `assets_hash` and the asset providers;
 //!   [`setup`]: `propel setup`'s host integration (group, udev rule, systemd units).
 //! - The boot stack: [`boot`] (a cold boot, end to end), [`fc`] (Firecracker's API, config,
@@ -61,6 +62,7 @@ pub mod velocity;
 pub mod vm;
 pub mod volume;
 pub mod vsock;
+pub mod windows;
 
 pub use error::{PropelError, Result};
 pub use propel_proto::open_enum;
@@ -71,7 +73,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Whether this process runs as root (effective uid 0).
 pub fn is_root() -> bool {
     // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() == 0 }
+    #[cfg(unix)]
+    return unsafe { libc::geteuid() == 0 };
+    // The Windows client never runs anything as root: the daemon runs in WSL2.
+    #[cfg(not(unix))]
+    false
 }
 
 /// `propel version` / `GET /v1/health` build identity; the binary supplies its build id.
@@ -83,6 +89,7 @@ pub fn version_info(build_id: &str) -> propel_proto::api::VersionInfo {
         guest_init_sha256: embedded::GUEST_INIT_SHA256.map(str::to_owned),
         api: propel_proto::API_VERSION,
         linux_aarch64_sha256: None,
+        linux_x86_64_sha256: None,
     }
 }
 

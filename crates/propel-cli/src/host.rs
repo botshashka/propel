@@ -41,6 +41,8 @@ pub fn header(os: Os, arch: &str, cpu: Option<&str>, env: Option<&str>, s: Style
         (Os::Macos, "aarch64") => ("macOS", "arm64"),
         (Os::Macos, a) => ("macOS", a),
         (Os::Linux, a) => ("Linux", a),
+        (Os::Windows, "x86_64") => ("Windows", "x64"),
+        (Os::Windows, a) => ("Windows", a),
     };
     let mut h = format!(
         "{} {}",
@@ -101,6 +103,14 @@ pub fn render_doctor(out: &mut dyn Write, r: &DoctorReport, s: Style, verbose: b
                 s.ok("Ready:")
             ),
         )
+    } else if fails == 0 && h.os == Os::Windows {
+        w(
+            out,
+            format!(
+                "{} this PC can run Propel (its WSL2 distro, propel, starts on demand and stops when unused).",
+                s.ok("Ready:")
+            ),
+        )
     } else if fails == 0 {
         let backing = r
             .memory_backing
@@ -153,7 +163,15 @@ pub fn doctor(ctx: &Ctx, a: &crate::cli::DoctorArgs, o: Out, out: &mut dyn Write
                     .checks
                     .iter()
                     .any(|c| c.id == "lima" && c.status == Status::Pass);
-                r.extend(crate::vm::doctor_checks(b, lima_ok));
+                r.extend(crate::vm::doctor_checks(b.as_ref(), lima_ok));
+            }
+            r
+        }
+        HostSnapshot::Windows(wf) => {
+            let mut r = doctor::windows_report(&wf);
+            if let Some(b) = &ctx.bridge {
+                let wsl_ok = r.checks.iter().any(|c| c.id == "wsl" && c.status == Status::Pass);
+                r.extend(crate::vm::doctor_checks(b.as_ref(), wsl_ok));
             }
             r
         }
@@ -197,20 +215,25 @@ pub struct SetupResult {
     pub system: SystemReport,
 }
 
-fn macos_setup(
+/// `propel setup` on macOS and Windows: the host checked (`r`, doctor's report), then the
+/// bridge's VM set up with this build's daemon ([`crate::bridge::VmBridge::setup`]). `missing`
+/// is the error (and remedy) without a bridge: a fake probe of the other platform.
+#[allow(clippy::too_many_arguments)]
+fn bridge_setup(
     ctx: &Ctx,
-    m: &propel_core::macos::MacFacts,
+    r: &DoctorReport,
+    shape: propel_core::macos::VmShape,
+    missing: (&str, &str),
     a: &SetupArgs,
     o: Out,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<()> {
-    let r = doctor::macos_report(m);
     if !o.json && !o.quiet {
         let s = o.style();
         w(
             out,
-            header(Os::Macos, &r.host.arch, r.host.cpu.as_deref(), None, s),
+            header(r.host.os, &r.host.arch, r.host.cpu.as_deref(), None, s),
         )?;
         w(out, "")?;
         render_checks(out, &r.checks, s, o.verbose > 0)?;
@@ -220,11 +243,11 @@ fn macos_setup(
         return Err(e);
     }
     let b = ctx.bridge.as_ref().ok_or_else(|| PropelError::EnvUnsupported {
-        message: "the Lima bridge is part of the macOS build of propel".into(),
-        remedy: Some("run `propel setup` on the Mac itself".into()),
+        message: missing.0.into(),
+        remedy: Some(missing.1.into()),
     })?;
     let mut sp = Spinner::new(o.ui, o.quiet || o.json, err);
-    let report = b.setup(propel_core::macos::VmShape::default_for(m), a.force, &mut |msg| {
+    let report = b.setup(shape, a.force, &mut |msg| {
         sp.step(msg);
     })?;
     sp.finish_phase(None);
@@ -238,6 +261,46 @@ fn macos_setup(
     crate::vm::setup_lines(&report, o.style())
         .iter()
         .try_for_each(|l| w(out, l))
+}
+
+fn macos_setup(
+    ctx: &Ctx,
+    m: &propel_core::macos::MacFacts,
+    a: &SetupArgs,
+    o: Out,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<()> {
+    let r = doctor::macos_report(m);
+    let shape = propel_core::macos::VmShape::default_for(m);
+    let missing = (
+        "the Lima bridge is part of the macOS build of propel",
+        "run `propel setup` on the Mac itself",
+    );
+    bridge_setup(ctx, &r, shape, missing, a, o, out, err)
+}
+
+/// WSL2 sizes its VM from `.wslconfig`: the shape is unused there.
+fn windows_setup(
+    ctx: &Ctx,
+    wf: &propel_core::windows::WinFacts,
+    a: &SetupArgs,
+    o: Out,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<()> {
+    let r = doctor::windows_report(wf);
+    let shape = propel_core::macos::VmShape {
+        cpus: wf.cpus.unwrap_or(0),
+        memory_gib: 0,
+        disk_gib: 0,
+        nested: true,
+    };
+    let missing = (
+        "the WSL2 bridge is part of the Windows build of propel",
+        "run `propel setup` on the Windows PC itself",
+    );
+    bridge_setup(ctx, &r, shape, missing, a, o, out, err)
 }
 
 /// The backend `--backend` names on this host: `auto` is Firecracker where KVM works (or works
@@ -269,6 +332,7 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
     let t0 = Instant::now();
     let facts = match ctx.probe(ProbeDepth::Quick) {
         HostSnapshot::Macos(m) => return macos_setup(ctx, &m, a, o, out, err),
+        HostSnapshot::Windows(wf) => return windows_setup(ctx, &wf, a, o, out, err),
         HostSnapshot::Linux(f) => f,
     };
     if !ctx.is_root {

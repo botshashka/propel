@@ -168,6 +168,7 @@ fn builds_share_the_lock_and_maintenance_takes_it_alone() {
     s.lock_shared().unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_root_owned_store_says_to_use_sudo() {
     let (_d, s) = store();

@@ -426,17 +426,13 @@ pub fn copy_verified(
 /// Streams `body` into `dst` via `dst.partial`, which is published ([`crate::fsx::publish`])
 /// only once the bytes verify and is removed on every failure. Returns the byte count.
 pub fn write_verified(body: impl Read, dst: &Path, want: &Expected) -> Result<u64, VerifyError> {
-    use std::os::unix::fs::OpenOptionsExt;
     let partial = dst.with_extension("partial");
     let local = |e: std::io::Error| VerifyError::Local(PropelError::io("write", &partial, e));
     if let Some(dir) = dst.parent() {
         std::fs::create_dir_all(dir).map_err(local)?;
     }
     let _ = std::fs::remove_file(&partial);
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(want.mode)
+    let mut f = crate::fsx::create_new_with_mode(want.mode)
         .open(&partial)
         .map_err(local)?;
     let cleanup = crate::fsx::RemoveOnDrop::new(&partial);
