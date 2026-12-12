@@ -335,18 +335,20 @@ pub fn host_masquerade(net: &SlotNet) -> HostRule {
 }
 
 /// The host filter chains' contents, in order. `FORWARD`: a network group's connections pass
-/// (its own chain, [`crate::net::groups::HOST_CHAIN`]), replies into a slot pass, anything
-/// else into one is dropped (slot-to-slot, or the LAN reaching in), and a slot's own traffic
-/// out is accepted (a Docker host's `FORWARD` policy is DROP). `INPUT`: a slot opens nothing on
-/// the host.
+/// (its own chain, [`crate::net::groups::HOST_CHAIN`]), anything else from one slot to another
+/// is dropped (even established: a group's flow ends with its link), replies into a slot pass,
+/// anything else into one is dropped (the LAN reaching in), and a slot's own traffic out is
+/// accepted (a Docker host's `FORWARD` policy is DROP). `INPUT`: a slot opens nothing on the
+/// host.
 pub fn host_filter_rules() -> Vec<HostRule> {
     let rule = |chain, parts: &[&[&str]]| {
         let v: Vec<&str> = parts.iter().flat_map(|p| p.iter().copied()).collect();
         HostRule::new("filter", chain, &v)
     };
     vec![
-        // Network groups' accepts (spec §5.4.6), ahead of the drop.
+        // Network groups' accepts (docs/api-v1.md, network groups), ahead of the drops.
         rule(FORWARD_CHAIN, &[&["-j", crate::net::groups::HOST_CHAIN]]),
+        rule(FORWARD_CHAIN, &[&["-i", "pvh+", "-o", "pvh+", "-j", "DROP"]]),
         rule(FORWARD_CHAIN, &[&["-o", "pvh+"], &ct(true), &["-j", "ACCEPT"]]),
         rule(FORWARD_CHAIN, &[&["-o", "pvh+", "-j", "DROP"]]),
         rule(FORWARD_CHAIN, &[&["-i", "pvh+", "-j", "ACCEPT"]]),
@@ -369,6 +371,12 @@ fn chain_op(op: &str, chain: &str) -> Vec<String> {
 fn run(r: &dyn Runner, argv: &[String]) -> crate::Result<()> {
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     r.run(&refs)
+}
+
+/// Serializes every change to the host's isolation chains within the process.
+fn host_nat_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Builds slots and toggles their egress.
@@ -431,6 +439,9 @@ impl SlotManager<'_> {
     /// Idempotent. A chain whose contents aren't all there (a crash mid-build) is flushed and
     /// rebuilt in order; a missing jump goes to the top of its built-in chain.
     pub fn ensure_host_nat(&self) -> crate::Result<()> {
+        // Its check-then-rebuild must not interleave with another caller's (the pool's first
+        // `nat` lease and a network group's first rule): a half-rebuilt chain fails open.
+        let _one = host_nat_lock();
         run(self.runner, &s(&["sysctl", "-qw", "net.ipv4.ip_forward=1"]))?;
         let masq = host_masquerade(&self.net);
         if run(self.runner, &masq.argv("-C")).is_err() {
@@ -463,6 +474,7 @@ impl SlotManager<'_> {
     /// Removes the host side of `nat` egress (best effort; each rule until `-D` fails, in case
     /// of duplicates).
     pub fn remove_host_nat(&self) {
+        let _one = host_nat_lock();
         let delete_all = |r: &HostRule| {
             for _ in 0..8 {
                 if run(self.runner, &r.argv("-D")).is_err() {

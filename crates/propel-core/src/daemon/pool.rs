@@ -111,8 +111,9 @@ pub struct SlotPool {
     cv: Condvar,
     on_release: Box<dyn Fn() + Send + Sync>,
     /// Runs before a slot's lease ends (its instance no longer runs in it): network groups take
-    /// their rules down before anyone else can lease it.
-    before_release: std::sync::OnceLock<Box<dyn Fn(u16) + Send + Sync>>,
+    /// their rules down before anyone else can lease it. `false`: they may not all be down, so
+    /// the slot's netns is torn down (and rebuilt by its next lease).
+    before_release: std::sync::OnceLock<Box<dyn Fn(u16) -> bool + Send + Sync>>,
 }
 
 impl std::fmt::Debug for SlotPool {
@@ -318,8 +319,8 @@ impl SlotPool {
     }
 
     /// Sets what runs before each lease ends, with the slot's number (once; later calls are
-    /// ignored).
-    pub fn before_release(&self, f: Box<dyn Fn(u16) + Send + Sync>) {
+    /// ignored). It returns whether the slot's netns is clean.
+    pub fn before_release(&self, f: Box<dyn Fn(u16) -> bool + Send + Sync>) {
         let _ = self.before_release.set(f);
     }
 
@@ -529,15 +530,19 @@ impl SlotPool {
             let g = self.lock();
             (g.entries[i].slot, g.entries[i].built)
         };
-        if let Some(f) = self.before_release.get() {
-            f(slot.n);
-        }
-        if built == Built::Yes {
+        let clean = self.before_release.get().is_none_or(|f| f(slot.n));
+        if !clean {
+            self.mgr().teardown(&slot);
+        } else if built == Built::Yes {
             self.mgr().release(&slot);
         }
         let f = f.or_else(|| Forwarder::bind_game(self.cfg.bind, &slot.host_ports()).ok());
         let mut g = self.lock();
         let e = &mut g.entries[i];
+        if !clean {
+            e.built = Built::No;
+            e.egress = None;
+        }
         if let Some(f) = f {
             if e.kept_by.is_some() {
                 // Its instance decides what comes next ([`SlotPool::sleep`], [`SlotPool::unkeep`]).

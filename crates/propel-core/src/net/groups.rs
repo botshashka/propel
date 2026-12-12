@@ -1,6 +1,7 @@
-//! Network groups (spec §5.4.6): the one explicit exception to slot isolation. A group's
-//! proxies may open connections to its backends' game port, and nothing else changes: backends
-//! still can't reach the proxy or each other, and a non-member can't reach anyone.
+//! Network groups (docs/api-v1.md, "Network groups"): the one explicit exception to slot
+//! isolation. A group's proxies may open connections to its backends' game port, and nothing
+//! else changes: backends still can't reach the proxy or each other, and a non-member can't
+//! reach anyone.
 //!
 //! Each backend gets a stable *service address* `172.16.1.<k>` (its `k`th place among the
 //! group's backends, from 1), the address a proxy's `velocity.toml` names, so it is the same in
@@ -12,8 +13,11 @@
 //!   [`CHAIN`], which accepts exactly those DNATed connections ahead of the slot-range drop; a
 //!   route to `10.201.<m>.2` via the host end (a slot with egress `none` has no default route);
 //! - backend netns: the return route to `10.201.<n>.2` via its host end;
-//! - host: [`HOST_CHAIN`], jumped to from the top of `PROPEL-FORWARD`, accepts NEW connections
-//!   from `10.201.<n>.0/24` to `10.201.<m>.2:25565`.
+//! - host: [`HOST_CHAIN`], jumped to from the top of `PROPEL-FORWARD`, accepts from `pvh<n>` to
+//!   `pvh<m>` the proxy's connections (`10.201.<n>.2` → `10.201.<m>.2:25565`, NEW or ESTABLISHED)
+//!   and their replies (ESTABLISHED). Every other packet between two slots is dropped right after
+//!   the jump, so a connection lives only as long as its link: once the rules are gone, even an
+//!   established flow stops (and its conntrack entries are deleted, best effort).
 //!
 //! Group routes carry `proto` [`ROUTE_PROTO`], so a slot's are flushed in one command.
 //!
@@ -89,31 +93,87 @@ fn ns_route(slot: &Slot, rest: &[&str]) -> Vec<String> {
     v
 }
 
-/// The host rule for `l`.
-pub fn host_rule(net: &SlotNet, l: &Link) -> Result<HostRule> {
+/// The host rules for `l`: the proxy's connections to the backend's game port, interface-bound
+/// and from the proxy slot's own address alone (what its netns masquerades to), then their
+/// replies. Nothing else passes between the two slots ([`crate::net::slots::host_filter_rules`]).
+pub fn host_rules(net: &SlotNet, l: &Link) -> Result<[HostRule; 2]> {
     let (p, b) = (slot(net, l.proxy)?, slot(net, l.backend)?);
-    let src = format!("{}/24", Ipv4Addr::from(u32::from(p.direct_ip()) & !0xff));
-    let dst = format!("{}/32", b.direct_ip());
-    Ok(HostRule {
+    let (pa, ba) = (format!("{}/32", p.direct_ip()), format!("{}/32", b.direct_ip()));
+    let (pv, bv) = (p.host_veth(), b.host_veth());
+    let port = GAME_PORT.to_string();
+    let rule = |spec: &[&str]| HostRule {
         table: "filter",
         chain: HOST_CHAIN,
-        spec: s(&[
+        spec: s(spec),
+    };
+    Ok([
+        rule(&[
+            "-i",
+            &pv,
+            "-o",
+            &bv,
             "-s",
-            &src,
+            &pa,
             "-d",
-            &dst,
+            &ba,
             "-p",
             "tcp",
             "--dport",
-            &GAME_PORT.to_string(),
+            &port,
             "-m",
             "conntrack",
             "--ctstate",
-            "NEW",
+            "NEW,ESTABLISHED",
             "-j",
             "ACCEPT",
         ]),
-    })
+        rule(&[
+            "-i",
+            &bv,
+            "-o",
+            &pv,
+            "-s",
+            &ba,
+            "-d",
+            &pa,
+            "-p",
+            "tcp",
+            "--sport",
+            &port,
+            "-m",
+            "conntrack",
+            "--ctstate",
+            "ESTABLISHED",
+            "-j",
+            "ACCEPT",
+        ]),
+    ])
+}
+
+/// What forgets `l`'s connections once its rules are gone (best effort: `conntrack` may be
+/// absent, and it fails when nothing matched): the host's, the proxy netns's (by service address
+/// and backend) and the backend netns's (from the proxy).
+pub fn unlink_plan(net: &SlotNet, l: &Link) -> Result<Vec<Vec<String>>> {
+    let (p, b) = (slot(net, l.proxy)?, slot(net, l.backend)?);
+    let (pa, ba) = (p.direct_ip().to_string(), b.direct_ip().to_string());
+    let port = GAME_PORT.to_string();
+    let ct = |ns: Option<&Slot>, rest: &[&str]| {
+        let mut v = match ns {
+            Some(x) => s(&["ip", "netns", "exec", &x.netns()]),
+            None => vec![],
+        };
+        v.extend(s(&["conntrack", "-D", "-p", "tcp"]));
+        v.extend(s(rest));
+        v
+    };
+    Ok(vec![
+        ct(None, &["-s", &pa, "-d", &ba, "--dport", &port]),
+        ct(
+            Some(&p),
+            &["-d", &l.service.to_string(), "--dport", &port, "-r", &ba],
+        ),
+        ct(Some(&b), &["-s", &pa, "--dport", &port]),
+    ])
 }
 
 fn slot(net: &SlotNet, n: u16) -> Result<Slot> {
@@ -243,32 +303,58 @@ impl GroupManager<'_> {
         }
         for (i, c) in netns_plan(&self.net, n, links)?.iter().enumerate() {
             let r = run(self.runner, c);
-            // The two flushes (0, 1) fail on a netns that never was a proxy.
-            if i >= 2 || proxy {
-                r?;
+            // The two flushes (0, 1) fail on a netns that never was a proxy: fine when its chain
+            // indeed isn't there, an error when it is (a former proxy's rules would stay up).
+            if i < 2 && !proxy && r.is_err() {
+                let table = JUMPS[i].0;
+                if run(self.runner, &ns_iptables(&me, table, &["-S", CHAIN])).is_err() {
+                    continue;
+                }
             }
+            r?;
         }
         Ok(())
     }
 
     /// Moves the host chain from `old` rules to `new`: removed ones deleted, added ones
     /// appended. With rules to add, the host's isolation chains are made sure of first.
-    pub fn sync_host(&self, old: &[HostRule], new: &[HostRule]) -> Result<()> {
+    /// Returns the rules the chain holds now, as far as is known: a rule whose `-D` failed and
+    /// that `-C` still finds stays listed (logged; the next change retries it), and an added
+    /// one only once its `-A` worked. The error is the first `ensure_host_nat` or `-A` failure.
+    pub fn sync_host(&self, old: &[HostRule], new: &[HostRule]) -> (Vec<HostRule>, Result<()>) {
+        let mut now: Vec<HostRule> = old.iter().filter(|r| new.contains(r)).cloned().collect();
+        for r in old.iter().filter(|r| !new.contains(r)) {
+            if let Err(e) = run(self.runner, &r.argv("-D"))
+                && run(self.runner, &r.argv("-C")).is_ok()
+            {
+                crate::logln!("propel serve: network groups: host rule stays up: {e}");
+                now.push(r.clone());
+            }
+        }
         let added: Vec<&HostRule> = new.iter().filter(|r| !old.contains(r)).collect();
         if !added.is_empty() {
-            SlotManager {
+            let host = SlotManager {
                 net: self.net,
                 runner: self.runner,
+            };
+            if let Err(e) = host.ensure_host_nat() {
+                return (now, Err(e));
             }
-            .ensure_host_nat()?;
-        }
-        for r in old.iter().filter(|r| !new.contains(r)) {
-            let _ = run(self.runner, &r.argv("-D"));
         }
         for r in added {
-            run(self.runner, &r.argv("-A"))?;
+            if let Err(e) = run(self.runner, &r.argv("-A")) {
+                return (now, Err(e));
+            }
+            now.push(r.clone());
         }
-        Ok(())
+        (now, Ok(()))
+    }
+
+    /// Forgets `l`'s connections (best effort, see [`unlink_plan`]).
+    pub fn unlink(&self, l: &Link) {
+        for c in unlink_plan(&self.net, l).unwrap_or_default() {
+            let _ = run(self.runner, &c);
+        }
     }
 
     /// Empties the host chain (best effort): a daemon's start and end.
@@ -309,6 +395,8 @@ struct State {
     netns: BTreeMap<u16, Option<Vec<Link>>>,
     /// The host chain's rules now.
     host: Vec<HostRule>,
+    /// The links the last sync put up: one that goes has its connections forgotten.
+    live: Vec<Link>,
 }
 
 impl State {
@@ -474,18 +562,20 @@ impl Groups {
         }
         let host: Vec<HostRule> = links
             .iter()
-            .filter_map(|l| host_rule(&self.net, l).ok())
+            .filter_map(|l| host_rules(&self.net, l).ok())
+            .flatten()
             .collect();
-        match mgr.sync_host(&st.host, &host) {
-            Ok(()) => st.host = host,
-            Err(e) => {
-                crate::logln!("propel serve: network groups: host: {e}");
-                // Whatever went in stays listed, so the next change deletes it.
-                let extra: Vec<HostRule> = host.into_iter().filter(|r| !st.host.contains(r)).collect();
-                st.host.extend(extra);
-                first.get_or_insert(e);
-            }
+        let (now, r) = mgr.sync_host(&st.host, &host);
+        st.host = now;
+        if let Err(e) = r {
+            crate::logln!("propel serve: network groups: host: {e}");
+            first.get_or_insert(e);
         }
+        // Only once its rules are down: nothing can bring a forgotten connection back.
+        for l in st.live.iter().filter(|l| !links.contains(l)) {
+            mgr.unlink(l);
+        }
+        st.live = links;
         first.map_or(Ok(()), Err)
     }
 
@@ -619,14 +709,16 @@ impl Groups {
     }
 
     /// Slot `n` goes back to the pool: whatever instance ran in it no longer does, and its
-    /// rules come down before anyone else can lease it.
-    pub fn detach_slot(&self, n: u16) {
+    /// rules come down before anyone else can lease it. `false`: its netns may still hold some
+    /// (a rewrite failed), so the pool must rebuild it before its next lease.
+    pub fn detach_slot(&self, n: u16) -> bool {
         let mut st = self.lock();
         let before = st.attached.len();
         st.attached.retain(|_, s| *s != n);
         if st.attached.len() != before || st.netns.contains_key(&n) {
             let _ = self.sync(&mut st);
         }
+        !st.netns.contains_key(&n)
     }
 
     /// Instance `new` replaces `old` (a reset's or a checkpoint's successor) in its network.
@@ -642,6 +734,28 @@ impl Groups {
         if hit {
             let _ = self.sync(&mut st);
         }
+    }
+
+    /// Instance `id` is gone for good (killed, or a successor that never started): it leaves
+    /// its network, whose other members stay (with their service addresses).
+    pub fn forget(&self, id: &str) {
+        let mut st = self.lock();
+        st.attached.remove(id);
+        let mut hit = false;
+        for n in st.nets.values_mut() {
+            let before = n.members.len();
+            n.members.retain(|m| m.instance != id);
+            hit |= n.members.len() != before;
+        }
+        if hit {
+            let _ = self.sync(&mut st);
+        }
+    }
+
+    /// Whether any network exists: an idle-exit daemon stays up while one does (networks live
+    /// in memory, so an exit would forget them).
+    pub fn is_empty(&self) -> bool {
+        self.lock().nets.is_empty()
     }
 
     /// The network instance `id` is a member of.

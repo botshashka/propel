@@ -189,6 +189,7 @@ fn warming_builds_every_slot_and_a_lease_reuses_it() {
         // Before the slot forgets its guest: network groups' rules come down first.
         assert_eq!(r.count("conntrack -F"), b.lock().unwrap().len());
         b.lock().unwrap().push(n);
+        true
     }));
     // Set once.
     pool.before_release(Box::new(|_| panic!("replaced")));
@@ -215,6 +216,24 @@ fn warming_builds_every_slot_and_a_lease_reuses_it() {
     assert_eq!(fx.released.load(Ordering::SeqCst), 1);
     assert_eq!(pool.free(), 2);
     assert_eq!(*before.lock().unwrap(), [0, 0]);
+}
+
+#[test]
+fn a_slot_whose_group_rules_may_still_be_up_is_torn_down_and_rebuilt() {
+    let fx = Fx::new();
+    let pool = fx.open(1);
+    pool.before_release(Box::new(|_| false));
+    pool.warm();
+    fx.runner.clear();
+    drop(pool.lease(&req("ins_a")).unwrap());
+    // Not merely released (its conntrack table flushed): the netns goes, rules and all.
+    assert!(!fx.netns(0));
+    assert_eq!(fx.runner.count("conntrack -F"), 0);
+    assert_eq!(fx.runner.count("netns del"), 1);
+    assert_eq!(pool.free(), 1);
+    fx.runner.clear();
+    drop(pool.lease(&req("ins_b")).unwrap());
+    assert_eq!(fx.runner.count("netns add"), 1, "rebuilt before its next guest");
 }
 
 #[test]

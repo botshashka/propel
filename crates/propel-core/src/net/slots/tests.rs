@@ -125,6 +125,7 @@ fn egress_toggles_the_netns_default_route_and_nat_needs_host_rules_once() {
             "iptables -w -t filter -N PROPEL-FORWARD".into(),
             "iptables -w -t filter -F PROPEL-FORWARD".into(),
             "iptables -w -t filter -A PROPEL-FORWARD -j PROPEL-GROUPS".into(),
+            "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -o pvh+ -j DROP".into(),
             format!("iptables -w -t filter -A PROPEL-FORWARD -o pvh+ {est} -j ACCEPT"),
             "iptables -w -t filter -A PROPEL-FORWARD -o pvh+ -j DROP".into(),
             "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -j ACCEPT".into(),
@@ -192,10 +193,13 @@ fn host_filter_rules_drop_new_connections_into_slots_and_onto_the_host() {
     assert_eq!(
         rules,
         [
-            // Network groups' NEW connections (their own chain), ahead of everything else.
+            // Network groups' connections (their own chain), ahead of everything else.
             "iptables -w -t filter -A PROPEL-FORWARD -j PROPEL-GROUPS",
+            // Any other slot-to-slot packet, even of an established flow (a group's link that
+            // came down): dropped ahead of the replies' accept.
+            "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -o pvh+ -j DROP",
             "iptables -w -t filter -A PROPEL-FORWARD -o pvh+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-            // Slot-to-slot and anything else not a reply: dropped before the accept below.
+            // Anything else into a slot not a reply (the LAN): dropped before the accept below.
             "iptables -w -t filter -A PROPEL-FORWARD -o pvh+ -j DROP",
             "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -j ACCEPT",
             "iptables -w -t filter -A PROPEL-INPUT -i pvh+ -m conntrack ! --ctstate RELATED,ESTABLISHED -j DROP",

@@ -148,7 +148,7 @@ pub trait Backend: Send + Sync + 'static {
     /// kills (or forgets) that instance first. The only way a world is deleted.
     fn delete_volume(&self, arg: &str, force: bool) -> Result<DeleteVolumeResponse>;
 
-    /// `POST /v1/networks`: a one-way network group (spec §5.4.6) over running instances.
+    /// `POST /v1/networks`: a one-way network group over running instances (docs/api-v1.md#network-groups).
     fn create_network(&self, req: CreateNetworkRequest) -> Result<Network>;
 
     /// `GET /v1/networks`.

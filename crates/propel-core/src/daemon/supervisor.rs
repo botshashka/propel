@@ -196,7 +196,7 @@ struct Inner {
     wakes_in_flight: AtomicUsize,
     /// Held while metadata is pushed, so versions go out in order.
     mds: Mutex<()>,
-    /// Network groups (spec §5.4.6): their rules follow their members' slots.
+    /// Network groups (docs/api-v1.md): their rules follow their members' slots.
     groups: Arc<Groups>,
     _daemon_lock: std::fs::File,
 }
@@ -1328,7 +1328,13 @@ impl Backend for Supervisor {
         // A failure from here drops `handoff` (and, in the instance's thread, `reserved`), which
         // idles the gate if it is still handed off: no held client hangs, and none is spliced
         // into another instance.
-        let (_, rx) = inner.launch(spec, Some(turn), Some(reserved), k.deadline)?;
+        let succ = spec.id.clone();
+        let (_, rx) = inner
+            .launch(spec, Some(turn), Some(reserved), k.deadline)
+            .inspect_err(|_| {
+                // Never started, and its predecessor is gone: neither is a member any more.
+                inner.groups.forget(&succ);
+            })?;
         let mut i = rx.recv().unwrap_or_else(|_| {
             Err(PropelError::Internal(
                 "the reset's thread ended without a report".into(),
@@ -1516,6 +1522,8 @@ impl Backend for Supervisor {
         };
         // A volume-backed instance's world is flushed first; its volume stays either way.
         inner.forget_instance(&l.id);
+        // Gone for good: it leaves its network (whose rules for it came down with its slot).
+        inner.groups.forget(&l.id);
         Ok(DeleteInstanceResponse {
             id: l.id,
             state: InstanceState::Gone,
@@ -1553,10 +1561,6 @@ impl Backend for Supervisor {
         self.inner.delete_volume(arg, force)
     }
 
-    /// Instances asleep — wake-on-join gateways included — are not work: an idle-exit daemon
-    /// (the macOS VM, where Lima forwards game ports only while it runs) may stop with them, and
-    /// its next start re-binds their gateways. A wake or a hibernate in flight has a VM thread,
-    /// so it is `live` and holds the daemon up; a wake on join counts from its login on.
     fn create_network(&self, req: CreateNetworkRequest) -> Result<Network> {
         let inner = &self.inner;
         inner.refuse_if_shut()?;
@@ -1584,11 +1588,17 @@ impl Backend for Supervisor {
         self.inner.groups.delete(arg)
     }
 
+    /// Instances asleep — wake-on-join gateways included — are not work: an idle-exit daemon
+    /// (the macOS VM, where Lima forwards game ports only while it runs) may stop with them, and
+    /// its next start re-binds their gateways. A wake or a hibernate in flight has a VM thread,
+    /// so it is `live` and holds the daemon up; a wake on join counts from its login on. A
+    /// network is held in memory alone, so while one exists the daemon stays up (an exit would
+    /// forget it, and a woken backend would come back unreachable from its proxies).
     fn busy(&self) -> bool {
         let inner = &self.inner;
         let live = guard(&inner.table).live.len() + inner.wakes_in_flight.load(Ordering::SeqCst);
         let builds = guard(&inner.builds).len();
-        super::busy_with(live, builds, inner.disk.pending())
+        super::busy_with(live, builds, inner.disk.pending()) || !inner.groups.is_empty()
     }
 
     fn shutdown(&self) {

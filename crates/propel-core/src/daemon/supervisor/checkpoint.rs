@@ -473,8 +473,14 @@ impl Inner {
             ..self.spec(&plan, r.instance.name.clone(), Some(slot), &k)
         };
         // Its network group's member is the successor from now on.
-        self.groups.rename(&l.id, &spec.id);
-        let (_, rx) = self.launch(spec, Some(turn), Some(reserved), Some(deadline))?;
+        let succ = spec.id.clone();
+        self.groups.rename(&l.id, &succ);
+        let (_, rx) = self
+            .launch(spec, Some(turn), Some(reserved), Some(deadline))
+            .inspect_err(|_| {
+                // Never started: the member is the instance again (listed `failed`).
+                self.groups.rename(&succ, &l.id);
+            })?;
         let mut successor = rx.recv().unwrap_or_else(|_| {
             Err(PropelError::Internal(
                 "the checkpoint's successor ended without a report".into(),

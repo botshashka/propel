@@ -53,11 +53,36 @@ const NET: SlotNet = SlotNet {
 fn service_addresses_and_the_host_rule_follow_the_spec() {
     assert_eq!(service_ip(1), Ipv4Addr::new(172, 16, 1, 1));
     assert_eq!(service_ip(254).to_string(), "172.16.1.254");
+    // Interface-bound, from the proxy slot's own (masqueraded) address alone, and the replies
+    // only as part of such a connection.
     assert_eq!(
-        host_rule(&NET, &link(3, 7, 1)).unwrap().argv("-A").join(" "),
-        "iptables -w -t filter -A PROPEL-GROUPS -s 10.201.3.0/24 -d 10.201.7.2/32 -p tcp --dport 25565 -m conntrack --ctstate NEW -j ACCEPT"
+        host_rules(&NET, &link(3, 7, 1))
+            .unwrap()
+            .iter()
+            .map(|r| r.argv("-A").join(" "))
+            .collect::<Vec<_>>(),
+        [
+            "iptables -w -t filter -A PROPEL-GROUPS -i pvh3 -o pvh7 -s 10.201.3.2/32 -d 10.201.7.2/32 -p tcp --dport 25565 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT",
+            "iptables -w -t filter -A PROPEL-GROUPS -i pvh7 -o pvh3 -s 10.201.7.2/32 -d 10.201.3.2/32 -p tcp --sport 25565 -m conntrack --ctstate ESTABLISHED -j ACCEPT",
+        ]
     );
-    assert!(host_rule(&NET, &link(300, 1, 1)).is_err());
+    assert!(host_rules(&NET, &link(300, 1, 1)).is_err());
+    assert!(host_rules(&NET, &link(1, 300, 1)).is_err());
+    // A link's connections, forgotten on the host and in both netns.
+    assert_eq!(
+        unlink_plan(&NET, &link(3, 7, 1))
+            .unwrap()
+            .iter()
+            .map(|c| c.join(" "))
+            .collect::<Vec<_>>(),
+        [
+            "conntrack -D -p tcp -s 10.201.3.2 -d 10.201.7.2 --dport 25565",
+            "ip netns exec propel-s3 conntrack -D -p tcp -d 172.16.1.1 --dport 25565 -r 10.201.7.2",
+            "ip netns exec propel-s7 conntrack -D -p tcp -s 10.201.3.2 --dport 25565",
+        ]
+    );
+    assert!(unlink_plan(&NET, &link(300, 1, 1)).is_err());
+    assert!(unlink_plan(&NET, &link(1, 300, 1)).is_err());
 }
 
 #[test]
@@ -131,12 +156,23 @@ fn a_proxy_netns_gets_its_chains_and_jumps_once() {
         assert!(m.sync_netns(3, &[link(3, 7, 1)]).is_err(), "{needle}");
     }
 
-    // A backend (or a slot whose links are gone) never made the chains: its flushes may fail.
-    let r = RecordingRunner::failing(&[" -F "]);
+    // A backend (or a slot whose links are gone) never made the chains: its flushes may fail,
+    // as long as the chain indeed isn't there.
+    let r = RecordingRunner::failing(&[" -F ", " -S "]);
     let m = GroupManager { net: NET, runner: &r };
     m.sync_netns(7, &[link(3, 7, 1)]).unwrap();
     m.sync_netns(7, &[]).unwrap();
     assert!(!r.lines().iter().any(|l| l.contains(" -N ")));
+    assert!(
+        r.lines()
+            .contains(&"ip netns exec propel-s7 iptables -w -t nat -S PROPEL-GROUP".to_owned())
+    );
+    // A former proxy's chain is there: a failed flush would leave its rules up, an error.
+    for needle in ["-t nat -F", "-t filter -F"] {
+        let r = RecordingRunner::failing(&[needle]);
+        let m = GroupManager { net: NET, runner: &r };
+        assert!(m.sync_netns(3, &[]).is_err(), "{needle}");
+    }
     let r = RecordingRunner::failing(&["route"]);
     let m = GroupManager { net: NET, runner: &r };
     assert!(m.sync_netns(7, &[]).is_err());
@@ -145,33 +181,48 @@ fn a_proxy_netns_gets_its_chains_and_jumps_once() {
 
 #[test]
 fn the_host_chain_moves_rule_by_rule() {
-    let (a, b) = (
-        host_rule(&NET, &link(1, 2, 1)).unwrap(),
-        host_rule(&NET, &link(1, 3, 2)).unwrap(),
-    );
+    let [a, _] = host_rules(&NET, &link(1, 2, 1)).unwrap();
+    let [b, _] = host_rules(&NET, &link(1, 3, 2)).unwrap();
     let r = RecordingRunner::failing(&[]);
     let m = GroupManager { net: NET, runner: &r };
-    m.sync_host(std::slice::from_ref(&a), &[a.clone(), b.clone()])
-        .unwrap();
+    let (now, res) = m.sync_host(std::slice::from_ref(&a), &[a.clone(), b.clone()]);
+    res.unwrap();
+    assert_eq!(now, [a.clone(), b.clone()]);
     let log = r.lines();
     // Something to add: the isolation chains first (all present: checks only).
     assert!(log.iter().any(|l| l.contains("-N PROPEL-GROUPS")));
     assert_eq!(log.last().unwrap(), &b.argv("-A").join(" "));
     assert!(!log.iter().any(|l| l.contains(" -D ")));
 
-    // Removing only: no set-up, one `-D`; a failing `-D` (already gone) is fine.
+    // Removing only: no set-up, one `-D`; a failing `-D` of a rule `-C` no longer finds
+    // (already gone) is fine, and the rule is forgotten.
+    let r = RecordingRunner::failing(&[" -D ", " -C "]);
+    let m = GroupManager { net: NET, runner: &r };
+    let (now, res) = m.sync_host(&[a.clone(), b.clone()], std::slice::from_ref(&b));
+    res.unwrap();
+    assert_eq!(now, std::slice::from_ref(&b));
+    assert_eq!(r.lines(), [a.argv("-D").join(" "), a.argv("-C").join(" ")]);
+
+    // A `-D` that failed while the rule is still there: it stays listed, to be retried.
     let r = RecordingRunner::failing(&[" -D "]);
     let m = GroupManager { net: NET, runner: &r };
-    m.sync_host(&[a.clone(), b.clone()], std::slice::from_ref(&b))
-        .unwrap();
-    assert_eq!(r.lines(), [a.argv("-D").join(" ")]);
+    let (now, res) = m.sync_host(&[a.clone(), b.clone()], std::slice::from_ref(&b));
+    res.unwrap();
+    assert_eq!(now, [b.clone(), a.clone()]);
 
-    // An append or the set-up failing is an error.
+    // An append or the set-up failing is an error; only what went in is listed.
     for needle in [" -A PROPEL-GROUPS", "ip_forward"] {
         let r = RecordingRunner::failing(&[needle]);
         let m = GroupManager { net: NET, runner: &r };
-        assert!(m.sync_host(&[], std::slice::from_ref(&a)).is_err(), "{needle}");
+        let (now, res) = m.sync_host(&[], &[a.clone(), b.clone()]);
+        assert!(res.is_err(), "{needle}");
+        assert!(now.is_empty(), "{needle}");
     }
+    let r = RecordingRunner::failing(&["-o pvh3"]);
+    let m = GroupManager { net: NET, runner: &r };
+    let (now, res) = m.sync_host(&[], &[a.clone(), b.clone()]);
+    assert!(res.is_err());
+    assert_eq!(now, std::slice::from_ref(&a));
 
     let r = RecordingRunner::failing(&["PROPEL-GROUPS"]);
     GroupManager { net: NET, runner: &r }.flush_host();
@@ -323,7 +374,15 @@ fn rules_follow_members_into_their_slots_and_out() {
     );
     assert!(
         log.iter()
-            .any(|l| l.contains("-A PROPEL-GROUPS -s 10.201.3.0/24 -d 10.201.7.2/32"))
+            .any(|l| l.contains("-A PROPEL-GROUPS -i pvh3 -o pvh7 -s 10.201.3.2/32 -d 10.201.7.2/32"))
+    );
+    assert!(
+        log.iter()
+            .any(|l| l.contains("-A PROPEL-GROUPS -i pvh7 -o pvh3 -s 10.201.7.2/32 -d 10.201.3.2/32"))
+    );
+    assert!(
+        !log.iter().any(|l| l.contains("conntrack -D")),
+        "nothing to forget yet"
     );
     assert_eq!(g.get("hub").unwrap().members[1].slot, Some(7));
 
@@ -336,7 +395,7 @@ fn rules_follow_members_into_their_slots_and_out() {
         log.iter()
             .any(|l| l.contains("propel-s3 iptables -w -t nat -A PROPEL-GROUP -d 172.16.1.2/32"))
     );
-    assert_eq!(log.iter().filter(|l| l.contains("-A PROPEL-GROUPS")).count(), 1);
+    assert_eq!(log.iter().filter(|l| l.contains("-A PROPEL-GROUPS")).count(), 2);
 
     // The lobby's slot goes back to the pool: its rules come down everywhere.
     g.detach_slot(7);
@@ -344,9 +403,16 @@ fn rules_follow_members_into_their_slots_and_out() {
     assert!(log.iter().any(|l| l == "ip -n propel-s7 route flush proto 201"));
     assert!(
         log.iter()
-            .any(|l| l.contains("-D PROPEL-GROUPS -s 10.201.3.0/24 -d 10.201.7.2/32"))
+            .any(|l| l.contains("-D PROPEL-GROUPS -i pvh3 -o pvh7 -s 10.201.3.2/32"))
     );
     assert!(!log.iter().any(|l| l.contains("--to-destination 10.201.7.2")));
+    // Then its connections are forgotten, after the rules (an established flow ends too).
+    let unlinked: Vec<String> = unlink_plan(&NET, &link(3, 7, 1))
+        .unwrap()
+        .iter()
+        .map(|c| c.join(" "))
+        .collect();
+    assert_eq!(log[log.len() - 3..], unlinked[..]);
     assert_eq!(g.get("hub").unwrap().members[1].slot, None);
     // A slot nobody's rules touch: nothing to do.
     g.detach_slot(5);
@@ -362,7 +428,7 @@ fn rules_follow_members_into_their_slots_and_out() {
     assert!(
         f.take()
             .iter()
-            .any(|l| l.contains("-A PROPEL-GROUPS -s 10.201.3.0/24 -d 10.201.7.2/32"))
+            .any(|l| l.contains("-A PROPEL-GROUPS -i pvh3 -o pvh7"))
     );
     assert_eq!(g.get("hub").unwrap().members[1].instance, "ins_lobby2");
     assert_eq!(g.network_of("ins_lobby2").as_deref(), Some("hub"));
@@ -383,10 +449,10 @@ fn rules_follow_members_into_their_slots_and_out() {
         log.iter()
             .any(|l| l == "ip -n propel-s9 route replace 10.201.4.2/32 via 10.201.9.1 proto 201")
     );
-    assert!(
-        log.iter()
-            .any(|l| l.contains("-D PROPEL-GROUPS -s 10.201.3.0/24"))
-    );
+    assert!(log.iter().any(|l| l.contains("-D PROPEL-GROUPS -i pvh3 -o pvh9")));
+    assert!(log.iter().any(
+        |l| l == "ip netns exec propel-s3 conntrack -D -p tcp -d 172.16.1.2 --dport 25565 -r 10.201.9.2"
+    ));
 
     // Delete: everything comes down.
     let gone = g.delete(&n.id[..ID_PREFIX.len() + 6]).unwrap();
@@ -399,7 +465,8 @@ fn rules_follow_members_into_their_slots_and_out() {
             "{ns}"
         );
     }
-    assert_eq!(log.iter().filter(|l| l.contains("-D PROPEL-GROUPS")).count(), 2);
+    assert_eq!(log.iter().filter(|l| l.contains("-D PROPEL-GROUPS")).count(), 4);
+    assert_eq!(log.iter().filter(|l| l.contains("conntrack -D")).count(), 6);
     assert!(g.list().is_empty());
     assert!(matches!(g.get("hub"), Err(PropelError::NotFound { .. })));
 
@@ -453,6 +520,64 @@ fn a_failed_rule_rolls_a_create_back_and_a_failed_netns_is_rewritten_next_time()
             "{ns}: {log:#?}"
         );
     }
+}
+
+#[test]
+fn a_slot_whose_rules_may_still_be_up_is_reported_unclean() {
+    let (g, f) = groups();
+    g.attach("ins_p", 1);
+    g.attach("ins_b", 2);
+    g.create(&hub("hub", "p", &[("b", "lobby")]), &resolve).unwrap();
+    f.take();
+    // The proxy's slot goes back, but its chain can't be flushed (and is there): unclean, so
+    // the pool rebuilds the netns.
+    f.fail(&["propel-s1 iptables -w -t nat -F"]);
+    assert!(!g.detach_slot(1));
+    // The backend's comes back clean, as does a slot nobody's rules touch.
+    f.fail(&[]);
+    assert!(g.detach_slot(2));
+    assert!(g.detach_slot(9));
+    // Rebuilt (no chain any more): the retry succeeds.
+    f.fail(&[
+        "propel-s1 iptables -w -t nat -F",
+        "propel-s1 iptables -w -t nat -S",
+    ]);
+    assert!(g.detach_slot(1));
+}
+
+#[test]
+fn a_forgotten_member_leaves_its_network_and_networks_count_as_work() {
+    let (g, f) = groups();
+    assert!(g.is_empty());
+    g.attach("ins_p", 1);
+    g.attach("ins_b", 2);
+    g.attach("ins_c", 3);
+    g.create(&hub("hub", "p", &[("b", "lobby"), ("c", "games")]), &resolve)
+        .unwrap();
+    assert!(!g.is_empty());
+    f.take();
+    // Killed (its slot already detached, or a successor that never started): it leaves, and
+    // the others keep their service addresses.
+    g.forget("ins_b");
+    let n = g.get("hub").unwrap();
+    assert_eq!(
+        n.members
+            .iter()
+            .map(|m| (m.instance.as_str(), m.address.as_deref()))
+            .collect::<Vec<_>>(),
+        [("ins_p", None), ("ins_c", Some("172.16.1.2:25565"))]
+    );
+    assert!(
+        f.take()
+            .iter()
+            .any(|l| l.contains("-D PROPEL-GROUPS -i pvh1 -o pvh2"))
+    );
+    assert_eq!(g.network_of("ins_b"), None);
+    // No member by that id: nothing to do.
+    g.forget("ins_zz");
+    assert!(f.take().is_empty());
+    g.delete("hub").unwrap();
+    assert!(g.is_empty());
 }
 
 #[test]
