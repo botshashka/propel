@@ -779,9 +779,11 @@ pub struct Evictable {
 
 /// Whether `m`'s hot tier can go without losing anything: a ready snapshot whose disk tier is
 /// ready (a restore re-warms the hot tier from it, [`ensure_hot`]), its hot file present on
-/// hugetlbfs. A memory-only snapshot's hot tier is all it has: never.
+/// hugetlbfs. A memory-only snapshot's hot tier is all it has: never; nor one with values this
+/// build doesn't know (`unsupported_snapshot`), which it leaves as it is.
 fn hot_evictable(m: &Manifest) -> bool {
     m.state == SnapshotState::Ready
+        && !crate::eligibility::has_unsupported_values(m)
         && disk_ready(m)
         && hot_state(m) == HotState::Present
         && m.artifacts
@@ -821,7 +823,16 @@ pub fn evict_hot(store: &Store, id: &str, env: &dyn HotEnv) -> Result<Option<u64
         return Ok(None);
     };
     let mut m = load(store, id)?;
-    if !hot_evictable(&m) {
+    // A recorded path outside the hot dirs is never removed: dropping its record frees nothing.
+    if !hot_evictable(&m)
+        || !m
+            .artifacts
+            .mem
+            .tiers
+            .hot
+            .as_ref()
+            .is_some_and(|h| store.is_hot_path(Path::new(&h.path)))
+    {
         return Ok(None);
     }
     let Some(hot) = m.artifacts.mem.tiers.hot.take() else {
@@ -836,7 +847,7 @@ pub fn evict_hot(store: &Store, id: &str, env: &dyn HotEnv) -> Result<Option<u64
 /// evicts the oldest hugetlbfs hot tiers that have a ready disk tier until `want` is free, so
 /// Propel's own cache never keeps an instance (or the daemon) from starting. Never a
 /// memory-only snapshot, never one a live instance restores from. Takes the store lock
-/// (shared); returns what was evicted.
+/// (shared); returns what was evicted — up to a failure too, which ends it (logged).
 pub fn make_hot_headroom(store: &Store, free: u64, want: u64, env: &dyn HotEnv) -> Result<Vec<Evictable>> {
     let _store = store.lock_shared()?;
     let mut evicted = Vec::new();
@@ -845,9 +856,16 @@ pub fn make_hot_headroom(store: &Store, free: u64, want: u64, env: &dyn HotEnv) 
         if have >= want {
             break;
         }
-        if let Some(pages) = evict_hot(store, &c.id, env)? {
-            have += pages;
-            evicted.push(Evictable { id: c.id, pages });
+        match evict_hot(store, &c.id, env) {
+            Ok(Some(pages)) => {
+                have += pages;
+                evicted.push(Evictable { id: c.id, pages });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                crate::logln!("propel serve: warning: the hot tier of {} stays ({e})", c.id);
+                break;
+            }
         }
     }
     Ok(evicted)
@@ -1120,6 +1138,20 @@ fn stale_fields(el: &crate::eligibility::Eligibility) -> Vec<&str> {
         .collect()
 }
 
+/// A [`prune`] request it would refuse (`invalid_argument`): checked before anything is
+/// stopped for it.
+pub fn check_prune(req: &PruneRequest) -> Result<()> {
+    if req.keep_last == Some(0) {
+        return Err(PropelError::InvalidArgument(
+            "--keep-last must be at least 1 (`propel snapshots rm` removes a snapshot outright)".into(),
+        ));
+    }
+    match req.contradiction() {
+        Some(why) => Err(PropelError::InvalidArgument(why.into())),
+        None => Ok(()),
+    }
+}
+
 /// `snapshots prune`. Always removes leftovers of interrupted operations, snapshot dirs without
 /// a manifest or with a malformed one, `invalid` and lost (memory-only, hot file gone)
 /// snapshots, orphan hot files and unreferenced recipes, images and blobs; expired and stale
@@ -1134,14 +1166,7 @@ pub fn prune(
     now: Timestamp,
     env: &dyn HotEnv,
 ) -> Result<PruneReport> {
-    if req.keep_last == Some(0) {
-        return Err(PropelError::InvalidArgument(
-            "--keep-last must be at least 1 (`propel snapshots rm` removes a snapshot outright)".into(),
-        ));
-    }
-    if let Some(why) = req.contradiction() {
-        return Err(PropelError::InvalidArgument(why.into()));
-    }
+    check_prune(req)?;
     let mut plan = Plan {
         store,
         items: Vec::new(),

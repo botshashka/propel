@@ -67,8 +67,8 @@ pub fn headroom_short(f: &HostFacts) -> Option<(u64, u64)> {
 /// Evicts the oldest hot tiers that have a ready disk tier until `want` pages are free
 /// ([`propel_core::snapshots::make_hot_headroom`]), so Propel's own hot cache never keeps the
 /// daemon (or an instance) from starting; each is re-warmed from its disk tier on demand.
-/// Only while no other daemon runs (`run/daemon.lock`, held meanwhile); best effort: what can't
-/// be evicted is logged and left.
+/// Only while no other daemon runs (`run/daemon.lock`, held meanwhile); best effort: a start
+/// still short after it is logged.
 pub fn make_headroom(ctx: &Ctx, free: u64, want: u64) -> Vec<propel_core::snapshots::Evictable> {
     let store = ctx.store();
     let Ok(Some(_daemon)) = propel_core::fsx::lock_file(&store.daemon_lock(), false) else {
@@ -85,6 +85,12 @@ pub fn make_headroom(ctx: &Ctx, free: u64, want: u64) -> Vec<propel_core::snapsh
                     "propel serve: evicted the hot tier of {} ({} 2 MiB pages; re-warmed from its disk tier on demand): only {free} of the {want} pages an instance needs were free",
                     e.id,
                     e.pages
+                );
+            }
+            let have = free + evicted.iter().map(|e| e.pages).sum::<u64>();
+            if have < want {
+                propel_core::logln!(
+                    "propel serve: warning: only {have} of the {want} 2 MiB pages an instance needs are free; the rest is held by hot tiers that can't be evicted (memory-only, in use, or without a ready disk tier): spawns are refused until `propel snapshots rm` frees them"
                 );
             }
             evicted

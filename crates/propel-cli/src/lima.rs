@@ -224,6 +224,11 @@ pub trait Limactl: Send + Sync {
     /// `limactl ARGS` with its output captured: stdout on success, else an error carrying the
     /// tail of its stderr.
     fn run(&self, args: &[&str]) -> Result<String>;
+    /// [`Limactl::run`], killed after `limit` (an SSH session into a stalled guest never ends).
+    fn run_within(&self, args: &[&str], limit: Duration) -> Result<String> {
+        let _ = limit;
+        self.run(args)
+    }
     /// `limactl ARGS` on this terminal (`vm shell`): its exit status.
     fn attach(&self, args: &[&str]) -> Result<i32>;
 }
@@ -267,6 +272,20 @@ pub fn stderr_tail(stderr: &[u8]) -> String {
     }
 }
 
+/// A finished `limactl ARGS`: its stdout on success, else an error with its stderr's tail.
+fn finished(args: &[&str], out: std::process::Output) -> Result<String> {
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(PropelError::Internal(format!(
+            "`limactl {}` failed ({}): {}",
+            args.join(" "),
+            out.status,
+            stderr_tail(&out.stderr)
+        )))
+    }
+}
+
 impl Limactl for RealLimactl {
     fn run(&self, args: &[&str]) -> Result<String> {
         let out = self
@@ -274,16 +293,53 @@ impl Limactl for RealLimactl {
             .stdin(Stdio::null())
             .output()
             .map_err(|e| self.spawn_error(&e))?;
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-        } else {
-            Err(PropelError::Internal(format!(
-                "`limactl {}` failed ({}): {}",
-                args.join(" "),
-                out.status,
-                stderr_tail(&out.stderr)
-            )))
+        finished(args, out)
+    }
+
+    fn run_within(&self, args: &[&str], limit: Duration) -> Result<String> {
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| self.spawn_error(&e))?;
+        // Drained meanwhile, so a chatty child never blocks on a full pipe.
+        fn drain(r: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+            std::thread::spawn(move || {
+                let mut v = Vec::new();
+                if let Some(mut r) = r {
+                    let _ = r.read_to_end(&mut v);
+                }
+                v
+            })
         }
+        let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
+        let deadline = Instant::now() + limit;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                r => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(PropelError::Internal(match r {
+                        Err(e) => format!("waiting for `limactl {}`: {e}", args.join(" ")),
+                        _ => format!(
+                            "`limactl {}` gave no answer within {} s",
+                            args.join(" "),
+                            limit.as_secs_f32()
+                        ),
+                    }));
+                }
+            }
+        };
+        let out = std::process::Output {
+            status,
+            stdout: stdout.join().unwrap_or_default(),
+            stderr: stderr.join().unwrap_or_default(),
+        };
+        finished(args, out)
     }
 
     fn attach(&self, args: &[&str]) -> Result<i32> {
@@ -379,7 +435,9 @@ impl Default for Timing {
 /// What [`Bridge::failed_daemon`] runs inside the VM, as root: the daemon's units' states, then
 /// the last lines of its log, behind [`JOURNAL_MARK`]. Read-only.
 pub const DIAGNOSE_SCRIPT: &str = "systemctl show -p Id -p ActiveState -p Result propel.service propel.socket; \
-     echo '--- journal'; journalctl -u propel.service -n 10 --no-pager -o cat";
+     echo '--- journal'; journalctl -q -u propel.service -n 10 --no-pager -o cat";
+/// How long [`DIAGNOSE_SCRIPT`]'s SSH session may take: a stalled guest never answers it.
+pub const DIAGNOSE_LIMIT: Duration = Duration::from_secs(15);
 /// The line between [`DIAGNOSE_SCRIPT`]'s unit states and its log lines.
 pub const JOURNAL_MARK: &str = "--- journal";
 
@@ -418,8 +476,16 @@ pub fn parse_diagnosis(text: &str) -> (Vec<UnitState>, Vec<String>) {
 }
 
 /// Why the daemon will not answer, if systemd says so: every failed unit with its result, and
-/// the log's last lines. `None` while nothing failed (it may be starting up, or restarting).
+/// the log's last lines. `None` while nothing failed (it may be starting up, or restarting), or
+/// while `propel.socket` still listens: the next connection starts the service again, and a
+/// service systemd gave up on fails the socket then.
 pub fn failure_message(units: &[UnitState], journal: &[String]) -> Option<String> {
+    if units
+        .iter()
+        .any(|u| u.id == "propel.socket" && u.active == "active")
+    {
+        return None;
+    }
     let failed: Vec<String> = units
         .iter()
         .filter(|u| u.active == "failed")
@@ -628,7 +694,10 @@ impl Bridge {
     pub fn failed_daemon(&self) -> Option<String> {
         let out = self
             .limactl
-            .run(&["shell", "--workdir", "/", VM, "sudo", "sh", "-c", DIAGNOSE_SCRIPT])
+            .run_within(
+                &["shell", "--workdir", "/", VM, "sudo", "sh", "-c", DIAGNOSE_SCRIPT],
+                DIAGNOSE_LIMIT,
+            )
             .ok()?;
         let (units, journal) = parse_diagnosis(&out);
         failure_message(&units, &journal)

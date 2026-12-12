@@ -338,6 +338,19 @@ async fn snapshot_routes_resolve_names_and_refuse_removing_one_in_use() {
     .await;
     assert_eq!(g.code(), "invalid_argument");
     assert!(fake.state().calls.iter().any(|c| c.starts_with("prune {")));
+    // A body that both asks for a removal and keeps it: 400.
+    let g = send(
+        &r,
+        "POST",
+        "/v1/snapshots/prune",
+        Some(json!({"stale": true, "keep_stale": true})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::BAD_REQUEST, "invalid_argument")
+    );
 
     // In use by a live instance: 409 without force, both gone with it.
     let g = send(

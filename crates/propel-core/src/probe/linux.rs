@@ -275,8 +275,11 @@ fn hugetlb(is_root: bool, (need, floor): (u64, u64), run_dir: Option<&Path>) -> 
     if !(is_root && sysfs_2m && need > 0) {
         return f;
     }
-    let _pool_lock =
-        match run_dir.map(|r| crate::snapshots::hot::linux::lock_blocking(&crate::store::hot_lock_path(r))) {
+    let mut reclaimed = false;
+    loop {
+        let pool_lock = match run_dir
+            .map(|r| crate::snapshots::hot::linux::lock_blocking(&crate::store::hot_lock_path(r)))
+        {
             Some(Err(e)) => {
                 f.trial_error = Some(e.to_string());
                 return f;
@@ -284,56 +287,64 @@ fn hugetlb(is_root: bool, (need, floor): (u64, u64), run_dir: Option<&Path>) -> 
             Some(Ok(l)) => Some(l),
             None => None,
         };
-    // Re-read under the lock: an admission may have grown the pool since, a build may have
-    // added a hot file.
-    f.nr_hugepages = read_u64(&nr);
-    f.free_hugepages = free();
-    f.propel_hot_pages = hot();
-    let (Some(baseline), Some(free_before)) = (f.nr_hugepages, f.free_hugepages) else {
-        f.trial_error = Some(format!("{} unreadable", dir.display()));
-        return f;
-    };
-    let want = crate::backing::trial_pages(need, f.propel_hot_pages.unwrap_or(0), floor);
-    if free_before >= want {
+        // Re-read under the lock: an admission may have grown the pool since, a build may have
+        // added a hot file.
+        f.nr_hugepages = read_u64(&nr);
+        f.free_hugepages = free();
+        f.propel_hot_pages = hot();
+        let (Some(baseline), Some(free_before)) = (f.nr_hugepages, f.free_hugepages) else {
+            f.trial_error = Some(format!("{} unreadable", dir.display()));
+            return f;
+        };
+        let want = crate::backing::trial_pages(need, f.propel_hot_pages.unwrap_or(0), floor);
+        if free_before >= want {
+            f.trial = Some(HugepageTrial {
+                baseline,
+                free_before,
+                requested: baseline,
+                granted: baseline,
+                free_after: free_before,
+                restored: true,
+                reclaimed,
+            });
+            return f;
+        }
+        // The trial measures whether `want` fits: no slack.
+        let requested = crate::hugepool::grow_target(baseline, free_before, want, 0).unwrap_or(baseline);
+        let (grown, granted, free_after, restored) = {
+            let _deferred = DeferSignals::new();
+            let grown = std::fs::write(&nr, requested.to_string());
+            let granted = read_u64(&nr).unwrap_or(0);
+            let free_after = free().unwrap_or(0);
+            let restored = granted == baseline
+                || (std::fs::write(&nr, baseline.to_string()).is_ok() && read_u64(&nr) == Some(baseline));
+            (grown, granted, free_after, restored)
+        };
+        // Short: memory may only be fragmented (a page cache full of a rootfs just built).
+        // Reclaim once and measure again — with the pool back at its baseline, signals
+        // delivered and `hot.lock` released meanwhile, since writing the dirty cache back can
+        // take long.
+        if free_after < want && restored && !reclaimed {
+            drop(pool_lock);
+            if reclaim() {
+                reclaimed = true;
+                continue;
+            }
+        }
+        if let Err(e) = grown {
+            f.trial_error = Some(format!("write {}: {e}", nr.display()));
+        }
         f.trial = Some(HugepageTrial {
             baseline,
             free_before,
-            requested: baseline,
-            granted: baseline,
-            free_after: free_before,
-            restored: true,
-            reclaimed: false,
+            requested,
+            granted,
+            free_after,
+            restored,
+            reclaimed,
         });
         return f;
     }
-    // The trial measures whether `want` fits: no slack.
-    let requested = crate::hugepool::grow_target(baseline, free_before, want, 0).unwrap_or(baseline);
-    let _deferred = DeferSignals::new();
-    let mut grown = std::fs::write(&nr, requested.to_string());
-    let mut reclaimed = false;
-    // Short: memory may only be fragmented (a page cache full of a rootfs just built). Reclaim
-    // once and ask again; the kernel keeps what it granted the first time.
-    if free().unwrap_or(0) < want && reclaim() {
-        reclaimed = true;
-        grown = std::fs::write(&nr, requested.to_string());
-    }
-    let granted = read_u64(&nr).unwrap_or(0);
-    let free_after = free().unwrap_or(0);
-    let restored = granted == baseline
-        || (std::fs::write(&nr, baseline.to_string()).is_ok() && read_u64(&nr) == Some(baseline));
-    if let Err(e) = grown {
-        f.trial_error = Some(format!("write {}: {e}", nr.display()));
-    }
-    f.trial = Some(HugepageTrial {
-        baseline,
-        free_before,
-        requested,
-        granted,
-        free_after,
-        restored,
-        reclaimed,
-    });
-    f
 }
 
 #[repr(C)]

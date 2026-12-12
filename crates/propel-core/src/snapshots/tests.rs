@@ -752,7 +752,7 @@ fn prune_flags_remove_expired_stale_superseded_and_corrupt() {
         r.removed
     );
     let explicit = PruneRequest {
-        stale: true,
+        stale: Some(true),
         ..req.clone()
     };
     assert_eq!(
@@ -798,12 +798,12 @@ fn prune_flags_remove_expired_stale_superseded_and_corrupt() {
     assert_eq!(r.kept, std::slice::from_ref(&a3.id));
     for bad in [
         PruneRequest {
-            expired: true,
+            expired: Some(true),
             keep_expired: true,
             ..Default::default()
         },
         PruneRequest {
-            stale: true,
+            stale: Some(true),
             keep_stale: true,
             ..Default::default()
         },
@@ -885,8 +885,8 @@ fn prune_spares_unsupported_snapshots_and_refuses_keep_last_zero() {
     let host = host_for(&m);
     let late: Timestamp = "2027-01-01T00:00:00Z".parse().unwrap();
     let req = PruneRequest {
-        expired: true,
-        stale: true,
+        expired: Some(true),
+        stale: Some(true),
         verify: true,
         ..Default::default()
     };
@@ -1011,7 +1011,7 @@ fn a_snapshot_a_live_instance_restores_from_is_neither_removed_nor_pruned() {
     assert!(r.removed.is_empty(), "{:?}", r.removed);
     let late = now() + jiff::SignedDuration::from_hours(24 * 365);
     let req = PruneRequest {
-        expired: true,
+        expired: Some(true),
         ..Default::default()
     };
     let r = prune(s, &req, Some(&host), late, &PlainDirs).unwrap();
@@ -1212,14 +1212,87 @@ fn eviction_skips_a_tier_someone_holds_and_waits_for_no_store() {
     assert!(make_hot_headroom(s, 0, 10, &PlainDirs).unwrap().is_empty());
     assert!(ha.exists());
     drop(hold);
-    // A prune or rm holding the store: in_use, nothing touched.
-    let excl = s.lock_exclusive().unwrap();
+    // A prune or rm holding the store: in_use, nothing touched. (Locks are retried: a
+    // concurrent test's fork keeps a copy of one just released until its exec.)
+    let excl = retry(|| s.lock_exclusive().ok());
     let e = make_hot_headroom(s, 0, 10, &PlainDirs).unwrap_err();
     assert_eq!(e.code(), ErrorCode::InUse);
     drop(excl);
     assert!(ha.exists());
-    assert_eq!(evict_hot(s, &a.id, &PlainDirs).unwrap(), Some(4));
+    assert_eq!(retry(|| evict_hot(s, &a.id, &PlainDirs).unwrap()), 4);
     // Gone already: nothing more to evict.
     assert_eq!(evict_hot(s, &a.id, &PlainDirs).unwrap(), None);
     assert!(evict_hot(s, "snap_missing", &PlainDirs).is_err());
+}
+
+/// `f` until it returns something, for up to 2 s: a lock a concurrent test's fork may still
+/// hold a copy of until its exec.
+fn retry<T>(mut f: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..200 {
+        if let Some(t) = f() {
+            return t;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    f().expect("still held after 2 s")
+}
+
+#[test]
+fn eviction_leaves_what_it_cannot_judge_or_free() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    // A value this build doesn't know: left exactly as it is.
+    let mut future = fx.with_disk(Some("f"), 1, 1);
+    let hf = on_hugetlbfs(&fx, &mut future);
+    future.lifecycle = crate::manifest::Lifecycle::Other("forever".into());
+    write_manifest(s, &future).unwrap();
+    assert!(evictable_hot(s).is_empty());
+    assert_eq!(evict_hot(s, &future.id, &PlainDirs).unwrap(), None);
+    assert!(hf.exists());
+    assert_eq!(load(s, &future.id).unwrap(), future);
+    // A recorded path outside the hot dirs: never removed, so its record stays too.
+    let mut odd = fx.with_disk(Some("o"), 2, 2);
+    let ho = on_hugetlbfs(&fx, &mut odd);
+    let elsewhere = fx.store.home.join("elsewhere.mem");
+    std::fs::rename(&ho, &elsewhere).unwrap();
+    odd.artifacts.mem.tiers.hot.as_mut().unwrap().path = elsewhere.to_string_lossy().into_owned();
+    write_manifest(s, &odd).unwrap();
+    assert_eq!(evict_hot(s, &odd.id, &PlainDirs).unwrap(), None);
+    assert!(make_hot_headroom(s, 0, 1000, &PlainDirs).unwrap().is_empty());
+    assert!(elsewhere.exists());
+    assert_eq!(load(s, &odd.id).unwrap(), odd);
+}
+
+/// A failure partway (a manifest that can't be re-committed) ends the eviction with what was
+/// already evicted, reported, and the rest untouched.
+#[test]
+fn a_failed_eviction_keeps_what_was_already_evicted() {
+    // Root ignores the mode that makes the re-commit fail.
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fx = Fx::new();
+    let s = &fx.store;
+    let mut a = fx.with_disk(Some("a"), 1, 1);
+    let mut b = fx.with_disk(Some("b"), 2, 2);
+    let mut c = fx.with_disk(Some("c"), 3, 3);
+    let ha = on_hugetlbfs(&fx, &mut a);
+    let hb = on_hugetlbfs(&fx, &mut b);
+    let hc = on_hugetlbfs(&fx, &mut c);
+    let dir = s.snapshot_dir(&b.id);
+    crate::fsx::chmod(&dir, 0o555).unwrap();
+    let ev = make_hot_headroom(s, 0, 1000, &PlainDirs);
+    crate::fsx::chmod(&dir, 0o755).unwrap();
+    let ev = ev.unwrap();
+    assert_eq!(
+        ev,
+        [Evictable {
+            id: a.id.clone(),
+            pages: 4
+        }]
+    );
+    assert!(!ha.exists() && hb.exists() && hc.exists());
+    assert_eq!(load(s, &b.id).unwrap(), b);
+    assert_eq!(load(s, &c.id).unwrap(), c);
 }

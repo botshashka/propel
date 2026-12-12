@@ -416,19 +416,21 @@ pub enum BuildEvent<S = Snapshot> {
 }
 
 /// `POST /v1/snapshots/prune`. Expired and stale snapshots are removed unless `keep_expired` /
-/// `keep_stale` keep them.
+/// `keep_stale` keep them, or an older client's explicit `expired: false` / `stale: false` does.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PruneRequest {
-    /// Accepted for older clients, which asked for expired snapshots this way: they are removed
-    /// by default now. `true` with `keep_expired` is `400`.
-    pub expired: bool,
+    /// How older clients asked for expired snapshots' removal, always sent: `false` keeps them
+    /// as it did then; absent, they are removed by default. `true` with `keep_expired` is `400`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expired: Option<bool>,
     /// As `expired`, for stale snapshots and `keep_stale`.
-    pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale: Option<bool>,
     /// Keep snapshots past their `expires_at`.
     #[serde(skip_serializing_if = "is_false")]
     pub keep_expired: bool,
-    /// Keep snapshots this host can't restore.
+    /// Keep stale snapshots: ineligible on this host for a reason other than expiry.
     #[serde(skip_serializing_if = "is_false")]
     pub keep_stale: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -444,8 +446,8 @@ impl PruneRequest {
     /// ignore them).
     pub fn new(keep_expired: bool, keep_stale: bool) -> PruneRequest {
         PruneRequest {
-            expired: !keep_expired,
-            stale: !keep_stale,
+            expired: Some(!keep_expired),
+            stale: Some(!keep_stale),
             keep_expired,
             keep_stale,
             ..PruneRequest::default()
@@ -454,19 +456,19 @@ impl PruneRequest {
 
     /// Whether expired snapshots go.
     pub fn removes_expired(&self) -> bool {
-        !self.keep_expired
+        !self.keep_expired && self.expired != Some(false)
     }
 
-    /// Whether snapshots ineligible on this host go.
+    /// Whether snapshots ineligible on this host for a reason but their expiry go.
     pub fn removes_stale(&self) -> bool {
-        !self.keep_stale
+        !self.keep_stale && self.stale != Some(false)
     }
 
     /// Why the request contradicts itself, if it does: a removal both asked for and kept.
     pub fn contradiction(&self) -> Option<&'static str> {
-        if self.expired && self.keep_expired {
+        if self.expired == Some(true) && self.keep_expired {
             Some("`expired` and `keep_expired` contradict each other")
-        } else if self.stale && self.keep_stale {
+        } else if self.stale == Some(true) && self.keep_stale {
             Some("`stale` and `keep_stale` contradict each other")
         } else {
             None
@@ -1263,6 +1265,16 @@ mod tests {
             "dry_run":false,"verify":false}),
         );
         assert!(!k.removes_expired() && !k.removes_stale());
+        // `{}`: the defaults remove both.
+        let d: PruneRequest = rt(json!({"dry_run":false,"verify":false}));
+        assert!(d.removes_expired() && d.removes_stale());
+        // An older client always sent both flags: its plain prune (`false`) keeps both, as it
+        // did then; its `--expired` removes only expired snapshots.
+        let old: PruneRequest = rt(json!({"expired":false,"stale":false,"dry_run":false,"verify":false}));
+        assert!(!old.removes_expired() && !old.removes_stale());
+        let old: PruneRequest = rt(json!({"expired":true,"stale":false,"dry_run":false,"verify":false}));
+        assert!(old.removes_expired() && !old.removes_stale());
+        assert_eq!(old.contradiction(), None);
         // What a client sends: the old flags for an older daemon, `keep_*` only when set.
         assert_eq!(
             serde_json::to_value(PruneRequest::new(false, false)).unwrap(),
@@ -1273,7 +1285,7 @@ mod tests {
             json!({"expired":false,"stale":true,"keep_expired":true,"dry_run":false,"verify":false})
         );
         let both = PruneRequest {
-            stale: true,
+            stale: Some(true),
             keep_stale: true,
             ..PruneRequest::default()
         };
@@ -1282,7 +1294,7 @@ mod tests {
             Some("`stale` and `keep_stale` contradict each other")
         );
         let both = PruneRequest {
-            expired: true,
+            expired: Some(true),
             keep_expired: true,
             ..PruneRequest::default()
         };

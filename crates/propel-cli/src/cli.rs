@@ -582,8 +582,9 @@ pub enum SnapshotsCmd {
         /// Keep snapshots past their `expires_at`.
         #[arg(long, conflicts_with = "expired")]
         keep_expired: bool,
-        /// Keep snapshots this host can't restore (fingerprint mismatch: a kernel, CPU or
-        /// Propel upgrade).
+        /// Keep stale snapshots: ones this host can't restore for a reason other than expiry
+        /// (a kernel, CPU or Propel upgrade changed the fingerprint, an image is missing or
+        /// changed, a volume moved on).
         #[arg(long, conflicts_with = "stale")]
         keep_stale: bool,
         /// Expired snapshots are removed by default now; accepted so scripts keep working.

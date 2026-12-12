@@ -517,28 +517,7 @@ fn upgrade_force_repairs_a_dead_daemon_without_waiting() {
 /// `vm` messages on a live spinner: phases (`…`) get a timer, the rest is printed above it.
 #[test]
 fn vm_progress_on_a_live_spinner() {
-    #[derive(Clone, Default)]
-    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Buf {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let buf = Buf::default();
-    let term = crate::ui::Term {
-        live_err: true,
-        ..crate::ui::Term::plain()
-    };
-    let mut sp = crate::ui::Spinner::live(
-        Box::new(buf.clone()),
-        term,
-        std::time::Duration::from_millis(5),
-        std::time::Duration::ZERO,
-    );
+    let (buf, mut sp) = live_spinner();
     crate::vm::progress(&mut sp, &crate::lima::upgrading(Some("a"), "b1"));
     assert_eq!(
         sp.phase(),
@@ -558,6 +537,99 @@ fn vm_progress_on_a_live_spinner() {
     );
     assert!(text.contains("The daemon in propel-vm runs build b1"), "{text}");
     assert!(text.contains("already runs build b1."), "{text}");
+}
+
+/// A terminal's stderr (and stdout, the same terminal) in a test.
+#[derive(Clone, Default)]
+struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Buf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Buf {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+fn live_term() -> crate::ui::Term {
+    crate::ui::Term {
+        live_err: true,
+        ..crate::ui::Term::plain()
+    }
+}
+
+/// A live spinner drawing into the returned buffer.
+fn live_spinner() -> (Buf, crate::ui::Spinner<'static>) {
+    let buf = Buf::default();
+    let sp = crate::ui::Spinner::live(
+        Box::new(buf.clone()),
+        live_term(),
+        std::time::Duration::from_millis(5),
+        std::time::Duration::ZERO,
+    );
+    (buf, sp)
+}
+
+/// `vm` on a terminal: a phase that fails isn't shown as done (the error follows it), and
+/// `vm destroy`'s result is printed once the spinner is gone, on a line of its own.
+#[test]
+fn vm_on_a_live_spinner_never_marks_a_failure_done() {
+    use crate::cli::VmCmd;
+    let o = crate::Out {
+        ui: live_term(),
+        ..crate::Out::plain(false, false, 0)
+    };
+    let mut m = Mac::running("old");
+    m.b.timing.ready = std::time::Duration::from_secs(60);
+    m.b.timing.diagnose = std::time::Duration::from_millis(50);
+    m.lima.crash(&["exit 8"]);
+    let (buf, mut sp) = live_spinner();
+    let e = crate::vm::run_on(
+        &mut sp,
+        &m.b,
+        &VmCmd::Upgrade { force: false },
+        o,
+        &mut buf.clone(),
+        &mut std::io::sink(),
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::DaemonUnreachable);
+    drop(sp);
+    let text = buf.text();
+    assert!(!text.contains('✓'), "{text}");
+
+    let m = Mac::running("b1");
+    let (buf, mut sp) = live_spinner();
+    crate::vm::run_on(
+        &mut sp,
+        &m.b,
+        &VmCmd::Destroy { force: true },
+        o,
+        &mut buf.clone(),
+        &mut std::io::sink(),
+    )
+    .unwrap();
+    drop(sp);
+    let text = buf.text();
+    let done = text.find("✓ Deleting propel-vm").expect(&text);
+    let result = text
+        .find("Deleted propel-vm. `propel setup` creates it again.\n")
+        .expect(&text);
+    assert!(done < result, "{text}");
+    // On a line of its own: after the finished phase and the cursor shown again.
+    assert!(
+        text[..result].trim_end_matches("\u{1b}[?25h").ends_with('\n'),
+        "{text:?}"
+    );
+    assert!(text.ends_with("creates it again.\n"), "{text:?}");
 }
 
 #[test]

@@ -21,17 +21,44 @@ pub fn run(b: &Bridge, c: &VmCmd, o: Out, out: &mut dyn Write, err: &mut dyn Wri
     // `vm shell` hands the terminal over: no spinner there.
     let shell = matches!(c, VmCmd::Shell { .. });
     let mut sp = Spinner::transient(o.ui, o.quiet || o.json || shell, Duration::ZERO);
-    let r = run_with(b, c, o, out, &mut |m: &str| {
+    run_on(&mut sp, b, c, o, out, err)
+}
+
+/// [`run`] on spinner `sp` (tests inject a live one drawing into a buffer).
+pub(crate) fn run_on(
+    sp: &mut Spinner<'_>,
+    b: &Bridge,
+    c: &VmCmd,
+    o: Out,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<()> {
+    let r = run_with(b, c, &mut |m: &str| {
         if sp.is_live() {
-            progress(&mut sp, m);
+            progress(sp, m);
         } else if !o.quiet {
             let _ = writeln!(err, "{m}");
         }
     });
-    sp.finish_phase(None);
+    // A failed phase isn't shown as done: the error follows it.
+    if r.is_ok() {
+        sp.finish_phase(None);
+    }
     sp.clear();
-    let s = r?;
-    show(&s, o, out)
+    match r? {
+        Done::Status(s) => show(&s, o, out),
+        Done::Destroyed(d) => show_destroyed(&d, o, out),
+        Done::Rendered => Ok(()),
+    }
+}
+
+/// What [`run_with`] leaves to render once the spinner is gone.
+enum Done {
+    /// The VM's status once the command is done.
+    Status(VmStatus),
+    Destroyed(Destroyed),
+    /// `vm shell`: rendered by the shell itself.
+    Rendered,
 }
 
 /// A `say` message on a live spinner: one ending in `…` is the next phase (the previous one
@@ -46,15 +73,8 @@ pub fn progress(sp: &mut Spinner<'_>, m: &str) {
     }
 }
 
-/// [`run`] without the rendering: the VM's status once the command is done (`vm shell` and
-/// `vm destroy` render themselves and return `None`).
-fn run_with(
-    b: &Bridge,
-    c: &VmCmd,
-    o: Out,
-    out: &mut dyn Write,
-    say: &mut dyn FnMut(&str),
-) -> Result<Option<VmStatus>> {
+/// [`run`] without the rendering ([`Done`]).
+fn run_with(b: &Bridge, c: &VmCmd, say: &mut dyn FnMut(&str)) -> Result<Done> {
     let mut say = say;
     // What changes the VM waits for any start, upgrade or setup in flight (`vm start` locks
     // inside `ensure`; `status` changes nothing).
@@ -70,8 +90,8 @@ fn run_with(
         }
         VmCmd::Stop { force } => stop(b, *force, &mut say)?,
         VmCmd::Status => {}
-        VmCmd::Shell { command } => return shell(b, command, &mut say).map(|()| None),
-        VmCmd::Destroy { force } => return destroy(b, *force, o, out, &mut say).map(|()| None),
+        VmCmd::Shell { command } => return shell(b, command, &mut say).map(|()| Done::Rendered),
+        VmCmd::Destroy { force } => return destroy(b, *force, &mut say).map(Done::Destroyed),
         VmCmd::Config {
             cpus,
             memory,
@@ -80,7 +100,7 @@ fn run_with(
         } => config(b, *cpus, *memory, *disk, *idle_timeout, &mut say)?,
         VmCmd::Upgrade { force } => upgrade(b, *force, &mut say)?,
     }
-    b.status().map(Some)
+    b.status().map(Done::Status)
 }
 
 fn not_set_up() -> PropelError {
@@ -166,7 +186,7 @@ struct Destroyed {
     deleted: bool,
 }
 
-fn destroy(b: &Bridge, force: bool, o: Out, out: &mut dyn Write, say: &mut dyn FnMut(&str)) -> Result<()> {
+fn destroy(b: &Bridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<Destroyed> {
     if !force {
         return Err(PropelError::InvalidArgument(format!(
             "this deletes {VM} with every snapshot, image and instance in it, with no undo: `propel vm destroy --force`"
@@ -188,16 +208,19 @@ fn destroy(b: &Bridge, force: bool, o: Out, out: &mut dyn Write, say: &mut dyn F
             Err(e) => return Err(PropelError::io("remove", &p, e)),
         }
     }
-    let r = Destroyed { name: VM, deleted };
+    Ok(Destroyed { name: VM, deleted })
+}
+
+fn show_destroyed(d: &Destroyed, o: Out, out: &mut dyn Write) -> Result<()> {
     if o.json {
-        return emit_json(out, &r);
+        return emit_json(out, d);
     }
     if o.quiet {
         return Ok(());
     }
     line(
         out,
-        if deleted {
+        if d.deleted {
             format!("Deleted {VM}. `propel setup` creates it again.")
         } else {
             format!("{VM} doesn't exist; nothing to delete.")
@@ -354,8 +377,7 @@ pub fn status_lines(s: &VmStatus) -> Vec<String> {
     v
 }
 
-fn show(s: &Option<VmStatus>, o: Out, out: &mut dyn Write) -> Result<()> {
-    let Some(s) = s else { return Ok(()) };
+fn show(s: &VmStatus, o: Out, out: &mut dyn Write) -> Result<()> {
     if o.json {
         return emit_json(out, s);
     }

@@ -206,6 +206,46 @@ fn real_limactl_sets_lima_home_and_reports_failures() {
         lima_home: d.path().to_path_buf(),
     };
     assert_eq!(dir.run(&["list"]).unwrap_err().code(), ErrorCode::Internal);
+    assert_eq!(
+        dir.run_within(&["list"], Duration::from_secs(1))
+            .unwrap_err()
+            .code(),
+        ErrorCode::Internal
+    );
+}
+
+/// `run_within`: what `run` returns, or an error once `limit` passes (the child killed).
+#[test]
+fn real_limactl_run_within_bounds_a_hung_child() {
+    let d = tempfile::tempdir().unwrap();
+    let l = sh(d.path());
+    let long = Duration::from_secs(30);
+    assert_eq!(
+        l.run_within(&["-c", "printf %s \"$LIMA_HOME\""], long).unwrap(),
+        d.path().to_str().unwrap()
+    );
+    // More than a pipe holds: drained while it runs.
+    let big = l
+        .run_within(&["-c", "head -c 200000 /dev/zero | tr '\\0' x"], long)
+        .unwrap();
+    assert_eq!(big.len(), 200_000);
+    let e = l.run_within(&["-c", "echo nope >&2; exit 4"], long).unwrap_err();
+    assert!(e.to_string().contains("nope"), "{e}");
+    let t = Instant::now();
+    let e = l
+        .run_within(&["-c", "exec sleep 30"], Duration::from_millis(200))
+        .unwrap_err();
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    assert_eq!(e.code(), ErrorCode::Internal);
+    assert!(e.to_string().contains("gave no answer within 0.2 s"), "{e}");
+    let missing = RealLimactl {
+        program: d.path().join("no-limactl"),
+        lima_home: d.path().to_path_buf(),
+    };
+    assert_eq!(
+        missing.run_within(&["list"], long).unwrap_err().code(),
+        ErrorCode::EnvUnsupported
+    );
 }
 
 #[test]
@@ -1100,6 +1140,17 @@ fn diagnoses_parse_failed_units_and_the_journal() {
         failure_message(&only, &[]).unwrap(),
         "propel.service failed (exit-code) in propel-vm; it logged nothing"
     );
+    // The service failed, but its socket still listens: the next connection starts it again
+    // (keep waiting; if systemd gave up on it, that fails the socket too).
+    let listening = [
+        only[0].clone(),
+        UnitState {
+            id: "propel.socket".into(),
+            active: "active".into(),
+            result: "success".into(),
+        },
+    ];
+    assert_eq!(failure_message(&listening, &[]), None);
     assert_eq!(parse_diagnosis("garbage\n"), (vec![], vec![]));
     assert!(DIAGNOSE_SCRIPT.contains(JOURNAL_MARK));
 }

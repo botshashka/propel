@@ -998,6 +998,8 @@ impl Backend for Supervisor {
     fn prune(&self, req: &PruneRequest) -> Result<Value> {
         let inner = &self.inner;
         let c = &inner.cfg;
+        // A request it would refuse never stops the disk tiers being written.
+        snapshots::check_prune(req)?;
         inner.disk.cancel_all();
         let r = c.store.lock_exclusive().and_then(|_l| {
             snapshots::prune(

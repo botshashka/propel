@@ -277,6 +277,14 @@ fn compare_host(r: &mut Vec<IneligibleReason>, f: &crate::manifest::Fingerprint,
     cmp("assets_hash", json!(f.assets_hash), json!(host.assets_hash));
 }
 
+/// Whether `m` holds a value this build doesn't restore (rule 4): it is `unsupported_snapshot`
+/// whatever the host.
+pub fn has_unsupported_values(m: &Manifest) -> bool {
+    let mut r = Vec::new();
+    unsupported_values(&mut r, m);
+    !r.is_empty()
+}
+
 /// Rule 4: values this build restores, and every other enum value one it knows.
 fn unsupported_values(r: &mut Vec<IneligibleReason>, m: &Manifest) {
     let f = &m.fingerprint;

@@ -496,10 +496,10 @@ captured examples under [Errors](#errors).
 
 | field | type | default | |
 |---|---|---|---|
-| `keep_expired` | bool | `false` | keep expired snapshots (removed otherwise) |
-| `keep_stale` | bool | `false` | keep snapshots that are ineligible on this host (removed otherwise) |
-| `expired` | bool | `false` | accepted for older clients, which asked for expired snapshots' removal this way; it is the default now. `true` with `keep_expired` is `400` |
-| `stale` | bool | `false` | the same for stale snapshots; `true` with `keep_stale` is `400` |
+| `keep_expired` | bool | `false` | keep snapshots past their `expires_at` (removed otherwise) |
+| `keep_stale` | bool | `false` | keep stale snapshots: ineligible on this host for a reason other than expiry (removed otherwise) |
+| `expired` | bool | absent | how older clients, which always sent it, asked for expired snapshots' removal: `false` keeps them as it did then; absent or `true`, they are removed. `true` with `keep_expired` is `400` |
+| `stale` | bool | absent | the same for stale snapshots; `true` with `keep_stale` is `400` |
 | `keep_last` | integer | none | keep the newest N snapshots of each name (unnamed ones group by recipe). `0` is `400` |
 | `dry_run` | bool | `false` | report what would be removed and change nothing |
 | `verify` | bool | `false` | verify every snapshot's files in full (sha256 of the vmstate, the images and each disk-tier chunk) and remove the corrupt ones |
@@ -507,10 +507,12 @@ captured examples under [Errors](#errors).
 A prune always removes the leftovers of interrupted operations, snapshot directories without a
 usable manifest, `invalid` and lost snapshots (memory-only with the hot file gone), orphan hot files,
 and recipes, images and blobs that no remaining snapshot references; and, unless `keep_expired` /
-`keep_stale`, expired snapshots and stale ones (ineligible on this host: a kernel, CPU or Propel
-upgrade changed its fingerprint, an image went missing). So an empty body cleans everything
-unusable. The CLI (`propel snapshots prune`, `--keep-expired`, `--keep-stale`) sends `expired` and
-`stale` as `true` unless kept, so a daemon that predates these defaults removes the same. It never removes a snapshot that
+`keep_stale`, expired snapshots and stale ones (ineligible on this host for a reason other than
+expiry: a kernel, CPU or Propel upgrade changed its fingerprint, an image went missing or changed
+size, a volume moved on from a hibernate snapshot's generation). An expired snapshot that is also
+stale is removed as stale unless `keep_stale` too. So an empty body cleans everything unusable.
+The CLI (`propel snapshots prune`, `--keep-expired`, `--keep-stale`) sends `expired` and `stale`
+as `true` unless kept, so a daemon that predates these defaults removes the same. It never removes a snapshot that
 a live instance restores from, a volume's committed hibernate snapshot (or one an `asleep`
 instance wakes from, even when stale on this host: `DELETE …?force=true` drops it), or one this
 build can't fully judge. It takes the store exclusively,
