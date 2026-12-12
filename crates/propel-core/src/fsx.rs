@@ -1,9 +1,11 @@
 //! Filesystem helpers shared by every install path: permissions and atomic, durable publication.
 //!
-//! Portable: the Windows client (the WSL2 bridge) shares them. There, Unix modes don't exist
-//! ([`chmod`] and the `mode` arguments are no-ops: a user's `%LOCALAPPDATA%` is already private
-//! to them), a directory can't be fsynced ([`sync_dir`] is a no-op), `rename` replaces an
-//! existing file (std uses `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` semantics) and the locks are
+//! Portable: the Windows client (the WSL2 bridge) shares them. There, Unix modes don't exist: a
+//! private mode (no group or other bits, e.g. the mirrored API token's `0600`) gives the file a
+//! DACL of its owner alone instead ([`chmod`]), whatever its directory would have it inherit, and
+//! any other mode is a no-op. A directory can't be fsynced ([`sync_dir`] is a no-op), `rename`
+//! replaces an existing file (std uses `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` semantics; a
+//! virus scanner or indexer briefly holding the new file is retried) and the locks are
 //! `LockFileEx` locks through std's [`std::fs::File::lock`] family, as `flock` is on Unix.
 
 use crate::{PropelError, Result};
@@ -12,7 +14,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Sets `p`'s Unix permission bits (a no-op on Windows, which has none).
+/// Sets `p`'s Unix permission bits. Windows has none: a private `mode` (no group or other bits)
+/// on a file sets its DACL to its owner alone ([`owner_only`]); anything else only checks that
+/// `p` exists.
 pub fn chmod(p: &Path, mode: u32) -> Result<()> {
     #[cfg(unix)]
     {
@@ -22,11 +26,84 @@ pub fn chmod(p: &Path, mode: u32) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let _ = mode;
         std::fs::metadata(p)
-            .map(drop)
+            .and_then(|m| {
+                if is_private(mode) && m.is_file() {
+                    owner_only(p)
+                } else {
+                    Ok(())
+                }
+            })
             .map_err(|e| PropelError::io("chmod", p, e))
     }
+}
+
+/// A mode with no group or other bits (`0600`, `0400`): on Windows, an owner-only file.
+pub fn is_private(mode: u32) -> bool {
+    mode & 0o077 == 0
+}
+
+/// The DACL [`owner_only`] gives a file, as SDDL: protected (nothing inherited), one ACE
+/// granting full access to the file's owner (`OW`, Owner Rights).
+pub const OWNER_ONLY_SDDL: &str = "D:P(A;;FA;;;OW)";
+
+/// Replaces the DACL of the file at `p` with [`OWNER_ONLY_SDDL`]: other users can't read it,
+/// whatever its directory lets them inherit (a `PROPEL_HOME` like `C:\propel` gives
+/// Authenticated Users access).
+#[cfg(windows)]
+pub fn owner_only(p: &Path) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            sd: *mut *mut c_void,
+            len: *mut u32,
+        ) -> i32;
+        fn SetFileSecurityW(file: *const u16, info: u32, sd: *mut c_void) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+    const SDDL_REVISION_1: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x4;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    let sddl: Vec<u16> = OWNER_ONLY_SDDL.encode_utf16().chain([0]).collect();
+    let path: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    let mut sd = std::ptr::null_mut();
+    // SAFETY: both strings are NUL-terminated and outlive the calls; `sd` is freed once, below.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let ok = SetFileSecurityW(
+            path.as_ptr(),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            sd,
+        );
+        let r = if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        };
+        LocalFree(sd);
+        r
+    }
+}
+
+/// Not Windows: Unix modes do this ([`chmod`]).
+#[cfg(not(windows))]
+pub fn owner_only(p: &Path) -> std::io::Result<()> {
+    std::fs::metadata(p).map(drop)
 }
 
 /// `p`'s Unix permission bits (`0o644` for a file and `0o755` for a directory on Windows).
@@ -144,8 +221,9 @@ pub fn is_temp_sibling(name: &str) -> bool {
 }
 
 /// fsyncs a directory, making the renames and creations inside it durable. On Windows (where a
-/// directory can't be opened as a file, and NTFS journals renames itself) it only checks that
-/// `dir` exists.
+/// directory can't be opened as a file) it only checks that `dir` exists: NTFS makes a rename
+/// atomic, but flushes its log lazily, so a rename just done may be lost to a power cut there
+/// (the file is then the old one, never a torn one).
 pub fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     let r = File::open(dir).and_then(|f| f.sync_all());
@@ -172,19 +250,39 @@ pub fn sync_file(p: &Path) -> Result<()> {
 }
 
 /// Publishes the finished file `tmp` at `dst`: chmod `mode` (the umask may have narrowed it),
-/// fsync, rename over `dst`, fsync `dst`'s directory. Once this returns, `dst` survives a crash.
+/// fsync, rename over `dst`, fsync `dst`'s directory. Once this returns, `dst` survives a crash
+/// (on Unix; see [`sync_dir`] for Windows).
 pub fn publish(tmp: &Path, dst: &Path, mode: u32) -> Result<()> {
     chmod(tmp, mode)?;
     sync_file(tmp)?;
-    std::fs::rename(tmp, dst)
+    rename(tmp, dst)
         .map_err(|e| PropelError::Internal(format!("rename {} to {}: {e}", tmp.display(), dst.display())))?;
     sync_dir(parent_dir(dst))
 }
 
+/// `std::fs::rename`. On Windows a virus scanner or the indexer may hold a file just written for
+/// a moment (a sharing violation, `PermissionDenied`): retried for up to a second there.
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            r => return r,
+        }
+    }
+}
+
 /// Removes whatever is at `p` (a file, a symlink — never followed — or a tree); absent is fine.
+/// A Windows directory link (a junction, a directory symlink) is removed as the directory entry
+/// it is, its target left alone.
 pub fn remove_any(p: &Path) -> Result<()> {
     let r = match std::fs::symlink_metadata(p) {
         Ok(m) if m.is_dir() => std::fs::remove_dir_all(p),
+        #[cfg(windows)]
+        Ok(m) if std::os::windows::fs::FileTypeExt::is_symlink_dir(&m.file_type()) => std::fs::remove_dir(p),
         Ok(_) => std::fs::remove_file(p),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
@@ -303,6 +401,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let tmp = temp_sibling(path);
     let result = (|| {
         let mut f = create_new_with_mode(mode).open(&tmp)?;
+        // Windows: a private file is its owner's before its bytes are in it (Unix creates it
+        // with the mode).
+        if cfg!(windows) && is_private(mode) {
+            owner_only(&tmp)?;
+        }
         f.write_all(bytes)
     })();
     let guard = RemoveOnDrop::new(&tmp);
@@ -343,6 +446,103 @@ mod tests {
         assert!(e.to_string().contains(&format!("to {}", p.display())), "{e}");
         assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
         assert!(chmod(&d.path().join("missing"), 0o644).is_err());
+    }
+
+    #[test]
+    fn private_modes_are_owner_only_files() {
+        assert!(is_private(0o600) && is_private(0o400) && !is_private(0o640) && !is_private(0o644));
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("token");
+        // Written, then replaced (a re-mirrored token): the owner reads and replaces its own
+        // owner-only file.
+        write_atomic(&p, b"one", 0o600).unwrap();
+        write_atomic(&p, b"two", 0o600).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"two");
+        #[cfg(unix)]
+        assert_eq!(mode_of(&std::fs::metadata(&p).unwrap()) & 0o777, 0o600);
+        #[cfg(windows)]
+        assert_eq!(dacl_of(&p), OWNER_ONLY_SDDL);
+        owner_only(&p).unwrap();
+        assert!(owner_only(&d.path().join("missing")).is_err());
+        // A directory keeps what it inherits.
+        chmod(d.path(), 0o700).unwrap();
+    }
+
+    /// The DACL of `p` as SDDL.
+    #[cfg(windows)]
+    fn dacl_of(p: &Path) -> String {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn GetFileSecurityW(
+                file: *const u16,
+                info: u32,
+                sd: *mut c_void,
+                len: u32,
+                needed: *mut u32,
+            ) -> i32;
+            fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd: *const c_void,
+                revision: u32,
+                info: u32,
+                out: *mut *mut u16,
+                len: *mut u32,
+            ) -> i32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LocalFree(mem: *mut c_void) -> *mut c_void;
+        }
+        const DACL: u32 = 0x4;
+        let path: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+        let mut buf = vec![0u8; 4096];
+        let mut needed = 0;
+        let mut out = std::ptr::null_mut();
+        let mut len = 0;
+        // SAFETY: the buffers outlive the calls; `out` is freed once.
+        unsafe {
+            assert_ne!(
+                GetFileSecurityW(path.as_ptr(), DACL, buf.as_mut_ptr().cast(), 4096, &mut needed),
+                0
+            );
+            assert_ne!(
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    buf.as_ptr().cast(),
+                    1,
+                    DACL,
+                    &mut out,
+                    &mut len
+                ),
+                0
+            );
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(out, len as usize));
+            LocalFree(out.cast());
+            s.trim_end_matches('\0').to_owned()
+        }
+    }
+
+    /// A junction (what a user makes to move `%LOCALAPPDATA%\propel\wsl` to another drive) is
+    /// removed as a link: its target and the files in it stay.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_is_removed_not_followed() {
+        let d = tempfile::tempdir().unwrap();
+        let (target, link) = (d.path().join("target"), d.path().join("link"));
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep"), b"k").unwrap();
+        let st = std::process::Command::new("cmd")
+            .arg("/c")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{st:?}");
+        remove_any(&link).unwrap();
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert_eq!(std::fs::read(target.join("keep")).unwrap(), b"k");
     }
 
     #[cfg(unix)]
