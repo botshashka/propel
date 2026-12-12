@@ -556,6 +556,8 @@ fn serve_defaults_enable_loopback_http_and_validate_flags() {
             &["serve", "--port-base", "65000", "--slots", "100"],
             "exceeds 65535",
         ),
+        // Asleep instances' gateways need ports too.
+        (&["serve", "--port-base", "64200"], "(8 slots + 64 asleep)"),
         (
             &["serve", "--max-instances", "9"],
             "--max-instances must be in 1..=8",
@@ -926,6 +928,15 @@ fn spawn_wake_flags_become_the_requests_policy() {
     let e = spawn(&["--volume", "w", "--known-players", missing.to_str().unwrap()]).unwrap_err();
     assert_eq!(e.code(), ErrorCode::InvalidArgument);
     assert!(e.to_string().contains("nope.txt"), "{e}");
+    // A file with no name in it (comments, blank lines, CRLF) is refused: nobody could wake it.
+    let empty = d.path().join("empty.txt");
+    std::fs::write(&empty, "# nobody yet\r\n\r\n   \n").unwrap();
+    let e = spawn(&["--volume", "w", "--known-players", empty.to_str().unwrap()]).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidArgument);
+    assert!(e.to_string().contains("lists no player"), "{e}");
+    std::fs::write(&empty, "Alice\r\n# x\r\n").unwrap();
+    let r = spawn(&["--volume", "w", "--known-players", empty.to_str().unwrap()]).unwrap();
+    assert_eq!(r.wake.unwrap().known_players, Some(vec!["Alice".to_owned()]));
     // The wake flags need a volume, and don't mix with --no-wake-on-join.
     for argv in [
         &["--no-wake-on-join"][..],

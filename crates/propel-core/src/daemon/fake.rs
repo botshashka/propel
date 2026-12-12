@@ -832,14 +832,19 @@ impl Backend for FakeBackend {
         if let Some(why) = policy.problem() {
             return Err(PropelError::InvalidArgument(why));
         }
+        // Found as `get_instance` finds it (a prefix: ≥ 8 characters, unambiguous).
+        let all: Vec<Instance> = s.instances.iter().chain(&s.exited).cloned().collect();
+        let id = find_instance(&all, arg)
+            .map(|i| i.id.clone())
+            .ok_or_else(|| not_found("instance", arg))?;
         let FakeState {
             instances, exited, ..
         } = &mut *s;
         let i = instances
             .iter_mut()
             .chain(exited.iter_mut())
-            .find(|i| i.id == arg || i.name.as_deref() == Some(arg) || i.id.starts_with(arg))
-            .ok_or_else(|| not_found("instance", arg))?;
+            .find(|i| i.id == id)
+            .expect("just found");
         if i.volume.is_none() {
             return Err(crate::volume::no_volume(&i.id));
         }

@@ -84,7 +84,7 @@ pub(crate) fn write_string(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
-fn frame(id: i32, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn frame(id: i32, payload: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(payload.len() + 5);
     write_varint(&mut body, id);
     body.extend_from_slice(payload);

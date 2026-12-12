@@ -403,23 +403,14 @@ impl Prefix {
     }
 }
 
-fn wire_frame(id: i32, payload: &[u8]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(payload.len() + 5);
-    crate::mc::slp::write_varint(&mut body, id);
-    body.extend_from_slice(payload);
-    let mut out = Vec::with_capacity(body.len() + 5);
-    crate::mc::slp::write_varint(&mut out, i32::try_from(body.len()).unwrap_or(i32::MAX));
-    out.extend(body);
-    out
-}
-
 fn string_payload(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len() + 5);
     crate::mc::slp::write_string(&mut out, s);
     out
 }
 
-/// Reads one small packet (at most 16 bytes of body) from `pending` first, then `r`, by
+/// Reads one small packet (one that fits in 32 buffered bytes: a Status Request or a Ping) from
+/// `pending` first, then `r`, by
 /// `deadline`: its id and payload. `Ok(None)` when the client closed cleanly between packets.
 fn small_packet(
     r: &mut impl TimedRead,
@@ -486,11 +477,15 @@ pub fn serve_status<S: TimedRead + Write>(
         };
         match (n, id) {
             (0, STATUS_REQUEST) if payload.is_empty() => {
-                s.write_all(&wire_frame(STATUS_REQUEST, &string_payload(status_json)))
-                    .map_err(SniffError::Io)?;
+                s.write_all(&crate::mc::slp::frame(
+                    STATUS_REQUEST,
+                    &string_payload(status_json),
+                ))
+                .map_err(SniffError::Io)?;
             }
             (1, PING) if payload.len() == 8 => {
-                s.write_all(&wire_frame(PING, &payload)).map_err(SniffError::Io)?;
+                s.write_all(&crate::mc::slp::frame(PING, &payload))
+                    .map_err(SniffError::Io)?;
                 break;
             }
             _ => {
@@ -509,7 +504,7 @@ pub fn serve_status<S: TimedRead + Write>(
 /// vanilla client shows as the reason it couldn't join. Valid until the server sends
 /// `Set Compression` or encryption starts — so only from the gateway, before any server bytes.
 pub fn login_disconnect(w: &mut impl Write, reason_json: &str) -> io::Result<()> {
-    w.write_all(&wire_frame(0x00, &string_payload(reason_json)))?;
+    w.write_all(&crate::mc::slp::frame(0x00, &string_payload(reason_json)))?;
     w.flush()
 }
 
@@ -522,10 +517,14 @@ pub fn text_json(message: &str) -> String {
 /// packet with `§1\0<protocol>\0<version>\0<motd>\0<online>\0<max>` in UTF-16BE (what
 /// 1.4–1.6 clients read).
 pub fn legacy_status(status: &Value) -> Vec<u8> {
-    let version = status
+    // A NUL would shift the fields after it.
+    let version: String = status
         .pointer("/version/name")
         .and_then(Value::as_str)
-        .unwrap_or("");
+        .unwrap_or("")
+        .chars()
+        .filter(|&c| c != '\0')
+        .collect();
     let protocol = status
         .pointer("/version/protocol")
         .and_then(Value::as_i64)

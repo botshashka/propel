@@ -757,11 +757,13 @@ fn legacy_pings_get_the_status_in_the_1_6_kick_format() {
         legacy_fields(&legacy_status(&v)),
         ["§1", "777", "Paper 26.3", "hi", "0", "20"]
     );
-    // Missing fields have defaults; a NUL can't split the MOTD; components flatten.
-    let v = serde_json::json!({ "description": { "text": "a\0b", "extra": [{ "text": "!" }] } });
+    // Missing fields have defaults; a NUL can't split the MOTD or the version; components
+    // flatten.
+    let v = serde_json::json!({ "description": { "text": "a\0b", "extra": [{ "text": "!" }] },
+        "version": { "name": "P\0aper" } });
     assert_eq!(
         legacy_fields(&legacy_status(&v)),
-        ["§1", "-1", "", "ab!", "0", "0"]
+        ["§1", "-1", "Paper", "ab!", "0", "0"]
     );
     assert_eq!(
         legacy_fields(&legacy_status(&serde_json::json!({}))),

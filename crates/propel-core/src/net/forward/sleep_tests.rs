@@ -332,14 +332,15 @@ fn clients_held_across_a_hibernate_wake_it_or_get_its_status() {
 }
 
 #[test]
-fn a_dropped_forwarder_lets_its_held_logins_go() {
+fn a_dropped_forwarder_tells_its_held_logins() {
     let h = hook(WakeDecision::Waking);
     let f = game(1);
     f.sleep(sleep_with(&policy(25_000), &h));
     let (mut c, _) = start_login(f.addrs()[0], "Alice", 2);
     wait_until(|| f.waking());
     drop(f);
-    assert!(eof(&mut c));
+    // `disconnect_reason` checks the close after it.
+    assert_eq!(disconnect_reason(&mut c), DEFAULT_COLD_BOOT_MESSAGE);
 }
 
 #[test]

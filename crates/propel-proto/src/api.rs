@@ -1006,9 +1006,10 @@ impl Default for WakeRequest {
 
 /// Default `hold_ms`: under the vanilla client's ~30 s login timeout, above a worst-case restore.
 pub const DEFAULT_WAKE_HOLD_MS: u64 = 25_000;
-/// `hold_ms` bounds: a client gives up on its own after ~30 s.
+/// `hold_ms` bounds: the vanilla client's read timeout is 30 s, so a longer hold would show it
+/// "Timed out" instead of `cold_boot_message`.
 pub const MIN_WAKE_HOLD_MS: u64 = 1_000;
-pub const MAX_WAKE_HOLD_MS: u64 = 60_000;
+pub const MAX_WAKE_HOLD_MS: u64 = 29_000;
 /// The most names a `known_players` allowlist holds.
 pub const MAX_KNOWN_PLAYERS: usize = 10_000;
 /// The longest `starting_motd` or `cold_boot_message` (characters).
@@ -1118,6 +1119,34 @@ impl WakePolicy {
     }
 }
 
+/// A stored or returned [`WakePolicy`] (an instance record, `GET /v1/instances`): a field a later
+/// version adds is ignored, so a downgraded daemon keeps its asleep instances and an older client
+/// still lists them.
+fn lenient_policy<'de, D: serde::Deserializer<'de>>(d: D) -> Result<WakePolicy, D::Error> {
+    #[derive(Deserialize)]
+    struct Lenient {
+        #[serde(default = "yes")]
+        on_join: bool,
+        #[serde(default = "hold_ms")]
+        hold_ms: u64,
+        #[serde(default)]
+        known_players: Option<Vec<String>>,
+        #[serde(default)]
+        starting_motd: Option<String>,
+        #[serde(default)]
+        cold_boot_message: Option<String>,
+    }
+    let l = Lenient::deserialize(d)?;
+    // Every field named: a new one fails to compile here until it is read leniently too.
+    Ok(WakePolicy {
+        on_join: l.on_join,
+        hold_ms: l.hold_ms,
+        known_players: l.known_players,
+        starting_motd: l.starting_motd,
+        cold_boot_message: l.cold_boot_message,
+    })
+}
+
 /// The wake-on-join gateway's counters since the daemon started.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct WakeStats {
@@ -1135,6 +1164,8 @@ pub struct WakeStats {
 /// A volume-backed instance's wake-on-join side (`Instance.wake`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct InstanceWake {
+    /// Read leniently ([`lenient_policy`]): only request bodies are strict.
+    #[serde(deserialize_with = "lenient_policy")]
     pub policy: WakePolicy,
     #[serde(default)]
     pub stats: WakeStats,
@@ -1361,6 +1392,23 @@ mod tests {
         assert_eq!(w.stats.count, 2);
         let w: InstanceWake = serde_json::from_value(json!({"policy": {}})).unwrap();
         assert_eq!(w, InstanceWake::default());
+        // Stored or returned, a policy field from a later version is ignored (a request's is
+        // refused, above); every field it knows still reads.
+        let w: InstanceWake = serde_json::from_value(json!({"policy": {"on_join": false,
+            "hold_ms": 5000, "known_players": ["Alice"], "starting_motd": "s",
+            "cold_boot_message": "c", "wake_on_ping": true}}))
+        .unwrap();
+        assert_eq!(
+            w.policy,
+            WakePolicy {
+                on_join: false,
+                hold_ms: 5000,
+                known_players: Some(vec!["Alice".into()]),
+                starting_motd: Some("s".into()),
+                cold_boot_message: Some("c".into()),
+            }
+        );
+        assert!(serde_json::from_value::<InstanceWake>(json!({"policy": {"hold_ms": "x"}})).is_err());
     }
 
     #[test]
@@ -1371,10 +1419,10 @@ mod tests {
             f(&mut p);
             p
         };
-        assert!(bad(p(|p| p.hold_ms = 999)).contains("wake.hold_ms 999 must be in 1000..=60000"));
-        assert!(bad(p(|p| p.hold_ms = 60_001)).contains("hold_ms"));
+        assert!(bad(p(|p| p.hold_ms = 999)).contains("wake.hold_ms 999 must be in 1000..=29000"));
+        assert!(bad(p(|p| p.hold_ms = 29_001)).contains("hold_ms"));
         assert!(p(|p| p.hold_ms = 1000).problem().is_none());
-        assert!(p(|p| p.hold_ms = 60_000).problem().is_none());
+        assert!(p(|p| p.hold_ms = 29_000).problem().is_none());
         assert!(
             bad(p(|p| p.known_players = Some(vec!["ok".into(), "not ok".into()]))).contains("\"not ok\"")
         );

@@ -55,7 +55,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -182,6 +182,8 @@ struct Inner {
     /// `nr_hugepages` once the reconcile handed back what a previous daemon grew.
     baseline: u64,
     shut: AtomicBool,
+    /// Wakes on join whose thread runs ([`durable`]'s `WakeInFlight`): `busy`.
+    wakes_in_flight: AtomicUsize,
     _daemon_lock: std::fs::File,
 }
 
@@ -331,6 +333,7 @@ impl Supervisor {
             reconcile: report,
             baseline,
             shut: AtomicBool::new(false),
+            wakes_in_flight: AtomicUsize::new(0),
             _daemon_lock: daemon_lock,
         });
         let gateways = inner.reconcile_gateways();
@@ -346,10 +349,11 @@ impl Inner {
         &self.cfg.store.run
     }
 
-    /// `i` with its wake-on-join gateway's counters (kept by its slot's forwarder).
+    /// `i` with its wake-on-join gateway's counters (kept by its slot's forwarder; none once it
+    /// let the slot go, which another instance may hold now).
     fn with_stats(&self, mut i: Instance) -> Instance {
         if let (Some(w), Some(n)) = (i.wake.as_mut(), i.slot.and_then(|s| u16::try_from(s).ok()))
-            && let Some(g) = self.pool.gate(n)
+            && let Some(g) = self.pool.kept_gate(n, &i.id)
         {
             w.stats = g.wake_stats();
         }
@@ -1350,10 +1354,10 @@ impl Backend for Supervisor {
     /// Instances asleep — wake-on-join gateways included — are not work: an idle-exit daemon
     /// (the macOS VM, where Lima forwards game ports only while it runs) may stop with them, and
     /// its next start re-binds their gateways. A wake or a hibernate in flight has a VM thread,
-    /// so it is `live` and holds the daemon up.
+    /// so it is `live` and holds the daemon up; a wake on join counts from its login on.
     fn busy(&self) -> bool {
         let inner = &self.inner;
-        let live = guard(&inner.table).live.len();
+        let live = guard(&inner.table).live.len() + inner.wakes_in_flight.load(Ordering::SeqCst);
         let builds = guard(&inner.builds).len();
         super::busy_with(live, builds, inner.disk.pending())
     }

@@ -955,6 +955,9 @@ async fn wake_on_join_policies_are_set_at_spawn_and_by_put() {
     );
     let g = send(&r, "PUT", "/v1/instances/nope/wake", Some(json!({})), &[]).await;
     assert_eq!(g.status, StatusCode::NOT_FOUND);
+    // Found as `GET` finds it: a prefix too short to be one is no match.
+    let g = send(&r, "PUT", "/v1/instances/ins_/wake", Some(json!({})), &[]).await;
+    assert_eq!(g.status, StatusCode::NOT_FOUND);
     // Woken: the policy stays, the gateway goes.
     let g = send(&r, "POST", &uri, None, &[]).await;
     assert_eq!(g.json()["state"], "ready");

@@ -302,7 +302,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `restore_failed` | 500 `*` | 9 | no | `{log_tail}` when there is one |
 | `guest_crashed` | 500 `*` | 9 | no | `{log_tail}` when there is one |
 | `step_failed` | 500 `*` | 9 | no | — |
-| `durable_ineligible` | 409 | 6 | no | `{instance, reason}` (hibernating an instance without a volume, or not `ready`; `reset` of a live volume-backed instance) |
+| `durable_ineligible` | 409 | 6 | no | `{instance, reason}` (hibernating an instance without a volume, or not `ready`; `reset` of a live volume-backed instance; `PUT …/wake` on an instance without a volume) |
 | `flush_failed` | 500 | 9 | no | — (the guest couldn't save the world or `syncfs` it before a hibernate; the instance stays `ready`) |
 | `infra_kvm_entry_failed` | 503 | 10 | yes | — |
 | `download_failed` | 503 `*` | 10 | yes | `{url}` |
@@ -902,13 +902,13 @@ slot, and an instance asleep past the cap has none (`wake.gateway` absent) until
 Asleep instances are not work: they don't keep `--idle-exit` from exiting (on macOS the Lima VM
 then stops, and with it the gateways; the next `propel` command starts it again).
 
-**`WakePolicy`** (strict; `CreateInstanceRequest.wake`, `PUT /v1/instances/{id}/wake`):
+**`WakePolicy`** (strict in `CreateInstanceRequest.wake` and `PUT /v1/instances/{id}/wake`; an Instance's `wake.policy` is read leniently, so a later version's fields don't break a client):
 
 | field | type | default | |
 |---|---|---|---|
 | `on_join` | bool | `true` | `false`: no gateway; the instance wakes only through `POST …/wake` |
-| `hold_ms` | integer | `25000` | `1000..=60000`: how long a waking login is held |
-| `known_players` | `[string]`, optional | anyone | only these names (case-insensitive, at most 10000 player names) wake it. `Login Start` is unauthenticated: this keeps scanners and bots from waking it, not impostors out (`online-mode` and the server's whitelist decide who plays) |
+| `hold_ms` | integer | `25000` | `1000..=29000`: how long a waking login is held (the vanilla client times out a silent server at 30 s) |
+| `known_players` | `[string]`, optional | anyone | only these names (case-insensitive, at most 10000 player names) wake it; `[]` lets no login wake it (`propel spawn --known-players` refuses an empty file). `Login Start` is unauthenticated: this keeps scanners and bots from waking it, not impostors out (`online-mode` and the server's whitelist decide who plays) |
 | `starting_motd` | string, optional | `"Starting… "` | the MOTD prefix while it wakes (≤ 256 characters, no control characters) |
 | `cold_boot_message` | string, optional | `"Server is starting up — please reconnect in a moment."` | what a login held past `hold_ms` is told (same limits) |
 
@@ -985,7 +985,7 @@ hibernate snapshot of it. `200` `{"id": "vol_…", "instances_removed": ["ins_�
 | `volume` | string, optional | the attached volume's id |
 | `volume_name` | string, optional | that volume's name |
 | `transferred` | integer, optional | a zero-kick `reset`'s response only: the players the old instance's console sent `minecraft:transfer` (a player who didn't follow it was cut at the drain timeout) |
-| `wake` | object, optional | volume-backed: `{policy, stats, gateway?}`. `policy` is the [WakePolicy](#wake-on-join); `stats` `{count, last_ms?, coalesced, held_max}` counts the wakes logins started since the daemon started (`last_ms`: the last one, from the login to the server ready), the logins that joined a running wake and the most held at once; `gateway` is the address the gateway answers on while the instance has no VM |
+| `wake` | object, optional | volume-backed: `{policy, stats, gateway?}`. `policy` is the [WakePolicy](#wake-on-join); `stats` `{count, last_ms?, coalesced, held_max}` counts the wakes logins started (`last_ms`: the last one, from the login to the server ready), the logins that joined a running wake and the most held at once, since the daemon started or the instance last took its slot (letting it go — `on_join: false`, past `--max-asleep` — zeroes them); `gateway` is the address the gateway answers on while the instance has no VM |
 
 **Port:**
 

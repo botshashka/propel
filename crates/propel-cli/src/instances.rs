@@ -32,7 +32,6 @@ fn ms(v: Option<f64>) -> String {
     v.map_or_else(|| "–".to_owned(), |v| format!("{v:.1} ms"))
 }
 
-/// The instance's Minecraft address (its first port's host side).
 /// Where players connect: the game port, or, while it sleeps, its wake-on-join gateway.
 fn address(i: &Instance) -> &str {
     i.ports
@@ -342,16 +341,24 @@ pub fn spawn_request(a: &SpawnArgs, snapshot: String) -> Result<CreateInstanceRe
 }
 
 /// `--known-players FILE`: one name per line; blank lines and `#` comments skipped. The daemon
-/// checks the names.
+/// checks the names. A file with none is refused: it would let no login wake the instance.
 pub fn known_players(path: &Path) -> Result<Vec<String>> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| PropelError::InvalidArgument(format!("--known-players {}: {e}", path.display())))?;
-    Ok(text
+    let names: Vec<String> = text
         .lines()
         .map(|l| l.split('#').next().unwrap_or("").trim())
         .filter(|l| !l.is_empty())
         .map(str::to_owned)
-        .collect())
+        .collect();
+    if names.is_empty() {
+        return Err(PropelError::InvalidArgument(format!(
+            "--known-players {} lists no player: no login could wake the instance (leave the flag \
+             out to let any login wake it)",
+            path.display()
+        )));
+    }
+    Ok(names)
 }
 
 /// What a volume adds to a spawn's wait: creating it (a copy of the world), then a cold boot.

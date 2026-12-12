@@ -719,6 +719,37 @@ fn past_max_asleep_a_gateway_is_refused_and_its_slot_let_go() {
 }
 
 #[test]
+fn wake_counters_belong_to_the_slots_keeper() {
+    let fx = Fx::new();
+    let pool = fx.open_with(2, 1);
+    let a = end_vm(pool.lease(&keep("ins_a")).unwrap());
+    let b = end_vm(pool.lease(&keep("ins_b")).unwrap());
+    // B's gateway wakes once (a login), so its gate is waking, not asleep.
+    let addr = pool.sleep(b, "ins_b", sleep_gate()).unwrap();
+    let mut c = crate::net::forward::testutil::connect_with(
+        addr.parse().unwrap(),
+        &crate::mc::handshake::wire::login(777, "localhost", 1, 2, "Alice"),
+    );
+    let g = pool.gate(b).unwrap();
+    let t = std::time::Instant::now();
+    while g.wake_stats().count == 0 {
+        assert!(t.elapsed() < Duration::from_secs(5), "the login never woke it");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Only its keeper reads them.
+    assert_eq!(pool.kept_gate(b, "ins_b").unwrap().wake_stats().count, 1);
+    assert!(pool.kept_gate(b, "ins_a").is_none());
+    assert!(pool.kept_gate(99, "ins_b").is_none());
+    // A sleeps; B's gateway again, now past --max-asleep: refused, its counters gone with it.
+    pool.sleep(a, "ins_a", sleep_gate()).unwrap();
+    assert!(pool.sleep(b, "ins_b", sleep_gate()).is_err());
+    assert_eq!(g.wake_stats().count, 0);
+    assert!(pool.kept_gate(b, "ins_b").is_none());
+    let _ = c.shutdown(std::net::Shutdown::Both);
+    let _ = std::io::Read::read(&mut c, &mut [0; 64]);
+}
+
+#[test]
 fn a_restarted_daemon_adopts_the_slots_its_sleepers_had() {
     let fx = Fx::new();
     let pool = fx.open_with(1, 2);

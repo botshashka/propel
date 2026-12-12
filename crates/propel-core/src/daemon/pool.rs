@@ -597,6 +597,7 @@ impl SlotPool {
             .ok_or_else(|| PropelError::Internal(format!("slot {n} isn't kept by {id}")))?;
         if asleep >= max {
             e.kept_by = None;
+            e.gate.reset_wake_stats();
             e.gate.idle();
             drop(g);
             self.cv.notify_all();
@@ -659,6 +660,15 @@ impl SlotPool {
         drop(g);
         self.cv.notify_all();
         (self.on_release)();
+    }
+
+    /// Slot `n`'s gate while instance `id` keeps it: its wake-on-join counters are `id`'s.
+    pub fn kept_gate(&self, n: u16, id: &str) -> Option<GateHandle> {
+        self.lock()
+            .entries
+            .iter()
+            .find(|e| e.slot.n == n && e.kept_by.as_deref() == Some(id))
+            .map(|e| e.gate.clone())
     }
 
     /// Slot `n`'s gate, leased or not.

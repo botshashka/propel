@@ -29,11 +29,11 @@ portForwards:
     guestPort: 7171
     hostIP: 127.0.0.1
     hostPort: 7171
-  # 8 slots × 20 ports, pre-bound by the daemon at start (spec §4.3).
+  # (8 slots + 64 asleep instances' gateways) × 20 ports: `propel serve`'s defaults (spec §4.3).
   - guestIP: 127.0.0.1
-    guestPortRange: [25600, 25759]
+    guestPortRange: [25600, 27039]
     hostIP: 127.0.0.1
-    hostPortRange: [25600, 25759]
+    hostPortRange: [25600, 27039]
   # Nothing else leaves the VM.
   - guestPortRange: [1, 65535]
     ignore: true

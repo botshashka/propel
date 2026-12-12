@@ -741,14 +741,15 @@ fn admit(sh: &Shared, i: usize, login: Option<&str>, ping: bool) -> Admit {
     // The wake this login waits on, and until when.
     let mut waited: Option<(Arc<Sleep>, Instant)> = None;
     let mut _held = None;
+    let over = |waited: &Option<(Arc<Sleep>, Instant)>| match waited {
+        Some((s, _)) => Admit::Disconnect(s.cold_boot.clone()),
+        None => Admit::Refuse,
+    };
     loop {
         if sh.stop.load(Ordering::SeqCst) {
-            return Admit::Refuse;
+            // A login held for a wake is told, never closed silently (the daemon is stopping).
+            return over(&waited);
         }
-        let over = |waited: &Option<(Arc<Sleep>, Instant)>| match waited {
-            Some((s, _)) => Admit::Disconnect(s.cold_boot.clone()),
-            None => Admit::Refuse,
-        };
         match &st.gate {
             Gate::Idle => return over(&waited),
             Gate::Live { targets } => {

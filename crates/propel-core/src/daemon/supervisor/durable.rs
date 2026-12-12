@@ -59,6 +59,31 @@ const SUPERSEDED_PATIENCE: Duration = Duration::from_secs(5);
 /// What a login that would wake an instance of a daemon going down is told.
 const SHUTTING_DOWN: &str = "The server's host is shutting down.";
 
+/// How [`Inner::begin_wake`] left an instance.
+enum Woken {
+    /// Its VM thread (this wake's, or one already waking it) reports here.
+    Report(mpsc::Receiver<Result<Instance>>),
+    /// It was up already.
+    Ready(Box<Instance>),
+}
+
+/// A wake on join in flight, counted by `busy` from the login that started it until its thread
+/// ends (its VM thread, once listed, counts as well).
+struct WakeInFlight(Arc<Inner>);
+
+impl WakeInFlight {
+    fn new(inner: &Arc<Inner>) -> WakeInFlight {
+        inner.wakes_in_flight.fetch_add(1, Ordering::SeqCst);
+        WakeInFlight(inner.clone())
+    }
+}
+
+impl Drop for WakeInFlight {
+    fn drop(&mut self) {
+        self.0.wakes_in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Whether `r`'s wake-on-join gateway is on.
 pub(super) fn on_join(r: &Record) -> bool {
     r.instance.wake.as_ref().is_some_and(|w| w.policy.on_join)
@@ -379,7 +404,11 @@ impl Inner {
                         answer: None,
                     }
                 } else if let Some(p) = untouched {
-                    // No VM wrote the volume (refused before the fork): nothing changed.
+                    // No VM wrote the volume (refused before the fork): nothing changed — but a
+                    // slot this wake leased instead of its own (and kept) goes again.
+                    if let Some(m) = slot_of(&recorder.get()).filter(|m| Some(*m) != slot_of(&p)) {
+                        self.pool.unkeep(m, &id);
+                    }
                     crate::logln!("propel serve: {id}: {e}; still {}", state_str(p.instance.state));
                     recorder.put(&p);
                     self.persist(&p);
@@ -409,6 +438,10 @@ impl Inner {
         };
         drop(boot.lease);
         let slot = slot_of(&recorder.get());
+        // Before it is listed asleep: a login its gateway holds may wake it at once, and that
+        // wake's thread takes this same directory and lock.
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(lock);
         let answer = {
             let mut t = guard(&self.table);
             t.live.remove(&id);
@@ -430,8 +463,6 @@ impl Inner {
         if let Some((job, r)) = answer {
             let _ = job.events.send(Event::Done(Box::new(r)));
         }
-        let _ = std::fs::remove_dir_all(&dir);
-        drop(lock);
         if mem_backing == MemoryBacking::Hugetlb2m {
             release_pool(self.run(), crate::backing::pages_for(mem_mib.into()));
         }
@@ -989,10 +1020,24 @@ impl Inner {
     /// `wake`: an asleep or stopped instance started (one start however many ask); a waking one
     /// waited for; a ready one returned as it is.
     pub(super) fn wake(self: &Arc<Self>, arg: &str, req: WakeRequest) -> Result<Instance> {
+        match self.begin_wake(arg, req)? {
+            Woken::Ready(i) => Ok(*i),
+            Woken::Report(rx) => rx.recv().unwrap_or_else(|_| {
+                Err(PropelError::Internal(
+                    "the instance's thread ended without a report".into(),
+                ))
+            }),
+        }
+    }
+
+    /// [`Inner::wake`] up to its VM thread's report: an `Err` here means no VM thread started
+    /// (nothing else gives the instance its gateway back); a failure after is the thread's to
+    /// handle.
+    fn begin_wake(self: &Arc<Self>, arg: &str, req: WakeRequest) -> Result<Woken> {
         let store = &self.cfg.store;
         let started = instance::mono_ns();
         let patience = Instant::now() + Duration::from_millis(req.timeout_ms.max(1)) + KILL_FLUSH;
-        let rx = loop {
+        loop {
             let mut t = guard(&self.table);
             let listed = t.listed(self.run());
             let l = instance::find(&listed, arg)?.clone();
@@ -1036,7 +1081,7 @@ impl Inner {
                     prior: Some(r.clone()),
                 };
                 match self.start_durable(&mut t, boot) {
-                    Ok(rx) => break rx,
+                    Ok(rx) => return Ok(Woken::Report(rx)),
                     Err(e) => {
                         t.sleeping.insert(l.id.clone(), r);
                         return Err(e);
@@ -1057,11 +1102,11 @@ impl Inner {
                 )));
             };
             if let Some(rx) = ctl.wait() {
-                break rx;
+                return Ok(Woken::Report(rx));
             }
             let r = live.recorder.get();
             if r.instance.state == InstanceState::Ready {
-                return Ok(r.instance);
+                return Ok(Woken::Ready(Box::new(r.instance)));
             }
             // Between two states (hibernating, or ending): look again shortly.
             drop(t);
@@ -1072,12 +1117,7 @@ impl Inner {
                 ));
             }
             std::thread::sleep(WAKE_POLL);
-        };
-        rx.recv().unwrap_or_else(|_| {
-            Err(PropelError::Internal(
-                "the instance's thread ended without a report".into(),
-            ))
-        })
+        }
     }
 
     /// `hibernate`: hands the request to the instance's thread and relays its phases.
@@ -1203,12 +1243,25 @@ impl Inner {
             };
             crate::logln!("propel serve: {id}: {name} is joining; waking it");
             let id = id.clone();
+            // Busy from now (an idle exit mustn't cut it off before its VM thread is listed).
+            let busy = WakeInFlight::new(&inner);
             let spawned = std::thread::Builder::new()
                 .name("wake-on-join".into())
                 .spawn(move || {
-                    if let Err(e) = inner.wake(&id, WakeRequest::default()) {
-                        crate::logln!("propel serve: {id}: the wake on join failed: {e}");
-                        inner.regateway(&id);
+                    let _busy = busy;
+                    match inner.begin_wake(&id, WakeRequest::default()) {
+                        // No VM thread: the gateway comes back here.
+                        Err(e) => {
+                            crate::logln!("propel serve: {id}: the wake on join failed: {e}");
+                            inner.regateway(&id);
+                        }
+                        // Its VM thread hands the gateway back should it fail.
+                        Ok(Woken::Report(rx)) => {
+                            if let Ok(Err(e)) = rx.recv() {
+                                crate::logln!("propel serve: {id}: the wake on join failed: {e}");
+                            }
+                        }
+                        Ok(Woken::Ready(_)) => {}
                     }
                 });
             match spawned {
@@ -1218,8 +1271,8 @@ impl Inner {
         })
     }
 
-    /// A wake on join that failed before any VM ran (the volume busy, no capacity…): the
-    /// instance, still asleep, gets its gateway back, so the next login tries again (the held
+    /// A wake on join that failed before any VM thread started (the volume busy, no capacity…):
+    /// the instance, still asleep, gets its gateway back, so the next login tries again (the held
     /// ones get the cold-boot message). A no-op for one that runs or is gone.
     pub(super) fn regateway(self: &Arc<Self>, id: &str) {
         let mut t = guard(&self.table);
@@ -1230,19 +1283,28 @@ impl Inner {
     }
 
     /// The gateways of every instance kept asleep (or stopped) across a daemon restart, on the
-    /// slots they had.
+    /// slots they had. Those that had a gateway go first: one that lost its slot (or was past
+    /// `--max-asleep`) may name a slot another sleeper's gateway holds now, and must neither
+    /// take that address nor use up the budget before it.
     pub(super) fn reconcile_gateways(self: &Arc<Self>) -> u32 {
         let mut t = guard(&self.table);
-        let mut up = 0;
-        for r in t.sleeping.values_mut() {
-            if !on_join(r) {
-                continue;
+        let up = |r: &Record| r.instance.wake.as_ref().is_some_and(|w| w.gateway.is_some());
+        let mut order: Vec<(bool, String)> = t
+            .sleeping
+            .values()
+            .filter(|r| on_join(r))
+            .map(|r| (!up(r), r.instance.id.clone()))
+            .collect();
+        order.sort();
+        let mut n = 0;
+        for (_, id) in order {
+            if let Some(r) = t.sleeping.get_mut(&id) {
+                self.gateway(r);
+                self.persist(r);
+                n += u32::from(up(r));
             }
-            self.gateway(r);
-            self.persist(r);
-            up += u32::from(r.instance.wake.as_ref().is_some_and(|w| w.gateway.is_some()));
         }
-        up
+        n
     }
 
     /// `PUT /v1/instances/{id}/wake`: a volume-backed instance's wake policy; an asleep one's
