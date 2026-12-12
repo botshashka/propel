@@ -45,11 +45,9 @@ fn targets_come_from_host_or_the_run_dir() {
     let d = tempfile::tempdir().unwrap();
     let mut ctx = Ctx::for_tests(d.path());
     let c = Client::new(&ctx, None);
-    assert_eq!(c.target, Target::Unix(d.path().join("run/propel.sock")));
-    assert_eq!(
-        c.target.to_string(),
-        format!("unix:{}", d.path().join("run/propel.sock").display())
-    );
+    let sock = d.path().join("run").join("propel.sock");
+    assert_eq!(c.target, Target::Unix(sock.clone()));
+    assert_eq!(c.target.to_string(), format!("unix:{}", sock.display()));
     assert!(c.autostart.is_none(), "tests never start a daemon");
     ctx.autostart = true;
     assert_eq!(Client::new(&ctx, None).autostart, Some(ctx.exe.clone()));
@@ -157,6 +155,7 @@ fn error_bodies_and_odd_statuses_become_errors() {
 /// Writes an executable script from a child process: written here, its open write fd would be
 /// inherited by whatever another test thread forks meanwhile, and starting the script before
 /// that child execs fails with ETXTBSY ("Text file busy").
+#[cfg(unix)]
 fn write_exe(path: &std::path::Path, body: &str) {
     let mut c = std::process::Command::new("sh")
         .args([
@@ -202,6 +201,7 @@ fn a_session_daemon_that_dies_at_once_points_at_its_log() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_session_daemon_is_used_once_it_listens() {
     // The stand-in binds the socket the client asked for and answers like a daemon.

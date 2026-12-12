@@ -1321,11 +1321,13 @@ fn without_a_daemon_every_command_exits_3_with_the_fix() {
     ] {
         let r = run_ctx(ctx, args);
         assert_eq!(r.code, 3, "{args:?}: {}", r.err);
-        assert!(
-            r.err.contains("sudo systemctl start propel.socket"),
-            "{args:?}: {}",
-            r.err
-        );
+        // Windows has no Unix socket to start: its client names the TCP fix instead.
+        let fix = if cfg!(unix) {
+            "sudo systemctl start propel.socket"
+        } else {
+            "reaches daemons over TCP only (`--host http://ADDR`)"
+        };
+        assert!(r.err.contains(fix), "{args:?}: {}", r.err);
         assert_eq!(r.err.lines().count(), 1, "{}", r.err);
     }
     let r = run_ctx(ctx, &["--json", "--host", "http://127.0.0.1:1", "ls"]);

@@ -160,13 +160,22 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
     r.map_err(|e| PropelError::io("sync", dir, e))
 }
 
+/// fsyncs the file at `p`. Windows flushes only through a handle with write access, which a
+/// read-only file (or a directory) refuses; Unix fsyncs through any handle.
+pub fn sync_file(p: &Path) -> Result<()> {
+    #[cfg(unix)]
+    let f = File::open(p);
+    #[cfg(not(unix))]
+    let f = std::fs::OpenOptions::new().write(true).open(p);
+    f.and_then(|f| f.sync_all())
+        .map_err(|e| PropelError::io("sync", p, e))
+}
+
 /// Publishes the finished file `tmp` at `dst`: chmod `mode` (the umask may have narrowed it),
 /// fsync, rename over `dst`, fsync `dst`'s directory. Once this returns, `dst` survives a crash.
 pub fn publish(tmp: &Path, dst: &Path, mode: u32) -> Result<()> {
     chmod(tmp, mode)?;
-    std::fs::File::open(tmp)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| PropelError::io("sync", tmp, e))?;
+    sync_file(tmp)?;
     std::fs::rename(tmp, dst)
         .map_err(|e| PropelError::Internal(format!("rename {} to {}: {e}", tmp.display(), dst.display())))?;
     sync_dir(parent_dir(dst))

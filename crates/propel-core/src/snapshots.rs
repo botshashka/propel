@@ -45,9 +45,7 @@ pub fn write_manifest(store: &Store, m: &Manifest) -> Result<()> {
 pub fn commit(store: &Store, staging: &Path, m: &Manifest) -> Result<PathBuf> {
     for e in std::fs::read_dir(staging).map_err(|e| PropelError::io("read", staging, e))? {
         let p = e.map_err(|e| PropelError::io("read", staging, e))?.path();
-        std::fs::File::open(&p)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| PropelError::io("sync", &p, e))?;
+        crate::fsx::sync_file(&p)?;
     }
     crate::fsx::sync_dir(staging)?;
     let dst = store.snapshot_dir(&m.id);

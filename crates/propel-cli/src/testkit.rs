@@ -109,10 +109,14 @@ impl Daemon {
                 move |a| ready_tx.send(a).unwrap(),
             )
         });
-        let http = ready_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the fake daemon listens")
-            .expect("with a TCP listener");
+        let http = match ready_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(a) => a.expect("with a TCP listener"),
+            // The daemon gave up before it listened: its own error says why.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the fake daemon listens: {:?}", thread.join())
+            }
+            Err(e) => panic!("the fake daemon listens: {e}"),
+        };
         Daemon {
             token: std::fs::read_to_string(&cfg.token_path)
                 .unwrap()

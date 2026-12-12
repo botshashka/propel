@@ -112,6 +112,22 @@ jobs:
           "$d/propel.exe" version | tee version.txt
           grep -E '^  wsl-vm      [0-9a-f]{64} \(linux-x86_64 daemon\)\r?$' version.txt
           if grep -q lima-vm version.txt; then echo "a Windows build embeds no Lima daemon" >&2; exit 1; fi
+      - name: what this runner's wsl.exe prints (raw bytes, for the parsers' golden files)
+        continue-on-error: true
+        run: |
+          set +e  # every exit code recorded, none fatal
+          mkdir -p wsl-output
+          wsl.exe --version > wsl-output/version.bin 2>&1; echo "exit $?" > wsl-output/version.exit
+          wsl.exe --list --verbose > wsl-output/list-verbose.bin 2>&1; echo "exit $?" > wsl-output/list-verbose.exit
+          WSL_UTF8=1 wsl.exe --list --verbose > wsl-output/list-verbose-utf8.bin 2>&1; echo "exit $?" > wsl-output/list-verbose-utf8.exit
+          wsl.exe --status > wsl-output/status.bin 2>&1; echo "exit $?" > wsl-output/status.exit
+          cmd //c ver > wsl-output/ver.bin 2>&1
+          for f in wsl-output/*; do echo "== $f"; od -c "$f" | head -n 20; done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wsl-output
+          path: wsl-output/
+        continue-on-error: true
       - name: smoke propel.exe (help, vm commands, doctor, a daemon command with no distro, ping)
         run: |
           set -euo pipefail
@@ -146,24 +162,10 @@ jobs:
             test "$code" = 8
             jq -e '.error.code == "env_unsupported"' ls.err
           fi
-          # An address ping never touches the bridge.
+          # An address ping never touches the bridge: refused (5), or timed out (4) where Windows
+          # retries the SYN to a closed port past the 200 ms.
           code=0; "$p" ping 127.0.0.1:1 --timeout 200ms || code=$?
-          test "$code" = 5
-      - name: what this runner's wsl.exe prints (raw bytes, for the parsers' golden files)
-        continue-on-error: true
-        run: |
-          mkdir -p wsl-output
-          wsl.exe --version > wsl-output/version.bin 2>&1; echo "exit $?" > wsl-output/version.exit
-          wsl.exe --list --verbose > wsl-output/list-verbose.bin 2>&1; echo "exit $?" > wsl-output/list-verbose.exit
-          WSL_UTF8=1 wsl.exe --list --verbose > wsl-output/list-verbose-utf8.bin 2>&1; echo "exit $?" > wsl-output/list-verbose-utf8.exit
-          wsl.exe --status > wsl-output/status.bin 2>&1; echo "exit $?" > wsl-output/status.exit
-          cmd //c ver > wsl-output/ver.bin 2>&1
-          for f in wsl-output/*; do echo "== $f"; od -c "$f" | head -n 20; done
-      - uses: actions/upload-artifact@v7
-        with:
-          name: wsl-output
-          path: wsl-output/
-        continue-on-error: true
+          test "$code" = 5 || test "$code" = 4
       - uses: actions/upload-artifact@v7
         with:
           name: propel-x86_64-pc-windows-msvc

@@ -327,9 +327,7 @@ pub fn create(
         extra: Map::new(),
     };
     fsx::write_json(&staging.join(RECORD), &r, 0o644)?;
-    std::fs::File::open(&img)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| PropelError::io("sync", &img, e))?;
+    fsx::sync_file(&img)?;
     let dst = dir(store, &id);
     // The name checked again, and published, under the names lock (a creation that took it
     // meanwhile wins; this one goes with its staging directory).
