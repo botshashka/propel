@@ -1156,6 +1156,41 @@ async fn network_routes_create_list_inspect_and_delete_a_group() {
     assert_eq!(g.json().as_array().unwrap().len(), 1);
     let g = send(&r, "GET", "/v1/networks/hub", None, &[]).await;
     assert_eq!(g.json()["id"], id.as_str());
+    // A unique id prefix resolves; one two networks share is ambiguous (400).
+    for name in ["proxy2", "lobby2"] {
+        let g = send(
+            &r,
+            "POST",
+            "/v1/instances",
+            Some(json!({"snapshot": "lp-demo", "name": name})),
+            &[],
+        )
+        .await;
+        assert_eq!(g.status, StatusCode::CREATED);
+    }
+    let g = send(
+        &r,
+        "POST",
+        "/v1/networks",
+        Some(json!({"name": "hub2", "members": [
+            {"instance": "proxy2", "role": "proxy"},
+            {"instance": "lobby2", "role": "backend", "service": "lobby"}]})),
+        &[],
+    )
+    .await;
+    assert_eq!(g.status, StatusCode::CREATED);
+    let id2 = g.json()["id"].as_str().unwrap().to_owned();
+    let shared = id.bytes().zip(id2.bytes()).take_while(|(a, b)| a == b).count();
+    assert!(shared >= "net_".len() + 4, "{id} {id2}");
+    let g = send(&r, "GET", &format!("/v1/networks/{}", &id[..shared]), None, &[]).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::BAD_REQUEST, "invalid_argument")
+    );
+    let g = send(&r, "GET", &format!("/v1/networks/{}", &id[..=shared]), None, &[]).await;
+    assert_eq!(g.json()["id"], id.as_str());
+    let g = send(&r, "DELETE", "/v1/networks/hub2", None, &[]).await;
+    assert_eq!(g.status, StatusCode::OK);
     // Killing a member takes its rules down: it is listed without a slot.
     let g = send(&r, "DELETE", "/v1/instances/lobby", None, &[]).await;
     assert_eq!(g.status, StatusCode::OK);

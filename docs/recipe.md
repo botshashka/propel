@@ -196,7 +196,7 @@ also refused (`… resolves to … through a symlink, outside the recipe directo
 | `"fabric@26.3"`, `"fabric@26.3+0.20.1"` | Fabric (vanilla + Fabric loader) | Fabric Meta, Fabric Maven, Mojang |
 | `"velocity@4.3.1"`, `"velocity@4.3.1#45"` | Velocity (proxy) | Fill v3 (`STABLE` or `RECOMMENDED` builds; never `BETA`) |
 | `"paper"` / `"vanilla"` / `"velocity"` + `jar` or `url` | your jar, run as that kind | the recipe directory, or the URL checked against `sha256` |
-| `"paper"`, `"paper@"`, `"@26.3"`, `"paper@26.3#"`, `"paper@26.3#0"`, `"paper@26.3#x"`, `"fabric@26.3#5"` | parse or validation error (`recipe_invalid`), naming the missing or bad part |
+| `"paper"` (without `jar` or `url`), `"paper@"`, `"@26.3"`, `"paper@26.3#"`, `"paper@26.3#0"`, `"paper@26.3#x"`, `"fabric@26.3#5"` | parse or validation error (`recipe_invalid`), naming the missing or bad part |
 
 A custom jar runs as the kind its `type` names: `paper` for Paper and its forks (a Paperclip jar
 patches on the first start), `vanilla` for Mojang's server jar, `velocity` for a proxy.
@@ -211,7 +211,7 @@ are refused with the replacement spelled out:
 |---|---|---|---|---|
 | `eula` | required | required | required | refused |
 | `[server.properties]` | yes | yes | yes | refused (`[server.velocity]`) |
-| `plugins` | yes | only plugins whose `plugin.yml` or `paper-plugin.yml` says `folia-supported: true` (else `recipe_invalid`: Folia would skip them silently) | refused (`mods`) | yes (Velocity plugins) |
+| `plugins` | yes | only plugins whose `plugin.yml` or `paper-plugin.yml` says `folia-supported: true` (as Folia reads it: `true` in any case, quoted or not, or YAML 1.1's plain `yes`/`on`; else `recipe_invalid`: Folia would skip them silently) | refused (`mods`) | yes (Velocity plugins) |
 | `mods` | refused | refused | yes | refused |
 | bake egress | none: Paperclip's vanilla jar is seeded from the jar's own download context; `nat` with any plugin (many fetch their libraries on first start) | none (same; `nat` with a plugin) | `nat`: Fabric's launcher downloads the game and its libraries, which are verified against the lock after the bake | none; `nat` with a plugin |
 | ready | SLP and `Done (` | SLP and `Done (` | SLP and `Done (` (no Paper timing) | SLP and `Done (` |
@@ -226,7 +226,8 @@ start, with Propel's defaults for a proxy behind its forwarder, and this table m
 (tables key by key, anything else replaced). Propel's defaults:
 
 - `online-mode = false` (set it `true` here to authenticate players);
-- `player-info-forwarding-mode = "MODERN"`, so a backend sees the client's own address;
+- `player-info-forwarding-mode = "MODERN"`, so a backend sees the address the proxy saw (Propel's
+  forwarder, not the player's own);
 - `forwarding-secret-file = "forwarding.secret"`: the file `forwarding_secret_file` names in this
   table (a file in the recipe directory, uploaded as a blob) becomes the proxy's
   `forwarding.secret`; without it, Velocity generates one at the bake;
@@ -368,8 +369,8 @@ Anything else is passed through unchanged. See
 | `dns` | array of strings | `[]` | IPv4 addresses only (the guest network is IPv4-only); names and IPv6 addresses are refused. Used only when `egress = "nat"`, where an empty list means `["1.1.1.1"]`. With `egress = "none"` it is ignored and does not affect any hash. |
 
 The bake boot has egress unless the server needs nothing from the network: a Paperclip whose
-vanilla jar is seeded and Velocity bake offline when the recipe has no plugins (a plugin may fetch
-its libraries on its first start, as LuckPerms does); Fabric and an unseeded custom Paper jar
+vanilla jar is seeded, a `vanilla` custom jar and Velocity bake offline when the recipe has no plugins (a plugin may fetch
+its libraries on its first start, as LuckPerms does; a `plugins/*.jar` placed by `[[files]]` or `seed_files` counts as one); Fabric and an unseeded custom Paper jar
 always bake online (the table above). An online bake uses the recipe's `dns`, or `1.1.1.1` and
 `8.8.8.8` if the recipe has none. The snapshot boot and every restore use
 the recipe's `egress`.
@@ -577,8 +578,8 @@ file.
 | `[server.vanilla]` | The vanilla server jar: `url`, `sha1` (Mojang's, Fabric) and `sha256`. A Paperclip's is seeded into `cache/`; Fabric's is checked after the bake. |
 | `[[server.libraries]]` | Fabric: `name` (Maven coordinates) and `sha256` of every library the launcher downloads, checked after the bake. |
 | `[[mods]]` | As `[[plugins]]`, for Fabric's `mods/`. |
-| `[secret]` | Velocity's `forwarding_secret_file`: `path`, `sha256`. |
-| `[[plugins]]`, `source = "modrinth"` | `project`, `version` (as in the recipe), `version_id`, `url`, `sha512` (from Modrinth), `dest`, `sha256` (computed). |
+| `[secret]` | Velocity's `forwarding_secret_file`: `path`, `sha256`. The digest of a short secret can be guessed offline, so if the lock is published, make the secret long and random (as the one Velocity generates when no file is given). |
+| `[[plugins]]`, `source = "modrinth"` | `project`, `version` (as in the recipe), `version_id`, `url`, `sha512` (from Modrinth), `dest`, `sha256` (computed), and `loader` / `game_version`: what Modrinth was asked for (`folia`, `velocity`, or `fabric` with the game version for `mods`; absent for the Paper family's plugins). A pin locked for another loader or game version is resolved again (refused with `--locked`). |
 | `[[plugins]]`, `source = "url"` | `url`, `dest`, `sha256`. |
 | `[[plugins]]`, `source = "path"` | `path` (as in the recipe), `dest`, `sha256`. A directory path has one entry per jar. |
 | `[[files]]` | `src`, `dest` (normalized), `sha256`. |

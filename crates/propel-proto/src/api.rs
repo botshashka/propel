@@ -1340,7 +1340,7 @@ pub struct DeleteVolumeResponse {
     pub instances_removed: Vec<String>,
 }
 
-// ---- network groups (spec §5.4.6) --------------------------------------------------------------
+// ---- network groups (docs/api-v1.md#network-groups) ----------------------------------------
 
 /// A member's part in a network group: a proxy opens connections, a backend takes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

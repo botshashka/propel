@@ -2025,3 +2025,103 @@ fn network_create_list_inspect_and_rm() {
     assert_eq!(d.run(&["-q", "network", "rm", "hub3"]).out, "");
     assert!(d.calls().contains(&"create_network hub".to_owned()));
 }
+
+#[test]
+fn network_alias_bad_backends_missing_and_ambiguous_networks() {
+    let d = Daemon::start();
+    // `networks` is the plural alias, like `snapshots` and `volumes`.
+    let r = d.run(&["networks", "ls"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.out.starts_with("No networks."), "{}", r.out);
+    // A backend needs both sides of SERVICE=INSTANCE (usage error, exit 2).
+    for bad in ["=lobby", "lobby=", "="] {
+        let r = d.run(&["network", "create", "x", "--proxy", "p", "--backend", bad]);
+        assert_eq!(r.code, 2, "{bad}");
+        assert!(r.err.contains("expected SERVICE=INSTANCE"), "{bad}: {}", r.err);
+    }
+    // Missing: inspect and rm are not_found (exit 5).
+    let r = d.run(&["--json", "network", "inspect", "nope"]);
+    assert_eq!((r.code, r.error().error.code), (5, ErrorCode::NotFound));
+    // Two networks whose ids share a prefix: the prefix is ambiguous (invalid_argument, exit 2).
+    for name in ["p1", "b1", "p2", "b2"] {
+        assert_eq!(d.run(&["spawn", "lp-demo", "--name", name]).code, 0);
+    }
+    for (n, p, b) in [("one", "p1", "b1"), ("two", "p2", "b2")] {
+        let r = d.run(&[
+            "network",
+            "create",
+            n,
+            "--proxy",
+            p,
+            "--backend",
+            &format!("s={b}"),
+        ]);
+        assert_eq!(r.code, 0, "{}", r.err);
+    }
+    let ids: Vec<String> = d
+        .run(&["-q", "network", "ls"])
+        .out
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let prefix = common_prefix(&ids[0], &ids[1]);
+    assert!(prefix.len() >= "net_".len() + 4, "{ids:?}");
+    let r = d.run(&["--json", "network", "inspect", prefix]);
+    assert_eq!((r.code, r.error().error.code), (2, ErrorCode::InvalidArgument));
+    assert!(r.error().error.message.contains("is ambiguous"));
+}
+
+#[test]
+fn network_members_may_be_asleep_or_stopped_volume_backed_instances() {
+    let d = Daemon::start();
+    assert_eq!(d.run(&["spawn", "lp-demo", "--name", "proxy"]).code, 0);
+    assert_eq!(
+        d.run(&["spawn", "lp-demo", "--volume", "w", "--name", "smp"])
+            .code,
+        0
+    );
+    assert_eq!(d.run(&["hibernate", "smp"]).code, 0);
+    let r = d.run(&[
+        "--json",
+        "network",
+        "create",
+        "hub",
+        "--proxy",
+        "proxy",
+        "--backend",
+        "lobby=smp",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    // Asleep: a member without a slot until its wake.
+    assert_eq!(r.json()["members"][1]["slot"], Value::Null);
+    // Stopped and volume-backed: a member too. Exited without a volume: not running.
+    let mut stopped = fake::instance(7, Some("cold".into()), SNAPSHOT_ID);
+    stopped.state = InstanceState::Stopped;
+    stopped.volume = Some("vol_01JQA00000000000000000000X".into());
+    let mut failed = fake::instance(8, Some("dead".into()), SNAPSHOT_ID);
+    failed.state = InstanceState::Failed;
+    d.fake.state().exited.extend([stopped, failed]);
+    assert_eq!(d.run(&["spawn", "lp-demo", "--name", "proxy2"]).code, 0);
+    let create = |name: &str, backend: &str| {
+        d.run(&[
+            "--json",
+            "network",
+            "create",
+            name,
+            "--proxy",
+            "proxy2",
+            "--backend",
+            &format!("lobby={backend}"),
+        ])
+    };
+    let r = create("cold", "dead");
+    assert_eq!((r.code, r.error().error.code), (5, ErrorCode::NotFound));
+    let r = create("cold", "cold");
+    assert_eq!(r.code, 0, "{}", r.err);
+}
+
+/// The longest common prefix of two ids, `net_` plus the ULID characters they share.
+fn common_prefix<'a>(a: &'a str, b: &str) -> &'a str {
+    let n = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    &a[..n]
+}

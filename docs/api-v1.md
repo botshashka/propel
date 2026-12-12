@@ -32,13 +32,13 @@ pretty-printed, and `…` marks a value trimmed for length. All other examples a
 | Version header | every response carries `Propel-Api: 1`: successes, errors, 404/405 fallbacks and the TCP listener's 401 |
 | Request bodies | `application/json` (the `Content-Type` header is not checked); raw bytes for `POST /v1/blobs` |
 | Responses | `application/json`, or `application/x-ndjson` for streams |
-| Ids | snapshots `snp_<ULID>`, instances `ins_<ULID>` (a 26-character Crockford ULID) |
+| Ids | snapshots `snp_<ULID>`, instances `ins_<ULID>`, volumes `vol_<ULID>`, networks `net_<ULID>` (a 26-character Crockford ULID) |
 
 Clients should check the `Propel-Api` header. The CLI refuses an answer that lacks it ("the answer
 isn't from a Propel daemon").
 
 **Resolving ids and names.** Every `{id}` path segment takes a full id, a unique id prefix (the
-`snp_` / `ins_` prefix plus at least 4 ULID characters, any case), or a name:
+`snp_` / `ins_` / `vol_` / `net_` prefix plus at least 4 ULID characters, any case), or a name:
 
 - A prefix that matches more than one object is `invalid_argument` (400).
 - A snapshot name resolves to the newest `ready` snapshot with that name that is eligible on this
@@ -719,7 +719,8 @@ the snapshot. Hibernate and wake it, or kill it and spawn `--volume` again.
 are not kicked. Before the kill, the daemon holds every new connection on the slot's ports, sends
 the old instance's console `minecraft:transfer <host> <port> <player>` for each player (plain
 `transfer` on Fabric and a vanilla jar, which have no namespaced commands; the host and port their
-client used; only valid player names and plain or quoted hosts are sent, within 500 ms in all), and waits up to 500 ms more for them to disconnect. A login counts as a player
+client used; only valid player names and plain or quoted hosts are sent, within 500 ms in all; a
+Velocity proxy transfers nobody: its players are kicked), and waits up to 500 ms more for them to disconnect. A login counts as a player
 only once its server has let it in (16 KiB sent back), and a name two connections claim is sent
 for neither, so an unauthenticated `Login Start` can't redirect a real player. Their reconnects are then held across the kill and spliced into the
 new instance once it answers SLP. The reconnect's handshake intent (transfer, `3`) is rewritten to
@@ -754,7 +755,8 @@ taken), the staging copy of the memory, the forks' memory and free slots for the
 held: forks that lose that room to a spawn meanwhile come back as `fork_error`). A shortfall is
 `503 capacity_exhausted` with the instance untouched. Then the slot is reserved for the successor
 and drained exactly like a [zero-kick reset](#post-v1instancesidreset): new connections held
-(with nobody to transfer too), `minecraft:transfer` sent to each 1.20.5+ player, ≤ 500 ms for
+(with nobody to transfer too), `minecraft:transfer` sent to each 1.20.5+ player (`transfer` on
+Fabric and a vanilla jar; a Velocity proxy transfers nobody: its players are kicked), ≤ 500 ms for
 them to leave. Once the server lists
 nobody online (≤ 5 s; otherwise `409 in_use` and the instance is left `ready`, its held
 reconnects let back in), the guest is prepped (GC, drop caches), paused, snapshotted and killed —
@@ -770,7 +772,7 @@ and ports; the held reconnects are spliced into it. The forks come last.
 | `instance` | [Instance](#instance) | the successor: a new `ins_` id with the old `name`, `slot` and `ports`, `snapshot` the new one. Like a reset's, it carries `transferred` and `timings_ms.drain` when players were transferred |
 | `forks` | `[Instance]` | the forks, `[]` without `spawn` |
 | `fork_error` | [error object](#error-body), optional | the forks failed (all or none are kept); the snapshot and successor stand. The CLI exits with its code |
-| `transferred` | integer | players sent `minecraft:transfer` |
+| `transferred` | integer | players sent `minecraft:transfer` (`transfer` on Fabric and a vanilla jar; always 0 for a Velocity proxy) |
 | `timings_ms` | object | `admit`, `drain`, `prep`, `snapshot`, `hot`, `commit`, `restore`, `blink` (the slot's dark time: drain → successor ready) and `total`, in ms; each optional |
 
 **Failures.** Refused before the pause (players still listed, the guest's control channel gone, a
@@ -929,7 +931,8 @@ hibernate snapshot on disk, then the VM exits. While asleep it holds no VM, slot
 | `timeout_ms` | integer | `120000` | the client's budget; the daemon finishes a started hibernate even when the client leaves |
 
 **Phases**, in order: `drain` (only with players to kick), `flush` (the guest saves every world
-through the `propel-flush` plugin, then `syncfs`es the volume; `flush_failed` leaves the instance `ready`),
+— the `propel-flush` plugin on Paper and Purpur, `save-all flush` until `Saved the game` then a
+`list` as a best-effort tick barrier on Fabric (≤ 2 s; its lapse doesn't fail the flush) — then `syncfs`es the volume; `flush_failed` leaves the instance `ready`),
 `prep` (GC and dropped caches, best effort), `pause`, `snapshot` (the VM state and memory are
 written, then the VM is killed: never resumed in place), `compress` (the memory as a
 `propel.chunks/v1` disk tier, zstd level 1, no hot tier), `commit` (the snapshot's `manifest.json`,
@@ -1053,8 +1056,9 @@ Each backend gets a stable **service address** in its proxies' netns, `172.16.1.
 is its place among the request's backends, from 1. It is the same address whatever slot the
 backend runs in, so a proxy's snapshot can name it (`[server.velocity.servers] lobby =
 "172.16.1.1:25565"`) and every clone of it reaches the backend. The proxy's connections arrive
-from its slot's address; with Velocity's MODERN forwarding (Propel's default) the backend sees the
-player's own address. A backend also needs Velocity forwarding turned on: Paper's
+from its slot's address. With Velocity's MODERN forwarding (Propel's default) the backend sees the
+address Velocity saw: Propel's forwarder, the host end of the proxy's slot (`10.201.<n>.1`), not the
+player's own. A backend also needs Velocity forwarding turned on: Paper's
 `config/paper-global.yml` (`proxies.velocity.enabled: true`, `online-mode` as the proxy's, and
 `secret` the proxy's `forwarding.secret`), brought by a `[[files]]` entry.
 
@@ -1064,8 +1068,14 @@ another slot. A `reset` or `snap` successor takes its predecessor's place in the
 backend's zero-kick `reset` has no players to transfer (they come through the proxy); Velocity's
 `try` list reconnects them. A proxy's own `reset` kicks its players.
 
+Taking a link down (`DELETE` of the network, or a member's kill, crash, hibernate or `reset`)
+also cuts the connections it carried: the host passes nothing between two slots but a live link's
+proxy → backend connections and their replies, so an open session does not outlive its rules. A
+killed member leaves its network; the other backends keep their service addresses.
+
 Networks live as long as the daemon: a restart forgets them (and its start removes any rules a
-previous daemon left), so create them again after one.
+previous daemon left), so create them again after one. While any network exists, an idle-exit
+daemon (`--idle-exit`) stays up, even with all its members asleep.
 
 #### `POST /v1/networks`
 
@@ -1078,7 +1088,7 @@ previous daemon left), so create them again after one.
 | field | type | |
 |---|---|---|
 | `name` | string | `[a-z0-9][a-z0-9._-]{0,62}`, not starting with `net_`; unique (`409 name_conflict`) |
-| `members[].instance` | string | an instance id, unique id prefix or name: a running instance, or a volume-backed one that is asleep (its wake attaches it) |
+| `members[].instance` | string | an instance id, unique id prefix or name: a running instance, or a volume-backed one that is asleep or stopped (its wake attaches it) |
 | `members[].role` | `"proxy"` \| `"backend"` | at least one of each |
 | `members[].service` | string | a backend's name in the group (required for a backend, refused for a proxy; unique) |
 
@@ -1125,7 +1135,7 @@ group's rules down (its members keep running) and returns the Network as it was.
 | `uffd` | object, optional | present with the `uffd-4k` backing |
 | `volume` | string, optional | the attached volume's id |
 | `volume_name` | string, optional | that volume's name |
-| `transferred` | integer, optional | a zero-kick `reset`'s response only: the players the old instance's console sent `minecraft:transfer` (a player who didn't follow it was cut at the drain timeout) |
+| `transferred` | integer, optional | a zero-kick `reset`'s response only: the players the old instance's console sent `minecraft:transfer` (`transfer` on Fabric and a vanilla jar; a Velocity proxy transfers nobody); a player who didn't follow it was cut at the drain timeout |
 | `wake` | object, optional | volume-backed: `{policy, stats, gateway?}`. `policy` is the [WakePolicy](#wake-on-join); `stats` `{count, last_ms?, coalesced, held_max}` counts the wakes logins started (`last_ms`: the last one, from the login to the server ready), the logins that joined a running wake and the most held at once, since the daemon started or the instance last took its slot (letting it go — `on_join: false`, past `--max-asleep` — zeroes them); `gateway` is the address the gateway answers on while the instance has no VM |
 
 **Port:**

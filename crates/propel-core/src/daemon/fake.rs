@@ -1084,22 +1084,25 @@ impl Backend for FakeBackend {
 
     fn create_network(&self, req: CreateNetworkRequest) -> Result<Network> {
         let s = self.enter("create_network", format!("create_network {}", req.name))?;
-        // As the daemon: ready instances are attached in their slots.
-        let ready: Vec<Instance> = s
-            .instances
+        // As the daemon: a member is running (any live state), or volume-backed and asleep or
+        // stopped (its wake attaches it); the ready ones are attached in their slots.
+        let live = s.instances.clone();
+        let sleeping: Vec<Instance> = s
+            .exited
             .iter()
-            .filter(|i| i.state == InstanceState::Ready)
+            .filter(|i| i.state.is_sleeping() && i.volume.is_some())
             .cloned()
             .collect();
         drop(s);
         let g = self.groups();
-        for i in &ready {
+        for i in live.iter().filter(|i| i.state == InstanceState::Ready) {
             if let Some(n) = i.slot {
                 g.attach(&i.id, n as u16);
             }
         }
         g.create(&req, &|arg| {
-            find_instance(&ready, arg)
+            find_instance(&live, arg)
+                .or_else(|| find_instance(&sleeping, arg))
                 .map(|i| i.id.clone())
                 .ok_or_else(|| not_found("running instance", arg))
         })

@@ -75,9 +75,11 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   starting → live, and draining for a zero-kick reset; `groups`: network groups' rules — a proxy
   netns DNATs `172.16.1.<k>:25565` to its backend's slot and accepts only those DNATed
   connections, routes both ways (`proto 201`), and the host `PROPEL-GROUPS` chain (jumped to from
-  the top of `PROPEL-FORWARD`) accepts NEW ones; `Groups` is the daemon's in-memory registry,
+  the top of `PROPEL-FORWARD`, followed by a `pvh+` → `pvh+` drop) accepts the proxy's connections
+  and their replies, interface-bound, so a link's removal (its conntrack entries deleted too) cuts
+  its open connections; `Groups` is the daemon's in-memory registry,
   attached on ready, detached by the pool's `before_release`, renamed to a reset's or
-  checkpoint's successor; a `GateHandle` drives a forwarder's gate
+  checkpoint's successor, forgotten on a kill; a `GateHandle` drives a forwarder's gate
   from outside; the pool's forwarders sniff the game port's handshake (listener 0 only) to track
   `ConnectedPlayer`s and rewrite a transfer's intent 3 → 2; `Sleeping` is the wake-on-join
   gateway: cached status, one coalesced wake per admitted login, held logins replayed or sent a
@@ -197,7 +199,7 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `/run/hosts` it writes), the STEP server (vsock 53), the
   control server (vsock 52; `forget_player` deletes a player's files under `/srv/server`, its
   fields confined by `propel_proto::control::forget_player_problem`; `flush` asks the
-  `propel-flush` plugin to save every world — Fabric: `save-all flush` until `Saved the game`, then `list` as a tick barrier;
+  `propel-flush` plugin to save every world — Fabric: `save-all flush` until `Saved the game`, then `list` as a best-effort tick barrier (2 s);
   Folia and Velocity: unsupported — then `syncfs`es the volume; `shutdown` sends the type's stop
   command), durable mode (`/dev/vdb`, the
   volume, mounted rw at `/srv/server`; `guest/propel-flush.jar` linked into `plugins/` only
@@ -211,7 +213,7 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `aarch64-apple-darwin` it builds the linux-aarch64 `propel` first and embeds it, with one
   `PROPEL_BUILD_ID` for both), `lima-dev` (install a fresh daemon into `propel-vm`) and
   `it --lima -- ARGS` (run `tests/it/run.sh` inside `propel-vm`; `tests/it/variants.sh` holds
-  IT-22 and IT-14-fabric; `mac-smoke` is `it --lima --
+  IT-22, IT-22d (network) and IT-14-fabric; `mac-smoke` is `it --lima --
   mac-smoke`, the macOS pre-release check). CI: `ci.yml` (Linux, KVM ITs
   in `kvm-it.yml`) and `macos.yml` (fmt, clippy, tests and a darwin dist smoke test).
 
@@ -258,7 +260,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   end hands its reservation back but keeps one instance's worth of grown pages for the next
   spawn; a build's cold boots, `snapshots rm` / `prune`, reconcile and shutdown shrink the pool.
 - **Idle exit never cuts work short**: `daemon::busy_with` (every `Backend::busy`) holds the
-  daemon up while an instance lives, a build runs or a disk tier is still being written; a
+  daemon up while an instance lives, a build runs or a disk tier is still being written (and the
+  supervisor's while a network exists: networks live in memory alone); a
   request's backend call counts as activity until it returns, even after its client left (the
   guard moves into the `spawn_blocking` closure, `http::blocking`); and `--idle-poweroff` powers
   off only after `ExitReason::Idle` and a finished shutdown — never on a signal or an error.
@@ -315,7 +318,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   its guest RAM serves (`lineage.metadata_version`), and a failed push still uses its version up.
 - **Network groups are the only inter-slot path, and one way:** a group's proxy reaches its
   backends' game port through their service address only (`--ctstate DNAT --ctorigdst
-  172.16.1.<k>`, NEW from `10.201.<n>.0/24` on the host); a backend never reaches the proxy or
+  172.16.1.<k>`, on the host only `pvh<n>` → `pvh<m>`, `10.201.<n>.2` →
+  `10.201.<m>.2:25565` and its replies: every other slot-to-slot packet, established or not, is
+  dropped); a backend never reaches the proxy or
   another backend, a non-member reaches nobody, and the rules come down before a member's slot
   goes back to the pool. Networks are in memory: a daemon's start and end flush `PROPEL-GROUPS`.
 - **Every server type has its own durability:** Folia (no save to trust) and Velocity (stateless)

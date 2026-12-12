@@ -1,5 +1,5 @@
-//! `propel network create|ls|inspect|rm`: clients of the daemon's `/v1/networks` routes (spec
-//! §5.4.6). `--json` prints the daemon's answer as it is.
+//! `propel network create|ls|inspect|rm`: clients of the daemon's `/v1/networks` routes
+//! (docs/api-v1.md#network-groups). `--json` prints the daemon's answer as it is.
 
 use crate::cli::NetworkCmd;
 use crate::client::{Client, seg};

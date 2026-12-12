@@ -130,7 +130,7 @@ pub enum Cmd {
     #[command(subcommand)]
     Volumes(VolumesCmd),
     /// One-way network groups: a proxy instance reaches backend instances' game port.
-    #[command(subcommand)]
+    #[command(subcommand, visible_alias = "networks")]
     Network(NetworkCmd),
     /// Run the daemon.
     Serve(ServeArgs),
