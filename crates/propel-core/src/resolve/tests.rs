@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 /// How the OS words a missing file (ENOENT / ERROR_FILE_NOT_FOUND).
 const NO_SUCH_FILE: &str = if cfg!(windows) {
-    "cannot find the"
+    "The system cannot find the"
 } else {
     "No such file"
 };

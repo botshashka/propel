@@ -586,6 +586,9 @@ fn a_server_that_closes_is_reported_at_its_stage_but_ends_a_dwell_cleanly() {
     assert!(r.total_ms < 4000.0, "{r:?}");
 }
 
+// The warmup join runs in the Linux daemon; Windows retries a refused loopback SYN past the
+// deadline, so the connect times out there instead.
+#[cfg(unix)]
 #[test]
 fn connect_failures_are_io_errors() {
     // A port nothing listens on.
