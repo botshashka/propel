@@ -78,7 +78,7 @@ jobs:
           grep -F "$id" linux.strings > /dev/null
           "$d/propel" version > version.txt
           grep -E '^  lima-vm     [0-9a-f]{64} \(linux-aarch64 daemon\)$' version.txt
-      - name: smoke the darwin binary (help, doctor, setup refusal, a stubbed limactl)
+      - name: smoke the darwin binary (help, doctor, M1/M2 on gVisor, setup refusal, a stubbed limactl)
         run: |
           set -euo pipefail
           p=$PWD/target/dist/aarch64-apple-darwin/propel
@@ -86,11 +86,13 @@ jobs:
           "$p" --help > help.txt
           grep 'Manage propel-vm' help.txt
           for c in start stop status shell destroy config upgrade; do "$p" vm "$c" --help > /dev/null; done
-          # The real probe: this runner is an M1, so doctor fails on the chip (exit 8).
+          # The real probe: this runner is an M1 (a warning: its Lima VM would run gVisor) without
+          # Lima (exit 8).
           code=0; "$p" doctor --json > doctor.json || code=$?
           jq . doctor.json
           test "$code" = 8
-          jq -e '.host.os == "macos" and (.checks[] | select(.id == "apple_silicon") | .status == "fail")' doctor.json
+          jq -e '.host.os == "macos" and (.checks[] | select(.id == "apple_silicon") | .status == "warn" and (.summary | contains("gVisor")))' doctor.json
+          jq -e '.checks[] | select(.id == "lima") | .status == "fail"' doctor.json
           jq -e '.checks[] | select(.id == "linux_daemon") | .status == "pass"' doctor.json
           # An M3 (fake probe) with a stub limactl that knows no VM: the bridge rows say "set up".
           mkdir -p "$RUNNER_TEMP/bin"
@@ -99,12 +101,18 @@ jobs:
           export PATH="$RUNNER_TEMP/bin:$PATH"
           echo '{"macos":{"chip":"Apple M3 Pro","macos_version":"15.3","limactl":"limactl version 2.3.1","perf_cores":6,"memory_bytes":38654705664}}' > m3.json
           echo '{"macos":{"chip":"Apple M2","macos_version":"15.3","limactl":"limactl version 2.3.1"}}' > m2.json
+          echo '{"macos":{"chip":"Apple M3","macos_version":"14.6","limactl":"limactl version 2.3.1"}}' > old.json
           PROPEL_FAKE_PROBE=m3.json "$p" doctor --json | tee m3-doctor.json | jq .
           jq -e '(.checks[] | select(.id == "propel-vm") | .status == "warn" and .fix == "propel setup") and .ok' m3-doctor.json
-          # setup on an M2 is refused before any limactl call, with the v0.2 remedy.
-          code=0; PROPEL_FAKE_PROBE=m2.json "$p" --json setup 2> setup.err || code=$?
+          # An M2 passes doctor with a warning: no nested virtualization, its VM runs gVisor.
+          PROPEL_FAKE_PROBE=m2.json "$p" doctor --json | tee m2-doctor.json | jq .
+          jq -e '(.checks[] | select(.id == "apple_silicon") | .status == "warn") and .ok' m2-doctor.json
+          # setup on a macOS too old is refused before any limactl call.
+          : > "$RUNNER_TEMP/limactl.log"
+          code=0; PROPEL_FAKE_PROBE=old.json "$p" --json setup 2> setup.err || code=$?
           cat setup.err; test "$code" = 8
-          jq -e '.error.code == "env_unsupported" and (.error.details.remedy | contains("gVisor"))' setup.err
+          jq -e '.error.code == "env_unsupported" and (.error.details.remedy | contains("update macOS"))' setup.err
+          test ! -s "$RUNNER_TEMP/limactl.log"
           # A daemon command with no VM: exit 3 and the one-line fix, no SSH (no shell/copy).
           code=0; "$p" --json ls 2> ls.err || code=$?
           cat ls.err "$RUNNER_TEMP/limactl.log"; test "$code" = 3
