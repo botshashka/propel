@@ -1,4 +1,4 @@
-//! The bridge to a Linux daemon that runs in a VM (spec §5.3, §5.5): the macOS Lima bridge
+//! The bridge to a Linux daemon that runs in a VM (spec §5.5, §5.6): the macOS Lima bridge
 //! ([`crate::lima`], `propel-vm`) and the Windows WSL2 bridge ([`crate::wsl`], the `propel`
 //! distro) share everything but the VM itself.
 //!
@@ -400,6 +400,10 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
     fn dist_target(&self) -> &'static str;
     /// What to suggest when the daemon runs out of memory for another instance.
     fn memory_hint(&self) -> &'static str;
+    /// What the VM does once its daemon idles out (`power off`; WSL stops its distro).
+    fn idle_end(&self) -> &'static str {
+        "power off"
+    }
     /// A dev-only way to install a daemon by hand, if any (` (or …)`).
     fn dev_daemon_hint(&self) -> &'static str {
         ""

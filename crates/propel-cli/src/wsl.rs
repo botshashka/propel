@@ -1,4 +1,4 @@
-//! The Windows WSL2 bridge (spec §5.3): the daemon runs in a WSL2 distro of its own (`propel`,
+//! The Windows WSL2 bridge (spec §5.6): the daemon runs in a WSL2 distro of its own (`propel`,
 //! imported from a pinned Ubuntu 24.04 rootfs into `%LOCALAPPDATA%\propel\wsl`), and the client
 //! reaches its token-authenticated TCP listener (`127.0.0.1:7171` in the distro) on Windows' own
 //! loopback, through WSL2's localhost forwarding.
@@ -47,13 +47,15 @@ use std::time::{Duration, Instant};
 pub const DISTRO: &str = "propel";
 /// The distro's disk (`ext4.vhdx`), under `%LOCALAPPDATA%\propel`.
 pub const DISTRO_DIR: &str = "wsl";
+/// The distro's disk in [`DISTRO_DIR`], which `wsl --import` creates.
+pub const DISK: &str = "ext4.vhdx";
 /// Downloads kept between setups, under `%LOCALAPPDATA%\propel`.
 pub const CACHE_DIR: &str = "cache";
 /// The client-side lock that serialises starting the distro, upgrading its daemon and `setup`
 /// between concurrent `propel` commands, under `%LOCALAPPDATA%\propel`.
 pub const BRIDGE_LOCK: &str = ".propel-bridge.lock";
 
-/// The distro's root filesystem: Canonical's Ubuntu 24.04 LTS WSL image, pinned (spec §5.3).
+/// The distro's root filesystem: Canonical's Ubuntu 24.04 LTS WSL image, pinned (spec §5.6).
 /// It ships systemd, `debugfs`, `mke2fs` and `curl`, and an `/etc/wsl.conf` that boots systemd.
 pub const ROOTFS_URL: &str = "https://cloud-images.ubuntu.com/wsl/releases/24.04/20240423/ubuntu-noble-wsl-amd64-24.04lts.rootfs.tar.gz";
 /// [`ROOTFS_URL`]'s sha256, as its release's `SHA256SUMS` lists it.
@@ -119,7 +121,7 @@ pub fn idle_script(t: IdleTimeout) -> String {
 
 /// What [`INSTALL_SCRIPT`] checks first: systemd runs in the distro (the daemon is its
 /// service), which needs a WSL that boots it (`/etc/wsl.conf`, WSL 0.67.6 or later).
-pub const SYSTEMD_CHECK: &str = "[ -d /run/systemd/system ] || { echo 'systemd is not running in the propel distro: /etc/wsl.conf needs [boot] systemd=true (run `wsl --update`, then `propel setup` again)' >&2; exit 1; };";
+pub const SYSTEMD_CHECK: &str = r#"[ -d /run/systemd/system ] || { echo 'systemd is not running in the propel distro: /etc/wsl.conf needs [boot] systemd=true (run "wsl --update", then "propel setup" again)' >&2; exit 1; };"#;
 
 /// What runs inside the distro, as root, after the binary is piped to [`GUEST_STAGING`]:
 /// `wsl/install.sh`, the Lima VM's `lima/install.sh` with WSL's drop-in, after
@@ -128,10 +130,23 @@ pub const INSTALL_SCRIPT: &str = include_str!("../../../wsl/install.sh");
 
 /// What a holder session runs ([`WslBridge`]'s `start_vm`): start the daemon, then stay as long
 /// as it runs (one holder at a time, by a lock in `/run`), so WSL keeps the distro up exactly
-/// that long.
-pub const HOLD_SCRIPT: &str = "exec 9>/run/propel-hold.lock; flock -n 9 || exit 0; \
-     systemctl start propel.service; \
-     while :; do case $(systemctl is-active propel.service) in inactive|failed) exit 0;; esac; sleep 5; done";
+/// that long. Every holder starts the daemon first, lock or not: one spawned while the last
+/// holder is still in its `sleep` after an idle exit would otherwise leave nothing started. It
+/// then waits for the lock longer than a holder's poll, so a holder that saw the daemon gone
+/// hands over, and one that sees it back keeps holding (the newcomer leaves). Only a state that
+/// means the daemon runs or is getting there holds: anything else (`inactive`, `failed`, an
+/// empty answer from a systemd that isn't up) ends the holder, never keeps the distro up for
+/// nothing.
+pub const HOLD_SCRIPT: &str = "systemctl start propel.service; \
+     exec 9>/run/propel-hold.lock; flock -w 10 9 || exit 0; \
+     while :; do case $(systemctl is-active propel.service) in active|activating|deactivating|reloading|refreshing) ;; *) exit 0;; esac; sleep 5; done";
+
+/// What receives the daemon's binary on stdin ([`WslBridge`]'s `install`): written to
+/// [`GUEST_STAGING`], then checked against the payload's `sha256`, so a pipe cut short never
+/// installs a truncated binary.
+pub fn stage_script(sha256: &str) -> String {
+    format!("cat > {GUEST_STAGING} && echo '{sha256}  {GUEST_STAGING}' | sha256sum -c --quiet -")
+}
 
 /// What reads the distro's `/etc/wsl.conf` against [`WSL_CONF`] and writes it if it differs,
 /// printing `changed` then (WSL reads it when the distro starts).
@@ -171,14 +186,15 @@ pub trait Wslctl: Send + Sync {
 /// The real `wsl.exe`.
 #[derive(Debug, Clone)]
 pub struct RealWslctl {
-    /// `wsl.exe`, found on `PATH`, unless a test names a stub.
+    /// `wsl.exe` in `%SystemRoot%\System32` ([`propel_core::windows::system_exe`]), unless a
+    /// test names a stub.
     pub program: PathBuf,
 }
 
 impl Default for RealWslctl {
     fn default() -> Self {
         RealWslctl {
-            program: PathBuf::from("wsl.exe"),
+            program: propel_core::windows::system_exe("wsl.exe"),
         }
     }
 }
@@ -273,14 +289,20 @@ impl Wslctl for RealWslctl {
         let out = child
             .wait_with_output()
             .map_err(|e| PropelError::Internal(format!("waiting for `wsl.exe {}`: {e}", show_args(args))))?;
-        if let Some(w) = writer {
+        let written = writer.map(|w| {
             w.join()
                 .unwrap_or_else(|_| Err(std::io::Error::other("the writer panicked")))
-                .map_err(|e| {
-                    PropelError::Internal(format!("writing to `wsl.exe {}`: {e}", show_args(args)))
-                })?;
+        });
+        // A failed `wsl.exe` (a distro that wouldn't start) stops reading its stdin: its own
+        // message is the error, not the broken pipe that follows from it.
+        let stdout = finished(args, &out)?;
+        if let Some(Err(e)) = written {
+            return Err(PropelError::Internal(format!(
+                "writing to `wsl.exe {}`: {e}",
+                show_args(args)
+            )));
         }
-        finished(args, &out)
+        Ok(stdout)
     }
 
     fn run_within(&self, args: &[&str], limit: Duration) -> Result<String> {
@@ -309,7 +331,18 @@ impl Wslctl for RealWslctl {
             /// Not attached to this console (it outlives it), in a process group of its own
             /// (Ctrl-C here doesn't end it).
             const DETACHED: u32 = 0x0000_0008 | 0x0000_0200 | 0x0800_0000;
-            c.creation_flags(DETACHED);
+            /// Out of this process's job: an SSH session or a terminal that kills its job on
+            /// close would end the holder, and WSL would stop the distro under live instances.
+            const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+            const ERROR_ACCESS_DENIED: i32 = 5;
+            c.creation_flags(DETACHED | CREATE_BREAKAWAY_FROM_JOB);
+            match c.spawn() {
+                // A job that forbids breaking away: detached inside it, as well as it can be.
+                Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+                    c.creation_flags(DETACHED);
+                }
+                r => return r.map(drop).map_err(|e| self.spawn_error(&e)),
+            }
         }
         // Never waited for: it runs as long as the daemon does.
         c.spawn().map(drop).map_err(|e| self.spawn_error(&e))
@@ -326,13 +359,21 @@ pub fn known_state(state: &str) -> bool {
 
 /// The distro as `wsl --list --verbose` lists it: [`Machine`] (no shape: WSL2 sizes its VM).
 /// `running` is the list's say when it is in English; a localized state is decided by
-/// `running_names` (`wsl --list --running --quiet`, which is never localized).
+/// `running_names` (`wsl --list --running --quiet`, which is never localized), and its status
+/// is then `running` or `stopped` (what `vm status` and the doctor decide on), never the
+/// localized word.
 pub fn machine_of(d: &WslDistro, running_names: Option<&[String]>) -> Machine {
-    let state = d.state.to_lowercase();
     let running = if known_state(&d.state) {
         d.running()
     } else {
         running_names.is_some_and(|n| n.iter().any(|n| n == &d.name))
+    };
+    let state = if known_state(&d.state) {
+        d.state.to_lowercase()
+    } else if running {
+        "running".to_owned()
+    } else {
+        "stopped".to_owned()
     };
     let busy = matches!(state.as_str(), "installing" | "converting" | "uninstalling");
     Machine {
@@ -408,11 +449,14 @@ impl WslBridge {
     }
 
     /// The `propel` distro as `wsl --list --verbose` lists it, if it exists. A failing list is
-    /// none (`wsl --list` fails when no distro exists), except when `wsl.exe` itself is missing.
+    /// none (`wsl --list` fails when no distro exists), except when `wsl.exe` itself is missing
+    /// or the distro's disk is there: then WSL itself failed (its service, a transient error),
+    /// and that is the error, never "not set up" (which `setup` would answer with an import).
     pub fn distro(&self) -> Result<Option<WslDistro>> {
         let text = match self.wslctl.run(&["--list", "--verbose"], None) {
             Ok(t) => t,
             Err(e @ PropelError::EnvUnsupported { .. }) => return Err(e),
+            Err(e) if self.distro_dir.join(DISK).exists() => return Err(e),
             Err(_) => return Ok(None),
         };
         Ok(parse_list_verbose(&text).into_iter().find(|d| d.name == DISTRO))
@@ -481,8 +525,7 @@ impl WslBridge {
     fn cached_token(&self) -> Option<String> {
         std::fs::read_to_string(self.home.join(TOKEN_FILE))
             .ok()
-            .map(|t| t.trim().to_owned())
-            .filter(|t| !t.is_empty())
+            .and_then(|t| crate::ctx::clean_token(&t))
     }
 
     /// The distro's `/etc/wsl.conf` set to [`WSL_CONF`]; `true` when it changed (the distro
@@ -536,6 +579,10 @@ impl VmBridge for WslBridge {
 
     fn memory_hint(&self) -> &'static str {
         WSL_MEMORY_HINT
+    }
+
+    fn idle_end(&self) -> &'static str {
+        "stop"
     }
 
     fn endpoint(&self) -> Target {
@@ -608,10 +655,22 @@ impl VmBridge for WslBridge {
     }
 
     /// `wsl --unregister propel` (the distro and its disk), then its directory, which
-    /// `--unregister` leaves behind.
+    /// `--unregister` leaves behind, empty. Only if empty: under a `PROPEL_HOME` of the user's
+    /// choosing it may be a directory of theirs (other distros' disks), never removed with
+    /// what's in it.
     fn delete_vm(&self) -> Result<()> {
         self.wslctl.run(&["--unregister", DISTRO], None)?;
-        propel_core::fsx::remove_any(&self.distro_dir)
+        match std::fs::remove_dir(&self.distro_dir) {
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                Err(PropelError::io("remove", &self.distro_dir, e))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The mirrored token. The rootfs download stays cached: `propel setup` imports it again.
@@ -649,8 +708,9 @@ impl VmBridge for WslBridge {
         ))
     }
 
-    /// Sets the daemon's idle timeout ([`idle_script`]) and restarts it on it, under a new
-    /// holder (the restart ends the old one's watch).
+    /// Sets the daemon's idle timeout ([`idle_script`]) and restarts it on it, then spawns a
+    /// holder: the old one keeps holding through the restart if it sees the daemon back, else
+    /// the new one takes over ([`HOLD_SCRIPT`]).
     fn set_idle_timeout(&self, t: IdleTimeout) -> Result<()> {
         self.run_root(&idle_script(t), None)?;
         self.start_vm()
@@ -662,11 +722,13 @@ impl VmBridge for WslBridge {
             .ok()
     }
 
-    /// Pipes the payload to [`GUEST_STAGING`], runs [`INSTALL_SCRIPT`], and holds the distro
-    /// for the restarted daemon: three sessions, no file on Windows.
+    /// Pipes the payload to [`GUEST_STAGING`] (checked against its sha256, [`stage_script`]),
+    /// runs [`INSTALL_SCRIPT`], and holds the distro for the restarted daemon: three sessions, no
+    /// file on Windows.
     fn install(&self) -> Result<()> {
         let bytes = self.require_payload()?;
-        self.run_root(&format!("cat > {GUEST_STAGING}"), Some(bytes))?;
+        let sha = self.payload.sha256.unwrap_or_default();
+        self.run_root(&stage_script(sha), Some(bytes))?;
         self.run_root(INSTALL_SCRIPT, None)?;
         self.start_vm()
     }
@@ -722,7 +784,7 @@ impl VmBridge for WslBridge {
         }
     }
 
-    /// `propel setup` on Windows (spec §5.3): WSL 2 checked, the pinned rootfs downloaded and
+    /// `propel setup` on Windows (spec §5.6): WSL 2 checked, the pinned rootfs downloaded and
     /// imported as the `propel` distro (WSL 2), its `wsl.conf` set (systemd), this build's
     /// daemon installed (`propel setup` inside picks Firecracker where the distro has KVM, else
     /// gVisor), its token mirrored. A second run with everything in place changes nothing (two

@@ -113,6 +113,7 @@ fn win_facts(build: &str, wsl: Option<&str>) -> HostSnapshot {
     HostSnapshot::Windows(WinFacts {
         windows_version: Some(format!("10.0.{build}.4602")),
         arch: "x86_64".into(),
+        native_arch: None,
         wsl_exe: wsl.is_some(),
         wsl: wsl.map(str::to_owned),
         cpus: Some(16),
@@ -249,39 +250,114 @@ fn the_wsl_conf_script_writes_it_once() {
     assert_eq!(run(), "changed\n", "a missing one is written");
 }
 
+/// A holder over a stub `systemctl` in `dir` (`start` sets the state file active and logs it),
+/// with short sleeps.
+#[cfg(target_os = "linux")]
+fn holder(dir: &Path) -> std::process::Child {
+    let root = dir.to_str().unwrap();
+    let script = HOLD_SCRIPT
+        .replace("/run/propel-hold.lock", &format!("{root}/hold.lock"))
+        .replace("sleep 5", "sleep 0.05")
+        .replace("flock -w 10", "flock -w 1");
+    std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "systemctl() {{ case $1 in is-active) cat {root}/state;; start) echo active > {root}/state; echo \"systemctl $*\" >> {root}/log;; esac; }}; {script}"
+        ))
+        .spawn()
+        .unwrap()
+}
+
 // `flock(1)` is util-linux's: the holder runs in the Linux distro, and macOS has none.
 #[cfg(target_os = "linux")]
 #[test]
-fn the_holder_starts_the_daemon_once_and_lasts_as_long_as_it_runs() {
+fn the_holder_starts_the_daemon_and_lasts_as_long_as_it_runs() {
     let d = tempfile::tempdir().unwrap();
-    let root = d.path().to_str().unwrap();
-    let state = d.path().join("state");
-    std::fs::write(&state, "active\n").unwrap();
-    let script = HOLD_SCRIPT
-        .replace("/run/propel-hold.lock", &format!("{root}/hold.lock"))
-        .replace("sleep 5", "sleep 0.05");
-    let sh = |script: String| {
-        std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!(
-                "systemctl() {{ case $1 in is-active) cat {s};; *) echo \"systemctl $*\" >> {root}/log;; esac; }}; {script}",
-                s = state.display()
-            ))
-            .spawn()
-            .unwrap()
-    };
-    let mut first = sh(script.clone());
+    let log = || std::fs::read_to_string(d.path().join("log")).unwrap();
+    let mut first = holder(d.path());
     std::thread::sleep(Duration::from_millis(300));
     assert!(first.try_wait().unwrap().is_none(), "holds while the daemon runs");
-    // A second holder sees the lock and leaves at once, starting nothing.
-    let mut second = sh(script.clone());
+    // A second holder starts the daemon too (it may have just idled out), then finds the lock
+    // held by a holder that sees it running, and leaves.
+    let mut second = holder(d.path());
     assert!(second.wait().unwrap().success());
-    std::fs::write(&state, "inactive\n").unwrap();
+    assert!(first.try_wait().unwrap().is_none());
+    std::fs::write(d.path().join("state"), "inactive\n").unwrap();
     assert!(first.wait().unwrap().success(), "the idle exit ends it");
+    assert_eq!(log(), "systemctl start propel.service\n".repeat(2));
+}
+
+/// The race of an idle exit and the next command: the daemon idled out while the holder
+/// sleeps, and a command spawns a new holder before the old one looks again. Whichever keeps
+/// the lock, the daemon is started and held, never left stopped.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_holder_spawned_after_an_idle_exit_always_leaves_the_daemon_held() {
+    let d = tempfile::tempdir().unwrap();
+    let mut first = holder(d.path());
+    std::thread::sleep(Duration::from_millis(200));
+    std::fs::write(d.path().join("state"), "inactive\n").unwrap();
+    let mut second = holder(d.path());
+    std::thread::sleep(Duration::from_millis(1500));
+    let running = [first.try_wait().unwrap(), second.try_wait().unwrap()]
+        .iter()
+        .filter(|s| s.is_none())
+        .count();
+    assert_eq!(running, 1, "exactly one holder keeps the distro up");
     assert_eq!(
-        std::fs::read_to_string(d.path().join("log")).unwrap(),
-        "systemctl start propel.service\n"
+        std::fs::read_to_string(d.path().join("state")).unwrap(),
+        "active\n"
     );
+    std::fs::write(d.path().join("state"), "inactive\n").unwrap();
+    assert!(first.wait().unwrap().success() && second.wait().unwrap().success());
+}
+
+/// Only a state of a running daemon holds: a systemd that answers nothing (not booted, its bus
+/// gone) or `unknown` ends the holder instead of keeping the distro up for nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_holder_never_holds_on_an_unknown_state() {
+    for state in ["", "unknown\n"] {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_str().unwrap();
+        let script = HOLD_SCRIPT
+            .replace("/run/propel-hold.lock", &format!("{root}/hold.lock"))
+            .replace("sleep 5", "sleep 0.05");
+        std::fs::write(d.path().join("state"), state).unwrap();
+        let st = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "systemctl() {{ case $1 in is-active) cat {root}/state;; esac; }}; {script}"
+            ))
+            .status()
+            .unwrap();
+        assert!(st.success(), "{state:?}");
+    }
+}
+
+/// The piped payload is checked in the distro before the install script runs on it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_staged_payload_is_checked_against_its_sha256() {
+    let d = tempfile::tempdir().unwrap();
+    let staged = d.path().join("propel.new");
+    let stage = |sha: &str, input: &[u8]| {
+        use std::io::Write;
+        let mut c = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(stage_script(sha).replace(GUEST_STAGING, staged.to_str().unwrap()))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(input).unwrap();
+        c.wait().unwrap().success()
+    };
+    let sha = Sha256Hex::of(b"binary").to_string();
+    assert!(stage(&sha, b"binary"));
+    assert_eq!(std::fs::read(&staged).unwrap(), b"binary");
+    assert!(!stage(&sha, b"bina"), "a truncated pipe is refused");
 }
 
 #[test]
@@ -320,10 +396,11 @@ fn the_list_is_read_in_english_and_localized() {
     let m = machine_of(&list("Wird ausgeführt"), Some(&names));
     assert_eq!(
         (m.status.as_str(), m.running, m.asleep),
-        ("wird ausgeführt", true, false)
+        ("running", true, false),
+        "the status the doctor and `vm status` decide on, not the localized word"
     );
     let m = machine_of(&list("Beendet"), Some(&[]));
-    assert_eq!((m.running, m.asleep), (false, true));
+    assert_eq!((m.status.as_str(), m.running, m.asleep), ("stopped", false, true));
     assert!(known_state("STOPPED") && !known_state("Beendet"));
 }
 
@@ -359,6 +436,18 @@ fn machine_lists_the_distro_and_refuses_wsl1() {
     // wsl.exe itself missing is not "not set up".
     p.wsl.st().missing = true;
     assert_eq!(p.b.machine().unwrap_err().code(), ErrorCode::EnvUnsupported);
+    // Nor is a failing list while the distro's disk is there (WSL's service failed): that is
+    // the error, never an invitation to import it again.
+    let p = Pc::absent();
+    p.wsl.st().fail.push((
+        "--list --verbose",
+        PropelError::Internal("Wsl/Service/E_UNEXPECTED".into()),
+    ));
+    assert_eq!(p.b.machine().unwrap(), None, "no disk: nothing set up");
+    std::fs::create_dir_all(&p.b.distro_dir).unwrap();
+    std::fs::write(p.b.distro_dir.join(DISK), b"").unwrap();
+    let e = p.b.machine().unwrap_err();
+    assert!(e.to_string().contains("E_UNEXPECTED"), "{e}");
 }
 
 #[test]
@@ -453,7 +542,7 @@ fn an_idle_daemon_of_another_build_is_upgraded_through_stdin() {
         ]
     );
     let calls = p.wsl.calls();
-    let staged = root_call(&format!("cat > {GUEST_STAGING}"));
+    let staged = root_call(&stage_script(PAYLOAD.sha256.unwrap()));
     let i = calls.iter().position(|c| *c == staged).unwrap();
     assert_eq!(p.wsl.st().input[i], PAYLOAD.bytes, "the payload, piped");
     assert_eq!(calls[i + 1], root_call(INSTALL_SCRIPT));
@@ -801,7 +890,8 @@ fn vm_start_stop_and_shell() {
 #[test]
 fn vm_destroy_unregisters_and_cleans_up() {
     let p = Pc::running("b1");
-    std::fs::create_dir_all(p.b.distro_dir.join("leftover")).unwrap();
+    // What `--unregister` leaves: the directory, empty.
+    std::fs::create_dir_all(&p.b.distro_dir).unwrap();
     let r = p.run(&["vm", "destroy", "--force"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert_eq!(r.out, "Deleted propel. `propel setup` creates it again.\n");
@@ -811,6 +901,17 @@ fn vm_destroy_unregisters_and_cleans_up() {
     assert_eq!(
         p.run(&["vm", "destroy", "--force"]).out,
         "propel doesn't exist; nothing to delete.\n"
+    );
+    // A `PROPEL_HOME` of the user's choosing: its `wsl` may hold their own files (another
+    // distro's disk), kept with the directory.
+    let p = Pc::running("b1");
+    std::fs::create_dir_all(&p.b.distro_dir).unwrap();
+    std::fs::write(p.b.distro_dir.join("other.vhdx"), b"theirs").unwrap();
+    let r = p.run(&["vm", "destroy", "--force"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(
+        std::fs::read(p.b.distro_dir.join("other.vhdx")).unwrap(),
+        b"theirs"
     );
 }
 
@@ -826,6 +927,11 @@ fn vm_config_sets_the_idle_timeout_and_refuses_a_shape() {
     );
     let r = p.run(&["vm", "config", "--idle-timeout", "15m"]);
     assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        r.err.contains("Setting propel to stop after 15m unused"),
+        "WSL stops the distro, nothing powers off: {}",
+        r.err
+    );
     let t = IdleTimeout::After(HumanDuration::from_secs(15 * 60));
     let calls = p.wsl.calls();
     let i = calls
@@ -868,6 +974,12 @@ fn doctor_and_setup_on_windows() {
     let r = p.run(&["doctor"]);
     assert!(r.out.contains("Windows x64"), "{}", r.out);
     assert!(r.out.contains("Ready: this PC can run Propel"), "{}", r.out);
+    // A German Windows lists the distro `Wird ausgeführt`: still running, still ready.
+    p.wsl.st().state = Some("Wird ausgeführt");
+    let r = p.run(&["doctor"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.out.contains("Ready: this PC can run Propel"), "{}", r.out);
+    p.wsl.st().state = None;
     // gVisor in the distro: a warning with the nested-virtualization switch.
     p.wsl.fake.state().backend = propel_proto::api::BackendId::Gvisor;
     let r = p.run(&["doctor"]);
@@ -991,6 +1103,11 @@ fn the_real_runner_pipes_decodes_and_bounds() {
     // A stdin the program never reads is not an error it can't recover from.
     let w = stub(d.path(), "exit 0");
     let _ = w.run(&[], Some(&big));
+    // A wsl.exe that fails without reading its stdin (a distro that won't start): its own
+    // message is the error, not the broken pipe.
+    let w = stub(d.path(), "echo 'the distro failed to start: boom'; exit 1");
+    let e = w.run(&["-d", "propel"], Some(&big)).unwrap_err();
+    assert!(e.to_string().contains("boom"), "{e}");
 }
 
 #[test]

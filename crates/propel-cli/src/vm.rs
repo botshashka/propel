@@ -1,4 +1,4 @@
-//! `propel vm start|stop|status|shell|destroy|config|upgrade` (spec §5.1, §5.3, §5.5): managing
+//! `propel vm start|stop|status|shell|destroy|config|upgrade` (spec §5.1, §5.5, §5.6): managing
 //! the VM the daemon runs in — `propel-vm` (Lima) on macOS, the `propel` WSL2 distro on Windows —
 //! through its [`VmBridge`]; plus the bridge's rows of `propel doctor` and the rendering of
 //! `propel setup` there.
@@ -262,14 +262,14 @@ fn set_idle(b: &dyn VmBridge, t: IdleTimeout, say: &mut dyn FnMut(&str)) -> Resu
     }
     say(&match t {
         IdleTimeout::Off => format!("Turning {vm}'s idle timeout off (it runs until `propel vm stop`)…"),
-        IdleTimeout::After(d) => format!("Setting {vm} to power off after {d} unused…"),
+        IdleTimeout::After(d) => format!("Setting {vm} to {} after {d} unused…", b.idle_end()),
     });
     b.set_idle_timeout(t)
 }
 
 /// `vm upgrade`: this build's daemon, installed and restarted. Without `--force` the daemon must
 /// answer first (a stopped VM is started, a crashed daemon is reported within seconds, see
-/// [`Bridge::reach`]) and be idle. `--force` is also the repair: it never waits on a daemon
+/// [`VmBridge::reach`]) and be idle. `--force` is also the repair: it never waits on a daemon
 /// that doesn't answer — a stopped VM is started, then this build is reinstalled at once, which
 /// resets systemd's failed units and restarts the daemon.
 fn upgrade(b: &dyn VmBridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<()> {
