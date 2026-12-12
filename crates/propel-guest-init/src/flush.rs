@@ -17,6 +17,10 @@ pub const COMMAND: &str = "propel:flush";
 /// Vanilla's flush command and its acknowledgement.
 pub const SAVE_ALL: &str = "save-all flush";
 pub const SAVED: &str = "Saved the game";
+/// The tick barrier after a vanilla save: `save-all flush` blocks the tick it runs in, so the
+/// next tick may log `Can't keep up!` — and with the VM paused right after `Saved the game`, it
+/// would log it after the wake instead. `list` answers on that next tick, after its overload check.
+pub const BARRIER: &str = "list";
 
 /// What the plugin said about one nonce.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,12 +62,25 @@ const SYSTEM_CHAT: &str = "System chat: ";
 /// header (vanilla's `[12:00:00] [Server thread/INFO]: ` included), bare or as vanilla's
 /// `System chat: ` feedback, so no player's chat line counts.
 pub fn saved(line: &str) -> bool {
+    message(line).is_some_and(|m| m == SAVED)
+}
+
+/// Whether `line` is `list`'s answer, `There are 0 of a max of 20 players online: ` (captured
+/// from Fabric 26.3, after `System chat: `), on the same terms as [`saved`].
+pub fn listed(line: &str) -> bool {
+    message(line).is_some_and(|m| m.starts_with("There are ") && m.contains(" players online"))
+}
+
+/// A server log line's message: what follows one leading `[…]: ` header, without vanilla's
+/// `System chat: ` prefix.
+fn message(line: &str) -> Option<String> {
     let line = strip_csi(line);
-    let Some(at) = line.find("]: ") else {
-        return false;
-    };
+    if !line.starts_with('[') {
+        return None;
+    }
+    let at = line.find("]: ")?;
     let msg = line[at + 3..].trim_end();
-    line.starts_with('[') && msg.strip_prefix(SYSTEM_CHAT).unwrap_or(msg) == SAVED
+    Some(msg.strip_prefix(SYSTEM_CHAT).unwrap_or(msg).to_owned())
 }
 
 /// `s` without its ANSI CSI sequences (`ESC [ … final byte`).
@@ -209,6 +226,24 @@ mod tests {
             "[12:00:00] [Server thread/INFO]: System chat: System chat: Saved the game",
         ] {
             assert!(!saved(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn listed_matches_only_the_servers_list_answer() {
+        for yes in [
+            // Fabric 26.3's own line, captured.
+            "[10:23:30] [Server thread/INFO]: System chat: There are 0 of a max of 20 players online: ",
+            "[12:00:00 INFO]: There are 1 of a max of 20 players online: Steve",
+        ] {
+            assert!(listed(yes), "{yes}");
+        }
+        for no in [
+            "There are 0 of a max of 20 players online: ",
+            "[12:00:00] [Server thread/INFO]: <Bob> There are 0 of a max of 20 players online",
+            "[12:00:00] [Server thread/INFO]: System chat: There are no players",
+        ] {
+            assert!(!listed(no), "{no}");
         }
     }
 

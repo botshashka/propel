@@ -216,7 +216,7 @@ are refused with the replacement spelled out:
 | bake egress | none: Paperclip's vanilla jar is seeded from the jar's own download context; `nat` with any plugin (many fetch their libraries on first start) | none (same; `nat` with a plugin) | `nat`: Fabric's launcher downloads the game and its libraries, which are verified against the lock after the bake | none; `nat` with a plugin |
 | ready | SLP and `Done (` | SLP and `Done (` | SLP and `Done (` (no Paper timing) | SLP and `Done (` |
 | `warmup_join` | as configured | as configured | as configured | always off (a proxy has no world) |
-| volumes (`spawn --volume`) | yes (the flush plugin) | refused, `durable_ineligible` (Folia has no save to trust) | yes (`save-all flush`, then `Saved the game`) | refused, `durable_ineligible` (stateless) |
+| volumes (`spawn --volume`) | yes (the flush plugin) | refused, `durable_ineligible` (Folia has no save to trust) | yes (`save-all flush`, then `Saved the game` and one more tick) | refused, `durable_ineligible` (stateless) |
 | zero-kick `reset` / `snap` | transfers the players (`minecraft:transfer`) | transfers the players | transfers the players (plain `transfer`: vanilla has no namespaced commands) | no transfer: its players are kicked |
 
 #### `[server.velocity]`

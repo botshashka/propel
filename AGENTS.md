@@ -197,7 +197,7 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `/run/hosts` it writes), the STEP server (vsock 53), the
   control server (vsock 52; `forget_player` deletes a player's files under `/srv/server`, its
   fields confined by `propel_proto::control::forget_player_problem`; `flush` asks the
-  `propel-flush` plugin to save every world — Fabric: `save-all flush` until `Saved the game`;
+  `propel-flush` plugin to save every world — Fabric: `save-all flush` until `Saved the game`, then `list` as a tick barrier;
   Folia and Velocity: unsupported — then `syncfs`es the volume; `shutdown` sends the type's stop
   command), durable mode (`/dev/vdb`, the
   volume, mounted rw at `/srv/server`; `guest/propel-flush.jar` linked into `plugins/` only

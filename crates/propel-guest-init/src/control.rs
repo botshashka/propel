@@ -506,21 +506,30 @@ impl Guest {
             FlushMechanism::SaveAll => (crate::flush::SAVE_ALL.to_owned(), "save-all"),
         };
         self.console_write(&line)?;
+        // A vanilla save, once `Saved the game`: the flush time, waiting for the tick barrier.
+        let mut saved_ms = None;
         loop {
             let (lines, next) = self
                 .logs
                 .read(at, MAX_READ)
                 .map_err(|e| (Code::Internal, format!("read log: {e}")))?;
             for l in &lines {
-                let verdict = match mechanism {
-                    FlushMechanism::Plugin => crate::flush::outcome(&l.text, &nonce),
-                    FlushMechanism::SaveAll => {
-                        crate::flush::saved(&l.text).then_some(crate::flush::Outcome::Done)
+                let verdict = match (mechanism, saved_ms) {
+                    (FlushMechanism::Plugin, _) => crate::flush::outcome(&l.text, &nonce),
+                    (FlushMechanism::SaveAll, None) => {
+                        if crate::flush::saved(&l.text) {
+                            saved_ms = Some(t.elapsed().as_millis() as u64);
+                            self.console_write(crate::flush::BARRIER)?;
+                        }
+                        None
+                    }
+                    (FlushMechanism::SaveAll, Some(_)) => {
+                        crate::flush::listed(&l.text).then_some(crate::flush::Outcome::Done)
                     }
                 };
                 match verdict {
                     Some(crate::flush::Outcome::Done) => {
-                        let flush_ms = t.elapsed().as_millis() as u64;
+                        let flush_ms = saved_ms.unwrap_or_else(|| t.elapsed().as_millis() as u64);
                         let s = Instant::now();
                         crate::flush::sync_fs(&self.paths.server_dir).map_err(|e| {
                             (
@@ -547,7 +556,12 @@ impl Guest {
                     FlushMechanism::Plugin => {
                         format!("`{} done {nonce}`", crate::flush::TAG)
                     }
-                    FlushMechanism::SaveAll => format!("`{}`", crate::flush::SAVED),
+                    FlushMechanism::SaveAll if saved_ms.is_none() => {
+                        format!("`{}`", crate::flush::SAVED)
+                    }
+                    FlushMechanism::SaveAll => {
+                        format!("`{}`'s answer after the save", crate::flush::BARRIER)
+                    }
                 };
                 let hint = match mechanism {
                     FlushMechanism::Plugin => " (is the flush plugin loaded?)",
@@ -1444,6 +1458,11 @@ while read -r l; do
     echo "[12:00:01] [Server thread/INFO]: System chat: Saving the game (this may take a moment!)"
     echo "[12:00:01] [Server thread/INFO]: System chat: Saved the game"
   fi
+  if [ "$l" = list ]; then
+    echo "[12:00:01] [Server thread/INFO]: <Bob> There are 9 of a max of 20 players online"
+    echo "[12:00:02] [Server thread/WARN]: Can't keep up! Is the server overloaded? Running 2309ms or 46 ticks behind"
+    echo "[12:00:02] [Server thread/INFO]: System chat: There are 0 of a max of 20 players online: "
+  fi
 done"#;
 
     #[test]
@@ -1451,6 +1470,14 @@ done"#;
         let (_d, g) = durable_as(SAVING, GuestServer::Fabric);
         let r: FlushResult = Host::connect(&g).ok(Op::Flush { timeout_ms: 5000 });
         assert_eq!(r.mechanism, "save-all");
+        // Saved, but no tick after it: flush_failed naming the barrier.
+        let (_d, g) = durable_as(
+            r#"echo "Done (1s)"; while read -r l; do [ "$l" = "save-all flush" ] && echo "[12:00:01] [Server thread/INFO]: System chat: Saved the game"; done"#,
+            GuestServer::Fabric,
+        );
+        let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 300 });
+        assert_eq!(e.code, Code::FlushFailed);
+        assert!(e.message.contains("`list`'s answer after the save"), "{e}");
         // No acknowledgement: flush_failed naming the line it waited for.
         let (_d, g) = durable_as(
             r#"echo "Done (1s)"; while read -r l; do echo "> $l"; done"#,
