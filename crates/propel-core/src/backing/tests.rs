@@ -231,7 +231,7 @@ fn spec_rows_with_their_messages() {
         e.details().unwrap()["remedy"]
             .as_str()
             .unwrap()
-            .contains("propel setup")
+            .contains("propel vm config --memory 6GiB")
     );
 
     // hyperv + file-4k explicit → refused (spec §7.1, IT-12).

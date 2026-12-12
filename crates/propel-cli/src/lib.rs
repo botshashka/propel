@@ -222,7 +222,7 @@ pub(crate) fn emit_json<T: Serialize>(out: &mut dyn Write, v: &T) -> Result<()> 
 }
 
 /// What helps when the macOS VM is out of memory for another instance.
-pub(crate) const MAC_MEMORY_HINT: &str = "propel vm config --memory 11GiB";
+pub(crate) const MAC_MEMORY_HINT: &str = "propel vm config --memory 8GiB";
 
 /// `e` with [`MAC_MEMORY_HINT`] when it is the bridged daemon running out of memory
 /// (`capacity_exhausted` for anything but its instance slots) and has no hint of its own.

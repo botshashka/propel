@@ -59,7 +59,7 @@ On Apple M3+, Propel manages a small Ubuntu 24.04 Lima VM (`propel-vm`, nested K
 
 When you want to override defaults:
 
-- `propel vm config --memory 11GiB` — raise the RAM ceiling for more parallel servers
+- `propel vm config --memory 8GiB` (or more) — raise the RAM ceiling for more parallel servers
 - `propel vm config --idle-timeout 2h` (or `off`) — change when the VM auto-powers off
 - `propel vm stop` / `propel vm start` / `propel vm status` — inspect or control the VM directly
 - `propel vm destroy --force` — delete the VM and all snapshots/volumes inside it

@@ -1012,7 +1012,7 @@ fn a_mac_out_of_memory_hints_at_more_vm_memory() {
     let r = m.run(&["spawn", snap]);
     assert_eq!(r.code, 7, "{}", r.err);
     assert!(
-        r.err.contains("hint:  propel vm config --memory 11GiB"),
+        r.err.contains("hint:  propel vm config --memory 8GiB"),
         "{}",
         r.err
     );

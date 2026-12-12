@@ -96,12 +96,21 @@ pub const MAX_DEFAULT_CPUS: u32 = 8;
 /// The most memory the VM gets by default: room for two 2 GiB Paper guests (Firecracker, M3+:
 /// they share their snapshot's pages; an M1/M2's gVisor sandboxes each hold their whole memory,
 /// so fewer fit) beside the L1's own needs, while leaving the Mac most of its RAM. The VM sleeps when unused (spec §5.5), and
-/// `propel vm config --memory 11GiB` gives it the proven Gate A shape for more at once.
+/// `propel vm config --memory 8GiB` (or more) gives it room for more at once.
 pub const MAX_DEFAULT_MEMORY_GIB: u32 = 6;
 /// What macOS keeps by default.
 pub const HOST_RESERVE_GIB: u32 = 6;
-/// The least memory the VM gets: one 2 GiB guest plus the L1's own needs.
-pub const MIN_MEMORY_GIB: u32 = 4;
+/// The least memory the VM gets: one 2 GiB guest's 2 MiB pool with its snapshot
+/// ([`crate::backing::min_pool_pages`], 4224 MiB) plus the L1's own needs. Less, and the daemon
+/// refuses to start.
+pub const MIN_MEMORY_GIB: u32 = 6;
+
+/// A Mac whose RAM leaves macOS less than [`HOST_RESERVE_GIB`] beside the smallest VM: the
+/// doctor warns (the VM still gets [`MIN_MEMORY_GIB`]).
+pub fn tight_host(f: &MacFacts) -> Option<u32> {
+    let gib = u32::try_from(f.memory_bytes? >> 30).unwrap_or(u32::MAX);
+    (gib < MIN_MEMORY_GIB + HOST_RESERVE_GIB).then_some(gib)
+}
 pub const DEFAULT_DISK_GIB: u32 = 60;
 /// The smallest disk `propel vm config` accepts: the OS, the runtime and a few snapshots.
 pub const MIN_DISK_GIB: u32 = 20;
@@ -182,10 +191,15 @@ mod tests {
         assert_eq!(VmShape::default_for(&f(Some(12), Some(128))), s(8, 6));
         assert_eq!(VmShape::default_for(&f(Some(4), Some(16))), s(4, 6));
         assert_eq!(VmShape::default_for(&f(Some(4), Some(12))), s(4, 6));
-        // 11 GiB: RAM − 6 GiB = 5 GiB, under the cap.
-        assert_eq!(VmShape::default_for(&f(Some(4), Some(11))), s(4, 5));
-        // 8 GiB: RAM − 6 GiB is under the floor; the floor wins.
-        assert_eq!(VmShape::default_for(&f(Some(4), Some(8))), s(4, 4));
+        // 11 or 8 GiB: RAM − 6 GiB is under the floor; the floor wins (and the doctor warns).
+        assert_eq!(VmShape::default_for(&f(Some(4), Some(11))), s(4, 6));
+        assert_eq!(VmShape::default_for(&f(Some(4), Some(8))), s(4, 6));
+        assert_eq!(tight_host(&f(None, Some(8))), Some(8));
+        assert_eq!(tight_host(&f(None, Some(11))), Some(11));
+        assert_eq!(tight_host(&f(None, Some(12))), None);
+        assert_eq!(tight_host(&f(None, None)), None);
+        // The floor holds one default instance's pool and its snapshot, plus 1 GiB for the L1.
+        assert!(u64::from(MIN_MEMORY_GIB) << 10 >= crate::backing::min_pool_pages() * 2 + 1024);
         assert_eq!(VmShape::default_for(&f(Some(0), None)), s(8, 6));
         assert_eq!(VmShape::default_for(&f(None, Some(1 << 20))), s(8, 6));
         // An M1/M2 gets a plain VM (gVisor); an M3+ or an unknown chip a nested one.
