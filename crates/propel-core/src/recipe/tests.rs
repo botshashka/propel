@@ -884,7 +884,23 @@ fn inputs_stay_inside_the_recipe_dir_and_off_propels_own_paths() {
     for ok in [".", "plugins", "./a/b.jar"] {
         assert!(is_confined(ok), "{ok}");
     }
-    assert!(!is_confined("") && !is_confined("a/../.."));
+    assert!(!is_confined("") && !is_confined("a/../..") && !is_confined("/x"));
+    if cfg!(windows) {
+        // A Windows client reads local inputs with its own separators: a drive, a share, a
+        // verbatim path or a `..` in either spelling never leaves the recipe directory.
+        for bad in [
+            "..\\x",
+            "a\\..\\..\\x",
+            "C:foo",
+            "C:\\x",
+            "\\x",
+            "\\\\srv\\share\\x",
+            "\\\\?\\C:\\x",
+        ] {
+            assert!(!is_confined(bad), "{bad:?}");
+        }
+        assert!(is_confined("plugins\\a.jar"));
+    }
     assert!(
         written_by_propel(".propel") && written_by_propel("eula.txt") && !written_by_propel("eula.txt.bak")
     );
@@ -1487,16 +1503,35 @@ fn destinations_are_canonical_with_forward_slashes() {
         normalize_dest("./config//paper.yml/").as_deref(),
         Some("config/paper.yml")
     );
-    for bad in ["", ".", "../x", "a/../../x", "/etc/x"] {
+    // The same answer on every host: `/` is the only separator, so a Windows client never
+    // accepts what the Linux daemon writes as another file (`config\paper.yml` is one name
+    // there), and a `\` anywhere is refused rather than read two ways.
+    for bad in [
+        "",
+        ".",
+        "./",
+        "../x",
+        "a/../../x",
+        "a/..",
+        "/etc/x",
+        "config\\paper.yml",
+        "..\\x",
+        "C:\\x",
+        "\\x",
+        "\\\\srv\\share\\x",
+        "\\\\?\\C:\\x",
+        "a/b\\c",
+    ] {
         assert_eq!(normalize_dest(bad), None, "{bad:?}");
     }
-    if cfg!(windows) {
-        // A recipe written on Windows means the same file, and hashes the same.
-        assert_eq!(
-            normalize_dest("config\\paper.yml").as_deref(),
-            Some("config/paper.yml")
-        );
-        assert_eq!(normalize_dest("C:\\x"), None);
-        assert_eq!(normalize_dest("\\x"), None);
-    }
+    assert_eq!(normalize_dest("C:x").as_deref(), Some("C:x"));
+    assert_eq!(normalize_dest("a/./b").as_deref(), Some("a/b"));
+    let text = merge(
+        minimal(),
+        "[[files]]\nsrc = \"p.yml\"\ndest = 'config\\paper.yml'\n",
+    );
+    let e = Recipe::from_toml(&text, None)
+        .and_then(|r| r.validate(None))
+        .unwrap_err();
+    assert!(e.to_string().contains("`/`-separated"), "{e}");
 }
