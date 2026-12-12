@@ -275,7 +275,8 @@ cmd_it19a() {
         jq -e '.artifacts.mem.tiers.disk.state == "ready" and .artifacts.mem.tiers.remote.state == "ready"' "$IT/it19a-pull-$i.json" > /dev/null \
           || die "IT-19a #$i: the pull didn't make a ready disk tier"
         # The whole memory decompressed, as [H]'s download-then-restore did before restoring:
-        # timed apart (a wake never restores from it) and kept off this arm's clock.
+        # timed apart (a wake never restores from it) and kept off this arm's clock. Its hot file
+        # lives until the next hibernate supersedes this snapshot (removed with it): one at a time.
         wm=$(mono_ms)
         sp --json snapshots warm "$snap" > "$IT/it19a-warm-$i.json" 2> "$IT/it19a-warm-$i.err" \
           || { cat "$IT/it19a-warm-$i.err" >&2; die "IT-19a #$i: snapshots warm failed"; }
@@ -321,7 +322,7 @@ cmd_it19a() {
   mz=$(median "$IT/it19a-lazy.ms")
   md=$(median "$IT/it19a-dtr.ms")
   mw=$(median "$IT/it19a-dtr-warm.ms")
-  jq -n --argjson l "$ml" --argjson z "$mz" --argjson d "$md" --argjson w "$mw" --arg runner "${RUNNER_LABEL:-local}" \
+  jq -nc --argjson l "$ml" --argjson z "$mz" --argjson d "$md" --argjson w "$mw" --arg runner "${RUNNER_LABEL:-local}" \
     '{it: "it19a-verdict", runner: $runner, local_median_ms: $l, lazy_median_ms: $z, download_then_restore_median_ms: $d,
       pull_and_warm_median_ms: $w, lazy_beats_dtr: ($z < $d)}' \
     | tee "$IT/it19a.json" >> "$IT/results.jsonl"
