@@ -182,13 +182,23 @@ state_within() {
 
 # `fault_more ID`: in the background, makes the guest touch memory it hasn't since the restore:
 # a heap walk (a full GC over the whole old generation), every cached small file, and a join.
+# Their pids go to FAULT_PIDS: `fault_done` waits for them alone (a bare `wait` would also wait
+# for the object store, a child of this shell too).
+FAULT_PIDS=()
 fault_more() {
   local id=$1 f=$2
   (
     timeout 60 sudo "$P" exec "$id" "spark heapsummary" --timeout 50s > /dev/null 2>&1 || true
     timeout 60 sudo "$P" exec "$id" --shell -- sh -c 'find / -xdev -type f -size -8M -exec cat {} + > /dev/null 2>&1; true' > /dev/null 2>&1 || true
   ) &
+  FAULT_PIDS+=("$!")
   ( timeout 60 python3 -I "$here/mcjoin.py" --addr "$(game_host "$f")" --name Faulter --stop "$IT/never" --no-transfer > /dev/null 2>&1 || true ) &
+  FAULT_PIDS+=("$!")
+}
+
+fault_done() {
+  [ "${#FAULT_PIDS[@]}" = 0 ] || wait "${FAULT_PIDS[@]}" || true
+  FAULT_PIDS=()
 }
 
 # `refused_wake TAG ID`: `propel wake ID` must fail with remote_fetch_failed (exit 10).
@@ -333,7 +343,7 @@ cmd_it19b() {
   state_within "$id" crashed 90
   s3ctl "set?corrupt=" > /dev/null
   inst_json "$id" > "$IT/it19b-crashed.json"
-  wait || true
+  fault_done
   jq -e '.error.code == "remote_fetch_failed" and (.error.details.chunk | type == "number")' "$IT/it19b-crashed.json" > /dev/null \
     || { jq .error "$IT/it19b-crashed.json" >&2; die "IT-19b: the crash isn't remote_fetch_failed with its chunk"; }
   chunk=$(jq .error.details.chunk "$IT/it19b-crashed.json")
@@ -391,7 +401,7 @@ cmd_it19b() {
   s3ctl "set?outage=reset" > /dev/null
   fault_more "$id" "$w"
   state_within "$id" stopped 90
-  wait || true
+  fault_done
   inst_json "$id" > "$IT/it19b-outage.json"
   jq -e '.error.code == "remote_fetch_failed"' "$IT/it19b-outage.json" > /dev/null \
     || { jq .error "$IT/it19b-outage.json" >&2; die "IT-19b (3): stopped without remote_fetch_failed"; }
