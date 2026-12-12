@@ -82,6 +82,35 @@ fn pin_to_cpu0() {
     }
 }
 
+/// Hands every connection on `l` to `on_conn` as a `UnixStream` (gVisor's control channel: TCP
+/// on the sandbox's own netstack, which survives a checkpoint where a host socket can't).
+fn serve_tcp(name: &'static str, addr: std::net::SocketAddr, on_conn: impl Fn(UnixStream) + Send + 'static) {
+    let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+        let l = match std::net::TcpListener::bind(addr) {
+            Ok(l) => l,
+            Err(e) => return log(&format!("{name}: listen on {addr}: {e}")),
+        };
+        let mut backoff = Duration::from_millis(1);
+        loop {
+            match l.accept() {
+                Ok((c, _)) => {
+                    backoff = Duration::from_millis(1);
+                    let _ = c.set_nodelay(true);
+                    on_conn(UnixStream::from(OwnedFd::from(c)));
+                }
+                Err(e) => {
+                    log(&format!("{name}: accept: {e}"));
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(ACCEPT_BACKOFF_MAX);
+                }
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log(&format!("{name} thread: {e}"));
+    }
+}
+
 /// The longest pause between failing accepts (`EMFILE` and the like persist).
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 
@@ -131,21 +160,23 @@ fn start_step_thread() {
     });
 }
 
-fn start_control_thread(g: Arc<Guest>) {
-    serve_vsock(
-        "control",
-        CONTROL_PORT,
-        || {},
-        move |c| {
-            let g = g.clone();
-            if let Err(e) = std::thread::Builder::new()
-                .name("control-conn".into())
-                .spawn(move || g.serve(c))
-            {
-                log(&format!("control connection thread: {e}"));
-            }
-        },
-    );
+fn start_control_thread(g: Arc<Guest>, gvisor: bool) {
+    let on_conn = move |c: UnixStream| {
+        let g = g.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("control-conn".into())
+            .spawn(move || g.serve(c))
+        {
+            log(&format!("control connection thread: {e}"));
+        }
+    };
+    if gvisor {
+        // Reachable from the slot netns only (the host rejects port 52 from non-root users).
+        let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, CONTROL_PORT as u16));
+        serve_tcp("control", addr, on_conn);
+    } else {
+        serve_vsock("control", CONTROL_PORT, || {}, on_conn);
+    }
 }
 
 /// Points stdio at the console once `/dev` exists (the kernel may not have had one to give us).
@@ -164,6 +195,16 @@ fn reopen_console() {
     }
 }
 
+/// `/run/resolv.conf` (`/etc/resolv.conf` links to it): without a launch config a run boot is
+/// offline; a bake is online.
+fn resolv(launch: Option<&LaunchConfig>, mode: GuestMode) -> io::Result<()> {
+    let resolv = launch
+        .map(|l| l.network.clone())
+        .unwrap_or_default()
+        .resolv_conf_for(mode);
+    std::fs::write(guest::RESOLV_CONF, resolv)
+}
+
 fn network(launch: Option<&LaunchConfig>, mode: GuestMode) -> io::Result<()> {
     let mut nl = Rtnl::open()?;
     nl.link_up(ifindex("lo")?)?;
@@ -174,12 +215,7 @@ fn network(launch: Option<&LaunchConfig>, mode: GuestMode) -> io::Result<()> {
     let name = guest::GUEST_HOSTNAME;
     // SAFETY: valid buffer of the stated length.
     crate::cvt(unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) })?;
-    // Without a launch config a run boot is offline; a bake is online.
-    let resolv = launch
-        .map(|l| l.network.clone())
-        .unwrap_or_default()
-        .resolv_conf_for(mode);
-    std::fs::write(guest::RESOLV_CONF, resolv)
+    resolv(launch, mode)
 }
 
 /// `/run/hosts` (`/etc/hosts` links to it): the base entries, whatever else failed.
@@ -204,8 +240,9 @@ fn block_sigchld() -> libc::sigset_t {
 /// server drive must be closed before it is unmounted).
 const KILL_REAP_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Stops everything and reboots, which (`reboot=k`) makes Firecracker exit.
-fn power_off(mode: GuestMode, reaper: &Reaper, sigset: &libc::sigset_t) -> ! {
+/// Stops everything and reboots, which (`reboot=k`) makes Firecracker exit. In gVisor (`gvisor`)
+/// it syncs and exits 0 instead: the sandbox ends with its init, and `runsc` with the code.
+fn power_off(mode: GuestMode, reaper: &Reaper, sigset: &libc::sigset_t, gvisor: bool) -> ! {
     log("powering off");
     // SAFETY: as PID 1, kill(-1) signals every other process.
     unsafe { libc::kill(-1, libc::SIGKILL) };
@@ -231,6 +268,11 @@ fn power_off(mode: GuestMode, reaper: &Reaper, sigset: &libc::sigset_t) -> ! {
         };
         // SAFETY: valid sigset and timespec; a NULL siginfo is allowed.
         unsafe { libc::sigtimedwait(sigset, std::ptr::null_mut(), &ts) };
+    }
+    if gvisor {
+        // SAFETY: plain sync; the bake's server dir is a host bind mount, written through.
+        unsafe { libc::sync() };
+        std::process::exit(0);
     }
     let server = std::ffi::CString::new(guest::SERVER_DIR).expect("no NUL in SERVER_DIR");
     // SAFETY: plain sync/umount/mount/reboot with valid C strings.
@@ -264,32 +306,48 @@ pub fn run() -> ! {
     let reaper = Reaper::leaked(Mode::Global);
     let mut errors: Vec<String> = Vec::new();
 
-    if let Err(e) = mounts::linux::apply(&mounts::api()) {
-        errors.push(e.to_string());
+    // gVisor: the OCI spec mounts /proc, /dev, /sys and the sized /run and /tmp tmpfs, the
+    // server dir is part of the root (or, baking, a bind mount), and the sandbox's netstack
+    // already holds eth0's address: only the files are ours to write.
+    let env_mode = std::env::var(guest::MODE_ENV).ok();
+    let gvisor = env_mode.is_some();
+    if !gvisor {
+        if let Err(e) = mounts::linux::apply(&mounts::api()) {
+            errors.push(e.to_string());
+        }
+        reopen_console();
     }
-    reopen_console();
     log(&format!("{} starting", crate::banner()));
-    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
-    let mode = guest::parse_mode(&cmdline).unwrap_or_else(|e| {
+    let parsed = match &env_mode {
+        Some(v) => guest::parse_env_mode(v),
+        None => guest::parse_mode(&std::fs::read_to_string("/proc/cmdline").unwrap_or_default()),
+    };
+    let mode = parsed.unwrap_or_else(|e| {
         errors.push(e);
         GuestMode::Run
     });
-    if let Err(e) = mounts::linux::apply(&[mounts::server(mode)]) {
+    if !gvisor && let Err(e) = mounts::linux::apply(&[mounts::server(mode)]) {
         errors.push(e.to_string());
     }
-    let launch = match std::fs::read(mounts::launch_path(mode)) {
+    let launch_path = mounts::launch_path(mode, gvisor);
+    let launch = match std::fs::read(&launch_path) {
         Ok(b) => LaunchConfig::parse(&b).map_err(|e| e.to_string()),
-        Err(e) => Err(format!("read {}: {e}", mounts::launch_path(mode))),
+        Err(e) => Err(format!("read {launch_path}: {e}")),
     };
     let launch = launch.map_err(|e| errors.push(e)).ok();
     let vm = launch.as_ref().map(|l| l.vm).unwrap_or_default();
-    if let Err(e) = mounts::linux::apply(&mounts::late(mode, vm)) {
+    if !gvisor && let Err(e) = mounts::linux::apply(&mounts::late(mode, vm)) {
         errors.push(e.to_string());
     }
     if let Err(e) = hosts(launch.as_ref(), mode) {
         errors.push(format!("write {}: {e}", guest::HOSTS));
     }
-    if let Err(e) = network(launch.as_ref(), mode) {
+    let net = if gvisor {
+        resolv(launch.as_ref(), mode)
+    } else {
+        network(launch.as_ref(), mode)
+    };
+    if let Err(e) = net {
         errors.push(format!("network: {e}"));
     }
 
@@ -306,8 +364,11 @@ pub fn run() -> ! {
         report(&logs, e);
     }
 
-    // STEP first, before anything that could delay the first restore's clock step.
-    start_step_thread();
+    // STEP first, before anything that could delay the first restore's clock step. A sandbox's
+    // clock is the host's: gVisor has none.
+    if !gvisor {
+        start_step_thread();
+    }
     let java = Arc::new(Java::new(reaper));
     let shutdown = Arc::new(Shutdown::default());
     let mds = Arc::new(Mds::new(Some(propel_proto::mds::STATE_FILE.into())));
@@ -322,7 +383,7 @@ pub fn run() -> ! {
         shutdown: shutdown.clone(),
         mds: mds.clone(),
     });
-    start_control_thread(g);
+    start_control_thread(g, gvisor);
     // Before the JVM, so a plugin finds it at once (it answers 503 / version 0 until the host's
     // first `mds_set`). Never fatal: the server runs without it.
     let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, propel_proto::mds::PORT));
@@ -343,7 +404,8 @@ pub fn run() -> ! {
     if let Some(l) = &launch {
         match java.start(&l.java_argv(), Path::new(guest::SERVER_DIR), logs.clone()) {
             Ok(pid) => log(&format!(
-                "{mode:?} mode: started the JVM (pid {pid}) after {} ms",
+                "{mode:?} mode{}: started the JVM (pid {pid}) after {} ms",
+                if gvisor { " (gVisor)" } else { "" },
                 started.elapsed().as_millis()
             )),
             Err(e) => report(&logs, &format!("start the JVM: {e}")),
@@ -374,7 +436,48 @@ pub fn run() -> ! {
                 shutdown.wait_replied(Duration::from_secs(5));
                 std::thread::sleep(Duration::from_millis(100));
             }
-            power_off(mode, reaper, &sigset);
+            power_off(mode, reaper, &sigset, gvisor);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// gVisor's control transport: every TCP connection reaches the handler as a stream it
+    /// reads and writes like a vsock one.
+    #[test]
+    fn serve_tcp_hands_each_connection_over_as_a_stream() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        let (tx, rx) = std::sync::mpsc::channel();
+        serve_tcp("test-control", addr, move |mut c: UnixStream| {
+            let mut b = [0u8; 4];
+            c.read_exact(&mut b).unwrap();
+            c.write_all(&b).unwrap();
+            tx.send(b).unwrap();
+        });
+        let connect = || {
+            for _ in 0..200 {
+                if let Ok(s) = std::net::TcpStream::connect(addr) {
+                    return s;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("nothing listens on {addr}");
+        };
+        for msg in [b"ping", b"pong"] {
+            let mut s = connect();
+            s.write_all(msg).unwrap();
+            let mut back = [0u8; 4];
+            s.read_exact(&mut back).unwrap();
+            assert_eq!(&back, msg);
+            assert_eq!(&rx.recv_timeout(Duration::from_secs(5)).unwrap(), msg);
+        }
+        // An address it can't bind is logged, not fatal.
+        serve_tcp("test-bad", "192.0.2.1:52".parse().unwrap(), |_| {});
     }
 }

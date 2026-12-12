@@ -262,7 +262,7 @@ fn dispatch_cmd(cli: &Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn
     match &cli.cmd {
         Cmd::Version => version(o, out),
         Cmd::Init(a) => init(a, o, out),
-        Cmd::Doctor => host::doctor(ctx, o, out),
+        Cmd::Doctor(a) => host::doctor(ctx, a, o, out),
         Cmd::Setup(a) => host::setup(ctx, a, o, out, err),
         Cmd::Build(a) => {
             let loaded = build::load(a)?;

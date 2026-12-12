@@ -321,8 +321,9 @@ fn installed_record_round_trips_and_detects_drift() {
     let p = plan(Arch::X86_64);
     let rt = RuntimeAssets {
         assets_hash: p.assets_hash(),
-        firecracker: file("fc"),
-        kernel: file("k"),
+        firecracker: Some(file("fc")),
+        kernel: Some(file("k")),
+        runsc: None,
         rootfs: file("r"),
     };
     let rec = InstalledAssets::new(&p, ProviderKind::LocalBuild, &rt);
@@ -344,4 +345,109 @@ fn installed_record_round_trips_and_detects_drift() {
     foreign["schema"] = "propel.assets-installed/v9".into();
     std::fs::write(store.installed_lock(), foreign.to_string()).unwrap();
     assert!(InstalledAssets::read(&store).is_none());
+}
+
+#[test]
+fn the_embedded_lock_pins_a_dated_gvisor_release_per_arch() {
+    let l = AssetLock::embedded();
+    let g = l.gvisor.as_ref().unwrap();
+    assert_eq!(g.version, "release-20261207.3");
+    for (arch, a, tar, bin) in [
+        (
+            Arch::X86_64,
+            "x86_64",
+            "726ecf696617ed84779827efee8ba56c232c96b3954ed8e8dbbfca572c309b14",
+            "d73e907af05c58a8098c9fb178e5f6ddf04391842e577510030ee2f5c33a1abc",
+        ),
+        (
+            Arch::Aarch64,
+            "aarch64",
+            "b5eb766639dff6594dc1f86d995891f677c6dff0cf7bb09a4879dd6c03260d63",
+            "86e03ece2b8cb066475e15402f05d0d7cdfb2d439760771d9ccaaf3d547a669e",
+        ),
+    ] {
+        let x = g.get(arch);
+        assert_eq!(
+            x.url,
+            format!("https://storage.googleapis.com/gvisor/releases/release/20261207.3/{a}/gvisor.tar.zstd")
+        );
+        assert_eq!(x.sha256.to_string(), tar);
+        assert_eq!(x.binary_sha256.to_string(), bin);
+    }
+    // Its URLs are checked like every other.
+    let text = EMBEDDED_LOCK.replace(
+        "https://storage.googleapis.com/gvisor",
+        "http://storage.googleapis.com/gvisor",
+    );
+    let e = AssetLock::parse(&text, "t.toml").unwrap_err();
+    assert!(e.to_string().contains("is not an https:// URL"), "{e}");
+}
+
+#[test]
+fn a_gvisor_plan_hashes_runsc_instead_of_firecracker_and_the_kernel() {
+    let lock = AssetLock::embedded();
+    let fc = AssetPlan::for_backend(&lock, Arch::X86_64, payload(), BackendId::Firecracker).unwrap();
+    assert_eq!(fc, plan(Arch::X86_64), "the Firecracker plan is unchanged");
+    assert_eq!((fc.backend, fc.gvisor.as_ref()), (BackendId::Firecracker, None));
+    let gv = AssetPlan::for_backend(&lock, Arch::X86_64, payload(), BackendId::Gvisor).unwrap();
+    assert_eq!(gv.backend, BackendId::Gvisor);
+    let i = gv.hash_inputs();
+    assert_eq!(i["schema"], "propel.assets.gvisor/v1");
+    assert_eq!(
+        i["gvisor"],
+        serde_json::json!({
+            "version": "release-20261207.3",
+            "sha256": "726ecf696617ed84779827efee8ba56c232c96b3954ed8e8dbbfca572c309b14",
+            "binary_sha256": "d73e907af05c58a8098c9fb178e5f6ddf04391842e577510030ee2f5c33a1abc"
+        })
+    );
+    assert!(i.get("firecracker").is_none() && i.get("kernel").is_none(), "{i}");
+    // The rootfs it builds is the Firecracker one's: same JDK, base, guest payload and layout.
+    let f = fc.hash_inputs();
+    for k in ["arch", "rootfs_build", "jdk", "base", "guest", "rootfs"] {
+        assert_eq!(i[k], f[k], "{k}");
+    }
+    assert_ne!(gv.assets_hash(), fc.assets_hash());
+    assert_ne!(
+        gv.assets_hash(),
+        AssetPlan::for_backend(&lock, Arch::Aarch64, payload(), BackendId::Gvisor)
+            .unwrap()
+            .assets_hash()
+    );
+    // runsc's pin is in the hash.
+    let mut other = gv.clone();
+    other.gvisor.as_mut().unwrap().1.binary_sha256 = Sha256Hex::of(b"another runsc");
+    assert_ne!(other.assets_hash(), gv.assets_hash());
+    assert_eq!(
+        gv.summary(),
+        "gVisor release-20261207.3, Temurin 25.0.5.1+2, debian:trixie-slim"
+    );
+    // A lock without [gvisor] can't plan it.
+    let bare = AssetLock { gvisor: None, ..lock };
+    let e = AssetPlan::for_backend(&bare, Arch::X86_64, payload(), BackendId::Gvisor).unwrap_err();
+    assert_eq!(e.exit_code(), 8);
+    assert!(e.to_string().contains("pins no gVisor release"), "{e}");
+}
+
+#[test]
+fn gvisor_store_layout() {
+    let s = AssetStore::new(Path::new("/var/lib/propel"));
+    let h = Digest::of(b"x");
+    assert_eq!(
+        s.runsc("release-20261207.3", Arch::Aarch64),
+        Path::new("/var/lib/propel/runtime/gvisor/release-20261207.3-aarch64/runsc")
+    );
+    assert_eq!(
+        s.gvisor_rootfs_dir(&h),
+        Path::new("/var/lib/propel/runtime/gvisor/rootfs").join(format!("sha256-{}", h.hex()))
+    );
+    assert_eq!(
+        s.gvisor_roots(),
+        Path::new("/var/lib/propel/runtime/gvisor/roots")
+    );
+    assert_eq!(
+        s.installed_lock_for(BackendId::Gvisor),
+        Path::new("/var/lib/propel/runtime/gvisor.lock.json")
+    );
+    assert_eq!(s.installed_lock_for(BackendId::Firecracker), s.installed_lock());
 }

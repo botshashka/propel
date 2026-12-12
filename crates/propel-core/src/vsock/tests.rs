@@ -473,3 +473,46 @@ fn mds_set_pushes_the_instance_and_metadata_into_the_guest() {
     assert_eq!(e.code(), propel_proto::ErrorCode::InvalidArgument, "{e}");
     assert_eq!(vm.mds.snapshot().version, 4, "a refused push changes nothing");
 }
+
+#[test]
+fn a_tcp_endpoint_file_routes_control_over_tcp() {
+    use std::io::{BufReader, Write as _};
+    let d = tempfile::tempdir().unwrap();
+    let ep = d.path().join("v.sock");
+    // Nothing there yet, or a Unix socket: no endpoint.
+    assert_eq!(tcp_endpoint(&ep).unwrap(), None);
+    let uds = d.path().join("u.sock");
+    let _l = UnixListener::bind(&uds).unwrap();
+    assert_eq!(tcp_endpoint(&uds).unwrap(), None);
+    // A guest's TCP listener: one line back for one line in.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (s, _) = l.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&s).read_line(&mut line).unwrap();
+        (&s).write_all(format!("echo {line}").as_bytes()).unwrap();
+    });
+    write_tcp_endpoint(&ep, addr).unwrap();
+    assert_eq!(std::fs::read_to_string(&ep).unwrap(), format!("tcp {addr}\n"));
+    assert_eq!(tcp_endpoint(&ep).unwrap(), Some(addr));
+    let mut s = connect(&ep, CONTROL_PORT, Duration::from_secs(5)).unwrap();
+    s.write_all(b"hi\n").unwrap();
+    let mut back = String::new();
+    BufReader::new(&s).read_line(&mut back).unwrap();
+    assert_eq!(back, "echo hi\n");
+    // STEP has no listener there: refused at once, not after the timeout.
+    let t = Instant::now();
+    let e = connect(&ep, 53, Duration::from_secs(30)).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::EnvUnsupported);
+    assert!(e.to_string().contains("only the control port 52, not 53"), "{e}");
+    assert!(t.elapsed() < Duration::from_secs(5));
+    // A file that names no endpoint is an error, retried until the timeout.
+    std::fs::write(&ep, "garbage\n").unwrap();
+    assert_eq!(tcp_endpoint(&ep).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    let e = connect(&ep, CONTROL_PORT, Duration::from_millis(30)).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::Timeout);
+    assert!(e.to_string().contains("is no endpoint"), "{e}");
+    // An unreadable path (a file as a directory) is an error too.
+    assert!(tcp_endpoint(&ep.join("x")).is_err());
+}

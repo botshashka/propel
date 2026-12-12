@@ -1,4 +1,5 @@
-//! `runtime/assets.lock.json`: what is installed, written last (write-tmp + rename) so its
+//! `runtime/assets.lock.json` (Firecracker) and `runtime/gvisor.lock.json` (gVisor): what is
+//! installed, written last (write-tmp + rename) so its
 //! presence means the install completed. A second `propel setup` compares it against the plan and
 //! checks every file's size — no hashing, no network — which is what keeps it under 2 s.
 
@@ -6,6 +7,7 @@ use super::{AssetPlan, AssetStore, ProviderKind, RuntimeAssets};
 use crate::PropelError;
 use crate::digest::{Digest, Sha256Hex};
 use crate::manifest::Arch;
+use propel_proto::api::BackendId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -53,8 +55,15 @@ pub struct InstalledAssets {
     pub propel_version: String,
     /// [`AssetPlan::hash_inputs`]: every input sha256 the hash covers, for humans and audits.
     pub inputs: Value,
-    pub firecracker: InstalledFile,
-    pub kernel: InstalledFile,
+    /// Which runtime this is (absent from a v0.1 record: Firecracker).
+    #[serde(default)]
+    pub backend: BackendId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firecracker: Option<InstalledFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<InstalledFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runsc: Option<InstalledFile>,
     pub rootfs: InstalledFile,
 }
 
@@ -67,8 +76,10 @@ impl InstalledAssets {
             assets_hash: a.assets_hash,
             propel_version: crate::VERSION.into(),
             inputs: plan.hash_inputs(),
+            backend: plan.backend,
             firecracker: a.firecracker.clone(),
             kernel: a.kernel.clone(),
+            runsc: a.runsc.clone(),
             rootfs: a.rootfs.clone(),
         }
     }
@@ -78,23 +89,43 @@ impl InstalledAssets {
             assets_hash: self.assets_hash,
             firecracker: self.firecracker.clone(),
             kernel: self.kernel.clone(),
+            runsc: self.runsc.clone(),
             rootfs: self.rootfs.clone(),
         }
     }
 
-    /// Reads the record; `None` when absent, unreadable or of another schema (reinstall).
+    /// The Firecracker binary (empty on a gVisor install, which never runs one).
+    pub fn firecracker_path(&self) -> PathBuf {
+        self.firecracker
+            .as_ref()
+            .map(|f| f.path.clone())
+            .unwrap_or_default()
+    }
+
+    /// The guest kernel (empty on a gVisor install).
+    pub fn kernel_path(&self) -> PathBuf {
+        self.kernel.as_ref().map(|f| f.path.clone()).unwrap_or_default()
+    }
+
+    /// Reads the Firecracker record; `None` when absent, unreadable or of another schema
+    /// (reinstall).
     pub fn read(store: &AssetStore) -> Option<InstalledAssets> {
-        let bytes = std::fs::read(store.installed_lock()).ok()?;
+        InstalledAssets::read_for(store, BackendId::Firecracker)
+    }
+
+    /// Reads `backend`'s record (`None` as [`InstalledAssets::read`]).
+    pub fn read_for(store: &AssetStore, backend: BackendId) -> Option<InstalledAssets> {
+        let bytes = std::fs::read(store.installed_lock_for(backend)).ok()?;
         serde_json::from_slice::<InstalledAssets>(&bytes)
             .ok()
-            .filter(|i| i.schema == INSTALLED_SCHEMA)
+            .filter(|i| i.schema == INSTALLED_SCHEMA && i.backend == backend)
     }
 
     /// Writes the record atomically and durably: its presence must mean a complete install.
     pub fn write(&self, store: &AssetStore) -> crate::Result<()> {
         let mut text = serde_json::to_vec_pretty(self).map_err(PropelError::internal)?;
         text.push(b'\n');
-        crate::fsx::write_atomic(&store.installed_lock(), &text, 0o644)
+        crate::fsx::write_atomic(&store.installed_lock_for(self.backend), &text, 0o644)
     }
 
     /// Why this record does not satisfy `plan` (`None` = it does: skip the install).
@@ -106,11 +137,27 @@ impl InstalledAssets {
                 self.assets_hash
             ));
         }
-        for (role, f) in [
-            ("firecracker", &self.firecracker),
-            ("kernel", &self.kernel),
-            ("rootfs", &self.rootfs),
+        let want_backend = |b: BackendId| (plan.backend == b).then_some(());
+        for (role, f, wanted) in [
+            (
+                "firecracker",
+                self.firecracker.as_ref(),
+                want_backend(BackendId::Firecracker),
+            ),
+            (
+                "kernel",
+                self.kernel.as_ref(),
+                want_backend(BackendId::Firecracker),
+            ),
+            ("runsc", self.runsc.as_ref(), want_backend(BackendId::Gvisor)),
+            ("rootfs", Some(&self.rootfs), Some(())),
         ] {
+            let Some(f) = f else {
+                if wanted.is_some() {
+                    return Some(format!("no {role} is recorded"));
+                }
+                continue;
+            };
             if !f.looks_intact() {
                 return Some(format!("{role} {} is missing or changed size", f.path.display()));
             }

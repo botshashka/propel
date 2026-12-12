@@ -65,6 +65,10 @@ pub enum MemoryBacking {
     /// Firecracker `File` backend on the page cache (`MAP_PRIVATE`). Explicit opt-in only.
     #[serde(rename = "file-4k")]
     File4k,
+    /// gVisor: `runsc restore` copies the checkpoint's pages into the sandbox's own memory file,
+    /// so nothing is shared between instances.
+    #[serde(rename = "memfd")]
+    Memfd,
 }
 
 impl MemoryBacking {
@@ -73,7 +77,33 @@ impl MemoryBacking {
             MemoryBacking::Hugetlb2m => "hugetlb-2m",
             MemoryBacking::Uffd4k => "uffd-4k",
             MemoryBacking::File4k => "file-4k",
+            MemoryBacking::Memfd => "memfd",
         }
+    }
+}
+
+/// What runs an instance (`Health.backend`, `Instance.backend`), decided once when the daemon
+/// starts: a Firecracker microVM on a host with KVM, else a gVisor (`runsc`) sandbox.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendId {
+    #[default]
+    Firecracker,
+    Gvisor,
+}
+
+impl BackendId {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BackendId::Firecracker => "firecracker",
+            BackendId::Gvisor => "gvisor",
+        }
+    }
+}
+
+impl std::fmt::Display for BackendId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -165,7 +195,12 @@ pub struct SlotInfo {
 pub struct AssetsInfo {
     pub provider: String,
     pub assets_hash: String,
+    /// The Firecracker version; empty (and left out) on the gVisor backend.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub firecracker: String,
+    /// The runsc release on the gVisor backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gvisor: Option<String>,
 }
 
 /// `GET /v1/health`.
@@ -175,6 +210,9 @@ pub struct Health {
     pub version: String,
     pub build_id: String,
     pub api: u32,
+    /// What runs instances here (absent from a daemon before v0.2: Firecracker).
+    #[serde(default)]
+    pub backend: BackendId,
     pub host: HostSummary,
     pub memory_backing: MemoryBackingInfo,
     pub hugepages: HugepageInfo,
@@ -995,6 +1033,9 @@ pub struct Instance {
     pub snapshot_name: Option<String>,
     pub state: InstanceState,
     pub slot: Option<u32>,
+    /// What runs it (absent from a daemon before v0.2: Firecracker).
+    #[serde(default)]
+    pub backend: BackendId,
     pub memory_backing: MemoryBacking,
     pub ports: Vec<InstancePort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1552,7 +1593,7 @@ mod tests {
     fn instance_matches_spec_example() {
         let i: Instance = rt(json!({
             "id": "ins_01JF7R", "name": null, "snapshot": "snp_01JF7Q", "state": "ready", "slot": 2,
-            "memory_backing": "hugetlb-2m",
+            "backend": "firecracker", "memory_backing": "hugetlb-2m",
             "ports": [
                 {"guest": 25565, "proto": "tcp", "role": "game", "host": "127.0.0.1:25640", "direct": "10.201.2.2:25565"},
                 {"guest": 8123, "proto": "tcp", "host": "127.0.0.1:25641", "direct": "10.201.2.2:8123"}
@@ -1570,7 +1611,7 @@ mod tests {
     fn failed_instance_carries_its_error() {
         let i: Instance = rt(json!({
             "id": "ins_x", "name": "a", "snapshot": "snp_y", "state": "failed", "slot": null,
-            "memory_backing": "uffd-4k", "ports": [], "timings_ms": {}, "pid": null,
+            "backend": "firecracker", "memory_backing": "uffd-4k", "ports": [], "timings_ms": {}, "pid": null,
             "created_at": "2026-12-09T14:05:44Z",
             "error": {"code": "infra_kvm_entry_failed", "message": "KVM_EXIT_FAIL_ENTRY", "retryable": true}
         }));
@@ -1581,7 +1622,7 @@ mod tests {
     fn a_uffd_instance_carries_its_handler_stats_and_log_offset() {
         let i: Instance = rt(json!({
             "id": "ins_u", "name": null, "snapshot": "snp_y", "state": "ready", "slot": 0,
-            "memory_backing": "uffd-4k", "ports": [], "pid": 7, "created_at": "2026-12-09T14:05:44Z",
+            "backend": "firecracker", "memory_backing": "uffd-4k", "ports": [], "pid": 7, "created_at": "2026-12-09T14:05:44Z",
             "clock": {"offset_ms": 86400000, "target_ns": 1, "guest_wall_delta_ms": 0, "steps": 2,
                       "rng_injected": 0, "first_delta_ms": 412.5, "ur0": "00ff"},
             "timings_ms": {"load": 3.0, "load_to_slp": 120.5, "admit": 4.25, "drain": 61.4},
@@ -1675,7 +1716,7 @@ mod tests {
     #[test]
     fn health_matches_spec_example() {
         let h: Health = rt(
-            json!({"status":"ok","version":"0.1.0","build_id":"a1b2c3d","api":1,
+            json!({"status":"ok","version":"0.1.0","build_id":"a1b2c3d","api":1,"backend":"firecracker",
             "host":{"arch":"x86_64","env":"hyperv-nested","kernel":"7.0.0-1020-azure","cpu":"AMD EPYC 9V74","kvm":true},
             "memory_backing":{"mode":"hugetlb-2m","reason":"hugetlbfs available; pool grown to 3136 pages"},
             "hugepages":{"policy":"dynamic","total":3136,"free":1088,"reserved":2048,"baseline":0},
@@ -1684,7 +1725,7 @@ mod tests {
         );
         assert_eq!(h.memory_backing.mode, MemoryBacking::Hugetlb2m);
         let _: Health = rt(
-            json!({"status":"degraded","version":"0.1.0","build_id":"x","api":1,
+            json!({"status":"degraded","version":"0.1.0","build_id":"x","api":1,"backend":"firecracker",
             "host":{"arch":"aarch64","env":"apple-vz-nested","kernel":"6.8","cpu":"Apple M3","kvm":true},
             "memory_backing":{"mode":"file-4k","reason":"explicit"},
             "hugepages":{"policy":"static","total":0,"free":0,"reserved":0,"baseline":0},
@@ -1994,7 +2035,8 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(v, json!({"id":"x","eligible":false,"ineligible_reasons":[]}));
-        let h: Health = rt(json!({"status":"ok","version":"0.1.0","build_id":"x","api":1,
+        let h: Health = rt(
+            json!({"status":"ok","version":"0.1.0","build_id":"x","api":1,"backend":"firecracker",
             "host":{"arch":"x86_64","env":"kvm-nested","kernel":"k","cpu":"c","kvm":true},
             "memory_backing":{"mode":"uffd-4k","reason":"r"},
             "hugepages":{"policy":"dynamic","total":0,"free":0,"reserved":0,"baseline":0},
@@ -2003,7 +2045,13 @@ mod tests {
             "pid":42,"max_instances":8,"capacity_waiters":0,"disk_tiers_pending":1,
             "reconcile":{"orphans_killed":0,"instances_removed":4,"staging_removed":1,"scratch_removed":0,
                 "slots_torn_down":2,"hot_files_removed":0,"disk_tiers_resumed":1,
-                "leases_released":1,"instances_stopped":1}}));
+                "leases_released":1,"instances_stopped":1}}),
+        );
+        assert_eq!(
+            h.backend,
+            BackendId::Firecracker,
+            "a v0.1 daemon runs Firecracker"
+        );
         let rec = h.reconcile.unwrap();
         assert_eq!(
             (rec.instances_removed, rec.leases_released, rec.instances_stopped),
@@ -2018,8 +2066,12 @@ mod tests {
             MemoryBacking::Hugetlb2m,
             MemoryBacking::Uffd4k,
             MemoryBacking::File4k,
+            MemoryBacking::Memfd,
         ] {
             assert_eq!(serde_json::to_value(m).unwrap(), json!(m.to_string()));
+        }
+        for b in [BackendId::Firecracker, BackendId::Gvisor] {
+            assert_eq!(serde_json::to_value(b).unwrap(), json!(b.to_string()));
         }
         for e in [
             EnvClass::BareMetal,
@@ -2194,7 +2246,7 @@ mod tests {
         let snapshot = json!({"id": "snp_b", "name": "midgame", "eligible": true, "ineligible_reasons": []});
         let instance = json!({
             "id": "ins_b", "name": "a", "snapshot": "snp_b", "state": "ready", "slot": 0, "pid": null,
-            "memory_backing": "hugetlb-2m", "ports": [], "timings_ms": {},
+            "backend": "firecracker", "memory_backing": "hugetlb-2m", "ports": [], "timings_ms": {},
             "created_at": "2026-12-12T00:00:00Z"
         });
         // Bare: no forks, no fork error, no timings.

@@ -809,7 +809,10 @@ impl Builder<'_> {
         let t = Instant::now();
         sleep_checked(settle)?;
         timings.insert("settle".to_owned(), ms_since(t));
-        if r.snapshot.prep {
+        // gVisor: no prep (its checkpoint copies out what the sandbox holds; the guest's page
+        // cache is the host's), recorded as `prep_ms: null`.
+        let gvisor = self.hv.backend() == propel_proto::api::BackendId::Gvisor;
+        if r.snapshot.prep && !gvisor {
             boot::stop_checkpoint("before prep")?;
             progress(BuildPhase::Prep, "GC.run + drop_caches".into());
             let t = Instant::now();
@@ -881,6 +884,20 @@ impl Builder<'_> {
             extra: Map::new(),
         };
         write_boot_log(&staging.join(store::BOOT_LOG), &paper_log, &h.dir)?;
+        let pages_meta = match &files.pages_meta {
+            Some(src) => {
+                let dst = staging.join(crate::gvisor::PAGES_META_IMG);
+                std::fs::copy(src, &dst).map_err(|e| PropelError::io("copy", src, e))?;
+                Some(FileDigest {
+                    sha256: sha256_file(&dst).map_err(|e| PropelError::io("read", &dst, e))?,
+                    bytes: std::fs::metadata(&dst)
+                        .map_err(|e| PropelError::io("read", &dst, e))?
+                        .len(),
+                    extra: Map::new(),
+                })
+            }
+            None => None,
+        };
 
         timings.insert("critical_path".to_owned(), ms_since(t_critical));
         let mut m = new_manifest(Taken {
@@ -899,6 +916,12 @@ impl Builder<'_> {
             guest_uptime_ms: uptime.uptime_ms,
             timings,
         });
+        if let Some(d) = &pages_meta {
+            m.artifacts.set_pages_meta(d);
+        }
+        if gvisor && r.snapshot.prep {
+            m.stats.insert("prep_ms".to_owned(), Value::Null);
+        }
         if eff.store == propel_proto::api::Store::Disk && self.defer_disk_tier {
             snapshots::mark_disk_pending(&mut m);
         }

@@ -90,7 +90,8 @@ pub fn room(fork: crate::instance::Reservation, forks: u32, staging_bytes: u64) 
     let n = u64::from(forks);
     match fork {
         crate::instance::Reservation::Hugepages { pages, .. } => (pages * n, staging_bytes),
-        crate::instance::Reservation::Ram { bytes, .. } => (0, staging_bytes + bytes * n),
+        crate::instance::Reservation::Ram { bytes, .. }
+        | crate::instance::Reservation::Sandbox { bytes, .. } => (0, staging_bytes + bytes * n),
     }
 }
 

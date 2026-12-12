@@ -57,6 +57,7 @@ fn spec() -> SpawnSpec {
         metadata: None,
         metadata_version: 1,
         pages: None,
+        gvisor: None,
     }
 }
 
@@ -554,4 +555,83 @@ fn a_record_names_itself_to_the_metadata_service() {
         check_metadata(&big).unwrap_err().code(),
         propel_proto::ErrorCode::InvalidArgument
     );
+}
+
+#[test]
+fn a_gvisor_sandbox_reserves_ram_and_counts_its_cgroup() {
+    let r = Reservation::for_backing(MemoryBacking::Memfd, 2048);
+    assert_eq!(
+        r,
+        Reservation::Sandbox {
+            bytes: 2 << 30,
+            pid: None
+        }
+    );
+    let r = r.with_pid(7);
+    assert_eq!(
+        serde_json::to_value(r).unwrap(),
+        serde_json::json!({"resource": "sandbox", "bytes": 2u64 << 30, "pid": 7})
+    );
+    // RAM, like a 4 KiB guest: what its cgroup doesn't hold yet is still promised.
+    let used = |r: &Reservation| match r {
+        Reservation::Sandbox { pid: Some(7), .. } => 3 << 29,
+        _ => 0,
+    };
+    assert_eq!(outstanding(&[r], &used), (0, 1 << 29));
+    assert_eq!(
+        cgroup_of("0::/propel/instances/ins_1\n"),
+        Some("propel/instances/ins_1")
+    );
+    assert_eq!(cgroup_of("1:name=systemd:/x\n0::/a/b\n"), Some("a/b"));
+    assert_eq!(cgroup_of("0::/\n"), None, "the root: nothing to read");
+    assert_eq!(cgroup_of("1:cpu:/x\n"), None, "cgroup v1 only");
+    // Only a sandbox's own cgroup counts: the service's holds every sandbox's usage.
+    let id = instance_id();
+    let own = format!("0::/propel/instances/{id}\n");
+    assert_eq!(
+        sandbox_cgroup(&own),
+        Some(format!("propel/instances/{id}").as_str())
+    );
+    assert_eq!(sandbox_cgroup("0::/system.slice/propel.service\n"), None);
+    assert_eq!(sandbox_cgroup("0::/\n"), None);
+    // Its anon and shmem (the memfd), never its page cache.
+    let stat = "anon 1048576\nfile 999999999\nkernel 4096\nshmem 2097152\nshmem_thp 0\nfile_mapped 7\n";
+    assert_eq!(sandbox_bytes(stat), 3 << 20);
+    assert_eq!(sandbox_bytes("anon x\nfile 5\n"), 0);
+    assert_eq!(sandbox_bytes(""), 0);
+    // A sandbox's memory file is named like a file backing's (never loaded by Firecracker).
+    assert_eq!(
+        mem_backend(MemoryBacking::Memfd, Path::new("/h")),
+        serde_json::json!({"backend_type": "File", "backend_path": "/h"})
+    );
+}
+
+#[test]
+fn a_gvisor_spawn_spec_records_its_backend() {
+    use propel_proto::api::BackendId;
+    let mut s = spec();
+    assert_eq!(s.backend(), BackendId::Firecracker);
+    assert_eq!(initial_record(&s).instance.backend, BackendId::Firecracker);
+    s.memory_backing = MemoryBacking::Memfd;
+    s.gvisor = Some(GvisorRestore {
+        runsc: "/r/runsc".into(),
+        root: "/r/roots/r-1".into(),
+        pages_meta: "/s/pages_meta.img".into(),
+        image_dir: "/run/propel/shm/gvisor/ins_1".into(),
+        vcpus: 2,
+        run_mib: 256,
+        tmp_mib: 64,
+    });
+    assert_eq!(s.backend(), BackendId::Gvisor);
+    let r = initial_record(&s);
+    assert_eq!(
+        (r.instance.backend, r.instance.memory_backing),
+        (BackendId::Gvisor, MemoryBacking::Memfd)
+    );
+    // It round-trips (the supervisor's spec file), and is left out when absent.
+    let v = serde_json::to_value(&s).unwrap();
+    assert_eq!(v["gvisor"]["vcpus"], 2);
+    let back: SpawnSpec = serde_json::from_value(v).unwrap();
+    assert_eq!(back.gvisor, s.gvisor);
+    assert!(serde_json::to_value(spec()).unwrap().get("gvisor").is_none());
 }

@@ -67,6 +67,8 @@ struct FakeHv {
     unremovable_player: Cell<bool>,
     /// The protocol the boot's readiness ping saw.
     protocol: Cell<i64>,
+    /// Stands in for the gVisor backend: no prep, a `pages_meta.img` with the checkpoint.
+    gvisor: Cell<bool>,
 }
 
 impl FakeHv {
@@ -83,6 +85,7 @@ impl FakeHv {
             saves_player: Cell::new(true),
             unremovable_player: Cell::new(false),
             protocol: Cell::new(777),
+            gvisor: Cell::new(false),
         }
     }
 }
@@ -102,6 +105,7 @@ struct FakeRunning {
     mem: Vec<u8>,
     fail: Fail,
     calls: Arc<Mutex<Calls>>,
+    gvisor: bool,
 }
 
 impl Drop for FakeRunning {
@@ -150,10 +154,16 @@ impl PausedVm for FakePaused {
         }
         std::fs::write(dst.vmstate(), b"vmstate-bytes").unwrap();
         std::fs::write(dst.mem(), &vm.mem).unwrap();
+        let pages_meta = vm.gvisor.then(|| {
+            let p = dst.path().join(crate::gvisor::PAGES_META_IMG);
+            std::fs::write(&p, b"pages-meta").unwrap();
+            p
+        });
         Ok((
             SnapshotFiles {
                 vmstate: dst.vmstate(),
                 mem: dst.mem(),
+                pages_meta,
                 create_ms: 12.0,
             },
             Exited {
@@ -171,6 +181,14 @@ impl PausedVm for FakePaused {
 }
 
 impl Hypervisor for FakeHv {
+    fn backend(&self) -> propel_proto::api::BackendId {
+        if self.gvisor.get() {
+            propel_proto::api::BackendId::Gvisor
+        } else {
+            propel_proto::api::BackendId::Firecracker
+        }
+    }
+
     fn boot(&self, spec: &VmSpec) -> Result<Box<dyn RunningVm>> {
         self.calls.lock().unwrap().boots.push(spec.clone());
         if self.fail.get() == Fail::Boot {
@@ -236,6 +254,7 @@ impl Hypervisor for FakeHv {
             mem: self.mem.clone(),
             fail: self.fail.get(),
             calls: self.calls.clone(),
+            gvisor: self.gvisor.get(),
         }))
     }
 
@@ -2033,4 +2052,39 @@ mod variants {
         assert_eq!(b.manifest.guest.server.build, 0, "a custom jar has no build");
         assert_eq!(b.lock.server.jar.as_deref(), Some("fork.jar"));
     }
+}
+
+/// On gVisor, prep is skipped (recorded `prep_ms: null`), and the checkpoint's `pages_meta.img`
+/// is committed beside the vmstate, its digest in the manifest.
+#[test]
+fn a_gvisor_build_skips_prep_and_keeps_the_checkpoints_pages_meta() {
+    let fx = Fx::new();
+    fx.hv.gvisor.set(true);
+    // The fake guest has no jcmd: a prep would fail the build.
+    let text = RECIPE.replace("prep = false", "prep = true");
+    let (r, _) = fx.build_with(online(), &fx.recipe(&text), None, &BuildOptions::default());
+    let b = r.unwrap();
+    let m = snapshots::load(&fx.store, &b.manifest.id).unwrap();
+    assert_eq!(m.stats.get("prep_ms"), Some(&Value::Null));
+    assert!(!m.stats.contains_key("prep_gc_ms"));
+    let pm = m.artifacts.pages_meta().unwrap();
+    assert_eq!(pm.sha256, Sha256Hex::of(b"pages-meta"));
+    assert_eq!(pm.bytes, 10);
+    let dir = fx.store.snapshot_dir(&b.manifest.id);
+    assert_eq!(
+        std::fs::read(dir.join(crate::gvisor::PAGES_META_IMG)).unwrap(),
+        b"pages-meta"
+    );
+    // Without prep asked, nothing is recorded for it.
+    let fx = Fx::new();
+    fx.hv.gvisor.set(true);
+    let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+    let m = snapshots::load(&fx.store, &r.unwrap().manifest.id).unwrap();
+    assert!(!m.stats.contains_key("prep_ms"));
+    assert!(m.artifacts.pages_meta().is_some());
+    // Firecracker's snapshot has none.
+    let fx = Fx::new();
+    let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+    let m = snapshots::load(&fx.store, &r.unwrap().manifest.id).unwrap();
+    assert_eq!(m.artifacts.pages_meta(), None);
 }

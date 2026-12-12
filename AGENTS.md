@@ -6,7 +6,8 @@ This file provides guidance to coding agents working in this repository.
 
 Propel (`propel`, alias `ppl`) restores disposable Paper Minecraft servers from Firecracker
 microVM snapshots. One static Rust binary is both the root daemon (`propel serve`: VMs, hugepages,
-UFFD, network slots) and the CLI/HTTP client. `docs/v0.1-spec.md` is the authoritative spec and
+UFFD, network slots) and the CLI/HTTP client. Hosts without `/dev/kvm` run the gVisor backend
+(`runsc` sandboxes, checkpoint/restore) instead. `docs/v0.1-spec.md` is the authoritative spec and
 milestone plan; §8 lists what each milestone must prove.
 
 ## Build & Test
@@ -23,7 +24,7 @@ cargo xtask lima-dev / cargo xtask it --lima -- build …  # macOS: daemon into 
 cargo xtask mac-smoke                                    # macOS pre-release smoke (upgrade over a hot snapshot, reset, prune)
 cargo-zigbuild clippy --workspace --all-targets --target aarch64-unknown-linux-musl -- -D warnings   # and x86_64
 sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r 'select(.profile.test) | .executable')" --ignored   # root-only tests (Linux)
-PROPEL=… IT=… tests/it/run.sh <build|it2|…|it22|it22net|it14fabric|upgrade|cleanup>   # KVM ITs against propel.service (root; `build` first; see kvm-it.yml)
+PROPEL=… IT=… tests/it/run.sh <build|it2|…|it22|it22net|it14fabric|it21|upgrade|cleanup>   # KVM ITs against propel.service (root; `build` first; see kvm-it.yml); it21 = gVisor (after `setup`, with `--backend gvisor` on a KVM host)
 ```
 
 Check locally before pushing rather than iterating through GitHub Actions: cross-check both Linux
@@ -61,7 +62,7 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `assets` (embedded `assets.lock.toml` → `AssetPlan` → `assets_hash`; `LocalBuildProvider`
   downloads with retry + sha256, pulls the OCI base, builds the rootfs with `mke2fs -d`),
   `setup` (group, KVM MSR reports off now and in modprobe.d, `--ci` udev rule, systemd units
-  through a `Runner`), `doctor` (checks → report), `tool` (the host binaries Propel runs:
+  through a `Runner`; `--backend gvisor` writes `serve --backend gvisor` into the unit), `doctor` (checks → report), `tool` (the host binaries Propel runs:
   e2fsprogs, `cp`). `fsx` holds the file primitives everything shares: atomic
   `write_atomic` / `write_json` / `publish` (temp sibling + fsync + rename), `remove_any`,
   `RemoveOnDrop`, `lock_file` / `lock_file_shared` (flock) and `check_no_symlinks`. `log`
@@ -103,7 +104,7 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   pages it grew; `files_pages` counts what its own hot files hold: the probe and `backing` credit
   those towards the one-snapshot-plus-one-instance need, so a restart never refuses over its own
   cache), `vm` (the `RunningVm` → `PausedVm` typestate and the
-  `Hypervisor` trait; `fc::vm::Firecracker` implements it on Linux), `build` (the §5.4 pipeline
+  `Hypervisor` trait; `fc::vm::Firecracker` implements it on Linux; `Hypervisor::backend()` names it), `build` (the §5.4 pipeline
   over a `Hypervisor` and `ImageOps`, so unit tests drive it with fakes; the bake's egress per type
   (`ResolvedRecipe::bake_offline`), and after a Fabric bake `verify_fabric` checks every library and
   the vanilla jar extracted from the image against the lock; the bake writes the
@@ -115,7 +116,35 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `warm`, `rm`, `prune` (expired and stale by default; `keep_expired` / `keep_stale`), `ensure_hot`,
   `make_hot_headroom`: a tight `serve` start evicts the oldest idle hugetlbfs hot tiers whose disk
   tier is ready, never a hot-only one), `hostfp` (this host's fingerprint: vmm, kernel, CPU
-  identity). Restore stack: `pagesource` (the `PageSource` trait a UFFD handler serves from:
+  identity; `vmm.name` is `firecracker` or `gvisor`). gVisor backend (M10b, hosts without KVM):
+  `gvisor` (the portable side: `Runtime` from the installed `runsc`, the OCI `config.json` —
+  systrap, `--network=sandbox`, `--overlay2=root:memory` over a writable root extracted once per
+  image file with `debugfs rdump` (`ensure_root`; keyed by the file's dev/inode/size/mtime too,
+  so a re-bake under the same name never reuses a stale root; `launch.json` is read from a root
+  without following links, `read_launch`), CAP_DAC_OVERRIDE + CAP_SYS_PTRACE, the CPU quota
+  and memory of the VM shape, `cgroupsPath` = the instance cgroup, stdio to files — the inner
+  netns `propel-g<n>` (`eth0` 172.16.0.2/30 + the fixed MAC, `gv0` 172.16.0.1/30 in the slot's
+  netns), the control guard (host `OUTPUT` rejects non-root connections to `10.201.<n>.2:52`),
+  `runsc` arguments: `checkpoint --compression=none`, `restore --background=false`, never
+  `--detach` or `--leave-running`) and `gvisor::linux` (bake/boot/restore through `runsc` on the
+  `fc-spawner` thread, in the foreground so PDEATHSIG kills the sandbox with it; teardown and
+  reconcile delete the container, unmount its `null-netns` bind mounts and the inner netns, and
+  a start sweeps `<shm>/gvisor` (each restore's image dir, hard-linked to its hot file); `runsc`
+  commands run under a timeout).
+  `assets` has a pinned `[gvisor]` per arch (a dated release) with its own `assets_hash`,
+  installed under `$PROPEL_HOME/runtime/gvisor/`; `doctor`'s `auto_backend` and the CLI's
+  `choose_backend` pick it (KVM, root-only included → Firecracker, else gVisor; `serve::decide`
+  refuses with `env_unsupported` when gVisor isn't installed). On gVisor `MemoryBacking::Memfd`
+  admits `memory_mib` against `MemAvailable` − 512 MiB less what live sandboxes' own cgroups
+  (`anon` + `shmem`) don't hold yet, and `SystemHot { admit_ram }` admits a tmpfs hot file the
+  same way, the guest init runs `PROPEL_MODE=run-gvisor|bake-gvisor` with its
+  control server on TCP 52 (the instance dir's `v.sock` is a text file `tcp <addr>:52` that
+  `vsock::connect_with` follows; any other port is `env_unsupported`), restores skip STEP, the
+  snapshot keeps `artifacts.pages_meta`, `stats.prep_ms` is null, and the supervisor's
+  `refuse_on_gvisor` refuses `--clock-offset`, volumes/hibernate/wake (the gateway's wake hook
+  and `PUT …/wake` too; `reconcile_gateways` binds none), `snap`, remote tiers (`prune --remote`
+  too; `serve --remote-url` refuses to start) and port 52 (at build and at restore) with
+  `env_unsupported`. `prune` keeps the other backend's snapshots (`fingerprint.vmm.name`). Restore stack: `pagesource` (the `PageSource` trait a UFFD handler serves from:
   `MappedFile` over the hot tier; `ChunkSource` reads the disk tier in place: a `wake` restores
   from it; both chunked sources share the `PageCache` LRU and the `Telemetry` behind
   `Instance.uffd.disk|remote`, `bytes_before_login` cut at the forwarder's first player,
@@ -204,7 +233,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   daemon. `--json` prints the API's own object, unchanged. `testkit.rs` runs a fake-backed
   daemon in-process for the CLI tests, and `FakeLima` (a scripted `limactl` that starts and stops
   such a daemon) for the bridge's. macOS (M5): `lima.rs` is the Lima bridge, cross-platform and
-  driven through the `Limactl` trait — the embedded template (`lima/propel-vm.yaml.tmpl`), the
+  driven through the `Limactl` trait — the embedded template (`lima/propel-vm.yaml.tmpl`;
+  `VmShape::nested` turns nested virtualization off on an M1/M2, whose daemon then runs gVisor,
+  which doctor warns is unmeasured there), the
   embedded linux-aarch64 `propel` (`PROPEL_LINUX_AARCH64` at build time, a zero-byte stub
   otherwise, which `setup` refuses), `ensure` (health → start a stopped VM → `build_id`
   handshake: an idle daemon of another build is upgraded in place, a busy one refused with
@@ -241,7 +272,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `aarch64-apple-darwin` it builds the linux-aarch64 `propel` first and embeds it, with one
   `PROPEL_BUILD_ID` for both), `lima-dev` (install a fresh daemon into `propel-vm`) and
   `it --lima -- ARGS` (run `tests/it/run.sh` inside `propel-vm`; `tests/it/variants.sh` holds
-  IT-22, IT-22d (network) and IT-14-fabric; `tests/it/remote.sh` holds IT-19a/b against
+  IT-22, IT-22d (network) and IT-14-fabric; `tests/it/gvisor.sh` holds IT-21 (the gVisor
+  backend; kvm-it.yml's `gvisor-x64`, forced, and `gvisor-arm64`, auto on a runner without KVM); `tests/it/remote.sh` holds IT-19a/b against
   `tests/it/objstore.py`, a stdlib S3 subset with fault switches in its own netns behind netem; `mac-smoke` is `it --lima --
   mac-smoke`, the macOS pre-release check). CI: `ci.yml` (Linux, KVM ITs
   in `kvm-it.yml`) and `macos.yml` (fmt, clippy, tests and a darwin dist smoke test).
@@ -269,9 +301,13 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
 - **Runtime inputs are pinned by sha256** in `assets/assets.lock.toml`, and a mismatch is
   `download_failed` (exit 10) with the file discarded. Changing any pin, the guest payload or
   `rootfs_build` changes `assets_hash`, which invalidates every snapshot built on the old one.
+- **The backend never changes a Firecracker host:** `auto` picks Firecracker wherever KVM works,
+  and the Firecracker `assets_hash` is computed as before (gVisor has its own). A snapshot
+  restores only on its own backend (`fingerprint.vmm.name`), and a gVisor sandbox is never left
+  running past its checkpoint (`runsc checkpoint` without `--leave-running`).
 - **`--memory-backing file-4k` is refused on `hyperv-nested` and `apple-vz-nested`**: 4 KiB
   copy-on-write there turns into remote TLB flushes (10–44 s stalls) [CF].
-- **Every Firecracker is forked on an `fc-spawner` thread**, never a pool thread: PDEATHSIG fires
+- **Every Firecracker (and every foreground `runsc`) is forked on an `fc-spawner` thread**, never a pool thread: PDEATHSIG fires
   when the forking *thread* exits, so killing the process that forked it (the daemon, a debug
   boot) leaves 0 VMs. The pre-exec hook
   never allocates (the process is multi-threaded).

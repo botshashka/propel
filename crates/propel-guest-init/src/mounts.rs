@@ -108,8 +108,10 @@ pub fn late(mode: GuestMode, vm: LaunchVm) -> Vec<Mount> {
 }
 
 /// Where `launch.json` is once [`server`] is mounted.
-pub fn launch_path(mode: GuestMode) -> String {
+pub fn launch_path(mode: GuestMode, gvisor: bool) -> String {
     let dir = match mode {
+        // gVisor's server dir is in its root (run) or a bind mount (bake): never a lower dir.
+        _ if gvisor => SERVER_DIR,
         GuestMode::Run => SERVER_LOWER_DIR,
         GuestMode::Bake | GuestMode::Durable => SERVER_DIR,
     };
@@ -218,7 +220,18 @@ mod tests {
             "lowerdir=/srv/paper,upperdir=/run/ov/upper,workdir=/run/ov/work"
         );
         assert_eq!(ov.mkdir, ["/run/ov", "/run/ov/upper", "/run/ov/work"]);
-        assert_eq!(launch_path(GuestMode::Run), "/srv/paper/.propel/launch.json");
+        assert_eq!(
+            launch_path(GuestMode::Run, false),
+            "/srv/paper/.propel/launch.json"
+        );
+        assert_eq!(
+            launch_path(GuestMode::Run, true),
+            "/srv/server/.propel/launch.json"
+        );
+        assert_eq!(
+            launch_path(GuestMode::Bake, true),
+            "/srv/server/.propel/launch.json"
+        );
     }
 
     #[test]
@@ -237,7 +250,10 @@ mod tests {
         );
         let targets: Vec<_> = l.iter().map(|m| m.target).collect();
         assert_eq!(targets, ["/run", "/tmp"]);
-        assert_eq!(launch_path(GuestMode::Durable), "/srv/server/.propel/launch.json");
+        assert_eq!(
+            launch_path(GuestMode::Durable, false),
+            "/srv/server/.propel/launch.json"
+        );
     }
 
     #[test]
@@ -253,6 +269,9 @@ mod tests {
         );
         assert_eq!(l.len(), 2);
         assert_eq!(l[0].data, "size=64m,mode=0755");
-        assert_eq!(launch_path(GuestMode::Bake), "/srv/server/.propel/launch.json");
+        assert_eq!(
+            launch_path(GuestMode::Bake, false),
+            "/srv/server/.propel/launch.json"
+        );
     }
 }

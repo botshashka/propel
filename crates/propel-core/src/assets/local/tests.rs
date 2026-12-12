@@ -120,20 +120,20 @@ fn installs_everything_then_a_second_run_downloads_nothing() {
     assert!(stats.bytes > 0);
     assert_eq!(rt.assets_hash, fx.plan.assets_hash());
     assert_eq!(
-        rt.firecracker.path,
+        rt.firecracker.as_ref().unwrap().path,
         d.path().join("runtime/firecracker/v1.18.0-x86_64/firecracker")
     );
-    assert_eq!(rt.firecracker.sha256, Sha256Hex::of(FC_BIN));
+    assert_eq!(rt.firecracker.as_ref().unwrap().sha256, Sha256Hex::of(FC_BIN));
     assert_eq!(
-        rt.kernel.path,
+        rt.kernel.as_ref().unwrap().path,
         d.path().join("runtime/kernel/vmlinux-6.1.155-x86_64")
     );
-    assert_eq!(rt.kernel.sha256, Sha256Hex::of(KERNEL));
+    assert_eq!(rt.kernel.as_ref().unwrap().sha256, Sha256Hex::of(KERNEL));
     assert_eq!(rt.rootfs.path, store.rootfs(&rt.assets_hash));
     use std::os::unix::fs::PermissionsExt;
     let m = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    assert_eq!(m(&rt.firecracker.path), 0o755);
-    assert_eq!(m(&rt.kernel.path), 0o444);
+    assert_eq!(m(&rt.firecracker.as_ref().unwrap().path), 0o755);
+    assert_eq!(m(&rt.kernel.as_ref().unwrap().path), 0o444);
     assert_eq!(m(&rt.rootfs.path), 0o444);
     assert_eq!(PACKS.with(Cell::get), 1);
     let tree = TREE.with(|t| t.borrow().clone());
@@ -166,7 +166,10 @@ fn installs_everything_then_a_second_run_downloads_nothing() {
     // The kernel is a hard link to its verified download: installing it copied nothing.
     use std::os::unix::fs::MetadataExt;
     let ino = |p: &Path| fs::metadata(p).unwrap().ino();
-    assert_eq!(ino(&rt.kernel.path), ino(&store.dl(&fx.plan.kernel.sha256)));
+    assert_eq!(
+        ino(&rt.kernel.as_ref().unwrap().path),
+        ino(&store.dl(&fx.plan.kernel.sha256))
+    );
 
     // Only the rootfs gone: only its inputs are needed, both from the download cache.
     fs::remove_file(&rt.rootfs.path).unwrap();
@@ -200,7 +203,11 @@ fn a_corrupted_cache_entry_is_downloaded_again() {
     let store = AssetStore::new(d.path());
     let p = provider(t.clone());
     let (rt, _) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
-    for f in [&rt.firecracker.path, &rt.kernel.path, &rt.rootfs.path] {
+    for f in [
+        &rt.firecracker.as_ref().unwrap().path,
+        &rt.kernel.as_ref().unwrap().path,
+        &rt.rootfs.path,
+    ] {
         fs::remove_file(f).unwrap();
     }
     let layer_dl = store.dl(&fx.plan.base.layers[0].digest.into());
@@ -215,7 +222,7 @@ fn a_corrupted_cache_entry_is_downloaded_again() {
         "kernel + layer again; fc + jdk cached"
     );
     assert_eq!(rt2, rt);
-    assert_eq!(fs::read(&rt.kernel.path).unwrap(), KERNEL);
+    assert_eq!(fs::read(&rt.kernel.as_ref().unwrap().path).unwrap(), KERNEL);
 }
 
 #[test]
@@ -234,8 +241,8 @@ fn a_refused_re_pin_leaves_the_installed_assets_alone() {
     for re_pinned in [kernel, fc] {
         let e = p.ensure(&re_pinned, &store, &NoProgress).unwrap_err();
         assert_eq!(e.exit_code(), 10, "{e}");
-        assert_eq!(fs::read(&rt.kernel.path).unwrap(), KERNEL);
-        assert_eq!(fs::read(&rt.firecracker.path).unwrap(), FC_BIN);
+        assert_eq!(fs::read(&rt.kernel.as_ref().unwrap().path).unwrap(), KERNEL);
+        assert_eq!(fs::read(&rt.firecracker.as_ref().unwrap().path).unwrap(), FC_BIN);
     }
     let (rt2, stats) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
     assert_eq!(rt2, rt);
@@ -405,4 +412,166 @@ fn new_uses_mke2fs_and_the_euid() {
     let p = LocalBuildProvider::new(Fake::with(vec![]));
     assert!(std::ptr::fn_addr_eq(p.pack, rootfs::mke2fs as Pack));
     assert_eq!(p.preserve_owner, crate::is_root());
+}
+
+const RUNSC_BIN: &[u8] = b"\x7fELF runsc";
+const GVISOR_URL: &str = "https://example.com/gvisor.tar.zstd";
+
+fn gvisor_tar() -> Vec<u8> {
+    Tar::new()
+        .file("./runsc", RUNSC_BIN, 0o755)
+        .dir("gvisor-bin/")
+        .file("gvisor-bin/gvisor_sentry", b"sentry", 0o700)
+        .file("gvisor-bin/gvisor_gofer", b"gofer", 0o755)
+        .file("gvisor-bin/nested/x", b"ignored", 0o755)
+        .symlink("gvisor-bin/link", "gvisor_sentry")
+        .file("README", b"ignored", 0o644)
+        .zst()
+}
+
+/// The fixture's plan for the gVisor backend: the gVisor tarball instead of Firecracker and
+/// the kernel (whose routes stay, never requested).
+fn gvisor_fixture() -> Fixture {
+    let mut fx = fixture(payload());
+    let tar = gvisor_tar();
+    fx.plan.backend = propel_proto::api::BackendId::Gvisor;
+    fx.plan.gvisor = Some((
+        "release-1".into(),
+        crate::assets::GvisorAsset {
+            url: GVISOR_URL.into(),
+            sha256: Sha256Hex::of(&tar),
+            binary_sha256: Sha256Hex::of(RUNSC_BIN),
+        },
+    ));
+    fx.routes.push((GVISOR_URL.into(), vec![ok(&tar)]));
+    fx
+}
+
+#[test]
+fn a_gvisor_install_brings_runsc_its_sidecars_and_the_rootfs_only() {
+    use crate::assets::installed::InstalledAssets;
+    use propel_proto::api::BackendId;
+    use std::os::unix::fs::PermissionsExt;
+    let fx = gvisor_fixture();
+    let t = Fake::with(fx.routes.clone());
+    let d = tempfile::tempdir().unwrap();
+    let store = AssetStore::new(d.path());
+    let p = provider(t.clone());
+    let (rt, stats) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
+    // gVisor, the JDK and the layer: no Firecracker, no kernel.
+    assert_eq!((stats.downloads, stats.cached), (3, 0));
+    assert!(
+        !t.urls().iter().any(|u| u == FC_URL || u == KERNEL_URL),
+        "{:?}",
+        t.urls()
+    );
+    assert_eq!((rt.firecracker.as_ref(), rt.kernel.as_ref()), (None, None));
+    let runsc = rt.runsc.clone().unwrap();
+    assert_eq!(runsc.path, store.runsc("release-1", Arch::X86_64));
+    assert_eq!(runsc.sha256, Sha256Hex::of(RUNSC_BIN));
+    let m = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(m(&runsc.path), 0o755);
+    let bin = store.gvisor_dir("release-1", Arch::X86_64).join("gvisor-bin");
+    assert_eq!(fs::read(bin.join("gvisor_sentry")).unwrap(), b"sentry");
+    assert_eq!(m(&bin.join("gvisor_sentry")), 0o755, "every sidecar executable");
+    let mut names: Vec<String> = fs::read_dir(&bin)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["gvisor_gofer", "gvisor_sentry"], "plain files only");
+    assert!(
+        !store
+            .gvisor_dir("release-1", Arch::X86_64)
+            .join("README")
+            .exists()
+    );
+    // Recorded under its own lock, beside a Firecracker install's.
+    let rec = InstalledAssets::new(&fx.plan, ProviderKind::LocalBuild, &rt);
+    rec.write(&store).unwrap();
+    assert!(store.installed_lock_for(BackendId::Gvisor).is_file());
+    assert_eq!(InstalledAssets::read(&store), None);
+    let back = InstalledAssets::read_for(&store, BackendId::Gvisor).unwrap();
+    assert_eq!(back.backend, BackendId::Gvisor);
+    assert_eq!(back.runtime(), rt);
+    assert_eq!(back.mismatch(&fx.plan), None);
+    assert_eq!(back.firecracker_path(), PathBuf::new());
+    assert_eq!(back.kernel_path(), PathBuf::new());
+    // A second run downloads nothing.
+    let (rt2, stats2) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
+    assert_eq!((rt2, stats2.downloads, stats2.cached), (rt, 0, 0));
+    // runsc gone: the record says so, and the next run fetches only gVisor again (cached).
+    fs::remove_file(&runsc.path).unwrap();
+    assert!(
+        back.mismatch(&fx.plan).unwrap().contains("runsc"),
+        "{:?}",
+        back.mismatch(&fx.plan)
+    );
+    let (_, stats3) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
+    assert_eq!((stats3.downloads, stats3.cached), (0, 1));
+    assert!(runsc.path.is_file());
+    // A record without runsc doesn't satisfy a gVisor plan; one without Firecracker, not a
+    // Firecracker plan.
+    let no_runsc = InstalledAssets {
+        runsc: None,
+        ..back.clone()
+    };
+    assert_eq!(
+        no_runsc.mismatch(&fx.plan).as_deref(),
+        Some("no runsc is recorded")
+    );
+    let mut fc_plan = fx.plan.clone();
+    fc_plan.backend = BackendId::Firecracker;
+    fc_plan.gvisor = None;
+    let as_fc = InstalledAssets {
+        assets_hash: fc_plan.assets_hash(),
+        ..back
+    };
+    assert_eq!(
+        as_fc.mismatch(&fc_plan).as_deref(),
+        Some("no firecracker is recorded")
+    );
+}
+
+#[test]
+fn install_gvisor_verifies_runsc_and_leaves_nothing_on_failure() {
+    let d = tempfile::tempdir().unwrap();
+    let tar = d.path().join("g.tar.zstd");
+    let dir = d.path().join("gvisor/release-1-x86_64");
+    let left = || {
+        let mut v: Vec<String> = fs::read_dir(d.path().join("gvisor"))
+            .map(|r| r.map(|e| e.unwrap().file_name().into_string().unwrap()).collect())
+            .unwrap_or_default();
+        v.sort();
+        v
+    };
+    // A runsc that isn't the pinned one: download_failed, nothing installed.
+    fs::write(&tar, gvisor_tar()).unwrap();
+    let e = install_gvisor(&tar, GVISOR_URL, Sha256Hex::of(b"other"), &dir).unwrap_err();
+    assert_eq!(e.exit_code(), 10, "{e}");
+    assert!(
+        e.to_string().contains(GVISOR_URL) && e.to_string().contains("runsc"),
+        "{e}"
+    );
+    assert!(left().is_empty(), "{:?}", left());
+    // No runsc in it.
+    fs::write(&tar, Tar::new().file("gvisor-bin/x", b"x", 0o755).zst()).unwrap();
+    let e = install_gvisor(&tar, GVISOR_URL, Sha256Hex::of(RUNSC_BIN), &dir).unwrap_err();
+    assert!(e.to_string().contains("the tarball has no runsc"), "{e}");
+    assert!(left().is_empty());
+    // Not zstd at all.
+    fs::write(&tar, b"not zstd").unwrap();
+    assert!(install_gvisor(&tar, GVISOR_URL, Sha256Hex::of(RUNSC_BIN), &dir).is_err());
+    assert!(left().is_empty());
+    // Missing.
+    let e = install_gvisor(&d.path().join("nope"), GVISOR_URL, Sha256Hex::of(RUNSC_BIN), &dir).unwrap_err();
+    assert!(e.to_string().contains("nope"), "{e}");
+    // A good one replaces what was there, whole.
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("stale"), b"x").unwrap();
+    fs::write(&tar, gvisor_tar()).unwrap();
+    install_gvisor(&tar, GVISOR_URL, Sha256Hex::of(RUNSC_BIN), &dir).unwrap();
+    assert_eq!(fs::read(dir.join("runsc")).unwrap(), RUNSC_BIN);
+    assert!(!dir.join("stale").exists());
+    assert_eq!(left(), ["release-1-x86_64"]);
 }

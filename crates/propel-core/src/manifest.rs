@@ -240,6 +240,24 @@ pub struct Artifacts {
     pub extra: Extra,
 }
 
+/// `artifacts.pages_meta`: a gVisor checkpoint's `pages_meta.img`, kept beside its vmstate
+/// (an extra field: a reader that doesn't know it preserves it).
+pub const PAGES_META: &str = "pages_meta";
+
+impl Artifacts {
+    /// The gVisor `pages_meta.img` digest, when the snapshot has one.
+    pub fn pages_meta(&self) -> Option<FileDigest> {
+        serde_json::from_value(self.extra.get(PAGES_META)?.clone()).ok()
+    }
+
+    pub fn set_pages_meta(&mut self, d: &FileDigest) {
+        self.extra.insert(
+            PAGES_META.to_owned(),
+            serde_json::to_value(d).expect("a digest serialises"),
+        );
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestPort {
     pub guest: u16,

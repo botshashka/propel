@@ -47,6 +47,7 @@ fn link(proxy: u16, backend: u16, k: u8) -> Link {
 const NET: SlotNet = SlotNet {
     base: Ipv4Addr::new(10, 201, 0, 0),
     port_base: crate::net::slots::PORT_BASE,
+    link: crate::net::slots::GuestLink::Tap,
 };
 
 #[test]

@@ -536,7 +536,7 @@ impl Verifier {
         found.as_ref().map(|p| format!("{what} {p}"))
     }
 
-    /// Every problem with `m`'s vmstate and images.
+    /// Every problem with `m`'s vmstate, images and (gVisor) `pages_meta.img`.
     pub fn files(&mut self, store: &Store, m: &Manifest) -> Vec<String> {
         let a = &m.artifacts;
         let mut problems: Vec<String> = Vec::new();
@@ -552,6 +552,15 @@ impl Verifier {
                 Path::new(&img.path),
                 &img.sha256,
                 img.bytes,
+            ));
+        }
+        // A gVisor checkpoint's page index, which every restore hands to runsc.
+        if let Some(d) = a.pages_meta() {
+            problems.extend(self.check(
+                "pages_meta",
+                &store.snapshot_dir(&m.id).join(crate::gvisor::PAGES_META_IMG),
+                &d.sha256,
+                d.bytes,
             ));
         }
         problems
@@ -1182,6 +1191,9 @@ impl Plan<'_> {
 
 /// Why a snapshot is stale: every reason it can't restore here but its expiry, which is
 /// `keep_expired`'s alone to keep (an expired snapshot is ineligible too).
+/// The stale field naming a snapshot of the other backend ([`prune`] keeps those).
+const OTHER_BACKEND: &str = "fingerprint.vmm.name";
+
 fn stale_fields(el: &crate::eligibility::Eligibility) -> Vec<&str> {
     el.reasons
         .iter()
@@ -1213,8 +1225,8 @@ pub fn check_prune(req: &PruneRequest) -> Result<()> {
 /// `snapshots prune`. Always removes leftovers of interrupted operations, snapshot dirs without
 /// a manifest or with a malformed one, `invalid` and lost (memory-only, hot file gone)
 /// snapshots, orphan hot files and unreferenced recipes, images and blobs; expired and stale
-/// (needs `host`) snapshots unless `keep_expired` / `keep_stale`. `keep_last` and `verify`
-/// remove more. A snapshot this build can't fully judge
+/// (needs `host`) snapshots unless `keep_expired` / `keep_stale` (never another backend's:
+/// `vmm.name` differs). `keep_last` and `verify` remove more. A snapshot this build can't fully judge
 /// (a newer schema or unknown values) is never removed. The caller holds the store lock
 /// exclusively.
 pub fn prune(
@@ -1313,7 +1325,17 @@ pub fn prune(
             .then(|| stale_fields(&el))
             .filter(|f| !f.is_empty())
         {
-            Some((PruneReason::Stale, Some(fields.join(", "))))
+            if fields.contains(&OTHER_BACKEND) {
+                // Another backend's (a host switched with `setup --backend`): it restores again
+                // once the host switches back, so only `snapshots rm` removes it.
+                warnings.push(format!(
+                    "kept {} (stale): built for the {} backend; `propel snapshots rm` removes it",
+                    m.id, m.fingerprint.vmm.name
+                ));
+                None
+            } else {
+                Some((PruneReason::Stale, Some(fields.join(", "))))
+            }
         } else if req.verify {
             let mut problems = verifier.files(store, &m);
             if problems.is_empty()

@@ -60,7 +60,7 @@ Every command accepts `--json`, `ppl` works as a short alias, and exit codes map
 
 ## How it works
 
-- **Hardware isolation & memory restore:** Each instance runs in a Firecracker KVM microVM with its own network namespace. `spawn` restores guest memory from 2 MiB hugepages (`hugetlbfs`) or demand-pages compressed chunks via `userfaultfd`, steps the guest wall clock over `vsock`, and reseeds kernel entropy before admitting traffic. VMs are never resumed in place; rollback is kill-and-restore.
+- **Hardware isolation & memory restore:** Each instance runs in a Firecracker KVM microVM (a gVisor sandbox on hosts without KVM) with its own network namespace. `spawn` restores guest memory from 2 MiB hugepages (`hugetlbfs`) or demand-pages compressed chunks via `userfaultfd`, steps the guest wall clock over `vsock`, and reseeds kernel entropy before admitting traffic. VMs are never resumed in place; rollback is kill-and-restore.
 - **Zero-kick rollbacks:** On `propel reset`, the forwarder holds incoming reconnects, sends vanilla `minecraft:transfer` (1.20.5+), swaps the VM behind the same port, rewrites the reconnect's transfer intent so stock `accepts-transfers=false` servers admit it, and splices clients into the fresh instance.
 - **JVM clock-jump & volume safety:** A 130-line JDK 25 bytecode agent moves `java.util.Timer` onto a monotonic clock without modifying Paper or disabling its watchdog. Persistent volumes enforce single-writer `disk_generation` leases and main-thread world flushes (`World#save(true)`), falling back to a clean cold boot if a disk has moved past its snapshot.
 
@@ -73,7 +73,9 @@ sudo propel setup
 propel init my-server --accept-eula && cd my-server && propel build && propel spawn
 ```
 
-**macOS (Apple M3 or later):**
+**Linux without KVM (`x86_64` / `arm64`, e.g. most cloud VMs and CI runners without nested virtualization):** the same commands. `setup` installs gVisor instead of Firecracker and the daemon runs each instance in a `runsc` sandbox (checkpoint/restore, ~300–600 ms median warm restores on CI runners, p95 ≈ 1.1 s). There is no page sharing between instances (~1.5 GiB each, and each is admitted at its whole memory), and the clock offset, volumes, `snap` and remote tiers are Firecracker-only. `propel serve --backend gvisor` forces it on a KVM host.
+
+**macOS (Apple silicon):**
 
 ```bash
 brew install lima
@@ -81,7 +83,7 @@ propel setup
 propel init my-server --accept-eula && cd my-server && propel build && propel spawn
 ```
 
-On macOS, Propel manages an Ubuntu 24.04 Lima VM automatically: it starts on demand, powers off after 30 minutes idle, and upgrades itself when idle. Nested virtualization adds latency (~400 ms warm restores). M1/M2 Macs lack nested KVM; a gVisor backend is planned.
+On macOS, Propel manages an Ubuntu 24.04 Lima VM automatically: it starts on demand, powers off after 30 minutes idle, and upgrades itself when idle. Nested virtualization adds latency (~400 ms warm restores). M1/M2 Macs lack nested KVM: their VM runs the gVisor backend instead (unmeasured there).
 
 ## CI, tests & API
 

@@ -118,7 +118,8 @@ daemon_flags() {
 daemon_pid() { systemctl show -p MainPID --value propel.service; }
 
 # What a run can leave behind that the next one would trip over: instances Propel lists,
-# Firecracker processes, a native Paper. Prints them to stderr and succeeds if there are any.
+# Firecracker processes or a gVisor sandbox, a native Paper. Prints them to stderr and succeeds
+# if there are any.
 strays() {
   local n found=1
   n=$(sudo "$P" --json ls --all | jq length) || die "propel ls --all failed"
@@ -127,6 +128,10 @@ strays() {
     found=0
   fi
   pgrep -a -x firecracker >&2 && found=0
+  # A gVisor sandbox: runsc, its sentry, its null-netns bind mount or inner netns.
+  pgrep -a -x 'runsc|gvisor_sentry' >&2 && found=0
+  if grep null-netns /proc/self/mountinfo >&2; then found=0; fi
+  if ip netns list | grep '^propel-g' >&2; then found=0; fi
   if [ -s "$NATIVE_PID" ] && kill -0 "$(cat "$NATIVE_PID")" 2> /dev/null; then
     log "native Paper (pid $(cat "$NATIVE_PID")) is running"
     found=0
@@ -177,8 +182,8 @@ timer_sample() {
 # wall-clock Timer catching up a +24 h step runs 172,800 times). Windows are guest nanoTime,
 # read with the counts: the clock the timers run on, which no host clock step moves.
 #
-# `timers_ok TAG S1 S2 [catchup]`: with `catchup` (a wake from the disk tier), one sub-50 ms gap
-# passes while both counts stay within expect + 1. Faulting the world in from compressed chunks
+# `timers_ok TAG S1 S2 [catchup]`: with `catchup` (a wake from the disk tier, a gVisor restore),
+# one sub-50 ms gap passes while both counts stay within expect + 1. Faulting the world in from compressed chunks
 # can stall the guest ≥ 500 ms once, and a fixed-rate timer then runs its missed period back to
 # back: one pair, one extra run at most. The probe's min gap spans its last 16 runs (~8 s), so
 # it still sees that pair from the wake. A storm — a clock step's catch-up, a timer that keeps
@@ -204,7 +209,7 @@ timers_ok() {
   if ! awk -v s="${b[2]}" -v t="${b[3]}" 'BEGIN { exit !((s < 0 || s >= 50) && (t < 0 || t >= 50)) }'; then
     [ "${4:-}" = catchup ] && [ $((ds - expect)) -le 1 ] && [ $((dtm - expect)) -le 1 ] \
       || die "$1: a timer ran twice within 50 ms (catch-up storm)"
-    log "$1: tolerated one catch-up after the disk-tier wake (counts within ~$expect + 1)"
+    log "$1: tolerated one catch-up pair (counts within ~$expect + 1)"
   fi
   local due=$((b[4] / 500))
   [ "${b[0]}" -le $((due + 2)) ] && [ "${b[1]}" -le $((due + 2)) ] \
@@ -251,18 +256,24 @@ log_clean() {
 }
 
 # Ladder row 6: LuckPerms' watch-files covers a new directory's inode (inotify wd in the JVM's
-# fdinfo), and the probe's own WatchService sees events.
+# fdinfo), and the probe's own WatchService sees events. With LADDER_NO_FDINFO=1 (gVisor, whose
+# procfs lists an inotify fd's flags but none of its watches) only the probe's events count.
 watch_ok() {
   local f=$1 tag=$2 pid before
-  pid=$(idebug "$f" control '{"op":"health"}' | jq -r .java.pid)
   before=$(probe "$f" /state | jq .watchEvents)
-  gsh "$f" "D=/srv/server/plugins/LuckPerms/wt-$tag; mkdir \$D; touch /srv/server/plugins/LuckPerms/touch-$tag
+  if [ "${LADDER_NO_FDINFO:-}" = 1 ]; then
+    gsh "$f" "mkdir /srv/server/plugins/LuckPerms/wt-$tag; touch /srv/server/plugins/LuckPerms/touch-$tag" > /dev/null \
+      || die "$(id_of "$f"): mkdir/touch under plugins/LuckPerms"
+  else
+    pid=$(idebug "$f" control '{"op":"health"}' | jq -r .java.pid)
+    gsh "$f" "D=/srv/server/plugins/LuckPerms/wt-$tag; mkdir \$D; touch /srv/server/plugins/LuckPerms/touch-$tag
     INO=\$(printf '%x' \$(stat -c %i \$D)); ok=0
     for i in \$(seq 1 300); do
       for fd in /proc/$pid/fd/*; do case \"\$(readlink \$fd 2>/dev/null)\" in *inotify*) grep -q \"ino:\$INO \" /proc/$pid/fdinfo/\${fd##*/} && ok=1;; esac; done
       [ \$ok = 1 ] && break; sleep 0.01
     done
     [ \$ok = 1 ]" > /dev/null || die "$(id_of "$f"): LuckPerms' watch didn't cover a new directory"
+  fi
   for _ in $(seq 1 50); do
     [ "$(probe "$f" /state | jq .watchEvents)" -ge $((before + 2)) ] && return 0
     sleep 0.1
@@ -294,7 +305,8 @@ ladder() {
   watch_ok "$f" "$tag"
   sleep 1
   s2=$(timer_sample "$f")
-  timers_ok "$id" "$s1" "$s2"
+  # shellcheck disable=SC2086 # LADDER_TIMERS is one word or none
+  timers_ok "$id" "$s1" "$s2" ${LADDER_TIMERS:-}
   log_clean "$f" "g$tag was successfully created"
 }
 

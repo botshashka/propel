@@ -105,6 +105,8 @@ impl StagingDir {
 pub struct SnapshotFiles {
     pub vmstate: PathBuf,
     pub mem: PathBuf,
+    /// gVisor's `pages_meta.img`, kept beside the vmstate.
+    pub pages_meta: Option<PathBuf>,
     /// `PUT /snapshot/create`.
     pub create_ms: f64,
 }
@@ -141,8 +143,13 @@ pub struct BakeReport {
     pub log_tail: Vec<String>,
 }
 
-/// Boots VMs (Firecracker in v0.1).
+/// Boots VMs: Firecracker microVMs, or gVisor sandboxes.
 pub trait Hypervisor {
+    /// What it runs. A gVisor snapshot skips the guest's prep (its memory is copied out by
+    /// page, with no balloon or page cache of its own to drop).
+    fn backend(&self) -> propel_proto::api::BackendId {
+        propel_proto::api::BackendId::Firecracker
+    }
     /// A run-mode boot, returned once ready (`Done (` + `spec.ready`).
     fn boot(&self, spec: &VmSpec) -> Result<Box<dyn RunningVm>>;
     /// A bake-mode boot: ready at `Done (`, then a clean `shutdown` and power-off. The image is

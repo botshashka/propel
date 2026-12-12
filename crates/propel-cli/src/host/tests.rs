@@ -70,7 +70,7 @@ impl Transport for NoNetwork {
     }
 }
 
-/// Installs three small files and reports four downloads.
+/// Installs three small files (runsc and the rootfs for gVisor) and reports four downloads.
 #[derive(Clone, Debug, Default)]
 struct FakeProvider(Arc<AtomicUsize>);
 impl AssetProvider for FakeProvider {
@@ -95,8 +95,19 @@ impl AssetProvider for FakeProvider {
         Ok((
             RuntimeAssets {
                 assets_hash: hash,
-                firecracker: put("firecracker/fc", b"fc")?,
-                kernel: put("kernel/vmlinux", b"kernel")?,
+                // A gVisor plan: runsc instead of Firecracker and its kernel.
+                firecracker: match plan.gvisor {
+                    None => Some(put("firecracker/fc", b"fc")?),
+                    Some(_) => None,
+                },
+                kernel: match plan.gvisor {
+                    None => Some(put("kernel/vmlinux", b"kernel")?),
+                    Some(_) => None,
+                },
+                runsc: match plan.gvisor {
+                    Some(_) => Some(put("gvisor/runsc", b"runsc")?),
+                    None => None,
+                },
                 rootfs: put("rootfs/root.ext4", b"rootfs")?,
             },
             DownloadStats {
@@ -337,10 +348,21 @@ fn doctor_unprivileged_and_without_kvm() {
 
     f.kvm = KvmFacts::missing();
     f.is_root = true;
+    // No KVM: Firecracker can't run, gVisor is the backend; its runtime isn't installed yet.
     let r = Host::new(HostSnapshot::Linux(Box::new(f))).run(&["doctor", "--json"]);
     assert_eq!(r.code, 8);
-    assert_eq!(json(&r.out)["checks"][0]["status"], "fail");
-    assert!(err_body(&r).error.message.contains("KVM: no /dev/kvm"));
+    let v = json(&r.out);
+    assert_eq!(v["backend"], "gvisor");
+    assert_eq!(v["checks"][0]["status"], "warn");
+    assert!(
+        v["checks"][0]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Firecracker can't run here"),
+        "{v}"
+    );
+    assert_eq!(v["checks"][1]["status"], "pass");
+    assert!(err_body(&r).error.message.contains("Runtime assets"), "{}", r.err);
 }
 
 #[test]
@@ -371,7 +393,7 @@ Ready: this Mac can run Propel (its Linux VM, propel-vm, starts on demand and sl
     assert_eq!(r.code, 8);
     assert!(
         r.out
-            .ends_with("3 problems: run the hints above, then propel doctor again.\n"),
+            .ends_with("2 problems: run the hints above, then propel doctor again.\n"),
         "{}",
         r.out
     );
@@ -455,7 +477,7 @@ fn setup_human_output() {
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(
         r.out.starts_with(&format!(
-            "propel {} · Linux x86_64 · AMD EPYC 7763 64-Core Processor · hyperv-nested\n\n✓ Runtime assets  installed in ",
+            "propel {} · Linux x86_64 · AMD EPYC 7763 64-Core Processor · hyperv-nested\n\n✓ Backend         Firecracker microVMs\n✓ Runtime assets  installed in ",
             env!("CARGO_PKG_VERSION")
         )),
         "{}",
@@ -607,7 +629,8 @@ fn setup_refusals() {
 
     let mut f = linux("aws-kvm-nested.json");
     f.kvm = KvmFacts::missing();
-    let r = Host::new(HostSnapshot::Linux(Box::new(f.clone()))).run(&["setup"]);
+    let r = Host::new(HostSnapshot::Linux(Box::new(f.clone()))).run(&["setup", "--backend", "firecracker"]);
+    assert_eq!(r.code, 8);
     assert!(
         r.err
             .contains("no /dev/kvm on this host; enable nested virtualization for this VM"),
@@ -616,7 +639,7 @@ fn setup_refusals() {
     );
     let mut arm = linux("lima-apple-vz.json");
     arm.kvm = KvmFacts::missing();
-    let r = Host::new(HostSnapshot::Linux(Box::new(arm))).run(&["setup"]);
+    let r = Host::new(HostSnapshot::Linux(Box::new(arm))).run(&["setup", "--backend", "firecracker"]);
     assert!(r.err.contains("gVisor backend"), "{}", r.err);
 
     let r =
@@ -741,4 +764,182 @@ fn ctx_debug_hides_the_boxes() {
     for depth in [ProbeDepth::Quick, ProbeDepth::Backing, ProbeDepth::Full] {
         assert_eq!(h.ctx().probe(depth), golden("aws-kvm-nested.json"));
     }
+}
+
+// ---- the gVisor backend ----
+
+fn no_kvm(name: &str) -> HostSnapshot {
+    let mut f = linux(name);
+    f.kvm = KvmFacts::missing();
+    HostSnapshot::Linux(Box::new(f))
+}
+
+fn serve_args(argv: &[&str]) -> crate::cli::ServeArgs {
+    use clap::Parser;
+    let cli =
+        crate::cli::Cli::try_parse_from(["propel", "serve"].into_iter().chain(argv.iter().copied())).unwrap();
+    let crate::cli::Cmd::Serve(a) = cli.cmd else {
+        panic!()
+    };
+    a
+}
+
+#[test]
+fn choose_backend_follows_kvm_unless_forced() {
+    use crate::cli::BackendArg;
+    use propel_proto::api::BackendId;
+    let kvm = linux("aws-kvm-nested.json");
+    let HostSnapshot::Linux(none) = no_kvm("aws-kvm-nested.json") else {
+        unreachable!()
+    };
+    let choose = crate::host::choose_backend;
+    assert_eq!(choose(BackendArg::Auto, &kvm).unwrap(), BackendId::Firecracker);
+    assert_eq!(choose(BackendArg::Auto, &none).unwrap(), BackendId::Gvisor);
+    assert_eq!(choose(BackendArg::Gvisor, &kvm).unwrap(), BackendId::Gvisor);
+    assert_eq!(
+        choose(BackendArg::Firecracker, &kvm).unwrap(),
+        BackendId::Firecracker
+    );
+    let e = choose(BackendArg::Firecracker, &none).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::EnvUnsupported);
+    assert!(e.to_string().contains("no /dev/kvm"), "{e}");
+}
+
+/// A host without KVM: doctor names gVisor as the backend, setup installs it, and both pass.
+#[test]
+fn setup_and_doctor_pass_on_gvisor_without_kvm() {
+    let h = Host::new(no_kvm("aws-kvm-nested.json"));
+    let r = h.run(&["doctor"]);
+    assert_eq!(r.code, 8, "gVisor isn't installed yet: {}", r.out);
+    assert!(r.out.contains("! KVM"), "{}", r.out);
+    assert!(
+        r.out
+            .contains("✓ Backend         no KVM: gVisor (no page sharing, ~1.5 GiB per Paper instance)"),
+        "{}",
+        r.out
+    );
+    assert!(r.out.contains("✗ Runtime assets"), "{}", r.out);
+
+    let r = h.run(&["setup", "--ci", "--json"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let v = json(&r.out);
+    assert_eq!(v["backend"], "gvisor");
+    assert_eq!(v["system"]["udev_rule"], Value::Null, "no /dev/kvm to open up");
+    let store = AssetStore::new(&h.home());
+    assert!(
+        store
+            .installed_lock_for(propel_proto::api::BackendId::Gvisor)
+            .is_file()
+    );
+    assert!(!store.installed_lock().exists(), "no Firecracker install");
+    let unit = std::fs::read_to_string(h.sysroot().join(propel_core::setup::SERVICE_PATH)).unwrap();
+    assert!(
+        unit.contains(" serve\n"),
+        "auto picks gVisor here by itself: {unit}"
+    );
+    // Installed: a second setup changes nothing.
+    assert_eq!(json(&h.run(&["setup", "--json"]).out)["fresh"], false);
+    assert_eq!(h.installs(), 1);
+
+    let r = h.run(&["doctor"]);
+    assert_eq!(r.code, 0, "{}\n{}", r.out, r.err);
+    assert!(r.out.contains("✓ Runtime assets"), "{}", r.out);
+    let v = json(&h.run(&["doctor", "--json"]).out);
+    assert_eq!(v["backend"], "gvisor");
+    assert_eq!(v["memory_backing"]["mode"], "memfd");
+
+    // serve decides gVisor on its own, its backing memfd.
+    let (_, d, b) = crate::serve::decide(&h.ctx(), &serve_args(&[])).unwrap();
+    assert_eq!(b, propel_proto::api::BackendId::Gvisor);
+    assert_eq!(d.mode, propel_proto::api::MemoryBacking::Memfd);
+    assert_eq!(d.reason, propel_core::gvisor::SUMMARY);
+    // A Firecracker backing can't be asked of it.
+    let e = crate::serve::decide(&h.ctx(), &serve_args(&["--memory-backing", "hugetlb"])).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidArgument);
+    assert!(e.to_string().contains("gVisor's is always memfd"), "{e}");
+    // Nor Firecracker itself.
+    let e = crate::serve::decide(&h.ctx(), &serve_args(&["--backend", "firecracker"])).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::EnvUnsupported);
+    assert!(e.to_string().contains("no /dev/kvm"), "{e}");
+    // Nor a remote tier, refused before the daemon starts.
+    let Err(e) = crate::serve::plan(
+        &h.ctx(),
+        &serve_args(&["--remote-url", "http://127.0.0.1:9/bucket"]),
+    ) else {
+        panic!("a remote tier on gVisor was planned");
+    };
+    assert_eq!(e.code(), ErrorCode::EnvUnsupported);
+    assert!(e.to_string().contains("remote tiers (--remote-url)"), "{e}");
+}
+
+/// Without KVM and without gVisor installed, `serve` names both and how to get gVisor.
+#[test]
+fn serve_without_kvm_or_gvisor_is_env_unsupported() {
+    let h = Host::new(no_kvm("aws-kvm-nested.json"));
+    let e = crate::serve::decide(&h.ctx(), &serve_args(&[])).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::EnvUnsupported);
+    assert!(e.to_string().contains("no /dev/kvm"), "{e}");
+    assert!(
+        e.to_string()
+            .contains("gVisor (the backend without KVM) is not installed"),
+        "{e}"
+    );
+    assert!(e.to_string().contains("sudo propel setup"), "{e}");
+}
+
+/// `--backend gvisor` on a KVM host: setup installs gVisor and writes the choice into the unit;
+/// serve takes it.
+#[test]
+fn a_forced_gvisor_setup_sticks_on_a_kvm_host() {
+    let h = Host::new(golden("aws-kvm-nested.json"));
+    let r = h.run(&["setup", "--backend", "gvisor"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        r.out
+            .contains("✓ Backend         gVisor sandboxes (no page sharing, ~1.5 GiB per Paper instance)\n"),
+        "{}",
+        r.out
+    );
+    assert!(r.out.contains("gVisor release-20261207.3"), "{}", r.out);
+    let unit = std::fs::read_to_string(h.sysroot().join(propel_core::setup::SERVICE_PATH)).unwrap();
+    assert!(unit.contains(" serve --backend gvisor\n"), "{unit}");
+    let (_, d, b) = crate::serve::decide(&h.ctx(), &serve_args(&["--backend", "gvisor"])).unwrap();
+    assert_eq!(b, propel_proto::api::BackendId::Gvisor);
+    assert_eq!(d.reason, propel_core::gvisor::FORCED);
+    // Auto still picks Firecracker here: its assets are what it needs.
+    let (_, _, b) = crate::serve::decide(&h.ctx(), &serve_args(&[])).unwrap();
+    assert_eq!(b, propel_proto::api::BackendId::Firecracker);
+    // Doctor checks what it is asked: auto (Firecracker) lacks its assets, gVisor passes.
+    let r = h.run(&["doctor", "--json"]);
+    assert_eq!(r.code, 8, "{}", r.out);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&r.out).unwrap()["backend"],
+        "firecracker"
+    );
+    let r = h.run(&["doctor", "--backend", "gvisor", "--json"]);
+    assert_eq!(r.code, 0, "{}", r.out);
+    let v = serde_json::from_str::<serde_json::Value>(&r.out).unwrap();
+    assert_eq!(v["backend"], "gvisor");
+    let check = |id: &str| {
+        v["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(check("kvm")["status"], "pass");
+    assert_eq!(check("backend")["summary"], propel_core::gvisor::FORCED);
+    assert_eq!(check("assets")["status"], "pass");
+    assert_eq!(v["memory_backing"]["reason"], propel_core::gvisor::FORCED);
+    // `--backend firecracker` is checked as Firecracker.
+    let r = h.run(&["doctor", "--backend", "firecracker", "--json"]);
+    assert_eq!(
+        (
+            r.code,
+            serde_json::from_str::<serde_json::Value>(&r.out).unwrap()["backend"].as_str()
+        ),
+        (8, Some("firecracker"))
+    );
 }

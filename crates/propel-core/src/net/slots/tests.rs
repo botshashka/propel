@@ -377,3 +377,32 @@ fn real_slot_lifecycle_when_privileged() {
     assert!(!slot.exists());
     m.remove_host_nat();
 }
+
+#[test]
+fn a_gvisor_slot_has_no_tap_and_isolates_its_veth() {
+    let net = SlotNet {
+        link: GuestLink::Veth,
+        ..SlotNet::default()
+    };
+    assert_eq!(GuestLink::Tap.name(), "tap0");
+    assert_eq!(GuestLink::Veth.name(), "gv0");
+    assert_eq!(GuestLink::default(), GuestLink::Tap);
+    let plan: Vec<String> = net
+        .slot(1)
+        .unwrap()
+        .create_plan()
+        .iter()
+        .map(|c| c.join(" "))
+        .collect();
+    assert!(plan.iter().all(|c| !c.contains("tap0")), "{plan:?}");
+    // The sandbox plumbs gv0 itself (crate::gvisor::plumb_plan); the slot's rules name it.
+    assert!(plan.iter().all(|c| !c.contains("tuntap")));
+    assert_eq!(
+        plan[plan.len() - 2..],
+        [
+            "ip netns exec propel-s1 iptables -w -A FORWARD -i gv0 -d 10.201.0.0/16 -m conntrack ! --ctstate RELATED,ESTABLISHED -j DROP",
+            "ip netns exec propel-s1 iptables -w -A INPUT -i gv0 -m conntrack ! --ctstate RELATED,ESTABLISHED -j DROP",
+        ]
+    );
+    assert_eq!(plan.len(), 12, "the Tap plan less its 3 tuntap lines");
+}

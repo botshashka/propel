@@ -323,6 +323,55 @@ Notes on where codes come from:
 - `snapshot_stale` is returned for every ineligible snapshot (an expired one included), unless one of
   the reasons is `unsupported`, which makes it `unsupported_snapshot`.
 
+## Backends
+
+The daemon runs every VM on one backend, chosen once at start (`propel serve --backend
+auto|firecracker|gvisor`, `PROPEL_BACKEND`) and reported as `backend` in [Health](#health), in
+`propel doctor --json` and on every [Instance](#instance):
+
+- **`firecracker`** — Firecracker microVMs on KVM. `auto` picks it wherever `/dev/kvm` works;
+  `--backend firecracker` without KVM is `env_unsupported` with doctor's reason.
+- **`gvisor`** — a gVisor (`runsc`) sandbox per instance, for hosts without KVM: `auto` picks it
+  when KVM is missing and `sudo propel setup` installed gVisor (setup installs it itself on a host
+  without KVM, or with `--backend gvisor`, which also writes `serve --backend gvisor` into
+  `propel.service`). `doctor` and `serve` say `no KVM: gVisor (no page sharing, ~1.5 GiB per
+  Paper instance)`. With neither, `serve` exits `env_unsupported`. `propel doctor --backend
+  gvisor` checks gVisor on a host with KVM (plain `doctor` checks what `auto` picks there).
+
+On gVisor:
+
+- the platform is `systrap`, the network gVisor's own netstack (`--network=sandbox`), the root
+  file system the snapshot's server image extracted once per image (`debugfs rdump`) under an
+  in-memory overlay; `runsc checkpoint --compression=none` writes the snapshot,
+  `runsc restore --background=false` restores it;
+- `memory_backing` is `"memfd"`: each sandbox's memory is its own, nothing is shared between
+  instances. Admission reserves the snapshot's `memory_mib` per instance against
+  `MemAvailable` − 512 MiB, less what live sandboxes were promised and their own cgroup's
+  `anon` + `shmem` doesn't hold yet (Health's `hugepages` stays at 0); a hot tier written on
+  tmpfs (a rehydrate from the disk tier) is admitted the same way first;
+- a snapshot's `fingerprint.vmm.name` is `"gvisor"` (its `version` the runsc release), its
+  `artifacts.pages_meta` is the checkpoint's page metadata, its hot tier is the uncompressed
+  pages file on tmpfs and its disk tier the same zstd-1 chunks as Firecracker's. A Firecracker
+  snapshot is ineligible on a gVisor daemon and the other way round (`fingerprint.vmm.name`);
+- a restore runs no clock step: `timings_ms.step` is absent and `vmm_spawn` is `0` (`load` is
+  `runsc restore` until the guest's control server answers); `stats.prep_ms` of a gVisor snapshot
+  is `null` (no guest prep before the checkpoint);
+- the guest's control server listens on TCP port 52 in the sandbox (reachable on the slot's
+  address by root only: the host drops other users' connections to it); a recipe exposing port
+  52 is refused at build, and a snapshot exposing it (a Firecracker one rebuilt with
+  `--rebuild-stale`) at restore;
+- a bake writes the server dir as a host directory (behind a `0700` parent) that is packed back
+  into the image afterwards: the image's size bounds the result (`mke2fs` refuses a larger
+  tree), not what the bake may write meanwhile;
+- `env_unsupported` (exit 8): `--clock-offset` (a sandbox's clock is the host's), volumes and
+  everything durable (`--volume`, `POST /v1/volumes`, `hibernate`, `wake`), `checkpoint`
+  (`propel snap`), and remote tiers (`push`, `pull`, `prune --remote`, a remote-only snapshot;
+  `serve --remote-url` refuses to start). `PUT …/wake` is refused too, and an `asleep` instance
+  a Firecracker daemon left stays asleep with no gateway. Everything else — spawn, reset
+  (zero-kick included), exec, logs, metadata, network groups, prune — works as on Firecracker,
+  except that prune keeps the other backend's snapshots (stale here: `fingerprint.vmm.name`)
+  for a switch back; `snapshots rm` removes one.
+
 ## Routes
 
 | method & path | request | success | notable errors |
@@ -521,7 +570,9 @@ usable manifest, `invalid` and lost snapshots (memory-only with the hot file gon
 and recipes, images and blobs that no remaining snapshot references; and, unless `keep_expired` /
 `keep_stale`, expired snapshots and stale ones (ineligible on this host for a reason other than
 expiry: a kernel, CPU or Propel upgrade changed its fingerprint, an image went missing or changed
-size, a volume moved on from a hibernate snapshot's generation). An expired snapshot that is also
+size, a volume moved on from a hibernate snapshot's generation; never one built for the other
+backend, whose `fingerprint.vmm.name` differs: a warning names it, and `snapshots rm` removes
+it). An expired snapshot that is also
 stale is removed as stale unless `keep_stale` too. So an empty body cleans everything unusable.
 The CLI (`propel snapshots prune`, `--keep-expired`, `--keep-stale`) sends `expired` and `stale`
 as `true` unless kept, so a daemon that predates these defaults removes the same. It never removes a snapshot that
@@ -763,6 +814,7 @@ when `count > 1`.
   "snapshot": "snp_01M9FRCN4W4823QYAN6T0J7J6E",
   "state": "ready",
   "slot": 0,
+  "backend": "firecracker",
   "memory_backing": "hugetlb-2m",
   "ports": [
     {"guest": 25565, "proto": "tcp", "role": "game", "host": "127.0.0.1:25600", "direct": "10.201.0.2:25565"}
@@ -1235,11 +1287,12 @@ group's rules down (its members keep running) and returns the Network as it was.
 | `snapshot_name` | string, optional | that snapshot's name, absent for an unnamed snapshot |
 | `state` | string | see [states](#instance-states) |
 | `slot` | integer \| null | the network slot (its netns and host-port block) |
-| `memory_backing` | `"hugetlb-2m"` \| `"uffd-4k"` \| `"file-4k"` | decided once, at daemon start |
+| `backend` | `"firecracker"` \| `"gvisor"` | the daemon's [backend](#backends) |
+| `memory_backing` | `"hugetlb-2m"` \| `"uffd-4k"` \| `"file-4k"` \| `"memfd"` | decided once, at daemon start (`memfd`: the [gVisor backend](#backends)) |
 | `ports` | `[Port]` | empty until the restore's clock step |
 | `clock` | object, optional | present after the clock step |
 | `timings_ms` | object | each field optional |
-| `pid` | integer \| null | the Firecracker process |
+| `pid` | integer \| null | the Firecracker process (`runsc` on gVisor) |
 | `created_at` | string | RFC 3339 UTC, nanoseconds |
 | `error` | error object, optional | present on `failed` and `crashed` |
 | `log_offset` | integer, optional | the Paper log offset at the snapshot point. Every line from here was logged after the restore |
@@ -1292,6 +1345,7 @@ leaves nothing listed (all or nothing). A `wait: "none"` instance that fails lat
   "snapshot": "snp_01M9FRC9K5MJZ5WYC6SNAZ4T7T",
   "state": "crashed",
   "slot": 3,
+  "backend": "firecracker",
   "memory_backing": "hugetlb-2m",
   "ports": [
     {"guest": 25565, "proto": "tcp", "role": "game", "host": "127.0.0.1:25660", "direct": "10.201.3.2:25565"},
@@ -1520,13 +1574,14 @@ matched.
 | `version` | string | |
 | `build_id` | string | compare with `propel version --json` |
 | `api` | integer | `1` |
+| `backend` | `"firecracker"` \| `"gvisor"` | the [backend](#backends) every VM runs on, decided at startup |
 | `host` | `{arch, env, kernel, cpu, kvm}` | `env`: `bare-metal`, `hyperv-nested`, `kvm-nested`, `other-nested`, `apple-vz-nested`, `arm-nested` |
 | `memory_backing` | `{mode, reason}` | the backing every restore uses, decided at startup |
 | `hugepages` | `{policy, total, free, reserved, baseline}` | 2 MiB pages. `policy`: `dynamic` \| `static` (`--hugepages`). `total`: the pool (`nr_hugepages`). `free`: usable now (free minus kernel-reserved). `reserved`: promised to live instances and not yet faulted in. `baseline`: the pool size the daemon returns to |
 | `slots` | `{total, used, asleep?}` | the network slots the daemon holds (`--max-instances`, plus the asleep instances' beyond it), those a VM uses, and those kept as [wake-on-join](#wake-on-join) gateways |
 | `instances` | integer | live instances |
 | `prepares_in_flight` | integer | builds running, `rebuild_stale` rebuilds included |
-| `assets` | `{provider, assets_hash, firecracker}` | the installed runtime |
+| `assets` | `{provider, assets_hash, firecracker?, gvisor?}` | the installed runtime: the Firecracker version, or on gVisor the runsc release |
 | `pid` | integer, optional | the daemon's pid |
 | `max_instances` | integer, optional | the concurrency cap |
 | `max_asleep` | integer, optional | the most wake-on-join gateways at once (`--max-asleep`) |
@@ -1560,6 +1615,7 @@ clients and daemons stay compatible.
   "version": "0.1.0",
   "build_id": "d4accb949790",
   "api": 1,
+  "backend": "firecracker",
   "host": {"arch": "x86_64", "env": "hyperv-nested", "kernel": "7.0.0-1020-azure", "cpu": "AMD EPYC 9V45 96-Core Processor", "kvm": true},
   "memory_backing": {"mode": "hugetlb-2m", "reason": "hugetlbfs available; 2112 2 MiB pages free after growing the pool"},
   "hugepages": {"policy": "dynamic", "total": 0, "free": 0, "reserved": 0, "baseline": 0},

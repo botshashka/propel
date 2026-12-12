@@ -138,7 +138,8 @@ pub struct BackingDecision {
 pub fn hot_need(mode: MemoryBacking) -> Option<crate::manifest::HotKind> {
     match mode {
         MemoryBacking::Hugetlb2m => Some(crate::manifest::HotKind::Hugetlbfs),
-        MemoryBacking::File4k => Some(crate::manifest::HotKind::Tmpfs),
+        // gVisor restores from the uncompressed checkpoint, a plain file on tmpfs.
+        MemoryBacking::File4k | MemoryBacking::Memfd => Some(crate::manifest::HotKind::Tmpfs),
         MemoryBacking::Uffd4k => None,
     }
 }

@@ -1,5 +1,6 @@
-//! macOS client requirements (spec §5.5): Apple M3 or later and macOS ≥ 15 (nested
-//! virtualization), and `limactl` ≥ 2.0; plus the host shape the Lima VM's defaults derive from
+//! macOS client requirements (spec §5.5): Apple silicon and macOS ≥ 15, and `limactl` ≥ 2.0.
+//! An Apple M3 or later runs Firecracker under nested virtualization; on an M1/M2 the Lima VM has
+//! no `/dev/kvm` and its daemon runs the gVisor backend (unmeasured there); plus the host shape the Lima VM's defaults derive from
 //! (performance cores, RAM). Parsing is pure; [`collect`] runs the commands.
 
 use serde::{Deserialize, Serialize};
@@ -66,18 +67,35 @@ pub fn limactl_version(line: &str) -> Option<(u32, u32)> {
     parse_version(line.trim().rsplit(' ').next()?.trim_start_matches('v'))
 }
 
-/// The Lima VM's shape: vCPUs and memory/disk in GiB.
+/// The Lima VM's shape: vCPUs and memory/disk in GiB, and whether it gets nested
+/// virtualization (an Apple M3 or later: Firecracker; else gVisor in a plain VM).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmShape {
     pub cpus: u32,
     pub memory_gib: u32,
     pub disk_gib: u32,
+    #[serde(default = "nested_default")]
+    pub nested: bool,
+}
+
+fn nested_default() -> bool {
+    true
+}
+
+/// Whether this Mac can give the Lima VM nested virtualization: an Apple M[`MIN_CHIP`] or later.
+/// An unknown chip counts as able (the doctor refuses one that isn't Apple silicon).
+pub fn nested_capable(f: &MacFacts) -> bool {
+    f.chip
+        .as_deref()
+        .and_then(apple_chip_generation)
+        .is_none_or(|g| g >= MIN_CHIP)
 }
 
 /// The most vCPUs the VM gets by default.
 pub const MAX_DEFAULT_CPUS: u32 = 8;
-/// The most memory the VM gets by default: room for two 2 GiB Paper guests beside the L1's own
-/// needs, while leaving the Mac most of its RAM. The VM sleeps when unused (spec §5.5), and
+/// The most memory the VM gets by default: room for two 2 GiB Paper guests (Firecracker, M3+:
+/// they share their snapshot's pages; an M1/M2's gVisor sandboxes each hold their whole memory,
+/// so fewer fit) beside the L1's own needs, while leaving the Mac most of its RAM. The VM sleeps when unused (spec §5.5), and
 /// `propel vm config --memory 11GiB` gives it the proven Gate A shape for more at once.
 pub const MAX_DEFAULT_MEMORY_GIB: u32 = 6;
 /// What macOS keeps by default.
@@ -105,6 +123,7 @@ impl VmShape {
             cpus,
             memory_gib,
             disk_gib: DEFAULT_DISK_GIB,
+            nested: nested_capable(f),
         }
     }
 }
@@ -156,6 +175,7 @@ mod tests {
             cpus: c,
             memory_gib: m,
             disk_gib: 60,
+            nested: true,
         };
         // M3 Pro 36 GiB (6 P-cores), M3 Max 128 GiB (12 P-cores), M3 16/12/8 GiB, unknown host.
         assert_eq!(VmShape::default_for(&f(Some(6), Some(36))), s(6, 6));
@@ -168,6 +188,18 @@ mod tests {
         assert_eq!(VmShape::default_for(&f(Some(4), Some(8))), s(4, 4));
         assert_eq!(VmShape::default_for(&f(Some(0), None)), s(8, 6));
         assert_eq!(VmShape::default_for(&f(None, Some(1 << 20))), s(8, 6));
+        // An M1/M2 gets a plain VM (gVisor); an M3+ or an unknown chip a nested one.
+        let chip = |c: &str| MacFacts {
+            chip: Some(c.into()),
+            ..MacFacts::default()
+        };
+        assert!(!VmShape::default_for(&chip("Apple M1")).nested);
+        assert!(!VmShape::default_for(&chip("Apple M2 Max")).nested);
+        assert!(VmShape::default_for(&chip("Apple M3")).nested);
+        assert!(VmShape::default_for(&chip("Intel(R) Core(TM) i9")).nested);
+        assert!(nested_capable(&MacFacts::default()));
+        let old: VmShape = serde_json::from_str(r#"{"cpus":4,"memory_gib":6,"disk_gib":60}"#).unwrap();
+        assert!(old.nested, "a shape from an older propel is nested");
         // Missing fields parse (older fake probes).
         let m: MacFacts =
             serde_json::from_str(r#"{"chip":"Apple M3","macos_version":"15.0","limactl":null}"#).unwrap();

@@ -266,6 +266,77 @@ pub fn extract_member(
     )))
 }
 
+/// The member of gVisor's release tarball the backend needs besides `gvisor-bin/` (the
+/// containerd shim is left out).
+const RUNSC: &str = "runsc";
+const GVISOR_BIN: &str = "gvisor-bin/";
+
+/// Unpacks gVisor's verified release `.tar.zstd` into `dir`: `runsc` (which must hash to
+/// `runsc_sha256`, else `download_failed` naming `source`) and every `gvisor-bin/` sidecar it
+/// execs. Built in a temporary sibling and renamed into place, so a present `runsc` means a
+/// complete directory.
+pub fn install_gvisor(
+    tar: &Path,
+    source: &str,
+    runsc_sha256: crate::digest::Sha256Hex,
+    dir: &Path,
+) -> crate::Result<()> {
+    let parent = fsx::parent_dir(dir);
+    fs::create_dir_all(parent).map_err(|e| PropelError::io("mkdir", parent, e))?;
+    let tmp = fsx::temp_sibling(dir);
+    let _ = fs::remove_dir_all(&tmp);
+    let result = (|| {
+        fs::create_dir_all(tmp.join(GVISOR_BIN)).map_err(|e| PropelError::io("mkdir", &tmp, e))?;
+        let f = fs::File::open(tar).map_err(|e| PropelError::io("open", tar, e))?;
+        let z = zstd::stream::read::Decoder::new(f).map_err(|e| PropelError::io("read", tar, e))?;
+        let mut ar = tar::Archive::new(z);
+        let mut found = false;
+        for e in ar.entries().map_err(|e| PropelError::io("read", tar, e))? {
+            let e = e.map_err(|er| PropelError::io("read", tar, er))?;
+            let name = e
+                .path()
+                .map_err(|er| PropelError::io("read", tar, er))?
+                .to_string_lossy()
+                .into_owned();
+            let name = name.trim_start_matches("./").to_owned();
+            if name == RUNSC {
+                let want = Expected {
+                    sha256: runsc_sha256,
+                    size: None,
+                    mode: 0o755,
+                };
+                match write_verified(e, &tmp.join(RUNSC), &want) {
+                    Ok(_) => found = true,
+                    Err(VerifyError::Read(er)) => return Err(PropelError::io("read", tar, er)),
+                    Err(VerifyError::Mismatch(m)) => {
+                        return Err(download_failed(source, format!("{RUNSC}: {m}")));
+                    }
+                    Err(VerifyError::Local(er)) => return Err(er),
+                }
+            } else if let Some(bin) = name.strip_prefix(GVISOR_BIN)
+                && !bin.is_empty()
+                && !bin.contains('/')
+                && e.header().entry_type().is_file()
+            {
+                let dst = tmp.join(GVISOR_BIN).join(bin);
+                let mut out = fs::File::create(&dst).map_err(|er| PropelError::io("create", &dst, er))?;
+                std::io::copy(&mut { e }, &mut out).map_err(|er| PropelError::io("write", &dst, er))?;
+                out.sync_all().map_err(|er| PropelError::io("sync", &dst, er))?;
+                fsx::chmod(&dst, 0o755)?;
+            }
+        }
+        if !found {
+            return Err(download_failed(source, format!("the tarball has no {RUNSC}")));
+        }
+        let _ = fs::remove_dir_all(dir);
+        fs::rename(&tmp, dir).map_err(|e| PropelError::io("rename", dir, e))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&tmp);
+    }
+    result
+}
+
 /// Publishes the verified file `src` at `dst` with `mode`: a hard link when both share a
 /// filesystem (the download cache and the runtime do), a copy otherwise.
 fn install_verified(src: &Path, dst: &Path, mode: u32) -> crate::Result<()> {
@@ -302,16 +373,24 @@ impl AssetProvider for LocalBuildProvider {
         sweep_leftovers(store);
 
         let hash = plan.assets_hash();
+        let gvisor = plan.gvisor.as_ref();
         let fc = store.firecracker(&plan.firecracker_version, plan.arch);
         let kernel = store.kernel(&plan.kernel_version, plan.arch);
+        let runsc = gvisor.map(|(v, _)| store.runsc(v, plan.arch));
         let img = store.rootfs(&hash);
         let fc_bin = Expected {
             sha256: plan.firecracker.binary_sha256,
             size: None,
             mode: 0o755,
         };
-        let need_fc = !is_verified(&fc, &fc_bin.sha256)?;
-        let need_kernel = !is_verified(&kernel, &plan.kernel.sha256)?;
+        // A gVisor plan installs neither Firecracker nor its kernel.
+        let need_fc = gvisor.is_none() && !is_verified(&fc, &fc_bin.sha256)?;
+        let need_kernel = gvisor.is_none() && !is_verified(&kernel, &plan.kernel.sha256)?;
+        // Published as a whole directory (rename): a verified `runsc` means its sidecars are there.
+        let need_runsc = match (&runsc, gvisor) {
+            (Some(r), Some((_, g))) => !is_verified(r, &g.binary_sha256)?,
+            _ => false,
+        };
         // Published atomically and read-only: present means complete.
         let need_rootfs = !img.is_file();
 
@@ -329,6 +408,13 @@ impl AssetProvider for LocalBuildProvider {
                 what: format!("guest kernel {}", plan.kernel_version),
                 source: Source::Url(&plan.kernel.url),
                 want: Expected::sha256(plan.kernel.sha256),
+            });
+        }
+        if need_runsc && let Some((version, g)) = gvisor {
+            inputs.push(Input {
+                what: format!("gVisor {version}"),
+                source: Source::Url(&g.url),
+                want: Expected::sha256(g.sha256),
             });
         }
         if need_rootfs {
@@ -364,6 +450,11 @@ impl AssetProvider for LocalBuildProvider {
             let dl = fetched.next().expect("fetched in order");
             install_verified(&dl, &kernel, 0o444)?;
         }
+        if need_runsc && let (Some((version, g)), Some(r)) = (gvisor, &runsc) {
+            let tar = fetched.next().expect("fetched in order");
+            p.step(&format!("Installing gVisor {version}"));
+            install_gvisor(&tar, &g.url, g.binary_sha256, fsx::parent_dir(r))?;
+        }
         if need_rootfs {
             let jdk = fetched.next().expect("fetched in order");
             let layers: Vec<PathBuf> = fetched.collect();
@@ -373,8 +464,18 @@ impl AssetProvider for LocalBuildProvider {
         Ok((
             RuntimeAssets {
                 assets_hash: hash,
-                firecracker: InstalledFile::verified(&fc, fc_bin.sha256)?,
-                kernel: InstalledFile::verified(&kernel, plan.kernel.sha256)?,
+                firecracker: match gvisor {
+                    None => Some(InstalledFile::verified(&fc, fc_bin.sha256)?),
+                    Some(_) => None,
+                },
+                kernel: match gvisor {
+                    None => Some(InstalledFile::verified(&kernel, plan.kernel.sha256)?),
+                    Some(_) => None,
+                },
+                runsc: match (gvisor, &runsc) {
+                    (Some((_, g)), Some(r)) => Some(InstalledFile::verified(r, g.binary_sha256)?),
+                    _ => None,
+                },
                 rootfs: InstalledFile::record(&img)?,
             },
             stats,

@@ -28,8 +28,57 @@ pub const STEP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Two-phase correction threshold (§4.4): a second STEP if the guest is off by more.
 pub const STEP_TOLERANCE_NS: i64 = 50_000_000;
 
+/// What a gVisor instance's `v.sock` holds: a regular file, `tcp <addr>\n`, naming its guest's
+/// control listener on the sandbox's own netstack (a Unix socket can't be checkpointed there).
+const TCP_ENDPOINT: &str = "tcp ";
+
+/// Writes a gVisor instance's `v.sock`: control (port 52 only) is TCP to `addr`.
+pub fn write_tcp_endpoint(path: &Path, addr: std::net::SocketAddr) -> Result<()> {
+    crate::fsx::write_atomic(path, format!("{TCP_ENDPOINT}{addr}\n").as_bytes(), 0o600)
+}
+
+/// The control address a `v.sock` that is a regular file names (`None`: a Unix socket, or
+/// nothing yet).
+pub fn tcp_endpoint(path: &Path) -> io::Result<Option<std::net::SocketAddr>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let text = std::fs::read_to_string(path)?;
+    text.trim_end()
+        .strip_prefix(TCP_ENDPOINT)
+        .and_then(|a| a.parse().ok())
+        .map(Some)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {text:?} is no endpoint", path.display()),
+            )
+        })
+}
+
+/// A TCP connection to a gVisor guest's control listener, as a [`UnixStream`]: every caller
+/// only reads, writes, sets timeouts and shuts down, which are the same socket calls on either.
+/// Only the control port exists there (no STEP: a sandbox's clock is the host's).
+fn tcp_connect(addr: std::net::SocketAddr, port: u32, io_timeout: Duration) -> io::Result<UnixStream> {
+    if port != CONTROL_PORT {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("a gVisor guest serves only the control port {CONTROL_PORT}, not {port}"),
+        ));
+    }
+    let s = std::net::TcpStream::connect_timeout(&addr, io_timeout)?;
+    s.set_nodelay(true)?;
+    Ok(UnixStream::from(std::os::fd::OwnedFd::from(s)))
+}
+
 /// One attempt: connect and complete the handshake, or say why not.
 fn try_connect(uds: &Path, port: u32, io_timeout: Duration) -> io::Result<UnixStream> {
+    if let Some(addr) = tcp_endpoint(uds)? {
+        return tcp_connect(addr, port, io_timeout);
+    }
     let mut s = UnixStream::connect(uds)?;
     s.set_read_timeout(Some(io_timeout))?;
     s.set_write_timeout(Some(io_timeout))?;
@@ -60,6 +109,13 @@ pub fn connect_with(
             left.clamp(Duration::from_millis(50), Duration::from_secs(2)),
         ) {
             Ok(s) => return Ok(s),
+            // A port the guest can't serve (STEP on gVisor) never appears: no retrying.
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                return Err(PropelError::EnvUnsupported {
+                    message: e.to_string(),
+                    remedy: None,
+                });
+            }
             Err(e) => e,
         };
         abort()?;

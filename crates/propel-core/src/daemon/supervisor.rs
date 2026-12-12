@@ -75,7 +75,11 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 /// What `propel serve` decided before the daemon starts.
 pub struct DaemonConfig {
     pub store: Store,
+    /// What runs instances (§5.1 of v0.2: decided once, at startup).
+    pub backend: propel_proto::api::BackendId,
     pub assets: InstalledAssets,
+    /// The gVisor runtime (`backend: gvisor`).
+    pub gvisor: Option<crate::gvisor::Runtime>,
     /// This host's side of the snapshot fingerprint.
     pub host: HostFacts,
     pub summary: HostSummary,
@@ -105,6 +109,7 @@ impl std::fmt::Debug for DaemonConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DaemonConfig")
             .field("store", &self.store)
+            .field("backend", &self.backend)
             .field("backing", &self.backing)
             .field("max_instances", &self.max_instances)
             .finish_non_exhaustive()
@@ -223,6 +228,8 @@ impl std::fmt::Debug for Supervisor {
 struct Plan {
     m: Manifest,
     hot: Option<HotReady>,
+    /// gVisor: what its restores run (each gets its own `image_dir`).
+    gvisor: Option<instance::GvisorRestore>,
     _store: StoreLock,
 }
 
@@ -289,6 +296,17 @@ impl Supervisor {
                 dependents: vec!["another `propel serve` (systemctl status propel)".into()],
             })?;
         let disk = DiskJobs::new(cfg.store.clone(), true);
+        if let Some(rt) = &cfg.gvisor {
+            // A previous daemon's sandboxes: their `null-netns` mounts and netns, and roots
+            // whose image is gone. The control port stays root's while this daemon runs.
+            let swept = crate::gvisor::linux::sweep(&cfg.store.instances())
+                + crate::gvisor::linux::sweep_roots(&rt.roots)
+                + crate::gvisor::linux::sweep_images(&cfg.store.shm().join(crate::gvisor::IMAGES_DIR));
+            if swept > 0 {
+                crate::logln!("propel serve: reconcile: {swept} gVisor leftover(s) removed");
+            }
+            crate::gvisor::linux::guard_control(&cfg.net.cidr(), true)?;
+        }
         let mut report = reconcile::run(&cfg.store, cfg.net);
         let (sleeping, released, stopped) = durable::reconcile(&cfg.store);
         report.leases_released = released;
@@ -412,6 +430,7 @@ impl Inner {
     fn hot_env(&self) -> SystemHot {
         SystemHot {
             store: self.cfg.store.clone(),
+            admit_ram: self.cfg.gvisor.is_some(),
         }
     }
 
@@ -484,9 +503,11 @@ impl Inner {
             )));
         }
         if self.pages_remotely(&m)? {
+            self.refuse_on_gvisor("a restore paged from a remote tier")?;
             return Ok(Plan {
                 m,
                 hot: None,
+                gvisor: None,
                 _store: lock,
             });
         }
@@ -495,9 +516,11 @@ impl Inner {
         let hot = retry_capacity(deadline, || {
             snapshots::ensure_hot(store, &mut m, want.as_ref(), &env)
         })?;
+        let gvisor = self.gvisor_restore(&m)?;
         Ok(Plan {
             m,
             hot: Some(hot),
+            gvisor,
             _store: lock,
         })
     }
@@ -587,13 +610,61 @@ impl Inner {
 
     fn hypervisor(&self) -> crate::fc::vm::Firecracker {
         crate::fc::vm::Firecracker {
-            firecracker: self.cfg.assets.firecracker.path.clone(),
-            kernel: self.cfg.assets.kernel.path.clone(),
+            firecracker: self.cfg.assets.firecracker_path(),
+            kernel: self.cfg.assets.kernel_path(),
             rootfs: self.cfg.assets.rootfs.path.clone(),
             net: self.cfg.net,
             instances: crate::store::instances_dir(self.run()),
             cgroup: self.cfg.cgroup,
+            gvisor: self.cfg.gvisor.clone(),
         }
+    }
+
+    /// `env_unsupported` for `what` on the gVisor backend.
+    fn refuse_on_gvisor(&self, what: &str) -> Result<()> {
+        if self.cfg.gvisor.is_none() {
+            return Ok(());
+        }
+        Err(PropelError::EnvUnsupported {
+            message: format!("{what} is not supported on the gVisor backend"),
+            remedy: Some("run the daemon on a host with KVM (the Firecracker backend)".into()),
+        })
+    }
+
+    /// A gVisor restore of `p` (`None` on Firecracker): the root its snapshot ran on, the
+    /// `launch.json` sizes its mounts must match.
+    fn gvisor_restore(&self, m: &Manifest) -> Result<Option<instance::GvisorRestore>> {
+        let Some(rt) = &self.cfg.gvisor else {
+            return Ok(None);
+        };
+        // However the snapshot was built (a `--rebuild-stale` of a Firecracker recipe too).
+        if crate::gvisor::exposes_control(m.guest.ports.iter().map(|p| p.guest)) {
+            self.refuse_on_gvisor("network.ports 52 (the sandbox's control port)")?;
+        }
+        let image = m
+            .artifacts
+            .images
+            .iter()
+            .find(|i| i.role == crate::manifest::ImageRole::Server)
+            .ok_or_else(|| PropelError::Internal(format!("snapshot {} names no server image", m.id)))?;
+        let root = crate::gvisor::linux::ensure_root(rt, Path::new(&image.path))?;
+        let launch = crate::gvisor::read_launch(
+            &root,
+            Path::new(propel_proto::guest::SERVER_DIR.trim_start_matches('/')),
+        )?;
+        Ok(Some(instance::GvisorRestore {
+            runsc: rt.runsc.clone(),
+            root,
+            pages_meta: self
+                .cfg
+                .store
+                .snapshot_dir(&m.id)
+                .join(crate::gvisor::PAGES_META_IMG),
+            image_dir: PathBuf::new(),
+            vcpus: m.fingerprint.vcpus,
+            run_mib: launch.vm.run_mib,
+            tmp_mib: launch.vm.tmp_mib,
+        }))
     }
 
     /// Runs `f` as a build: counted in `prepares_in_flight`, cancelled by `cancel` or a shutdown.
@@ -630,12 +701,17 @@ impl Inner {
 
     fn spec(&self, p: &Plan, name: Option<String>, slot: Option<u16>, k: &Knobs) -> SpawnSpec {
         let m = &p.m;
+        let id = instance::instance_id();
+        let gvisor = p.gvisor.clone().map(|g| instance::GvisorRestore {
+            image_dir: self.cfg.store.shm().join(crate::gvisor::IMAGES_DIR).join(&id),
+            ..g
+        });
         SpawnSpec {
-            id: instance::instance_id(),
+            id,
             name,
             snapshot: m.id.clone(),
             snapshot_name: m.name.clone(),
-            firecracker: self.cfg.assets.firecracker.path.clone(),
+            firecracker: self.cfg.assets.firecracker_path(),
             vmstate: self.cfg.store.snapshot_dir(&m.id).join(crate::store::VMSTATE),
             hot: p.hot.as_ref().map(|h| h.path.clone()).unwrap_or_default(),
             // A lazy remote restore is served by the UFFD handler, whatever the backing.
@@ -644,7 +720,11 @@ impl Inner {
             } else {
                 propel_proto::api::MemoryBacking::Uffd4k
             },
-            mem_mib: u32::try_from(m.artifacts.mem.bytes >> 20).unwrap_or(u32::MAX),
+            // gVisor's memory file is its pages, not the guest's memory.
+            mem_mib: match &gvisor {
+                Some(_) => m.fingerprint.memory_mib,
+                None => u32::try_from(m.artifacts.mem.bytes >> 20).unwrap_or(u32::MAX),
+            },
             ports: m.guest.ports.iter().map(|p| p.guest).collect(),
             egress: match m.guest.egress {
                 crate::recipe::Egress::Nat => LaunchEgress::Nat,
@@ -671,6 +751,7 @@ impl Inner {
             // captured in it wakes on the first push.
             metadata_version: crate::checkpoint::metadata_version(m) + 1,
             pages: None,
+            gvisor,
         }
     }
 
@@ -998,6 +1079,7 @@ impl Inner {
             version: self.cfg.version.clone(),
             build_id: self.cfg.build_id.clone(),
             api: propel_proto::API_VERSION,
+            backend: self.cfg.backend,
             host: self.cfg.summary.clone(),
             memory_backing: MemoryBackingInfo {
                 mode: self.cfg.backing.mode,
@@ -1024,7 +1106,12 @@ impl Inner {
             assets: AssetsInfo {
                 provider: self.cfg.assets.provider.to_string(),
                 assets_hash: self.cfg.assets.assets_hash.to_string(),
-                firecracker: self.cfg.host.vmm.version.clone(),
+                firecracker: match self.cfg.backend {
+                    propel_proto::api::BackendId::Firecracker => self.cfg.host.vmm.version.clone(),
+                    propel_proto::api::BackendId::Gvisor => String::new(),
+                },
+                gvisor: (self.cfg.backend == propel_proto::api::BackendId::Gvisor)
+                    .then(|| self.cfg.host.vmm.version.clone()),
             },
             pid: Some(std::process::id()),
             max_instances: Some(self.cfg.max_instances),
@@ -1132,6 +1219,11 @@ impl Backend for Supervisor {
         let inner = &self.inner;
         let origin = req.origin.as_deref();
         let recipe = convert::recipe(&req.recipe, origin)?;
+        // A sandbox's control server is TCP on its own netns, and every slot port reaches the
+        // guest: an extra port 52 would forward host users to it.
+        if crate::gvisor::exposes_control(recipe.network.ports.iter().copied()) {
+            inner.refuse_on_gvisor("network.ports 52 (the sandbox's control port)")?;
+        }
         let lock = convert::lock(req.lock.as_ref())?;
         let inputs = req.inputs.clone().unwrap_or_default();
         let opts = crate::build::BuildOptions {
@@ -1259,6 +1351,7 @@ impl Backend for Supervisor {
         // A request it would refuse never stops the disk tiers being written.
         snapshots::check_prune(req)?;
         if req.remote {
+            inner.refuse_on_gvisor("a remote tier")?;
             return inner.prune_remote(req);
         }
         inner.disk.cancel_all();
@@ -1277,10 +1370,12 @@ impl Backend for Supervisor {
     }
 
     fn push_snapshot(&self, arg: &str, req: PushRequest) -> Result<Snapshot> {
+        self.inner.refuse_on_gvisor("a remote tier")?;
         self.inner.push_snapshot(arg, req)
     }
 
     fn pull_snapshot(&self, req: PullRequest) -> Result<(Snapshot, bool)> {
+        self.inner.refuse_on_gvisor("a remote tier")?;
         self.inner.pull_snapshot(req)
     }
 
@@ -1296,6 +1391,12 @@ impl Backend for Supervisor {
     fn spawn(&self, req: CreateInstanceRequest) -> Result<Vec<Instance>> {
         let inner = &self.inner;
         inner.refuse_if_shut()?;
+        if req.volume.is_some() {
+            inner.refuse_on_gvisor("a durable volume")?;
+        }
+        if req.clock_offset_ms != 0 {
+            inner.refuse_on_gvisor("--clock-offset (a sandbox's clock is the host's)")?;
+        }
         if req.volume.is_some() {
             return inner.spawn_volume(req);
         }
@@ -1386,6 +1487,7 @@ impl Backend for Supervisor {
 
     fn set_wake_policy(&self, arg: &str, policy: WakePolicy) -> Result<Instance> {
         self.inner.refuse_if_shut()?;
+        self.inner.refuse_on_gvisor("wake on join (durable volumes)")?;
         let i = self.inner.set_wake_policy(arg, policy)?;
         Ok(self.inner.with_stats(i))
     }
@@ -1480,6 +1582,8 @@ impl Backend for Supervisor {
     }
 
     fn checkpoint(&self, arg: &str, req: CheckpointRequest) -> Result<CheckpointResponse> {
+        self.inner
+            .refuse_on_gvisor("snap (a checkpoint of a live instance)")?;
         self.inner.checkpoint(arg, req)
     }
 
@@ -1657,16 +1761,19 @@ impl Backend for Supervisor {
         req: HibernateRequest,
         progress: &mut dyn FnMut(HibernatePhase, Option<String>),
     ) -> Result<Instance> {
+        self.inner.refuse_on_gvisor("hibernate (durable volumes)")?;
         self.inner.hibernate(arg, req, progress)
     }
 
     fn wake(&self, arg: &str, req: WakeRequest) -> Result<Instance> {
+        self.inner.refuse_on_gvisor("wake (durable volumes)")?;
         self.inner.refuse_if_shut()?;
         let i = self.inner.wake(arg, req)?;
         Ok(self.inner.with_stats(i))
     }
 
     fn create_volume(&self, req: CreateVolumeRequest) -> Result<Volume> {
+        self.inner.refuse_on_gvisor("a durable volume")?;
         self.inner.create_volume(req)
     }
 
@@ -1775,6 +1882,10 @@ impl Backend for Supervisor {
         }
         inner.pool.teardown();
         inner.groups.clear();
+        if inner.cfg.gvisor.is_some() {
+            crate::gvisor::linux::sweep(&inner.cfg.store.instances());
+            let _ = crate::gvisor::linux::guard_control(&inner.cfg.net.cidr(), false);
+        }
         release_pool(inner.run(), 0);
         crate::logln!("propel serve: stopped");
     }
