@@ -73,7 +73,7 @@ sudo propel setup
 propel init my-server --accept-eula && cd my-server && propel build && propel spawn
 ```
 
-**Linux without KVM (`x86_64` / `arm64`, e.g. most cloud VMs and CI runners without nested virtualization):** the same commands. `setup` installs gVisor instead of Firecracker and the daemon runs each instance in a `runsc` sandbox (checkpoint/restore, ~250 ms warm restores). There is no page sharing between instances (~0.85 GB each), and the clock offset, volumes, `snap` and remote tiers are Firecracker-only. `propel serve --backend gvisor` forces it on a KVM host.
+**Linux without KVM (`x86_64` / `arm64`, e.g. most cloud VMs and CI runners without nested virtualization):** the same commands. `setup` installs gVisor instead of Firecracker and the daemon runs each instance in a `runsc` sandbox (checkpoint/restore, ~250–400 ms warm restores). There is no page sharing between instances (~0.85 GB each), and the clock offset, volumes, `snap` and remote tiers are Firecracker-only. `propel serve --backend gvisor` forces it on a KVM host.
 
 **macOS (Apple silicon):**
 
