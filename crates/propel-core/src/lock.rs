@@ -99,6 +99,14 @@ pub enum LockedPlugin {
         sha512: Sha512Hex,
         dest: String,
         sha256: Sha256Hex,
+        /// The Modrinth loader it was resolved for: `folia`, `velocity`, `fabric`. Absent for the
+        /// Paper family's plugins (`paper`, `bukkit`, `spigot`, `folia`, `purpur`), so a v0.1
+        /// lock reads as one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loader: Option<String>,
+        /// The game version a mod was resolved for (Fabric's `mods`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        game_version: Option<String>,
     },
     Url {
         url: String,
@@ -131,20 +139,71 @@ impl LockedPlugin {
         }
     }
 
-    /// Whether this entry was resolved from recipe plugin `p`.
-    pub fn resolves(&self, p: &Plugin) -> bool {
+    /// Whether this entry was resolved from recipe plugin `p` for `target`: a Modrinth pin
+    /// resolved for another loader or game version (the recipe's type changed) is not.
+    pub fn resolves(&self, p: &Plugin, target: &ModrinthTarget) -> bool {
         match (self, p) {
             (
-                LockedPlugin::Modrinth { project, version, .. },
+                LockedPlugin::Modrinth {
+                    project,
+                    version,
+                    loader,
+                    game_version,
+                    ..
+                },
                 Plugin::Modrinth {
                     project: rp,
                     version: rv,
                 },
-            ) => project == rp && version == rv,
+            ) => {
+                project == rp
+                    && version == rv
+                    && *loader == target.loader
+                    && *game_version == target.game_version
+            }
             (LockedPlugin::Url { url, .. }, Plugin::Url { url: ru, .. }) => url == ru,
             (LockedPlugin::Path { path, .. }, Plugin::Path { path: rp }) => path == rp,
             _ => false,
         }
+    }
+}
+
+/// What a recipe's Modrinth `plugins` or `mods` are resolved for, as [`LockedPlugin::Modrinth`]
+/// records it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModrinthTarget {
+    pub loader: Option<String>,
+    pub game_version: Option<String>,
+}
+
+impl ModrinthTarget {
+    /// A `kind` server's plugins: Folia's and Velocity's own loader, else the Paper family's.
+    pub fn plugins(kind: &ServerType) -> Self {
+        let loader = match kind {
+            ServerType::Folia => Some("folia"),
+            ServerType::Velocity => Some("velocity"),
+            _ => None,
+        };
+        ModrinthTarget {
+            loader: loader.map(str::to_owned),
+            game_version: None,
+        }
+    }
+
+    /// Fabric mods for game version `version`.
+    pub fn mods(version: &str) -> Self {
+        ModrinthTarget {
+            loader: Some("fabric".into()),
+            game_version: Some(version.to_owned()),
+        }
+    }
+
+    /// The targets of `recipe`'s `plugins` and `mods`.
+    pub fn of(recipe: &Recipe) -> (Self, Self) {
+        (
+            Self::plugins(&recipe.server.kind),
+            Self::mods(recipe.server.version().unwrap_or_default()),
+        )
     }
 }
 
@@ -214,14 +273,21 @@ impl Lock {
     pub fn resolution(&self, recipe: &Recipe, origin: Option<&str>) -> Result<Resolution> {
         let stale = |what: String| invalid(origin, format!("lock does not match the recipe: {what}"));
         let server = self.server(recipe).map_err(stale)?;
-        for (what, locked, wanted) in [
-            ("plugin", &self.plugins, &recipe.plugins),
-            ("mod", &self.mods, &recipe.mods),
+        let (plugins, mods) = ModrinthTarget::of(recipe);
+        for (what, locked, wanted, target) in [
+            ("plugin", &self.plugins, &recipe.plugins, &plugins),
+            ("mod", &self.mods, &recipe.mods, &mods),
         ] {
-            if let Some(p) = locked.iter().find(|l| !wanted.iter().any(|p| l.resolves(p))) {
+            if let Some(p) = locked
+                .iter()
+                .find(|l| !wanted.iter().any(|p| l.resolves(p, target)))
+            {
                 return Err(stale(format!("{what} {} is not in the recipe", p.dest())));
             }
-            if let Some(i) = wanted.iter().position(|p| !locked.iter().any(|l| l.resolves(p))) {
+            if let Some(i) = wanted
+                .iter()
+                .position(|p| !locked.iter().any(|l| l.resolves(p, target)))
+            {
                 return Err(stale(format!("{what}s[{i}] is not locked")));
             }
         }
@@ -695,6 +761,8 @@ dest = "./plugins/LuckPerms/config.yml"
             sha512: "ab".repeat(64).parse().unwrap(),
             dest: "mods/lithium.jar".into(),
             sha256: sha(H2),
+            loader: Some("fabric".into()),
+            game_version: Some("26.3".into()),
         });
         lock
     }
@@ -718,6 +786,15 @@ dest = "./plugins/LuckPerms/config.yml"
         );
         let res = lock.resolution(&recipe, None).unwrap();
         assert_eq!(res.server.kind, ServerType::Fabric);
+        // A mod pin is the game version's: the same pin for another one resolves afresh.
+        let lithium = Plugin::Modrinth {
+            project: "lithium".into(),
+            version: "0.15.0".into(),
+        };
+        assert!(lock.mods[0].resolves(&lithium, &ModrinthTarget::mods("26.3")));
+        assert!(!lock.mods[0].resolves(&lithium, &ModrinthTarget::mods("26.4")));
+        assert!(!lock.mods[0].resolves(&lithium, &ModrinthTarget::plugins(&ServerType::Paper)));
+        assert!(text.contains("game_version = \"26.3\""), "{text}");
         assert_eq!(res.server.loader.as_deref(), Some("0.20.1"));
         assert_eq!(res.server.installer.as_deref(), Some("1.1.2"));
         assert_eq!(res.server.vanilla, Some(sha(H3)));

@@ -99,11 +99,16 @@ impl<R: Read + Seek> Jar<R> {
     }
 
     /// The content of entry `name`, `None` when there is none. Refused when it inflates past
-    /// `max` bytes.
+    /// `max` bytes, and when two entries carry the name: Java reads one of them, Propel can't
+    /// know it checked the same one.
     pub fn read(&mut self, name: &str, max: u64) -> Result<Option<Vec<u8>>, String> {
-        let Some(e) = self.entries.iter().find(|e| e.name == name).cloned() else {
+        let mut named = self.entries.iter().filter(|e| e.name == name);
+        let Some(e) = named.next().cloned() else {
             return Ok(None);
         };
+        if named.next().is_some() {
+            return Err(format!("{name}: the jar has more than one entry by that name"));
+        }
         if e.size > max {
             return Err(format!("{name}: {} bytes, more than the {max} read", e.size));
         }
@@ -255,25 +260,41 @@ pub fn folia_supported(path: &std::path::Path) -> Result<(), String> {
     Err("it has no plugin.yml or paper-plugin.yml".into())
 }
 
-/// The scalar of top-level key `key` in a YAML document, comments stripped (enough for the one
-/// flat key read here; a nested or repeated key is not top-level).
+/// The scalar of top-level key `key` (plain or quoted) in a YAML document, comments stripped
+/// (enough for the one flat key read here; a nested key is not top-level). A repeated key is
+/// its last value, as SnakeYAML reads it.
 fn yaml_top_level(doc: &str, key: &str) -> Option<String> {
-    doc.lines().find_map(|l| {
-        let rest = l.strip_prefix(key)?.trim_start();
-        let v = rest.strip_prefix(':')?;
-        let v = match v.find(" #") {
-            Some(i) => &v[..i],
-            None => v,
-        };
-        let v = v.trim();
-        (!v.is_empty() && !v.starts_with('#')).then(|| v.to_owned())
-    })
+    let keys = [key.to_owned(), format!("\"{key}\""), format!("'{key}'")];
+    doc.lines()
+        .rev()
+        .find_map(|l| {
+            let rest = keys.iter().find_map(|k| l.strip_prefix(k.as_str()))?;
+            let v = rest.trim_start().strip_prefix(':')?;
+            if !v.is_empty() && !v.starts_with([' ', '\t']) {
+                return None;
+            }
+            let v = match v.find(" #") {
+                Some(i) => &v[..i],
+                None => v,
+            };
+            let v = v.trim();
+            Some((!v.is_empty() && !v.starts_with('#')).then(|| v.to_owned()))
+        })
+        .flatten()
 }
 
-/// A YAML boolean `true` as SnakeYAML (Bukkit's parser) reads it: the plain scalar, any of
-/// `true`/`True`/`TRUE`. A quoted `"true"` is a string, and Folia refuses it.
+/// Whether Folia reads the value as true. Bukkit's `plugin.yml` loader takes
+/// `String.valueOf(value).equalsIgnoreCase("true")` over SnakeYAML's YAML 1.1 types, so a plain
+/// `yes`/`on` (a boolean `true` there), and any plain or quoted `true` whatever its case, count;
+/// `paper-plugin.yml`'s boolean is read alike.
 fn yaml_true(v: &str) -> bool {
-    matches!(v, "true" | "True" | "TRUE")
+    let unquoted = ['"', '\'']
+        .iter()
+        .find_map(|q| v.strip_prefix(*q).and_then(|r| r.strip_suffix(*q)));
+    match unquoted {
+        Some(s) => s.eq_ignore_ascii_case("true"),
+        None => v.eq_ignore_ascii_case("true") || matches!(v, "yes" | "Yes" | "YES" | "on" | "On" | "ON"),
+    }
 }
 
 #[cfg(test)]

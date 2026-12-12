@@ -190,11 +190,64 @@ mod tests {
     use super::*;
 
     fn golden() -> Vec<Version> {
-        let p = format!(
-            "{}/tests/golden/modrinth/luckperms-versions-server.json",
-            env!("CARGO_MANIFEST_DIR")
-        );
+        golden_of("luckperms-versions-server.json")
+    }
+
+    fn golden_of(file: &str) -> Vec<Version> {
+        let p = format!("{}/tests/golden/modrinth/{file}", env!("CARGO_MANIFEST_DIR"));
         parse_versions(&std::fs::read(p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn parses_real_modrinth_velocity_response_shape() {
+        // `GET /project/luckperms/version?loaders=["velocity"]`, captured verbatim.
+        let vs = golden_of("luckperms-versions-velocity.json");
+        assert_eq!(vs.len(), 6);
+        assert!(vs.iter().all(|v| v.loaders == ["velocity"]));
+        assert_eq!(vs[1].version_number, "v5.5.71-velocity");
+        for want in ["5.5.71", "v5.5.71", "v5.5.71-velocity", "tamnmXad"] {
+            let p = pick_for(&vs, "luckperms", want, "Velocity").unwrap();
+            assert_eq!(p.version_id, "tamnmXad", "{want}");
+            assert_eq!(p.filename, "LuckPerms-Velocity-5.5.71.jar");
+            assert_eq!(
+                p.url,
+                "https://cdn.modrinth.com/data/Vebnzrzj/versions/tamnmXad/LuckPerms-Velocity-5.5.71.jar"
+            );
+        }
+        // A Bukkit suffix is not one of these versions' loaders.
+        let e = pick_for(&vs, "luckperms", "v5.5.71-bukkit", "Velocity").unwrap_err();
+        assert!(
+            e.contains("no Velocity version \"v5.5.71-bukkit\" (newest: v5.5.95-velocity"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn parses_real_modrinth_fabric_response_shape() {
+        // `GET /project/lithium/version?loaders=["fabric"]&game_versions=["26.3"]`: versions
+        // name their game version, and the loader suffix is one of several loaders.
+        let vs = golden_of("lithium-versions-fabric-26.3.json");
+        assert!(vs.iter().all(|v| v.loaders.iter().any(|l| l == "fabric")));
+        assert!(vs.iter().all(|v| v.game_versions.iter().any(|g| g == "26.3")));
+        let p = pick_for(&vs, "lithium", "mc26.3-0.26.5", "Fabric 26.3").unwrap();
+        assert_eq!(
+            (p.version_id.as_str(), p.version_number.as_str()),
+            ("rdd6X1L9", "mc26.3-0.26.5-fabric")
+        );
+        assert_eq!(p.filename, "lithium-fabric-0.26.5+mc26.3.jar");
+        assert_eq!(
+            pick_for(&vs, "lithium", "mc26.3-0.26.5-fabric", "Fabric 26.3")
+                .unwrap()
+                .version_id,
+            "rdd6X1L9"
+        );
+        // One version number across game versions (why a lock records the game version).
+        let vs = golden_of("ferrite-core-versions-fabric-26.3.json");
+        assert_eq!(vs.len(), 1);
+        assert!(vs[0].game_versions.len() > 1);
+        let p = pick_for(&vs, "ferrite-core", "9.0.0", "Fabric 26.3").unwrap();
+        assert_eq!(p.filename, "ferritecore-9.0.0-fabric.jar");
+        assert!(p.size > 0);
     }
 
     #[test]

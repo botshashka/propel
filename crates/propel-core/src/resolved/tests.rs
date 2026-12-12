@@ -792,6 +792,22 @@ fn bake_offline_follows_the_server_type() {
     purpur.artifacts.push(plugin.clone());
     assert!(!purpur.bake_offline());
     purpur.artifacts.pop();
+    // So does a plugin jar a file or seed puts in place; a plugin's own data does not.
+    for (role, dest, offline) in [
+        (ArtifactRole::File, "plugins/LuckPerms.jar", false),
+        (ArtifactRole::Seed, "plugins/Seeded.jar", false),
+        (ArtifactRole::File, "plugins/LuckPerms/config.yml", true),
+        (ArtifactRole::File, "plugins/LuckPerms/libs/h2.jar", true),
+        (ArtifactRole::File, "config/plugins/x.jar", true),
+    ] {
+        purpur.artifacts.push(Artifact {
+            role,
+            dest: dest.into(),
+            sha256: sha(3),
+        });
+        assert_eq!(purpur.bake_offline(), offline, "{dest}");
+        purpur.artifacts.pop();
+    }
     let mut velocity = variant(
         "[server]\ntype = \"velocity\"\njar = \"v.jar\"\n",
         &bare(ServerType::Velocity, "", None),

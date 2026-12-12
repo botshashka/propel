@@ -577,10 +577,15 @@ impl ResolvedRecipe {
     /// Velocity and a vanilla jar download nothing; Fabric's launcher downloads the game and its
     /// libraries (verified after the bake), and an unseeded custom Paper jar may patch. A
     /// plugin keeps the bake online: many fetch their own libraries on their first start
-    /// (LuckPerms downloads its storage drivers and disables itself without them).
+    /// (LuckPerms downloads its storage drivers and disables itself without them) — a
+    /// `plugins/*.jar` placed by `[[files]]` or `seed_files` as much as a recipe plugin.
     pub fn bake_offline(&self) -> bool {
         let has = |role| self.artifacts.iter().any(|a| a.role == role);
-        if has(ArtifactRole::Plugin) {
+        let plugin_jar = |dest: &str| {
+            dest.strip_prefix("plugins/")
+                .is_some_and(|f| f.ends_with(".jar") && !f.contains('/'))
+        };
+        if has(ArtifactRole::Plugin) || self.artifacts.iter().any(|a| plugin_jar(&a.dest)) {
             return false;
         }
         match &self.server.kind {

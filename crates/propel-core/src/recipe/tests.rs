@@ -434,6 +434,10 @@ fn server_type_strings_parse_strictly() {
     assert_eq!(ok("paper@26@3").1, "26@3");
     for (s, needle) in [
         ("paper", "\"paper\" needs a version: type = \"paper@<version>\""),
+        (
+            "vanilla",
+            "\"vanilla\" needs a custom jar: jar = \"<path>\" or url + sha256",
+        ),
         ("26.3", "expected <software>@<version>[#<build>]"),
         ("", "expected <software>@<version>[#<build>]"),
         ("@26.3", "the server software is missing"),

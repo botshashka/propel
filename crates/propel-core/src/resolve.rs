@@ -182,6 +182,8 @@ struct JarKind<'a> {
     game_versions: Vec<&'a str>,
     /// How a missing Modrinth version is described (`Paper/Bukkit`, `Velocity`, `Fabric 26.3`).
     label: String,
+    /// What a locked Modrinth pin must have been resolved for to be reused.
+    target: crate::lock::ModrinthTarget,
 }
 
 impl JarKind<'_> {
@@ -317,6 +319,7 @@ impl Resolver<'_> {
                 ServerType::Velocity => "Velocity".into(),
                 _ => "Paper/Bukkit".into(),
             },
+            target: crate::lock::ModrinthTarget::plugins(kind),
         };
         let plugins = self.jars(
             req,
@@ -333,6 +336,7 @@ impl Resolver<'_> {
             loaders: &modrinth::FABRIC_LOADERS,
             game_versions: vec![version],
             label: format!("Fabric {version}"),
+            target: crate::lock::ModrinthTarget::mods(version),
         };
         let mods = self.jars(
             req,
@@ -630,7 +634,9 @@ impl Resolver<'_> {
         for (i, p) in list.iter().enumerate() {
             match p {
                 Plugin::Modrinth { project, version } => {
-                    let locked = locked.and_then(|l| l.iter().find(|l| l.resolves(p))).cloned();
+                    let locked = locked
+                        .and_then(|l| l.iter().find(|l| l.resolves(p, &kind.target)))
+                        .cloned();
                     let entry = match locked {
                         Some(l) => l,
                         None if req.locked => {
@@ -1115,6 +1121,8 @@ impl Resolver<'_> {
             sha512: p.sha512,
             dest: kind.dest(&p.filename),
             sha256,
+            loader: kind.target.loader.clone(),
+            game_version: kind.target.game_version.clone(),
         })
     }
 

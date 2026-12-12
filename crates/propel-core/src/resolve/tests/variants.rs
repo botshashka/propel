@@ -361,6 +361,94 @@ fn velocity_refuses_a_pinned_beta_and_a_version_with_no_release() {
     );
 }
 
+const LP_VELOCITY: &[u8] = b"fake luckperms velocity jar";
+const LP_VELOCITY_URL: &str =
+    "https://cdn.modrinth.com/data/Vebnzrzj/versions/tamnmXad/LuckPerms-Velocity-5.5.71.jar";
+
+/// The captured Velocity list with v5.5.71's sha512 and size swapped for [`LP_VELOCITY`]'s.
+fn lp_velocity_versions() -> String {
+    let body = golden("modrinth/luckperms-versions-velocity.json");
+    let real: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let f = &real[1]["files"][0];
+    assert_eq!(f["url"], LP_VELOCITY_URL);
+    body.replace(f["hashes"]["sha512"].as_str().unwrap(), &sha512_hex(LP_VELOCITY))
+        .replace(
+            &format!("\"size\":{}", f["size"]),
+            &format!("\"size\":{}", LP_VELOCITY.len()),
+        )
+}
+
+#[test]
+fn a_modrinth_pin_locked_for_another_loader_is_resolved_again() {
+    let e = env();
+    // A Paper recipe locks LuckPerms' Bukkit jar (an entry with no loader, as v0.1 wrote it).
+    let paper =
+        recipe("plugins = [\"modrinth:luckperms@5.5.71\"]\n[server]\ntype = \"paper@26.3\"\neula = true\n");
+    let paper_lock = resolve(&e, online(), &paper, None, false).unwrap().lock;
+    assert!(matches!(
+        &paper_lock.plugins[0],
+        LockedPlugin::Modrinth {
+            loader: None,
+            game_version: None,
+            ..
+        }
+    ));
+    assert!(
+        !paper_lock.to_toml().contains("loader ="),
+        "{}",
+        paper_lock.to_toml()
+    );
+    // The recipe becomes a Velocity one: the same pin is Velocity's jar now, never the Bukkit one.
+    let velocity = recipe("plugins = [\"modrinth:luckperms@5.5.71\"]\n[server]\ntype = \"velocity@3.5.1\"\n");
+    let url = modrinth::versions_url_for(MODRINTH, "luckperms", &modrinth::VELOCITY_LOADERS, &[]);
+    let t = routes_with(
+        velocity_routes(),
+        vec![
+            (url, vec![ok(lp_velocity_versions().as_bytes())]),
+            (LP_VELOCITY_URL.into(), vec![ok(LP_VELOCITY)]),
+        ],
+    );
+    let out = resolve(&e, t, &velocity, Some(&paper_lock), false).unwrap();
+    assert_eq!(out.lock.plugins.len(), 1);
+    match &out.lock.plugins[0] {
+        LockedPlugin::Modrinth {
+            dest,
+            sha256,
+            loader,
+            game_version,
+            ..
+        } => {
+            assert_eq!(dest, "plugins/LuckPerms-Velocity-5.5.71.jar");
+            assert_eq!(*sha256, Sha256Hex::of(LP_VELOCITY));
+            assert_eq!(
+                (loader.as_deref(), game_version.as_deref()),
+                (Some("velocity"), None)
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let text = out.lock.to_toml();
+    assert!(text.contains("loader = \"velocity\""), "{text}");
+    assert_eq!(Lock::from_toml(&text, None).unwrap(), out.lock);
+    // Offline, the Velocity lock reproduces itself.
+    let again = resolve(&e, Fake::with(vec![]), &velocity, Some(&out.lock), true).unwrap();
+    assert_eq!(again.lock, out.lock);
+    // A pin resolved for the Paper family is not locked for Velocity.
+    let mut stale = out.lock.clone();
+    if let LockedPlugin::Modrinth { loader, .. } = &mut stale.plugins[0] {
+        *loader = None;
+    }
+    let err = resolve(&e, Fake::with(vec![]), &velocity, Some(&stale), true).unwrap_err();
+    assert_err(
+        &err,
+        ErrorCode::RecipeInvalid,
+        "--locked: propel.lock is out of date: modrinth:luckperms@5.5.71 is not locked",
+    );
+    // Nor is it the lock's own offline resolution.
+    let err = stale.resolution(&velocity, None).unwrap_err();
+    assert!(err.to_string().contains("is not in the recipe"), "{err}");
+}
+
 // ---- Purpur ------------------------------------------------------------------------------------
 
 const PURPUR_MD5: &str = "ac6615584dee8a92947ae2e5c927c2d1";

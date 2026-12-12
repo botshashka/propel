@@ -151,6 +151,19 @@ fn refuses_what_it_cannot_read() {
             .unwrap_err()
             .contains("local header")
     );
+    // Two entries by the name read: Java may read the other one.
+    let twice = zip(&[
+        ("plugin.yml", b"a", false),
+        ("x", b"", false),
+        ("plugin.yml", b"b", true),
+    ]);
+    let mut j = Jar::open(Cursor::new(twice)).unwrap();
+    assert!(
+        j.read("plugin.yml", 9)
+            .unwrap_err()
+            .contains("more than one entry")
+    );
+    assert_eq!(j.read("x", 9).unwrap(), Some(Vec::new()));
     // A size the data doesn't have.
     let mut s = base;
     s[cd + 24] = 2;
@@ -222,26 +235,49 @@ fn parses_the_bundlers_lists() {
 }
 
 #[test]
-fn folia_supported_needs_an_exact_yaml_true() {
+fn folia_supported_reads_true_as_folia_does() {
     let dir = tempfile::tempdir().unwrap();
     let jar =
         |name: &str, file: &str, yml: &str| write_jar(dir.path(), name, &[(file, yml.as_bytes(), true)]);
+    // Folia: `String.valueOf(value).equalsIgnoreCase("true")` over SnakeYAML's YAML 1.1 types.
     let ok = [
         "name: A\nfolia-supported: true\n",
         "folia-supported: True # yes\nname: A\n",
         "folia-supported:   TRUE",
+        "folia-supported: tRuE\n",
+        "folia-supported: \"true\"\n",
+        "folia-supported: 'TRUE'\n",
+        "folia-supported: yes\n",
+        "folia-supported: On\n",
+        "\"folia-supported\": true\n",
+        "'folia-supported' : true\n",
+        // A repeated key is its last value.
+        "folia-supported: false\nfolia-supported: true\n",
     ];
     for (i, y) in ok.iter().enumerate() {
-        folia_supported(&jar(&format!("ok{i}.jar"), "plugin.yml", y)).unwrap();
+        folia_supported(&jar(&format!("ok{i}.jar"), "plugin.yml", y))
+            .unwrap_or_else(|e| panic!("{y:?}: {e}"));
     }
-    folia_supported(&jar("pp.jar", "paper-plugin.yml", "folia-supported: true\n")).unwrap();
+    folia_supported(&jar("pp.jar", "paper-plugin.yml", "folia-supported: \"true\"\n")).unwrap();
     let bad = [
         ("name: A\n", "does not declare"),
         ("folia-supported: false\n", "says folia-supported: false"),
-        ("folia-supported: \"true\"\n", "says folia-supported: \"true\""),
-        ("folia-supported: yes\n", "says folia-supported: yes"),
+        (
+            "folia-supported: true\nfolia-supported: no\n",
+            "says folia-supported: no",
+        ),
+        ("folia-supported: \"yes\"\n", "says folia-supported: \"yes\""),
+        ("folia-supported: y\n", "says folia-supported: y"),
+        ("folia-supported: YeS\n", "says folia-supported: YeS"),
+        ("folia-supported: \"true\n", "says folia-supported: \"true"),
+        ("folia-supported: 1\n", "says folia-supported: 1"),
         ("  folia-supported: true\n", "does not declare"),
+        ("# folia-supported: true\n", "does not declare"),
         ("folia-supported: # true\n", "does not declare"),
+        ("folia-supported: true\nfolia-supported:\n", "does not declare"),
+        ("folia-supported:true\n", "does not declare"),
+        ("folia-supported-x: true\n", "does not declare"),
+        ("x:\n  folia-supported: true\n", "does not declare"),
     ];
     for (i, (y, needle)) in bad.iter().enumerate() {
         let e = folia_supported(&jar(&format!("bad{i}.jar"), "plugin.yml", y)).unwrap_err();

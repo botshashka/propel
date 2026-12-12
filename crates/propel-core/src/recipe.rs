@@ -1289,11 +1289,14 @@ pub const EULA_FALSE: &str = "server.eula: must be true — accept the Minecraft
 pub fn parse_server_type(s: &str) -> std::result::Result<(ServerType, String, Build), String> {
     const EG: &str = "e.g. \"paper@26.3\", or \"paper@26.3#273\" to pin a build";
     let Some((software, rest)) = s.split_once('@') else {
-        return Err(if ServerType::from(s).is_known() {
+        let kind = ServerType::from(s);
+        return Err(if kind.managed() {
             format!(
                 "server.type: {s:?} needs a version: type = \"{s}@<version>\" ({EG}), or a \
                  custom jar: jar = \"<path>\" or url + sha256"
             )
+        } else if kind.is_known() {
+            format!("server.type: {s:?} needs a custom jar: jar = \"<path>\" or url + sha256")
         } else {
             format!("server.type: {s:?}: expected <software>@<version>[#<build>] ({EG})")
         });
