@@ -356,7 +356,7 @@ cmd_it19b() {
   [ "$(fc_n)" = 0 ] || die "IT-19b: a VM outlived the crash"
   lease_gone "$sid"
   s3ctl reset > /dev/null
-  log "IT-19b (1): chunk $chunk (@ $off) corrupt on $(jq --arg r "bytes=$off-" '[.[] | select(.range | startswith($r))] | length' "$IT/it19b-corrupt-log.json") fetches → crashed: $(jq -r .error.message "$IT/it19b-crashed.json")"
+  log "IT-19b (1): chunk $chunk (@ $off) corrupt on $(jq --arg r "bytes=$off-" '[.[] | select((.range // "") | startswith($r))] | length' "$IT/it19b-corrupt-log.json") fetches → crashed: $(jq -r .error.message "$IT/it19b-crashed.json")"
 
   # (2) On a volume: a corrupt chunk while waking → stopped; the next wake cold-boots the world.
   f=$IT/it19b-0.json

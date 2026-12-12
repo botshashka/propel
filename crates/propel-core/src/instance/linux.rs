@@ -419,7 +419,9 @@ pub fn restore(spec: &SpawnSpec, dir: &Path, recorder: &Recorder, mut p: Prepare
             "/snapshot/load",
             &load_body(&spec.vmstate, spec.memory_backing, &spec.hot),
         )
-        .map_err(|e| restore_failure(e.to_string(), dir))?;
+        // Firecracker touches guest memory while it loads (device state): a remote chunk that
+        // couldn't be fetched fails the load, and is the reason, not the load's EAGAIN.
+        .map_err(|e| remote_cause(&held).unwrap_or_else(|| restore_failure(e.to_string(), dir)))?;
     let load = t_load.elapsed();
     check_restoring(&held, pid, "during the snapshot load")?;
 
