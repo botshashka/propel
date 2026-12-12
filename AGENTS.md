@@ -57,9 +57,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   sha256 of RFC 8785 JCS of the resolved recipe), `lock` (`propel.lock`), `manifest`
   (`propel.snapshot/v1`), `eligibility` (restore truth table), `chunks` (`propel.chunks/v1`),
   `error::PropelError`, `windows` (the Windows client's requirements: `WinFacts`, `wsl.exe`'s
-UTF-16LE-or-UTF-8 output, `wsl --list --verbose` read by position so a localized state still
-parses, `doctor::windows_report`; tested against `wsl.exe`'s captured bytes in
-`tests/golden/wsl/`). `build.rs` verifies `guest/propel-guard-agent.jar` against
+  UTF-16LE-or-UTF-8 output, `wsl --list --verbose` read by position so a localized state still
+  parses, `doctor::windows_report`; tested against `wsl.exe`'s captured bytes in
+  `tests/golden/wsl/`). `build.rs` verifies `guest/propel-guard-agent.jar` against
   `guest/agent/SHA256` and embeds it, plus `PROPEL_GUEST_INIT` (zero-byte stub when unset).
   Host side: `probe` (pure `classify` over `HostFacts`; `probe/linux.rs` collects them: KVM
   ioctls, CPUID incl. Hyper-V leaf 0x40000004, DMI, hugepage trial, userfaultfd,
@@ -72,10 +72,10 @@ parses, `doctor::windows_report`; tested against `wsl.exe`'s captured bytes in
   e2fsprogs, `cp`). `fsx` holds the file primitives everything shares: atomic
   `write_atomic` / `write_json` / `publish` (temp sibling + fsync + rename), `remove_any`,
   `RemoveOnDrop`, `lock_file` / `lock_file_shared` / `try_lock` (std's file locks: flock, or
-`LockFileEx` on Windows), `check_no_symlinks`, and the portable shims the Windows client build
-compiles through (`chmod`/`mode_of`/`symlink`/`lchown`, positioned I/O); propel-core and
-propel-cli build and test on `x86_64-pc-windows-msvc` (Unix-only tests are `#[cfg(unix)]`, the
-guest init's testkit a Unix-only dev-dependency), and there the daemon listens on TCP only. `log`
+  `LockFileEx` on Windows), `check_no_symlinks`, and the portable shims the Windows client build
+  compiles through (`chmod`/`mode_of`/`symlink`/`lchown`, positioned I/O); propel-core and
+  propel-cli build and test on `x86_64-pc-windows-msvc` (Unix-only tests are `#[cfg(unix)]`, the
+  guest init's testkit a Unix-only dev-dependency), and there the daemon listens on TCP only. `log`
   (`logln!`) is how the daemon logs: one `write(2)` per line to fd 2, never std's stderr lock —
   `main` passes the unlocked `stdout()` / `stderr()`, since a lock held for the run deadlocks
   every other thread's print. Boot stack: `fc` (`api`: Firecracker HTTP over the API socket;
@@ -260,28 +260,34 @@ guest init's testkit a Unix-only dev-dependency), and there the daemon listens o
   upgrades run, writes it unless one exists, and enables the unit at boot once `setup` wrote it)
   runs `propel serve --idle-exit 30m --idle-poweroff`, and `serve::after_exit` powers off only
   after `listen::ExitReason::Idle`. `bridge.rs` is what the two bridges share: the `VmBridge` trait (the platform's primitives —
-`machine`, `start_vm`, `install`, `mirror_token`, `endpoint`, … — and, as provided methods, the
-flows: `ensure`, `ensure_awake`, the handshake, `wait` with `diagnose`, `upgrade`, `status`),
-`IdleTimeout`, the drop-in helpers and `Payload` (`embedded()` aarch64, `embedded_x86_64()`);
-`lima::Bridge` implements it unchanged, and `Ctx::bridge` is an `Arc<dyn VmBridge>`: Lima on
-macOS, WSL on Windows, `None` on Linux. Windows (M10c): `wsl.rs` is the WSL2 bridge over the
-`Wslctl` trait (`RealWslctl` runs `wsl.exe` with `WSL_UTF8=1`, every command as root through
-`-d propel -u root --exec sh -c`, never a Windows shell; `testkit::FakeWsl` scripts it, its
-daemon behind a fixed loopback `Relay`): `setup` checks `wsl --version` (≥ 2.0; missing →
-`wsl --install --no-distribution`), downloads the pinned Ubuntu 24.04 WSL rootfs
-(`ROOTFS_URL`/`ROOTFS_SHA256`, verified, cached in `%LOCALAPPDATA%\propel\cache`), `wsl --import
-propel %LOCALAPPDATA%\propel\wsl … --version 2`, writes `/etc/wsl.conf` (systemd on;
-`--terminate` when it changed), pipes the embedded linux-x86_64 `propel` (`PROPEL_LINUX_X86_64`)
-in over stdin and runs `wsl/install.sh` (`lima/install.sh` with WSL's `wsl-idle.conf` drop-in —
-`--idle-exit 30m`, no poweroff — after a systemd check; a test holds the two to that). The API is
-the daemon's own `127.0.0.1:7171` listener (WSL's localhost forwarding), its token mirrored to
-`%LOCALAPPDATA%\propel\api-token` and re-mirrored on a 401. WSL stops a distro no session holds,
-so `start_vm` spawns a detached holder (`HOLD_SCRIPT`: `systemctl start`, then wait while the
-service runs, one at a time by a lock) — the daemon's idle exit ends it and WSL stops the
-distro; a running distro whose daemon idled out has it started again (`recover`). `vm config`
-refuses a shape (`.wslconfig` sizes WSL2), `vm destroy` is `--unregister` plus the distro's
-directory, doctor adds a Backend row (gVisor warns with the `nestedVirtualization=true` hint).
-`vm.rs` is `propel vm start|stop|status|shell|destroy|config|upgrade` over `&dyn VmBridge`
+  `machine`, `start_vm`, `install`, `mirror_token`, `endpoint`, … — and, as provided methods, the
+  flows: `ensure`, `ensure_awake`, the handshake, `wait` with `diagnose`, `upgrade`, `status`),
+  `IdleTimeout`, the drop-in helpers and `Payload` (`embedded()` aarch64, `embedded_x86_64()`);
+  `lima::Bridge` implements it unchanged, and `Ctx::bridge` is an `Arc<dyn VmBridge>`: Lima on
+  macOS, WSL on Windows, `None` on Linux. Windows (M10c): `wsl.rs` is the WSL2 bridge over the
+  `Wslctl` trait (`RealWslctl` runs `wsl.exe` with `WSL_UTF8=1`, every command as root through
+  `-d propel -u root --exec sh -c`, never a Windows shell; `testkit::FakeWsl` scripts it, its
+  daemon behind a fixed loopback `Relay`): `setup` checks `wsl --version` (≥ 2.0; missing →
+  `wsl --install --no-distribution`), downloads the pinned Ubuntu 24.04 WSL rootfs
+  (`ROOTFS_URL`/`ROOTFS_SHA256`, verified, cached in `%LOCALAPPDATA%\propel\cache`), `wsl --import
+  propel %LOCALAPPDATA%\propel\wsl … --version 2`, writes `/etc/wsl.conf` (systemd on;
+  `--terminate` when it changed), pipes the embedded linux-x86_64 `propel` (`PROPEL_LINUX_X86_64`)
+  in over stdin and runs `wsl/install.sh` (`lima/install.sh` with WSL's `wsl-idle.conf` drop-in —
+  `--idle-exit 30m`, no poweroff — after a systemd check; a test holds the two to that). The API is
+  the daemon's own `127.0.0.1:7171` listener (WSL's localhost forwarding), its token mirrored to
+  `%LOCALAPPDATA%\propel\api-token` (an owner-only DACL: `fsx::chmod`'s private modes) and
+  re-mirrored once on a 401. WSL stops a distro no session holds, so `start_vm` spawns a detached
+  holder (`HOLD_SCRIPT`: `systemctl start` first, then the lock (`flock -w 10`, one holder at a
+  time), then wait while the service is active or getting there; broken away from the caller's
+  job) — the daemon's idle exit ends it and WSL stops the distro; a running distro whose daemon
+  idled out has it started again (`recover`). The payload is checked against its sha256 in the
+  distro (`stage_script`) before `install.sh` runs; `wsl.exe` / `cmd.exe` run from
+  `%SystemRoot%\System32` (`windows::system_exe`); a localized `--list` state becomes
+  `running`/`stopped`; a failing `--list` is "not set up" only without the distro's
+  `ext4.vhdx`. `vm config` refuses a shape (`.wslconfig` sizes WSL2), `vm destroy` is
+  `--unregister` plus the distro's directory if empty, doctor adds a Backend row (gVisor warns
+  with the `nestedVirtualization=true` hint) and fails Windows on Arm (`WinFacts::native_arch`).
+  `vm.rs` is `propel vm start|stop|status|shell|destroy|config|upgrade` over `&dyn VmBridge`
   (`config --idle-timeout DUR|off`; `upgrade --force` reinstalls a daemon that doesn't answer,
   starting a stopped VM, and the install script `reset-failed`s the units before its restart).
 - **`propel-guest-init`** — guest PID 1, std + libc + the `propel-proto` wire types (no async
@@ -370,9 +376,15 @@ directory, doctor adds a Backend row (gVisor warns with the `nestedVirtualizatio
   evicts the oldest idle hot tiers whose disk tier is ready (never a hot-only one, never one a
   live instance or a warm holds); only a host short even counting them exits 8.
 - **A bridge never trusts its VM's downloads or shells:** the WSL rootfs is pinned by sha256
-  (a mismatch is `download_failed`, the file discarded), every `wsl.exe` command passes its argv
-  with `--exec` (no Windows or login shell in between), and the mirrored API token lives only in
-  the user's own `$PROPEL_HOME`. Bridged clients drop `direct` addresses on both platforms.
+  (a mismatch is `download_failed`, the file discarded), the daemon piped into the distro is
+  checked against its sha256 there, every command Propel runs inside the distro passes its argv
+  with `--exec` (no Windows or login shell in between; only an argument-less `vm shell` opens the
+  user's login shell), `wsl.exe` is run by its full path, and the mirrored API token is the
+  user's alone (`0600`, or an owner-only DACL on Windows). Bridged clients drop `direct`
+  addresses on both platforms.
+- **Recipe destinations read the same on every host:** `normalize_dest` splits on `/` only and
+  refuses a `\`, so a Windows client validates and hashes a recipe exactly as the Linux daemon
+  does.
 - **Every error is a `PropelError`** with a stable `ErrorCode`; the exit code and HTTP status
   come from the code, never ad hoc.
 - **A zero-kick reset never idles a gate it handed off**: with transferable players (1.20.5+,

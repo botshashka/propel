@@ -49,6 +49,7 @@ runner-run missed the warm-restore and API→ready bars, and 5 of 26 runner-runs
 - parallel spawns queue for admission: 4 at once reach ready in 400–740 ms each
   ([Admission under parallel load](#admission-under-parallel-load));
 - §7.3's macOS bridge row is a manual check on a maintainer's Apple M3, [pending](#macos-bridge-manual-row).
+- §7.3's Windows bridge row (M-WSL) is a manual check on a Windows 11 x86_64 PC, [pending](#windows-bridge-manual-row-m-wsl).
 
 | | |
 |---|---|
@@ -101,6 +102,7 @@ the runners' `acceptance.json` (artifact `acceptance-gate`).
 | Prepare | snapshot critical path ≤ 45 s; full cold prepare (bake uncached, assets cached) ≤ 120 s | critical path **36.1–38 s**; cold prepare **62–64.5 s** | ✅ |
 | UFFD fallback | IT-8 (load→SLP median ≤ 300 ms) on ≥ 2 Azure runners | passed on **3** of 3 Azure runners (medians 173, 190.4 and 190.6 ms), and on AWS (194.2 ms) | ✅ |
 | macOS bridge (manual, a maintainer's Apple M3) | `propel setup` from scratch → `prepare` → 20 × `spawn`/`ping` → `kill`; 0 new `ssh`; warm spawn median recorded | **Pending:** the maintainer verifies this before tagging ([below](#macos-bridge-manual-row)) | ⏳ |
+| Windows bridge (manual, M-WSL: a Windows 11 x86_64 PC) | `propel setup` from scratch → `prepare` → 20 × `spawn`/`ping` → `kill`; backend recorded; idle stop and restart | **Pending:** verified on real hardware before the Windows client leaves preview ([below](#windows-bridge-manual-row-m-wsl)) | ⏳ |
 
 ## Per-runner results (run 48587886722)
 
@@ -376,6 +378,26 @@ What CI covers:
 - M6's Rust changes are the daemon's token ordering (`a4d5ad9`, [below](#run-48566774980-235de8a))
   and two recipe and upload validation fixes. None touches the Lima bridge, the darwin client or
   the runtime assets.
+
+## Windows bridge (manual row, M-WSL)
+
+§7.3's Windows row is a manual release-checklist item on a Windows 11 x86_64 PC. **It hasn't been
+run: the Windows client is a preview until it has.** The checklist:
+
+1. `propel setup` from scratch (WSL 2 installed, no `propel` distro);
+2. `prepare`;
+3. 20 × `spawn` / `ping` from Windows `127.0.0.1`;
+4. `kill`;
+5. record the backend `propel doctor` reports (Firecracker with `nestedVirtualization=true` in
+   `.wslconfig`, else gVisor) and the warm spawn median;
+6. after 30 minutes idle, `wsl --list --verbose` shows `propel` stopped, and the next
+   `propel spawn` starts it again.
+
+What CI covers: `windows.yml` runs clippy and every unit test on `windows-latest` (the bridge
+against a scripted `wsl.exe` and a fake daemon behind a loopback relay; `wsl.exe`'s and `cmd`'s
+parsers against output captured verbatim on that runner), and smoke-tests the `propel.exe` dist
+with its embedded linux-x86_64 daemon of the same build id. Hosted runners have no WSL 2, so
+nothing there runs the real distro.
 
 ## All runs on this PR
 

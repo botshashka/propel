@@ -93,7 +93,7 @@ propel setup
 propel init my-server --accept-eula; cd my-server; propel build; propel spawn
 ```
 
-On Windows, Propel imports its own WSL 2 distro (`propel`, a pinned Ubuntu 24.04 rootfs under `%LOCALAPPDATA%\propel`) and runs the daemon there; the client talks to it on `127.0.0.1:7171`. The distro starts on demand, stops after 30 minutes idle, and its daemon upgrades itself when idle. With nested virtualization in WSL 2 (`nestedVirtualization=true` under `[wsl2]` in `%UserProfile%\.wslconfig`) instances run on Firecracker; without it (and on Windows 10) on gVisor. Its memory is WSL's (`memory=` in the same file). The Windows client is built and tested in CI against a scripted `wsl.exe`; its run on real Windows 11 hardware is still pending, so treat it as a preview.
+On Windows, Propel imports its own WSL 2 distro (`propel`, a pinned Ubuntu 24.04 rootfs under `%LOCALAPPDATA%\propel`) and runs the daemon there; the client talks to it on `127.0.0.1:7171`. The distro starts on demand, stops after 30 minutes idle, and its daemon upgrades itself when idle. With nested virtualization in WSL 2 (`nestedVirtualization=true` under `[wsl2]` in `%UserProfile%\.wslconfig`) instances run on Firecracker; without it (and on Windows 10) on gVisor. Its memory is WSL's (`memory=` in the same file). Get `propel.exe` from a release (`propel-x86_64-pc-windows-msvc.exe`, renamed to `propel.exe` somewhere on your `PATH`). The Windows client is built and tested in CI against a scripted `wsl.exe`; its run on real Windows 11 hardware is still pending, so treat it as a preview. It's meant for a single-user PC, and Windows on Arm isn't supported.
 
 ## CI, tests & API
 
