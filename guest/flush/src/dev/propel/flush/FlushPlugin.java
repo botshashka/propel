@@ -16,7 +16,7 @@ import org.bukkit.plugin.java.JavaPlugin;
  * {@code Bukkit.savePlayers()}, then logs {@code [PropelFlush] done <nonce> ms=<n>}, or
  * {@code [PropelFlush] failed <nonce>: <why>}. The guest's init waits for that line, then calls
  * {@code syncfs(2)}. It is never {@code save-all flush}: Paper's async chunk saves race it. Only
- * the console runs it (its permission defaults to no one), so no player can log a verdict.
+ * the console runs it (an op player is answered with nothing), so no player can log a verdict.
  */
 public final class FlushPlugin extends JavaPlugin {
     @Override

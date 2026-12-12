@@ -133,6 +133,11 @@ mod tests {
             outcome("[PropelFlush] failed abc", "abc"),
             Some(Outcome::Failed(String::new()))
         );
+        // A real Paper 26.3 console line (stdin and stdout piped, as in the guest).
+        assert_eq!(
+            outcome("[02:10:43 INFO]: [PropelFlush] done abc123 ms=4", "abc123"),
+            Some(Outcome::Done)
+        );
         // ANSI colours around the header are fine.
         assert_eq!(
             outcome(

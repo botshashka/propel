@@ -11,4 +11,4 @@ commands:
     permission: propel.flush
 permissions:
   propel.flush:
-    default: false
+    default: op
