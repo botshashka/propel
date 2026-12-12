@@ -665,16 +665,21 @@ pub fn port_problems(ports: &[u16]) -> Vec<String> {
 }
 
 /// A destination inside the server dir in canonical form (`./a//b/` → `a/b`), or `None` when it
-/// is empty, the server dir itself, absolute, or climbs out with `..`. Destinations are compared
-/// and hashed in this form, so spelling variants can neither dodge the duplicate check nor change
-/// `recipe_hash`.
+/// is empty, the server dir itself, absolute, climbs out with `..`, or has a `\`. Destinations
+/// are compared and hashed in this form, so spelling variants can neither dodge the duplicate
+/// check nor change `recipe_hash`. Read the same on every host (`/` is the only separator, never
+/// the host's own): a Windows client validates a recipe exactly as the Linux daemon does, which
+/// would otherwise write `config\paper.yml` as one file name.
 pub fn normalize_dest(p: &str) -> Option<String> {
+    if p.starts_with('/') || p.contains('\\') {
+        return None;
+    }
     let mut parts = Vec::new();
-    for c in Path::new(p).components() {
+    for c in p.split('/') {
         match c {
-            Component::Normal(n) => parts.push(n.to_str()?),
-            Component::CurDir => {}
-            _ => return None,
+            "" | "." => {}
+            ".." => return None,
+            n => parts.push(n),
         }
     }
     (!parts.is_empty()).then(|| parts.join("/"))
@@ -727,6 +732,8 @@ fn within(base: &Path, full: &Path, what: &str, rel: &str, origin: Option<&str>)
     }
 }
 
+const DEST: &str =
+    "must be a relative path inside the server dir, `/`-separated (no absolute path, `..` or `\\`)";
 const OUTSIDE: &str = "must be a relative path inside the recipe directory (no absolute path or `..`)";
 
 /// Server-dir paths Propel writes itself: no input may write them, or anything under them.
@@ -967,9 +974,7 @@ impl Recipe {
                 p.push(format!("files[{i}].src: {:?} {OUTSIDE}", f.src));
             }
             match normalize_dest(&f.dest) {
-                None => p.push(format!(
-                    "files[{i}].dest: must be a relative path inside the server dir"
-                )),
+                None => p.push(format!("files[{i}].dest: {DEST}")),
                 Some(d) if written_by_propel(&d) || d == propel_proto::guest::SERVER_JAR => {
                     p.push(format!("files[{i}].dest: {d:?} is written by Propel"));
                 }
@@ -1146,9 +1151,7 @@ impl Recipe {
                 p.push(format!("server.seed_files[{i}].url: must be http(s)"));
             }
             match normalize_dest(&f.dest) {
-                None => p.push(format!(
-                    "server.seed_files[{i}].dest: must be a relative path inside the server dir"
-                )),
+                None => p.push(format!("server.seed_files[{i}].dest: {DEST}")),
                 Some(d) if written_by_propel(&d) || d == propel_proto::guest::SERVER_JAR => {
                     p.push(format!("server.seed_files[{i}].dest: {d:?} is written by Propel"));
                 }

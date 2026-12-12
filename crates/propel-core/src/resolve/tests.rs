@@ -1,8 +1,15 @@
 use super::*;
 use crate::assets::download::tests::{Fake, Reply, http, ok, status};
 use crate::recipe::Recipe;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// How the OS words a missing file (ENOENT / ERROR_FILE_NOT_FOUND).
+const NO_SUCH_FILE: &str = if cfg!(windows) {
+    "The system cannot find the"
+} else {
+    "No such file"
+};
 
 pub(crate) const FILL: &str = "https://fill.test/v3";
 pub(crate) const MODRINTH: &str = "https://modrinth.test/v2";
@@ -241,7 +248,8 @@ fn locked_refuses_every_change_and_names_it() {
     let first = resolve(&e, online(), &recipe, None, false).unwrap();
     let none = resolve(&e, Fake::with(vec![]), &recipe, None, true).unwrap_err();
     assert!(none.to_string().contains("there is no propel.lock"), "{none}");
-    assert!(none.to_string().contains("proj/propel.lock"), "{none}");
+    let lock = Path::new("proj").join("propel.lock");
+    assert!(none.to_string().contains(&lock.display().to_string()), "{none}");
 
     std::fs::write(e.dir.join("plugins/a.jar"), b"changed").unwrap();
     let err = resolve(&e, Fake::with(vec![]), &recipe, Some(&first.lock), true).unwrap_err();
@@ -518,7 +526,7 @@ fn local_input_errors() {
         ),
         (
             format!("{base}[[files]]\nsrc = \"nope\"\ndest = \"x\"\n"),
-            "files[0].src: \"nope\": No such file",
+            &format!("files[0].src: \"nope\": {NO_SUCH_FILE}"),
         ),
         (
             format!("{base}[world]\npath = \"test/config.yml\"\n"),
@@ -526,7 +534,7 @@ fn local_input_errors() {
         ),
         (
             format!("plugins = [\"missing\"]\n{base}"),
-            "plugins path: \"missing\": No such file",
+            &format!("plugins path: \"missing\": {NO_SUCH_FILE}"),
         ),
         (
             format!("plugins = [\"plugins/a.jar\", \"plugins\"]\n{base}"),
@@ -617,6 +625,7 @@ fn reordering_the_recipe_leaves_the_lock_alone() {
     assert!(!again.lock_changed);
 }
 
+#[cfg(unix)]
 #[test]
 fn local_inputs_must_live_in_the_recipe_dir() {
     let e = env();
@@ -651,6 +660,7 @@ fn local_inputs_must_live_in_the_recipe_dir() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_jar_name_that_is_not_utf8_is_refused() {
     use std::os::unix::ffi::OsStrExt;

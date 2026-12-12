@@ -524,21 +524,21 @@ pub fn emit_ls(v: &[Instance], o: Out, out: &mut dyn Write) -> Result<()> {
         .try_for_each(|l| line(out, l))
 }
 
-/// `name` can't be found because the macOS VM sleeps: no instance runs in a stopped VM.
-pub fn asleep_not_found(kind: &str, name: &str) -> PropelError {
+/// `name` can't be found because the bridge's VM `vm` sleeps: no instance runs in a stopped VM.
+pub fn asleep_not_found(kind: &str, name: &str, vm: &str) -> PropelError {
     PropelError::NotFound {
         kind: kind.into(),
-        id: format!("{name} ({} is asleep, so no instance runs)", crate::lima::VM),
+        id: format!("{name} ({vm} is asleep, so no instance runs)"),
     }
 }
 
-/// `kill` with the macOS VM asleep, answered without waking it: nothing runs, so nothing to
-/// kill; a named instance is `not_found` unless `--ignore-missing`.
-pub fn kill_asleep(a: &KillArgs, o: Out, out: &mut dyn Write) -> Result<()> {
+/// `kill` with the bridge's VM `vm` asleep, answered without waking it: nothing runs, so
+/// nothing to kill; a named instance is `not_found` unless `--ignore-missing`.
+pub fn kill_asleep(a: &KillArgs, vm: &str, o: Out, out: &mut dyn Write) -> Result<()> {
     if !a.ignore_missing
         && let Some(name) = a.instances.first()
     {
-        return Err(asleep_not_found("instance", name));
+        return Err(asleep_not_found("instance", name, vm));
     }
     if o.json {
         emit_json(out, &Vec::<DeleteInstanceResponse>::new())

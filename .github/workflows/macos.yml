@@ -12,6 +12,8 @@ on:
     paths:
       - "crates/**"
       - "lima/**"
+      - "wsl/**"
+      - ".gitattributes"
       - "xtask/**"
       - "assets/**"
       - "guest/**"

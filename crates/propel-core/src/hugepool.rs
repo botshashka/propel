@@ -201,6 +201,7 @@ mod tests {
         (d, pool)
     }
 
+    #[cfg(unix)]
     fn set(p: &Pool, f: &str, v: u64) {
         std::fs::write(p.sysfs.join(f), v.to_string()).unwrap();
     }
@@ -223,6 +224,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn files_pages_counts_whole_pages_of_regular_files_only() {
         let d = tempfile::tempdir().unwrap();
@@ -275,6 +277,7 @@ mod tests {
         assert_eq!(p.grown(), 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn grows_are_recorded_and_releases_hand_back_only_unused_grown_pages() {
         // `free_hugepages` linked to `nr_hugepages`: a write grants every page at once, and
@@ -298,6 +301,7 @@ mod tests {
         assert_eq!(p.total().unwrap(), 100);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_vm_faulting_during_the_grow_is_not_a_short_grant() {
         // 100 pages in use; this admission needs 50 plus 40 a running VM was promised.

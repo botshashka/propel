@@ -104,6 +104,7 @@ fn provider(t: Arc<Fake>) -> LocalBuildProvider {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn installs_everything_then_a_second_run_downloads_nothing() {
     let fx = fixture(payload());
@@ -316,6 +317,7 @@ fn a_jdk_without_java_is_rejected() {
     assert!(e.to_string().contains("has no jdk-25.0.5.1+2/bin/java"), "{e}");
 }
 
+#[cfg(unix)]
 #[test]
 fn extract_member_checks_presence_and_digest() {
     let d = tempfile::tempdir().unwrap();
@@ -358,6 +360,7 @@ fn extract_member_checks_presence_and_digest() {
     assert_eq!(e.exit_code(), 1, "{e}");
 }
 
+#[cfg(unix)]
 #[test]
 fn install_verified_links_and_replaces() {
     let d = tempfile::tempdir().unwrap();
@@ -447,6 +450,7 @@ fn gvisor_fixture() -> Fixture {
     fx
 }
 
+#[cfg(unix)]
 #[test]
 fn a_gvisor_install_brings_runsc_its_sidecars_and_the_rootfs_only() {
     use crate::assets::installed::InstalledAssets;

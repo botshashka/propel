@@ -10,7 +10,9 @@ use propel_core::assets::{
 };
 use propel_core::macos::MacFacts;
 use propel_core::probe::{HostFacts, KvmAccess, KvmFacts};
-use propel_core::setup::{Runner, UDEV_RULE_PATH};
+use propel_core::setup::Runner;
+#[cfg(unix)]
+use propel_core::setup::UDEV_RULE_PATH;
 use propel_core::{PropelError, Result};
 use propel_proto::{ErrorBody, ErrorCode};
 use serde_json::Value;
@@ -30,7 +32,7 @@ fn golden(name: &str) -> HostSnapshot {
 fn linux(name: &str) -> HostFacts {
     match golden(name) {
         HostSnapshot::Linux(f) => *f,
-        HostSnapshot::Macos(_) => unreachable!(),
+        HostSnapshot::Macos(_) | HostSnapshot::Windows(_) => unreachable!(),
     }
 }
 
@@ -402,6 +404,7 @@ Ready: this Mac can run Propel (its Linux VM, propel-vm, starts on demand and sl
 
 // ---- setup ----
 
+#[cfg(unix)]
 #[test]
 fn setup_installs_then_reruns_without_downloading() {
     let h = Host::new(golden("azure-hyperv-nested.json"));
@@ -742,7 +745,8 @@ fn fake_probe_files_load_and_bad_ones_are_invalid_arguments() {
 #[test]
 fn propel_home_defaults() {
     use crate::ctx::default_home;
-    assert_eq!(default_home(Some("/srv/p".into()), None), PathBuf::from("/srv/p"));
+    let abs = if cfg!(windows) { r"C:\srv\p" } else { "/srv/p" };
+    assert_eq!(default_home(Some(abs.into()), None), PathBuf::from(abs));
     let rel = default_home(Some("rel/home".into()), None);
     assert!(rel.is_absolute(), "{rel:?}");
     assert!(rel.ends_with("rel/home"), "{rel:?}");
@@ -750,9 +754,39 @@ fn propel_home_defaults() {
     if cfg!(target_os = "macos") {
         assert_eq!(d, PathBuf::from("/home/u/.propel"));
         assert_eq!(default_home(None, None), PathBuf::from("~/.propel"));
+    } else if cfg!(windows) {
+        assert_eq!(d, std::path::absolute("/home/u").unwrap().join("propel"));
+        let h = default_home(None, None);
+        assert!(h.is_absolute() && h.ends_with("propel"), "{h:?}");
     } else {
         assert_eq!(d, PathBuf::from("/var/lib/propel"));
     }
+    use crate::ctx::{clean_token, user_home};
+    let env = |vars: &'static [(&'static str, &'static str)]| {
+        move |k: &str| {
+            vars.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| std::ffi::OsString::from(v))
+        }
+    };
+    let u = user_home(env(&[
+        ("HOME", "/home/u"),
+        ("USERPROFILE", "/p/u"),
+        ("LOCALAPPDATA", ""),
+    ]));
+    if cfg!(windows) {
+        // No LOCALAPPDATA (an SSH session): the profile's, never the working directory.
+        assert_eq!(u, Some(PathBuf::from("/p/u").join("AppData").join("Local")));
+        assert_eq!(
+            user_home(env(&[("LOCALAPPDATA", "/l")])),
+            Some(PathBuf::from("/l"))
+        );
+    } else {
+        assert_eq!(u, Some(PathBuf::from("/home/u")));
+    }
+    assert_eq!(user_home(env(&[])), None);
+    assert_eq!(clean_token("\u{FEFF}t0k\r\n").as_deref(), Some("t0k"));
+    assert_eq!(clean_token(" \r\n"), None);
 }
 
 #[test]

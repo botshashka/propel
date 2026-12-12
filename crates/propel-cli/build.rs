@@ -2,9 +2,11 @@
 //! `env!("PROPEL_BUILD_ID_RESOLVED")`. It lives in the leaf crate so a new commit recompiles only
 //! the CLI.
 //!
-//! Also embeds the `aarch64-unknown-linux-musl` `propel` the macOS Lima bridge installs
-//! (`PROPEL_LINUX_AARCH64`, set by `cargo xtask dist --target aarch64-apple-darwin`), or a
-//! zero-byte stub, with its sha256.
+//! Also embeds the Linux `propel` a bridge installs into its VM, or a zero-byte stub, with its
+//! sha256: `aarch64-unknown-linux-musl` for the macOS Lima bridge (`PROPEL_LINUX_AARCH64`, set by
+//! `cargo xtask dist --target aarch64-apple-darwin`) and `x86_64-unknown-linux-musl` for the
+//! Windows WSL2 bridge (`PROPEL_LINUX_X86_64`, set by `cargo xtask dist --target
+//! x86_64-pc-windows-msvc`).
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -51,37 +53,55 @@ fn git_build_id(root: &Path) -> String {
     git(root, &["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "dev".to_owned())
 }
 
-/// `$OUT_DIR/linux_payload.rs`: `LINUX_AARCH64` (the bytes) and `LINUX_AARCH64_SHA256`.
+/// `$OUT_DIR/linux_payload.rs`: `LINUX_AARCH64` / `LINUX_X86_64` (the bytes) and their
+/// `…_SHA256`.
 fn linux_payload() {
-    println!("cargo:rerun-if-env-changed=PROPEL_LINUX_AARCH64");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let (path, sha) = match env::var_os("PROPEL_LINUX_AARCH64").filter(|v| !v.is_empty()) {
-        Some(p) => {
-            let p = PathBuf::from(p);
-            println!("cargo:rerun-if-changed={}", p.display());
-            let bytes = fs::read(&p).unwrap_or_else(|e| panic!("PROPEL_LINUX_AARCH64={}: {e}", p.display()));
-            assert!(
-                bytes.starts_with(b"\x7fELF"),
-                "PROPEL_LINUX_AARCH64={} is not an ELF binary",
-                p.display()
-            );
-            (
-                p.canonicalize().unwrap(),
-                format!("Some({:?})", hex::encode(Sha256::digest(&bytes))),
-            )
-        }
-        None => {
-            let stub = out.join("linux-aarch64.stub");
-            fs::write(&stub, b"").unwrap();
-            (stub, "None".to_owned())
-        }
-    };
-    fs::write(
-        out.join("linux_payload.rs"),
-        format!(
-            "pub const LINUX_AARCH64: &[u8] = include_bytes!({:?});\npub const LINUX_AARCH64_SHA256: Option<&str> = {sha};\n",
-            path.to_str().expect("utf-8 path")
+    let mut rs = String::new();
+    // With each ELF's `e_machine`: an aarch64 daemon given as the x86_64 one would only fail
+    // inside the distro.
+    for (env_var, name, stub, machine) in [
+        (
+            "PROPEL_LINUX_AARCH64",
+            "LINUX_AARCH64",
+            "linux-aarch64.stub",
+            0xB7u16,
         ),
-    )
-    .unwrap();
+        ("PROPEL_LINUX_X86_64", "LINUX_X86_64", "linux-x86_64.stub", 0x3E),
+    ] {
+        println!("cargo:rerun-if-env-changed={env_var}");
+        let (path, sha) = match env::var_os(env_var).filter(|v| !v.is_empty()) {
+            Some(p) => {
+                let p = PathBuf::from(p);
+                println!("cargo:rerun-if-changed={}", p.display());
+                let bytes = fs::read(&p).unwrap_or_else(|e| panic!("{env_var}={}: {e}", p.display()));
+                assert!(
+                    bytes.starts_with(b"\x7fELF"),
+                    "{env_var}={} is not an ELF binary",
+                    p.display()
+                );
+                let got = bytes.get(18..20).map(|m| u16::from_le_bytes([m[0], m[1]]));
+                assert_eq!(
+                    got,
+                    Some(machine),
+                    "{env_var}={} is an ELF for another machine (e_machine {got:x?}, want {machine:#x})",
+                    p.display()
+                );
+                (
+                    p.canonicalize().unwrap(),
+                    format!("Some({:?})", hex::encode(Sha256::digest(&bytes))),
+                )
+            }
+            None => {
+                let stub = out.join(stub);
+                fs::write(&stub, b"").unwrap();
+                (stub, "None".to_owned())
+            }
+        };
+        rs.push_str(&format!(
+            "pub const {name}: &[u8] = include_bytes!({:?});\npub const {name}_SHA256: Option<&str> = {sha};\n",
+            path.to_str().expect("utf-8 path")
+        ));
+    }
+    fs::write(out.join("linux_payload.rs"), rs).unwrap();
 }

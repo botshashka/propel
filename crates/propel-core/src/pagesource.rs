@@ -229,6 +229,21 @@ unsafe impl Send for MappedFile {}
 unsafe impl Sync for MappedFile {}
 
 impl MappedFile {
+    /// On Windows (where nothing restores: only tests reach it) a copy of the file.
+    #[cfg(not(unix))]
+    pub fn open(path: &Path) -> Result<MappedFile> {
+        let b = std::fs::read(path)
+            .map_err(|e| PropelError::io("open", path, e))?
+            .into_boxed_slice();
+        let len = b.len() as u64;
+        Ok(MappedFile {
+            path: path.to_path_buf(),
+            ptr: Box::into_raw(b).cast::<u8>().cast_const(),
+            len,
+        })
+    }
+
+    #[cfg(unix)]
     pub fn open(path: &Path) -> Result<MappedFile> {
         use std::os::fd::AsRawFd;
         let f = std::fs::File::open(path).map_err(|e| PropelError::io("open", path, e))?;
@@ -274,10 +289,20 @@ impl MappedFile {
 
 impl Drop for MappedFile {
     fn drop(&mut self) {
+        // SAFETY: unmapping exactly what `open` mapped.
+        #[cfg(unix)]
         if !self.ptr.is_null() {
-            // SAFETY: unmapping exactly what `open` mapped.
             unsafe { libc::munmap(self.ptr.cast_mut().cast(), self.len as usize) };
         }
+        // SAFETY: the box `open` leaked, of `len` bytes (an empty one is a dangling, non-null
+        // pointer, freed as such).
+        #[cfg(not(unix))]
+        drop(unsafe {
+            Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                self.ptr.cast_mut(),
+                self.len as usize,
+            ))
+        });
     }
 }
 

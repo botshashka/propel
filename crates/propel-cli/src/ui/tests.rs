@@ -372,6 +372,7 @@ fn a_live_spinner_waits_out_its_delay_and_a_drop_clears_it() {
     assert!(!t.contains("✓"), "a dropped phase isn't reported done");
 }
 
+#[cfg(unix)]
 #[test]
 fn signal_guards_install_and_restore() {
     // Installing and dropping leaves the previous dispositions in place.

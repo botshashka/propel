@@ -1,6 +1,7 @@
 //! The `propel` CLI. [`run`] is the whole program, with its output streams injected so tests can
 //! drive it in-process; `main` only wires stdio and the exit code.
 
+pub mod bridge;
 pub(crate) mod build;
 pub(crate) mod cli;
 pub(crate) mod client;
@@ -19,6 +20,7 @@ pub(crate) mod testkit;
 pub mod ui;
 pub(crate) mod vm;
 pub(crate) mod volumes;
+pub mod wsl;
 
 use clap::Parser;
 use cli::{Cli, Cmd, InitArgs, MetadataCmd};
@@ -224,7 +226,13 @@ pub(crate) const MAC_MEMORY_HINT: &str = "propel vm config --memory 11GiB";
 
 /// `e` with [`MAC_MEMORY_HINT`] when it is the bridged daemon running out of memory
 /// (`capacity_exhausted` for anything but its instance slots) and has no hint of its own.
+#[cfg(test)]
 pub(crate) fn mac_capacity_hint(e: PropelError) -> PropelError {
+    capacity_hint(e, MAC_MEMORY_HINT)
+}
+
+/// `e` with the bridge's memory hint `with` (see [`mac_capacity_hint`]).
+pub(crate) fn capacity_hint(e: PropelError, with: &str) -> PropelError {
     if e.code() != ErrorCode::CapacityExhausted || hint(&e).is_some() {
         return e;
     }
@@ -242,19 +250,24 @@ pub(crate) fn mac_capacity_hint(e: PropelError) -> PropelError {
         Some(serde_json::Value::Object(m)) => m,
         _ => serde_json::Map::new(),
     };
-    d.insert("hint".into(), MAC_MEMORY_HINT.into());
+    d.insert("hint".into(), with.into());
     o.details = Some(serde_json::Value::Object(d));
     PropelError::Reported(o)
 }
 
 fn dispatch(cli: Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
-    let bridged = cli.global.host.is_none() && ctx.bridge.is_some();
+    let bridged = ctx.bridge.as_ref().filter(|_| cli.global.host.is_none());
     let r = dispatch_cmd(&cli, ctx, o, out, err);
-    if bridged { r.map_err(mac_capacity_hint) } else { r }
+    match bridged {
+        Some(b) => r.map_err(|e| capacity_hint(e, b.memory_hint())),
+        None => r,
+    }
 }
 
 fn dispatch_cmd(cli: &Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
-    use lima::Policy::{Lenient, Strict};
+    use bridge::Policy::{Lenient, Strict};
+    // What a sleeping VM is called (only a bridge's VM sleeps).
+    let vm = ctx.bridge.as_ref().map_or("the VM", |b| b.name());
     let host = cli.global.host.as_ref();
     let client = |p, err: &mut dyn Write| client::connect(ctx, host, p, o, err);
     // What only reads or ends instances never wakes a sleeping macOS VM: none run in it.
@@ -291,7 +304,7 @@ fn dispatch_cmd(cli: &Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn
         },
         Cmd::Kill(a) => match awake(Lenient, err)? {
             Some(c) => instances::kill(&c, a, o, out),
-            None => instances::kill_asleep(a, o, out),
+            None => instances::kill_asleep(a, vm, o, out),
         },
         Cmd::Exec(a) => {
             a.target().map_err(PropelError::InvalidArgument)?;
@@ -304,13 +317,13 @@ fn dispatch_cmd(cli: &Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn
         }
         Cmd::Ping(a) => match awake(Strict, err)? {
             Some(c) => ping::ping(&c, a, o, out),
-            None => ping::ping_asleep(a),
+            None => ping::ping_asleep(a, vm),
         },
         Cmd::Debug(c) => debug::run(ctx, c, o, out, err),
         Cmd::Vm(c) => match &ctx.bridge {
-            Some(b) => vm::run(b, c, o, out, err),
+            Some(b) => vm::run(b.as_ref(), c, o, out, err),
             None => Err(PropelError::EnvUnsupported {
-                message: "`propel vm` manages the macOS Lima bridge".into(),
+                message: "`propel vm` manages the macOS Lima bridge and the Windows WSL2 bridge".into(),
                 remedy: Some("on Linux the daemon runs natively: `sudo propel setup`".into()),
             }),
         },
@@ -319,7 +332,8 @@ fn dispatch_cmd(cli: &Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn
 
 fn version(o: Out, out: &mut dyn Write) -> Result<()> {
     let v = propel_proto::api::VersionInfo {
-        linux_aarch64_sha256: lima::Payload::embedded().sha256.map(str::to_owned),
+        linux_aarch64_sha256: bridge::Payload::embedded().sha256.map(str::to_owned),
+        linux_x86_64_sha256: bridge::Payload::embedded_x86_64().sha256.map(str::to_owned),
         ..propel_core::version_info(env!("PROPEL_BUILD_ID_RESOLVED"))
     };
     if o.json {
@@ -340,6 +354,14 @@ fn version(o: Out, out: &mut dyn Write) -> Result<()> {
         (None, true) => line(
             out,
             "  lima-vm     stub (dev build; `cargo xtask dist --target aarch64-apple-darwin` embeds the daemon)",
+        ),
+        (None, false) => Ok(()),
+    }?;
+    match (&v.linux_x86_64_sha256, cfg!(windows)) {
+        (Some(s), _) => line(out, format!("  wsl-vm      {s} (linux-x86_64 daemon)")),
+        (None, true) => line(
+            out,
+            "  wsl-vm      stub (dev build; `cargo xtask dist --target x86_64-pc-windows-msvc` embeds the daemon)",
         ),
         (None, false) => Ok(()),
     }

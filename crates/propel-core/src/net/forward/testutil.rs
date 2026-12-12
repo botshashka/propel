@@ -24,6 +24,7 @@ pub fn welcome() -> Vec<u8> {
 pub struct FakePaper {
     pub addr: SocketAddr,
     pub prefixes: std::sync::mpsc::Receiver<Vec<u8>>,
+    #[cfg_attr(not(unix), allow(dead_code))] // read by a Unix-only test
     pub half_open: Arc<Mutex<Vec<TcpStream>>>,
 }
 

@@ -1,0 +1,189 @@
+name: windows
+
+# The Windows client and its WSL2 bridge (spec §5.6) on a hosted Windows runner. Hosted runners
+# have no WSL2 (no nested virtualization), so there is no WSL end-to-end here: the bridge is tested
+# against an in-process fake daemon behind a loopback relay and a scripted `wsl.exe`
+# (`FakeWsl`), and the Windows binary is smoke-tested on its own. The real-hardware run on a
+# Windows 11 PC is the release checklist's manual row (M-WSL).
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "crates/**"
+      - "wsl/**"
+      - "lima/**"
+      - "xtask/**"
+      - "assets/**"
+      - "guest/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - ".github/actions/dist/**"
+      - ".github/workflows/windows.yml"
+      - ".gitattributes"
+  workflow_dispatch:
+
+# Superseded PR runs are cancelled; every push to main is verified to completion.
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # clippy and every unit test on x86_64-pc-windows-msvc (the guest init is Linux-only): the
+  # WSL bridge tests cover setup (download, import, wsl.conf, install over stdin, token mirror),
+  # the build-id handshake, a 401's re-mirror, every `vm` command, doctor, and the CLI's own
+  # daemon tests over TCP.
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: systeminfo | head -n 20 || true
+      - run: cargo clippy --workspace --exclude propel-guest-init --all-targets -- -D warnings
+      - run: cargo test --workspace --exclude propel-guest-init --no-fail-fast
+
+  # The daemon the Windows client embeds: the x86_64 static-musl dist (with its guest init),
+  # built on Linux, where the musl guest init builds.
+  linux-daemon:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      build_id: ${{ steps.id.outputs.build_id }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: id
+        run: echo "build_id=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/dist
+        with:
+          target: x86_64-unknown-linux-musl
+        env:
+          PROPEL_BUILD_ID: ${{ steps.id.outputs.build_id }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-daemon
+          path: target/dist/x86_64-unknown-linux-musl/propel
+
+  # `cargo xtask dist --target x86_64-pc-windows-msvc` with that daemon embedded, then a smoke
+  # test of `propel.exe`.
+  dist:
+    needs: linux-daemon
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PROPEL_BUILD_ID: ${{ needs.linux-daemon.outputs.build_id }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-daemon
+          path: linux-daemon
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-pc-windows-msvc
+      - run: PROPEL_LINUX_X86_64="$PWD/linux-daemon/propel" cargo xtask dist --target x86_64-pc-windows-msvc
+      - name: propel.exe embeds the linux-x86_64 daemon of the same build
+        run: |
+          set -euo pipefail
+          d=target/dist/x86_64-pc-windows-msvc
+          linux=linux-daemon/propel
+          ls -l "$d"
+          cat "$d/SHA256SUMS"
+          "$d/propel.exe" version --json | tee version.json
+          jq -e --arg s "$(sha256sum "$linux" | awk '{print $1}')" \
+                --arg a "$(awk '{print $1}' guest/agent/SHA256)" \
+                '.linux_x86_64_sha256 == $s and .agent_sha256 == $a and .api == 1 and .linux_aarch64_sha256 == null' version.json
+          # Same build id in both: the client's handshake would otherwise upgrade forever.
+          id=$(jq -r .build_id version.json)
+          test "$id" = "$PROPEL_BUILD_ID"
+          grep -aF "$id" "$linux" > /dev/null
+          "$d/propel.exe" version | tee version.txt
+          grep -E '^  wsl-vm      [0-9a-f]{64} \(linux-x86_64 daemon\)\r?$' version.txt
+          if grep -q lima-vm version.txt; then echo "a Windows build embeds no Lima daemon" >&2; exit 1; fi
+      - name: what this runner's wsl.exe prints (raw bytes, for the parsers' golden files)
+        continue-on-error: true
+        run: |
+          set +e  # every exit code recorded, none fatal
+          mkdir -p wsl-output
+          wsl.exe --version > wsl-output/version.bin 2>&1; echo "exit $?" > wsl-output/version.exit
+          wsl.exe --list --verbose > wsl-output/list-verbose.bin 2>&1; echo "exit $?" > wsl-output/list-verbose.exit
+          WSL_UTF8=1 wsl.exe --list --verbose > wsl-output/list-verbose-utf8.bin 2>&1; echo "exit $?" > wsl-output/list-verbose-utf8.exit
+          wsl.exe --status > wsl-output/status.bin 2>&1; echo "exit $?" > wsl-output/status.exit
+          cmd //c ver > wsl-output/ver.bin 2>&1
+          # A listing with a distro in it, stopped and running: a WSL 1 import of Alpine's
+          # minirootfs (hosted runners have no WSL 2, but the listing has the same shape).
+          curl -fsSL -o mini.tar.gz https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-minirootfs-3.20.3-x86_64.tar.gz
+          dir="$(cygpath -w "$RUNNER_TEMP")\\capture"
+          wsl.exe --import capture "$dir" mini.tar.gz --version 1 > wsl-output/import.bin 2>&1; echo "exit $?" > wsl-output/import.exit
+          wsl.exe --list --verbose > wsl-output/list-verbose-stopped.bin 2>&1; echo "exit $?" > wsl-output/list-verbose-stopped.exit
+          WSL_UTF8=1 wsl.exe --list --verbose > wsl-output/list-verbose-stopped-utf8.bin 2>&1
+          wsl.exe --list --quiet > wsl-output/list-quiet.bin 2>&1
+          wsl.exe --list --running --quiet > wsl-output/list-running-quiet-none.bin 2>&1; echo "exit $?" > wsl-output/list-running-quiet-none.exit
+          wsl.exe -d capture --exec sleep 60 > /dev/null 2>&1 &
+          sleep 10
+          wsl.exe --list --verbose > wsl-output/list-verbose-running.bin 2>&1; echo "exit $?" > wsl-output/list-verbose-running.exit
+          WSL_UTF8=1 wsl.exe --list --verbose > wsl-output/list-verbose-running-utf8.bin 2>&1
+          wsl.exe --list --running --quiet > wsl-output/list-running-quiet.bin 2>&1
+          wsl.exe --terminate capture > /dev/null 2>&1
+          wsl.exe --unregister capture > wsl-output/unregister.bin 2>&1; echo "exit $?" > wsl-output/unregister.exit
+          for f in wsl-output/*; do echo "== $f"; od -c "$f" | head -n 20; done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wsl-output
+          path: wsl-output/
+        continue-on-error: true
+      - name: smoke propel.exe (help, vm commands, doctor, a daemon command with no distro, ping)
+        run: |
+          set -euo pipefail
+          p=$PWD/target/dist/x86_64-pc-windows-msvc/propel.exe
+          export PROPEL_HOME="$RUNNER_TEMP/ph"
+          "$p" --help > help.txt
+          grep 'WSL' help.txt
+          for c in start stop status shell destroy config upgrade; do "$p" vm "$c" --help > /dev/null; done
+          # The real probe: a Windows Server runner; whatever its WSL, the host is Windows and the
+          # embedded daemon passes.
+          code=0; "$p" doctor --json > doctor.json || code=$?
+          jq . doctor.json
+          echo "doctor exit $code"
+          jq -e '.host.os == "windows"' doctor.json
+          jq -e '.checks[] | select(.id == "linux_daemon") | .status == "pass"' doctor.json
+          jq -e '.checks[] | select(.id == "x86_64") | .status == "pass"' doctor.json
+          # A Windows 11 PC (fake probe) without WSL: setup refused with the install command.
+          echo '{"windows":{"windows_version":"10.0.26100.2605","arch":"x86_64","wsl_exe":true,"wsl":null}}' > nowsl.json
+          code=0; PROPEL_FAKE_PROBE=nowsl.json "$p" --json setup 2> setup.err || code=$?
+          cat setup.err; test "$code" = 8
+          jq -e '.error.code == "env_unsupported"' setup.err
+          PROPEL_FAKE_PROBE=nowsl.json "$p" doctor > nowsl.txt || true
+          cat nowsl.txt
+          grep -F 'wsl --install --no-distribution' nowsl.txt
+          # A daemon command with no `propel` distro: unreachable with the one-line fix (or, with
+          # no WSL at all on this runner, env_unsupported with the install command).
+          code=0; "$p" --json ls 2> ls.err || code=$?
+          cat ls.err; echo "ls exit $code"
+          if [ "$code" = 3 ]; then
+            jq -e '.error.code == "daemon_unreachable" and (.error.message | contains("propel setup"))' ls.err
+          else
+            test "$code" = 8
+            jq -e '.error.code == "env_unsupported"' ls.err
+          fi
+          # An address ping never touches the bridge: refused (5), or timed out (4) where Windows
+          # retries the SYN to a closed port past the 200 ms.
+          code=0; "$p" ping 127.0.0.1:1 --timeout 200ms || code=$?
+          test "$code" = 5 || test "$code" = 4
+      - uses: actions/upload-artifact@v7
+        with:
+          name: propel-x86_64-pc-windows-msvc
+          path: target/dist/x86_64-pc-windows-msvc/

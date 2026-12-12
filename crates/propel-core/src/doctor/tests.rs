@@ -612,3 +612,137 @@ fn assets_status_evaluation() {
     assert_eq!(s.state, AssetsState::Outdated);
     assert!(s.detail.unwrap().contains("differ"));
 }
+
+fn win(version: Option<&str>, arch: &str, wsl_exe: bool, wsl: Option<&str>) -> DoctorReport {
+    windows_report(&crate::windows::WinFacts {
+        windows_version: version.map(str::to_owned),
+        arch: arch.into(),
+        native_arch: None,
+        wsl_exe,
+        wsl: wsl.map(str::to_owned),
+        cpus: Some(8),
+    })
+}
+
+#[test]
+fn windows_requirements() {
+    let r = win(
+        Some("10.0.26100.2605"),
+        "x86_64",
+        true,
+        Some("WSL version: 2.3.26.0"),
+    );
+    assert_eq!(
+        r.checks
+            .iter()
+            .map(|c| (c.id.as_str(), c.status))
+            .collect::<Vec<_>>(),
+        [
+            ("windows", Status::Pass),
+            ("x86_64", Status::Pass),
+            ("wsl", Status::Pass)
+        ]
+    );
+    assert!(r.failure().is_none());
+    let host = serde_json::to_value(&r.host).unwrap();
+    assert_eq!(
+        (host["os"].as_str(), host["kernel"].as_str()),
+        (Some("windows"), Some("10.0.26100.2605"))
+    );
+    assert_eq!(Os::Windows.as_str(), "windows");
+    // Windows 10 with WSL2: gVisor only, a warning.
+    let r = win(
+        Some("10.0.19045.5247"),
+        "x86_64",
+        true,
+        Some("WSL version: 2.3.26.0"),
+    );
+    assert_eq!(status_of(&r, "windows"), Status::Warn);
+    assert!(r.failure().is_none());
+    // Windows on Arm: an x86_64 propel.exe runs emulated, but WSL2 there is arm64.
+    let f = crate::windows::WinFacts {
+        windows_version: Some("10.0.26100.2605".into()),
+        arch: "x86_64".into(),
+        native_arch: Some("aarch64".into()),
+        wsl_exe: true,
+        wsl: Some("WSL version: 2.3.26.0".into()),
+        cpus: None,
+    };
+    let r = windows_report(&f);
+    assert_eq!(status_of(&r, "x86_64"), Status::Fail);
+    assert!(
+        r.checks.iter().any(|c| c.summary.contains("Windows on aarch64")),
+        "{:?}",
+        r.checks
+    );
+    let r = windows_report(&crate::windows::WinFacts {
+        native_arch: Some("x86_64".into()),
+        ..f
+    });
+    assert_eq!(status_of(&r, "x86_64"), Status::Pass);
+    // Too old, unknown, ARM, an old or unreadable WSL, none at all.
+    for (v, arch, exe, wsl, id, fix) in [
+        (
+            Some("10.0.17763.1"),
+            "x86_64",
+            true,
+            Some("WSL version: 2.3.26.0"),
+            "windows",
+            "Windows Update",
+        ),
+        (
+            None,
+            "x86_64",
+            true,
+            Some("WSL version: 2.3.26.0"),
+            "windows",
+            "Windows Update",
+        ),
+        (
+            Some("10.0.26100.1"),
+            "aarch64",
+            true,
+            Some("WSL version: 2.3.26.0"),
+            "x86_64",
+            "x86_64 Windows PC",
+        ),
+        (
+            Some("10.0.26100.1"),
+            "x86_64",
+            true,
+            Some("WSL version: 1.2.5.0"),
+            "wsl",
+            "wsl --update",
+        ),
+        (
+            Some("10.0.26100.1"),
+            "x86_64",
+            true,
+            Some("garbled"),
+            "wsl",
+            "wsl --update",
+        ),
+        (
+            Some("10.0.26100.1"),
+            "x86_64",
+            true,
+            None,
+            "wsl",
+            "wsl --install --no-distribution",
+        ),
+        (
+            Some("10.0.26100.1"),
+            "x86_64",
+            false,
+            None,
+            "wsl",
+            "wsl --install --no-distribution",
+        ),
+    ] {
+        let r = win(v, arch, exe, wsl);
+        assert_eq!(status_of(&r, id), Status::Fail, "{id}: {:?}", r.checks);
+        let c = r.checks.iter().find(|c| c.id == id).unwrap();
+        assert!(c.fix.as_deref().unwrap_or_default().contains(fix), "{c:?}");
+        assert!(r.failure().is_some());
+    }
+}

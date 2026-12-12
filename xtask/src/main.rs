@@ -13,6 +13,10 @@
 //!   `propel` with it embedded (`PROPEL_GUEST_INIT`), into `<target-dir>/dist/<triple>/`. For
 //!   `*-apple-darwin` it first builds the `aarch64-unknown-linux-musl` dist and embeds that
 //!   `propel` (`PROPEL_LINUX_AARCH64`): the daemon the macOS client installs into its Lima VM.
+//!   For `x86_64-pc-windows-msvc` it embeds the `x86_64-unknown-linux-musl` `propel`
+//!   (`PROPEL_LINUX_X86_64`), the daemon of the WSL2 distro: the one given in
+//!   `PROPEL_LINUX_X86_64` (built on Linux, where the musl guest init builds), else built here;
+//!   the Windows client embeds no guest init (it runs no VM itself) and is `propel.exe`.
 //!   Every binary of one run gets the same `PROPEL_BUILD_ID`, so the bridge's handshake matches.
 //! - `cargo xtask lima-dev`: the `aarch64-unknown-linux-musl` dist, copied into `propel-vm` and
 //!   installed as its daemon (`systemctl restart propel.service`), for `cargo run` on a Mac.
@@ -551,13 +555,37 @@ fn build_id(root: &Path) -> String {
 
 /// The Linux target whose `propel` a darwin build embeds (the Lima VM is aarch64).
 const LIMA_TARGET: &str = "aarch64-unknown-linux-musl";
+/// The Linux target whose `propel` a Windows build embeds (the WSL2 distro is x86_64).
+const WSL_TARGET: &str = "x86_64-unknown-linux-musl";
+
+/// The Linux daemon a client build embeds for its bridge: its target and the env var the CLI's
+/// `build.rs` reads. `None` for a Linux build (it is the daemon).
+fn bridge_payload(target: &str) -> Option<(&'static str, &'static str)> {
+    if target.contains("apple-darwin") {
+        Some((LIMA_TARGET, "PROPEL_LINUX_AARCH64"))
+    } else if target.contains("windows") {
+        Some((WSL_TARGET, "PROPEL_LINUX_X86_64"))
+    } else {
+        None
+    }
+}
+
+/// The CLI binary's file name on `target`.
+fn exe_name(target: &str) -> &'static str {
+    if target.contains("windows") {
+        "propel.exe"
+    } else {
+        "propel"
+    }
+}
 
 /// Where `dist` puts a target's binaries.
 fn dist_dir(target_dir: &Path, target: &str) -> PathBuf {
     target_dir.join("dist").join(target)
 }
 
-/// Builds `target`'s dist (for darwin, the linux-aarch64 one first); returns its directory.
+/// Builds `target`'s dist (for darwin and Windows, the Linux daemon it embeds first, unless
+/// given prebuilt in its env var); returns its directory.
 fn dist(target: Option<String>) -> Result<PathBuf> {
     let root = root();
     let target = match target {
@@ -565,15 +593,53 @@ fn dist(target: Option<String>) -> Result<PathBuf> {
         None => host_triple()?,
     };
     let id = build_id(&root);
-    let payload = if target.contains("apple-darwin") {
-        Some(dist_one(&root, LIMA_TARGET, None, &id)?.join("propel"))
-    } else {
-        None
+    ensure!(
+        !target.contains("windows") || target.starts_with("x86_64"),
+        "{target}: the Windows client is x86_64 only (its WSL2 daemon is x86_64)"
+    );
+    let payload = match bridge_payload(&target) {
+        Some((linux, var)) => {
+            let prebuilt = std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from);
+            let bin = match prebuilt {
+                Some(p) => prebuilt_payload(&p, var, &id)?,
+                None => dist_one(&root, linux, None, &id)?.join("propel"),
+            };
+            Some((bin, var))
+        }
+        None => None,
     };
-    dist_one(&root, &target, payload.as_deref(), &id)
+    dist_one(
+        &root,
+        &target,
+        payload.as_ref().map(|(p, v)| (p.as_path(), *v)),
+        &id,
+    )
 }
 
-fn dist_one(root: &Path, target: &str, linux_payload: Option<&Path>, build_id: &str) -> Result<PathBuf> {
+/// A prebuilt daemon given in `var`, made absolute (cargo runs the CLI's `build.rs` elsewhere),
+/// and refused unless it is of this build (`id` is in its bytes, as in every `propel`): a
+/// client whose embedded daemon reports another build would reinstall it on every command,
+/// then refuse it.
+fn prebuilt_payload(p: &Path, var: &str, id: &str) -> Result<PathBuf> {
+    let p = p
+        .canonicalize()
+        .with_context(|| format!("{var}={}", p.display()))?;
+    ensure!(p.is_file(), "{var}={}: not a file", p.display());
+    let bytes = fs::read(&p).with_context(|| format!("{var}={}", p.display()))?;
+    ensure!(
+        bytes.windows(id.len()).any(|w| w == id.as_bytes()),
+        "{var}={} is not build {id}: build it with the same PROPEL_BUILD_ID (or unset {var} to build it here)",
+        p.display()
+    );
+    Ok(p)
+}
+
+fn dist_one(
+    root: &Path,
+    target: &str,
+    linux_payload: Option<(&Path, &str)>,
+    build_id: &str,
+) -> Result<PathBuf> {
     let target_dir = target_dir(root)?;
     let arch = target.split('-').next().context("target triple")?;
     ensure!(
@@ -584,46 +650,64 @@ fn dist_one(root: &Path, target: &str, linux_payload: Option<&Path>, build_id: &
     let guest_target = format!("{arch}-unknown-linux-musl");
     let zig = has_zigbuild();
     let builder = |linux: bool| if linux && zig { "zigbuild" } else { "build" };
+    // A Windows client runs no VM: no guest init (and none builds there).
+    let windows = target.contains("windows");
 
-    run(Command::new("cargo").current_dir(root).args([
-        builder(true),
-        "-p",
-        "propel-guest-init",
-        "--profile",
-        "guest",
-        "--target",
-        &guest_target,
-    ]))?;
-    let init = target_dir.join(&guest_target).join("guest/propel-guest-init");
-    ensure!(init.is_file(), "missing {}", init.display());
+    let init = if windows {
+        None
+    } else {
+        run(Command::new("cargo").current_dir(root).args([
+            builder(true),
+            "-p",
+            "propel-guest-init",
+            "--profile",
+            "guest",
+            "--target",
+            &guest_target,
+        ]))?;
+        let init = target_dir.join(&guest_target).join("guest/propel-guest-init");
+        ensure!(init.is_file(), "missing {}", init.display());
+        Some(init)
+    };
 
     let mut cargo = Command::new("cargo");
+    if let Some(init) = &init {
+        cargo.env("PROPEL_GUEST_INIT", init);
+    }
+    cargo.current_dir(root).env("PROPEL_BUILD_ID", build_id).args([
+        builder(target.contains("linux")),
+        "-p",
+        "propel-cli",
+        "--release",
+        "--target",
+        target,
+    ]);
+    // Only the payload this target embeds: one exported in the shell for another target never
+    // ends up in this binary.
     cargo
-        .current_dir(root)
-        .env("PROPEL_GUEST_INIT", &init)
-        .env("PROPEL_BUILD_ID", build_id)
-        .args([
-            builder(target.contains("linux")),
-            "-p",
-            "propel-cli",
-            "--release",
-            "--target",
-            target,
-        ]);
-    if let Some(p) = linux_payload {
-        cargo.env("PROPEL_LINUX_AARCH64", p);
+        .env_remove("PROPEL_LINUX_AARCH64")
+        .env_remove("PROPEL_LINUX_X86_64");
+    if let Some((p, var)) = linux_payload {
+        cargo.env(var, p);
     }
     run(&mut cargo)?;
-    let bin = target_dir.join(target).join("release/propel");
+    let exe = exe_name(target);
+    let bin = target_dir.join(target).join("release").join(exe);
 
     let out = dist_dir(&target_dir, target);
     fs::create_dir_all(&out)?;
-    fs::copy(&bin, out.join("propel"))?;
-    fs::copy(&init, out.join("propel-guest-init"))?;
-    let mut sums = sums_line(&sha256_file(&out.join("propel"))?, "propel")
-        + &sums_line(&sha256_file(&out.join("propel-guest-init"))?, "propel-guest-init");
-    if let Some(p) = linux_payload {
-        sums += &sums_line(&sha256_file(p)?, "propel-linux-aarch64 (embedded)");
+    fs::copy(&bin, out.join(exe))?;
+    let mut sums = sums_line(&sha256_file(&out.join(exe))?, exe);
+    if let Some(init) = &init {
+        fs::copy(init, out.join("propel-guest-init"))?;
+        sums += &sums_line(&sha256_file(&out.join("propel-guest-init"))?, "propel-guest-init");
+    }
+    if let Some((p, _)) = linux_payload {
+        let name = format!(
+            "propel-linux-{} (embedded)",
+            if windows { "x86_64" } else { "aarch64" }
+        );
+        sums += &sums_line(&sha256_file(p)?, &name);
     }
     fs::write(out.join("SHA256SUMS"), &sums)?;
     print!("{} (build {build_id}):\n{sums}", out.display());
@@ -970,6 +1054,35 @@ mod tests {
     }
 
     #[test]
+    fn clients_embed_their_bridges_daemon() {
+        assert_eq!(
+            bridge_payload("aarch64-apple-darwin"),
+            Some(("aarch64-unknown-linux-musl", "PROPEL_LINUX_AARCH64"))
+        );
+        assert_eq!(
+            bridge_payload("x86_64-pc-windows-msvc"),
+            Some(("x86_64-unknown-linux-musl", "PROPEL_LINUX_X86_64"))
+        );
+        assert_eq!(bridge_payload("x86_64-unknown-linux-musl"), None);
+        assert_eq!(exe_name("x86_64-pc-windows-msvc"), "propel.exe");
+        assert_eq!(exe_name("aarch64-apple-darwin"), "propel");
+        assert!(dist(Some("aarch64-pc-windows-msvc".into())).is_err());
+    }
+
+    #[test]
+    fn a_prebuilt_daemon_must_be_this_build() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("propel");
+        fs::write(&bin, b"\x7fELF...build-abc123def456...").unwrap();
+        let p = prebuilt_payload(&bin, "PROPEL_LINUX_X86_64", "abc123def456").unwrap();
+        assert!(p.is_absolute());
+        let e = prebuilt_payload(&bin, "PROPEL_LINUX_X86_64", "0123456789ab").unwrap_err();
+        assert!(e.to_string().contains("is not build 0123456789ab"), "{e}");
+        assert!(prebuilt_payload(&d.path().join("missing"), "V", "x").is_err());
+        assert!(prebuilt_payload(d.path(), "V", "x").is_err(), "a directory");
+    }
+
+    #[test]
     fn checksum_lines_round_trip_and_reject_garbage() {
         let sha = "a".repeat(64);
         let text = sums_line(&sha, "x") + "\n" + &sums_line(&sha, "dir/y");
@@ -1073,7 +1186,10 @@ mod tests {
                 "{k}: url matches the pinned version"
             );
         }
-        assert!(pin.platform.contains_key(&platform_key().unwrap()));
+        // The jar builds on Linux and macOS hosts (windows.yml only runs these tests).
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(pin.platform.contains_key(&platform_key().unwrap()));
+        }
     }
 
     fn fake_jdk(dir: &Path, release: &str, mac: bool) -> PathBuf {

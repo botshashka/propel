@@ -80,6 +80,8 @@ pub struct FakeState {
     pub remote_unset: bool,
     /// Background pushes `health` reports.
     pub pushes_pending: u32,
+    /// What `health` reports runs instances (a bridged VM's daemon picks gVisor without KVM).
+    pub backend: propel_proto::api::BackendId,
 }
 
 /// The store the fake's remote tiers name.
@@ -361,7 +363,7 @@ impl Backend for FakeBackend {
             version: env!("CARGO_PKG_VERSION").into(),
             build_id: s.build_id.clone().unwrap_or_else(|| "fake".into()),
             api: propel_proto::API_VERSION,
-            backend: Default::default(),
+            backend: s.backend,
             host: HostSummary {
                 arch: "x86_64".into(),
                 env: EnvClass::BareMetal,

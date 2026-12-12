@@ -6,7 +6,8 @@ This file provides guidance to coding agents working in this repository.
 
 Propel (`propel`, alias `ppl`) restores disposable Paper Minecraft servers from Firecracker
 microVM snapshots. One static Rust binary is both the root daemon (`propel serve`: VMs, hugepages,
-UFFD, network slots) and the CLI/HTTP client. Hosts without `/dev/kvm` run the gVisor backend
+UFFD, network slots) and the CLI/HTTP client; macOS and Windows clients run that daemon in a VM
+of their own (Lima, a WSL2 distro) through a bridge. Hosts without `/dev/kvm` run the gVisor backend
 (`runsc` sandboxes, checkpoint/restore) instead. `docs/v0.1-spec.md` is the authoritative spec and
 milestone plan; §8 lists what each milestone must prove.
 
@@ -23,6 +24,8 @@ cargo xtask dist [--target TRIPLE]                       # static guest init emb
 cargo xtask lima-dev / cargo xtask it --lima -- build …  # macOS: daemon into propel-vm / ITs there
 cargo xtask mac-smoke                                    # macOS pre-release smoke (upgrade over a hot snapshot, reset, prune)
 cargo-zigbuild clippy --workspace --all-targets --target aarch64-unknown-linux-musl -- -D warnings   # and x86_64
+cargo-zigbuild clippy --workspace --exclude propel-guest-init --all-targets --target x86_64-pc-windows-gnu -- -D warnings   # Windows cross-check (windows.yml tests on windows-latest)
+PROPEL_LINUX_X86_64=… cargo xtask dist --target x86_64-pc-windows-msvc   # on Windows: propel.exe with the linux-x86_64 dist embedded
 sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r 'select(.profile.test) | .executable')" --ignored   # root-only tests (Linux)
 PROPEL=… IT=… tests/it/run.sh <build|it2|…|it22|it22net|it14fabric|it21|upgrade|cleanup>   # KVM ITs against propel.service (root; `build` first; see kvm-it.yml); it21 = gVisor (after `setup`, with `--backend gvisor` on a KVM host)
 ```
@@ -53,7 +56,10 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `download-context`, bundled `libraries.list`, Folia's `folia-supported`), `resolved` (`recipe_hash` =
   sha256 of RFC 8785 JCS of the resolved recipe), `lock` (`propel.lock`), `manifest`
   (`propel.snapshot/v1`), `eligibility` (restore truth table), `chunks` (`propel.chunks/v1`),
-  `error::PropelError`. `build.rs` verifies `guest/propel-guard-agent.jar` against
+  `error::PropelError`, `windows` (the Windows client's requirements: `WinFacts`, `wsl.exe`'s
+  UTF-16LE-or-UTF-8 output, `wsl --list --verbose` read by position so a localized state still
+  parses, `doctor::windows_report`; tested against `wsl.exe`'s captured bytes in
+  `tests/golden/wsl/`). `build.rs` verifies `guest/propel-guard-agent.jar` against
   `guest/agent/SHA256` and embeds it, plus `PROPEL_GUEST_INIT` (zero-byte stub when unset).
   Host side: `probe` (pure `classify` over `HostFacts`; `probe/linux.rs` collects them: KVM
   ioctls, CPUID incl. Hyper-V leaf 0x40000004, DMI, hugepage trial, userfaultfd,
@@ -65,7 +71,11 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   through a `Runner`; `--backend gvisor` writes `serve --backend gvisor` into the unit), `doctor` (checks → report), `tool` (the host binaries Propel runs:
   e2fsprogs, `cp`). `fsx` holds the file primitives everything shares: atomic
   `write_atomic` / `write_json` / `publish` (temp sibling + fsync + rename), `remove_any`,
-  `RemoveOnDrop`, `lock_file` / `lock_file_shared` (flock) and `check_no_symlinks`. `log`
+  `RemoveOnDrop`, `lock_file` / `lock_file_shared` / `try_lock` (std's file locks: flock, or
+  `LockFileEx` on Windows), `check_no_symlinks`, and the portable shims the Windows client build
+  compiles through (`chmod`/`mode_of`/`symlink`/`lchown`, positioned I/O); propel-core and
+  propel-cli build and test on `x86_64-pc-windows-msvc` (Unix-only tests are `#[cfg(unix)]`, the
+  guest init's testkit a Unix-only dev-dependency), and there the daemon listens on TCP only. `log`
   (`logln!`) is how the daemon logs: one `write(2)` per line to fd 2, never std's stderr lock —
   `main` passes the unlocked `stdout()` / `stderr()`, since a lock held for the run deadlocks
   every other thread's print. Boot stack: `fc` (`api`: Firecracker HTTP over the API socket;
@@ -243,13 +253,41 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   flock, so concurrent commands start or upgrade the VM once; a failed `propel.service` ends the
   wait after `Timing::diagnose` with its journal tail) and `setup`; commands then talk to the
   forwarded socket `~/.propel/lima/propel-vm/sock/propel.sock` with no SSH. `Ctx::bridge` is set
-  only on macOS; `client::connect` routes through it, and a bridged client drops `direct`
-  addresses; `client::connect_awake` (`ls`, `kill`, `ping`) leaves a stopped VM asleep
-  (`Bridge::ensure_awake`). The VM defaults to `min(6 GiB, RAM − 6 GiB)` and sleeps after 30 min
+  on macOS (and Windows, below); `client::connect` routes through it, and a bridged client drops
+  `direct` addresses; `client::connect_awake` (`ls`, `kill`, `ping`) leaves a stopped VM asleep
+  (`VmBridge::ensure_awake`). The VM defaults to `min(6 GiB, RAM − 6 GiB)` and sleeps after 30 min
   unused: the `lima-idle.conf` drop-in (`lima/install.sh`, the `INSTALL_SCRIPT` that setup and
   upgrades run, writes it unless one exists, and enables the unit at boot once `setup` wrote it)
   runs `propel serve --idle-exit 30m --idle-poweroff`, and `serve::after_exit` powers off only
-  after `listen::ExitReason::Idle`. `vm.rs` is `propel vm start|stop|status|shell|destroy|config|upgrade`
+  after `listen::ExitReason::Idle`. `bridge.rs` is what the two bridges share: the `VmBridge` trait (the platform's primitives —
+  `machine`, `start_vm`, `install`, `mirror_token`, `endpoint`, … — and, as provided methods, the
+  flows: `ensure`, `ensure_awake`, the handshake, `wait` with `diagnose`, `upgrade`, `status`),
+  `IdleTimeout`, the drop-in helpers and `Payload` (`embedded()` aarch64, `embedded_x86_64()`);
+  `lima::Bridge` implements it unchanged, and `Ctx::bridge` is an `Arc<dyn VmBridge>`: Lima on
+  macOS, WSL on Windows, `None` on Linux. Windows (M10c): `wsl.rs` is the WSL2 bridge over the
+  `Wslctl` trait (`RealWslctl` runs `wsl.exe` with `WSL_UTF8=1`, every command as root through
+  `-d propel -u root --exec sh -c`, never a Windows shell; `testkit::FakeWsl` scripts it, its
+  daemon behind a fixed loopback `Relay`): `setup` checks `wsl --version` (≥ 2.0; missing →
+  `wsl --install --no-distribution`), downloads the pinned Ubuntu 24.04 WSL rootfs
+  (`ROOTFS_URL`/`ROOTFS_SHA256`, verified, cached in `%LOCALAPPDATA%\propel\cache`), `wsl --import
+  propel %LOCALAPPDATA%\propel\wsl … --version 2`, writes `/etc/wsl.conf` (systemd on;
+  `--terminate` when it changed), pipes the embedded linux-x86_64 `propel` (`PROPEL_LINUX_X86_64`)
+  in over stdin and runs `wsl/install.sh` (`lima/install.sh` with WSL's `wsl-idle.conf` drop-in —
+  `--idle-exit 30m`, no poweroff — after a systemd check; a test holds the two to that). The API is
+  the daemon's own `127.0.0.1:7171` listener (WSL's localhost forwarding), its token mirrored to
+  `%LOCALAPPDATA%\propel\api-token` (an owner-only DACL: `fsx::chmod`'s private modes) and
+  re-mirrored once on a 401. WSL stops a distro no session holds, so `start_vm` spawns a detached
+  holder (`HOLD_SCRIPT`: `systemctl start` first, then the lock (`flock -w 10`, one holder at a
+  time), then wait while the service is active or getting there; broken away from the caller's
+  job) — the daemon's idle exit ends it and WSL stops the distro; a running distro whose daemon
+  idled out has it started again (`recover`). The payload is checked against its sha256 in the
+  distro (`stage_script`) before `install.sh` runs; `wsl.exe` / `cmd.exe` run from
+  `%SystemRoot%\System32` (`windows::system_exe`); a localized `--list` state becomes
+  `running`/`stopped`; a failing `--list` is "not set up" only without the distro's
+  `ext4.vhdx`. `vm config` refuses a shape (`.wslconfig` sizes WSL2), `vm destroy` is
+  `--unregister` plus the distro's directory if empty, doctor adds a Backend row (gVisor warns
+  with the `nestedVirtualization=true` hint) and fails Windows on Arm (`WinFacts::native_arch`).
+  `vm.rs` is `propel vm start|stop|status|shell|destroy|config|upgrade` over `&dyn VmBridge`
   (`config --idle-timeout DUR|off`; `upgrade --force` reinstalls a daemon that doesn't answer,
   starting a stopped VM, and the install script `reset-failed`s the units before its restart).
 - **`propel-guest-init`** — guest PID 1, std + libc + the `propel-proto` wire types (no async
@@ -270,13 +308,16 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
 - **`xtask`** — `agent` (reproducible jar), `flush-plugin` (the same for
   `guest/propel-flush.jar` from `guest/flush/`, against compile-only Bukkit stubs), `dist` (guest init + propel; for
   `aarch64-apple-darwin` it builds the linux-aarch64 `propel` first and embeds it, with one
-  `PROPEL_BUILD_ID` for both), `lima-dev` (install a fresh daemon into `propel-vm`) and
+  `PROPEL_BUILD_ID` for both; for `x86_64-pc-windows-msvc` it embeds the linux-x86_64 one given in
+  `PROPEL_LINUX_X86_64` (else built), no guest init, into `propel.exe`), `lima-dev` (install a fresh daemon into `propel-vm`) and
   `it --lima -- ARGS` (run `tests/it/run.sh` inside `propel-vm`; `tests/it/variants.sh` holds
   IT-22, IT-22d (network) and IT-14-fabric; `tests/it/gvisor.sh` holds IT-21 (the gVisor
   backend; kvm-it.yml's `gvisor-x64`, forced, and `gvisor-arm64`, auto on a runner without KVM); `tests/it/remote.sh` holds IT-19a/b against
   `tests/it/objstore.py`, a stdlib S3 subset with fault switches in its own netns behind netem; `mac-smoke` is `it --lima --
   mac-smoke`, the macOS pre-release check). CI: `ci.yml` (Linux, KVM ITs
-  in `kvm-it.yml`) and `macos.yml` (fmt, clippy, tests and a darwin dist smoke test).
+  in `kvm-it.yml`), `macos.yml` (fmt, clippy, tests and a darwin dist smoke test) and `windows.yml`
+  (clippy and tests on `windows-latest`; the linux-x86_64 dist built on Ubuntu, embedded into
+  `propel.exe` there and smoke-tested).
 
 ## Invariants
 
@@ -334,6 +375,16 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   towards the backing's need, and when they alone leave too little for one instance, `serve`
   evicts the oldest idle hot tiers whose disk tier is ready (never a hot-only one, never one a
   live instance or a warm holds); only a host short even counting them exits 8.
+- **A bridge never trusts its VM's downloads or shells:** the WSL rootfs is pinned by sha256
+  (a mismatch is `download_failed`, the file discarded), the daemon piped into the distro is
+  checked against its sha256 there, every command Propel runs inside the distro passes its argv
+  with `--exec` (no Windows or login shell in between; only an argument-less `vm shell` opens the
+  user's login shell), `wsl.exe` is run by its full path, and the mirrored API token is the
+  user's alone (`0600`, or an owner-only DACL on Windows). Bridged clients drop `direct`
+  addresses on both platforms.
+- **Recipe destinations read the same on every host:** `normalize_dest` splits on `/` only and
+  refuses a `\`, so a Windows client validates and hashes a recipe exactly as the Linux daemon
+  does.
 - **Every error is a `PropelError`** with a stable `ErrorCode`; the exit code and HTTP status
   come from the code, never ad hoc.
 - **A zero-kick reset never idles a gate it handed off**: with transferable players (1.20.5+,

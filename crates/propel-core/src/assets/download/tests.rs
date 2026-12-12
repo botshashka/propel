@@ -222,6 +222,7 @@ fn a_body_that_breaks_off_is_retried() {
     slept();
 }
 
+#[cfg(unix)]
 #[test]
 fn verified_writes_check_size_and_mode() {
     let d = tempfile::tempdir().unwrap();
@@ -311,7 +312,7 @@ fn helpers() {
     assert!(matches!(
         write_verified(
             std::io::empty(),
-            Path::new("/proc/definitely/not/writable"),
+            &p.join("under-a-file"),
             &Expected::sha256(Sha256Hex::of(b"")),
         ),
         Err(VerifyError::Local(PropelError::Internal(_)))

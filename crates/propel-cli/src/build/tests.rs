@@ -64,6 +64,7 @@ fn recipe_errors_come_first() {
     assert!(err.contains(LOCK_FILE), "{err}");
 }
 
+#[cfg(unix)]
 #[test]
 fn locks_round_trip_and_keep_the_directory_owner() {
     let d = tempfile::tempdir().unwrap();

@@ -134,7 +134,8 @@ pub enum Cmd {
     Network(NetworkCmd),
     /// Run the daemon.
     Serve(ServeArgs),
-    /// Manage propel-vm, the Lima VM the daemon runs in on macOS.
+    /// Manage propel-vm, the Lima VM the daemon runs in on macOS (on Windows, the `propel` WSL2
+    /// distro).
     #[command(subcommand)]
     Vm(VmCmd),
     /// Print version, build id and embedded artefact digests.
@@ -911,29 +912,30 @@ fn parse_disk_gib(s: &str) -> Result<u32, String> {
 
 #[derive(Debug, Subcommand)]
 pub enum VmCmd {
-    /// Start propel-vm and wait for its daemon (every command does this on demand).
+    /// Start the VM and wait for its daemon (every command does this on demand).
     Start,
-    /// Stop propel-vm (its instances end with it).
+    /// Stop the VM (its instances end with it).
     Stop {
         /// Stop it even while instances or builds run.
         #[arg(long)]
         force: bool,
     },
-    /// Show propel-vm and its daemon.
+    /// Show the VM and its daemon.
     Status,
-    /// Open a shell in propel-vm (or run `-- COMMAND…` there).
+    /// Open a shell in the VM (or run `-- COMMAND…` there).
     Shell {
         #[arg(last = true, value_name = "COMMAND")]
         command: Vec<String>,
     },
-    /// Delete propel-vm with everything in it (snapshots, images, the runtime).
+    /// Delete the VM with everything in it (snapshots, images, the runtime).
     Destroy {
         /// Required: there is no undo.
         #[arg(long)]
         force: bool,
     },
-    /// Show or change propel-vm's CPUs, memory, disk and idle timeout (an idle VM is stopped
-    /// for a new shape; it starts again with the next command).
+    /// Show or change the VM's CPUs, memory, disk and idle timeout (an idle VM is stopped for a
+    /// new shape; it starts again with the next command). WSL2 sizes its VM from
+    /// `%UserProfile%\.wslconfig` instead: on Windows only the idle timeout is set here.
     Config {
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
         cpus: Option<u32>,
@@ -943,11 +945,11 @@ pub enum VmCmd {
         /// Disk in GiB (it can only grow).
         #[arg(long, value_name = "GiB", value_parser = parse_disk_gib)]
         disk: Option<u32>,
-        /// Power propel-vm off after this long unused (`15m`, `30m`, `2h`; `off` never does).
+        /// Stop the VM after this long unused (`15m`, `30m`, `2h`; `off` never does).
         #[arg(long, value_name = "DUR|off")]
-        idle_timeout: Option<crate::lima::IdleTimeout>,
+        idle_timeout: Option<crate::bridge::IdleTimeout>,
     },
-    /// Install this build's daemon in propel-vm (done automatically when it is idle).
+    /// Install this build's daemon in the VM (done automatically when it is idle).
     Upgrade {
         /// Upgrade even while instances or builds run (they end).
         #[arg(long)]

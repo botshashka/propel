@@ -547,6 +547,8 @@ fn reasons(r: &PruneReport) -> Vec<(String, PruneReason)> {
     v
 }
 
+// prune runs in the Linux daemon (its report names `/`-separated paths, and Windows can't rename an open file).
+#[cfg(unix)]
 #[test]
 fn prune_always_collects_leftovers_broken_lost_and_unreferenced() {
     let fx = Fx::new();
@@ -660,6 +662,8 @@ fn prune_always_collects_leftovers_broken_lost_and_unreferenced() {
     assert_eq!(again.freed_bytes, 0);
 }
 
+// prune runs in the Linux daemon (its report names `/`-separated paths, and Windows can't rename an open file).
+#[cfg(unix)]
 #[test]
 fn prune_flags_remove_expired_stale_superseded_and_corrupt() {
     let fx = Fx::new();
@@ -855,6 +859,8 @@ fn prune_flags_remove_expired_stale_superseded_and_corrupt() {
     assert!(children(&s.recipes_dir()).is_empty());
 }
 
+// prune runs in the Linux daemon (its report names `/`-separated paths, and Windows can't rename an open file).
+#[cfg(unix)]
 #[test]
 fn prune_keeps_every_blob_when_a_live_recipe_record_is_unreadable() {
     let fx = Fx::new();
@@ -1296,6 +1302,7 @@ fn eviction_leaves_what_it_cannot_judge_or_free() {
     assert_eq!(load(s, &odd.id).unwrap(), odd);
 }
 
+#[cfg(unix)]
 /// A failure partway (a manifest that can't be re-committed) ends the eviction with what was
 /// already evicted, reported, and the rest untouched.
 #[test]

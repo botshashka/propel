@@ -9,7 +9,6 @@
 
 use crate::{PropelError, Result};
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// Every entry under `root` as relative paths, sorted component-wise (so a directory precedes
@@ -33,6 +32,19 @@ fn entries(root: &Path) -> Result<Vec<PathBuf>> {
     }
     out.sort();
     Ok(out)
+}
+
+/// `rel` as its tar entry is named: as is on Unix; on Windows its components joined by `/`
+/// (never `\`), so a world packs to the same bytes on every platform.
+pub fn tar_path(rel: &Path) -> std::borrow::Cow<'_, Path> {
+    if cfg!(unix) {
+        return std::borrow::Cow::Borrowed(rel);
+    }
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    std::borrow::Cow::Owned(PathBuf::from(parts.join("/")))
 }
 
 /// The mode a packed entry gets.
@@ -84,11 +96,11 @@ pub fn pack(root: &Path, w: impl Write) -> Result<()> {
         h.set_uid(0);
         h.set_gid(0);
         let ft = m.file_type();
-        h.set_mode(packed_mode(ft.is_dir(), m.permissions().mode()));
+        h.set_mode(packed_mode(ft.is_dir(), crate::fsx::mode_of(&m)));
         if ft.is_dir() {
             h.set_entry_type(tar::EntryType::Directory);
             h.set_size(0);
-            b.append_data(&mut h, &rel, std::io::empty())
+            b.append_data(&mut h, tar_path(&rel), std::io::empty())
                 .map_err(|e| io(&full, e))?;
         } else if ft.is_file() {
             // The size comes from the open file, and exactly that many bytes are packed: a file
@@ -105,7 +117,7 @@ pub fn pack(root: &Path, w: impl Write) -> Result<()> {
                 inner: f.take(len),
                 n: 0,
             };
-            let appended = b.append_data(&mut h, &rel, &mut body);
+            let appended = b.append_data(&mut h, tar_path(&rel), &mut body);
             let now = body.inner.get_ref().metadata().map(|m| m.len()).ok();
             if body.n != len || now != Some(len) {
                 return Err(PropelError::recipe_invalid(
@@ -163,6 +175,16 @@ pub fn unpack(tar_path: &Path, dst: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Sets `p`'s mode (Windows has none to set: the packed modes are its defaults there).
+    fn set_mode(p: &Path, mode: u32) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let _ = (p, mode);
+    }
+
     fn tree(root: &Path) {
         std::fs::create_dir_all(root.join("region")).unwrap();
         std::fs::create_dir_all(root.join("data/sub")).unwrap();
@@ -170,7 +192,7 @@ mod tests {
         std::fs::write(root.join("region/r.0.0.mca"), vec![7u8; 5000]).unwrap();
         std::fs::write(root.join("data/sub/x"), b"x").unwrap();
         std::fs::write(root.join("run.sh"), b"#!/bin/sh").unwrap();
-        std::fs::set_permissions(root.join("run.sh"), std::fs::Permissions::from_mode(0o744)).unwrap();
+        set_mode(&root.join("run.sh"), 0o744);
     }
 
     fn packed(root: &Path) -> Vec<u8> {
@@ -188,7 +210,7 @@ mod tests {
         std::fs::create_dir_all(b.join("data/sub")).unwrap();
         std::fs::write(b.join("data/sub/x"), b"x").unwrap();
         std::fs::write(b.join("run.sh"), b"#!/bin/sh").unwrap();
-        std::fs::set_permissions(b.join("run.sh"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        set_mode(&b.join("run.sh"), 0o700);
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::create_dir_all(b.join("region")).unwrap();
         std::fs::write(b.join("region/r.0.0.mca"), vec![7u8; 5000]).unwrap();
@@ -197,10 +219,12 @@ mod tests {
         std::fs::write(b.join("level.dat"), b"LVL").unwrap();
         assert_ne!(packed(&a), packed(&b));
         std::fs::write(b.join("level.dat"), b"lvl").unwrap();
-        std::fs::set_permissions(b.join("level.dat"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        set_mode(&b.join("level.dat"), 0o600);
         assert_eq!(packed(&a), packed(&b), "modes are normalized: 0600 packs as 0644");
-        std::fs::set_permissions(b.join("level.dat"), std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_ne!(packed(&a), packed(&b), "owner-exec is content");
+        set_mode(&b.join("level.dat"), 0o700);
+        if cfg!(unix) {
+            assert_ne!(packed(&a), packed(&b), "owner-exec is content");
+        }
         assert_eq!(
             (
                 packed_mode(true, 0o700),
@@ -209,6 +233,22 @@ mod tests {
             ),
             (0o755, 0o755, 0o644)
         );
+    }
+
+    #[test]
+    fn tar_paths_use_forward_slashes() {
+        let rel = Path::new("region").join("r.0.0.mca");
+        assert_eq!(tar_path(&rel).to_str(), Some("region/r.0.0.mca"));
+        assert_eq!(tar_path(Path::new("level.dat")).to_str(), Some("level.dat"));
+        let d = tempfile::tempdir().unwrap();
+        tree(d.path());
+        let names: Vec<String> = tar::Archive::new(std::io::Cursor::new(packed(d.path())))
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_str().unwrap().to_owned())
+            .collect();
+        assert!(names.contains(&"data/sub/x".to_owned()), "{names:?}");
+        assert!(names.iter().all(|n| !n.contains('\\')), "{names:?}");
     }
 
     #[test]
@@ -223,16 +263,17 @@ mod tests {
         assert_eq!(std::fs::read(out.join("level.dat")).unwrap(), b"lvl");
         assert_eq!(std::fs::read(out.join("region/r.0.0.mca")).unwrap().len(), 5000);
         assert_eq!(std::fs::read(out.join("data/sub/x")).unwrap(), b"x");
-        let mode = |p: &str| std::fs::metadata(out.join(p)).unwrap().permissions().mode() & 0o7777;
+        let mode = |p: &str| crate::fsx::mode_of(&std::fs::metadata(out.join(p)).unwrap()) & 0o7777;
         assert_eq!(
             (mode("run.sh"), mode("level.dat"), mode("data")),
-            (0o755, 0o644, 0o755)
+            (if cfg!(unix) { 0o755 } else { 0o644 }, 0o644, 0o755)
         );
         // And re-packing the extracted copy gives the same bytes.
         assert_eq!(packed(&out), packed(&src));
         assert!(unpack(&d.path().join("missing.tar"), &out).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_directories_of_plain_entries_pack() {
         let d = tempfile::tempdir().unwrap();
@@ -250,6 +291,7 @@ mod tests {
         assert!(e.to_string().contains("not a file or directory"), "{e}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinks_never_pack_or_unpack() {
         let d = tempfile::tempdir().unwrap();

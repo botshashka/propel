@@ -49,9 +49,11 @@ impl Term {
     pub fn detect() -> Term {
         use std::io::IsTerminal;
         let env = |k: &str| std::env::var(k).ok();
+        // A Windows console shows escapes only once asked to (a terminal that can't is plain).
+        let vt = |tty: bool, which| tty && console::enable_vt(which);
         Term::decide(
-            std::io::stdout().is_terminal(),
-            std::io::stderr().is_terminal(),
+            vt(std::io::stdout().is_terminal(), console::Stream::Out),
+            vt(std::io::stderr().is_terminal(), console::Stream::Err),
             &Env {
                 no_color: env("NO_COLOR"),
                 clicolor_force: env("CLICOLOR_FORCE"),
@@ -101,7 +103,61 @@ pub struct Env {
     pub term: Option<String>,
 }
 
+/// The Windows console: escape sequences are processed only once
+/// `ENABLE_VIRTUAL_TERMINAL_PROCESSING` is set (Windows 10+; Windows Terminal sets it already).
+/// Elsewhere every terminal takes them.
+mod console {
+    #[derive(Debug, Clone, Copy)]
+    pub enum Stream {
+        Out,
+        Err,
+    }
+
+    /// Turns escape processing on for `s`: whether the console now takes escapes.
+    #[cfg(windows)]
+    pub fn enable_vt(s: Stream) -> bool {
+        type Handle = *mut core::ffi::c_void;
+        const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+        const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+        const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetStdHandle(which: u32) -> Handle;
+            fn GetConsoleMode(h: Handle, mode: *mut u32) -> i32;
+            fn SetConsoleMode(h: Handle, mode: u32) -> i32;
+        }
+        let which = match s {
+            Stream::Out => STD_OUTPUT_HANDLE,
+            Stream::Err => STD_ERROR_HANDLE,
+        };
+        // SAFETY: plain console calls on this process's own standard handle; `mode` outlives
+        // the call that writes it.
+        unsafe {
+            let h = GetStdHandle(which);
+            let mut mode = 0u32;
+            if h.is_null() || GetConsoleMode(h, &raw mut mode) == 0 {
+                return false;
+            }
+            mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0
+                || SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn enable_vt(_: Stream) -> bool {
+        true
+    }
+}
+
+/// stderr's column count, when it is a terminal that says (not asked on Windows: the default
+/// width serves).
+#[cfg(not(unix))]
+fn stderr_width() -> Option<u16> {
+    None
+}
+
 /// stderr's column count (`TIOCGWINSZ`), when it is a terminal that says.
+#[cfg(unix)]
 fn stderr_width() -> Option<u16> {
     // SAFETY: TIOCGWINSZ writes one `winsize` into `ws`, which outlives the call.
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
@@ -731,12 +787,26 @@ pub fn finished_line(s: Style, phase: &str, detail: &str, took: Duration, layout
 
 // ---- the cursor on SIGINT/SIGTERM ------------------------------------------------------------
 
+/// On Windows a Ctrl-C ends the process as before; the console keeps its own cursor state.
+#[cfg(not(unix))]
+#[derive(Debug)]
+struct SignalGuard;
+
+#[cfg(not(unix))]
+impl SignalGuard {
+    fn install() -> Option<SignalGuard> {
+        None
+    }
+}
+
 /// While a live spinner runs, SIGINT and SIGTERM first show the cursor and erase the line (so a
 /// Ctrl-C never leaves a hidden cursor behind), then die by the signal as before.
+#[cfg(unix)]
 struct SignalGuard {
     old: [(libc::c_int, libc::sigaction); 2],
 }
 
+#[cfg(unix)]
 extern "C" fn on_signal(sig: libc::c_int) {
     const RESTORE: &[u8] = b"\r\x1b[2K\x1b[?25h";
     // SAFETY: write(2), signal(2) and raise(3) are async-signal-safe; RESTORE is static.
@@ -747,6 +817,7 @@ extern "C" fn on_signal(sig: libc::c_int) {
     }
 }
 
+#[cfg(unix)]
 impl SignalGuard {
     fn install() -> Option<SignalGuard> {
         let mut old = [(libc::SIGINT, unsafe_zeroed()), (libc::SIGTERM, unsafe_zeroed())];
@@ -767,11 +838,13 @@ impl SignalGuard {
     }
 }
 
+#[cfg(unix)]
 fn unsafe_zeroed() -> libc::sigaction {
     // SAFETY: sigaction is plain old data; all-zero is a valid (default) value.
     unsafe { std::mem::zeroed() }
 }
 
+#[cfg(unix)]
 impl Drop for SignalGuard {
     fn drop(&mut self) {
         for (sig, prev) in &self.old {

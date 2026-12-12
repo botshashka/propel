@@ -251,6 +251,8 @@ fn listing_groups_objects_by_snapshot_and_ignores_strangers() {
     assert!(list_snapshots(&c, &m).is_err());
 }
 
+// Remote tiers are the Linux daemon's (`/dev/urandom`).
+#[cfg(unix)]
 #[test]
 fn a_host_id_is_made_once_and_kept() {
     let d = tempfile::tempdir().unwrap();

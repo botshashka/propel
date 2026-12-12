@@ -7,18 +7,24 @@ use propel_core::assets::{AssetProvider, GuestPayload};
 use propel_core::macos::MacFacts;
 use propel_core::probe::HostFacts;
 use propel_core::setup::{RealRunner, Runner, SystemPaths};
+use propel_core::windows::WinFacts;
 use propel_core::{PropelError, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// What the host probe returns: Linux facts or macOS requirements.
+/// What the host probe returns: Linux facts, or the macOS or Windows client's requirements.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HostSnapshot {
     Linux(Box<HostFacts>),
     Macos(MacFacts),
+    Windows(WinFacts),
 }
+
+/// Where the Windows client reaches its daemon: WSL2 forwards the distro's loopback listener
+/// (`propel serve --http 127.0.0.1:7171`) to Windows' own loopback.
+pub const WSL_API: &str = "127.0.0.1:7171";
 
 /// `PROPEL_FAKE_PROBE=<file>`: a JSON [`HostSnapshot`] replacing the real probe — the "fake
 /// probe" of spec §7.2 IT-12, for exercising refusal paths on hosts that don't have them.
@@ -46,8 +52,13 @@ pub struct Ctx {
     pub api_token: Option<String>,
     /// Start a session daemon when none answers on the default socket (root on Linux).
     pub autostart: bool,
-    /// The macOS Lima bridge (spec §5.5): `Some` on macOS, where the daemon runs in `propel-vm`.
-    pub bridge: Option<Arc<crate::lima::Bridge>>,
+    /// The bridge to the daemon's VM: `Some` on macOS (Lima, `propel-vm`, spec §5.5) and Windows
+    /// (WSL2, the `propel` distro, spec §5.6); `None` on Linux, where it runs natively.
+    pub bridge: Option<Arc<dyn crate::bridge::VmBridge>>,
+    /// Where a command without `--host` reaches the daemon when there is no bridge: `None` is
+    /// the Unix socket in the run dir; an `ADDR` is its token-authenticated TCP listener (Windows
+    /// has no Unix socket to the daemon: the CLI's tests serve their fake daemon there on TCP).
+    pub local_http: Option<String>,
 }
 
 impl std::fmt::Debug for Ctx {
@@ -62,16 +73,54 @@ impl std::fmt::Debug for Ctx {
     }
 }
 
-/// `$PROPEL_HOME`: `/var/lib/propel` for the Linux daemon (T2), `~/.propel` on macOS. A relative
-/// override is made absolute: the path ends up in systemd units and the installed record.
+/// `$PROPEL_HOME`: `/var/lib/propel` for the Linux daemon (T2), `~/.propel` on macOS,
+/// `%LOCALAPPDATA%\propel` on Windows (`user_home` is `%LOCALAPPDATA%` there, [`user_home`]).
+/// A relative override is made absolute: the path ends up in systemd units and the installed
+/// record. With no `user_home` either, Windows' is absolute too (the current directory's
+/// `propel`), so the distro and the token never move with the working directory.
 pub fn default_home(env_home: Option<PathBuf>, user_home: Option<PathBuf>) -> PathBuf {
     if let Some(h) = env_home.filter(|h| !h.as_os_str().is_empty()) {
         return std::path::absolute(&h).unwrap_or(h);
     }
     if cfg!(target_os = "macos") {
         user_home.unwrap_or_else(|| PathBuf::from("~")).join(".propel")
+    } else if cfg!(windows) {
+        let base = user_home.unwrap_or_else(|| PathBuf::from("."));
+        std::path::absolute(&base).unwrap_or(base).join("propel")
     } else {
         PathBuf::from("/var/lib/propel")
+    }
+}
+
+/// A token as read from the environment or a file: no surrounding whitespace (a `$(cat FILE)`'s
+/// `\r\n`) or BOM (a file Notepad saved), which would end up in the `Authorization` header;
+/// `None` when nothing is left.
+pub fn clean_token(t: &str) -> Option<String> {
+    let t = t.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    (!t.is_empty()).then(|| t.to_owned())
+}
+
+/// The per-user directory `$PROPEL_HOME` defaults under: `$HOME`, or on Windows
+/// `%LOCALAPPDATA%`, else `%USERPROFILE%\AppData\Local` (an SSH session or a service may lack
+/// `LOCALAPPDATA`; never a relative path).
+pub fn user_home(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let get = |k: &str| var(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(windows) {
+        get("LOCALAPPDATA").or_else(|| get("USERPROFILE").map(|p| p.join("AppData").join("Local")))
+    } else {
+        get("HOME")
+    }
+}
+
+/// The bridge this build uses, if any: Lima on macOS, WSL2 on Windows.
+fn platform_bridge(propel_home: &Path) -> Option<Arc<dyn crate::bridge::VmBridge>> {
+    let build = env!("PROPEL_BUILD_ID_RESOLVED");
+    if cfg!(target_os = "macos") {
+        Some(Arc::new(crate::lima::Bridge::real(propel_home, build)))
+    } else if cfg!(windows) {
+        Some(Arc::new(crate::wsl::WslBridge::real(propel_home, build)))
+    } else {
+        None
     }
 }
 
@@ -97,16 +146,12 @@ impl Ctx {
         let run_dir = env_dir("PROPEL_RUN_DIR").unwrap_or_else(|| PathBuf::from(propel_core::store::RUN_DIR));
         let propel_home = default_home(
             std::env::var_os("PROPEL_HOME").map(PathBuf::from),
-            std::env::var_os("HOME").map(PathBuf::from),
+            user_home(|k| std::env::var_os(k)),
         );
         Ok(Ctx {
             fake_probe,
-            bridge: cfg!(target_os = "macos").then(|| {
-                Arc::new(crate::lima::Bridge::real(
-                    &propel_home,
-                    env!("PROPEL_BUILD_ID_RESOLVED"),
-                ))
-            }),
+            bridge: platform_bridge(&propel_home),
+            local_http: cfg!(windows).then(|| WSL_API.to_owned()),
             propel_home,
             system: SystemPaths::default(),
             runner: Box::new(RealRunner),
@@ -119,7 +164,9 @@ impl Ctx {
             payload: GuestPayload::embedded,
             provider: None,
             run_dir,
-            api_token: std::env::var("PROPEL_API_TOKEN").ok().filter(|t| !t.is_empty()),
+            api_token: std::env::var("PROPEL_API_TOKEN")
+                .ok()
+                .and_then(|t| clean_token(&t)),
             autostart: cfg!(target_os = "linux") && propel_core::is_root(),
         })
     }
@@ -145,6 +192,7 @@ impl Ctx {
             api_token: None,
             autostart: false,
             bridge: None,
+            local_http: None,
         }
     }
 
@@ -182,7 +230,12 @@ fn real_probe(depth: ProbeDepth, run_dir: &Path) -> HostSnapshot {
     })))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn real_probe(_depth: ProbeDepth, _run_dir: &Path) -> HostSnapshot {
+    HostSnapshot::Windows(propel_core::windows::collect())
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn real_probe(_depth: ProbeDepth, _run_dir: &Path) -> HostSnapshot {
     HostSnapshot::Macos(propel_core::macos::collect())
 }

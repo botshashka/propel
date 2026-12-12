@@ -44,8 +44,30 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+/// What wakes the accept thread: one end of a socket pair its `poll` watches. Windows (where
+/// only tests run a forwarder) has no pair: its accept loop polls the stop flag instead.
+#[cfg(not(unix))]
+#[derive(Debug)]
+struct UnixStream;
+#[cfg(not(unix))]
+impl UnixStream {
+    fn pair() -> io::Result<(UnixStream, UnixStream)> {
+        Ok((UnixStream, UnixStream))
+    }
+}
+#[cfg(not(unix))]
+impl Write for &UnixStream {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -634,6 +656,32 @@ impl Drop for Forwarder {
     }
 }
 
+/// How often the Windows accept loop looks at its listeners and the stop flag.
+#[cfg(not(unix))]
+const ACCEPT_POLL: Duration = Duration::from_millis(5);
+
+/// See the Unix variant: the listeners are non-blocking, so this polls them.
+#[cfg(not(unix))]
+fn accept_loop(sh: &Arc<Shared>, listeners: &[TcpListener], _woken: &UnixStream) {
+    while !sh.stop.load(Ordering::SeqCst) {
+        let mut any = false;
+        for (i, l) in listeners.iter().enumerate() {
+            match l.accept() {
+                Ok((conn, _)) => {
+                    any = true;
+                    admit_conn(sh, i, conn);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => std::thread::sleep(ACCEPT_BACKOFF),
+            }
+        }
+        if !any {
+            std::thread::sleep(ACCEPT_POLL);
+        }
+    }
+}
+
+#[cfg(unix)]
 fn pollfd(fd: &impl AsRawFd) -> libc::pollfd {
     libc::pollfd {
         fd: fd.as_raw_fd(),
@@ -642,6 +690,7 @@ fn pollfd(fd: &impl AsRawFd) -> libc::pollfd {
     }
 }
 
+#[cfg(unix)]
 /// Polls every listener plus the wake socket; no timeout, so a dropped forwarder's ports stop
 /// listening the moment it is dropped, and a wake socket leaves no TIME_WAIT behind.
 fn accept_loop(sh: &Arc<Shared>, listeners: &[TcpListener], woken: &UnixStream) {
@@ -1033,7 +1082,9 @@ fn pipe(mut from: TcpStream, mut to: TcpStream, mut seen: impl FnMut(usize)) {
 #[cfg(test)]
 pub(crate) mod testutil;
 
-#[cfg(test)]
+// The forwarders run in the Linux daemon; on Windows, loopback TCP reports a peer's close (and
+// its timing) differently.
+#[cfg(all(test, unix))]
 mod tests;
 
 #[cfg(test)]

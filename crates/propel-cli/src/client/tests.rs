@@ -45,11 +45,9 @@ fn targets_come_from_host_or_the_run_dir() {
     let d = tempfile::tempdir().unwrap();
     let mut ctx = Ctx::for_tests(d.path());
     let c = Client::new(&ctx, None);
-    assert_eq!(c.target, Target::Unix(d.path().join("run/propel.sock")));
-    assert_eq!(
-        c.target.to_string(),
-        format!("unix:{}", d.path().join("run/propel.sock").display())
-    );
+    let sock = d.path().join("run").join("propel.sock");
+    assert_eq!(c.target, Target::Unix(sock.clone()));
+    assert_eq!(c.target.to_string(), format!("unix:{}", sock.display()));
     assert!(c.autostart.is_none(), "tests never start a daemon");
     ctx.autostart = true;
     assert_eq!(Client::new(&ctx, None).autostart, Some(ctx.exe.clone()));
@@ -102,6 +100,18 @@ fn unreachable_daemons_name_the_fix() {
     let m = t.unreachable(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
     assert_eq!(m.code(), ErrorCode::DaemonUnreachable);
     assert!(m.to_string().contains("--http"), "{m}");
+    // Through a bridge (WSL2's 127.0.0.1:7171, Lima's socket): the VM's daemon, nothing to
+    // start or join on this host.
+    for b in [t.bridged(), c.clone().bridged()] {
+        let m = b
+            .unreachable(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+            .to_string();
+        assert!(
+            m.contains("propel vm status") && m.contains("propel vm shell"),
+            "{m}"
+        );
+        assert!(!m.contains("--http") && !m.contains("sudo"), "{m}");
+    }
 }
 
 /// A TCP server answering every connection with `answer`.
@@ -157,6 +167,7 @@ fn error_bodies_and_odd_statuses_become_errors() {
 /// Writes an executable script from a child process: written here, its open write fd would be
 /// inherited by whatever another test thread forks meanwhile, and starting the script before
 /// that child execs fails with ETXTBSY ("Text file busy").
+#[cfg(unix)]
 fn write_exe(path: &std::path::Path, body: &str) {
     let mut c = std::process::Command::new("sh")
         .args([
@@ -172,6 +183,7 @@ fn write_exe(path: &std::path::Path, body: &str) {
     assert!(c.wait().unwrap().success());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_session_daemon_that_dies_at_once_points_at_its_log() {
     let d = tempfile::tempdir().unwrap();
@@ -201,6 +213,7 @@ fn a_session_daemon_that_dies_at_once_points_at_its_log() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_session_daemon_is_used_once_it_listens() {
     // The stand-in binds the socket the client asked for and answers like a daemon.
@@ -226,6 +239,7 @@ fn a_session_daemon_is_used_once_it_listens() {
     );
 }
 
+#[cfg(unix)]
 /// A client of a Unix socket at `dir/s.sock` with short timeouts, and the listener.
 fn quick(dir: &Path) -> (Client, std::os::unix::net::UnixListener) {
     let sock = dir.join("s.sock");
@@ -236,6 +250,7 @@ fn quick(dir: &Path) -> (Client, std::os::unix::net::UnixListener) {
     (c, l)
 }
 
+#[cfg(unix)]
 /// M4's first daemon hang, from the client's side: the socket accepts (systemd holds it, or
 /// the daemon accepted and wedged) but nothing ever answers. The command fails, naming the
 /// cause, instead of waiting forever.
@@ -251,6 +266,10 @@ fn a_daemon_that_never_answers_is_unreachable_not_a_hang() {
     let m = e.to_string();
     assert!(m.contains("GET /v1/health: no answer from the daemon in"), "{m}");
     assert!(m.contains("journalctl -u propel.service"), "{m}");
+    assert!(
+        m.contains("propel vm shell -- journalctl"),
+        "a bridged user's way in: {m}"
+    );
     // A stream waits for its head the same way.
     let e = c
         .stream::<()>("POST", "/v1/snapshots", None, |_| Ok(true))
@@ -259,6 +278,7 @@ fn a_daemon_that_never_answers_is_unreachable_not_a_hang() {
     assert!(e.to_string().contains("POST /v1/snapshots: no answer"), "{e}");
 }
 
+#[cfg(unix)]
 /// Serves each connection with `f` on its own thread (after reading the request head).
 fn serve_unix(l: std::os::unix::net::UnixListener, f: fn(&mut std::os::unix::net::UnixStream)) {
     std::thread::spawn(move || {
@@ -276,6 +296,7 @@ fn serve_unix(l: std::os::unix::net::UnixListener, f: fn(&mut std::os::unix::net
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn a_body_that_stops_coming_times_out() {
     let d = tempfile::tempdir().unwrap();
@@ -292,6 +313,7 @@ fn a_body_that_stops_coming_times_out() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_silent_stream_times_out_and_keepalives_keep_it_open() {
     let d = tempfile::tempdir().unwrap();

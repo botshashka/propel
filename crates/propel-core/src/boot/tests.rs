@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(unix)]
 use propel_proto::guest::{LaunchEgress, LaunchNetwork};
 
 fn launch() -> LaunchConfig {
@@ -86,6 +87,7 @@ fn a_server_dir_needs_its_jar_and_the_eula() {
     assert!(check_server_dir(v.path(), &proxy).is_err(), "Fabric needs it");
 }
 
+#[cfg(unix)]
 #[test]
 fn staging_copies_the_tree_and_adds_the_launch_config() {
     let d = tempfile::tempdir().unwrap();
@@ -258,6 +260,8 @@ fn ids_and_millisecond_rounding() {
     assert_eq!(Timings::default().done_ms, None);
 }
 
+// Windows installs no handler: a raised SIGTERM ends the test process there.
+#[cfg(unix)]
 #[test]
 fn stop_signals_set_the_flag() {
     install_stop_signals();

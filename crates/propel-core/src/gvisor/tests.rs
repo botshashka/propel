@@ -140,6 +140,8 @@ fn the_control_port_is_roots_alone() {
     assert_eq!(control_guard_rule("-D", "10.7.0.0/16")[2], "-D");
 }
 
+// runsc runs in the Linux daemon: its paths are Linux paths.
+#[cfg(unix)]
 #[test]
 fn runsc_runs_and_restores_in_the_foreground() {
     let sp = spec();
@@ -184,6 +186,8 @@ fn runsc_runs_and_restores_in_the_foreground() {
     assert_eq!(&delete_args(&st, "ins_1")[4..], ["delete", "--force", "ins_1"]);
 }
 
+// runsc runs in the Linux daemon: its paths are Linux paths.
+#[cfg(unix)]
 #[test]
 fn the_oci_config_runs_the_guest_init_in_the_slots_sandbox() {
     let c = spec().oci_config();
@@ -333,6 +337,7 @@ fn only_port_52_exposes_the_control_server() {
     assert!(!exposes_control(std::iter::empty()));
 }
 
+#[cfg(unix)]
 fn launch() -> propel_proto::guest::LaunchConfig {
     let mut c = propel_proto::guest::LaunchConfig::new(vec!["-Xms1G".into(), "-Xmx1G".into()]);
     c.vm.run_mib = 77;
@@ -340,6 +345,7 @@ fn launch() -> propel_proto::guest::LaunchConfig {
     c
 }
 
+#[cfg(unix)]
 fn launch_tree(base: &Path) -> PathBuf {
     let launch = launch();
     let p = base.join("srv/server").join(propel_proto::guest::LAUNCH_PATH);
@@ -348,6 +354,7 @@ fn launch_tree(base: &Path) -> PathBuf {
     p
 }
 
+#[cfg(unix)]
 #[test]
 fn launch_json_is_read_from_a_root_without_following_a_link() {
     let d = tempfile::tempdir().unwrap();

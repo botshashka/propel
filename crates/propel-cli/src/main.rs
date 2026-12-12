@@ -3,6 +3,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     // `propel … | head` should end quietly, like any Unix tool, not fail its next write.
     // SAFETY: called before any other thread exists; SIG_DFL is a valid disposition.
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }

@@ -149,15 +149,14 @@ pub fn exposes_control(mut ports: impl Iterator<Item = u16>) -> bool {
 pub fn read_launch(base: &Path, server: &Path) -> crate::Result<guest::LaunchConfig> {
     use crate::PropelError;
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
     let rel = server.join(guest::LAUNCH_PATH);
     let p = base.join(&rel);
     crate::fsx::check_no_symlinks(base, &rel)?;
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&p)
-        .map_err(|e| PropelError::io("read", &p, e))?;
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let f = o.open(&p).map_err(|e| PropelError::io("read", &p, e))?;
     let meta = f.metadata().map_err(|e| PropelError::io("stat", &p, e))?;
     if !meta.is_file() || meta.len() > LAUNCH_MAX {
         return Err(PropelError::Internal(format!(

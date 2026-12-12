@@ -1321,11 +1321,13 @@ fn without_a_daemon_every_command_exits_3_with_the_fix() {
     ] {
         let r = run_ctx(ctx, args);
         assert_eq!(r.code, 3, "{args:?}: {}", r.err);
-        assert!(
-            r.err.contains("sudo systemctl start propel.socket"),
-            "{args:?}: {}",
-            r.err
-        );
+        // Windows has no Unix socket to start: its client names the TCP fix instead.
+        let fix = if cfg!(unix) {
+            "sudo systemctl start propel.socket"
+        } else {
+            "reaches daemons over TCP only (`--host http://ADDR`)"
+        };
+        assert!(r.err.contains(fix), "{args:?}: {}", r.err);
         assert_eq!(r.err.lines().count(), 1, "{}", r.err);
     }
     let r = run_ctx(ctx, &["--json", "--host", "http://127.0.0.1:1", "ls"]);
@@ -1361,11 +1363,16 @@ fn http_needs_the_token_and_unix_sockets_are_explicit_too() {
     let none = || {
         let mut c = d.ctx();
         c.propel_home = d.path().join("elsewhere");
+        c.api_token = None;
         Ok(c)
     };
     let r = run_ctx(none, &["--host", &http, "--json", "ls"]);
     assert_eq!(r.code, 3, "{}", r.err);
 
+    // A Windows client reaches daemons over TCP only.
+    if cfg!(not(unix)) {
+        return;
+    }
     let sock = format!("unix:{}", d.path().join("run/propel.sock").display());
     let other = tempfile::tempdir().unwrap();
     let r = run_ctx(

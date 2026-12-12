@@ -17,7 +17,6 @@ propel-core.workspace = true
 propel-proto.workspace = true
 clap.workspace = true
 jiff.workspace = true
-libc.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -26,13 +25,19 @@ serde_json.workspace = true
 hex.workspace = true
 sha2.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 propel-core = { workspace = true, features = ["testkit"] }
-propel-guest-init = { workspace = true, features = ["testkit"] }
 assert_cmd.workspace = true
 predicates.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+
+# The guest init is Linux-only (its fake VM serves Unix sockets): Windows tests go without it.
+[target.'cfg(unix)'.dev-dependencies]
+propel-guest-init = { workspace = true, features = ["testkit"] }
 
 [lints]
 workspace = true

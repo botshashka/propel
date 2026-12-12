@@ -300,7 +300,7 @@ pub fn apply_tar(root: &Path, reader: impl Read, m: &TarMapping) -> crate::Resul
 
 fn chown_root(p: &Path, enabled: bool) -> crate::Result<()> {
     if enabled {
-        std::os::unix::fs::lchown(p, Some(0), Some(0)).map_err(|e| PropelError::io("chown", p, e))?;
+        fsx::lchown(p, Some(0), Some(0)).map_err(|e| PropelError::io("chown", p, e))?;
     }
     Ok(())
 }
@@ -346,7 +346,7 @@ pub fn overlay_payload(root: &Path, payload: &GuestPayload, as_root: bool) -> cr
     for (link, target) in RUN_LINKS {
         let at = resolve_in_root(root, Path::new(link))?;
         remove_any(&at)?;
-        std::os::unix::fs::symlink(target, &at).map_err(|e| PropelError::io("symlink", &at, e))?;
+        fsx::symlink(target, &at).map_err(|e| PropelError::io("symlink", &at, e))?;
         chown_root(&at, as_root)?;
     }
     for (dir, mode) in MOUNT_POINTS {
@@ -432,5 +432,5 @@ pub fn mke2fs(dir: &Path, img: &Path, assets_hash: &Digest) -> crate::Result<u64
     Ok(size)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod tests;

@@ -59,7 +59,6 @@ struct InstallLock {
 
 impl InstallLock {
     fn take(store: &AssetStore) -> crate::Result<InstallLock> {
-        use std::os::fd::AsRawFd;
         let p = store.runtime.join(".lock");
         let f = fs::OpenOptions::new()
             .create(true)
@@ -67,10 +66,9 @@ impl InstallLock {
             .write(true)
             .open(&p)
             .map_err(|e| PropelError::io("open", &p, e))?;
-        // SAFETY: a valid fd we own; flock blocks until the other installer finishes.
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(PropelError::io("lock", &p, std::io::Error::last_os_error()));
-        }
+        // Blocks until the other installer finishes.
+        crate::fsx::try_lock(&f, crate::fsx::LockKind::Exclusive, true)
+            .map_err(|e| PropelError::io("lock", &p, e))?;
         Ok(InstallLock { _file: f })
     }
 }
@@ -483,5 +481,5 @@ impl AssetProvider for LocalBuildProvider {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

@@ -382,6 +382,7 @@ fn each_chunk_is_fetched_once_with_a_spill() {
     assert_eq!(gets(&m), 2 * pages as usize);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_spilled_frame_that_changed_is_fetched_again() {
     let (m, src, img) = many_pages();

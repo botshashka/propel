@@ -1250,5 +1250,5 @@ fn write_boot_log(path: &Path, paper: &[String], instance_dir: &Path) -> Result<
     f.sync_all().map_err(io)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

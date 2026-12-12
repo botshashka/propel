@@ -151,6 +151,18 @@ pub fn parse_runsc_version(out: &str) -> Option<String> {
 
 /// The kernel's `uname` release and version (empty when `uname` fails). The probe and the
 /// fingerprint both read it here.
+#[cfg(not(unix))]
+pub fn uname() -> HostKernel {
+    HostKernel {
+        release: String::new(),
+        version: String::new(),
+        extra: Default::default(),
+    }
+}
+
+/// The kernel's `uname` release and version (empty when `uname` fails). The probe and the
+/// fingerprint both read it here.
+#[cfg(unix)]
 pub fn uname() -> HostKernel {
     // SAFETY: uname fills a zeroed struct we own.
     let mut u: libc::utsname = unsafe { std::mem::zeroed() };
@@ -375,6 +387,8 @@ mod tests {
         assert_eq!(parse_fc_version(""), None);
     }
 
+    // Firecracker and uname are the Linux daemon's.
+    #[cfg(unix)]
     #[test]
     fn this_host_has_an_identity_and_a_kernel() {
         let k = uname();
@@ -382,6 +396,8 @@ mod tests {
         assert_eq!(cpu_identity().fingerprint(), cpu_identity().fingerprint());
     }
 
+    // Firecracker and uname are the Linux daemon's.
+    #[cfg(unix)]
     #[test]
     fn current_reads_the_installed_firecracker() {
         use crate::assets::installed::{InstalledAssets, InstalledFile};

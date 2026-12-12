@@ -1,5 +1,6 @@
 use super::*;
 use crate::daemon::fake::FakeBackend;
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 #[test]

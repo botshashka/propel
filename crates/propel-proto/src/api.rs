@@ -44,6 +44,11 @@ pub struct VersionInfo {
     /// its Lima VM; absent when none is embedded (every Linux build, a dev build on macOS).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux_aarch64_sha256: Option<String>,
+    /// sha256 of the embedded `x86_64-unknown-linux-musl` `propel` a Windows client installs into
+    /// its WSL2 distro; absent when none is embedded (every Linux and macOS build, a dev build
+    /// on Windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_x86_64_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
