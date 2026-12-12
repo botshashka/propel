@@ -1,10 +1,10 @@
 //! A minimal offline Minecraft client: the build's warmup join (`snapshot.warmup_join`).
 //!
 //! A freshly started Paper pays for its first-ever player join — the login and configuration
-//! code is loaded and JIT-compiled, the registries are serialised, the first chunks are sent —
-//! and a snapshot taken before any join makes every restored instance pay it again on its first
-//! join (and on the reconnect of a zero-kick `reset`). [`join`] performs one such join before the
-//! snapshot, so restored instances start past it.
+//! code is loaded and JIT-compiled, the registries are serialised — and a snapshot taken before
+//! any join makes every restored instance pay it again on its first join (and on the reconnect
+//! of a zero-kick `reset`). [`join`] performs one such join before the snapshot, so restored
+//! instances start past it.
 //!
 //! The exchange, for protocol ≥ [`MIN_PROTOCOL`] (1.20.5, the first with the Configuration
 //! phase's known packs):
@@ -14,9 +14,22 @@
 //!   `LoginAcknowledged` (0x03); custom queries and cookie requests are declined;
 //! - Configuration: `SelectKnownPacks` is echoed (the client "has" the server's packs), a
 //!   server resource pack (`resource-pack`) reported loaded, keep-alives and pings answered,
-//!   cookie requests declined, `FinishConfiguration` (0x03) acknowledged;
-//! - Play: the first packet means the player is in; the client reads what the server sends (the
-//!   spawn chunks) for [`PLAY_DWELL`], then closes.
+//!   cookie requests declined, a code of conduct accepted;
+//! - `FinishConfiguration` (0x03) ends the join: the client returns and closes the connection
+//!   **without** sending `AcknowledgeFinishConfiguration`, so the server never enters Play.
+//!
+//! Stopping there keeps nearly all of the warmup and leaves no player behind. Measured on Paper
+//! 26.3 (build 273), a restored instance's first join (Server List Ping → Play) takes ~3.9 s with
+//! no warmup, ~0.49 s after a join that stopped at `FinishConfiguration`, and ~0.38 s after a
+//! full join into Play: ~97 % of the speedup. Only the config → Play transition (~100–135 ms)
+//! stays cold. And because Paper only places a player once the acknowledgement arrives, nothing
+//! of one is created: no `PlayerJoinEvent` or `PlayerQuitEvent`, no files under
+//! `<level>/players/{data,stats,advancements}/`, `usercache.json` stays `[]` (even after a
+//! graceful stop), and no `joined the game` / `left the game` lines. Paper logs just
+//! `UUID of player PropelWarmup is …` and `PropelWarmup (…) lost connection: Disconnected`. The
+//! pre-join plugin events still fire, so a plugin listening to them sees the player:
+//! `AsyncPlayerPreLoginEvent`, the legacy `PlayerLoginEvent`, the configuration events and
+//! `AsyncPlayerSpawnLocationEvent`.
 //!
 //! The packet ids it relies on are the ones every protocol from 1.20.5 to 26.3 shares; the
 //! clientbound configuration packets that moved between versions (`SelectKnownPacks`, Add
@@ -35,8 +48,6 @@ use std::time::{Duration, Instant};
 pub const WARMUP_PLAYER: &str = "PropelWarmup";
 /// The whole warmup join may take this long.
 pub const JOIN_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long the client stays in Play, reading what the server sends after the join.
-pub const PLAY_DWELL: Duration = Duration::from_secs(2);
 /// Minecraft 1.20.5: the oldest protocol this client speaks.
 pub const MIN_PROTOCOL: i32 = 766;
 /// The longest frame the protocol allows (a 3-byte VarInt length).
@@ -64,7 +75,8 @@ const C_FINISH: i32 = 0x03;
 const C_KEEP_ALIVE: i32 = 0x04;
 const C_PING: i32 = 0x05;
 const CS_COOKIE_RESPONSE: i32 = 0x01;
-const CS_FINISH: i32 = 0x03;
+// Serverbound 0x03 (AcknowledgeFinishConfiguration) is deliberately never sent: see the module
+// docs.
 const CS_KEEP_ALIVE: i32 = 0x04;
 const CS_PONG: i32 = 0x05;
 const CS_RESOURCE_PACK: i32 = 0x06;
@@ -82,7 +94,6 @@ pub enum Stage {
     Connect,
     Login,
     Configuration,
-    Play,
 }
 
 impl fmt::Display for Stage {
@@ -91,7 +102,6 @@ impl fmt::Display for Stage {
             Stage::Connect => "connect",
             Stage::Login => "login",
             Stage::Configuration => "configuration",
-            Stage::Play => "play",
         })
     }
 }
@@ -144,16 +154,14 @@ impl std::error::Error for JoinError {}
 #[derive(Debug, Clone, PartialEq)]
 pub struct JoinReport {
     pub protocol: i32,
-    /// The player's UUID as the server assigned it (`LoginFinished`), lowercase hyphenated.
+    /// The player's UUID as the server assigned it (`LoginFinished`), lowercase hyphenated: an
+    /// offline server assigns the offline UUID ([`offline_uuid`]).
     pub uuid: String,
     pub name: String,
+    /// Connect → `LoginFinished` (acknowledged).
     pub login_ms: f64,
+    /// Connect → `FinishConfiguration`: the join's end.
     pub configured_ms: f64,
-    pub play_ms: f64,
-    pub total_ms: f64,
-    /// Packets read in Play (the first one included).
-    pub play_packets: u32,
-    pub play_bytes: u64,
 }
 
 /// MD5 (RFC 1321): Java's `UUID.nameUUIDFromBytes`, which offline UUIDs are made with.
@@ -305,7 +313,6 @@ struct Conn {
     /// The compression threshold; `None` until `SetCompression`.
     threshold: Option<usize>,
     stage: Stage,
-    read_bytes: u64,
 }
 
 fn io_error(stage: Stage, e: io::Error) -> JoinError {
@@ -348,7 +355,6 @@ impl Conn {
                 Err(e) => return Err(self.err(e)),
             }
         }
-        self.read_bytes += buf.len() as u64;
         Ok(())
     }
 
@@ -445,15 +451,10 @@ impl Conn {
     }
 }
 
-/// Joins `addr` as `name` (offline) speaking `protocol`, stays in Play for `dwell`, and closes.
-/// `timeout` bounds everything but the dwell's own reads, which end it early instead.
-pub fn join(
-    addr: SocketAddr,
-    protocol: i32,
-    name: &str,
-    timeout: Duration,
-    dwell: Duration,
-) -> Result<JoinReport, JoinError> {
+/// Joins `addr` as `name` (offline) speaking `protocol` through configuration, and closes the
+/// connection the moment the server sends `FinishConfiguration`, unacknowledged: the player
+/// never enters Play. `timeout` bounds the whole join.
+pub fn join(addr: SocketAddr, protocol: i32, name: &str, timeout: Duration) -> Result<JoinReport, JoinError> {
     if protocol < MIN_PROTOCOL {
         return Err(JoinError::Unsupported(protocol));
     }
@@ -467,7 +468,6 @@ pub fn join(
         until,
         threshold: None,
         stage: Stage::Login,
-        read_bytes: 0,
     };
 
     // Login.
@@ -522,10 +522,8 @@ pub fn join(
     loop {
         let (id, p) = c.recv()?;
         match id {
-            C_FINISH => {
-                c.send(CS_FINISH, &[])?;
-                break;
-            }
+            // Never acknowledged: closing here keeps the player out of Play (module docs).
+            C_FINISH => break,
             C_KEEP_ALIVE => c.send(CS_KEEP_ALIVE, &p)?,
             C_PING => c.send(CS_PONG, &p)?,
             C_COOKIE_REQUEST => c.send(CS_COOKIE_RESPONSE, &cookie_answer(&c, &p)?)?,
@@ -549,19 +547,6 @@ pub fn join(
         }
     }
     let configured_ms = ms();
-
-    // Play: the first packet is the join; then whatever comes within the dwell.
-    c.stage = Stage::Play;
-    c.recv()?;
-    let play_ms = ms();
-    let played_from = c.read_bytes;
-    let mut play_packets = 1;
-    c.until = Instant::now() + dwell;
-    // The dwell is over, or the server let go (or garbled): either way the join happened.
-    while c.recv().is_ok() {
-        play_packets += 1;
-    }
-    let play_bytes = c.read_bytes - played_from;
     drop(c);
     Ok(JoinReport {
         protocol,
@@ -569,10 +554,6 @@ pub fn join(
         name: name.to_owned(),
         login_ms,
         configured_ms,
-        play_ms,
-        total_ms: ms(),
-        play_packets,
-        play_bytes,
     })
 }
 

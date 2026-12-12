@@ -48,9 +48,6 @@ pub const SNAPSHOT_LOG_OFFSET: &str = "snapshot_log_offset";
 /// Idle window of a warmup line without `expect` (the same as `propel exec`'s default).
 pub const WARMUP_IDLE: Duration = Duration::from_millis(propel_proto::api::DEFAULT_EXEC_IDLE_MS);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a build waits, after its warmup join, for Paper to log the player leaving (it has
-/// saved the player's files by then, so removing them now is final).
-pub const WARMUP_LEFT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// The guest's `GC.run` limit plus drop_caches and the reply.
 const PREP_TIMEOUT: Duration = PREP_GC_TIMEOUT.saturating_add(Duration::from_secs(30));
 
@@ -645,8 +642,9 @@ impl Builder<'_> {
         if r.snapshot.warmup_join {
             boot::stop_checkpoint("before the warmup join")?;
             let t = Instant::now();
-            if let Some(play_ms) = warmup_join(&h, &mut ctl, r, progress)? {
-                timings.insert("warmup_join_play".to_owned(), play_ms);
+            if let Some(joined) = warmup_join(&h, &mut ctl, r, progress)? {
+                timings.insert("warmup_join_login".to_owned(), joined.login_ms);
+                timings.insert("warmup_join_configured".to_owned(), joined.configured_ms);
                 timings.insert("warmup_join".to_owned(), ms_since(t));
             }
         }
@@ -912,10 +910,14 @@ impl Drop for HotGuard<'_> {
     }
 }
 
-/// `snapshot.warmup_join`: one offline join of [`mc::join::WARMUP_PLAYER`] into Play
-/// ([`mc::join::join`]), then — once Paper logged the player leaving — its files and usercache
-/// entries are removed in the guest (`forget_player`). Returns the connect → Play time, or `None`
-/// when the server's protocol predates the join client (skipped, with a progress line).
+/// `snapshot.warmup_join`: one offline join of [`mc::join::WARMUP_PLAYER`] through
+/// configuration, closed at `FinishConfiguration` before the player enters Play
+/// ([`mc::join::join`]). Paper never places such a player, so it saves nothing for it and logs
+/// no `left the game`: nothing is waited for. The guest's `forget_player` then scrubs what a
+/// player would have left: on Paper that is nothing, but the scrub is cheap and idempotent, and
+/// other server types were not measured, so it stays as a defence. Returns the join's report,
+/// or `None` when the server's protocol predates the join client (skipped, with a progress
+/// line).
 ///
 /// [`mc::join::WARMUP_PLAYER`]: crate::mc::join::WARMUP_PLAYER
 /// [`mc::join::join`]: crate::mc::join::join
@@ -924,8 +926,8 @@ fn warmup_join(
     ctl: &mut Control,
     r: &ResolvedRecipe,
     progress: &mut dyn FnMut(BuildPhase, String),
-) -> Result<Option<f64>> {
-    use crate::mc::join::{self, JOIN_TIMEOUT, MIN_PROTOCOL, PLAY_DWELL, WARMUP_PLAYER};
+) -> Result<Option<crate::mc::join::JoinReport>> {
+    use crate::mc::join::{self, JOIN_TIMEOUT, MIN_PROTOCOL, WARMUP_PLAYER};
     let protocol = match &h.slp {
         Some(s) => s.protocol,
         None => {
@@ -965,41 +967,17 @@ fn warmup_join(
             log_tail: tail.split_off(skip),
         }
     };
-    let joined = match join::join(h.direct, protocol, WARMUP_PLAYER, JOIN_TIMEOUT, PLAY_DWELL) {
+    let joined = match join::join(h.direct, protocol, WARMUP_PLAYER, JOIN_TIMEOUT) {
         Ok(j) => j,
         Err(e) => return Err(failed(ctl, e.to_string())),
     };
     progress(
         BuildPhase::Warmup,
         format!(
-            "joined in {:.0} ms ({} packets in Play); waiting for {WARMUP_PLAYER} to leave",
-            joined.play_ms, joined.play_packets
+            "configured in {:.0} ms (logged in at {:.0} ms); closed before Play",
+            joined.configured_ms, joined.login_ms
         ),
     );
-    // Paper saves the player's files before it logs the departure.
-    let left = format!("{WARMUP_PLAYER} left the game");
-    let deadline = Instant::now() + WARMUP_LEFT_TIMEOUT;
-    let mut at = from;
-    let mut gone = false;
-    while !gone {
-        boot::stop_checkpoint("during the warmup join")?;
-        at = ctl.drain_logs(at, CONTROL_TIMEOUT, |l| {
-            gone |= strip_ansi(&l.text).contains(&left);
-            Ok(())
-        })?;
-        if !gone {
-            if Instant::now() >= deadline {
-                return Err(failed(
-                    ctl,
-                    format!(
-                        "Paper didn't log \"{left}\" within {} s",
-                        WARMUP_LEFT_TIMEOUT.as_secs()
-                    ),
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
     let forgot: ForgetPlayerResult = match ctl.call(
         Op::ForgetPlayer {
             level: crate::recipe::level_name(&r.properties),
@@ -1018,17 +996,17 @@ fn warmup_join(
     };
     progress(
         BuildPhase::Warmup,
-        format!(
-            "{WARMUP_PLAYER} left; removed {} ({})",
-            forgot.removed.len(),
-            if forgot.removed.is_empty() {
-                "nothing was saved".to_owned()
-            } else {
+        if forgot.removed.is_empty() {
+            format!("scrubbed {WARMUP_PLAYER}: nothing was saved")
+        } else {
+            format!(
+                "scrubbed {WARMUP_PLAYER}: removed {} ({})",
+                forgot.removed.len(),
                 forgot.removed.join(", ")
-            }
-        ),
+            )
+        },
     );
-    Ok(Some(joined.play_ms))
+    Ok(Some(joined))
 }
 
 /// The fix a failed warmup join names.

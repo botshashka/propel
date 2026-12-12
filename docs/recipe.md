@@ -305,7 +305,7 @@ the recipe's `egress`.
 | `ready` | string | `"slp"` | When the snapshot boot counts as ready. `"slp"`: a real Server List Ping from the host succeeds. `"log:<regex>"`: a line of the Paper log (ANSI-stripped) matches the regex, which must be non-empty and valid Rust `regex` syntax. Both also require Paper's `Done (` line. The boot has 300 s to become ready. |
 | `warmup` | array of tables | `[]` | Console commands run in order after ready; see below. |
 | `settle` | duration | `"3s"` | How long to wait after the warmup (and the warmup join) and before `prep`. `"0s"` is allowed. |
-| `warmup_join` | boolean | see rules | Logs a player in once before the snapshot; see below. Default: on unless `online-mode` or `white-list` is `true`. `true` with `online-mode = true` is a validation error. |
+| `warmup_join` | boolean | see rules | Logs a player in and through configuration once before the snapshot; see below. Default: on unless `online-mode` or `white-list` is `true`. `true` with `online-mode = true` is a validation error. |
 | `prep` | boolean | `true` | Run `GC.run` and `drop_caches` in the guest before the pause. |
 | `max_age` | duration | `"7d"` | The snapshot's lifetime. It expires at creation + `max_age`, and an expired snapshot is not eligible for restore. Must be at least `1m`. `--max-age` overrides it. |
 | `debug_exec` | boolean | `true` | Enables the guest control channel's `exec` operation (a root shell in the guest, used by `propel exec --shell`). It is written into `launch.json`. |
@@ -320,30 +320,48 @@ Each `snapshot.warmup` entry:
 
 #### The warmup join
 
-A virgin Paper's first login is slow: the login, configuration and chunk-sending code runs
-interpreted, and the first player pays for its class loading and JIT (5–6 s from the handshake
-to the first Play packet on a CI runner). With `warmup_join` the build pays it instead, and every
-restore inherits a JVM that has served a login. After the `warmup` commands, the host:
+A virgin Paper's first login is slow: the login and configuration code runs interpreted, and the
+first player pays for its class loading and JIT (5–6 s from the handshake to the first Play
+packet on a CI runner). With `warmup_join` the build pays it instead, and every restore inherits
+a JVM that has served a login. After the `warmup` commands, the host:
 
 1. reads the server's protocol from a Server List Ping (never a hard-coded one); a server older
    than Minecraft 1.20.5 (protocol 766) has no configuration phase to warm, so the join is
    skipped with a progress note;
 2. logs in as the offline player `PropelWarmup`: Handshake → Login Start → Set Compression →
    Login Success → Login Acknowledged → configuration (Known Packs echoed, a server resource
-   pack (`resource-pack`) reported loaded without downloading it, keep-alives answered, Finish
-   Configuration acknowledged) → the first Play packets, which it reads for 2 s before it
-   disconnects. The whole join has 20 s;
-3. waits up to 10 s for Paper's `PropelWarmup left the game`, the line Paper logs once it has
-   saved the player;
-4. asks the guest to delete what the visit left: `<uuid>.dat` and `.dat_old` in
+   pack (`resource-pack`) reported loaded without downloading it, keep-alives and pings
+   answered, cookie requests declined, a code of conduct accepted) → Finish Configuration, at
+   which it closes the connection **without** acknowledging it, so the player never enters
+   Play. The whole join has 20 s;
+3. asks the guest to delete anything a player could have left: `<uuid>.dat` and `.dat_old` in
    `<level-name>/players/data/`, `<uuid>.json` in `players/stats/` and `players/advancements/`
    (Paper 26.3's layout; the older `playerdata/`, `stats/` and `advancements/` too), and the
-   player's entry in `usercache.json`;
+   player's entry in `usercache.json`. On Paper there is nothing to delete (see below); the
+   scrub is cheap and stays as a defence for servers whose behaviour was not measured;
 
-and then settles and preps as usual. Paper's in-memory user cache still holds the name, so a
-restored server writes `PropelWarmup` back into `usercache.json` (a name → UUID cache, no player
-data) the next time it saves that file: when another player's profile is cached, or on stop. A kick, a timeout or a missing `left the game` line fails
-the build with `boot_failed` and the log since the join; `warmup_join = false` builds without it.
+and then settles and preps as usual. Nothing waits for a log line: Paper logs no `joined the
+game` or `left the game` for this join.
+
+Stopping at Finish Configuration keeps nearly all of the warmup. Measured on Paper 26.3 (build
+273), a restored instance's first join, from its Server List Ping to Play, takes ~3.9 s with no
+warmup join, ~0.49 s with this one, and ~0.38 s after a full join into Play: ~97 % of the
+speedup. Only the configuration → Play transition (~100–135 ms) is left unwarmed. In exchange,
+Paper never places the player: no `PlayerJoinEvent` or `PlayerQuitEvent`, no files under
+`<level-name>/players/{data,stats,advancements}/`, and `usercache.json` stays `[]`, even after a
+graceful stop. Paper logs only two lines for it:
+
+```
+UUID of player PropelWarmup is eb5abcb6-ece6-3229-9839-f210e856f29f
+PropelWarmup (/…) lost connection: Disconnected
+```
+
+The events Paper fires before a player is placed still fire, so plugins listening to them see
+`PropelWarmup` once at build time: `AsyncPlayerPreLoginEvent`, the legacy `PlayerLoginEvent`, the
+configuration-phase events and `AsyncPlayerSpawnLocationEvent`.
+
+A kick, a timeout or a failed scrub fails the build with `boot_failed` and the log since the
+join; `warmup_join = false` builds without it.
 The join is an offline login, so an `online-mode` server refuses it, and a white-list would kick
 it: both turn the default off. `warmup_join = true` with `white-list = true` is accepted, but the
 build then fails unless the whitelist admits the player: bring a `whitelist.json` through

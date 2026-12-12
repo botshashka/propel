@@ -1,7 +1,10 @@
 use super::*;
 use crate::mc::slp::write_varint;
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+
+/// Serverbound AcknowledgeFinishConfiguration: the packet the client must never send.
+const ACK_FINISH_CONFIGURATION: i32 = 0x03;
 
 /// What the fake server does, stage by stage.
 #[derive(Debug, Clone)]
@@ -23,9 +26,9 @@ pub(crate) struct Script {
     pub resource_pack: bool,
     /// Disconnect in configuration with this NBT reason.
     pub kick_config: Option<Vec<u8>>,
-    /// Play packets sent after the join, then the server closes (or holds when `hold`).
-    pub play_packets: usize,
-    pub hold: bool,
+    /// Close the connection right after `FinishConfiguration` instead of waiting, as Paper
+    /// does, for the client's acknowledgement (or its close).
+    pub close_after_finish: bool,
     /// Stop answering at this stage (the client must time out).
     pub stall: Option<Stage>,
     /// Raw bytes sent instead of the stage's first packet.
@@ -47,8 +50,7 @@ impl Default for Script {
             config_chatter: false,
             resource_pack: false,
             kick_config: None,
-            play_packets: 3,
-            hold: false,
+            close_after_finish: false,
             stall: None,
             garbage: None,
             uuid: None,
@@ -59,6 +61,16 @@ impl Default for Script {
 
 /// What the client sent: `(stage, packet id, payload)`.
 pub(crate) type Seen = Arc<Mutex<Vec<(Stage, i32, Vec<u8>)>>>;
+
+/// A fake server, serving.
+pub(crate) struct Served {
+    pub addr: SocketAddr,
+    pub seen: Seen,
+    /// Once the server sent `FinishConfiguration`: every byte the client sent after it until it
+    /// closed the connection, or the error that ended the wait (a client that never closes
+    /// times out after 5 s). Nothing arrives when the join ended before `FinishConfiguration`.
+    pub after_finish: mpsc::Receiver<io::Result<Vec<u8>>>,
+}
 
 struct Srv {
     s: TcpStream,
@@ -145,13 +157,21 @@ pub(crate) fn resource_pack(id: &[u8; 16], prompt: Option<&[u8]>) -> Vec<u8> {
     v
 }
 
-/// A fake Paper on 127.0.0.1 serving one connection by `script`; `on_close` runs once the
-/// client has gone (the build tests log "left the game" from it).
-pub(crate) fn fake_server(script: Script, on_close: impl FnOnce() + Send + 'static) -> (SocketAddr, Seen) {
+/// A fake Paper on 127.0.0.1 serving one connection by `script`.
+pub(crate) fn fake_server(script: Script) -> Served {
+    fake_server_logging(script, |_| {})
+}
+
+/// [`fake_server`], logging what Paper logs for a join closed at `FinishConfiguration` before
+/// it answers Login Start: `UUID of player <name> is <uuid>` (the build tests' fake console
+/// takes it). Paper's later `<name> (/<addr>) lost connection: Disconnected` is not logged: it
+/// would race the build's reading of the log.
+pub(crate) fn fake_server_logging(script: Script, log_line: impl Fn(String) + Send + 'static) -> Served {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     let seen: Seen = Arc::default();
     let log = seen.clone();
+    let (finished, after_finish) = mpsc::channel();
     std::thread::spawn(move || {
         // Server List Pings are answered (protocol 777) until a login arrives.
         let mut srv = loop {
@@ -173,19 +193,24 @@ pub(crate) fn fake_server(script: Script, on_close: impl FnOnce() + Send + 'stat
             log.lock().unwrap().push((Stage::Connect, hs.0, hs.1));
             break srv;
         };
-        run(&mut srv, &script, &log);
-        if script.hold {
-            // Until the client hangs up.
-            let mut b = [0u8; 1024];
-            while matches!(srv.s.read(&mut b), Ok(n) if n > 0) {}
+        if run(&mut srv, &script, &log, &log_line) && !script.close_after_finish {
+            // Like Paper: wait for the acknowledgement, which must never come; the client
+            // closes instead.
+            let mut after = Vec::new();
+            srv.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let r = srv.s.read_to_end(&mut after).map(|_| after);
+            let _ = finished.send(r);
         }
-        drop(srv);
-        on_close();
     });
-    (addr, seen)
+    Served {
+        addr,
+        seen,
+        after_finish,
+    }
 }
 
-fn run(srv: &mut Srv, sc: &Script, seen: &Seen) {
+/// Serves the script; `true` once `FinishConfiguration` was sent.
+fn run(srv: &mut Srv, sc: &Script, seen: &Seen, log_line: &dyn Fn(String)) -> bool {
     let record = |stage, (id, p): (i32, Vec<u8>)| {
         seen.lock().unwrap().push((stage, id, p.clone()));
         (id, p)
@@ -199,22 +224,29 @@ fn run(srv: &mut Srv, sc: &Script, seen: &Seen) {
         }
     };
     // Login Start (after the handshake).
-    let Some(start) = srv.recv() else { return };
+    let Some(start) = srv.recv() else {
+        return false;
+    };
     record(Stage::Login, start);
+    let uuid = sc.uuid.unwrap_or_else(|| offline_uuid(WARMUP_PLAYER));
+    log_line(format!(
+        "UUID of player {WARMUP_PLAYER} is {}",
+        uuid_string(&uuid)
+    ));
     if stall(Stage::Login) {
-        return;
+        return false;
     }
     if let Some((Stage::Login, g)) = &sc.garbage {
         let _ = srv.s.write_all(g);
-        return;
+        return false;
     }
     if sc.online {
         srv.send(L_HELLO, &[0; 4]);
-        return;
+        return false;
     }
     if let Some(r) = &sc.kick_login {
         srv.send(L_DISCONNECT, &string(r));
-        return;
+        return false;
     }
     if let Some(t) = sc.threshold {
         let mut p = Vec::new();
@@ -233,18 +265,19 @@ fn run(srv: &mut Srv, sc: &Script, seen: &Seen) {
         let a = record(Stage::Login, srv.recv().unwrap());
         assert_eq!(a, (LS_COOKIE_RESPONSE, [string("propel:c"), vec![0]].concat()));
     }
-    let uuid = sc.uuid.unwrap_or_else(|| offline_uuid(WARMUP_PLAYER));
     srv.send(L_FINISHED, &[&uuid[..], &string(WARMUP_PLAYER), &[0]].concat());
-    let Some(ack) = srv.recv() else { return };
+    let Some(ack) = srv.recv() else {
+        return false;
+    };
     record(Stage::Login, ack);
 
     // Configuration.
     if stall(Stage::Configuration) {
-        return;
+        return false;
     }
     if let Some((Stage::Configuration, g)) = &sc.garbage {
         let _ = srv.s.write_all(g);
-        return;
+        return false;
     }
     srv.send(0x01, &string("minecraft:brand")); // custom payload: ignored
     if let Some(id) = sc.known_packs_id {
@@ -284,37 +317,28 @@ fn run(srv: &mut Srv, sc: &Script, seen: &Seen) {
     }
     if let Some(r) = &sc.kick_config {
         srv.send(C_DISCONNECT, r);
-        return;
+        return false;
     }
     srv.send(C_FINISH, &[]);
-    let Some(ack) = srv.recv() else { return };
-    record(Stage::Configuration, ack);
-
-    // Play.
-    if stall(Stage::Play) {
-        return;
-    }
-    if let Some((Stage::Play, g)) = &sc.garbage {
-        let _ = srv.s.write_all(g);
-        return;
-    }
-    for i in 0..sc.play_packets {
-        srv.send(0x30 + i as i32, &vec![i as u8; 1000 * (i + 1)]);
-    }
+    true
 }
 
-fn go(sc: Script) -> (Result<JoinReport, JoinError>, Seen) {
-    go_for(sc, 777, Duration::from_secs(5), Duration::from_millis(300))
+fn go(sc: Script) -> (Result<JoinReport, JoinError>, Served) {
+    go_for(sc, Duration::from_secs(5))
 }
 
-fn go_for(
-    sc: Script,
-    protocol: i32,
-    timeout: Duration,
-    dwell: Duration,
-) -> (Result<JoinReport, JoinError>, Seen) {
-    let (addr, seen) = fake_server(sc, || {});
-    (join(addr, protocol, WARMUP_PLAYER, timeout, dwell), seen)
+fn go_for(sc: Script, timeout: Duration) -> (Result<JoinReport, JoinError>, Served) {
+    let served = fake_server(sc);
+    (join(served.addr, 777, WARMUP_PLAYER, timeout), served)
+}
+
+/// The bytes the client sent after `FinishConfiguration`, once it closed.
+fn after_finish(served: &Served) -> Vec<u8> {
+    served
+        .after_finish
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the server sent FinishConfiguration")
+        .expect("the client closed the connection")
 }
 
 #[test]
@@ -344,24 +368,25 @@ fn md5_and_offline_uuids_match_the_reference() {
 }
 
 #[test]
-fn a_join_logs_in_configures_and_reads_play_until_the_dwell_ends() {
-    let (r, seen) = go(Script {
+fn a_join_logs_in_configures_and_closes_at_finish_configuration() {
+    let t = Instant::now();
+    let (r, served) = go(Script {
         login_queries: true,
         config_chatter: true,
-        hold: true,
         ..Script::default()
     });
     let r = r.unwrap();
     assert_eq!(r.protocol, 777);
     assert_eq!(r.name, WARMUP_PLAYER);
     assert_eq!(r.uuid, "eb5abcb6-ece6-3229-9839-f210e856f29f");
-    assert_eq!(r.play_packets, 3);
-    // Compressed: 6000 bytes of payload in a few dozen on the wire.
-    assert!((20..6000).contains(&r.play_bytes), "{}", r.play_bytes);
-    assert!(r.login_ms <= r.configured_ms && r.configured_ms <= r.play_ms && r.play_ms <= r.total_ms);
-    // The server held the connection: the dwell ended the join, not the server.
-    assert!(r.total_ms - r.play_ms >= 250.0, "{r:?}");
-    let seen = seen.lock().unwrap();
+    assert!(0.0 < r.login_ms && r.login_ms <= r.configured_ms, "{r:?}");
+    // The server waits for the acknowledgement (as Paper does) and never closes: the client
+    // returned on FinishConfiguration itself, well within the deadline.
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    assert!(r.configured_ms < 4000.0, "{r:?}");
+    // ...and closed the connection without a byte after it: no AcknowledgeFinishConfiguration.
+    assert_eq!(after_finish(&served), b"");
+    let seen = served.seen.lock().unwrap();
     // Handshake: the protocol, the address, the port, next state 2.
     let (_, id, hs) = &seen[0];
     assert_eq!(*id, 0);
@@ -379,26 +404,73 @@ fn a_join_logs_in_configures_and_reads_play_until_the_dwell_ends() {
     );
     let ids: Vec<(Stage, i32)> = seen.iter().map(|(s, i, _)| (*s, *i)).collect();
     assert!(ids.contains(&(Stage::Login, LS_ACKNOWLEDGED)));
-    assert_eq!(ids.last(), Some(&(Stage::Configuration, CS_FINISH)));
+    // The last thing the client said in configuration answered the code of conduct.
+    assert_eq!(ids.last(), Some(&(Stage::Configuration, 0x09)));
+    assert!(
+        !ids.contains(&(Stage::Configuration, ACK_FINISH_CONFIGURATION)),
+        "{ids:?}"
+    );
+}
+
+#[test]
+fn the_client_never_acknowledges_finish_configuration_in_any_framing() {
+    // Uncompressed, compression switched off again, and every packet compressed: the client
+    // sends nothing at all after FinishConfiguration, it only closes.
+    for threshold in [None, Some(-1), Some(0), Some(256)] {
+        let (r, served) = go(Script {
+            threshold,
+            ..Script::default()
+        });
+        r.unwrap_or_else(|e| panic!("{threshold:?}: {e}"));
+        assert_eq!(after_finish(&served), b"", "{threshold:?}");
+        let seen = served.seen.lock().unwrap();
+        // Handshake, Login Start, Login Acknowledged, the known packs: nothing else.
+        let ids: Vec<(Stage, i32)> = seen.iter().map(|(s, i, _)| (*s, *i)).collect();
+        assert_eq!(
+            ids,
+            [
+                (Stage::Connect, 0x00),
+                (Stage::Login, LS_HELLO),
+                (Stage::Login, LS_ACKNOWLEDGED),
+                (Stage::Configuration, CS_KNOWN_PACKS),
+            ],
+            "{threshold:?}"
+        );
+    }
+}
+
+#[test]
+fn a_server_that_closes_after_finish_configuration_still_made_a_join() {
+    // The client reads nothing after FinishConfiguration, so whatever the server does next
+    // can't fail the join.
+    let (r, _) = go(Script {
+        close_after_finish: true,
+        known_packs_id: None,
+        ..Script::default()
+    });
+    let r = r.unwrap();
+    assert!(r.login_ms <= r.configured_ms, "{r:?}");
 }
 
 #[test]
 fn joins_without_compression_and_with_every_packet_compressed() {
     for threshold in [None, Some(-1), Some(0)] {
-        let (r, seen) = go(Script {
+        let (r, served) = go(Script {
             threshold,
-            config_chatter: false,
+            config_chatter: true,
             known_packs_id: Some(0x0e),
             ..Script::default()
         });
-        let r = r.unwrap_or_else(|e| panic!("{threshold:?}: {e}"));
-        assert_eq!(r.play_packets, 3, "{threshold:?}: the server closed after 3");
+        r.unwrap_or_else(|e| panic!("{threshold:?}: {e}"));
         assert!(
-            seen.lock()
+            served
+                .seen
+                .lock()
                 .unwrap()
                 .iter()
                 .any(|(_, id, _)| *id == CS_KNOWN_PACKS)
         );
+        assert_eq!(after_finish(&served), b"", "{threshold:?}");
     }
 }
 
@@ -457,30 +529,21 @@ fn refusals_are_reported_with_their_reason() {
 
 #[test]
 fn old_protocols_are_refused_before_connecting() {
-    let e = join(
-        "127.0.0.1:9".parse().unwrap(),
-        765,
-        WARMUP_PLAYER,
-        JOIN_TIMEOUT,
-        PLAY_DWELL,
-    )
-    .unwrap_err();
+    let e = join("127.0.0.1:9".parse().unwrap(), 765, WARMUP_PLAYER, JOIN_TIMEOUT).unwrap_err();
     assert!(matches!(e, JoinError::Unsupported(765)));
     assert!(e.to_string().contains("needs 766"), "{e}");
 }
 
 #[test]
 fn a_stalled_server_times_out_at_the_stage_it_stalled() {
-    for stage in [Stage::Login, Stage::Configuration, Stage::Play] {
+    for stage in [Stage::Login, Stage::Configuration] {
         let t = Instant::now();
         let (r, _) = go_for(
             Script {
                 stall: Some(stage),
                 ..Script::default()
             },
-            777,
             Duration::from_millis(400),
-            PLAY_DWELL,
         );
         let e = r.unwrap_err();
         assert!(matches!(e, JoinError::Timeout(s) if s == stage), "{stage}: {e:?}");
@@ -554,7 +617,7 @@ fn malformed_streams_are_protocol_errors() {
 }
 
 #[test]
-fn a_server_that_closes_is_reported_at_its_stage_but_ends_a_dwell_cleanly() {
+fn a_server_that_closes_is_reported_at_its_stage() {
     let (r, _) = go(Script {
         garbage: Some((Stage::Configuration, Vec::new())),
         ..Script::default()
@@ -565,25 +628,11 @@ fn a_server_that_closes_is_reported_at_its_stage_but_ends_a_dwell_cleanly() {
         e.to_string()
             .contains("closed the connection during configuration")
     );
-    // Nothing in Play: the join itself never completed.
     let (r, _) = go(Script {
-        play_packets: 0,
+        garbage: Some((Stage::Login, Vec::new())),
         ..Script::default()
     });
-    assert!(matches!(r, Err(JoinError::Closed(Stage::Play))), "{r:?}");
-    // One packet, then the server closes: joined, and the dwell ends early.
-    let (r, _) = go_for(
-        Script {
-            play_packets: 1,
-            ..Script::default()
-        },
-        777,
-        Duration::from_secs(5),
-        Duration::from_secs(5),
-    );
-    let r = r.unwrap();
-    assert_eq!(r.play_packets, 1);
-    assert!(r.total_ms < 4000.0, "{r:?}");
+    assert!(matches!(r, Err(JoinError::Closed(Stage::Login))), "{r:?}");
 }
 
 #[test]
@@ -592,7 +641,7 @@ fn connect_failures_are_io_errors() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     drop(l);
-    let e = join(addr, 777, WARMUP_PLAYER, Duration::from_secs(2), PLAY_DWELL).unwrap_err();
+    let e = join(addr, 777, WARMUP_PLAYER, Duration::from_secs(2)).unwrap_err();
     assert!(
         matches!(
             e,
@@ -647,10 +696,10 @@ fn reasons_read_as_text() {
 #[test]
 fn stages_and_errors_display() {
     let io = JoinError::Io {
-        stage: Stage::Play,
+        stage: Stage::Login,
         error: io::Error::other("boom"),
     };
-    assert_eq!(io.to_string(), "boom (during play)");
+    assert_eq!(io.to_string(), "boom (during login)");
     assert_eq!(Stage::Connect.to_string(), "connect");
     assert_eq!(code_of_conduct(777), Some((0x14, 0x09)));
     assert_eq!(code_of_conduct(774), None);
@@ -658,13 +707,15 @@ fn stages_and_errors_display() {
 
 #[test]
 fn a_server_resource_pack_is_reported_loaded() {
-    let (r, seen) = go(Script {
+    let (r, served) = go(Script {
         resource_pack: true,
         ..Script::default()
     });
     r.unwrap();
     assert!(
-        seen.lock()
+        served
+            .seen
+            .lock()
             .unwrap()
             .iter()
             .any(|(s, id, _)| (*s, *id) == (Stage::Configuration, CS_RESOURCE_PACK))
@@ -750,7 +801,7 @@ fn one_deadline_holds_across_a_server_that_drips_bytes() {
         }
     });
     let t = Instant::now();
-    let e = join(addr, 777, WARMUP_PLAYER, Duration::from_millis(400), PLAY_DWELL).unwrap_err();
+    let e = join(addr, 777, WARMUP_PLAYER, Duration::from_millis(400)).unwrap_err();
     assert!(matches!(e, JoinError::Timeout(Stage::Login)), "{e:?}");
     assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
 }
@@ -773,21 +824,22 @@ fn malformed_answers_to_queries_are_protocol_errors() {
         assert!(matches!(e, JoinError::Protocol { .. }), "{bytes:?}: {e:?}");
         assert!(e.to_string().contains(want), "{bytes:?}: {e}");
     }
-    // Compressed framing from here on: a configuration cookie request with no key, and a first
-    // Play packet that is garbled.
-    for (stage, bytes, want) in [
-        (Stage::Configuration, vec![0x02, 0x00, 0x00], "without a key"),
-        (Stage::Play, vec![0x00], "frame length 0"),
-    ] {
-        let (r, _) = go(Script {
-            garbage: Some((stage, bytes.clone())),
-            ..Script::default()
-        });
-        let e = r.unwrap_err();
-        assert!(
-            matches!(&e, JoinError::Protocol { stage: s, .. } if *s == stage),
-            "{bytes:?}: {e:?}"
-        );
-        assert!(e.to_string().contains(want), "{bytes:?}: {e}");
-    }
+    // Compressed framing from here on: a configuration cookie request with no key.
+    let bytes = vec![0x02, 0x00, 0x00];
+    let (r, _) = go(Script {
+        garbage: Some((Stage::Configuration, bytes.clone())),
+        ..Script::default()
+    });
+    let e = r.unwrap_err();
+    assert!(
+        matches!(
+            &e,
+            JoinError::Protocol {
+                stage: Stage::Configuration,
+                ..
+            }
+        ),
+        "{bytes:?}: {e:?}"
+    );
+    assert!(e.to_string().contains("without a key"), "{bytes:?}: {e}");
 }
