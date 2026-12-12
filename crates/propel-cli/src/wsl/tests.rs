@@ -249,7 +249,8 @@ fn the_wsl_conf_script_writes_it_once() {
     assert_eq!(run(), "changed\n", "a missing one is written");
 }
 
-#[cfg(unix)]
+// `flock(1)` is util-linux's: the holder runs in the Linux distro, and macOS has none.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_holder_starts_the_daemon_once_and_lasts_as_long_as_it_runs() {
     let d = tempfile::tempdir().unwrap();
