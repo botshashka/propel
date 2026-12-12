@@ -19,7 +19,8 @@ URL: discovery-prod.json, the real document captured from
 https://discovery.minecraftservices.com/minecraft/client, with every Mojang host rewritten to
 this server), `POST /session/minecraft/join` (the client: its profile joins a server hash),
 `GET /session/minecraft/hasJoined?username=&serverId=` (the server: 200 and the profile once
-joined, else 204) and `GET /publickeys` (no keys). Its leaf (`ygg.pem`, IP SAN 198.18.0.13) is
+joined, else 204), `GET /session/minecraft/profile/{id}` (a profile hasJoined confirmed, else 204)
+and `GET /publickeys` (no keys). Its leaf (`ygg.pem`, IP SAN 198.18.0.13) is
 made from the CA on start; every request is a JSON line in STATE_DIR/ygg.log. Needs root (port
 53, 443) and python3-cryptography.
 """
@@ -124,6 +125,7 @@ def serve(state):
                 pass
 
     joined = {}  # server hash -> profile id
+    names = {}  # profile id -> the name hasJoined confirmed
     lock = threading.Lock()
 
     class Ygg(http.server.BaseHTTPRequestHandler):
@@ -157,12 +159,22 @@ def serve(state):
                 return self.reply(200, discovery())
             if u.path == "/publickeys":
                 return self.reply(200, {"profilePropertyKeys": [], "playerCertificateKeys": []})
+            prefix = "/session/minecraft/profile/"
+            if u.path.startswith(prefix):
+                uid = u.path[len(prefix) :]
+                with lock:
+                    name = names.get(uid)
+                if name is None:
+                    return self.reply(204)
+                return self.reply(200, {"id": uid, "name": name, "properties": []})
             if u.path != "/session/minecraft/hasJoined":
                 return self.reply(404, {"error": "not found"})
             q = parse_qs(u.query)
             name, server = q.get("username", [""])[0], q.get("serverId", [""])[0]
             with lock:
                 profile = joined.get(server)
+                if profile is not None:
+                    names[profile] = name
             if profile is None:
                 return self.reply(204)
             self.reply(200, {"id": profile, "name": name, "properties": []})

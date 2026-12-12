@@ -1645,7 +1645,7 @@ TOML
   client_event "$c" '.event == "play" and .n == 2' 120
   jq -e -s 'any(.[]; .stage == "encrypted" and .n == 2)' "$c" > /dev/null || die "IT-18 (2): the reconnect wasn't encrypted"
   stop_clients "$c"
-  joins=$(grep -c '"path": "/session/minecraft/hasJoined?username=Alice&serverId=[^"]*", "status": 200' "$MOCK/ygg.log" || true)
+  joins=$(grep -cE '"path": "/session/minecraft/hasJoined\?[^"]*\busername=Alice\b[^"]*", "status": 200' "$MOCK/ygg.log" || true)
   [ "$joins" -ge 2 ] || { cat "$MOCK/ygg.log" >&2; die "IT-18: Paper's hasJoined passed $joins time(s) for Alice, not 2"; }
   log "IT-18 (1)(2): online Alice in Play on a spawn and again after a zero-kick reset (hasJoined 200 × $joins)"
   sp kill it18 > /dev/null
@@ -1662,7 +1662,7 @@ TOML
   stop_clients "$c"
   inst_json "$id" | jq -e '.state == "ready" and .wake.stats.count == 1 and .memory_backing == "uffd-4k"' > /dev/null \
     || { inst_json "$id" >&2; die "IT-18 (3): Bob's login didn't wake it once from its snapshot"; }
-  grep -F 'username=Bob&' "$MOCK/ygg.log" | grep -F '"status": 200' > /dev/null || die "IT-18 (3): no hasJoined 200 for Bob"
+  grep -E 'hasJoined\?[^"]*\busername=Bob\b[^"]*", "status": 200' "$MOCK/ygg.log" > /dev/null || die "IT-18 (3): no hasJoined 200 for Bob"
   log "IT-18 (3): online Bob woke the asleep instance on join and reached Play"
   sp kill "$id" > /dev/null
   sp volumes rm "$vol" > /dev/null
@@ -1675,7 +1675,7 @@ TOML
   client Carol "$c" --online https://198.18.0.13 --ca "$ca" --no-transfer
   client_event "$c" '.event == "play"' 120
   stop_clients "$c"
-  grep -F 'username=Carol&' "$MOCK/ygg.log" | grep -F '"status": 200' > /dev/null || die "IT-18 (4): no hasJoined 200 for Carol"
+  grep -E 'hasJoined\?[^"]*\busername=Carol\b[^"]*", "status": 200' "$MOCK/ygg.log" > /dev/null || die "IT-18 (4): no hasJoined 200 for Carol"
   log "IT-18 (4): online Carol reached Play on a restore at +24h"
   sp kill it18c > /dev/null
   sp snapshots rm it-online > /dev/null
