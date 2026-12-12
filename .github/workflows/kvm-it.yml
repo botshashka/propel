@@ -147,16 +147,26 @@ jobs:
         with:
           name: propel-kvm-it
           path: target/dist/${{ env.TARGET }}/propel
-      # Paper and LuckPerms once, for every job: five jobs fetching them at once get 429s.
-      - name: download the payload jars
+      # The payload once, for every job: Paper, LuckPerms and PropelProbe.jar (compiled against
+      # Paper's patched libraries, with sqlite-jdbc from Maven Central). A dozen jobs fetching
+      # them at once got 429s from the CDNs.
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+      - name: download the payload jars, build PropelProbe
         run: |
           set -euo pipefail
-          mkdir -p inputs
+          mkdir -p inputs work/patch
           for u in "$PAPER_URL" "$LP_URL"; do
             curl -fsSL --retry 10 --retry-all-errors --retry-max-time 600 -o "inputs/$(basename "$u")" "$u"
           done
           echo "$PAPER_SHA256  inputs/$(basename "$PAPER_URL")" | sha256sum -c -
           echo "$LP_SHA256  inputs/$(basename "$LP_URL")" | sha256sum -c -
+          # The probe compiles against Paper's own libraries: patch a scratch copy on the host.
+          cp "inputs/$(basename "$PAPER_URL")" work/patch/paper.jar
+          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
+          bash tests/fixtures/probe/build.sh work/patch inputs/PropelProbe.jar x86_64
       - uses: actions/upload-artifact@v7
         with:
           name: kvm-it-inputs
@@ -217,13 +227,10 @@ jobs:
         run: |
           set -euo pipefail
           fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
-          mkdir -p work/patch work/server/plugins
+          mkdir -p work/server/plugins
           fetch "$PAPER_URL" work/server/paper.jar "$PAPER_SHA256"
           fetch "$LP_URL" work/server/plugins/LuckPerms-Bukkit-5.5.71.jar "$LP_SHA256"
-          # The probe compiles against Paper's own libraries: patch a scratch copy on the host.
-          cp work/server/paper.jar work/patch/
-          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
-          bash tests/fixtures/probe/build.sh work/patch work/server/plugins/PropelProbe.jar x86_64
+          cp inputs/PropelProbe.jar work/server/plugins/  # built once, in the build job
           echo "eula=true" > work/server/eula.txt
           printf 'online-mode=false\nenable-status=true\nserver-port=25565\nview-distance=4\nsimulation-distance=4\n' \
             > work/server/server.properties
@@ -786,13 +793,11 @@ jobs:
         run: |
           set -euo pipefail
           fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
-          mkdir -p work/patch work/it work/native/plugins
-          fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
+          mkdir -p work/it work/native/plugins
+          fetch "$PAPER_URL" work/native/paper.jar "$PAPER_SHA256"
           fetch "$LP_URL" work/native/plugins/LuckPerms-Bukkit-5.5.71.jar "$LP_SHA256"
-          cp work/patch/paper.jar work/native/
-          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
-          bash tests/fixtures/probe/build.sh work/patch work/it/PropelProbe.jar x86_64
-          cp work/it/PropelProbe.jar work/native/plugins/
+          cp inputs/PropelProbe.jar work/it/
+          cp inputs/PropelProbe.jar work/native/plugins/
           echo "eula=true" > work/native/eula.txt
           printf 'online-mode=false\nlevel-seed=propel-it\nserver-port=25590\n' > work/native/server.properties
           cp tests/it/propel.toml work/it/
@@ -940,11 +945,8 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
-          mkdir -p work/patch work/it
-          fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
-          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
-          bash tests/fixtures/probe/build.sh work/patch work/it/PropelProbe.jar x86_64
+          mkdir -p work/it
+          cp inputs/PropelProbe.jar work/it/  # built once, in the build job
           cp tests/it/propel.toml work/it/
 
       - name: build the IT snapshot (mock DNS + TLS up)
@@ -1048,11 +1050,8 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
-          mkdir -p work/patch work/it
-          fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
-          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
-          bash tests/fixtures/probe/build.sh work/patch work/it/PropelProbe.jar x86_64
+          mkdir -p work/it
+          cp inputs/PropelProbe.jar work/it/  # built once, in the build job
           cp tests/it/propel.toml work/it/
 
       - name: build the IT snapshot (mock DNS + TLS up)
@@ -1154,11 +1153,8 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
-          mkdir -p work/patch work/it
-          fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
-          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
-          bash tests/fixtures/probe/build.sh work/patch work/it/PropelProbe.jar x86_64
+          mkdir -p work/it
+          cp inputs/PropelProbe.jar work/it/  # built once, in the build job
           cp tests/it/propel.toml work/it/
 
       - name: build the IT snapshot (mock DNS + TLS up)
@@ -1269,11 +1265,9 @@ jobs:
         run: |
           set -euo pipefail
           fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
-          mkdir -p work/patch work/it
-          fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
-          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
-          bash tests/fixtures/probe/build.sh work/patch work/it/PropelProbe.jar x86_64
-          cp work/patch/paper.jar work/it/
+          mkdir -p work/it
+          fetch "$PAPER_URL" work/it/paper.jar "$PAPER_SHA256"
+          cp inputs/PropelProbe.jar work/it/
 
       - name: IT-22 (a–c) server variants (folia, purpur, fabric, custom paper, velocity)
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it22 ') }}
@@ -1466,11 +1460,8 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
-          mkdir -p work/patch work/it
-          fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
-          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
-          bash tests/fixtures/probe/build.sh work/patch work/it/PropelProbe.jar x86_64
+          mkdir -p work/it
+          cp inputs/PropelProbe.jar work/it/  # built once, in the build job
           cp tests/it/propel.toml work/it/
 
       - name: build the IT snapshot (mock DNS + TLS up)
@@ -1581,11 +1572,8 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
-          mkdir -p work/patch work/it
-          fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
-          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
-          bash tests/fixtures/probe/build.sh work/patch work/it/PropelProbe.jar x86_64
+          mkdir -p work/it
+          cp inputs/PropelProbe.jar work/it/  # built once, in the build job
           cp tests/it/propel.toml work/it/
 
       - name: build the IT snapshot (mock DNS + TLS up)
