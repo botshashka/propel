@@ -9,6 +9,7 @@
 //! - [`control`]: NDJSON control protocol v1 on vsock port 52.
 //! - [`guest`]: the fixed guest identity, the kernel cmdline and `.propel/launch.json`.
 //! - [`api`]: HTTP/JSON API v1 DTOs.
+//! - [`mds`]: the per-instance metadata service's limits and shapes.
 //! - [`error`]: the stable error-code vocabulary with its HTTP status and CLI exit-code mapping.
 //! - [`open_enum!`]: string enums that preserve values a newer writer added.
 
@@ -19,6 +20,7 @@ pub mod control;
 pub mod error;
 pub mod guest;
 pub mod line;
+pub mod mds;
 pub mod step;
 pub mod vsock;
 

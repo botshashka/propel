@@ -117,6 +117,14 @@ pub enum Op {
         #[serde(default)]
         timeout_ms: u64,
     },
+    /// The metadata service's new state ([`crate::mds`]): who the instance is and the client's
+    /// metadata, at `version`. The guest keeps it and wakes every long poll. `metadata` over
+    /// [`crate::mds::MAX_METADATA_BYTES`] is `bad_request`.
+    MdsSet {
+        version: u64,
+        instance: crate::mds::MdsInstance,
+        metadata: Value,
+    },
 }
 
 /// The default bound on `flush`'s wait for the plugin's `done` line.
@@ -136,6 +144,7 @@ impl Op {
             Op::Exec { .. } => "exec",
             Op::ForgetPlayer { .. } => "forget_player",
             Op::Flush { .. } => "flush",
+            Op::MdsSet { .. } => "mds_set",
         }
     }
 
@@ -279,7 +288,7 @@ impl DecodeError {
     }
 }
 
-const KNOWN_OPS: [&str; 10] = [
+const KNOWN_OPS: [&str; 11] = [
     "hello",
     "health",
     "console",
@@ -290,6 +299,7 @@ const KNOWN_OPS: [&str; 10] = [
     "exec",
     "forget_player",
     "flush",
+    "mds_set",
 ];
 
 /// Whether `name` is a vanilla player name: 1–16 of `A–Z a–z 0–9 _`, so never a target selector,
@@ -561,6 +571,12 @@ pub struct ForgetPlayerResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MdsSetResult {
+    /// The version the guest now serves.
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecResult {
     pub status: i32,
     pub stdout: String,
@@ -626,6 +642,24 @@ mod tests {
             (
                 Op::Flush { timeout_ms: 5000 },
                 json!({"id":1,"op":"flush","timeout_ms":5000}),
+            ),
+            (
+                Op::MdsSet {
+                    version: 2,
+                    instance: crate::mds::MdsInstance {
+                        id: "ins_1".into(),
+                        name: None,
+                        snapshot: "snp_1".into(),
+                        snapshot_name: Some("lobby".into()),
+                        slot: Some(3),
+                        created_at: "2026-12-12T00:00:00Z".into(),
+                    },
+                    metadata: json!({"match": 7}),
+                },
+                json!({"id":1,"op":"mds_set","version":2,
+                       "instance":{"id":"ins_1","name":null,"snapshot":"snp_1","snapshot_name":"lobby",
+                                   "slot":3,"created_at":"2026-12-12T00:00:00Z"},
+                       "metadata":{"match":7}}),
             ),
         ]
     }
@@ -797,6 +831,7 @@ mod tests {
             drop_ms: 40,
         });
         rt(ShutdownResult { exit_code: 0 });
+        rt(MdsSetResult { version: 3 });
         rt(ForgetPlayerResult {
             removed: vec!["world/playerdata/x.dat".into(), "usercache.json".into()],
         });

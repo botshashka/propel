@@ -549,6 +549,7 @@ impl Guest {
             Op::Exec { argv, timeout_ms } => reply(id, self.exec(argv, *timeout_ms)),
             Op::ForgetPlayer { level, uuid, name } => reply(id, self.forget_player(level, uuid, name)),
             Op::Flush { timeout_ms } => reply(id, self.flush(*timeout_ms)),
+            Op::MdsSet { .. } => Reply::err(id, Code::Unsupported, "mds_set is not served yet"),
             Op::LogsFollow { .. } => Reply::err(id, Code::Internal, "logs.follow is a stream"),
         }
     }
