@@ -140,6 +140,8 @@ fn the_control_port_is_roots_alone() {
     assert_eq!(control_guard_rule("-D", "10.7.0.0/16")[2], "-D");
 }
 
+// runsc runs in the Linux daemon: its paths are Linux paths.
+#[cfg(unix)]
 #[test]
 fn runsc_runs_and_restores_in_the_foreground() {
     let sp = spec();
@@ -184,6 +186,8 @@ fn runsc_runs_and_restores_in_the_foreground() {
     assert_eq!(&delete_args(&st, "ins_1")[4..], ["delete", "--force", "ins_1"]);
 }
 
+// runsc runs in the Linux daemon: its paths are Linux paths.
+#[cfg(unix)]
 #[test]
 fn the_oci_config_runs_the_guest_init_in_the_slots_sandbox() {
     let c = spec().oci_config();

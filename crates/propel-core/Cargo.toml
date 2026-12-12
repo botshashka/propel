@@ -23,7 +23,6 @@ thiserror.workspace = true
 toml.workspace = true
 zstd.workspace = true
 flate2.workspace = true
-libc.workspace = true
 rustls.workspace = true
 tar.workspace = true
 ureq.workspace = true
@@ -31,6 +30,9 @@ axum.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 futures-util.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [build-dependencies]
 sha2.workspace = true

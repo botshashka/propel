@@ -489,6 +489,8 @@ fn tear_down(lease: Lease) {
     release(Some(f));
 }
 
+// The forwarders run in the Linux daemon; Windows' loopback reports a peer's close differently.
+#[cfg(unix)]
 #[test]
 fn a_zero_kick_reset_keeps_the_slots_gate_for_the_next_instance_and_a_kill_idles_it() {
     use crate::daemon::handoff;

@@ -323,6 +323,8 @@ fn reconcile_releases_only_dead_writers_leases() {
     drop(held);
 }
 
+// Volumes are the Linux daemon's; Windows can't rename a directory with a file open in it.
+#[cfg(unix)]
 #[test]
 fn rm_refuses_a_held_volume_and_removes_the_rest() {
     let e = env();

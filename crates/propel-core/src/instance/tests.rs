@@ -408,7 +408,8 @@ fn the_load_body_resumes_and_names_the_backend() {
 #[test]
 fn the_monotonic_clock_moves_forward() {
     let a = mono_ns();
-    std::thread::sleep(std::time::Duration::from_millis(2));
+    // Windows' tick count moves in steps of up to ~16 ms.
+    std::thread::sleep(std::time::Duration::from_millis(40));
     let b = mono_ns();
     assert!(a > 0 && b - a >= 2_000_000, "{a} {b}");
 }

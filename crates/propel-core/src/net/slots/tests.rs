@@ -250,6 +250,8 @@ fn host_nat_removal_deletes_duplicates_and_the_chains() {
     assert!(log.last().unwrap().contains("-t nat -D POSTROUTING"));
 }
 
+// Slot locks are the Linux daemon's; Windows' locks are mandatory, so a holder's name can't be read.
+#[cfg(unix)]
 #[test]
 fn a_slot_lock_is_exclusive_names_its_holder_and_frees_on_drop() {
     let d = tempfile::tempdir().unwrap();
