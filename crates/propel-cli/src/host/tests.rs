@@ -755,7 +755,7 @@ fn propel_home_defaults() {
         assert_eq!(d, PathBuf::from("/home/u/.propel"));
         assert_eq!(default_home(None, None), PathBuf::from("~/.propel"));
     } else if cfg!(windows) {
-        assert_eq!(d, PathBuf::from("/home/u").join("propel"));
+        assert_eq!(d, std::path::absolute("/home/u").unwrap().join("propel"));
         let h = default_home(None, None);
         assert!(h.is_absolute() && h.ends_with("propel"), "{h:?}");
     } else {

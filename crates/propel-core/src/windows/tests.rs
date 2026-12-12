@@ -166,6 +166,36 @@ fn parses_real_wsl_exe_output() {
     assert_eq!(parse_list_verbose(&none), vec![]);
     assert!(parse_list_quiet(&none).is_empty());
 
+    // `wsl --list --verbose` with a distro (a WSL 1 import: hosted runners have no WSL 2, and
+    // the listing is the same), stopped then running, in UTF-16LE and with `WSL_UTF8=1`.
+    for (name, state) in [("stopped", "Stopped"), ("running", "Running")] {
+        let text = decode_output(&golden(&format!("list-verbose-{name}.bin")));
+        assert_eq!(
+            text,
+            decode_output(&golden(&format!("list-verbose-{name}-utf8.bin")))
+        );
+        assert_eq!(
+            parse_list_verbose(&text),
+            [WslDistro {
+                name: "capture".into(),
+                state: state.into(),
+                version: 1,
+                default: true,
+            }],
+            "{text:?}"
+        );
+    }
+    // `--list --quiet` and `--list --running --quiet` (empty, exit 0, when nothing runs).
+    assert_eq!(
+        parse_list_quiet(&decode_output(&golden("list-quiet.bin"))),
+        ["capture"]
+    );
+    assert_eq!(
+        parse_list_quiet(&decode_output(&golden("list-running-quiet.bin"))),
+        ["capture"]
+    );
+    assert!(parse_list_quiet(&decode_output(&golden("list-running-quiet-none.bin"))).is_empty());
+
     // `cmd /c ver`.
     let ver = windows_version(&decode_output(&golden("cmd-ver.bin")));
     assert_eq!(ver.as_deref(), Some("10.0.26100.33828"));

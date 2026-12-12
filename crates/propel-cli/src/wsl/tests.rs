@@ -1039,7 +1039,10 @@ fn a_missing_wsl_exe_is_env_unsupported_with_the_install_command() {
         assert_eq!(e.code(), ErrorCode::EnvUnsupported);
         assert!(e.to_string().contains("wsl --install --no-distribution"), "{e}");
     }
-    assert_eq!(RealWslctl::default().program, PathBuf::from("wsl.exe"));
+    // System32's, by full path, on Windows; the bare name elsewhere (no SystemRoot).
+    let program = RealWslctl::default().program;
+    assert_eq!(program, propel_core::windows::system_exe("wsl.exe"));
+    assert_eq!(program.is_absolute(), cfg!(windows), "{program:?}");
 }
 
 /// A stub `wsl.exe` (a shell script) for the real runner's plumbing.
