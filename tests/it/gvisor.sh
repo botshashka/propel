@@ -94,9 +94,11 @@ cmd_it21() {
   mds "$f" /v1/instance | mds_body | jq -e --arg id "$id" '.id == $id and .version == 1' > /dev/null \
     || die "IT-21 play: /v1/instance"
   idebug "$f" control '{"op":"health"}' | jq -e '.java.pid > 0' > /dev/null || die "IT-21 play: control health"
-  # Control is the guest's TCP 52 behind the slot's address: root's (the daemon's) only.
+  # Control is the guest's TCP 52 behind the slot's address: root's (the daemon's) only. Tried
+  # as `nobody`, whoever runs the IT.
   ip=$(jq -r '.ports[0].direct | split(":")[0]' "$f")
-  if timeout 5 bash -c "exec 3<> /dev/tcp/$ip/52" 2> /dev/null; then
+  sudo -n -u nobody true || die "IT-21: can't run a command as nobody"
+  if sudo -n -u nobody timeout 5 bash -c "exec 3<> /dev/tcp/$ip/52" 2> /dev/null; then
     die "IT-21: a non-root host user reached the guest's control port"
   fi
   r=$IT/it21-reset.json

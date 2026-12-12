@@ -72,8 +72,13 @@ objstore_down() {
     for _ in $(seq 1 50); do pgrep -f "$OBJSTORE_CMD" > /dev/null || break; sleep 0.1; done
     if pgrep -f "$OBJSTORE_CMD" > /dev/null; then sudo pkill -KILL -f "$OBJSTORE_CMD" || true; fi
   fi
+  # The link first: deleting it removes both ends at once, while a deleted netns destroys its
+  # veth later, so `ip link del` after it raced the kernel ("Cannot find device").
+  if ip link show "$S3_HOST_IF" > /dev/null 2>&1; then
+    sudo ip link del "$S3_HOST_IF" 2> /dev/null || ! ip link show "$S3_HOST_IF" > /dev/null 2>&1 \
+      || die "objstore: can't delete $S3_HOST_IF"
+  fi
   if [ -e "/run/netns/$S3_NS" ]; then sudo ip netns del "$S3_NS"; fi
-  if ip link show "$S3_HOST_IF" > /dev/null 2>&1; then sudo ip link del "$S3_HOST_IF"; fi
 }
 
 # `s3ctl OP[?QUERY]`: a fault switch (objstore.py's /__ctl/); `s3get OP`: its state, log, listing.
