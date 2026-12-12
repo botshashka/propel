@@ -63,15 +63,14 @@ fn strip_csi(s: &str) -> String {
     out
 }
 
-/// A nonce no one on the server can guess: 128 bits from `getrandom(2)` (the clock and a counter
-/// only where it fails), then a counter, so two calls never collide. Lowercase hex, safe on the
-/// console.
+/// A nonce no one on the server can guess: 128 bits from `/dev/urandom` (the clock only where it
+/// can't be read), then a counter, so two calls never collide. Lowercase hex, safe on the console.
 pub fn nonce() -> String {
+    use std::io::Read;
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let mut b = [0u8; 16];
-    // SAFETY: `b` is a valid buffer of `b.len()` bytes.
-    let got = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), libc::GRND_NONBLOCK) };
-    if usize::try_from(got).ok() != Some(b.len()) {
+    let random = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
+    if random.is_err() {
         let ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
