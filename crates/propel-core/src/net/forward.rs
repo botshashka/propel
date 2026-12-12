@@ -213,6 +213,9 @@ impl ConnectedPlayer {
         handshake::transfer_command(verb, self.protocol, &self.host, self.port, &self.name)
     }
 
+    /// Whether this player could follow a transfer: its client protocol, name and host allow
+    /// one. Not whether the server has a transfer command — `transfer_verb` decides that (a
+    /// Velocity proxy has none), so callers ask it first.
     pub fn transferable(&self) -> bool {
         self.transfer_command(handshake::TRANSFER_PLAIN).is_some()
     }

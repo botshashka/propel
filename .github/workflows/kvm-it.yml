@@ -1318,6 +1318,8 @@ jobs:
             ${{ runner.temp }}/it/*.log
             ${{ runner.temp }}/it/*.txt
             ${{ runner.temp }}/it/*.client
+            ${{ runner.temp }}/it/it22/*/propel.toml
+            ${{ runner.temp }}/it/it22/*/propel.lock
 
   network:
     needs: build
@@ -1329,14 +1331,6 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: propel-kvm-it
-      - uses: actions/download-artifact@v8
-        with:
-          name: kvm-it-inputs
-          path: inputs
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "25"
 
       - name: runner
         timeout-minutes: 10
@@ -1361,19 +1355,9 @@ jobs:
             echo "RUNNER_LABEL=network/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
           } >> "$GITHUB_ENV"
 
-      - name: payload (recipe + PropelProbe)
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
-          mkdir -p work/patch work/it
-          fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
-          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
-          bash tests/fixtures/probe/build.sh work/patch work/it/PropelProbe.jar x86_64
-          cp work/patch/paper.jar work/it/
-
+      # Its recipes are managed (Fill): no payload, no Java on the runner.
       - name: IT-22d network group (Velocity → Paper, one way)
-        run: tests/it/run.sh it22net work/it
+        run: tests/it/run.sh it22net
 
       - name: nothing left
         run: tests/it/run.sh leftovers
@@ -1422,6 +1406,8 @@ jobs:
             ${{ runner.temp }}/it/*.log
             ${{ runner.temp }}/it/*.txt
             ${{ runner.temp }}/it/*.client
+            ${{ runner.temp }}/it/it22/*/propel.toml
+            ${{ runner.temp }}/it/it22/*/propel.lock
 
   upgrade:
     needs: build

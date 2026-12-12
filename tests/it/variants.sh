@@ -7,15 +7,17 @@
 #                              #   with egress none, a tampered Fabric library refused after the
 #                              #   bake; (c) zero-kick reset with a player on each Minecraft type,
 #                              #   a volume refused on Folia, a plugin without folia-supported refused
-#   run.sh it22net PAYLOAD     # (d) a network group: Velocity proxy → Paper backend (MODERN
+#   run.sh it22net             # (d) a network group: Velocity proxy → Paper backend (MODERN
 #                              #   forwarding), one-way, non-members kept out, a backend transfer
 #                              #   through the proxy ≤ 500 ms, the proxy's reset a kick, the rules
-#                              #   down on kill and rm
+#                              #   down on rm; then two backends that can't reach each other, one
+#                              #   killed (its rules down, the other's up)
 #   run.sh it14fabric [N]      # IT-14 on Fabric: N mutate → hibernate (save-all flush) → wake
 #                              #   cycles, then kill → re-attach cold-boots every change
 #
-# PAYLOAD holds paper.jar (Paper 26.3 #273, the custom-jar variant) and PropelProbe.jar (a plugin
-# without `folia-supported`). Recipes and their locks land under $IT/it22.
+# PAYLOAD (it22 only) holds paper.jar (Paper 26.3 #273, the custom-jar variant) and
+# PropelProbe.jar (a plugin without `folia-supported`); it22net's recipes need neither. Recipes
+# and their locks land under $IT/it22.
 
 V22=$IT/it22
 # The Velocity ↔ Paper forwarding secret (both sides read the same file's content).
@@ -246,22 +248,53 @@ cmd_it22() {
 }
 
 # `reach ID ADDR`: a TCP connection from the guest of instance ID to ADDR (host:port) opens
-# within 3 s.
+# within 3 s (0), or is refused, unreachable or timed out (1). Anything else — the exec itself
+# failing, a guest without bash — dies, so a negative check never passes for the wrong reason.
 reach() {
-  local h=${2%:*} p=${2##*:}
-  sp exec "$1" --shell -- timeout 3 bash -c "exec 3<> /dev/tcp/$h/$p" > /dev/null 2>&1
+  local h=${2%:*} p=${2##*:} out st
+  out=$(sp --json exec "$1" --shell -- timeout 3 bash -c "exec 3<> /dev/tcp/$h/$p" 2> /dev/null) || true
+  st=$(jq -r '.status // empty' <<< "$out" 2> /dev/null) || st=
+  case $st in
+    0) return 0 ;;
+    1 | 124) return 1 ;;
+    *) die "reach $1 → $2: the guest's connect didn't run (${out:-no answer})" ;;
+  esac
 }
 
-# `group_rules SLOT…`: the host chain's rules and each slot's group routes, one per line.
-group_rules() {
-  local n
-  sudo iptables -w -S PROPEL-GROUPS | grep -v '^-N' || true
-  for n in "$@"; do sudo ip -n "propel-s$n" route show proto 201 || true; done
+# `slot_rules N…`: what a network put in place for slots N…: the host chain's rules naming one
+# of them (its veth or its address) and the group routes (proto 201) in their netns, one per
+# line. A failed read dies, so "no rules" never means "couldn't look".
+slot_rules() {
+  local n host
+  host=$(sudo iptables -w -S PROPEL-GROUPS) || die "iptables -S PROPEL-GROUPS failed"
+  for n in "$@"; do
+    grep -E -- "(pvh$n|10\.201\.$n\.[0-9]+)([^0-9]|$)" <<< "$host" || true
+    sudo ip -n "propel-s$n" route show proto 201 || die "ip route in propel-s$n failed"
+  done
+}
+
+# `no_rules MSG N…` / `some_rules MSG N…`: `slot_rules N…` is empty / isn't, or MSG dies (as does
+# a failed read: a check in `$(…)` alone would pass when its read died in the subshell).
+no_rules() {
+  local out
+  out=$(slot_rules "${@:2}") || die "$1 (the rules couldn't be read)"
+  [ -z "$out" ] || { printf '%s\n' "$out" >&2; die "$1"; }
+}
+some_rules() {
+  local out
+  out=$(slot_rules "${@:2}") || die "$1 (the rules couldn't be read)"
+  [ -n "$out" ] || die "$1"
+}
+
+# `host_chain_empty`: PROPEL-GROUPS holds no rule (a failed read dies).
+host_chain_empty() {
+  local host
+  host=$(sudo iptables -w -S PROPEL-GROUPS) || die "iptables -S PROPEL-GROUPS failed"
+  ! grep -qv '^-N' <<< "$host"
 }
 
 cmd_it22net() {
-  PAYLOAD=$(realpath "${1:?usage: run.sh it22net PAYLOAD}")
-  local fb fp fo b p o bs ps n host c c2 r t0 dt np
+  local fb fp fo b p o bs ps os n n2 host c c2 r t0 t1 dt dt_all np routes
   local -a pids=()
   daemon_flags
   trap 'sp network rm it22 > /dev/null 2>&1; sp kill --all > /dev/null 2>&1; true' EXIT
@@ -274,21 +307,32 @@ cmd_it22net() {
   v22_spawn velocity "$fp" --name proxy
   v22_spawn backend "$fo" --name other
   b=$(id_of "$fb") p=$(id_of "$fp") o=$(id_of "$fo")
-  bs=$(jq .slot "$fb") ps=$(jq .slot "$fp")
+  bs=$(jq .slot "$fb") ps=$(jq .slot "$fp") os=$(jq .slot "$fo")
+  # Positive controls: every guest's own server answers its connect, so a refusal below is the
+  # network's.
+  for c in "$b" "$p" "$o"; do reach "$c" 127.0.0.1:25565 || die "IT-22d: $c can't reach its own game port"; done
   # No group: isolated as ever.
   ! reach "$p" 172.16.1.1:25565 || die "IT-22d: the proxy reached a service address without a network"
   ! reach "$p" "10.201.$bs.2:25565" || die "IT-22d: the proxy reached the backend without a network"
+  no_rules "IT-22d: group rules before any network" "$ps" "$bs" "$os"
   n=$IT/it22n-net.json
   sp --json network create it22 --proxy proxy --backend lobby=lobby > "$n" 2> "$n.err" || { cat "$n.err" >&2; die "IT-22d: network create"; }
   jq -e --arg b "$b" --argjson bs "$bs" '.members[1] | .instance == $b and .address == "172.16.1.1:25565" and .slot == $bs' "$n" > /dev/null \
     || { jq . "$n" >&2; die "IT-22d: the network's backend member"; }
-  log "IT-22d: network up: proxy slot $ps → lobby 172.16.1.1 (slot $bs); rules: $(group_rules "$ps" "$bs" | paste -sd'|')"
+  some_rules "IT-22d: no rules for the proxy's slot after create" "$ps"
+  some_rules "IT-22d: no rules for the backend's slot after create" "$bs"
+  no_rules "IT-22d: rules for the non-member's slot" "$os"
+  log "IT-22d: network up: proxy slot $ps → lobby 172.16.1.1 (slot $bs); rules: $(slot_rules "$ps" "$bs" | paste -sd'|')"
   # One way, the game port, through the service address only.
   reach "$p" 172.16.1.1:25565 || die "IT-22d: the proxy can't reach its backend's service address"
   ! reach "$p" "10.201.$bs.2:25565" || die "IT-22d: the proxy reached the backend's slot address directly"
   ! reach "$p" 172.16.1.1:25575 || die "IT-22d: the proxy reached another port of the backend"
+  ! reach "$p" "10.201.$os.2:25565" || die "IT-22d: the proxy reached a non-member"
   ! reach "$b" "10.201.$ps.2:25565" || die "IT-22d: the backend opened a connection to the proxy"
+  ! reach "$b" 172.16.1.1:25565 || die "IT-22d: the backend reached a service address"
+  ! reach "$b" "10.201.$os.2:25565" || die "IT-22d: the backend reached another slot"
   ! reach "$o" "10.201.$bs.2:25565" || die "IT-22d: a non-member reached the backend"
+  ! reach "$o" "10.201.$ps.2:25565" || die "IT-22d: a non-member reached the proxy"
   ! reach "$o" 172.16.1.1:25565 || die "IT-22d: a non-member reached a service address"
   # A client joins through the proxy into the backend, which sees its address (MODERN forwarding):
   # the forwarder's, the host end of the proxy's slot.
@@ -301,12 +345,16 @@ cmd_it22net() {
     || { sp logs --raw "$b" | tail -20 >&2; die "IT-22d: the backend didn't log the client's forwarded address"; }
   log "IT-22d: joined through the proxy: SLP → Play $(since "$c" '.stage == "slp"' '.event == "play"') ms"
   # A backend's transfer reaches the client through the proxy at once (no reverse-DNS stall: the
-  # proxy's resolv.conf has no nameserver to wait for).
+  # proxy's resolv.conf has no nameserver to wait for). The budget counts from `exec`'s return
+  # (the console line is written by then), so sudo and the CLI's start don't eat it; a stall is
+  # seconds, not milliseconds.
   t0=$(python3 -c 'import time; print(time.monotonic())')
   sp exec "$b" "transfer 127.0.0.1 ${host##*:} It22Via" > /dev/null || die "IT-22d: transfer"
+  t1=$(python3 -c 'import time; print(time.monotonic())')
   client_event "$c" '.event == "transfer"' 30
-  dt=$(jq -s --argjson t0 "$t0" 'map(select(.event == "transfer"))[0].t - $t0 | . * 1000 | round' "$c")
-  log "IT-22d: backend transfer → client packet ${dt} ms"
+  dt=$(jq -s --argjson t "$t1" 'map(select(.event == "transfer"))[0].t - $t | . * 1000 | round' "$c")
+  dt_all=$(jq -s --argjson t "$t0" 'map(select(.event == "transfer"))[0].t - $t | . * 1000 | round' "$c")
+  log "IT-22d: backend transfer → client packet ${dt} ms after exec returned (${dt_all} ms from before it)"
   [ "$dt" -le 500 ] || die "IT-22d: the transfer took ${dt} ms through the proxy (> 500 ms)"
   client_event "$c" '.event == "play" and .n == 2' 60
   record "$fp" it22-net "{transfer_ms: $dt}"
@@ -324,15 +372,37 @@ cmd_it22net() {
   client It22Again "$c2" --no-transfer
   client_event "$c2" '.event == "play" and .n == 1' 90
   stop_clients "$c2"
-  # Kill the backend: its rules come down everywhere.
+  # rm takes every rule down; then two backends: the proxy reaches both, neither the other.
+  sp network rm it22 > /dev/null
+  no_rules "IT-22d: rules left after rm" "$ps" "$bs" "$os"
+  host_chain_empty || die "IT-22d: the host chain isn't empty after rm"
+  n2=$IT/it22n-net2.json
+  sp --json network create it22 --proxy "$np" --backend "lobby=$b" --backend "other=$o" > "$n2" 2> "$n2.err" \
+    || { cat "$n2.err" >&2; die "IT-22d: network create (two backends)"; }
+  jq -e --arg o "$o" --argjson os "$os" '.members[2] | .instance == $o and .address == "172.16.1.2:25565" and .slot == $os' "$n2" > /dev/null \
+    || { jq . "$n2" >&2; die "IT-22d: the second backend member"; }
+  reach "$np" 172.16.1.1:25565 || die "IT-22d: the proxy can't reach lobby"
+  reach "$np" 172.16.1.2:25565 || die "IT-22d: the proxy can't reach other"
+  ! reach "$b" 172.16.1.2:25565 || die "IT-22d: a backend reached the other's service address"
+  ! reach "$b" "10.201.$os.2:25565" || die "IT-22d: a backend reached the other directly"
+  ! reach "$o" 172.16.1.1:25565 || die "IT-22d: a backend reached the other's service address"
+  ! reach "$o" "10.201.$bs.2:25565" || die "IT-22d: a backend reached the other directly"
+  ! reach "$o" "10.201.$ps.2:25565" || die "IT-22d: a backend opened a connection to the proxy"
+  # Kill one backend: its rules come down, the other's stay.
   kill_inst "$fb"
-  [ -z "$(group_rules "$ps" "$bs")" ] || { group_rules "$ps" "$bs" >&2; die "IT-22d: rules left after the backend's kill"; }
+  no_rules "IT-22d: rules left for the killed backend's slot" "$bs"
+  routes=$(sudo ip -n "propel-s$ps" route show proto 201) || die "IT-22d: ip route in the proxy's netns failed"
+  ! grep -Eq '(^| )172\.16\.1\.1( |$)' <<< "$routes" || die "IT-22d: the proxy still routes the killed backend's service address"
+  grep -Eq '(^| )172\.16\.1\.2( |$)' <<< "$routes" || die "IT-22d: the proxy lost the remaining backend's route"
+  some_rules "IT-22d: the remaining backend's rules went too" "$os"
   sp --json network inspect it22 | jq -e '.members[1].slot == null' > /dev/null || die "IT-22d: the killed backend still has a slot"
   ! reach "$np" 172.16.1.1:25565 || die "IT-22d: the service address answers with its backend gone"
+  reach "$np" 172.16.1.2:25565 || die "IT-22d: the remaining backend's service address went with the kill"
   sp network rm it22 > /dev/null
   sp --json network ls | jq -e 'length == 0' > /dev/null || die "IT-22d: the network is still listed"
+  no_rules "IT-22d: rules left after the last rm" "$ps" "$os"
   sp kill --all > /dev/null
-  ! sudo iptables -w -S PROPEL-GROUPS | grep -qv '^-N' || die "IT-22d: the host chain isn't empty"
+  host_chain_empty || die "IT-22d: the host chain isn't empty"
   trap - EXIT
 }
 

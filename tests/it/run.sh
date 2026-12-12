@@ -43,7 +43,7 @@
 #                                #   zero-kick reset, a wake on join and a +24h restore
 #   run.sh it22 PAYLOAD          # server variants (tests/it/variants.sh): folia, purpur, fabric,
 #                                #   custom paper, velocity built, joined, reset, rolled back, +24h
-#   run.sh it22net PAYLOAD       # a network group: Velocity → Paper, one way (variants.sh)
+#   run.sh it22net               # a network group: Velocity → Paper, one way (variants.sh)
 #   run.sh it14fabric [N]        # IT-14 on Fabric (save-all flush) (variants.sh)
 #   run.sh upgrade               # IT-upgrade: the upgrade sequence restarts the daemon over a hot
 #                                #   snapshot (counted as Propel's; a spawn at once); with memory
@@ -1208,13 +1208,14 @@ marker() { sp exec "$1" --shell -- sh -c "echo $2 >> /srv/server/propel-it-marke
 markers() { sp exec "$1" --shell -- cat /srv/server/propel-it-marker.txt | paste -sd' '; }
 
 # No watchdog or Timer storm on the instance in FILE since its wake: the timers over WINDOW s
-# and the log since the wake.
+# and the log since the wake. Every caller's wake restores from the disk tier, so the timers may
+# show one catch-up pair (`timers_ok … catchup`).
 calm_ok() {
   local f=$1 tag=$2 s1 s2 out bad rc=0
   s1=$(timer_sample "$f")
   sleep "${3:-3}"
   s2=$(timer_sample "$f")
-  timers_ok "$(id_of "$f") ($tag)" "$s1" "$s2"
+  timers_ok "$(id_of "$f") ($tag)" "$s1" "$s2" catchup
   out=$(sp logs --raw "$(id_of "$f")" | strip_ansi) || die "$tag: propel logs failed"
   bad=$(grep -E 'Watchdog|Can.t keep up|DO NOT REPORT' <<< "$out") || rc=$?
   [ "$rc" -le 1 ] || die "$tag: the log scan failed (grep exit $rc)"
@@ -2166,6 +2167,12 @@ cmd_leftovers() {
   [ -z "$(sudo ls -A "$INSTANCES" 2> /dev/null)" ] || { sudo ls -la "$INSTANCES"; die "instance dirs left"; }
   [ -z "$(sudo find /run/propel -name reserved.json)" ] || die "a reservation is left"
   [ "$(sp --json volumes ls | jq length)" = 0 ] || { sp volumes ls >&2; die "volumes left"; }
+  [ "$(sp --json network ls | jq length)" = 0 ] || { sp network ls >&2; die "networks left"; }
+  # No group rule outlives its network (a chain never created holds none).
+  local groups
+  if groups=$(sudo iptables -w -S PROPEL-GROUPS 2> /dev/null); then
+    ! grep -v '^-N' <<< "$groups" || die "PROPEL-GROUPS rules left (above)"
+  fi
   grep -E '^HugePages_(Total|Free|Rsvd)' /proc/meminfo
   # One instance's worth idles for the next spawn; removing the snapshots hands every grown
   # page back.
@@ -2331,7 +2338,7 @@ deadline() {
     it17) echo 1200 ;;
     it18) echo 1800 ;;
     it22) echo 3600 ;;
-    it22net) echo 1500 ;;
+    it22net) echo 1800 ;;
     it14fabric) echo $((900 + ${n:-10} * 120)) ;;
     it6) echo 2400 ;;
     it7 | it7-native | it11) echo 600 ;;
