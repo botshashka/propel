@@ -25,9 +25,6 @@
 //!   status. Once the woken guest is live the held logins' prefixes are replayed to it as for any
 //!   held client: encryption (`online-mode`) starts only after, end to end.
 //!
-//! With [`GateHandle::set_proxy_protocol`], every listener-0 connection to the guest starts with
-//! a PROXY protocol v2 header carrying the client's address ([`crate::net::proxy`]).
-//!
 //! A forwarder bound with [`Options::GAME`] reads each game-port (listener 0) client's
 //! [`handshake`](crate::mc::handshake) before it admits it: garbage is refused at once and a
 //! silent client at the sniff deadline, and the prefix is replayed to the guest verbatim — but
@@ -264,8 +261,6 @@ struct Shared {
     answered: AtomicU64,
     sessions: AtomicUsize,
     opts: Options,
-    /// Listener 0's connections start with a PROXY v2 header.
-    proxy: AtomicBool,
     wakes: AtomicU64,
     coalesced: AtomicU64,
     /// Logins held for a wake right now, and the most at once.
@@ -408,7 +403,6 @@ impl Forwarder {
             answered: AtomicU64::new(0),
             sessions: AtomicUsize::new(0),
             opts,
-            proxy: AtomicBool::new(false),
             wakes: AtomicU64::new(0),
             coalesced: AtomicU64::new(0),
             held: AtomicUsize::new(0),
@@ -477,15 +471,6 @@ impl GateHandle {
         sh.coalesced.store(0, Ordering::SeqCst);
         sh.held_max.store(0, Ordering::SeqCst);
         sh.lock().last_wake_ms = None;
-    }
-
-    /// Whether listener 0's connections to the guest start with a PROXY v2 header.
-    pub fn set_proxy_protocol(&self, on: bool) {
-        self.shared.proxy.store(on, Ordering::SeqCst);
-    }
-
-    pub fn proxy_protocol(&self) -> bool {
-        self.shared.proxy.load(Ordering::SeqCst)
     }
 
     /// Sleeping: the wake-on-join gateway of `s` (see the module docs). Any held connection
@@ -965,15 +950,6 @@ fn serve(sh: &Arc<Shared>, i: usize, client: TcpStream) {
     let _ = client.set_nodelay(true);
     let _ = upstream.set_nodelay(true);
     let game = prefix.is_some();
-    if i == 0
-        && sh.proxy.load(Ordering::SeqCst)
-        && let (Ok(src), Ok(dst)) = (client.peer_addr(), client.local_addr())
-        && upstream
-            .write_all(&crate::net::proxy::v2_header(src, dst))
-            .is_err()
-    {
-        return;
-    }
     let mut pending = None;
     if let Some(p) = prefix {
         let bytes = if sh.opts.rewrite_transfer {

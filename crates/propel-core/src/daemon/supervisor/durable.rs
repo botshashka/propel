@@ -309,7 +309,6 @@ impl Inner {
             chunks,
             volume_disk: Some(volume::disk(store, &b.vol.id)),
             keep_slot: on_join(&b.record),
-            proxy_protocol: i.proxy_protocol,
         }
     }
 
@@ -921,7 +920,6 @@ impl Inner {
             let path = durable::wake_path(store, &vol, InstanceState::Ready, &self.cfg.host, self.cfg.uffd);
             let mut record = self.new_record(&vol, name, req.clock_offset_ms, req.inject_entropy);
             set_policy(&mut record, policy);
-            record.instance.proxy_protocol = req.proxy_protocol;
             self.start_durable(
                 &mut t,
                 Boot {
@@ -981,7 +979,6 @@ impl Inner {
             chunks: None,
             volume_disk: None,
             keep_slot: false,
-            proxy_protocol: false,
         };
         let mut r = instance::initial_record(&spec);
         r.instance.volume = Some(vol.id.clone());

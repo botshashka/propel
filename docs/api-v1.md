@@ -619,7 +619,6 @@ Restores `count` instances of a snapshot. The response comes once all of them ar
 | `replace` | bool | `false` | kill live instances that already hold the requested names, once the snapshot is ready to restore. Without it, a taken name is `409 name_conflict` |
 | `inject_entropy` | bool | `true` | inject 32 bytes of host entropy with the clock step. Turn it off only to test the guest's own reseed |
 | `wake` | [WakePolicy](#wake-on-join) | on, 25 s hold, anyone | with `volume` only (`400` otherwise): the instance's wake-on-join gateway |
-| `proxy_protocol` | bool | `false` | every game-port connection to the guest starts with a PROXY protocol v2 header carrying the client's address. The server must expect it (Paper: `proxies.proxy-protocol: true` in `config/paper-global.yml`), or it refuses every connection |
 
 **Semantics:**
 
@@ -987,7 +986,6 @@ hibernate snapshot of it. `200` `{"id": "vol_â€¦", "instances_removed": ["ins_â€
 | `volume_name` | string, optional | that volume's name |
 | `transferred` | integer, optional | a zero-kick `reset`'s response only: the players the old instance's console sent `minecraft:transfer` (a player who didn't follow it was cut at the drain timeout) |
 | `wake` | object, optional | volume-backed: `{policy, stats, gateway?}`. `policy` is the [WakePolicy](#wake-on-join); `stats` `{count, last_ms?, coalesced, held_max}` counts the wakes logins started since the daemon started (`last_ms`: the last one, from the login to the server ready), the logins that joined a running wake and the most held at once; `gateway` is the address the gateway answers on while the instance has no VM |
-| `proxy_protocol` | bool, optional | present (`true`) when its game-port connections carry a PROXY v2 header |
 
 **Port:**
 

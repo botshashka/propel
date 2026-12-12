@@ -2,5 +2,4 @@
 //! ([`forward`]) (spec §4.3).
 
 pub mod forward;
-pub mod proxy;
 pub mod slots;

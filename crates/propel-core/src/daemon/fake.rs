@@ -138,7 +138,6 @@ pub fn instance(n: u32, name: Option<String>, snapshot: &str) -> Instance {
         volume: None,
         volume_name: None,
         wake: None,
-        proxy_protocol: false,
     }
 }
 
@@ -580,7 +579,6 @@ impl Backend for FakeBackend {
                     ..Default::default()
                 });
             }
-            i.proxy_protocol = req.proxy_protocol;
             s.instances.push(i.clone());
             out.push(i);
         }
@@ -814,7 +812,6 @@ impl Backend for FakeBackend {
             x.gateway = None;
             x
         });
-        w.proxy_protocol = i.proxy_protocol;
         if !restore {
             w.timings_ms = Timings {
                 api_to_ready: Some(20_000.0),

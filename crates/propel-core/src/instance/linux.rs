@@ -292,7 +292,6 @@ pub fn restore(spec: &SpawnSpec, dir: &Path, recorder: &Recorder, mut p: Prepare
     let release = p.release.take().expect("a fresh admission holds its slot");
     let mut held = Held::leased(slot, dir.to_path_buf(), release);
     // Clients wait (not refused) until the guest answers an SLP.
-    forwarder.set_proxy_protocol(spec.proxy_protocol);
     forwarder.starting(Instant::now() + API_TIMEOUT + LOAD_TIMEOUT + timeout);
     held.forwarder = Some(forwarder);
     held.admission = p.admission.take();
@@ -469,7 +468,6 @@ pub fn cold_boot(
     let forwarder = p.forwarder.take().expect("a fresh admission holds its forwarder");
     let release = p.release.take().expect("a fresh admission holds its slot");
     let mut held = Held::leased(slot, dir.to_path_buf(), release);
-    forwarder.set_proxy_protocol(spec.proxy_protocol);
     forwarder.starting(Instant::now() + API_TIMEOUT + timeout);
     held.forwarder = Some(forwarder);
     held.admission = p.admission.take();

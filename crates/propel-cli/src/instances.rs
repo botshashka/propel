@@ -337,7 +337,6 @@ pub fn spawn_request(a: &SpawnArgs, snapshot: String) -> Result<CreateInstanceRe
         auto_name: a.name.is_none(),
         volume: a.volume.clone(),
         wake,
-        proxy_protocol: a.proxy_protocol,
         ..CreateInstanceRequest::new(snapshot)
     })
 }

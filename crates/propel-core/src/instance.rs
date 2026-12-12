@@ -126,9 +126,6 @@ pub struct SpawnSpec {
     /// The instance keeps its slot after this VM (wake-on-join: its gateway once asleep).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_slot: bool,
-    /// Game-port connections start with a PROXY protocol v2 header.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub proxy_protocol: bool,
 }
 
 /// The instance record (`state.json`): the API object plus what a reset needs.
@@ -311,7 +308,6 @@ pub fn initial_record(spec: &SpawnSpec) -> Record {
             volume: None,
             volume_name: None,
             wake: None,
-            proxy_protocol: spec.proxy_protocol,
         },
         holder_pid: std::process::id(),
         clock_offset_ms: spec.clock_offset_ms,
@@ -592,7 +588,6 @@ pub(crate) mod testing {
                 volume: None,
                 volume_name: None,
                 wake: None,
-                proxy_protocol: false,
             },
             holder_pid: 41,
             clock_offset_ms: 86_400_000,

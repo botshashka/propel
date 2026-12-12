@@ -897,12 +897,11 @@ fn spawn_wake_flags_become_the_requests_policy() {
         let Cmd::Spawn(a) = cli.unwrap().cmd else { panic!() };
         crate::instances::spawn_request(&a, "s".into())
     };
-    // Nothing asked: the daemon's defaults (on, 25 s, anyone), no PROXY header.
+    // Nothing asked: the daemon's defaults (on, 25 s, anyone).
     let r = spawn(&["--volume", "w"]).unwrap();
-    assert_eq!((r.wake, r.proxy_protocol), (None, false));
-    let r = spawn(&["--volume", "w", "--no-wake-on-join", "--proxy-protocol"]).unwrap();
+    assert_eq!(r.wake, None);
+    let r = spawn(&["--volume", "w", "--no-wake-on-join"]).unwrap();
     assert_eq!(r.wake.as_ref().map(|w| w.on_join), Some(false));
-    assert!(r.proxy_protocol);
     let d = tempfile::tempdir().unwrap();
     let file = d.path().join("players.txt");
     std::fs::write(&file, "# friends\nAlice\n\n  Bob  # the builder\n").unwrap();
@@ -940,8 +939,6 @@ fn spawn_wake_flags_become_the_requests_policy() {
             "{argv:?}"
         );
     }
-    // A plain spawn may still ask for the PROXY header.
-    assert!(spawn(&["--proxy-protocol"]).unwrap().proxy_protocol);
 }
 
 #[test]

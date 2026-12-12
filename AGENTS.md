@@ -69,7 +69,7 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   from outside; the pool's forwarders sniff the game port's handshake (listener 0 only) to track
   `ConnectedPlayer`s and rewrite a transfer's intent 3 → 2; `Sleeping` is the wake-on-join
   gateway: cached status, one coalesced wake per admitted login, held logins replayed or sent a
-  Login `Disconnect`; `proxy`: the opt-in PROXY v2 header), `vsock` (STEP on 53, control on 52),
+  Login `Disconnect`), `vsock` (STEP on 53, control on 52),
   `mc::slp` (Server List Ping), `mc::handshake` (the bounded Handshake + Login Start sniffer, the gateway's own
   answers — `serve_status`, `legacy_status`, `login_disconnect`, `asleep_status` — and
   the console-safe `transfer_host` / `safe_player` / `transfer_command`), `mc::join` (the

@@ -1557,18 +1557,10 @@ fn hibernate_streams_its_phases_and_wake_brings_it_back() {
 #[test]
 fn an_asleep_instance_lists_its_wake_on_join_address() {
     let d = Daemon::start();
-    let r = d.run(&[
-        "spawn",
-        "lp-demo",
-        "--volume",
-        "w",
-        "--name",
-        "smp",
-        "--proxy-protocol",
-    ]);
+    let r = d.run(&["spawn", "lp-demo", "--volume", "w", "--name", "smp"]);
     assert_eq!(r.code, 0, "{}", r.err);
     let last = d.fake.state().last_spawn.clone().unwrap();
-    assert!(last.proxy_protocol && last.wake.is_none());
+    assert!(last.wake.is_none());
     let live = d.run(&["--json", "ls"]).json()[0].clone();
     let address = live["ports"][0]["host"].as_str().unwrap().to_owned();
     d.run(&["hibernate", "smp"]);

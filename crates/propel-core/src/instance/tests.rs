@@ -54,7 +54,6 @@ fn spec() -> SpawnSpec {
         chunks: None,
         volume_disk: None,
         keep_slot: false,
-        proxy_protocol: false,
     }
 }
 

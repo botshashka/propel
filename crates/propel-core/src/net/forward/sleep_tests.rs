@@ -342,57 +342,6 @@ fn a_dropped_forwarder_lets_its_held_logins_go() {
     assert!(eof(&mut c));
 }
 
-/// A guest that records the first `n` bytes of each connection.
-fn recorder(n: usize) -> (SocketAddr, std::sync::mpsc::Receiver<Vec<u8>>) {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = l.local_addr().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for c in l.incoming().flatten() {
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                let mut c = c;
-                let mut buf = vec![0; n];
-                if c.read_exact(&mut buf).is_ok() {
-                    let _ = tx.send(buf);
-                }
-            });
-        }
-    });
-    (addr, rx)
-}
-
-#[test]
-fn proxy_protocol_prefixes_game_connections_with_the_clients_address() {
-    let f = game(2);
-    assert!(!f.proxy_protocol());
-    f.set_proxy_protocol(true);
-    assert!(f.proxy_protocol());
-    let a = f.addrs()[0];
-    let bytes = login(777, "localhost", a.port(), 2, "Alice");
-    let (g, rx) = recorder(28 + bytes.len());
-    let (raw, raw_rx) = recorder(5);
-    f.live(vec![Some(g), Some(raw)]);
-    let c = connect_with(a, &bytes);
-    let got = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    let header = crate::net::proxy::v2_header(c.local_addr().unwrap(), a);
-    assert_eq!(
-        &got[..28],
-        &header[..],
-        "the header first, with the client's address"
-    );
-    assert_eq!(&got[28..], &bytes[..], "then the prefix");
-    // Extra ports carry none.
-    let _c = connect_with(f.addrs()[1], b"hello");
-    assert_eq!(raw_rx.recv_timeout(Duration::from_secs(5)).unwrap(), b"hello");
-    // Off again: no header.
-    f.set_proxy_protocol(false);
-    let (g, rx) = recorder(bytes.len());
-    f.live(vec![Some(g)]);
-    let _c = connect_with(a, &bytes);
-    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), bytes);
-}
-
 #[test]
 fn sleeps_compare_by_what_they_serve() {
     let h = hook(WakeDecision::Waking);

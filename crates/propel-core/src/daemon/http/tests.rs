@@ -890,7 +890,7 @@ async fn wake_on_join_policies_are_set_at_spawn_and_by_put() {
         "POST",
         "/v1/instances",
         Some(json!({"snapshot": "lp-demo", "volume": "w",
-            "wake": {"known_players": ["Alice"]}, "proxy_protocol": true})),
+            "wake": {"known_players": ["Alice"]}})),
         &[],
     )
     .await;
@@ -898,7 +898,6 @@ async fn wake_on_join_policies_are_set_at_spawn_and_by_put() {
     let i = g.json();
     let ins = i["id"].as_str().unwrap().to_owned();
     assert_eq!(i["wake"]["policy"]["known_players"], json!(["Alice"]));
-    assert_eq!(i["proxy_protocol"], true);
     assert!(i["wake"].get("gateway").is_none(), "no gateway while it runs");
     // Asleep: its gateway answers on the game port's address.
     let g = send(&r, "POST", &format!("/v1/instances/{ins}/hibernate"), None, &[]).await;
@@ -960,5 +959,4 @@ async fn wake_on_join_policies_are_set_at_spawn_and_by_put() {
     let g = send(&r, "POST", &uri, None, &[]).await;
     assert_eq!(g.json()["state"], "ready");
     assert!(g.json()["wake"].get("gateway").is_none());
-    assert_eq!(g.json()["proxy_protocol"], true);
 }

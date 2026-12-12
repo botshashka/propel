@@ -299,10 +299,6 @@ pub struct SpawnArgs {
         conflicts_with = "no_wake_on_join"
     )]
     pub wake_hold: Option<HumanDuration>,
-    /// Send a PROXY protocol v2 header with each player's real address to the server (for a
-    /// proxy-protocol-aware server; Paper: `proxies.proxy-protocol: true`).
-    #[arg(long)]
-    pub proxy_protocol: bool,
 }
 
 #[derive(Debug, Args)]

@@ -216,7 +216,6 @@ struct Knobs {
     started_mono_ns: i64,
     /// `wait_capacity_ms`: until when a capacity refusal is waited out.
     deadline: Option<Instant>,
-    proxy_protocol: bool,
 }
 
 /// What an instance thread is handed besides its spec.
@@ -538,7 +537,6 @@ impl Inner {
             chunks: None,
             volume_disk: None,
             keep_slot: false,
-            proxy_protocol: k.proxy_protocol,
         }
     }
 
@@ -1076,7 +1074,6 @@ impl Backend for Supervisor {
             started_mono_ns: instance::mono_ns(),
             deadline: (req.wait_capacity_ms > 0)
                 .then(|| Instant::now() + Duration::from_millis(req.wait_capacity_ms)),
-            proxy_protocol: req.proxy_protocol,
         };
         if let Some(n) = &req.name {
             crate::build::check_name(n)?;
@@ -1167,7 +1164,6 @@ impl Backend for Supervisor {
             timeout_ms: req.timeout_ms,
             started_mono_ns: started,
             deadline: Some(Instant::now() + Duration::from_millis(req.timeout_ms.max(1))),
-            proxy_protocol: r.instance.proxy_protocol,
         };
         let plan = inner.plan(&r.instance.snapshot, false, k.deadline)?;
         let spec = inner.spec(&plan, r.instance.name.clone(), Some(slot), &k);

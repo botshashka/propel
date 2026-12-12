@@ -562,10 +562,6 @@ pub struct CreateInstanceRequest {
     /// With `volume`: the wake-on-join gateway's policy (default: on, 25 s hold, no allowlist).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<WakePolicy>,
-    /// Prepend a PROXY protocol v2 header with the client's address to every game-port
-    /// connection (the server must expect it: Paper's `proxies.proxy-protocol: true`).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub proxy_protocol: bool,
 }
 
 impl CreateInstanceRequest {
@@ -585,7 +581,6 @@ impl CreateInstanceRequest {
             auto_name: false,
             volume: None,
             wake: None,
-            proxy_protocol: false,
         }
     }
 }
@@ -804,9 +799,6 @@ pub struct Instance {
     /// answers on while the instance has no VM).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<InstanceWake>,
-    /// Game-port connections carry a PROXY protocol v2 header.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub proxy_protocol: bool,
 }
 
 /// `POST /v1/instances/{id}/exec`: a console line (`line`, optional `expect`) or, with
@@ -1355,13 +1347,13 @@ mod tests {
             (DEFAULT_STARTING_MOTD, DEFAULT_COLD_BOOT_MESSAGE)
         );
         assert!(serde_json::from_value::<WakePolicy>(json!({"hold": 1})).is_err());
-        // The request carries it, and `proxy_protocol`, only when set.
+        // The request carries it only when set.
         let r: CreateInstanceRequest = rt(json!({"snapshot": "s", "count": 1, "clock_offset_ms": 0,
             "wait": "ready", "timeout_ms": 30000, "wait_capacity_ms": 0, "volume": "world",
-            "wake": {"on_join": true, "hold_ms": 25000}, "proxy_protocol": true}));
+            "wake": {"on_join": true, "hold_ms": 25000}}));
         assert_eq!(r.wake, Some(WakePolicy::default()));
         let plain = serde_json::to_string(&CreateInstanceRequest::new("s")).unwrap();
-        assert!(!plain.contains("wake") && !plain.contains("proxy_protocol"));
+        assert!(!plain.contains("wake"));
         // An instance's side: policy, counters (defaulted when absent), gateway.
         let w: InstanceWake = rt(json!({"policy": {"on_join": true, "hold_ms": 25000},
             "stats": {"count": 2, "last_ms": 812.5, "coalesced": 3, "held_max": 4},
