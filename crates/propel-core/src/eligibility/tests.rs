@@ -422,3 +422,101 @@ fn an_unknown_host_is_never_eligible() {
     assert!(check_here(&sample(), Some(&host()), now(), &probe()).is_eligible());
     assert!(is_expired(&sample(), sample().expires_at));
 }
+
+fn remote_tier(
+    store: &str,
+    state: crate::manifest::RemoteTierState,
+    public: bool,
+) -> crate::manifest::RemoteTier {
+    crate::manifest::RemoteTier {
+        state,
+        store: store.into(),
+        key_prefix: "pre/snapshots/sha256-ab/snp_x".into(),
+        format: crate::chunks::FORMAT.into(),
+        page_bytes: crate::chunks::DEFAULT_PAGE_BYTES,
+        compression: crate::chunks::COMPRESSION.into(),
+        index_sha256: Sha256Hex([1; 32]),
+        chunks_sha256: Sha256Hex([2; 32]),
+        bytes: 1 << 20,
+        public,
+        extra: serde_json::Map::new(),
+    }
+}
+
+/// Rule 6 extended: memory only in an object store is somewhere — for a host with that store's
+/// credentials, or when it is public.
+#[test]
+fn a_remote_tier_is_somewhere_only_with_its_stores_credentials() {
+    use crate::manifest::RemoteTierState;
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::new(dir.path(), dir.path());
+    let mut m = sample();
+    m.artifacts.mem.tiers.hot = None;
+    m.artifacts.mem.tiers.disk = None;
+    m.artifacts.mem.tiers.remote = Some(remote_tier("https://h/b", RemoteTierState::Ready, false));
+    assert!(remote_ready(&m).is_some());
+    // No store configured here: a mismatch naming the snapshot's store, the host's null.
+    let r = memory_reason(&m, &crate::volume::StoreProbe(&store)).unwrap();
+    assert_eq!(
+        (r.field.as_str(), r.kind),
+        ("artifacts.mem.tiers.remote.store", IneligibleKind::Mismatch)
+    );
+    assert_eq!(
+        (r.snapshot, r.host),
+        (Some(json!("https://h/b")), Some(Value::Null))
+    );
+    assert_eq!(
+        fields(&check(&m, &host(), now(), &probe())),
+        vec![("artifacts.mem.tiers.remote.store", IneligibleKind::Mismatch)]
+    );
+    // Another store: still a mismatch, naming it.
+    let other = store.clone().with_remote(Some("https://other/b".into()));
+    assert_eq!(
+        memory_reason(&m, &crate::volume::StoreProbe(&other))
+            .unwrap()
+            .host,
+        Some(json!("https://other/b"))
+    );
+    // The same store: eligible.
+    let same = store.clone().with_remote(Some("https://h/b".into()));
+    assert!(memory_reason(&m, &crate::volume::StoreProbe(&same)).is_none());
+    // A public tier needs no store at all.
+    m.artifacts.mem.tiers.remote = Some(remote_tier("https://cdn", RemoteTierState::Ready, true));
+    assert!(memory_reason(&m, &probe()).is_none());
+    assert!(check(&m, &host(), now(), &probe()).is_eligible());
+    // A pending upload is nowhere yet.
+    m.artifacts.mem.tiers.remote = Some(remote_tier("https://h/b", RemoteTierState::Pending, false));
+    assert!(remote_ready(&m).is_none());
+    assert_eq!(
+        memory_reason(&m, &crate::volume::StoreProbe(&same)).unwrap().kind,
+        IneligibleKind::MemoryLost
+    );
+    // A state this build doesn't know: rule 4's, an unsupported value.
+    m.artifacts.mem.tiers.remote = Some(remote_tier(
+        "https://h/b",
+        RemoteTierState::from("archived"),
+        false,
+    ));
+    assert!(memory_reason(&m, &probe()).is_none());
+    let e = check(&m, &host(), now(), &probe());
+    assert_eq!(
+        fields(&e),
+        vec![("artifacts.mem.tiers.remote.state", IneligibleKind::Unsupported)]
+    );
+    assert_eq!(
+        e.into_result(&m.id).unwrap_err().code(),
+        propel_proto::ErrorCode::UnsupportedSnapshot
+    );
+}
+
+#[test]
+fn a_remote_tier_never_hides_a_local_one() {
+    let mut m = sample();
+    m.artifacts.mem.tiers.remote = Some(remote_tier(
+        "https://h/b",
+        crate::manifest::RemoteTierState::Ready,
+        false,
+    ));
+    // The disk tier is ready: eligible whatever the store.
+    assert!(check(&m, &host(), now(), &probe()).is_eligible());
+}

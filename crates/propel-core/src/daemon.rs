@@ -11,6 +11,7 @@ pub mod handoff;
 pub mod http;
 pub mod listen;
 pub mod pool;
+pub mod remote;
 pub mod sweep;
 
 #[cfg(any(test, feature = "testkit"))]
@@ -25,8 +26,8 @@ use propel_proto::api::{
     BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, CreateInstanceRequest,
     CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest, DeleteInstanceResponse,
     DeleteVolumeResponse, ExecKind, Health, HibernatePhase, HibernateRequest, Instance, LogEvent,
-    MetadataVersion, Network, PruneRequest, PruneResponse, ResetRequest, Snapshot, Volume, WakePolicy,
-    WakeRequest,
+    MetadataVersion, Network, PruneRequest, PruneResponse, PullRequest, PushRequest, ResetRequest, Snapshot,
+    Volume, WakePolicy, WakeRequest,
 };
 use serde_json::Value;
 use std::io::Read;
@@ -65,6 +66,14 @@ pub trait Backend: Send + Sync + 'static {
     /// `DELETE /v1/snapshots/{id}`: `in_use` while live instances restore from it, unless
     /// `force`, which kills them first.
     fn delete_snapshot(&self, arg: &str, force: bool) -> Result<PruneResponse>;
+
+    /// `POST /v1/snapshots/{id}/push`: uploads the snapshot to the daemon's object store
+    /// (manifest last) and records its remote tier; `drop_local` then drops its local memory.
+    fn push_snapshot(&self, arg: &str, req: PushRequest) -> Result<Snapshot>;
+
+    /// `POST /v1/snapshots/pull`: commits a remote snapshot locally (its remote tier only, or
+    /// its chunks too); `true` when it was new here (201), `false` when it only gained a tier.
+    fn pull_snapshot(&self, req: PullRequest) -> Result<(Snapshot, bool)>;
 
     /// `POST /v1/snapshots/prune`: the prune report.
     fn prune(&self, req: &PruneRequest) -> Result<Value>;
@@ -169,11 +178,12 @@ pub trait Backend: Send + Sync + 'static {
     fn shutdown(&self);
 }
 
-/// The one rule every [`Backend::busy`] applies: a live instance, a build in flight or a disk
-/// tier still being written keeps an idle-exit daemon up. Idle exit (and `--idle-poweroff`
-/// after it) never cuts any of them short.
-pub fn busy_with(live_instances: usize, builds: usize, disk_tiers_pending: u32) -> bool {
-    live_instances > 0 || builds > 0 || disk_tiers_pending > 0
+/// The one rule every [`Backend::busy`] applies: a live instance, a build in flight or a
+/// background job (a disk tier still being written, a push still uploading or waiting to
+/// retry) keeps an idle-exit daemon up. Idle exit (and `--idle-poweroff` after it) never cuts
+/// any of them short.
+pub fn busy_with(live_instances: usize, builds: usize, background_jobs: u32) -> bool {
+    live_instances > 0 || builds > 0 || background_jobs > 0
 }
 
 #[cfg(test)]

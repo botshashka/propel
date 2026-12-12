@@ -89,6 +89,7 @@ pub(crate) fn sample() -> Manifest {
                         index_sha256: h(4),
                         extra: Map::new(),
                     }),
+                    remote: None,
                     extra: Map::new(),
                 },
                 extra: Map::new(),
@@ -262,6 +263,49 @@ fn nested_unknown_fields_and_values_survive_a_round_trip() {
         crate::recipe::ServerType::Other("forge".into())
     );
     assert_eq!(serde_json::to_value(&m).unwrap(), v);
+}
+
+fn remote_tier() -> RemoteTier {
+    RemoteTier {
+        state: RemoteTierState::Ready,
+        store: "https://s3.example.com/bkt".into(),
+        key_prefix: "propel/snapshots/fp/snp_1".into(),
+        format: "propel.chunks/v1".into(),
+        page_bytes: 4096,
+        compression: "zstd-1".into(),
+        index_sha256: h(3),
+        chunks_sha256: h(4),
+        bytes: 1 << 20,
+        public: false,
+        extra: Extra::default(),
+    }
+}
+
+/// A remote tier round-trips; it is absent from a manifest that has none (v0.1 readers see
+/// the same bytes), `public` only when set, and a future state or field survives.
+#[test]
+fn a_remote_tier_round_trips_and_stays_forward_compatible() {
+    let plain = serde_json::to_value(sample()).unwrap();
+    assert!(plain["artifacts"]["mem"]["tiers"].get("remote").is_none());
+
+    let mut m = sample();
+    m.artifacts.mem.tiers.remote = Some(remote_tier());
+    let v = serde_json::to_value(&m).unwrap();
+    let r = &v["artifacts"]["mem"]["tiers"]["remote"];
+    assert_eq!(r["state"], "ready");
+    assert!(r.get("public").is_none());
+    // Outside the fingerprint: a pushed snapshot still verifies.
+    assert_eq!(Manifest::from_json(&serde_json::to_vec(&m).unwrap()).unwrap(), m);
+
+    let mut w = v.clone();
+    w["artifacts"]["mem"]["tiers"]["remote"]["state"] = json!("replicating");
+    w["artifacts"]["mem"]["tiers"]["remote"]["public"] = json!(true);
+    w["artifacts"]["mem"]["tiers"]["remote"]["future"] = json!(1);
+    let back: Manifest = serde_json::from_value(w.clone()).unwrap();
+    let t = back.artifacts.mem.tiers.remote.as_ref().unwrap();
+    assert_eq!(t.state, RemoteTierState::Other("replicating".into()));
+    assert!(t.public);
+    assert_eq!(serde_json::to_value(&back).unwrap(), w);
 }
 
 #[test]

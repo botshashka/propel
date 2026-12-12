@@ -1021,6 +1021,7 @@ fn new_manifest(t: Taken<'_>) -> Manifest {
                         extra: Map::new(),
                     }),
                     disk: None,
+                    remote: None,
                     extra: Map::new(),
                 },
                 extra: Map::new(),

@@ -1218,3 +1218,147 @@ async fn network_routes_create_list_inspect_and_delete_a_group() {
         assert!(calls.iter().any(|x| x == c), "{c}: {calls:?}");
     }
 }
+
+#[tokio::test]
+async fn push_pull_and_remote_prune_go_to_the_object_store() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let h = send(&r, "GET", "/v1/health", None, &[]).await.json();
+    assert_eq!(h["remote"]["store"], crate::daemon::fake::REMOTE_STORE);
+
+    // Push records a ready remote tier; `drop_local` also drops the local tiers.
+    let g = send(&r, "POST", "/v1/snapshots/lp-demo/push", Some(json!({})), &[]).await;
+    assert_eq!(g.status, StatusCode::OK, "{:?}", g.body);
+    let tiers = &g.json()["artifacts"]["mem"]["tiers"];
+    assert_eq!(tiers["remote"]["state"], "ready");
+    assert!(!tiers["disk"].is_null());
+    let g = send(
+        &r,
+        "POST",
+        "/v1/snapshots/lp-demo/push",
+        Some(json!({"drop": true})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::BAD_REQUEST, "invalid_argument")
+    );
+    let g = send(&r, "POST", "/v1/snapshots/nope/push", Some(json!({})), &[]).await;
+    assert_eq!(g.status, StatusCode::NOT_FOUND);
+    // A live instance restoring from it keeps its local memory: 409.
+    let g = send(
+        &r,
+        "POST",
+        "/v1/instances",
+        Some(json!({"snapshot": "lp-demo"})),
+        &[],
+    )
+    .await;
+    assert!(g.status.is_success(), "{:?}", g.body);
+    let g = send(
+        &r,
+        "POST",
+        "/v1/snapshots/lp-demo/push",
+        Some(json!({"drop_local": true})),
+        &[],
+    )
+    .await;
+    assert_eq!((g.status, g.code().as_str()), (StatusCode::CONFLICT, "in_use"));
+
+    // Pull: 201 for a new snapshot, 200 for one already here; an empty `remote` is a 400.
+    let g = send(
+        &r,
+        "POST",
+        "/v1/snapshots/pull",
+        Some(json!({"remote": "snp_01JQB000000000000000000RMT"})),
+        &[],
+    )
+    .await;
+    assert_eq!(g.status, StatusCode::CREATED, "{:?}", g.body);
+    let tiers = &g.json()["artifacts"]["mem"]["tiers"];
+    assert!(tiers["disk"].is_null() && tiers["remote"]["state"] == "ready");
+    let g = send(
+        &r,
+        "POST",
+        "/v1/snapshots/pull",
+        Some(json!({"remote": SNAPSHOT_ID, "chunks": true})),
+        &[],
+    )
+    .await;
+    assert_eq!(g.status, StatusCode::OK);
+    let g = send(&r, "POST", "/v1/snapshots/pull", Some(json!({"remote": ""})), &[]).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::BAD_REQUEST, "invalid_argument")
+    );
+    let g = send(
+        &r,
+        "POST",
+        "/v1/snapshots/pull",
+        Some(json!({"remote": "snp_01JQB000000000000000000NNE"})),
+        &[],
+    )
+    .await;
+    assert_eq!(g.status, StatusCode::NOT_FOUND);
+    assert!(
+        fake.state()
+            .calls
+            .iter()
+            .any(|c| c == "pull_snapshot snp_01JQB000000000000000000RMT chunks=false")
+    );
+
+    // Remote GC: its own response; local-only flags with it are a 400.
+    let g = send(
+        &r,
+        "POST",
+        "/v1/snapshots/prune",
+        Some(json!({"remote": true, "dry_run": true})),
+        &[],
+    )
+    .await;
+    assert_eq!(g.status, StatusCode::OK);
+    let p: propel_proto::api::RemotePruneResponse = serde_json::from_slice(&g.body).unwrap();
+    assert!(p.dry_run && p.removed[0].reason == "expired" && p.kept[0].reason == "leased");
+    for bad in [
+        json!({"remote": true, "keep_last": 2}),
+        json!({"remote": true, "verify": true}),
+        json!({"remote": true, "keep_stale": true}),
+    ] {
+        let g = send(&r, "POST", "/v1/snapshots/prune", Some(bad), &[]).await;
+        assert_eq!(g.code(), "invalid_argument");
+    }
+
+    // A daemon without a store refuses all three, a public URL pull aside.
+    fake.state().remote_unset = true;
+    assert!(
+        send(&r, "GET", "/v1/health", None, &[])
+            .await
+            .json()
+            .get("remote")
+            .is_none()
+    );
+    for (uri, body) in [
+        ("/v1/snapshots/lp-demo/push", json!({})),
+        ("/v1/snapshots/pull", json!({"remote": SNAPSHOT_ID})),
+        ("/v1/snapshots/prune", json!({"remote": true})),
+    ] {
+        let g = send(&r, "POST", uri, Some(body), &[]).await;
+        assert_eq!(g.code(), "invalid_argument", "{uri}");
+        assert!(
+            g.json()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--remote-url")
+        );
+    }
+    let g = send(
+        &r,
+        "POST",
+        "/v1/snapshots/pull",
+        Some(json!({"remote": "https://cdn.example.com/s/sha256-ab/snp_01JQB000000000000000000RMT"})),
+        &[],
+    )
+    .await;
+    assert_eq!(g.status, StatusCode::OK, "already pulled: {:?}", g.body);
+}

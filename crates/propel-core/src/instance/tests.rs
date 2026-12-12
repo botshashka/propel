@@ -56,6 +56,7 @@ fn spec() -> SpawnSpec {
         keep_slot: false,
         metadata: None,
         metadata_version: 1,
+        pages: None,
     }
 }
 

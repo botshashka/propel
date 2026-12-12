@@ -45,6 +45,12 @@
 #                                #   custom paper, velocity built, joined, reset, rolled back, +24h
 #   run.sh it22net               # a network group: Velocity → Paper, one way (variants.sh)
 #   run.sh it14fabric [N]        # IT-14 on Fabric (save-all flush) (variants.sh)
+#   run.sh it19a [N]             # remote paging (tests/it/remote.sh): wake → Play from a local disk
+#                                #   tier, lazily from an S3 store (4 Gbit, 1.5 ms) and after a whole
+#                                #   download, N rounds; lazy's median beats the download's
+#   run.sh it19b                 # remote failures: a corrupt chunk crashes (ephemeral) or stops (a
+#                                #   volume, then a cold boot), an outage mid-session, a pre-fork
+#                                #   failure keeps it asleep; leases; prune --remote
 #   run.sh upgrade               # IT-upgrade: the upgrade sequence restarts the daemon over a hot
 #                                #   snapshot (counted as Propel's; a spawn at once); with memory
 #                                #   held outside Propel it evicts the older of two hot tiers to
@@ -70,6 +76,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/lib.sh"
 # shellcheck source=tests/it/variants.sh
 . "$here/variants.sh"
+# shellcheck source=tests/it/remote.sh
+. "$here/remote.sh"
 
 SNAP=it
 FAKE_PROBE=crates/propel-core/tests/golden/fake-probe
@@ -644,11 +652,14 @@ cmd_it7() {
   stalls=$(grep -c "Can't keep up" <<< "$log" || true)
   sp kill "$BENCH_ID" > /dev/null
   record "$f" "it7" "{bench: $(cat "$f.bench"), native: $(cat "$IT/native.json"), cant_keep_up: $stalls}"
+  # Chunk-gen: one native sample is the reference, and on shared runners it is bimodal (most runs
+  # 6.0-8.7 s, some 3.3-3.8 s, as fast as a hugetlb-2m restore), so a fast one failed uffd-4k's
+  # usual 6.1-6.2 s at 1.5x. A 3 s floor absorbs that mode; a 2x regression still fails in both.
   jq -n --slurpfile r "$f.bench" --slurpfile n "$IT/native.json" '$r[0] as $r | $n[0] as $n |
     {restored: $r, native: $n,
      steady_ok: ($r.steady_mspt <= ([1.5 * $n.steady_mspt, $n.steady_mspt + 1] | max)),
      worst_ok: ($r.worst_tick_ms <= 1000),
-     chunkgen_ok: ($r.chunkgen_ms <= 1.5 * $n.chunkgen_ms)}' | tee "$f.verdict"
+     chunkgen_ok: ($r.chunkgen_ms <= ([1.5 * $n.chunkgen_ms, $n.chunkgen_ms + 3000] | max))}' | tee "$f.verdict"
   jq -e '.steady_ok and .worst_ok and .chunkgen_ok' "$f.verdict" > /dev/null || die "IT-7 $backing: MSPT parity"
 }
 
@@ -2216,6 +2227,7 @@ cmd_cleanup() {
     rm -f "$NATIVE_PID"
   fi
   mocknet_down
+  objstore_down
   if strays; then die "cleanup: the above is still left"; fi
   log "cleanup: no instance, firecracker, native Paper or mock network left"
 }
@@ -2290,6 +2302,20 @@ cmd_summary() {
     echo "  wake load→SLP ms  $(jq -r 'select(.it == "it14") | .timings_ms.load_to_slp' "$r" | stats)"
     echo "  asleep guest RAM MiB $(jq -r 'select(.it == "it14") | .asleep_guest_ram_mib' "$r" | stats)"
   fi
+  if grep -q '"it":"it19a"' "$r"; then
+    echo "it19a remote paging: wake → Play (4 Gbit, 1.5 ms each way)"
+    local arm
+    for arm in local lazy dtr; do
+      echo "  $arm wall ms $(jq -r --arg a "$arm" 'select(.it == "it19a" and .arm == $a) | .wall_ms // empty' "$r" | stats)"
+    done
+    echo "  dtr pull ms  $(jq -r 'select(.it == "it19a" and .arm == "dtr") | .pull_ms // empty' "$r" | stats)"
+    echo "  lazy bytes before login $(jq -r 'select(.it == "it19a" and .arm == "lazy") | .uffd.remote.bytes_before_login // empty' "$r" | stats)"
+    echo "  lazy bytes total        $(jq -r 'select(.it == "it19a" and .arm == "lazy") | .uffd.remote.bytes_total // empty' "$r" | stats)"
+    echo "  chunk file bytes        $(jq -r 'select(.it == "it19a" and .arm == "lazy") | .chunks_bytes // empty' "$r" | stats)"
+    echo "  lazy fault wait p50 ms  $(jq -r 'select(.it == "it19a" and .arm == "lazy") | .uffd.remote.fault_wait_ms_p50 // empty' "$r" | stats)"
+    echo "  local fault wait p50 ms $(jq -r 'select(.it == "it19a" and .arm == "local") | .uffd.disk.fault_wait_ms_p50 // empty' "$r" | stats)"
+  fi
+  jq -r 'select(.it == "it19b") | "it19b: corrupt chunk \(.corrupt_chunk) → \(.crash_error); prune --remote removed \(.gc_removed | map("\(.id) (\(.reason))") | join(", ")), kept \(.gc_kept | map("\(.id) (\(.reason))") | join(", "))"' "$r"
   jq -r 'select(.it == "it15") | "it15: \(.concurrent_wakes) concurrent wakes → \(.restores) restore; reconcile \(.reconcile | tostring); cold boot after snapshot rm \(.cold_boot_after_snapshot_rm_ms) ms, after SIGKILL \(.cold_boot_after_kill9_ms) ms"' "$r"
   jq -r 'select(.it == "it17") | "it17 snap: \(.transferred) players, blink \(.blink_ms) ms, total \(.snap_total_ms) ms \(.snap_timings_ms | tostring); successor api→ready \(.timings_ms.api_to_ready) ms"' "$r"
   jq -r 'select(.it == "it17c") | "it17 metadata: long poll woke \(.long_poll_wake_ms) ms after the PUT"' "$r"
@@ -2340,6 +2366,8 @@ deadline() {
     it22) echo 3600 ;;
     it22net) echo 1800 ;;
     it14fabric) echo $((900 + ${n:-10} * 120)) ;;
+    it19a) echo $((600 + ${n:-${IT19_RUNS:-10}} * 3 * 90)) ;;
+    it19b) echo 1800 ;;
     it6) echo 2400 ;;
     it7 | it7-native | it11) echo 600 ;;
     upgrade) echo 900 ;;
@@ -2366,7 +2394,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it16 | it17 | it18 | it22 | it22net | it14fabric | upgrade)
+  build | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | upgrade)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"

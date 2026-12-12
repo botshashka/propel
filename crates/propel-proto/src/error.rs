@@ -37,11 +37,16 @@ pub enum ErrorCode {
     DurableIneligible,
     /// The guest could not get the server's state onto the volume.
     FlushFailed,
+    /// A remote memory tier could not be read: a chunk (or the index, or the vmstate) failed its
+    /// integrity check or its fetch past the bounded retries.
+    RemoteFetchFailed,
+    /// The object store refused or failed a push, a pull, a lease or a remote prune.
+    RemoteStoreFailed,
 }
 
 impl ErrorCode {
     /// Every code, in declaration order.
-    pub const ALL: [ErrorCode; 24] = [
+    pub const ALL: [ErrorCode; 26] = [
         ErrorCode::Internal,
         ErrorCode::InvalidArgument,
         ErrorCode::RecipeInvalid,
@@ -66,6 +71,8 @@ impl ErrorCode {
         ErrorCode::DownloadFailed,
         ErrorCode::DurableIneligible,
         ErrorCode::FlushFailed,
+        ErrorCode::RemoteFetchFailed,
+        ErrorCode::RemoteStoreFailed,
     ];
 
     /// The wire string (`"snapshot_stale"`, …).
@@ -95,6 +102,8 @@ impl ErrorCode {
             ErrorCode::DownloadFailed => "download_failed",
             ErrorCode::DurableIneligible => "durable_ineligible",
             ErrorCode::FlushFailed => "flush_failed",
+            ErrorCode::RemoteFetchFailed => "remote_fetch_failed",
+            ErrorCode::RemoteStoreFailed => "remote_store_failed",
         }
     }
 
@@ -118,7 +127,10 @@ impl ErrorCode {
             | ErrorCode::GuestCrashed
             | ErrorCode::StepFailed
             | ErrorCode::FlushFailed => 9,
-            ErrorCode::InfraKvmEntryFailed | ErrorCode::DownloadFailed => 10,
+            ErrorCode::InfraKvmEntryFailed
+            | ErrorCode::DownloadFailed
+            | ErrorCode::RemoteFetchFailed
+            | ErrorCode::RemoteStoreFailed => 10,
         }
     }
 
@@ -134,7 +146,10 @@ impl ErrorCode {
             ErrorCode::RecipeInvalid | ErrorCode::ExpectNotMatched => 422,
             ErrorCode::Timeout => 408,
             ErrorCode::EnvUnsupported | ErrorCode::NotImplemented => 501,
-            ErrorCode::CapacityExhausted | ErrorCode::InfraKvmEntryFailed => 503,
+            ErrorCode::CapacityExhausted
+            | ErrorCode::InfraKvmEntryFailed
+            | ErrorCode::RemoteFetchFailed
+            | ErrorCode::RemoteStoreFailed => 503,
             ErrorCode::Internal => 500,
             // Completed rows (spec §5.2 leaves these open):
             ErrorCode::UnsupportedSnapshot => 409, // same family as snapshot_stale
@@ -158,6 +173,8 @@ impl ErrorCode {
                 | ErrorCode::InfraKvmEntryFailed
                 | ErrorCode::DownloadFailed
                 | ErrorCode::DaemonUnreachable
+                | ErrorCode::RemoteFetchFailed
+                | ErrorCode::RemoteStoreFailed
         )
     }
 
@@ -211,7 +228,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     /// The full mapping, row by row. Spec §5.1 (exit) / §5.2 (status); `*` = a row the spec leaves open, completed here.
-    const TABLE: [(ErrorCode, &str, u8, u16, bool); 24] = [
+    const TABLE: [(ErrorCode, &str, u8, u16, bool); 26] = [
         (ErrorCode::Internal, "internal", 1, 500, false),
         (ErrorCode::InvalidArgument, "invalid_argument", 2, 400, false),
         (ErrorCode::RecipeInvalid, "recipe_invalid", 2, 422, false),
@@ -248,6 +265,8 @@ mod tests {
         (ErrorCode::DownloadFailed, "download_failed", 10, 503, true), // * status
         (ErrorCode::DurableIneligible, "durable_ineligible", 6, 409, false),
         (ErrorCode::FlushFailed, "flush_failed", 9, 500, false),
+        (ErrorCode::RemoteFetchFailed, "remote_fetch_failed", 10, 503, true),
+        (ErrorCode::RemoteStoreFailed, "remote_store_failed", 10, 503, true),
     ];
 
     #[test]

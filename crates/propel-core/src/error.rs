@@ -112,6 +112,15 @@ pub enum PropelError {
     #[error("flush failed: {message}")]
     FlushFailed { message: String },
 
+    /// A remote memory tier failed past its bounded retries (or its index or vmstate before the
+    /// VM was forked); `chunk` names the 2 MiB page when one did.
+    #[error("remote fetch failed: {message}")]
+    RemoteFetchFailed { message: String, chunk: Option<u64> },
+
+    /// The object store failed a push, pull, lease or remote prune.
+    #[error("remote store failed: {message}")]
+    RemoteStoreFailed { message: String },
+
     /// An error another Propel process reported over the wire (an instance holder; the daemon
     /// in M4), kept verbatim: its code, message, retryability and details.
     #[error("{}", .0.message)]
@@ -153,6 +162,8 @@ impl PropelError {
             PropelError::DownloadFailed { .. } => ErrorCode::DownloadFailed,
             PropelError::DurableIneligible { .. } => ErrorCode::DurableIneligible,
             PropelError::FlushFailed { .. } => ErrorCode::FlushFailed,
+            PropelError::RemoteFetchFailed { .. } => ErrorCode::RemoteFetchFailed,
+            PropelError::RemoteStoreFailed { .. } => ErrorCode::RemoteStoreFailed,
             PropelError::Reported(o) => o.code,
         }
     }
@@ -197,7 +208,9 @@ impl PropelError {
             | PropelError::Unauthorized { .. }
             | PropelError::StepFailed { .. }
             | PropelError::FlushFailed { .. }
+            | PropelError::RemoteStoreFailed { .. }
             | PropelError::InfraKvmEntryFailed { .. } => None,
+            PropelError::RemoteFetchFailed { chunk, .. } => chunk.map(|c| json!({ "chunk": c })),
             PropelError::DurableIneligible { id, reason } => {
                 Some(json!({ "instance": id, "reason": reason }))
             }
@@ -424,6 +437,13 @@ mod tests {
             PropelError::FlushFailed {
                 message: s("no done line"),
             },
+            PropelError::RemoteFetchFailed {
+                message: s("chunk 7 failed its sha256 twice"),
+                chunk: Some(7),
+            },
+            PropelError::RemoteStoreFailed {
+                message: s("PUT manifest.json: HTTP 403"),
+            },
         ]
     }
 
@@ -451,6 +471,22 @@ mod tests {
             let wire = serde_json::to_value(&body).unwrap();
             assert_eq!(serde_json::from_value::<ErrorBody>(wire).unwrap(), body);
         }
+    }
+
+    #[test]
+    fn a_remote_fetch_failure_names_its_chunk_when_it_has_one() {
+        let e = PropelError::RemoteFetchFailed {
+            message: "mem.index.json: HTTP 404".into(),
+            chunk: None,
+        };
+        assert_eq!(e.details(), None);
+        assert_eq!(e.retry_after_s(), Some(DEFAULT_RETRY_AFTER_S));
+        let e = PropelError::RemoteFetchFailed {
+            message: "x".into(),
+            chunk: Some(42),
+        };
+        assert_eq!(e.to_object().details, Some(json!({"chunk": 42})));
+        assert!(e.retryable());
     }
 
     #[test]

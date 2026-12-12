@@ -520,3 +520,22 @@ fn a_gate_handle_drives_the_forwarder_it_came_from() {
     h.idle();
     assert_eq!(f.gate(), Gate::Idle);
 }
+
+#[test]
+fn the_first_join_is_remembered_until_the_next_instance_starts() {
+    let paper = FakePaper::start();
+    let f = game(1);
+    let h = f.handle();
+    f.live(vec![Some(paper.addr)]);
+    assert_eq!(h.first_joined(), None);
+    let before = Instant::now();
+    let a = join(&f, &paper, 777, "localhost", "Steve");
+    let first = h.first_joined().expect("the join is recorded");
+    assert!(first >= before);
+    let b = join(&f, &paper, 777, "localhost", "Alex");
+    assert_eq!(h.first_joined(), Some(first), "the first one only");
+    drop((a, b));
+    // A new instance behind the gate starts from no join.
+    f.starting(Instant::now() + Duration::from_secs(5));
+    assert_eq!(h.first_joined(), None);
+}

@@ -116,11 +116,16 @@ fn existing(b: &Bridge) -> Result<LimaInstance> {
 
 /// What a running daemon is busy with: its instance ids, how many builds, and how many disk
 /// tiers it is still writing (a stopped VM loses the hot tier in `/run` they are written from,
-/// and with it the snapshot) — what keeps it from idling out too.
+/// and with it the snapshot) and pushes it still has pending — what keeps it from idling out too.
 fn busy(b: &Bridge) -> Option<String> {
     let h = b.health().ok()?;
     let disk = h.disk_tiers_pending.unwrap_or(0);
-    if !propel_core::daemon::busy_with(h.instances as usize, h.prepares_in_flight as usize, disk) {
+    let pushes = h.pushes_pending();
+    if !propel_core::daemon::busy_with(
+        h.instances as usize,
+        h.prepares_in_flight as usize,
+        h.background_jobs(),
+    ) {
         return None;
     }
     let ids = b
@@ -130,11 +135,16 @@ fn busy(b: &Bridge) -> Option<String> {
         .map(|v| v.into_iter().map(|i| i.id).collect::<Vec<_>>().join(", "))
         .unwrap_or_default();
     Some(format!(
-        "{} instance(s) and {} build(s){}{}",
+        "{} instance(s) and {} build(s){}{}{}",
         h.instances,
         h.prepares_in_flight,
         if disk > 0 {
             format!(", writing {disk} disk tier(s)")
+        } else {
+            String::new()
+        },
+        if pushes > 0 {
+            format!(", pushing {pushes} snapshot(s)")
         } else {
             String::new()
         },

@@ -192,6 +192,14 @@ impl ImageProbe for StoreProbe<'_> {
     fn volume(&self, id: &str) -> Option<VolumeFacts> {
         facts(self.0, id)
     }
+
+    fn remote(&self, tier: &crate::manifest::RemoteTier) -> bool {
+        tier.public || self.0.remote.as_deref() == Some(tier.store.as_str())
+    }
+
+    fn remote_store(&self) -> Option<String> {
+        self.0.remote.clone()
+    }
 }
 
 // ---- creation ----------------------------------------------------------------------------------

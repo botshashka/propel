@@ -438,20 +438,26 @@ fn a_busy_daemon_of_another_build_is_refused_or_tolerated() {
     let d = tempfile::tempdir().unwrap();
     let lima = FakeLima::running(&lima_socket(d.path()), "old");
     let b = bridge(d.path(), lima.clone(), "b1");
-    for (instances, builds) in [(1, 0), (0, 1)] {
+    // A disk tier being written or a push still pending is work an upgrade would cut short.
+    for (instances, builds, disk, pushes) in [(1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 2)] {
         {
             let mut f = lima.fake.state();
             f.instances = (1..=instances)
                 .map(|n| propel_core::daemon::fake::instance(n, None, "snp"))
                 .collect();
             f.prepares_in_flight = builds;
+            f.disk_tiers_pending = disk;
+            f.pushes_pending = pushes;
         }
         let e = b.ensure(Policy::Strict, &mut |_| {}).unwrap_err();
         assert_eq!(e.code(), ErrorCode::VersionMismatch);
         let remedy = e.details().unwrap()["remedy"].as_str().unwrap().to_owned();
         assert!(remedy.contains("propel vm upgrade --force"), "{remedy}");
         assert!(
-            remedy.contains(&format!("{instances} instance(s), {builds} build(s)")),
+            remedy.contains(&format!(
+                "{instances} instance(s), {builds} build(s), {} background job(s)",
+                disk + pushes
+            )),
             "{remedy}"
         );
         let mut said = Said::default();

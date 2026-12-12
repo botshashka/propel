@@ -234,3 +234,46 @@ fn prune_retires_hibernate_snapshots_by_generation_never_by_count() {
     );
     assert!(crate::snapshots::load(store, &second.id).is_ok());
 }
+
+#[test]
+fn an_asleep_wake_needs_the_store_its_snapshot_s_memory_is_only_in() {
+    use crate::manifest::{RemoteTier, RemoteTierState};
+    let e = env();
+    let h = host();
+    // Nothing committed, or a snapshot restorable here: no store needed.
+    assert_eq!(store_needed(&e.store, &e.vol, InstanceState::Asleep, &h), None);
+    let mut m = hibernate(&e);
+    let v = volume::load(&e.store, &e.vol.id).unwrap();
+    assert_eq!(store_needed(&e.store, &v, InstanceState::Asleep, &h), None);
+    // Its memory only in an object store this daemon has no credentials for.
+    m.artifacts.mem.tiers.disk = None;
+    m.artifacts.mem.tiers.remote = Some(RemoteTier {
+        state: RemoteTierState::Ready,
+        store: "https://s3.example.com/bkt".into(),
+        key_prefix: "propel/snapshots/fp/x".into(),
+        format: crate::chunks::FORMAT.into(),
+        page_bytes: crate::chunks::DEFAULT_PAGE_BYTES,
+        compression: crate::chunks::COMPRESSION.into(),
+        index_sha256: Sha256Hex([1; 32]),
+        chunks_sha256: Sha256Hex([2; 32]),
+        bytes: 1,
+        public: false,
+        extra: Default::default(),
+    });
+    crate::snapshots::write_manifest(&e.store, &m).unwrap();
+    assert_eq!(
+        store_needed(&e.store, &v, InstanceState::Asleep, &h),
+        Some(m.id.clone())
+    );
+    // Only an asleep instance is held back; a daemon with that store restores it.
+    assert_eq!(store_needed(&e.store, &v, InstanceState::Stopped, &h), None);
+    let there = e
+        .store
+        .clone()
+        .with_remote(Some("https://s3.example.com/bkt".into()));
+    assert_eq!(store_needed(&there, &v, InstanceState::Asleep, &h), None);
+    // Another reason besides (another host): a cold boot, as before.
+    let mut other = h.clone();
+    other.host_kernel.release = "other".into();
+    assert_eq!(store_needed(&e.store, &v, InstanceState::Asleep, &other), None);
+}

@@ -252,6 +252,9 @@ struct State {
     /// When a login started the running wake (for [`WakeStats::last_ms`]).
     woke_at: Option<Instant>,
     last_wake_ms: Option<f64>,
+    /// When the first login of the instance starting (or live) behind this gate became a player
+    /// ([`JOINED_AFTER`]): where a restore's `bytes_before_login` is cut.
+    first_joined: Option<Instant>,
 }
 
 struct Shared {
@@ -304,7 +307,7 @@ fn apply(st: &mut State, gate: Gate, handoff: bool) {
         _ => None,
     };
     match &gate {
-        Gate::Starting { .. } => {}
+        Gate::Starting { .. } => st.first_joined = None,
         Gate::Live { .. } => {
             if let Some(t) = st.woke_at.take() {
                 st.last_wake_ms = Some(crate::boot::ms(t.elapsed()));
@@ -397,6 +400,7 @@ impl Forwarder {
                 waking: None,
                 woke_at: None,
                 last_wake_ms: None,
+                first_joined: None,
             }),
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -601,6 +605,11 @@ impl GateHandle {
             .collect();
         v.sort_by_key(|(id, _)| *id);
         v.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// When the first player joined the instance behind this gate (see [`JOINED_AFTER`]).
+    pub fn first_joined(&self) -> Option<Instant> {
+        self.shared.lock().first_joined
     }
 
     /// Connections being proxied right now.
@@ -981,9 +990,12 @@ fn serve(sh: &Arc<Shared>, i: usize, client: TcpStream) {
             seen += n;
             if seen >= sh.opts.joined_after
                 && let Some(player) = pending.take()
-                && let Some(s) = sh.lock().conns.get_mut(&id)
             {
-                s.player = Some(player);
+                let mut st = sh.lock();
+                if let Some(s) = st.conns.get_mut(&id) {
+                    s.player = Some(player);
+                    st.first_joined.get_or_insert_with(Instant::now);
+                }
             }
         });
         // The guest dropped a game client (a kick, a failed login): nothing more to say to it,

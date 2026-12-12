@@ -20,8 +20,8 @@ use futures_util::StreamExt;
 use propel_proto::api::{
     API_HEADER, BuildEvent, BuildPhase, CheckpointRequest, CreateInstanceRequest, CreateNetworkRequest,
     CreateSnapshotRequest, CreateVolumeRequest, ExecRequest, HibernateEvent, HibernatePhase,
-    HibernateRequest, MAX_SPAWN_COUNT, NDJSON, PruneRequest, ResetRequest, SHA256_HEADER, WakePolicy,
-    WakeRequest,
+    HibernateRequest, MAX_SPAWN_COUNT, NDJSON, PruneRequest, PullRequest, PushRequest, ResetRequest,
+    SHA256_HEADER, WakePolicy, WakeRequest,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -219,8 +219,10 @@ pub fn router(backend: Arc<dyn Backend>, activity: Arc<Activity>) -> Router {
         .route("/v1/blobs", post(put_blob).layer(DefaultBodyLimit::disable()))
         .route("/v1/snapshots", post(create_snapshot).get(list_snapshots))
         .route("/v1/snapshots/prune", post(prune))
+        .route("/v1/snapshots/pull", post(pull_snapshot))
         .route("/v1/snapshots/{id}", get(get_snapshot).delete(delete_snapshot))
         .route("/v1/snapshots/{id}/warm", post(warm))
+        .route("/v1/snapshots/{id}/push", post(push_snapshot))
         .route("/v1/instances", post(spawn).get(list_instances))
         .route("/v1/instances/{id}", get(get_instance).delete(kill))
         .route("/v1/instances/{id}/reset", post(reset))
@@ -415,6 +417,31 @@ async fn delete_snapshot(
 async fn prune(State(app): State<App>, ApiJson(req): ApiJson<PruneRequest>) -> Result<Response, ApiError> {
     let _g = InFlight::new(&app.activity);
     Ok(Json(blocking(&app, move |b| b.prune(&req)).await?).into_response())
+}
+
+async fn push_snapshot(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    ApiJson(req): ApiJson<PushRequest>,
+) -> Result<Response, ApiError> {
+    let _g = InFlight::new(&app.activity);
+    Ok(Json(blocking(&app, move |b| b.push_snapshot(&id, req)).await?).into_response())
+}
+
+async fn pull_snapshot(
+    State(app): State<App>,
+    ApiJson(req): ApiJson<PullRequest>,
+) -> Result<Response, ApiError> {
+    let _g = InFlight::new(&app.activity);
+    if req.remote.is_empty() {
+        return Err(invalid("`remote` names the snapshot to pull"));
+    }
+    let (snap, new) = blocking(&app, move |b| b.pull_snapshot(req)).await?;
+    Ok(if new {
+        created(&snap)
+    } else {
+        Json(snap).into_response()
+    })
 }
 
 async fn warm(State(app): State<App>, Path(id): Path<String>) -> Result<Response, ApiError> {

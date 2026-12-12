@@ -79,19 +79,34 @@ daemon_wait() {
 
 # `daemon_flags [SERVE FLAGS…]`: the daemon runs with these `propel serve` flags (none: the
 # unit's own command line), restarted if it ran with others. A restart kills every instance.
+# `DAEMON_ENV="K=V …"` (no spaces inside a value) adds `Environment=` lines: the object store's
+# credentials (remote.sh). The drop-in records only their hash.
 daemon_flags() {
-  local want="$*" have=""
-  if [ -f "$DROPIN" ]; then have=$(sed -n 's/^# flags: //p' "$DROPIN"); fi
-  if [ "$want" = "$have" ] && systemctl is-active -q propel.service; then
+  local want="$*" have="" env="${DAEMON_ENV:-}" envsum="" had="" kv
+  local -a envs=()
+  read -r -a envs <<< "$env"
+  [ -z "$env" ] || envsum=$(sha256sum <<< "$env" | cut -c1-16)
+  if sudo test -f "$DROPIN"; then
+    have=$(sudo sed -n 's/^# flags: //p' "$DROPIN")
+    had=$(sudo sed -n 's/^# env: //p' "$DROPIN")
+  fi
+  if [ "$want" = "$have" ] && [ "$envsum" = "$had" ] && systemctl is-active -q propel.service; then
     daemon_wait
     return 0
   fi
-  if [ -z "$want" ]; then
+  if [ -z "$want" ] && [ -z "$env" ]; then
     sudo rm -f "$DROPIN"
   else
     sudo mkdir -p "$(dirname "$DROPIN")"
-    printf '# flags: %s\n[Service]\nExecStart=\nExecStart=%s serve %s\n' "$want" "$P" "$want" \
-      | sudo tee "$DROPIN" > /dev/null
+    # Created with its mode first (credentials: 0600), then filled: tee keeps the mode.
+    sudo install -m "$([ -z "$env" ] && echo 0644 || echo 0600)" /dev/null "$DROPIN"
+    {
+      printf '# flags: %s\n' "$want"
+      [ -z "$envsum" ] || printf '# env: %s\n' "$envsum"
+      printf '[Service]\n'
+      for kv in "${envs[@]}"; do printf 'Environment=%s\n' "$kv"; done
+      [ -z "$want" ] || printf 'ExecStart=\nExecStart=%s serve %s\n' "$P" "$want"
+    } | sudo tee "$DROPIN" > /dev/null
   fi
   sudo systemctl daemon-reload
   sudo systemctl restart propel.service
