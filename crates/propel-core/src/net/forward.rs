@@ -1082,7 +1082,9 @@ fn pipe(mut from: TcpStream, mut to: TcpStream, mut seen: impl FnMut(usize)) {
 #[cfg(test)]
 pub(crate) mod testutil;
 
-#[cfg(test)]
+// The forwarders run in the Linux daemon; on Windows, loopback TCP reports a peer's close (and
+// its timing) differently.
+#[cfg(all(test, unix))]
 mod tests;
 
 #[cfg(test)]

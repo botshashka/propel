@@ -131,8 +131,6 @@ fn an_unreachable_target_is_refused_and_eof_propagates() {
     server.join().unwrap();
 }
 
-// The forwarders run in the Linux daemon; Windows' loopback reports a peer's close differently.
-#[cfg(unix)]
 #[test]
 fn binding_a_taken_port_names_it_and_drop_stops_listening() {
     // A fixed port below the ephemeral range (32768+): once dropped, no other test's `bind(0)`
@@ -322,8 +320,6 @@ fn garbage_slow_and_idle_game_port_clients_are_refused() {
     wait_until(|| f.sessions() == 0 && f.stats().refused == 3 && f.stats().proxied == 0);
 }
 
-// The forwarders run in the Linux daemon; Windows' loopback reports a peer's close differently.
-#[cfg(unix)]
 #[test]
 fn a_drain_holds_reconnects_across_the_old_guests_teardown_into_the_new_one() {
     let paper_a = FakePaper::start();
@@ -412,8 +408,6 @@ fn a_drain_holds_reconnects_across_the_old_guests_teardown_into_the_new_one() {
     );
 }
 
-// The forwarders run in the Linux daemon; Windows' loopback reports a peer's close differently.
-#[cfg(unix)]
 #[test]
 fn an_uncooperative_client_is_cut_at_the_drain_timeout_and_held_reconnects_stay() {
     let paper_a = FakePaper::start();
@@ -490,8 +484,6 @@ fn idling_a_handed_off_gate_closes_its_held_reconnects() {
 /// `Login Start`'s name is unauthenticated: a client that never gets past `online-mode`
 /// encryption must not be a player a reset sends `/transfer` for (to the host it named), nor
 /// keep a session once the guest has dropped it.
-// The forwarders run in the Linux daemon; Windows' loopback reports a peer's close differently.
-#[cfg(unix)]
 #[test]
 fn a_login_the_guest_never_accepted_is_no_player_and_ends_with_the_guests_half() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
