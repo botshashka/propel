@@ -1629,7 +1629,7 @@ TOML
   disk_ready "$snap"
   grep -F '"path": "/minecraft/client", "status": 200' "$MOCK/ygg.log" > /dev/null \
     || { cat "$MOCK/ygg.log" >&2; die "IT-18: Paper never fetched the mock's service discovery"; }
-  : > "$MOCK/ygg.log"
+  sudo truncate -s 0 "$MOCK/ygg.log"
   # (1) + (2): a plain spawn, then a zero-kick reset with the player online.
   f=$IT/it18-1.json
   spawn_into "$f" it-online --name it18 || die "IT-18: spawn failed"
