@@ -1,0 +1,866 @@
+//! A simulated host for the capacity rules (spec §3.3): its RAM, the 2 MiB pool and what holds
+//! them — hot files, what guests faulted in, tmpfs staging copies — driven through the code the
+//! daemon runs: the admissions ([`crate::instance::admit_on`], [`crate::instance::room_on`],
+//! [`crate::snapshots::hot::admit_hot`]), the pool's grows and hand-backs
+//! ([`crate::hugepool::ensure_usable`], [`crate::hugepool::release`]) and the eviction of idle
+//! hot tiers ([`crate::snapshots::evict_one`], [`crate::snapshots::rm`]) over a real store.
+//!
+//! A seeded chaos driver ([`Model::step`]) builds, spawns, faults, kills, checkpoints,
+//! hibernates, wakes, removes and reboots at random, and after every step checks what must
+//! always hold ([`Model::check`]): no 2 MiB page Propel grew goes unrecorded, nothing is
+//! promised that the host can't deliver (`MemAvailable` stays ≥ 256 MiB past every live guest's
+//! untouched promise, the pool covers its guests' untouched pages), a refusal leaves instances,
+//! reservations and the pool's growth as they were and names its own resource in its own unit,
+//! and no hot tier a live instance maps is ever evicted.
+
+use crate::hugepool::{PAGE_BYTES, PoolSys};
+use crate::instance::{RamUse, Reservation};
+use crate::manifest::{HotKind, HotTier, Manifest};
+use crate::snapshots::hot::{HotEnv, HotFile};
+use crate::store::Store;
+use crate::{PropelError, Result};
+use propel_proto::ErrorCode;
+use propel_proto::api::MemoryBacking;
+use std::cell::Cell;
+use std::path::Path;
+
+pub const MIB: u64 = 1 << 20;
+/// The floor `MemAvailable` never goes below past every untouched promise: the kernel's OOM
+/// killer stays away.
+pub const OOM_FLOOR: u64 = 256 * MIB;
+/// What a staged `vmstate` may take besides guest memory (as the daemon admits it).
+const VMSTATE: u64 = 16 * MIB;
+
+/// splitmix64: small, seedable, good enough to pick steps.
+#[derive(Debug, Clone)]
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng(seed)
+    }
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    /// Uniform in `0..n` (`n > 0`).
+    pub fn below(&mut self, n: u64) -> u64 {
+        self.next_u64() % n
+    }
+    pub fn chance(&mut self, percent: u64) -> bool {
+        self.below(100) < percent
+    }
+}
+
+/// The kernel's side of the host: RAM and the 2 MiB pool.
+#[derive(Debug)]
+pub struct Host {
+    /// `MemTotal`.
+    pub ram: u64,
+    /// What the OS and everything but Propel hold.
+    pub os: u64,
+    /// `nr_hugepages` before Propel grew anything (a static share).
+    pub baseline: u64,
+    /// The most pages a grow still finds (fragmentation), beyond what RAM allows.
+    pub frag: Cell<u64>,
+    pool: Cell<u64>,
+    grown: Cell<u64>,
+    /// Pages hugetlb-2m guests faulted in.
+    guest_pages: Cell<u64>,
+    /// Bytes 4 KiB guests and build VMs faulted in.
+    anon: Cell<u64>,
+    /// Bytes of tmpfs staging copies.
+    staging: Cell<u64>,
+    hugetlbfs: std::path::PathBuf,
+    tmpfs_hot: std::path::PathBuf,
+}
+
+impl Host {
+    pub fn new(store: &Store, ram: u64, os: u64, baseline: u64) -> Host {
+        Host {
+            ram,
+            os,
+            baseline,
+            frag: Cell::new(u64::MAX),
+            pool: Cell::new(baseline),
+            grown: Cell::new(0),
+            guest_pages: Cell::new(0),
+            anon: Cell::new(0),
+            staging: Cell::new(0),
+            hugetlbfs: store.hot_dir(&HotKind::Hugetlbfs),
+            tmpfs_hot: store.hot_dir(&HotKind::Tmpfs),
+        }
+    }
+
+    /// Pages hugetlbfs hot files hold.
+    pub fn hot_pages(&self) -> u64 {
+        crate::hugepool::files_pages(&self.hugetlbfs)
+    }
+
+    /// Bytes tmpfs hot files hold.
+    pub fn tmpfs_hot_bytes(&self) -> u64 {
+        std::fs::read_dir(&self.tmpfs_hot)
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| e.metadata().ok())
+                    .map(|m| m.len())
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+
+    /// `MemAvailable`: what is left once the pool, faulted memory and tmpfs are taken.
+    pub fn available(&self) -> u64 {
+        self.ram
+            .saturating_sub(self.os)
+            .saturating_sub(self.pool.get() * PAGE_BYTES)
+            .saturating_sub(self.anon.get())
+            .saturating_sub(self.staging.get())
+            .saturating_sub(self.tmpfs_hot_bytes())
+    }
+
+    /// Pages in the pool nothing holds.
+    pub fn free_pages(&self) -> u64 {
+        self.pool
+            .get()
+            .saturating_sub(self.hot_pages() + self.guest_pages.get())
+    }
+
+    pub fn pool(&self) -> u64 {
+        self.pool.get()
+    }
+}
+
+impl PoolSys for Host {
+    fn total(&self) -> Result<u64> {
+        Ok(self.pool.get())
+    }
+    fn usable(&self) -> Result<u64> {
+        Ok(self.free_pages())
+    }
+    /// Grows by what RAM and fragmentation allow (the kernel's partial grant), or shrinks down to
+    /// the pages in use (the kernel frees only free ones).
+    fn set_total(&self, n: u64) -> Result<()> {
+        let now = self.pool.get();
+        if n > now {
+            let can = (self.available() / PAGE_BYTES).min(self.frag.get());
+            self.pool.set(now + (n - now).min(can));
+        } else {
+            let used = self.hot_pages() + self.guest_pages.get();
+            self.pool.set(n.max(used));
+        }
+        Ok(())
+    }
+    fn grown(&self) -> u64 {
+        self.grown.get()
+    }
+    fn set_grown(&self, n: u64) -> Result<()> {
+        self.grown.set(n);
+        Ok(())
+    }
+    fn fixed(&self) -> bool {
+        false
+    }
+    fn mem_available(&self) -> Option<u64> {
+        Some(self.available())
+    }
+}
+
+/// A [`HotEnv`] over the simulated host: a removed hot file hands the pool back what nothing
+/// holds beyond `keep` (live instances' untouched pages), as the daemon's does.
+struct Env<'a> {
+    host: &'a Host,
+    keep: u64,
+}
+
+impl HotEnv for Env<'_> {
+    fn mount(&self, _: &HotKind) -> Result<()> {
+        Ok(())
+    }
+    fn check(&self, _: &HotKind) -> Result<()> {
+        Ok(())
+    }
+    fn create(&self, kind: &HotKind, path: &Path, bytes: u64) -> Result<HotFile> {
+        Err(PropelError::Internal(format!(
+            "the model creates its hot files itself ({kind:?} {} of {bytes})",
+            path.display()
+        )))
+    }
+    fn release(&self, _: &HotKind) {
+        crate::hugepool::release(self.host, self.keep);
+    }
+}
+
+/// Something holding capacity: an instance (its pid known, so what it faulted in is read) or a
+/// hold ahead of instances or VMs (no pid: admissions count it whole).
+#[derive(Debug)]
+struct Holder {
+    res: Reservation,
+    /// What it really faulted in (the truth the invariants check).
+    consumed: u64,
+    /// An instance: its id, snapshot and record lock (its record makes it live to the store).
+    instance: Option<(String, String, std::fs::File)>,
+}
+
+impl Holder {
+    fn is_instance(&self) -> bool {
+        self.instance.is_some()
+    }
+    fn snapshot(&self) -> Option<&str> {
+        self.instance.as_ref().map(|(_, s, _)| s.as_str())
+    }
+    fn size(&self) -> u64 {
+        match self.res {
+            Reservation::Hugepages { pages, .. } => pages,
+            Reservation::Ram { bytes, .. } | Reservation::Sandbox { bytes, .. } => bytes,
+        }
+    }
+}
+
+/// What a step did, for the log a failure prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Done,
+    Refused(String),
+    Skipped,
+}
+
+/// The simulated host, a real store on it, and everything holding capacity.
+pub struct Model {
+    _dir: tempfile::TempDir,
+    pub store: Store,
+    pub host: Host,
+    pub backing: MemoryBacking,
+    /// Every instance's memory.
+    pub mem: u64,
+    holders: Vec<Holder>,
+    clock: i64,
+    pub log: Vec<String>,
+}
+
+impl std::fmt::Debug for Model {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Model")
+            .field("host", &self.host)
+            .field("backing", &self.backing)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Model {
+    pub fn new(ram: u64, os: u64, baseline: u64, backing: MemoryBacking, mem: u64) -> Model {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(&d.path().join("home"), &d.path().join("run"));
+        for dir in [
+            store.snapshots_dir(),
+            store.instances(),
+            store.hot_dir(&HotKind::Hugetlbfs),
+            store.hot_dir(&HotKind::Tmpfs),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let host = Host::new(&store, ram, os, baseline);
+        Model {
+            _dir: d,
+            store,
+            host,
+            backing,
+            mem,
+            holders: Vec::new(),
+            clock: 0,
+            log: Vec::new(),
+        }
+    }
+
+    fn hot_kind(&self) -> HotKind {
+        if self.backing == MemoryBacking::Hugetlb2m {
+            HotKind::Hugetlbfs
+        } else {
+            HotKind::Tmpfs
+        }
+    }
+
+    fn reservation(&self) -> Reservation {
+        Reservation::for_backing(self.backing, u32::try_from(self.mem / MIB).unwrap())
+    }
+
+    /// Live holders' untouched `(pages, bytes)` as an admission reads them: an instance's
+    /// faulted memory is known, a hold's isn't (counted whole).
+    fn live(&self) -> (u64, u64) {
+        let (rs, used) = self.views();
+        crate::instance::outstanding(&rs, &|r| match r {
+            Reservation::Hugepages { fc_pid: Some(i), .. } | Reservation::Ram { fc_pid: Some(i), .. } => {
+                used[*i as usize]
+            }
+            _ => 0,
+        })
+    }
+
+    /// The truth: every holder's real untouched share.
+    fn truly_outstanding(&self) -> (u64, u64) {
+        let (rs, _) = self.views();
+        let used: Vec<u64> = self.holders.iter().map(|h| h.consumed).collect();
+        let tagged: Vec<Reservation> = rs
+            .iter()
+            .enumerate()
+            .map(|(i, r)| r.with_pid(u32::try_from(i).unwrap()))
+            .collect();
+        crate::instance::outstanding(&tagged, &|r| match r {
+            Reservation::Hugepages { fc_pid: Some(i), .. } | Reservation::Ram { fc_pid: Some(i), .. } => {
+                used[*i as usize]
+            }
+            _ => 0,
+        })
+    }
+
+    /// Reservations, instances tagged with their index as a pid, and what each consumed.
+    fn views(&self) -> (Vec<Reservation>, Vec<u64>) {
+        let rs = self
+            .holders
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                if h.is_instance() {
+                    h.res.with_pid(u32::try_from(i).unwrap())
+                } else {
+                    h.res
+                }
+            })
+            .collect();
+        (rs, self.holders.iter().map(|h| h.consumed).collect())
+    }
+
+    /// Evicts one idle hot tier (never one of `except`'s or a live instance's), checking the
+    /// choice.
+    fn evict(&self, except: &[&str]) -> bool {
+        let env = Env {
+            host: &self.host,
+            keep: self.live().0,
+        };
+        match crate::snapshots::evict_one(&self.store, except, &env) {
+            Some(e) => {
+                assert!(
+                    !except.contains(&e.id.as_str()),
+                    "evicted {} it was told to keep",
+                    e.id
+                );
+                assert!(
+                    !self.holders.iter().any(|h| h.snapshot() == Some(e.id.as_str())),
+                    "evicted {}, which a live instance maps",
+                    e.id
+                );
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn snapshots(&self) -> Vec<Manifest> {
+        crate::snapshots::list(&self.store)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| e.manifest.ok())
+            .collect()
+    }
+
+    /// A new snapshot of the model's memory with its hot file (already admitted) and, when
+    /// `durable`, a ready disk tier.
+    fn commit_snapshot(&mut self, durable: bool) -> String {
+        let mut m = crate::manifest::tests::sample_in(&self.store);
+        self.clock += 1;
+        let now = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(self.clock);
+        m.id = crate::store::snapshot_id();
+        m.name = None;
+        m.created_at = now;
+        m.expires_at = now + jiff::SignedDuration::from_hours(24 * 7);
+        m.artifacts.mem.bytes = self.mem;
+        let kind = self.hot_kind();
+        let path = self.store.hot_path(&kind, &m.id);
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(self.mem).unwrap();
+        m.artifacts.mem.tiers.hot = Some(HotTier {
+            kind,
+            path: path.to_string_lossy().into_owned(),
+            extra: Default::default(),
+        });
+        if !durable {
+            m.artifacts.mem.tiers.disk = None;
+        }
+        crate::snapshots::write_manifest(&self.store, &m).unwrap();
+        m.id
+    }
+
+    /// Re-warms snapshot `m`'s evicted hot tier from its disk tier (as a spawn does).
+    fn rewarm(&self, m: &mut Manifest) {
+        let kind = self.hot_kind();
+        let path = self.store.hot_path(&kind, &m.id);
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(m.artifacts.mem.bytes).unwrap();
+        m.artifacts.mem.tiers.hot = Some(HotTier {
+            kind,
+            path: path.to_string_lossy().into_owned(),
+            extra: Default::default(),
+        });
+        crate::snapshots::write_manifest(&self.store, m).unwrap();
+    }
+
+    fn hot_ready(m: &Manifest) -> bool {
+        crate::snapshots::hot_state(m) == crate::snapshots::HotState::Present
+    }
+
+    fn admit_hot(&self, except: &[&str]) -> Result<()> {
+        let kind = self.hot_kind();
+        crate::instance::with_eviction(
+            || crate::snapshots::hot::admit_hot(&self.host, &|| self.live(), &kind, self.mem),
+            || self.evict(except),
+        )
+    }
+
+    fn start_instance(&mut self, snapshot: &str) {
+        let id = crate::instance::instance_id();
+        let mut r = crate::instance::testing::record(&id, None, propel_proto::api::InstanceState::Ready);
+        r.instance.snapshot = snapshot.to_owned();
+        let lock = crate::instance::testing::put(&self.store.instances(), &id, Some(&r), true).unwrap();
+        self.holders.push(Holder {
+            res: self.reservation(),
+            consumed: 0,
+            instance: Some((id, snapshot.to_owned(), lock)),
+        });
+    }
+
+    /// Ends holder `i`. An instance's faulted memory goes back to the host and its record goes
+    /// (its lock with the returned holder); a hold's use is the step's own to account.
+    fn end(&mut self, i: usize) -> Holder {
+        let h = self.holders.remove(i);
+        if let Some((id, _, _)) = &h.instance {
+            match h.res {
+                Reservation::Hugepages { .. } => self
+                    .host
+                    .guest_pages
+                    .set(self.host.guest_pages.get() - h.consumed),
+                _ => self.host.anon.set(self.host.anon.get() - h.consumed),
+            }
+            let _ = std::fs::remove_dir_all(self.store.instances().join(id));
+        }
+        h
+    }
+
+    /// Pushes hold `res` (no pid: admissions count it whole); returns its index.
+    fn hold(&mut self, res: Reservation) -> usize {
+        self.holders.push(Holder {
+            res,
+            consumed: 0,
+            instance: None,
+        });
+        self.holders.len() - 1
+    }
+
+    fn hold_index(&self) -> usize {
+        self.holders.iter().position(|h| !h.is_instance()).unwrap()
+    }
+
+    /// An instance's end: its reservation goes, the pool keeps one instance's worth.
+    fn kill(&mut self, i: usize) {
+        let h = self.end(i);
+        drop(h);
+        let linger = crate::backing::pages_for(self.mem / MIB);
+        crate::hugepool::release(&self.host, self.live().0 + linger);
+    }
+
+    // ---- steps --------------------------------------------------------------------------------
+
+    /// `propel build`: the bake and snapshot VMs' RAM held, the staging copy, the hot tier.
+    pub fn build(&mut self, durable: bool) -> Result<String> {
+        let room = 2 * self.mem + VMSTATE;
+        crate::instance::with_eviction(
+            || crate::instance::room_on(&self.host, &|| self.live(), 0, room, RamUse::Build),
+            || self.evict(&[]),
+        )?;
+        let hold = self.hold(Reservation::Ram {
+            bytes: room,
+            fc_pid: None,
+        });
+        // The snapshot VM faults its memory in, it is copied to tmpfs, then killed.
+        self.host.anon.set(self.host.anon.get() + self.mem);
+        self.holders[hold].consumed = self.mem;
+        self.check("build: the VM ran");
+        self.host.staging.set(self.host.staging.get() + self.mem);
+        self.holders[hold].consumed = 2 * self.mem;
+        self.check("build: staged");
+        self.host.anon.set(self.host.anon.get() - self.mem);
+        self.end(hold);
+        self.check("build: the VM is gone");
+        let r = self.admit_hot(&[]);
+        let out = r.map(|()| self.commit_snapshot(durable));
+        self.host.staging.set(self.host.staging.get() - self.mem);
+        out
+    }
+
+    /// `propel spawn`: room for the hot tier and the instance checked first, the hot tier
+    /// re-warmed if it was evicted, then the instance admitted.
+    pub fn spawn(&mut self, id: &str) -> Result<()> {
+        let Ok(mut m) = crate::snapshots::load(&self.store, id) else {
+            return Ok(());
+        };
+        let each = self.reservation();
+        if !Self::hot_ready(&m) {
+            if !crate::snapshots::disk_ready(&m) {
+                return Ok(()); // lost
+            }
+            let (hot_pages, hot_ram) = match self.hot_kind() {
+                HotKind::Hugetlbfs => (crate::hugepool::pages_for_bytes(self.mem), 0),
+                _ => (0, self.mem),
+            };
+            let (pages, ram) = crate::checkpoint::room(each, 1, hot_ram);
+            let what = RamUse::of(&each).unwrap_or(RamUse::TmpfsHot);
+            crate::instance::with_eviction(
+                || crate::instance::room_on(&self.host, &|| self.live(), hot_pages + pages, ram, what),
+                || self.evict(&[id]),
+            )?;
+            self.admit_hot(&[id])?;
+            self.rewarm(&mut m);
+        }
+        crate::instance::with_eviction(
+            || crate::instance::admit_on(&self.host, &|| self.live(), each),
+            || self.evict(&[id]),
+        )?;
+        self.start_instance(id);
+        Ok(())
+    }
+
+    /// Instance `i` faults in `n` more (up to its reservation).
+    fn fault_holder(&mut self, i: usize, n: u64) {
+        let h = &mut self.holders[i];
+        let n = n.min(h.size() - h.consumed);
+        h.consumed += n;
+        match h.res {
+            Reservation::Hugepages { .. } => self.host.guest_pages.set(self.host.guest_pages.get() + n),
+            _ => self.host.anon.set(self.host.anon.get() + n),
+        }
+    }
+
+    /// A live instance faults in part of its memory.
+    pub fn fault(&mut self, rng: &mut Rng) {
+        let live: Vec<usize> = (0..self.holders.len())
+            .filter(|&i| self.holders[i].is_instance())
+            .collect();
+        if live.is_empty() {
+            return;
+        }
+        let i = live[rng.below(live.len() as u64) as usize];
+        let left = self.holders[i].size() - self.holders[i].consumed;
+        if left > 0 {
+            let n = 1 + rng.below(left);
+            self.fault_holder(i, n);
+        }
+    }
+
+    /// `propel snap [--fork N]`: room for the hot tier, the staging copy and the forks, held for
+    /// the forks until they admit themselves; the instance carries on from the new snapshot.
+    pub fn checkpoint(&mut self, i: usize, forks: u32) -> Result<()> {
+        let parent = self.holders[i].snapshot().unwrap().to_owned();
+        let kind = self.hot_kind();
+        let fork = self.reservation();
+        let (fork_pages, fork_ram) = crate::checkpoint::room(fork, forks, 0);
+        let (hot_pages, hot_ram) = match kind {
+            HotKind::Hugetlbfs => (crate::hugepool::pages_for_bytes(self.mem), 0),
+            _ => (0, self.mem),
+        };
+        crate::instance::with_eviction(
+            || {
+                crate::instance::room_on(
+                    &self.host,
+                    &|| self.live(),
+                    hot_pages + fork_pages,
+                    self.mem + hot_ram + fork_ram,
+                    RamUse::CheckpointStaging,
+                )
+            },
+            || self.evict(&[parent.as_str()]),
+        )?;
+        if forks > 0 {
+            self.hold(crate::checkpoint::forks_reservation(fork, forks));
+        }
+        // The hot file is created up front (admitted again, as the daemon's create does); a
+        // refusal drops the forks' hold.
+        if let Err(e) = self.admit_hot(&[parent.as_str()]) {
+            if forks > 0 {
+                let h = self.hold_index();
+                self.end(h);
+            }
+            return Err(e);
+        }
+        let new = self.commit_snapshot(true);
+        self.check("checkpoint: hot file");
+        // Pause, snapshot into tmpfs, kill; the copy goes into the hot file.
+        self.host.staging.set(self.host.staging.get() + self.mem);
+        self.check("checkpoint: staged");
+        let old = self.end(i);
+        self.host.staging.set(self.host.staging.get() - self.mem);
+        // The successor takes over the reservation, untouched again.
+        drop(old);
+        self.start_instance(&new);
+        // The forks: the hold goes, each admits itself.
+        if forks > 0 {
+            let hold = self.hold_index();
+            self.end(hold);
+            for _ in 0..forks {
+                if crate::instance::with_eviction(
+                    || crate::instance::admit_on(&self.host, &|| self.live(), fork),
+                    || self.evict(&[new.as_str()]),
+                )
+                .is_ok()
+                {
+                    self.start_instance(&new);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `propel hibernate` of a 4 KiB instance: the staging copy admitted before the pause.
+    pub fn hibernate(&mut self, i: usize) -> Result<()> {
+        let room = self.mem + VMSTATE;
+        crate::instance::with_eviction(
+            || crate::instance::room_on(&self.host, &|| self.live(), 0, room, RamUse::HibernateStaging),
+            || self.evict(&[]),
+        )?;
+        let hold = self.hold(Reservation::Ram {
+            bytes: room,
+            fc_pid: None,
+        });
+        self.host.staging.set(self.host.staging.get() + self.mem);
+        self.holders[hold].consumed = self.mem;
+        self.check("hibernate: staged");
+        self.kill(i);
+        let hold = self.hold_index();
+        self.end(hold);
+        self.check("hibernate: the VM is gone");
+        self.host.staging.set(self.host.staging.get() - self.mem);
+        Ok(())
+    }
+
+    /// `propel snapshots rm`: refused (`in_use`) while a live instance restores from it.
+    pub fn rm(&mut self, id: &str) -> Result<()> {
+        let env = Env {
+            host: &self.host,
+            keep: self.live().0,
+        };
+        crate::snapshots::rm(&self.store, id, None, &env).map(drop)
+    }
+
+    /// The VM rebooted (or the daemon's host did): no instance, the pool back to its baseline,
+    /// Propel's record of its growth gone with `/run`, every hot file gone.
+    pub fn reboot(&mut self) {
+        while !self.holders.is_empty() {
+            self.end(0);
+        }
+        self.host.pool.set(self.host.baseline);
+        self.host.grown.set(0);
+        self.host.staging.set(0);
+        for kind in [HotKind::Hugetlbfs, HotKind::Tmpfs] {
+            let dir = self.store.hot_dir(&kind);
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// One random step; refusals are checked, anything else fails the run.
+    pub fn step(&mut self, rng: &mut Rng) -> Outcome {
+        self.host
+            .frag
+            .set(if rng.chance(20) { rng.below(2048) } else { u64::MAX });
+        let before = self.state();
+        let snaps = self.snapshots();
+        let instances: Vec<usize> = (0..self.holders.len())
+            .filter(|&i| self.holders[i].is_instance())
+            .collect();
+        let pick_snap = |rng: &mut Rng| {
+            (!snaps.is_empty()).then(|| snaps[rng.below(snaps.len() as u64) as usize].id.clone())
+        };
+        let pick_inst = |rng: &mut Rng| {
+            (!instances.is_empty()).then(|| instances[rng.below(instances.len() as u64) as usize])
+        };
+        let (what, r): (String, Result<()>) = match rng.below(100) {
+            0..15 => {
+                let durable = rng.chance(85);
+                ("build".into(), self.build(durable).map(drop))
+            }
+            15..40 => match pick_snap(rng) {
+                Some(s) => (format!("spawn {s}"), self.spawn(&s)),
+                None => return Outcome::Skipped,
+            },
+            40..60 => {
+                self.fault(rng);
+                ("fault".into(), Ok(()))
+            }
+            60..72 => match pick_inst(rng) {
+                Some(i) => {
+                    self.kill(i);
+                    ("kill".into(), Ok(()))
+                }
+                None => return Outcome::Skipped,
+            },
+            72..80 => match pick_inst(rng) {
+                Some(i) => {
+                    let forks = u32::try_from(rng.below(3)).unwrap();
+                    (format!("snap --fork {forks}"), self.checkpoint(i, forks))
+                }
+                None => return Outcome::Skipped,
+            },
+            80..86 => match pick_inst(rng) {
+                Some(i) if self.backing != MemoryBacking::Hugetlb2m => {
+                    ("hibernate".into(), self.hibernate(i))
+                }
+                _ => return Outcome::Skipped,
+            },
+            86..90 => {
+                // A wake of a hibernated (disk-only) instance: admitted, no hot tier.
+                let each = self.reservation();
+                let r = crate::instance::with_eviction(
+                    || crate::instance::admit_on(&self.host, &|| self.live(), each),
+                    || self.evict(&[]),
+                );
+                if r.is_ok() {
+                    self.start_instance("snp_durable");
+                }
+                ("wake".into(), r)
+            }
+            90..97 => match pick_snap(rng) {
+                Some(s) => {
+                    let r = self.rm(&s);
+                    match r {
+                        Err(e) if e.code() == ErrorCode::InUse => ("rm (in use)".into(), Ok(())),
+                        r => (format!("rm {s}"), r),
+                    }
+                }
+                None => return Outcome::Skipped,
+            },
+            _ => {
+                self.reboot();
+                ("reboot".into(), Ok(()))
+            }
+        };
+        let out = match r {
+            Ok(()) => Outcome::Done,
+            Err(e) => {
+                self.check_refusal(&what, &e, &before);
+                Outcome::Refused(e.to_string())
+            }
+        };
+        self.log.push(format!("{what}: {out:?}"));
+        self.check(&what);
+        out
+    }
+
+    /// What a refusal must leave as it was.
+    fn state(&self) -> (Vec<(Option<String>, Reservation)>, u64) {
+        (
+            self.holders
+                .iter()
+                .map(|h| (h.instance.as_ref().map(|(id, _, _)| id.clone()), h.res))
+                .collect(),
+            self.host.grown.get(),
+        )
+    }
+
+    fn check_refusal(&self, what: &str, e: &PropelError, before: &(Vec<(Option<String>, Reservation)>, u64)) {
+        let ctx = || format!("{what}: {e}\n{}", self.log.join("\n"));
+        assert_eq!(e.code(), ErrorCode::CapacityExhausted, "{}", ctx());
+        let (now, grown) = self.state();
+        // A checkpoint refused after the pause is not a refusal: none is, here (the model admits
+        // everything up front, as the daemon does).
+        assert_eq!(
+            now,
+            before.0,
+            "a refusal left instances or holds behind: {}",
+            ctx()
+        );
+        assert!(grown <= before.1, "a refusal grew the pool: {}", ctx());
+        let PropelError::CapacityExhausted { unit, resource, .. } = e else {
+            unreachable!()
+        };
+        let expected: &[&str] = match unit.as_str() {
+            "pages" => &["2 MiB hugepages"],
+            "MiB" => &[
+                RamUse::Build.resource(),
+                RamUse::Guest4k.resource(),
+                RamUse::CheckpointStaging.resource(),
+                RamUse::HibernateStaging.resource(),
+                RamUse::TmpfsHot.resource(),
+            ],
+            other => panic!("unit {other:?}: {}", ctx()),
+        };
+        assert!(
+            expected.iter().any(|r| resource.starts_with(r)),
+            "resource {resource:?} for {unit}: {}",
+            ctx()
+        );
+        assert!(!resource.contains("gVisor"), "a foreign backend: {}", ctx());
+    }
+
+    /// What always holds.
+    pub fn check(&self, after: &str) {
+        let ctx = || format!("after {after}\n{:#?}\n{}", self.host, self.log.join("\n"));
+        let h = &self.host;
+        assert_eq!(
+            h.pool.get(),
+            h.baseline + h.grown.get(),
+            "every page Propel grew is recorded, and only those: {}",
+            ctx()
+        );
+        let (pages, bytes) = self.truly_outstanding();
+        assert!(
+            h.free_pages() >= pages,
+            "the pool can't deliver the {pages} pages live guests may still fault: {}",
+            ctx()
+        );
+        assert!(
+            h.available() >= bytes + OOM_FLOOR,
+            "MemAvailable {} MiB can't cover {} MiB live guests may still fault plus {} MiB: {}",
+            h.available() / MIB,
+            bytes / MIB,
+            OOM_FLOOR / MIB,
+            ctx()
+        );
+        for (_, snap, _) in self.holders.iter().filter_map(|h| h.instance.as_ref()) {
+            if snap == "snp_durable" {
+                continue;
+            }
+            let m = crate::snapshots::load(&self.store, snap).unwrap();
+            assert!(
+                Self::hot_ready(&m),
+                "{snap}'s hot tier went while an instance maps it: {}",
+                ctx()
+            );
+        }
+    }
+
+    /// Everything stopped and removed: the pool back to its baseline, nothing recorded.
+    pub fn teardown(&mut self) {
+        while let Some(i) = self.holders.iter().position(Holder::is_instance) {
+            self.kill(i);
+        }
+        for m in self.snapshots() {
+            self.rm(&m.id).unwrap();
+        }
+        crate::hugepool::release(&self.host, 0);
+        assert_eq!(
+            (self.host.pool.get(), self.host.grown.get()),
+            (self.host.baseline, 0),
+            "no 2 MiB page leaked\n{}",
+            self.log.join("\n")
+        );
+        assert_eq!((self.host.anon.get(), self.host.guest_pages.get()), (0, 0));
+    }
+
+    pub fn instances(&self) -> usize {
+        self.holders.iter().filter(|h| h.is_instance()).count()
+    }
+}
+
+#[cfg(test)]
+mod tests;

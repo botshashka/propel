@@ -29,7 +29,6 @@ use crate::store::{hot_lock_path, instances_dir};
 use crate::uffd::linux::UffdServer;
 use crate::{PropelError, Result};
 use propel_proto::api::{ClockInfo, InstancePort, InstanceState, MemoryBacking, PortProto, PortRole};
-use std::cell::Cell;
 use std::fs::File;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -155,44 +154,7 @@ pub fn admit(run_dir: &Path, dir: &Path, id: &str, res: Reservation) -> Result<A
     let _l = hot_lock(run_dir)?;
     let root = instances_dir(run_dir);
     let pool = crate::hugepool::Pool::host(run_dir);
-    match res {
-        Reservation::Hugepages { pages: need, .. } => {
-            // Live instances' share, as last read by the pool (for the refusal's message).
-            let held = Cell::new(0);
-            pool.ensure_usable(
-                || {
-                    held.set(outstanding_here(&root, Some(id)).0);
-                    need + held.get()
-                },
-                || outstanding_here(&root, Some(id)).1,
-                crate::backing::POOL_SLACK_PAGES,
-            )
-            .map_err(|e| match e {
-                PropelError::CapacityExhausted {
-                    need: n,
-                    available,
-                    retry_after_s,
-                    resource,
-                    unit,
-                } => PropelError::CapacityExhausted {
-                    unit,
-                    resource: format!(
-                        "{resource}; this instance's worst case is {need} pages and live instances hold {} more",
-                        held.get()
-                    ),
-                    need: n,
-                    available,
-                    retry_after_s,
-                },
-                other => other,
-            })?;
-        }
-        Reservation::Ram { bytes: need, .. } | Reservation::Sandbox { bytes: need, .. } => {
-            let (pages, bytes) = outstanding_here(&root, Some(id));
-            let what = super::RamUse::of(&res).unwrap_or(super::RamUse::Guest4k);
-            super::admit_ram(&pool, pages, bytes, need, what)?;
-        }
-    }
+    super::admit_on(&pool, &|| outstanding_here(&root, Some(id)), res)?;
     crate::fsx::write_json(&dir.join(RESERVED), &res, 0o644)?;
     Ok(Admission {
         dir: dir.to_path_buf(),
@@ -230,17 +192,7 @@ pub fn check_room(
     let _l = hot_lock(run_dir)?;
     let root = instances_dir(run_dir);
     let pool = crate::hugepool::Pool::host(run_dir);
-    if ram > 0 {
-        let (keep, bytes) = outstanding_here(&root, None);
-        super::admit_ram(&pool, keep, bytes, ram, what)?;
-    }
-    if pages > 0 {
-        pool.ensure_usable(
-            || pages + outstanding_here(&root, None).0,
-            || outstanding_here(&root, None).1 + ram,
-            crate::backing::POOL_SLACK_PAGES,
-        )?;
-    }
+    super::room_on(&pool, &|| outstanding_here(&root, None), pages, ram, what)?;
     let Some(res) = hold else { return Ok(None) };
     let dir = root.join(super::instance_id());
     std::fs::create_dir_all(&dir).map_err(|e| PropelError::io("create", &dir, e))?;

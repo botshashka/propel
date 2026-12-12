@@ -793,6 +793,84 @@ pub fn admit_ram(
     ram_admits(avail, ram_outstanding, bytes, what)
 }
 
+/// Admits reservation `res` on `sys` beside what live instances still hold (`live()`: their
+/// unconsumed `(pages, bytes)`, read afresh at each check, since they keep faulting): a 2 MiB
+/// pool grown for its worst case (never past what 4 KiB guests were promised in RAM), or RAM
+/// checked against `MemAvailable` once the pool handed back what nothing holds — else
+/// `capacity_exhausted`. The daemon's [`linux::admit`] runs it under the hot-tier lock; the host
+/// model (`hostmodel`, a test) runs it against a simulated host.
+pub fn admit_on(
+    sys: &dyn crate::hugepool::PoolSys,
+    live: &dyn Fn() -> (u64, u64),
+    res: Reservation,
+) -> Result<()> {
+    match res {
+        Reservation::Hugepages { pages: need, .. } => {
+            // Live instances' share, as last read by the pool (for the refusal's message).
+            let held = std::cell::Cell::new(0);
+            crate::hugepool::ensure_usable(
+                sys,
+                &|| {
+                    held.set(live().0);
+                    need + held.get()
+                },
+                &|| live().1,
+                crate::backing::POOL_SLACK_PAGES,
+            )
+            .map_err(|e| match e {
+                PropelError::CapacityExhausted {
+                    need: n,
+                    available,
+                    retry_after_s,
+                    resource,
+                    unit,
+                } => PropelError::CapacityExhausted {
+                    unit,
+                    resource: format!(
+                        "{resource}; this instance's worst case is {need} pages and live instances hold {} more",
+                        held.get()
+                    ),
+                    need: n,
+                    available,
+                    retry_after_s,
+                },
+                other => other,
+            })
+        }
+        Reservation::Ram { bytes: need, .. } | Reservation::Sandbox { bytes: need, .. } => {
+            let (pages, bytes) = live();
+            let what = RamUse::of(&res).unwrap_or(RamUse::Guest4k);
+            admit_ram(sys, pages, bytes, need, what)
+        }
+    }
+}
+
+/// Checks on `sys` that `ram` more bytes for `what` (once the pool handed back what nothing
+/// holds) and then `pages` more 2 MiB pages (the pool grown for them, leaving that RAM) fit on
+/// top of what live instances still hold (`live()`, as in [`admit_on`]): a checkpoint's staging
+/// copy, hot tier and forks, a hibernate's staging copy, a build's VMs.
+pub fn room_on(
+    sys: &dyn crate::hugepool::PoolSys,
+    live: &dyn Fn() -> (u64, u64),
+    pages: u64,
+    ram: u64,
+    what: RamUse,
+) -> Result<()> {
+    if ram > 0 {
+        let (keep, bytes) = live();
+        admit_ram(sys, keep, bytes, ram, what)?;
+    }
+    if pages > 0 {
+        crate::hugepool::ensure_usable(
+            sys,
+            &|| pages + live().0,
+            &|| live().1 + ram,
+            crate::backing::POOL_SLACK_PAGES,
+        )?;
+    }
+    Ok(())
+}
+
 /// Runs `attempt`; while it is refused for capacity and `evict` frees something (an idle hot
 /// tier whose disk tier is ready, never the one being restored), tries again. Propel's own
 /// cache never refuses work: only a host short even without it does.

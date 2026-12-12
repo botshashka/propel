@@ -445,9 +445,10 @@ impl Inner {
     }
 
     fn hot_env(&self) -> SystemHot {
+        // A tmpfs hot file is RAM on either backend: admitted like a guest, never overcommitted.
         SystemHot {
             store: self.cfg.store.clone(),
-            admit_ram: self.cfg.gvisor.is_some(),
+            admit_ram: true,
         }
     }
 

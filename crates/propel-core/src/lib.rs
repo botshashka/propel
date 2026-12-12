@@ -36,6 +36,8 @@ pub mod fc;
 pub mod fsx;
 pub mod gvisor;
 pub mod hostfp;
+#[cfg(all(test, unix))]
+pub mod hostmodel;
 pub mod hugepool;
 pub mod instance;
 pub mod jar;

@@ -516,9 +516,34 @@ impl HotEnv for PlainDirs {
 #[derive(Debug, Clone)]
 pub struct SystemHot {
     pub store: crate::store::Store,
-    /// gVisor: a tmpfs hot file is admitted against RAM like a sandbox
-    /// ([`tmpfs_admits`]), since there it is every restore's tier, not an opt-in one.
+    /// A tmpfs hot file is admitted against RAM ([`admit_hot`]) like a guest: the daemon's
+    /// always is (a 4 KiB host's hot tier and gVisor's every restore's are RAM); `false` only
+    /// where no hot file is created (`serve`'s start-up eviction).
     pub admit_ram: bool,
+}
+
+/// Admits a hot file of `kind` and `bytes` on `sys` beside what live instances still hold
+/// (`live()`, as in [`crate::instance::admit_on`]): a hugetlbfs one grows the pool for its pages
+/// (live instances' unconsumed promises stay usable, spec §3.3, T5; 4 KiB guests' promised RAM
+/// is never grown into), a tmpfs one is RAM (gVisor admits it like a sandbox).
+pub fn admit_hot(
+    sys: &dyn crate::hugepool::PoolSys,
+    live: &dyn Fn() -> (u64, u64),
+    kind: &HotKind,
+    bytes: u64,
+) -> Result<()> {
+    if *kind == HotKind::Hugetlbfs {
+        let need = crate::hugepool::pages_for_bytes(bytes);
+        crate::hugepool::ensure_usable(
+            sys,
+            &|| need + live().0,
+            &|| live().1,
+            crate::backing::POOL_SLACK_PAGES,
+        )
+    } else {
+        let (pages, ram) = live();
+        crate::instance::admit_ram(sys, pages, ram, bytes, crate::instance::RamUse::TmpfsHot)
+    }
 }
 
 /// Whether RAM (`meminfo`) admits a tmpfs hot file of `bytes` beside live instances' unconsumed
@@ -551,30 +576,17 @@ impl HotEnv for SystemHot {
     }
     fn create(&self, kind: &HotKind, path: &Path, bytes: u64) -> Result<HotFile> {
         self.check(kind)?;
-        if *kind != HotKind::Hugetlbfs {
-            if self.admit_ram {
-                // Held until the file exists, like a sandbox's admission.
-                let _l = self.host_lock()?;
-                let (pages, ram) = crate::instance::linux::outstanding_here(&self.store.instances(), None);
-                crate::instance::admit_ram(
-                    &self.pool(),
-                    pages,
-                    ram,
-                    bytes,
-                    crate::instance::RamUse::TmpfsHot,
-                )?;
-            }
+        if *kind != HotKind::Hugetlbfs && !self.admit_ram {
             return HotFile::create(kind, path, bytes);
         }
-        // Held until the mapping exists: its pages then count as reserved, not usable. Live
-        // instances' unconsumed promises stay usable too (spec §3.3, T5).
+        // Held until the file exists (a mapping's pages then count as reserved, not usable).
         let _l = self.host_lock()?;
-        let need = crate::hugepool::pages_for_bytes(bytes);
         let instances = self.store.instances();
-        self.pool().ensure_usable(
-            || need + crate::instance::linux::outstanding_here(&instances, None).0,
-            || crate::instance::linux::outstanding_here(&instances, None).1,
-            crate::backing::POOL_SLACK_PAGES,
+        admit_hot(
+            &self.pool(),
+            &|| crate::instance::linux::outstanding_here(&instances, None),
+            kind,
+            bytes,
         )?;
         HotFile::create(kind, path, bytes)
     }
