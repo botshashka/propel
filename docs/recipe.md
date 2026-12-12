@@ -176,7 +176,6 @@ also refused (`… resolves to … through a symlink, outside the recipe directo
 | `eula` | boolean | **required** for Minecraft servers | Must be present, and `propel build` requires `true`. Refused for Velocity, which has no EULA. |
 | `properties` | table | `{}` | `server.properties` entries; see below. Minecraft servers only (refused for Velocity). |
 | `velocity` | table | `{}` | `[server.velocity]`: Velocity only; see below. |
-| `forwarding_secret_file` | string | none | Velocity only: a file in the recipe directory (uploaded as a blob) that becomes the proxy's `forwarding.secret`. Without it, Velocity generates one at the bake. |
 | `plugins` | array | — | Shorthand: moved to the top-level `plugins`; see [Plugin shorthand](#plugin-shorthand). |
 | `mods` | array | — | Shorthand: moved to the top-level `mods`. |
 
@@ -228,7 +227,9 @@ start, with Propel's defaults for a proxy behind its forwarder, and this table m
 
 - `online-mode = false` (set it `true` here to authenticate players);
 - `player-info-forwarding-mode = "MODERN"`, so a backend sees the client's own address;
-- `forwarding-secret-file = "forwarding.secret"` (see `forwarding_secret_file`);
+- `forwarding-secret-file = "forwarding.secret"`: the file `forwarding_secret_file` names in this
+  table (a file in the recipe directory, uploaded as a blob) becomes the proxy's
+  `forwarding.secret`; without it, Velocity generates one at the bake;
 - `[servers]` with `try = []` and `[forced-hosts]` emptied;
 - `[advanced] login-ratelimit = 0`: every client reaches the proxy from the forwarder's one
   address.
@@ -240,6 +241,8 @@ refused here; `try` belongs under `[server.velocity.servers]`. A backend is name
 ```toml
 [server]
 type = "velocity@4.3.1"
+
+[server.velocity]
 forwarding_secret_file = "forwarding.secret"
 
 [server.velocity.servers]

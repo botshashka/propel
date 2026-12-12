@@ -46,6 +46,8 @@ name = "v-velocity"
 
 [server]
 type = "velocity@4.3.1"
+
+[server.velocity]
 forwarding_secret_file = "secret.txt"
 
 [server.velocity.servers]
@@ -67,7 +69,9 @@ EOF
     fi
     printf '\n[server]\n%s\neula = true\nproperties = { level-seed = "propel-it" }\n' "$server"
     # Modern forwarding refuses a direct login, the warmup join's included.
-    [ "$k" = backend ] && printf '\n[snapshot]\nwarmup_join = false\n'
+    if [ "$k" = backend ]; then
+      printf '\n[snapshot]\nwarmup_join = false\n'
+    fi
   } > "$d/propel.toml"
 }
 
