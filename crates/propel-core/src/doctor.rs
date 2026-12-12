@@ -723,7 +723,7 @@ pub fn macos_report(m: &MacFacts) -> DoctorReport {
     }
 }
 
-/// The Windows client's requirements (spec §5.3): Windows 11 on x86_64 and WSL ≥ 2.0; the
+/// The Windows client's requirements (spec §5.6): Windows 11 on x86_64 and WSL ≥ 2.0; the
 /// bridge's rows (the distro, its daemon and backend) are added by the CLI.
 pub fn windows_report(w: &crate::windows::WinFacts) -> DoctorReport {
     use crate::windows::{self as win, MIN_WIN11_BUILD, MIN_WSL, MIN_WSL2_BUILD};
@@ -752,8 +752,20 @@ pub fn windows_report(w: &crate::windows::WinFacts) -> DoctorReport {
         )
         .fix("update Windows (Settings → Windows Update)"),
     });
-    checks.push(if w.arch == "x86_64" {
+    let native = w.native_arch.as_deref().unwrap_or(&w.arch);
+    checks.push(if w.arch == "x86_64" && native == "x86_64" {
         check("x86_64", "x86_64", Status::Pass, "x86_64")
+    } else if w.arch == "x86_64" {
+        // Windows on Arm runs this x86_64 propel.exe emulated, but its WSL2 runs arm64 Linux.
+        check(
+            "x86_64",
+            "x86_64",
+            Status::Fail,
+            format!(
+                "Windows on {native}: this x86_64 propel.exe runs emulated, and WSL2 here runs {native} Linux, which the x86_64 daemon Propel installs can't"
+            ),
+        )
+        .fix("use an x86_64 Windows PC, a Mac, or a Linux host with KVM")
     } else {
         check(
             "x86_64",

@@ -75,6 +75,12 @@ fn versions_are_read_in_any_language() {
     assert_eq!(wsl_version("WSL-Version: 2.0.14.0"), Some((2, 0)));
     assert_eq!(wsl_version("Version de WSL : 2.4.4.0"), Some((2, 4)));
     assert_eq!(wsl_version("WSL version: v1.2.5.0"), Some((1, 2)));
+    assert_eq!(
+        wsl_version("WSL 版本：2.3.26.0"),
+        Some((2, 3)),
+        "a full-width colon"
+    );
+    assert_eq!(wsl_version("WSL version 3"), None);
     assert_eq!(wsl_version("Usage: wsl.exe [Argument]"), None);
     assert_eq!(wsl_version(""), None);
     assert_eq!(
@@ -98,6 +104,7 @@ fn facts_round_trip_and_collect_runs_anywhere() {
     let f = WinFacts {
         windows_version: Some("10.0.26100.2605".into()),
         arch: "x86_64".into(),
+        native_arch: None,
         wsl_exe: true,
         wsl: Some("WSL version: 2.3.26.0".into()),
         cpus: None,
@@ -110,9 +117,27 @@ fn facts_round_trip_and_collect_runs_anywhere() {
     assert!(c.cpus.is_some_and(|n| n > 0));
     if cfg!(windows) {
         assert!(c.windows_version.as_deref().and_then(build_of).is_some(), "{c:?}");
+        assert_eq!(c.native_arch.as_deref(), Some("x86_64"), "windows-latest");
+        assert!(system_exe("wsl.exe").is_absolute(), "never searched for");
     } else {
         assert_eq!(c.windows_version, None, "no `cmd /c ver` here");
+        assert_eq!(c.native_arch, None);
+        assert_eq!(system_exe("wsl.exe"), std::path::PathBuf::from("wsl.exe"));
     }
+    assert_eq!(
+        [0x8664, 0xAA64, 0x014C, 0x01C4, 0x1234].map(machine_name),
+        ["x86_64", "aarch64", "x86", "arm", "machine 0x1234"]
+    );
+}
+
+#[test]
+fn cjk_utf16_is_still_utf16() {
+    // A Chinese `wsl.exe` message without `WSL_UTF8`: mostly non-ASCII, so fewer than half its
+    // odd bytes are zero, but its spaces, letters and line end still mark it.
+    let text = "适用于 Linux 的 Windows 子系统没有已安装的分发。\r\n";
+    assert_eq!(decode_output(&utf16(text, false)), text);
+    // UTF-8 with a stray NUL stays UTF-8 (the NUL dropped).
+    assert_eq!(decode_output(b"a\0bcdef\n"), "abcdef\n");
 }
 
 /// What `wsl.exe` and `cmd /c ver` print on a real Windows (windows-latest, captured verbatim by
@@ -145,4 +170,7 @@ fn parses_real_wsl_exe_output() {
     let ver = windows_version(&decode_output(&golden("cmd-ver.bin")));
     assert_eq!(ver.as_deref(), Some("10.0.26100.33828"));
     assert_eq!(build_of(ver.as_deref().unwrap()), Some(26100));
+    // Without `cmd`, `wsl --version`'s last line says the same (not DXCore's `10.0.26100.1-…`).
+    assert_eq!(windows_version_from_wsl(&version), ver);
+    assert_eq!(windows_version_from_wsl("Kernel version: 6.6.87.2-1\r\n"), None);
 }

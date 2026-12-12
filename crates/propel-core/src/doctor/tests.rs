@@ -617,6 +617,7 @@ fn win(version: Option<&str>, arch: &str, wsl_exe: bool, wsl: Option<&str>) -> D
     windows_report(&crate::windows::WinFacts {
         windows_version: version.map(str::to_owned),
         arch: arch.into(),
+        native_arch: None,
         wsl_exe,
         wsl: wsl.map(str::to_owned),
         cpus: Some(8),
@@ -658,6 +659,27 @@ fn windows_requirements() {
     );
     assert_eq!(status_of(&r, "windows"), Status::Warn);
     assert!(r.failure().is_none());
+    // Windows on Arm: an x86_64 propel.exe runs emulated, but WSL2 there is arm64.
+    let f = crate::windows::WinFacts {
+        windows_version: Some("10.0.26100.2605".into()),
+        arch: "x86_64".into(),
+        native_arch: Some("aarch64".into()),
+        wsl_exe: true,
+        wsl: Some("WSL version: 2.3.26.0".into()),
+        cpus: None,
+    };
+    let r = windows_report(&f);
+    assert_eq!(status_of(&r, "x86_64"), Status::Fail);
+    assert!(
+        r.checks.iter().any(|c| c.summary.contains("Windows on aarch64")),
+        "{:?}",
+        r.checks
+    );
+    let r = windows_report(&crate::windows::WinFacts {
+        native_arch: Some("x86_64".into()),
+        ..f
+    });
+    assert_eq!(status_of(&r, "x86_64"), Status::Pass);
     // Too old, unknown, ARM, an old or unreadable WSL, none at all.
     for (v, arch, exe, wsl, id, fix) in [
         (
