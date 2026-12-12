@@ -98,13 +98,15 @@ daemon_flags() {
     sudo rm -f "$DROPIN"
   else
     sudo mkdir -p "$(dirname "$DROPIN")"
+    # Created with its mode first (credentials: 0600), then filled: tee keeps the mode.
+    sudo install -m "$([ -z "$env" ] && echo 0644 || echo 0600)" /dev/null "$DROPIN"
     {
       printf '# flags: %s\n' "$want"
       [ -z "$envsum" ] || printf '# env: %s\n' "$envsum"
       printf '[Service]\n'
       for kv in "${envs[@]}"; do printf 'Environment=%s\n' "$kv"; done
       [ -z "$want" ] || printf 'ExecStart=\nExecStart=%s serve %s\n' "$P" "$want"
-    } | sudo install -m "$([ -z "$env" ] && echo 0644 || echo 0600)" /dev/stdin "$DROPIN"
+    } | sudo tee "$DROPIN" > /dev/null
   fi
   sudo systemctl daemon-reload
   sudo systemctl restart propel.service
