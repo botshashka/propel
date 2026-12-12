@@ -94,7 +94,7 @@ pub enum Cmd {
     /// Scaffold a starter propel.toml.
     Init(InitArgs),
     /// Probe this host: KVM, nesting, hugepages, userfaultfd, memory backing.
-    Doctor,
+    Doctor(DoctorArgs),
     /// Resolve a recipe, bake the server image (cached) and take a snapshot.
     Build(BuildArgs),
     /// Restore instance(s) from a snapshot.
@@ -150,7 +150,7 @@ impl Cmd {
         match self {
             Cmd::Setup(_) => "setup",
             Cmd::Init(_) => "init",
-            Cmd::Doctor => "doctor",
+            Cmd::Doctor(_) => "doctor",
             Cmd::Build(_) => "build",
             Cmd::Spawn(_) => "spawn",
             Cmd::Reset(_) => "reset",
@@ -186,6 +186,14 @@ pub struct SetupArgs {
     #[arg(long)]
     pub force: bool,
     /// Which runtime to install: `auto` is Firecracker where KVM works, else gVisor.
+    #[arg(long, value_enum, default_value_t = BackendArg::Auto, env = "PROPEL_BACKEND")]
+    pub backend: BackendArg,
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Which backend to check: `auto` is Firecracker where KVM works, else gVisor (pass the
+    /// one `propel setup --backend` installed).
     #[arg(long, value_enum, default_value_t = BackendArg::Auto, env = "PROPEL_BACKEND")]
     pub backend: BackendArg,
 }

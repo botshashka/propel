@@ -182,8 +182,8 @@ timer_sample() {
 # wall-clock Timer catching up a +24 h step runs 172,800 times). Windows are guest nanoTime,
 # read with the counts: the clock the timers run on, which no host clock step moves.
 #
-# `timers_ok TAG S1 S2 [catchup]`: with `catchup` (a wake from the disk tier), one sub-50 ms gap
-# passes while both counts stay within expect + 1. Faulting the world in from compressed chunks
+# `timers_ok TAG S1 S2 [catchup]`: with `catchup` (a wake from the disk tier, a gVisor restore),
+# one sub-50 ms gap passes while both counts stay within expect + 1. Faulting the world in from compressed chunks
 # can stall the guest ≥ 500 ms once, and a fixed-rate timer then runs its missed period back to
 # back: one pair, one extra run at most. The probe's min gap spans its last 16 runs (~8 s), so
 # it still sees that pair from the wake. A storm — a clock step's catch-up, a timer that keeps
@@ -209,7 +209,7 @@ timers_ok() {
   if ! awk -v s="${b[2]}" -v t="${b[3]}" 'BEGIN { exit !((s < 0 || s >= 50) && (t < 0 || t >= 50)) }'; then
     [ "${4:-}" = catchup ] && [ $((ds - expect)) -le 1 ] && [ $((dtm - expect)) -le 1 ] \
       || die "$1: a timer ran twice within 50 ms (catch-up storm)"
-    log "$1: tolerated one catch-up after the disk-tier wake (counts within ~$expect + 1)"
+    log "$1: tolerated one catch-up pair (counts within ~$expect + 1)"
   fi
   local due=$((b[4] / 500))
   [ "${b[0]}" -le $((due + 2)) ] && [ "${b[1]}" -le $((due + 2)) ] \
@@ -305,7 +305,8 @@ ladder() {
   watch_ok "$f" "$tag"
   sleep 1
   s2=$(timer_sample "$f")
-  timers_ok "$id" "$s1" "$s2"
+  # shellcheck disable=SC2086 # LADDER_TIMERS is one word or none
+  timers_ok "$id" "$s1" "$s2" ${LADDER_TIMERS:-}
   log_clean "$f" "g$tag was successfully created"
 }
 

@@ -124,19 +124,28 @@ pub fn render_doctor(out: &mut dyn Write, r: &DoctorReport, s: Style, verbose: b
     }
 }
 
-fn assets_status(ctx: &Ctx, f: &HostFacts) -> AssetsStatus {
+fn assets_status(ctx: &Ctx, f: &HostFacts, backend: BackendId) -> AssetsStatus {
     AssetsStatus::evaluate_for(
         &AssetStore::new(&ctx.propel_home),
         &AssetLock::embedded(),
         f.arch,
         (ctx.payload)(),
-        doctor::auto_backend(f),
+        backend,
     )
 }
 
-pub fn doctor(ctx: &Ctx, o: Out, out: &mut dyn Write) -> Result<()> {
+pub fn doctor(ctx: &Ctx, a: &crate::cli::DoctorArgs, o: Out, out: &mut dyn Write) -> Result<()> {
+    use crate::cli::BackendArg;
     let report = match ctx.probe(ProbeDepth::Full) {
-        HostSnapshot::Linux(f) => doctor::linux_report(&f, assets_status(ctx, &f)),
+        HostSnapshot::Linux(f) => {
+            // Doctor reports on the backend asked for, even where it can't run.
+            let backend = match a.backend {
+                BackendArg::Auto => doctor::auto_backend(&f),
+                BackendArg::Firecracker => BackendId::Firecracker,
+                BackendArg::Gvisor => BackendId::Gvisor,
+            };
+            doctor::linux_report_for(&f, assets_status(ctx, &f, backend), backend)
+        }
         HostSnapshot::Macos(m) => {
             let mut r = doctor::macos_report(&m);
             if let Some(b) = &ctx.bridge {

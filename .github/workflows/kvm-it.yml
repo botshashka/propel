@@ -1671,7 +1671,9 @@ jobs:
           sudo ./propel setup --ci --backend gvisor --json | jq -c '{fresh, backend, assets_hash, provider}'
           sudo ./propel setup --ci --backend gvisor --json | jq -e '.backend == "gvisor"' > /dev/null
           grep -q -- '--backend gvisor' /etc/systemd/system/propel.service
-          sudo ./propel doctor
+          # Doctor checks Firecracker here unless asked for gVisor.
+          sudo ./propel doctor --backend gvisor | tee "$RUNNER_TEMP/doctor.txt"
+          grep -q 'gVisor (--backend gvisor; no page sharing' "$RUNNER_TEMP/doctor.txt"
           {
             echo "PROPEL=$PWD/propel"
             echo "IT=$RUNNER_TEMP/it"

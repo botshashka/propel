@@ -335,7 +335,8 @@ auto|firecracker|gvisor`, `PROPEL_BACKEND`) and reported as `backend` in [Health
   when KVM is missing and `sudo propel setup` installed gVisor (setup installs it itself on a host
   without KVM, or with `--backend gvisor`, which also writes `serve --backend gvisor` into
   `propel.service`). `doctor` and `serve` say `no KVM: gVisor (no page sharing, ~0.85 GB per
-  Paper instance)`. With neither, `serve` exits `env_unsupported`.
+  Paper instance)`. With neither, `serve` exits `env_unsupported`. `propel doctor --backend
+  gvisor` checks gVisor on a host with KVM (plain `doctor` checks what `auto` picks there).
 
 On gVisor:
 

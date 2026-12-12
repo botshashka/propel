@@ -895,4 +895,37 @@ fn a_forced_gvisor_setup_sticks_on_a_kvm_host() {
     // Auto still picks Firecracker here: its assets are what it needs.
     let (_, _, b) = crate::serve::decide(&h.ctx(), &serve_args(&[])).unwrap();
     assert_eq!(b, propel_proto::api::BackendId::Firecracker);
+    // Doctor checks what it is asked: auto (Firecracker) lacks its assets, gVisor passes.
+    let r = h.run(&["doctor", "--json"]);
+    assert_eq!(r.code, 8, "{}", r.out);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&r.out).unwrap()["backend"],
+        "firecracker"
+    );
+    let r = h.run(&["doctor", "--backend", "gvisor", "--json"]);
+    assert_eq!(r.code, 0, "{}", r.out);
+    let v = serde_json::from_str::<serde_json::Value>(&r.out).unwrap();
+    assert_eq!(v["backend"], "gvisor");
+    let check = |id: &str| {
+        v["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(check("kvm")["status"], "pass");
+    assert_eq!(check("backend")["summary"], propel_core::gvisor::FORCED);
+    assert_eq!(check("assets")["status"], "pass");
+    assert_eq!(v["memory_backing"]["reason"], propel_core::gvisor::FORCED);
+    // `--backend firecracker` is checked as Firecracker.
+    let r = h.run(&["doctor", "--backend", "firecracker", "--json"]);
+    assert_eq!(
+        (
+            r.code,
+            serde_json::from_str::<serde_json::Value>(&r.out).unwrap()["backend"].as_str()
+        ),
+        (8, Some("firecracker"))
+    );
 }

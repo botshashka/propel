@@ -422,9 +422,20 @@ pub fn auto_backend(f: &HostFacts) -> propel_proto::api::BackendId {
     }
 }
 
+/// The Linux report for the backend `--backend auto` picks here.
 pub fn linux_report(f: &HostFacts, assets: AssetsStatus) -> DoctorReport {
+    linux_report_for(f, assets, auto_backend(f))
+}
+
+/// The Linux report for `backend` (`propel doctor --backend`): gVisor is checked as gVisor even
+/// where KVM works; Firecracker fails without KVM.
+pub fn linux_report_for(
+    f: &HostFacts,
+    assets: AssetsStatus,
+    backend: propel_proto::api::BackendId,
+) -> DoctorReport {
     let c = probe::classify(f);
-    if auto_backend(f) == propel_proto::api::BackendId::Gvisor {
+    if backend == propel_proto::api::BackendId::Gvisor {
         return gvisor_report(f, c, assets);
     }
     let mut checks = vec![kvm_check(f, Some(c.env))];
@@ -536,12 +547,19 @@ pub fn linux_report(f: &HostFacts, assets: AssetsStatus) -> DoctorReport {
 /// userfaultfd checks (Firecracker's) don't decide anything; KVM's absence is a warning.
 fn gvisor_report(f: &HostFacts, c: probe::Classification, assets: AssetsStatus) -> DoctorReport {
     let mut kvm = kvm_check(f, Some(c.env));
-    // A warning, its fix how to get Firecracker back: gVisor runs here meanwhile.
-    kvm.status = Status::Warn;
-    kvm.summary = format!("{}: Firecracker can't run here", kvm.summary);
+    // Without KVM: a warning, its fix how to get Firecracker back (gVisor runs here meanwhile).
+    // With KVM, gVisor was asked for (`--backend gvisor`).
+    let forced = kvm.status == Status::Pass;
+    let summary = if forced {
+        crate::gvisor::FORCED
+    } else {
+        kvm.status = Status::Warn;
+        kvm.summary = format!("{}: Firecracker can't run here", kvm.summary);
+        crate::gvisor::SUMMARY
+    };
     let mut checks = vec![
         kvm,
-        check("backend", "Backend", Status::Pass, crate::gvisor::SUMMARY)
+        check("backend", "Backend", Status::Pass, summary)
             .detail("gVisor's runsc (systrap): sandboxes restore from checkpoints; every instance holds all of its memory"),
         check(
             "environment",
@@ -551,7 +569,7 @@ fn gvisor_report(f: &HostFacts, c: probe::Classification, assets: AssetsStatus) 
         )
         .detail(c.evidence.clone()),
         check("memory_backing", "Memory backing", Status::Pass, propel_proto::api::MemoryBacking::Memfd.as_str())
-            .detail(crate::gvisor::SUMMARY),
+            .detail(summary),
     ];
     checks.push(assets_check(&assets));
     let host = DoctorHost {
@@ -568,7 +586,7 @@ fn gvisor_report(f: &HostFacts, c: probe::Classification, assets: AssetsStatus) 
         backend: Some(propel_proto::api::BackendId::Gvisor),
         memory_backing: Some(BackingDecision {
             mode: propel_proto::api::MemoryBacking::Memfd,
-            reason: crate::gvisor::SUMMARY.into(),
+            reason: summary.into(),
             warnings: Vec::new(),
         }),
         assets: Some(assets),
