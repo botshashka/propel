@@ -1,4 +1,4 @@
-# Developing Propel, macOS VM Tuning & Known Limitations
+# Developing Propel, macOS & Windows VM Tuning & Known Limitations
 
 Licensed under the Apache License, Version 2.0 (see ../LICENSE-APACHE).
 
@@ -8,11 +8,12 @@ Licensed under the Apache License, Version 2.0 (see ../LICENSE-APACHE).
 |---|---|
 | `crates/propel-proto` | Wire types shared by host and guest: host↔guest contract, vsock STEP + control codecs, HTTP API v1 DTOs, error codes |
 | `crates/propel-core` | Recipe / lock / manifest schemas, host probe and memory-backing decision, runtime assets, boot/build/restore/volume stacks, `propel serve` daemon |
-| `crates/propel-cli` | The `propel` binary (`ppl` alias), including the macOS Lima bridge |
+| `crates/propel-cli` | The `propel` binary (`ppl` alias), including the macOS Lima and Windows WSL2 bridges |
 | `crates/propel-guest-init` | Guest PID 1 (static musl): mounts, networking, STEP and control servers, JVM lifecycle |
 | `assets/assets.lock.toml` | Pinned runtime inputs (Firecracker, guest kernel, Temurin JDK, Debian base layer by SHA-256) |
 | `guest/` | Guest rootfs files, the Gate B guard agent (verbatim sources + committed jar), and the durable-mode flush plugin |
 | `lima/` | macOS Lima VM template and daemon install script |
+| `wsl/` | The Windows distro's daemon install script (`lima/install.sh` with WSL's idle drop-in) |
 | `examples/` | [`junit-ci`](../examples/junit-ci) (JUnit 5 adapter) and [`api-demo`](../examples/api-demo) (curl + CLI) |
 | `.github/actions/setup-propel` | GitHub Action for KVM runners |
 | `tests/it/` | KVM integration suite (`kvm-it.yml` and `kvm-acceptance.yml`) |
@@ -37,6 +38,17 @@ cargo xtask lima-dev                             # build the daemon and install 
 cargo xtask it --lima -- build tests/it          # run the KVM integration suite inside propel-vm
 ```
 
+On Windows the client is built from the Linux daemon it embeds: build the `x86_64-unknown-linux-musl` dist on Linux (the guest init only builds there), then hand it over with the same build id:
+
+```bash
+cargo xtask dist --target x86_64-unknown-linux-musl                     # on Linux
+PROPEL_LINUX_X86_64=path/to/propel PROPEL_BUILD_ID=<the same id> \
+  cargo xtask dist --target x86_64-pc-windows-msvc                      # on Windows → propel.exe
+cargo test --workspace --exclude propel-guest-init                      # on Windows
+```
+
+From Linux, `cargo zigbuild clippy --workspace --exclude propel-guest-init --all-targets --target x86_64-pc-windows-gnu -- -D warnings` cross-checks the Windows build (`windows.yml` runs the tests on `windows-latest`).
+
 No JDK is needed for `cargo build`: the guard agent jar is committed and verified against `guest/agent/SHA256` at build time. See [`AGENTS.md`](../AGENTS.md) for architecture details and invariants.
 
 Without systemd on Linux, running `propel` as root automatically starts a session daemon (`propel serve --session --idle-exit 10m`).
@@ -52,10 +64,21 @@ When you want to override defaults:
 - `propel vm stop` / `propel vm start` / `propel vm status` — inspect or control the VM directly
 - `propel vm destroy --force` — delete the VM and all snapshots/volumes inside it
 
+## Windows distro tuning (`propel vm`)
+
+On Windows 11, Propel imports its own WSL 2 distro (`propel`: Canonical's Ubuntu 24.04 WSL rootfs, pinned by SHA-256, cached in `%LOCALAPPDATA%\propel\cache`, its disk in `%LOCALAPPDATA%\propel\wsl`), turns systemd on in its `/etc/wsl.conf`, pipes the embedded Linux daemon in over `wsl.exe`'s stdin and runs `propel setup` there (Firecracker when the distro has `/dev/kvm`, else gVisor). Commands talk to the daemon's TCP listener on `127.0.0.1:7171` (WSL's localhost forwarding) with the token mirrored to `%LOCALAPPDATA%\propel\api-token`. WSL stops a distro nothing holds, so starting it spawns a detached `wsl.exe` session that starts the daemon and lasts exactly as long as it runs: after 30 minutes idle the daemon exits and the distro stops with it. `propel ls`, `propel kill`, and `propel ping` never wake a stopped distro.
+
+- `nestedVirtualization=true` under `[wsl2]` in `%UserProfile%\.wslconfig`, then `wsl --shutdown` — Firecracker instead of gVisor (`propel doctor` shows which runs)
+- `memory=12GB` / `processors=8` in the same section — WSL 2 sizes the VM all its distros share (`propel vm config --cpus/--memory/--disk` is refused on Windows)
+- `propel vm config --idle-timeout 2h` (or `off`) — change when the distro stops
+- `propel vm stop` / `start` / `status` / `shell` — `wsl --terminate propel` and friends, through the bridge
+- `propel vm destroy --force` — `wsl --unregister propel` (every snapshot and volume in it) and its directory
+
 ## Known limitations (pre-release)
 
 - **JDK `DRBG` `SecureRandom` is not reseeded across clones:** A `SecureRandom.getInstance("DRBG")` instantiated before snapshotting repeats across clones. `/dev/urandom`, `NativePRNG` (Java's default `new SecureRandom()`), and `UUID.randomUUID()` are fresh per clone (verified in IT-9).
 - **In-flight spawn cancellation:** Disconnecting an HTTP client mid-`POST /v1/instances` does not cancel the in-flight spawn; pass a `name` or run `propel kill --all` at the end of CI jobs.
 - **Admission queuing:** Concurrent spawns are admitted sequentially; 4 parallel JUnit tests (8 servers) measured `api_to_ready` p50 560.9 ms / p95 674.7 ms on AWS.
 - **CPU SKU variance:** Warm restores measure 60–90 ms median across typical AWS and Azure GHA runners, up to ~120 ms on slower Azure Xeon Platinum 8573C runners ([`docs/acceptance-v0.1.md`](acceptance-v0.1.md)).
+- **Windows is a preview:** the WSL 2 bridge is tested in CI against a scripted `wsl.exe` and a fake daemon (hosted Windows runners have no WSL 2); its run on real Windows 11 hardware (setup, Firecracker under nested virtualization, idle stop) is still pending.
 - **Scope:** Snapshots are host-local (cross-host migration and remote S3/R2 paging are planned next). Only volume-backed instances survive daemon restarts.
