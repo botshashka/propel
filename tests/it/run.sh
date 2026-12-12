@@ -652,11 +652,14 @@ cmd_it7() {
   stalls=$(grep -c "Can't keep up" <<< "$log" || true)
   sp kill "$BENCH_ID" > /dev/null
   record "$f" "it7" "{bench: $(cat "$f.bench"), native: $(cat "$IT/native.json"), cant_keep_up: $stalls}"
+  # Chunk-gen: one native sample is the reference, and on shared runners it is bimodal (most runs
+  # 6.0-8.7 s, some 3.3-3.8 s, as fast as a hugetlb-2m restore), so a fast one failed uffd-4k's
+  # usual 6.1-6.2 s at 1.5x. A 3 s floor absorbs that mode; a 2x regression still fails in both.
   jq -n --slurpfile r "$f.bench" --slurpfile n "$IT/native.json" '$r[0] as $r | $n[0] as $n |
     {restored: $r, native: $n,
      steady_ok: ($r.steady_mspt <= ([1.5 * $n.steady_mspt, $n.steady_mspt + 1] | max)),
      worst_ok: ($r.worst_tick_ms <= 1000),
-     chunkgen_ok: ($r.chunkgen_ms <= 1.5 * $n.chunkgen_ms)}' | tee "$f.verdict"
+     chunkgen_ok: ($r.chunkgen_ms <= ([1.5 * $n.chunkgen_ms, $n.chunkgen_ms + 3000] | max))}' | tee "$f.verdict"
   jq -e '.steady_ok and .worst_ok and .chunkgen_ok' "$f.verdict" > /dev/null || die "IT-7 $backing: MSPT parity"
 }
 
