@@ -114,12 +114,23 @@ refusal() {
   echo "$out"
 }
 
-# `quiet_log ID TAG`: nothing in the log since the restore says the server lagged or hung.
+# `quiet_log ID TAG [MAX_BEHIND_MS]`: nothing in the log since the restore says the server lagged
+# or hung. With MAX_BEHIND_MS, one `Can't keep up!` that far behind at most passes: a wake from
+# the disk tier faults the world in from compressed chunks, and vanilla's tick loop reports a
+# stall of 2 s or more, then skips those ticks (no catch-up burst). A clock step or a timer storm
+# reads hours or days behind; a hang trips the watchdog.
 quiet_log() {
-  local out bad rc=0
+  local out bad rc=0 max=${3:-}
   out=$(sp logs --raw "$1" | strip_ansi) || die "$2: propel logs failed"
   bad=$(grep -E 'Watchdog|Can.t keep up|ticks behind|DO NOT REPORT' <<< "$out") || rc=$?
   [ "$rc" -le 1 ] || die "$2: the log scan failed (grep exit $rc)"
+  if [ -n "$max" ] && [ -n "$bad" ]; then
+    bad=$(awk -v max="$max" '
+      /Can.t keep up!/ && match($0, /Running [0-9]+ms/) && n++ == 0 {
+        if (substr($0, RSTART + 8, RLENGTH - 10) + 0 <= max) { print "tolerated: " $0 > "/dev/stderr"; next }
+      }
+      { print }' <<< "$bad")
+  fi
   [ -z "$bad" ] || { printf '%s\n' "$bad" >&2; die "$2: lag or watchdog lines since the restore"; }
 }
 
@@ -357,7 +368,7 @@ cmd_it14fabric() {
     [[ "$(markers "$id")" == *"m$i" ]] || die "IT-14-fabric #$i: markers $(markers "$id")"
     sp exec "$id" "execute if block 0 $((100 + i)) 0 minecraft:diamond_block run say it14f-$i" --expect "it14f-$i" --timeout 10s > /dev/null \
       || die "IT-14-fabric #$i: the block isn't there after the wake"
-    quiet_log "$id" "IT-14-fabric #$i"
+    quiet_log "$id" "IT-14-fabric #$i" 10000
     record "$w" it14f "{cycle: $i, wake_wall_ms: $t, generation: $((gen + 1)), hibernate_ms: $(jq -c .timings_ms "$h")}"
     log "IT-14-fabric #$i: hibernate $(jq .timings_ms.hibernate "$h") ms (flush $(jq .timings_ms.flush "$h") ms); wake ${t} ms wall"
     prev=$snap
