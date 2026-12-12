@@ -93,6 +93,7 @@ fn captured<'a>(hot: &'a Path, timings: BTreeMap<String, f64>) -> Captured<'a> {
         log_offset: Some(4242),
         guest_uptime_ms: Some(77_000),
         slot: 3,
+        metadata_version: 5,
         timings,
         now: "2026-12-12T10:00:00Z".parse().unwrap(),
     }
@@ -136,8 +137,27 @@ fn a_checkpoint_manifest_is_its_parent_with_new_memory_lineage_and_age() {
     assert_eq!(
         m.extra[LINEAGE],
         json!({"kind": "checkpoint", "parent_snapshot": parent.id,
-               "instance": "ins_01JQ8000000000000000000001"})
+               "instance": "ins_01JQ8000000000000000000001", "metadata_version": 5})
     );
+}
+
+#[test]
+fn restores_push_past_the_metadata_version_a_checkpoint_captured() {
+    let parent = crate::manifest::tests::sample();
+    // A build's snapshot: its guest never got any, and it is no checkpoint.
+    assert_eq!(metadata_version(&parent), 0);
+    assert!(!is_checkpoint(&parent));
+    let m = manifest(&parent, captured(Path::new("/x"), BTreeMap::new())).unwrap();
+    assert_eq!(metadata_version(&m), 5);
+    assert!(is_checkpoint(&m));
+    // A lineage without the field (or with garbage in it) reads as 0, still a checkpoint.
+    let mut odd = m.clone();
+    odd.extra.insert(
+        LINEAGE.into(),
+        json!({"kind": "checkpoint", "metadata_version": "x"}),
+    );
+    assert_eq!(metadata_version(&odd), 0);
+    assert!(is_checkpoint(&odd));
 }
 
 #[test]

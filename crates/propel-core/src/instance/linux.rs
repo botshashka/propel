@@ -269,6 +269,9 @@ pub struct Live {
     targets: Vec<Option<SocketAddr>>,
     /// From the clock step (a cold boot: `InstanceStart`) to the first SLP answer.
     ready_timeout: Duration,
+    /// Whether its guest got the metadata service's state: a restore pushes it after the clock
+    /// step, a cold boot (a fresh guest, whatever its record says) once the server answers.
+    mds_pushed: bool,
 }
 
 /// A boot-style failure (with the logs' tails) relabelled for an instance by `as_kind`;
@@ -466,6 +469,7 @@ pub fn restore(spec: &SpawnSpec, dir: &Path, recorder: &Recorder, mut p: Prepare
         t_stepped,
         targets,
         ready_timeout: timeout,
+        mds_pushed: true,
     })
 }
 
@@ -594,6 +598,7 @@ pub fn cold_boot(
         t_stepped: Instant::now(),
         targets,
         ready_timeout: timeout,
+        mds_pushed: false,
     })
 }
 
@@ -638,9 +643,10 @@ impl Live {
             }
             std::thread::sleep(SLP_POLL);
         }
-        if self.record.metadata_version == 0 {
+        if !self.mds_pushed {
             // A cold boot: its guest started with nothing to serve.
             push_mds(&self.held, self.pid, spec, &mut self.record, &self.recorder)?;
+            self.mds_pushed = true;
         }
         let now = Instant::now();
         if let Some(f) = &self.held.forwarder {
@@ -652,7 +658,7 @@ impl Live {
         t.api_to_ready = Some((mono_ns() - spec.started_mono_ns) as f64 / 1e6);
         self.record.instance.state = InstanceState::Ready;
         self.refresh_stats();
-        self.recorder.put(&self.record);
+        self.record = self.recorder.put(&self.record);
         Ok(())
     }
 
@@ -679,7 +685,7 @@ impl Live {
     pub fn fail(mut self, e: &PropelError) -> Record {
         self.record.instance.state = InstanceState::Failed;
         self.record.instance.error = Some(e.to_object());
-        self.recorder.put(&self.record);
+        self.record = self.recorder.put(&self.record);
         drop(self.held);
         self.record
     }
@@ -697,7 +703,7 @@ impl Live {
         loop {
             if stop_requested() {
                 self.record.instance.state = InstanceState::Killing;
-                self.recorder.put(&self.record);
+                self.record = self.recorder.put(&self.record);
                 drop(self.held);
                 return Ended::Stopped;
             }
@@ -713,14 +719,14 @@ impl Live {
                 self.refresh_stats();
                 self.record.instance.state = InstanceState::Crashed;
                 self.record.instance.error = Some(e.to_object());
-                self.recorder.put(&self.record);
+                self.record = self.recorder.put(&self.record);
                 drop(self.held);
                 return Ended::Crashed(Box::new(self.record));
             }
             if last_stats.elapsed() >= STATS_EVERY {
                 last_stats = Instant::now();
                 if self.refresh_stats() {
-                    self.recorder.put(&self.record);
+                    self.record = self.recorder.put(&self.record);
                 }
             }
             if interrupt() {
@@ -735,9 +741,9 @@ impl Live {
         &mut self.record
     }
 
-    /// Writes the record through the recorder.
-    pub fn save(&self) {
-        self.recorder.put(&self.record);
+    /// Writes the record through the recorder (and takes back its metadata).
+    pub fn save(&mut self) {
+        self.record = self.recorder.put(&self.record);
     }
 
     /// The instance's `v.sock` (control on 52).

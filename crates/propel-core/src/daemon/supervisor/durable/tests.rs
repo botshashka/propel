@@ -152,6 +152,7 @@ fn a_volume_is_attached_to_its_live_or_sleeping_instance() {
             thread: None,
             durable: Some(Arc::new(Ctl::new("vol_a".into(), tx))),
             ckpt: None,
+            mds_frozen: false,
         },
     );
     t.sleeping

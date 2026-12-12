@@ -308,14 +308,16 @@ impl Recorder {
     }
 
     /// Writes `r`, keeping the metadata the recorder holds: only [`Recorder::set_mds`] changes
-    /// it, so a thread's older copy of the record never rolls back an update.
-    pub fn put(&self, r: &Record) {
+    /// it, so a thread's older copy of the record never rolls back an update. Returns what it
+    /// wrote (`r` with that metadata): the copy to keep or persist.
+    pub fn put(&self, r: &Record) -> Record {
         let mut g = self.shared.lock().unwrap_or_else(|p| p.into_inner());
         let mut r = r.clone();
         r.metadata = g.metadata.take();
         r.metadata_version = g.metadata_version;
         let _ = crate::fsx::write_json(&self.dir.join(RECORD), &r, 0o644);
-        *g = r;
+        g.clone_from(&r);
+        r
     }
 
     /// The metadata its guest now serves, at `version`.

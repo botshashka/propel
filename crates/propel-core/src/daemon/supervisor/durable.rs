@@ -375,6 +375,7 @@ impl Inner {
                 thread: Some(thread),
                 durable: Some(ctl),
                 ckpt: None,
+                mds_frozen: false,
             },
         );
         Ok(rx)
@@ -589,8 +590,7 @@ impl Inner {
                         r.instance.error.as_ref().map_or("", |e| e.message.as_str())
                     );
                     let _ = b.lease.release();
-                    let s = stopped(*r, None);
-                    recorder.put(&s);
+                    let s = recorder.put(&stopped(*r, None));
                     self.persist(&s);
                     return Outcome {
                         keep: Some(s),
@@ -683,9 +683,14 @@ impl Inner {
         }
         // New connections wait from here; the old instance's end refuses them.
         live.hold_clients(deadline);
-        live.record_mut().instance.state = InstanceState::Hibernating;
-        live.save();
-        self.persist(live.record());
+        {
+            // A `PUT …/metadata` in flight lands (and persists) first; later ones see
+            // `hibernating` and are refused, so none persists over the `asleep` record.
+            let _order = guard(&self.mds);
+            live.record_mut().instance.state = InstanceState::Hibernating;
+            live.save();
+            self.persist(live.record());
+        }
 
         // 2. Flush: the world saved and synced to the volume, or nothing happens.
         phase(HibernatePhase::Flush, None);

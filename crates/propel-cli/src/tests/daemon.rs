@@ -1745,3 +1745,115 @@ fn metadata_on_spawn_and_metadata_set() {
     let r = d.run(&["--json", "metadata", "set", "a", &big]);
     assert_eq!((r.code, r.error().error.code), (2, ErrorCode::InvalidArgument));
 }
+
+#[test]
+fn snap_names_the_players_it_transferred() {
+    let d = Daemon::start();
+    d.run(&["spawn", "lp-demo", "--name", "a"]);
+    d.fake.state().players.insert(I1.to_owned(), 1);
+    let r = d.run(&["snap", "a"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        r.out
+            .lines()
+            .nth(1)
+            .unwrap()
+            .ends_with("carries on · 1 player transferred"),
+        "{}",
+        r.out
+    );
+    d.fake.state().players.insert(I2.to_owned(), 3);
+    let r = d.run(&["snap", "a"]);
+    assert!(r.out.contains("carries on · 3 players transferred"), "{}", r.out);
+    // Forks that never ran report nothing: no fork_error without `--fork`.
+    d.fake.state().fork_error = Some(ErrorObject::new(ErrorCode::CapacityExhausted, "no room"));
+    let r = d.run(&["--json", "snap", "a"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.json().get("fork_error").is_none(), "{}", r.out);
+}
+
+#[test]
+fn snap_and_metadata_refuse_a_starting_instance() {
+    let d = Daemon::start();
+    let r = d.run(&["spawn", "lp-demo", "--name", "a", "--wait", "none"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    // Not running yet: nothing to checkpoint (404 → exit 5), metadata only for a ready guest.
+    let r = d.run(&["--json", "snap", "a"]);
+    assert_eq!(
+        (r.code, r.error().error.code),
+        (5, ErrorCode::NotFound),
+        "{}",
+        r.err
+    );
+    let r = d.run(&["--json", "metadata", "set", "a", "{}"]);
+    assert_eq!((r.code, r.error().error.code), (2, ErrorCode::InUse), "{}", r.err);
+}
+
+#[test]
+fn metadata_versions_grow_across_reset_and_snap() {
+    let d = Daemon::start();
+    d.run(&["spawn", "lp-demo", "--name", "a", "--metadata", r#"{"n": 1}"#]);
+    assert_eq!(d.fake.state().metadata[I1], (json!({"n": 1}), 1));
+    // A reset's successor keeps the metadata, one version up.
+    let r = d.run(&["--json", "reset", "a"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(d.fake.state().metadata[I2], (json!({"n": 1}), 2));
+    let r = d.run(&["--json", "metadata", "set", "a", r#"{"n": 2}"#]);
+    assert_eq!(r.json(), json!({"version": 3}));
+    // A checkpoint records the version its guest served; the successor, its forks and a fresh
+    // spawn of it all push past it.
+    let r = d.run(&["--json", "snap", "a", "--name", "mid", "--fork", "1"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let v = r.json();
+    assert_eq!(v["snapshot"]["lineage"]["metadata_version"], 3);
+    let st = d.fake.state();
+    let succ = v["instance"]["id"].as_str().unwrap();
+    let fork = v["forks"][0]["id"].as_str().unwrap();
+    assert_eq!(st.metadata[succ], (json!({"n": 2}), 4));
+    assert_eq!(st.metadata[fork], (json!({"n": 2}), 4));
+    drop(st);
+    let r = d.run(&["--json", "spawn", "mid", "--name", "fresh"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let fresh = r.json()["id"].as_str().unwrap().to_owned();
+    assert_eq!(d.fake.state().metadata[&fresh], (json!({}), 4));
+}
+
+#[test]
+fn metadata_files_are_read_bounded_and_checked() {
+    let d = Daemon::start();
+    d.run(&["spawn", "lp-demo", "--name", "a"]);
+    let dir = tempfile::tempdir().unwrap();
+    // `@` alone names no file.
+    let r = d.run(&["metadata", "set", "a", "@"]);
+    assert_eq!(r.code, 2);
+    assert!(r.err.contains("reading metadata from :"), "{}", r.err);
+    // Not JSON: the file is named.
+    let bad = dir.path().join("bad.json");
+    std::fs::write(&bad, "{nope").unwrap();
+    let r = d.run(&["metadata", "set", "a", &format!("@{}", bad.display())]);
+    assert_eq!(r.code, 2);
+    assert!(
+        r.err
+            .contains(&format!("metadata in {} is not JSON", bad.display())),
+        "{}",
+        r.err
+    );
+    // Pretty-printed past 64 KiB is read (the daemon checks the compact size)…
+    let pretty = dir.path().join("pretty.json");
+    std::fs::write(&pretty, format!("{{{}\"k\": 1}}", " ".repeat(200 << 10))).unwrap();
+    let r = d.run(&[
+        "--json",
+        "metadata",
+        "set",
+        "a",
+        &format!("@{}", pretty.display()),
+    ]);
+    assert_eq!((r.code, r.json()), (0, json!({"version": 2})), "{}", r.err);
+    // …but never more than 1 MiB.
+    let huge = dir.path().join("huge.json");
+    std::fs::write(&huge, " ".repeat((1 << 20) + 1)).unwrap();
+    let r = d.run(&["metadata", "set", "a", &format!("@{}", huge.display())]);
+    assert_eq!(r.code, 2);
+    assert!(r.err.contains("is over 1024 KiB"), "{}", r.err);
+    assert_eq!(d.fake.state().metadata[I1].1, 2);
+}

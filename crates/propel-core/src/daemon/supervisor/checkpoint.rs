@@ -48,9 +48,9 @@ pub(super) struct Job {
 }
 
 impl Job {
-    /// Answers the request waiting for it (gone: nothing to do).
-    pub(super) fn finish(self, r: std::result::Result<Capture, PropelError>) {
-        let _ = self.done.send(r);
+    /// Answers the request waiting for it; `false` when it gave up waiting (gone).
+    pub(super) fn finish(self, r: std::result::Result<Capture, PropelError>) -> bool {
+        self.done.send(r).is_ok()
     }
 }
 
@@ -64,8 +64,52 @@ pub(super) struct Capture {
     snapshot_ms: f64,
 }
 
-/// An instance's checkpoint slot: the job its thread takes at its next monitor tick.
-pub(super) type Slot = Arc<Mutex<Option<Job>>>;
+/// An instance's checkpoint slot: the job its thread takes at its next monitor tick. Its thread
+/// closes it when it ends, so a job offered too late is refused at once (never left waiting
+/// for a thread that will not take it).
+#[derive(Debug, Clone, Default)]
+pub(super) struct Slot(Arc<Mutex<SlotState>>);
+
+#[derive(Debug, Default)]
+struct SlotState {
+    job: Option<Job>,
+    closed: bool,
+}
+
+impl Slot {
+    /// Hands `job` to the instance's thread; `Err` gives it back when that thread has ended.
+    pub(super) fn offer(&self, job: Job) -> std::result::Result<(), Job> {
+        let mut g = guard(&self.0);
+        if g.closed {
+            return Err(job);
+        }
+        g.job = Some(job);
+        Ok(())
+    }
+
+    /// Whether a job waits for the thread.
+    pub(super) fn pending(&self) -> bool {
+        guard(&self.0).job.is_some()
+    }
+
+    /// The waiting job, if any (the thread's side, or a request that gave up).
+    pub(super) fn take(&self) -> Option<Job> {
+        guard(&self.0).job.take()
+    }
+
+    /// Whether the instance's thread has ended.
+    pub(super) fn closed(&self) -> bool {
+        guard(&self.0).closed
+    }
+
+    /// The thread ends: a waiting job is dropped (its request sees its sender go) and later
+    /// offers are refused.
+    pub(super) fn close(&self) {
+        let mut g = guard(&self.0);
+        g.closed = true;
+        g.job = None;
+    }
+}
 
 /// A hot file not committed yet: removed (its pages handed back) when dropped armed.
 struct HotGuard<'a> {
@@ -203,6 +247,18 @@ impl Inner {
         // `prune` sees it half-made or removes it under its successor.
         let _store = store.lock_shared()?;
         let parent = crate::snapshots::load(store, &r.instance.snapshot)?;
+        let id = crate::store::snapshot_id();
+        let op = crate::store::op_id();
+        let mem_bytes = parent.artifacts.mem.bytes;
+        let mem_mib = u32::try_from(mem_bytes >> 20).unwrap_or(u32::MAX);
+
+        // 1. Admit, before anyone is touched: the hot tier (a hugetlbfs file is created now,
+        // its pages taken), the staging copy, the forks and their slots. The successor takes
+        // over its predecessor's reservation: the priority turn keeps it from anyone else.
+        let turn = self.gate.turn(Some(deadline), true)?;
+        let t = Instant::now();
+        // Named under the turn, which this checkpoint holds until its commit: two checkpoints of
+        // one parent never pick the same auto name.
         let name = match &req.name {
             Some(n) => n.clone(),
             None => {
@@ -214,16 +270,6 @@ impl Inner {
                 rules::auto_name(parent.name.as_deref(), names.iter().map(String::as_str))
             }
         };
-        let id = crate::store::snapshot_id();
-        let op = crate::store::op_id();
-        let mem_bytes = parent.artifacts.mem.bytes;
-        let mem_mib = u32::try_from(mem_bytes >> 20).unwrap_or(u32::MAX);
-
-        // 1. Admit, before anyone is touched: the hot tier (a hugetlbfs file is created now,
-        // its pages taken), the staging copy, the forks and their slots. The successor takes
-        // over its predecessor's reservation: the priority turn keeps it from anyone else.
-        let turn = self.gate.turn(Some(deadline), true)?;
-        let t = Instant::now();
         let kind = self.cfg.backing.hot_kind();
         let hot_path = store.hot_path(&kind, &id);
         let mut hot_guard = HotGuard {
@@ -259,7 +305,11 @@ impl Inner {
         std::fs::create_dir_all(&staging).map_err(|e| PropelError::io("create", &staging, e))?;
         let _staging = RemoveOnDrop::new(&staging);
 
-        // 2. The slot for the successor alone, 3. its players drained and their reconnects held.
+        // 2. The slot for the successor alone, 3. its players drained and their reconnects held
+        // (with nobody to transfer, new connections are held all the same: handed off).
+        if job_slot.closed() {
+            return Err(not_running(&l));
+        }
         let succ_id = instance::instance_id();
         let reserved = self.pool.reserve(slot, &succ_id, &l.id)?;
         let blink = Instant::now();
@@ -272,23 +322,42 @@ impl Inner {
         );
         let transferred = handoff.as_ref().map_or(0, |h| h.drained.transferred);
         timings.drain = handoff.as_ref().map(|h| h.drained.drain_ms);
+        let held = handoff
+            .is_none()
+            .then(|| super::handoff::hold(&reserved.gate, deadline));
 
-        // 4. The instance's thread pauses, snapshots and kills its VM into tmpfs staging.
+        // 4. Its metadata frozen for the successor (a PUT from here is refused, not lost), then
+        // the instance's thread pauses, snapshots and kills its VM into tmpfs staging.
+        let Some((metadata, metadata_version)) = self.freeze_mds(&l.id) else {
+            return Err(not_running(&l));
+        };
         let (tx, rx) = mpsc::channel();
-        *guard(&job_slot) = Some(Job {
+        let job = Job {
             staging: staging.clone(),
             deadline,
             done: tx,
-        });
+        };
+        if job_slot.offer(job).is_err() {
+            return Err(not_running(&l));
+        }
         let wait = deadline.saturating_duration_since(Instant::now()) + CAPTURE_GRACE;
         let cap = match rx.recv_timeout(wait) {
             Ok(Ok(c)) => c,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                guard(&job_slot).take();
+            Ok(Err(e)) => {
+                // Refused before the pause, it is `ready` again (or it failed after, and is gone).
+                self.thaw_mds(&l.id);
+                return Err(e);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(not_running(&l)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Taken back unless its thread already runs it (then that thread lists it failed
+                // once it finds nobody waiting).
+                job_slot.take();
+                self.thaw_mds(&l.id);
                 return Err(PropelError::Internal(format!(
-                    "{}: its thread ended (or stalled) before the checkpoint reported",
-                    l.id
+                    "{}: the checkpoint didn't report within {} s",
+                    l.id,
+                    wait.as_secs()
                 )));
             }
         };
@@ -296,13 +365,25 @@ impl Inner {
         self.kill_id(&l.id);
         timings.prep = Some(cap.prep_ms);
         timings.snapshot = Some(cap.snapshot_ms);
+        // From here its VM is gone: a failure before the commit lists it `failed`.
+        let failed = |e: PropelError| {
+            crate::logln!("propel serve: checkpoint of {} failed after the pause: {e}", l.id);
+            self.list_exited(propel_proto::api::Instance {
+                state: propel_proto::api::InstanceState::Failed,
+                error: Some(e.to_object()),
+                pid: None,
+                ..r.instance.clone()
+            });
+            e
+        };
 
         // 5. The hot tier.
         let t = Instant::now();
         let (bytes, nonzero) = match hot_file {
-            Some(f) => crate::snapshots::hot::fill(f, &cap.files.mem)?,
+            Some(f) => crate::snapshots::hot::fill(f, &cap.files.mem).map_err(&failed)?,
             None => {
-                let h = crate::snapshots::hot::install(&env, &kind, &cap.files.mem, &hot_path)?;
+                let h = crate::snapshots::hot::install(&env, &kind, &cap.files.mem, &hot_path)
+                    .map_err(&failed)?;
                 (h.bytes, h.nonzero_bytes)
             }
         };
@@ -311,16 +392,17 @@ impl Inner {
         // 6. The commit: the vmstate copied into the store, the manifest written last.
         let t = Instant::now();
         let snap_staging = store.snapshot_staging(&op);
-        std::fs::create_dir_all(&snap_staging).map_err(|e| PropelError::io("create", &snap_staging, e))?;
+        std::fs::create_dir_all(&snap_staging)
+            .map_err(|e| failed(PropelError::io("create", &snap_staging, e)))?;
         let snap_guard = RemoveOnDrop::new(&snap_staging);
         let vmstate = snap_staging.join(crate::store::VMSTATE);
         std::fs::copy(&cap.files.vmstate, &vmstate)
-            .map_err(|e| PropelError::io("copy", &cap.files.vmstate, e))?;
+            .map_err(|e| failed(PropelError::io("copy", &cap.files.vmstate, e)))?;
         let vmstate_digest = FileDigest {
             sha256: crate::assets::download::sha256_file(&vmstate)
-                .map_err(|e| PropelError::io("read", &vmstate, e))?,
+                .map_err(|e| failed(PropelError::io("read", &vmstate, e)))?,
             bytes: std::fs::metadata(&vmstate)
-                .map_err(|e| PropelError::io("read", &vmstate, e))?
+                .map_err(|e| failed(PropelError::io("read", &vmstate, e)))?
                 .len(),
             extra: serde_json::Map::new(),
         };
@@ -350,11 +432,13 @@ impl Inner {
                 log_offset: cap.log_offset,
                 guest_uptime_ms: cap.uptime_ms,
                 slot,
+                metadata_version,
                 timings: stats,
                 now: jiff::Timestamp::now(),
             },
-        )?;
-        crate::snapshots::commit(store, &snap_staging, &m)?;
+        )
+        .map_err(&failed)?;
+        crate::snapshots::commit(store, &snap_staging, &m).map_err(&failed)?;
         snap_guard.disarm();
         hot_guard.path = None;
         if crate::snapshots::disk_pending(&m) {
@@ -377,11 +461,11 @@ impl Inner {
             started_mono_ns: started,
             deadline: Some(deadline),
         };
-        let plan = self.plan(&m.id, false, Some(deadline))?;
+        let plan = self.plan(&m.id, false, Some(deadline)).map_err(&failed)?;
+        // `spec` pushes past the snapshot's own version (the frozen one).
         let spec = SpawnSpec {
             id: succ_id,
-            metadata: r.metadata.clone(),
-            metadata_version: r.metadata_version + 1,
+            metadata: metadata.clone(),
             ..self.spec(&plan, r.instance.name.clone(), Some(slot), &k)
         };
         let (_, rx) = self.launch(spec, Some(turn), Some(reserved), Some(deadline))?;
@@ -394,6 +478,9 @@ impl Inner {
             let d = h.done();
             successor.transferred = Some(d.transferred);
             successor.timings_ms.drain = Some(d.drain_ms);
+        }
+        if let Some(h) = held {
+            h.done();
         }
         timings.restore = Some(ms(t));
         timings.blink = Some(ms(blink));
@@ -414,7 +501,7 @@ impl Inner {
                 .names
                 .iter()
                 .map(|n| SpawnSpec {
-                    metadata: r.metadata.clone(),
+                    metadata: metadata.clone(),
                     ..self.spec(&plan, Some(n.clone()), None, &k)
                 })
                 .collect();
@@ -446,5 +533,55 @@ impl Inner {
             transferred,
             timings_ms: timings,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job() -> (Job, mpsc::Receiver<std::result::Result<Capture, PropelError>>) {
+        let (tx, rx) = mpsc::channel();
+        let job = Job {
+            staging: PathBuf::from("/x"),
+            deadline: Instant::now(),
+            done: tx,
+        };
+        (job, rx)
+    }
+
+    #[test]
+    fn a_slot_hands_one_job_to_its_thread_and_refuses_once_closed() {
+        let slot = Slot::default();
+        assert!(!slot.pending() && !slot.closed());
+        let (j, rx) = job();
+        slot.offer(j).unwrap();
+        assert!(slot.pending());
+        // The thread takes it and answers; a request that gave up makes `finish` say so.
+        let taken = slot.take().unwrap();
+        assert!(!slot.pending() && slot.take().is_none());
+        drop(rx);
+        assert!(!taken.finish(Err(PropelError::Internal("x".into()))));
+
+        // The thread ends with a job waiting: its request sees the sender go at once.
+        let (j, rx) = job();
+        slot.offer(j).unwrap();
+        slot.close();
+        assert!(slot.closed() && !slot.pending());
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        // A job offered after it ended is given back, never left for nobody.
+        let (j, _rx) = job();
+        assert!(slot.offer(j).is_err());
+        assert!(!slot.pending());
+    }
+
+    #[test]
+    fn a_finished_job_reaches_its_waiting_request() {
+        let (j, rx) = job();
+        assert!(j.finish(Err(PropelError::Internal("refused".into()))));
+        assert!(matches!(rx.recv(), Ok(Err(PropelError::Internal(m))) if m == "refused"));
     }
 }

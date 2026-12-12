@@ -605,21 +605,34 @@ pub fn reset(c: &Client, a: &ResetArgs, o: Out, out: &mut dyn Write) -> Result<(
 /// checks its size.
 pub fn parse_metadata(arg: &str) -> Result<Value> {
     let (text, from) = match arg.strip_prefix('@') {
-        Some("-") => {
-            let mut s = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
-                .map_err(|e| PropelError::InvalidArgument(format!("reading metadata from stdin: {e}")))?;
-            (s, "stdin".to_owned())
+        Some("-") => (read_metadata(std::io::stdin(), "stdin")?, "stdin".to_owned()),
+        Some(path) => {
+            let f = std::fs::File::open(path)
+                .map_err(|e| PropelError::InvalidArgument(format!("reading metadata from {path}: {e}")))?;
+            (read_metadata(f, path)?, path.to_owned())
         }
-        Some(path) => (
-            std::fs::read_to_string(path)
-                .map_err(|e| PropelError::InvalidArgument(format!("reading metadata from {path}: {e}")))?,
-            path.to_owned(),
-        ),
         None => (arg.to_owned(), "the argument".to_owned()),
     };
     serde_json::from_str(&text)
         .map_err(|e| PropelError::InvalidArgument(format!("metadata in {from} is not JSON: {e}")))
+}
+
+/// The most a metadata file or stdin may hold: room for a pretty-printed document whose compact
+/// form fits the daemon's 64 KiB, never an unbounded read (`@/dev/zero`).
+const METADATA_READ_MAX: usize = 16 * propel_proto::mds::MAX_METADATA_BYTES;
+
+/// Reads metadata text from `r` (`from` names it), at most [`METADATA_READ_MAX`] bytes.
+fn read_metadata(r: impl std::io::Read, from: &str) -> Result<String> {
+    let mut s = String::new();
+    std::io::Read::read_to_string(&mut r.take(METADATA_READ_MAX as u64 + 1), &mut s)
+        .map_err(|e| PropelError::InvalidArgument(format!("reading metadata from {from}: {e}")))?;
+    if s.len() > METADATA_READ_MAX {
+        return Err(PropelError::InvalidArgument(format!(
+            "metadata in {from} is over {} KiB",
+            METADATA_READ_MAX >> 10
+        )));
+    }
+    Ok(s)
 }
 
 /// `metadata set [INSTANCE] JSON|@FILE`: clap gives one or two values.

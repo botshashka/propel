@@ -121,6 +121,57 @@ fn a_failed_reset_idles_the_gate_and_an_ignored_transfer_is_cut() {
 }
 
 #[test]
+fn hold_keeps_new_connections_for_the_next_instance_or_idles_them() {
+    let (f, _paper) = live_game();
+    let port = f.addrs()[0].port();
+    // Nobody drained, new connections held: the old instance's teardown leaves them be.
+    let h = super::hold(&f.handle(), Instant::now() + Duration::from_secs(10));
+    assert_eq!(
+        h.drained,
+        Drained {
+            transferred: 0,
+            cut: 0,
+            drain_ms: 0.0
+        }
+    );
+    assert!(f.handed_off() && matches!(f.gate(), Gate::Starting { .. }));
+    let _c = connect_with(f.addrs()[0], &login(777, "localhost", port, 2, "Early"));
+    wait_until(|| f.sessions() == 1);
+    f.release();
+    assert!(
+        matches!(f.gate(), Gate::Starting { .. }),
+        "kept for the successor"
+    );
+    // Its successor takes it live, spliced in; `done` leaves it be.
+    let next = FakePaper::start();
+    f.live(vec![Some(next.addr)]);
+    assert_eq!(next.prefix(), login(777, "localhost", port, 2, "Early"));
+    h.done();
+    assert!(matches!(f.gate(), Gate::Live { .. }));
+
+    // Nobody took it over (the capture failed): dropped, it idles and closes what it held.
+    let (f, _paper) = live_game();
+    let port = f.addrs()[0].port();
+    let h = super::hold(&f.handle(), Instant::now() + Duration::from_secs(10));
+    let mut c = connect_with(f.addrs()[0], &login(777, "localhost", port, 2, "Late"));
+    wait_until(|| f.sessions() == 1);
+    drop(h);
+    assert!(eof(&mut c));
+    assert_eq!(f.gate(), Gate::Idle);
+    assert!(!f.handed_off());
+}
+
+#[test]
+fn a_hold_refused_before_the_pause_goes_live_again() {
+    let (f, paper) = live_game();
+    let h = super::hold(&f.handle(), Instant::now() + Duration::from_secs(10));
+    // The checkpoint's instance hands its VM back: `live` ends the hand-off, the drop is a no-op.
+    f.live(vec![Some(paper.addr)]);
+    drop(h);
+    assert!(matches!(f.gate(), Gate::Live { .. }) && !f.handed_off());
+}
+
+#[test]
 fn a_drain_whose_lines_all_failed_is_a_plain_reset() {
     let (f, paper) = live_game();
     let mut steve = join(&f, &paper, 777, "localhost", "Steve");

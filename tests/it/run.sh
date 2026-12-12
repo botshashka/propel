@@ -1841,10 +1841,12 @@ cmd_it17() {
   # (b) -----------------------------------------------------------------------------------------
   f=$IT/it17-b.json
   spawn_it "IT-17" "$f"
+  host=$(game_host "$f")
   id=$(id_of "$f")
   # Freshly restored: the scrub before the snapshot left no PropelWarmup file and no usercache
-  # entry (nothing has saved usercache.json since).
-  out=$(sp exec "$id" --shell -- sh -c "find /srv/server -name '$uuid*'; grep -l PropelWarmup /srv/server/usercache.json 2> /dev/null || true")
+  # entry (nothing has saved usercache.json since). A failing `find` fails the check.
+  out=$(sp exec "$id" --shell -- sh -c "find /srv/server -name '$uuid*' && { grep -l PropelWarmup /srv/server/usercache.json 2> /dev/null || true; }") \
+    || die "IT-17: looking for PropelWarmup's traces failed"
   [ -z "$out" ] || die "IT-17: a fresh restore has a PropelWarmup trace: $out"
   carol=$(offline_uuid Carol)
   a=$IT/it17-carol.client
@@ -1854,16 +1856,18 @@ cmd_it17() {
   # A graceful stop saves every player's files; the VM stays up for the check.
   sp exec "$id" stop > /dev/null 2>&1 || true
   # shellcheck disable=SC2016 # expanded by the guest's bash
-  sp exec "$id" --shell --timeout 60s -- bash -c 'for _ in $(seq 1 500); do
-      for c in /proc/[0-9]*/comm; do [ "$(cat "$c" 2> /dev/null)" = java ] && continue 2; done; exit 0
-    done; exit 1' > /dev/null || die "IT-17: the server didn't stop"
+  sp exec "$id" --shell --timeout 90s -- bash -c 'for _ in $(seq 1 600); do
+      for c in /proc/[0-9]*/comm; do [ "$(cat "$c" 2> /dev/null)" = java ] && { sleep 0.1; continue 2; }; done; exit 0
+    done; exit 1' > /dev/null || die "IT-17: the server didn't stop within 60 s"
   # Carol's files are on disk (Paper 26.3's players/data or the legacy playerdata)...
-  out=$(sp exec "$id" --shell -- find /srv/server \( -path '*/players/data/*' -o -path '*/playerdata/*' \) -name "$carol.dat")
+  out=$(sp exec "$id" --shell -- find /srv/server \( -path '*/players/data/*' -o -path '*/playerdata/*' \) -name "$carol.dat") \
+    || die "IT-17: looking for Carol's player data failed"
   [ -n "$out" ] || die "IT-17: the stop didn't save Carol's player data ($carol.dat)"
   # ...and none of PropelWarmup's: data, stats or advancements, new or legacy layout. (Paper's
   # in-memory user cache may write a name → UUID line for it to usercache.json: no player file.)
   out=$(sp exec "$id" --shell -- find /srv/server \( -path '*/players/*' -o -path '*/playerdata/*' \
-    -o -path '*/stats/*' -o -path '*/advancements/*' \) -name "$uuid*")
+    -o -path '*/stats/*' -o -path '*/advancements/*' \) -name "$uuid*") \
+    || die "IT-17: looking for PropelWarmup's player files failed"
   [ -z "$out" ] || die "IT-17: PropelWarmup's player files after the stop: $out"
   kill_inst "$f"
   log "IT-17 (b): a fresh restore has no PropelWarmup file or usercache entry; after a graceful stop Carol's data is saved and no PropelWarmup player file exists"

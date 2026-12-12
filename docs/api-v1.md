@@ -740,16 +740,18 @@ is the volume; hibernate it instead).
 
 | field | type | default | |
 |---|---|---|---|
-| `name` | string | `<snapshot name>-snap-<n>` | the new snapshot's name; the auto name takes the lowest free `n` and counts on from a checkpoint's base (`lobby-snap-1` → `lobby-snap-2`) |
-| `spawn` | integer | `0` | forks: `0..=64` more instances restored from the new snapshot, named `<name>-<n>` |
+| `name` | string | `<snapshot name>-snap-<n>` | the new snapshot's name; the auto name takes the lowest free `n` and counts on from a checkpoint's base (`lobby-snap-1` → `lobby-snap-2`); `snap-<n>` for an unnamed snapshot. A build never takes a checkpoint as its cached snapshot, whatever its name |
+| `spawn` | integer | `0` | forks: `0..=64` more instances restored from the new snapshot, named `<name>-<n>`, with the instance's metadata |
 | `timeout_ms` | integer | `30000` | bounds the wait for capacity and each restore's wait for SLP |
 
 **Pipeline.** Everything is admitted **before anyone is touched**: a priority capacity turn (what the
 old VM frees goes to its successor alone), the hot tier (a hugetlbfs file is created and its pages
-taken), the staging copy of the memory, the forks' memory and free slots for them. A shortfall is
+taken), the staging copy of the memory, the forks' memory and free slots for them (checked, not
+held: forks that lose that room to a spawn meanwhile come back as `fork_error`). A shortfall is
 `503 capacity_exhausted` with the instance untouched. Then the slot is reserved for the successor
-and drained exactly like a [zero-kick reset](#post-v1instancesidreset): new connections held,
-`minecraft:transfer` sent to each 1.20.5+ player, ≤ 500 ms for them to leave. Once the server lists
+and drained exactly like a [zero-kick reset](#post-v1instancesidreset): new connections held
+(with nobody to transfer too), `minecraft:transfer` sent to each 1.20.5+ player, ≤ 500 ms for
+them to leave. Once the server lists
 nobody online (≤ 5 s; otherwise `409 in_use` and the instance is left `ready`, its held
 reconnects let back in), the guest is prepped (GC, drop caches), paused, snapshotted and killed —
 never resumed. The hot tier is filled, the manifest committed (its disk tier written in the
@@ -760,7 +762,7 @@ and ports; the held reconnects are spliced into it. The forks come last.
 
 | field | type | |
 |---|---|---|
-| `snapshot` | [Snapshot](#snapshot) | the new one: `lifecycle: "ephemeral"`, `lineage: {"kind": "checkpoint", "parent_snapshot", "instance"}`, the recipe and identity of its parent, `stats.checkpoint_*_ms` |
+| `snapshot` | [Snapshot](#snapshot) | the new one: `lifecycle: "ephemeral"`, `lineage: {"kind": "checkpoint", "parent_snapshot", "instance", "metadata_version"}`, the recipe and identity of its parent, `stats.checkpoint_*_ms` |
 | `instance` | [Instance](#instance) | the successor: a new `ins_` id with the old `name`, `slot` and `ports`, `snapshot` the new one. Like a reset's, it carries `transferred` and `timings_ms.drain` when players were transferred |
 | `forks` | `[Instance]` | the forks, `[]` without `spawn` |
 | `fork_error` | [error object](#error-body), optional | the forks failed (all or none are kept); the snapshot and successor stand. The CLI exits with its code |
@@ -785,10 +787,14 @@ daemon pushes it over the guest's control channel and answers once the guest ser
 ```
 
 Versions count per instance: `1` at spawn, `+1` per `PUT`, and `+1` again for a reset's or a
-checkpoint's successor (which keeps the metadata). A guest long poll waiting on the old version
-wakes at once. An instance that is not `ready` (`starting`, `asleep`, `stopped`, …) is
-`409 in_use`: metadata reaches a running guest only. A volume-backed instance keeps its metadata
-across hibernate and wake.
+checkpoint's successor (which keeps the metadata, a `PUT` during the drain included). A restore
+from a checkpoint's snapshot (its successor, its forks, a later spawn) starts past the version its
+guest RAM already serves (`lineage.metadata_version`), so a long poll captured in the snapshot
+wakes on the first push. A guest long poll waiting on the old version wakes at once. An instance
+that is not `ready` (`starting`, `asleep`, `stopped`, …), or that a reset or checkpoint is
+replacing, is `409 in_use`: metadata reaches a running guest only. A push that fails still uses
+up its version. A volume-backed instance keeps its metadata across hibernate and wake (a cold
+boot pushes it too).
 
 #### Metadata service
 
@@ -803,8 +809,9 @@ the daemon pushes each change over vsock. Every `200` carries `Propel-Metadata-V
 | `GET /v1/metadata/<pointer>` | one value by JSON pointer (`404` with the version header if absent) |
 | `?wait=<version>&timeout_ms=<ms>` on the metadata routes | long poll: answers at once if the version is not `<version>`, else on the next change or after `timeout_ms` (default and maximum 30000) with the unchanged state |
 
-At most 16 connections at a time (the 17th gets `503`), a 4 KiB request head, 5 s to send it;
-`GET`/`HEAD` only (`405` otherwise). A restored clone answers with its own instance and metadata
+At most 16 connections at a time (the 17th gets `503`; a long poll holds one until it answers),
+a 4 KiB request head (`431` past it), 5 s to send it (`408` otherwise); `GET`/`HEAD` only (`405`
+otherwise). A restored clone answers with its own instance and metadata
 before it is reported ready: the push follows the clock step.
 
 #### `POST /v1/instances/{id}/exec`

@@ -289,7 +289,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   after STEP and before ready, and on `PUT …/metadata`); the guest's service listens on its own
   loopback only, so neither side opens a connection to the other. A failed push fails the
   restore. Versions start at 1 and only grow per instance (a reset's or checkpoint's successor
-  is `+1`).
+  is `+1`, its metadata re-read once the instance is frozen: `Live::mds_frozen` refuses a `PUT`
+  meanwhile with `in_use`, never loses it); a restore from a checkpoint starts past the version
+  its guest RAM serves (`lineage.metadata_version`), and a failed push still uses its version up.
 - **A committed hibernate snapshot is kept:** `snapshots rm` refuses one an `asleep` instance
   wakes from (`--force` leaves it `stopped`), and `prune` (any flag) keeps one a volume's
   `committed_snapshot` or an `asleep` record names.

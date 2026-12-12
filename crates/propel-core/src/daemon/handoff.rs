@@ -105,5 +105,20 @@ pub fn drain(
     Some(handoff)
 }
 
+/// Hands `gate` off with nobody drained (a checkpoint's blink with no transferable player): new
+/// connections are held until `until` for the instance that takes the gate over, and the
+/// returned [`Handoff`] idles it if none does.
+pub fn hold(gate: &GateHandle, until: Instant) -> Handoff {
+    gate.hand_off(until);
+    Handoff {
+        gate: Some(gate.clone()),
+        drained: Drained {
+            transferred: 0,
+            cut: 0,
+            drain_ms: 0.0,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests;

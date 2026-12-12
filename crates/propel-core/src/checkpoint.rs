@@ -11,8 +11,8 @@
 //!
 //! The new snapshot shares everything but its memory and device state with its parent: the
 //! same server image and fingerprint (its writes live in the guest's RAM overlay), the parent's
-//! `max_age`, and `lineage: {kind: "checkpoint", parent_snapshot, instance}` among the
-//! manifest's open fields.
+//! `max_age`, and `lineage: {kind: "checkpoint", parent_snapshot, instance, metadata_version}`
+//! among the manifest's open fields.
 
 use crate::manifest::{FileDigest, HotKind, HotTier, Lifecycle, Manifest, SnapshotState};
 use crate::{PropelError, Result};
@@ -103,6 +103,22 @@ pub fn nobody_online(status: &Value) -> bool {
         .is_none_or(|n| n == 0)
 }
 
+/// The metadata version a snapshot's guest RAM serves: what its checkpoint's instance had pushed
+/// (`lineage.metadata_version`), `0` for a build's snapshot (nothing pushed yet). Every restore
+/// from it pushes a higher one, so a long poll captured in the snapshot wakes.
+pub fn metadata_version(m: &Manifest) -> u64 {
+    m.extra
+        .get(LINEAGE)
+        .and_then(|l| l.get("metadata_version"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// Whether `m` is a checkpoint (it has a `lineage`): never a build's cached result.
+pub fn is_checkpoint(m: &Manifest) -> bool {
+    m.extra.contains_key(LINEAGE)
+}
+
 /// What a checkpoint captured, for its manifest.
 #[derive(Debug, Clone)]
 pub struct Captured<'a> {
@@ -122,6 +138,8 @@ pub struct Captured<'a> {
     /// The guest's `CLOCK_MONOTONIC` just before the pause.
     pub guest_uptime_ms: Option<u64>,
     pub slot: u16,
+    /// The metadata version its guest served at the pause.
+    pub metadata_version: u64,
     pub timings: BTreeMap<String, f64>,
     pub now: Timestamp,
 }
@@ -167,7 +185,8 @@ pub fn manifest(parent: &Manifest, c: Captured<'_>) -> Result<Manifest> {
     }
     m.extra.insert(
         LINEAGE.to_owned(),
-        json!({"kind": "checkpoint", "parent_snapshot": parent.id, "instance": c.instance}),
+        json!({"kind": "checkpoint", "parent_snapshot": parent.id, "instance": c.instance,
+               "metadata_version": c.metadata_version}),
     );
     if had_disk {
         crate::snapshots::mark_disk_pending(&mut m);

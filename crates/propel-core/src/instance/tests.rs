@@ -488,8 +488,15 @@ fn the_recorder_owns_the_metadata_put_never_overwrites_it() {
     r.instance.state = InstanceState::Ready;
     r.metadata = None;
     r.metadata_version = 0;
-    rec.put(&r);
+    // What it wrote comes back: the copy a caller persists or keeps carries the metadata.
+    let merged = rec.put(&r);
+    assert_eq!(merged.instance.state, InstanceState::Ready);
+    assert_eq!(
+        (merged.metadata.clone(), merged.metadata_version),
+        (Some(serde_json::json!({"team": "blue"})), 2)
+    );
     let got = rec.get();
+    assert_eq!(got, merged);
     assert_eq!(got.instance.state, InstanceState::Ready);
     assert_eq!(
         (got.metadata, got.metadata_version),

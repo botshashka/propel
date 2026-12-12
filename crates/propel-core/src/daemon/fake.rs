@@ -522,6 +522,14 @@ impl Backend for FakeBackend {
         let field = |k: &str| found.manifest.get(k).and_then(Value::as_str).map(str::to_owned);
         let snap = field("id").ok_or_else(|| not_found("snapshot", &req.snapshot))?;
         let snap_name = field("name");
+        // Past what a checkpoint's guest RAM serves, as the supervisor's spawns.
+        let first_version = found
+            .manifest
+            .get(crate::checkpoint::LINEAGE)
+            .and_then(|l| l.get("metadata_version"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            + 1;
         let names: Vec<Option<String>> = if req.name.is_none() && req.auto_name {
             // Asleep and stopped instances keep their names, as on the daemon.
             let live = s
@@ -581,7 +589,7 @@ impl Backend for FakeBackend {
                 });
             }
             let meta = req.metadata.clone().unwrap_or_else(|| serde_json::json!({}));
-            s.metadata.insert(i.id.clone(), (meta, 1));
+            s.metadata.insert(i.id.clone(), (meta, first_version));
             if let Some(arg) = req.volume.as_deref() {
                 let v = attach(&mut s, arg, &snap, &i.id)?;
                 i.volume = Some(v.id);
@@ -632,6 +640,10 @@ impl Backend for FakeBackend {
         // Same slot, same ports.
         i.slot = old.slot;
         i.ports = old.ports.clone();
+        // Its metadata carries over, at the next version (as the supervisor's reset).
+        if let Some((meta, version)) = s.metadata.remove(&old.id) {
+            s.metadata.insert(i.id.clone(), (meta, version + 1));
+        }
         s.instances.retain(|x| x.id != old.id);
         s.instances.push(i.clone());
         Ok(i)
@@ -645,6 +657,7 @@ impl Backend for FakeBackend {
         s.last_checkpoint = Some(req.clone());
         crate::checkpoint::check_request(&req)?;
         let old = find_instance(&s.instances, arg)
+            .filter(|i| i.state == InstanceState::Ready)
             .cloned()
             .ok_or_else(|| not_found("running instance", arg))?;
         if let Some(v) = &old.volume {
@@ -680,19 +693,20 @@ impl Backend for FakeBackend {
             crate::checkpoint::auto_name(parent_name, taken)
         });
         let id = format!("snp_01JQ9C{:020}", s.snapshots.len());
+        let (meta, version) = s
+            .metadata
+            .remove(&old.id)
+            .unwrap_or_else(|| (serde_json::json!({}), 0));
         let mut snap = parent.clone();
         snap.manifest.insert("id".into(), Value::String(id.clone()));
         snap.manifest.insert("name".into(), Value::String(name.clone()));
         snap.manifest.insert(
             crate::checkpoint::LINEAGE.into(),
-            serde_json::json!({"kind": "checkpoint", "parent_snapshot": old.snapshot, "instance": old.id}),
+            serde_json::json!({"kind": "checkpoint", "parent_snapshot": old.snapshot, "instance": old.id,
+                               "metadata_version": version}),
         );
         s.snapshots.push(snap.clone());
         let transferred = s.players.remove(&old.id).unwrap_or(0);
-        let (meta, version) = s
-            .metadata
-            .remove(&old.id)
-            .unwrap_or_else(|| (serde_json::json!({}), 0));
         let n = s.next;
         s.next += 1;
         let mut succ = instance(n, old.name.clone(), &id);
@@ -706,13 +720,14 @@ impl Backend for FakeBackend {
         let live: Vec<String> = s.instances.iter().filter_map(|i| i.name.clone()).collect();
         let names = crate::instance::auto_names(Some(&name), live.iter().map(String::as_str), req.spawn);
         let mut forks = Vec::new();
-        let fork_error = s.fork_error.clone();
+        let fork_error = s.fork_error.clone().filter(|_| req.spawn > 0);
         for f in names.into_iter().filter(|_| fork_error.is_none()) {
             let n = s.next;
             s.next += 1;
             let mut i = instance(n, Some(f), &id);
             i.snapshot_name = Some(name.clone());
-            s.metadata.insert(i.id.clone(), (meta.clone(), 1));
+            // Past what the checkpoint's guest RAM serves (as the supervisor's forks).
+            s.metadata.insert(i.id.clone(), (meta.clone(), version + 1));
             s.instances.push(i.clone());
             forks.push(i);
         }
@@ -736,9 +751,11 @@ impl Backend for FakeBackend {
         let mut s = self.enter("set_metadata", format!("set_metadata {arg} {metadata}"))?;
         crate::instance::check_metadata(&metadata)?;
         let id = match find_instance(&s.instances, arg) {
-            Some(i) => i.id.clone(),
-            None => {
-                let i = find_instance(&s.exited, arg).ok_or_else(|| not_found("instance", arg))?;
+            Some(i) if i.state == InstanceState::Ready => i.id.clone(),
+            found => {
+                let i = found
+                    .or_else(|| find_instance(&s.exited, arg))
+                    .ok_or_else(|| not_found("instance", arg))?;
                 return Err(PropelError::InUse {
                     kind: "instance".into(),
                     id: i.id.clone(),
