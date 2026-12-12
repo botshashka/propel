@@ -15,7 +15,10 @@
 //! 5. every `artifacts.images[*].path` exists with the recorded size;
 //! 6. the memory is somewhere: a ready disk tier, the hot file with the memory's size, or a ready
 //!    remote tier this host can read (its store is the daemon's, whose credentials it has, or
-//!    it is public); a remote tier on another store is a `mismatch` (`snapshot_stale`).
+//!    it is public); a remote tier on another store is a `mismatch` (`snapshot_stale`);
+//! 7. a public snapshot (pulled from a plain URL) restores only when its publisher was trusted
+//!    at the pull (`trusted`, `--trust-publisher`): its `vmstate` names the host files
+//!    Firecracker opens as root (`unsupported_snapshot` otherwise).
 //!
 //! `recipe_hash`, `memory_mib` and `vcpus` describe the snapshot itself, not the host, and are not
 //! compared here.
@@ -203,6 +206,20 @@ pub fn generation_reason(m: &Manifest, probe: &dyn ImageProbe) -> Option<Ineligi
     ))
 }
 
+/// Rule 7: a public snapshot's `vmstate` is its publisher's, restored as root, so only one
+/// pulled with `--trust-publisher` restores.
+pub fn trust_reason(m: &Manifest) -> Option<IneligibleReason> {
+    let r = m.artifacts.mem.tiers.remote.as_ref()?;
+    (r.public && !r.trusted).then(|| {
+        reason(
+            "artifacts.mem.tiers.remote.trusted",
+            IneligibleKind::Unsupported,
+            Some(json!(false)),
+            Some(json!("pull it again with --trust-publisher")),
+        )
+    })
+}
+
 /// Whether `now` is at or past the snapshot's expiry.
 pub fn is_expired(m: &Manifest, now: Timestamp) -> bool {
     now >= m.expires_at
@@ -257,6 +274,7 @@ pub fn check_here(
         compare_host(&mut r, f, host);
     }
     unsupported_values(&mut r, m);
+    r.extend(trust_reason(m));
     r.extend(generation_reason(m, probe));
     for (i, img) in m.artifacts.images.iter().enumerate() {
         let field = format!("artifacts.images[{i}].path");

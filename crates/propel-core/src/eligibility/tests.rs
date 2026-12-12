@@ -439,6 +439,7 @@ fn remote_tier(
         chunks_sha256: Sha256Hex([2; 32]),
         bytes: 1 << 20,
         public,
+        trusted: public,
         extra: serde_json::Map::new(),
     }
 }
@@ -484,6 +485,25 @@ fn a_remote_tier_is_somewhere_only_with_its_stores_credentials() {
     m.artifacts.mem.tiers.remote = Some(remote_tier("https://cdn", RemoteTierState::Ready, true));
     assert!(memory_reason(&m, &probe()).is_none());
     assert!(check(&m, &host(), now(), &probe()).is_eligible());
+    // ...but only one whose publisher was trusted at the pull restores: its vmstate would
+    // otherwise open whatever host file its publisher named, as root.
+    m.artifacts.mem.tiers.remote.as_mut().unwrap().trusted = false;
+    let e = check(&m, &host(), now(), &probe());
+    assert_eq!(
+        fields(&e),
+        vec![("artifacts.mem.tiers.remote.trusted", IneligibleKind::Unsupported)]
+    );
+    assert_eq!(
+        e.into_result(&m.id).unwrap_err().code(),
+        propel_proto::ErrorCode::UnsupportedSnapshot
+    );
+    // Even with its memory downloaded whole: the vmstate is still the publisher's.
+    let mut whole = m.clone();
+    whole.artifacts.mem.tiers.disk = sample().artifacts.mem.tiers.disk;
+    assert_eq!(
+        fields(&check(&whole, &host(), now(), &probe())),
+        vec![("artifacts.mem.tiers.remote.trusted", IneligibleKind::Unsupported)]
+    );
     // A pending upload is nowhere yet.
     m.artifacts.mem.tiers.remote = Some(remote_tier("https://h/b", RemoteTierState::Pending, false));
     assert!(remote_ready(&m).is_none());

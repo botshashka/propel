@@ -581,6 +581,12 @@ pub struct PullRequest {
     /// Also download `mem.chunks` whole into a local disk tier (download-then-restore).
     #[serde(skip_serializing_if = "is_false")]
     pub chunks: bool,
+    /// Required to pull an `http(s)://` URL: the operator vouches for the publisher. A public
+    /// snapshot's VM state is restored as root and names the host files Firecracker opens, so
+    /// one pulled without it is refused (`invalid_argument`), and one pulled before this flag
+    /// existed is ineligible until pulled again with it.
+    #[serde(skip_serializing_if = "is_false")]
+    pub trust_publisher: bool,
 }
 
 /// `POST /v1/snapshots/prune` with `remote: true`: what the remote GC removed and what it kept.

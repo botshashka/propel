@@ -67,6 +67,7 @@ fn remote_tier(
         chunks_sha256,
         bytes: disk.bytes,
         public: false,
+        trusted: false,
         extra: Map::new(),
     })
 }

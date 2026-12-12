@@ -277,6 +277,7 @@ fn remote_tier() -> RemoteTier {
         chunks_sha256: h(4),
         bytes: 1 << 20,
         public: false,
+        trusted: false,
         extra: Extra::default(),
     }
 }

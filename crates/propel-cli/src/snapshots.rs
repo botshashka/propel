@@ -448,7 +448,11 @@ pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Resul
             }
             remote_line("Pushed", &v, o.style()).map_or(Ok(()), |l| line(out, l))
         }
-        SnapshotsCmd::Pull { remote, chunks } => {
+        SnapshotsCmd::Pull {
+            remote,
+            chunks,
+            trust_publisher,
+        } => {
             let mut sp = Spinner::transient(o.ui, o.quiet || o.json, crate::instances::SLOW);
             sp.set_phase(
                 &format!("Pulling {remote}"),
@@ -461,6 +465,7 @@ pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Resul
             let req = PullRequest {
                 remote: remote.clone(),
                 chunks: *chunks,
+                trust_publisher: *trust_publisher,
             };
             let v: Snapshot = c.call("POST", "/v1/snapshots/pull", Some(&req))?;
             sp.clear();

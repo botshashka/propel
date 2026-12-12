@@ -2173,6 +2173,21 @@ fn snapshots_push_pull_and_prune_remote() {
     );
     let r = d.run(&["--json", "snapshots", "pull", "not-an-id"]);
     assert_eq!((r.code, r.error().error.code), (2, ErrorCode::InvalidArgument));
+    // A public URL only with the operator vouching for its publisher.
+    let url = format!(
+        "https://cdn.example.com/x/snapshots/sha256-{}/snp_01JQB000000000000000002RMT",
+        "ab".repeat(32)
+    );
+    let r = d.run(&["--json", "snapshots", "pull", &url]);
+    assert_eq!((r.code, r.error().error.code), (2, ErrorCode::InvalidArgument));
+    assert!(r.error().error.message.contains("--trust-publisher"), "{}", r.err);
+    let r = d.run(&["--json", "snapshots", "pull", &url, "--trust-publisher"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(r.json()["artifacts"]["mem"]["tiers"]["remote"]["trusted"], true);
+    assert_eq!(
+        d.calls().last().unwrap(),
+        &format!("pull_snapshot {url} chunks=false trust_publisher")
+    );
 
     let r = d.run(&["snapshots", "prune", "--remote", "--dry-run"]);
     assert_eq!(r.code, 0, "{}", r.err);

@@ -732,6 +732,7 @@ A snapshot already here gains what it lacks.
 |---|---|---|---|
 | `remote` | string | required | a snapshot id (found by listing the store), `sha256-…/<id>` under the store's `snapshots/`, or an `http(s)://` URL of a snapshot's directory, read without credentials (a public tier: any host restores from it, no lease) |
 | `chunks` | bool | `false` | also download `mem.chunks` whole and verify it (download-then-restore) |
+| `trust_publisher` | bool | `false` | required for an `http(s)://` URL (CLI: `--trust-publisher`): you vouch for the publisher. Without it a URL pull is refused with `400 invalid_argument` before anything is fetched |
 
 **Response:** `201` and the [Snapshot](#snapshot) when it is new here, `200` when it was here
 already.
@@ -740,7 +741,11 @@ already.
 which proves the objects are the publisher's, not that the publisher is trustworthy. A snapshot is
 a whole machine: its `vmstate` names the drive files Firecracker reopens on load, and its memory
 runs as the guest. Pull only from a store or URL whose publisher you would let run a VM on this
-host; a public URL is a trust decision, the same as running its image.
+host; a public URL is a trust decision, the same as running its image. Until Propel runs
+Firecracker under its jailer, that decision is explicit: a URL pull needs `trust_publisher`, which
+the local remote tier records as `trusted: true`, and a public tier without it (pulled by an older
+build, or a manifest edited by hand) is never restored — `unsupported_snapshot` with the reason
+`artifacts.mem.tiers.remote.trusted`. A publisher's own manifest can't claim it: the pull sets it.
 
 #### Remote GC
 
@@ -1472,8 +1477,9 @@ instance whose hibernate snapshot is ineligible for that reason alone (a daemon 
 than cold-booting without the RAM it slept with.
 
 **`artifacts.mem.tiers.remote`** (absent unless pushed or pulled): `{state: "pending" | "ready",
-store, key_prefix, format, page_bytes, compression, index_sha256, chunks_sha256, bytes, public?}`.
-`store` is the endpoint and bucket (`https://host/bucket`), or the base URL of a public pull.
+store, key_prefix, format, page_bytes, compression, index_sha256, chunks_sha256, bytes, public?,
+trusted?}`. `store` is the endpoint and bucket (`https://host/bucket`), or the base URL of a public
+pull; `trusted` marks a public pull made with `trust_publisher` (the only public tier that restores).
 
 **Captured** `POST /v1/snapshots` → `201` (a rebuild of a recipe whose image was cached; the
 fingerprint hashes and image paths are shortened):

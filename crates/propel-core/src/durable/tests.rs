@@ -258,6 +258,7 @@ fn an_asleep_wake_needs_the_store_its_snapshot_s_memory_is_only_in() {
         chunks_sha256: Sha256Hex([2; 32]),
         bytes: 1,
         public: false,
+        trusted: false,
         extra: Default::default(),
     });
     crate::snapshots::write_manifest(&e.store, &m).unwrap();

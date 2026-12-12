@@ -102,6 +102,7 @@ pub fn remote_tier(id: &str, public: bool) -> Value {
     });
     if public {
         t["public"] = Value::Bool(true);
+        t["trusted"] = Value::Bool(true);
     }
     t
 }
@@ -624,10 +625,24 @@ impl Backend for FakeBackend {
     fn pull_snapshot(&self, req: PullRequest) -> Result<(Snapshot, bool)> {
         let mut s = self.enter(
             "pull_snapshot",
-            format!("pull_snapshot {} chunks={}", req.remote, req.chunks),
+            format!(
+                "pull_snapshot {} chunks={}{}",
+                req.remote,
+                req.chunks,
+                if req.trust_publisher {
+                    " trust_publisher"
+                } else {
+                    ""
+                }
+            ),
         )?;
         let r = crate::remote::pull::PullRef::parse(&req.remote)?;
         let public = matches!(r, crate::remote::pull::PullRef::Url(_));
+        if let crate::remote::pull::PullRef::Url(url) = &r {
+            let (_, mut src) = crate::remote::pull::public_source(url)?;
+            src.trusted = req.trust_publisher;
+            crate::remote::pull::check_trust(&src)?;
+        }
         if s.remote_unset && !public {
             return Err(crate::daemon::remote::no_store("`snapshots pull` of an id"));
         }

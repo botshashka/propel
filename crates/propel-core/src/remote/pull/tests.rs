@@ -20,6 +20,7 @@ fn remote() -> (tempfile::TempDir, Store, MemStore, Source) {
         store: testkit::cfg().store_id(),
         prefix: snapshot_prefix(&testkit::cfg(), &m.fingerprint_hash, ID),
         public: false,
+        trusted: false,
     };
     (d, s, os, src)
 }
@@ -255,6 +256,7 @@ fn a_public_url_is_its_own_store() {
             store: "https://cdn.example.com".into(),
             prefix: format!("x/snapshots/{}/{ID}", fp_dir()),
             public: true,
+            trusted: false,
         }
     );
     assert!(public_source("https://cdn.example.com/x/y").is_err());
@@ -276,6 +278,7 @@ fn read_index_checks_its_pin_and_its_shape() {
         chunks_sha256: Sha256Hex([0; 32]),
         bytes: 0,
         public: false,
+        trusted: false,
         extra: Map::new(),
     };
     let t = tier(&m);
@@ -348,4 +351,64 @@ fn chunks_pulled_for_a_snapshot_that_gained_a_disk_tier_meanwhile_are_discarded(
         std::fs::read_dir(s.snapshots_dir().join(store::STAGING)).map_or(true, |mut d| d.next().is_none()),
         "the temp dir is gone"
     );
+}
+
+#[test]
+fn a_public_source_is_pulled_only_with_its_publisher_trusted() {
+    let (_d, s, os, src) = remote();
+    let public = Source {
+        public: true,
+        ..src.clone()
+    };
+    os.clear_log();
+    let e = pull(&s, &os, &public, ID, false, &no()).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidArgument);
+    assert!(e.to_string().contains("--trust-publisher"), "{e}");
+    assert!(os.log().is_empty(), "nothing is fetched");
+    assert!(snapshots::load(&s, ID).is_err(), "nothing is committed");
+    let trusted = Source {
+        trusted: true,
+        ..public
+    };
+    let (m, _) = pull(&s, &os, &trusted, ID, false, &no()).unwrap();
+    let t = m.artifacts.mem.tiers.remote.as_ref().unwrap();
+    assert!(t.public && t.trusted);
+    assert!(crate::eligibility::trust_reason(&m).is_none());
+}
+
+#[test]
+fn trust_is_the_pulls_never_the_publishers() {
+    let (_d, s) = testkit::store();
+    let m = testkit::commit(&s);
+    let mut tier = crate::manifest::RemoteTier {
+        state: crate::manifest::RemoteTierState::Ready,
+        store: "x".into(),
+        key_prefix: "y".into(),
+        format: crate::chunks::FORMAT.into(),
+        page_bytes: testkit::PAGE,
+        compression: crate::chunks::COMPRESSION.into(),
+        index_sha256: m.artifacts.mem.tiers.disk.as_ref().unwrap().index_sha256,
+        chunks_sha256: Sha256Hex([0; 32]),
+        bytes: 0,
+        public: true,
+        // What a crafted manifest would claim.
+        trusted: true,
+        extra: Map::new(),
+    };
+    let src = |public, trusted| Source {
+        store: "s".into(),
+        prefix: "p".into(),
+        public,
+        trusted,
+    };
+    let t = local_tier(tier.clone(), &src(true, false));
+    assert!(t.public && !t.trusted);
+    let t = local_tier(tier.clone(), &src(false, true));
+    assert!(!t.public && !t.trusted, "only a public source carries trust");
+    tier.trusted = false;
+    let t = local_tier(tier, &src(true, true));
+    assert!(t.public && t.trusted);
+    assert!(check_trust(&src(false, false)).is_ok());
+    assert!(check_trust(&src(true, true)).is_ok());
+    assert!(check_trust(&src(true, false)).is_err());
 }

@@ -32,6 +32,9 @@ pub struct Source {
     pub prefix: String,
     /// Read without credentials (a plain URL).
     pub public: bool,
+    /// The operator vouches for a public source's publisher (`--trust-publisher`): only then is
+    /// it pulled, since its `vmstate` is restored as root.
+    pub trusted: bool,
 }
 
 /// What `snapshots pull` was given.
@@ -115,6 +118,7 @@ pub fn locate(cfg: &RemoteConfig, os: &dyn ObjectStore, r: &PullRef) -> Result<S
         store: cfg.store_id(),
         prefix,
         public: false,
+        trusted: false,
     })
 }
 
@@ -131,6 +135,7 @@ pub fn public_source(url: &str) -> Result<(RemoteConfig, Source)> {
         store: cfg.endpoint.clone(),
         prefix: cfg.prefix.clone(),
         public: true,
+        trusted: false,
     };
     Ok((cfg, src))
 }
@@ -308,7 +313,24 @@ fn local_tier(mut tier: RemoteTier, src: &Source) -> RemoteTier {
     tier.store.clone_from(&src.store);
     tier.key_prefix.clone_from(&src.prefix);
     tier.public = src.public;
+    // Never the publisher's own word for it.
+    tier.trusted = src.public && src.trusted;
     tier
+}
+
+/// Refuses a public source whose publisher the operator didn't vouch for: a snapshot's
+/// `vmstate` names the host files Firecracker opens (as root, with no jailer yet), so a crafted
+/// one could open any host drive.
+pub fn check_trust(src: &Source) -> Result<()> {
+    if src.public && !src.trusted {
+        return Err(PropelError::InvalidArgument(format!(
+            "{}/{} is a public snapshot: restoring it runs its publisher's VM state as root on this \
+             host. Pull it only from a publisher you trust, with `--trust-publisher` \
+             (API: \"trust_publisher\": true)",
+            src.store, src.prefix
+        )));
+    }
+    Ok(())
 }
 
 /// Pulls snapshot `id` from `src` into the local store (`chunks`: the whole memory too). A
@@ -323,6 +345,7 @@ pub fn pull(
     chunks: bool,
     cancel: &AtomicBool,
 ) -> Result<(Manifest, PullReport)> {
+    check_trust(src)?;
     let t = Instant::now();
     let mut report = PullReport::default();
     let (remote, tier) = fetch_manifest(os, src, id)?;

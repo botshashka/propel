@@ -1349,6 +1349,7 @@ fn remote_tier(state: crate::manifest::RemoteTierState) -> crate::manifest::Remo
         chunks_sha256: Sha256Hex([2; 32]),
         bytes: 1,
         public: false,
+        trusted: false,
         extra: Default::default(),
     }
 }

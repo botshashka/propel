@@ -750,6 +750,10 @@ pub enum SnapshotsCmd {
         /// Also download the memory whole into a local disk tier (download-then-restore).
         #[arg(long)]
         chunks: bool,
+        /// Pull an http(s) URL: you trust its publisher. Its VM state runs as root here and
+        /// names the host files the VM opens, so a public snapshot is refused without this.
+        #[arg(long)]
+        trust_publisher: bool,
     },
     /// Verify a snapshot and rehydrate its hot tier from the disk tier when it is missing.
     Warm { snapshot: String },
