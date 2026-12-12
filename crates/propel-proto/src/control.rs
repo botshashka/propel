@@ -112,7 +112,7 @@ pub enum Op {
     },
     /// Durable mode only: `propel:flush <nonce>` on the console (every world saved, players
     /// saved, on the main thread), a bounded wait for `[PropelFlush] done <nonce>` in the log,
-    /// then `sync(2)`. `timeout_ms` 0 means [`FLUSH_TIMEOUT`].
+    /// then `syncfs(2)` of the volume. `timeout_ms` 0 means [`FLUSH_TIMEOUT`].
     Flush {
         #[serde(default)]
         timeout_ms: u64,
@@ -159,7 +159,7 @@ pub enum ControlErrorCode {
     JavaNotRunning,
     /// `exec` on a snapshot built with `debug_exec = false`.
     ExecDisabled,
-    /// `flush` failed: the plugin reported an error or never answered, or `sync(2)` failed.
+    /// `flush` failed: the plugin reported an error or never answered, or `syncfs(2)` reported a writeback error.
     FlushFailed,
     Timeout,
     Internal,
@@ -545,7 +545,7 @@ pub struct FlushResult {
     /// From the console write to the plugin's `done` line.
     pub flush_ms: u64,
     pub sync_ms: u64,
-    /// How the server's state reached the disk (`plugin`: `propel:flush`, then `sync(2)`).
+    /// How the server's state reached the disk (`plugin`: `propel:flush`, then `syncfs(2)`).
     pub mechanism: String,
 }
 

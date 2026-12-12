@@ -344,13 +344,17 @@ impl Inner {
         guard(&self.table).listed(self.run())
     }
 
-    /// `count` auto-generated names (`<base>-<n>`, [`instance::auto_names`]) no live instance
-    /// and no concurrent spawn holds, claimed until the returned [`Claim`] drops: two spawns
+    /// `count` auto-generated names (`<base>-<n>`, [`instance::auto_names`]) no live (or
+    /// sleeping) instance and no concurrent spawn holds, claimed until the returned [`Claim`] drops: two spawns
     /// racing never pick the same name.
     fn claim_names(&self, base: Option<&str>, count: u32) -> Claim<'_> {
         let mut claimed = guard(&self.claimed);
         let listed = self.listed();
-        let live = listed.iter().filter(|l| l.live).filter_map(Listed::name);
+        // An asleep or stopped instance keeps its name too: `wake survival-1` must stay one.
+        let live = listed
+            .iter()
+            .filter(|l| l.live || l.record.as_ref().is_some_and(|r| r.instance.state.is_sleeping()))
+            .filter_map(Listed::name);
         let names = instance::auto_names(base, live.chain(claimed.iter().map(String::as_str)), count);
         claimed.extend(names.iter().cloned());
         Claim { inner: self, names }
@@ -934,27 +938,22 @@ impl Backend for Supervisor {
         let c = &inner.cfg;
         let m = snapshots::find(&c.store, arg, Some(&c.host), jiff::Timestamp::now())?;
         // An asleep instance wakes from it: `--force` leaves it `stopped` (its wake cold-boots).
-        let asleep: Vec<String> = guard(&inner.table)
-            .sleeping
-            .values()
-            .filter(|r| r.instance.snapshot == m.id && r.instance.state == InstanceState::Asleep)
-            .map(|r| r.instance.id.clone())
-            .collect();
-        if !asleep.is_empty() && !force {
-            return Err(PropelError::InUse {
-                kind: "snapshot".into(),
-                id: m.id,
-                dependents: asleep,
-            });
-        }
-        for id in &asleep {
-            let mut t = guard(&inner.table);
-            if let Some(r) = t.sleeping.get_mut(id) {
-                r.instance.state = InstanceState::Stopped;
-                let r = r.clone();
-                drop(t);
-                let _ = instance::persist(&c.store, &r);
-            }
+        let asleep = || -> Vec<String> {
+            guard(&inner.table)
+                .sleeping
+                .values()
+                .filter(|r| r.instance.snapshot == m.id && r.instance.state == InstanceState::Asleep)
+                .map(|r| r.instance.id.clone())
+                .collect()
+        };
+        let refuse = |dependents: Vec<String>| PropelError::InUse {
+            kind: "snapshot".into(),
+            id: m.id.clone(),
+            dependents,
+        };
+        let first = asleep();
+        if !first.is_empty() && !force {
+            return Err(refuse(first));
         }
         if force {
             for id in instance::force_victims(&inner.listed(), &m.id) {
@@ -962,10 +961,24 @@ impl Backend for Supervisor {
             }
         }
         inner.disk.cancel(&m.id);
-        let r = c
-            .store
-            .lock_exclusive()
-            .and_then(|_l| snapshots::rm(&c.store, &m.id, Some(&c.host), &inner.hot_env()));
+        let r = c.store.lock_exclusive().and_then(|_l| {
+            // Demoted only once the store is held, so a busy store leaves them asleep; looked up
+            // again, so a hibernate that committed meanwhile is refused or demoted too.
+            let now = asleep();
+            if !now.is_empty() && !force {
+                return Err(refuse(now));
+            }
+            for id in &now {
+                let mut t = guard(&inner.table);
+                if let Some(r) = t.sleeping.get_mut(id) {
+                    r.instance.state = InstanceState::Stopped;
+                    let r = r.clone();
+                    drop(t);
+                    let _ = instance::persist(&c.store, &r);
+                }
+            }
+            snapshots::rm(&c.store, &m.id, Some(&c.host), &inner.hot_env())
+        });
         match r {
             Ok((id, freed)) => {
                 inner.gate.released();
@@ -1302,14 +1315,10 @@ impl Backend for Supervisor {
     fn shutdown(&self) {
         let inner = &self.inner;
         inner.shut.store(true, Ordering::SeqCst);
-        request_stop();
         inner.gate.close();
         inner.pool.close();
-        for c in guard(&inner.builds).values() {
-            c.store(true, Ordering::SeqCst);
-        }
-        inner.disk.cancel_all();
-        // Volume-backed instances save their worlds before their VMs go (in parallel, bounded).
+        // Volume-backed instances save their worlds before their VMs go (in parallel, bounded),
+        // and before the stop flag: every held VM ends on it, which would cut the flush off.
         let durable: Vec<String> = guard(&inner.table)
             .live
             .iter()
@@ -1321,6 +1330,11 @@ impl Backend for Supervisor {
                 s.spawn(move || inner.flush_before_kill(id));
             }
         });
+        request_stop();
+        for c in guard(&inner.builds).values() {
+            c.store(true, Ordering::SeqCst);
+        }
+        inner.disk.cancel_all();
         let threads: Vec<JoinHandle<()>> = {
             let mut t = guard(&inner.table);
             t.live

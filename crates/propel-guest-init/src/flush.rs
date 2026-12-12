@@ -1,7 +1,7 @@
 //! Durable mode's flush (spec §2.3): the `propel-flush` plugin, linked into the server's
 //! `plugins/` before the JVM starts, saves every world and the players on the main thread when the
 //! console says `propel:flush <nonce>`, and logs `[PropelFlush] done <nonce> ms=<n>` (or
-//! `[PropelFlush] failed <nonce>: <why>`). Init waits for that line, then `sync(2)`s.
+//! `[PropelFlush] failed <nonce>: <why>`). Init waits for that line, then `syncfs(2)`s the volume.
 
 use std::io;
 use std::path::Path;
@@ -19,10 +19,18 @@ pub enum Outcome {
     Failed(String),
 }
 
-/// The plugin's verdict on `nonce` if `line` carries one. The nonce must be followed by a space,
-/// a colon or the end, so `abc` never matches `abcd`'s line.
+/// The plugin's verdict on `nonce` if `line` carries one. The tag must open the message: the
+/// line starts with it, or with one `[…]: ` log header (ANSI colours aside) and then it, so a
+/// chat line (`<Bob> [PropelFlush] done …`, even `<Bob> ]: [PropelFlush] …`) never counts. The
+/// nonce must be followed by a space, a colon or the end, so `abc` never matches `abcd`'s line.
 pub fn outcome(line: &str, nonce: &str) -> Option<Outcome> {
-    let rest = &line[line.find(TAG)? + TAG.len()..];
+    let at = line.find(TAG)?;
+    let head = strip_csi(&line[..at]);
+    let header = head.is_empty() || (head.starts_with('[') && head.find("]: ") == Some(head.len() - 3));
+    if !header {
+        return None;
+    }
+    let rest = &line[at + TAG.len()..];
     let rest = rest.strip_prefix(' ')?;
     let (verdict, rest) = rest.split_once(' ')?;
     let after = rest.strip_prefix(nonce)?;
@@ -36,14 +44,59 @@ pub fn outcome(line: &str, nonce: &str) -> Option<Outcome> {
     }
 }
 
-/// A nonce unique to this boot (and, through the clock, very likely across restores of one
-/// snapshot): lowercase hex, safe on the console.
+/// `s` without its ANSI CSI sequences (`ESC [ … final byte`).
+fn strip_csi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A nonce no one on the server can guess: 128 bits from `getrandom(2)` (the clock and a counter
+/// only where it fails), then a counter, so two calls never collide. Lowercase hex, safe on the
+/// console.
 pub fn nonce() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
-    format!("{ns:x}{:x}", SEQ.fetch_add(1, Ordering::Relaxed))
+    let mut b = [0u8; 16];
+    // SAFETY: `b` is a valid buffer of `b.len()` bytes.
+    let got = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), libc::GRND_NONBLOCK) };
+    if usize::try_from(got).ok() != Some(b.len()) {
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        b = ns.to_le_bytes();
+    }
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{hex}{:x}", SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Writes the filesystem holding `dir` back to its disk: `syncfs(2)`, which (unlike `sync(2)`)
+/// reports a writeback error — the volume's disk failing, its host out of space — so a flush
+/// never claims a save the disk did not take.
+pub fn sync_fs(dir: &Path) -> io::Result<()> {
+    let f = std::fs::File::open(dir)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `f` is an open descriptor for the call's duration.
+        if unsafe { libc::syncfs(f.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    f.sync_all()?;
+    Ok(())
 }
 
 /// Links `jar` as `<server>/<link>` (creating `plugins/`), replacing whatever link or file a
@@ -81,7 +134,20 @@ mod tests {
             outcome("[PropelFlush] failed abc", "abc"),
             Some(Outcome::Failed(String::new()))
         );
+        // ANSI colours around the header are fine.
+        assert_eq!(
+            outcome(
+                "\u{1b}[0m[12:00:00 INFO]: \u{1b}[33m[PropelFlush] done abc",
+                "abc"
+            ),
+            Some(Outcome::Done)
+        );
         for no in [
+            "[12:00:00 INFO]: <Bob> [PropelFlush] done abc",
+            "[12:00:00 INFO]: <Bob> ]: [PropelFlush] done abc",
+            "[12:00:00 INFO]: [Not Secure] <Bob> [PropelFlush] done abc",
+            "<Bob> [PropelFlush] done abc",
+            "[12:00:00 INFO]: [PropelFlush] [PropelFlush] done abc",
             "> propel:flush abc",
             "[PropelFlush] started abc",
             "[PropelFlush]done abc",
@@ -96,7 +162,19 @@ mod tests {
     fn nonces_differ_and_are_console_safe() {
         let (a, b) = (nonce(), nonce());
         assert_ne!(a, b);
+        assert!(a.len() > 32, "{a}");
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()), "{a}");
+        // Random, not the clock: two nonces share no 128-bit prefix.
+        assert_ne!(a[..32], b[..32]);
+        assert!(!strip_csi("\u{1b}[1;31mx\u{1b}[0m").contains('\u{1b}'));
+        assert_eq!(strip_csi("\u{1b}[1;31mx\u{1b}[0m"), "x");
+    }
+
+    #[test]
+    fn sync_fs_syncs_a_dir_and_reports_a_missing_one() {
+        let d = tempfile::tempdir().unwrap();
+        sync_fs(d.path()).unwrap();
+        assert!(sync_fs(&d.path().join("missing")).is_err());
     }
 
     #[test]

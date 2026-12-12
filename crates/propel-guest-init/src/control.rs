@@ -465,7 +465,8 @@ impl Guest {
     }
 
     /// Durable mode's `flush`: `propel:flush <nonce>` on the console, a wait (bounded by
-    /// `timeout_ms`, 0 = [`FLUSH_TIMEOUT`]) for the plugin's verdict, then `sync(2)`.
+    /// `timeout_ms`, 0 = [`FLUSH_TIMEOUT`]) for the plugin's verdict, then `syncfs(2)` of the
+    /// volume (a writeback error is `flush_failed`).
     fn flush(&self, timeout_ms: u64) -> Result<FlushResult, Fail> {
         if self.mode != GuestMode::Durable {
             return Err((
@@ -496,8 +497,12 @@ impl Guest {
                     Some(crate::flush::Outcome::Done) => {
                         let flush_ms = t.elapsed().as_millis() as u64;
                         let s = Instant::now();
-                        // SAFETY: sync has no preconditions.
-                        unsafe { libc::sync() };
+                        crate::flush::sync_fs(&self.paths.server_dir).map_err(|e| {
+                            (
+                                Code::FlushFailed,
+                                format!("syncfs {}: {e}", self.paths.server_dir.display()),
+                            )
+                        })?;
                         return Ok(FlushResult {
                             flush_ms,
                             sync_ms: s.elapsed().as_millis() as u64,
@@ -1277,6 +1282,7 @@ mod tests {
         wait_for_line(&logs, "Done (");
         let mut g = crate::testkit::guest(d.path(), logs, java, false, d.path().join("jcmd"));
         g.mode = GuestMode::Durable;
+        std::fs::create_dir_all(&g.paths.server_dir).unwrap();
         (d, Arc::new(g))
     }
 
@@ -1284,6 +1290,7 @@ mod tests {
 while read -r l; do
   n=${l#propel:flush }
   echo "> $l"
+  echo "[Server thread/INFO]: <Bob> [PropelFlush] failed $n: spoofed in chat"
   echo "[Server thread/INFO]: [PropelFlush] done ${n}x ms=1"
   case "$n" in
     *) echo "[Server thread/INFO]: [PropelFlush] done $n ms=2" ;;
@@ -1308,6 +1315,13 @@ done"#;
         let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 5000 });
         assert_eq!(e.code, Code::FlushFailed);
         assert!(e.message.contains("disk full"), "{e}");
+
+        // The plugin saved, but the volume didn't take it: never a success.
+        let (_d, g) = durable(FLUSHING);
+        std::fs::remove_dir(&g.paths.server_dir).unwrap();
+        let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 5000 });
+        assert_eq!(e.code, Code::FlushFailed);
+        assert!(e.message.contains("syncfs"), "{e}");
 
         let (_d, g) = durable(r#"echo "Done (1s)"; while read -r l; do echo "> $l"; done"#);
         let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 300 });

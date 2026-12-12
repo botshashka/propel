@@ -35,6 +35,9 @@ pub const LOCK: &str = "volume.lock";
 /// The largest volume `create` makes (1 TiB).
 pub const MAX_MIB: u64 = 1 << 20;
 const STAGING_PREFIX: &str = ".staging-";
+/// `volumes/.names.lock`: held from a creation's last name check to its rename, so two creations
+/// never publish one name.
+const NAMES_LOCK: &str = ".names.lock";
 
 pub fn is_volume_id(s: &str) -> bool {
     crate::store::is_id(ID_PREFIX, s)
@@ -242,11 +245,15 @@ pub fn create(
     size_mib: u64,
     ops: &dyn VolumeOps,
 ) -> Result<VolumeRecord> {
-    if let Some(n) = name {
-        check_name(n)?;
+    let name_taken = |n: &str| -> Result<()> {
         if list(store).iter().any(|v| v.name.as_deref() == Some(n)) {
             return Err(PropelError::NameConflict { name: n.to_owned() });
         }
+        Ok(())
+    };
+    if let Some(n) = name {
+        check_name(n)?;
+        name_taken(n)?;
     }
     if template.lifecycle != Lifecycle::Ephemeral {
         return Err(PropelError::InvalidArgument(format!(
@@ -310,6 +317,12 @@ pub fn create(
         .and_then(|f| f.sync_all())
         .map_err(|e| PropelError::io("sync", &img, e))?;
     let dst = dir(store, &id);
+    // The name checked again, and published, under the names lock (a creation that took it
+    // meanwhile wins; this one goes with its staging directory).
+    let _names = fsx::lock_file(&root.join(NAMES_LOCK), true)?;
+    if let Some(n) = name {
+        name_taken(n)?;
+    }
     std::fs::rename(&staging, &dst).map_err(|e| {
         PropelError::Internal(format!("rename {} to {}: {e}", staging.display(), dst.display()))
     })?;
@@ -400,6 +413,8 @@ pub fn players_connected(instance: &str, players: u32) -> PropelError {
 pub struct Lease {
     store: Store,
     id: String,
+    /// [`Lease::advance`] ran: a VM may have written the volume.
+    advanced: std::sync::atomic::AtomicBool,
     _lock: std::fs::File,
 }
 
@@ -430,6 +445,7 @@ pub fn acquire(store: &Store, id: &str) -> Result<Lease> {
     Ok(Lease {
         store: store.clone(),
         id: id.to_owned(),
+        advanced: std::sync::atomic::AtomicBool::new(false),
         _lock: lock,
     })
 }
@@ -454,7 +470,13 @@ impl Lease {
             since: jiff::Timestamp::now().to_string(),
         });
         save(&self.store, &r)?;
+        self.advanced.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(r.generation)
+    }
+
+    /// Whether this lease advanced the generation (a VM may have written the volume since).
+    pub fn advanced(&self) -> bool {
+        self.advanced.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// After a hibernate's snapshot commit: the snapshot that matches the generation, and no
@@ -466,11 +488,15 @@ impl Lease {
         save(&self.store, &r)
     }
 
-    /// The writer is gone without a snapshot: no writer, and no snapshot to restore.
+    /// The writer is gone without a snapshot: no writer, and no snapshot to restore. A lease
+    /// that never advanced (refused before its fork) keeps the committed snapshot: the disk is
+    /// still the one it was taken with.
     pub fn release(&self) -> Result<()> {
         let mut r = self.record()?;
         r.lease = None;
-        r.committed_snapshot = None;
+        if self.advanced() {
+            r.committed_snapshot = None;
+        }
         save(&self.store, &r)
     }
 }
@@ -488,7 +514,10 @@ pub fn release_stale(store: &Store, live: &dyn Fn(&str) -> bool) -> Vec<String> 
         let Ok(lease) = acquire(store, &v.id) else {
             continue;
         };
-        let mut r = v.clone();
+        // Read again under the lock: what it saves is the record as it is now.
+        let Ok(mut r) = lease.record() else {
+            continue;
+        };
         r.lease = None;
         if save(store, &r).is_ok() {
             released.push(v.id.clone());
@@ -504,10 +533,18 @@ pub fn rm(store: &Store, id: &str) -> Result<u64> {
     let lease = acquire(store, id)?;
     let d = dir(store, id);
     let bytes = std::fs::metadata(d.join(DISK)).map(|m| m.len()).unwrap_or(0);
-    // The record first: from here the volume is gone for every reader.
-    std::fs::remove_file(d.join(RECORD)).map_err(|e| PropelError::io("remove", &d.join(RECORD), e))?;
+    // Renamed out of the way first, the lock still held: from here the volume is gone for every
+    // reader, and a crash before the removal leaves a staging directory the next reconcile
+    // sweeps, never a disk no listing shows.
+    let doomed = store
+        .home
+        .join("volumes")
+        .join(format!("{STAGING_PREFIX}rm-{id}"));
+    std::fs::rename(&d, &doomed)
+        .map_err(|e| PropelError::Internal(format!("rename {} to {}: {e}", d.display(), doomed.display())))?;
+    let _ = fsx::sync_dir(&store.home.join("volumes"));
     drop(lease);
-    fsx::remove_any(&d)?;
+    fsx::remove_any(&doomed)?;
     Ok(bytes)
 }
 

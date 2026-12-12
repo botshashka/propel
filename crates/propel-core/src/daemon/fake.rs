@@ -483,7 +483,12 @@ impl Backend for FakeBackend {
         let snap = field("id").ok_or_else(|| not_found("snapshot", &req.snapshot))?;
         let snap_name = field("name");
         let names: Vec<Option<String>> = if req.name.is_none() && req.auto_name {
-            let live = s.instances.iter().filter_map(|i| i.name.as_deref());
+            // Asleep and stopped instances keep their names, as on the daemon.
+            let live = s
+                .instances
+                .iter()
+                .chain(s.exited.iter().filter(|i| i.state.is_sleeping()))
+                .filter_map(|i| i.name.as_deref());
             crate::instance::auto_names(snap_name.as_deref(), live, req.count)
                 .into_iter()
                 .map(Some)
@@ -678,9 +683,13 @@ impl Backend for FakeBackend {
         progress: &mut dyn FnMut(HibernatePhase, Option<String>),
     ) -> Result<Instance> {
         let mut s = self.enter("hibernate", format!("hibernate {arg} players={:?}", req.players))?;
-        let i = find_instance(&s.instances, arg)
-            .cloned()
-            .ok_or_else(|| not_found("instance", arg))?;
+        let Some(i) = find_instance(&s.instances, arg).cloned() else {
+            // As the daemon: an asleep or stopped instance is there, just not ready.
+            return match find_instance(&s.exited, arg) {
+                Some(x) if x.state.is_sleeping() => Err(crate::volume::not_ready(&x.id, x.state)),
+                _ => Err(not_found("instance", arg)),
+            };
+        };
         let Some(vol) = i.volume.clone() else {
             return Err(crate::volume::no_volume(&i.id));
         };
@@ -727,6 +736,12 @@ impl Backend for FakeBackend {
             format!("wake {arg} clock_offset_ms={:?}", req.clock_offset_ms),
         )?;
         if let Some(live) = find_instance(&s.instances, arg).cloned() {
+            if live.volume.is_none() {
+                return Err(PropelError::InvalidArgument(format!(
+                    "instance {} has no volume: it is never asleep",
+                    live.id
+                )));
+            }
             // Already awake (or woken by a concurrent call): the same instance.
             return Ok(live);
         }

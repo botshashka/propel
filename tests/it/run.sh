@@ -1304,7 +1304,8 @@ cmd_it15() {
   local vol=it15-world f id h snap gen w k pid rc out
   local -a pids=()
   daemon_flags
-  trap 'sp kill --all > /dev/null 2>&1; sp volumes rm --force it15-world it15-b > /dev/null 2>&1; true' EXIT
+  # One volume per `volumes rm` (it takes exactly one).
+  trap 'sp kill --all > /dev/null 2>&1; sp volumes rm --force it15-world > /dev/null 2>&1; sp volumes rm --force it15-b > /dev/null 2>&1; true' EXIT
   f=$IT/it15-0.json
   spawn_into "$f" "$SNAP" --volume "$vol" --name it15 || die "IT-15: spawn --volume failed"
   id=$(id_of "$f")

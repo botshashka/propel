@@ -780,14 +780,14 @@ async fn hibernate_streams_its_phases_and_wake_brings_the_instance_back() {
         (last["event"].as_str(), last["instance"]["state"].as_str()),
         (Some("result"), Some("asleep"))
     );
-    // Asleep: listed with `all`, and hibernating again is refused.
-    let g = send(&r, "GET", "/v1/instances?all=true", None, &[]).await;
+    // Asleep: listed (without `all` too), and hibernating again is refused: it isn't ready.
+    let g = send(&r, "GET", "/v1/instances", None, &[]).await;
     assert_eq!(g.json()[0]["state"], "asleep");
     let g = send(&r, "POST", &uri, None, &[("accept", NDJSON)]).await;
     let last = g.lines().last().unwrap().clone();
     assert_eq!(
         (last["event"].as_str(), last["error"]["code"].as_str()),
-        (Some("error"), Some("not_found"))
+        (Some("error"), Some("durable_ineligible"))
     );
     let g = send(
         &r,
@@ -835,6 +835,12 @@ async fn hibernate_streams_its_phases_and_wake_brings_the_instance_back() {
     )
     .await;
     assert_eq!(g.status, StatusCode::BAD_REQUEST);
+    // Nor wake: it is never asleep.
+    let g = send(&r, "POST", &format!("/v1/instances/{plain}/wake"), None, &[]).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::BAD_REQUEST, "invalid_argument")
+    );
     let g = send(&r, "POST", "/v1/instances/nope/wake", None, &[]).await;
     assert_eq!(g.status, StatusCode::NOT_FOUND);
 }

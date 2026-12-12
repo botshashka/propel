@@ -6,6 +6,7 @@ import org.bukkit.Bukkit;
 import org.bukkit.World;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
+import org.bukkit.command.ConsoleCommandSender;
 import org.bukkit.plugin.java.JavaPlugin;
 
 /**
@@ -14,11 +15,15 @@ import org.bukkit.plugin.java.JavaPlugin;
  * {@code World#save()} where the server has no flushing variant) and every player with
  * {@code Bukkit.savePlayers()}, then logs {@code [PropelFlush] done <nonce> ms=<n>}, or
  * {@code [PropelFlush] failed <nonce>: <why>}. The guest's init waits for that line, then calls
- * {@code sync(2)}. It is never {@code save-all flush}: Paper's async chunk saves race it.
+ * {@code syncfs(2)}. It is never {@code save-all flush}: Paper's async chunk saves race it. Only
+ * the console runs it (its permission defaults to no one), so no player can log a verdict.
  */
 public final class FlushPlugin extends JavaPlugin {
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        if (!(sender instanceof ConsoleCommandSender)) {
+            return true;
+        }
         if (args.length != 1 || !args[0].matches("[0-9A-Za-z]{1,64}")) {
             getLogger().warning("usage: propel:flush <nonce>");
             return true;

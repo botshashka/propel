@@ -160,3 +160,42 @@ fn a_volume_is_attached_to_its_live_or_sleeping_instance() {
     assert_eq!(l.len(), 2);
     assert_eq!(l[1].state(), InstanceState::Asleep);
 }
+
+#[test]
+fn reconcile_keeps_a_record_whose_volume_it_cannot_read() {
+    let (d, store) = store();
+    let a = new_volume(&d, &store, "a");
+    let asleep = record(1, InstanceState::Asleep, Some(&a.id));
+    instance::persist(&store, &asleep).unwrap();
+    // A newer daemon's record (a downgrade), or a disk error: not proof the volume is gone.
+    let json = volume::dir(&store, &a.id).join("volume.json");
+    std::fs::write(&json, b"{\"schema\":\"propel.volume/v9\"}").unwrap();
+    let (kept, _, stopped_n) = reconcile(&store);
+    assert_eq!(stopped_n, 0);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].instance.state, InstanceState::Asleep);
+    assert_eq!(instance::persisted(&store).len(), 1);
+}
+
+#[test]
+fn the_store_lock_is_retried_for_its_patience_only() {
+    let (_d, store) = store();
+    lock_store(&store, false, Duration::ZERO).unwrap();
+    let held = store.lock_exclusive().unwrap();
+    let t = Instant::now();
+    let e = lock_store(&store, false, Duration::from_millis(120)).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::InUse);
+    assert!(t.elapsed() >= Duration::from_millis(120), "{:?}", t.elapsed());
+    assert_eq!(
+        lock_store(&store, true, Duration::ZERO).unwrap_err().code(),
+        propel_proto::ErrorCode::InUse
+    );
+    // Released while it waits: taken.
+    let waiter = std::thread::spawn({
+        let store = store.clone();
+        move || lock_store(&store, true, Duration::from_secs(10)).map(drop)
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    drop(held);
+    waiter.join().unwrap().unwrap();
+}

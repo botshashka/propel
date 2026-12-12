@@ -154,7 +154,7 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   run mode, rw server drive in bake mode), raw-netlink networking, the STEP server (vsock 53), the
   control server (vsock 52; `forget_player` deletes a player's files under `/srv/server`, its
   fields confined by `propel_proto::control::forget_player_problem`; `flush` asks the
-  `propel-flush` plugin to save every world, then `sync`s), durable mode (`/dev/vdb`, the
+  `propel-flush` plugin to save every world, then `syncfs`es the volume), durable mode (`/dev/vdb`, the
   volume, mounted rw at `/srv/server`; `guest/propel-flush.jar` linked into `plugins/` only
   then), the JVM with its log store,
   and the zombie reaper. The `testkit`
@@ -236,8 +236,13 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   records the generation (`fingerprint.disk_generation`) and restores only onto it, so stale RAM
   is never restored onto a disk that moved on: it cold-boots instead.
 - **A hibernate commits in order:** the snapshot's `manifest.json`, then `volume.json`, then the
-  instance's record; the superseded hibernate snapshot is removed only after. Any failure before
-  the commit leaves the instance `stopped`, its volume intact.
+  instance's record, all under a shared `store.lock` taken before the pause; the superseded
+  hibernate snapshot is removed only after. A failure before the pause (the flush, a busy store)
+  leaves the instance `ready`; one after it, before the commit, leaves it `stopped`, its volume
+  intact. A wake refused before its fork leaves an `asleep` instance asleep.
+- **A committed hibernate snapshot is kept:** `snapshots rm` refuses one an `asleep` instance
+  wakes from (`--force` leaves it `stopped`), and `prune` (any flag) keeps one a volume's
+  `committed_snapshot` or an `asleep` record names.
 
 ## Public-Repo Privacy Hygiene
 

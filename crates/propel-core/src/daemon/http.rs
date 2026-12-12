@@ -502,7 +502,8 @@ async fn hibernate(
         );
     }
     let (tx, rx) = mpsc::channel::<Bytes>(64);
-    let last = Arc::new(Mutex::new(HibernatePhase::Drain));
+    // No phase until the instance's thread reports one: its keepalive is an empty line till then.
+    let last = Arc::new(Mutex::new(None::<HibernatePhase>));
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let backend = app.backend.clone();
     let (worker_tx, worker_last) = (tx.clone(), last.clone());
@@ -510,7 +511,7 @@ async fn hibernate(
     tokio::task::spawn_blocking(move || {
         let _work = work;
         let r = backend.hibernate(&id, req, &mut |phase, msg| {
-            *worker_last.lock().unwrap_or_else(|p| p.into_inner()) = phase;
+            *worker_last.lock().unwrap_or_else(|p| p.into_inner()) = Some(phase);
             let _ = worker_tx.blocking_send(ndjson_line(&HibernateEvent::Progress { phase, msg }));
         });
         let ev = match r {
@@ -530,8 +531,11 @@ async fn hibernate(
                 _ = &mut done_rx => break,
                 () = tx.closed() => break,
                 _ = tick.tick() => {
-                    let phase = *last.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = tx.try_send(ndjson_line(&HibernateEvent::Progress { phase, msg: None }));
+                    let line = match *last.lock().unwrap_or_else(|p| p.into_inner()) {
+                        Some(phase) => ndjson_line(&HibernateEvent::Progress { phase, msg: None }),
+                        None => Bytes::from_static(b"\n"),
+                    };
+                    let _ = tx.try_send(line);
                 }
             }
         }

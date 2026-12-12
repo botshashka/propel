@@ -888,7 +888,8 @@ pub fn hibernate(
     if o.quiet {
         return line(out, &i.id);
     }
-    let sole = a.instance.is_none();
+    // `propel wake` alone only while it is the one instance asleep (else the hint names it).
+    let sole = a.instance.is_none() && list(c, false).is_ok_and(|l| sole_sleeping(&l).is_ok());
     asleep_lines(&i, o.style(), sole)
         .into_iter()
         .try_for_each(|l| line(out, l))

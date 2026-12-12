@@ -1445,7 +1445,7 @@ fn kill_never_deletes_a_volume_and_rm_needs_force_while_attached() {
     assert_eq!(head, ["NAME", "STATE", "ADDRESS", "SNAPSHOT", "VOLUME", "UPTIME"]);
     assert!(r.out.lines().nth(1).unwrap().contains(" world "), "{}", r.out);
     assert!(d.run(&["-v", "ls"]).out.contains(&fake::volume(1, None, "").id));
-    // Attached: refused, exit 6 (in_use).
+    // Attached: refused, exit 2 (in_use).
     let r = d.run(&["--json", "volumes", "rm", "world"]);
     assert_eq!((r.code, r.error().error.code), (2, ErrorCode::InUse));
     // Kill: the instance goes, the volume (and its world) stays, free again.

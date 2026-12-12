@@ -213,4 +213,28 @@ fn prune_retires_hibernate_snapshots_by_generation_never_by_count() {
     assert!(gone.iter().any(|w| w.contains(&first.id)), "{gone:?}");
     assert!(!gone.iter().any(|w| w.contains(&second.id)), "{gone:?}");
     assert!(crate::snapshots::load(store, &second.id).is_ok());
+    // On another host (an upgrade moved the kernel) the committed one is stale, yet the volume
+    // still names it: kept, with a warning, as `rm` refuses it.
+    let mut other = host();
+    other.host_kernel.release = "other".into();
+    let r = crate::snapshots::prune(
+        store,
+        &propel_proto::api::PruneRequest {
+            stale: true,
+            ..Default::default()
+        },
+        Some(&other),
+        Timestamp::now(),
+        &crate::snapshots::hot::PlainDirs,
+    )
+    .unwrap();
+    assert!(removed(&r).is_empty(), "{:?}", r.removed);
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains(&second.id) && w.contains("volume")),
+        "{:?}",
+        r.warnings
+    );
+    assert!(crate::snapshots::load(store, &second.id).is_ok());
 }

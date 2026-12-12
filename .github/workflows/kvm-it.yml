@@ -979,7 +979,7 @@ jobs:
   durable:
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it14 ') || contains(format(' {0} ', inputs.only), ' it15 ') }}
     steps:
       - uses: actions/checkout@v5

@@ -357,6 +357,28 @@ fn rm_force_kills_running_instances_but_not_spawns_in_flight() {
 }
 
 #[test]
+fn a_volumes_cold_boot_never_holds_its_template() {
+    let snp = "snp_01JQ7Z0000000000000000000A";
+    let vol = |backing| {
+        let mut r = record(A, None, InstanceState::Ready);
+        r.instance.volume = Some("vol_01JQ7Z0000000000000000000A".into());
+        r.instance.memory_backing = backing;
+        Listed {
+            id: A.to_owned(),
+            dir: PathBuf::from("/x"),
+            record: Some(r),
+            live: true,
+        }
+    };
+    let cold = [vol(propel_proto::api::MemoryBacking::File4k)];
+    assert_eq!(dependents_in(&cold, snp).count(), 0);
+    assert!(force_victims(&cold, snp).is_empty());
+    // A restore from its hibernate snapshot reads it.
+    let restored = [vol(propel_proto::api::MemoryBacking::Uffd4k)];
+    assert_eq!(force_victims(&restored, snp), [A]);
+}
+
+#[test]
 fn the_load_body_resumes_and_names_the_backend() {
     let vmstate = Path::new("/var/lib/propel/snapshots/snp_X/vmstate");
     let huge = Path::new("/run/propel/hugetlbfs/snp_X.mem");

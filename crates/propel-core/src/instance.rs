@@ -144,6 +144,14 @@ impl Record {
             InstanceState::Failed | InstanceState::Crashed | InstanceState::Asleep | InstanceState::Stopped
         )
     }
+
+    /// Whether its VM reads its snapshot's files: every restore does; a volume's cold boot names
+    /// the volume's template but boots the volume's own disk, so removing the template never
+    /// touches it.
+    pub fn reads_snapshot(&self) -> bool {
+        self.instance.volume.is_none()
+            || self.instance.memory_backing != propel_proto::api::MemoryBacking::File4k
+    }
 }
 
 /// `$PROPEL_HOME/instances.d`: the records of volume-backed instances, which outlive the
@@ -387,7 +395,8 @@ pub fn list_here(root: &Path) -> Vec<Listed> {
 }
 
 /// The instances under `root` that restore from snapshot `id` and still hold it: live ones (a
-/// UFFD handler or a mapping reads its memory; `reset` restores it again).
+/// UFFD handler or a mapping reads its memory; `reset` restores it again), never a volume's cold
+/// boot ([`Record::reads_snapshot`]).
 pub fn dependents(root: &Path, snapshot_id: &str) -> Vec<String> {
     dependents_in(&list_here(root), snapshot_id)
         .map(|l| l.id.clone())
@@ -396,8 +405,12 @@ pub fn dependents(root: &Path, snapshot_id: &str) -> Vec<String> {
 
 /// [`dependents`] among instances already listed.
 pub fn dependents_in<'a>(all: &'a [Listed], snapshot_id: &'a str) -> impl Iterator<Item = &'a Listed> {
-    all.iter()
-        .filter(move |l| l.live && l.snapshot() == Some(snapshot_id))
+    all.iter().filter(move |l| {
+        l.live
+            && l.record
+                .as_ref()
+                .is_some_and(|r| r.instance.snapshot == snapshot_id && r.reads_snapshot())
+    })
 }
 
 /// The instances `snapshots rm --force` kills: the running ones (ready, or already being

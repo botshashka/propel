@@ -80,10 +80,11 @@ fn create_clones_the_server_image_grows_it_and_starts_at_generation_zero() {
     let disk_bytes = std::fs::read(disk(&e.store, &v.id)).unwrap();
     assert_eq!(&disk_bytes[..4], &[7, 7, 7, 7]);
     assert_eq!(load(&e.store, &v.id).unwrap(), v);
-    // Nothing of the staging dir is left.
+    // Nothing of the staging dir is left (the names lock stays).
     let names: Vec<_> = std::fs::read_dir(e.store.home.join("volumes"))
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n != NAMES_LOCK)
         .collect();
     assert_eq!(names, std::slice::from_ref(&v.id));
     let view = v.view(Some("ins_x".into()));
@@ -255,6 +256,23 @@ fn the_lease_advances_before_write_and_is_single_writer() {
         (2, None, None)
     );
     drop(lease);
+    // A lease that never advanced (its wake refused before the fork) keeps the committed
+    // snapshot: the disk is still the one it was taken with.
+    let lease = acquire(&e.store, &v.id).unwrap();
+    assert!(!lease.advanced());
+    lease.sleep("snp_h2").unwrap();
+    drop(lease);
+    let lease = acquire(&e.store, &v.id).unwrap();
+    lease.release().unwrap();
+    assert_eq!(
+        lease.record().unwrap().committed_snapshot.as_deref(),
+        Some("snp_h2")
+    );
+    lease.advance("ins_a").unwrap();
+    assert!(lease.advanced());
+    lease.release().unwrap();
+    assert_eq!(lease.record().unwrap().committed_snapshot, None);
+    drop(lease);
     acquire(&e.store, &v.id).unwrap();
     assert_eq!(
         acquire(&e.store, "vol_nope").unwrap_err().code(),
@@ -301,6 +319,8 @@ fn rm_refuses_a_held_volume_and_removes_the_rest() {
     drop(lease);
     assert_eq!(rm(&e.store, &v.id).unwrap(), 8 << 20);
     assert!(!dir(&e.store, &v.id).exists());
+    // Nothing of it is left behind, staging included.
+    assert_eq!(sweep_staging(&e.store), 0);
     assert_eq!(
         rm(&e.store, &v.id).unwrap_err().code(),
         propel_proto::ErrorCode::NotFound
@@ -383,4 +403,40 @@ fn a_lock_held_for_a_moment_is_waited_for_and_a_held_one_is_in_use() {
     assert_eq!(err.code(), propel_proto::ErrorCode::InUse);
     assert!(t0.elapsed() >= LOCK_PATIENCE);
     drop(lease);
+}
+
+/// Clones like [`Fake`], but another creation publishes `name` while this one copies.
+struct Racing<'a> {
+    store: &'a Store,
+    template: &'a Manifest,
+    name: &'a str,
+}
+
+impl VolumeOps for Racing<'_> {
+    fn clone_image(&self, src: &Path, dst: &Path) -> Result<()> {
+        create(self.store, self.template, Some(self.name), 8, &Fake::default())?;
+        Fake::default().clone_image(src, dst)
+    }
+    fn grow(&self, img: &Path, mib: u64) -> Result<()> {
+        Fake::default().grow(img, mib)
+    }
+}
+
+#[test]
+fn two_creations_of_one_name_publish_one_volume() {
+    let e = env();
+    let racing = Racing {
+        store: &e.store,
+        template: &e.template,
+        name: "w",
+    };
+    let err = create(&e.store, &e.template, Some("w"), 8, &racing).unwrap_err();
+    assert_eq!(err.code(), propel_proto::ErrorCode::NameConflict);
+    let named: Vec<_> = list(&e.store)
+        .into_iter()
+        .filter(|v| v.name.as_deref() == Some("w"))
+        .collect();
+    assert_eq!(named.len(), 1);
+    // The loser's staging directory went with it.
+    assert_eq!(sweep_staging(&e.store), 0);
 }

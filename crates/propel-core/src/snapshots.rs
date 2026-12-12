@@ -1072,10 +1072,24 @@ pub fn prune(
     // 2. Snapshots. One a live instance restores from is kept whatever else holds (its memory is
     // mapped or served; `reset` restores it again).
     let instances = crate::instance::list_here(&store.instances());
+    // A volume's committed hibernate snapshot (and an asleep instance's) is its RAM: kept whatever
+    // else holds, as `rm` refuses it (`rm --force` is the way to drop it).
+    let volumes = crate::volume::list(store);
+    let asleep: Vec<crate::instance::Record> = crate::instance::persisted(store)
+        .into_iter()
+        .filter(|r| r.instance.state == propel_proto::api::InstanceState::Asleep)
+        .collect();
     let in_use = |id: &str| -> Vec<String> {
-        crate::instance::dependents_in(&instances, id)
-            .map(|l| l.id.clone())
-            .collect()
+        let live = crate::instance::dependents_in(&instances, id).map(|l| l.id.clone());
+        let vols = volumes
+            .iter()
+            .filter(|v| v.committed_snapshot.as_deref() == Some(id))
+            .map(|v| format!("volume {}", v.label()));
+        let sleeping = asleep
+            .iter()
+            .filter(|r| r.instance.snapshot == id)
+            .map(|r| r.instance.id.clone());
+        live.chain(vols).chain(sleeping).collect()
     };
     let mut survivors: Vec<Manifest> = Vec::new();
     let mut verifier = Verifier::default();

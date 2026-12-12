@@ -173,6 +173,7 @@ Streams are `Content-Type: application/x-ndjson`: one JSON value per line, each 
 |---|---|---|
 | `POST /v1/snapshots` | the request's `Accept` header contains `application/x-ndjson` (one of several comma-separated values is enough). Otherwise the request blocks and returns the final Snapshot | the latest phase's progress event again, without `msg`, every **2 s** while nothing else is sent: `{"event":"progress","phase":"settle"}` |
 | `GET /v1/instances/{id}/logs` | always, whatever the `Accept` header | an empty line (`\n`) after **10 s** of silence on a followed log |
+| `POST /v1/instances/{id}/hibernate` | the request's `Accept` header contains `application/x-ndjson` | the latest phase's progress event again, without `msg`, every **2 s** (an empty line before the first phase). A client that leaves does **not** cancel it: a started hibernate always finishes |
 
 **Client disconnect cancels.** When the client of a streaming build goes away, the next write fails.
 The keepalive ensures a write happens at least every 2 s. The daemon then cancels the build, and the
@@ -301,8 +302,8 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `restore_failed` | 500 `*` | 9 | no | `{log_tail}` when there is one |
 | `guest_crashed` | 500 `*` | 9 | no | `{log_tail}` when there is one |
 | `step_failed` | 500 `*` | 9 | no | — |
-| `durable_ineligible` | 409 | 6 | no | — (hibernating an instance without a volume, or not `ready`; `reset` of a volume-backed instance) |
-| `flush_failed` | 500 | 9 | no | — (the guest couldn't save the world or `sync` before a hibernate; the instance stays `ready`) |
+| `durable_ineligible` | 409 | 6 | no | `{instance, reason}` (hibernating an instance without a volume, or not `ready`; `reset` of a live volume-backed instance) |
+| `flush_failed` | 500 | 9 | no | — (the guest couldn't save the world or `syncfs` it before a hibernate; the instance stays `ready`) |
 | `infra_kvm_entry_failed` | 503 | 10 | yes | — |
 | `download_failed` | 503 `*` | 10 | yes | `{url}` |
 
@@ -336,12 +337,12 @@ Notes on where codes come from:
 | `POST /v1/instances` | [CreateInstanceRequest](#post-v1instances) | `201` Instance (`count: 1`) or `[Instance]` (`count > 1`) | `400`, `404`, `409 snapshot_stale` / `unsupported_snapshot` / `name_conflict` / `in_use`, `503 capacity_exhausted` / `infra_kvm_entry_failed`, `500 restore_failed` / `step_failed` |
 | `GET /v1/instances` | `?all=true` | `200` `[Instance]` | |
 | `GET /v1/instances/{id}` | — | `200` Instance | `404` |
-| `POST /v1/instances/{id}/reset` | `{"timeout_ms"?}` | `200` Instance (the new one) | `404`, `503 capacity_exhausted`, `500 restore_failed` |
+| `POST /v1/instances/{id}/reset` | `{"timeout_ms"?}` | `200` Instance (the new one) | `404` (also an `asleep` or `stopped` one: not running), `409 durable_ineligible` (a live volume-backed one), `503 capacity_exhausted`, `500 restore_failed` |
 | `POST /v1/instances/{id}/exec` | [ExecRequest](#post-v1instancesidexec) | `200` console or shell result | `400`, `404`, `408 timeout`, `422 expect_not_matched`, `501 env_unsupported` |
 | `GET /v1/instances/{id}/logs` | `?from=N&follow=true` | `200` NDJSON of LogEvent | `404` |
 | `DELETE /v1/instances/{id}` | `?ignore_missing=true` | `200` `{"id","state":"gone"}` | `404` |
 | `POST /v1/instances/{id}/hibernate` | [HibernateRequest](#post-v1instancesidhibernate) | `200` Instance (`asleep`) or an NDJSON stream | `404`, `409 durable_ineligible` / `in_use` (players) / `snapshot_stale`, `500 flush_failed` |
-| `POST /v1/instances/{id}/wake` | [WakeRequest](#post-v1instancesidwake) | `200` Instance (`ready`) | `404`, `409 in_use`, `503 capacity_exhausted`, `500 boot_failed` |
+| `POST /v1/instances/{id}/wake` | [WakeRequest](#post-v1instancesidwake) | `200` Instance (`ready`) | `400` (an instance without a volume, or a `failed`/`crashed` one), `404`, `408 timeout` (it never settled out of `hibernating`), `409 in_use`, `503 capacity_exhausted`, `500 boot_failed` |
 | `POST /v1/volumes` | [CreateVolumeRequest](#post-v1volumes) | `201` [Volume](#volume) | `400`, `404`, `409 name_conflict` |
 | `GET /v1/volumes` | — | `200` `[Volume]` | |
 | `GET /v1/volumes/{id}` | — | `200` Volume | `404` |
@@ -504,7 +505,9 @@ captured examples under [Errors](#errors).
 A prune always removes the leftovers of interrupted operations, snapshot directories without a
 usable manifest, `invalid` and lost snapshots (memory-only with the hot file gone), orphan hot files,
 and recipes, images and blobs that no remaining snapshot references. It never removes a snapshot that
-a live instance restores from, or one this build can't fully judge. It takes the store exclusively,
+a live instance restores from, a volume's committed hibernate snapshot (or one an `asleep`
+instance wakes from, even when stale on this host: `DELETE …?force=true` drops it), or one this
+build can't fully judge. It takes the store exclusively,
 so it returns `409 in_use` while a build or spawn holds the store.
 
 **Response:** `200` and the prune report. Spec §5.2 shows only `removed` and `freed_bytes`. The
@@ -666,7 +669,7 @@ when `count > 1`.
 
 | query | default | |
 |---|---|---|
-| `all` | `false` | also list exited instances (`failed`, `crashed`, `stopped`): the last 100 are kept until killed. `asleep` instances are always listed |
+| `all` | `false` | also list exited instances (`failed`, `crashed`): the last 100 are kept until killed. `asleep` and `stopped` instances are always listed |
 
 `200` `[Instance]`, sorted by id (creation order).
 
@@ -823,18 +826,19 @@ hibernate snapshot on disk, then the VM exits. While asleep it holds no VM, slot
 | `timeout_ms` | integer | `120000` | the client's budget; the daemon finishes a started hibernate even when the client leaves |
 
 **Phases**, in order: `drain` (only with players to kick), `flush` (the guest saves every world
-through the `propel-flush` plugin, then `sync`s; `flush_failed` leaves the instance `ready`),
+through the `propel-flush` plugin, then `syncfs`es the volume; `flush_failed` leaves the instance `ready`),
 `prep` (GC and dropped caches, best effort), `pause`, `snapshot` (the VM state and memory are
 written, then the VM is killed: never resumed in place), `compress` (the memory as a
 `propel.chunks/v1` disk tier, zstd level 1, no hot tier), `commit` (the snapshot's `manifest.json`,
 then `volume.json`, then the instance's record). The snapshot has `lifecycle: "durable"`,
 `fingerprint.disk_mode: "durable-volume"` and the volume's `disk_generation`; the previous one is
-removed once this one is committed. A failure after `pause` leaves the instance `stopped`: its
-volume is intact and the next `wake` cold-boots it.
+removed once this one is committed. A failure before `pause` (the flush, a store a `prune` holds
+for longer than the budget) leaves the instance `ready`; one after it leaves the instance
+`stopped`: its volume is intact and the next `wake` cold-boots it.
 
 **Response:** `200` and the Instance, `state: "asleep"`, `ports: []`, `snapshot` the new hibernate
 snapshot, `timings_ms` with `flush`, `prep`, `snapshot`, `compress`, `commit` and `hibernate` (the
-whole call). With `Accept: application/x-ndjson`, the phases stream as
+whole call), and `drain` (the kick and its wait) when it kicked players. With `Accept: application/x-ndjson`, the phases stream as
 `{"event":"progress","phase":"flush"}` lines, then `{"event":"result","instance":{…}}` or
 `{"event":"error","error":{…}}`.
 
@@ -857,8 +861,10 @@ is **restored** from it, its memory paged in on demand from the disk tier throug
 (`memory_backing: "uffd-4k"`, `timings_ms.step` present). Otherwise (`stopped`, the snapshot
 removed, stale or ineligible here) it **cold-boots** from the volume (`memory_backing: "file-4k"`,
 no `step`): the world is the one the last flush saved. A restore that fails falls back to a cold
-boot. A hibernate snapshot is never restored onto a volume that moved on: spawning it directly is
-`409 snapshot_stale` on `fingerprint.disk_generation`.
+boot. A wake refused before its VM was forked (no capacity, a daemon shutting down) changes
+nothing: an `asleep` instance stays `asleep`, its snapshot still committed. A hibernate snapshot is
+never restored onto a volume that moved on: spawning it directly is `409 snapshot_stale` on
+`fingerprint.disk_generation`.
 
 ### Volumes
 
@@ -953,7 +959,7 @@ hibernate snapshot of it. `200` `{"id": "vol_…", "instances_removed": ["ins_�
 | `hibernating` | volume-backed: a `hibernate` is saving it | yes |
 | `asleep` | volume-backed: hibernated; no VM, slot or RAM; `wake` restores it | yes |
 | `waking` | volume-backed: a `wake` is restoring or cold-booting it | yes |
-| `stopped` | volume-backed: its VM ended without a hibernate (crash, daemon restart, a failed hibernate, its snapshot removed); `wake` cold-boots it from the volume | only with `?all=true` |
+| `stopped` | volume-backed: its VM ended without a hibernate (crash, daemon restart, a failed hibernate, its snapshot removed); `wake` cold-boots it from the volume | yes |
 | `gone` | only in `DELETE` responses | no |
 
 Lifecycle: `starting → ready → killing → (removed)`, `starting → failed`, `ready → crashed`. A
@@ -1017,7 +1023,7 @@ All values are milliseconds (floats). A field is absent when its step didn't run
 | `api_to_ready` | from the daemon receiving the spawn (or reset) request to ready, measured on `CLOCK_MONOTONIC`. It covers planning, queueing, `admit`, the restore and `slp` (and a zero-kick reset's `drain`) |
 | `flush`, `prep`, `snapshot`, `compress`, `commit` | a `hibernate`'s phases |
 | `hibernate` | the whole `hibernate` call |
-| `drain` | a zero-kick reset's response only: from holding the slot's new connections, through sending the console lines (≤ 500 ms), to the last transferred player gone (≤ 500 ms more; their disconnects end it early) |
+| `drain` | a zero-kick reset's or a kicking `hibernate`'s response only. For a reset: from holding the slot's new connections, through sending the console lines (≤ 500 ms), to the last transferred player gone (≤ 500 ms more; their disconnects end it early) |
 
 #### `clock`
 
