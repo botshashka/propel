@@ -312,7 +312,7 @@ fn helpers() {
     assert!(matches!(
         write_verified(
             std::io::empty(),
-            Path::new("/proc/definitely/not/writable"),
+            &p.join("under-a-file"),
             &Expected::sha256(Sha256Hex::of(b"")),
         ),
         Err(VerifyError::Local(PropelError::Internal(_)))

@@ -260,6 +260,8 @@ fn ids_and_millisecond_rounding() {
     assert_eq!(Timings::default().done_ms, None);
 }
 
+// Windows installs no handler: a raised SIGTERM ends the test process there.
+#[cfg(unix)]
 #[test]
 fn stop_signals_set_the_flag() {
     install_stop_signals();

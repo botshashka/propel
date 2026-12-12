@@ -132,12 +132,7 @@ fn doctor_probes_the_real_host() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["schema"], "propel.doctor/v1");
     assert_eq!(v["ok"], code == 0);
-    let os = if cfg!(target_os = "linux") {
-        "linux"
-    } else {
-        "macos"
-    };
-    assert_eq!(v["host"]["os"], os);
+    assert_eq!(v["host"]["os"], std::env::consts::OS);
 }
 
 /// `main` once held `stdout().lock()` / `stderr().lock()` for the whole run, and the daemon's

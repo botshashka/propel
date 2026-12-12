@@ -1148,7 +1148,10 @@ mod tests {
                 "{k}: url matches the pinned version"
             );
         }
-        assert!(pin.platform.contains_key(&platform_key().unwrap()));
+        // The jar builds on Linux and macOS hosts (windows.yml only runs these tests).
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(pin.platform.contains_key(&platform_key().unwrap()));
+        }
     }
 
     fn fake_jdk(dir: &Path, release: &str, mac: bool) -> PathBuf {
