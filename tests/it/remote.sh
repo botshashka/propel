@@ -6,9 +6,15 @@
 #
 #   run.sh it19a [N]   wake → Play on one volume, N rounds of three arms: local (the hibernate
 #                      snapshot's chunks on disk), lazy (only in the store: paged in by Range GETs)
-#                      and download-then-restore (`snapshots pull --chunks`, then a local wake).
-#                      Lazy's median must beat download-then-restore's; uffd.disk / uffd.remote
-#                      telemetry populated (bytes before login cut at the first join).
+#                      and download-then-restore (`snapshots pull --chunks`, then the wake: a
+#                      hibernate snapshot always restores from its local chunks). The dtr arm
+#                      also times `snapshots warm` (the whole memory decompressed, what [H]'s
+#                      download-then-restore did before a File-backend restore) between the pull
+#                      and the wake, reported apart: the verdict's dtr time is pull + wake → Play,
+#                      the strictest download-first time Propel has. Lazy's median must beat it;
+#                      each arm loads a chunk about once (uffd serves whole 2 MiB chunks: at most
+#                      1.5 loads per stored chunk); uffd.disk / uffd.remote telemetry populated
+#                      (bytes before login cut at the first join).
 #   run.sh it19b       failures: a corrupt chunk after ready → crashed (remote_fetch_failed, its
 #                      chunk named, fetched twice); on a volume → stopped, the next wake cold-boots
 #                      the world; a store outage mid-session → the same; a missing chunk file or
@@ -224,14 +230,14 @@ it19_down() {
 median() { sort -g "$1" | awk '{a[NR]=$1} END { if (NR == 0) print "null"; else print (NR % 2) ? a[(NR + 1) / 2] : (a[NR / 2] + a[NR / 2 + 1]) / 2 }'; }
 
 cmd_it19a() {
-  local n=${1:-${IT19_RUNS:-10}} vol=it19a-world f id h snap i arm w c s t0 wk pl wall cb tier slp
+  local n=${1:-${IT19_RUNS:-10}} vol=it19a-world f id h snap i arm w c s t0 wk pl wm wall cb tier slp stored loads
   local host=''
   # shellcheck disable=SC2034 # client() and stop_clients() use it
   local -a pids=()
   objstore_up
   remote_daemon
   trap 'it19_down it19a-world' EXIT
-  for arm in local lazy dtr; do : > "$IT/it19a-$arm.ms"; done
+  for arm in local lazy dtr dtr-warm; do : > "$IT/it19a-$arm.ms"; done
   f=$IT/it19a-0.json
   spawn_into "$f" "$SNAP" --volume "$vol" --name it19a || die "IT-19a: spawn --volume failed"
   id=$(id_of "$f")
@@ -255,17 +261,27 @@ cmd_it19a() {
       esac
       snap=$(jq -r .snapshot "$h")
       cb=$(snap_json "$snap" | jq '.artifacts.mem.tiers.disk.bytes // .artifacts.mem.tiers.remote.bytes')
+      stored=$(sudo jq '.pages | length' "/var/lib/propel/snapshots/$snap/mem.index.json")
       w=$IT/it19a-w-$arm-$i.json
       c=$IT/it19a-c-$arm-$i.client
       s3ctl reset > /dev/null
       t0=$(mono_ms)
       pl=0
+      wm=0
       if [ "$arm" = dtr ]; then
         sp --json snapshots pull "$snap" --chunks > "$IT/it19a-pull-$i.json" 2> "$IT/it19a-pull-$i.err" \
           || { cat "$IT/it19a-pull-$i.err" >&2; die "IT-19a #$i: pull --chunks failed"; }
         pl=$(($(mono_ms) - t0))
         jq -e '.artifacts.mem.tiers.disk.state == "ready" and .artifacts.mem.tiers.remote.state == "ready"' "$IT/it19a-pull-$i.json" > /dev/null \
           || die "IT-19a #$i: the pull didn't make a ready disk tier"
+        # The whole memory decompressed, as [H]'s download-then-restore did before restoring:
+        # timed apart (a wake never restores from it) and kept off this arm's clock.
+        wm=$(mono_ms)
+        sp --json snapshots warm "$snap" > "$IT/it19a-warm-$i.json" 2> "$IT/it19a-warm-$i.err" \
+          || { cat "$IT/it19a-warm-$i.err" >&2; die "IT-19a #$i: snapshots warm failed"; }
+        wm=$(($(mono_ms) - wm))
+        t0=$((t0 + wm))
+        echo "$((pl + wm))" >> "$IT/it19a-dtr-warm.ms"
       fi
       wake_into "$w" "$id"
       wk=$(($(mono_ms) - t0 - pl))
@@ -285,25 +301,32 @@ cmd_it19a() {
       else
         jq -e '.uffd.remote == null' "$s" > /dev/null || die "IT-19a $arm #$i: paged from the store"
       fi
+      # Whole-chunk faults load each chunk about once (64 KiB ones loaded each ~10 times).
+      loads=$(jq --arg t "$tier" '.uffd[$t].requests' "$s")
+      [ "$((loads * 2))" -le "$((stored * 3))" ] \
+        || die "IT-19a $arm #$i: $loads chunk loads for $stored stored chunks (over 1.5 per chunk)"
       stop_clients "$c"
       slp=$(since "$c" '.stage == "slp"' '.event == "play"')
       echo "$wall" >> "$IT/it19a-$arm.ms"
-      record "$s" it19a "{arm: \"$arm\", round: $i, wall_ms: $wall, wake_ms: $wk, pull_ms: $pl, slp_to_play_ms: $slp,
-        chunks_bytes: $cb, store: $(s3get state | jq -c '{requests, bytes_sent}')}"
-      log "IT-19a $arm #$i: wake → Play ${wall} ms (pull ${pl}, wake ${wk}, SLP → Play ${slp} ms); uffd.$tier $(jq -c --arg t "$tier" '.uffd[$t] | {bytes_before_login, bytes_total, requests, retries, fault_wait_ms_p50, fault_wait_ms_p99}' "$s") of ${cb} chunk bytes"
+      record "$s" it19a "{arm: \"$arm\", round: $i, wall_ms: $wall, wake_ms: $wk, pull_ms: $pl, warm_ms: $wm, slp_to_play_ms: $slp,
+        chunks_bytes: $cb, stored_chunks: $stored, chunk_loads: $loads, store: $(s3get state | jq -c '{requests, bytes_sent}')}"
+      log "IT-19a $arm #$i: wake → Play ${wall} ms (pull ${pl}, wake ${wk}, SLP → Play ${slp} ms; warm ${wm} ms apart); $loads loads of $stored stored chunks; uffd.$tier $(jq -c --arg t "$tier" '.uffd[$t] | {bytes_before_login, bytes_total, requests, retries, fault_wait_ms_p50, fault_wait_ms_p99}' "$s") of ${cb} chunk bytes"
     done
   done
   sp kill "$id" > /dev/null
   sp volumes rm "$vol" > /dev/null
   trap - EXIT
-  local ml mz md
+  local ml mz md mw
   ml=$(median "$IT/it19a-local.ms")
   mz=$(median "$IT/it19a-lazy.ms")
   md=$(median "$IT/it19a-dtr.ms")
-  jq -n --argjson l "$ml" --argjson z "$mz" --argjson d "$md" --arg runner "${RUNNER_LABEL:-local}" \
-    '{it: "it19a-verdict", runner: $runner, local_median_ms: $l, lazy_median_ms: $z, download_then_restore_median_ms: $d, lazy_beats_dtr: ($z < $d)}' \
+  mw=$(median "$IT/it19a-dtr-warm.ms")
+  jq -n --argjson l "$ml" --argjson z "$mz" --argjson d "$md" --argjson w "$mw" --arg runner "${RUNNER_LABEL:-local}" \
+    '{it: "it19a-verdict", runner: $runner, local_median_ms: $l, lazy_median_ms: $z, download_then_restore_median_ms: $d,
+      pull_and_warm_median_ms: $w, lazy_beats_dtr: ($z < $d)}' \
     | tee "$IT/it19a.json" >> "$IT/results.jsonl"
   for arm in local lazy dtr; do log "IT-19a $arm wake → Play ms $(stats < "$IT/it19a-$arm.ms")"; done
+  log "IT-19a dtr pull + warm, before any restore, ms $(stats < "$IT/it19a-dtr-warm.ms")"
   jq -e '.lazy_beats_dtr' "$IT/it19a.json" > /dev/null \
     || die "IT-19a: lazy remote (median ${mz} ms) doesn't beat download-then-restore (median ${md} ms)"
 }
