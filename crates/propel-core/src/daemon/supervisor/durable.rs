@@ -708,7 +708,7 @@ impl Inner {
         {
             // A `PUT …/metadata` in flight lands (and persists) first; later ones see
             // `hibernating` and are refused, so none persists over the `asleep` record.
-            let _order = guard(&self.mds);
+            let _order = self.mds.quiet(&live.record().instance.id);
             live.record_mut().instance.state = InstanceState::Hibernating;
             live.save();
             self.persist(live.record());

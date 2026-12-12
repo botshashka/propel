@@ -516,3 +516,76 @@ fn a_tcp_endpoint_file_routes_control_over_tcp() {
     // An unreadable path (a file as a directory) is an error too.
     assert!(tcp_endpoint(&ep.join("x")).is_err());
 }
+
+#[test]
+fn a_trickling_guest_times_out_at_the_one_deadline() {
+    // A guest that sends one byte every 20 ms, never a newline: each read succeeds well within
+    // any per-read timeout, so only an overall deadline ends the call.
+    let (a, mut b) = UnixStream::pair().unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let s2 = stop.clone();
+    let t = std::thread::spawn(move || {
+        while !s2.load(Ordering::Relaxed) {
+            if b.write_all(b"x").is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let mut c = Control::on(a).unwrap();
+    let t0 = Instant::now();
+    let e = c
+        .call::<serde_json::Value>(Op::Health, Duration::from_millis(200))
+        .unwrap_err();
+    let took = t0.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    t.join().unwrap();
+    assert_eq!(e.code(), propel_proto::ErrorCode::Timeout, "{e}");
+    assert!(e.to_string().contains("reply to `health`"), "{e}");
+    assert!(took < Duration::from_millis(800), "{took:?}");
+}
+
+#[test]
+fn a_guest_flooding_stale_frames_fails_the_call() {
+    let (a, b) = UnixStream::pair().unwrap();
+    let t = std::thread::spawn(move || {
+        let mut b = b;
+        // Replies to ids the host never sent, forever (until the host hangs up).
+        for i in 1_000u64.. {
+            let f = format!("{{\"id\":{i},\"ok\":true,\"result\":{{}}}}\n");
+            if b.write_all(f.as_bytes()).is_err() {
+                return;
+            }
+        }
+    });
+    let mut c = Control::on(a).unwrap();
+    let t0 = Instant::now();
+    let e = c
+        .call::<serde_json::Value>(Op::Health, Duration::from_secs(30))
+        .unwrap_err();
+    assert!(t0.elapsed() < Duration::from_secs(5));
+    assert!(e.to_string().contains("frames that don't answer `health`"), "{e}");
+    drop(c);
+    t.join().unwrap();
+}
+
+#[test]
+fn mds_set_against_a_wedged_guest_ends_at_its_deadline() {
+    let vm = fake_vm(0, 0, false);
+    let d = tempfile::tempdir().unwrap();
+    let uds = wedged_after_hello(&vm.uds, d.path());
+    let inst = propel_proto::mds::MdsInstance {
+        id: "ins_a".into(),
+        name: None,
+        snapshot: "snp_a".into(),
+        snapshot_name: None,
+        slot: None,
+        created_at: "2026-12-12T00:00:00Z".into(),
+    };
+    let t0 = Instant::now();
+    let e = mds_set(&uds, 1, inst, serde_json::json!({}), Duration::from_millis(300)).unwrap_err();
+    let took = t0.elapsed();
+    assert_eq!(e.code(), propel_proto::ErrorCode::Timeout, "{e}");
+    assert!(e.to_string().contains("mds_set"), "{e}");
+    assert!(took < Duration::from_millis(900), "{took:?}");
+}

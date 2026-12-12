@@ -9,6 +9,7 @@ pub mod disk;
 pub mod gate;
 pub mod handoff;
 pub mod http;
+pub mod inflight;
 pub mod listen;
 pub mod pool;
 pub mod remote;

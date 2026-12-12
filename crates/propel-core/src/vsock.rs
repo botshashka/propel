@@ -309,10 +309,38 @@ fn io_err(e: io::Error) -> PropelError {
     }
 }
 
+/// The most frames [`Control::call`] skips (replies to abandoned requests, a follow's
+/// leftovers) before it gives up on the reply: a guest that floods stale frames fails the call
+/// early instead of keeping it busy until its deadline.
+pub const MAX_STALE_FRAMES: usize = 256;
+
+/// A socket whose every `read` waits only until one shared deadline: a guest that trickles a
+/// byte at a time can't stretch a call past it (a per-read timeout restarts with each byte).
+#[derive(Debug)]
+struct DeadlineStream {
+    s: Stream,
+    deadline: Option<Instant>,
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(d) = self.deadline {
+            let left = d.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline passed"));
+            }
+            // Best effort: macOS refuses timeouts on a socket whose peer is gone, and the read
+            // then reports the hang-up anyway.
+            let _ = self.s.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+        }
+        self.s.read(buf)
+    }
+}
+
 /// A connection to the control channel. Requests are answered in order.
 #[derive(Debug)]
 pub struct Control {
-    r: BufReader<Stream>,
+    r: BufReader<DeadlineStream>,
     w: Stream,
     next_id: u64,
     /// A frame cut short by a read timeout: the rest arrives with the next read.
@@ -323,7 +351,10 @@ impl Control {
     pub fn on(stream: Stream) -> Result<Control> {
         let w = stream.try_clone().map_err(io_err)?;
         Ok(Control {
-            r: BufReader::new(stream),
+            r: BufReader::new(DeadlineStream {
+                s: stream,
+                deadline: None,
+            }),
             w,
             next_id: 1,
             pending: Vec::new(),
@@ -370,16 +401,17 @@ impl Control {
         result
     }
 
-    /// One request → its typed result. `timeout` bounds the wait for the reply.
+    /// One request → its typed result. `timeout` bounds the whole wait for the reply: one
+    /// deadline from the start, however the guest paces its bytes or how many stale frames
+    /// (at most [`MAX_STALE_FRAMES`]) come first.
     pub fn call<T: serde::de::DeserializeOwned>(&mut self, op: Op, timeout: Duration) -> Result<T> {
-        // Best effort: macOS refuses timeouts on a socket whose peer is gone, and the read then
-        // reports the hang-up anyway.
-        let _ = self
-            .r
-            .get_ref()
-            .set_read_timeout(Some(timeout.max(Duration::from_millis(1))));
+        let timeout = timeout.max(Duration::from_millis(1));
+        self.r.get_mut().deadline = Some(Instant::now() + timeout);
+        // A guest that never reads can't wedge the send either.
+        let _ = self.w.set_write_timeout(Some(timeout));
         let name = op.name();
         let id = self.send(op)?;
+        let mut stale = 0;
         loop {
             let f = match self.frame() {
                 Err(PropelError::Timeout { .. }) => {
@@ -393,7 +425,13 @@ impl Control {
             match f {
                 GuestFrame::Reply(r) if r.id() == id => return r.into_result().map_err(control_error),
                 GuestFrame::Reply(Reply::Err { id: 0, error }) => return Err(control_error(error)),
-                _ => continue, // a stale frame from an abandoned request
+                // A stale frame from an abandoned request.
+                _ if stale < MAX_STALE_FRAMES => stale += 1,
+                _ => {
+                    return Err(PropelError::Internal(format!(
+                        "guest sent {MAX_STALE_FRAMES} frames that don't answer `{name}`"
+                    )));
+                }
             }
         }
     }
@@ -436,10 +474,7 @@ impl Control {
         let id = self.send(Op::LogsFollow { from })?;
         loop {
             let Some(w) = wait() else { return Ok(false) };
-            let _ = self
-                .r
-                .get_ref()
-                .set_read_timeout(Some(w.max(Duration::from_millis(1))));
+            self.r.get_mut().deadline = Some(Instant::now() + w.max(Duration::from_millis(1)));
             let f = match self.frame() {
                 Ok(f) => f,
                 Err(PropelError::Timeout { .. }) => continue,
@@ -570,15 +605,23 @@ pub fn mds_set(
     metadata: serde_json::Value,
     timeout: Duration,
 ) -> Result<u64> {
-    let (mut ctl, _) = Control::connect(uds, timeout)?;
+    // The connect, the hello and the push share one deadline.
+    let deadline = Instant::now() + timeout;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let mut ctl = Control::on(connect(uds, CONTROL_PORT, left())?)?;
+    ctl.hello(left())?;
     let r: propel_proto::control::MdsSetResult = ctl.call(
         Op::MdsSet {
             version,
             instance,
             metadata,
         },
-        timeout,
-    )?;
+        left(),
+    )
+    .map_err(|e| match e {
+        PropelError::Timeout { .. } => PropelError::timeout("the guest's reply to `mds_set`", timeout),
+        e => e,
+    })?;
     Ok(r.version)
 }
 

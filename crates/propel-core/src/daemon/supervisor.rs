@@ -202,8 +202,9 @@ struct Inner {
     shut: AtomicBool,
     /// Wakes on join whose thread runs ([`durable`]'s `WakeInFlight`): `busy`.
     wakes_in_flight: AtomicUsize,
-    /// Held while metadata is pushed, so versions go out in order.
-    mds: Mutex<()>,
+    /// Instances whose metadata push is on the wire. Only held briefly: never across a guest
+    /// call, so one slow guest can't stall another instance's metadata, reset or snap.
+    mds: super::inflight::InFlight,
     /// Network groups (docs/api-v1.md): their rules follow their members' slots.
     groups: Arc<Groups>,
     _daemon_lock: std::fs::File,
@@ -378,7 +379,7 @@ impl Supervisor {
             baseline,
             shut: AtomicBool::new(false),
             wakes_in_flight: AtomicUsize::new(0),
-            mds: Mutex::new(()),
+            mds: super::inflight::InFlight::new(),
             groups,
             _daemon_lock: daemon_lock,
         });
@@ -998,7 +999,7 @@ impl Inner {
     /// `PUT …/metadata` in flight finishes first, later ones are refused. The metadata and the
     /// version its guest serves (`None`: it is gone).
     fn freeze_mds(&self, id: &str) -> Option<(Option<Value>, u64)> {
-        let _order = guard(&self.mds);
+        let _order = self.mds.quiet(id);
         let mut t = guard(&self.table);
         let l = t.live.get_mut(id)?;
         l.mds_frozen = true;
@@ -1610,34 +1611,44 @@ impl Backend for Supervisor {
             .map(|x| x.recorder.clone())
             .filter(|_| l.live)
             .ok_or_else(|| no_vm(l.state()))?;
-        let _order = guard(&inner.mds);
-        if guard(&inner.table).live.get(&l.id).is_some_and(|x| x.mds_frozen) {
-            return Err(PropelError::InUse {
-                kind: "instance".into(),
-                id: l.id.clone(),
-                dependents: vec![
-                    "a reset or checkpoint is replacing it: set the metadata on its successor".into(),
-                ],
-            });
-        }
-        let r = rec.get();
-        if r.instance.state != InstanceState::Ready {
-            return Err(no_vm(r.instance.state));
-        }
+        // Under the `mds` lock, briefly: one push per instance at a time (versions go out in
+        // order), none to a frozen or non-ready one. The push itself runs without it.
+        let r = {
+            let quiet = inner.mds.quiet(&l.id);
+            if guard(&inner.table).live.get(&l.id).is_some_and(|x| x.mds_frozen) {
+                return Err(PropelError::InUse {
+                    kind: "instance".into(),
+                    id: l.id.clone(),
+                    dependents: vec![
+                        "a reset or checkpoint is replacing it: set the metadata on its successor".into(),
+                    ],
+                });
+            }
+            let r = rec.get();
+            if r.instance.state != InstanceState::Ready {
+                return Err(no_vm(r.instance.state));
+            }
+            (r, quiet.begin())
+        };
+        // Whatever happens below, dropping `_running` ends the push and wakes its waiters.
+        let (r, _running) = r;
         let version = r.metadata_version + 1;
-        if let Err(e) = crate::vsock::mds_set(
+        let pushed = crate::vsock::mds_set(
             &l.dir.join(crate::fc::config::VSOCK_UDS),
             version,
             r.mds_instance(),
             metadata.clone(),
             CONTROL_TIMEOUT,
-        ) {
-            // The guest may have taken it with only the answer lost: the version is used up
-            // either way, so no later push serves other metadata under it.
-            rec.set_mds(r.metadata, version);
-            return Err(e);
+        );
+        // The guest may have taken it with only the answer lost: the version is used up either
+        // way, so no later push serves other metadata under it.
+        match pushed {
+            Ok(_) => rec.set_mds(Some(metadata), version),
+            Err(e) => {
+                rec.set_mds(r.metadata, version);
+                return Err(e);
+            }
         }
-        rec.set_mds(Some(metadata), version);
         if r.instance.volume.is_some()
             && let Ok(Listed { record: Some(r), .. }) = inner.find(&l.id)
         {
