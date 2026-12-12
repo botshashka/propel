@@ -35,6 +35,9 @@
 #   run.sh it16                  # wake on join: 30 SLPs asleep (no VM, p99 ≤ 5 ms), 4 logins → 1
 #                                #   wake, the cold-boot Disconnect and Starting…, the allowlist, a
 #                                #   daemon restart keeping the gateway
+#   run.sh it17                  # snap with 2 players: transferred, the successor/a reset/a fork/a
+#                                #   fresh spawn at the checkpoint, a volume refused; no warmup trace
+#                                #   after a stop; 2 clones' metadata, a long poll woken < 200 ms
 #   run.sh it18                  # online mode against a mock session server: Play on a spawn, a
 #                                #   zero-kick reset, a wake on join and a +24h restore
 #   run.sh upgrade               # IT-upgrade: the upgrade sequence restarts the daemon over a hot
@@ -343,7 +346,7 @@ first_join() {
 # resets with nobody connected take the fast path (no drain).
 #
 # The warmup join: the restored instance has no trace of PropelWarmup (files, usercache), and a
-# first join and a reconnect are faster than on `it-virgin`, the same recipe built with
+# first join and a reconnect are sub-second and faster than on `it-virgin`, the same recipe built with
 # `warmup_join = false` (built here, removed at the end).
 cmd_it13() {
   local n=${1:-3} i f r c a b id nid t0 wall drain ms ga gb warm virgin dir join_slp join_con wmed host=
@@ -479,6 +482,10 @@ cmd_it13() {
     || die "IT-13: a join time is missing (warmed reconnect median '$wmed', virgin '$ga')"
   awk -v w="$wmed" -v v="$ga" 'BEGIN { exit !(w < v) }' \
     || die "IT-13: the warmed reconnect (median $wmed ms) isn't faster than the virgin one ($ga ms)"
+  # A warmup join that stops at FinishConfiguration still leaves both sub-second (only the
+  # config → Play transition stays cold).
+  awk -v w="${warm%% *}" -v r="$wmed" 'BEGIN { exit !(w < 1000 && r < 1000) }' \
+    || die "IT-13: the warmed first join (${warm%% *} ms) or reconnect (median $wmed ms) isn't sub-second"
 }
 
 # The mock zone after the snapshot: both answers flipped, the TLS names added.
@@ -1693,6 +1700,202 @@ TOML
       clock_offset_24h_play: true, session_requests_200: $joins}' | tee -a "$IT/results.jsonl"
 }
 
+# ---- IT-17: checkpoint (snap), the warmup join's scrub, the metadata service ---------------------
+
+# `mds FILE PATH [TIMEOUT]`: GET PATH from the metadata service inside the instance in FILE (bash's
+# /dev/tcp: the guest has no curl), the raw response (head and body).
+mds() {
+  # shellcheck disable=SC2016 # expanded by the guest's bash
+  sp exec "$(id_of "$1")" --shell --timeout "${3:-10s}" -- bash -c \
+    'exec 3<>/dev/tcp/127.0.0.1/7172 && printf "GET %s HTTP/1.1\r\nHost: mds\r\n\r\n" "$1" >&3 && cat <&3' _ "$2"
+}
+mds_body() { sed '1,/^\r$/d'; }
+mds_version() { tr -d '\r' | sed -n 's/^Propel-Metadata-Version: //Ip'; }
+
+# `half_open PORT`: host sockets on PORT neither listening nor closed (TIME-WAIT is closed).
+half_open() {
+  sudo ss -Htan "( sport = :$1 or dport = :$1 )" | grep -cv -e '^LISTEN' -e '^TIME-WAIT' || true
+}
+
+# `no_half_open TAG PORT`: waits ≤ 5 s for the clients' connections on PORT to close.
+no_half_open() {
+  local _ n
+  for _ in $(seq 1 50); do
+    n=$(half_open "$2")
+    [ "$n" = 0 ] && return 0
+    sleep 0.1
+  done
+  sudo ss -tan "( sport = :$2 or dport = :$2 )" >&2
+  die "$1: $n half-open socket(s) on :$2"
+}
+
+# `drops`: packets Propel's guest → host drops (`PROPEL-INPUT`, `PROPEL-FORWARD`) have counted.
+drops() {
+  local c
+  for c in PROPEL-INPUT PROPEL-FORWARD; do
+    sudo iptables -w -L "$c" -v -x -n 2> /dev/null | awk '$3 == "DROP" { n += $1 } END { print n + 0 }'
+  done | awk '{ n += $1 } END { print n + 0 }'
+}
+
+# (a) `propel snap --name midgame --fork 1` with Alice and Bob in Play: both transferred and
+# spliced into the successor (same slot and address), whose state is the checkpoint's; a reset of
+# the successor, the fork and a fresh `spawn midgame` all start at the checkpoint, not the
+# recipe's snapshot; no half-open socket is left; a volume-backed instance is refused.
+# (b) The build's warmup join (FinishConfiguration only) leaves nothing: no PropelWarmup files
+# and no usercache entry, even after a graceful stop that saved a real player.
+# (c) Two clones with their own metadata, served inside each guest on 127.0.0.1:7172; a long
+# poll wakes on `metadata set` within 200 ms; a reset re-pushes (version + 1); no guest → host
+# connection, and the service isn't reachable from the host.
+cmd_it17() {
+  local f s succ fork g r a b id sid host port rc v uuid=eb5abcb6-ece6-3229-9839-f210e856f29f
+  local c1 c2 lp lpid t0 woke d0 out ip
+  local -a pids=()
+  trap 'for p in "${pids[@]}"; do kill "$p" 2> /dev/null; done
+    sp kill --all > /dev/null 2>&1; sp volumes rm --force it17-world > /dev/null 2>&1
+    sp snapshots rm --force midgame > /dev/null 2>&1; true' EXIT
+  daemon_flags
+
+  # (a) -----------------------------------------------------------------------------------------
+  f=$IT/it17-a.json
+  spawn_it "IT-17" "$f"
+  host=$(game_host "$f")
+  port=${host##*:}
+  id=$(id_of "$f")
+  a=$IT/it17-alice.client
+  b=$IT/it17-bob.client
+  client Alice "$a"
+  client Bob "$b"
+  client_event "$a" '.event == "play" and .n == 1' 60
+  client_event "$b" '.event == "play" and .n == 1' 60
+  sp exec "$id" "list" --expect "Alice.*Bob|Bob.*Alice" > /dev/null || die "IT-17: $id doesn't list both players"
+  # Mid-game state: the probe's counter at 2 (the snapshot's is 0).
+  probe "$f" /bump > /dev/null
+  probe "$f" /bump | jq -e '.mem == 2' > /dev/null || die "IT-17: /bump isn't at 2"
+  s=$IT/it17-snap.json
+  sp --json snap "$id" --name midgame --fork 1 > "$s" 2> "$s.err" || { cat "$s.err"; die "IT-17: snap failed"; }
+  jq -e --arg id "$id" --arg host "$host" '.snapshot.name == "midgame" and .snapshot.lifecycle == "ephemeral"
+    and .snapshot.lineage.kind == "checkpoint" and .snapshot.lineage.instance == $id
+    and .transferred == 2 and .instance.id != $id and .instance.state == "ready"
+    and .instance.ports[0].host == $host and .instance.transferred == 2
+    and (.forks | length) == 1 and .forks[0].state == "ready" and .forks[0].snapshot == .snapshot.id
+    and (has("fork_error") | not) and .timings_ms.blink > 0' "$s" > /dev/null \
+    || { jq . "$s" >&2; die "IT-17: the snap's answer"; }
+  succ=$IT/it17-succ.json
+  fork=$IT/it17-fork.json
+  jq .instance "$s" > "$succ"
+  jq '.forks[0]' "$s" > "$fork"
+  sid=$(id_of "$succ")
+  for c in "$a" "$b"; do
+    client_event "$c" '.event == "play" and .n == 2' 60
+    jq -e -s --arg host "$host" 'any(.[]; .event == "transfer" and "\(.host):\(.port)" == $host)' "$c" > /dev/null \
+      || { cat "$c" >&2; die "IT-17: the transfer doesn't name $host"; }
+  done
+  sp exec "$sid" "list" --expect "Alice.*Bob|Bob.*Alice" > /dev/null || die "IT-17: the successor doesn't list both players"
+  probe "$succ" /bump | jq -e '.mem == 3' > /dev/null || die "IT-17: the successor isn't at the checkpoint's state"
+  stop_clients "$a" "$b"
+  no_half_open "IT-17 after the snap" "$port"
+  log "IT-17: snap → midgame: 2 players transferred and back in Play; blink $(jq .timings_ms.blink "$s") ms, total $(jq .timings_ms.total "$s") ms ($(jq -c .timings_ms "$s"))"
+  # A reset of the successor rolls back to the checkpoint.
+  r=$IT/it17-reset.json
+  sp --json reset "$sid" > "$r" 2> "$r.err" || { cat "$r.err"; die "IT-17: reset of the successor failed"; }
+  jq -e --arg s "$(jq -r .snapshot.id "$s")" '.snapshot == $s and .state == "ready"' "$r" > /dev/null \
+    || { jq . "$r" >&2; die "IT-17: the reset didn't restore the checkpoint"; }
+  probe "$r" /bump | jq -e '.mem == 3' > /dev/null || die "IT-17: the reset didn't roll back to the checkpoint"
+  probe "$fork" /bump | jq -e '.mem == 3' > /dev/null || die "IT-17: the fork isn't at the checkpoint's state"
+  kill_inst "$fork"
+  g=$IT/it17-fresh.json
+  spawn_into "$g" midgame || die "IT-17: spawn midgame failed"
+  probe "$g" /bump | jq -e '.mem == 3' > /dev/null || die "IT-17: a fresh midgame instance isn't at the checkpoint's state"
+  kill_inst "$g"
+  kill_inst "$r"
+  no_half_open "IT-17 after the kills" "$port"
+  record "$succ" it17 "{blink_ms: $(jq .timings_ms.blink "$s"), snap_total_ms: $(jq .timings_ms.total "$s"), snap_timings_ms: $(jq -c .timings_ms "$s"), transferred: 2}"
+  # A volume-backed instance: durable_ineligible (exit 6), untouched.
+  v=$IT/it17-vol.json
+  spawn_into "$v" "$SNAP" --volume it17-world --no-wake-on-join || die "IT-17: spawn --volume failed"
+  rc=0
+  sp --json snap "$(id_of "$v")" > /dev/null 2> "$v.snap.err" || rc=$?
+  if [ "$rc" != 6 ] || ! jq -e '.error.code == "durable_ineligible"' "$v.snap.err" > /dev/null; then
+    cat "$v.snap.err" >&2
+    die "IT-17: snap of a volume-backed instance: exit $rc"
+  fi
+  sp --json ls | jq -e --arg id "$(id_of "$v")" 'any(.[]; .id == $id and .state == "ready")' > /dev/null \
+    || die "IT-17: the refused snap touched the volume-backed instance"
+  sp kill "$(id_of "$v")" > /dev/null
+  sp volumes rm --force it17-world > /dev/null
+  # Its disk tier is written in the background, as a build's.
+  disk_ready midgame
+  sp snapshots rm midgame > /dev/null || die "IT-17: snapshots rm midgame"
+  log "IT-17 (a): reset, fork and a fresh spawn all start at the checkpoint; snap of a volume-backed instance is durable_ineligible"
+
+  # (b) -----------------------------------------------------------------------------------------
+  f=$IT/it17-b.json
+  spawn_it "IT-17" "$f"
+  host=$(game_host "$f")
+  id=$(id_of "$f")
+  a=$IT/it17-carol.client
+  client Carol "$a" --no-transfer
+  client_event "$a" '.event == "play" and .n == 1' 60
+  stop_clients "$a"
+  # A graceful stop saves usercache.json and every player's files; the VM stays up for the check.
+  sp exec "$id" stop > /dev/null 2>&1 || true
+  # shellcheck disable=SC2016 # expanded by the guest's bash
+  sp exec "$id" --shell --timeout 60s -- bash -c 'for _ in $(seq 1 500); do
+      for c in /proc/[0-9]*/comm; do [ "$(cat "$c" 2> /dev/null)" = java ] && continue 2; done; exit 0
+    done; exit 1' > /dev/null || die "IT-17: the server didn't stop"
+  sp exec "$id" --shell -- grep -q '"Carol"' /srv/server/usercache.json \
+    || die "IT-17: the stop didn't save usercache.json (no Carol)"
+  out=$(sp exec "$id" --shell -- sh -c "find /srv/server -name '$uuid*'; grep -l PropelWarmup /srv/server/usercache.json || true")
+  [ -z "$out" ] || die "IT-17: PropelWarmup left a trace after the stop: $out"
+  kill_inst "$f"
+  log "IT-17 (b): no PropelWarmup file or usercache entry after a graceful stop (Carol's saved)"
+
+  # (c) -----------------------------------------------------------------------------------------
+  d0=$(drops)
+  c1=$IT/it17-c1.json
+  c2=$IT/it17-c2.json
+  spawn_into "$c1" "$SNAP" --name it17-red --metadata '{"team": "red", "n": 1}' || die "IT-17: spawn red failed"
+  spawn_into "$c2" "$SNAP" --name it17-blue --metadata '{"team": "blue", "n": 2}' || die "IT-17: spawn blue failed"
+  mds "$c1" /v1/metadata | mds_body | jq -e '. == {"team": "red", "n": 1}' > /dev/null || die "IT-17: red's metadata"
+  mds "$c2" /v1/metadata/team | mds_body | jq -e '. == "blue"' > /dev/null || die "IT-17: blue's /team"
+  mds "$c1" /v1/instance | mds_body | jq -e --arg id "$(id_of "$c1")" \
+    '.id == $id and .name == "it17-red" and .snapshot_name == "it" and .version == 1' > /dev/null \
+    || { mds "$c1" /v1/instance >&2; die "IT-17: red's /v1/instance"; }
+  # A long poll on version 1 wakes on the PUT.
+  lp=$IT/it17-longpoll.txt
+  (mds "$c2" "/v1/metadata?wait=1&timeout_ms=30000" 40s > "$lp" 2> "$lp.err"; mono_ms > "$lp.t") &
+  lpid=$!
+  pids+=("$lpid")
+  sleep 2
+  kill -0 "$lpid" 2> /dev/null || { cat "$lp" "$lp.err" >&2; die "IT-17: the long poll answered before the PUT"; }
+  t0=$(mono_ms)
+  sp --json metadata set it17-blue '{"team": "green"}' | jq -e '.version == 2' > /dev/null || die "IT-17: metadata set"
+  wait "$lpid" || { cat "$lp.err" >&2; die "IT-17: the long poll failed"; }
+  pids=()
+  woke=$(($(cat "$lp.t") - t0))
+  if [ "$(mds_version < "$lp")" != 2 ] || ! mds_body < "$lp" | jq -e '. == {"team": "green"}' > /dev/null; then
+    cat "$lp" >&2
+    die "IT-17: the long poll didn't answer version 2"
+  fi
+  [ "$woke" -lt 200 ] || die "IT-17: the long poll woke ${woke} ms after the PUT (> 200 ms)"
+  # A reset re-pushes the metadata to the new instance, version + 1.
+  r=$IT/it17-c1r.json
+  sp --json reset it17-red > "$r" 2> "$r.err" || { cat "$r.err"; die "IT-17: reset red"; }
+  mds "$r" /v1/instance | mds_body | jq -e --arg id "$(id_of "$r")" '.id == $id and .version == 2' > /dev/null \
+    || die "IT-17: the reset didn't re-push the instance"
+  mds "$r" /v1/metadata/team | mds_body | jq -e '. == "red"' > /dev/null || die "IT-17: the reset lost red's metadata"
+  # The service is the guest's own: not reachable at its direct address from the host.
+  ip=$(jq -r '.ports[0].direct' "$r")
+  ip=${ip%:*}
+  if timeout 3 bash -c "exec 3<>/dev/tcp/$ip/7172" 2> /dev/null; then die "IT-17: $ip:7172 answers from the host"; fi
+  [ "$(drops)" = "$d0" ] || die "IT-17: guest → host drops went from $d0 to $(drops)"
+  kill_inst "$r"
+  kill_checked "$c2"
+  trap - EXIT
+  jq -n -c --arg runner "${RUNNER_LABEL:-local}" --argjson w "$woke" '{it: "it17c", runner: $runner, long_poll_wake_ms: $w}' >> "$IT/results.jsonl"
+  log "IT-17 (c): 2 clones, their own metadata; long poll woke ${woke} ms after the PUT; reset re-pushed (version 2); 0 guest → host connections"
+}
+
 # ---- IT-upgrade: restarts and upgrades with hot snapshots in place ---------------------------
 
 NR_HUGEPAGES=/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
@@ -2053,6 +2256,8 @@ cmd_summary() {
     echo "  asleep guest RAM MiB $(jq -r 'select(.it == "it14") | .asleep_guest_ram_mib' "$r" | stats)"
   fi
   jq -r 'select(.it == "it15") | "it15: \(.concurrent_wakes) concurrent wakes → \(.restores) restore; reconcile \(.reconcile | tostring); cold boot after snapshot rm \(.cold_boot_after_snapshot_rm_ms) ms, after SIGKILL \(.cold_boot_after_kill9_ms) ms"' "$r"
+  jq -r 'select(.it == "it17") | "it17 snap: \(.transferred) players, blink \(.blink_ms) ms, total \(.snap_total_ms) ms \(.snap_timings_ms | tostring); successor api→ready \(.timings_ms.api_to_ready) ms"' "$r"
+  jq -r 'select(.it == "it17c") | "it17 metadata: long poll woke \(.long_poll_wake_ms) ms after the PUT"' "$r"
   if grep -q '"it":"it13"' "$r"; then
     echo "it13 zero-kick reset"
     echo "  wall ms          $(jq -r 'select(.it == "it13") | .wall_ms' "$r" | stats)"
@@ -2095,6 +2300,7 @@ deadline() {
     it14) echo $((900 + ${n:-5} * 240)) ;;
     it15) echo 1800 ;;
     it16) echo 1500 ;;
+    it17) echo 1200 ;;
     it18) echo 1800 ;;
     it6) echo 2400 ;;
     it7 | it7-native | it11) echo 600 ;;
@@ -2122,7 +2328,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it16 | it18 | upgrade)
+  build | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it16 | it17 | it18 | upgrade)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"
