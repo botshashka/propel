@@ -15,6 +15,7 @@ use crate::digest::Digest;
 use crate::eligibility::HostFacts;
 use crate::manifest::{Arch, HostKernel, Vmm};
 use crate::{PropelError, Result};
+use propel_proto::api::BackendId;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -135,6 +136,19 @@ pub fn parse_fc_version(out: &str) -> Option<String> {
     })
 }
 
+/// The release in `runsc --version`'s `runsc version release-20261207.3` line.
+pub fn parse_runsc_version(out: &str) -> Option<String> {
+    out.lines().find_map(|l| {
+        let v = l
+            .trim()
+            .strip_prefix("runsc version ")?
+            .split_whitespace()
+            .next()?;
+        (!v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)))
+            .then(|| v.to_owned())
+    })
+}
+
 /// The kernel's `uname` release and version (empty when `uname` fails). The probe and the
 /// fingerprint both read it here.
 pub fn uname() -> HostKernel {
@@ -202,22 +216,39 @@ pub fn current(assets: &crate::assets::installed::InstalledAssets) -> Result<Hos
         message: format!("unsupported architecture {}", std::env::consts::ARCH),
         remedy: None,
     })?;
-    let fc = &assets.firecracker.path;
-    let out = std::process::Command::new(fc)
+    type Parse = fn(&str) -> Option<String>;
+    let (name, bin, parse, want): (&str, _, Parse, &str) = match assets.backend {
+        BackendId::Firecracker => (
+            "firecracker",
+            &assets.firecracker,
+            parse_fc_version,
+            "Firecracker v<version>",
+        ),
+        BackendId::Gvisor => (
+            "gvisor",
+            &assets.runsc,
+            parse_runsc_version,
+            "runsc version <release>",
+        ),
+    };
+    let bin = bin
+        .as_ref()
+        .ok_or_else(|| PropelError::Internal(format!("the {name} install records no binary")))?;
+    let out = std::process::Command::new(&bin.path)
         .arg("--version")
         .output()
-        .map_err(|e| PropelError::io("run", fc, e))?;
-    let version = parse_fc_version(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {
+        .map_err(|e| PropelError::io("run", &bin.path, e))?;
+    let version = parse(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {
         PropelError::Internal(format!(
-            "{} --version printed no `Firecracker v<version>` line",
-            fc.display()
+            "{} --version printed no `{want}` line",
+            bin.path.display()
         ))
     })?;
     Ok(HostFacts {
         vmm: Vmm {
-            name: "firecracker".into(),
+            name: name.into(),
             version,
-            sha256: assets.firecracker.sha256,
+            sha256: bin.sha256,
             extra: Default::default(),
         },
         host_kernel: uname(),
@@ -370,18 +401,57 @@ mod tests {
             assets_hash: Digest([2; 32]),
             propel_version: "0".into(),
             inputs: serde_json::json!({}),
-            firecracker: file(&fc),
-            kernel: file(&fc),
+            backend: BackendId::Firecracker,
+            firecracker: Some(file(&fc)),
+            kernel: Some(file(&fc)),
+            runsc: None,
             rootfs: file(&fc),
         };
         let h = current(&a).unwrap();
+        assert_eq!(h.vmm.name, "firecracker");
         assert_eq!(h.vmm.version, "1.18.0");
         assert_eq!(h.vmm.sha256, crate::digest::Sha256Hex([1; 32]));
         assert_eq!(h.assets_hash, Digest([2; 32]));
         assert_eq!(h.arch, Arch::host().unwrap());
         std::fs::write(&fc, "#!/bin/sh\necho nope\n").unwrap();
         assert!(current(&a).unwrap_err().to_string().contains("printed no"));
-        a.firecracker.path = d.path().join("missing");
+        a.firecracker.as_mut().unwrap().path = d.path().join("missing");
         assert!(current(&a).is_err());
+        a.firecracker = None;
+        assert!(current(&a).unwrap_err().to_string().contains("records no binary"));
+
+        // gVisor: `runsc --version`, named `gvisor` in the fingerprint.
+        let runsc = d.path().join("runsc");
+        std::fs::write(
+            &runsc,
+            "#!/bin/sh\necho 'runsc version release-20261207.3'\necho 'spec: 1.2.1'\n",
+        )
+        .unwrap();
+        crate::fsx::chmod(&runsc, 0o755).unwrap();
+        a.backend = BackendId::Gvisor;
+        a.runsc = Some(file(&runsc));
+        let h = current(&a).unwrap();
+        assert_eq!(
+            (h.vmm.name.as_str(), h.vmm.version.as_str()),
+            ("gvisor", "release-20261207.3")
+        );
+        std::fs::write(&runsc, "#!/bin/sh\necho nope\n").unwrap();
+        assert!(
+            current(&a)
+                .unwrap_err()
+                .to_string()
+                .contains("runsc version <release>")
+        );
+    }
+
+    #[test]
+    fn runsc_versions_parse_from_the_version_line() {
+        assert_eq!(
+            parse_runsc_version("runsc version release-20261207.3\nspec: 1.2.1\n").as_deref(),
+            Some("release-20261207.3")
+        );
+        assert_eq!(parse_runsc_version("runsc version \n"), None);
+        assert_eq!(parse_runsc_version("runsc version a/b"), None);
+        assert_eq!(parse_runsc_version("gvisor"), None);
     }
 }

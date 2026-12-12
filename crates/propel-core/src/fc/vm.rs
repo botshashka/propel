@@ -2,7 +2,7 @@
 //! first free slot; pause is [`crate::fc::api::FcApi::pause`]; a snapshot is a Full
 //! `PUT /snapshot/create` followed by SIGKILL. There is no call that moves a VM back to running.
 
-use crate::boot::linux::{BootSpec, Instance};
+use crate::boot::linux::{BootSpec, GvisorBoot, Instance};
 use crate::boot::{boot_failure, ms};
 use crate::net::slots::{MAX_SLOTS, SlotNet};
 use crate::vm::{
@@ -33,6 +33,9 @@ pub struct Firecracker {
     /// Instance dirs live under it (`/run/propel/instances`).
     pub instances: PathBuf,
     pub cgroup: bool,
+    /// gVisor instead: sandboxes from this runtime (`firecracker`, `kernel` and `rootfs`
+    /// unused).
+    pub gvisor: Option<crate::gvisor::Runtime>,
 }
 
 /// A Full snapshot into `dst`.
@@ -45,8 +48,9 @@ pub fn snapshot_body(dst: &StagingDir) -> serde_json::Value {
 }
 
 impl Firecracker {
-    fn spec(&self, s: &VmSpec, mode: GuestMode, slot: u16) -> BootSpec {
+    fn spec_with(&self, s: &VmSpec, mode: GuestMode, slot: u16, gvisor: Option<GvisorBoot>) -> BootSpec {
         BootSpec {
+            gvisor,
             firecracker: self.firecracker.clone(),
             kernel: self.kernel.clone(),
             rootfs: self.rootfs.clone(),
@@ -71,9 +75,9 @@ impl Firecracker {
     }
 
     /// Boots in the first slot nobody holds.
-    fn boot_any(&self, s: &VmSpec, mode: GuestMode) -> Result<Instance> {
+    fn boot_any(&self, s: &VmSpec, mode: GuestMode, gvisor: Option<GvisorBoot>) -> Result<Instance> {
         for slot in 0..MAX_SLOTS {
-            let spec = self.spec(s, mode, slot);
+            let spec = self.spec_with(s, mode, slot, gvisor.clone());
             match Instance::boot(&spec) {
                 Err(PropelError::InUse { kind, .. }) if kind == crate::net::slots::SLOT_KIND => continue,
                 Err(e) => {
@@ -91,6 +95,72 @@ impl Firecracker {
             retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
         })
     }
+
+    /// A run-mode gVisor boot of `image`: its sandbox root (built once per image).
+    fn gvisor_run(&self, rt: &crate::gvisor::Runtime, image: &std::path::Path) -> Result<GvisorBoot> {
+        let root = crate::gvisor::linux::ensure_root(rt, image)?;
+        let launch = read_launch_dir(&root.join(propel_proto::guest::SERVER_DIR.trim_start_matches('/')))?;
+        Ok(GvisorBoot {
+            runsc: rt.runsc.clone(),
+            root,
+            server_bind: None,
+            run_mib: launch.vm.run_mib,
+            tmp_mib: launch.vm.tmp_mib,
+        })
+    }
+
+    /// A gVisor bake: the image unpacked beside it, mounted read-write over the bare rootfs,
+    /// then packed back into the image (same size) once the guest powered off cleanly.
+    fn gvisor_bake(&self, rt: &crate::gvisor::Runtime, spec: &VmSpec) -> Result<BakeReport> {
+        crate::gvisor::linux::ensure_rootfs(rt)?;
+        let img = &spec.server_image;
+        let scratch = img.with_extension("d");
+        let _ = std::fs::remove_dir_all(&scratch);
+        let _guard = crate::fsx::RemoveOnDrop::new(&scratch);
+        crate::gvisor::linux::unpack(img, &scratch)?;
+        let launch = read_launch_dir(&scratch)?;
+        let g = GvisorBoot {
+            runsc: rt.runsc.clone(),
+            root: rt.rootfs_dir.clone(),
+            server_bind: Some(scratch.clone()),
+            run_mib: launch.vm.run_mib,
+            tmp_mib: launch.vm.tmp_mib,
+        };
+        let report = self.finish_bake(self.boot_any(spec, GuestMode::Bake, Some(g))?)?;
+        if report.paper_exit_code == 0 {
+            let mib = std::fs::metadata(img)
+                .map_err(|e| PropelError::io("stat", img, e))?
+                .len()
+                >> 20;
+            let mke2fs = crate::tool::e2fsprogs("mke2fs")?;
+            crate::tool::run(&mke2fs, &crate::boot::mke2fs_args(&scratch, img, mib), &[0])?;
+        }
+        Ok(report)
+    }
+
+    /// Shuts a bake down and reports it.
+    fn finish_bake(&self, inst: Instance) -> Result<BakeReport> {
+        let dir = inst.booted.dir.clone();
+        let (boot_ms, done) = (inst.booted.timings_ms.boot_ms, inst.booted.paper_done_secs);
+        let code = inst.finish_bake(BAKE_SHUTDOWN);
+        // Read before the dir goes: the build reports it when Paper exited non-zero.
+        let log_tail = crate::boot::tail(&dir.join(crate::fc::config::SERIAL_LOG), crate::boot::TAIL_LINES);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(BakeReport {
+            boot_ms,
+            paper_done_secs: done,
+            paper_exit_code: code?,
+            log_tail,
+        })
+    }
+}
+
+/// `.propel/launch.json` of an unpacked server dir.
+fn read_launch_dir(server: &std::path::Path) -> Result<propel_proto::guest::LaunchConfig> {
+    let p = server.join(propel_proto::guest::LAUNCH_PATH);
+    let b = std::fs::read(&p).map_err(|e| PropelError::io("read", &p, e))?;
+    propel_proto::guest::LaunchConfig::parse(&b)
+        .map_err(|e| PropelError::Internal(format!("{}: {e}", p.display())))
 }
 
 fn handle(i: &Instance) -> VmHandle {
@@ -113,8 +183,19 @@ fn exited(st: Option<std::process::ExitStatus>) -> Exited {
 }
 
 impl Hypervisor for Firecracker {
+    fn backend(&self) -> propel_proto::api::BackendId {
+        match self.gvisor {
+            Some(_) => propel_proto::api::BackendId::Gvisor,
+            None => propel_proto::api::BackendId::Firecracker,
+        }
+    }
+
     fn boot(&self, spec: &VmSpec) -> Result<Box<dyn RunningVm>> {
-        let inst = self.boot_any(spec, GuestMode::Run)?;
+        let g = match &self.gvisor {
+            Some(rt) => Some(self.gvisor_run(rt, &spec.server_image)?),
+            None => None,
+        };
+        let inst = self.boot_any(spec, GuestMode::Run, g)?;
         Ok(Box::new(FcRunning {
             handle: handle(&inst),
             inst,
@@ -123,19 +204,10 @@ impl Hypervisor for Firecracker {
     }
 
     fn bake(&self, spec: &VmSpec) -> Result<BakeReport> {
-        let inst = self.boot_any(spec, GuestMode::Bake)?;
-        let dir = inst.booted.dir.clone();
-        let (boot_ms, done) = (inst.booted.timings_ms.boot_ms, inst.booted.paper_done_secs);
-        let code = inst.finish_bake(BAKE_SHUTDOWN);
-        // Read before the dir goes: the build reports it when Paper exited non-zero.
-        let log_tail = crate::boot::tail(&dir.join(crate::fc::config::SERIAL_LOG), crate::boot::TAIL_LINES);
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(BakeReport {
-            boot_ms,
-            paper_done_secs: done,
-            paper_exit_code: code?,
-            log_tail,
-        })
+        if let Some(rt) = &self.gvisor {
+            return self.gvisor_bake(rt, spec);
+        }
+        self.finish_bake(self.boot_any(spec, GuestMode::Bake, None)?)
     }
 }
 
@@ -153,7 +225,7 @@ impl RunningVm for FcRunning {
 
     fn pause(self: Box<Self>) -> Result<Box<dyn PausedVm>> {
         let t = Instant::now();
-        if let Err(e) = self.inst.api().pause() {
+        if let Err(e) = self.inst.pause_vm() {
             let err = boot_failure(format!("pause: {e}"), &self.handle.dir, &[]);
             self.inst.kill();
             return Err(err);
@@ -189,29 +261,11 @@ impl PausedVm for FcPaused {
     }
 
     fn snapshot_and_kill(self: Box<Self>, dst: &StagingDir) -> Result<(SnapshotFiles, Exited)> {
-        let t = Instant::now();
-        let created = self
-            .inst
-            .api_with(snapshot_timeout(self.mem_mib))
-            .put("/snapshot/create", &snapshot_body(dst));
-        let create_ms = ms(t.elapsed());
+        let created = self.inst.snapshot_into(dst, self.mem_mib);
         // The failure report reads fc.log, which outlives the VM.
-        let failure = created
-            .as_ref()
-            .err()
-            .map(|e| boot_failure(format!("snapshot/create: {e}"), &self.handle.dir, &[]));
+        let created = created.map_err(|e| boot_failure(e.to_string(), &self.handle.dir, &[]));
         let ex = exited(self.inst.kill());
-        if let Some(e) = failure {
-            return Err(e);
-        }
-        Ok((
-            SnapshotFiles {
-                vmstate: dst.vmstate(),
-                mem: dst.mem(),
-                create_ms,
-            },
-            ex,
-        ))
+        Ok((created?, ex))
     }
 
     fn kill(self: Box<Self>) -> Result<Exited> {
@@ -243,6 +297,7 @@ mod tests {
             net: SlotNet::default(),
             instances: "/run/propel/instances".into(),
             cgroup: true,
+            gvisor: None,
         };
         let spec = VmSpec {
             id: "bld-1".into(),
@@ -254,7 +309,7 @@ mod tests {
             ready: Ready::Log(regex::Regex::new("x").unwrap()),
             ready_timeout: Duration::from_secs(300),
         };
-        let b = fc.spec(&spec, GuestMode::Run, 7);
+        let b = fc.spec_with(&spec, GuestMode::Run, 7, None);
         assert_eq!(b.mode, GuestMode::Run);
         assert_eq!(snapshot_timeout(2048), Duration::from_secs(60));
         assert_eq!(snapshot_timeout(32 * 1024), Duration::from_secs(160));
@@ -263,13 +318,14 @@ mod tests {
         assert_eq!(b.dir, PathBuf::from("/run/propel/instances/bld-1"));
         assert_eq!(b.ready_log.unwrap().as_str(), "x");
         assert_eq!(b.extra_ports, [8123]);
-        let b = fc.spec(
+        let b = fc.spec_with(
             &VmSpec {
                 ready: Ready::Slp,
                 ..spec
             },
             GuestMode::Run,
             0,
+            None,
         );
         assert!(b.ready_log.is_none());
     }

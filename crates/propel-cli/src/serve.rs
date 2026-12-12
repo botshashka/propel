@@ -3,14 +3,14 @@
 //! `--idle-exit` — after which `--idle-poweroff` powers the machine off (spec §5.5: the Lima VM
 //! sleeps when unused).
 
-use crate::cli::{HttpListen, MemoryBackingArg, ServeArgs};
+use crate::cli::{BackendArg, HttpListen, MemoryBackingArg, ServeArgs};
 use crate::ctx::{Ctx, HostSnapshot, ProbeDepth};
 use propel_core::backing::{self, BackingDecision, BackingInput, BackingRequest};
 use propel_core::daemon::listen::ExitReason;
 use propel_core::probe::{self, HostFacts};
 use propel_core::setup::Runner;
 use propel_core::{PropelError, Result};
-use propel_proto::api::HostSummary;
+use propel_proto::api::{BackendId, HostSummary};
 
 pub fn backing_request(a: MemoryBackingArg) -> BackingRequest {
     match a {
@@ -21,20 +21,66 @@ pub fn backing_request(a: MemoryBackingArg) -> BackingRequest {
     }
 }
 
-/// The host and the backing every restore will use, decided before anything starts: a host or
-/// request with no safe backing is refused (spec §6.2, IT-12).
-pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<(Box<HostFacts>, BackingDecision)> {
+/// The host, the backend and the backing every restore will use, decided before anything
+/// starts: a host or request with no safe backing is refused (spec §6.2, IT-12). `--backend
+/// auto` runs Firecracker where KVM works, else gVisor when `propel setup` installed it.
+pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<(Box<HostFacts>, BackingDecision, BackendId)> {
     let req = backing_request(a.memory_backing);
+    let not_linux = || PropelError::EnvUnsupported {
+        message: "`propel serve` runs Firecracker microVMs or gVisor sandboxes, which need Linux".into(),
+        remedy: Some("on macOS the Lima bridge runs the daemon (`propel vm start`)".into()),
+    };
+    let HostSnapshot::Linux(quick) = ctx.probe(ProbeDepth::Quick) else {
+        return Err(not_linux());
+    };
+    let gvisor_installed = || {
+        propel_core::assets::installed::InstalledAssets::read_for(
+            &propel_core::assets::AssetStore::new(&ctx.propel_home),
+            BackendId::Gvisor,
+        )
+        .is_some()
+    };
+    let backend = match (a.backend, crate::host::choose_backend(a.backend, &quick)) {
+        (BackendArg::Auto, Ok(BackendId::Gvisor)) if !gvisor_installed() => {
+            // Neither works here: KVM's own reason, and how to get the other.
+            return Err(
+                match crate::host::choose_backend(BackendArg::Firecracker, &quick) {
+                    Err(PropelError::EnvUnsupported { message, .. }) => PropelError::EnvUnsupported {
+                        message: format!("{message}, and gVisor (the backend without KVM) is not installed"),
+                        remedy: Some("sudo propel setup (it installs gVisor on a host without KVM)".into()),
+                    },
+                    other => other
+                        .err()
+                        .unwrap_or_else(|| PropelError::Internal("no backend".into())),
+                },
+            );
+        }
+        (_, r) => r?,
+    };
+    if backend == BackendId::Gvisor {
+        if req != BackingRequest::Auto {
+            return Err(PropelError::InvalidArgument(
+                "--memory-backing chooses Firecracker's backing; gVisor's is always memfd".into(),
+            ));
+        }
+        let reason = match a.backend {
+            BackendArg::Gvisor => propel_core::gvisor::FORCED,
+            _ => propel_core::gvisor::SUMMARY,
+        };
+        let d = BackingDecision {
+            mode: propel_proto::api::MemoryBacking::Memfd,
+            reason: reason.to_owned(),
+            warnings: Vec::new(),
+        };
+        return Ok((quick, d, backend));
+    }
     // Only hugetlb-2m depends on the pool's size, so only it pays for the trial.
     let depth = match req {
         BackingRequest::Auto | BackingRequest::Hugetlb => ProbeDepth::Backing,
         BackingRequest::Uffd | BackingRequest::File4k => ProbeDepth::Quick,
     };
     let HostSnapshot::Linux(mut f) = ctx.probe(depth) else {
-        return Err(PropelError::EnvUnsupported {
-            message: "`propel serve` runs Firecracker microVMs, which needs Linux with KVM".into(),
-            remedy: Some("on macOS the Lima bridge runs the daemon (`propel vm start`)".into()),
-        });
+        return Err(not_linux());
     };
     if depth == ProbeDepth::Backing
         && ctx.is_root
@@ -46,7 +92,7 @@ pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<(Box<HostFacts>, BackingDecisi
     }
     let c = probe::classify(&f);
     let d = backing::decide(req, &BackingInput::from_facts(&f, &c))?;
-    Ok((f, d))
+    Ok((f, d, backend))
 }
 
 /// `(free, want)` when the probe's trial could free fewer pages than one instance needs
@@ -152,6 +198,7 @@ pub fn listen_config(
 /// What a daemon starts with, decided before anything is touched.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct Plan {
+    pub backend: BackendId,
     pub decision: BackingDecision,
     /// userfaultfd works here: durable wakes page their memory from the disk tier's chunks.
     pub uffd: bool,
@@ -166,18 +213,19 @@ pub fn plan(ctx: &Ctx, a: &ServeArgs) -> Result<Plan> {
     a.validate().map_err(PropelError::InvalidArgument)?;
     // A store URL or credentials that can't work are refused before anything starts.
     remote_config(a, &|k| std::env::var(k).ok())?;
-    let (facts, decision) = decide(ctx, a)?;
+    let (facts, decision, backend) = decide(ctx, a)?;
     if !ctx.is_root {
         return Err(PropelError::EnvUnsupported {
-            message: "`propel serve` needs root (it runs microVMs in network namespaces)".into(),
+            message: "`propel serve` needs root (it runs microVMs or sandboxes in network namespaces)".into(),
             remedy: Some("sudo systemctl start propel.socket (installed by `sudo propel setup`)".into()),
         });
     }
-    let uffd =
-        BackingInput::from_facts(&facts, &probe::classify(&facts)).uffd != backing::UffdUse::Unavailable;
+    let uffd = backend == BackendId::Firecracker
+        && BackingInput::from_facts(&facts, &probe::classify(&facts)).uffd != backing::UffdUse::Unavailable;
     Ok(Plan {
+        backend,
         uffd,
-        assets: crate::snapshots::installed_assets(ctx)?,
+        assets: crate::snapshots::installed_assets_for(ctx, backend)?,
         summary: summary(&facts),
         listen: listen_config(ctx, a, propel_core::daemon::listen::propel_gid())?,
         decision,
@@ -257,8 +305,8 @@ pub fn serve(ctx: &Ctx, a: &ServeArgs) -> Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn run(_: &Ctx, _: &ServeArgs, _: Plan) -> Result<()> {
     Err(PropelError::EnvUnsupported {
-        message: "`propel serve` runs Firecracker microVMs, which needs Linux with KVM".into(),
-        remedy: Some("run it on a Linux host with KVM (`propel doctor` checks one)".into()),
+        message: "`propel serve` runs Firecracker microVMs or gVisor sandboxes, which need Linux".into(),
+        remedy: Some("run it on a Linux host (`propel doctor` checks one)".into()),
     })
 }
 
@@ -268,16 +316,23 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
     use std::sync::Arc;
     let host = propel_core::hostfp::current(&p.assets)?;
     propel_core::logln!(
-        "propel serve: {} memory backing ({})",
+        "propel serve: {} backend, {} memory backing ({})",
+        p.backend,
         p.decision.mode,
         p.decision.reason
+    );
+    let gvisor = propel_core::gvisor::Runtime::from_installed(
+        &p.assets,
+        &propel_core::assets::AssetStore::new(&ctx.propel_home),
     );
     let store = ctx.store();
     let remote = remote(ctx, a, &store)?;
     let store = store.with_remote(remote.as_ref().map(|r| r.cfg.store_id()));
     let sup = Supervisor::start(DaemonConfig {
         store,
+        backend: p.backend,
         assets: p.assets,
+        gvisor,
         host,
         summary: p.summary,
         backing: p.decision,
@@ -286,6 +341,10 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
         max_asleep: a.max_asleep,
         net: propel_core::net::slots::SlotNet {
             port_base: a.port_base,
+            link: match p.backend {
+                BackendId::Firecracker => propel_core::net::slots::GuestLink::Tap,
+                BackendId::Gvisor => propel_core::net::slots::GuestLink::Veth,
+            },
             ..propel_core::net::slots::SlotNet::default()
         },
         transport: ctx.transport.clone(),

@@ -4,8 +4,10 @@
 # `{{.User}}` are Lima's own template variables, expanded by Lima. Change the shape with
 # `propel vm config --cpus N --memory GiB --disk GiB`. The VM powers itself off after 30 min unused
 # (a systemd drop-in `propel setup` installs; `propel vm config --idle-timeout DUR|off`).
+# Nested virtualization (Firecracker) needs an Apple M3 or later; on an M1/M2 it is off and the
+# daemon runs the gVisor backend instead.
 vmType: vz
-nestedVirtualization: true
+nestedVirtualization: @@NESTED@@
 arch: aarch64
 cpus: @@CPUS@@
 memory: "@@MEMORY_GIB@@GiB"

@@ -106,6 +106,36 @@ pub fn parse_mode(cmdline: &str) -> Result<GuestMode, String> {
     Ok(mode)
 }
 
+// ---- gVisor ---------------------------------------------------------------------------------
+
+/// A gVisor sandbox has no kernel cmdline: its guest init's mode is this environment variable
+/// ([`gvisor_mode_env`]). Its presence alone tells the init it runs in gVisor.
+pub const MODE_ENV: &str = "PROPEL_MODE";
+/// The guest link's host end in the slot netns on gVisor: a veth whose peer is `eth0` in the
+/// sandbox's own netns (Firecracker's is [`TAP`]).
+pub const GVISOR_LINK: &str = "gv0";
+
+/// The [`MODE_ENV`] value for `mode`; gVisor has no durable mode (`None`).
+pub fn gvisor_mode_env(mode: GuestMode) -> Option<&'static str> {
+    match mode {
+        GuestMode::Run => Some("run-gvisor"),
+        GuestMode::Bake => Some("bake-gvisor"),
+        GuestMode::Durable => None,
+    }
+}
+
+/// The mode a [`MODE_ENV`] value names; anything else is an error, so a typo never boots the
+/// wrong mode.
+pub fn parse_env_mode(v: &str) -> Result<GuestMode, String> {
+    match v {
+        "run-gvisor" => Ok(GuestMode::Run),
+        "bake-gvisor" => Ok(GuestMode::Bake),
+        other => Err(format!(
+            "unknown {MODE_ENV}={other:?} (expected run-gvisor or bake-gvisor)"
+        )),
+    }
+}
+
 // ---- .propel/launch.json -------------------------------------------------------------------
 
 pub const LAUNCH_SCHEMA: &str = "propel.launch/v1";
@@ -444,6 +474,26 @@ mod tests {
         ]);
         c.debug_exec = true;
         c
+    }
+
+    #[test]
+    fn gvisor_modes_round_trip_through_the_environment() {
+        for m in [GuestMode::Run, GuestMode::Bake] {
+            let v = gvisor_mode_env(m).unwrap();
+            assert!(v.ends_with("-gvisor"));
+            assert_eq!(parse_env_mode(v), Ok(m));
+        }
+        assert_eq!(
+            gvisor_mode_env(GuestMode::Durable),
+            None,
+            "no durable mode on gVisor"
+        );
+        let e = parse_env_mode("durable-gvisor").unwrap_err();
+        assert!(
+            e.contains(MODE_ENV) && e.contains("run-gvisor or bake-gvisor"),
+            "{e}"
+        );
+        assert!(parse_env_mode("").is_err());
     }
 
     #[test]

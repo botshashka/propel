@@ -314,7 +314,7 @@ pub fn kvm_verdict(f: &HostFacts, env: Option<EnvClass>) -> KvmVerdict {
         KvmAccess::Missing => {
             let fix = match (f.arch, env) {
                 (Arch::Aarch64, _) => {
-                    "this host has no KVM; Propel's gVisor backend for hosts without KVM is planned for v0.2"
+                    "this host has no KVM; Propel runs its gVisor backend here instead (`sudo propel setup` installs it)"
                 }
                 (_, Some(EnvClass::BareMetal)) => {
                     "enable virtualization (Intel VT-x / AMD-V) in the firmware"

@@ -41,11 +41,31 @@ const PREFIX: &str = "propel-s";
 pub const FORWARD_CHAIN: &str = "PROPEL-FORWARD";
 pub const INPUT_CHAIN: &str = "PROPEL-INPUT";
 
-/// The slot network: base `10.201.0.0/16` and the host port block.
+/// The guest's link in its slot netns: Firecracker's `tap0`, or gVisor's `gv0`, a veth whose
+/// peer `eth0` lives in the sandbox's own netns `propel-g<n>` (rebuilt for every sandbox, see
+/// [`crate::gvisor`]). Every rule names it, so both get the same DNAT and isolation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GuestLink {
+    #[default]
+    Tap,
+    Veth,
+}
+
+impl GuestLink {
+    pub fn name(self) -> &'static str {
+        match self {
+            GuestLink::Tap => TAP,
+            GuestLink::Veth => propel_proto::guest::GVISOR_LINK,
+        }
+    }
+}
+
+/// The slot network: base `10.201.0.0/16`, the host port block and the guest's link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotNet {
     pub base: Ipv4Addr,
     pub port_base: u16,
+    pub link: GuestLink,
 }
 
 impl Default for SlotNet {
@@ -53,6 +73,7 @@ impl Default for SlotNet {
         SlotNet {
             base: Ipv4Addr::new(10, 201, 0, 0),
             port_base: PORT_BASE,
+            link: GuestLink::Tap,
         }
     }
 }
@@ -212,6 +233,7 @@ impl Slot {
         let host = format!("{}/24", self.host_ip());
         let direct = format!("{}/24", self.direct_ip());
         let tap = format!("{GUEST_GATEWAY}/{GUEST_PREFIX_LEN}");
+        let link = self.net.link.name();
         let guest_net = format!("{}/{GUEST_PREFIX_LEN}", Ipv4Addr::from(u32::from(GUEST_IP) & !3));
         let guest_ip = GUEST_IP.to_string();
         let slots = self.net.cidr();
@@ -220,7 +242,7 @@ impl Slot {
             let v: Vec<&str> = head.iter().chain(&new).chain(&["-j", "DROP"]).copied().collect();
             self.ns_iptables(&v)
         };
-        vec![
+        let mut plan = vec![
             s(&["ip", "netns", "add", &ns]),
             s(&[
                 "ip", "link", "add", &hv, "type", "veth", "peer", "name", &nv, "netns", &ns,
@@ -230,9 +252,6 @@ impl Slot {
             self.ip_ns(&["link", "set", "lo", "up"]),
             self.ip_ns(&["addr", "add", &direct, "dev", &nv]),
             self.ip_ns(&["link", "set", &nv, "up"]),
-            self.ip_ns(&["tuntap", "add", "dev", TAP, "mode", "tap"]),
-            self.ip_ns(&["addr", "add", &tap, "dev", TAP]),
-            self.ip_ns(&["link", "set", TAP, "up"]),
             self.ns(&["sysctl", "-qw", "net.ipv4.ip_forward=1"]),
             self.ns_iptables(&[
                 "-t",
@@ -259,12 +278,25 @@ impl Slot {
                 "MASQUERADE",
             ]),
             // Isolation: the guest opens nothing in the slot range or on the netns itself.
-            drop_new(&["-A", "FORWARD", "-i", TAP, "-d", &slots]),
-            drop_new(&["-A", "INPUT", "-i", TAP]),
-        ]
+            drop_new(&["-A", "FORWARD", "-i", link, "-d", &slots]),
+            drop_new(&["-A", "INPUT", "-i", link]),
+        ];
+        // gVisor's `gv0` comes with each sandbox (its peer's netns is rebuilt every time).
+        if self.net.link == GuestLink::Tap {
+            plan.splice(
+                7..7,
+                [
+                    self.ip_ns(&["tuntap", "add", "dev", TAP, "mode", "tap"]),
+                    self.ip_ns(&["addr", "add", &tap, "dev", TAP]),
+                    self.ip_ns(&["link", "set", TAP, "up"]),
+                ],
+            );
+        }
+        plan
     }
 
-    /// Deleting the netns takes `tap0`, `pvn<n>` and with it `pvh<n>`, and its conntrack table.
+    /// Deleting the netns takes `tap0` (or `gv0`), `pvn<n>` and with it `pvh<n>`, and its
+    /// conntrack table.
     pub fn teardown_plan(&self) -> Vec<Vec<String>> {
         vec![
             s(&["ip", "netns", "del", &self.netns()]),

@@ -64,6 +64,15 @@
 # tier is ready) instead of exiting 8, and that snapshot re-warms on its next spawn. A plain
 # `snapshots prune` removes an expired snapshot, a stale one and a staging leftover, and keeps
 # what a live and an asleep instance use.
+#
+# The `gvisor-x64` and `gvisor-arm64` jobs are IT-21a and IT-21b (M10b): the gVisor (`runsc`)
+# backend for hosts without KVM, forced with `setup --backend gvisor` on an x64 runner (which has
+# KVM) and picked by `auto` on an arm64 runner (which has none). Each builds the IT snapshot in a
+# sandbox (`runsc checkpoint`), then tests/it/gvisor.sh: 20 restores through the Gate A ladder
+# (load→SLP median and p95 gated), a Play join, exec, logs, metadata and control on a restore of
+# the checkpoint, a zero-kick reset with that player, rollback 10×, the refusals (a clock
+# offset, volumes, snap, hibernate, wake, push, pull), admission until RAM refuses, and no
+# runsc, sentry, null-netns mount or inner netns left.
 name: kvm-it
 
 on:
@@ -122,7 +131,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
-          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it16 it17 it18 it22 it22net it14fabric it19a it19b upgrade "
+          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it16 it17 it18 it22 it22net it14fabric it19a it19b it21 upgrade "
           if [[ ! $ONLY =~ ^[a-z0-9\ ]*$ ]]; then
             echo "::error::only: \"$ONLY\" must be IT names separated by spaces (e.g. \"it2 it8\")"
             exit 1
@@ -167,6 +176,8 @@ jobs:
           cp "inputs/$(basename "$PAPER_URL")" work/patch/paper.jar
           (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
           bash tests/fixtures/probe/build.sh work/patch inputs/PropelProbe.jar x86_64
+          # The same classes with sqlite's arm64 native library, for the gvisor-arm64 job.
+          bash tests/fixtures/probe/build.sh work/patch inputs/PropelProbe-aarch64.jar aarch64
       - uses: actions/upload-artifact@v7
         with:
           name: kvm-it-inputs
@@ -1625,3 +1636,207 @@ jobs:
             ${{ runner.temp }}/it/*.err
             ${{ runner.temp }}/it/*.log
             ${{ runner.temp }}/it/*.txt
+
+  gvisor-x64:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it21 ') }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: propel-kvm-it
+      - uses: actions/download-artifact@v8
+        with:
+          name: kvm-it-inputs
+          path: inputs
+
+      - name: runner
+        timeout-minutes: 10
+        run: |
+          chmod +x propel
+          ./propel version
+          echo "nproc=$(nproc)"; grep -E '^MemTotal' /proc/meminfo
+          # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
+          apt_install() {
+            for i in 1 2 3; do
+              sudo apt-get -qq update && sudo apt-get -qq install -y "$@" > /dev/null && return 0
+              echo "apt attempt $i failed; retrying"; sleep 20
+            done
+            return 1
+          }
+          apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
+          # This runner has KVM: gVisor only because setup forces it (into the unit too).
+          sudo ./propel setup --ci --backend gvisor --json | jq -c '{fresh, backend, assets_hash, provider}'
+          sudo ./propel setup --ci --backend gvisor --json | jq -e '.backend == "gvisor"' > /dev/null
+          grep -q -- '--backend gvisor' /etc/systemd/system/propel.service
+          sudo ./propel doctor
+          {
+            echo "PROPEL=$PWD/propel"
+            echo "IT=$RUNNER_TEMP/it"
+            echo "RUNNER_LABEL=gvisor-x64/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
+          } >> "$GITHUB_ENV"
+
+      - name: payload (recipe + PropelProbe)
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          mkdir -p work/it
+          cp inputs/PropelProbe.jar work/it/  # built once, in the build job
+          cp tests/it/propel.toml work/it/
+
+      - name: build the IT snapshot in a sandbox (mock DNS + TLS up)
+        run: tests/it/run.sh build work/it
+
+      - name: IT-21a gVisor (restores, Play, reset, rollback, refusals, admission, cleanup)
+        run: tests/it/run.sh it21
+
+      - name: nothing left
+        run: tests/it/run.sh leftovers
+
+      - name: diagnostics
+        timeout-minutes: 10
+        if: failure() || cancelled()
+        run: |
+          set +e
+          tests/it/run.sh strays
+          systemctl status propel.socket propel.service --no-pager
+          sudo journalctl -u propel.service -n 400 --no-pager
+          cat /etc/systemd/system/propel.service /run/systemd/system/propel.service.d/it.conf
+          tail -n 40 "$IT"/it21-*.err "$IT"/*.client.err
+          for d in /run/propel/instances/*; do
+            echo "== $d"; sudo ls -la "$d"; sudo cat "$d/state.json"; echo
+            sudo sh -c "tail -n 60 '$d'/*.log"
+          done
+          grep -E 'MemAvailable' /proc/meminfo
+          pgrep -a 'runsc|gvisor_sentry'
+          grep null-netns /proc/self/mountinfo
+          sudo ip netns list
+          sudo find /run/propel /var/lib/propel/snapshots /var/lib/propel/runtime -maxdepth 2 | head -80
+
+      - name: summary
+        timeout-minutes: 5
+        if: always()
+        run: |
+          {
+            echo "### gVisor IT-21a (forced, x64) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
+            tests/it/run.sh summary
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: kvm-it-gvisor-x64
+          path: |
+            ${{ runner.temp }}/it/*.json
+            ${{ runner.temp }}/it/*.jsonl
+            ${{ runner.temp }}/it/*.err
+            ${{ runner.temp }}/it/*.log
+            ${{ runner.temp }}/it/*.txt
+            ${{ runner.temp }}/it/*.client
+
+  gvisor-arm64:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it21 ') }}
+    steps:
+      - uses: actions/checkout@v5
+      # The build job's propel is x86_64: this one is built here, natively.
+      - uses: ./.github/actions/dist
+        with:
+          target: aarch64-unknown-linux-musl
+      - uses: actions/download-artifact@v8
+        with:
+          name: kvm-it-inputs
+          path: inputs
+
+      - name: runner
+        timeout-minutes: 10
+        run: |
+          cp target/dist/aarch64-unknown-linux-musl/propel propel
+          ./propel version
+          echo "nproc=$(nproc)"; grep -E '^MemTotal' /proc/meminfo
+          # IT-21b is the host gVisor exists for: no KVM at all, and `auto` picks gVisor.
+          if [ -e /dev/kvm ]; then
+            ls -l /dev/kvm
+            echo "::error::this arm64 runner has /dev/kvm; IT-21b needs a host without KVM"
+            exit 1
+          fi
+          apt_install() {
+            for i in 1 2 3; do
+              sudo apt-get -qq update && sudo apt-get -qq install -y "$@" > /dev/null && return 0
+              echo "apt attempt $i failed; retrying"; sleep 20
+            done
+            return 1
+          }
+          apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
+          sudo ./propel setup --ci --json | jq -c '{fresh, backend, assets_hash, provider}'
+          sudo ./propel setup --ci --json | jq -e '.backend == "gvisor"' > /dev/null
+          if grep -- '--backend' /etc/systemd/system/propel.service; then
+            echo "::error::auto setup forced a backend into the unit"; exit 1
+          fi
+          sudo ./propel doctor | tee "$RUNNER_TEMP/doctor.txt"
+          grep -q 'no KVM: gVisor (no page sharing, ~0.85 GB per Paper instance)' "$RUNNER_TEMP/doctor.txt"
+          {
+            echo "PROPEL=$PWD/propel"
+            echo "IT=$RUNNER_TEMP/it"
+            echo "RUNNER_LABEL=gvisor-arm64/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
+          } >> "$GITHUB_ENV"
+
+      - name: payload (recipe + PropelProbe for arm64)
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          mkdir -p work/it
+          cp inputs/PropelProbe-aarch64.jar work/it/PropelProbe.jar  # sqlite's arm64 native library
+          cp tests/it/propel.toml work/it/
+
+      - name: build the IT snapshot in a sandbox (mock DNS + TLS up)
+        run: tests/it/run.sh build work/it
+
+      - name: IT-21b gVisor (auto, no KVM; restores, Play, reset, rollback, refusals, admission, cleanup)
+        run: tests/it/run.sh it21
+
+      - name: nothing left
+        run: tests/it/run.sh leftovers
+
+      - name: diagnostics
+        timeout-minutes: 10
+        if: failure() || cancelled()
+        run: |
+          set +e
+          tests/it/run.sh strays
+          systemctl status propel.socket propel.service --no-pager
+          sudo journalctl -u propel.service -n 400 --no-pager
+          cat /etc/systemd/system/propel.service /run/systemd/system/propel.service.d/it.conf
+          tail -n 40 "$IT"/it21-*.err "$IT"/*.client.err
+          for d in /run/propel/instances/*; do
+            echo "== $d"; sudo ls -la "$d"; sudo cat "$d/state.json"; echo
+            sudo sh -c "tail -n 60 '$d'/*.log"
+          done
+          grep -E 'MemAvailable' /proc/meminfo
+          pgrep -a 'runsc|gvisor_sentry'
+          grep null-netns /proc/self/mountinfo
+          sudo ip netns list
+          sudo find /run/propel /var/lib/propel/snapshots /var/lib/propel/runtime -maxdepth 2 | head -80
+
+      - name: summary
+        timeout-minutes: 5
+        if: always()
+        run: |
+          {
+            echo "### gVisor IT-21b (auto, arm64, no KVM) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
+            tests/it/run.sh summary
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: kvm-it-gvisor-arm64
+          path: |
+            ${{ runner.temp }}/it/*.json
+            ${{ runner.temp }}/it/*.jsonl
+            ${{ runner.temp }}/it/*.err
+            ${{ runner.temp }}/it/*.log
+            ${{ runner.temp }}/it/*.txt
+            ${{ runner.temp }}/it/*.client

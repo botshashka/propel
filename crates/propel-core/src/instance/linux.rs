@@ -45,6 +45,8 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const SLP_POLL: Duration = Duration::from_millis(1);
 const SLP_CONNECT: Duration = Duration::from_millis(20);
 const SLP_TIMEOUT: Duration = Duration::from_millis(500);
+/// How often a restoring sandbox's control port is tried.
+const GVISOR_CONTROL_RETRY: Duration = Duration::from_millis(2);
 /// The metadata push's whole exchange (connect included).
 const MDS_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long [`Live::status_json`] gives the server (a loaded one may answer slower).
@@ -71,6 +73,14 @@ pub fn consumed(r: &Reservation) -> u64 {
                 .map(|s| anon_bytes(&s))
                 .unwrap_or(0)
         }
+        Reservation::Sandbox { pid: Some(p), .. } => std::fs::read_to_string(format!("/proc/{p}/cgroup"))
+            .ok()
+            .and_then(|c| {
+                let cg = super::cgroup_of(&c)?;
+                std::fs::read_to_string(Path::new(cgroup::CGROUP_ROOT).join(cg).join("memory.current")).ok()
+            })
+            .and_then(|m| m.trim().parse().ok())
+            .unwrap_or(0),
         _ => 0,
     }
 }
@@ -175,7 +185,7 @@ pub fn admit(run_dir: &Path, dir: &Path, id: &str, res: Reservation) -> Result<A
                     other => other,
                 })?;
         }
-        Reservation::Ram { bytes: need, .. } => {
+        Reservation::Ram { bytes: need, .. } | Reservation::Sandbox { bytes: need, .. } => {
             let (_, bytes) = outstanding_here(&root, Some(id));
             let meminfo = std::fs::read_to_string("/proc/meminfo")
                 .map_err(|e| PropelError::io("read", Path::new("/proc/meminfo"), e))?;
@@ -364,6 +374,9 @@ pub fn restore(spec: &SpawnSpec, dir: &Path, recorder: &Recorder, mut p: Prepare
     if spec.cgroup {
         held.cgroup = InstanceCgroup::create(Path::new(cgroup::CGROUP_ROOT), &spec.id).ok();
     }
+    if let Some(g) = &spec.gvisor {
+        return restore_gvisor(spec, g, held, record, recorder, serial, timeout);
+    }
     if let Some(disk) = &spec.volume_disk {
         link_volume(dir, disk)?;
     }
@@ -470,6 +483,103 @@ pub fn restore(spec: &SpawnSpec, dir: &Path, recorder: &Recorder, mut p: Prepare
     t.load = Some(ms(load));
     t.step = Some(ms(t_stepped - t_step));
     recorder.put(&record);
+    Ok(Live {
+        held,
+        record,
+        recorder: recorder.clone(),
+        pid,
+        direct: direct.into(),
+        t_load,
+        t_stepped,
+        targets,
+        ready_timeout: timeout,
+        mds_pushed: true,
+    })
+}
+
+/// [`restore`] on gVisor: the sandbox netns rebuilt, the restore's image dir (hard links into
+/// the hot tier), then `runsc restore --background=false` in the foreground; it is restored
+/// once its guest's control port answers (every page is loaded by then). No clock step: a
+/// sandbox's clock is the host's.
+fn restore_gvisor(
+    spec: &SpawnSpec,
+    g: &super::GvisorRestore,
+    mut held: Held,
+    mut record: super::Record,
+    recorder: &Recorder,
+    serial: File,
+    timeout: Duration,
+) -> Result<Live> {
+    let dir = held.dir.clone();
+    let slot = held.slot;
+    let sb = crate::gvisor::SandboxSpec {
+        id: spec.id.clone(),
+        dir: dir.clone(),
+        root: g.root.clone(),
+        server_bind: None,
+        mode: propel_proto::guest::GuestMode::Run,
+        vcpus: g.vcpus,
+        mem_mib: spec.mem_mib,
+        run_mib: g.run_mib,
+        tmp_mib: g.tmp_mib,
+        slot: slot.n,
+        cgroup: held.cgroup.as_ref().map(|c| c.path.clone()),
+    };
+    let mut sandbox = crate::gvisor::linux::Sandbox::prepare(&g.runsc, &sb, &slot)?;
+    sandbox.image = Some(g.image_dir.clone());
+    held.sandbox = Some(sandbox);
+    crate::gvisor::linux::restore_image(&g.image_dir, &spec.vmstate, &g.pages_meta, &spec.hot)?;
+
+    let spawner = Spawner::start().map_err(|e| PropelError::Internal(format!("fc-spawner: {e}")))?;
+    let t_load = Instant::now();
+    let child = spawner
+        .spawn(FcSpawn {
+            exe: g.runsc.clone(),
+            args: sb.restore_args(&g.image_dir),
+            cwd: dir.clone(),
+            netns: None,
+            cgroup: held.cgroup.as_ref().map(|c| c.path.clone()),
+            output: Some(serial),
+        })
+        .map_err(|e| PropelError::Internal(format!("spawn runsc: {e}")))?;
+    held.spawner = Some(spawner);
+    let pid = child.id();
+    held.child = Some(child);
+    if let Some(a) = held.admission.as_mut() {
+        a.set_pid(pid);
+    }
+    record.instance.pid = Some(pid);
+    recorder.put(&record);
+
+    let restored = crate::vsock::connect_with(
+        &dir.join(config::VSOCK_UDS),
+        propel_proto::vsock::CONTROL_PORT,
+        API_TIMEOUT + LOAD_TIMEOUT,
+        GVISOR_CONTROL_RETRY,
+        || check_restoring(&held, pid, "during the restore"),
+    )
+    .map_err(|e| match e {
+        PropelError::Timeout { .. } => {
+            restore_failure(format!("the restored guest never answered: {e}"), &dir)
+        }
+        other => other,
+    })?;
+    drop(restored);
+    let load = t_load.elapsed();
+    let t_stepped = Instant::now();
+    push_mds(&held, pid, spec, &mut record, recorder)?;
+
+    let (direct, _) = slot.game();
+    record.instance.ports = ports_of(spec, &slot);
+    let t = &mut record.instance.timings_ms;
+    t.vmm_spawn = Some(0.0);
+    t.load = Some(ms(load));
+    recorder.put(&record);
+    let targets = spec
+        .ports
+        .iter()
+        .map(|&p| Some(SocketAddr::from(slot.direct(p))))
+        .collect();
     Ok(Live {
         held,
         record,
@@ -722,7 +832,9 @@ impl Live {
             let uffd_failed = self.held.uffd.as_ref().and_then(UffdServer::failed);
             if exited.is_some() || uffd_failed.is_some() {
                 let why = match (exited, uffd_failed) {
-                    (Some(st), _) => format!("firecracker exited ({st})"),
+                    (Some(st), _) => {
+                        format!("{} exited ({st})", crate::boot::linux::vmm_name(&self.held.dir))
+                    }
                     (None, Some(e)) => format!("the UFFD handler failed: {e}"),
                     (None, None) => unreachable!(),
                 };
@@ -854,7 +966,13 @@ impl crate::vm::RunningVm for LiveVm {
     fn pause(self: Box<Self>) -> Result<Box<dyn crate::vm::PausedVm>> {
         let t = Instant::now();
         let dir = self.handle.dir.clone();
-        if let Err(e) = FcApi::new(&dir.join(config::API_SOCK), API_TIMEOUT).pause() {
+        let paused = match &self.live.held.sandbox {
+            Some(sb) => sb.pause(),
+            None => FcApi::new(&dir.join(config::API_SOCK), API_TIMEOUT)
+                .pause()
+                .map_err(|e| PropelError::Internal(e.to_string())),
+        };
+        if let Err(e) = paused {
             let err = boot_failure(format!("pause: {e}"), &dir, &[]);
             kill_live(self.live);
             return Err(err);
@@ -884,29 +1002,10 @@ impl crate::vm::PausedVm for LivePaused {
         dst: &crate::vm::StagingDir,
     ) -> Result<(crate::vm::SnapshotFiles, crate::vm::Exited)> {
         let dir = self.vm.handle.dir.clone();
-        let t = Instant::now();
-        let created = FcApi::new(
-            &dir.join(config::API_SOCK),
-            crate::fc::vm::snapshot_timeout(self.vm.mem_mib),
-        )
-        .put("/snapshot/create", &crate::fc::vm::snapshot_body(dst));
-        let create_ms = ms(t.elapsed());
-        let failure = created
-            .as_ref()
-            .err()
-            .map(|e| boot_failure(format!("snapshot/create: {e}"), &dir, &[]));
+        let created = crate::boot::linux::snapshot_held(&self.vm.live.held, dst, self.vm.mem_mib)
+            .map_err(|e| boot_failure(e.to_string(), &dir, &[]));
         let ex = kill_live(self.vm.live);
-        if let Some(e) = failure {
-            return Err(e);
-        }
-        Ok((
-            crate::vm::SnapshotFiles {
-                vmstate: dst.vmstate(),
-                mem: dst.mem(),
-                create_ms,
-            },
-            ex,
-        ))
+        Ok((created?, ex))
     }
 
     fn kill(self: Box<Self>) -> Result<crate::vm::Exited> {

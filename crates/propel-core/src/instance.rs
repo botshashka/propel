@@ -67,7 +67,8 @@ pub fn mem_backend(backing: MemoryBacking, hot: &Path) -> serde_json::Value {
         MemoryBacking::Uffd4k => {
             serde_json::json!({"backend_type": "Uffd", "backend_path": crate::uffd::SOCKET})
         }
-        MemoryBacking::Hugetlb2m | MemoryBacking::File4k => {
+        // gVisor never loads a Firecracker snapshot; `File` names its hot file all the same.
+        MemoryBacking::Hugetlb2m | MemoryBacking::File4k | MemoryBacking::Memfd => {
             serde_json::json!({"backend_type": "File", "backend_path": hot})
         }
     }
@@ -137,6 +138,38 @@ pub struct SpawnSpec {
     /// the UFFD handler instead of the hot file or the disk tier. Never serialised.
     #[serde(skip)]
     pub pages: Option<Pages>,
+    /// A gVisor restore (`runsc` instead of Firecracker; `vmstate` is its `checkpoint.img`,
+    /// `hot` its `pages.img`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gvisor: Option<GvisorRestore>,
+}
+
+impl SpawnSpec {
+    /// What restores it.
+    pub fn backend(&self) -> propel_proto::api::BackendId {
+        match self.gvisor {
+            Some(_) => propel_proto::api::BackendId::Gvisor,
+            None => propel_proto::api::BackendId::Firecracker,
+        }
+    }
+}
+
+/// What a gVisor restore needs besides the snapshot's checkpoint and hot pages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GvisorRestore {
+    pub runsc: PathBuf,
+    /// The sandbox root the snapshot was taken on (it must be the same one).
+    pub root: PathBuf,
+    /// The snapshot's `pages_meta.img`.
+    pub pages_meta: PathBuf,
+    /// The restore's image dir (removed with the sandbox): on the hot tier's filesystem, so
+    /// `pages.img` is a hard link to the hot file.
+    pub image_dir: PathBuf,
+    pub vcpus: u32,
+    /// The guest's `/run` and `/tmp` (`launch.json`; the mounts must match the checkpoint's).
+    pub run_mib: u32,
+    pub tmp_mib: u32,
 }
 
 /// A [`SpawnSpec`]'s page source and what keeps it pinned (a remote lease) while the instance
@@ -374,6 +407,7 @@ pub fn initial_record(spec: &SpawnSpec) -> Record {
             snapshot_name: spec.snapshot_name.clone(),
             state: InstanceState::Starting,
             slot: spec.slot.map(u32::from),
+            backend: spec.backend(),
             memory_backing: spec.memory_backing,
             ports: Vec::new(),
             clock: None,
@@ -565,6 +599,10 @@ pub enum Reservation {
     Hugepages { pages: u64, fc_pid: Option<u32> },
     /// Bytes of RAM, for a 4 KiB guest's anonymous (UFFD) or copy-on-write (file-4k) memory.
     Ram { bytes: u64, fc_pid: Option<u32> },
+    /// Bytes of RAM for a gVisor sandbox: its whole memory, which `runsc restore` copies into
+    /// the sandbox's own memory file; consumed is its cgroup's `memory.current` (`pid` is
+    /// `runsc`'s, in the instance cgroup with the sandbox).
+    Sandbox { bytes: u64, pid: Option<u32> },
 }
 
 impl Reservation {
@@ -577,6 +615,10 @@ impl Reservation {
             MemoryBacking::Uffd4k | MemoryBacking::File4k => Reservation::Ram {
                 bytes: u64::from(mem_mib) << 20,
                 fc_pid: None,
+            },
+            MemoryBacking::Memfd => Reservation::Sandbox {
+                bytes: u64::from(mem_mib) << 20,
+                pid: None,
             },
         }
     }
@@ -591,8 +633,21 @@ impl Reservation {
                 bytes,
                 fc_pid: Some(pid),
             },
+            Reservation::Sandbox { bytes, .. } => Reservation::Sandbox {
+                bytes,
+                pid: Some(pid),
+            },
         }
     }
+}
+
+/// The cgroup v2 path in a `/proc/<pid>/cgroup` (its `0::` line), relative to the mount.
+pub fn cgroup_of(proc_cgroup: &str) -> Option<&str> {
+    proc_cgroup
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .map(|p| p.trim_start_matches('/'))
+        .filter(|p| !p.is_empty())
 }
 
 /// Copy-on-write 2 MiB pages of a process's hugetlb mappings: the `anon=` counts of the `huge`
@@ -622,12 +677,14 @@ pub fn outstanding(live: &[Reservation], consumed: &dyn Fn(&Reservation) -> u64)
         let used = consumed(r);
         match r {
             Reservation::Hugepages { pages, .. } => (p + pages.saturating_sub(used), b),
-            Reservation::Ram { bytes, .. } => (p, b + bytes.saturating_sub(used)),
+            Reservation::Ram { bytes, .. } | Reservation::Sandbox { bytes, .. } => {
+                (p, b + bytes.saturating_sub(used))
+            }
         }
     })
 }
 
-/// Whether RAM admits a new 4 KiB guest of `bytes`: `MemAvailable` must cover it, every live
+/// Whether RAM admits a new 4 KiB guest (or gVisor sandbox) of `bytes`: `MemAvailable` must cover it, every live
 /// guest's unconsumed promise and the headroom.
 pub fn ram_admits(mem_available: u64, outstanding: u64, bytes: u64) -> Result<()> {
     let need = bytes + outstanding + (RAM_HEADROOM_MIB << 20);
@@ -636,7 +693,7 @@ pub fn ram_admits(mem_available: u64, outstanding: u64, bytes: u64) -> Result<()
     }
     Err(PropelError::CapacityExhausted {
         resource:
-            "RAM for a 4 KiB guest (its whole memory, plus every live guest's unconsumed share and headroom)"
+            "RAM for a 4 KiB guest or a gVisor sandbox (its whole memory, plus every live guest's unconsumed share and headroom)"
                 .into(),
         need: need >> 20,
         available: mem_available >> 20,
@@ -668,6 +725,7 @@ pub(crate) mod testing {
                 snapshot_name: Some("lobby".into()),
                 state,
                 slot: Some(3),
+                backend: Default::default(),
                 memory_backing: MemoryBacking::Hugetlb2m,
                 ports: vec![],
                 clock: None,

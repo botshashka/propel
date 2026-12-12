@@ -310,8 +310,8 @@ fn hold(
         Server::Image => (a.server.clone(), boot::read_launch(&a.server)?.network),
     };
     let spec = BootSpec {
-        firecracker: assets.firecracker.path.clone(),
-        kernel: assets.kernel.path.clone(),
+        firecracker: assets.firecracker_path(),
+        kernel: assets.kernel_path(),
         rootfs: assets.rootfs.path.clone(),
         server_image: std::path::absolute(&image).map_err(|e| PropelError::io("resolve", &image, e))?,
         mode,
@@ -328,6 +328,8 @@ fn hold(
         ready_timeout: dur(a.timeout),
         forward: true,
         ready_log: None,
+        // A debug boot is Firecracker's (its STEP and image tooling are).
+        gvisor: None,
     };
     progress(err, format!("Booting {id} ({mode:?}) in slot {} …", a.slot));
     boot::install_stop_signals();

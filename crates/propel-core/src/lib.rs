@@ -33,6 +33,7 @@ pub mod embedded;
 pub mod error;
 pub mod fc;
 pub mod fsx;
+pub mod gvisor;
 pub mod hostfp;
 pub mod hugepool;
 pub mod instance;

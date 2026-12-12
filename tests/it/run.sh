@@ -51,6 +51,10 @@
 #   run.sh it19b                 # remote failures: a corrupt chunk crashes (ephemeral) or stops (a
 #                                #   volume, then a cold boot), an outage mid-session, a pre-fork
 #                                #   failure keeps it asleep; leases; prune --remote
+#   run.sh it21 [N] [RB]         # the gVisor backend (tests/it/gvisor.sh): N restores with the
+#                                #   ladder (load→SLP gated), a Play join, exec, logs, metadata and
+#                                #   control, a zero-kick reset with a player, RB rollbacks, the
+#                                #   refusals, RAM admission N+1; no runsc, null-netns, propel-g left
 #   run.sh upgrade               # IT-upgrade: the upgrade sequence restarts the daemon over a hot
 #                                #   snapshot (counted as Propel's; a spawn at once); with memory
 #                                #   held outside Propel it evicts the older of two hot tiers to
@@ -78,6 +82,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/variants.sh"
 # shellcheck source=tests/it/remote.sh
 . "$here/remote.sh"
+# shellcheck source=tests/it/gvisor.sh
+. "$here/gvisor.sh"
 
 SNAP=it
 FAKE_PROBE=crates/propel-core/tests/golden/fake-probe
@@ -2174,7 +2180,7 @@ cmd_mac_smoke() {
 }
 
 cmd_leftovers() {
-  if strays; then die "an instance, firecracker or native Paper is left (above)"; fi
+  if strays; then die "an instance, firecracker, gVisor sandbox or native Paper is left (above)"; fi
   [ -z "$(sudo ls -A "$INSTANCES" 2> /dev/null)" ] || { sudo ls -la "$INSTANCES"; die "instance dirs left"; }
   [ -z "$(sudo find /run/propel -name reserved.json)" ] || die "a reservation is left"
   [ "$(sp --json volumes ls | jq length)" = 0 ] || { sp volumes ls >&2; die "volumes left"; }
@@ -2368,6 +2374,7 @@ deadline() {
     it14fabric) echo $((900 + ${n:-10} * 120)) ;;
     it19a) echo $((600 + ${n:-${IT19_RUNS:-10}} * 3 * 90)) ;;
     it19b) echo 1800 ;;
+    it21) echo $((900 + ${n:-20} * 45 + ${3:-10} * 30)) ;;
     it6) echo 2400 ;;
     it7 | it7-native | it11) echo 600 ;;
     upgrade) echo 900 ;;
@@ -2394,7 +2401,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | upgrade)
+  build | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it21 | upgrade)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"

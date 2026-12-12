@@ -118,7 +118,8 @@ daemon_flags() {
 daemon_pid() { systemctl show -p MainPID --value propel.service; }
 
 # What a run can leave behind that the next one would trip over: instances Propel lists,
-# Firecracker processes, a native Paper. Prints them to stderr and succeeds if there are any.
+# Firecracker processes or a gVisor sandbox, a native Paper. Prints them to stderr and succeeds
+# if there are any.
 strays() {
   local n found=1
   n=$(sudo "$P" --json ls --all | jq length) || die "propel ls --all failed"
@@ -127,6 +128,10 @@ strays() {
     found=0
   fi
   pgrep -a -x firecracker >&2 && found=0
+  # A gVisor sandbox: runsc, its sentry, its null-netns bind mount or inner netns.
+  pgrep -a -x 'runsc|gvisor_sentry' >&2 && found=0
+  if grep null-netns /proc/self/mountinfo >&2; then found=0; fi
+  if ip netns list | grep '^propel-g' >&2; then found=0; fi
   if [ -s "$NATIVE_PID" ] && kill -0 "$(cat "$NATIVE_PID")" 2> /dev/null; then
     log "native Paper (pid $(cat "$NATIVE_PID")) is running"
     found=0
@@ -251,18 +256,24 @@ log_clean() {
 }
 
 # Ladder row 6: LuckPerms' watch-files covers a new directory's inode (inotify wd in the JVM's
-# fdinfo), and the probe's own WatchService sees events.
+# fdinfo), and the probe's own WatchService sees events. With LADDER_NO_FDINFO=1 (gVisor, whose
+# procfs lists an inotify fd's flags but none of its watches) only the probe's events count.
 watch_ok() {
   local f=$1 tag=$2 pid before
-  pid=$(idebug "$f" control '{"op":"health"}' | jq -r .java.pid)
   before=$(probe "$f" /state | jq .watchEvents)
-  gsh "$f" "D=/srv/server/plugins/LuckPerms/wt-$tag; mkdir \$D; touch /srv/server/plugins/LuckPerms/touch-$tag
+  if [ "${LADDER_NO_FDINFO:-}" = 1 ]; then
+    gsh "$f" "mkdir /srv/server/plugins/LuckPerms/wt-$tag; touch /srv/server/plugins/LuckPerms/touch-$tag" > /dev/null \
+      || die "$(id_of "$f"): mkdir/touch under plugins/LuckPerms"
+  else
+    pid=$(idebug "$f" control '{"op":"health"}' | jq -r .java.pid)
+    gsh "$f" "D=/srv/server/plugins/LuckPerms/wt-$tag; mkdir \$D; touch /srv/server/plugins/LuckPerms/touch-$tag
     INO=\$(printf '%x' \$(stat -c %i \$D)); ok=0
     for i in \$(seq 1 300); do
       for fd in /proc/$pid/fd/*; do case \"\$(readlink \$fd 2>/dev/null)\" in *inotify*) grep -q \"ino:\$INO \" /proc/$pid/fdinfo/\${fd##*/} && ok=1;; esac; done
       [ \$ok = 1 ] && break; sleep 0.01
     done
     [ \$ok = 1 ]" > /dev/null || die "$(id_of "$f"): LuckPerms' watch didn't cover a new directory"
+  fi
   for _ in $(seq 1 50); do
     [ "$(probe "$f" /state | jq .watchEvents)" -ge $((before + 2)) ] && return 0
     sleep 0.1

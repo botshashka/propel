@@ -12,6 +12,7 @@
 use crate::PropelError;
 use crate::digest::{Digest, Sha256Hex};
 use crate::manifest::Arch;
+use propel_proto::api::BackendId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -53,6 +54,16 @@ pub struct FirecrackerAsset {
     pub sha256: Sha256Hex,
     /// Path of the binary inside the tarball.
     pub member: String,
+    pub binary_sha256: Sha256Hex,
+}
+
+/// gVisor's release tarball (`.tar.zstd`): `runsc` and its `gvisor-bin/` sidecars.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GvisorAsset {
+    pub url: String,
+    pub sha256: Sha256Hex,
+    /// `runsc` inside the tarball.
     pub binary_sha256: Sha256Hex,
 }
 
@@ -139,6 +150,10 @@ pub struct AssetLock {
     pub rootfs_build: u32,
     pub firecracker: PerArch<FirecrackerAsset>,
     pub kernel: PerArch<FileAsset>,
+    /// The gVisor backend's runtime; a lock without it (`--assets-lock` from v0.1) can only
+    /// install Firecracker.
+    #[serde(default)]
+    pub gvisor: Option<PerArch<GvisorAsset>>,
     pub jdk: PerArch<JdkAsset>,
     pub base: BaseImage,
 }
@@ -189,11 +204,12 @@ impl AssetLock {
                 )));
             }
             let urls = [
-                &lock.firecracker.get(arch).url,
-                &lock.kernel.get(arch).url,
-                &lock.jdk.get(arch).url,
+                Some(&lock.firecracker.get(arch).url),
+                Some(&lock.kernel.get(arch).url),
+                lock.gvisor.as_ref().map(|g| &g.get(arch).url),
+                Some(&lock.jdk.get(arch).url),
             ];
-            if let Some(u) = urls.into_iter().find(|u| !u.starts_with("https://")) {
+            if let Some(u) = urls.into_iter().flatten().find(|u| !u.starts_with("https://")) {
                 return Err(invalid(format!("{u:?} is not an https:// URL")));
             }
         }
@@ -242,12 +258,17 @@ impl GuestPayload {
 /// A lock resolved for one arch, plus the guest payload: everything `assets_hash` covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetPlan {
+    /// Which runtime this plan installs: Firecracker + its kernel, or gVisor's `runsc`. Each has
+    /// its own `assets_hash` (and so its own rootfs and snapshots).
+    pub backend: BackendId,
     pub arch: Arch,
     pub rootfs_build: u32,
     pub firecracker_version: String,
     pub firecracker: FirecrackerAsset,
     pub kernel_version: String,
     pub kernel: FileAsset,
+    /// The gVisor release (`backend: gvisor` only).
+    pub gvisor: Option<(String, GvisorAsset)>,
     pub jdk_version: String,
     pub jdk: JdkAsset,
     pub base_image: String,
@@ -258,8 +279,11 @@ pub struct AssetPlan {
 }
 
 impl AssetPlan {
+    /// The Firecracker plan.
     pub fn new(lock: &AssetLock, arch: Arch, payload: GuestPayload) -> AssetPlan {
         AssetPlan {
+            backend: BackendId::Firecracker,
+            gvisor: None,
             arch,
             rootfs_build: lock.rootfs_build,
             firecracker_version: lock.firecracker.version.clone(),
@@ -276,10 +300,42 @@ impl AssetPlan {
         }
     }
 
+    /// The plan for `backend`; gVisor needs the lock's `[gvisor]` (`env_unsupported` without).
+    pub fn for_backend(
+        lock: &AssetLock,
+        arch: Arch,
+        payload: GuestPayload,
+        backend: BackendId,
+    ) -> crate::Result<AssetPlan> {
+        let mut plan = AssetPlan::new(lock, arch, payload);
+        if backend == BackendId::Gvisor {
+            let g = lock.gvisor.as_ref().ok_or_else(|| PropelError::EnvUnsupported {
+                message: "this assets lock pins no gVisor release ([gvisor])".into(),
+                remedy: Some("use the embedded lock, or add [gvisor] to --assets-lock".into()),
+            })?;
+            plan.backend = backend;
+            plan.gvisor = Some((g.version.clone(), g.get(arch).clone()));
+        }
+        Ok(plan)
+    }
+
     /// The canonical object `assets_hash` is the JCS digest of. Inputs only: every upstream
     /// sha256, the guest payload digests, the rootfs build version and layout — no URLs, no
-    /// provider.
+    /// provider. A gVisor plan covers `runsc` instead of Firecracker and the kernel (a schema of
+    /// its own, so the two hashes never collide).
     pub fn hash_inputs(&self) -> Value {
+        if let Some((version, g)) = &self.gvisor {
+            return json!({
+                "schema": "propel.assets.gvisor/v1",
+                "arch": self.arch,
+                "rootfs_build": self.rootfs_build,
+                "gvisor": { "version": version, "sha256": g.sha256, "binary_sha256": g.binary_sha256 },
+                "jdk": { "version": self.jdk_version, "sha256": self.jdk.sha256, "strip": self.jdk.strip },
+                "base": self.base_inputs(),
+                "guest": self.guest_inputs(),
+                "rootfs": rootfs::layout(),
+            });
+        }
         json!({
             "schema": "propel.assets/v1",
             "arch": self.arch,
@@ -291,18 +347,26 @@ impl AssetPlan {
             },
             "kernel": { "version": self.kernel_version, "sha256": self.kernel.sha256 },
             "jdk": { "version": self.jdk_version, "sha256": self.jdk.sha256, "strip": self.jdk.strip },
-            "base": {
-                "image": self.base_image,
-                "index_digest": self.base_index,
-                "manifest_digest": self.base.manifest_digest,
-                "layers": self.base.layers.iter().map(|l| l.digest).collect::<Vec<_>>(),
-            },
-            "guest": {
-                "guest_init": Sha256Hex::of(&self.payload.guest_init),
-                "guard_agent": Sha256Hex::of(&self.payload.agent_jar),
-                "flush_plugin": Sha256Hex::of(&self.payload.flush_jar),
-            },
+            "base": self.base_inputs(),
+            "guest": self.guest_inputs(),
             "rootfs": rootfs::layout(),
+        })
+    }
+
+    fn base_inputs(&self) -> Value {
+        json!({
+            "image": self.base_image,
+            "index_digest": self.base_index,
+            "manifest_digest": self.base.manifest_digest,
+            "layers": self.base.layers.iter().map(|l| l.digest).collect::<Vec<_>>(),
+        })
+    }
+
+    fn guest_inputs(&self) -> Value {
+        json!({
+            "guest_init": Sha256Hex::of(&self.payload.guest_init),
+            "guard_agent": Sha256Hex::of(&self.payload.agent_jar),
+            "flush_plugin": Sha256Hex::of(&self.payload.flush_jar),
         })
     }
 
@@ -312,6 +376,12 @@ impl AssetPlan {
 
     /// One-line human summary of what gets installed.
     pub fn summary(&self) -> String {
+        if let Some((version, _)) = &self.gvisor {
+            return format!(
+                "gVisor {version}, Temurin {}, {}",
+                self.jdk_version, self.base_image
+            );
+        }
         format!(
             "Firecracker {}, kernel {}, Temurin {}, {}",
             self.firecracker_version, self.kernel_version, self.jdk_version, self.base_image
@@ -361,12 +431,45 @@ impl AssetStore {
             .join(format!("{}.ext4", assets_hash.file_stem()))
     }
 
+    /// `gvisor/<version>-<arch>/`: `runsc` and its `gvisor-bin/` sidecars.
+    pub fn gvisor_dir(&self, version: &str, arch: Arch) -> PathBuf {
+        self.runtime.join("gvisor").join(format!("{version}-{arch}"))
+    }
+
+    pub fn runsc(&self, version: &str, arch: Arch) -> PathBuf {
+        self.gvisor_dir(version, arch).join("runsc")
+    }
+
+    /// `gvisor/rootfs/sha256-<hex>/`: a gVisor rootfs image unpacked (`debugfs rdump`), the
+    /// read-only tree every sandbox root is hard-linked from.
+    pub fn gvisor_rootfs_dir(&self, assets_hash: &Digest) -> PathBuf {
+        self.runtime
+            .join("gvisor")
+            .join("rootfs")
+            .join(assets_hash.file_stem())
+    }
+
+    /// `gvisor/roots/`: one sandbox root per server image (the rootfs plus the image's server
+    /// dir), content-addressed.
+    pub fn gvisor_roots(&self) -> PathBuf {
+        self.runtime.join("gvisor").join("roots")
+    }
+
     pub fn build_dir(&self) -> PathBuf {
         self.runtime.join(".build")
     }
 
+    /// The Firecracker install's record.
     pub fn installed_lock(&self) -> PathBuf {
-        self.runtime.join("assets.lock.json")
+        self.installed_lock_for(BackendId::Firecracker)
+    }
+
+    /// The record of `backend`'s install: both may be installed side by side.
+    pub fn installed_lock_for(&self, backend: BackendId) -> PathBuf {
+        match backend {
+            BackendId::Firecracker => self.runtime.join("assets.lock.json"),
+            BackendId::Gvisor => self.runtime.join("gvisor.lock.json"),
+        }
     }
 }
 
@@ -374,8 +477,14 @@ impl AssetStore {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeAssets {
     pub assets_hash: Digest,
-    pub firecracker: installed::InstalledFile,
-    pub kernel: installed::InstalledFile,
+    /// Firecracker and its kernel (the Firecracker backend).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firecracker: Option<installed::InstalledFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<installed::InstalledFile>,
+    /// `runsc` (the gVisor backend); its sidecars sit next to it in `gvisor-bin/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runsc: Option<installed::InstalledFile>,
     pub rootfs: installed::InstalledFile,
 }
 

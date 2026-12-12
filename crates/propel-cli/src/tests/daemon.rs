@@ -43,6 +43,7 @@ fn spawn_prints_the_daemons_instance() {
         json!({
             "id": I1,
             "name": "lp-demo-1",
+            "backend": "firecracker",
             "snapshot": SNAPSHOT_ID,
             "snapshot_name": "lp-demo",
             "state": "ready",

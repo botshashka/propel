@@ -57,8 +57,8 @@ WantedBy=sockets.target
 }
 
 /// The service unit for the daemon at `exe` (spec §3.2: delegated cgroup, `KillMode=mixed`,
-/// 15 s stop timeout).
-pub fn service_unit(exe: &Path) -> String {
+/// 15 s stop timeout). `force_gvisor` (`setup --backend gvisor`) runs `serve --backend gvisor`.
+pub fn service_unit(exe: &Path, force_gvisor: bool) -> String {
     format!(
         "\
 # Installed by `propel setup`.
@@ -69,7 +69,7 @@ After=propel.socket network-online.target
 
 [Service]
 Type=simple
-ExecStart={} serve
+ExecStart={} serve{}
 Delegate=yes
 KillMode=mixed
 TimeoutStopSec=15
@@ -81,7 +81,8 @@ RuntimeDirectoryPreserve=yes
 [Install]
 WantedBy=multi-user.target
 ",
-        exe.display()
+        exe.display(),
+        if force_gvisor { " --backend gvisor" } else { "" }
     )
 }
 
@@ -199,6 +200,8 @@ pub struct IntegrateOptions {
     pub exe: PathBuf,
     /// `$SUDO_USER`: added to the `propel` group so it can reach the daemon socket.
     pub member: Option<String>,
+    /// `setup --backend gvisor`: the unit's `serve` keeps that choice even where KVM works.
+    pub force_gvisor: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,7 +340,11 @@ pub fn integrate(paths: &SystemPaths, run: &dyn Runner, o: &IntegrateOptions) ->
 
     let kvm_msr_reports = quiet_msr_reports(paths)?;
 
-    let (s, staged) = Staged::default().ensure(&paths.path(SERVICE_PATH), &service_unit(&o.exe), 0o644)?;
+    let (s, staged) = Staged::default().ensure(
+        &paths.path(SERVICE_PATH),
+        &service_unit(&o.exe, o.force_gvisor),
+        0o644,
+    )?;
     let (k, staged) = staged.ensure(&paths.path(SOCKET_PATH), &socket_unit(), 0o644)?;
     let units = match (s, k) {
         (Change::Unchanged, Change::Unchanged) => Change::Unchanged,
@@ -413,6 +420,7 @@ mod tests {
             ci,
             exe: PathBuf::from("/usr/local/bin/propel"),
             member: member.map(str::to_owned),
+            force_gvisor: false,
         }
     }
 
@@ -473,6 +481,8 @@ mod tests {
         );
         let svc = std::fs::read_to_string(paths.path(SERVICE_PATH)).unwrap();
         assert!(svc.contains("ExecStart=/usr/local/bin/propel serve\n"));
+        let forced = service_unit(Path::new("/usr/local/bin/propel"), true);
+        assert!(forced.contains("ExecStart=/usr/local/bin/propel serve --backend gvisor\n"));
         assert!(
             svc.contains("Delegate=yes")
                 && svc.contains("KillMode=mixed")

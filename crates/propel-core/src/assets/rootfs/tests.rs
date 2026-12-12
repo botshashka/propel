@@ -54,6 +54,10 @@ impl Tar {
     pub(crate) fn bytes(self) -> Vec<u8> {
         self.0.into_inner().unwrap()
     }
+    /// zstd, as gVisor ships its release tarball.
+    pub(crate) fn zst(self) -> Vec<u8> {
+        zstd::encode_all(&self.bytes()[..], 1).unwrap()
+    }
     pub(crate) fn gz(self) -> Vec<u8> {
         use std::io::Write;
         let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());

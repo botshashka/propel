@@ -36,6 +36,23 @@ sha256 = "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2"
 url = "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/aarch64/vmlinux-6.1.155"
 sha256 = "e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591"
 
+[gvisor]
+# gVisor's dated release (never `latest/`), the backend on hosts without KVM: `runsc` and the
+# `gvisor-bin/` sidecars it execs. Its sha256 was checked against the release's published
+# `.sha512`; it never enters the Firecracker `assets_hash`, only the gVisor one.
+version = "release-20261207.3"
+
+[gvisor.x86_64]
+url = "https://storage.googleapis.com/gvisor/releases/release/20261207.3/x86_64/gvisor.tar.zstd"
+sha256 = "726ecf696617ed84779827efee8ba56c232c96b3954ed8e8dbbfca572c309b14"
+# `runsc` inside (the manifest fingerprint's vmm.sha256).
+binary_sha256 = "d73e907af05c58a8098c9fb178e5f6ddf04391842e577510030ee2f5c33a1abc"
+
+[gvisor.aarch64]
+url = "https://storage.googleapis.com/gvisor/releases/release/20261207.3/aarch64/gvisor.tar.zstd"
+sha256 = "b5eb766639dff6594dc1f86d995891f677c6dff0cf7bb09a4879dd6c03260d63"
+binary_sha256 = "86e03ece2b8cb066475e15402f05d0d7cdfb2d439760771d9ccaaf3d547a669e"
+
 [jdk]
 # Stock Temurin, the same build `cargo xtask agent` compiles the guard agent with.
 version = "25.0.5.1+2"

@@ -315,7 +315,7 @@ impl Inner {
             name: i.name.clone(),
             snapshot,
             snapshot_name: None,
-            firecracker: self.cfg.assets.firecracker.path.clone(),
+            firecracker: self.cfg.assets.firecracker_path(),
             vmstate,
             hot: PathBuf::new(),
             memory_backing: backing,
@@ -338,6 +338,7 @@ impl Inner {
             metadata: b.record.metadata.clone(),
             metadata_version: b.record.metadata_version + 1,
             pages: None,
+            gvisor: None,
         }
     }
 
@@ -483,7 +484,7 @@ impl Inner {
         let dir = recorder.dir().to_path_buf();
         let mut path = b.path.clone();
         let boot = ColdBoot {
-            kernel: self.cfg.assets.kernel.path.clone(),
+            kernel: self.cfg.assets.kernel_path(),
             rootfs: self.cfg.assets.rootfs.path.clone(),
             vcpus: b.vol.template.fingerprint.vcpus,
         };
@@ -1057,6 +1058,7 @@ impl Inner {
             metadata: None,
             metadata_version: 1,
             pages: None,
+            gvisor: None,
         };
         let mut r = instance::initial_record(&spec);
         r.instance.volume = Some(vol.id.clone());

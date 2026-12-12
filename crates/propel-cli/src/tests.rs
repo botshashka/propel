@@ -347,7 +347,7 @@ fn serve_plans_its_listeners_and_host_summary() {
     assert_eq!(s.env, propel_proto::api::EnvClass::HypervNested);
     assert_eq!(s.arch, f.arch.to_string());
     assert_eq!((s.kernel.as_str(), s.kvm), (f.kernel_release.as_str(), true));
-    let (_, d) = crate::serve::decide(&ctx, &args(&["--memory-backing", "uffd"])).unwrap();
+    let (_, d, _) = crate::serve::decide(&ctx, &args(&["--memory-backing", "uffd"])).unwrap();
     assert_eq!(d.mode, propel_proto::api::MemoryBacking::Uffd4k);
     assert_eq!(
         crate::serve::backing_request(crate::cli::MemoryBackingArg::File4k),
@@ -410,7 +410,7 @@ fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
     propel_core::snapshots::write_manifest(&store, &m).unwrap();
 
     // The upgrade that failed: 1024 hot pages + 1111 free. Enough room: nothing evicted.
-    let (f, dec) = crate::serve::decide(&ctx(1111, 1024, true), &args()).unwrap();
+    let (f, dec, _) = crate::serve::decide(&ctx(1111, 1024, true), &args()).unwrap();
     assert_eq!(dec.mode, propel_proto::api::MemoryBacking::Hugetlb2m);
     assert_eq!(crate::serve::headroom_short(&f), None);
     assert!(hot.exists());
@@ -445,7 +445,7 @@ fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
     drop(running);
     // (Retried while a concurrent test's fork may still hold the daemon lock's fd.)
     for _ in 0..200 {
-        let (_, dec) = crate::serve::decide(&tight, &args()).unwrap();
+        let (_, dec, _) = crate::serve::decide(&tight, &args()).unwrap();
         assert_eq!(dec.mode, propel_proto::api::MemoryBacking::Hugetlb2m);
         if !hot.exists() {
             break;

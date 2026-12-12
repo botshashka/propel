@@ -217,6 +217,7 @@ pub fn render(s: VmShape) -> String {
         .replace("@@CPUS@@", &s.cpus.to_string())
         .replace("@@MEMORY_GIB@@", &s.memory_gib.to_string())
         .replace("@@DISK_GIB@@", &s.disk_gib.to_string())
+        .replace("@@NESTED@@", if s.nested { "true" } else { "false" })
 }
 
 /// Runs `limactl` (with `LIMA_HOME` set to Propel's).

@@ -31,7 +31,7 @@ use crate::net::slots::{HostRule, Slot, SlotManager, SlotNet};
 use crate::setup::Runner;
 use crate::{PropelError, Result};
 use propel_proto::api::{CreateNetworkRequest, Network, NetworkMember, NetworkRole};
-use propel_proto::guest::{GAME_PORT, TAP};
+use propel_proto::guest::GAME_PORT;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -294,7 +294,8 @@ impl GroupManager<'_> {
             for (table, builtin) in JUMPS {
                 // `-N` fails when the chain exists, which is fine.
                 let _ = run(self.runner, &ns_iptables(&me, table, &["-N", CHAIN]));
-                let jump = |op| ns_iptables(&me, table, &[op, builtin, "-i", TAP, "-j", CHAIN]);
+                let link = self.net.link.name();
+                let jump = |op| ns_iptables(&me, table, &[op, builtin, "-i", link, "-j", CHAIN]);
                 // `-I` puts it first: ahead of the slot-range drop.
                 if run(self.runner, &jump("-C")).is_err() {
                     run(self.runner, &jump("-I"))?;

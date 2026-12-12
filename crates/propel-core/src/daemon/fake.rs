@@ -168,6 +168,7 @@ pub fn instance(n: u32, name: Option<String>, snapshot: &str) -> Instance {
         snapshot_name: (snapshot == SNAPSHOT_ID).then(|| SNAPSHOT_NAME.to_owned()),
         state: InstanceState::Ready,
         slot: Some(slot),
+        backend: Default::default(),
         memory_backing: MemoryBacking::Hugetlb2m,
         ports: vec![InstancePort {
             guest: 25565,
@@ -360,6 +361,7 @@ impl Backend for FakeBackend {
             version: env!("CARGO_PKG_VERSION").into(),
             build_id: s.build_id.clone().unwrap_or_else(|| "fake".into()),
             api: propel_proto::API_VERSION,
+            backend: Default::default(),
             host: HostSummary {
                 arch: "x86_64".into(),
                 env: EnvClass::BareMetal,
@@ -397,6 +399,7 @@ impl Backend for FakeBackend {
                 provider: "fake".into(),
                 assets_hash: "sha256:00".into(),
                 firecracker: "1.18.0".into(),
+                gvisor: None,
             },
             pid: Some(4242),
             max_instances: Some(s.capacity),

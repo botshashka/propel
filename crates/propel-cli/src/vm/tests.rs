@@ -829,17 +829,36 @@ fn setup_on_a_mac_end_to_end() {
     std::fs::write(m2.home().join("api-token"), "t").unwrap();
     assert!(m2.run(&["setup"]).out.contains("✓ propel-vm  started"));
 
-    // Requirements first: an M2 never reaches limactl.
+    // The M3 got nested virtualization (Firecracker in the VM).
+    let yaml = std::fs::read_to_string(m.home().join("lima/propel-vm.yaml")).unwrap();
+    assert!(yaml.contains("\nnestedVirtualization: true\n"), "{yaml}");
+
+    // An M2 sets up too, warned: its VM has no nested virtualization, so the daemon runs gVisor.
     let mut m = Mac::absent();
     m.probe = Some(mac_facts("Apple M2", Some("limactl version 2.3.1")));
+    let r = m.run(&["setup"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        r.out.contains(
+            "! Apple silicon  Apple M2: no nested virtualization; the Lima VM runs gVisor (unmeasured on M1/M2)"
+        ),
+        "{}",
+        r.out
+    );
+    let yaml = std::fs::read_to_string(m.home().join("lima/propel-vm.yaml")).unwrap();
+    assert!(yaml.contains("\nnestedVirtualization: false\n"), "{yaml}");
+
+    // Requirements first: an old macOS never reaches limactl.
+    let mut m = Mac::absent();
+    m.probe = Some(HostSnapshot::Macos(MacFacts {
+        macos_version: Some("14.6".into()),
+        ..match mac_facts("Apple M3", Some("limactl version 2.3.1")) {
+            HostSnapshot::Macos(f) => f,
+            HostSnapshot::Linux(_) => unreachable!(),
+        }
+    }));
     let r = m.run(&["setup", "--json"]);
     assert_eq!(r.code, 8);
-    assert!(
-        r.error().error.details.unwrap()["remedy"]
-            .as_str()
-            .unwrap()
-            .contains("gVisor")
-    );
     assert!(m.lima.calls().is_empty());
 }
 

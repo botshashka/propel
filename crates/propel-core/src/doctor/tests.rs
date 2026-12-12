@@ -153,10 +153,14 @@ fn kvm_failure_modes() {
                 arm(Some("microsoft"), None, None)
             }
         };
+        // Without KVM, gVisor is the backend: KVM's state is a warning with its fix.
         let r = linux_report(&f, installed());
         let c = get(&r, "kvm");
-        assert_eq!(c.status, Status::Fail);
+        assert_eq!(c.status, Status::Warn);
         assert!(c.fix.as_deref().unwrap().contains(fix), "{c:?}");
+        assert!(c.summary.ends_with("Firecracker can't run here"), "{c:?}");
+        assert_eq!(r.backend, Some(propel_proto::api::BackendId::Gvisor));
+        assert_eq!(get(&r, "backend").summary, crate::gvisor::SUMMARY);
     }
     let bare = HostFacts {
         kvm: KvmFacts::missing(),
@@ -198,9 +202,12 @@ fn kvm_failure_modes() {
             "KVM lacks what Firecracker needs: KVM_CAP_IRQFD",
         ),
     ] {
+        // gVisor runs instead: a warning, not a failure.
         let r = linux_report(&HostFacts { kvm, ..azure_amd() }, installed());
-        assert_eq!(get(&r, "kvm").summary, want);
-        assert!(!r.ok);
+        let c = get(&r, "kvm");
+        assert_eq!(c.summary, format!("{want}: Firecracker can't run here"));
+        assert_eq!(c.status, Status::Warn);
+        assert!(r.ok);
     }
 }
 
@@ -478,6 +485,7 @@ fn report_json_shape() {
         keys,
         [
             "assets",
+            "backend",
             "checks",
             "facts",
             "host",
@@ -489,6 +497,7 @@ fn report_json_shape() {
         ]
     );
     assert_eq!(v["host"]["env"], "hyperv-nested");
+    assert_eq!(v["backend"], "firecracker");
     assert_eq!(v["memory_backing"]["mode"], "hugetlb-2m");
     assert_eq!(
         v["checks"][0],
@@ -526,16 +535,17 @@ fn macos_requirements() {
     assert!(!r2.ok);
     assert_eq!(get(&r2, "daemon").detail.as_deref(), Some("z"));
 
+    // M1/M2: no nested virtualization, so the Lima VM runs gVisor (a warning, not a refusal).
     let r = mac(Some("Apple M2 Max"), Some("15.0"), Some("limactl version 2.0.0"));
-    assert!(!r.ok);
-    let e = r.failure().unwrap();
-    assert!(e.to_string().contains("needs an Apple M3 or later"), "{e}");
-    assert!(
-        e.details().unwrap()["remedy"]
-            .as_str()
-            .unwrap()
-            .contains("gVisor backend arrives in v0.2")
+    assert!(r.ok);
+    let c = get(&r, "apple_silicon");
+    assert_eq!(c.status, Status::Warn);
+    assert_eq!(
+        c.summary,
+        "Apple M2 Max: no nested virtualization; the Lima VM runs gVisor (unmeasured on M1/M2)"
     );
+    assert!(c.detail.as_deref().unwrap().contains("Apple M3 or later"));
+    assert_eq!(c.fix, None);
 
     let r = mac(
         Some("Intel(R) Core(TM) i9"),
@@ -586,8 +596,9 @@ fn assets_status_evaluation() {
     let plan = AssetPlan::new(&lock, Arch::X86_64, payload().unwrap());
     let rt = RuntimeAssets {
         assets_hash: plan.assets_hash(),
-        firecracker: f("fc"),
-        kernel: f("k"),
+        firecracker: Some(f("fc")),
+        kernel: Some(f("k")),
+        runsc: None,
         rootfs: f("r"),
     };
     InstalledAssets::new(&plan, lock.provider, &rt)

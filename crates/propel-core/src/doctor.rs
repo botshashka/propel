@@ -128,7 +128,24 @@ impl AssetsStatus {
         arch: Arch,
         payload: crate::Result<GuestPayload>,
     ) -> AssetsStatus {
-        let installed = InstalledAssets::read(store);
+        AssetsStatus::evaluate_for(
+            store,
+            lock,
+            arch,
+            payload,
+            propel_proto::api::BackendId::Firecracker,
+        )
+    }
+
+    /// [`AssetsStatus::evaluate`] for `backend`'s install.
+    pub fn evaluate_for(
+        store: &AssetStore,
+        lock: &AssetLock,
+        arch: Arch,
+        payload: crate::Result<GuestPayload>,
+        backend: propel_proto::api::BackendId,
+    ) -> AssetsStatus {
+        let installed = InstalledAssets::read_for(store, backend);
         let base = |state, expected, summary: String, detail| AssetsStatus {
             state,
             provider: lock.provider,
@@ -148,7 +165,10 @@ impl AssetsStatus {
                 );
             }
         };
-        let plan = AssetPlan::new(lock, arch, payload);
+        let plan = match AssetPlan::for_backend(lock, arch, payload, backend) {
+            Ok(p) => p,
+            Err(e) => return base(AssetsState::Missing, None, e.to_string(), None),
+        };
         let want = plan.assets_hash();
         match &installed {
             None => base(AssetsState::Missing, Some(want), "not installed".into(), None),
@@ -173,6 +193,10 @@ pub struct DoctorReport {
     pub version: String,
     pub host: DoctorHost,
     pub checks: Vec<Check>,
+    /// The `--backend auto` decision the daemon would make (Linux): Firecracker where KVM
+    /// works, else gVisor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<propel_proto::api::BackendId>,
     /// The `--memory-backing auto` decision the daemon would make (Linux).
     pub memory_backing: Option<BackingDecision>,
     pub assets: Option<AssetsStatus>,
@@ -190,6 +214,7 @@ impl DoctorReport {
             version: crate::VERSION.into(),
             host,
             checks,
+            backend: None,
             memory_backing: None,
             assets: None,
             facts: None,
@@ -388,8 +413,20 @@ fn msr_reports_check(f: &HostFacts, env: EnvClass) -> Check {
     .detail(detail)
 }
 
+/// The backend `--backend auto` picks on `f`: Firecracker where KVM works (or works for root),
+/// else gVisor.
+pub fn auto_backend(f: &HostFacts) -> propel_proto::api::BackendId {
+    match probe::kvm_verdict(f, Some(probe::classify(f).env)) {
+        KvmVerdict::Usable | KvmVerdict::RootOnly => propel_proto::api::BackendId::Firecracker,
+        KvmVerdict::Unusable { .. } => propel_proto::api::BackendId::Gvisor,
+    }
+}
+
 pub fn linux_report(f: &HostFacts, assets: AssetsStatus) -> DoctorReport {
     let c = probe::classify(f);
+    if auto_backend(f) == propel_proto::api::BackendId::Gvisor {
+        return gvisor_report(f, c, assets);
+    }
     let mut checks = vec![kvm_check(f, Some(c.env))];
 
     let mut env =
@@ -474,6 +511,73 @@ pub fn linux_report(f: &HostFacts, assets: AssetsStatus) -> DoctorReport {
         }
     };
 
+    checks.push(assets_check(&assets));
+
+    let host = DoctorHost {
+        os: Os::Linux,
+        arch: f.arch.as_str().into(),
+        kernel: Some(f.kernel_release.clone()),
+        cpu: f.cpu_model.clone(),
+        env: Some(c.env),
+        evidence: Some(c.evidence),
+        hyperv_remote_tlb_flush: c.hyperv_remote_tlb_flush,
+        root: f.is_root,
+    };
+    DoctorReport {
+        backend: Some(propel_proto::api::BackendId::Firecracker),
+        memory_backing,
+        assets: Some(assets),
+        facts: Some(f.clone()),
+        ..DoctorReport::new(host, checks)
+    }
+}
+
+/// A host without usable KVM: the gVisor backend runs there, so the KVM, hugepage and
+/// userfaultfd checks (Firecracker's) don't decide anything; KVM's absence is a warning.
+fn gvisor_report(f: &HostFacts, c: probe::Classification, assets: AssetsStatus) -> DoctorReport {
+    let mut kvm = kvm_check(f, Some(c.env));
+    // A warning, its fix how to get Firecracker back: gVisor runs here meanwhile.
+    kvm.status = Status::Warn;
+    kvm.summary = format!("{}: Firecracker can't run here", kvm.summary);
+    let mut checks = vec![
+        kvm,
+        check("backend", "Backend", Status::Pass, crate::gvisor::SUMMARY)
+            .detail("gVisor's runsc (systrap): sandboxes restore from checkpoints; every instance holds all of its memory"),
+        check(
+            "environment",
+            "Environment",
+            Status::Pass,
+            env_label(c.env),
+        )
+        .detail(c.evidence.clone()),
+        check("memory_backing", "Memory backing", Status::Pass, propel_proto::api::MemoryBacking::Memfd.as_str())
+            .detail(crate::gvisor::SUMMARY),
+    ];
+    checks.push(assets_check(&assets));
+    let host = DoctorHost {
+        os: Os::Linux,
+        arch: f.arch.as_str().into(),
+        kernel: Some(f.kernel_release.clone()),
+        cpu: f.cpu_model.clone(),
+        env: Some(c.env),
+        evidence: Some(c.evidence),
+        hyperv_remote_tlb_flush: c.hyperv_remote_tlb_flush,
+        root: f.is_root,
+    };
+    DoctorReport {
+        backend: Some(propel_proto::api::BackendId::Gvisor),
+        memory_backing: Some(BackingDecision {
+            mode: propel_proto::api::MemoryBacking::Memfd,
+            reason: crate::gvisor::SUMMARY.into(),
+            warnings: Vec::new(),
+        }),
+        assets: Some(assets),
+        facts: Some(f.clone()),
+        ..DoctorReport::new(host, checks)
+    }
+}
+
+fn assets_check(assets: &AssetsStatus) -> Check {
     let a = match assets.state {
         AssetsState::Installed => check("assets", "Runtime assets", Status::Pass, assets.summary.clone()),
         AssetsState::Missing => {
@@ -490,26 +594,9 @@ pub fn linux_report(f: &HostFacts, assets: AssetsStatus) -> DoctorReport {
             check("assets", "Runtime assets", Status::Warn, assets.summary.clone()).fix("cargo xtask dist")
         }
     };
-    checks.push(match &assets.detail {
+    match &assets.detail {
         Some(d) => a.detail(d.clone()),
         None => a,
-    });
-
-    let host = DoctorHost {
-        os: Os::Linux,
-        arch: f.arch.as_str().into(),
-        kernel: Some(f.kernel_release.clone()),
-        cpu: f.cpu_model.clone(),
-        env: Some(c.env),
-        evidence: Some(c.evidence),
-        hyperv_remote_tlb_flush: c.hyperv_remote_tlb_flush,
-        root: f.is_root,
-    };
-    DoctorReport {
-        memory_backing,
-        assets: Some(assets),
-        facts: Some(f.clone()),
-        ..DoctorReport::new(host, checks)
     }
 }
 
@@ -524,13 +611,13 @@ pub fn macos_report(m: &MacFacts) -> DoctorReport {
         (Some(_), Some(chip)) => check(
             "apple_silicon",
             "Apple silicon",
-            Status::Fail,
-            format!(
-                "{chip}: nested virtualization needs an Apple M{} or later",
-                macos::MIN_CHIP
-            ),
+            Status::Warn,
+            format!("{chip}: no nested virtualization; the Lima VM runs gVisor (unmeasured on M1/M2)"),
         )
-        .fix("on M1/M2 Macs, Propel's gVisor backend arrives in v0.2; until then use a Linux host with KVM"),
+        .detail(format!(
+            "Firecracker needs nested virtualization: an Apple M{} or later. gVisor has no page sharing (~0.85 GB per Paper instance).",
+            macos::MIN_CHIP
+        )),
         (_, chip) => check(
             "apple_silicon",
             "Apple silicon",

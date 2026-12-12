@@ -16,6 +16,7 @@ use propel_core::manifest::Arch;
 use propel_core::probe::{self, HostFacts, KvmVerdict};
 use propel_core::setup::{self, IntegrateOptions, SystemReport};
 use propel_core::{PropelError, Result};
+use propel_proto::api::BackendId;
 use serde::Serialize;
 use std::cell::RefCell;
 use std::io::Write;
@@ -124,11 +125,12 @@ pub fn render_doctor(out: &mut dyn Write, r: &DoctorReport, s: Style, verbose: b
 }
 
 fn assets_status(ctx: &Ctx, f: &HostFacts) -> AssetsStatus {
-    AssetsStatus::evaluate(
+    AssetsStatus::evaluate_for(
         &AssetStore::new(&ctx.propel_home),
         &AssetLock::embedded(),
         f.arch,
         (ctx.payload)(),
+        doctor::auto_backend(f),
     )
 }
 
@@ -175,6 +177,8 @@ pub struct SetupResult {
     /// Assets were (re)installed by this run; `false` = already installed, nothing downloaded.
     pub fresh: bool,
     pub provider: ProviderKind,
+    /// The runtime installed: what `propel serve --backend auto` runs here.
+    pub backend: BackendId,
     pub arch: Arch,
     pub assets_hash: Digest,
     pub summary: String,
@@ -227,6 +231,20 @@ fn macos_setup(
         .try_for_each(|l| w(out, l))
 }
 
+/// The backend `--backend` names on this host: `auto` is Firecracker where KVM works (or works
+/// for root), else gVisor; `firecracker` needs KVM (refused with doctor's reason otherwise).
+pub fn choose_backend(arg: crate::cli::BackendArg, f: &HostFacts) -> Result<BackendId> {
+    use crate::cli::BackendArg;
+    match arg {
+        BackendArg::Gvisor => Ok(BackendId::Gvisor),
+        BackendArg::Firecracker => require_kvm(f).map(|()| BackendId::Firecracker),
+        BackendArg::Auto => Ok(match require_kvm(f) {
+            Ok(()) => BackendId::Firecracker,
+            Err(_) => BackendId::Gvisor,
+        }),
+    }
+}
+
 /// Setup refuses a host doctor would fail on KVM: the assets would never run there.
 fn require_kvm(f: &HostFacts) -> Result<()> {
     match probe::kvm_verdict(f, Some(probe::classify(f).env)) {
@@ -255,12 +273,12 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
     }
     // Fail before downloading anything: a dev build can't produce a bootable rootfs.
     let payload = (ctx.payload)()?;
-    require_kvm(&facts)?;
+    let backend = choose_backend(a.backend, &facts)?;
     let lock = match &a.assets_lock {
         Some(p) => AssetLock::from_file(p)?,
         None => AssetLock::embedded(),
     };
-    let plan = AssetPlan::new(&lock, facts.arch, payload);
+    let plan = AssetPlan::for_backend(&lock, facts.arch, payload, backend)?;
     let store = AssetStore::new(&ctx.propel_home);
     if !o.json && !o.quiet {
         let env = probe::classify(&facts).env.to_string();
@@ -280,7 +298,7 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
     let progress = SpinnerProgress { sp: &sp };
 
     let installed = (!a.force)
-        .then(|| InstalledAssets::read(&store))
+        .then(|| InstalledAssets::read_for(&store, backend))
         .flatten()
         .filter(|i| i.mismatch(&plan).is_none());
     let (runtime, downloads, fresh, provider_id) = match installed {
@@ -309,9 +327,11 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
         &ctx.system,
         ctx.runner.as_ref(),
         &IntegrateOptions {
-            ci: a.ci,
+            // The udev rule opens /dev/kvm to everyone; a host without one gets none.
+            ci: a.ci && backend == BackendId::Firecracker,
             exe: ctx.exe.clone(),
             member: ctx.sudo_user.clone(),
+            force_gvisor: a.backend == crate::cli::BackendArg::Gvisor,
         },
     )?;
     let elapsed = t0.elapsed();
@@ -319,6 +339,7 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
         schema: "propel.setup/v1",
         fresh,
         provider: provider_id,
+        backend,
         arch: plan.arch,
         assets_hash: runtime.assets_hash,
         summary: plan.summary(),
@@ -380,7 +401,15 @@ fn render_setup(
         (setup::Change::Created, None) => "created".into(),
         _ => "already in place".into(),
     };
-    let mut rows = vec![("Runtime assets", assets), ("propel group", group)];
+    let backend = match r.backend {
+        BackendId::Firecracker => "Firecracker microVMs".to_owned(),
+        BackendId::Gvisor => propel_core::gvisor::SUMMARY.replace("no KVM: ", "gVisor sandboxes; "),
+    };
+    let mut rows = vec![
+        ("Backend", backend),
+        ("Runtime assets", assets),
+        ("propel group", group),
+    ];
     if let Some(u) = r.system.udev_rule {
         rows.push((
             "KVM access",
@@ -420,10 +449,14 @@ fn render_setup(
         let pad = " ".repeat(width + 4);
         w(out, s.dim(format!("{pad}assets_hash {}", r.assets_hash)))?;
         for (role, f) in [
-            ("firecracker", &r.runtime.firecracker),
-            ("kernel", &r.runtime.kernel),
-            ("rootfs", &r.runtime.rootfs),
-        ] {
+            ("firecracker", r.runtime.firecracker.as_ref()),
+            ("kernel", r.runtime.kernel.as_ref()),
+            ("runsc", r.runtime.runsc.as_ref()),
+            ("rootfs", Some(&r.runtime.rootfs)),
+        ]
+        .into_iter()
+        .filter_map(|(role, f)| Some((role, f?)))
+        {
             w(
                 out,
                 s.dim(format!(

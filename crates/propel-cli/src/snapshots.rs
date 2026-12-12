@@ -15,12 +15,22 @@ use propel_proto::api::{
 use serde_json::Value;
 use std::io::Write;
 
-/// The installed runtime assets, or how to get them.
-pub fn installed_assets(ctx: &Ctx) -> Result<InstalledAssets> {
+/// `backend`'s installed runtime assets, or how to get them.
+pub fn installed_assets_for(ctx: &Ctx, backend: propel_proto::api::BackendId) -> Result<InstalledAssets> {
     let store = propel_core::assets::AssetStore::new(&ctx.propel_home);
-    InstalledAssets::read(&store).ok_or_else(|| PropelError::EnvUnsupported {
-        message: format!("no runtime assets under {}", store.runtime.display()),
-        remedy: Some("sudo propel setup".into()),
+    InstalledAssets::read_for(&store, backend).ok_or_else(|| PropelError::EnvUnsupported {
+        message: format!(
+            "no runtime assets under {} for the {} backend",
+            store.runtime.display(),
+            match backend {
+                propel_proto::api::BackendId::Firecracker => "Firecracker",
+                propel_proto::api::BackendId::Gvisor => "gVisor",
+            },
+        ),
+        remedy: Some(match backend {
+            propel_proto::api::BackendId::Firecracker => "sudo propel setup".into(),
+            propel_proto::api::BackendId::Gvisor => "sudo propel setup --backend gvisor".into(),
+        }),
     })
 }
 

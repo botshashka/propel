@@ -21,6 +21,7 @@ fn spec_shape() -> VmShape {
         cpus: 8,
         memory_gib: 11,
         disk_gib: 60,
+        nested: true,
     }
 }
 
@@ -100,6 +101,7 @@ fn the_template_renders_the_shape_and_pins_a_dated_image() {
         cpus: 6,
         memory_gib: 10,
         disk_gib: 80,
+        nested: true,
     });
     assert!(!y.contains("@@"), "every placeholder is filled");
     for want in [
@@ -116,6 +118,17 @@ fn the_template_renders_the_shape_and_pins_a_dated_image() {
     ] {
         assert!(y.contains(want), "{want}");
     }
+    // An M1/M2's VM has no nested virtualization (its daemon runs gVisor); nothing else changes.
+    let plain = render(VmShape {
+        cpus: 6,
+        memory_gib: 10,
+        disk_gib: 80,
+        nested: false,
+    });
+    assert_eq!(
+        plain,
+        y.replace("nestedVirtualization: true\n", "nestedVirtualization: false\n")
+    );
     // Every slot `propel serve`'s defaults may bind: the running ones and the asleep gateways.
     let last =
         25600 + (8 + crate::cli::DEFAULT_MAX_ASLEEP) * u32::from(propel_core::recipe::PORTS_PER_SLOT) - 1;
