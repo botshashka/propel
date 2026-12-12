@@ -41,6 +41,10 @@
 #                                #   metadata, a long poll woken < 200 ms
 #   run.sh it18                  # online mode against a mock session server: Play on a spawn, a
 #                                #   zero-kick reset, a wake on join and a +24h restore
+#   run.sh it22 PAYLOAD          # server variants (tests/it/variants.sh): folia, purpur, fabric,
+#                                #   custom paper, velocity built, joined, reset, rolled back, +24h
+#   run.sh it22net PAYLOAD       # a network group: Velocity → Paper, one way (variants.sh)
+#   run.sh it14fabric [N]        # IT-14 on Fabric (save-all flush) (variants.sh)
 #   run.sh upgrade               # IT-upgrade: the upgrade sequence restarts the daemon over a hot
 #                                #   snapshot (counted as Propel's; a spawn at once); with memory
 #                                #   held outside Propel it evicts the older of two hot tiers to
@@ -64,6 +68,8 @@
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=tests/it/lib.sh
 . "$here/lib.sh"
+# shellcheck source=tests/it/variants.sh
+. "$here/variants.sh"
 
 SNAP=it
 FAKE_PROBE=crates/propel-core/tests/golden/fake-probe
@@ -2324,6 +2330,9 @@ deadline() {
     it16) echo 1500 ;;
     it17) echo 1200 ;;
     it18) echo 1800 ;;
+    it22) echo 3600 ;;
+    it22net) echo 1500 ;;
+    it14fabric) echo $((900 + ${n:-10} * 120)) ;;
     it6) echo 2400 ;;
     it7 | it7-native | it11) echo 600 ;;
     upgrade) echo 900 ;;
@@ -2350,7 +2359,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it16 | it17 | it18 | upgrade)
+  build | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it16 | it17 | it18 | it22 | it22net | it14fabric | upgrade)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"
