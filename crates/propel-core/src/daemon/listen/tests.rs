@@ -390,3 +390,36 @@ fn the_daemon_ignores_sigpipe() {
     };
     assert_eq!(old.sa_sigaction, libc::SIG_IGN);
 }
+
+#[test]
+fn the_tcp_listener_serves_at_most_its_cap_of_connections_at_once() {
+    use axum::serve::Listener as _;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let mut capped = Capped::new(l, 1);
+        assert_eq!(capped.local_addr().unwrap(), addr);
+        let _c1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut first, _) = capped.accept().await;
+        let _c2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let short = std::time::Duration::from_millis(100);
+        assert!(
+            tokio::time::timeout(short, capped.accept()).await.is_err(),
+            "the second waits while the first is open"
+        );
+        // The connection is usable through its permit.
+        use tokio::io::AsyncWriteExt as _;
+        first.write_all(b"x").await.unwrap();
+        first.flush().await.unwrap();
+        first.shutdown().await.unwrap();
+        drop(first);
+        let (_second, _) = tokio::time::timeout(std::time::Duration::from_secs(5), capped.accept())
+            .await
+            .expect("accepted once the first closed");
+    });
+    const { assert!(MAX_TCP_CONNECTIONS >= 64) };
+}

@@ -907,6 +907,11 @@ impl Inner {
         {
             return;
         }
+        // Its background push (if any) stops first: it holds the store and would upload
+        // what is about to go.
+        if let Some(remote) = &self.cfg.remote {
+            remote.cancel_push(previous);
+        }
         let r = lock_store(store, true, SUPERSEDED_PATIENCE)
             .and_then(|_l| crate::snapshots::rm(store, previous, Some(&self.cfg.host), &self.hot_env()));
         if let Err(e) = r {

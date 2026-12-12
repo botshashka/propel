@@ -186,8 +186,9 @@ pub fn push(
         Err(e) => return Err(store_err(e, "checking the remote manifest")),
     }
 
-    let _l = crate::fsx::lock_file(&snapshots::tier_lock_path(store, id), true)?
-        .expect("a blocking lock is always taken");
+    let Some(_l) = crate::fsx::lock_file_unless(&snapshots::tier_lock_path(store, id), cancel)? else {
+        return Err(cancelled(id));
+    };
     let mut now = snapshots::load(store, id)?;
     now.artifacts.mem.tiers.remote = Some(tier);
     snapshots::write_manifest(store, &now)?;

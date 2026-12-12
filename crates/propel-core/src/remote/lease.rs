@@ -166,11 +166,21 @@ impl Leases {
 
     /// Rewrites every held lease (the renewer calls it every [`RENEW`]). Failures are logged:
     /// a lease that can't be renewed lapses after [`TTL`], which is all GC needs to know.
+    ///
+    /// Each is rewritten under the lock, and only while still held: a release in between deletes
+    /// it after this PUT, never before it (which would leave a lease nobody holds pinning the
+    /// snapshot for a whole TTL).
     pub fn renew(&self) -> usize {
         let now = Timestamp::now();
         let mut ok = 0;
         for s in self.held() {
-            match put(&self.cfg, &*self.os, &s, &self.host, now) {
+            let held = self.guard();
+            if !held.contains_key(&s) {
+                continue;
+            }
+            let r = put(&self.cfg, &*self.os, &s, &self.host, now);
+            drop(held);
+            match r {
                 Ok(()) => ok += 1,
                 Err(e) => crate::logln!("propel serve: warning: renewing the lease on {s}: {e}"),
             }

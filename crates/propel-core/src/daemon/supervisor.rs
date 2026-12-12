@@ -1459,6 +1459,9 @@ impl Backend for Supervisor {
             return inner.prune_remote(req);
         }
         inner.disk.cancel_all();
+        // Background pushes hold the store too: stopped for the prune, and started again for
+        // whatever it kept.
+        let pushes = c.remote.as_ref().map(|r| r.cancel_pushes()).unwrap_or_default();
         let r = c.store.lock_exclusive().and_then(|_l| {
             snapshots::prune(
                 &c.store,
@@ -1469,6 +1472,13 @@ impl Backend for Supervisor {
             )
         });
         inner.disk.resume();
+        if let Some(remote) = &c.remote {
+            for id in pushes {
+                if snapshots::load(&c.store, &id).is_ok() {
+                    remote.push_later(&id);
+                }
+            }
+        }
         inner.gate.released();
         serde_json::to_value(r?).map_err(PropelError::internal)
     }

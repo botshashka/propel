@@ -191,6 +191,8 @@ fn a_name_two_sessions_claim_is_never_sent() {
     let port = f.addrs()[0].port();
     let _a = join(&f, &paper, 777, "localhost", "Steve");
     let _b = join(&f, &paper, 777, "evil.example", "Steve");
+    // The same player to the server, which matches names ignoring case.
+    let _c = join(&f, &paper, 777, "evil.example", "sTEVE");
     let _alex = join(&f, &paper, 777, "localhost", "Alex");
     let mut lines = Vec::new();
     let h = drain(
@@ -205,7 +207,7 @@ fn a_name_two_sessions_claim_is_never_sent() {
     )
     .unwrap();
     assert_eq!(lines, [format!("minecraft:transfer localhost {port} Alex")]);
-    assert_eq!((h.drained.transferred, h.drained.cut), (1, 3));
+    assert_eq!((h.drained.transferred, h.drained.cut), (1, 4));
     // Nothing but duplicates: nothing sent, a plain reset.
     let (f, paper) = live_game();
     let _a = join(&f, &paper, 777, "localhost", "Steve");

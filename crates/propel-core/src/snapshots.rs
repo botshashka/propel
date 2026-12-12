@@ -440,10 +440,11 @@ pub fn finish_disk_tier(store: &Store, id: &str, cancel: &AtomicBool) -> Result<
         let _ = std::fs::remove_file(dir.join(store::MEM_INDEX));
     };
     let (index, json) = write_chunk_files(&store.snapshot_dir(id), &m, &hot, cancel)?;
-    let _l =
-        crate::fsx::lock_file(&tier_lock_path(store, id), true)?.expect("a blocking lock is always taken");
+    // Polled, not waited for: a spawn queued for capacity holds the tier while `rm`, `prune` or
+    // a shutdown cancels this job and joins it.
+    let l = crate::fsx::lock_file_unless(&tier_lock_path(store, id), cancel)?;
     let mut now = match load(store, id) {
-        Ok(m) if !cancel.load(Ordering::SeqCst) => m,
+        Ok(m) if l.is_some() && !cancel.load(Ordering::SeqCst) => m,
         Ok(_) => {
             unpublish();
             return Err(PropelError::Internal(format!(

@@ -100,11 +100,18 @@ pub fn drain(
         },
     };
     // Draining kept exactly the transferable players' sessions. A name two sessions claim is
-    // nobody's to send: `/transfer` picks the player by name alone.
+    // nobody's to send: `/transfer` picks the player by name alone, and the server matches
+    // names ignoring case (`Steve` and `steve` are one player to it).
     let players = gate.players();
     let lines: Vec<String> = players
         .iter()
-        .filter(|p| players.iter().filter(|q| q.name == p.name).count() == 1)
+        .filter(|p| {
+            players
+                .iter()
+                .filter(|q| q.name.eq_ignore_ascii_case(&p.name))
+                .count()
+                == 1
+        })
         .filter_map(|p| p.transfer_command(verb))
         .collect();
     let sent = if lines.is_empty() { 0 } else { send(&lines) };

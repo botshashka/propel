@@ -236,6 +236,88 @@ impl axum::serve::Listener for PeerLogged {
     }
 }
 
+/// The most connections the TCP listener serves at once: past it, new ones wait in the kernel's
+/// backlog, so a flood of idle clients can't exhaust the daemon's file descriptors (its unit
+/// raises `LimitNOFILE` too).
+pub const MAX_TCP_CONNECTIONS: usize = 256;
+
+/// A listener that holds one of `permits` per open connection, accepting only while one is
+/// free.
+struct Capped<L> {
+    inner: L,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+impl<L> Capped<L> {
+    fn new(inner: L, max: usize) -> Capped<L> {
+        Capped {
+            inner,
+            permits: Arc::new(tokio::sync::Semaphore::new(max)),
+        }
+    }
+}
+
+impl<L: axum::serve::Listener> axum::serve::Listener for Capped<L>
+where
+    L::Io: Unpin,
+{
+    type Io = Permitted<L::Io>;
+    type Addr = L::Addr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the semaphore is never closed");
+        let (io, addr) = self.inner.accept().await;
+        (Permitted { io, _permit: permit }, addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+/// A connection and its [`Capped`] permit, handed back when it closes.
+struct Permitted<S> {
+    io: S,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Permitted<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Permitted<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
 /// Constant-time equality (the token check must not leak a prefix).
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
@@ -403,7 +485,11 @@ pub fn run_until(
         ));
         if let Some((l, addr, token)) = tcp {
             tasks.push(tokio::spawn(
-                axum::serve(l, tcp_router(backend.clone(), activity.clone(), &token)).into_future(),
+                axum::serve(
+                    Capped::new(l, MAX_TCP_CONNECTIONS),
+                    tcp_router(backend.clone(), activity.clone(), &token),
+                )
+                .into_future(),
             ));
             if let Some(a) = addr {
                 crate::logln!(

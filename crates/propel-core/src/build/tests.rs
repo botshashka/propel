@@ -1543,6 +1543,24 @@ fn the_daemons_builds_commit_a_pending_disk_tier_and_finish_it_after() {
         &snapshots::load(&fx.store, &m.id).unwrap()
     ));
 
+    // A restore (a spawn queued for capacity) holding the tier: the job waits for it, and
+    // stops when it is cancelled, never waiting on the restore.
+    let held = crate::fsx::lock_file_shared(&snapshots::tier_lock_path(&fx.store, &m.id)).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let job = {
+        let (store, id, cancel) = (fx.store.clone(), m.id.clone(), cancel.clone());
+        std::thread::spawn(move || snapshots::finish_disk_tier(&store, &id, &cancel))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!job.is_finished(), "waits for the tier");
+    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    let e = job.join().unwrap().unwrap_err();
+    assert!(e.to_string().contains("cancelled"), "{e}");
+    drop(held);
+    assert!(snapshots::disk_pending(
+        &snapshots::load(&fx.store, &m.id).unwrap()
+    ));
+
     // Finished: ready, and a hot-tier change made meanwhile is kept (the manifest is reloaded).
     let mut changed = snapshots::load(&fx.store, &m.id).unwrap();
     changed.stats.insert("marker".into(), serde_json::json!(1));
