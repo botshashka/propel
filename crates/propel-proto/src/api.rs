@@ -155,6 +155,10 @@ pub struct HugepageInfo {
 pub struct SlotInfo {
     pub total: u32,
     pub used: u32,
+    /// Slots kept by asleep (or stopped) instances for their wake-on-join gateway
+    /// (`propel serve --max-asleep`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asleep: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +188,10 @@ pub struct Health {
     /// The concurrency cap (`--max-instances`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_instances: Option<u32>,
+    /// The most asleep instances that keep their slot and wake-on-join gateway
+    /// (`--max-asleep`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_asleep: Option<u32>,
     /// Spawns queued for capacity (`wait_capacity_ms`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity_waiters: Option<u32>,
@@ -551,6 +559,13 @@ pub struct CreateInstanceRequest {
     /// valid name creates it from `snapshot`'s server image. Needs `count` 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<String>,
+    /// With `volume`: the wake-on-join gateway's policy (default: on, 25 s hold, no allowlist).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<WakePolicy>,
+    /// Prepend a PROXY protocol v2 header with the client's address to every game-port
+    /// connection (the server must expect it: Paper's `proxies.proxy-protocol: true`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub proxy_protocol: bool,
 }
 
 impl CreateInstanceRequest {
@@ -569,6 +584,8 @@ impl CreateInstanceRequest {
             inject_entropy: true,
             auto_name: false,
             volume: None,
+            wake: None,
+            proxy_protocol: false,
         }
     }
 }
@@ -783,6 +800,13 @@ pub struct Instance {
     /// The volume's name, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_name: Option<String>,
+    /// Volume-backed: the wake-on-join gateway (its policy, its counters, and the address it
+    /// answers on while the instance has no VM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<InstanceWake>,
+    /// Game-port connections carry a PROXY protocol v2 header.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub proxy_protocol: bool,
 }
 
 /// `POST /v1/instances/{id}/exec`: a console line (`line`, optional `expect`) or, with
@@ -988,6 +1012,146 @@ impl Default for WakeRequest {
     }
 }
 
+/// Default `hold_ms`: under the vanilla client's ~30 s login timeout, above a worst-case restore.
+pub const DEFAULT_WAKE_HOLD_MS: u64 = 25_000;
+/// `hold_ms` bounds: a client gives up on its own after ~30 s.
+pub const MIN_WAKE_HOLD_MS: u64 = 1_000;
+pub const MAX_WAKE_HOLD_MS: u64 = 60_000;
+/// The most names a `known_players` allowlist holds.
+pub const MAX_KNOWN_PLAYERS: usize = 10_000;
+/// The longest `starting_motd` or `cold_boot_message` (characters).
+pub const MAX_WAKE_TEXT: usize = 256;
+/// The MOTD prefix status pings get while a wake runs.
+pub const DEFAULT_STARTING_MOTD: &str = "Starting… ";
+/// What a held login is told when its hold ran out before the server was up (a cold boot).
+pub const DEFAULT_COLD_BOOT_MESSAGE: &str = "Server is starting up — please reconnect in a moment.";
+/// What a login whose name isn't on `known_players` is told (it wakes nothing).
+pub const NOT_KNOWN_MESSAGE: &str = "You are not whitelisted on this server.";
+
+fn hold_ms() -> u64 {
+    DEFAULT_WAKE_HOLD_MS
+}
+
+/// A volume-backed instance's wake-on-join gateway (`spawn`'s `wake`, `PUT …/wake`). While the
+/// instance is asleep (or stopped) its slot stays bound: status pings are answered from the
+/// server's own last status (0 players) without waking it, and the first login (whose name is on
+/// `known_players`, when set) wakes it once; every login meanwhile is held for up to `hold_ms`,
+/// then replayed into the woken server untouched (`online-mode` encryption stays end to end).
+/// A login still held at `hold_ms` (a cold boot) gets `cold_boot_message` instead of a timeout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WakePolicy {
+    #[serde(default = "yes")]
+    pub on_join: bool,
+    #[serde(default = "hold_ms")]
+    pub hold_ms: u64,
+    /// Only these names wake it (case-insensitive); unset, any login does. Login Start's name is
+    /// unauthenticated: this stops scanners and bots, not impersonation (`online-mode` and the
+    /// server's whitelist still decide who plays).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_players: Option<Vec<String>>,
+    /// The MOTD prefix while waking (default [`DEFAULT_STARTING_MOTD`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starting_motd: Option<String>,
+    /// What a login held past `hold_ms` is told (default [`DEFAULT_COLD_BOOT_MESSAGE`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_boot_message: Option<String>,
+}
+
+impl Default for WakePolicy {
+    fn default() -> Self {
+        WakePolicy {
+            on_join: true,
+            hold_ms: DEFAULT_WAKE_HOLD_MS,
+            known_players: None,
+            starting_motd: None,
+            cold_boot_message: None,
+        }
+    }
+}
+
+impl WakePolicy {
+    /// What is wrong with it, if anything: `hold_ms` out of bounds, a name that isn't a player
+    /// name, too many names, an overlong text.
+    pub fn problem(&self) -> Option<String> {
+        if !(MIN_WAKE_HOLD_MS..=MAX_WAKE_HOLD_MS).contains(&self.hold_ms) {
+            return Some(format!(
+                "wake.hold_ms {} must be in {MIN_WAKE_HOLD_MS}..={MAX_WAKE_HOLD_MS}",
+                self.hold_ms
+            ));
+        }
+        if let Some(names) = &self.known_players {
+            if names.len() > MAX_KNOWN_PLAYERS {
+                return Some(format!(
+                    "wake.known_players has {} names (at most {MAX_KNOWN_PLAYERS})",
+                    names.len()
+                ));
+            }
+            if let Some(bad) = names.iter().find(|n| !crate::control::is_player_name(n)) {
+                return Some(format!(
+                    "wake.known_players: {bad:?} is not a player name (1–16 of A–Z a–z 0–9 _)"
+                ));
+            }
+        }
+        for (what, text) in [
+            ("starting_motd", &self.starting_motd),
+            ("cold_boot_message", &self.cold_boot_message),
+        ] {
+            if let Some(t) = text
+                && (t.chars().count() > MAX_WAKE_TEXT || t.chars().any(char::is_control))
+            {
+                return Some(format!(
+                    "wake.{what} must be at most {MAX_WAKE_TEXT} characters, without control characters"
+                ));
+            }
+        }
+        None
+    }
+
+    /// Whether a login as `name` may wake the instance.
+    pub fn admits(&self, name: &str) -> bool {
+        self.known_players
+            .as_ref()
+            .is_none_or(|k| k.iter().any(|n| n.eq_ignore_ascii_case(name)))
+    }
+
+    pub fn starting_motd(&self) -> &str {
+        self.starting_motd.as_deref().unwrap_or(DEFAULT_STARTING_MOTD)
+    }
+
+    pub fn cold_boot_message(&self) -> &str {
+        self.cold_boot_message
+            .as_deref()
+            .unwrap_or(DEFAULT_COLD_BOOT_MESSAGE)
+    }
+}
+
+/// The wake-on-join gateway's counters since the daemon started.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct WakeStats {
+    /// Wakes a login started.
+    pub count: u64,
+    /// The last of them: the login → the server live (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ms: Option<f64>,
+    /// Logins that joined a wake already running instead of starting one.
+    pub coalesced: u64,
+    /// The most logins held at once.
+    pub held_max: u32,
+}
+
+/// A volume-backed instance's wake-on-join side (`Instance.wake`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct InstanceWake {
+    pub policy: WakePolicy,
+    #[serde(default)]
+    pub stats: WakeStats,
+    /// The address the gateway answers on while the instance has no VM (`127.0.0.1:<port>`);
+    /// absent while it runs, with `on_join` off, or past `--max-asleep`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+}
+
 // ---- volumes -------------------------------------------------------------------------------
 
 /// Default `size_mib` of a new volume.
@@ -1167,6 +1331,94 @@ mod tests {
             "timeout_ms":5,"wait_capacity_ms":60000});
         let _: CreateInstanceRequest = rt(full);
         assert!(serde_json::from_value::<CreateInstanceRequest>(json!({"snapshot":"s","cnt":2})).is_err());
+    }
+
+    #[test]
+    fn wake_policies_default_round_trip_and_are_strict() {
+        let p: WakePolicy = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(p, WakePolicy::default());
+        assert!(p.on_join && p.hold_ms == DEFAULT_WAKE_HOLD_MS && p.problem().is_none());
+        assert_eq!(
+            serde_json::to_value(&p).unwrap(),
+            json!({"on_join": true, "hold_ms": 25000})
+        );
+        let full: WakePolicy = rt(
+            json!({"on_join": false, "hold_ms": 5000, "known_players": ["Alice"],
+            "starting_motd": "Booting ", "cold_boot_message": "brb"}),
+        );
+        assert_eq!(
+            (full.starting_motd(), full.cold_boot_message()),
+            ("Booting ", "brb")
+        );
+        assert_eq!(
+            (p.starting_motd(), p.cold_boot_message()),
+            (DEFAULT_STARTING_MOTD, DEFAULT_COLD_BOOT_MESSAGE)
+        );
+        assert!(serde_json::from_value::<WakePolicy>(json!({"hold": 1})).is_err());
+        // The request carries it, and `proxy_protocol`, only when set.
+        let r: CreateInstanceRequest = rt(json!({"snapshot": "s", "count": 1, "clock_offset_ms": 0,
+            "wait": "ready", "timeout_ms": 30000, "wait_capacity_ms": 0, "volume": "world",
+            "wake": {"on_join": true, "hold_ms": 25000}, "proxy_protocol": true}));
+        assert_eq!(r.wake, Some(WakePolicy::default()));
+        let plain = serde_json::to_string(&CreateInstanceRequest::new("s")).unwrap();
+        assert!(!plain.contains("wake") && !plain.contains("proxy_protocol"));
+        // An instance's side: policy, counters (defaulted when absent), gateway.
+        let w: InstanceWake = rt(json!({"policy": {"on_join": true, "hold_ms": 25000},
+            "stats": {"count": 2, "last_ms": 812.5, "coalesced": 3, "held_max": 4},
+            "gateway": "127.0.0.1:25600"}));
+        assert_eq!(w.stats.count, 2);
+        let w: InstanceWake = serde_json::from_value(json!({"policy": {}})).unwrap();
+        assert_eq!(w, InstanceWake::default());
+    }
+
+    #[test]
+    fn wake_policy_problems_name_the_field() {
+        let bad = |p: WakePolicy| p.problem().unwrap();
+        let p = |f: fn(&mut WakePolicy)| {
+            let mut p = WakePolicy::default();
+            f(&mut p);
+            p
+        };
+        assert!(bad(p(|p| p.hold_ms = 999)).contains("wake.hold_ms 999 must be in 1000..=60000"));
+        assert!(bad(p(|p| p.hold_ms = 60_001)).contains("hold_ms"));
+        assert!(p(|p| p.hold_ms = 1000).problem().is_none());
+        assert!(p(|p| p.hold_ms = 60_000).problem().is_none());
+        assert!(
+            bad(p(|p| p.known_players = Some(vec!["ok".into(), "not ok".into()]))).contains("\"not ok\"")
+        );
+        assert!(
+            bad(p(
+                |p| p.known_players = Some(vec!["x".into(); MAX_KNOWN_PLAYERS + 1])
+            ))
+            .contains("10001 names")
+        );
+        assert!(p(|p| p.known_players = Some(vec![])).problem().is_none());
+        assert!(bad(p(|p| p.starting_motd = Some("a\nb".into()))).contains("wake.starting_motd"));
+        assert!(
+            bad(p(|p| p.cold_boot_message = Some("x".repeat(MAX_WAKE_TEXT + 1))))
+                .contains("wake.cold_boot_message")
+        );
+        assert!(
+            p(|p| p.cold_boot_message = Some("é".repeat(MAX_WAKE_TEXT)))
+                .problem()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn known_players_match_case_insensitively_and_none_admits_anyone() {
+        let p = WakePolicy::default();
+        assert!(p.admits("anyone"));
+        let p = WakePolicy {
+            known_players: Some(vec!["Alice".into()]),
+            ..WakePolicy::default()
+        };
+        assert!(p.admits("alice") && p.admits("ALICE") && !p.admits("Bob") && !p.admits("Alice2"));
+        let none = WakePolicy {
+            known_players: Some(vec![]),
+            ..WakePolicy::default()
+        };
+        assert!(!none.admits("alice"), "an empty list wakes for nobody");
     }
 
     #[test]

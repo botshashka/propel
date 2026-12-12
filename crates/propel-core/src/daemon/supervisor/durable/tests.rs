@@ -39,6 +39,7 @@ fn record(n: u32, state: InstanceState, vol: Option<&str>) -> Record {
         holder_pid: 1,
         clock_offset_ms: 0,
         inject_entropy: true,
+        gateway_status: None,
     }
 }
 
@@ -198,4 +199,80 @@ fn the_store_lock_is_retried_for_its_patience_only() {
     std::thread::sleep(Duration::from_millis(100));
     drop(held);
     waiter.join().unwrap().unwrap();
+}
+
+#[test]
+fn wake_policies_live_on_the_record_and_a_running_ones_waits_for_its_end() {
+    let mut r = record(1, InstanceState::Ready, Some("vol_x"));
+    assert!(
+        !on_join(&r),
+        "no policy: no gateway (a record from before wake on join)"
+    );
+    assert_eq!(slot_of(&r), Some(0));
+    r.instance.slot = None;
+    assert_eq!(slot_of(&r), None);
+    set_policy(&mut r, WakePolicy::default());
+    assert!(on_join(&r));
+    // A new policy keeps the counters and the gateway.
+    r.instance.wake.as_mut().unwrap().stats.count = 3;
+    r.instance.wake.as_mut().unwrap().gateway = Some("127.0.0.1:25600".into());
+    set_policy(
+        &mut r,
+        WakePolicy {
+            on_join: false,
+            ..WakePolicy::default()
+        },
+    );
+    assert!(!on_join(&r));
+    let w = r.instance.wake.clone().unwrap();
+    assert_eq!(
+        (w.stats.count, w.gateway.as_deref()),
+        (3, Some("127.0.0.1:25600"))
+    );
+    // Set while the VM runs: the record takes it only through the Ctl's overlay.
+    let (tx, _rx) = mpsc::channel();
+    let ctl = Ctl::new("vol_x".into(), tx);
+    let mut before = r.clone();
+    ctl.overlay(&mut before);
+    assert_eq!(before, r, "nothing set: unchanged");
+    *guard(&ctl.policy) = Some(WakePolicy::default());
+    ctl.overlay(&mut r);
+    assert!(on_join(&r));
+}
+
+#[test]
+fn reconcile_keeps_what_a_gateway_needs_across_a_restart() {
+    let (d, store) = store();
+    let a = new_volume(&d, &store, "a");
+    let b = new_volume(&d, &store, "b");
+    let status = crate::mc::handshake::placeholder_status("captured");
+    let mut asleep = record(2, InstanceState::Asleep, Some(&a.id));
+    set_policy(
+        &mut asleep,
+        WakePolicy {
+            known_players: Some(vec!["Alice".into()]),
+            ..WakePolicy::default()
+        },
+    );
+    asleep.gateway_status = Some(status.clone());
+    let mut died = record(3, InstanceState::Ready, Some(&b.id));
+    set_policy(&mut died, WakePolicy::default());
+    for r in [&asleep, &died] {
+        instance::persist(&store, r).unwrap();
+    }
+    let (kept, _, stopped_n) = reconcile(&store);
+    assert_eq!(stopped_n, 1);
+    // Slot, policy and captured status survive (the gateway comes back on the same port); a VM
+    // that died with the daemon is stopped, its gateway coming back all the same.
+    assert_eq!(kept[0].instance.slot, Some(1));
+    assert_eq!(kept[0].gateway_status, Some(status));
+    assert_eq!(kept[0].instance.wake, asleep.instance.wake);
+    assert_eq!(
+        (kept[1].instance.state, kept[1].instance.slot),
+        (InstanceState::Stopped, Some(2))
+    );
+    assert!(on_join(&kept[1]));
+    // Persisted as such: the next daemon reads the same.
+    let again = instance::persisted(&store);
+    assert_eq!(again[0].gateway_status, kept[0].gateway_status);
 }

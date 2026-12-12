@@ -490,3 +490,324 @@ fn transfer_commands_need_1_20_5_and_safe_inputs() {
     assert_eq!(transfer_command(777, "localhost", 25600, "@a"), None);
     assert_eq!(transfer_command(777, "localhost", 25600, "Steve\nstop"), None);
 }
+
+/// A scripted client for the gateway's own answers: reads from `r`, records what is written.
+struct Duplex {
+    r: Script,
+    w: Vec<u8>,
+    fail_write: bool,
+}
+
+impl Duplex {
+    fn new(chunks: Vec<io::Result<Vec<u8>>>) -> Duplex {
+        Duplex {
+            r: Script::new(chunks),
+            w: Vec::new(),
+            fail_write: false,
+        }
+    }
+}
+
+impl Read for Duplex {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.r.read(buf)
+    }
+}
+
+impl TimedRead for Duplex {
+    fn set_read_timeout(&mut self, t: Option<Duration>) -> io::Result<()> {
+        self.r.set_read_timeout(t)
+    }
+}
+
+impl Write for Duplex {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.fail_write {
+            return Err(io::Error::other("reset"));
+        }
+        self.w.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+const STATUS: &str =
+    r#"{"version":{"name":"Paper 26.3","protocol":777},"players":{"max":20,"online":0},"description":"hi"}"#;
+
+fn status_response(json: &str) -> Vec<u8> {
+    let mut p = Vec::new();
+    string(&mut p, json.as_bytes());
+    frame(0, &p)
+}
+
+fn ping_packet() -> Vec<u8> {
+    frame(1, &0x0123_4567_89ab_cdef_i64.to_be_bytes())
+}
+
+#[test]
+fn serve_status_answers_the_request_then_the_ping() {
+    // Everything after the handshake still to come, a byte at a time.
+    let mut rest = frame(0, &[]);
+    rest.extend(ping_packet());
+    let mut d = Duplex::new(rest.iter().map(|b| Ok(vec![*b])).collect());
+    serve_status(&mut d, &[], STATUS, ANSWER_TIMEOUT).unwrap();
+    let mut want = status_response(STATUS);
+    want.extend(ping_packet());
+    assert_eq!(d.w, want);
+    assert_eq!(d.r.timeouts.last(), Some(&None), "the read timeout is cleared");
+    // The vanilla client reads it as a server's answer.
+    let (id, payload) = crate::mc::slp::read_packet(&mut &d.w[..]).unwrap();
+    assert_eq!(id, 0);
+    let v = crate::mc::slp::decode_status(&payload).unwrap();
+    assert_eq!(v["version"]["protocol"], 777);
+}
+
+#[test]
+fn serve_status_uses_what_the_sniffer_already_read() {
+    let mut bytes = handshake_bytes_status(777);
+    bytes.extend(frame(0, &[]));
+    bytes.extend(ping_packet());
+    let p = sniff_all(&bytes).unwrap();
+    assert_eq!(p.after_handshake(), &bytes[handshake_bytes_status(777).len()..]);
+    let mut d = Duplex::new(vec![]);
+    serve_status(&mut d, p.after_handshake(), STATUS, ANSWER_TIMEOUT).unwrap();
+    let mut want = status_response(STATUS);
+    want.extend(ping_packet());
+    assert_eq!(d.w, want);
+    // A login's rest is its Login Start; a legacy ping has none.
+    let l = login(777, "localhost", 25565, 2, "Steve");
+    let p = sniff_all(&l).unwrap();
+    assert_eq!(p.after_handshake(), &login_start(b"Steve")[..]);
+    assert!(
+        sniff_all(&[0xFE, 0x01, 0xFA])
+            .unwrap()
+            .after_handshake()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_client_that_leaves_early_is_a_clean_end() {
+    // A port probe: nothing after the handshake.
+    let mut d = Duplex::new(vec![]);
+    serve_status(&mut d, &[], STATUS, ANSWER_TIMEOUT).unwrap();
+    assert!(d.w.is_empty());
+    // Left after the response without pinging.
+    let mut d = Duplex::new(vec![Ok(frame(0, &[]))]);
+    serve_status(&mut d, &[], STATUS, ANSWER_TIMEOUT).unwrap();
+    assert_eq!(d.w, status_response(STATUS));
+}
+
+#[test]
+fn anything_but_a_status_exchange_is_refused_without_an_answer() {
+    let cases: Vec<(Vec<u8>, &str)> = vec![
+        (frame(0, &[1]), "id 0x00 with 1 bytes"), // a request with a body
+        (frame(1, &[0; 8]), "status packet 0: id 0x01"), // a ping first
+        (frame(5, &[]), "id 0x05"),
+    ];
+    for (bytes, want) in cases {
+        let mut d = Duplex::new(vec![Ok(bytes)]);
+        match serve_status(&mut d, &[], STATUS, ANSWER_TIMEOUT) {
+            Err(SniffError::Malformed(m)) => assert!(m.contains(want), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(d.w.is_empty());
+    }
+    // A short ping is no ping: the response went out, the pong doesn't.
+    let mut rest = frame(0, &[]);
+    rest.extend(frame(1, &[0; 4]));
+    let mut d = Duplex::new(vec![Ok(rest)]);
+    assert!(matches!(
+        serve_status(&mut d, &[], STATUS, ANSWER_TIMEOUT),
+        Err(SniffError::Malformed(_))
+    ));
+    assert_eq!(d.w, status_response(STATUS));
+    // Bad framing, a packet too long for a ping, and a varint that never ends.
+    let mut long = Vec::new();
+    write_varint(&mut long, 100);
+    long.extend([0; 40]);
+    let mut d = Duplex::new(vec![Ok(long)]);
+    assert!(matches!(
+        serve_status(&mut d, &[], STATUS, ANSWER_TIMEOUT),
+        Err(SniffError::TooLong)
+    ));
+    let mut d = Duplex::new(vec![Ok(vec![0xFF; 6])]);
+    assert!(matches!(
+        serve_status(&mut d, &[], STATUS, ANSWER_TIMEOUT),
+        Err(SniffError::Malformed(_))
+    ));
+    let mut d = Duplex::new(vec![Ok(vec![1, 0x80])]);
+    assert!(matches!(
+        serve_status(&mut d, &[], STATUS, ANSWER_TIMEOUT),
+        Err(SniffError::Malformed(_))
+    ));
+}
+
+#[test]
+fn serve_status_read_and_write_failures() {
+    // Closed mid-packet.
+    let mut d = Duplex::new(vec![Ok(vec![1])]);
+    assert!(matches!(
+        serve_status(&mut d, &[], STATUS, ANSWER_TIMEOUT),
+        Err(SniffError::Closed)
+    ));
+    // An interrupted read is retried; a would-block one is the deadline.
+    let mut d = Duplex::new(vec![
+        Err(io::Error::from(io::ErrorKind::Interrupted)),
+        Err(io::Error::from(io::ErrorKind::WouldBlock)),
+    ]);
+    assert!(matches!(
+        serve_status(&mut d, &[], STATUS, ANSWER_TIMEOUT),
+        Err(SniffError::Timeout)
+    ));
+    let mut d = Duplex::new(vec![Err(io::Error::other("boom"))]);
+    assert!(matches!(
+        serve_status(&mut d, &[], STATUS, ANSWER_TIMEOUT),
+        Err(SniffError::Io(_))
+    ));
+    let mut d = Duplex::new(vec![]);
+    d.r.fail_timeout = true;
+    assert!(matches!(
+        serve_status(&mut d, &[], STATUS, ANSWER_TIMEOUT),
+        Err(SniffError::Io(_))
+    ));
+    // No time at all.
+    let mut d = Duplex::new(vec![Ok(frame(0, &[]))]);
+    assert!(matches!(
+        serve_status(&mut d, &[], STATUS, Duration::ZERO),
+        Err(SniffError::Timeout)
+    ));
+    // The client went away before the response, or before the pong.
+    let mut d = Duplex::new(vec![Ok(frame(0, &[]))]);
+    d.fail_write = true;
+    assert!(matches!(
+        serve_status(&mut d, &[], STATUS, ANSWER_TIMEOUT),
+        Err(SniffError::Io(_))
+    ));
+    let mut d = Duplex::new(vec![]);
+    d.fail_write = true;
+    assert!(matches!(
+        serve_status(&mut d, &ping_packet(), STATUS, ANSWER_TIMEOUT),
+        Err(SniffError::Malformed(_)) // a ping first is refused before any write
+    ));
+}
+
+#[test]
+fn a_slowloris_status_client_gets_one_deadline() {
+    let (mut c, mut s) = pair();
+    // The request a byte, then nothing.
+    c.write_all(&[1]).unwrap();
+    let t = Instant::now();
+    assert!(matches!(
+        serve_status(&mut s, &[], STATUS, Duration::from_millis(150)),
+        Err(SniffError::Timeout)
+    ));
+    assert!(t.elapsed() < Duration::from_secs(2));
+    // Over a real socket the whole exchange works.
+    let (mut c, mut s) = pair();
+    let mut rest = frame(0, &[]);
+    rest.extend(ping_packet());
+    c.write_all(&rest).unwrap();
+    serve_status(&mut s, &[], STATUS, ANSWER_TIMEOUT).unwrap();
+    let mut want = status_response(STATUS);
+    want.extend(ping_packet());
+    let mut got = vec![0; want.len()];
+    c.read_exact(&mut got).unwrap();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn login_disconnect_is_a_login_state_packet_with_the_reason() {
+    let reason = text_json("Server is starting");
+    assert_eq!(reason, r#"{"text":"Server is starting"}"#);
+    let mut out = Vec::new();
+    login_disconnect(&mut out, &reason).unwrap();
+    assert_eq!(out, status_response(&reason), "id 0x00 + one JSON string");
+    let mut d = Duplex::new(vec![]);
+    d.fail_write = true;
+    assert!(login_disconnect(&mut d, &reason).is_err());
+    // Quotes and non-ASCII stay valid JSON.
+    let v: serde_json::Value = serde_json::from_str(&text_json("“Bob” — 🙂")).unwrap();
+    assert_eq!(v["text"], "“Bob” — 🙂");
+}
+
+/// Decodes a legacy kick packet's UTF-16BE fields.
+fn legacy_fields(b: &[u8]) -> Vec<String> {
+    assert_eq!(b[0], 0xFF);
+    let n = usize::from(u16::from_be_bytes([b[1], b[2]]));
+    let units: Vec<u16> = b[3..]
+        .chunks(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .collect();
+    assert_eq!(units.len(), n);
+    String::from_utf16(&units)
+        .unwrap()
+        .split('\0')
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn legacy_pings_get_the_status_in_the_1_6_kick_format() {
+    let v: serde_json::Value = serde_json::from_str(STATUS).unwrap();
+    assert_eq!(
+        legacy_fields(&legacy_status(&v)),
+        ["§1", "777", "Paper 26.3", "hi", "0", "20"]
+    );
+    // Missing fields have defaults; a NUL can't split the MOTD; components flatten.
+    let v = serde_json::json!({ "description": { "text": "a\0b", "extra": [{ "text": "!" }] } });
+    assert_eq!(
+        legacy_fields(&legacy_status(&v)),
+        ["§1", "-1", "", "ab!", "0", "0"]
+    );
+    assert_eq!(
+        legacy_fields(&legacy_status(&serde_json::json!({}))),
+        ["§1", "-1", "", "", "0", "0"]
+    );
+}
+
+#[test]
+fn asleep_and_starting_statuses_derive_from_the_servers_own() {
+    let live = serde_json::json!({
+        "version": { "name": "Paper 26.3", "protocol": 777 },
+        "players": { "max": 20, "online": 3, "sample": [{ "name": "Steve", "id": "0" }] },
+        "description": { "text": "My world" },
+        "favicon": "data:image/png;base64,AA==",
+    });
+    let asleep = asleep_status(&live);
+    assert_eq!(asleep["players"], serde_json::json!({ "max": 20, "online": 0 }));
+    assert_eq!(asleep["favicon"], live["favicon"]);
+    assert_eq!(asleep["version"], live["version"]);
+    let starting = starting_status(&asleep, "Starting… ");
+    assert_eq!(
+        starting["description"],
+        serde_json::json!({ "text": "Starting… ", "extra": [{ "text": "My world" }] })
+    );
+    assert_eq!(
+        crate::mc::slp::flatten_text(&starting["description"]),
+        "Starting… My world"
+    );
+    // Odd shapes: no players object, a plain-string MOTD, no MOTD, not an object at all.
+    let odd = serde_json::json!({ "players": 5, "description": "x" });
+    assert_eq!(asleep_status(&odd), odd);
+    assert_eq!(
+        starting_status(&odd, "S ")["description"],
+        serde_json::json!({ "text": "S ", "extra": ["x"] })
+    );
+    assert_eq!(
+        starting_status(&serde_json::json!({}), "S ")["description"],
+        serde_json::json!({ "text": "S ", "extra": [""] })
+    );
+    assert_eq!(starting_status(&serde_json::json!(1), "S "), serde_json::json!(1));
+    let p = placeholder_status("lobby is asleep");
+    assert_eq!(p["version"]["protocol"], -1);
+    assert_eq!(crate::mc::slp::flatten_text(&p["description"]), "lobby is asleep");
+    let (_, players, motd) = crate::mc::slp::summarize(&p).unwrap();
+    assert_eq!(
+        (players.map(|p| p.online), motd.as_str()),
+        (Some(0), "lobby is asleep")
+    );
+}

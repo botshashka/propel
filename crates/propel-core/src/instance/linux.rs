@@ -45,6 +45,8 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const SLP_POLL: Duration = Duration::from_millis(1);
 const SLP_CONNECT: Duration = Duration::from_millis(20);
 const SLP_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long [`Live::status_json`] gives the server (a loaded one may answer slower).
+pub const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often a ready instance's thread checks its VM and its stop flag.
 const MONITOR: Duration = Duration::from_millis(50);
 /// How often a ready instance refreshes the UFFD counters in its record.
@@ -290,6 +292,7 @@ pub fn restore(spec: &SpawnSpec, dir: &Path, recorder: &Recorder, mut p: Prepare
     let release = p.release.take().expect("a fresh admission holds its slot");
     let mut held = Held::leased(slot, dir.to_path_buf(), release);
     // Clients wait (not refused) until the guest answers an SLP.
+    forwarder.set_proxy_protocol(spec.proxy_protocol);
     forwarder.starting(Instant::now() + API_TIMEOUT + LOAD_TIMEOUT + timeout);
     held.forwarder = Some(forwarder);
     held.admission = p.admission.take();
@@ -466,6 +469,7 @@ pub fn cold_boot(
     let forwarder = p.forwarder.take().expect("a fresh admission holds its forwarder");
     let release = p.release.take().expect("a fresh admission holds its slot");
     let mut held = Held::leased(slot, dir.to_path_buf(), release);
+    forwarder.set_proxy_protocol(spec.proxy_protocol);
     forwarder.starting(Instant::now() + API_TIMEOUT + timeout);
     held.forwarder = Some(forwarder);
     held.admission = p.admission.take();
@@ -697,6 +701,12 @@ impl Live {
             .as_ref()
             .map(|f| f.handle().players())
             .unwrap_or_default()
+    }
+
+    /// The status JSON the server answers SLP with right now (`None` when it doesn't in
+    /// [`STATUS_TIMEOUT`]): what its wake-on-join gateway serves once it sleeps.
+    pub fn status_json(&self) -> Option<serde_json::Value> {
+        slp::status_json(self.direct, STATUS_TIMEOUT).ok()
     }
 
     /// Holds new connections (they wait, unrefused) until `until`.

@@ -11,7 +11,7 @@ use propel_proto::api::{
     Health, HealthStatus, HibernatePhase, HibernatePlayers, HibernateRequest, HostSummary, HugepageInfo,
     HugepagePolicy, Instance, InstancePort, InstanceState, LogEvent, MemoryBacking, MemoryBackingInfo,
     PortProto, PortRole, PruneRequest, PruneResponse, ResetRequest, ShellExecResponse, SlotInfo, Snapshot,
-    Timings, Volume, VolumeLease, VolumeServer, WaitMode, WakeRequest,
+    Timings, Volume, VolumeLease, VolumeServer, WaitMode, WakePolicy, WakeRequest,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -137,6 +137,8 @@ pub fn instance(n: u32, name: Option<String>, snapshot: &str) -> Instance {
         transferred: None,
         volume: None,
         volume_name: None,
+        wake: None,
+        proxy_protocol: false,
     }
 }
 
@@ -224,6 +226,18 @@ fn attach(s: &mut FakeState, arg: &str, snapshot: &str, instance: &str) -> Resul
     Ok(v.clone())
 }
 
+/// An instance going to sleep: its gateway on its game port's host address, with `on_join`.
+fn set_gateway(i: &mut Instance) {
+    let address = i.ports.first().and_then(|p| p.host.clone());
+    if let Some(w) = i.wake.as_mut() {
+        w.gateway = if w.policy.on_join {
+            address.or_else(|| i.slot.map(|n| format!("127.0.0.1:{}", 25600 + 20 * n)))
+        } else {
+            None
+        };
+    }
+}
+
 fn not_found(kind: &str, id: &str) -> PropelError {
     PropelError::NotFound {
         kind: kind.into(),
@@ -306,6 +320,15 @@ impl Backend for FakeBackend {
             slots: SlotInfo {
                 total: 8,
                 used: u32::try_from(s.instances.len()).unwrap_or(u32::MAX),
+                asleep: Some(
+                    u32::try_from(
+                        s.exited
+                            .iter()
+                            .filter(|i| i.wake.as_ref().is_some_and(|w| w.gateway.is_some()))
+                            .count(),
+                    )
+                    .unwrap_or(u32::MAX),
+                ),
             },
             instances: u32::try_from(s.instances.len()).unwrap_or(u32::MAX),
             prepares_in_flight: s.prepares_in_flight,
@@ -316,6 +339,7 @@ impl Backend for FakeBackend {
             },
             pid: Some(4242),
             max_instances: Some(s.capacity),
+            max_asleep: Some(64),
             capacity_waiters: Some(0),
             disk_tiers_pending: Some(s.disk_tiers_pending),
             reconcile: Some(propel_proto::api::ReconcileReport::default()),
@@ -475,6 +499,12 @@ impl Backend for FakeBackend {
                 "--volume attaches one instance: count must be 1".into(),
             ));
         }
+        if req.wake.is_some() && req.volume.is_none() {
+            return Err(PropelError::InvalidArgument("wake needs a volume".into()));
+        }
+        if let Some(why) = req.wake.as_ref().and_then(WakePolicy::problem) {
+            return Err(PropelError::InvalidArgument(why));
+        }
         let found = s
             .snapshots
             .iter()
@@ -545,7 +575,12 @@ impl Backend for FakeBackend {
                 let v = attach(&mut s, arg, &snap, &i.id)?;
                 i.volume = Some(v.id);
                 i.volume_name = v.name;
+                i.wake = Some(propel_proto::api::InstanceWake {
+                    policy: req.wake.clone().unwrap_or_default(),
+                    ..Default::default()
+                });
             }
+            i.proxy_protocol = req.proxy_protocol;
             s.instances.push(i.clone());
             out.push(i);
         }
@@ -718,6 +753,7 @@ impl Backend for FakeBackend {
         asleep.snapshot = snap;
         asleep.snapshot_name = None;
         asleep.pid = None;
+        set_gateway(&mut asleep);
         asleep.ports.clear();
         asleep.timings_ms = Timings {
             flush: Some(40.0),
@@ -774,6 +810,11 @@ impl Backend for FakeBackend {
         w.snapshot_name.clone_from(&i.snapshot_name);
         w.volume = i.volume.clone();
         w.volume_name = i.volume_name.clone();
+        w.wake = i.wake.clone().map(|mut x| {
+            x.gateway = None;
+            x
+        });
+        w.proxy_protocol = i.proxy_protocol;
         if !restore {
             w.timings_ms = Timings {
                 api_to_ready: Some(20_000.0),
@@ -784,6 +825,33 @@ impl Backend for FakeBackend {
         s.exited.retain(|x| x.id != i.id);
         s.instances.push(w.clone());
         Ok(w)
+    }
+
+    fn set_wake_policy(&self, arg: &str, policy: WakePolicy) -> Result<Instance> {
+        let mut s = self.enter(
+            "set_wake_policy",
+            format!("set_wake_policy {arg} on_join={}", policy.on_join),
+        )?;
+        if let Some(why) = policy.problem() {
+            return Err(PropelError::InvalidArgument(why));
+        }
+        let FakeState {
+            instances, exited, ..
+        } = &mut *s;
+        let i = instances
+            .iter_mut()
+            .chain(exited.iter_mut())
+            .find(|i| i.id == arg || i.name.as_deref() == Some(arg) || i.id.starts_with(arg))
+            .ok_or_else(|| not_found("instance", arg))?;
+        if i.volume.is_none() {
+            return Err(crate::volume::no_volume(&i.id));
+        }
+        let w = i.wake.get_or_insert_with(Default::default);
+        w.policy = policy;
+        if i.state.is_sleeping() {
+            set_gateway(i);
+        }
+        Ok(i.clone())
     }
 
     fn create_volume(&self, req: CreateVolumeRequest) -> Result<Volume> {

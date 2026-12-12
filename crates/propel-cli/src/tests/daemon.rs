@@ -1555,6 +1555,57 @@ fn hibernate_streams_its_phases_and_wake_brings_it_back() {
 }
 
 #[test]
+fn an_asleep_instance_lists_its_wake_on_join_address() {
+    let d = Daemon::start();
+    let r = d.run(&[
+        "spawn",
+        "lp-demo",
+        "--volume",
+        "w",
+        "--name",
+        "smp",
+        "--proxy-protocol",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let last = d.fake.state().last_spawn.clone().unwrap();
+    assert!(last.proxy_protocol && last.wake.is_none());
+    let live = d.run(&["--json", "ls"]).json()[0].clone();
+    let address = live["ports"][0]["host"].as_str().unwrap().to_owned();
+    d.run(&["hibernate", "smp"]);
+    // Asleep: no ports, but the gateway answers on the same address.
+    let r = d.run(&["ls"]);
+    let row = r.out.lines().nth(1).unwrap();
+    assert!(row.contains("asleep") && row.contains(&address), "{}", r.out);
+    let j = d.run(&["--json", "ls"]).json();
+    assert_eq!(j[0]["wake"]["gateway"], address.as_str());
+    // Without wake on join an asleep instance has no address.
+    d.run(&[
+        "spawn",
+        "lp-demo",
+        "--volume",
+        "w2",
+        "--name",
+        "b",
+        "--no-wake-on-join",
+    ]);
+    assert_eq!(
+        d.fake
+            .state()
+            .last_spawn
+            .as_ref()
+            .unwrap()
+            .wake
+            .as_ref()
+            .map(|w| w.on_join),
+        Some(false)
+    );
+    d.run(&["hibernate", "b"]);
+    let r = d.run(&["ls"]);
+    let row = r.out.lines().find(|l| l.starts_with("b ")).unwrap();
+    assert!(row.contains("–"), "{}", r.out);
+}
+
+#[test]
 fn a_hibernate_stream_without_a_result_is_an_error() {
     let d = Daemon::start();
     d.run(&["spawn", "lp-demo", "--volume", "w"]);

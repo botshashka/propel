@@ -20,7 +20,7 @@ use futures_util::StreamExt;
 use propel_proto::api::{
     API_HEADER, BuildEvent, BuildPhase, CreateInstanceRequest, CreateSnapshotRequest, CreateVolumeRequest,
     ExecRequest, HibernateEvent, HibernatePhase, HibernateRequest, MAX_SPAWN_COUNT, NDJSON, PruneRequest,
-    ResetRequest, SHA256_HEADER, WakeRequest,
+    ResetRequest, SHA256_HEADER, WakePolicy, WakeRequest,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -226,7 +226,7 @@ pub fn router(backend: Arc<dyn Backend>, activity: Arc<Activity>) -> Router {
         .route("/v1/instances/{id}/exec", post(exec))
         .route("/v1/instances/{id}/logs", get(logs))
         .route("/v1/instances/{id}/hibernate", post(hibernate))
-        .route("/v1/instances/{id}/wake", post(wake))
+        .route("/v1/instances/{id}/wake", post(wake).put(set_wake_policy))
         .route("/v1/volumes", post(create_volume).get(list_volumes))
         .route("/v1/volumes/{id}", get(get_volume).delete(delete_volume))
         .route("/v1/proxies", any(reserved))
@@ -550,6 +550,15 @@ async fn wake(
 ) -> Result<Response, ApiError> {
     let _g = InFlight::new(&app.activity);
     Ok(Json(blocking(&app, move |b| b.wake(&id, req)).await?).into_response())
+}
+
+async fn set_wake_policy(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    ApiJson(policy): ApiJson<WakePolicy>,
+) -> Result<Response, ApiError> {
+    let _g = InFlight::new(&app.activity);
+    Ok(Json(blocking(&app, move |b| b.set_wake_policy(&id, policy)).await?).into_response())
 }
 
 async fn create_volume(

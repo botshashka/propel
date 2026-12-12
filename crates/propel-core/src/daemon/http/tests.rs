@@ -857,3 +857,108 @@ async fn hibernate_streams_its_phases_and_wake_brings_the_instance_back() {
     let g = send(&r, "POST", "/v1/instances/nope/wake", None, &[]).await;
     assert_eq!(g.status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn wake_on_join_policies_are_set_at_spawn_and_by_put() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    // `wake` needs a volume, and is validated.
+    let g = send(
+        &r,
+        "POST",
+        "/v1/instances",
+        Some(json!({"snapshot": "lp-demo", "wake": {"on_join": false}})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::BAD_REQUEST, "invalid_argument")
+    );
+    let g = send(
+        &r,
+        "POST",
+        "/v1/instances",
+        Some(json!({"snapshot": "lp-demo", "volume": "w", "wake": {"hold_ms": 10}})),
+        &[],
+    )
+    .await;
+    assert_eq!(g.status, StatusCode::BAD_REQUEST);
+    assert!(g.json()["error"]["message"].as_str().unwrap().contains("hold_ms"));
+    let g = send(
+        &r,
+        "POST",
+        "/v1/instances",
+        Some(json!({"snapshot": "lp-demo", "volume": "w",
+            "wake": {"known_players": ["Alice"]}, "proxy_protocol": true})),
+        &[],
+    )
+    .await;
+    assert_eq!(g.status, StatusCode::CREATED, "{:?}", g.json());
+    let i = g.json();
+    let ins = i["id"].as_str().unwrap().to_owned();
+    assert_eq!(i["wake"]["policy"]["known_players"], json!(["Alice"]));
+    assert_eq!(i["proxy_protocol"], true);
+    assert!(i["wake"].get("gateway").is_none(), "no gateway while it runs");
+    // Asleep: its gateway answers on the game port's address.
+    let g = send(&r, "POST", &format!("/v1/instances/{ins}/hibernate"), None, &[]).await;
+    let asleep = g.json();
+    assert_eq!(asleep["state"], "asleep");
+    assert_eq!(asleep["wake"]["gateway"], i["ports"][0]["host"]);
+    let h = send(&r, "GET", "/v1/health", None, &[]).await.json();
+    assert_eq!(
+        (h["slots"]["asleep"].as_u64(), h["max_asleep"].as_u64()),
+        (Some(1), Some(64))
+    );
+    // Turned off: no gateway; on again with a body that isn't a policy: 400.
+    let uri = format!("/v1/instances/{ins}/wake");
+    let g = send(&r, "PUT", &uri, Some(json!({"on_join": false})), &[]).await;
+    assert_eq!(g.status, StatusCode::OK);
+    assert_eq!(g.json()["wake"]["policy"]["on_join"], false);
+    assert!(g.json()["wake"].get("gateway").is_none());
+    let g = send(&r, "PUT", &uri, Some(json!({"on_join": true, "holdms": 1})), &[]).await;
+    assert_eq!(g.status, StatusCode::BAD_REQUEST);
+    let g = send(
+        &r,
+        "PUT",
+        &uri,
+        Some(json!({"known_players": ["not a name"]})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::BAD_REQUEST, "invalid_argument")
+    );
+    let g = send(&r, "PUT", &uri, Some(json!({})), &[]).await;
+    assert_eq!(g.json()["wake"]["gateway"], i["ports"][0]["host"]);
+    // An instance without a volume has no wake policy; an unknown one is 404.
+    let g = send(
+        &r,
+        "POST",
+        "/v1/instances",
+        Some(json!({"snapshot": "lp-demo"})),
+        &[],
+    )
+    .await;
+    let plain = g.json()["id"].as_str().unwrap().to_owned();
+    let g = send(
+        &r,
+        "PUT",
+        &format!("/v1/instances/{plain}/wake"),
+        Some(json!({})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::CONFLICT, "durable_ineligible")
+    );
+    let g = send(&r, "PUT", "/v1/instances/nope/wake", Some(json!({})), &[]).await;
+    assert_eq!(g.status, StatusCode::NOT_FOUND);
+    // Woken: the policy stays, the gateway goes.
+    let g = send(&r, "POST", &uri, None, &[]).await;
+    assert_eq!(g.json()["state"], "ready");
+    assert!(g.json()["wake"].get("gateway").is_none());
+    assert_eq!(g.json()["proxy_protocol"], true);
+}

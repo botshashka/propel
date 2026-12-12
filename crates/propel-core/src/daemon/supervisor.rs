@@ -47,7 +47,7 @@ use propel_proto::api::{
     DeleteInstanceResponse, DeleteVolumeResponse, ExecKind, Health, HealthStatus, HibernatePhase,
     HibernateRequest, HostSummary, HugepageInfo, HugepagePolicy, Instance, InstanceState, LogEvent,
     MemoryBackingInfo, PruneRequest, PruneResponse, ReconcileReport, ResetRequest, SlotInfo, Snapshot,
-    Volume, WaitMode, WakeRequest,
+    Volume, WaitMode, WakePolicy, WakeRequest,
 };
 use propel_proto::guest::LaunchEgress;
 use serde_json::Value;
@@ -81,6 +81,9 @@ pub struct DaemonConfig {
     pub static_hugepages: bool,
     /// The instance cap (`--max-instances`): the slot pool's size.
     pub max_instances: u32,
+    /// The most asleep instances that keep their slot as a wake-on-join gateway
+    /// (`--max-asleep`).
+    pub max_asleep: u32,
     pub net: SlotNet,
     pub transport: Arc<dyn crate::assets::download::Transport>,
     pub version: String,
@@ -130,7 +133,13 @@ impl Table {
             .map(|(id, l)| Listed {
                 id: id.clone(),
                 dir: dir(id),
-                record: Some(l.recorder.get()),
+                record: Some({
+                    let mut r = l.recorder.get();
+                    if let Some(c) = &l.durable {
+                        c.overlay(&mut r);
+                    }
+                    r
+                }),
                 live: true,
             })
             .chain(self.exited.iter().map(|i| Listed {
@@ -141,6 +150,7 @@ impl Table {
                     holder_pid: 0,
                     clock_offset_ms: 0,
                     inject_entropy: true,
+                    gateway_status: None,
                 }),
                 live: false,
             }))
@@ -206,6 +216,7 @@ struct Knobs {
     started_mono_ns: i64,
     /// `wait_capacity_ms`: until when a capacity refusal is waited out.
     deadline: Option<Instant>,
+    proxy_protocol: bool,
 }
 
 /// What an instance thread is handed besides its spec.
@@ -270,6 +281,7 @@ impl Supervisor {
             PoolConfig {
                 net: cfg.net,
                 size: cfg.max_instances as usize,
+                max_asleep: cfg.max_asleep as usize,
                 lock_dir: PathBuf::from(SLOT_LOCK_DIR),
                 netns_dir: PathBuf::from(crate::net::slots::NETNS_DIR),
                 bind: Ipv4Addr::LOCALHOST,
@@ -307,29 +319,42 @@ impl Supervisor {
             sleeping: sleeping.into_iter().map(|r| (r.instance.id.clone(), r)).collect(),
             ..Table::default()
         };
-        Ok(Supervisor {
-            inner: Arc::new(Inner {
-                cfg,
-                gate,
-                pool,
-                disk,
-                table: Mutex::new(table),
-                claimed: Mutex::new(BTreeSet::new()),
-                builds: Mutex::new(BTreeMap::new()),
-                builds_done: Condvar::new(),
-                next_build: AtomicU64::new(0),
-                reconcile: report,
-                baseline,
-                shut: AtomicBool::new(false),
-                _daemon_lock: daemon_lock,
-            }),
-        })
+        let inner = Arc::new(Inner {
+            cfg,
+            gate,
+            pool,
+            disk,
+            table: Mutex::new(table),
+            claimed: Mutex::new(BTreeSet::new()),
+            builds: Mutex::new(BTreeMap::new()),
+            builds_done: Condvar::new(),
+            next_build: AtomicU64::new(0),
+            reconcile: report,
+            baseline,
+            shut: AtomicBool::new(false),
+            _daemon_lock: daemon_lock,
+        });
+        let gateways = inner.reconcile_gateways();
+        if gateways > 0 {
+            crate::logln!("propel serve: reconcile: {gateways} wake-on-join gateway(s) back on their slots");
+        }
+        Ok(Supervisor { inner })
     }
 }
 
 impl Inner {
     fn run(&self) -> &Path {
         &self.cfg.store.run
+    }
+
+    /// `i` with its wake-on-join gateway's counters (kept by its slot's forwarder).
+    fn with_stats(&self, mut i: Instance) -> Instance {
+        if let (Some(w), Some(n)) = (i.wake.as_mut(), i.slot.and_then(|s| u16::try_from(s).ok()))
+            && let Some(g) = self.pool.gate(n)
+        {
+            w.stats = g.wake_stats();
+        }
+        i
     }
 
     fn hot_env(&self) -> SystemHot {
@@ -512,6 +537,8 @@ impl Inner {
             cgroup: self.cfg.cgroup,
             chunks: None,
             volume_disk: None,
+            keep_slot: false,
+            proxy_protocol: k.proxy_protocol,
         }
     }
 
@@ -580,6 +607,7 @@ impl Inner {
                 want: spec.slot,
                 id: &spec.id,
                 egress: spec.egress,
+                keep: spec.keep_slot,
             })?;
             let a = admit(
                 self.run(),
@@ -764,7 +792,8 @@ impl Inner {
             },
             slots: SlotInfo {
                 total: u32::try_from(self.pool.size()).unwrap_or(u32::MAX),
-                used: u32::try_from(self.pool.size() - self.pool.free()).unwrap_or(u32::MAX),
+                used: u32::try_from(self.pool.used()).unwrap_or(u32::MAX),
+                asleep: Some(u32::try_from(self.pool.asleep()).unwrap_or(u32::MAX)),
             },
             instances: u32::try_from(live).unwrap_or(u32::MAX),
             prepares_in_flight: u32::try_from(guard(&self.builds).len()).unwrap_or(u32::MAX),
@@ -775,6 +804,7 @@ impl Inner {
             },
             pid: Some(std::process::id()),
             max_instances: Some(self.cfg.max_instances),
+            max_asleep: Some(self.cfg.max_asleep),
             capacity_waiters: Some(self.gate.waiters()),
             disk_tiers_pending: Some(self.disk.pending()),
             reconcile: Some(self.reconcile.clone()),
@@ -1030,6 +1060,11 @@ impl Backend for Supervisor {
         if req.volume.is_some() {
             return inner.spawn_volume(req);
         }
+        if req.wake.is_some() {
+            return Err(PropelError::InvalidArgument(
+                "wake (wake on join) needs a volume: an instance without one never sleeps".into(),
+            ));
+        }
         if req.snapshot.is_empty() {
             return Err(PropelError::InvalidArgument("spawn needs a snapshot".into()));
         }
@@ -1041,6 +1076,7 @@ impl Backend for Supervisor {
             started_mono_ns: instance::mono_ns(),
             deadline: (req.wait_capacity_ms > 0)
                 .then(|| Instant::now() + Duration::from_millis(req.wait_capacity_ms)),
+            proxy_protocol: req.proxy_protocol,
         };
         if let Some(n) = &req.name {
             crate::build::check_name(n)?;
@@ -1091,12 +1127,20 @@ impl Backend for Supervisor {
             .into_iter()
             .filter(|l| all || l.live || l.record.as_ref().is_some_and(|r| r.instance.state.is_sleeping()))
             .filter_map(|l| l.view())
+            .map(|i| self.inner.with_stats(i))
             .collect()
     }
 
     fn get_instance(&self, arg: &str) -> Result<Instance> {
         let l = self.inner.find(arg)?;
-        l.view().ok_or_else(|| not_running(&l))
+        let i = l.view().ok_or_else(|| not_running(&l))?;
+        Ok(self.inner.with_stats(i))
+    }
+
+    fn set_wake_policy(&self, arg: &str, policy: WakePolicy) -> Result<Instance> {
+        self.inner.refuse_if_shut()?;
+        let i = self.inner.set_wake_policy(arg, policy)?;
+        Ok(self.inner.with_stats(i))
     }
 
     fn reset(&self, arg: &str, req: ResetRequest) -> Result<Instance> {
@@ -1123,6 +1167,7 @@ impl Backend for Supervisor {
             timeout_ms: req.timeout_ms,
             started_mono_ns: started,
             deadline: Some(Instant::now() + Duration::from_millis(req.timeout_ms.max(1))),
+            proxy_protocol: r.instance.proxy_protocol,
         };
         let plan = inner.plan(&r.instance.snapshot, false, k.deadline)?;
         let spec = inner.spec(&plan, r.instance.name.clone(), Some(slot), &k);
@@ -1286,7 +1331,8 @@ impl Backend for Supervisor {
 
     fn wake(&self, arg: &str, req: WakeRequest) -> Result<Instance> {
         self.inner.refuse_if_shut()?;
-        self.inner.wake(arg, req)
+        let i = self.inner.wake(arg, req)?;
+        Ok(self.inner.with_stats(i))
     }
 
     fn create_volume(&self, req: CreateVolumeRequest) -> Result<Volume> {
@@ -1305,6 +1351,10 @@ impl Backend for Supervisor {
         self.inner.delete_volume(arg, force)
     }
 
+    /// Instances asleep — wake-on-join gateways included — are not work: an idle-exit daemon
+    /// (the macOS VM, where Lima forwards game ports only while it runs) may stop with them, and
+    /// its next start re-binds their gateways. A wake or a hibernate in flight has a VM thread,
+    /// so it is `live` and holds the daemon up.
     fn busy(&self) -> bool {
         let inner = &self.inner;
         let live = guard(&inner.table).live.len();

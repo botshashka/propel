@@ -67,8 +67,11 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `Runner`, plus the slot lock; `forward`: pre-bound `127.0.0.1` port blocks gated idle →
   starting → live, and draining for a zero-kick reset; a `GateHandle` drives a forwarder's gate
   from outside; the pool's forwarders sniff the game port's handshake (listener 0 only) to track
-  `ConnectedPlayer`s and rewrite a transfer's intent 3 → 2), `vsock` (STEP on 53, control on 52),
-  `mc::slp` (Server List Ping), `mc::handshake` (the bounded Handshake + Login Start sniffer, and
+  `ConnectedPlayer`s and rewrite a transfer's intent 3 → 2; `Sleeping` is the wake-on-join
+  gateway: cached status, one coalesced wake per admitted login, held logins replayed or sent a
+  Login `Disconnect`; `proxy`: the opt-in PROXY v2 header), `vsock` (STEP on 53, control on 52),
+  `mc::slp` (Server List Ping), `mc::handshake` (the bounded Handshake + Login Start sniffer, the gateway's own
+  answers — `serve_status`, `legacy_status`, `login_disconnect`, `asleep_status` — and
   the console-safe `transfer_host` / `safe_player` / `transfer_command`), `mc::join` (the
   build's warmup join: an offline login as `PropelWarmup` through configuration into Play, at the
   SLP's protocol, compression and Known Packs handled, bounded by one deadline),
@@ -111,14 +114,18 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `/v1/proxies` → 501), `listen` serves it on the Unix socket (peer credentials logged) and the
   bearer-token TCP listener, with systemd socket activation, `--idle-exit` and SIGTERM/SIGINT;
   `gate` is the FIFO capacity queue (`--wait-capacity`, priority turns for `reset`), `pool` the
-  pre-built slot pool (each slot's `GateHandle` kept, leased or not), `handoff` the zero-kick
+  pre-built slot pool (each slot's `GateHandle` kept, leased or not; slots *kept* by a
+  wake-on-join instance across its VMs, grown past `size` up to `--max-asleep` gateways), `handoff` the zero-kick
   reset (drain → `minecraft:transfer` per player → wait → hand the gate off), `disk` the
   background disk-tier jobs, `convert` / `sweep` the store-side pieces. `daemon::supervisor` (Linux) is the real backend: one thread per instance
   under `boot::with_cancel`, startup `reconcile`, shutdown back to baseline;
   `daemon::supervisor::durable` is the volume-backed side: `spawn --volume`, `hibernate`
   (flush → prep → pause → snapshot → compress → commit, then the superseded snapshot goes),
   `wake` (concurrent wakes share one `Ctl` report), kill's flush, the volume routes and the
-  reconcile of `instances.d` (non-asleep → `stopped`, stale leases released); `daemon::fake`
+  reconcile of `instances.d` (non-asleep → `stopped`, stale leases released), and wake on join
+  (`gateway`: the kept slot's forwarder `Sleeping` on the status captured at ready and before the
+  pause, persisted in the record; `wake_hook` runs `wake` on a thread; `reconcile_gateways`
+  re-binds them at start; `PUT …/wake` sets the `WakePolicy`); `daemon::fake`
   (feature `testkit`) is a scripted backend for API and CLI tests on any host. A spawn keeps
   `store.lock` (shared) and the hot tier's warm lock until its restores have reported, even while
   queued for capacity, so neither `rm`/`prune` nor a conversion removes what they restore from:
@@ -253,6 +260,12 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   hibernate snapshot is removed only after. A failure before the pause (the flush, a busy store)
   leaves the instance `ready`; one after it, before the commit, leaves it `stopped`, its volume
   intact. A wake refused before its fork leaves an `asleep` instance asleep.
+- **A wake-on-join gateway never wakes for a ping, garbage or a refused name**: only a `Login
+  Start` the policy admits calls the wake hook, once per wake (later logins join it), and the
+  hook never blocks the connection thread. A held login reaches the guest only once it is live,
+  its prefix replayed before any guest byte (encryption stays end to end), or gets a Login
+  `Disconnect` — never a silent close. A kept slot is leased only by its keeper; `kill` unkeeps
+  it (idle), and asleep instances never count as `busy`.
 - **A committed hibernate snapshot is kept:** `snapshots rm` refuses one an `asleep` instance
   wakes from (`--force` leaves it `stopped`), and `prune` (any flag) keeps one a volume's
   `committed_snapshot` or an `asleep` record names.

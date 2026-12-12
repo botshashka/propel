@@ -66,9 +66,9 @@ struct Fx {
 }
 
 /// Fixtures per test binary: [`port_base_of`] fails past it rather than reuse a live range.
-const FIXTURES: u16 = 15;
+const FIXTURES: u16 = 30;
 
-/// Fixture `k`'s port base in a process with id `pid`: 400 ports (20 slots) each, all in
+/// Fixture `k`'s port base in a process with id `pid`: 200 ports (10 slots) each, all in
 /// 20000–31999, below Linux's ephemeral range (32768–60999). A fixture port in that range could
 /// already be some other test's `bind(:0)` or outgoing connection, and the pool would open
 /// without that slot. Two halves of [`FIXTURES`], picked by pid, for binaries side by side.
@@ -77,7 +77,7 @@ fn port_base_of(pid: u32, k: u16) -> u16 {
         k < FIXTURES,
         "more than {FIXTURES} pool fixtures: give port_base_of more room"
     );
-    20_000 + (pid % 2) as u16 * 6_000 + k * 400
+    20_000 + (pid % 2) as u16 * 6_000 + k * 200
 }
 
 /// The next fixture's port base.
@@ -92,10 +92,10 @@ fn fixture_ports_stay_below_the_ephemeral_range_and_apart() {
         .flat_map(|pid| (0..FIXTURES).map(move |k| port_base_of(pid, k)))
         .collect();
     for b in &bases {
-        assert!((20_000..=32_000 - 400).contains(b), "{b}");
+        assert!((20_000..=32_000 - 200).contains(b), "{b}");
     }
     bases.sort_unstable();
-    assert!(bases.windows(2).all(|w| w[1] - w[0] >= 400), "{bases:?}");
+    assert!(bases.windows(2).all(|w| w[1] - w[0] >= 200), "{bases:?}");
     assert!(std::panic::catch_unwind(|| port_base_of(1, FIXTURES)).is_err());
 }
 
@@ -120,6 +120,10 @@ impl Fx {
     }
 
     fn open(&self, size: usize) -> Arc<SlotPool> {
+        self.open_with(size, 0)
+    }
+
+    fn open_with(&self, size: usize, max_asleep: usize) -> Arc<SlotPool> {
         let released = self.released.clone();
         SlotPool::open(
             PoolConfig {
@@ -129,6 +133,7 @@ impl Fx {
                 netns_dir: self.runner.netns.clone(),
                 bind: Ipv4Addr::LOCALHOST,
                 runner: self.runner.clone(),
+                max_asleep,
             },
             Box::new(move || {
                 released.fetch_add(1, Ordering::SeqCst);
@@ -147,6 +152,7 @@ fn req(id: &str) -> LeaseRequest<'_> {
         want: None,
         id,
         egress: LaunchEgress::None,
+        keep: false,
     }
 }
 
@@ -406,6 +412,7 @@ fn a_slot_range_that_runs_out_gives_a_smaller_pool() {
             netns_dir: fx.runner.netns.clone(),
             bind: Ipv4Addr::LOCALHOST,
             runner: fx.runner.clone(),
+            max_asleep: 0,
         },
         Box::new(|| {}),
     )
@@ -585,4 +592,152 @@ fn a_lapsed_reservation_idles_a_hand_off_nobody_took() {
     let x = pool.lease(&req("ins_x")).unwrap();
     assert!(!gate.handed_off(), "nothing handed to an unrelated spawn");
     drop(x);
+}
+
+fn keep(id: &str) -> LeaseRequest<'_> {
+    LeaseRequest {
+        keep: true,
+        ..req(id)
+    }
+}
+
+fn sleep_gate() -> Arc<crate::net::forward::Sleep> {
+    Arc::new(crate::net::forward::Sleep::new(
+        &crate::mc::handshake::placeholder_status("asleep"),
+        &propel_proto::api::WakePolicy::default(),
+        Arc::new(|_: &str| crate::net::forward::WakeDecision::Waking),
+    ))
+}
+
+/// A VM in a leased slot ends (its instance hands the slot back).
+fn end_vm(l: Lease) -> u16 {
+    let (slot, f, release) = l.into_parts();
+    release(Some(f));
+    slot.n
+}
+
+#[test]
+fn a_kept_slot_outlives_its_vm_and_becomes_the_gateway() {
+    let fx = Fx::new();
+    let pool = fx.open_with(1, 2);
+    // Dropped unused, a lease that would have kept the slot doesn't.
+    drop(pool.lease(&keep("ins_a")).unwrap());
+    assert_eq!((pool.free(), pool.asleep()), (1, 0));
+    let n = end_vm(pool.lease(&keep("ins_a")).unwrap());
+    assert_eq!((pool.free(), pool.asleep(), pool.used()), (0, 1, 0));
+    // Nobody else may lease it, not even by number; the running cap counts VMs, so the pool
+    // grows a slot for the next spawn.
+    assert!(matches!(
+        pool.lease(&LeaseRequest {
+            want: Some(n),
+            ..req("ins_b")
+        }),
+        Err(PropelError::InUse { .. })
+    ));
+    let b = pool.lease(&req("ins_b")).unwrap();
+    assert_eq!((b.slot.n, pool.size(), pool.used()), (1, 2, 1));
+    // At the cap, a spawn is refused and the message says what sleeps.
+    let e = pool.lease(&req("ins_c")).unwrap_err();
+    assert!(
+        e.to_string().contains("1 more answer for asleep instances"),
+        "{e}"
+    );
+    // The gateway: asleep on its slot, at the forwarder's address.
+    let addr = pool.sleep(n, "ins_a", sleep_gate()).unwrap();
+    assert_eq!(
+        addr,
+        format!("127.0.0.1:{}", fx.net.slot(n).unwrap().host_port(0))
+    );
+    let gate = pool.gate(n).unwrap();
+    assert!(matches!(gate.gate(), crate::net::forward::Gate::Sleeping(_)));
+    assert!(pool.gate(99).is_none());
+    // Only its keeper may make it a gateway, and not while its VM runs.
+    assert!(pool.sleep(n, "ins_x", sleep_gate()).is_err());
+    assert!(pool.sleep(b.slot.n, "ins_b", sleep_gate()).is_err());
+    drop(b);
+    // Its wake leases it again (a VM: under the cap), keeping it.
+    let w = pool
+        .lease(&LeaseRequest {
+            want: Some(n),
+            ..keep("ins_a")
+        })
+        .unwrap();
+    assert!(
+        matches!(
+            pool.gate(n).unwrap().gate(),
+            crate::net::forward::Gate::Sleeping(_)
+        ),
+        "the wake's restore takes the gate"
+    );
+    assert_eq!(end_vm(w), n);
+    assert_eq!(pool.asleep(), 1, "still kept after its VM");
+    // Killed: idle and free again.
+    let released = fx.released.load(Ordering::SeqCst);
+    pool.unkeep(n, "ins_x"); // not its keeper: a no-op
+    assert_eq!(pool.asleep(), 1);
+    pool.unkeep(n, "ins_a");
+    assert_eq!((pool.asleep(), pool.free()), (0, 2));
+    assert_eq!(pool.gate(n).unwrap().gate(), crate::net::forward::Gate::Idle);
+    assert_eq!(fx.released.load(Ordering::SeqCst), released + 1);
+}
+
+#[test]
+fn a_kept_slot_whose_vm_runs_is_unkept_when_it_ends() {
+    let fx = Fx::new();
+    let pool = fx.open_with(1, 1);
+    let l = pool.lease(&keep("ins_a")).unwrap();
+    // Killed while its VM runs: the gate stays its VM's until the VM ends.
+    pool.unkeep(l.slot.n, "ins_a");
+    assert_eq!(pool.used(), 1);
+    end_vm(l);
+    assert_eq!((pool.asleep(), pool.free()), (0, 1));
+}
+
+#[test]
+fn past_max_asleep_a_gateway_is_refused_and_its_slot_let_go() {
+    let fx = Fx::new();
+    let pool = fx.open_with(2, 1);
+    let a = end_vm(pool.lease(&keep("ins_a")).unwrap());
+    let b = end_vm(pool.lease(&keep("ins_b")).unwrap());
+    pool.sleep(a, "ins_a", sleep_gate()).unwrap();
+    // Again on the same slot is fine (a policy change).
+    pool.sleep(a, "ins_a", sleep_gate()).unwrap();
+    let e = pool.sleep(b, "ins_b", sleep_gate()).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
+    assert!(e.to_string().contains("--max-asleep"), "{e}");
+    assert_eq!(pool.asleep(), 1);
+    assert_eq!(pool.gate(b).unwrap().gate(), crate::net::forward::Gate::Idle);
+    // The pool never grows past size + max_asleep: with one asleep, two VMs fit.
+    let x = pool.lease(&req("ins_x")).unwrap();
+    let y = pool.lease(&req("ins_y")).unwrap();
+    assert_eq!(pool.size(), 3);
+    assert_eq!(
+        pool.lease(&req("ins_z")).unwrap_err().code(),
+        propel_proto::ErrorCode::CapacityExhausted
+    );
+    drop((x, y));
+}
+
+#[test]
+fn a_restarted_daemon_adopts_the_slots_its_sleepers_had() {
+    let fx = Fx::new();
+    let pool = fx.open_with(1, 2);
+    // A slot the pool holds already, and one beyond it (bound now).
+    pool.adopt(0, "ins_a").unwrap();
+    pool.adopt(5, "ins_b").unwrap();
+    assert_eq!(pool.slots(), vec![0, 5]);
+    pool.sleep(5, "ins_b", sleep_gate()).unwrap();
+    pool.adopt(5, "ins_b").unwrap(); // its own: fine
+    assert!(matches!(pool.adopt(5, "ins_c"), Err(PropelError::InUse { .. })));
+    // A slot locked by something else (a build) can't be adopted.
+    let _held = fx.net.slot(7).unwrap().lock(&fx.lock_dir).unwrap();
+    assert!(matches!(pool.adopt(7, "ins_c"), Err(PropelError::InUse { .. })));
+    // A slot leased by a VM is someone else's.
+    pool.unkeep(0, "ins_a");
+    let l = pool.lease(&req("ins_d")).unwrap();
+    assert!(matches!(
+        pool.adopt(l.slot.n, "ins_a"),
+        Err(PropelError::InUse { .. })
+    ));
+    drop(l);
 }

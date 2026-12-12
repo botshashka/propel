@@ -15,9 +15,9 @@ use crate::{Out, emit_json, hinted, line};
 use propel_core::{PropelError, Result};
 use propel_proto::ErrorCode;
 use propel_proto::api::{
-    CreateInstanceRequest, DeleteInstanceResponse, ExecRequest, ExecResponse, HibernateEvent,
-    HibernatePlayers, HibernateRequest, Instance, InstanceState, LogEvent, ResetRequest, ShellExecResponse,
-    Snapshot, WaitMode, WakeRequest,
+    CreateInstanceRequest, DEFAULT_WAKE_HOLD_MS, DeleteInstanceResponse, ExecRequest, ExecResponse,
+    HibernateEvent, HibernatePlayers, HibernateRequest, Instance, InstanceState, LogEvent, ResetRequest,
+    ShellExecResponse, Snapshot, WaitMode, WakePolicy, WakeRequest,
 };
 use serde_json::{Value, json};
 use std::io::Write;
@@ -33,8 +33,13 @@ fn ms(v: Option<f64>) -> String {
 }
 
 /// The instance's Minecraft address (its first port's host side).
+/// Where players connect: the game port, or, while it sleeps, its wake-on-join gateway.
 fn address(i: &Instance) -> &str {
-    i.ports.first().and_then(|p| p.host.as_deref()).unwrap_or("–")
+    i.ports
+        .first()
+        .and_then(|p| p.host.as_deref())
+        .or_else(|| i.wake.as_ref().and_then(|w| w.gateway.as_deref()))
+        .unwrap_or("–")
 }
 
 fn is_live(i: &Instance) -> bool {
@@ -301,8 +306,22 @@ pub fn only_snapshot(c: &Client) -> Result<String> {
 }
 
 /// The spawn request a command line asks for.
-pub fn spawn_request(a: &SpawnArgs, snapshot: String) -> CreateInstanceRequest {
-    CreateInstanceRequest {
+pub fn spawn_request(a: &SpawnArgs, snapshot: String) -> Result<CreateInstanceRequest> {
+    let wake = if a.no_wake_on_join {
+        Some(WakePolicy {
+            on_join: false,
+            ..WakePolicy::default()
+        })
+    } else if a.known_players.is_some() || a.wake_hold.is_some() {
+        Some(WakePolicy {
+            known_players: a.known_players.as_deref().map(known_players).transpose()?,
+            hold_ms: a.wake_hold.map_or(DEFAULT_WAKE_HOLD_MS, |d| d.as_millis()),
+            ..WakePolicy::default()
+        })
+    } else {
+        None
+    };
+    Ok(CreateInstanceRequest {
         name: a.name.clone(),
         count: a.count,
         clock_offset_ms: a.clock_offset.map_or(0, |d| d.as_millis()),
@@ -317,8 +336,23 @@ pub fn spawn_request(a: &SpawnArgs, snapshot: String) -> CreateInstanceRequest {
         inject_entropy: !a.no_inject_entropy,
         auto_name: a.name.is_none(),
         volume: a.volume.clone(),
+        wake,
+        proxy_protocol: a.proxy_protocol,
         ..CreateInstanceRequest::new(snapshot)
-    }
+    })
+}
+
+/// `--known-players FILE`: one name per line; blank lines and `#` comments skipped. The daemon
+/// checks the names.
+pub fn known_players(path: &Path) -> Result<Vec<String>> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| PropelError::InvalidArgument(format!("--known-players {}: {e}", path.display())))?;
+    Ok(text
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 /// What a volume adds to a spawn's wait: creating it (a copy of the world), then a cold boot.
@@ -405,7 +439,7 @@ pub fn spawn(c: &Client, a: &SpawnArgs, snapshot: Option<String>, o: Out, out: &
         None if a.volume.is_some() => only_snapshot(c).unwrap_or_default(),
         None => only_snapshot(c)?,
     };
-    let req = spawn_request(a, snapshot);
+    let req = spawn_request(a, snapshot)?;
     let mut sp = Spinner::transient(o.ui, o.quiet || o.json, SLOW);
     let what = match &req.volume {
         Some(v) => format!("volume {v}"),

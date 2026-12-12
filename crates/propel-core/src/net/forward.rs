@@ -15,6 +15,19 @@
 //!   [`GateHandle::hand_off`] then holds them across the old guest's teardown until the new guest
 //!   goes live.
 //!
+//! - **Sleeping** (a volume-backed instance asleep, its wake-on-join gateway): no VM. Status pings
+//!   (and legacy `0xFE` ones) are answered from the server's cached status ([`Sleep`]) without
+//!   waking anything; the first login whose name the policy admits turns the gate `Starting` and
+//!   calls [`Sleep::wake`] once — every login meanwhile joins that one wake — and is held as in
+//!   `Starting`, for at most [`Sleep::hold`]: past it, it gets a Login `Disconnect` with the
+//!   cold-boot message instead of a client timeout. A name the policy refuses gets a
+//!   `Disconnect` and wakes nothing. While that wake runs, status pings get the `Starting…`
+//!   status. Once the woken guest is live the held logins' prefixes are replayed to it as for any
+//!   held client: encryption (`online-mode`) starts only after, end to end.
+//!
+//! With [`GateHandle::set_proxy_protocol`], every listener-0 connection to the guest starts with
+//! a PROXY protocol v2 header carrying the client's address ([`crate::net::proxy`]).
+//!
 //! A forwarder bound with [`Options::GAME`] reads each game-port (listener 0) client's
 //! [`handshake`](crate::mc::handshake) before it admits it: garbage is refused at once and a
 //! silent client at the sniff deadline, and the prefix is replayed to the guest verbatim — but
@@ -29,6 +42,8 @@
 //! client can make it spawn.
 
 use crate::mc::handshake::{self, Prefix, Sniffed};
+use propel_proto::api::{WakePolicy, WakeStats};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
@@ -50,6 +65,82 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 /// a joining player gets the configuration phase's tags and its first chunks, far more.
 pub const JOINED_AFTER: usize = 16 << 10;
 
+/// What a sleeping gate's wake hook answers: the wake is on its way, or refused (the daemon is
+/// shutting down…) with the message the login gets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WakeDecision {
+    Waking,
+    Refuse(String),
+}
+
+/// Called once per wake with the name of the login that started it; must not block (it runs
+/// on that login's connection thread).
+pub type WakeHook = Arc<dyn Fn(&str) -> WakeDecision + Send + Sync>;
+
+/// A sleeping gate: what it answers without a server, and whom it wakes.
+pub struct Sleep {
+    /// The status JSON served while asleep (nobody online).
+    pub status: String,
+    /// The status JSON served while a wake runs (the MOTD prefixed `Starting… `).
+    pub starting: String,
+    legacy: Vec<u8>,
+    legacy_starting: Vec<u8>,
+    /// How long a login waits for the woken server before it is sent [`Sleep::cold_boot`].
+    pub hold: Duration,
+    policy: WakePolicy,
+    /// The Login `Disconnect` reasons (JSON) for a hold that ran out and for a refused name.
+    pub cold_boot: String,
+    pub not_known: String,
+    pub wake: WakeHook,
+}
+
+impl Sleep {
+    /// A sleeping gate serving `status` (the server's own, as captured; made asleep here) under
+    /// `policy`, waking through `wake`.
+    pub fn new(status: &Value, policy: &WakePolicy, wake: WakeHook) -> Sleep {
+        let asleep = handshake::asleep_status(status);
+        let starting = handshake::starting_status(&asleep, policy.starting_motd());
+        Sleep {
+            legacy: handshake::legacy_status(&asleep),
+            legacy_starting: handshake::legacy_status(&starting),
+            status: asleep.to_string(),
+            starting: starting.to_string(),
+            hold: Duration::from_millis(policy.hold_ms),
+            cold_boot: handshake::text_json(policy.cold_boot_message()),
+            not_known: handshake::text_json(propel_proto::api::NOT_KNOWN_MESSAGE),
+            policy: policy.clone(),
+            wake,
+        }
+    }
+
+    /// Whether a login as `name` may wake the server: a valid player name the policy admits.
+    pub fn admits(&self, name: &str) -> bool {
+        propel_proto::control::is_player_name(name) && self.policy.admits(name)
+    }
+
+    pub fn policy(&self) -> &WakePolicy {
+        &self.policy
+    }
+}
+
+impl std::fmt::Debug for Sleep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sleep")
+            .field("hold", &self.hold)
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Sleep {
+    /// The same answers and policy (the hook isn't comparable).
+    fn eq(&self, o: &Sleep) -> bool {
+        self.status == o.status && self.starting == o.starting && self.policy == o.policy
+    }
+}
+
+impl Eq for Sleep {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Gate {
     Idle,
@@ -64,6 +155,8 @@ pub enum Gate {
     Draining {
         until: Instant,
     },
+    /// No VM: status pings answered from the cache, the first admitted login wakes it.
+    Sleeping(Arc<Sleep>),
 }
 
 /// How a forwarder treats its listeners.
@@ -100,6 +193,8 @@ pub struct Stats {
     pub accepted: u64,
     pub proxied: u64,
     pub refused: u64,
+    /// Answered by the forwarder itself (a sleeping or waking gate's cached status).
+    pub answered: u64,
 }
 
 /// A player in a live game-port session, as its handshake and `Login Start` said (once the
@@ -150,6 +245,12 @@ struct State {
     /// A reset drains the gate or handed it over to its next instance: [`GateHandle::release`]
     /// leaves it be.
     handoff: bool,
+    /// The sleeping gate a wake started from, kept while it is `Starting`: status pings get its
+    /// `Starting…` status and logins wait at most its hold.
+    waking: Option<Arc<Sleep>>,
+    /// When a login started the running wake (for [`WakeStats::last_ms`]).
+    woke_at: Option<Instant>,
+    last_wake_ms: Option<f64>,
 }
 
 struct Shared {
@@ -160,14 +261,70 @@ struct Shared {
     accepted: AtomicU64,
     proxied: AtomicU64,
     refused: AtomicU64,
+    answered: AtomicU64,
     sessions: AtomicUsize,
     opts: Options,
+    /// Listener 0's connections start with a PROXY v2 header.
+    proxy: AtomicBool,
+    wakes: AtomicU64,
+    coalesced: AtomicU64,
+    /// Logins held for a wake right now, and the most at once.
+    held: AtomicUsize,
+    held_max: AtomicUsize,
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
+
+    /// Changes the gate to what `next` decides from the current state, under the lock; `None`
+    /// leaves it be. Whether it changed. See [`GateHandle::set`].
+    fn set_with(&self, next: impl FnOnce(&State) -> Option<(Gate, bool)>) -> bool {
+        let mut st = self.lock();
+        let Some((gate, handoff)) = next(&st) else {
+            return false;
+        };
+        apply(&mut st, gate, handoff);
+        drop(st);
+        self.changed.notify_all();
+        true
+    }
+}
+
+/// Moves `st` to `gate`: every session of the earlier gate ends, except, entering `Draining`,
+/// those of players who can be transferred. A `Starting` gate keeps the wake it came from (a
+/// sleeping one's, or one already running); a live one records how long a login's wake took.
+fn apply(st: &mut State, gate: Gate, handoff: bool) {
+    let drain = matches!(gate, Gate::Draining { .. });
+    st.waking = match &gate {
+        Gate::Starting { .. } => st.waking.clone().or_else(|| match &st.gate {
+            Gate::Sleeping(s) => Some(s.clone()),
+            _ => None,
+        }),
+        _ => None,
+    };
+    match &gate {
+        Gate::Starting { .. } => {}
+        Gate::Live { .. } => {
+            if let Some(t) = st.woke_at.take() {
+                st.last_wake_ms = Some(crate::boot::ms(t.elapsed()));
+            }
+        }
+        _ => st.woke_at = None,
+    }
+    st.gate = gate;
+    st.generation += 1;
+    st.handoff = handoff;
+    st.conns.retain(|_, s| {
+        let keep = drain && s.player.as_ref().is_some_and(ConnectedPlayer::transferable);
+        if keep {
+            s.draining = true;
+        } else {
+            s.end();
+        }
+        keep
+    });
 }
 
 /// The gate side of a [`Forwarder`], shareable: the daemon keeps one per pooled slot, so a
@@ -238,6 +395,9 @@ impl Forwarder {
                 generation: 0,
                 conns: HashMap::new(),
                 handoff: false,
+                waking: None,
+                woke_at: None,
+                last_wake_ms: None,
             }),
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -245,8 +405,14 @@ impl Forwarder {
             accepted: AtomicU64::new(0),
             proxied: AtomicU64::new(0),
             refused: AtomicU64::new(0),
+            answered: AtomicU64::new(0),
             sessions: AtomicUsize::new(0),
             opts,
+            proxy: AtomicBool::new(false),
+            wakes: AtomicU64::new(0),
+            coalesced: AtomicU64::new(0),
+            held: AtomicUsize::new(0),
+            held_max: AtomicUsize::new(0),
         });
         let addrs = listeners
             .iter()
@@ -289,7 +455,57 @@ impl GateHandle {
             accepted: sh.accepted.load(Ordering::SeqCst),
             proxied: sh.proxied.load(Ordering::SeqCst),
             refused: sh.refused.load(Ordering::SeqCst),
+            answered: sh.answered.load(Ordering::SeqCst),
         }
+    }
+
+    /// The wake-on-join counters since the forwarder was bound.
+    pub fn wake_stats(&self) -> WakeStats {
+        let sh = &self.shared;
+        WakeStats {
+            count: sh.wakes.load(Ordering::SeqCst),
+            last_ms: sh.lock().last_wake_ms,
+            coalesced: sh.coalesced.load(Ordering::SeqCst),
+            held_max: u32::try_from(sh.held_max.load(Ordering::SeqCst)).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// Forgets the wake-on-join counters (the slot's next keeper starts from zero).
+    pub fn reset_wake_stats(&self) {
+        let sh = &self.shared;
+        sh.wakes.store(0, Ordering::SeqCst);
+        sh.coalesced.store(0, Ordering::SeqCst);
+        sh.held_max.store(0, Ordering::SeqCst);
+        sh.lock().last_wake_ms = None;
+    }
+
+    /// Whether listener 0's connections to the guest start with a PROXY v2 header.
+    pub fn set_proxy_protocol(&self, on: bool) {
+        self.shared.proxy.store(on, Ordering::SeqCst);
+    }
+
+    pub fn proxy_protocol(&self) -> bool {
+        self.shared.proxy.load(Ordering::SeqCst)
+    }
+
+    /// Sleeping: the wake-on-join gateway of `s` (see the module docs). Any held connection
+    /// re-decides: a login held across a hibernate wakes it; one already waiting on a wake that
+    /// failed is told so.
+    pub fn sleep(&self, s: Arc<Sleep>) {
+        self.set(Gate::Sleeping(s), false);
+    }
+
+    /// Whether a wake started from a sleeping gate is still running (its `Starting…` status
+    /// served).
+    pub fn waking(&self) -> bool {
+        self.shared.lock().waking.is_some()
+    }
+
+    /// An instance kept the slot while it sleeps and its VM ended: a live gate's sessions end
+    /// (idle); a gate holding clients — a hibernate's, a wake retrying — or asleep stays as it is
+    /// for whatever comes next.
+    pub fn release_kept(&self) {
+        self.set_with(|st| matches!(st.gate, Gate::Live { .. }).then_some((Gate::Idle, false)));
     }
 
     /// Changes the gate. Every session of an earlier gate ends — both ends, so neither pipe
@@ -303,31 +519,13 @@ impl GateHandle {
     /// [`GateHandle::set`] to what `next` decides from the current state, under the same lock;
     /// `None` leaves the gate be. Whether it changed.
     fn set_with(&self, next: impl FnOnce(&State) -> Option<(Gate, bool)>) -> bool {
-        let mut st = self.shared.lock();
-        let Some((gate, handoff)) = next(&st) else {
-            return false;
-        };
-        let drain = matches!(gate, Gate::Draining { .. });
-        st.gate = gate;
-        st.generation += 1;
-        st.handoff = handoff;
-        st.conns.retain(|_, s| {
-            let keep = drain && s.player.as_ref().is_some_and(ConnectedPlayer::transferable);
-            if keep {
-                s.draining = true;
-            } else {
-                s.end();
-            }
-            keep
-        });
-        drop(st);
-        self.shared.changed.notify_all();
-        true
+        self.shared.set_with(next)
     }
 
     /// Holds new connections until [`GateHandle::live`] or `until`, whichever is first.
     /// Connections held for a hand-off stay held, and the hand-off stays (a restore that fails
-    /// and retries keeps them; the reset's `Handoff` idles them if it fails for good).
+    /// and retries keeps them; the reset's `Handoff` idles them if it fails for good). From a
+    /// sleeping gate (or during a wake) it keeps serving the `Starting…` status.
     pub fn starting(&self, until: Instant) {
         self.set_with(|st| Some((Gate::Starting { until }, st.handoff)));
     }
@@ -521,21 +719,75 @@ fn admit_conn(sh: &Arc<Shared>, i: usize, conn: TcpStream) {
     }
 }
 
-/// Waits out a `Starting` or `Draining` gate; returns the target and the generation it belongs
-/// to.
-fn admit(sh: &Shared, i: usize) -> Option<(SocketAddr, u64)> {
+/// How a connection's wait at the gate ended.
+#[derive(Debug, PartialEq)]
+enum Admit {
+    /// Proxy to this target, admitted under this gate generation.
+    Go(SocketAddr, u64),
+    /// Close it.
+    Refuse,
+    /// A login: send it this Login `Disconnect` reason (JSON), then close it.
+    Disconnect(String),
+}
+
+/// Counts a login held for a wake while it waits.
+struct HeldLogin<'a>(&'a Shared);
+
+impl<'a> HeldLogin<'a> {
+    fn new(sh: &'a Shared) -> HeldLogin<'a> {
+        let now = sh.held.fetch_add(1, Ordering::SeqCst) + 1;
+        sh.held_max.fetch_max(now, Ordering::SeqCst);
+        HeldLogin(sh)
+    }
+}
+
+impl Drop for HeldLogin<'_> {
+    fn drop(&mut self) {
+        self.0.held.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Waits out a `Starting` or `Draining` gate; a sleeping one wakes for an admitted `login`
+/// (the name its `Login Start` gave). Returns where to proxy (and the generation it belongs to),
+/// or how to turn the client away. A `ping` (a game-port status or legacy ping) is refused once
+/// the gate is asleep or waking, for the gateway to answer ([`answer_cached`]).
+fn admit(sh: &Shared, i: usize, login: Option<&str>, ping: bool) -> Admit {
     let mut st = sh.lock();
+    // The wake this login waits on, and until when.
+    let mut waited: Option<(Arc<Sleep>, Instant)> = None;
+    let mut _held = None;
     loop {
         if sh.stop.load(Ordering::SeqCst) {
-            return None;
+            return Admit::Refuse;
         }
+        let over = |waited: &Option<(Arc<Sleep>, Instant)>| match waited {
+            Some((s, _)) => Admit::Disconnect(s.cold_boot.clone()),
+            None => Admit::Refuse,
+        };
         match &st.gate {
-            Gate::Idle => return None,
-            Gate::Live { targets } => return targets.get(i).copied().flatten().map(|t| (t, st.generation)),
+            Gate::Idle => return over(&waited),
+            Gate::Live { targets } => {
+                return targets
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .map_or(Admit::Refuse, |t| Admit::Go(t, st.generation));
+            }
+            Gate::Starting { .. } if ping && st.waking.is_some() => return Admit::Refuse,
             Gate::Starting { until } | Gate::Draining { until } => {
+                let mut until = *until;
+                if let (Some(_), Some(s), None) = (login, &st.waking, &waited) {
+                    // Joins the wake already running.
+                    sh.coalesced.fetch_add(1, Ordering::SeqCst);
+                    waited = Some((s.clone(), Instant::now() + s.hold));
+                    _held = Some(HeldLogin::new(sh));
+                }
+                if let Some((_, d)) = &waited {
+                    until = until.min(*d);
+                }
                 let left = until.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    return None;
+                    return over(&waited);
                 }
                 st = sh
                     .changed
@@ -543,8 +795,72 @@ fn admit(sh: &Shared, i: usize) -> Option<(SocketAddr, u64)> {
                     .unwrap_or_else(|p| p.into_inner())
                     .0;
             }
+            Gate::Sleeping(s) => {
+                let s = s.clone();
+                let Some(name) = login else {
+                    // Extra ports, and anything not a login: nothing to wake for.
+                    return Admit::Refuse;
+                };
+                if waited.is_some() {
+                    // The wake it waited on went back to sleep: it failed.
+                    return over(&waited);
+                }
+                if !s.admits(name) {
+                    return Admit::Disconnect(s.not_known.clone());
+                }
+                let now = Instant::now();
+                apply(&mut st, Gate::Starting { until: now + s.hold }, false);
+                st.woke_at = Some(now);
+                sh.wakes.fetch_add(1, Ordering::SeqCst);
+                waited = Some((s.clone(), now + s.hold));
+                _held = Some(HeldLogin::new(sh));
+                drop(st);
+                sh.changed.notify_all();
+                if let WakeDecision::Refuse(why) = (s.wake)(name) {
+                    // Back to sleep (unless something else took the gate meanwhile).
+                    sh.set_with(|st| {
+                        (matches!(st.gate, Gate::Starting { .. })
+                            && st.waking.as_ref().is_some_and(|w| Arc::ptr_eq(w, &s)))
+                        .then(|| (Gate::Sleeping(s.clone()), false))
+                    });
+                    return Admit::Disconnect(handshake::text_json(&why));
+                }
+                st = sh.lock();
+            }
         }
     }
+}
+
+/// A sleeping (or waking) gate's own answer to a status or legacy ping: whether it answered.
+fn answer_cached(sh: &Shared, client: &TcpStream, p: &Prefix) -> bool {
+    let cached = {
+        let st = sh.lock();
+        match (&st.gate, &st.waking) {
+            (Gate::Sleeping(s), _) => Some((s.clone(), false)),
+            (Gate::Starting { .. }, Some(s)) => Some((s.clone(), true)),
+            _ => None,
+        }
+    };
+    let Some((s, starting)) = cached else {
+        return false;
+    };
+    let mut c = client;
+    let ok = match &p.sniffed {
+        Sniffed::Status(_) => {
+            let json = if starting { &s.starting } else { &s.status };
+            let _ = c.set_nodelay(true);
+            handshake::serve_status(&mut c, p.after_handshake(), json, handshake::ANSWER_TIMEOUT).is_ok()
+        }
+        Sniffed::Legacy => {
+            let bytes = if starting { &s.legacy_starting } else { &s.legacy };
+            c.write_all(bytes).is_ok()
+        }
+        Sniffed::Login { .. } => return false,
+    };
+    let counter = if ok { &sh.answered } else { &sh.refused };
+    counter.fetch_add(1, Ordering::SeqCst);
+    let _ = client.shutdown(Shutdown::Write);
+    true
 }
 
 /// The game port's prefix, read before admission: `None` refuses the client (idle slot,
@@ -589,8 +905,32 @@ fn serve(sh: &Arc<Shared>, i: usize, client: TcpStream) {
     } else {
         None
     };
-    let Some((target, generation)) = admit(sh, i) else {
-        return refuse();
+    if let Some(p) = &prefix
+        && answer_cached(sh, &client, p)
+    {
+        return;
+    }
+    let login = prefix.as_ref().and_then(|p| match &p.sniffed {
+        Sniffed::Login { name, .. } => Some(name.as_str()),
+        _ => None,
+    });
+    let ping = prefix.is_some() && login.is_none();
+    let (target, generation) = match admit(sh, i, login, ping) {
+        Admit::Go(t, g) => (t, g),
+        // A ping held across a hibernate: the gateway answers it once it is up.
+        Admit::Refuse
+            if let Some(p) = &prefix
+                && ping
+                && answer_cached(sh, &client, p) =>
+        {
+            return;
+        }
+        Admit::Refuse => return refuse(),
+        Admit::Disconnect(reason) => {
+            let _ = handshake::login_disconnect(&mut &client, &reason);
+            let _ = client.shutdown(Shutdown::Write);
+            return refuse();
+        }
     };
     let Ok(mut upstream) = TcpStream::connect_timeout(&target, CONNECT_TIMEOUT) else {
         return refuse();
@@ -625,6 +965,15 @@ fn serve(sh: &Arc<Shared>, i: usize, client: TcpStream) {
     let _ = client.set_nodelay(true);
     let _ = upstream.set_nodelay(true);
     let game = prefix.is_some();
+    if i == 0
+        && sh.proxy.load(Ordering::SeqCst)
+        && let (Ok(src), Ok(dst)) = (client.peer_addr(), client.local_addr())
+        && upstream
+            .write_all(&crate::net::proxy::v2_header(src, dst))
+            .is_err()
+    {
+        return;
+    }
     let mut pending = None;
     if let Some(p) = prefix {
         let bytes = if sh.opts.rewrite_transfer {
@@ -693,3 +1042,6 @@ pub(crate) mod testutil;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod sleep_tests;

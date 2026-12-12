@@ -306,6 +306,19 @@ pub fn ping_with(
     })
 }
 
+/// The status JSON `addr` answers with, raw (favicon and player sample included), within
+/// `timeout` overall: what a wake-on-join gateway serves while the server sleeps.
+pub fn status_json(addr: SocketAddr, timeout: Duration) -> Result<Value, SlpError> {
+    let until = Instant::now() + timeout;
+    let s = TcpStream::connect_timeout(&addr, timeout)?;
+    s.set_nodelay(true)?;
+    let mut r = BufReader::new(Deadline { s: &s, until });
+    let mut w = Deadline { s: &s, until };
+    let (status, _) = exchange(&mut r, &mut w, &addr.ip().to_string(), addr.port())?;
+    summarize(&status)?;
+    Ok(status)
+}
+
 /// Pings each address in turn until one answers (a name may resolve to an IPv6 address the
 /// server doesn't listen on before the IPv4 one it does); `timeout` bounds the whole attempt.
 /// The error is the last address's.

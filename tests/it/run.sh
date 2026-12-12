@@ -32,6 +32,11 @@
 #   run.sh it15                  # 3 concurrent wakes → 1 restore; kill keeps the volume; volumes
 #                                #   rm in_use while attached; a deleted hibernate snapshot and a
 #                                #   daemon SIGKILL both cold-boot (no stale RAM)
+#   run.sh it16                  # wake on join: 30 SLPs asleep (no VM, p99 ≤ 5 ms), 4 logins → 1
+#                                #   wake, the cold-boot Disconnect and Starting…, the allowlist, a
+#                                #   daemon restart keeping the gateway
+#   run.sh it18                  # online mode against a mock session server: Play on a spawn, a
+#                                #   zero-kick reset, a wake on join and a +24h restore
 #   run.sh upgrade               # IT-upgrade: the upgrade sequence restarts the daemon over a hot
 #                                #   snapshot (counted as Propel's; a spawn at once); with memory
 #                                #   held outside Propel it evicts the older of two hot tiers to
@@ -1403,6 +1408,284 @@ cmd_it15() {
       cold_boot_after_kill9_ms: $kill9[0].timings_ms.api_to_ready}' | tee -a "$IT/results.jsonl"
 }
 
+# ---- IT-16 / IT-18: the wake-on-join gateway; online mode end to end --------------------------
+
+# `mcping ADDR N`: N Server List Pings through ADDR, one connection each (mcjoin.py's `pings`
+# line: each exchange's ms and the last status JSON).
+mcping() { python3 -I "$here/mcjoin.py" --addr "$1" --name ping --stop "$IT/never" --ping "$2"; }
+
+# `put_wake ID JSON`: `PUT /v1/instances/ID/wake` with policy JSON; the Instance it answers.
+put_wake() {
+  sudo curl -fsS --max-time 10 --unix-socket "$SOCK" -X PUT -H 'content-type: application/json' \
+    -d "$2" "http://propel/v1/instances/$1/wake"
+}
+
+# `kicked_login FILE NAME TEXT [ARGS…]`: mcjoin.py as NAME against $host must get a Login
+# `Disconnect` whose reason contains TEXT (never Play); its events in FILE.
+kicked_login() {
+  local c=$1 name=$2 text=$3
+  shift 3
+  if python3 -I "$here/mcjoin.py" --addr "$host" --name "$name" --stop "$c.stop" --no-transfer "$@" > "$c" 2> "$c.err"; then
+    cat "$c" >&2
+    die "$name reached Play; a Disconnect with \"$text\" was expected"
+  fi
+  jq -e -s --arg t "$text" 'any(.[]; .event == "kicked" and (.reason | startswith("login: ")) and (.reason | contains($t)))' "$c" > /dev/null \
+    || { cat "$c" "$c.err" >&2; die "$name: no Login Disconnect with \"$text\""; }
+}
+
+# `nearest_rank P FILE`: the P-th percentile (nearest rank) of the `pings` line's ms in FILE.
+nearest_rank() { jq --argjson p "$1" '.ms | sort | .[((length * $p / 100) | ceil) - 1] | . * 1000 | round / 1000' "$2"; }
+
+# `ready_within ID SECS`: waits until instance ID is `ready`; its JSON on stdout.
+ready_within() {
+  local id=$1 _ j
+  for _ in $(seq 1 $(($2 * 2))); do
+    if j=$(inst_json "$id" 2> /dev/null) && jq -e '.state == "ready"' <<< "$j" > /dev/null; then
+      echo "$j"
+      return 0
+    fi
+    sleep 0.5
+  done
+  inst_json "$id" >&2 || true
+  die "$id isn't ready within $2 s"
+}
+
+# Spec §6.6 wake on join (IT-16) on the IT snapshot, through a volume-backed instance's own game
+# address: (a) 30 SLPs while asleep are answered from the captured Paper status with no VM and
+# no guest RAM (pong p99 ≤ 5 ms); (b) 4 concurrent logins wake it exactly once (generation +1)
+# and all reach Play, none throttled; (c) without its hibernate snapshot a login held past a 5 s
+# hold gets the cold-boot Disconnect, SLP says Starting… while it cold-boots, and a rejoin
+# reaches Play; (d) a name off the allowlist is disconnected without a wake, a listed one wakes
+# it; (e) a daemon restart while asleep brings the gateway back on the same port, and a join
+# wakes it.
+cmd_it16() {
+  local vol=it16-world f id h snap gen addr p p50 p99 rss c k j w t hold_ms host=
+  local -a pids=()
+  daemon_flags
+  trap 'sp kill --all > /dev/null 2>&1; sp volumes rm --force it16-world > /dev/null 2>&1; true' EXIT
+  f=$IT/it16-0.json
+  spawn_into "$f" "$SNAP" --volume "$vol" --name it16 || die "IT-16: spawn --volume failed"
+  id=$(id_of "$f")
+  addr=$(game_host "$f")
+  host=$addr
+  jq -e '.wake.policy.on_join and .wake.gateway == null' "$f" > /dev/null || { jq . "$f" >&2; die "IT-16: no wake-on-join policy"; }
+  h=$IT/it16-h1.json
+  hibernate_into "$h" "$id"
+  jq -e --arg a "$addr" '.wake.gateway == $a' "$h" > /dev/null || { jq . "$h" >&2; die "IT-16: the gateway isn't on $addr"; }
+  snap=$(jq -r .snapshot "$h")
+  gen=$(vol_json "$vol" | jq .generation)
+  # (a) Pings while asleep: the cache answers, nothing wakes.
+  p=$IT/it16-pings.json
+  mcping "$addr" 30 > "$p" || { cat "$p" >&2; die "IT-16a: the pings failed"; }
+  rss=$(asleep_ok "IT-16a" "$id" "$vol" "$snap" "$gen")
+  [ "$rss" = 0 ] || die "IT-16a: ${rss} MiB of guest RAM while asleep"
+  jq -e '.status.version.protocol == 777 and (.status.version.name | test("Paper"))
+    and .status.players.online == 0 and .status.players.max > 0 and (.status.players.sample == null)' "$p" > /dev/null \
+    || { jq .status "$p" >&2; die "IT-16a: not the server's own status, asleep"; }
+  p50=$(nearest_rank 50 "$p")
+  p99=$(nearest_rank 99 "$p")
+  jq -e '.ms | length == 30' "$p" > /dev/null || die "IT-16a: not 30 pongs"
+  jq -n -e --argjson p "$p99" '$p <= 5' > /dev/null || die "IT-16a: pong p99 ${p99} ms > 5 ms"
+  inst_json "$id" | jq -e '.state == "asleep" and .wake.stats.count == 0' > /dev/null || die "IT-16a: a ping woke it"
+  log "IT-16a: 30 SLPs asleep: p50 ${p50} ms, p99 ${p99} ms, 0 firecracker, 0 MiB guest RAM; status \"$(jq -r '.status.version.name' "$p")\" (protocol 777, 0 online)"
+  # (b) Four concurrent logins: one wake, every one in Play.
+  for k in Alice Bob Carol Dave; do client "$k" "$IT/it16-b-$k.client" --no-transfer; done
+  for k in Alice Bob Carol Dave; do client_event "$IT/it16-b-$k.client" '.event == "play"' 180; done
+  [ "$(fc_n)" = 1 ] || die "IT-16b: $(fc_n) VMs after 4 logins"
+  vol_json "$vol" | jq -e --argjson g $((gen + 1)) '.generation == $g' > /dev/null || die "IT-16b: the generation didn't advance exactly once"
+  j=$(inst_json "$id")
+  jq -e '.state == "ready" and .memory_backing == "uffd-4k" and .wake.stats.count == 1 and .wake.stats.coalesced == 3
+    and .wake.stats.held_max == 4 and .wake.stats.last_ms > 0 and .wake.gateway == null' <<< "$j" > /dev/null \
+    || { jq . <<< "$j" >&2; die "IT-16b: not one restore that held all 4"; }
+  if sp logs --raw "$id" | grep -F 'Connection throttled' > /dev/null; then die "IT-16b: a login was throttled"; fi
+  stop_clients "$IT"/it16-b-*.client
+  w=$(jq .wake.stats.last_ms <<< "$j")
+  log "IT-16b: 4 concurrent logins → 1 wake (restore, login → live ${w} ms), 3 coalesced, all in Play, generation $((gen + 1))"
+  # (c) No hibernate snapshot: the held login gets the cold-boot message at the 5 s hold.
+  h=$IT/it16-h2.json
+  hibernate_into "$h" "$id" --kick
+  snap=$(jq -r .snapshot "$h")
+  put_wake "$id" '{"hold_ms": 5000}' | jq -e '.wake.policy.hold_ms == 5000 and .wake.gateway != null' > /dev/null \
+    || die "IT-16c: PUT …/wake didn't set the hold"
+  sp snapshots rm --force "$snap" > /dev/null
+  inst_json "$id" | jq -e '.state == "stopped" and .wake.gateway != null' > /dev/null || die "IT-16c: no gateway while stopped"
+  gen=$(vol_json "$vol" | jq .generation)
+  c=$IT/it16-c-Erin.client
+  t=$(mono_ms)
+  kicked_login "$c" Erin "Server is starting up"
+  hold_ms=$(($(mono_ms) - t))
+  [ "$hold_ms" -ge 4500 ] && [ "$hold_ms" -lt 20000 ] || die "IT-16c: the Disconnect came after ${hold_ms} ms, not the 5 s hold"
+  p=$IT/it16-starting.json
+  mcping "$addr" 1 > "$p" || die "IT-16c: no SLP answer during the cold boot"
+  jq -e '(.status.description | tostring | test("Starting")) and .status.version.protocol == 777' "$p" > /dev/null \
+    || { jq .status "$p" >&2; die "IT-16c: SLP doesn't say Starting… during the cold boot"; }
+  j=$(ready_within "$id" 300)
+  jq -e '.memory_backing == "file-4k" and .timings_ms.step == null' <<< "$j" > /dev/null || die "IT-16c: the wake didn't cold-boot"
+  c=$IT/it16-c-Erin2.client
+  client Erin "$c" --no-transfer
+  client_event "$c" '.event == "play"' 120
+  stop_clients "$c"
+  vol_json "$vol" | jq -e --argjson g $((gen + 1)) '.generation == $g' > /dev/null || die "IT-16c: the generation didn't advance once"
+  log "IT-16c: no snapshot: Disconnect \"$(jq -r -s 'map(select(.event == "kicked"))[0].reason' "$IT/it16-c-Erin.client")\" after ${hold_ms} ms; SLP \"Starting…\" during the cold boot; the rejoin reached Play"
+  # (d) The allowlist: an unknown name wakes nothing, a known one wakes it.
+  put_wake "$id" '{"known_players": ["Alice"]}' | jq -e '.wake.policy.known_players == ["Alice"] and .wake.policy.hold_ms == 25000' > /dev/null \
+    || die "IT-16d: PUT …/wake didn't set the allowlist"
+  h=$IT/it16-h3.json
+  hibernate_into "$h" "$id" --kick
+  snap=$(jq -r .snapshot "$h")
+  gen=$(vol_json "$vol" | jq .generation)
+  k=$(inst_json "$id" | jq .wake.stats.count)
+  kicked_login "$IT/it16-d-Mallory.client" Mallory "not whitelisted"
+  sleep 1
+  rss=$(asleep_ok "IT-16d" "$id" "$vol" "$snap" "$gen")
+  inst_json "$id" | jq -e --argjson k "$k" '.state == "asleep" and .wake.stats.count == $k' > /dev/null || die "IT-16d: Mallory woke it"
+  c=$IT/it16-d-Alice.client
+  client alice "$c" --no-transfer
+  client_event "$c" '.event == "play"' 180
+  stop_clients "$c"
+  inst_json "$id" | jq -e --argjson k $((k + 1)) '.wake.stats.count == $k' > /dev/null || die "IT-16d: alice didn't wake it once"
+  log "IT-16d: Mallory (unlisted) disconnected with 0 wakes; alice (listed as Alice) woke it into Play"
+  # (e) A daemon restart while asleep: the gateway is back on the same port.
+  h=$IT/it16-h4.json
+  hibernate_into "$h" "$id" --kick
+  gen=$(vol_json "$vol" | jq .generation)
+  sudo systemctl restart propel.service
+  daemon_wait
+  inst_json "$id" | jq -e --arg a "$addr" '.state == "asleep" and .wake.gateway == $a and .wake.policy.known_players == ["Alice"]' > /dev/null \
+    || { inst_json "$id" >&2; die "IT-16e: the gateway isn't back on $addr after the restart"; }
+  mcping "$addr" 3 > "$IT/it16-e-pings.json" || die "IT-16e: no SLP answer after the restart"
+  jq -e '.status.version.protocol == 777' "$IT/it16-e-pings.json" > /dev/null || die "IT-16e: not the cached status"
+  [ "$(fc_n)" = 0 ] || die "IT-16e: a VM runs after the restart"
+  c=$IT/it16-e-Alice.client
+  client Alice "$c" --no-transfer
+  client_event "$c" '.event == "play"' 180
+  stop_clients "$c"
+  vol_json "$vol" | jq -e --argjson g $((gen + 1)) '.generation == $g' > /dev/null || die "IT-16e: the generation didn't advance once"
+  restored <(inst_json "$id") || die "IT-16e: the wake after the restart didn't restore"
+  log "IT-16e: after a daemon restart the gateway answered on $addr and a join woke it into Play"
+  sp kill "$id" > /dev/null
+  [ "$(fc_n)" = 0 ] || die "IT-16: firecracker left"
+  if mcping "$addr" 1 > /dev/null 2>&1; then die "IT-16: the killed instance's gateway still answers"; fi
+  sp volumes rm "$vol" > /dev/null
+  trap - EXIT
+  jq -n -c --arg runner "${RUNNER_LABEL:-local}" --slurpfile p "$IT/it16-pings.json" \
+    --argjson p50 "$p50" --argjson p99 "$p99" --argjson wake "$w" --argjson hold "$hold_ms" \
+    '{it: "it16", runner: $runner, asleep_pings: ($p[0].ms | length), pong_p50_ms: $p50, pong_p99_ms: $p99,
+      asleep_firecrackers: 0, asleep_guest_ram_mib: 0, concurrent_logins: 4, wakes: 1, coalesced: 3,
+      join_wake_ms: $wake, cold_boot_disconnect_ms: $hold, status: $p[0].status.version}' | tee -a "$IT/results.jsonl"
+}
+
+# Online mode end to end (IT-18): the IT recipe as `it-online`, `online-mode=true`, its JVM
+# pointed at the mock session server (https://198.18.0.13, mocknet.py) through a truststore of
+# the JDK's CAs plus the IT CA. An online client (mcjoin.py --online: RSA, the session join,
+# AES/CFB8) reaches Play (1) on a plain spawn, (2) again after a zero-kick reset (its transfer's
+# intent rewritten before the Encryption Request), (3) through the wake-on-join gateway of an
+# asleep instance and (4) on a restore 24 h ahead; Paper's `hasJoined` answered 200 each time.
+cmd_it18() {
+  local dir=$IT/it18-recipe src ca=$MOCK/ca.pem f id c r snap vol=it18-world h joins host=
+  local -a pids=()
+  daemon_flags
+  trap 'sp kill --all > /dev/null 2>&1; sp volumes rm --force it18-world > /dev/null 2>&1; sp snapshots rm --force it-online > /dev/null 2>&1; true' EXIT
+  mocknet_up
+  src=$(cat "$IT/recipe-dir")
+  [ -f "${JAVA_HOME:-}/lib/security/cacerts" ] || die "IT-18 needs a JDK's keytool and cacerts (JAVA_HOME)"
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  cp "$ca" "$dir/ca.pem"
+  # The JDK's public CAs (Paperclip downloads at the bake) and the IT CA (the session server).
+  cp "$JAVA_HOME/lib/security/cacerts" "$dir/truststore.p12"
+  chmod u+w "$dir/truststore.p12"
+  "$JAVA_HOME/bin/keytool" -importcert -noprompt -alias propel-it -file "$ca" -keystore "$dir/truststore.p12" -storepass changeit > /dev/null \
+    || die "IT-18: keytool"
+  cat > "$dir/propel.toml" << 'TOML'
+# IT-18: the IT server in online mode against the mock session server (tests/it/mocknet.py).
+name = "it-online"
+
+[[files]]
+src = "truststore.p12"
+dest = "propel-it-truststore.p12"
+
+[server]
+type = "paper@26.3#273"
+eula = true
+properties = { level-seed = "propel-it", online-mode = true, enforce-secure-profile = false }
+
+[java]
+args = [
+  "-Dminecraft.api.auth.host=https://198.18.0.13",
+  "-Dminecraft.api.account.host=https://198.18.0.13",
+  "-Dminecraft.api.session.host=https://198.18.0.13",
+  "-Dminecraft.api.services.host=https://198.18.0.13",
+  "-Djavax.net.ssl.trustStore=/srv/server/propel-it-truststore.p12",
+  "-Djavax.net.ssl.trustStorePassword=changeit",
+]
+
+[network]
+egress = "nat"
+dns = ["198.18.0.53"]
+TOML
+  [ -f "$src/propel.toml" ] || die "IT-18: run.sh build first (no IT recipe dir)"
+  sudo "$P" --json build "$dir" > "$IT/it18-build.json" 2> "$IT/it18-build.err" || { cat "$IT/it18-build.err" >&2; die "IT-18: the online-mode build failed"; }
+  jq -e '.state == "ready" and .name == "it-online"' "$IT/it18-build.json" > /dev/null || die "IT-18: no it-online snapshot"
+  snap=$(jq -r .id "$IT/it18-build.json")
+  disk_ready "$snap"
+  : > "$MOCK/ygg.log"
+  # (1) + (2): a plain spawn, then a zero-kick reset with the player online.
+  f=$IT/it18-1.json
+  spawn_into "$f" it-online --name it18 || die "IT-18: spawn failed"
+  id=$(id_of "$f")
+  host=$(game_host "$f")
+  c=$IT/it18-Alice.client
+  client Alice "$c" --online https://198.18.0.13 --ca "$ca"
+  client_event "$c" '.event == "play" and .n == 1' 120
+  jq -e -s 'any(.[]; .stage == "encrypted" and .n == 1)' "$c" > /dev/null || die "IT-18 (1): the login wasn't encrypted"
+  r=$IT/it18-reset.json
+  sudo "$P" --json reset it18 > "$r" 2> "$r.err" || { cat "$r.err" >&2; die "IT-18 (2): reset failed"; }
+  jq -e '.transferred == 1' "$r" > /dev/null || { jq . "$r" >&2; die "IT-18 (2): the player wasn't transferred"; }
+  client_event "$c" '.event == "play" and .n == 2' 120
+  jq -e -s 'any(.[]; .stage == "encrypted" and .n == 2)' "$c" > /dev/null || die "IT-18 (2): the reconnect wasn't encrypted"
+  stop_clients "$c"
+  joins=$(grep -c '"path": "/session/minecraft/hasJoined?username=Alice&serverId=[^"]*", "status": 200' "$MOCK/ygg.log" || true)
+  [ "$joins" -ge 2 ] || { cat "$MOCK/ygg.log" >&2; die "IT-18: Paper's hasJoined passed $joins time(s) for Alice, not 2"; }
+  log "IT-18 (1)(2): online Alice in Play on a spawn and again after a zero-kick reset (hasJoined 200 × $joins)"
+  sp kill it18 > /dev/null
+  # (3) Wake on join, online.
+  f=$IT/it18-3.json
+  spawn_into "$f" it-online --volume "$vol" --name it18v || die "IT-18 (3): spawn --volume failed"
+  id=$(id_of "$f")
+  host=$(game_host "$f")
+  h=$IT/it18-h.json
+  hibernate_into "$h" "$id"
+  c=$IT/it18-Bob.client
+  client Bob "$c" --online https://198.18.0.13 --ca "$ca" --no-transfer
+  client_event "$c" '.event == "play"' 180
+  stop_clients "$c"
+  inst_json "$id" | jq -e '.state == "ready" and .wake.stats.count == 1 and .memory_backing == "uffd-4k"' > /dev/null \
+    || { inst_json "$id" >&2; die "IT-18 (3): Bob's login didn't wake it once from its snapshot"; }
+  grep -F 'username=Bob&' "$MOCK/ygg.log" | grep -F '"status": 200' > /dev/null || die "IT-18 (3): no hasJoined 200 for Bob"
+  log "IT-18 (3): online Bob woke the asleep instance on join and reached Play"
+  sp kill "$id" > /dev/null
+  sp volumes rm "$vol" > /dev/null
+  # (4) A restore 24 h ahead: the session check (and its TLS) still passes.
+  f=$IT/it18-4.json
+  spawn_into "$f" it-online --name it18c --clock-offset +24h || die "IT-18 (4): spawn failed"
+  jq -e '.clock.offset_ms == 86400000' "$f" > /dev/null || die "IT-18 (4): no +24h clock"
+  host=$(game_host "$f")
+  c=$IT/it18-Carol.client
+  client Carol "$c" --online https://198.18.0.13 --ca "$ca" --no-transfer
+  client_event "$c" '.event == "play"' 120
+  stop_clients "$c"
+  grep -F 'username=Carol&' "$MOCK/ygg.log" | grep -F '"status": 200' > /dev/null || die "IT-18 (4): no hasJoined 200 for Carol"
+  log "IT-18 (4): online Carol reached Play on a restore at +24h"
+  sp kill it18c > /dev/null
+  sp snapshots rm it-online > /dev/null
+  [ "$(fc_n)" = 0 ] || die "IT-18: firecracker left"
+  trap - EXIT
+  jq -n -c --arg runner "${RUNNER_LABEL:-local}" --argjson joins "$(grep -c '"status": 200' "$MOCK/ygg.log")" \
+    '{it: "it18", runner: $runner, online_mode: true, spawn_play: true, reset_play: true, wake_on_join_play: true,
+      clock_offset_24h_play: true, session_requests_200: $joins}' | tee -a "$IT/results.jsonl"
+}
+
 # ---- IT-upgrade: restarts and upgrades with hot snapshots in place ---------------------------
 
 NR_HUGEPAGES=/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
@@ -1804,6 +2087,8 @@ deadline() {
     it13) echo $((480 + ${n:-3} * 60)) ;;
     it14) echo $((900 + ${n:-5} * 240)) ;;
     it15) echo 1800 ;;
+    it16) echo 1500 ;;
+    it18) echo 1800 ;;
     it6) echo 2400 ;;
     it7 | it7-native | it11) echo 600 ;;
     upgrade) echo 900 ;;
@@ -1830,7 +2115,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | upgrade)
+  build | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it16 | it18 | upgrade)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"

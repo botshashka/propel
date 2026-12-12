@@ -13,9 +13,15 @@
 //! [`transfer_host`] and [`safe_player`] gate what reaches the guest's console: only a valid
 //! player name and a plain or quoted host make a `minecraft:transfer` line
 //! ([`transfer_command`]).
+//!
+//! The wake-on-join gateway answers what it can without a server: [`serve_status`] (a Server
+//! List Ping from a cached status JSON), [`legacy_status`] (a pre-1.7 `0xFE` ping) and
+//! [`login_disconnect`] (a Login-state `Disconnect` with a message, allowed before encryption).
+//! [`asleep_status`] and [`starting_status`] make those JSONs from the server's own.
 
+use serde_json::Value;
 use std::fmt;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::{Ipv6Addr, TcpStream};
 use std::time::{Duration, Instant};
 
@@ -56,6 +62,8 @@ pub struct Handshake {
     pub intent: Intent,
     /// Where `next_state` sits in the prefix (one byte: 1, 2 or 3; a longer encoding is refused).
     state_at: usize,
+    /// Where the handshake packet ends in the prefix (a status ping's request may follow).
+    end: usize,
 }
 
 /// What the prefix turned out to be.
@@ -294,6 +302,7 @@ fn parse(buf: &[u8]) -> Result<Option<Sniffed>, SniffError> {
             port,
             intent,
             state_at,
+            end: c.at,
         })
     })()
     .map_err(|n| short(n, "the handshake"))?;
@@ -371,6 +380,216 @@ pub fn transfer_command(protocol: i32, raw_host: &str, port: u16, name: &str) ->
     let host = transfer_host(raw_host)?;
     let name = safe_player(name)?;
     Some(format!("minecraft:transfer {host} {port} {name}"))
+}
+
+/// How long a client the gateway answers itself has for the rest of its exchange (a status
+/// request and a ping, a few bytes each).
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
+/// Status pings take two packets after the handshake; more is not a ping.
+const STATUS_PACKETS: usize = 2;
+const STATUS_REQUEST: i32 = 0x00;
+const PING: i32 = 0x01;
+
+impl Prefix {
+    /// The bytes after the handshake: for a status ping, what the client already sent of its
+    /// status request and ping.
+    pub fn after_handshake(&self) -> &[u8] {
+        match &self.sniffed {
+            Sniffed::Status(h) | Sniffed::Login { handshake: h, .. } => {
+                &self.bytes[h.end.min(self.bytes.len())..]
+            }
+            Sniffed::Legacy => &[],
+        }
+    }
+}
+
+fn wire_frame(id: i32, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(payload.len() + 5);
+    crate::mc::slp::write_varint(&mut body, id);
+    body.extend_from_slice(payload);
+    let mut out = Vec::with_capacity(body.len() + 5);
+    crate::mc::slp::write_varint(&mut out, i32::try_from(body.len()).unwrap_or(i32::MAX));
+    out.extend(body);
+    out
+}
+
+fn string_payload(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() + 5);
+    crate::mc::slp::write_string(&mut out, s);
+    out
+}
+
+/// Reads one small packet (at most 16 bytes of body) from `pending` first, then `r`, by
+/// `deadline`: its id and payload. `Ok(None)` when the client closed cleanly between packets.
+fn small_packet(
+    r: &mut impl TimedRead,
+    pending: &mut Vec<u8>,
+    deadline: Instant,
+) -> Result<Option<(i32, Vec<u8>)>, SniffError> {
+    loop {
+        if !pending.is_empty() {
+            let mut c = Cursor {
+                buf: &pending[..],
+                at: 0,
+            };
+            match c.packet() {
+                Ok(mut body) => {
+                    let id = body.varint().map_err(SniffError::from)?;
+                    let payload = body.buf[body.at..].to_vec();
+                    let used = c.at;
+                    pending.drain(..used);
+                    return Ok(Some((id, payload)));
+                }
+                Err(Need::More) if pending.len() < 32 => {}
+                Err(Need::More) => return Err(SniffError::TooLong),
+                Err(bad) => return Err(bad.into()),
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(SniffError::Timeout);
+        }
+        r.set_read_timeout(Some(left)).map_err(SniffError::Io)?;
+        let mut buf = [0u8; 32];
+        match r.read(&mut buf) {
+            Ok(0) if pending.is_empty() => return Ok(None),
+            Ok(0) => return Err(SniffError::Closed),
+            Ok(n) => pending.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                return Err(SniffError::Timeout);
+            }
+            Err(e) => return Err(SniffError::Io(e)),
+        }
+    }
+}
+
+/// Answers a Server List Ping whose handshake the forwarder already read: the Status Request
+/// (`0x00`, empty) gets `status_json` as the Status Response (`0x00`), and a Ping (`0x01`, 8
+/// bytes) its Pong. `pending` is what the client sent after its handshake
+/// ([`Prefix::after_handshake`]); everything else is read under one `timeout`. A client that
+/// leaves after the response (some do) is a clean end; anything that isn't a status exchange is
+/// [`SniffError::Malformed`].
+pub fn serve_status<S: TimedRead + Write>(
+    s: &mut S,
+    pending: &[u8],
+    status_json: &str,
+    timeout: Duration,
+) -> Result<(), SniffError> {
+    let deadline = Instant::now() + timeout;
+    let mut pending = pending.to_vec();
+    for n in 0..STATUS_PACKETS {
+        let Some((id, payload)) = small_packet(s, &mut pending, deadline)? else {
+            // Left before asking (a port probe) or after the response without a ping.
+            let _ = s.set_read_timeout(None);
+            return Ok(());
+        };
+        match (n, id) {
+            (0, STATUS_REQUEST) if payload.is_empty() => {
+                s.write_all(&wire_frame(STATUS_REQUEST, &string_payload(status_json)))
+                    .map_err(SniffError::Io)?;
+            }
+            (1, PING) if payload.len() == 8 => {
+                s.write_all(&wire_frame(PING, &payload)).map_err(SniffError::Io)?;
+                break;
+            }
+            _ => {
+                return Err(SniffError::Malformed(format!(
+                    "status packet {n}: id {id:#04x} with {} bytes",
+                    payload.len()
+                )));
+            }
+        }
+    }
+    let _ = s.set_read_timeout(None);
+    Ok(())
+}
+
+/// A Login-state `Disconnect` (`0x00`) carrying `reason_json` (a JSON text component): what a
+/// vanilla client shows as the reason it couldn't join. Valid until the server sends
+/// `Set Compression` or encryption starts — so only from the gateway, before any server bytes.
+pub fn login_disconnect(w: &mut impl Write, reason_json: &str) -> io::Result<()> {
+    w.write_all(&wire_frame(0x00, &string_payload(reason_json)))?;
+    w.flush()
+}
+
+/// `{"text": message}`: a chat component for [`login_disconnect`].
+pub fn text_json(message: &str) -> String {
+    serde_json::json!({ "text": message }).to_string()
+}
+
+/// The answer to a legacy (`0xFE`) Server List Ping, from a modern status JSON: a `0xFF` kick
+/// packet with `§1\0<protocol>\0<version>\0<motd>\0<online>\0<max>` in UTF-16BE (what
+/// 1.4–1.6 clients read).
+pub fn legacy_status(status: &Value) -> Vec<u8> {
+    let version = status
+        .pointer("/version/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let protocol = status
+        .pointer("/version/protocol")
+        .and_then(Value::as_i64)
+        .unwrap_or(-1);
+    let online = status
+        .pointer("/players/online")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let max = status
+        .pointer("/players/max")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let motd: String = status
+        .get("description")
+        .map(crate::mc::slp::flatten_text)
+        .unwrap_or_default()
+        .chars()
+        .filter(|&c| c != '\0')
+        .collect();
+    let text = format!("§1\0{protocol}\0{version}\0{motd}\0{online}\0{max}");
+    let units: Vec<u16> = text.encode_utf16().take(u16::MAX as usize).collect();
+    let mut out = Vec::with_capacity(3 + units.len() * 2);
+    out.push(0xFF);
+    out.extend_from_slice(&u16::try_from(units.len()).unwrap_or(u16::MAX).to_be_bytes());
+    for u in units {
+        out.extend_from_slice(&u.to_be_bytes());
+    }
+    out
+}
+
+/// A server's status JSON as the gateway serves it while the server sleeps: nobody online and no
+/// player sample (whoever was listed when it went to sleep isn't there now).
+pub fn asleep_status(live: &Value) -> Value {
+    let mut v = live.clone();
+    if let Some(p) = v.get_mut("players").and_then(Value::as_object_mut) {
+        p.insert("online".into(), Value::from(0));
+        p.remove("sample");
+    }
+    v
+}
+
+/// [`asleep_status`] while a wake runs: the MOTD prefixed with `prefix` (`Starting… `).
+pub fn starting_status(asleep: &Value, prefix: &str) -> Value {
+    let mut v = asleep.clone();
+    let motd = v
+        .get("description")
+        .cloned()
+        .unwrap_or(Value::String(String::new()));
+    if let Some(o) = v.as_object_mut() {
+        o.insert(
+            "description".into(),
+            serde_json::json!({ "text": prefix, "extra": [motd] }),
+        );
+    }
+    v
+}
+
+/// The status a gateway serves for a server it never saw answer: its version unknown.
+pub fn placeholder_status(motd: &str) -> Value {
+    serde_json::json!({
+        "version": { "name": "Propel", "protocol": -1 },
+        "players": { "max": 0, "online": 0 },
+        "description": { "text": motd },
+    })
 }
 
 #[cfg(test)]

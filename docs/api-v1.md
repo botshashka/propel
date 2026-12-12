@@ -343,6 +343,7 @@ Notes on where codes come from:
 | `DELETE /v1/instances/{id}` | `?ignore_missing=true` | `200` `{"id","state":"gone"}` | `404` |
 | `POST /v1/instances/{id}/hibernate` | [HibernateRequest](#post-v1instancesidhibernate) | `200` Instance (`asleep`) or an NDJSON stream | `404`, `409 durable_ineligible` / `in_use` (players) / `snapshot_stale`, `500 flush_failed` |
 | `POST /v1/instances/{id}/wake` | [WakeRequest](#post-v1instancesidwake) | `200` Instance (`ready`) | `400` (an instance without a volume, or a `failed`/`crashed` one), `404`, `408 timeout` (it never settled out of `hibernating`), `409 in_use`, `503 capacity_exhausted`, `500 boot_failed` |
+| `PUT /v1/instances/{id}/wake` | [WakePolicy](#wake-on-join) | `200` Instance | `400` (a bad policy), `404`, `409 durable_ineligible` (an instance without a volume) |
 | `POST /v1/volumes` | [CreateVolumeRequest](#post-v1volumes) | `201` [Volume](#volume) | `400`, `404`, `409 name_conflict` |
 | `GET /v1/volumes` | — | `200` `[Volume]` | |
 | `GET /v1/volumes/{id}` | — | `200` Volume | `404` |
@@ -617,6 +618,8 @@ Restores `count` instances of a snapshot. The response comes once all of them ar
 | `rebuild_stale` | bool | `false` | if the snapshot is ineligible here, rebuild it from its recorded recipe and spawn from the result (the request blocks for the build) |
 | `replace` | bool | `false` | kill live instances that already hold the requested names, once the snapshot is ready to restore. Without it, a taken name is `409 name_conflict` |
 | `inject_entropy` | bool | `true` | inject 32 bytes of host entropy with the clock step. Turn it off only to test the guest's own reseed |
+| `wake` | [WakePolicy](#wake-on-join) | on, 25 s hold, anyone | with `volume` only (`400` otherwise): the instance's wake-on-join gateway |
+| `proxy_protocol` | bool | `false` | every game-port connection to the guest starts with a PROXY protocol v2 header carrying the client's address. The server must expect it (Paper: `proxies.proxy-protocol: true` in `config/paper-global.yml`), or it refuses every connection |
 
 **Semantics:**
 
@@ -852,8 +855,8 @@ whole call), and `drain` (the kick and its wait) when it kicked players. With `A
 
 #### `POST /v1/instances/{id}/wake`
 
-Brings an `asleep` or `stopped` instance back under the same id, preferring its previous slot (and
-host ports). Concurrent wakes of one instance share one restore and answer the same Instance; a
+Brings an `asleep` or `stopped` instance back under the same id: on its previous slot (and host
+ports) while that is its [wake-on-join](#wake-on-join) gateway, on any free slot otherwise. Concurrent wakes of one instance share one restore and answer the same Instance; a
 wake of a `ready` instance returns it.
 
 **Request (`WakeRequest`, strict; an empty body is fine):**
@@ -873,6 +876,45 @@ boot. A wake refused before its VM was forked (no capacity, a daemon shutting do
 nothing: an `asleep` instance stays `asleep`, its snapshot still committed. A hibernate snapshot is
 never restored onto a volume that moved on: spawning it directly is `409 snapshot_stale` on
 `fingerprint.disk_generation`.
+
+#### Wake on join
+
+A volume-backed instance with wake on join (the default) keeps its slot while it has no VM
+(`asleep`, or `stopped` with its world on the volume): the slot's forwarder is its gateway
+(`wake.gateway`, the game port's `host` address). Without any VM it:
+
+- answers Server List Pings (and pre-1.7 `0xFE` pings) from the server's own status, captured
+  when it was last ready and again before each hibernate's pause, with `players.online` 0 and no
+  player sample. Nothing is woken;
+- wakes the instance on the first login (`Login Start`) whose name the policy admits: the same
+  wake as `POST …/wake`, once. Every other login meanwhile joins it (`stats.coalesced`), and all
+  are held until the server is ready, then replayed to it unchanged (a transfer's intent
+  rewritten to a login), so `online-mode` encryption runs end to end with the real server. While
+  it wakes, pings get the status with the MOTD prefixed `starting_motd`;
+- sends a login still held after `hold_ms` (a cold boot takes longer) a Login `Disconnect` with
+  `cold_boot_message`, and a name the policy refuses one with `You are not whitelisted on this
+  server.` (that one wakes nothing). Garbage, a client too slow with its handshake (2 s) and
+  connections to the other ports are closed.
+
+A wake that fails gives the gateway back; the next login tries again. A daemon restart brings every
+gateway back on its slot (reconcile). At most `--max-asleep` (default 64, up to 256) gateways are
+up at once, on slots beyond `--max-instances`: a running instance never waits for an asleep one's
+slot, and an instance asleep past the cap has none (`wake.gateway` absent) until its next sleep.
+Asleep instances are not work: they don't keep `--idle-exit` from exiting (on macOS the Lima VM
+then stops, and with it the gateways; the next `propel` command starts it again).
+
+**`WakePolicy`** (strict; `CreateInstanceRequest.wake`, `PUT /v1/instances/{id}/wake`):
+
+| field | type | default | |
+|---|---|---|---|
+| `on_join` | bool | `true` | `false`: no gateway; the instance wakes only through `POST …/wake` |
+| `hold_ms` | integer | `25000` | `1000..=60000`: how long a waking login is held |
+| `known_players` | `[string]`, optional | anyone | only these names (case-insensitive, at most 10000 player names) wake it. `Login Start` is unauthenticated: this keeps scanners and bots from waking it, not impostors out (`online-mode` and the server's whitelist decide who plays) |
+| `starting_motd` | string, optional | `"Starting… "` | the MOTD prefix while it wakes (≤ 256 characters, no control characters) |
+| `cold_boot_message` | string, optional | `"Server is starting up — please reconnect in a moment."` | what a login held past `hold_ms` is told (same limits) |
+
+`PUT` replaces the policy: an asleep instance's gateway takes it at once, a running one's when it
+next sleeps. It answers the Instance.
 
 ### Volumes
 
@@ -944,6 +986,8 @@ hibernate snapshot of it. `200` `{"id": "vol_…", "instances_removed": ["ins_�
 | `volume` | string, optional | the attached volume's id |
 | `volume_name` | string, optional | that volume's name |
 | `transferred` | integer, optional | a zero-kick `reset`'s response only: the players the old instance's console sent `minecraft:transfer` (a player who didn't follow it was cut at the drain timeout) |
+| `wake` | object, optional | volume-backed: `{policy, stats, gateway?}`. `policy` is the [WakePolicy](#wake-on-join); `stats` `{count, last_ms?, coalesced, held_max}` counts the wakes logins started since the daemon started (`last_ms`: the last one, from the login to the server ready), the logins that joined a running wake and the most held at once; `gateway` is the address the gateway answers on while the instance has no VM |
+| `proxy_protocol` | bool, optional | present (`true`) when its game-port connections carry a PROXY v2 header |
 
 **Port:**
 
@@ -1185,12 +1229,13 @@ matched.
 | `host` | `{arch, env, kernel, cpu, kvm}` | `env`: `bare-metal`, `hyperv-nested`, `kvm-nested`, `other-nested`, `apple-vz-nested`, `arm-nested` |
 | `memory_backing` | `{mode, reason}` | the backing every restore uses, decided at startup |
 | `hugepages` | `{policy, total, free, reserved, baseline}` | 2 MiB pages. `policy`: `dynamic` \| `static` (`--hugepages`). `total`: the pool (`nr_hugepages`). `free`: usable now (free minus kernel-reserved). `reserved`: promised to live instances and not yet faulted in. `baseline`: the pool size the daemon returns to |
-| `slots` | `{total, used}` | the pre-built network slots (`--max-instances`) |
+| `slots` | `{total, used, asleep?}` | the network slots the daemon holds (`--max-instances`, plus the asleep instances' beyond it), those a VM uses, and those kept as [wake-on-join](#wake-on-join) gateways |
 | `instances` | integer | live instances |
 | `prepares_in_flight` | integer | builds running, `rebuild_stale` rebuilds included |
 | `assets` | `{provider, assets_hash, firecracker}` | the installed runtime |
 | `pid` | integer, optional | the daemon's pid |
 | `max_instances` | integer, optional | the concurrency cap |
+| `max_asleep` | integer, optional | the most wake-on-join gateways at once (`--max-asleep`) |
 | `capacity_waiters` | integer, optional | spawns queued for capacity (`wait_capacity_ms`) |
 | `disk_tiers_pending` | integer, optional | disk tiers still being written in the background |
 | `reconcile` | object, optional | what the startup reconcile cleaned up after the previous daemon (below) |

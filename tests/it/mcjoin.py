@@ -11,6 +11,16 @@ stays (answering keep-alives) until the file STOP exists. Each step is a JSON li
   {"event": "stage", "n": 1 | 2, "stage": "connected" | "login_finished" | "configured", "t": …}
   {"event": "kicked", "reason": …}  /  {"event": "error", "error": …}  (and exit 1)
 
+With `--ping N` it only pings: N Server List Pings in a row (handshake, status request, ping,
+pong; one connection each), then `{"event": "pings", "ms": [...], "status": {...}}` (each
+exchange's wall time, and the last status JSON).
+
+With `--online URL --ca CA_PEM` the server is in online mode: the client answers the Encryption
+Request as the vanilla one does (RSA-encrypts a random shared secret and the verify token with
+the server's key, tells the session server at URL — a mock, trusted through CA_PEM — that it
+joins the server hash, then AES/CFB8 both ways), so the server's `hasJoined` check passes.
+A Login `Disconnect` (the wake-on-join gateway's messages too) is `kicked` with its JSON reason.
+
 `t` is time.monotonic() in seconds. The packet ids are Paper 26.3's (protocol 777), from the
 server's own `--reports` (packets.json): a server on another protocol is refused, so a Paper bump
 fails here first, asking for this table to be updated.
@@ -35,7 +45,7 @@ PROTOCOL = 777  # Minecraft / Paper 26.3
 
 # Login, clientbound / serverbound.
 L_DISCONNECT, L_HELLO, L_FINISHED, L_COMPRESSION, L_CUSTOM_QUERY, L_COOKIE_REQUEST = 0x00, 0x01, 0x02, 0x03, 0x04, 0x05
-LS_HELLO, LS_CUSTOM_QUERY_ANSWER, LS_ACKNOWLEDGED, LS_COOKIE_RESPONSE = 0x00, 0x02, 0x03, 0x04
+LS_HELLO, LS_KEY, LS_CUSTOM_QUERY_ANSWER, LS_ACKNOWLEDGED, LS_COOKIE_RESPONSE = 0x00, 0x01, 0x02, 0x03, 0x04
 # Configuration.
 C_COOKIE_REQUEST, C_DISCONNECT, C_FINISH, C_KEEP_ALIVE, C_PING, C_KNOWN_PACKS, C_CODE_OF_CONDUCT = (
     0x00, 0x02, 0x03, 0x04, 0x05, 0x0F, 0x14)
@@ -93,11 +103,31 @@ def offline_uuid(name):
     return bytes(h)
 
 
+def read_bytes(buf, at=0):
+    n, at = read_varint(buf, at)
+    return buf[at:at + n], at + n
+
+
+def server_hash(server_id, secret, public_key):
+    """The vanilla client's server hash: SHA-1 as a signed (two's complement) hex number."""
+    d = hashlib.sha1(server_id.encode() + secret + public_key).digest()
+    n = int.from_bytes(d, "big", signed=True)
+    return ("-" if n < 0 else "") + format(abs(n), "x")
+
+
 class Conn:
     def __init__(self, host, port, timeout):
         self.sock = socket.create_connection((host, port), timeout=timeout)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.threshold = -1
+        self.enc = self.dec = None
+
+    def encrypt(self, secret):
+        """AES/CFB8 with the shared secret as key and IV, both ways, from now on."""
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        self.enc = Cipher(algorithms.AES(secret), modes.CFB8(secret)).encryptor()
+        self.dec = Cipher(algorithms.AES(secret), modes.CFB8(secret)).decryptor()
 
     def recv_exact(self, n):
         out = bytearray()
@@ -105,7 +135,7 @@ class Conn:
             chunk = self.sock.recv(n - len(out))
             if not chunk:
                 raise ConnectionError("the server closed the connection")
-            out += chunk
+            out += self.dec.update(chunk) if self.dec else chunk
         return bytes(out)
 
     def recv_varint(self):
@@ -124,7 +154,8 @@ class Conn:
                 body = varint(len(body)) + zlib.compress(body)
             else:
                 body = varint(0) + body
-        self.sock.sendall(varint(len(body)) + body)
+        data = varint(len(body)) + body
+        self.sock.sendall(self.enc.update(data) if self.enc else data)
 
     def recv(self):
         data = self.recv_exact(self.recv_varint())
@@ -158,12 +189,64 @@ def status_protocol(host, port, timeout):
         c.close()
 
 
+def pings(host, port, n, timeout):
+    """N Server List Pings, one connection each: the wall ms of each and the last status."""
+    out, status = [], None
+    for i in range(n):
+        t0 = time.perf_counter()
+        c = Conn(host, port, timeout)
+        try:
+            c.sock.sendall(frame(0, varint(PROTOCOL) + string(host) + struct.pack(">H", port) + varint(1)) + frame(0))
+            pid, payload = c.recv()
+            if pid != 0:
+                raise ValueError("status answered with packet %#x" % pid)
+            token = struct.pack(">q", i)
+            c.sock.sendall(frame(1, token))
+            pid, pong = c.recv()
+            if (pid, pong) != (1, token):
+                raise ValueError("pong %#x %r" % (pid, pong))
+            out.append((time.perf_counter() - t0) * 1000)
+            status = json.loads(read_string(payload)[0])
+        finally:
+            c.close()
+    return out, status
+
+
+def online_key(c, p, name, online, ca):
+    """Answers an Encryption Request as an online-mode client: joins the server hash at the
+    session server, sends the encrypted secret and token, then encrypts the connection."""
+    import ssl
+    import urllib.request
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    server_id, at = read_string(p)
+    public_key, at = read_bytes(p, at)
+    token, at = read_bytes(p, at)
+    secret = os.urandom(16)
+    body = json.dumps({"accessToken": "propel-it", "selectedProfile": offline_uuid(name).hex(),
+                       "serverId": server_hash(server_id, secret, public_key)}).encode()
+    req = urllib.request.Request(online + "/session/minecraft/join", data=body,
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    ctx = ssl.create_default_context(cafile=ca)
+    ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT  # the IT CA is minimal (no key usage)
+    with urllib.request.urlopen(req, timeout=10, context=ctx) as r:
+        if r.status not in (200, 204):
+            raise RuntimeError("the session server answered the join with %d" % r.status)
+    key = serialization.load_der_public_key(public_key)
+    enc_secret = key.encrypt(secret, padding.PKCS1v15())
+    enc_token = key.encrypt(token, padding.PKCS1v15())
+    c.send(LS_KEY, varint(len(enc_secret)) + enc_secret + varint(len(enc_token)) + enc_token)
+    c.encrypt(secret)
+
+
 def frame(pid, payload=b""):
     body = varint(pid) + payload
     return varint(len(body)) + body
 
 
-def join(host, port, name, intent, timeout, n):
+def join(host, port, name, intent, timeout, n, online=None, ca=None):
     """Logs in and configures; returns the connection once in Play (after the Login packet).
     Each stage is a `stage` event (n, name), to see where a slow join spends its time."""
     c = Conn(host, port, timeout)
@@ -182,7 +265,10 @@ def join(host, port, name, intent, timeout, n):
         elif pid == L_DISCONNECT:
             raise Kicked("login: " + read_string(p)[0])
         elif pid == L_HELLO:
-            raise Kicked("the server is in online mode")
+            if not online:
+                raise Kicked("the server is in online mode")
+            online_key(c, p, name, online, ca)
+            emit(event="stage", n=n, stage="encrypted")
         elif pid == L_CUSTOM_QUERY:
             c.send(LS_CUSTOM_QUERY_ANSWER, varint(read_varint(p)[0]) + b"\x00")
         elif pid == L_COOKIE_REQUEST:
@@ -249,6 +335,10 @@ def main():
     ap.add_argument("--stop", required=True, help="exit once this file exists")
     ap.add_argument("--transfer-timeout", type=float, default=120.0)
     ap.add_argument("--no-transfer", action="store_true", help="join, then stay until STOP")
+    ap.add_argument("--ping", type=int, default=0, help="only ping N times, then exit")
+    ap.add_argument("--online", help="the session server's URL (an online-mode server)")
+    ap.add_argument("--ca", help="the CA the session server's certificate chains to")
+    ap.add_argument("--no-slp", action="store_true", help="log in without a status ping first")
     a = ap.parse_args()
     host, port = a.addr.rsplit(":", 1)
     port = int(port)
@@ -257,11 +347,19 @@ def main():
         return os.path.exists(a.stop)
 
     try:
-        emit(event="stage", n=1, stage="slp")
-        proto = status_protocol(host, port, 10)
-        if proto != PROTOCOL:
-            raise RuntimeError("the server speaks protocol %d; this client's packet ids are for %d" % (proto, PROTOCOL))
-        c = join(host, port, a.name, 2, 30, 1)
+        if a.ping:
+            ms, status = pings(host, port, a.ping, 10)
+            emit(event="pings", ms=ms, status=status)
+            return
+        proto = PROTOCOL
+        if not a.no_slp:
+            emit(event="stage", n=1, stage="slp")
+            proto = status_protocol(host, port, 10)
+            if proto != PROTOCOL:
+                raise RuntimeError("the server speaks protocol %d; this client's packet ids are for %d" % (proto, PROTOCOL))
+        # A login woken on join waits for the server: give it the gateway's longest hold and then
+        # some.
+        c = join(host, port, a.name, 2, 90, 1, a.online, a.ca)
         emit(event="play", n=1, protocol=proto)
         if a.no_transfer:
             serve_play(c, stopped)
@@ -274,7 +372,7 @@ def main():
         emit(event="transfer", host=to[0], port=to[1])
         # As the vanilla client does: leave, then connect where the packet says, intent 3.
         c.close()
-        c = join(to[0], to[1], a.name, 3, 30, 2)
+        c = join(to[0], to[1], a.name, 3, 30, 2, a.online, a.ca)
         emit(event="play", n=2, protocol=proto)
         serve_play(c, stopped)
         c.close()
