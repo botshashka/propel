@@ -473,6 +473,8 @@ impl Inner {
             metadata: metadata.clone(),
             ..self.spec(&plan, r.instance.name.clone(), Some(slot), &k)
         };
+        // Its network group's member is the successor from now on.
+        self.groups.rename(&l.id, &spec.id);
         let (_, rx) = self.launch(spec, Some(turn), Some(reserved), Some(deadline))?;
         let mut successor = rx.recv().unwrap_or_else(|_| {
             Err(PropelError::Internal(

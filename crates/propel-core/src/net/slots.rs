@@ -334,7 +334,8 @@ pub fn host_masquerade(net: &SlotNet) -> HostRule {
     )
 }
 
-/// The host filter chains' contents, in order. `FORWARD`: replies into a slot pass, anything
+/// The host filter chains' contents, in order. `FORWARD`: a network group's connections pass
+/// (its own chain, [`crate::net::groups::HOST_CHAIN`]), replies into a slot pass, anything
 /// else into one is dropped (slot-to-slot, or the LAN reaching in), and a slot's own traffic
 /// out is accepted (a Docker host's `FORWARD` policy is DROP). `INPUT`: a slot opens nothing on
 /// the host.
@@ -344,6 +345,8 @@ pub fn host_filter_rules() -> Vec<HostRule> {
         HostRule::new("filter", chain, &v)
     };
     vec![
+        // Network groups' accepts (spec §5.4.6), ahead of the drop.
+        rule(FORWARD_CHAIN, &[&["-j", crate::net::groups::HOST_CHAIN]]),
         rule(FORWARD_CHAIN, &[&["-o", "pvh+"], &ct(true), &["-j", "ACCEPT"]]),
         rule(FORWARD_CHAIN, &[&["-o", "pvh+", "-j", "DROP"]]),
         rule(FORWARD_CHAIN, &[&["-i", "pvh+", "-j", "ACCEPT"]]),
@@ -433,6 +436,9 @@ impl SlotManager<'_> {
         if run(self.runner, &masq.argv("-C")).is_err() {
             run(self.runner, &masq.argv("-I"))?;
         }
+        // The groups' chain is jumped to from `PROPEL-FORWARD`: it must exist first. Its rules
+        // are the groups' own (`net::groups`), never flushed here.
+        let _ = run(self.runner, &chain_op("-N", crate::net::groups::HOST_CHAIN));
         let rules = host_filter_rules();
         for chain in [FORWARD_CHAIN, INPUT_CHAIN] {
             let mine: Vec<&HostRule> = rules.iter().filter(|r| r.chain == chain).collect();
@@ -467,7 +473,7 @@ impl SlotManager<'_> {
         for j in host_jumps() {
             delete_all(&j);
         }
-        for chain in [FORWARD_CHAIN, INPUT_CHAIN] {
+        for chain in [FORWARD_CHAIN, INPUT_CHAIN, crate::net::groups::HOST_CHAIN] {
             let _ = run(self.runner, &chain_op("-F", chain));
             let _ = run(self.runner, &chain_op("-X", chain));
         }

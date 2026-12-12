@@ -110,6 +110,9 @@ pub struct SlotPool {
     inner: Mutex<Inner>,
     cv: Condvar,
     on_release: Box<dyn Fn() + Send + Sync>,
+    /// Runs before a slot's lease ends (its instance no longer runs in it): network groups take
+    /// their rules down before anyone else can lease it.
+    before_release: std::sync::OnceLock<Box<dyn Fn(u16) + Send + Sync>>,
 }
 
 impl std::fmt::Debug for SlotPool {
@@ -264,6 +267,7 @@ impl SlotPool {
             }),
             cv: Condvar::new(),
             on_release,
+            before_release: std::sync::OnceLock::new(),
         }))
     }
 
@@ -311,6 +315,12 @@ impl SlotPool {
             }
         }
         Ok(None)
+    }
+
+    /// Sets what runs before each lease ends, with the slot's number (once; later calls are
+    /// ignored).
+    pub fn before_release(&self, f: Box<dyn Fn(u16) + Send + Sync>) {
+        let _ = self.before_release.set(f);
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -519,6 +529,9 @@ impl SlotPool {
             let g = self.lock();
             (g.entries[i].slot, g.entries[i].built)
         };
+        if let Some(f) = self.before_release.get() {
+            f(slot.n);
+        }
         if built == Built::Yes {
             self.mgr().release(&slot);
         }

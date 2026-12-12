@@ -10,6 +10,7 @@ pub(crate) mod host;
 pub(crate) mod instances;
 pub mod lima;
 pub(crate) mod logfilter;
+pub(crate) mod networks;
 pub(crate) mod ping;
 pub(crate) mod serve;
 pub(crate) mod snapshots;
@@ -269,6 +270,7 @@ fn dispatch_cmd(cli: &Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn
         }
         Cmd::Snapshots(c) => snapshots::run(&client(Strict, err)?, c, o, out),
         Cmd::Volumes(c) => volumes::run(&client(Strict, err)?, c, o, out),
+        Cmd::Network(c) => networks::run(&client(Strict, err)?, c, o, out),
         Cmd::Hibernate(a) => instances::hibernate(&client(Strict, err)?, a, o, out, err),
         Cmd::Wake(a) => instances::wake(&client(Strict, err)?, a, o, out),
         Cmd::Serve(a) => serve::serve(ctx, a),

@@ -1857,3 +1857,171 @@ fn metadata_files_are_read_bounded_and_checked() {
     assert!(r.err.contains("is over 1024 KiB"), "{}", r.err);
     assert_eq!(d.fake.state().metadata[I1].1, 2);
 }
+
+// ---- network groups ----------------------------------------------------------------------------
+
+#[test]
+fn network_create_list_inspect_and_rm() {
+    let d = Daemon::start();
+    let r = d.run(&["network", "ls"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        r.out.starts_with("No networks. propel network create"),
+        "{}",
+        r.out
+    );
+    for name in ["velocity", "lobby", "games"] {
+        assert_eq!(d.run(&["spawn", "lp-demo", "--name", name]).code, 0);
+    }
+    let r = d.run(&[
+        "network",
+        "create",
+        "hub",
+        "--proxy",
+        "velocity",
+        "--backend",
+        "lobby=lobby",
+        "--backend",
+        "games=games",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let lobby = fake::instance(2, None, "").id;
+    let games = fake::instance(3, None, "").id;
+    assert_eq!(
+        r.out,
+        format!(
+            "✓ Created network hub\n  lobby → 172.16.1.1:25565  {lobby}\n  games → 172.16.1.2:25565  {games}\n"
+        )
+    );
+    let r = d.run(&["network", "ls"]);
+    assert_eq!(
+        r.out
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["NAME", "PROXIES", "BACKENDS"]
+    );
+    assert!(
+        r.out
+            .contains("lobby → 172.16.1.1:25565, games → 172.16.1.2:25565"),
+        "{}",
+        r.out
+    );
+    assert!(d.run(&["-v", "network", "ls"]).out.starts_with("ID "));
+    let id = d.run(&["-q", "network", "ls"]).out.trim().to_owned();
+    assert!(id.starts_with("net_"), "{id}");
+    let r = d.run(&["network", "inspect", "hub"]);
+    assert!(r.out.starts_with(&format!("hub {id}\n")), "{}", r.out);
+    let proxy = fake::instance(1, None, "").id;
+    assert!(
+        r.out.contains(&format!("  proxy    {proxy}  proxy  slot 0\n")),
+        "{}",
+        r.out
+    );
+    assert!(
+        r.out
+            .contains(&format!("  backend  {lobby}  lobby → 172.16.1.1:25565  slot 1\n")),
+        "{}",
+        r.out
+    );
+    let j = d.run(&["--json", "network", "inspect", &id]).json();
+    assert_eq!(j["members"][2]["address"], "172.16.1.2:25565");
+    // Killed: its member stays, without a slot (its rules are down).
+    assert_eq!(d.run(&["kill", "games"]).code, 0);
+    assert!(
+        d.run(&["network", "inspect", "hub"])
+            .out
+            .contains("172.16.1.2:25565  –\n")
+    );
+    // Refusals: a taken name, an instance already in a network, a bad --backend.
+    let r = d.run(&[
+        "--json",
+        "network",
+        "create",
+        "hub",
+        "--proxy",
+        "velocity",
+        "--backend",
+        "l=lobby",
+    ]);
+    assert_eq!(r.error().error.code, ErrorCode::NameConflict);
+    let r = d.run(&[
+        "--json",
+        "network",
+        "create",
+        "two",
+        "--proxy",
+        "velocity",
+        "--backend",
+        "l=lobby",
+    ]);
+    assert_eq!((r.code, r.error().error.code), (2, ErrorCode::InUse));
+    assert_eq!(
+        d.run(&["network", "create", "x", "--proxy", "a", "--backend", "lobby"])
+            .code,
+        2
+    );
+    assert_eq!(d.run(&["network", "create", "x", "--backend", "l=a"]).code, 2);
+    let r = d.run(&[
+        "--json",
+        "network",
+        "create",
+        "x",
+        "--proxy",
+        "nope",
+        "--backend",
+        "l=lobby",
+    ]);
+    assert_eq!((r.code, r.error().error.code), (5, ErrorCode::NotFound));
+    let r = d.run(&[
+        "--json",
+        "-q",
+        "network",
+        "create",
+        "solo",
+        "--proxy",
+        "velocity",
+        "--backend",
+        "l=lobby",
+    ]);
+    assert_eq!(r.code, 2, "both in hub already: {}", r.out);
+
+    assert_eq!(d.run(&["network", "rm", "hub"]).out, "✓ Removed network hub\n");
+    let r = d.run(&[
+        "-q",
+        "network",
+        "create",
+        "hub2",
+        "--proxy",
+        "velocity",
+        "--backend",
+        "l=lobby",
+    ]);
+    assert!(r.out.trim().starts_with("net_"), "{}", r.out);
+    assert_eq!(
+        d.run(&["--json", "network", "ls"])
+            .json()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let r = d.run(&["--json", "network", "rm", "hub2"]);
+    assert_eq!(r.json()["name"], "hub2");
+    assert_eq!(d.run(&["-q", "network", "rm", "hub2"]).code, 5);
+    let r = d.run(&[
+        "--json",
+        "network",
+        "create",
+        "hub3",
+        "--proxy",
+        "velocity",
+        "--backend",
+        "l=lobby",
+    ]);
+    assert_eq!(r.json()["name"], "hub3");
+    assert_eq!(d.run(&["-q", "network", "rm", "hub3"]).out, "");
+    assert!(d.calls().contains(&"create_network hub".to_owned()));
+}

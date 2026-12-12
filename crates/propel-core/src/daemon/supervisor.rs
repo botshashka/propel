@@ -38,6 +38,7 @@ use crate::eligibility::HostFacts;
 use crate::instance::linux::{Ended, Prepared, admit, hold_lock, release_pool, restore};
 use crate::instance::{self, Listed, Record, Recorder, Reservation, SpawnSpec};
 use crate::manifest::Manifest;
+use crate::net::groups::Groups;
 use crate::net::slots::{SLOT_LOCK_DIR, SlotNet};
 use crate::snapshots::{self, HotReady, hot::SystemHot};
 use crate::store::{Store, StoreLock};
@@ -45,10 +46,11 @@ use crate::{PropelError, Result};
 use propel_proto::ErrorCode;
 use propel_proto::api::{
     AssetsInfo, BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, CreateInstanceRequest,
-    CreateSnapshotRequest, CreateVolumeRequest, DeleteInstanceResponse, DeleteVolumeResponse, ExecKind,
-    Health, HealthStatus, HibernatePhase, HibernateRequest, HostSummary, HugepageInfo, HugepagePolicy,
-    Instance, InstanceState, LogEvent, MemoryBackingInfo, MetadataVersion, PruneRequest, PruneResponse,
-    ReconcileReport, ResetRequest, SlotInfo, Snapshot, Volume, WaitMode, WakePolicy, WakeRequest,
+    CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest, DeleteInstanceResponse,
+    DeleteVolumeResponse, ExecKind, Health, HealthStatus, HibernatePhase, HibernateRequest, HostSummary,
+    HugepageInfo, HugepagePolicy, Instance, InstanceState, LogEvent, MemoryBackingInfo, MetadataVersion,
+    Network, PruneRequest, PruneResponse, ReconcileReport, ResetRequest, SlotInfo, Snapshot, Volume,
+    WaitMode, WakePolicy, WakeRequest,
 };
 use propel_proto::guest::LaunchEgress;
 use serde_json::Value;
@@ -194,6 +196,8 @@ struct Inner {
     wakes_in_flight: AtomicUsize,
     /// Held while metadata is pushed, so versions go out in order.
     mds: Mutex<()>,
+    /// Network groups (spec §5.4.6): their rules follow their members' slots.
+    groups: Arc<Groups>,
     _daemon_lock: std::fs::File,
 }
 
@@ -287,6 +291,11 @@ impl Supervisor {
         report.instances_stopped = stopped;
         report.disk_tiers_resumed = disk.resume();
         let baseline = crate::hugepool::Pool::host(&cfg.store.run).total().unwrap_or(0);
+        let runner: Arc<dyn crate::setup::Runner + Send + Sync> = Arc::new(crate::setup::RealRunner);
+        // Networks live as long as the daemon: a previous one's host rules go (its slots' netns
+        // are rebuilt by the pool).
+        let groups = Arc::new(Groups::new(cfg.net, runner.clone()));
+        groups.clear();
         let gate = Gate::new();
         let g = gate.clone();
         let pool = SlotPool::open(
@@ -297,10 +306,12 @@ impl Supervisor {
                 lock_dir: PathBuf::from(SLOT_LOCK_DIR),
                 netns_dir: PathBuf::from(crate::net::slots::NETNS_DIR),
                 bind: Ipv4Addr::LOCALHOST,
-                runner: Arc::new(crate::setup::RealRunner),
+                runner,
             },
             Box::new(move || g.released()),
         )?;
+        let gr = groups.clone();
+        pool.before_release(Box::new(move |n| gr.detach_slot(n)));
         if pool.size() == 0 {
             return Err(PropelError::CapacityExhausted {
                 resource: "network slots: every slot is locked or its host ports are taken".into(),
@@ -346,6 +357,7 @@ impl Supervisor {
             shut: AtomicBool::new(false),
             wakes_in_flight: AtomicUsize::new(0),
             mds: Mutex::new(()),
+            groups,
             _daemon_lock: daemon_lock,
         });
         let gateways = inner.reconcile_gateways();
@@ -697,6 +709,10 @@ impl Inner {
                 let r = live.fail(&e);
                 report.send(Err(e));
                 break (!stopped).then_some(r.instance);
+            }
+            // Its network group's rules, before anyone hears it is ready.
+            if let Some(n) = live.record().instance.slot {
+                self.groups.attach(&spec.id, n as u16);
             }
             report.send(Ok(live.record().instance.clone()));
             // Its slot is its own now: a reset's reservation has done its job.
@@ -1306,6 +1322,9 @@ impl Backend for Supervisor {
             .unwrap_or((r.metadata.clone(), r.metadata_version));
         spec.metadata = metadata;
         spec.metadata_version = spec.metadata_version.max(version + 1);
+        // Its network group's member is the successor from now on (same slot: the rules come
+        // down with the old VM and go up again once the new one is ready).
+        inner.groups.rename(&l.id, &spec.id);
         inner.kill_id(&l.id);
         // A failure from here drops `handoff` (and, in the instance's thread, `reserved`), which
         // idles the gate if it is still handed off: no held client hangs, and none is spliced
@@ -1539,6 +1558,33 @@ impl Backend for Supervisor {
     /// (the macOS VM, where Lima forwards game ports only while it runs) may stop with them, and
     /// its next start re-binds their gateways. A wake or a hibernate in flight has a VM thread,
     /// so it is `live` and holds the daemon up; a wake on join counts from its login on.
+    fn create_network(&self, req: CreateNetworkRequest) -> Result<Network> {
+        let inner = &self.inner;
+        inner.refuse_if_shut()?;
+        inner.groups.create(&req, &|arg| {
+            // Running, or volume-backed and asleep (its wake attaches it).
+            let l = inner.find(arg)?;
+            let sleeping = l.record.as_ref().is_some_and(|r| r.instance.state.is_sleeping());
+            if l.live || sleeping {
+                Ok(l.id)
+            } else {
+                Err(not_running(&l))
+            }
+        })
+    }
+
+    fn list_networks(&self) -> Result<Vec<Network>> {
+        Ok(self.inner.groups.list())
+    }
+
+    fn get_network(&self, arg: &str) -> Result<Network> {
+        self.inner.groups.get(arg)
+    }
+
+    fn delete_network(&self, arg: &str) -> Result<Network> {
+        self.inner.groups.delete(arg)
+    }
+
     fn busy(&self) -> bool {
         let inner = &self.inner;
         let live = guard(&inner.table).live.len() + inner.wakes_in_flight.load(Ordering::SeqCst);
@@ -1593,6 +1639,7 @@ impl Backend for Supervisor {
         }
         drop(b);
         inner.pool.teardown();
+        inner.groups.clear();
         release_pool(inner.run(), 0);
         crate::logln!("propel serve: stopped");
     }

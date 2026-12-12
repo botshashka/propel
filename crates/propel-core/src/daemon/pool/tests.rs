@@ -182,6 +182,16 @@ fn the_pool_skips_slots_held_elsewhere_and_binds_the_rest() {
 fn warming_builds_every_slot_and_a_lease_reuses_it() {
     let fx = Fx::new();
     let pool = fx.open(2);
+    let before = Arc::new(Mutex::new(Vec::new()));
+    let b = before.clone();
+    let r = fx.runner.clone();
+    pool.before_release(Box::new(move |n| {
+        // Before the slot forgets its guest: network groups' rules come down first.
+        assert_eq!(r.count("conntrack -F"), b.lock().unwrap().len());
+        b.lock().unwrap().push(n);
+    }));
+    // Set once.
+    pool.before_release(Box::new(|_| panic!("replaced")));
     pool.warm();
     assert!(fx.netns(0) && fx.netns(1));
     assert_eq!(fx.runner.count("netns add"), 2);
@@ -204,6 +214,7 @@ fn warming_builds_every_slot_and_a_lease_reuses_it() {
     drop(pool.lease(&req("ins_b")).unwrap());
     assert_eq!(fx.released.load(Ordering::SeqCst), 1);
     assert_eq!(pool.free(), 2);
+    assert_eq!(*before.lock().unwrap(), [0, 0]);
 }
 
 #[test]

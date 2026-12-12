@@ -18,9 +18,10 @@ use axum::routing::{any, get, head, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use propel_proto::api::{
-    API_HEADER, BuildEvent, BuildPhase, CheckpointRequest, CreateInstanceRequest, CreateSnapshotRequest,
-    CreateVolumeRequest, ExecRequest, HibernateEvent, HibernatePhase, HibernateRequest, MAX_SPAWN_COUNT,
-    NDJSON, PruneRequest, ResetRequest, SHA256_HEADER, WakePolicy, WakeRequest,
+    API_HEADER, BuildEvent, BuildPhase, CheckpointRequest, CreateInstanceRequest, CreateNetworkRequest,
+    CreateSnapshotRequest, CreateVolumeRequest, ExecRequest, HibernateEvent, HibernatePhase,
+    HibernateRequest, MAX_SPAWN_COUNT, NDJSON, PruneRequest, ResetRequest, SHA256_HEADER, WakePolicy,
+    WakeRequest,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -231,6 +232,8 @@ pub fn router(backend: Arc<dyn Backend>, activity: Arc<Activity>) -> Router {
         .route("/v1/instances/{id}/wake", post(wake).put(set_wake_policy))
         .route("/v1/volumes", post(create_volume).get(list_volumes))
         .route("/v1/volumes/{id}", get(get_volume).delete(delete_volume))
+        .route("/v1/networks", post(create_network).get(list_networks))
+        .route("/v1/networks/{id}", get(get_network).delete(delete_network))
         .route("/v1/proxies", any(reserved))
         .route("/v1/proxies/{*rest}", any(reserved))
         .fallback(not_found)
@@ -607,6 +610,29 @@ async fn delete_volume(
 ) -> Result<Response, ApiError> {
     let _g = InFlight::new(&app.activity);
     Ok(Json(blocking(&app, move |b| b.delete_volume(&id, q.force)).await?).into_response())
+}
+
+async fn create_network(
+    State(app): State<App>,
+    ApiJson(req): ApiJson<CreateNetworkRequest>,
+) -> Result<Response, ApiError> {
+    let _g = InFlight::new(&app.activity);
+    Ok(created(&blocking(&app, move |b| b.create_network(req)).await?))
+}
+
+async fn list_networks(State(app): State<App>) -> Result<Response, ApiError> {
+    let _g = InFlight::new(&app.activity);
+    Ok(Json(blocking(&app, |b| b.list_networks()).await?).into_response())
+}
+
+async fn get_network(State(app): State<App>, Path(id): Path<String>) -> Result<Response, ApiError> {
+    let _g = InFlight::new(&app.activity);
+    Ok(Json(blocking(&app, move |b| b.get_network(&id)).await?).into_response())
+}
+
+async fn delete_network(State(app): State<App>, Path(id): Path<String>) -> Result<Response, ApiError> {
+    let _g = InFlight::new(&app.activity);
+    Ok(Json(blocking(&app, move |b| b.delete_network(&id)).await?).into_response())
 }
 
 #[derive(Debug, Default, Deserialize)]

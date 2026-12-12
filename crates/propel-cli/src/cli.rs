@@ -129,6 +129,9 @@ pub enum Cmd {
     /// Persistent worlds: disks that outlive every instance mounted on them.
     #[command(subcommand)]
     Volumes(VolumesCmd),
+    /// One-way network groups: a proxy instance reaches backend instances' game port.
+    #[command(subcommand)]
+    Network(NetworkCmd),
     /// Run the daemon.
     Serve(ServeArgs),
     /// Manage propel-vm, the Lima VM the daemon runs in on macOS.
@@ -162,6 +165,7 @@ impl Cmd {
             Cmd::Wake(_) => "wake",
             Cmd::Snapshots(_) => "snapshots",
             Cmd::Volumes(_) => "volumes",
+            Cmd::Network(_) => "network",
             Cmd::Serve(_) => "serve",
             Cmd::Vm(_) => "vm",
             Cmd::Version => "version",
@@ -392,6 +396,34 @@ pub enum VolumesCmd {
         #[arg(long)]
         force: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NetworkCmd {
+    /// Let a proxy instance open connections to backend instances' game port, each at a stable
+    /// address in the proxy (`172.16.1.<k>:25565`, in `--backend` order).
+    Create {
+        name: String,
+        /// A proxy instance (id, unique id prefix, or name); repeatable.
+        #[arg(long, value_name = "INSTANCE", required = true)]
+        proxy: Vec<String>,
+        /// A backend: its service name and instance (`lobby=lobby-1`); repeatable.
+        #[arg(long, value_name = "SERVICE=INSTANCE", required = true, value_parser = parse_backend)]
+        backend: Vec<(String, String)>,
+    },
+    /// List network groups and their members.
+    Ls,
+    /// Show one network group (id, unique id prefix, or name).
+    Inspect { network: String },
+    /// Remove a network group: its rules come down, its members keep running.
+    Rm { network: String },
+}
+
+fn parse_backend(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((svc, ins)) if !svc.is_empty() && !ins.is_empty() => Ok((svc.to_owned(), ins.to_owned())),
+        _ => Err(format!("{s:?}: expected SERVICE=INSTANCE, like lobby=lobby-1")),
+    }
 }
 
 fn parse_volume_gib(s: &str) -> Result<u32, String> {
