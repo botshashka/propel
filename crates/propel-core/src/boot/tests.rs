@@ -76,6 +76,14 @@ fn a_server_dir_needs_its_jar_and_the_eula() {
     std::fs::write(&props, "motd=x\nserver-port = 25566\n").unwrap();
     let e = check_server_dir(d.path(), &l).unwrap_err();
     assert!(e.to_string().contains("server-port=25566"), "{e}");
+    // Velocity is a proxy: no EULA to accept.
+    let v = tempfile::tempdir().unwrap();
+    std::fs::write(v.path().join("paper.jar"), "jar").unwrap();
+    let mut proxy = launch();
+    proxy.server = propel_proto::guest::GuestServer::Velocity;
+    check_server_dir(v.path(), &proxy).unwrap();
+    proxy.server = propel_proto::guest::GuestServer::Fabric;
+    assert!(check_server_dir(v.path(), &proxy).is_err(), "Fabric needs it");
 }
 
 #[test]

@@ -624,4 +624,401 @@ dest = "./plugins/LuckPerms/config.yml"
         let e = Lock::from_toml("version = 9", None).unwrap_err();
         assert!(e.to_string().contains("invalid recipe propel.lock"), "{e}");
     }
+
+    // ---- server variants -------------------------------------------------------------------
+
+    const H3: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+
+    fn sha(h: &str) -> Sha256Hex {
+        h.parse().unwrap()
+    }
+
+    fn variant_recipe(server: &str) -> Recipe {
+        Recipe::from_toml(&format!("schema = 1\n[server]\n{server}"), None).unwrap()
+    }
+
+    fn vanilla() -> LockedVanilla {
+        LockedVanilla {
+            url: "https://piston-data.mojang.com/v1/objects/aa/server.jar".into(),
+            sha1: Some("aa".repeat(20)),
+            sha256: sha(H3),
+        }
+    }
+
+    /// A Lock around `server`, with no inputs.
+    fn lock_of(server: LockedServer) -> Lock {
+        Lock {
+            version: LOCK_VERSION,
+            recipe_hash: format!("sha256:{H1}").parse().unwrap(),
+            server,
+            plugins: Vec::new(),
+            mods: Vec::new(),
+            files: Vec::new(),
+            secret: None,
+            world: None,
+        }
+    }
+
+    fn round_trip(lock: &Lock) -> Lock {
+        let back = Lock::from_toml(&lock.to_toml(), None).unwrap();
+        assert_eq!(&back, lock, "{}", lock.to_toml());
+        back
+    }
+
+    fn fabric_lock() -> Lock {
+        let mut server = LockedServer::managed(
+            ServerType::Fabric,
+            "26.3",
+            None,
+            "https://meta.fabricmc.net/v2/versions/loader/26.3/0.20.1/1.1.2/server/jar",
+            sha(H1),
+        );
+        server.loader = Some("0.20.1".into());
+        server.installer = Some("1.1.2".into());
+        server.vanilla = Some(vanilla());
+        server.libraries = vec![
+            Library {
+                name: "org.ow2.asm:asm:9.9".into(),
+                sha256: sha(H2),
+            },
+            Library {
+                name: "net.fabricmc:fabric-loader:0.20.1".into(),
+                sha256: sha(H1),
+            },
+        ];
+        let mut lock = lock_of(server);
+        lock.mods.push(LockedPlugin::Modrinth {
+            project: "lithium".into(),
+            version: "0.15.0".into(),
+            version_id: "abcdEFGH".into(),
+            url: "https://cdn.modrinth.com/data/x/versions/abcdEFGH/lithium.jar".into(),
+            sha512: "ab".repeat(64).parse().unwrap(),
+            dest: "mods/lithium.jar".into(),
+            sha256: sha(H2),
+        });
+        lock
+    }
+
+    #[test]
+    fn a_fabric_lock_round_trips_and_resolves() {
+        let mut lock = fabric_lock();
+        let text = lock.to_toml();
+        assert!(
+            text.contains("loader = \"0.20.1\"") && text.contains("[[mods]]"),
+            "{text}"
+        );
+        assert!(!text.contains("build ="), "a Fabric lock has no build: {text}");
+        round_trip(&lock);
+        lock.canonicalize();
+        assert_eq!(lock.server.libraries[0].name, "net.fabricmc:fabric-loader:0.20.1");
+        assert_eq!(lock.server.spec(), "fabric@26.3+0.20.1");
+
+        let recipe = variant_recipe(
+            "type = \"fabric@26.3+0.20.1\"\ninstaller = \"1.1.2\"\neula = true\nmods = [\"modrinth:lithium@0.15.0\"]\n",
+        );
+        let res = lock.resolution(&recipe, None).unwrap();
+        assert_eq!(res.server.kind, ServerType::Fabric);
+        assert_eq!(res.server.loader.as_deref(), Some("0.20.1"));
+        assert_eq!(res.server.installer.as_deref(), Some("1.1.2"));
+        assert_eq!(res.server.vanilla, Some(sha(H3)));
+        assert_eq!(res.server.libraries.len(), 2);
+        assert!(res.seeds.is_empty(), "Fabric downloads its vanilla jar itself");
+        assert_eq!(
+            res.mods,
+            [ResolvedFile {
+                dest: "mods/lithium.jar".into(),
+                sha256: sha(H2)
+            }]
+        );
+        assert!(res.plugins.is_empty() && res.secret.is_none());
+        // The latest loader and any installer accept it too.
+        lock.resolution(
+            &variant_recipe("type = \"fabric@26.3\"\neula = true\nmods = [\"modrinth:lithium@0.15.0\"]\n"),
+            None,
+        )
+        .unwrap();
+
+        // Mods are matched like plugins.
+        let none = variant_recipe("type = \"fabric@26.3+0.20.1\"\neula = true\n");
+        let e = lock.resolution(&none, None).unwrap_err().to_string();
+        assert!(e.contains("mod mods/lithium.jar is not in the recipe"), "{e}");
+        let mut no_mods = lock.clone();
+        no_mods.mods.clear();
+        let e = no_mods.resolution(&recipe, None).unwrap_err().to_string();
+        assert!(e.contains("mods[0] is not locked"), "{e}");
+    }
+
+    #[test]
+    fn a_purpur_lock_records_its_md5_and_seeds_the_paperclip() {
+        let mut server = LockedServer::managed(
+            ServerType::Purpur,
+            "26.3",
+            Some(2662),
+            "https://api.purpurmc.org/v2/purpur/26.3/2662/download",
+            sha(H1),
+        );
+        server.md5 = Some("0123456789abcdef0123456789abcdef".into());
+        server.vanilla = Some(vanilla());
+        let lock = lock_of(server);
+        let back = round_trip(&lock);
+        assert_eq!(back.server.spec(), "purpur@26.3#2662");
+        for spec in ["purpur@26.3", "purpur@26.3#2662"] {
+            let res = back
+                .resolution(
+                    &variant_recipe(&format!("type = \"{spec}\"\neula = true\n")),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(res.server.build, Some(2662));
+            assert_eq!(
+                res.seeds,
+                [ResolvedFile {
+                    dest: "cache/mojang_26.3.jar".into(),
+                    sha256: sha(H3)
+                }]
+            );
+        }
+        let e = back
+            .resolution(&variant_recipe("type = \"purpur@26.3#1\"\neula = true\n"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("server purpur@26.3#2662 is locked, the recipe asks for purpur@26.3#1"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn custom_jar_locks_round_trip_and_resolve_with_their_seeds() {
+        let jar = lock_of(LockedServer {
+            jar: Some("fork.jar".into()),
+            ..LockedServer::managed(ServerType::Paper, "", None, "", sha(H1))
+        });
+        let text = jar.to_toml();
+        assert!(
+            !text.contains("version = \"\"") && !text.contains("url ="),
+            "{text}"
+        );
+        let jar = round_trip(&jar);
+        assert_eq!(jar.server.spec(), "jar fork.jar");
+        let recipe = variant_recipe(&format!(
+            "type = \"paper\"\njar = \"fork.jar\"\neula = true\n\
+             seed_files = [{{ dest = \"./cache//mojang.jar\", url = \"https://e.org/m.jar\", sha256 = \"{H2}\" }}]\n"
+        ));
+        let res = jar.resolution(&recipe, None).unwrap();
+        assert_eq!(res.server.version, "");
+        assert_eq!(res.server.vanilla, None);
+        assert_eq!(
+            res.seeds,
+            [ResolvedFile {
+                dest: "cache/mojang.jar".into(),
+                sha256: sha(H2)
+            }]
+        );
+        // A vanilla entry in a custom jar's lock is no Paperclip seed.
+        let mut with_vanilla = jar.clone();
+        with_vanilla.server.vanilla = Some(vanilla());
+        assert_eq!(with_vanilla.resolution(&recipe, None).unwrap().seeds.len(), 1);
+
+        let url = lock_of(LockedServer::managed(
+            ServerType::Vanilla,
+            "",
+            None,
+            "https://e.org/server.jar",
+            sha(H1),
+        ));
+        let url = round_trip(&url);
+        assert_eq!(url.server.spec(), "url https://e.org/server.jar");
+        let recipe = |u: &str| {
+            variant_recipe(&format!(
+                "type = \"vanilla\"\nurl = \"{u}\"\nsha256 = \"{H1}\"\neula = true\n"
+            ))
+        };
+        let res = url.resolution(&recipe("https://e.org/server.jar"), None).unwrap();
+        assert_eq!(res.server.kind, ServerType::Vanilla);
+        assert!(res.seeds.is_empty());
+        let e = url
+            .resolution(&recipe("https://e.org/other.jar"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(
+                "server url https://e.org/server.jar is locked, the recipe asks for url https://e.org/other.jar"
+            ),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_velocity_lock_carries_its_forwarding_secret() {
+        let mut lock = lock_of(LockedServer::managed(
+            ServerType::Velocity,
+            "3.5.1",
+            Some(500),
+            "https://fill-data.papermc.io/v1/objects/x/velocity-3.5.1-500.jar",
+            sha(H1),
+        ));
+        lock.secret = Some(LockedSecret {
+            path: "secret.txt".into(),
+            sha256: sha(H2),
+        });
+        let lock = round_trip(&lock);
+        assert!(lock.to_toml().contains("[secret]"), "{}", lock.to_toml());
+        let with = |file: Option<&str>| {
+            variant_recipe(&match file {
+                Some(f) => format!(
+                    "type = \"velocity@3.5.1\"\n[server.velocity]\nforwarding_secret_file = \"{f}\"\n"
+                ),
+                None => "type = \"velocity@3.5.1\"\n".to_owned(),
+            })
+        };
+        let res = lock.resolution(&with(Some("secret.txt")), None).unwrap();
+        assert_eq!(res.secret, Some(sha(H2)));
+        assert!(res.seeds.is_empty(), "no vanilla jar for a proxy");
+        for recipe in [with(None), with(Some("other.txt"))] {
+            let e = lock.resolution(&recipe, None).unwrap_err().to_string();
+            assert!(
+                e.contains("server.velocity.forwarding_secret_file differs"),
+                "{e}"
+            );
+        }
+        let mut bare = lock.clone();
+        bare.secret = None;
+        assert_eq!(bare.resolution(&with(None), None).unwrap().secret, None);
+        let e = bare
+            .resolution(&with(Some("secret.txt")), None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("forwarding_secret_file differs"), "{e}");
+    }
+
+    #[test]
+    fn check_server_names_both_sides() {
+        let fabric = fabric_lock().server;
+        let jar = LockedServer {
+            jar: Some("fork.jar".into()),
+            ..LockedServer::managed(ServerType::Paper, "", None, "", sha(H1))
+        };
+        let paper = LockedServer::managed(ServerType::Paper, "26.3", Some(273), "u", sha(H1));
+        let cases = [
+            (
+                &fabric,
+                "type = \"fabric@26.3+0.20.2\"\neula = true\n",
+                "server fabric@26.3+0.20.1 is locked, the recipe asks for fabric@26.3+0.20.2",
+            ),
+            (
+                &fabric,
+                "type = \"fabric@26.3\"\ninstaller = \"1.0.0\"\neula = true\n",
+                "server fabric@26.3+0.20.1 is locked, the recipe asks for fabric@26.3",
+            ),
+            (
+                &fabric,
+                "type = \"fabric@26.4\"\neula = true\n",
+                "server fabric@26.3+0.20.1 is locked, the recipe asks for fabric@26.4",
+            ),
+            (
+                &paper,
+                "type = \"folia@26.3\"\neula = true\n",
+                "server paper@26.3#273 is locked, the recipe asks for folia@26.3",
+            ),
+            (
+                &paper,
+                "type = \"paper\"\njar = \"fork.jar\"\neula = true\n",
+                "server paper@26.3#273 is locked, the recipe asks for jar fork.jar",
+            ),
+            (
+                &jar,
+                "type = \"paper@26.3\"\neula = true\n",
+                "server jar fork.jar is locked, the recipe asks for paper@26.3",
+            ),
+            (
+                &jar,
+                "type = \"paper\"\njar = \"other.jar\"\neula = true\n",
+                "server jar fork.jar is locked, the recipe asks for jar other.jar",
+            ),
+            (
+                &jar,
+                &format!("type = \"paper\"\nurl = \"https://e.org/x.jar\"\nsha256 = \"{H1}\"\neula = true\n"),
+                "server jar fork.jar is locked, the recipe asks for url https://e.org/x.jar",
+            ),
+        ];
+        for (locked, server, needle) in cases {
+            let r = variant_recipe(server).server;
+            let e = check_server(locked, &r).unwrap_err();
+            assert_eq!(e, needle);
+        }
+        check_server(
+            &fabric,
+            &variant_recipe("type = \"fabric@26.3+0.20.1\"\ninstaller = \"1.1.2\"\neula = true\n").server,
+        )
+        .unwrap();
+        check_server(
+            &jar,
+            &variant_recipe("type = \"paper\"\njar = \"fork.jar\"\neula = true\n").server,
+        )
+        .unwrap();
+        check_server(
+            &paper,
+            &variant_recipe("type = \"paper@26.3#273\"\neula = true\n").server,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_lock_from_before_the_vanilla_seed_is_refused_for_paperclips_and_fabric() {
+        let paper = lock_of(LockedServer::managed(
+            ServerType::Paper,
+            "26.3",
+            Some(273),
+            "u",
+            sha(H1),
+        ));
+        let e = paper
+            .resolution(
+                &variant_recipe("type = \"paper@26.3\"\neula = true\n"),
+                Some("x.lock"),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(
+                "server paper@26.3#273 has no vanilla jar locked (a lock from before Propel seeded \
+                 it); run `propel build` without --locked to update it"
+            ),
+            "{e}"
+        );
+        assert!(e.contains("x.lock"), "{e}");
+        let mut fabric = fabric_lock();
+        fabric.server.vanilla = None;
+        let e = fabric
+            .resolution(
+                &variant_recipe(
+                    "type = \"fabric@26.3\"\neula = true\nmods = [\"modrinth:lithium@0.15.0\"]\n",
+                ),
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("server fabric@26.3+0.20.1 has no vanilla jar locked"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn managed_and_paperclip_seed_helpers() {
+        let s = LockedServer::managed(ServerType::Folia, "26.3", Some(30), "https://x/f.jar", sha(H1));
+        assert_eq!(
+            (s.kind.clone(), s.version.as_str(), s.build, s.url.as_str()),
+            (ServerType::Folia, "26.3", Some(30), "https://x/f.jar")
+        );
+        assert!(s.loader.is_none() && s.installer.is_none() && s.jar.is_none() && s.md5.is_none());
+        assert!(s.vanilla.is_none() && s.libraries.is_empty());
+        assert_eq!(s.spec(), "folia@26.3#30");
+        assert_eq!(
+            LockedServer::managed(ServerType::Velocity, "3.5.1", None, "u", sha(H1)).spec(),
+            "velocity@3.5.1"
+        );
+        assert_eq!(paperclip_seed("26.3"), "cache/mojang_26.3.jar");
+    }
 }

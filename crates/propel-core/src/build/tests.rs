@@ -1141,6 +1141,28 @@ fn e2fs_packs_checks_and_shrinks_with_slack() {
 }
 
 #[test]
+fn e2fs_extracts_a_directory_without_mounting() {
+    if crate::tool::e2fsprogs("mke2fs").is_err() || crate::tool::e2fsprogs("debugfs").is_err() {
+        eprintln!("skipped: no e2fsprogs");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("srv");
+    std::fs::create_dir_all(src.join("libraries/a/b")).unwrap();
+    std::fs::write(src.join("libraries/a/b/x.jar"), b"x").unwrap();
+    std::fs::write(src.join("paper.jar"), b"jar").unwrap();
+    let img = d.path().join("img.ext4");
+    E2fs.pack(&src, &img, 64).unwrap();
+    let out = d.path().join("out");
+    E2fs.extract(&img, "libraries", &out).unwrap();
+    assert_eq!(std::fs::read(out.join("libraries/a/b/x.jar")).unwrap(), b"x");
+    assert!(!out.join("paper.jar").exists(), "only the directory asked for");
+    // A directory the image lacks is left absent.
+    E2fs.extract(&img, "versions", &out).unwrap();
+    assert!(!out.join("versions").exists());
+}
+
+#[test]
 fn a_commit_failure_after_the_hot_copy_removes_it_and_returns_the_pages() {
     let fx = Fx::new();
     // `snapshots/.staging` can't be created: the commit fails after the hot tier was filled.
@@ -1534,4 +1556,468 @@ fn a_recipes_own_bukkit_yml_is_staged_instead_of_the_default() {
     let dir = d.path().join("server");
     stage_server_dir(&store, &r, &dir).unwrap();
     assert_eq!(std::fs::read(dir.join(BUKKIT_YML)).unwrap(), mine);
+}
+
+// ---- server variants ---------------------------------------------------------------------------
+
+mod variants {
+    use super::*;
+    use crate::lock::{LockedServer, LockedVanilla};
+    use crate::recipe::ServerType;
+    use crate::resolved::{
+        FORWARDING_SECRET, Library, Resolution, ResolvedFile, ResolvedServer, VELOCITY_TOML,
+    };
+
+    fn put(store: &Store, body: &[u8]) -> Sha256Hex {
+        store.ingest(body, &crate::store::Check::default()).unwrap().0
+    }
+
+    const LAUNCHER: &[u8] = b"fake fabric launcher";
+    const LOADER_JAR: &[u8] = b"fabric loader jar";
+    const BUNDLED_LIB: &[u8] = b"a library the vanilla bundler unpacks";
+    const BUNDLED_VERSION: &[u8] = b"the unbundled vanilla server";
+    const VANILLA_JAR: &str = ".fabric/server/26.3-server.jar";
+    const LOADER_PATH: &str = "libraries/net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar";
+    const LIB_PATH: &str = "libraries/com/example/lib/1.0/lib-1.0.jar";
+    const VERSION_PATH: &str = "versions/26.3/server-26.3.jar";
+    const SETTLE: &str = "[snapshot]\nsettle = \"10ms\"\nprep = false\n";
+
+    /// A vanilla bundler: its `libraries.list` (naming the loader too, with another digest: the
+    /// lock's wins) and `versions.list`.
+    fn bundler() -> Vec<u8> {
+        let libs = format!(
+            "{}\tcom.example:lib:1.0\tcom/example/lib/1.0/lib-1.0.jar\n\
+             {}\tnet.fabricmc:fabric-loader:0.20.1\tnet/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar\n",
+            Sha256Hex::of(BUNDLED_LIB),
+            Sha256Hex::of(b"what the bundler would have"),
+        );
+        let versions = format!("{}\t26.3\t26.3/server-26.3.jar\n", Sha256Hex::of(BUNDLED_VERSION));
+        crate::jar::tests::zip(&[
+            (crate::jar::LIBRARIES_LIST, libs.as_bytes(), true),
+            (crate::jar::VERSIONS_LIST, versions.as_bytes(), true),
+        ])
+    }
+
+    fn loader_lib() -> Library {
+        Library {
+            name: "net.fabricmc:fabric-loader:0.20.1".into(),
+            sha256: Sha256Hex::of(LOADER_JAR),
+        }
+    }
+
+    /// What Fabric's launcher leaves in the image, under `dir`.
+    fn write_baked(dir: &Path) {
+        for (p, body) in [
+            (VANILLA_JAR, bundler()),
+            (LOADER_PATH, LOADER_JAR.to_vec()),
+            (LIB_PATH, BUNDLED_LIB.to_vec()),
+            (VERSION_PATH, BUNDLED_VERSION.to_vec()),
+        ] {
+            let f = dir.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, body).unwrap();
+        }
+    }
+
+    fn fabric_resolved(store: &Store, text: &str) -> ResolvedRecipe {
+        let launcher = put(store, LAUNCHER);
+        let res = Resolution {
+            server: ResolvedServer {
+                kind: ServerType::Fabric,
+                version: "26.3".into(),
+                build: None,
+                sha256: launcher,
+                loader: Some("0.20.1".into()),
+                installer: Some("1.1.2".into()),
+                vanilla: Some(put(store, &bundler())),
+                libraries: vec![loader_lib()],
+            },
+            mods: vec![ResolvedFile {
+                dest: "mods/m.jar".into(),
+                sha256: put(store, b"a mod"),
+            }],
+            ..Resolution::paper(1, launcher)
+        };
+        ResolvedRecipe::new(&Recipe::from_toml(text, None).unwrap(), &res).unwrap()
+    }
+
+    const FABRIC: &str = "[server]\ntype = \"fabric@26.3\"\neula = true\nmods = [\"./mods\"]\n";
+
+    fn download_failed(e: PropelError) -> (String, String) {
+        match e {
+            PropelError::DownloadFailed { url, message } => (url, message),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn verify_fabric_checks_every_file_the_launcher_wrote() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(&d.path().join("home"), &d.path().join("run"));
+        let r = fabric_resolved(&store, FABRIC);
+        let fresh = |name: &str| {
+            let t = d.path().join(name);
+            write_baked(&t);
+            t
+        };
+        verify_fabric(&store, &r, &fresh("ok")).unwrap();
+
+        let of = |b: &[u8]| Sha256Hex::of(b);
+        type Breaks = Box<dyn Fn(&Path)>;
+        let cases: Vec<(&str, Breaks, &str, String)> = vec![
+            (
+                "tampered",
+                Box::new(|t: &Path| std::fs::write(t.join(LOADER_PATH), b"tampered").unwrap()),
+                LOADER_PATH,
+                format!(
+                    "has sha256 {}, the lock pins {}; the image was discarded",
+                    of(b"tampered"),
+                    of(LOADER_JAR)
+                ),
+            ),
+            (
+                "no-vanilla",
+                Box::new(|t: &Path| std::fs::remove_file(t.join(VANILLA_JAR)).unwrap()),
+                VANILLA_JAR,
+                "is missing; the image was discarded".into(),
+            ),
+            (
+                "no-bundled",
+                Box::new(|t: &Path| std::fs::remove_file(t.join(LIB_PATH)).unwrap()),
+                LIB_PATH,
+                "is missing".into(),
+            ),
+            (
+                "versions",
+                Box::new(|t: &Path| std::fs::write(t.join(VERSION_PATH), b"other").unwrap()),
+                VERSION_PATH,
+                format!(
+                    "has sha256 {}, the lock pins {}",
+                    of(b"other"),
+                    of(BUNDLED_VERSION)
+                ),
+            ),
+            (
+                "extra-lib",
+                Box::new(|t: &Path| {
+                    std::fs::create_dir_all(t.join("libraries/evil")).unwrap();
+                    std::fs::write(t.join("libraries/evil/x.jar"), b"x").unwrap();
+                }),
+                "libraries/evil/x.jar",
+                "is not in the lock or the vanilla jar's lists".into(),
+            ),
+            (
+                "extra-version",
+                Box::new(|t: &Path| std::fs::write(t.join("versions/26.3/extra.jar"), b"x").unwrap()),
+                "versions/26.3/extra.jar",
+                "is not in the lock or the vanilla jar's lists".into(),
+            ),
+            (
+                "symlink",
+                Box::new(|t: &Path| {
+                    std::fs::remove_file(t.join(LIB_PATH)).unwrap();
+                    std::os::unix::fs::symlink(t.join(VERSION_PATH), t.join(LIB_PATH)).unwrap();
+                }),
+                LIB_PATH,
+                "is not a regular file".into(),
+            ),
+            (
+                "dir",
+                Box::new(|t: &Path| {
+                    std::fs::remove_file(t.join(VERSION_PATH)).unwrap();
+                    std::fs::create_dir(t.join(VERSION_PATH)).unwrap();
+                }),
+                VERSION_PATH,
+                "is not a regular file".into(),
+            ),
+        ];
+        for (name, break_it, path, needle) in cases {
+            let t = fresh(name);
+            break_it(&t);
+            let (url, message) = download_failed(verify_fabric(&store, &r, &t).unwrap_err());
+            assert_eq!(url, format!("the Fabric bake's {path}"), "{name}");
+            assert!(message.contains(&needle), "{name}: {message}");
+        }
+
+        // The lock's own inconsistencies are Propel's bugs, not downloads.
+        let t = fresh("internal");
+        let mut no_vanilla = r.clone();
+        no_vanilla.server.vanilla = None;
+        let e = verify_fabric(&store, &no_vanilla, &t).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::Internal, "{e}");
+        let mut not_a_jar = r.clone();
+        not_a_jar.server.vanilla = Some(put(&store, b"not a zip"));
+        let e = verify_fabric(&store, &not_a_jar, &t).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::Internal, "{e}");
+        assert!(e.to_string().contains("in the blob store"), "{e}");
+        let mut bad_lib = r.clone();
+        bad_lib.server.libraries.push(Library {
+            name: "not maven".into(),
+            sha256: Sha256Hex([1; 32]),
+        });
+        let e = verify_fabric(&store, &bad_lib, &t).unwrap_err();
+        assert!(
+            e.to_string().contains("library \"not maven\" has no Maven path"),
+            "{e}"
+        );
+        // Nothing under libraries/ or versions/ at all: the expected files are missing.
+        let empty = d.path().join("empty");
+        std::fs::create_dir_all(empty.join(".fabric/server")).unwrap();
+        std::fs::write(empty.join(VANILLA_JAR), bundler()).unwrap();
+        let (url, _) = download_failed(verify_fabric(&store, &r, &empty).unwrap_err());
+        assert!(url.starts_with("the Fabric bake's libraries/"), "{url}");
+    }
+
+    #[test]
+    fn staging_writes_what_each_server_type_reads() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(&d.path().join("home"), &d.path().join("run"));
+
+        // Velocity: velocity.toml and the forwarding secret; no EULA, no server.properties.
+        let jar = put(&store, b"velocity jar");
+        let secret = put(&store, b"s3cr3t");
+        let mut res = Resolution::paper(615, jar);
+        res.server.kind = ServerType::Velocity;
+        res.server.version = "3.5.1".into();
+        res.secret = Some(secret);
+        let text = "[server]\ntype = \"velocity@3.5.1\"\n[server.velocity]\nmotd = \"hi\"\nforwarding_secret_file = \"s.txt\"\n";
+        let r = ResolvedRecipe::new(&Recipe::from_toml(text, None).unwrap(), &res).unwrap();
+        let dir = d.path().join("velocity");
+        stage_server_dir(&store, &r, &dir).unwrap();
+        let t = tree(&dir);
+        assert_eq!(t["paper.jar"], "velocity jar");
+        assert_eq!(t[FORWARDING_SECRET], "s3cr3t");
+        assert_eq!(t[VELOCITY_TOML], r.default_files()[VELOCITY_TOML]);
+        assert!(t[VELOCITY_TOML].contains("motd = \"hi\""), "{}", t[VELOCITY_TOML]);
+        for absent in ["eula.txt", "server.properties", crate::resolved::BUKKIT_YML] {
+            assert!(!t.contains_key(absent), "{absent}: {:?}", t.keys());
+        }
+        let launch = propel_proto::guest::LaunchConfig::parse(t[LAUNCH_PATH].as_bytes()).unwrap();
+        assert_eq!(launch.server, propel_proto::guest::GuestServer::Velocity);
+        assert_eq!(launch.network.bake, LaunchEgress::None);
+
+        // Fabric: mods, the EULA and properties; no bukkit.yml.
+        let r = fabric_resolved(&store, FABRIC);
+        let dir = d.path().join("fabric");
+        stage_server_dir(&store, &r, &dir).unwrap();
+        let t = tree(&dir);
+        assert_eq!(t["paper.jar"].as_bytes(), LAUNCHER);
+        assert_eq!(t["mods/m.jar"], "a mod");
+        assert_eq!(t["eula.txt"], "eula=true\n");
+        assert!(t.contains_key("server.properties"));
+        assert!(!t.contains_key(crate::resolved::BUKKIT_YML), "{:?}", t.keys());
+        let launch = propel_proto::guest::LaunchConfig::parse(t[LAUNCH_PATH].as_bytes()).unwrap();
+        assert_eq!(launch.server, propel_proto::guest::GuestServer::Fabric);
+        assert_eq!(launch.network.bake, LaunchEgress::Nat);
+
+        // A Paperclip finds its vanilla jar where download-context says.
+        let paper = put(&store, &crate::resolve::tests::PAPER);
+        let res = Resolution {
+            seeds: vec![ResolvedFile {
+                dest: crate::lock::paperclip_seed("26.3"),
+                sha256: put(&store, VANILLA),
+            }],
+            ..Resolution::paper(273, paper)
+        };
+        let r = ResolvedRecipe::new(
+            &Recipe::from_toml("[server]\ntype = \"paper@26.3\"\neula = true\n", None).unwrap(),
+            &res,
+        )
+        .unwrap();
+        let dir = d.path().join("paper");
+        stage_server_dir(&store, &r, &dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("cache/mojang_26.3.jar")).unwrap(), VANILLA);
+        assert!(dir.join(crate::resolved::BUKKIT_YML).is_file());
+    }
+
+    /// A lock around `server`, whose blobs the test put in the store: the build needs no network.
+    fn offline_lock(server: LockedServer) -> Lock {
+        Lock {
+            version: crate::lock::LOCK_VERSION,
+            recipe_hash: Digest([0; 32]),
+            server,
+            plugins: Vec::new(),
+            mods: Vec::new(),
+            files: Vec::new(),
+            secret: None,
+            world: None,
+        }
+    }
+
+    fn fabric_lock(fx: &Fx) -> Lock {
+        let launcher = put(&fx.store, LAUNCHER);
+        let vanilla = put(&fx.store, &bundler());
+        let mut s = LockedServer::managed(
+            ServerType::Fabric,
+            "26.3",
+            None,
+            "https://meta.test/v2/versions/loader/26.3/0.20.1/1.1.2/server/jar",
+            launcher,
+        );
+        s.loader = Some("0.20.1".into());
+        s.installer = Some("1.1.2".into());
+        s.vanilla = Some(LockedVanilla {
+            url: "https://piston.test/server.jar".into(),
+            sha1: None,
+            sha256: vanilla,
+        });
+        s.libraries = vec![loader_lib()];
+        offline_lock(s)
+    }
+
+    fn bake_line(events: &[(BuildPhase, String)]) -> String {
+        events
+            .iter()
+            .find(|(p, m)| *p == BuildPhase::Bake && m.starts_with("baking ("))
+            .map(|(_, m)| m.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_fabric_build_bakes_online_and_verifies_the_download() {
+        let fx = Fx::new();
+        let baked = fx._d.path().join("baked");
+        write_baked(&baked);
+        *fx.images.baked.borrow_mut() = Some(baked.clone());
+        let recipe = fx.recipe(&format!(
+            "[server]\ntype = \"fabric@26.3\"\neula = true\n{SETTLE}warmup_join = false\n"
+        ));
+        let lock = fabric_lock(&fx);
+        let (r, events) = fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &BuildOptions::default());
+        let b = r.unwrap();
+        assert_eq!(b.downloads, 0);
+        assert_eq!(fx.calls().bake_egress, [LaunchEgress::Nat]);
+        assert_eq!(*fx.images.extracts.borrow(), [".fabric", "libraries", "versions"]);
+        let line = bake_line(&events);
+        assert!(
+            line.starts_with("baking (Fabric's launcher downloads the game; egress nat; "),
+            "{line}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(_, m)| m == "verifying what Fabric's launcher downloaded"),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(_, m)| m.starts_with("baked: Fabric Done in ")),
+            "{events:?}"
+        );
+        let m = &b.manifest;
+        assert_eq!(m.stats.get("paper_done_s"), Some(&serde_json::Value::Null));
+        assert_eq!(
+            (&m.guest.server.kind, m.guest.server.build),
+            (&ServerType::Fabric, 0),
+            "Fabric has no build number"
+        );
+        let packed = fx.images.packed.borrow();
+        assert!(!packed[0].contains_key(crate::resolved::BUKKIT_YML));
+        drop(packed);
+        fx.assert_clean();
+
+        // What the launcher downloaded must be what the lock pins: else nothing is cached.
+        let fx = Fx::new();
+        let baked = fx._d.path().join("baked");
+        write_baked(&baked);
+        std::fs::write(baked.join(LOADER_PATH), b"swapped on the wire").unwrap();
+        *fx.images.baked.borrow_mut() = Some(baked);
+        let lock = fabric_lock(&fx);
+        let (r, _) = fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &BuildOptions::default());
+        let (url, message) = download_failed(r.unwrap_err());
+        assert_eq!(url, format!("the Fabric bake's {LOADER_PATH}"));
+        assert!(message.contains("the image was discarded"), "{message}");
+        assert_eq!(std::fs::read_dir(fx.store.images_dir()).unwrap().count(), 0);
+        assert!(fx.calls().boots.is_empty());
+        fx.assert_clean();
+    }
+
+    #[test]
+    fn a_velocity_build_bakes_offline_and_stops_with_shutdown() {
+        let fx = Fx::new();
+        let jar = put(&fx.store, b"velocity jar");
+        let lock = offline_lock(LockedServer::managed(
+            ServerType::Velocity,
+            "3.5.1",
+            Some(615),
+            "https://fill.test/v.jar",
+            jar,
+        ));
+        let recipe = fx.recipe(&format!("[server]\ntype = \"velocity@3.5.1\"\n{SETTLE}"));
+        let (r, events) = fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &BuildOptions::default());
+        let b = r.unwrap();
+        assert_eq!(fx.calls().bake_egress, [LaunchEgress::None]);
+        assert!(fx.images.extracts.borrow().is_empty(), "only Fabric is verified");
+        assert!(
+            bake_line(&events).starts_with("baking (Velocity writes its defaults; egress none; "),
+            "{events:?}"
+        );
+        let packed = fx.images.packed.borrow();
+        assert!(packed[0].contains_key(VELOCITY_TOML));
+        assert!(!packed[0].contains_key("eula.txt"));
+        drop(packed);
+        assert_eq!(
+            b.manifest.stats.get("paper_done_s"),
+            Some(&serde_json::json!(1.0))
+        );
+        assert_eq!(b.manifest.guest.server.build, 615);
+
+        let fx = Fx::new();
+        fx.hv.fail.set(Fail::BakeExit);
+        let jar = put(&fx.store, b"velocity jar");
+        let lock = offline_lock(LockedServer::managed(
+            ServerType::Velocity,
+            "3.5.1",
+            Some(615),
+            "https://fill.test/v.jar",
+            jar,
+        ));
+        let (r, _) = fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &BuildOptions::default());
+        match r.unwrap_err() {
+            PropelError::BootFailed { message, .. } => assert_eq!(
+                message,
+                "Velocity exited 1 during the bake instead of at Propel's `shutdown`"
+            ),
+            other => panic!("{other:?}"),
+        }
+        fx.assert_clean();
+    }
+
+    #[test]
+    fn paper_bakes_offline_when_seeded_and_online_when_not() {
+        // Managed: the seeded Paperclip patches offline.
+        let fx = Fx::new();
+        let (r, events) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+        let b = r.unwrap();
+        assert_eq!(fx.calls().bake_egress, [LaunchEgress::None]);
+        assert!(
+            bake_line(&events).starts_with("baking (Paperclip patches the seeded vanilla jar; egress none; "),
+            "{events:?}"
+        );
+        assert_eq!(
+            b.manifest.stats.get("paper_done_s"),
+            Some(&serde_json::json!(1.0))
+        );
+        assert_eq!(
+            fx.images.packed.borrow()[0]["cache/mojang_26.3.jar"].as_bytes(),
+            VANILLA
+        );
+
+        // A custom Paper jar with no seeds may need the network on its first start.
+        let fx = Fx::new();
+        std::fs::write(fx.dir.join("fork.jar"), b"my fork").unwrap();
+        let recipe = fx.recipe(&format!(
+            "[server]\ntype = \"paper\"\njar = \"fork.jar\"\neula = true\n{SETTLE}warmup_join = false\n"
+        ));
+        let (r, events) = fx.build_with(Fake::with(vec![]), &recipe, None, &BuildOptions::default());
+        let b = r.unwrap();
+        assert_eq!(fx.calls().bake_egress, [LaunchEgress::Nat]);
+        assert!(
+            bake_line(&events).starts_with("baking (Paper starts once; egress nat; "),
+            "{events:?}"
+        );
+        assert_eq!(b.manifest.guest.server.build, 0, "a custom jar has no build");
+        assert_eq!(b.lock.server.jar.as_deref(), Some("fork.jar"));
+    }
 }

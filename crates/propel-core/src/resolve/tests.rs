@@ -886,3 +886,5 @@ fn a_clients_jar_without_a_utf8_name_is_a_recipe_error() {
     let e = uploads::local_inputs(&r, &local.dir, Some("p.toml"), &local.dir.join("scratch")).unwrap_err();
     assert!(e.to_string().contains("has no UTF-8 file name"), "{e}");
 }
+
+mod variants;

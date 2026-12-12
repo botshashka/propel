@@ -88,9 +88,10 @@ pub fn check_java_args(args: &[String]) -> crate::Result<()> {
     }
 }
 
-/// Checks a server directory before it becomes an image: the jar exists, the EULA is accepted
-/// (Paper exits at once otherwise, which would look like a boot failure), and Paper listens on
-/// the game port (the slot forwards nothing else).
+/// Checks a server directory before it becomes an image: the jar exists, a Minecraft server's
+/// EULA is accepted (Paper exits at once otherwise, which would look like a boot failure;
+/// Velocity is a proxy and has none), and Paper listens on the game port (the slot forwards
+/// nothing else).
 pub fn check_server_dir(dir: &Path, launch: &LaunchConfig) -> crate::Result<()> {
     let jar = dir.join(&launch.java.jar);
     if !jar.is_file() {
@@ -100,7 +101,8 @@ pub fn check_server_dir(dir: &Path, launch: &LaunchConfig) -> crate::Result<()> 
         )));
     }
     let eula = std::fs::read_to_string(dir.join("eula.txt")).unwrap_or_default();
-    if !eula.lines().any(|l| l.trim() == "eula=true") {
+    let proxy = launch.server == propel_proto::guest::GuestServer::Velocity;
+    if !proxy && !eula.lines().any(|l| l.trim() == "eula=true") {
         return Err(PropelError::InvalidArgument(format!(
             "{} must contain `eula=true` (https://aka.ms/MinecraftEULA)",
             dir.join("eula.txt").display()

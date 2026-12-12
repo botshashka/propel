@@ -295,7 +295,9 @@ pub fn jvm_args(heap_mib: u32, extra: &[String]) -> Vec<String> {
 pub fn dest_conflict(artifacts: &[Artifact]) -> Option<String> {
     let by_dest: BTreeMap<&str, ArtifactRole> = artifacts.iter().map(|a| (a.dest.as_str(), a.role)).collect();
     for a in artifacts {
-        if crate::recipe::written_by_propel(&a.dest) {
+        // Propel installs the forwarding secret itself, from this artifact; nothing else lands there.
+        let own = a.role == ArtifactRole::Secret && a.dest == FORWARDING_SECRET;
+        if !own && crate::recipe::written_by_propel(&a.dest) {
             return Some(format!("{:?} ({:?}) is written by Propel", a.dest, a.role));
         }
         // A default file can be replaced, never turned into a directory.
