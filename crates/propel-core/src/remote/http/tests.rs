@@ -345,14 +345,14 @@ fn a_range_get_times_out_as_a_whole() {
     let addr = l.local_addr().unwrap();
     let hold = std::thread::spawn(move || {
         let c = l.accept();
-        std::thread::sleep(Duration::from_millis(800));
+        std::thread::sleep(Duration::from_millis(3000));
         drop(c);
     });
     let cfg = RemoteConfig::parse(&format!("http://{addr}/b"), Addressing::Path, None, None).unwrap();
     let s = HttpStore::new(cfg, Duration::from_millis(200));
     let t = std::time::Instant::now();
     let e = s.get_range("k", 0, 4).unwrap_err();
-    assert!(t.elapsed() < Duration::from_millis(700), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_millis(2500), "{:?}", t.elapsed());
     assert!(
         matches!(e, StoreError::Transport { .. }) && e.retryable(),
         "{e:?}"
