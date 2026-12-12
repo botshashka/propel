@@ -153,20 +153,38 @@ fn the_stall_budget_ends_an_instance_whose_store_is_too_slow() {
         stall_budget: Duration::from_millis(300),
         ..quick()
     });
-    // Wide margins: a slow runner may overshoot each delay by up to 100 ms.
-    m.set_delay(Duration::from_millis(200));
+    // Each load stalls 200 ms past `STALL`. Wide margins: a slow runner may overshoot each
+    // delay by up to 100 ms.
+    m.set_delay(STALL + Duration::from_millis(200));
     // Checked before each request: the second starts within budget (and finishes past it).
     src.read_at(0, &mut [0; 4]).unwrap();
     src.read_at(2 * PAGE, &mut [0; 4]).unwrap();
     let e = src.read_at(4 * PAGE, &mut [0; 4]).unwrap_err();
-    assert!(e.to_string().contains("fault-wait budget is spent"), "{e}");
+    assert!(e.to_string().contains("stall budget is spent"), "{e}");
     assert!(e.to_string().contains("after 0 request(s)"), "{e}");
     assert!(matches!(e, PropelError::RemoteFetchFailed { chunk: Some(4), .. }));
     let (_, st) = src.chunk_stats(None).unwrap();
-    assert_eq!(st.requests, 2);
+    assert_eq!((st.requests, st.stalls_over_100ms), (2, 2));
     // Spent for good: zero pages still read (no request), stored ones don't.
     src.read_at(PAGE, &mut [0; 4]).unwrap();
     assert!(src.read_at(4 * PAGE, &mut [0; 4]).is_err());
+}
+
+#[test]
+fn loads_under_the_stall_threshold_never_spend_the_budget() {
+    // However many a wake needs: only a load's wait beyond `STALL` counts.
+    let (m, src) = remote(FetchPolicy {
+        stall_budget: Duration::from_millis(1),
+        ..quick()
+    });
+    m.set_delay(Duration::from_millis(5));
+    for _ in 0..3 {
+        for p in [0, 2, 3, 4] {
+            src.read_at(p * PAGE, &mut [0; 4]).unwrap();
+        }
+    }
+    let (_, st) = src.chunk_stats(None).unwrap();
+    assert_eq!(st.stalls_over_100ms, 0);
 }
 
 #[test]
@@ -310,4 +328,89 @@ fn with_retries_retries_only_what_may_succeed() {
         Err::<(), _>(StoreError::NotFound("k".into()))
     });
     assert_eq!(n, 1);
+}
+
+/// 40 distinct data pages: more than the LRU's [`CHUNK_CACHE_PAGES`].
+fn many_pages() -> (Arc<MemStore>, RemoteChunks, Vec<u8>) {
+    let pages = CHUNK_CACHE_PAGES as u64 + 24;
+    let mut img = vec![0u8; (pages * PAGE) as usize];
+    for (i, b) in img.iter_mut().enumerate() {
+        *b = ((i as u64 / PAGE) as u8).wrapping_mul(7) | 1;
+    }
+    let mut out = Vec::new();
+    let index = crate::chunks::write_chunks(&img[..], PAGE, &mut out).unwrap();
+    let m = Arc::new(MemStore::new());
+    m.insert(KEY, &out, jiff::Timestamp::now());
+    let get: Arc<dyn RangeGet> = m.clone();
+    (
+        m,
+        RemoteChunks::new(index, KEY.into(), get, quick()).unwrap(),
+        img,
+    )
+}
+
+fn gets(m: &MemStore) -> usize {
+    m.log().iter().filter(|l| l.method == "GET").count()
+}
+
+#[test]
+fn each_chunk_is_fetched_once_with_a_spill() {
+    let (m, src, img) = many_pages();
+    let d = tempfile::tempdir().unwrap();
+    let src = src.with_spill(Spill::create(&d.path().join("op")).unwrap());
+    assert!(!d.path().join("op").exists(), "unlinked once open");
+    let pages = img.len() as u64 / PAGE;
+    // Two passes: the second's pages left the LRU long ago.
+    for _ in 0..2 {
+        for p in 0..pages {
+            let mut b = [0u8; 8];
+            src.read_at(p * PAGE + 8, &mut b).unwrap();
+            assert_eq!(&b[..], &img[(p * PAGE + 8) as usize..][..8]);
+        }
+    }
+    assert_eq!(gets(&m), pages as usize);
+    let (_, st) = src.chunk_stats(None).unwrap();
+    assert_eq!(st.requests, pages, "spill reads are no requests");
+
+    // Without one, the second pass fetches everything again.
+    let (m, src, _) = many_pages();
+    for _ in 0..2 {
+        for p in 0..pages {
+            src.read_at(p * PAGE, &mut [0; 4]).unwrap();
+        }
+    }
+    assert_eq!(gets(&m), 2 * pages as usize);
+}
+
+#[test]
+fn a_spilled_frame_that_changed_is_fetched_again() {
+    let (m, src, img) = many_pages();
+    let d = tempfile::tempdir().unwrap();
+    let spill = Spill::create(&d.path().join("op")).unwrap();
+    let file = spill.file.try_clone().unwrap();
+    let src = src.with_spill(spill);
+    let pages = img.len() as u64 / PAGE;
+    for p in 0..pages {
+        src.read_at(p * PAGE, &mut [0; 4]).unwrap();
+    }
+    // Garble the whole spill file: every re-read fails its sha256 and goes to the store.
+    use std::os::unix::fs::FileExt;
+    let len = file.metadata().unwrap().len();
+    file.write_all_at(&vec![0xee; len as usize], 0).unwrap();
+    for p in 0..pages {
+        let mut b = [0u8; 4];
+        src.read_at(p * PAGE, &mut b).unwrap();
+        assert_eq!(&b[..], &img[(p * PAGE) as usize..][..4]);
+    }
+    assert!(gets(&m) > pages as usize, "{}", gets(&m));
+    // Re-fetched frames are spilled again: a third pass reads only the file.
+    let before = gets(&m);
+    for p in 0..pages {
+        src.read_at(p * PAGE, &mut [0; 4]).unwrap();
+    }
+    assert_eq!(gets(&m), before);
+    // A spill dir that can't be made is an error, not a panic.
+    let f = d.path().join("file");
+    std::fs::write(&f, b"x").unwrap();
+    assert!(Spill::create(&f.join("op")).is_err());
 }

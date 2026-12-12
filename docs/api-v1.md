@@ -306,7 +306,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `flush_failed` | 500 | 9 | no | — (the guest couldn't save the world or `syncfs` it before a hibernate; the instance stays `ready`) |
 | `infra_kvm_entry_failed` | 503 | 10 | yes | — |
 | `download_failed` | 503 `*` | 10 | yes | `{url}` |
-| `remote_fetch_failed` | 503 | 10 | yes | `{chunk}` when one chunk failed (its index in `mem.index.json`): a remote tier couldn't be read within the fetch policy (3 attempts per chunk, a corrupt frame retried once, 2 s per request, 10 s of stalls in all) |
+| `remote_fetch_failed` | 503 | 10 | yes | `{chunk}` when one chunk failed (its index in `mem.index.json`): a remote tier couldn't be read within the fetch policy (3 attempts per chunk, a corrupt frame retried once, 2 s per request, 10 s of stalls — chunk loads' wait beyond 100 ms — in all) |
 | `remote_store_failed` | 503 | 10 | yes | — (the object store refused or failed a push, a pull's listing, a lease or a remote prune) |
 
 Every 503 (`daemon_unreachable`, `capacity_exhausted`, `infra_kvm_entry_failed`,
@@ -639,9 +639,11 @@ before the restore, rewritten every 60 s with a 5 min expiry, deleted when its l
 **Lazy restore.** A snapshot whose memory is only remote (`tiers.remote` ready, no hot or disk
 tier) restores with `memory_backing: "uffd-4k"`: the native userfaultfd handler pages each 2 MiB
 chunk in with a Range GET on a pool of 4 keep-alive connections, verifies its sha256 against the
-local `mem.index.json`, decompresses it and keeps 16 chunks in an LRU. Each request gets 2 s; a
-chunk gets 3 attempts (50 → 400 ms backoff, a corrupt frame retried once), and an instance's
-stalls 10 s in all. Then:
+local `mem.index.json`, decompresses it and keeps 16 chunks in an LRU. Every fetched frame is
+also kept in an unlinked spill file on the store's disk, so a chunk is fetched once however often
+the guest comes back to it. Each request gets 2 s; a chunk gets 3 attempts (50 → 400 ms backoff,
+a corrupt frame retried once); and an instance's stalls — each chunk load's wait beyond 100 ms —
+get 10 s in all. Then:
 
 | failure | result |
 |---|---|

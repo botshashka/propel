@@ -7,10 +7,19 @@
 //!
 //! **Bounded retries** ([`FetchPolicy`]): a chunk gets at most `attempts` requests; a frame
 //! that fails its sha256 is retried once from the origin, then fails for good; transport errors
-//! back off exponentially (`backoff_min` → `backoff_max`). The instance's cumulative fault wait
-//! is capped by `stall_budget`. Past any limit the read fails with `remote_fetch_failed` naming
+//! back off exponentially (`backoff_min` → `backoff_max`). The instance's cumulative stalls —
+//! each chunk load's wait beyond [`STALL`] (100 ms), retries and backoff included — are capped
+//! by `stall_budget`: a healthy store's loads (a few ms each) never spend it, however many a
+//! wake needs, while a degraded one ends the instance within it. Past any limit the read fails with `remote_fetch_failed` naming
 //! the chunk, and the UFFD handler stops: the supervisor kills the VM (`crashed`, or `stopped`
 //! for a volume, whose next wake cold-boots).
+//!
+//! **One fetch per chunk:** the guest faults 64 KiB blocks across many 2 MiB pages at once, so
+//! the decompressed LRU alone re-reads a page many times over (a local disk wake on a CI runner:
+//! 7899 loads of ~800 chunks). Each verified frame is therefore also kept in a [`Spill`]: a
+//! sparse, already-unlinked file on the store's disk at the frame's `mem.chunks` offset. A page
+//! the LRU dropped is re-read from it (re-verified, then decompressed): no second request, no
+//! RAM held, and nothing left behind by a crash.
 //!
 //! **Concurrency:** the UFFD handler serves one instance's faults on one thread, so demand
 //! fetches are serial per instance and share the store's keep-alive pool; nothing prefetches
@@ -19,7 +28,7 @@
 use super::{ObjectStore, RangeGet, StoreError};
 use crate::chunks::ChunkIndex;
 use crate::digest::Sha256Hex;
-use crate::pagesource::{CHUNK_CACHE_PAGES, ChunkTier, PageCache, PageSource, Telemetry};
+use crate::pagesource::{CHUNK_CACHE_PAGES, ChunkTier, PageCache, PageSource, STALL, Telemetry};
 use crate::{PropelError, Result};
 use propel_proto::api::ChunkStats;
 use std::sync::{Arc, Mutex};
@@ -37,7 +46,8 @@ pub struct FetchPolicy {
     /// The first retry's backoff, doubled per retry up to `backoff_max`.
     pub backoff_min: Duration,
     pub backoff_max: Duration,
-    /// The instance's cumulative fault wait on the store, retries and backoffs included.
+    /// The instance's cumulative stalls: each chunk load's wait beyond [`STALL`], retries and
+    /// backoffs included.
     pub stall_budget: Duration,
 }
 
@@ -78,6 +88,7 @@ pub struct RemoteChunks {
 struct State {
     index: ChunkIndex,
     cache: PageCache,
+    spill: Option<Spill>,
     zstd: zstd::bulk::Decompressor<'static>,
     /// Fault wait spent on the store so far (the stall budget's meter).
     waited: Duration,
@@ -119,6 +130,7 @@ impl RemoteChunks {
             inner: Mutex::new(State {
                 index,
                 cache: PageCache::new(CHUNK_CACHE_PAGES),
+                spill: None,
                 zstd,
                 waited: Duration::ZERO,
             }),
@@ -127,6 +139,63 @@ impl RemoteChunks {
 
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// Keeps fetched frames in `spill`, so each chunk is fetched once.
+    pub fn with_spill(self, spill: Spill) -> RemoteChunks {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).spill = Some(spill);
+        self
+    }
+}
+
+/// Frames fetched so far, at their `mem.chunks` offsets in a sparse file that is unlinked as
+/// soon as it is open (only the handle names it). A failed write or read turns it off: the
+/// frame is fetched again instead, never served unverified.
+#[derive(Debug)]
+pub struct Spill {
+    file: std::fs::File,
+    have: std::collections::HashSet<u64>,
+}
+
+impl Spill {
+    /// A spill file in `dir` (created, then removed with the file still open).
+    pub fn create(dir: &std::path::Path) -> Result<Spill> {
+        std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
+        let _dir = crate::fsx::RemoveOnDrop::new(dir);
+        let path = dir.join("mem.chunks.spill");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| PropelError::io("create", &path, e))?;
+        Ok(Spill {
+            file,
+            have: std::collections::HashSet::new(),
+        })
+    }
+
+    /// Frame `f`, when kept and still what the index says.
+    fn get(&mut self, f: &Frame) -> Option<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
+        if !self.have.contains(&f.idx) {
+            return None;
+        }
+        let mut b = vec![0u8; f.len as usize];
+        match self.file.read_exact_at(&mut b, f.off) {
+            Ok(()) if Sha256Hex::of(&b) == f.sha256 => Some(b),
+            _ => {
+                self.have.remove(&f.idx);
+                None
+            }
+        }
+    }
+
+    fn put(&mut self, f: &Frame, b: &[u8]) {
+        use std::os::unix::fs::FileExt;
+        if self.file.write_all_at(b, f.off).is_ok() {
+            self.have.insert(f.idx);
+        }
     }
 }
 
@@ -169,7 +238,19 @@ pub fn open(
         Err(e) => return Err(failed(e.to_string())),
     }
     let get: Arc<dyn RangeGet> = os;
-    RemoteChunks::new(index, key, get, policy)
+    let src = RemoteChunks::new(index, key, get, policy)?;
+    Ok(
+        match Spill::create(&store.snapshot_staging(&crate::store::op_id())) {
+            Ok(spill) => src.with_spill(spill),
+            Err(e) => {
+                crate::logln!(
+                    "propel serve: {}: no spill file ({e}): a re-read chunk is fetched again",
+                    m.id
+                );
+                src
+            }
+        },
+    )
 }
 
 /// `f` up to the policy's attempts, backing off between retryable failures.
@@ -196,7 +277,8 @@ struct Frame {
     sha256: Sha256Hex,
 }
 
-/// Fetches `f` verified, within `p` and what is left of the stall budget (`waited`).
+/// Fetches `f` verified, within `p` and what is left of the stall budget (`waited`: the
+/// instance's chunk loads' time beyond [`STALL`] so far).
 fn fetch(
     f: Frame,
     key: &str,
@@ -209,9 +291,9 @@ fn fetch(
     let mut attempts = 0;
     let mut corrupt = 0;
     let result = loop {
-        if *waited + t0.elapsed() >= p.stall_budget {
+        if *waited + t0.elapsed().saturating_sub(STALL) >= p.stall_budget {
             break Err(format!(
-                "the instance's {} ms fault-wait budget is spent",
+                "the instance's {} ms stall budget is spent",
                 p.stall_budget.as_millis()
             ));
         }
@@ -250,7 +332,7 @@ fn fetch(
         std::thread::sleep(p.backoff(attempts));
     };
     let spent = t0.elapsed();
-    *waited += spent;
+    *waited += spent.saturating_sub(STALL);
     tm.wait(spent);
     result.map_err(|why| {
         fetch_failed(
@@ -274,6 +356,7 @@ impl PageSource for RemoteChunks {
         let State {
             index,
             cache,
+            spill,
             zstd,
             waited,
         } = &mut *guard;
@@ -293,7 +376,16 @@ impl PageSource for RemoteChunks {
                     buf.fill(0);
                     return Ok(());
                 };
-                let bytes = fetch(f, &self.key, &*self.get, &self.policy, &self.telemetry, waited)?;
+                let bytes = match spill.as_mut().and_then(|s| s.get(&f)) {
+                    Some(b) => b,
+                    None => {
+                        let b = fetch(f, &self.key, &*self.get, &self.policy, &self.telemetry, waited)?;
+                        if let Some(s) = spill.as_mut() {
+                            s.put(&f, &b);
+                        }
+                        b
+                    }
+                };
                 match zstd.decompress_to_buffer(&bytes, buf) {
                     Ok(n) if n == buf.len() => Ok(()),
                     Ok(n) => Err(fetch_failed(

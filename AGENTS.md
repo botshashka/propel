@@ -131,8 +131,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `x-amz-content-sha256`, HEAD, DELETE, ListObjectsV2; tested against captured S3 responses in
   `tests/golden/s3/`), `mem::MemStore` (in-memory, scripted faults), `chunks::RemoteChunks` (a
   `PageSource` over Range GETs: `FetchPolicy` 3 attempts, a corrupt frame retried once, 2 s
-  per request, 50 → 400 ms backoff, a 10 s stall budget, then `remote_fetch_failed` with the
-  chunk; `open` re-fetches a missing index and HEADs `mem.chunks` before any fork), `push`
+  per request, 50 → 400 ms backoff, a 10 s budget of stalls (each load's wait past 100 ms),
+  then `remote_fetch_failed` with the chunk; a `Spill` (an unlinked sparse file) keeps fetched
+  frames so each chunk is fetched once; `open` re-fetches a missing index and HEADs `mem.chunks` before any fork), `push`
   (immutable objects, the manifest last, then `tiers.remote` recorded locally), `pull` (an id,
   `<fp>/<id>` or a public URL; verified before the commit; `--chunks` downloads the disk tier),
   `lease` (5 min TTL, renewed every 60 s, refcounted per snapshot), `gc` (remote prune).
