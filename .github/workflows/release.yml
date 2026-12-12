@@ -75,6 +75,10 @@ jobs:
           v=$(jq -r .version version.json)
           test "v$v" = "$GITHUB_REF_NAME" || { echo "::error::propel says $v, the tag is $GITHUB_REF_NAME"; exit 1; }
           jq -e --arg s "$(sha256sum linux/propel-x86_64-unknown-linux-musl | awk '{print $1}')" '.linux_x86_64_sha256 == $s' version.json
+          # One build id in both (xtask refuses a prebuilt daemon of another): the tag's commit.
+          id=$(jq -r .build_id version.json)
+          test "$id" = "$(git rev-parse --short=12 HEAD)"
+          grep -aF "$id" linux/propel-x86_64-unknown-linux-musl > /dev/null
       - uses: actions/upload-artifact@v7
         with:
           name: release-x86_64-pc-windows-msvc

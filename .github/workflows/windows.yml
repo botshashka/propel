@@ -1,6 +1,6 @@
 name: windows
 
-# The Windows client and its WSL2 bridge (spec §5.3) on a hosted Windows runner. Hosted runners
+# The Windows client and its WSL2 bridge (spec §5.6) on a hosted Windows runner. Hosted runners
 # have no WSL2 (no nested virtualization), so there is no WSL end-to-end here: the bridge is tested
 # against an in-process fake daemon behind a loopback relay and a scripted `wsl.exe`
 # (`FakeWsl`), and the Windows binary is smoke-tested on its own. The real-hardware run on a
@@ -22,6 +22,7 @@ on:
       - ".cargo/**"
       - ".github/actions/dist/**"
       - ".github/workflows/windows.yml"
+      - ".gitattributes"
   workflow_dispatch:
 
 # Superseded PR runs are cancelled; every push to main is verified to completion.
@@ -122,6 +123,22 @@ jobs:
           WSL_UTF8=1 wsl.exe --list --verbose > wsl-output/list-verbose-utf8.bin 2>&1; echo "exit $?" > wsl-output/list-verbose-utf8.exit
           wsl.exe --status > wsl-output/status.bin 2>&1; echo "exit $?" > wsl-output/status.exit
           cmd //c ver > wsl-output/ver.bin 2>&1
+          # A listing with a distro in it, stopped and running: a WSL 1 import of Alpine's
+          # minirootfs (hosted runners have no WSL 2, but the listing has the same shape).
+          curl -fsSL -o mini.tar.gz https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-minirootfs-3.20.3-x86_64.tar.gz
+          dir="$(cygpath -w "$RUNNER_TEMP")\\capture"
+          wsl.exe --import capture "$dir" mini.tar.gz --version 1 > wsl-output/import.bin 2>&1; echo "exit $?" > wsl-output/import.exit
+          wsl.exe --list --verbose > wsl-output/list-verbose-stopped.bin 2>&1; echo "exit $?" > wsl-output/list-verbose-stopped.exit
+          WSL_UTF8=1 wsl.exe --list --verbose > wsl-output/list-verbose-stopped-utf8.bin 2>&1
+          wsl.exe --list --quiet > wsl-output/list-quiet.bin 2>&1
+          wsl.exe --list --running --quiet > wsl-output/list-running-quiet-none.bin 2>&1; echo "exit $?" > wsl-output/list-running-quiet-none.exit
+          wsl.exe -d capture --exec sleep 60 > /dev/null 2>&1 &
+          sleep 10
+          wsl.exe --list --verbose > wsl-output/list-verbose-running.bin 2>&1; echo "exit $?" > wsl-output/list-verbose-running.exit
+          WSL_UTF8=1 wsl.exe --list --verbose > wsl-output/list-verbose-running-utf8.bin 2>&1
+          wsl.exe --list --running --quiet > wsl-output/list-running-quiet.bin 2>&1
+          wsl.exe --terminate capture > /dev/null 2>&1
+          wsl.exe --unregister capture > wsl-output/unregister.bin 2>&1; echo "exit $?" > wsl-output/unregister.exit
           for f in wsl-output/*; do echo "== $f"; od -c "$f" | head -n 20; done
       - uses: actions/upload-artifact@v7
         with:
