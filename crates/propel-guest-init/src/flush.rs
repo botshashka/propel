@@ -20,6 +20,8 @@ pub const SAVED: &str = "Saved the game";
 /// The tick barrier after a vanilla save: `save-all flush` blocks the tick it runs in, so the
 /// next tick may log `Can't keep up!` — and with the VM paused right after `Saved the game`, it
 /// would log it after the wake instead. `list` answers on that next tick, after its overload check.
+/// The save is already on disk by then, so the barrier is best effort: an answer that never comes
+/// (a mod rewriting `list`) lapses after `control::BARRIER_BUDGET` and the flush still succeeds.
 pub const BARRIER: &str = "list";
 
 /// What the plugin said about one nonce.
