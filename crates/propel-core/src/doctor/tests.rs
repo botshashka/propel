@@ -252,6 +252,7 @@ fn hugepage_states() {
             granted: 900,
             free_after: 900,
             restored: true,
+            reclaimed: false,
         }),
         None,
     );
@@ -266,6 +267,7 @@ fn hugepage_states() {
             granted: 5012,
             free_after: 2112,
             restored: true,
+            reclaimed: false,
         }),
         None,
     );
@@ -282,6 +284,7 @@ fn hugepage_states() {
             granted: 2128,
             free_after: 2128,
             restored: false,
+            reclaimed: false,
         }),
         None,
     );
@@ -307,6 +310,48 @@ fn hugepage_states() {
     let r = linux_report(&f, installed());
     assert_eq!(status_of(&r, "hugepages"), Status::Warn);
     assert_eq!(r.memory_backing.unwrap().mode, backing::MemoryBacking::Uffd4k);
+}
+
+/// A restarted daemon's host with a hot snapshot in `/run/propel/hugetlbfs`: the doctor says
+/// how many pages Propel holds itself and counts them, as the daemon does.
+#[test]
+fn hugepages_held_by_hot_snapshots_are_reported_and_counted() {
+    let with = |free: u64, reclaimed| {
+        let mut f = azure_amd();
+        f.hugetlb.propel_hot_pages = Some(1024);
+        f.hugetlb.trial = Some(HugepageTrial {
+            baseline: 1024,
+            free_before: 0,
+            requested: 1024 + 1088,
+            granted: 1024 + free,
+            free_after: free,
+            restored: true,
+            reclaimed,
+        });
+        get(&linux_report(&f, installed()), "hugepages").clone()
+    };
+    let ok = with(1111, true);
+    assert_eq!(ok.status, Status::Pass);
+    assert_eq!(
+        ok.summary,
+        "1111 pages (2.2 GiB) free at peak + 1024 held by Propel's hot snapshots; restored to 1024"
+    );
+    let detail = ok.detail.unwrap();
+    assert!(
+        detail.contains("Propel's hot snapshots hold 1024 pages (2.0 GiB) in its hugetlbfs"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("dropped the page cache and compacted memory"),
+        "{detail}"
+    );
+    let short = with(900, false);
+    assert_eq!(short.status, Status::Warn);
+    assert_eq!(
+        short.summary,
+        "only 1924 of 2112 pages (3.8 GiB) could be freed, 1024 of them held by Propel's hot snapshots: memory is short or fragmented"
+    );
+    assert!(!short.detail.unwrap().contains("compacted"));
 }
 
 #[test]

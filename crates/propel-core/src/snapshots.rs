@@ -768,6 +768,91 @@ fn remove_hot_file(store: &Store, path: &Path, kind: &HotKind, env: &dyn HotEnv)
     }
 }
 
+/// A hugetlbfs hot tier the daemon may drop at start to make room for an instance
+/// ([`make_hot_headroom`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Evictable {
+    pub id: String,
+    /// 2 MiB pages its hot file holds.
+    pub pages: u64,
+}
+
+/// Whether `m`'s hot tier can go without losing anything: a ready snapshot whose disk tier is
+/// ready (a restore re-warms the hot tier from it, [`ensure_hot`]), its hot file present on
+/// hugetlbfs. A memory-only snapshot's hot tier is all it has: never.
+fn hot_evictable(m: &Manifest) -> bool {
+    m.state == SnapshotState::Ready
+        && disk_ready(m)
+        && hot_state(m) == HotState::Present
+        && m.artifacts
+            .mem
+            .tiers
+            .hot
+            .as_ref()
+            .is_some_and(|h| h.kind == HotKind::Hugetlbfs)
+}
+
+/// The hugetlbfs hot tiers that can go ([`hot_evictable`]) and no live instance restores from,
+/// oldest first.
+pub fn evictable_hot(store: &Store) -> Vec<Evictable> {
+    let instances = crate::instance::list_here(&store.instances());
+    let mut v: Vec<Manifest> = list(store)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|e| e.manifest.ok())
+        .filter(|m| hot_evictable(m) && crate::instance::dependents_in(&instances, &m.id).next().is_none())
+        .collect();
+    v.sort_by(|a, b| newest_first(b, a));
+    v.into_iter()
+        .map(|m| Evictable {
+            pages: crate::hugepool::pages_for_bytes(m.artifacts.mem.bytes),
+            id: m.id,
+        })
+        .collect()
+}
+
+/// Drops snapshot `id`'s hot tier, if it still can go ([`hot_evictable`]): its manifest is
+/// re-committed without it first (a restore then re-warms it from the disk tier), then the file
+/// is removed and its pages handed back. Under the snapshot's tier lock, not waited for: `None`
+/// when someone holds it (a restore preparing or mapping it) or the tier can no longer go.
+/// Returns the pages freed.
+pub fn evict_hot(store: &Store, id: &str, env: &dyn HotEnv) -> Result<Option<u64>> {
+    let Some(_alone) = crate::fsx::lock_file(&tier_lock_path(store, id), false)? else {
+        return Ok(None);
+    };
+    let mut m = load(store, id)?;
+    if !hot_evictable(&m) {
+        return Ok(None);
+    }
+    let Some(hot) = m.artifacts.mem.tiers.hot.take() else {
+        return Ok(None);
+    };
+    write_manifest(store, &m)?;
+    let bytes = remove_hot_file(store, Path::new(&hot.path), &hot.kind, env);
+    Ok(Some(crate::hugepool::pages_for_bytes(bytes)))
+}
+
+/// The daemon's start with less than `want` pages free beyond its hot snapshots (`free`):
+/// evicts the oldest hugetlbfs hot tiers that have a ready disk tier until `want` is free, so
+/// Propel's own cache never keeps an instance (or the daemon) from starting. Never a
+/// memory-only snapshot, never one a live instance restores from. Takes the store lock
+/// (shared); returns what was evicted.
+pub fn make_hot_headroom(store: &Store, free: u64, want: u64, env: &dyn HotEnv) -> Result<Vec<Evictable>> {
+    let _store = store.lock_shared()?;
+    let mut evicted = Vec::new();
+    let mut have = free;
+    for c in evictable_hot(store) {
+        if have >= want {
+            break;
+        }
+        if let Some(pages) = evict_hot(store, &c.id, env)? {
+            have += pages;
+            evicted.push(Evictable { id: c.id, pages });
+        }
+    }
+    Ok(evicted)
+}
+
 /// Bytes under `p` (no symlinks followed); 0 when it is gone.
 pub fn disk_usage(p: &Path) -> u64 {
     let Ok(md) = std::fs::symlink_metadata(p) else {
@@ -1027,8 +1112,9 @@ impl Plan<'_> {
 
 /// `snapshots prune`. Always removes leftovers of interrupted operations, snapshot dirs without
 /// a manifest or with a malformed one, `invalid` and lost (memory-only, hot file gone)
-/// snapshots, orphan hot files and unreferenced recipes, images and blobs. `expired`, `stale`
-/// (needs `host`), `keep_last` and `verify` remove more. A snapshot this build can't fully judge
+/// snapshots, orphan hot files and unreferenced recipes, images and blobs; expired and stale
+/// (needs `host`) snapshots unless `keep_expired` / `keep_stale`. `keep_last` and `verify`
+/// remove more. A snapshot this build can't fully judge
 /// (a newer schema or unknown values) is never removed. The caller holds the store lock
 /// exclusively.
 pub fn prune(
@@ -1042,6 +1128,9 @@ pub fn prune(
         return Err(PropelError::InvalidArgument(
             "--keep-last must be at least 1 (`propel snapshots rm` removes a snapshot outright)".into(),
         ));
+    }
+    if let Some(why) = req.contradiction() {
+        return Err(PropelError::InvalidArgument(why.into()));
     }
     let mut plan = Plan {
         store,
@@ -1125,9 +1214,9 @@ pub fn prune(
                 PruneReason::Lost,
                 Some("memory-only and its hot tier is gone".into()),
             ))
-        } else if req.expired && crate::eligibility::is_expired(&m, now) {
+        } else if req.removes_expired() && crate::eligibility::is_expired(&m, now) {
             Some((PruneReason::Expired, Some(format!("expired {}", m.expires_at))))
-        } else if req.stale && host.is_some() && !el.is_eligible() {
+        } else if req.removes_stale() && host.is_some() && !el.is_eligible() {
             let fields: Vec<&str> = el.reasons.iter().map(|r| r.field.as_str()).collect();
             Some((PruneReason::Stale, Some(fields.join(", "))))
         } else if req.verify {

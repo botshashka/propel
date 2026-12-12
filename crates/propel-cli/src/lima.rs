@@ -18,6 +18,12 @@
 //! Steps 2–3 (and `setup`, and the `vm` commands that change the VM) run under
 //! [`Bridge::lock`], so concurrent commands start the VM or upgrade its daemon once.
 //!
+//! A daemon that can't start (systemd gave up on `propel.service`: a crash loop ends in
+//! `start-limit-hit`) isn't waited out: from [`Timing::diagnose`] on, the wait asks systemd
+//! ([`DIAGNOSE_SCRIPT`]) and stops at a failed unit with its last journal lines and the repair,
+//! `propel vm upgrade --force` — which reinstalls without waiting for health first, starting a
+//! stopped VM. The install script resets failed units before it restarts the service.
+//!
 //! The VM sleeps when unused: its daemon runs with `--idle-exit 30m --idle-poweroff` (a systemd
 //! drop-in, [`IDLE_DROPIN`]), so after 30 minutes with no instance, build, disk tier or request
 //! it shuts down cleanly and powers the VM off, and macOS gets all of its memory back. The next
@@ -353,6 +359,10 @@ pub struct Timing {
     pub probe: Duration,
     /// For the daemon to answer once the VM runs (boot, socket forward, socket activation).
     pub ready: Duration,
+    /// How long health may go unanswered before systemd is asked whether the daemon failed
+    /// ([`Bridge::failed_daemon`], one SSH session), and how often again after that: a daemon
+    /// systemd gave up on never answers, so the wait ends then instead of after `ready`.
+    pub diagnose: Duration,
 }
 
 impl Default for Timing {
@@ -361,8 +371,74 @@ impl Default for Timing {
             poll: Duration::from_millis(250),
             probe: Duration::from_secs(5),
             ready: Duration::from_secs(120),
+            diagnose: Duration::from_secs(5),
         }
     }
+}
+
+/// What [`Bridge::failed_daemon`] runs inside the VM, as root: the daemon's units' states, then
+/// the last lines of its log, behind [`JOURNAL_MARK`]. Read-only.
+pub const DIAGNOSE_SCRIPT: &str = "systemctl show -p Id -p ActiveState -p Result propel.service propel.socket; \
+     echo '--- journal'; journalctl -u propel.service -n 10 --no-pager -o cat";
+/// The line between [`DIAGNOSE_SCRIPT`]'s unit states and its log lines.
+pub const JOURNAL_MARK: &str = "--- journal";
+
+/// A systemd unit as `systemctl show -p Id -p ActiveState -p Result` prints it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnitState {
+    pub id: String,
+    /// `active`, `activating`, `failed`, …
+    pub active: String,
+    /// `success`, `exit-code`, `start-limit-hit`, `service-start-limit-hit`, …
+    pub result: String,
+}
+
+/// [`DIAGNOSE_SCRIPT`]'s output: the units (blank-line separated `KEY=value` blocks), and the
+/// log lines after [`JOURNAL_MARK`].
+pub fn parse_diagnosis(text: &str) -> (Vec<UnitState>, Vec<String>) {
+    let (units, journal) = text.split_once(JOURNAL_MARK).unwrap_or((text, ""));
+    let mut v: Vec<UnitState> = Vec::new();
+    let mut cur = UnitState::default();
+    for l in units.lines().map(str::trim).chain([""]) {
+        match l.split_once('=') {
+            Some(("Id", x)) => cur.id = x.to_owned(),
+            Some(("ActiveState", x)) => cur.active = x.to_owned(),
+            Some(("Result", x)) => cur.result = x.to_owned(),
+            _ if l.is_empty() && cur != UnitState::default() => v.push(std::mem::take(&mut cur)),
+            _ => {}
+        }
+    }
+    let journal = journal
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    (v, journal)
+}
+
+/// Why the daemon will not answer, if systemd says so: every failed unit with its result, and
+/// the log's last lines. `None` while nothing failed (it may be starting up, or restarting).
+pub fn failure_message(units: &[UnitState], journal: &[String]) -> Option<String> {
+    let failed: Vec<String> = units
+        .iter()
+        .filter(|u| u.active == "failed")
+        .map(|u| format!("{} failed ({})", u.id, u.result))
+        .collect();
+    if failed.is_empty() {
+        return None;
+    }
+    let mut m = format!("{} in {VM}", failed.join(", "));
+    if journal.is_empty() {
+        m.push_str("; it logged nothing");
+    } else {
+        m.push_str("; its last log lines:");
+        for l in journal {
+            m.push_str("\n    ");
+            m.push_str(l);
+        }
+    }
+    Some(m)
 }
 
 /// The bridge: where the VM lives and how to reach it.
@@ -389,6 +465,16 @@ impl std::fmt::Debug for Bridge {
             .field("payload", &self.payload.sha256)
             .field("build_id", &self.build_id)
             .finish_non_exhaustive()
+    }
+}
+
+/// The progress line of an upgrade from build `from` (`None`: a daemon that doesn't answer) to
+/// `to`: a spinner phase on a terminal (`⠋ Upgrading the propel daemon in propel-vm (build A →
+/// B) 14.2s`) while `propel --quiet setup` rebuilds the runtime and the daemon restarts.
+pub fn upgrading(from: Option<&str>, to: &str) -> String {
+    match from {
+        Some(from) => format!("Upgrading the propel daemon in {VM} (build {from} → {to})…"),
+        None => format!("Reinstalling the propel daemon in {VM} (build {to})…"),
     }
 }
 
@@ -497,32 +583,55 @@ impl Bridge {
     }
 
     /// [`Bridge::wait_healthy`]; with `restart`, a VM that stops meanwhile (it was powering off
-    /// when the command came) is started again, once.
+    /// when the command came) is started again, once. Every [`Timing::diagnose`] without an
+    /// answer, systemd is asked whether the daemon failed: if it did (a crash loop that hit
+    /// `start-limit-hit`), the wait ends at once with its last log lines.
     fn wait(&self, mut restart: Option<&mut dyn FnMut(&str)>) -> Result<Health> {
         let t = Instant::now();
+        let mut diagnose_at = self.timing.diagnose;
+        let unreachable = |message: String| PropelError::DaemonUnreachable {
+            host: format!("unix:{}", self.socket.display()),
+            message,
+        };
         loop {
-            match self.health() {
+            let e = match self.health() {
                 Ok(h) => return Ok(h),
-                Err(_)
-                    if restart.is_some() && self.instance()?.as_ref().is_some_and(LimaInstance::asleep) =>
-                {
-                    if let Some(say) = restart.take() {
-                        say(&format!("Starting {VM} (Lima, ~10–20 s)…"));
-                    }
-                    self.start_vm()?;
+                Err(e) => e,
+            };
+            if restart.is_some() && self.instance()?.as_ref().is_some_and(LimaInstance::asleep) {
+                if let Some(say) = restart.take() {
+                    say(&format!("Starting {VM} (Lima, ~10–20 s)…"));
                 }
-                Err(e) if t.elapsed() >= self.timing.ready => {
-                    return Err(PropelError::DaemonUnreachable {
-                        host: format!("unix:{}", self.socket.display()),
-                        message: format!(
-                            "no answer from the daemon in {VM} within {} s ({e}); look inside with `propel vm shell` (`sudo systemctl status propel.socket propel.service`)",
-                            self.timing.ready.as_secs()
-                        ),
-                    });
-                }
-                Err(_) => std::thread::sleep(self.timing.poll),
+                self.start_vm()?;
+                continue;
             }
+            if t.elapsed() >= diagnose_at {
+                if let Some(why) = self.failed_daemon() {
+                    return Err(unreachable(format!(
+                        "{why}\n  repair it with `propel vm upgrade --force` (reinstalls and restarts the daemon), or look inside with `propel vm shell`"
+                    )));
+                }
+                diagnose_at = t.elapsed() + self.timing.diagnose;
+            }
+            if t.elapsed() >= self.timing.ready {
+                return Err(unreachable(format!(
+                    "no answer from the daemon in {VM} within {} s ({e}); look inside with `propel vm shell` (`sudo systemctl status propel.socket propel.service`)",
+                    self.timing.ready.as_secs()
+                )));
+            }
+            std::thread::sleep(self.timing.poll);
         }
+    }
+
+    /// Asks systemd in the VM ([`DIAGNOSE_SCRIPT`], one SSH session) whether the daemon failed:
+    /// [`failure_message`]. `None` when nothing failed, or the VM can't be asked.
+    pub fn failed_daemon(&self) -> Option<String> {
+        let out = self
+            .limactl
+            .run(&["shell", "--workdir", "/", VM, "sudo", "sh", "-c", DIAGNOSE_SCRIPT])
+            .ok()?;
+        let (units, journal) = parse_diagnosis(&out);
+        failure_message(&units, &journal)
     }
 
     fn not_set_up(&self) -> PropelError {
@@ -532,7 +641,7 @@ impl Bridge {
         }
     }
 
-    fn start_vm(&self) -> Result<()> {
+    pub fn start_vm(&self) -> Result<()> {
         self.limactl.run(&["start", "--tty=false", VM]).map(drop)
     }
 
@@ -620,10 +729,7 @@ impl Bridge {
         }
         let busy = h.instances > 0 || h.prepares_in_flight > 0;
         if !busy && self.payload.present() {
-            say(&format!(
-                "Upgrading the propel daemon in {VM}: build {} → {}…",
-                h.build_id, self.build_id
-            ));
+            say(&upgrading(Some(&h.build_id), &self.build_id));
             return self.upgrade(say);
         }
         if policy == Policy::Lenient && h.api == propel_proto::API_VERSION {

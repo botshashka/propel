@@ -197,6 +197,12 @@ pub struct LimaState {
     pub attach_status: i32,
     /// The guest's API token.
     pub token: String,
+    /// `propel.service` crash-looped into `start-limit-hit` ([`FakeLima::crash`]): the daemon is
+    /// down, systemd reports both units failed (with `journal`), and a start of the VM brings
+    /// it back no more, until the install script resets the units and restarts it.
+    pub crashed: bool,
+    /// What `journalctl -u propel.service` shows.
+    pub journal: Vec<String>,
 }
 
 /// A scripted `limactl` whose VM "runs" a fake daemon on the bridge's socket: `start` serves it,
@@ -264,6 +270,41 @@ impl FakeLima {
     pub fn halt(&self) {
         self.daemon.lock().unwrap().take();
     }
+
+    /// The daemon exits at start (exit 8) until systemd gives up on it ([`LimaState::crashed`]).
+    pub fn crash(&self, journal: &[&str]) {
+        {
+            let mut s = self.st();
+            s.crashed = true;
+            s.journal = journal.iter().map(|l| (*l).to_owned()).collect();
+        }
+        self.halt();
+    }
+
+    /// What [`crate::lima::DIAGNOSE_SCRIPT`] prints in this VM.
+    fn diagnosis(s: &LimaState) -> String {
+        let (svc, sock) = if s.crashed {
+            (
+                ("failed", "start-limit-hit"),
+                ("failed", "service-start-limit-hit"),
+            )
+        } else {
+            (("activating", "success"), ("active", "success"))
+        };
+        let mut out = format!(
+            "Id=propel.service\nActiveState={}\nResult={}\n\nId=propel.socket\nActiveState={}\nResult={}\n{}\n",
+            svc.0,
+            svc.1,
+            sock.0,
+            sock.1,
+            crate::lima::JOURNAL_MARK
+        );
+        for l in &s.journal {
+            out.push_str(l);
+            out.push('\n');
+        }
+        out
+    }
 }
 
 impl std::fmt::Debug for FakeLima {
@@ -301,14 +342,29 @@ impl crate::lima::Limactl for FakeLima {
                     s.running = false;
                 }
                 "shell" if line.contains("sudo cat") => return Ok(format!("{}\n", s.token)),
+                "shell" if line.contains(crate::lima::DIAGNOSE_SCRIPT) => {
+                    if !s.running {
+                        return Err(propel_core::PropelError::Internal(format!(
+                            "`limactl {line}` failed: instance is not running"
+                        )));
+                    }
+                    return Ok(FakeLima::diagnosis(&s));
+                }
                 "shell" if line.contains(crate::lima::INSTALL_SCRIPT) => {
                     if let Some(b) = s.installs_build.clone() {
                         self.fake.state().build_id = Some(b);
                     }
+                    // `systemctl reset-failed …; systemctl restart propel.service`.
+                    if std::mem::take(&mut s.crashed) {
+                        s.journal.clear();
+                        drop(s);
+                        self.serve();
+                        return Ok(String::new());
+                    }
                 }
                 _ => {}
             }
-            let start = args[0] == "start" && s.dead_starts == 0;
+            let start = args[0] == "start" && s.dead_starts == 0 && !s.crashed;
             if args[0] == "start" {
                 s.dead_starts = s.dead_starts.saturating_sub(1);
             }
@@ -338,6 +394,7 @@ pub fn bridge(home: &Path, lima: Arc<FakeLima>, build: &str) -> crate::lima::Bri
         poll: Duration::from_millis(5),
         probe: Duration::from_secs(5),
         ready: Duration::from_secs(5),
+        diagnose: Duration::from_millis(500),
     };
     b
 }

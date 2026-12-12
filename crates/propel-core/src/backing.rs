@@ -38,9 +38,25 @@ pub fn pages_for(memory_mib: u64) -> u64 {
 }
 
 /// Pages for one hot snapshot plus one instance of the default recipe size, plus slack: the bar
-/// `auto` sets for hugetlb-2m.
+/// `auto` sets for hugetlb-2m. Pages Propel's own hot snapshots already hold count towards it
+/// ([`BackingInput::hot_pages`]).
 pub fn min_pool_pages() -> u64 {
-    2 * pages_for(crate::recipe::DEFAULT_MEMORY_MIB.into()) + POOL_SLACK_PAGES
+    pages_for(crate::recipe::DEFAULT_MEMORY_MIB.into()) + instance_pool_pages()
+}
+
+/// Pages one instance of the default recipe size takes, plus slack: what must be free beyond
+/// the hot snapshots for a restore to be admitted. The daemon makes this much room at start by
+/// evicting hot tiers that have a disk tier to re-warm from.
+pub fn instance_pool_pages() -> u64 {
+    pages_for(crate::recipe::DEFAULT_MEMORY_MIB.into()) + POOL_SLACK_PAGES
+}
+
+/// The free pages the probe's trial grows the pool for: what [`min_pool_pages`] still needs
+/// beyond the `hot` pages Propel's hot snapshots hold, but never less than `floor` (one
+/// instance's room), so a restart with hot snapshots in place still learns whether one more
+/// restore fits.
+pub fn trial_pages(need: u64, hot: u64, floor: u64) -> u64 {
+    need.saturating_sub(hot).max(floor.min(need))
 }
 
 /// Whether this environment has no fallback from hugetlb-2m: 4 KiB guest memory stalls for
@@ -78,6 +94,9 @@ pub struct BackingInput {
     pub hugetlb_available: bool,
     pub pool: PoolMeasure,
     pub need_pages: u64,
+    /// Pages Propel's own hot snapshots hold: they count towards `need_pages` (they hold a
+    /// snapshot already), on top of what the pool could free.
+    pub hot_pages: u64,
     pub uffd: UffdUse,
 }
 
@@ -100,6 +119,7 @@ impl BackingInput {
             hugetlb_available: h.fs_listed && h.sysfs_2m,
             pool,
             need_pages: min_pool_pages(),
+            hot_pages: h.propel_hot_pages.unwrap_or(0),
             uffd,
         }
     }
@@ -174,9 +194,19 @@ pub enum HugetlbVerdict {
     Unavailable(String),
     /// The pool can't hold the working set.
     Short {
+        /// Pages free at the trial's peak plus those Propel's hot snapshots hold.
         free: u64,
         reason: String,
     },
+}
+
+/// `, and Propel's hot snapshots hold N` when they hold any.
+fn hot_note(hot: u64) -> String {
+    if hot == 0 {
+        String::new()
+    } else {
+        format!(" (plus {hot} held by Propel's hot snapshots)")
+    }
 }
 
 pub fn hugetlb_verdict(i: &BackingInput) -> HugetlbVerdict {
@@ -187,15 +217,17 @@ pub fn hugetlb_verdict(i: &BackingInput) -> HugetlbVerdict {
         PoolMeasure::Failed(e) => {
             HugetlbVerdict::Unavailable(format!("the 2 MiB pool couldn't be trial-grown ({e})"))
         }
-        PoolMeasure::Free(p) if *p < i.need_pages => HugetlbVerdict::Short {
-            free: *p,
+        PoolMeasure::Free(p) if p + i.hot_pages < i.need_pages => HugetlbVerdict::Short {
+            free: p + i.hot_pages,
             reason: format!(
-                "only {p} 2 MiB pages could be freed of the {} one snapshot + one instance need",
+                "only {p} 2 MiB pages could be freed{} of the {} one snapshot + one instance need",
+                hot_note(i.hot_pages),
                 i.need_pages
             ),
         },
         PoolMeasure::Free(p) => HugetlbVerdict::Ok(format!(
-            "hugetlbfs available; {p} 2 MiB pages free after growing the pool"
+            "hugetlbfs available; {p} 2 MiB pages free after growing the pool{}",
+            hot_note(i.hot_pages)
         )),
         PoolMeasure::Unmeasured => {
             HugetlbVerdict::Ok("hugetlbfs available (pool size not measured without root)".into())

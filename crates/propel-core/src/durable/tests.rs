@@ -198,17 +198,16 @@ fn prune_retires_hibernate_snapshots_by_generation_never_by_count() {
             .map(|p| p.what.clone())
             .collect()
     };
-    // --keep-last never counts them: both survive (the first is stale, but only --stale says so).
+    // --keep-last never counts them: both survive (the first is stale, but --keep-stale keeps it).
     let r = prune(&propel_proto::api::PruneRequest {
         keep_last: Some(1),
+        keep_stale: true,
         ..Default::default()
     });
     assert!(removed(&r).is_empty(), "{:?}", r.removed);
-    // --stale removes the superseded one (its generation moved on) and keeps the committed one.
-    let r = prune(&propel_proto::api::PruneRequest {
-        stale: true,
-        ..Default::default()
-    });
+    // A plain prune removes the superseded one (its generation moved on, so it is stale) and
+    // keeps the committed one.
+    let r = prune(&propel_proto::api::PruneRequest::default());
     let gone = removed(&r);
     assert!(gone.iter().any(|w| w.contains(&first.id)), "{gone:?}");
     assert!(!gone.iter().any(|w| w.contains(&second.id)), "{gone:?}");
@@ -219,10 +218,7 @@ fn prune_retires_hibernate_snapshots_by_generation_never_by_count() {
     other.host_kernel.release = "other".into();
     let r = crate::snapshots::prune(
         store,
-        &propel_proto::api::PruneRequest {
-            stale: true,
-            ..Default::default()
-        },
+        &propel_proto::api::PruneRequest::default(),
         Some(&other),
         Timestamp::now(),
         &crate::snapshots::hot::PlainDirs,

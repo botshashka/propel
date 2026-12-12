@@ -342,7 +342,7 @@ fn an_idle_daemon_of_another_build_is_upgraded() {
     let mut said = Said::default();
     let h = b.ensure(Policy::Strict, &mut said.f()).unwrap();
     assert_eq!(h.build_id, "b1");
-    assert!(said.any("Upgrading the propel daemon in propel-vm: build old → b1"));
+    assert!(said.any("Upgrading the propel daemon in propel-vm (build old → b1)"));
     assert!(said.any("✓ The daemon in propel-vm runs build b1"));
     let bin = d.path().join(PAYLOAD_FILE);
     assert_eq!(
@@ -877,8 +877,11 @@ fn the_install_script_is_one_line_with_the_default_idle_dropin() {
         "the default drop-in, written only where none exists"
     );
     // Enabled at boot only after `setup` wrote the unit (a fresh VM has none before).
+    // A daemon that crash-looped into `start-limit-hit` (propel.socket wedged in
+    // `service-start-limit-hit`) is reset first, so the restart always takes.
     assert!(s.ends_with(&format!(
-        "/usr/local/bin/propel --quiet setup; systemctl daemon-reload; [ -z \"$fresh\" ] || {}; \
+        "/usr/local/bin/propel --quiet setup; systemctl daemon-reload; \
+         systemctl reset-failed propel.socket propel.service || true; [ -z \"$fresh\" ] || {}; \
          systemctl restart propel.service",
         boot_idle(IdleTimeout::default())
     )));
@@ -912,6 +915,7 @@ fn the_install_script_writes_the_default_dropin_once_and_keeps_a_setting() {
         [
             "propel --quiet setup",
             "systemctl daemon-reload",
+            "systemctl reset-failed propel.socket propel.service",
             "systemctl enable --quiet propel.service",
             "systemctl restart propel.service"
         ]
@@ -931,6 +935,7 @@ fn the_install_script_writes_the_default_dropin_once_and_keeps_a_setting() {
         [
             "propel --quiet setup",
             "systemctl daemon-reload",
+            "systemctl reset-failed propel.socket propel.service",
             "systemctl restart propel.service"
         ],
         "no enable: the setting is kept"
@@ -1029,4 +1034,169 @@ fn a_vm_that_powers_off_while_a_command_waits_is_started_again() {
     assert!(said.any("Starting propel-vm"), "{:?}", said.0);
     let starts = lima.calls().iter().filter(|c| c.starts_with("start")).count();
     assert_eq!(starts, 1);
+}
+
+// ---- a daemon systemd gave up on ----
+
+/// What `DIAGNOSE_SCRIPT` printed in a Lima VM whose upgrade restart crash-looped (systemd 255,
+/// Ubuntu 24.04): both units failed, the service's last lines behind the mark.
+const CRASHED: &str = "Id=propel.service
+ActiveState=failed
+Result=start-limit-hit
+
+Id=propel.socket
+ActiveState=failed
+Result=service-start-limit-hit
+--- journal
+propel serve: env_unsupported: 2 MiB hugepages are required on Apple nested KVM (only 1111 2 MiB pages could be freed of the 2112 one snapshot + one instance need)
+propel.service: Main process exited, code=exited, status=8/n/a
+propel.service: Start request repeated too quickly.
+";
+
+#[test]
+fn diagnoses_parse_failed_units_and_the_journal() {
+    let (units, journal) = parse_diagnosis(CRASHED);
+    assert_eq!(
+        units,
+        [
+            UnitState {
+                id: "propel.service".into(),
+                active: "failed".into(),
+                result: "start-limit-hit".into()
+            },
+            UnitState {
+                id: "propel.socket".into(),
+                active: "failed".into(),
+                result: "service-start-limit-hit".into()
+            }
+        ]
+    );
+    assert_eq!(journal.len(), 3);
+    let m = failure_message(&units, &journal).unwrap();
+    assert!(
+        m.starts_with(
+            "propel.service failed (start-limit-hit), propel.socket failed (service-start-limit-hit) in propel-vm; its last log lines:\n    propel serve: env_unsupported"
+        ),
+        "{m}"
+    );
+    assert!(
+        m.ends_with("\n    propel.service: Start request repeated too quickly."),
+        "{m}"
+    );
+    // Starting up, restarting, or socket-activated and idle: not failed (keep waiting).
+    let (units, journal) = parse_diagnosis(
+        "Id=propel.service\nActiveState=activating\nResult=success\n\nId=propel.socket\nActiveState=active\nResult=success\n",
+    );
+    assert_eq!(units.len(), 2);
+    assert!(journal.is_empty());
+    assert_eq!(failure_message(&units, &journal), None);
+    // A failed unit that logged nothing still says so; unparseable text is no failure.
+    let only = [UnitState {
+        id: "propel.service".into(),
+        active: "failed".into(),
+        result: "exit-code".into(),
+    }];
+    assert_eq!(
+        failure_message(&only, &[]).unwrap(),
+        "propel.service failed (exit-code) in propel-vm; it logged nothing"
+    );
+    assert_eq!(parse_diagnosis("garbage\n"), (vec![], vec![]));
+    assert!(DIAGNOSE_SCRIPT.contains(JOURNAL_MARK));
+}
+
+/// A crash-looped daemon (exit 8 five times, `start-limit-hit`) never answers: the wait asks
+/// systemd after `diagnose` and ends with its log, instead of polling for `ready` (120 s).
+#[test]
+fn a_failed_daemon_ends_the_wait_with_its_journal() {
+    let d = tempfile::tempdir().unwrap();
+    let lima = FakeLima::running(&lima_socket(d.path()), "b1");
+    lima.crash(&[
+        "propel serve: only 1111 2 MiB pages could be freed",
+        "status=8/n/a",
+    ]);
+    let mut b = bridge(d.path(), lima.clone(), "b1");
+    b.timing.ready = Duration::from_secs(60);
+    b.timing.diagnose = Duration::from_millis(50);
+    let t = Instant::now();
+    let e = b.ensure(Policy::Strict, &mut |_| {}).unwrap_err();
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    assert_eq!(e.code(), ErrorCode::DaemonUnreachable);
+    let m = e.to_string();
+    assert!(m.contains("propel.service failed (start-limit-hit)"), "{m}");
+    assert!(m.contains("only 1111 2 MiB pages could be freed"), "{m}");
+    assert!(m.contains("propel vm upgrade --force"), "{m}");
+    let diag = format!("shell --workdir / propel-vm sudo sh -c {DIAGNOSE_SCRIPT}");
+    assert_eq!(lima.calls().iter().filter(|c| **c == diag).count(), 1);
+    assert_eq!(
+        b.failed_daemon().as_deref().map(|m| m.contains("status=8")),
+        Some(true)
+    );
+
+    // One that is only slow is asked again every `diagnose`, and waited for.
+    lima.st().crashed = false;
+    let l2 = lima.clone();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        l2.serve();
+    });
+    b.ensure(Policy::Strict, &mut |_| {}).unwrap();
+    t.join().unwrap();
+    assert!(lima.calls().iter().filter(|c| **c == diag).count() >= 3);
+    assert_eq!(b.failed_daemon(), None);
+    // A VM that can't be asked (stopped meanwhile): no diagnosis.
+    lima.st().running = false;
+    assert_eq!(b.failed_daemon(), None);
+}
+
+/// The install script resets the failed units and restarts the daemon: an upgrade repairs a
+/// crash-looped one.
+#[test]
+fn an_upgrade_repairs_a_crashed_daemon() {
+    let d = tempfile::tempdir().unwrap();
+    let lima = FakeLima::running(&lima_socket(d.path()), "old");
+    lima.st().installs_build = Some("b1".into());
+    lima.crash(&["exit 8"]);
+    let b = bridge(d.path(), lima.clone(), "b1");
+    let mut said = Said::default();
+    let h = b.upgrade(&mut said.f()).unwrap();
+    assert_eq!(h.build_id, "b1");
+    assert!(!lima.st().crashed);
+    assert!(said.any("✓ The daemon in propel-vm runs build b1"));
+    assert_eq!(
+        upgrading(Some("a"), "b"),
+        "Upgrading the propel daemon in propel-vm (build a → b)…"
+    );
+    assert_eq!(
+        upgrading(None, "b"),
+        "Reinstalling the propel daemon in propel-vm (build b)…"
+    );
+}
+
+/// `systemctl reset-failed` fails for a unit that isn't loaded (a fresh VM, an older systemd):
+/// `|| true`, so `set -e` never stops the install before the restart.
+#[test]
+fn the_install_script_survives_a_failing_reset_failed() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("etc")).unwrap();
+    std::fs::write(unit_in(dir), "").unwrap();
+    std::fs::write(dir.join("propel.new"), "#!/bin/sh\nexit 0\n").unwrap();
+    let log = dir.join("log");
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "systemctl() {{ echo \"systemctl $*\" >> {log}; [ \"$1\" != reset-failed ]; }}; {}",
+            moved(dir, INSTALL_SCRIPT),
+            log = log.display()
+        ))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        log.contains("systemctl reset-failed propel.socket propel.service\n"),
+        "{log}"
+    );
+    assert!(log.ends_with("systemctl restart propel.service\n"), "{log}");
 }

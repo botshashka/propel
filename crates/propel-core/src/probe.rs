@@ -90,6 +90,11 @@ pub struct HugepageTrial {
     pub free_after: u64,
     /// The pool was written back to `baseline` (and read back equal).
     pub restored: bool,
+    /// The first grow fell short, so the trial dropped the page cache and compacted memory
+    /// (`/proc/sys/vm/drop_caches`, `compact_memory`) and grew again: a host whose free memory
+    /// is only fragmented (a rootfs just rebuilt) still counts what it can really give.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reclaimed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +110,11 @@ pub struct HugetlbFacts {
     pub trial: Option<HugepageTrial>,
     /// The trial was attempted and failed: the pool's capacity is unknown.
     pub trial_error: Option<String>,
+    /// Pages Propel's own hot snapshots hold in its hugetlbfs mount (`/run/propel/hugetlbfs`):
+    /// allocated or reserved, so never in `free_hugepages`, yet Propel's to use (a restart with
+    /// a hot snapshot in place must not count them against the host). `None`: not mounted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub propel_hot_pages: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

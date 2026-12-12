@@ -415,16 +415,63 @@ pub enum BuildEvent<S = Snapshot> {
     },
 }
 
-/// `POST /v1/snapshots/prune`.
+/// `POST /v1/snapshots/prune`. Expired and stale snapshots are removed unless `keep_expired` /
+/// `keep_stale` keep them.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PruneRequest {
+    /// Accepted for older clients, which asked for expired snapshots this way: they are removed
+    /// by default now. `true` with `keep_expired` is `400`.
     pub expired: bool,
+    /// As `expired`, for stale snapshots and `keep_stale`.
     pub stale: bool,
+    /// Keep snapshots past their `expires_at`.
+    #[serde(skip_serializing_if = "is_false")]
+    pub keep_expired: bool,
+    /// Keep snapshots this host can't restore.
+    #[serde(skip_serializing_if = "is_false")]
+    pub keep_stale: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_last: Option<u32>,
     pub dry_run: bool,
     pub verify: bool,
+}
+
+impl PruneRequest {
+    /// The request a client sends: every default removal asked for explicitly too
+    /// (`expired`/`stale`), so a daemon that predates the defaults removes the same, and the
+    /// `keep_*` opt-outs only when set (a daemon that predates them refuses them rather than
+    /// ignore them).
+    pub fn new(keep_expired: bool, keep_stale: bool) -> PruneRequest {
+        PruneRequest {
+            expired: !keep_expired,
+            stale: !keep_stale,
+            keep_expired,
+            keep_stale,
+            ..PruneRequest::default()
+        }
+    }
+
+    /// Whether expired snapshots go.
+    pub fn removes_expired(&self) -> bool {
+        !self.keep_expired
+    }
+
+    /// Whether snapshots ineligible on this host go.
+    pub fn removes_stale(&self) -> bool {
+        !self.keep_stale
+    }
+
+    /// Why the request contradicts itself, if it does: a removal both asked for and kept.
+    pub fn contradiction(&self) -> Option<&'static str> {
+        if self.expired && self.keep_expired {
+            Some("`expired` and `keep_expired` contradict each other")
+        } else if self.stale && self.keep_stale {
+            Some("`stale` and `keep_stale` contradict each other")
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1207,8 +1254,39 @@ mod tests {
             rt(json!({"recipe":{},"name":"x","store":"memory","force":true,"max_age_s":60}));
         let p: PruneRequest = serde_json::from_value(json!({})).unwrap();
         assert_eq!(p, PruneRequest::default());
+        // An empty body removes expired and stale snapshots too.
+        assert!(p.removes_expired() && p.removes_stale() && p.contradiction().is_none());
         let _: PruneRequest =
             rt(json!({"expired":true,"stale":true,"keep_last":3,"dry_run":true,"verify":true}));
+        let k: PruneRequest = rt(
+            json!({"expired":false,"stale":false,"keep_expired":true,"keep_stale":true,
+            "dry_run":false,"verify":false}),
+        );
+        assert!(!k.removes_expired() && !k.removes_stale());
+        // What a client sends: the old flags for an older daemon, `keep_*` only when set.
+        assert_eq!(
+            serde_json::to_value(PruneRequest::new(false, false)).unwrap(),
+            json!({"expired":true,"stale":true,"dry_run":false,"verify":false})
+        );
+        assert_eq!(
+            serde_json::to_value(PruneRequest::new(true, false)).unwrap(),
+            json!({"expired":false,"stale":true,"keep_expired":true,"dry_run":false,"verify":false})
+        );
+        let both = PruneRequest {
+            stale: true,
+            keep_stale: true,
+            ..PruneRequest::default()
+        };
+        assert_eq!(
+            both.contradiction(),
+            Some("`stale` and `keep_stale` contradict each other")
+        );
+        let both = PruneRequest {
+            expired: true,
+            keep_expired: true,
+            ..PruneRequest::default()
+        };
+        assert!(both.contradiction().unwrap().contains("keep_expired"));
         // A typo must not silently drop a safety flag such as `dry_run`.
         assert!(serde_json::from_value::<PruneRequest>(json!({"stale":true,"dry-run":true})).is_err());
         assert!(serde_json::from_value::<CreateSnapshotRequest>(json!({"recipe":{},"forse":true})).is_err());
