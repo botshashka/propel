@@ -9,7 +9,20 @@ pub(crate) const MODRINTH: &str = "https://modrinth.test/v2";
 const REAL_PAPER_SHA: &str = "2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364";
 const REAL_PAPER_URL: &str = "https://fill-data.papermc.io/v1/objects/2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364/paper-26.3-273.jar";
 const LP_URL: &str = "https://cdn.modrinth.com/data/Vebnzrzj/versions/b0mk8uS6/LuckPerms-Bukkit-5.5.71.jar";
-pub(crate) const PAPER: &[u8] = b"fake paper jar";
+/// A Paperclip-shaped jar: its download context names [`VANILLA`].
+pub(crate) static PAPER: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| paperclip(b"273"));
+
+/// A Paperclip-shaped jar told apart by `tag`, patching [`VANILLA`].
+pub(crate) fn paperclip(tag: &[u8]) -> Vec<u8> {
+    let ctx = format!("{}\t{VANILLA_URL}\tmojang_26.3.jar\n", Sha256Hex::of(VANILLA));
+    crate::jar::tests::zip(&[
+        (crate::jar::DOWNLOAD_CONTEXT, ctx.as_bytes(), true),
+        ("tag", tag, false),
+    ])
+}
+pub(crate) const VANILLA: &[u8] = b"fake vanilla jar";
+pub(crate) const VANILLA_URL: &str =
+    "https://piston-data.mojang.com/v1/objects/33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c/server.jar";
 pub(crate) const LP: &[u8] = b"fake luckperms jar";
 const FOO: &[u8] = b"fake foo jar";
 
@@ -26,7 +39,7 @@ fn sha512_hex(b: &[u8]) -> String {
 /// response shape, serving bytes a test can produce.
 pub(crate) fn fill_stable() -> String {
     golden("fill/paper-26.3-builds-stable.json")
-        .replacen(REAL_PAPER_SHA, &Sha256Hex::of(PAPER).to_string(), 1)
+        .replacen(REAL_PAPER_SHA, &Sha256Hex::of(&PAPER).to_string(), 1)
         .replacen("\"size\":55322066", &format!("\"size\":{}", PAPER.len()), 1)
 }
 
@@ -101,7 +114,8 @@ fn with_url(r: &Recipe) -> Recipe {
 pub(crate) fn online() -> Arc<Fake> {
     Fake::with(vec![
         (stable_url(), vec![ok(fill_stable().as_bytes())]),
-        (REAL_PAPER_URL.into(), vec![ok(PAPER)]),
+        (REAL_PAPER_URL.into(), vec![ok(&PAPER)]),
+        (VANILLA_URL.into(), vec![ok(VANILLA)]),
         (lp_versions_url(), vec![ok(modrinth_versions().as_bytes())]),
         (LP_URL.into(), vec![ok(LP)]),
         ("https://example.org/dl/Foo-1.2.jar?x=1".into(), vec![ok(FOO)]),
@@ -127,6 +141,7 @@ fn resolve_uploaded(
         endpoints: Endpoints {
             fill: FILL.into(),
             modrinth: MODRINTH.into(),
+            ..Endpoints::default()
         },
     };
     let mut log = Vec::new();
@@ -150,10 +165,13 @@ fn a_fresh_resolution_fetches_verifies_and_locks_everything() {
     let recipe = with_url(&full_recipe());
     let out = resolve(&e, t.clone(), &recipe, None, false).unwrap();
     assert!(out.lock_changed);
-    assert_eq!(out.downloads, 3, "paper, luckperms, foo");
+    assert_eq!(out.downloads, 4, "paper, its vanilla jar, luckperms, foo");
     let l = &out.lock;
-    assert_eq!((l.server.build, l.server.url.as_str()), (273, REAL_PAPER_URL));
-    assert_eq!(l.server.sha256, Sha256Hex::of(PAPER));
+    assert_eq!(
+        (l.server.build, l.server.url.as_str()),
+        (Some(273), REAL_PAPER_URL)
+    );
+    assert_eq!(l.server.sha256, Sha256Hex::of(&PAPER));
     let dests: Vec<&str> = l.plugins.iter().map(LockedPlugin::dest).collect();
     assert_eq!(
         dests,
@@ -254,10 +272,7 @@ fn locked_refuses_every_change_and_names_it() {
     )
     .unwrap();
     let err = resolve(&e, Fake::with(vec![]), &pinned, Some(&updated.lock), true).unwrap_err();
-    assert!(
-        err.to_string().contains("Paper 26.3 build 272 is not locked"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("paper@26.3#272 is not locked"), "{err}");
 
     std::fs::write(e.dir.join("plugins/c.jar"), b"c").unwrap();
     let err = resolve(&e, Fake::with(vec![]), &recipe, Some(&updated.lock), true).unwrap_err();
@@ -276,18 +291,21 @@ fn a_pinned_build_different_from_the_lock_re_resolves() {
     .unwrap();
     let body = golden("fill/paper-26.3-build-273.json")
         .replace("\"id\":273", "\"id\":272")
-        .replacen(REAL_PAPER_SHA, &Sha256Hex::of(b"272").to_string(), 1)
-        .replace("\"size\":55322066", "\"size\":3");
+        .replacen(REAL_PAPER_SHA, &Sha256Hex::of(&paperclip(b"272")).to_string(), 1)
+        .replace(
+            "\"size\":55322066",
+            &format!("\"size\":{}", paperclip(b"272").len()),
+        );
     let url272 = REAL_PAPER_URL.to_owned();
     let t = Fake::with(vec![
         (
             format!("{FILL}/projects/paper/versions/26.3/builds/272"),
             vec![ok(body.as_bytes())],
         ),
-        (url272, vec![ok(b"272")]),
+        (url272, vec![ok(&paperclip(b"272"))]),
     ]);
     let out = resolve(&e, t, &pinned, Some(&first.lock), false).unwrap();
-    assert_eq!(out.lock.server.build, 272);
+    assert_eq!(out.lock.server.build, Some(272));
     assert!(out.lock_changed);
 }
 
@@ -326,7 +344,7 @@ fn fill_errors_are_recipe_or_download_errors() {
     )]);
     let err = resolve(&e, t, &recipe, None, false).unwrap_err();
     assert!(
-        err.to_string().contains("no stable build yet") && err.to_string().contains("26.4#<build>"),
+        err.to_string().contains("no STABLE build yet") && err.to_string().contains("26.4#<build>"),
         "{err}"
     );
 
@@ -371,7 +389,10 @@ fn fill_errors_are_recipe_or_download_errors() {
     assert!(err.to_string().contains("larger than 16 MiB"), "{err}");
 
     let mut odd = Recipe::from_toml("[server]\ntype = \"paper@26.3\"\neula = true\n", None).unwrap();
-    odd.server.version = "26/3".into();
+    odd.server.source = crate::recipe::ServerSource::Managed {
+        version: "26/3".into(),
+        build: Build::LatestStable,
+    };
     let err = resolve(&e, Fake::with(vec![]), &odd, None, false).unwrap_err();
     assert!(err.to_string().contains("is not a Paper version"), "{err}");
 
@@ -403,7 +424,8 @@ fn modrinth_and_url_errors() {
     let base = || {
         vec![
             (stable_url(), vec![ok(fill_stable().as_bytes())]),
-            (REAL_PAPER_URL.to_owned(), vec![ok(PAPER)]),
+            (REAL_PAPER_URL.to_owned(), vec![ok(&PAPER)]),
+            (VANILLA_URL.into(), vec![ok(VANILLA)]),
         ]
     };
     let mut routes = base();
@@ -465,7 +487,7 @@ fn modrinth_and_url_errors() {
     };
     let err = resolve(&e, Fake::with(base()), &url, None, false).unwrap_err();
     assert!(
-        err.to_string().contains("does not end in a plugin jar file name"),
+        err.to_string().contains("does not end in a jar file name"),
         "{err}"
     );
     url.plugins[0] = Plugin::Url {
@@ -484,7 +506,8 @@ fn local_input_errors() {
     let online_base = || {
         Fake::with(vec![
             (stable_url(), vec![ok(fill_stable().as_bytes())]),
-            (REAL_PAPER_URL.into(), vec![ok(PAPER)]),
+            (REAL_PAPER_URL.into(), vec![ok(&PAPER)]),
+            (VANILLA_URL.into(), vec![ok(VANILLA)]),
         ])
     };
     let base = "[server]\ntype = \"paper@26.3\"\neula = true\n";
@@ -548,8 +571,12 @@ fn lock_diffs_name_the_first_change() {
         .unwrap()
         .lock;
     let mut b = a.clone();
-    b.server.build = 274;
-    assert!(lock_diff(&a, &b).starts_with("server: locked Paper 26.3 build 273"));
+    b.server.build = Some(274);
+    assert!(
+        lock_diff(&a, &b).starts_with("server: locked paper@26.3#273"),
+        "{}",
+        lock_diff(&a, &b)
+    );
     let mut b = a.clone();
     b.plugins.remove(0);
     assert_eq!(
@@ -611,7 +638,8 @@ fn local_inputs_must_live_in_the_recipe_dir() {
         let r = Recipe::from_toml(&text, None).unwrap();
         let online_base = Fake::with(vec![
             (stable_url(), vec![ok(fill_stable().as_bytes())]),
-            (REAL_PAPER_URL.into(), vec![ok(PAPER)]),
+            (REAL_PAPER_URL.into(), vec![ok(&PAPER)]),
+            (VANILLA_URL.into(), vec![ok(VANILLA)]),
         ]);
         let err = resolve(&e, online_base, &r, None, false).unwrap_err();
         assert_eq!(err.code(), propel_proto::ErrorCode::RecipeInvalid);
@@ -639,7 +667,8 @@ fn a_jar_name_that_is_not_utf8_is_refused() {
     .unwrap();
     let t = Fake::with(vec![
         (stable_url(), vec![ok(fill_stable().as_bytes())]),
-        (REAL_PAPER_URL.into(), vec![ok(PAPER)]),
+        (REAL_PAPER_URL.into(), vec![ok(&PAPER)]),
+        (VANILLA_URL.into(), vec![ok(VANILLA)]),
     ]);
     let err = resolve(&e, t, &r, None, false).unwrap_err();
     assert!(err.to_string().contains("has no UTF-8 file name"), "{err}");
@@ -676,6 +705,7 @@ fn uploaded_inputs_stand_in_for_the_recipe_directory() {
         plugins: [(0, vec![file("a.jar", b"a"), file("b.jar", b"b")])].into(),
         files: [(0, up(b"watch-files: true\n"))].into(),
         world: Some(up(&world_tar)),
+        ..UploadedInputs::default()
     };
     let got = resolve_uploaded(&remote, online(), &recipe, None, false, Some(&inputs)).unwrap();
     assert_eq!(

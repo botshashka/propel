@@ -90,6 +90,7 @@ fn staging_copies_the_tree_and_adds_the_launch_config() {
     l.network = LaunchNetwork {
         egress: LaunchEgress::Nat,
         dns: vec!["1.1.1.1".parse().unwrap()],
+        ..LaunchNetwork::default()
     };
     stage_server(&src, &staging, &l).unwrap();
     assert_eq!(

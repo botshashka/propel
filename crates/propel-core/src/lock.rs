@@ -5,8 +5,8 @@
 //! from it the `recipe_hash`) can be rebuilt offline.
 
 use crate::digest::{Digest, Sha256Hex, Sha512Hex};
-use crate::recipe::{Plugin, Recipe, ServerType, normalize_dest};
-use crate::resolved::{Resolution, ResolvedFile};
+use crate::recipe::{Build, Plugin, Recipe, ServerSource, ServerType, normalize_dest};
+use crate::resolved::{Library, Resolution, ResolvedFile, ResolvedServer};
 use crate::{PropelError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -23,20 +23,67 @@ pub struct Lock {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<LockedPlugin>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mods: Vec<LockedPlugin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<LockedFile>,
+    /// Velocity's `forwarding_secret_file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<LockedSecret>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub world: Option<LockedWorld>,
 }
 
+/// The server as resolved. A Paper lock reads as in v0.1 plus `vanilla`; the fields a type has
+/// no use for are absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockedServer {
     #[serde(rename = "type")]
     pub kind: ServerType,
+    /// Empty for a custom jar.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version: String,
-    pub build: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<u32>,
+    /// Fabric's loader version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loader: Option<String>,
+    /// Fabric's installer (the server launcher) version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installer: Option<String>,
+    /// A custom jar's recipe path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jar: Option<String>,
+    /// Where the jar came from (absent for a local `jar`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
+    /// Purpur's published md5, checked on download; the sha256 is Propel's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md5: Option<String>,
+    /// The jar the guest runs (Fabric: the server launcher, as served without a query string).
     pub sha256: Sha256Hex,
+    /// The vanilla server jar: seeded into a Paperclip's `cache/`, verified after a Fabric bake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vanilla: Option<LockedVanilla>,
+    /// The Maven libraries Fabric's launcher downloads, verified after the bake.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub libraries: Vec<Library>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockedVanilla {
+    pub url: String,
+    /// Mojang's own digest (Fabric's launcher checks it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha1: Option<String>,
+    pub sha256: Sha256Hex,
+}
+
+/// Where a Paperclip looks for the vanilla jar it patches (`META-INF/download-context`'s file
+/// name under `cache/`).
+pub fn paperclip_seed(version: &str) -> String {
+    format!("cache/mojang_{version}.jar")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +163,9 @@ pub struct LockedWorld {
     pub sha256: Sha256Hex,
 }
 
+/// A recipe file by its path and digest (Velocity's forwarding secret).
+pub type LockedSecret = LockedWorld;
+
 fn invalid(origin: Option<&str>, msg: String) -> PropelError {
     PropelError::recipe_invalid(Some(origin.unwrap_or(LOCK_FILE)), msg)
 }
@@ -146,6 +196,8 @@ impl Lock {
     /// recipe orders them.
     pub fn canonicalize(&mut self) {
         self.plugins.sort_by(|a, b| a.dest().cmp(b.dest()));
+        self.mods.sort_by(|a, b| a.dest().cmp(b.dest()));
+        self.server.libraries.sort();
         self.files.sort_by(|a, b| a.dest.cmp(&b.dest));
     }
 
@@ -161,25 +213,41 @@ impl Lock {
     /// path), so a lock for an edited recipe is refused instead of being applied by position.
     pub fn resolution(&self, recipe: &Recipe, origin: Option<&str>) -> Result<Resolution> {
         let stale = |what: String| invalid(origin, format!("lock does not match the recipe: {what}"));
-        if self.server.kind != recipe.server.kind || self.server.version != recipe.server.version {
-            return Err(stale(format!(
-                "server {} is locked, the recipe asks for {}",
-                self.server.version, recipe.server.version
-            )));
+        let server = self.server(recipe).map_err(stale)?;
+        for (what, locked, wanted) in [
+            ("plugin", &self.plugins, &recipe.plugins),
+            ("mod", &self.mods, &recipe.mods),
+        ] {
+            if let Some(p) = locked.iter().find(|l| !wanted.iter().any(|p| l.resolves(p))) {
+                return Err(stale(format!("{what} {} is not in the recipe", p.dest())));
+            }
+            if let Some(i) = wanted.iter().position(|p| !locked.iter().any(|l| l.resolves(p))) {
+                return Err(stale(format!("{what}s[{i}] is not locked")));
+            }
         }
-        if let Some(p) = self
-            .plugins
-            .iter()
-            .find(|l| !recipe.plugins.iter().any(|p| l.resolves(p)))
+        let secret = match (&self.secret, &recipe.server.forwarding_secret_file) {
+            (Some(l), Some(r)) if l.path == *r => Some(l.sha256),
+            (None, None) => None,
+            _ => return Err(stale("server.velocity.forwarding_secret_file differs".into())),
+        };
+        let mut seeds = Vec::new();
+        if let Some(v) = self
+            .server
+            .vanilla
+            .as_ref()
+            .filter(|_| recipe.server.kind.paper_family())
+            && !recipe.server.is_custom()
         {
-            return Err(stale(format!("plugin {} is not in the recipe", p.dest())));
+            seeds.push(ResolvedFile {
+                dest: paperclip_seed(&self.server.version),
+                sha256: v.sha256,
+            });
         }
-        if let Some(i) = recipe
-            .plugins
-            .iter()
-            .position(|p| !self.plugins.iter().any(|l| l.resolves(p)))
-        {
-            return Err(stale(format!("plugins[{i}] is not locked")));
+        for f in &recipe.server.seed_files {
+            seeds.push(ResolvedFile {
+                dest: normalize_dest(&f.dest).unwrap_or_else(|| f.dest.clone()),
+                sha256: f.sha256,
+            });
         }
         let mut locked: BTreeMap<String, &LockedFile> = BTreeMap::new();
         for f in &self.files {
@@ -205,20 +273,123 @@ impl Lock {
             (None, None) => None,
             _ => return Err(stale("[world] differs".into())),
         };
-        Ok(Resolution {
-            server_build: self.server.build,
-            server_sha256: self.server.sha256,
-            plugins: self
-                .plugins
-                .iter()
+        let files_of = |l: &[LockedPlugin]| {
+            l.iter()
                 .map(|p| ResolvedFile {
                     dest: p.dest().to_owned(),
                     sha256: p.sha256(),
                 })
-                .collect(),
+                .collect()
+        };
+        Ok(Resolution {
+            server,
+            seeds,
+            plugins: files_of(&self.plugins),
+            mods: files_of(&self.mods),
+            secret,
             files,
             world,
         })
+    }
+
+    /// The locked server, if it is the one `recipe` asks for.
+    fn server(&self, recipe: &Recipe) -> std::result::Result<ResolvedServer, String> {
+        let (l, r) = (&self.server, &recipe.server);
+        check_server(l, r)?;
+        if !r.is_custom() && (r.kind.paper_family() || r.kind == ServerType::Fabric) && l.vanilla.is_none() {
+            return Err(format!(
+                "server {} has no vanilla jar locked (a lock from before Propel seeded it); run \
+                 `propel build` without --locked to update it",
+                l.spec()
+            ));
+        }
+        Ok(ResolvedServer {
+            kind: l.kind.clone(),
+            version: l.version.clone(),
+            build: l.build,
+            sha256: l.sha256,
+            loader: l.loader.clone(),
+            installer: l.installer.clone(),
+            vanilla: l.vanilla.as_ref().map(|v| v.sha256),
+            libraries: l.libraries.clone(),
+        })
+    }
+}
+
+impl LockedServer {
+    /// A managed server's jar, nothing else locked yet.
+    pub fn managed(
+        kind: ServerType,
+        version: &str,
+        build: Option<u32>,
+        url: &str,
+        sha256: Sha256Hex,
+    ) -> Self {
+        LockedServer {
+            kind,
+            version: version.to_owned(),
+            build,
+            loader: None,
+            installer: None,
+            jar: None,
+            url: url.to_owned(),
+            md5: None,
+            sha256,
+            vanilla: None,
+            libraries: Vec::new(),
+        }
+    }
+
+    /// How messages name it: `paper@26.3#273`, `fabric@26.3+0.20.1`, `jar server.jar`,
+    /// `url https://…`.
+    pub fn spec(&self) -> String {
+        if let Some(j) = &self.jar {
+            return format!("jar {j}");
+        }
+        if self.version.is_empty() {
+            return format!("url {}", self.url);
+        }
+        let mut s = format!("{}@{}", self.kind, self.version);
+        if let Some(b) = self.build {
+            s += &format!("#{b}");
+        }
+        if let Some(x) = &self.loader {
+            s += &format!("+{x}");
+        }
+        s
+    }
+}
+
+/// Whether locked server `l` is the one recipe server `r` asks for (a pinned build or loader,
+/// the installer, a custom jar's path or URL); `Err` says how they differ.
+pub fn check_server(l: &LockedServer, r: &crate::recipe::Server) -> std::result::Result<(), String> {
+    let wanted = match &r.source {
+        ServerSource::Jar(j) => format!("jar {j}"),
+        ServerSource::Url(u) => format!("url {u}"),
+        ServerSource::Managed { .. } => r.type_spec(),
+    };
+    let matches = l.kind == r.kind
+        && match &r.source {
+            ServerSource::Managed { version, build } => {
+                l.jar.is_none()
+                    && l.version == *version
+                    && match build {
+                        Build::LatestStable => true,
+                        Build::Number(n) => l.build == Some(*n),
+                        Build::Loader(x) => l.loader.as_deref() == Some(x),
+                    }
+                    && (r.installer.is_none() || r.installer == l.installer)
+            }
+            ServerSource::Jar(j) => l.jar.as_deref() == Some(j),
+            ServerSource::Url(u) => l.jar.is_none() && l.version.is_empty() && l.url == *u,
+        };
+    if matches {
+        Ok(())
+    } else {
+        Err(format!(
+            "server {} is locked, the recipe asks for {wanted}",
+            l.spec()
+        ))
     }
 }
 
@@ -242,6 +413,10 @@ version = "26.3"
 build = 273
 url = "https://fill-data.papermc.io/v1/objects/2279e4e0/paper-26.3-273.jar"
 sha256 = "2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364"
+
+[server.vanilla]
+url = "https://piston-data.mojang.com/v1/objects/33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c/server.jar"
+sha256 = "d052f14d7a173734fba553711e5b570162e2f2a313267ee31a21b975a679be64"
 
 [[plugins]]
 source = "modrinth"
@@ -302,7 +477,9 @@ dest = "plugins/LuckPerms/config.yml"
         .unwrap();
         let lock = Lock::from_toml(&lock_text(&format!("sha256:{H1}")), None).unwrap();
         let res = lock.resolution(&recipe, None).unwrap();
-        assert_eq!(res.server_build, 273);
+        assert_eq!(res.server.build, Some(273));
+        assert_eq!(res.seeds.len(), 1);
+        assert_eq!(res.seeds[0].dest, "cache/mojang_26.3.jar");
         assert_eq!(res.files.len(), 1);
         assert!(res.world.is_none());
         let resolved = ResolvedRecipe::new(&recipe, &res).unwrap();
@@ -379,7 +556,7 @@ dest = "./plugins/LuckPerms/config.yml"
                     None,
                 )
                 .unwrap(),
-                "server 26.3 is locked, the recipe asks for 26.4",
+                "server paper@26.3#273 is locked, the recipe asks for paper@26.4",
             ),
         ];
         for (recipe, needle) in cases {

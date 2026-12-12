@@ -640,8 +640,8 @@ fn init_scaffolds_a_recipe_that_needs_the_eula() {
     );
     let text = std::fs::read_to_string(proj.join("propel.toml")).unwrap();
     let recipe = Recipe::from_toml(&text, None).unwrap();
-    assert_eq!(recipe.server.version, "26.3");
-    assert!(!recipe.server.eula, "never implied");
+    assert_eq!(recipe.server.version(), Some("26.3"));
+    assert_eq!(recipe.server.eula, Some(false), "never implied");
     assert!(!proj.join(".propel.toml.tmp").exists());
 
     // Building it refuses until the EULA is accepted.
@@ -694,7 +694,11 @@ fn init_json_accept_eula_and_overwrite_rules() {
         None,
     )
     .unwrap();
-    assert!(!recipe.server.eula, "overwritten without --accept-eula");
+    assert_eq!(
+        recipe.server.eula,
+        Some(false),
+        "overwritten without --accept-eula"
+    );
 }
 
 #[test]

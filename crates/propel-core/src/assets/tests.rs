@@ -17,7 +17,7 @@ fn the_embedded_lock_pins_the_spec_assets() {
     let l = AssetLock::embedded();
     assert_eq!(
         (l.schema, l.provider, l.rootfs_build),
-        (1, ProviderKind::LocalBuild, 1)
+        (1, ProviderKind::LocalBuild, 2)
     );
     assert_eq!(l.firecracker.version, "1.18.0");
     assert_eq!(l.kernel.version, "6.1.155");
@@ -208,7 +208,7 @@ fn assets_hash_golden() {
     let expected_inputs = serde_json::json!({
         "schema": "propel.assets/v1",
         "arch": "x86_64",
-        "rootfs_build": 1,
+        "rootfs_build": 2,
         "firecracker": {
             "version": "1.18.0",
             "sha256": "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd",
@@ -232,10 +232,6 @@ fn assets_hash_golden() {
             "guard_agent": { "path": "opt/propel/propel-guard-agent.jar", "mode": 0o644 },
             "flush_plugin": { "path": "opt/propel/propel-flush.jar", "mode": 0o644 },
             "files": {
-                "etc/hosts": {
-                    "sha256": crate::digest::Sha256Hex::of(b"127.0.0.1 localhost\n127.0.1.1 propel-guest\n::1 localhost\n"),
-                    "mode": 0o644
-                },
                 "etc/hostname": { "sha256": crate::digest::Sha256Hex::of(b"propel-guest\n"), "mode": 0o644 },
                 "opt/propel/java.security.override": {
                     "sha256": crate::digest::Sha256Hex::of(
@@ -246,6 +242,7 @@ fn assets_hash_golden() {
             },
             "jdk_dir": "opt/jdk",
             "resolv_conf": "/run/resolv.conf",
+            "hosts": "/run/hosts",
             "mount_points": [
                 ["proc", 0o555], ["sys", 0o555], ["dev", 0o755], ["run", 0o755], ["tmp", 0o1777],
                 ["srv/paper", 0o755], ["srv/server", 0o755]

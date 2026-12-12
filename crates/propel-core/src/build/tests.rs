@@ -5,7 +5,8 @@ use crate::mc::join::tests::{Script, fake_server};
 use crate::mc::slp::SlpResult;
 use crate::resolve::Endpoints;
 use crate::resolve::tests::{
-    FILL, LP, MODRINTH, PAPER, fill_stable, lp_versions_url, modrinth_versions, stable_url,
+    FILL, LP, MODRINTH, PAPER, VANILLA, VANILLA_URL, fill_stable, lp_versions_url, modrinth_versions,
+    stable_url,
 };
 use crate::snapshots::hot::PAGE;
 use crate::vm::{BakeReport, Exited, PausedVm, RunningVm, SnapshotFiles, VmHandle};
@@ -21,7 +22,8 @@ const LP_CREATED: &str = "[12:00:02 INFO]: [LP] base was successfully created.\n
 fn online() -> Arc<Fake> {
     Fake::with(vec![
         (stable_url(), vec![ok(fill_stable().as_bytes())]),
-        (PAPER_URL.into(), vec![ok(PAPER)]),
+        (PAPER_URL.into(), vec![ok(&PAPER)]),
+        (VANILLA_URL.into(), vec![ok(VANILLA)]),
         (lp_versions_url(), vec![ok(modrinth_versions().as_bytes())]),
         (LP_URL.into(), vec![ok(LP)]),
     ])
@@ -42,6 +44,7 @@ enum Fail {
 #[derive(Debug, Default)]
 struct Calls {
     bakes: Vec<PathBuf>,
+    bake_egress: Vec<LaunchEgress>,
     boots: Vec<VmSpec>,
     kills: u32,
     snapshots: u32,
@@ -237,7 +240,7 @@ impl Hypervisor for FakeHv {
     }
 
     fn bake(&self, spec: &VmSpec) -> Result<BakeReport> {
-        assert_eq!(spec.egress, LaunchEgress::Nat);
+        self.calls.lock().unwrap().bake_egress.push(spec.egress);
         assert!(spec.id.starts_with("bake-"), "{}", spec.id);
         self.calls.lock().unwrap().bakes.push(spec.server_image.clone());
         if self.fail.get() == Fail::Bake {
@@ -265,6 +268,9 @@ impl Hypervisor for FakeHv {
 #[derive(Default)]
 struct FakeImages {
     packed: RefCell<Vec<BTreeMap<String, String>>>,
+    /// What `extract` copies out: a tree standing in for the baked image's.
+    baked: RefCell<Option<PathBuf>>,
+    extracts: RefCell<Vec<String>>,
     fscks: Cell<u32>,
     /// `fsck` reports uncorrectable errors (exit 4); `shrink` fails.
     broken: Cell<Option<&'static str>>,
@@ -312,6 +318,27 @@ impl ImageOps for FakeImages {
             return Err(PropelError::Internal("resize2fs exited 1".into()));
         }
         Ok(std::fs::metadata(img).unwrap().len())
+    }
+    fn extract(&self, _: &Path, dir: &str, out: &Path) -> Result<()> {
+        self.extracts.borrow_mut().push(dir.to_owned());
+        if let Some(src) = self.baked.borrow().as_ref()
+            && src.join(dir).is_dir()
+        {
+            copy_tree(&src.join(dir), &out.join(dir));
+        }
+        Ok(())
+    }
+}
+
+fn copy_tree(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for e in std::fs::read_dir(src).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&e.path(), &dst.join(e.file_name()));
+        } else {
+            std::fs::copy(e.path(), dst.join(e.file_name())).unwrap();
+        }
     }
 }
 
@@ -449,6 +476,7 @@ impl Fx {
                 endpoints: Endpoints {
                     fill: FILL.into(),
                     modrinth: MODRINTH.into(),
+                    ..Endpoints::default()
                 },
             },
             hv: &self.hv,
@@ -488,6 +516,7 @@ impl Fx {
                 endpoints: Endpoints {
                     fill: FILL.into(),
                     modrinth: MODRINTH.into(),
+                    ..Endpoints::default()
                 },
             },
             hv: &self.hv,
@@ -555,12 +584,12 @@ fn a_cold_build_bakes_snapshots_and_commits_both_tiers() {
     );
     assert!(!b.cached && !b.bake_cached && b.lock_changed);
 
-    assert_eq!(b.downloads, 2, "paper + luckperms");
+    assert_eq!(b.downloads, 3, "paper + its vanilla jar + luckperms");
 
     // The staged server dir.
     let packed = fx.images.packed.borrow();
     let t = &packed[0];
-    assert_eq!(t["paper.jar"].as_bytes(), PAPER);
+    assert_eq!(t["paper.jar"], String::from_utf8_lossy(&PAPER));
     assert_eq!(t["plugins/a.jar"], "a");
     assert_eq!(t["plugins/LuckPerms-Bukkit-5.5.71.jar"].as_bytes(), LP);
     assert_eq!(t["eula.txt"], "eula=true\n");
@@ -1495,14 +1524,11 @@ fn a_recipes_own_bukkit_yml_is_staged_instead_of_the_default() {
     let text = "[server]\ntype = \"paper@26.3#273\"\neula = true\n[[files]]\nsrc = \"b.yml\"\ndest = \"./bukkit.yml\"\n";
     let recipe = crate::recipe::Recipe::from_toml(text, None).unwrap();
     let res = Resolution {
-        server_build: 273,
-        server_sha256: jar,
-        plugins: vec![],
         files: vec![ResolvedFile {
             dest: crate::recipe::normalize_dest("./bukkit.yml").unwrap(),
             sha256: put(mine),
         }],
-        world: None,
+        ..Resolution::paper(273, jar)
     };
     let r = ResolvedRecipe::new(&recipe, &res).unwrap();
     let dir = d.path().join("server");

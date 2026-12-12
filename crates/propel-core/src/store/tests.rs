@@ -64,6 +64,7 @@ fn blobs_are_content_addressed_and_verified() {
         sha256: Some(sha),
         sha512: Some(sha512),
         size: Some(5),
+        ..Check::default()
     };
     s.ingest(&b"hello"[..], &ok).unwrap();
     let bad = [

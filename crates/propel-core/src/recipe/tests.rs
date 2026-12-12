@@ -73,9 +73,9 @@ fn parses_the_spec_example() {
     let r = Recipe::from_toml(&spec_example(), Some("propel.toml")).unwrap();
     r.validate_for_build(None).unwrap();
     assert_eq!(r.name.as_deref(), Some("lp-demo"));
-    assert_eq!(r.server.build, Build::Number(273));
+    assert_eq!(r.server.build(), Some(&Build::Number(273)));
     assert_eq!(
-        (r.server.kind.as_str(), r.server.version.as_str()),
+        (r.server.kind.as_str(), r.server.version().unwrap()),
         ("paper", "26.3")
     );
     assert_eq!(r.server.type_spec(), "paper@26.3#273");
@@ -234,7 +234,7 @@ fn rejects_wrong_types_and_values_at_parse_time() {
 fn unknown_vocabulary_parses_but_fails_validation() {
     for (text, want) in [
         (
-            minimal().replace("type = \"paper@26.3\"", "type = \"folia@1.21\""),
+            minimal().replace("type = \"paper@26.3\"", "type = \"forge@1.21\""),
             "server.type: unknown",
         ),
         (
@@ -428,7 +428,9 @@ fn server_type_strings_parse_strictly() {
     );
     assert_eq!(ok("paper@1.21.11-rc3#7").1, "1.21.11-rc3");
     // Another software parses (validation names it); so does an odd version.
-    assert_eq!(ok("folia@1.21").0, ServerType::Other("folia".into()));
+    assert_eq!(ok("forge@1.21").0, ServerType::Other("forge".into()));
+    assert_eq!(ok("folia@26.3").0, ServerType::Folia);
+    assert_eq!(ok("fabric@26.3+0.20.1").2, Build::Loader("0.20.1".into()));
     assert_eq!(ok("paper@26@3").1, "26@3");
     for (s, needle) in [
         ("paper", "\"paper\" needs a version: type = \"paper@<version>\""),
@@ -511,10 +513,13 @@ fn the_pre_v0_1_server_keys_are_refused_with_their_replacement() {
 
 #[test]
 fn an_unknown_software_or_a_bad_version_is_a_validation_problem() {
-    let r = Recipe::from_toml("[server]\ntype = \"folia@1.21\"\neula = true\n", None).unwrap();
+    let r = Recipe::from_toml("[server]\ntype = \"forge@1.21\"\neula = true\n", None).unwrap();
     let e = r.validate(None).unwrap_err().to_string();
     assert!(
-        e.contains("server.type: unknown server software \"folia\" (supported: paper)"),
+        e.contains(
+            "server.type: unknown server software \"forge\" (supported: paper, folia, purpur, \
+             fabric, velocity, vanilla)"
+        ),
         "{e}"
     );
     let r = Recipe::from_toml("[server]\ntype = \"paper@26/3\"\neula = true\n", None).unwrap();
@@ -667,8 +672,8 @@ fn the_three_line_shorthand_is_the_minimal_recipe() {
     assert_eq!(r, Recipe::from_toml(minimal(), None).unwrap());
     r.validate_for_build(None).unwrap();
     let pinned = Recipe::from_toml("[server]\ntype = \"paper@26.3#273\"\neula = true\n", None).unwrap();
-    assert_eq!(pinned.server.build, Build::Number(273));
-    assert_eq!(pinned.server.version, "26.3");
+    assert_eq!(pinned.server.build(), Some(&Build::Number(273)));
+    assert_eq!(pinned.server.version(), Some("26.3"));
     assert_eq!(pinned.server.kind, ServerType::Paper);
     assert_eq!(pinned.schema, RECIPE_SCHEMA, "schema defaults to 1");
 }
@@ -715,14 +720,11 @@ fn plugin_shorthand_and_full_spelling_hash_identically() {
     let full = "schema = 1\n[server]\ntype = \"paper@26.3#273\"\neula = true\n\
                 [[plugins]]\nsource = \"modrinth\"\nproject = \"luckperms\"\nversion = \"5.5.71\"\n";
     let res = Resolution {
-        server_build: 273,
-        server_sha256: H.parse().unwrap(),
         plugins: vec![ResolvedFile {
             dest: "plugins/LuckPerms-Bukkit-5.5.71.jar".into(),
             sha256: H.parse().unwrap(),
         }],
-        files: vec![],
-        world: None,
+        ..Resolution::paper(273, H.parse().unwrap())
     };
     let h = |t: &str| {
         ResolvedRecipe::new(&Recipe::from_toml(t, None).unwrap(), &res)

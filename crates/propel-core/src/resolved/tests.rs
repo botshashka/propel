@@ -9,8 +9,6 @@ fn sha(n: u8) -> Sha256Hex {
 
 fn resolution() -> Resolution {
     Resolution {
-        server_build: 273,
-        server_sha256: PAPER.parse().unwrap(),
         plugins: vec![
             ResolvedFile {
                 dest: "plugins/LuckPerms-Bukkit-5.5.71.jar".into(),
@@ -30,6 +28,7 @@ fn resolution() -> Resolution {
             sha256: sha(4),
         }],
         world: Some(sha(5)),
+        ..Resolution::paper(273, PAPER.parse().unwrap())
     }
 }
 
@@ -211,7 +210,7 @@ fn derives_the_exact_jvm_args_and_defaults() {
     assert!(r.snapshot.warmup_join);
     assert_eq!(r.snapshot.max_age_s, 604_800);
     assert_eq!(r.snapshot.warmup[0].timeout_ms, 10_000);
-    assert_eq!(r.server.build, 273);
+    assert_eq!(r.server.build, Some(273));
     let roles: Vec<_> = r.artifacts.iter().map(|a| (a.role, a.dest.as_str())).collect();
     assert_eq!(
         roles,
@@ -288,16 +287,18 @@ fn resolution_must_agree_with_the_recipe() {
     let recipe = Recipe::from_toml(&spec_example(), None).unwrap();
     let cases: Vec<(Resolution, &str)> = vec![
         (
-            Resolution {
-                server_build: 274,
-                ..resolution()
+            {
+                let mut r = resolution();
+                r.server.build = Some(274);
+                r
             },
-            "recipe pins build 273, resolution found 274",
+            "recipe pins build 273, resolution found Some(274)",
         ),
         (
-            Resolution {
-                server_sha256: sha(7),
-                ..resolution()
+            {
+                let mut r = resolution();
+                r.server.sha256 = sha(7);
+                r
             },
             "server.sha256: recipe pins",
         ),
@@ -366,16 +367,14 @@ fn resolution_must_agree_with_the_recipe() {
         None,
     )
     .unwrap();
-    let r = ResolvedRecipe::new(
-        &latest,
-        &Resolution {
-            server_build: 280,
-            server_sha256: sha(8),
-            ..resolution()
-        },
-    )
+    let r = ResolvedRecipe::new(&latest, &{
+        let mut r = resolution();
+        r.server.build = Some(280);
+        r.server.sha256 = sha(8);
+        r
+    })
     .unwrap();
-    assert_eq!((r.server.build, r.server.sha256), (280, sha(8)));
+    assert_eq!((r.server.build, r.server.sha256), (Some(280), sha(8)));
 }
 
 /// Readable companion to `GOLDEN_RECIPE_HASH`: the resolved spec example, pretty-printed. A diff
@@ -522,7 +521,7 @@ fn bukkit_yml_defaults_off_the_connection_throttle_unless_the_recipe_brings_one(
     let base = resolved(&spec_example());
     assert_eq!(
         base.default_files().into_iter().collect::<Vec<_>>(),
-        [(BUKKIT_YML, DEFAULT_BUKKIT_YML)]
+        [(BUKKIT_YML, DEFAULT_BUKKIT_YML.to_owned())]
     );
     assert!(DEFAULT_BUKKIT_YML.ends_with("settings:\n  connection-throttle: -1\n"));
     assert_eq!(base.server_content()["defaults"][BUKKIT_YML], DEFAULT_BUKKIT_YML);

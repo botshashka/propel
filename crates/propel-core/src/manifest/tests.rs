@@ -243,7 +243,7 @@ fn nested_unknown_fields_and_values_survive_a_round_trip() {
     v["guest"]["future"] = json!(8);
     v["guest"]["ports"][0]["proto"] = json!("sctp");
     v["guest"]["ports"][1]["future"] = json!(9);
-    v["guest"]["server"]["type"] = json!("folia");
+    v["guest"]["server"]["type"] = json!("forge");
     v["guest"]["server"]["future"] = json!(10);
     v["guest"]["egress"] = json!("allowlist");
     v["stats"]["future_ms"] = json!({"p50": 1.5});
@@ -259,7 +259,7 @@ fn nested_unknown_fields_and_values_survive_a_round_trip() {
     );
     assert_eq!(
         m.guest.server.kind,
-        crate::recipe::ServerType::Other("folia".into())
+        crate::recipe::ServerType::Other("forge".into())
     );
     assert_eq!(serde_json::to_value(&m).unwrap(), v);
 }

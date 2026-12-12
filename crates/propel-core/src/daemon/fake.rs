@@ -97,14 +97,16 @@ pub fn lock() -> crate::lock::Lock {
     crate::lock::Lock {
         version: crate::lock::LOCK_VERSION,
         recipe_hash: crate::digest::Digest([7; 32]),
-        server: crate::lock::LockedServer {
-            kind: crate::recipe::ServerType::Paper,
-            version: "26.3".into(),
-            build: 273,
-            url: "https://fill-data.papermc.io/v1/objects/x/paper-26.3-273.jar".into(),
-            sha256: Sha256Hex([1; 32]),
-        },
+        server: crate::lock::LockedServer::managed(
+            crate::recipe::ServerType::Paper,
+            "26.3",
+            Some(273),
+            "https://fill-data.papermc.io/v1/objects/x/paper-26.3-273.jar",
+            Sha256Hex([1; 32]),
+        ),
         plugins: Vec::new(),
+        mods: Vec::new(),
+        secret: None,
         files: Vec::new(),
         world: None,
     }

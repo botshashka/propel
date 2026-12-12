@@ -1289,12 +1289,17 @@ impl Backend for Supervisor {
         // Players connected: transfer them, and hold their reconnects for the new instance until
         // the reset's deadline. No lock is held meanwhile (vsock round trips, then the drain).
         let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
-        let handoff = handoff::drain(
-            &reserved.gate,
-            |lines| send_transfers(&l.id, &uds, lines),
-            handoff::DRAIN_TIMEOUT,
-            k.deadline.unwrap_or_else(Instant::now),
-        );
+        // A proxy has no `transfer` to send: a plain reset, its players kicked with the old VM.
+        let handoff = handoff::transfers(&plan.m.guest.server.kind)
+            .then(|| {
+                handoff::drain(
+                    &reserved.gate,
+                    |lines| send_transfers(&l.id, &uds, lines),
+                    handoff::DRAIN_TIMEOUT,
+                    k.deadline.unwrap_or_else(Instant::now),
+                )
+            })
+            .flatten();
         // Its metadata as of now (a PUT during the drain included), at the next version.
         let (metadata, version) = inner
             .freeze_mds(&l.id)

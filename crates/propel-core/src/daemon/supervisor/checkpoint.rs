@@ -314,12 +314,17 @@ impl Inner {
         let reserved = self.pool.reserve(slot, &succ_id, &l.id)?;
         let blink = Instant::now();
         let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
-        let handoff = super::handoff::drain(
-            &reserved.gate,
-            |lines| send_transfers(&l.id, &uds, lines),
-            super::handoff::DRAIN_TIMEOUT,
-            deadline,
-        );
+        // A proxy has no `transfer` to send: its players are cut (by the hold below).
+        let handoff = super::handoff::transfers(&parent.guest.server.kind)
+            .then(|| {
+                super::handoff::drain(
+                    &reserved.gate,
+                    |lines| send_transfers(&l.id, &uds, lines),
+                    super::handoff::DRAIN_TIMEOUT,
+                    deadline,
+                )
+            })
+            .flatten();
         let transferred = handoff.as_ref().map_or(0, |h| h.drained.transferred);
         timings.drain = handoff.as_ref().map(|h| h.drained.drain_ms);
         let held = handoff

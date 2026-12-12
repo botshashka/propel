@@ -22,6 +22,13 @@ use std::time::{Duration, Instant};
 /// are cut — and, separately, the budget for sending the console lines.
 pub const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Whether a server can send its players `minecraft:transfer` from the console. Velocity has no
+/// `transfer` command (a proxy's console says `This command does not exist.`): a reset or
+/// checkpoint of a proxy cuts its players instead, as a reset with no transferable player does.
+pub fn transfers(kind: &crate::recipe::ServerType) -> bool {
+    !kind.is_proxy()
+}
+
 /// What a drain did.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Drained {

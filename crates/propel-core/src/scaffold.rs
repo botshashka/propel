@@ -117,9 +117,9 @@ mod tests {
         let text = render(&opts(false)).unwrap();
         let r = Recipe::from_toml(&text, None).unwrap();
         r.validate(None).unwrap();
-        assert!(!r.server.eula);
-        assert_eq!(r.server.version, "26.3");
-        assert_eq!(r.server.build, Build::LatestStable);
+        assert_eq!(r.server.eula, Some(false));
+        assert_eq!(r.server.version(), Some("26.3"));
+        assert_eq!(r.server.build(), Some(&Build::LatestStable));
         assert_eq!(r.server.type_spec(), "paper@26.3");
         assert!(r.warmup_join(), "an offline server warms its first join");
         assert_eq!(r.name.as_deref(), Some("my-plugin"));
@@ -132,7 +132,7 @@ mod tests {
     #[test]
     fn accepted_template_is_buildable() {
         let r = Recipe::from_toml(&render(&opts(true)).unwrap(), None).unwrap();
-        assert!(r.server.eula);
+        assert_eq!(r.server.eula, Some(true));
         r.validate_for_build(None).unwrap();
     }
 

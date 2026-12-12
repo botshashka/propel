@@ -1,10 +1,11 @@
 //! The client half of a recipe's local inputs (spec §5.3): `propel build` hashes its `path`
-//! plugins, `files` and `world` where they are, uploads each blob the daemon lacks
+//! plugins and mods, `files`, `world`, a custom server's `jar` and Velocity's
+//! `forwarding_secret_file` where they are, uploads each blob the daemon lacks
 //! (`HEAD /v1/blobs/sha256:{hex}` first) and names them in the request's
 //! [`UploadedInputs`]. The daemon resolves everything else; it never reads the client's tree.
 
 use crate::digest::Sha256Hex;
-use crate::recipe::{Plugin, Recipe, confine, expand_path_plugin};
+use crate::recipe::{Plugin, Recipe, ServerSource, confine, expand_path_plugin};
 use crate::{PropelError, Result};
 use propel_proto::api::{UploadedFile, UploadedInputs};
 use sha2::{Digest as _, Sha256};
@@ -109,26 +110,49 @@ pub fn local_inputs(r: &Recipe, dir: &Path, origin: Option<&str>, scratch_dir: &
         uploads: Vec::new(),
         scratch: None,
     };
-    for (i, p) in r.plugins.iter().enumerate() {
-        let Plugin::Path { path } = p else { continue };
-        let mut jars = Vec::new();
-        for jar in expand_path_plugin(dir, path, origin)? {
-            let name = jar
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| {
-                    PropelError::recipe_invalid(
-                        origin,
-                        format!("plugins[{i}]: {} has no UTF-8 file name", jar.display()),
-                    )
-                })?
-                .to_owned();
-            let sha256 = out.add(hash_file(&jar, &format!("plugins[{i}] {name}"))?);
-            jars.push(UploadedFile { name, sha256 });
+    for (key, list) in [("plugins", &r.plugins), ("mods", &r.mods)] {
+        for (i, p) in list.iter().enumerate() {
+            let Plugin::Path { path } = p else { continue };
+            let mut jars = Vec::new();
+            for jar in expand_path_plugin(dir, path, origin)? {
+                let name = jar
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| {
+                        PropelError::recipe_invalid(
+                            origin,
+                            format!("{key}[{i}]: {} has no UTF-8 file name", jar.display()),
+                        )
+                    })?
+                    .to_owned();
+                let sha256 = out.add(hash_file(&jar, &format!("{key}[{i}] {name}"))?);
+                jars.push(UploadedFile { name, sha256 });
+            }
+            let map = if key == "mods" {
+                &mut out.inputs.mods
+            } else {
+                &mut out.inputs.plugins
+            };
+            map.insert(u32::try_from(i).unwrap_or(u32::MAX), jars);
         }
-        out.inputs
-            .plugins
-            .insert(u32::try_from(i).unwrap_or(u32::MAX), jars);
+    }
+    let single = |rel: &str, what: &str| -> Result<Upload> {
+        let src = confine(dir, rel, what, origin)?;
+        if !src.is_file() {
+            return Err(PropelError::recipe_invalid(
+                origin,
+                format!("{what}: {} is not a file", src.display()),
+            ));
+        }
+        hash_file(&src, &format!("{what} {rel}"))
+    };
+    if let ServerSource::Jar(j) = &r.server.source {
+        let u = single(j, "server.jar")?;
+        out.inputs.server_jar = Some(out.add(u));
+    }
+    if let Some(f) = &r.server.forwarding_secret_file {
+        let u = single(f, "server.velocity.forwarding_secret_file")?;
+        out.inputs.forwarding_secret = Some(out.add(u));
     }
     for (i, f) in r.files.iter().enumerate() {
         let what = format!("files[{i}].src");

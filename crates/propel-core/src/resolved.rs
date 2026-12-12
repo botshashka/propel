@@ -15,6 +15,7 @@ use crate::digest::{Digest, Sha256Hex};
 use crate::recipe::{
     Build, Egress, PropertyValue, ReadyCondition, Recipe, ServerType, Vm, level_name, normalize_dest,
 };
+use crate::velocity;
 use crate::{PropelError, Result};
 use propel_proto::guest::{LaunchConfig, LaunchEgress, LaunchNetwork, LaunchVm};
 use serde::{Deserialize, Serialize};
@@ -51,12 +52,19 @@ pub const DEFAULT_BUKKIT_YML: &str = "# Written by Propel: every connection arri
 settings:\n  connection-throttle: -1\n";
 
 /// Every file Propel writes with a default the recipe may replace: server-dir path → content.
+/// Only the Paper family reads `bukkit.yml`.
 pub const DEFAULT_FILES: &[(&str, &str)] = &[(BUKKIT_YML, DEFAULT_BUKKIT_YML)];
 
-/// The [`DEFAULT_FILES`] no artifact replaces.
-fn default_files_for(artifacts: &[Artifact]) -> BTreeMap<&'static str, &'static str> {
+/// Velocity's config file, written by Propel ([`velocity::render`]).
+pub const VELOCITY_TOML: &str = "velocity.toml";
+/// The file Velocity reads its modern-forwarding secret from (`forwarding-secret-file`).
+pub const FORWARDING_SECRET: &str = "forwarding.secret";
+
+/// The [`DEFAULT_FILES`] `kind` reads that no artifact replaces.
+fn default_files_for(kind: &ServerType, artifacts: &[Artifact]) -> BTreeMap<&'static str, &'static str> {
     DEFAULT_FILES
         .iter()
+        .filter(|_| kind.paper_family())
         .filter(|(d, _)| !artifacts.iter().any(|a| a.dest == *d))
         .copied()
         .collect()
@@ -65,14 +73,47 @@ fn default_files_for(artifacts: &[Artifact]) -> BTreeMap<&'static str, &'static 
 /// Concrete inputs found by resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolution {
-    pub server_build: u32,
-    pub server_sha256: Sha256Hex,
+    /// The server as resolved: its build, the jar's sha256 and, for Fabric, what the launcher
+    /// installs.
+    pub server: ResolvedServer,
+    /// Files placed before the first start so the bake needs no network: the vanilla jar a
+    /// Paperclip patches (`cache/mojang_<version>.jar`), a custom server's `seed_files`.
+    pub seeds: Vec<ResolvedFile>,
     /// Every plugin jar (a `path` directory contributes one entry per jar).
     pub plugins: Vec<ResolvedFile>,
+    /// Every Fabric mod jar, under `mods/`.
+    pub mods: Vec<ResolvedFile>,
+    /// Velocity's `forwarding_secret_file`, installed as [`FORWARDING_SECRET`].
+    pub secret: Option<Sha256Hex>,
     /// One digest per recipe `[[files]]` entry, keyed by its (normalized) `dest`.
     pub files: Vec<ResolvedFile>,
     /// Digest of the deterministic world tar, when the recipe has `[world]`.
     pub world: Option<Sha256Hex>,
+}
+
+#[cfg(test)]
+impl Resolution {
+    /// Paper 26.3 `build` with jar `sha256` and nothing else.
+    pub(crate) fn paper(build: u32, sha256: Sha256Hex) -> Self {
+        Resolution {
+            server: ResolvedServer {
+                kind: ServerType::Paper,
+                version: "26.3".into(),
+                build: Some(build),
+                sha256,
+                loader: None,
+                installer: None,
+                vanilla: None,
+                libraries: Vec::new(),
+            },
+            seeds: Vec::new(),
+            plugins: Vec::new(),
+            mods: Vec::new(),
+            secret: None,
+            files: Vec::new(),
+            world: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +130,9 @@ pub enum ArtifactRole {
     Plugin,
     File,
     World,
+    Seed,
+    Mod,
+    Secret,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,14 +143,71 @@ pub struct Artifact {
     pub sha256: Sha256Hex,
 }
 
+/// The resolved server. A Paper server's JSON shape is unchanged from v0.1; the fields a type
+/// has no use for are absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResolvedServer {
     #[serde(rename = "type")]
     pub kind: ServerType,
+    /// Empty for a custom jar.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version: String,
-    pub build: u32,
+    /// The project's build number (Paper, Folia, Purpur, Velocity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<u32>,
+    /// The sha256 of the jar the guest runs (Fabric: the server launcher).
     pub sha256: Sha256Hex,
+    /// Fabric's loader version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loader: Option<String>,
+    /// Fabric's installer (launcher) version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installer: Option<String>,
+    /// The vanilla server jar's sha256: seeded into a Paperclip's cache, verified after a Fabric
+    /// launcher's bake downloaded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vanilla: Option<Sha256Hex>,
+    /// The Maven libraries a Fabric launcher downloads, verified after the bake.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub libraries: Vec<Library>,
+}
+
+/// One Maven library by its coordinates (`net.fabricmc:fabric-loader:0.20.1`) and sha256.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Library {
+    pub name: String,
+    pub sha256: Sha256Hex,
+}
+
+impl Library {
+    /// Its path under a Maven repository (and Fabric's `libraries/`):
+    /// `net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar`. `None` for coordinates
+    /// that are not `group:artifact:version[:classifier]` of plain segments.
+    pub fn maven_path(&self) -> Option<String> {
+        maven_path(&self.name)
+    }
+}
+
+/// See [`Library::maven_path`].
+pub fn maven_path(coords: &str) -> Option<String> {
+    let parts: Vec<&str> = coords.split(':').collect();
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c))
+    };
+    if !(3..=4).contains(&parts.len()) || !parts.iter().all(|p| plain(p)) {
+        return None;
+    }
+    let (group, artifact, version) = (parts[0], parts[1], parts[2]);
+    let classifier = parts.get(3).map(|c| format!("-{c}")).unwrap_or_default();
+    Some(format!(
+        "{}/{artifact}/{version}/{artifact}-{version}{classifier}.jar",
+        group.replace('.', "/")
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +263,10 @@ pub struct ResolvedRecipe {
     /// another's. Absent when there are none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub defaults: BTreeMap<String, Sha256Hex>,
+    /// Velocity's whole `velocity.toml`, Propel's defaults with `[server.velocity]` merged over
+    /// them (as JSON). Absent for a Minecraft server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub velocity: Option<Value>,
     pub vm: Vm,
     pub java: ResolvedJava,
     pub network: ResolvedNetwork,
@@ -225,21 +330,42 @@ impl ResolvedRecipe {
     pub fn new(recipe: &Recipe, res: &Resolution) -> Result<Self> {
         recipe.validate_for_build(None)?;
         let invalid = |msg: String| PropelError::recipe_invalid(None, msg);
-        if let Build::Number(n) = recipe.server.build
-            && n != res.server_build
-        {
-            return Err(invalid(format!(
-                "server.type: recipe pins build {n}, resolution found {}",
-                res.server_build
+        let rs = &res.server;
+        if rs.kind != recipe.server.kind || rs.version != recipe.server.version().unwrap_or_default() {
+            return Err(PropelError::internal(format!(
+                "resolution is for {}@{}, the recipe for {}",
+                rs.kind,
+                rs.version,
+                recipe.server.type_spec()
             )));
         }
+        match recipe.server.build() {
+            Some(Build::Number(n)) if rs.build != Some(*n) => {
+                return Err(invalid(format!(
+                    "server.type: recipe pins build {n}, resolution found {:?}",
+                    rs.build
+                )));
+            }
+            Some(Build::Loader(l)) if rs.loader.as_deref() != Some(l) => {
+                return Err(invalid(format!(
+                    "server.type: recipe pins loader {l}, resolution found {:?}",
+                    rs.loader
+                )));
+            }
+            _ => {}
+        }
         if let Some(pinned) = recipe.server.sha256
-            && pinned != res.server_sha256
+            && pinned != rs.sha256
         {
             return Err(invalid(format!(
                 "server.sha256: recipe pins {pinned}, download is {}",
-                res.server_sha256
+                rs.sha256
             )));
+        }
+        if res.secret.is_some() != recipe.server.forwarding_secret_file.is_some() {
+            return Err(PropelError::internal(
+                "resolution forwarding secret does not match the recipe",
+            ));
         }
         let mut file_digests: BTreeMap<&str, Sha256Hex> =
             res.files.iter().map(|f| (f.dest.as_str(), f.sha256)).collect();
@@ -256,26 +382,49 @@ impl ResolvedRecipe {
             ));
         }
 
-        let mut properties = default_properties();
-        properties.extend(recipe.server.properties.clone());
+        let kind = &recipe.server.kind;
+        let mut properties = BTreeMap::new();
+        if !kind.is_proxy() {
+            properties = default_properties();
+            properties.extend(recipe.server.properties.clone());
+        }
 
         let mut artifacts = vec![Artifact {
             role: ArtifactRole::ServerJar,
             dest: propel_proto::guest::SERVER_JAR.into(),
-            sha256: res.server_sha256,
+            sha256: rs.sha256,
         }];
-        for p in &res.plugins {
-            let file = p.dest.strip_prefix("plugins/");
-            if file.is_none_or(|f| f.is_empty() || f.contains('/')) {
-                return Err(PropelError::internal(format!(
-                    "plugin dest {:?} must be plugins/<file>",
-                    p.dest
-                )));
+        for (role, dir, list) in [
+            (ArtifactRole::Plugin, "plugins/", &res.plugins),
+            (ArtifactRole::Mod, "mods/", &res.mods),
+        ] {
+            for p in list {
+                let file = p.dest.strip_prefix(dir);
+                if file.is_none_or(|f| f.is_empty() || f.contains('/')) {
+                    return Err(PropelError::internal(format!(
+                        "{role:?} dest {:?} must be {dir}<file>",
+                        p.dest
+                    )));
+                }
+                artifacts.push(Artifact {
+                    role,
+                    dest: p.dest.clone(),
+                    sha256: p.sha256,
+                });
             }
+        }
+        for s in &res.seeds {
             artifacts.push(Artifact {
-                role: ArtifactRole::Plugin,
-                dest: p.dest.clone(),
-                sha256: p.sha256,
+                role: ArtifactRole::Seed,
+                dest: s.dest.clone(),
+                sha256: s.sha256,
+            });
+        }
+        if let Some(sha256) = res.secret {
+            artifacts.push(Artifact {
+                role: ArtifactRole::Secret,
+                dest: FORWARDING_SECRET.into(),
+                sha256,
             });
         }
         for f in &recipe.files {
@@ -318,18 +467,26 @@ impl ResolvedRecipe {
 
         let heap_mib = recipe.heap_mib();
         let snap = &recipe.snapshot;
+        let velocity = if kind.is_proxy() {
+            Some(velocity::config(recipe.online_mode(), &recipe.server.velocity))
+        } else {
+            None
+        };
+        let mut defaults: BTreeMap<String, Sha256Hex> = default_files_for(kind, &artifacts)
+            .into_iter()
+            .map(|(d, body)| (d.to_owned(), Sha256Hex::of(body.as_bytes())))
+            .collect();
+        if let Some(v) = &velocity {
+            defaults.insert(
+                VELOCITY_TOML.into(),
+                Sha256Hex::of(velocity::render(v).as_bytes()),
+            );
+        }
         let resolved = ResolvedRecipe {
             recipe_schema: RESOLVED_SCHEMA,
-            server: ResolvedServer {
-                kind: recipe.server.kind.clone(),
-                version: recipe.server.version.clone(),
-                build: res.server_build,
-                sha256: res.server_sha256,
-            },
-            defaults: default_files_for(&artifacts)
-                .into_iter()
-                .map(|(d, body)| (d.to_owned(), Sha256Hex::of(body.as_bytes())))
-                .collect(),
+            server: rs.clone(),
+            defaults,
+            velocity,
             artifacts,
             properties,
             vm: recipe.vm.clone(),
@@ -385,10 +542,16 @@ impl ResolvedRecipe {
     /// the tmpfs sizes and `debug_exec`.
     pub fn launch_config(&self) -> LaunchConfig {
         let mut launch = LaunchConfig::new(self.java.args.clone());
+        launch.server = self.server.kind.guest();
         launch.network = LaunchNetwork {
             egress: match self.network.egress {
                 Egress::Nat => LaunchEgress::Nat,
                 _ => LaunchEgress::None,
+            },
+            bake: if self.bake_offline() {
+                LaunchEgress::None
+            } else {
+                LaunchEgress::Nat
             },
             dns: self
                 .network
@@ -405,10 +568,32 @@ impl ResolvedRecipe {
         launch
     }
 
-    /// The files Propel writes with a default the recipe may replace (server-dir path → content):
-    /// the [`DEFAULT_FILES`] no input lands on ([`DEFAULT_BUKKIT_YML`] unless one is `bukkit.yml`).
-    pub fn default_files(&self) -> BTreeMap<&'static str, &'static str> {
-        default_files_for(&self.artifacts)
+    /// Whether the bake runs offline: everything the server's first start needs is in the
+    /// image. A Paperclip (managed, or custom with `seed_files`) finds its vanilla jar seeded;
+    /// Velocity and a vanilla jar download nothing; Fabric's launcher downloads the game and its
+    /// libraries (verified after the bake), and an unseeded custom Paper jar may patch.
+    pub fn bake_offline(&self) -> bool {
+        let seeded = self.artifacts.iter().any(|a| a.role == ArtifactRole::Seed);
+        match &self.server.kind {
+            ServerType::Fabric => false,
+            ServerType::Velocity | ServerType::Vanilla => true,
+            k if k.paper_family() => seeded,
+            _ => false,
+        }
+    }
+
+    /// The files Propel writes that the recipe may replace or configure (server-dir path →
+    /// content): the [`DEFAULT_FILES`] its server reads and no input lands on
+    /// ([`DEFAULT_BUKKIT_YML`] unless one is `bukkit.yml`), and Velocity's `velocity.toml`.
+    pub fn default_files(&self) -> BTreeMap<&'static str, String> {
+        let mut files: BTreeMap<&'static str, String> = default_files_for(&self.server.kind, &self.artifacts)
+            .into_iter()
+            .map(|(d, b)| (d, b.to_owned()))
+            .collect();
+        if let Some(v) = &self.velocity {
+            files.insert(VELOCITY_TOML, velocity::render(v));
+        }
+        files
     }
 
     /// The part of the resolved recipe that ends up inside the baked server image: every input

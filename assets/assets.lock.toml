@@ -5,7 +5,7 @@
 schema = 1
 provider = "local-build"   # "github-release" switches to prebuilt rootfs images (Option 1)
 # Bump when the rootfs build steps change in a way the inputs don't capture.
-rootfs_build = 1
+rootfs_build = 2
 
 [firecracker]
 version = "1.18.0"

@@ -280,6 +280,15 @@ pub struct UploadedInputs {
     /// The sha256 of the world directory's deterministic tar.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub world: Option<String>,
+    /// `mods[i]` (a `path` mod) → its jars, as for `plugins`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub mods: BTreeMap<u32, Vec<UploadedFile>>,
+    /// The sha256 of a custom server's local `jar`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_jar: Option<String>,
+    /// The sha256 of Velocity's `forwarding_secret_file`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forwarding_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

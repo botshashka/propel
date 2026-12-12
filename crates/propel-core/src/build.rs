@@ -19,7 +19,7 @@ use crate::manifest::{
     Artifacts, BootMemory, DiskMode, FileDigest, Fingerprint, GuestInfo, GuestPort, HotKind, HotTier,
     ImageRef, ImageRole, Lifecycle, Manifest, MemArtifact, SNAPSHOT_SCHEMA, ServerInfo, SnapshotState, Tiers,
 };
-use crate::recipe::{ReadyCondition, Recipe};
+use crate::recipe::{ReadyCondition, Recipe, ServerType};
 use crate::resolve::{Request, Resolver};
 use crate::resolved::{ArtifactRole, ResolvedRecipe};
 use crate::snapshots::{self, DiskReport, hot::HotEnv};
@@ -63,6 +63,9 @@ pub trait ImageOps {
     /// `resize2fs -M`, then grows the filesystem by `slack_mib` and truncates the file to it.
     /// Returns the image's new size in bytes.
     fn shrink(&self, img: &Path, slack_mib: u64) -> Result<u64>;
+    /// `debugfs rdump`: copies directory `dir` (relative to the image's root) out to
+    /// `out/<dir's name>`, without mounting. A directory the image lacks is left absent.
+    fn extract(&self, img: &Path, dir: &str, out: &Path) -> Result<()>;
 }
 
 /// [`ImageOps`] with the host's e2fsprogs.
@@ -109,6 +112,119 @@ impl ImageOps for E2fs {
         f.sync_all().map_err(|e| PropelError::io("sync", img, e))?;
         Ok(target)
     }
+
+    fn extract(&self, img: &Path, dir: &str, out: &Path) -> Result<()> {
+        let debugfs = crate::tool::e2fsprogs("debugfs")?;
+        std::fs::create_dir_all(out).map_err(|e| PropelError::io("create", out, e))?;
+        crate::tool::run(
+            &debugfs,
+            &[
+                "-R".into(),
+                format!("rdump /{dir} {}", out.display()),
+                img.display().to_string(),
+            ],
+            &[0],
+        )
+        .map(drop)
+    }
+}
+
+/// Every non-directory under `dir`, as `/`-joined paths relative to it (none when it is absent).
+fn files_under(dir: &Path) -> Result<Vec<String>> {
+    fn walk(base: &Path, rel: &str, out: &mut Vec<String>) -> Result<()> {
+        let d = base.join(rel);
+        for e in std::fs::read_dir(&d).map_err(|e| PropelError::io("read", &d, e))? {
+            let e = e.map_err(|e| PropelError::io("read", &d, e))?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            let r = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            if e.file_type()
+                .map_err(|e| PropelError::io("stat", &d, e))?
+                .is_dir()
+            {
+                walk(base, &r, out)?;
+            } else {
+                out.push(r);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    if dir.is_dir() {
+        walk(dir, "", &mut out)?;
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Fabric's launcher downloads the game and its libraries during the bake (with egress); this
+/// checks what it wrote, in the image `extract`ed to `tree`, against the lock: the vanilla jar
+/// (`.fabric/server/<version>-server.jar`), every Maven library at its path under `libraries/`,
+/// and every other file under `libraries/` and `versions/` against the vanilla bundler's own
+/// `META-INF/libraries.list` / `versions.list`. Any file missing, extra or different fails the
+/// build (`download_failed`): the image is never cached.
+pub fn verify_fabric(store: &Store, r: &ResolvedRecipe, tree: &Path) -> Result<()> {
+    let s = &r.server;
+    let vanilla = s
+        .vanilla
+        .ok_or_else(|| PropelError::internal("a Fabric server without its vanilla jar's digest"))?;
+    let (bundled_libs, bundled_versions) = crate::jar::bundled(&store.blob(&vanilla)).map_err(|m| {
+        PropelError::internal(format!("the vanilla jar sha256:{vanilla} in the blob store: {m}"))
+    })?;
+    let fail = |path: &str, m: String| PropelError::DownloadFailed {
+        url: format!("the Fabric bake's {path}"),
+        message: format!("{m}; the image was discarded"),
+    };
+    let digest = |path: &str| -> Result<Option<Sha256Hex>> {
+        let full = tree.join(path);
+        match std::fs::symlink_metadata(&full) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(PropelError::io("stat", &full, e)),
+            Ok(m) if !m.file_type().is_file() => Err(fail(path, "is not a regular file".into())),
+            Ok(_) => sha256_file(&full)
+                .map(Some)
+                .map_err(|e| PropelError::io("read", &full, e)),
+        }
+    };
+    let check = |path: &str, want: Sha256Hex| -> Result<()> {
+        match digest(path)? {
+            None => Err(fail(path, "is missing".into())),
+            Some(got) if got != want => Err(fail(path, format!("has sha256 {got}, the lock pins {want}"))),
+            Some(_) => Ok(()),
+        }
+    };
+    check(&format!(".fabric/server/{}-server.jar", s.version), vanilla)?;
+    let mut expected: BTreeMap<String, Sha256Hex> = BTreeMap::new();
+    for l in &s.libraries {
+        let p = l
+            .maven_path()
+            .ok_or_else(|| PropelError::internal(format!("library {:?} has no Maven path", l.name)))?;
+        expected.insert(format!("libraries/{p}"), l.sha256);
+    }
+    for b in &bundled_libs {
+        expected
+            .entry(format!("libraries/{}", b.path))
+            .or_insert(b.sha256);
+    }
+    for b in &bundled_versions {
+        expected.insert(format!("versions/{}", b.path), b.sha256);
+    }
+    for (path, want) in &expected {
+        // The bundler's libraries are unpacked on the first start, so they must be there too.
+        check(path, *want)?;
+    }
+    for dir in ["libraries", "versions"] {
+        for f in files_under(&tree.join(dir))? {
+            let rel = format!("{dir}/{f}");
+            if !expected.contains_key(&rel) {
+                return Err(fail(&rel, "is not in the lock or the vanilla jar's lists".into()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A baked server image in the store.
@@ -232,8 +348,10 @@ pub fn server_properties(r: &ResolvedRecipe) -> String {
 }
 
 /// Assembles the server directory (§5.4 step 2.1) from the blob store: every artifact at its
-/// `dest` (the world tar unpacked), the [`ResolvedRecipe::default_files`] no artifact replaced,
-/// `eula.txt`, `server.properties` and `.propel/launch.json`.
+/// `dest` (the world tar unpacked; the seeds a Paperclip or custom jar finds, the forwarding
+/// secret), the [`ResolvedRecipe::default_files`] no artifact replaced (Velocity's
+/// `velocity.toml` among them), a Minecraft server's `eula.txt` and `server.properties`, and
+/// `.propel/launch.json`.
 pub fn stage_server_dir(store: &Store, r: &ResolvedRecipe, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
     for a in &r.artifacts {
@@ -257,8 +375,10 @@ pub fn stage_server_dir(store: &Store, r: &ResolvedRecipe, dir: &Path) -> Result
     for (name, body) in r.default_files() {
         write(name, body.as_bytes())?;
     }
-    write("eula.txt", b"eula=true\n")?;
-    write("server.properties", server_properties(r).as_bytes())?;
+    if !r.server.kind.is_proxy() {
+        write("eula.txt", b"eula=true\n")?;
+        write("server.properties", server_properties(r).as_bytes())?;
+    }
     let launch = dir.join(LAUNCH_PATH);
     let parent = launch.parent().expect("LAUNCH_PATH has a parent");
     std::fs::create_dir_all(parent).map_err(|e| PropelError::io("create", parent, e))?;
@@ -533,9 +653,27 @@ impl Builder<'_> {
         let mib = boot::image_mib(crate::assets::rootfs::tree_bytes(&staging)?, GuestMode::Bake);
         self.images.pack(&staging, &tmp, mib)?;
         drop(staging_guard);
+        let launch = r.launch_config();
+        let bake_egress = LaunchEgress::for_mode(GuestMode::Bake, &launch.network);
+        let title = r.server.kind.title();
         progress(
             BuildPhase::Bake,
-            format!("baking (Paperclip patches the server; {mib} MiB scratch image)"),
+            format!(
+                "baking ({}; egress {}; {mib} MiB scratch image)",
+                match r.server.kind {
+                    ServerType::Fabric => "Fabric's launcher downloads the game".to_owned(),
+                    ServerType::Velocity => "Velocity writes its defaults".to_owned(),
+                    ref k if k.paper_family() && r.bake_offline() => {
+                        "Paperclip patches the seeded vanilla jar".to_owned()
+                    }
+                    _ => format!("{title} starts once"),
+                },
+                if bake_egress == LaunchEgress::Nat {
+                    "nat"
+                } else {
+                    "none"
+                },
+            ),
         );
         // Cold boots run on 4 KiB memory: hugepages nothing needs go back first (spec §3.3).
         self.hot_env.release(&self.hot_kind);
@@ -544,7 +682,7 @@ impl Builder<'_> {
             server_image: tmp.clone(),
             vcpus: r.vm.vcpus,
             mem_mib: r.vm.memory_mib,
-            egress: LaunchEgress::for_mode(GuestMode::Bake, r.launch_config().network.egress),
+            egress: bake_egress,
             extra_ports: Vec::new(),
             ready: Ready::Slp,
             ready_timeout: READY_TIMEOUT,
@@ -552,7 +690,7 @@ impl Builder<'_> {
         progress(
             BuildPhase::Bake,
             format!(
-                "baked: Paper Done in {:.1} s, exit {}",
+                "baked: {title} Done in {:.1} s, exit {}",
                 report.paper_done_secs.unwrap_or_default(),
                 report.paper_exit_code
             ),
@@ -561,14 +699,27 @@ impl Builder<'_> {
             // A Paper that stopped by itself (a plugin crash, OOM) left a world to never cache.
             return Err(PropelError::BootFailed {
                 message: format!(
-                    "Paper exited {} during the bake instead of at Propel's `stop`",
-                    report.paper_exit_code
+                    "{title} exited {} during the bake instead of at Propel's `{}`",
+                    report.paper_exit_code,
+                    launch.server.stop_command()
                 ),
                 log_tail: report.log_tail,
             });
         }
         boot::stop_checkpoint("after the bake")?;
         self.images.fsck(&tmp)?;
+        if r.server.kind == ServerType::Fabric {
+            progress(
+                BuildPhase::Bake,
+                "verifying what Fabric's launcher downloaded".into(),
+            );
+            let out = self.store.shm_staging(&op).join("verify");
+            let _out_guard = RemoveOnDrop::new(self.store.shm_staging(&op));
+            for dir in [".fabric", "libraries", "versions"] {
+                self.images.extract(&tmp, dir, &out)?;
+            }
+            verify_fabric(self.store, r, &out)?;
+        }
         let bytes = self.images.shrink(&tmp, IMAGE_SLACK_MIB)?;
         let sha256 = sha256_file(&tmp).map_err(|e| PropelError::io("read", &tmp, e))?;
         let meta = ImageMeta { bytes, sha256 };
@@ -816,7 +967,14 @@ fn new_manifest(t: Taken<'_>) -> Manifest {
         .iter()
         .map(|(k, v)| (format!("{k}_ms"), json!(v)))
         .chain([
-            ("paper_done_s".to_owned(), json!(t.vm.paper_done_secs)),
+            // Fabric's `Done (` times only the server thread, not the start: no Paper figure.
+            (
+                "paper_done_s".to_owned(),
+                json!(
+                    t.vm.paper_done_secs
+                        .filter(|_| t.r.server.kind != ServerType::Fabric)
+                ),
+            ),
             ("slot".to_owned(), json!(t.vm.slot)),
             (SNAPSHOT_LOG_OFFSET.to_owned(), json!(t.log_end)),
             ("snapshot_guest_uptime_ms".to_owned(), json!(t.guest_uptime_ms)),
@@ -873,7 +1031,7 @@ fn new_manifest(t: Taken<'_>) -> Manifest {
             server: ServerInfo {
                 kind: r.server.kind.clone(),
                 version: r.server.version.clone(),
-                build: r.server.build,
+                build: r.server.build.unwrap_or(0),
                 protocol: t
                     .vm
                     .slp

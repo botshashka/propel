@@ -23,7 +23,7 @@ fn a_recipe_comes_as_toml_text_or_as_the_clis_json() {
     assert_eq!(recipe(&json, None).unwrap(), from_text);
     // Shorthand, as text.
     let short = recipe(&json!("[server]\ntype = \"paper@26.3\"\neula = true\n"), None).unwrap();
-    assert_eq!(short.server.version, "26.3");
+    assert_eq!(short.server.version(), Some("26.3"));
 
     let e = recipe(&json!({"server": {"surprise": 1}}), Some("x.toml")).unwrap_err();
     assert_eq!(e.code(), ErrorCode::RecipeInvalid);
@@ -44,14 +44,16 @@ fn a_lock_comes_as_toml_text_or_json() {
     let l = Lock {
         version: 1,
         recipe_hash: crate::digest::Digest([7; 32]),
-        server: crate::lock::LockedServer {
-            kind: crate::recipe::ServerType::Paper,
-            version: "26.3".into(),
-            build: 273,
-            url: "https://example.invalid/paper.jar".into(),
-            sha256: crate::digest::Sha256Hex([1; 32]),
-        },
+        server: crate::lock::LockedServer::managed(
+            crate::recipe::ServerType::Paper,
+            "26.3",
+            Some(273),
+            "https://example.invalid/paper.jar",
+            crate::digest::Sha256Hex([1; 32]),
+        ),
         plugins: vec![],
+        mods: Vec::new(),
+        secret: None,
         files: vec![],
         world: None,
     };

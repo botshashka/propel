@@ -326,6 +326,17 @@ pub struct Check {
     /// The exact length: reading stops one byte past it, so a source can't fill the disk before
     /// the digest check.
     pub size: Option<u64>,
+    /// A publisher's legacy digest (Mojang's sha1, Purpur's md5): a transport check only, never
+    /// an identity — the sha256 is what a lock pins.
+    pub sha1: Option<[u8; 20]>,
+    pub md5: Option<[u8; 16]>,
+}
+
+/// A hex digest of `N` bytes, as a publisher prints it.
+pub fn parse_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let mut out = [0u8; N];
+    hex::decode_to_slice(s.trim(), &mut out).ok()?;
+    Some(out)
 }
 
 /// Copies `body` into `out`, hashing on the way (sha256 always, sha512 when expected), then
@@ -340,6 +351,8 @@ pub fn copy_verified(
     let mut body = body.take(want.size.map_or(u64::MAX, |n| n.saturating_add(1)));
     let mut s256 = Sha256::new();
     let mut s512 = want.sha512.map(|_| Sha512::new());
+    let mut s1 = want.sha1.map(|_| sha1::Sha1::new());
+    let mut m5 = want.md5.map(|_| md5::Md5::new());
     let mut buf = vec![0u8; 1 << 20];
     let mut total = 0u64;
     loop {
@@ -351,6 +364,12 @@ pub fn copy_verified(
         };
         s256.update(&buf[..n]);
         if let Some(h) = &mut s512 {
+            h.update(&buf[..n]);
+        }
+        if let Some(h) = &mut s1 {
+            h.update(&buf[..n]);
+        }
+        if let Some(h) = &mut m5 {
             h.update(&buf[..n]);
         }
         out.write_all(&buf[..n]).map_err(local)?;
@@ -372,6 +391,26 @@ pub fn copy_verified(
         return Err(VerifyError::Mismatch(format!(
             "sha256 mismatch: expected {w}, got {sha256} ({total} bytes); {discarded}"
         )));
+    }
+    if let (Some(w), Some(h)) = (want.sha1, s1) {
+        let got: [u8; 20] = h.finalize().into();
+        if got != w {
+            return Err(VerifyError::Mismatch(format!(
+                "sha1 mismatch: expected {}, got {}; {discarded}",
+                hex::encode(w),
+                hex::encode(got)
+            )));
+        }
+    }
+    if let (Some(w), Some(h)) = (want.md5, m5) {
+        let got: [u8; 16] = h.finalize().into();
+        if got != w {
+            return Err(VerifyError::Mismatch(format!(
+                "md5 mismatch: expected {}, got {}; {discarded}",
+                hex::encode(w),
+                hex::encode(got)
+            )));
+        }
     }
     if let (Some(w), Some(h)) = (want.sha512, s512) {
         let got = Sha512Hex(h.finalize().into());
@@ -403,8 +442,8 @@ pub fn write_verified(body: impl Read, dst: &Path, want: &Expected) -> Result<u6
     let cleanup = crate::fsx::RemoveOnDrop::new(&partial);
     let check = Check {
         sha256: Some(want.sha256),
-        sha512: None,
         size: want.size,
+        ..Check::default()
     };
     let (_, total) = copy_verified(body, &mut f, &check, &local)?;
     drop(f);

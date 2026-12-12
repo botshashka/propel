@@ -284,6 +284,10 @@ fn overlays_the_payload() {
         fs::read_link(r.join("etc/resolv.conf")).unwrap(),
         Path::new(RESOLV_TARGET)
     );
+    assert_eq!(
+        fs::read_link(r.join("etc/hosts")).unwrap(),
+        Path::new("/run/hosts")
+    );
     for (dir, m) in MOUNT_POINTS {
         assert_eq!(mode(&r.join(dir)), *m, "{dir}");
     }
@@ -295,8 +299,10 @@ fn overlays_the_payload() {
 #[test]
 fn rootfs_files_carry_the_proven_guest_config() {
     let get = |p: &str| ROOTFS_FILES.iter().find(|f| f.path == p).unwrap();
+    // /etc/hosts is the guest init's (a link into /run), with the same mandatory entries.
+    assert!(ROOTFS_FILES.iter().all(|f| f.path != "etc/hosts"));
     assert_eq!(
-        std::str::from_utf8(get("etc/hosts").bytes).unwrap(),
+        propel_proto::guest::HOSTS_BASE,
         "127.0.0.1 localhost\n127.0.1.1 propel-guest\n::1 localhost\n"
     );
     assert_eq!(

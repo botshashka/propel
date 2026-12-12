@@ -216,3 +216,18 @@ fn a_name_two_sessions_claim_is_never_sent() {
     assert!(!called);
     assert_eq!(f.gate(), Gate::Idle);
 }
+
+#[test]
+fn only_a_minecraft_server_transfers_its_players() {
+    use crate::recipe::ServerType;
+    for k in [
+        ServerType::Paper,
+        ServerType::Folia,
+        ServerType::Purpur,
+        ServerType::Fabric,
+        ServerType::Vanilla,
+    ] {
+        assert!(super::transfers(&k), "{k}");
+    }
+    assert!(!super::transfers(&ServerType::Velocity));
+}

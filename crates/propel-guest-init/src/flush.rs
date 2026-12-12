@@ -1,7 +1,9 @@
-//! Durable mode's flush (spec §2.3): the `propel-flush` plugin, linked into the server's
-//! `plugins/` before the JVM starts, saves every world and the players on the main thread when the
-//! console says `propel:flush <nonce>`, and logs `[PropelFlush] done <nonce> ms=<n>` (or
-//! `[PropelFlush] failed <nonce>: <why>`). Init waits for that line, then `syncfs(2)`s the volume.
+//! Durable mode's flush (spec §2.3). On Paper and Purpur, the `propel-flush` plugin, linked into
+//! the server's `plugins/` before the JVM starts, saves every world and the players on the main
+//! thread when the console says `propel:flush <nonce>`, and logs `[PropelFlush] done <nonce>
+//! ms=<n>` (or `[PropelFlush] failed <nonce>: <why>`). On Fabric (vanilla), the console's
+//! `save-all flush` saves synchronously and logs `Saved the game` ([`saved`]). Init waits for
+//! that line, then `syncfs(2)`s the volume.
 
 use std::io;
 use std::path::Path;
@@ -11,6 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const TAG: &str = "[PropelFlush]";
 /// The console command (`<plugin name>:<command>`).
 pub const COMMAND: &str = "propel:flush";
+
+/// Vanilla's flush command and its acknowledgement.
+pub const SAVE_ALL: &str = "save-all flush";
+pub const SAVED: &str = "Saved the game";
 
 /// What the plugin said about one nonce.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +48,16 @@ pub fn outcome(line: &str, nonce: &str) -> Option<Outcome> {
         "failed" => Some(Outcome::Failed(after.trim_start_matches(':').trim().to_owned())),
         _ => None,
     }
+}
+
+/// Whether `line` is the server's own `Saved the game`: the whole message after one `[…]: ` log
+/// header (vanilla's `[12:00:00] [Server thread/INFO]: ` included), so no chat line counts.
+pub fn saved(line: &str) -> bool {
+    let line = strip_csi(line);
+    let Some(at) = line.find("]: ") else {
+        return false;
+    };
+    line.starts_with('[') && line[at + 3..].trim_end() == SAVED
 }
 
 /// `s` without its ANSI CSI sequences (`ESC [ … final byte`).
@@ -159,6 +175,29 @@ mod tests {
             "[Other] done abc",
         ] {
             assert_eq!(outcome(no, "abc"), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn saved_matches_only_the_servers_own_line() {
+        for yes in [
+            "[12:00:00] [Server thread/INFO]: Saved the game",
+            "[12:00:00 INFO]: Saved the game",
+            "\u{1b}[0m[12:00:00] [Server thread/INFO]: Saved the game\u{1b}[0m",
+            "[12:00:00] [Server thread/INFO]: Saved the game  ",
+        ] {
+            assert!(saved(yes), "{yes}");
+        }
+        for no in [
+            "Saved the game",
+            "[12:00:00] [Server thread/INFO]: <Bob> Saved the game",
+            "[12:00:00] [Server thread/INFO]: <Bob> ]: Saved the game",
+            "[12:00:00] [Server thread/INFO]: [Server] Saved the game",
+            "[12:00:00] [Server thread/INFO]: Saving the game (this may take a moment!)",
+            "[12:00:00] [Server thread/INFO]: Saved the game!",
+            "x [12:00:00 INFO]: Saved the game",
+        ] {
+            assert!(!saved(no), "{no}");
         }
     }
 

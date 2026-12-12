@@ -130,6 +130,22 @@ fn create_refuses_bad_names_sizes_templates_and_cleans_up_a_failure() {
         code(create(&e.store, &durable, None, 8, &ops)),
         C::InvalidArgument
     );
+    for (kind, needle) in [
+        (crate::recipe::ServerType::Folia, "region's own thread"),
+        (crate::recipe::ServerType::Velocity, "no world"),
+    ] {
+        let mut t = e.template.clone();
+        t.guest.server.kind = kind;
+        let err = create(&e.store, &t, None, 8, &ops).unwrap_err();
+        assert_eq!(err.code(), C::DurableIneligible);
+        assert!(err.to_string().contains(needle), "{err}");
+    }
+    for kind in [
+        crate::recipe::ServerType::Purpur,
+        crate::recipe::ServerType::Fabric,
+    ] {
+        assert_eq!(durable_refusal(&kind), None);
+    }
     let mut imageless = e.template.clone();
     imageless.artifacts.images.retain(|i| i.role != ImageRole::Server);
     assert_eq!(

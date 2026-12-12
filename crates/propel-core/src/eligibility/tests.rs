@@ -147,7 +147,7 @@ fn truth_table_one_case_per_field() {
             ),
             row(
                 "guest.server.type",
-                |m, _, _, _| m.guest.server.kind = ServerType::Other("folia".into()),
+                |m, _, _, _| m.guest.server.kind = ServerType::Other("forge".into()),
                 Unsupported,
                 Unsup,
             ),
