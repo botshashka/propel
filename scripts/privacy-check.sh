@@ -48,7 +48,9 @@ check() {
   fi
 }
 
-check "macOS home path"   '[/]Users[/][A-Za-z0-9._-]+'
+# (The search ignores case: Mojang's public `/users/profiles` endpoint, in the captured discovery
+# document IT-18's mock serves, is no home.)
+check "macOS home path"   '[/]Users[/][A-Za-z0-9._-]+' '^[/]users[/]profiles$'
 check "Windows home path" '[A-Z]:[\\]+Users[\\]+[A-Za-z0-9._-]+'
 check "Linux home path"   '[/]home[/][A-Za-z0-9._-]+' '^[/]home[/](u|runner|user)$'
 check "private notes dir" '[a-z0-9]+[-]local[-]docs'
