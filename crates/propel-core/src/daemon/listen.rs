@@ -285,7 +285,19 @@ async fn stop_signal() {
 /// Runs the daemon until SIGTERM/SIGINT (or idle exit), then shuts `backend` down and returns
 /// why. In order (spec §3.2): stop accepting, [`Backend::shutdown`], remove the socket it bound.
 pub fn run(backend: Arc<dyn Backend>, cfg: &ListenConfig) -> Result<ExitReason> {
+    ignore_sigpipe();
     run_until(backend, cfg, stop_signal(), |_| {})
+}
+
+/// The daemon ignores SIGPIPE: `propel`'s `main` restores its default for the CLI (`propel … |
+/// head` ends quietly), but in the daemon one write to a Unix socket whose peer is gone — a
+/// killed VM's vsock, an API client that hung up — would end it at once, unlogged, and systemd
+/// counts death by SIGPIPE as a clean exit. Ignored, that write fails with `EPIPE` instead.
+pub fn ignore_sigpipe() {
+    // SAFETY: SIG_IGN is a valid disposition; changing one is async-signal-safe and process-wide.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
 }
 
 /// [`run`] until `stop` resolves; `ready` gets the TCP listener's address (if any) once every

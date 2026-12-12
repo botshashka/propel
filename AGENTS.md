@@ -129,7 +129,7 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   logs' tails). Daemon (`daemon`): the `Backend` trait is every API operation; `http` is the
   axum router over it (routes, NDJSON streams with keepalives, client disconnect → cancel,
   `/v1/proxies` → 501, `/v1/networks`), `listen` serves it on the Unix socket (peer credentials logged) and the
-  bearer-token TCP listener, with systemd socket activation, `--idle-exit` and SIGTERM/SIGINT;
+  bearer-token TCP listener, with systemd socket activation, `--idle-exit` and SIGTERM/SIGINT (SIGPIPE ignored: `main` restores its default for the CLI);
   `gate` is the FIFO capacity queue (`--wait-capacity`, priority turns for `reset`), `pool` the
   pre-built slot pool (each slot's `GateHandle` kept, leased or not; slots *kept* by a
   wake-on-join instance across its VMs, grown past `size` up to `--max-asleep` gateways), `handoff` the zero-kick
