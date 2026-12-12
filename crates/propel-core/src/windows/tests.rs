@@ -114,3 +114,35 @@ fn facts_round_trip_and_collect_runs_anywhere() {
         assert_eq!(c.windows_version, None, "no `cmd /c ver` here");
     }
 }
+
+/// What `wsl.exe` and `cmd /c ver` print on a real Windows (windows-latest, captured verbatim by
+/// windows.yml): UTF-16LE without a BOM unless `WSL_UTF8=1`, `\r\n` lines.
+fn golden(name: &str) -> Vec<u8> {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden/wsl")
+        .join(name);
+    std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+#[test]
+fn parses_real_wsl_exe_output() {
+    // `wsl --version`: the first line is what `collect` keeps and the doctor checks.
+    let version = decode_output(&golden("version.bin"));
+    let first = version.lines().map(str::trim).find(|l| !l.is_empty());
+    assert_eq!(first, Some("WSL version: 3.0.5.0"));
+    assert_eq!(wsl_version(first.unwrap()), Some((3, 0)));
+    assert!(version.contains("Kernel version: 6.18.58.1-1\r\n"), "{version:?}");
+
+    // `wsl --list --verbose` with no distro (it exits non-zero): the message is no distro, in
+    // either encoding.
+    let none = decode_output(&golden("list-verbose-no-distros.bin"));
+    assert!(none.starts_with("Windows Subsystem for Linux has no installed distributions.\r\n"));
+    assert_eq!(none, decode_output(&golden("list-verbose-no-distros-utf8.bin")));
+    assert_eq!(parse_list_verbose(&none), vec![]);
+    assert!(parse_list_quiet(&none).is_empty());
+
+    // `cmd /c ver`.
+    let ver = windows_version(&decode_output(&golden("cmd-ver.bin")));
+    assert_eq!(ver.as_deref(), Some("10.0.26100.33828"));
+    assert_eq!(build_of(ver.as_deref().unwrap()), Some(26100));
+}

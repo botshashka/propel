@@ -58,7 +58,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   (`propel.snapshot/v1`), `eligibility` (restore truth table), `chunks` (`propel.chunks/v1`),
   `error::PropelError`, `windows` (the Windows client's requirements: `WinFacts`, `wsl.exe`'s
 UTF-16LE-or-UTF-8 output, `wsl --list --verbose` read by position so a localized state still
-parses, `doctor::windows_report`). `build.rs` verifies `guest/propel-guard-agent.jar` against
+parses, `doctor::windows_report`; tested against `wsl.exe`'s captured bytes in
+`tests/golden/wsl/`). `build.rs` verifies `guest/propel-guard-agent.jar` against
   `guest/agent/SHA256` and embeds it, plus `PROPEL_GUEST_INIT` (zero-byte stub when unset).
   Host side: `probe` (pure `classify` over `HostFacts`; `probe/linux.rs` collects them: KVM
   ioctls, CPUID incl. Hyper-V leaf 0x40000004, DMI, hugepage trial, userfaultfd,
