@@ -79,8 +79,12 @@ fn the_template_is_what_lima_accepted() {
         (pf[1]["guestPort"].as_u64(), pf[1]["hostPort"].as_u64()),
         (Some(7171), Some(7171))
     );
-    assert_eq!(pf[2]["guestPortRange"], serde_json::json!([25600, 25759]));
-    assert_eq!(pf[2]["hostPortRange"], serde_json::json!([25600, 25759]));
+    // A loopback port range, the same on both sides (captured when it covered 8 slots; its
+    // span is the render test's).
+    assert_eq!(pf[2]["guestIP"], "127.0.0.1");
+    assert_eq!(pf[2]["hostIP"], "127.0.0.1");
+    assert_eq!(pf[2]["guestPortRange"], pf[2]["hostPortRange"]);
+    assert_eq!(pf[2]["guestPortRange"][0], 25600);
     assert_eq!(pf[3]["guestPortRange"], serde_json::json!([1, 65535]));
     assert_eq!(pf[3]["ignore"], true);
     let script = c["provision"][0]["script"].as_str().unwrap();
@@ -111,6 +115,13 @@ fn the_template_renders_the_shape_and_pins_a_dated_image() {
         "echo 'w /sys/kernel/mm/transparent_hugepage/enabled - - - - always'",
     ] {
         assert!(y.contains(want), "{want}");
+    }
+    // Every slot `propel serve`'s defaults may bind: the running ones and the asleep gateways.
+    let last =
+        25600 + (8 + crate::cli::DEFAULT_MAX_ASLEEP) * u32::from(propel_core::recipe::PORTS_PER_SLOT) - 1;
+    for side in ["guest", "host"] {
+        let want = format!("{side}PortRange: [25600, {last}]");
+        assert!(y.contains(&want), "{want}");
     }
     // A dated release (never the mutable `current`), arm64, with a real-looking digest.
     let url = y

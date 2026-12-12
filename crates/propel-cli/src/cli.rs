@@ -279,6 +279,26 @@ pub struct SpawnArgs {
     /// a new name is created from the snapshot's world first.
     #[arg(long, value_name = "NAME|ID", conflicts_with = "count")]
     pub volume: Option<String>,
+    /// Don't keep the game port answering while the volume's instance is asleep (by default a
+    /// sleeping instance answers status pings and a join wakes it).
+    #[arg(long, requires = "volume")]
+    pub no_wake_on_join: bool,
+    /// Only these players' joins wake it (a file with one name per line; `#` comments).
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "volume",
+        conflicts_with = "no_wake_on_join"
+    )]
+    pub known_players: Option<std::path::PathBuf>,
+    /// How long a join that wakes it is held before it is told to reconnect [default: 25s].
+    #[arg(
+        long,
+        value_name = "DUR",
+        requires = "volume",
+        conflicts_with = "no_wake_on_join"
+    )]
+    pub wake_hold: Option<HumanDuration>,
 }
 
 #[derive(Debug, Args)]
@@ -675,7 +695,13 @@ pub struct ServeArgs {
     pub slots: u32,
     #[arg(long, value_name = "P", default_value_t = 25600)]
     pub port_base: u16,
+    /// Asleep instances whose game port stays answering (wake on join), beyond --max-instances.
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_ASLEEP, value_parser = clap::value_parser!(u32).range(0..=i64::from(MAX_SLOTS)))]
+    pub max_asleep: u32,
 }
+
+/// `--max-asleep`'s default.
+pub const DEFAULT_MAX_ASLEEP: u32 = 64;
 
 impl ServeArgs {
     /// Cross-flag rules clap can't express.
@@ -691,11 +717,13 @@ impl ServeArgs {
                 "--http {addr} is not loopback; pass --http-allow-remote to expose the API"
             ));
         }
-        // Each slot pre-binds a block of host ports (§4.3).
-        if u32::from(self.port_base) + self.slots * u32::from(PORTS_PER_SLOT) > 65_536 {
+        // Each slot pre-binds a block of host ports (§4.3), and the pool grows by one slot per
+        // asleep instance's gateway (up to --max-asleep).
+        let blocks = (self.slots + self.max_asleep).min(u32::from(MAX_SLOTS));
+        if u32::from(self.port_base) + blocks * u32::from(PORTS_PER_SLOT) > 65_536 {
             return Err(format!(
-                "--port-base {} + {} slots × {PORTS_PER_SLOT} ports exceeds 65535",
-                self.port_base, self.slots
+                "--port-base {} + ({} slots + {} asleep) × {PORTS_PER_SLOT} ports exceeds 65535",
+                self.port_base, self.slots, self.max_asleep
             ));
         }
         if let Some(m) = self.max_instances

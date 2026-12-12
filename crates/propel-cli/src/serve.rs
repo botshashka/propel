@@ -236,6 +236,7 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
         backing: p.decision,
         static_hugepages: a.hugepages == crate::cli::HugepagesArg::Static,
         max_instances: max_instances(a),
+        max_asleep: a.max_asleep,
         net: propel_core::net::slots::SlotNet {
             port_base: a.port_base,
             ..propel_core::net::slots::SlotNet::default()

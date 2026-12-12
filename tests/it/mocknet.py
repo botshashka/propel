@@ -2,7 +2,8 @@
 """IT-4's mock network on the host: a DNS server and TLS endpoints a guest with `egress = "nat"`
 reaches through its slot's default route (spec §7.2 IT-4).
 
-    mocknet.py serve STATE_DIR      # DNS on 198.18.0.53:53 (UDP+TCP), TLS on .11/.12:443
+    mocknet.py serve STATE_DIR      # DNS on 198.18.0.53:53 (UDP+TCP), TLS on .11/.12:443, a mock
+                                    #   session server (online mode) on https://198.18.0.13
     mocknet.py ca STATE_DIR         # a test CA (ca.pem, ca.key)
     mocknet.py leaves STATE_DIR TARGET_UNIX_S
                                     # right.pem: valid around TARGET; wrong.pem: expired 1 h before
@@ -10,11 +11,23 @@ reaches through its slot's default route (spec §7.2 IT-4).
 The zone is STATE_DIR/zone.json ({"name": "ip"}; a missing `*.it.test` name is NXDOMAIN), read
 on every query, so a test flips answers while a snapshot sleeps. Every other name goes to
 1.1.1.1: the bake boot resolves through the recipe's nameservers too (Paperclip downloads). The TLS endpoints read their leaf
-(`right.pem`/`wrong.pem` + key) on every connection. Needs root (port 53, 443) and
-python3-cryptography.
+(`right.pem`/`wrong.pem` + key) on every connection.
+
+The session server (IT-18) is the part of Mojang's an online-mode Paper and a client use:
+`GET /minecraft/client` (authlib's service discovery, `-Dminecraft.api.discovery.host=` that
+URL: discovery-prod.json, the real document captured from
+https://discovery.minecraftservices.com/minecraft/client, with every Mojang host rewritten to
+this server), `POST /session/minecraft/join` (the client: its profile joins a server hash),
+`GET /session/minecraft/hasJoined?username=&serverId=` (the server: 200 and the profile once
+joined, else 204), `GET /session/minecraft/profile/{id}` (a profile hasJoined confirmed, else 204)
+and `GET /publickeys` (no keys). Its leaf (`ygg.pem`, IP SAN 198.18.0.13) is
+made from the CA on start; every request is a JSON line in STATE_DIR/ygg.log. Needs root (port
+53, 443) and python3-cryptography.
 """
 
 import datetime
+import http.server
+import ipaddress
 import json
 import os
 import socket
@@ -28,6 +41,18 @@ DNS_IP = "198.18.0.53"
 UPSTREAM = ("1.1.1.1", 53)
 ZONE = "it.test"
 TLS = {"198.18.0.11": "right", "198.18.0.12": "wrong"}
+YGG_IP = "198.18.0.13"
+# The hosts in the captured discovery document that the mock stands in for.
+MOJANG_HOSTS = ("https://sessionserver.mojang.com", "https://api.minecraftservices.com", "https://api.mojang.com")
+
+
+def discovery():
+    """The captured production discovery document, its Mojang endpoints pointed at the mock."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "discovery-prod.json")) as f:
+        text = f.read()
+    for host in MOJANG_HOSTS:
+        text = text.replace(host, "https://" + YGG_IP)
+    return json.loads(text)
 
 
 def zone(state):
@@ -99,10 +124,77 @@ def serve(state):
             except (ssl.SSLError, OSError):
                 pass
 
+    joined = {}  # server hash -> profile id
+    names = {}  # profile id -> the name hasJoined confirmed
+    lock = threading.Lock()
+
+    class Ygg(http.server.BaseHTTPRequestHandler):
+        # Each connection's TLS handshake runs in its own thread under this deadline (not in
+        # `accept`, where one silent client would stall every other).
+        timeout = 10
+
+        def log_message(self, *_):
+            pass
+
+        def reply(self, code, body=None):
+            # Logged before the answer: the IT reads the log as soon as the server acted on it.
+            with lock, open(os.path.join(state, "ygg.log"), "a") as log:
+                log.write(json.dumps({"method": self.command, "path": self.path, "status": code}) + "\n")
+            data = json.dumps(body).encode() if body is not None else b""
+            self.send_response(code)
+            if body is not None:
+                self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            if self.path != "/session/minecraft/join":
+                return self.reply(404, {"error": "not found"})
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            with lock:
+                joined[body.get("serverId")] = body.get("selectedProfile")
+            self.reply(204)
+
+        def do_GET(self):
+            from urllib.parse import parse_qs, urlparse
+
+            u = urlparse(self.path)
+            if u.path == "/minecraft/client":
+                return self.reply(200, discovery())
+            if u.path == "/publickeys":
+                return self.reply(200, {"profilePropertyKeys": [], "playerCertificateKeys": []})
+            prefix = "/session/minecraft/profile/"
+            if u.path.startswith(prefix):
+                uid = u.path[len(prefix) :]
+                with lock:
+                    name = names.get(uid)
+                if name is None:
+                    return self.reply(204)
+                return self.reply(200, {"id": uid, "name": name, "properties": []})
+            if u.path != "/session/minecraft/hasJoined":
+                return self.reply(404, {"error": "not found"})
+            q = parse_qs(u.query)
+            name, server = q.get("username", [""])[0], q.get("serverId", [""])[0]
+            with lock:
+                profile = joined.get(server)
+                if profile is not None:
+                    names[profile] = name
+            if profile is None:
+                return self.reply(204)
+            self.reply(200, {"id": profile, "name": name, "properties": []})
+
+    ygg_leaf(state)
+    ygg = http.server.ThreadingHTTPServer((YGG_IP, 443), Ygg)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(os.path.join(state, "ygg.pem"), os.path.join(state, "ygg.key"))
+    ygg.socket = ctx.wrap_socket(ygg.socket, server_side=True, do_handshake_on_connect=False)
+
     socketserver.ThreadingUDPServer.allow_reuse_address = True
     socketserver.ThreadingTCPServer.allow_reuse_address = True
     servers = [socketserver.ThreadingUDPServer((DNS_IP, 53), Udp), socketserver.ThreadingTCPServer((DNS_IP, 53), Tcp)]
     servers += [socketserver.ThreadingTCPServer((ip, 443), TlsHandler) for ip in TLS]
+    servers.append(ygg)
     for s in servers:
         threading.Thread(target=s.serve_forever, daemon=True).start()
     print("mocknet: serving", flush=True)
@@ -133,6 +225,42 @@ def ca(state):
         f.write(cert.public_bytes(serialization.Encoding.PEM))
     with open(os.path.join(state, "ca.key"), "wb") as f:
         f.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+
+
+def ygg_leaf(state):
+    """The session server's leaf, issued afresh on every start (a kept state dir must never
+    serve an expired one): valid a month from now, for its IP and a name."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    with open(os.path.join(state, "ca.pem"), "rb") as f:
+        ca_cert = x509.load_pem_x509_certificate(f.read())
+    with open(os.path.join(state, "ca.key"), "rb") as f:
+        ca_key = serialization.load_pem_private_key(f.read(), None)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    key = ec.generate_private_key(ec.SECP256R1())
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "sessionserver.it.test")]))
+        .issuer_name(ca_cert.subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=30))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(YGG_IP)), x509.DNSName("sessionserver.it.test")]),
+            critical=False,
+        )
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .sign(ca_key, hashes.SHA256())
+    )
+    with open(os.path.join(state, "ygg.key"), "wb") as f:
+        f.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    with open(os.path.join(state, "ygg.pem"), "wb") as f:
+        f.write(cert.public_bytes(serialization.Encoding.PEM))
 
 
 def leaves(state, target):

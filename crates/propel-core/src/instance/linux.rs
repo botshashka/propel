@@ -45,6 +45,8 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const SLP_POLL: Duration = Duration::from_millis(1);
 const SLP_CONNECT: Duration = Duration::from_millis(20);
 const SLP_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long [`Live::status_json`] gives the server (a loaded one may answer slower).
+pub const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often a ready instance's thread checks its VM and its stop flag.
 const MONITOR: Duration = Duration::from_millis(50);
 /// How often a ready instance refreshes the UFFD counters in its record.
@@ -697,6 +699,12 @@ impl Live {
             .as_ref()
             .map(|f| f.handle().players())
             .unwrap_or_default()
+    }
+
+    /// The status JSON the server answers SLP with right now (`None` when it doesn't in
+    /// [`STATUS_TIMEOUT`]): what its wake-on-join gateway serves once it sleeps.
+    pub fn status_json(&self) -> Option<serde_json::Value> {
+        slp::status_json(self.direct, STATUS_TIMEOUT).ok()
     }
 
     /// Holds new connections (they wait, unrefused) until `until`.

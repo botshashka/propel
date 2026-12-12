@@ -24,7 +24,7 @@ use crate::digest::Sha256Hex;
 use propel_proto::api::{
     BlobCreated, BuildPhase, CreateInstanceRequest, CreateSnapshotRequest, CreateVolumeRequest,
     DeleteInstanceResponse, DeleteVolumeResponse, ExecKind, Health, HibernatePhase, HibernateRequest,
-    Instance, LogEvent, PruneRequest, PruneResponse, ResetRequest, Snapshot, Volume, WakeRequest,
+    Instance, LogEvent, PruneRequest, PruneResponse, ResetRequest, Snapshot, Volume, WakePolicy, WakeRequest,
 };
 use serde_json::Value;
 use std::io::Read;
@@ -116,6 +116,11 @@ pub trait Backend: Send + Sync + 'static {
     /// `POST /v1/instances/{id}/wake`: an `asleep` or `stopped` instance restored from its
     /// committed snapshot, or cold-booted from its volume; concurrent wakes share one.
     fn wake(&self, arg: &str, req: WakeRequest) -> Result<Instance>;
+
+    /// `PUT /v1/instances/{id}/wake`: a volume-backed instance's wake-on-join policy. An asleep
+    /// instance's gateway takes it at once (`on_join: false` takes the gateway down and lets the
+    /// slot go); a running one's when its VM next stops.
+    fn set_wake_policy(&self, arg: &str, policy: WakePolicy) -> Result<Instance>;
 
     /// `POST /v1/volumes`.
     fn create_volume(&self, req: CreateVolumeRequest) -> Result<Volume>;

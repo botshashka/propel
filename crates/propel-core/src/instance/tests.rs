@@ -53,6 +53,7 @@ fn spec() -> SpawnSpec {
         cgroup: true,
         chunks: None,
         volume_disk: None,
+        keep_slot: false,
     }
 }
 

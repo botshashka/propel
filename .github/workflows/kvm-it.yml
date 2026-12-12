@@ -39,6 +39,14 @@
 # through userfaultfd with 0 MiB of guest RAM while asleep; concurrent wakes coalescing; a deleted
 # hibernate snapshot and a SIGKILLed daemon both cold-booting the flushed world.
 #
+# The `gateway` job is IT-16 and IT-18 (wake on join) on the same snapshot: an asleep instance's
+# game address answers 30 SLPs from the captured Paper status with no VM (pong p99 ≤ 5 ms), 4
+# concurrent logins wake it once and all reach Play, a cold boot past a 5 s hold sends the
+# cold-boot Disconnect while SLP says Starting…, an unlisted name wakes nothing, a daemon restart
+# keeps the gateway on its port; then the recipe in online mode against a mock session server
+# (HTTPS, the IT CA in the JVM's truststore): an encrypting client reaches Play on a spawn, after
+# a zero-kick reset, through the gateway and on a +24h restore.
+#
 # The `upgrade` job is IT-upgrade: the upgrade sequence (lima/install.sh's: `reset-failed`,
 # `propel setup`, restart) restarts the daemon with a 2 GiB hot snapshot in its hugetlbfs and
 # its disk tier committed; the hot pages count as Propel's, the daemon starts first time and a
@@ -105,7 +113,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
-          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 upgrade "
+          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it16 it18 upgrade "
           if [[ ! $ONLY =~ ^[a-z0-9\ ]*$ ]]; then
             echo "::error::only: \"$ONLY\" must be IT names separated by spaces (e.g. \"it2 it8\")"
             exit 1
@@ -1090,6 +1098,116 @@ jobs:
             ${{ runner.temp }}/it/*.err
             ${{ runner.temp }}/it/*.log
             ${{ runner.temp }}/it/*.txt
+
+  gateway:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it16 ') || contains(format(' {0} ', inputs.only), ' it18 ') }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: propel-kvm-it
+      - uses: actions/download-artifact@v8
+        with:
+          name: kvm-it-inputs
+          path: inputs
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: runner
+        timeout-minutes: 10
+        run: |
+          chmod +x propel
+          ./propel version
+          echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
+          ls -l /dev/kvm
+          # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
+          apt_install() {
+            for i in 1 2 3; do
+              sudo apt-get -qq update && sudo apt-get -qq install -y "$@" > /dev/null && return 0
+              echo "apt attempt $i failed; retrying"; sleep 20
+            done
+            return 1
+          }
+          apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
+          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          {
+            echo "PROPEL=$PWD/propel"
+            echo "IT=$RUNNER_TEMP/it"
+            echo "RUNNER_LABEL=gateway/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
+          } >> "$GITHUB_ENV"
+
+      - name: payload (recipe + PropelProbe)
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          fetch() { cp "inputs/$(basename "$1")" "$2"; echo "$3  $2" | sha256sum -c -; }  # from the build job
+          mkdir -p work/patch work/it
+          fetch "$PAPER_URL" work/patch/paper.jar "$PAPER_SHA256"
+          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
+          bash tests/fixtures/probe/build.sh work/patch work/it/PropelProbe.jar x86_64
+          cp tests/it/propel.toml work/it/
+
+      - name: build the IT snapshot (mock DNS + TLS up)
+        run: tests/it/run.sh build work/it
+
+      - name: IT-16 wake on join (30 SLPs asleep, 4 logins → 1 wake, cold boot, allowlist, restart)
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it16 ') }}
+        run: tests/it/run.sh it16
+
+      - name: IT-18 online mode end to end (spawn, zero-kick reset, wake on join, +24h)
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it18 ') }}
+        run: tests/it/run.sh it18
+
+      - name: nothing left
+        run: tests/it/run.sh leftovers
+
+      - name: diagnostics
+        timeout-minutes: 10
+        if: failure() || cancelled()
+        run: |
+          set +e
+          tests/it/run.sh strays
+          systemctl status propel.socket propel.service --no-pager
+          sudo journalctl -u propel.service -n 400 --no-pager
+          cat /run/systemd/system/propel.service.d/it.conf
+          tail -n 20 "$IT"/it16-*.err "$IT"/it18-*.err "$IT"/*.client.err
+          tail -n 40 "$IT"/it16-*.client "$IT"/it18-*.client
+          tail -n 40 "$IT"/mocknet/ygg.log "$IT"/mocknet/serve.log
+          sudo find /var/lib/propel/volumes /var/lib/propel/instances.d -maxdepth 2 2> /dev/null
+          sudo sh -c 'cat /var/lib/propel/volumes/*/volume.json' 2> /dev/null
+          for d in /run/propel/instances/*; do
+            echo "== $d"; sudo ls -la "$d"; sudo cat "$d/state.json"; echo
+            sudo tail -n 40 "$d/fc.log"; sudo tail -n 60 "$d/serial.log"
+          done
+          grep -E 'HugePages|Hugetlb|MemAvailable' /proc/meminfo
+          sudo ip netns list
+          sudo find /run/propel /var/lib/propel/snapshots -maxdepth 2 | head -80
+
+      - name: summary
+        timeout-minutes: 5
+        if: always()
+        run: |
+          {
+            echo "### gateway ITs (IT-16, IT-18) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
+            tests/it/run.sh summary
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: kvm-it-gateway
+          path: |
+            ${{ runner.temp }}/it/*.json
+            ${{ runner.temp }}/it/*.jsonl
+            ${{ runner.temp }}/it/*.err
+            ${{ runner.temp }}/it/*.log
+            ${{ runner.temp }}/it/*.txt
+            ${{ runner.temp }}/it/*.client
+            ${{ runner.temp }}/it/mocknet/ygg.log
 
   upgrade:
     needs: build

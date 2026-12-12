@@ -556,6 +556,8 @@ fn serve_defaults_enable_loopback_http_and_validate_flags() {
             &["serve", "--port-base", "65000", "--slots", "100"],
             "exceeds 65535",
         ),
+        // Asleep instances' gateways need ports too.
+        (&["serve", "--port-base", "64200"], "(8 slots + 64 asleep)"),
         (
             &["serve", "--max-instances", "9"],
             "--max-instances must be in 1..=8",
@@ -887,6 +889,84 @@ fn cli_defaults_come_from_the_api() {
         propel_proto::api::DEFAULT_EXEC_TIMEOUT_MS
     );
     assert!(Cli::try_parse_from(["propel", "spawn", "s", "--count", "64"]).is_ok());
+}
+
+#[test]
+fn spawn_wake_flags_become_the_requests_policy() {
+    use clap::Parser;
+    let spawn = |argv: &[&str]| {
+        let cli = Cli::try_parse_from(["propel", "spawn", "s"].into_iter().chain(argv.iter().copied()));
+        let Cmd::Spawn(a) = cli.unwrap().cmd else { panic!() };
+        crate::instances::spawn_request(&a, "s".into())
+    };
+    // Nothing asked: the daemon's defaults (on, 25 s, anyone).
+    let r = spawn(&["--volume", "w"]).unwrap();
+    assert_eq!(r.wake, None);
+    let r = spawn(&["--volume", "w", "--no-wake-on-join"]).unwrap();
+    assert_eq!(r.wake.as_ref().map(|w| w.on_join), Some(false));
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("players.txt");
+    std::fs::write(&file, "# friends\nAlice\n\n  Bob  # the builder\n").unwrap();
+    let r = spawn(&[
+        "--volume",
+        "w",
+        "--known-players",
+        file.to_str().unwrap(),
+        "--wake-hold",
+        "5s",
+    ])
+    .unwrap();
+    let w = r.wake.unwrap();
+    assert_eq!(w.known_players, Some(vec!["Alice".to_owned(), "Bob".to_owned()]));
+    assert_eq!((w.hold_ms, w.on_join), (5000, true));
+    let r = spawn(&["--volume", "w", "--wake-hold", "10s"]).unwrap();
+    assert_eq!(r.wake.unwrap().known_players, None);
+    let r = spawn(&["--volume", "w", "--known-players", file.to_str().unwrap()]).unwrap();
+    assert_eq!(r.wake.unwrap().hold_ms, propel_proto::api::DEFAULT_WAKE_HOLD_MS);
+    // An unreadable file names itself.
+    let missing = d.path().join("nope.txt");
+    let e = spawn(&["--volume", "w", "--known-players", missing.to_str().unwrap()]).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidArgument);
+    assert!(e.to_string().contains("nope.txt"), "{e}");
+    // A file with no name in it (comments, blank lines, CRLF) is refused: nobody could wake it.
+    let empty = d.path().join("empty.txt");
+    std::fs::write(&empty, "# nobody yet\r\n\r\n   \n").unwrap();
+    let e = spawn(&["--volume", "w", "--known-players", empty.to_str().unwrap()]).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidArgument);
+    assert!(e.to_string().contains("lists no player"), "{e}");
+    std::fs::write(&empty, "Alice\r\n# x\r\n").unwrap();
+    let r = spawn(&["--volume", "w", "--known-players", empty.to_str().unwrap()]).unwrap();
+    assert_eq!(r.wake.unwrap().known_players, Some(vec!["Alice".to_owned()]));
+    // The wake flags need a volume, and don't mix with --no-wake-on-join.
+    for argv in [
+        &["--no-wake-on-join"][..],
+        &["--known-players", "f"],
+        &["--wake-hold", "5s"],
+        &["--volume", "w", "--no-wake-on-join", "--wake-hold", "5s"],
+        &["--volume", "w", "--no-wake-on-join", "--known-players", "f"],
+    ] {
+        assert!(
+            Cli::try_parse_from(["propel", "spawn", "s"].into_iter().chain(argv.iter().copied())).is_err(),
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn serve_max_asleep_defaults_to_64_and_stays_in_range() {
+    use clap::Parser;
+    let parse =
+        |argv: &[&str]| Cli::try_parse_from(["propel", "serve"].into_iter().chain(argv.iter().copied()));
+    let Cmd::Serve(a) = parse(&[]).unwrap().cmd else {
+        panic!()
+    };
+    assert_eq!(a.max_asleep, crate::cli::DEFAULT_MAX_ASLEEP);
+    let Cmd::Serve(a) = parse(&["--max-asleep", "0"]).unwrap().cmd else {
+        panic!()
+    };
+    assert_eq!(a.max_asleep, 0);
+    assert!(parse(&["--max-asleep", "256"]).is_ok());
+    assert!(parse(&["--max-asleep", "257"]).is_err());
 }
 
 mod ping {

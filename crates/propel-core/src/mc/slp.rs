@@ -84,7 +84,7 @@ pub(crate) fn write_string(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
-fn frame(id: i32, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn frame(id: i32, payload: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(payload.len() + 5);
     write_varint(&mut body, id);
     body.extend_from_slice(payload);
@@ -304,6 +304,19 @@ pub fn ping_with(
         latency_ms: rtt.as_secs_f64() * 1e3,
         total_ms: t0.elapsed().as_secs_f64() * 1e3,
     })
+}
+
+/// The status JSON `addr` answers with, raw (favicon and player sample included), within
+/// `timeout` overall: what a wake-on-join gateway serves while the server sleeps.
+pub fn status_json(addr: SocketAddr, timeout: Duration) -> Result<Value, SlpError> {
+    let until = Instant::now() + timeout;
+    let s = TcpStream::connect_timeout(&addr, timeout)?;
+    s.set_nodelay(true)?;
+    let mut r = BufReader::new(Deadline { s: &s, until });
+    let mut w = Deadline { s: &s, until };
+    let (status, _) = exchange(&mut r, &mut w, &addr.ip().to_string(), addr.port())?;
+    summarize(&status)?;
+    Ok(status)
 }
 
 /// Pings each address in turn until one answers (a name may resolve to an IPv6 address the

@@ -123,6 +123,9 @@ pub struct SpawnSpec {
     /// Firecracker starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_disk: Option<PathBuf>,
+    /// The instance keeps its slot after this VM (wake-on-join: its gateway once asleep).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_slot: bool,
 }
 
 /// The instance record (`state.json`): the API object plus what a reset needs.
@@ -133,6 +136,10 @@ pub struct Record {
     pub holder_pid: u32,
     pub clock_offset_ms: i64,
     pub inject_entropy: bool,
+    /// Volume-backed: the server's last status JSON (as SLP answered it), what its wake-on-join
+    /// gateway serves while it sleeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_status: Option<serde_json::Value>,
 }
 
 impl Record {
@@ -300,10 +307,12 @@ pub fn initial_record(spec: &SpawnSpec) -> Record {
             transferred: None,
             volume: None,
             volume_name: None,
+            wake: None,
         },
         holder_pid: std::process::id(),
         clock_offset_ms: spec.clock_offset_ms,
         inject_entropy: spec.inject_entropy,
+        gateway_status: None,
     }
 }
 
@@ -578,10 +587,12 @@ pub(crate) mod testing {
                 transferred: None,
                 volume: None,
                 volume_name: None,
+                wake: None,
             },
             holder_pid: 41,
             clock_offset_ms: 86_400_000,
             inject_entropy: true,
+            gateway_status: None,
         }
     }
 

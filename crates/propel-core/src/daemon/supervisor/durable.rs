@@ -13,17 +13,26 @@
 //!
 //! An instance without a VM (`asleep`, `stopped`) lives in [`Table::sleeping`] and in
 //! `instances.d`; `kill` forgets it and never touches the volume.
+//!
+//! **Wake on join.** With its policy's `on_join` (the default), the instance keeps its slot
+//! across its VMs, and while it has none the slot's forwarder is its gateway
+//! ([`crate::net::forward::Sleep`], [`Inner::gateway`]): status pings answered from the status
+//! the server last gave (captured once it is ready and again before each hibernate's pause), and
+//! the first admitted login calls [`Inner::wake`] — the same wake as the API's — on a thread of
+//! its own. The gateway comes back on the same slot after a daemon restart (reconcile).
 
 use super::{CONTROL_TIMEOUT, Inner, Live, Table, guard};
 use crate::boot::{stop_requested, with_cancel};
 use crate::durable::{self, WakePath};
 use crate::instance::linux::{ColdBoot, Ended, Live as Vm, cold_boot, hold_lock, release_pool, restore};
 use crate::instance::{self, Record, Recorder, SpawnSpec};
+use crate::net::forward::{Sleep, WakeDecision, WakeHook};
 use crate::volume::{self, Lease, VolumeRecord};
 use crate::{PropelError, Result};
 use propel_proto::api::{
     CreateInstanceRequest, CreateVolumeRequest, DeleteVolumeResponse, HibernatePhase, HibernatePlayers,
-    HibernateRequest, Instance, InstanceState, MemoryBacking, Timings, Volume, WaitMode, WakeRequest,
+    HibernateRequest, Instance, InstanceState, InstanceWake, MemoryBacking, Timings, Volume, WaitMode,
+    WakePolicy, WakeRequest,
 };
 use propel_proto::control::{FLUSH_TIMEOUT, FlushResult, Op, PrepResult};
 use std::path::PathBuf;
@@ -47,6 +56,56 @@ const STORE_PATIENCE: Duration = Duration::from_secs(30);
 /// How long the removal of a superseded hibernate snapshot waits for the store (a cleanup:
 /// a plain `prune` removes what it leaves, as stale).
 const SUPERSEDED_PATIENCE: Duration = Duration::from_secs(5);
+/// What a login that would wake an instance of a daemon going down is told.
+const SHUTTING_DOWN: &str = "The server's host is shutting down.";
+
+/// How [`Inner::begin_wake`] left an instance.
+enum Woken {
+    /// Its VM thread (this wake's, or one already waking it) reports here.
+    Report(mpsc::Receiver<Result<Instance>>),
+    /// It was up already.
+    Ready(Box<Instance>),
+}
+
+/// A wake on join in flight, counted by `busy` from the login that started it until its thread
+/// ends (its VM thread, once listed, counts as well).
+struct WakeInFlight(Arc<Inner>);
+
+impl WakeInFlight {
+    fn new(inner: &Arc<Inner>) -> WakeInFlight {
+        inner.wakes_in_flight.fetch_add(1, Ordering::SeqCst);
+        WakeInFlight(inner.clone())
+    }
+}
+
+impl Drop for WakeInFlight {
+    fn drop(&mut self) {
+        self.0.wakes_in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Whether `r`'s wake-on-join gateway is on.
+pub(super) fn on_join(r: &Record) -> bool {
+    r.instance.wake.as_ref().is_some_and(|w| w.policy.on_join)
+}
+
+/// The slot `r` last ran in.
+pub(super) fn slot_of(r: &Record) -> Option<u16> {
+    r.instance.slot.and_then(|s| u16::try_from(s).ok())
+}
+
+/// `r` under wake policy `p` (an instance without one gets it with default counters).
+fn set_policy(r: &mut Record, p: WakePolicy) {
+    match r.instance.wake.as_mut() {
+        Some(w) => w.policy = p,
+        None => {
+            r.instance.wake = Some(InstanceWake {
+                policy: p,
+                ..InstanceWake::default()
+            });
+        }
+    }
+}
 
 /// The API's handle on a volume-backed instance's thread.
 #[derive(Debug)]
@@ -58,6 +117,8 @@ pub(super) struct Ctl {
     hibernating: AtomicBool,
     /// Requests waiting for its first report (spawn, wake): `None` once it reported.
     waiters: Mutex<Option<Vec<mpsc::Sender<Result<Instance>>>>>,
+    /// A wake policy set while the VM runs (`PUT …/wake`): its record takes it when it ends.
+    policy: Mutex<Option<WakePolicy>>,
 }
 
 impl Ctl {
@@ -67,6 +128,14 @@ impl Ctl {
             job: Mutex::new(None),
             hibernating: AtomicBool::new(false),
             waiters: Mutex::new(Some(vec![first])),
+            policy: Mutex::new(None),
+        }
+    }
+
+    /// `r` with the policy set while it ran, if any.
+    pub(super) fn overlay(&self, r: &mut Record) {
+        if let Some(p) = guard(&self.policy).clone() {
+            set_policy(r, p);
         }
     }
 
@@ -264,6 +333,7 @@ impl Inner {
             cgroup: self.cfg.cgroup,
             chunks,
             volume_disk: Some(volume::disk(store, &b.vol.id)),
+            keep_slot: on_join(&b.record),
         }
     }
 
@@ -334,7 +404,11 @@ impl Inner {
                         answer: None,
                     }
                 } else if let Some(p) = untouched {
-                    // No VM wrote the volume (refused before the fork): nothing changed.
+                    // No VM wrote the volume (refused before the fork): nothing changed — but a
+                    // slot this wake leased instead of its own (and kept) goes again.
+                    if let Some(m) = slot_of(&recorder.get()).filter(|m| Some(*m) != slot_of(&p)) {
+                        self.pool.unkeep(m, &id);
+                    }
                     crate::logln!("propel serve: {id}: {e}; still {}", state_str(p.instance.state));
                     recorder.put(&p);
                     self.persist(&p);
@@ -363,19 +437,32 @@ impl Inner {
             }
         };
         drop(boot.lease);
+        let slot = slot_of(&recorder.get());
+        // Before it is listed asleep: a login its gateway holds may wake it at once, and that
+        // wake's thread takes this same directory and lock.
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(lock);
         let answer = {
             let mut t = guard(&self.table);
             t.live.remove(&id);
-            if let Some(r) = out.keep {
-                t.sleeping.insert(id.clone(), r);
+            let mut answer = out.answer;
+            if let Some(mut r) = out.keep {
+                ctl.overlay(&mut r);
+                // Listed asleep first: a login its gateway holds already may wake it at once.
+                let r = t.sleeping.entry(id.clone()).or_insert(r);
+                self.gateway(r);
+                self.persist(r);
+                if let Some((_, Ok(i))) = &mut answer {
+                    *i = r.instance.clone();
+                }
+            } else if let Some(n) = slot {
+                self.pool.unkeep(n, &id);
             }
-            out.answer
+            answer
         };
         if let Some((job, r)) = answer {
             let _ = job.events.send(Event::Done(Box::new(r)));
         }
-        let _ = std::fs::remove_dir_all(&dir);
-        drop(lock);
         if mem_backing == MemoryBacking::Hugetlb2m {
             release_pool(self.run(), crate::backing::pages_for(mem_mib.into()));
         }
@@ -409,6 +496,11 @@ impl Inner {
                 }
                 p => p?,
             };
+            // The slot it holds, recorded before anything can fail: its end lets it go (or
+            // makes it the gateway) by the record.
+            let mut r = recorder.get();
+            r.instance.slot = Some(u32::from(p.slot.n));
+            recorder.put(&r);
             let generation = b.lease.advance(id)?;
             let restoring = matches!(path, WakePath::Restore(_));
             let attempt = match &path {
@@ -443,7 +535,16 @@ impl Inner {
                 ctl.report(&Ok(live.record().instance.clone()));
             }
             match live.await_ready(&spec) {
-                Ok(()) => return Ok((live, spec)),
+                Ok(()) => {
+                    // What its gateway serves should it stop without a hibernate.
+                    if on_join(live.record())
+                        && let Some(s) = live.status_json()
+                    {
+                        live.record_mut().gateway_status = Some(s);
+                        live.save();
+                    }
+                    return Ok((live, spec));
+                }
                 Err(e) if fallback(&e) => {
                     live.fail(&e);
                     path = WakePath::ColdBoot(format!("the restored server never answered: {e}"));
@@ -621,6 +722,8 @@ impl Inner {
             crate::logln!("propel serve: hibernate {id}: prep: {e}");
         }
         timings.prep = Some(crate::boot::ms(t.elapsed()));
+        // What the gateway serves while it sleeps: the server's own status, nobody online.
+        let status = live.status_json();
         // Where the woken instance's log starts.
         let log_offset = c
             .logs(u64::MAX, 1, CONTROL_TIMEOUT)
@@ -698,6 +801,9 @@ impl Inner {
         r.instance.error = None;
         r.instance.log_offset = log_offset;
         r.instance.memory_backing = MemoryBacking::Uffd4k;
+        if status.is_some() {
+            r.gateway_status = status;
+        }
         timings.commit = Some(crate::boot::ms(t.elapsed()));
         timings.hibernate = Some(crate::boot::ms(t0.elapsed()));
         r.instance.timings_ms = timings;
@@ -777,6 +883,10 @@ impl Inner {
         if let Some(n) = &req.name {
             crate::build::check_name(n)?;
         }
+        let policy = req.wake.clone().unwrap_or_default();
+        if let Some(why) = policy.problem() {
+            return Err(PropelError::InvalidArgument(why));
+        }
         let vol = match volume::find(store, &arg) {
             Ok(v) => v,
             Err(PropelError::NotFound { .. }) if !volume::is_volume_id(&arg) => {
@@ -839,7 +949,8 @@ impl Inner {
             let lease = volume::acquire(store, &vol.id)?;
             let vol = lease.record()?;
             let path = durable::wake_path(store, &vol, InstanceState::Ready, &self.cfg.host, self.cfg.uffd);
-            let record = self.new_record(&vol, name, req.clock_offset_ms, req.inject_entropy);
+            let mut record = self.new_record(&vol, name, req.clock_offset_ms, req.inject_entropy);
+            set_policy(&mut record, policy);
             self.start_durable(
                 &mut t,
                 Boot {
@@ -898,6 +1009,7 @@ impl Inner {
             cgroup: false,
             chunks: None,
             volume_disk: None,
+            keep_slot: false,
         };
         let mut r = instance::initial_record(&spec);
         r.instance.volume = Some(vol.id.clone());
@@ -908,10 +1020,24 @@ impl Inner {
     /// `wake`: an asleep or stopped instance started (one start however many ask); a waking one
     /// waited for; a ready one returned as it is.
     pub(super) fn wake(self: &Arc<Self>, arg: &str, req: WakeRequest) -> Result<Instance> {
+        match self.begin_wake(arg, req)? {
+            Woken::Ready(i) => Ok(*i),
+            Woken::Report(rx) => rx.recv().unwrap_or_else(|_| {
+                Err(PropelError::Internal(
+                    "the instance's thread ended without a report".into(),
+                ))
+            }),
+        }
+    }
+
+    /// [`Inner::wake`] up to its VM thread's report: an `Err` here means no VM thread started
+    /// (nothing else gives the instance its gateway back); a failure after is the thread's to
+    /// handle.
+    fn begin_wake(self: &Arc<Self>, arg: &str, req: WakeRequest) -> Result<Woken> {
         let store = &self.cfg.store;
         let started = instance::mono_ns();
         let patience = Instant::now() + Duration::from_millis(req.timeout_ms.max(1)) + KILL_FLUSH;
-        let rx = loop {
+        loop {
             let mut t = guard(&self.table);
             let listed = t.listed(self.run());
             let l = instance::find(&listed, arg)?.clone();
@@ -927,13 +1053,19 @@ impl Inner {
                 let mut record = r.clone();
                 record.instance.state = InstanceState::Waking;
                 record.instance.error = None;
+                if let Some(w) = record.instance.wake.as_mut() {
+                    w.gateway = None;
+                }
                 record.instance.timings_ms = Timings::default();
                 record.instance.clock = None;
                 if let Some(o) = req.clock_offset_ms {
                     record.clock_offset_ms = o;
                 }
                 record.holder_pid = std::process::id();
-                let slot = r.instance.slot.and_then(|s| u16::try_from(s).ok());
+                // Its own slot while that is its gateway (the players' address stays); any
+                // free one otherwise — another instance may have taken the old one.
+                let gatewayed = r.instance.wake.as_ref().is_some_and(|w| w.gateway.is_some());
+                let slot = slot_of(&r).filter(|_| gatewayed);
                 t.sleeping.remove(&l.id);
                 let boot = Boot {
                     record,
@@ -949,7 +1081,7 @@ impl Inner {
                     prior: Some(r.clone()),
                 };
                 match self.start_durable(&mut t, boot) {
-                    Ok(rx) => break rx,
+                    Ok(rx) => return Ok(Woken::Report(rx)),
                     Err(e) => {
                         t.sleeping.insert(l.id.clone(), r);
                         return Err(e);
@@ -970,11 +1102,11 @@ impl Inner {
                 )));
             };
             if let Some(rx) = ctl.wait() {
-                break rx;
+                return Ok(Woken::Report(rx));
             }
             let r = live.recorder.get();
             if r.instance.state == InstanceState::Ready {
-                return Ok(r.instance);
+                return Ok(Woken::Ready(Box::new(r.instance)));
             }
             // Between two states (hibernating, or ending): look again shortly.
             drop(t);
@@ -985,12 +1117,7 @@ impl Inner {
                 ));
             }
             std::thread::sleep(WAKE_POLL);
-        };
-        rx.recv().unwrap_or_else(|_| {
-            Err(PropelError::Internal(
-                "the instance's thread ended without a report".into(),
-            ))
-        })
+        }
     }
 
     /// `hibernate`: hands the request to the instance's thread and relays its phases.
@@ -1050,7 +1177,11 @@ impl Inner {
             // Asleep (or stopped) and gone in one step, so a wake can't take it live in between;
             // a hibernate that finished as the kill came in left it asleep: forgotten all the same.
             let mut t = guard(&self.table);
-            if t.sleeping.remove(id).is_some() || !t.live.contains_key(id) {
+            let asleep = t.sleeping.remove(id);
+            if let Some(n) = asleep.as_ref().and_then(slot_of) {
+                self.pool.unkeep(n, id);
+            }
+            if asleep.is_some() || !t.live.contains_key(id) {
                 t.exited.retain(|i| i.id != id);
                 drop(t);
                 let _ = instance::forget(&self.cfg.store, id);
@@ -1060,6 +1191,148 @@ impl Inner {
             self.flush_before_kill(id);
             self.kill_id(id);
         }
+    }
+
+    /// `r` has no VM: its slot becomes its wake-on-join gateway (with `on_join`; the slot kept or
+    /// taken again), or is let go. The gateway's address (or none, past `--max-asleep` or with
+    /// the slot taken) goes into `r`.
+    pub(super) fn gateway(self: &Arc<Self>, r: &mut Record) {
+        let id = r.instance.id.clone();
+        let Some(n) = slot_of(r) else {
+            return;
+        };
+        let policy = r.instance.wake.as_ref().map(|w| w.policy.clone());
+        let address = match policy.filter(|p| p.on_join) {
+            None => {
+                self.pool.unkeep(n, &id);
+                None
+            }
+            Some(p) => {
+                let status = r.gateway_status.clone().unwrap_or_else(|| {
+                    let name = r.instance.name.as_deref().unwrap_or(&id);
+                    crate::mc::handshake::placeholder_status(&format!("{name} is asleep"))
+                });
+                let sleep = Arc::new(Sleep::new(&status, &p, self.wake_hook(&id)));
+                match self
+                    .pool
+                    .adopt(n, &id)
+                    .and_then(|()| self.pool.sleep(n, &id, sleep))
+                {
+                    Ok(a) => Some(a),
+                    Err(e) => {
+                        crate::logln!("propel serve: {id}: no wake-on-join gateway on slot {n}: {e}");
+                        self.pool.unkeep(n, &id);
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(w) = r.instance.wake.as_mut() {
+            w.gateway = address;
+        }
+    }
+
+    /// What instance `id`'s gateway calls on the first admitted login: [`Inner::wake`] on a
+    /// thread of its own (the login's connection thread only waits for the gate).
+    fn wake_hook(self: &Arc<Self>, id: &str) -> WakeHook {
+        let weak = Arc::downgrade(self);
+        let id = id.to_owned();
+        Arc::new(move |name: &str| {
+            let Some(inner) = weak.upgrade().filter(|i| !i.shut.load(Ordering::SeqCst)) else {
+                return WakeDecision::Refuse(SHUTTING_DOWN.into());
+            };
+            crate::logln!("propel serve: {id}: {name} is joining; waking it");
+            let id = id.clone();
+            // Busy from now (an idle exit mustn't cut it off before its VM thread is listed).
+            let busy = WakeInFlight::new(&inner);
+            let spawned = std::thread::Builder::new()
+                .name("wake-on-join".into())
+                .spawn(move || {
+                    let _busy = busy;
+                    match inner.begin_wake(&id, WakeRequest::default()) {
+                        // No VM thread: the gateway comes back here.
+                        Err(e) => {
+                            crate::logln!("propel serve: {id}: the wake on join failed: {e}");
+                            inner.regateway(&id);
+                        }
+                        // Its VM thread hands the gateway back should it fail.
+                        Ok(Woken::Report(rx)) => {
+                            if let Ok(Err(e)) = rx.recv() {
+                                crate::logln!("propel serve: {id}: the wake on join failed: {e}");
+                            }
+                        }
+                        Ok(Woken::Ready(_)) => {}
+                    }
+                });
+            match spawned {
+                Ok(_) => WakeDecision::Waking,
+                Err(e) => WakeDecision::Refuse(format!("The server could not start: {e}")),
+            }
+        })
+    }
+
+    /// A wake on join that failed before any VM thread started (the volume busy, no capacity…):
+    /// the instance, still asleep, gets its gateway back, so the next login tries again (the held
+    /// ones get the cold-boot message). A no-op for one that runs or is gone.
+    pub(super) fn regateway(self: &Arc<Self>, id: &str) {
+        let mut t = guard(&self.table);
+        if let Some(r) = t.sleeping.get_mut(id).filter(|r| on_join(r)) {
+            self.gateway(r);
+            self.persist(r);
+        }
+    }
+
+    /// The gateways of every instance kept asleep (or stopped) across a daemon restart, on the
+    /// slots they had. Those that had a gateway go first: one that lost its slot (or was past
+    /// `--max-asleep`) may name a slot another sleeper's gateway holds now, and must neither
+    /// take that address nor use up the budget before it.
+    pub(super) fn reconcile_gateways(self: &Arc<Self>) -> u32 {
+        let mut t = guard(&self.table);
+        let up = |r: &Record| r.instance.wake.as_ref().is_some_and(|w| w.gateway.is_some());
+        let mut order: Vec<(bool, String)> = t
+            .sleeping
+            .values()
+            .filter(|r| on_join(r))
+            .map(|r| (!up(r), r.instance.id.clone()))
+            .collect();
+        order.sort();
+        let mut n = 0;
+        for (_, id) in order {
+            if let Some(r) = t.sleeping.get_mut(&id) {
+                self.gateway(r);
+                self.persist(r);
+                n += u32::from(up(r));
+            }
+        }
+        n
+    }
+
+    /// `PUT /v1/instances/{id}/wake`: a volume-backed instance's wake policy; an asleep one's
+    /// gateway takes it at once, a running one's when its VM ends.
+    pub(super) fn set_wake_policy(self: &Arc<Self>, arg: &str, p: WakePolicy) -> Result<Instance> {
+        if let Some(why) = p.problem() {
+            return Err(PropelError::InvalidArgument(why));
+        }
+        let mut t = guard(&self.table);
+        let listed = t.listed(self.run());
+        let l = instance::find(&listed, arg)?.clone();
+        if let Some(r) = t.sleeping.get_mut(&l.id) {
+            set_policy(r, p);
+            self.gateway(r);
+            self.persist(r);
+            return Ok(r.instance.clone());
+        }
+        let ctl = t
+            .live
+            .get(&l.id)
+            .and_then(|live| live.durable.clone().map(|c| (c, live.recorder.get())));
+        let Some((ctl, mut r)) = ctl else {
+            return Err(volume::no_volume(&l.id));
+        };
+        *guard(&ctl.policy) = Some(p);
+        ctl.overlay(&mut r);
+        self.persist(&r);
+        Ok(r.instance)
     }
 
     pub(super) fn create_volume(&self, req: CreateVolumeRequest) -> Result<Volume> {

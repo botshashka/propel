@@ -297,3 +297,23 @@ fn ping_any_tries_every_address_in_turn() {
             .contains("no address")
     );
 }
+
+#[test]
+fn status_json_is_the_servers_answer_unchanged() {
+    let addr = fake_server(vec![], REAL_STATUS);
+    let v = status_json(addr, Duration::from_secs(5)).unwrap();
+    let (_, payload) = read_packet(&mut Cursor::new(REAL_STATUS)).unwrap();
+    assert_eq!(v, decode_status(&payload).unwrap());
+    assert_eq!(v["version"]["name"], "Paper 26.3");
+    // Not a status answer, or nobody there.
+    static NOT_STATUS: [u8; 2] = [0x01, 0x05];
+    let addr = fake_server(vec![], &NOT_STATUS);
+    assert!(status_json(addr, Duration::from_secs(5)).is_err());
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    drop(l);
+    assert!(matches!(
+        status_json(addr, Duration::from_secs(2)),
+        Err(SlpError::Io(_))
+    ));
+}
