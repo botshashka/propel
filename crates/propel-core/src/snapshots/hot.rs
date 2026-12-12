@@ -476,6 +476,18 @@ pub trait HotEnv {
     fn create(&self, kind: &HotKind, path: &Path, bytes: u64) -> Result<HotFile>;
     /// A hot file of `kind` was removed: hand back what nothing uses now.
     fn release(&self, kind: &HotKind);
+    /// Holds `bytes` of RAM for `what` (a build's 4 KiB boot and its tmpfs staging copy) against
+    /// every other admission until the returned guard drops, idle hot tiers evicted on a
+    /// shortfall: `capacity_exhausted` before the VM is forked, never an OOM after. Nothing to
+    /// hold by default (tests, a store outside the real run dir).
+    fn room(
+        &self,
+        bytes: u64,
+        what: crate::instance::RamUse,
+    ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
+        let _ = (bytes, what);
+        Ok(None)
+    }
 }
 
 /// A [`HotEnv`] that does nothing: the tier directories are plain directories (tests, or a store
@@ -565,6 +577,18 @@ impl HotEnv for SystemHot {
             crate::backing::POOL_SLACK_PAGES,
         )?;
         HotFile::create(kind, path, bytes)
+    }
+    fn room(
+        &self,
+        bytes: u64,
+        what: crate::instance::RamUse,
+    ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
+        let hold = crate::instance::Reservation::Ram { bytes, fc_pid: None };
+        let p = crate::instance::with_eviction(
+            || crate::instance::linux::check_room(&self.store.run, 0, bytes, what, Some(hold)),
+            || crate::snapshots::evict_one(&self.store, &[], self).is_some(),
+        )?;
+        Ok(p.map(|p| Box::new(p) as Box<dyn std::any::Any + Send>))
     }
     /// Whatever kind was released, pages the pool grew that no hot file or live instance needs
     /// go back: a tmpfs build's cold boots shrink what a killed hugetlb-2m instance left too.

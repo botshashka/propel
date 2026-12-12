@@ -675,8 +675,12 @@ impl Builder<'_> {
                 },
             ),
         );
-        // Cold boots run on 4 KiB memory: hugepages nothing needs go back first (spec §3.3).
+        // Cold boots run on 4 KiB memory: hugepages nothing needs go back first (spec §3.3),
+        // then the boot's RAM is held against every other admission until it is gone.
         self.hot_env.release(&self.hot_kind);
+        let room = self
+            .hot_env
+            .room(u64::from(r.vm.memory_mib) << 20, crate::instance::RamUse::Build)?;
         let report = self.hv.bake(&VmSpec {
             id: format!("bake-{}", store::op_suffix(&op)),
             server_image: tmp.clone(),
@@ -687,6 +691,7 @@ impl Builder<'_> {
             ready: Ready::Slp,
             ready_timeout: READY_TIMEOUT,
         })?;
+        drop(room);
         progress(
             BuildPhase::Bake,
             format!(
@@ -747,6 +752,12 @@ impl Builder<'_> {
         // 3. boot
         progress(BuildPhase::Boot, "booting the snapshot VM".into());
         self.hot_env.release(&self.hot_kind);
+        // The VM's RAM and, at its snapshot, the tmpfs copy of it: held until the VM is gone
+        // (the copy then shows in `MemAvailable` itself, which the hot tier is admitted against).
+        let room = self.hot_env.room(
+            (u64::from(r.vm.memory_mib) << 21) + (16 << 20),
+            crate::instance::RamUse::Build,
+        )?;
         let vm = self.hv.boot(&VmSpec {
             id: format!("bld-{}", store::op_suffix(&op)),
             server_image: image.path.clone(),
@@ -848,6 +859,7 @@ impl Builder<'_> {
         let paused = vm.pause()?;
         timings.insert("pause".to_owned(), paused.pause_ms());
         let (files, _exited) = paused.snapshot_and_kill(&shm)?;
+        drop(room);
         timings.insert("snapshot_create".to_owned(), files.create_ms);
 
         // 8. hot

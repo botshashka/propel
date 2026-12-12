@@ -368,6 +368,19 @@ struct Pool {
     mounts: Cell<u32>,
     created: RefCell<Vec<u64>>,
     released: RefCell<Vec<HotKind>>,
+    /// RAM held for each boot ([`HotEnv::room`]), and how many holds are still alive.
+    rooms: RefCell<Vec<u64>>,
+    held: Arc<std::sync::atomic::AtomicU32>,
+    refuse_room: Cell<bool>,
+}
+
+/// A [`Pool::room`] hold: counted while alive.
+struct Held(Arc<std::sync::atomic::AtomicU32>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Pool {
@@ -377,6 +390,9 @@ impl Pool {
             mounts: Cell::new(0),
             created: RefCell::default(),
             released: RefCell::default(),
+            rooms: RefCell::default(),
+            held: Arc::default(),
+            refuse_room: Cell::new(false),
         }
     }
 
@@ -406,6 +422,25 @@ impl HotEnv for Pool {
     }
     fn release(&self, kind: &HotKind) {
         self.released.borrow_mut().push(kind.clone());
+    }
+    fn room(
+        &self,
+        bytes: u64,
+        what: crate::instance::RamUse,
+    ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
+        assert_eq!(what, crate::instance::RamUse::Build);
+        self.rooms.borrow_mut().push(bytes >> 20);
+        if self.refuse_room.get() {
+            return Err(PropelError::CapacityExhausted {
+                unit: "MiB".into(),
+                resource: what.resource().into(),
+                need: bytes >> 20,
+                available: 0,
+                retry_after_s: 1,
+            });
+        }
+        self.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Some(Box::new(Held(self.held.clone()))))
     }
 }
 
@@ -2089,4 +2124,24 @@ fn a_gvisor_build_skips_prep_and_keeps_the_checkpoints_pages_meta() {
     let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
     let m = snapshots::load(&fx.store, &r.unwrap().manifest.id).unwrap();
     assert_eq!(m.artifacts.pages_meta(), None);
+}
+
+#[test]
+fn every_boot_holds_its_ram_until_the_vm_is_gone_or_never_starts() {
+    let fx = Fx::new();
+    let built = fx.build(&BuildOptions::default());
+    let mib = u64::from(built.manifest.fingerprint.memory_mib);
+    // The bake's VM; the snapshot VM and its staging copy (plus the vmstate's 16 MiB).
+    assert_eq!(*fx.pool.rooms.borrow(), [mib, 2 * mib + 16]);
+    assert_eq!(fx.pool.held.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let fx = Fx::new();
+    fx.pool.refuse_room.set(true);
+    let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+    assert_eq!(r.unwrap_err().code(), ErrorCode::CapacityExhausted);
+    assert!(
+        fx.calls().bakes.is_empty() && fx.calls().boots.is_empty(),
+        "nothing forked"
+    );
+    fx.assert_clean();
 }
