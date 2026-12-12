@@ -45,6 +45,8 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const SLP_POLL: Duration = Duration::from_millis(1);
 const SLP_CONNECT: Duration = Duration::from_millis(20);
 const SLP_TIMEOUT: Duration = Duration::from_millis(500);
+/// The metadata push's whole exchange (connect included).
+const MDS_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long [`Live::status_json`] gives the server (a loaded one may answer slower).
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often a ready instance's thread checks its VM and its stop flag.
@@ -189,6 +191,28 @@ pub fn admit(run_dir: &Path, dir: &Path, id: &str, res: Reservation) -> Result<A
     })
 }
 
+/// Checks, under the hot-tier lock, that `pages` more 2 MiB pages (the pool grown for them) and
+/// `ram` more bytes of RAM fit on top of every live instance's unconsumed promise, without
+/// reserving them: a checkpoint's staging copy and forks, admitted before it drains anyone.
+pub fn check_room(run_dir: &Path, pages: u64, ram: u64) -> Result<()> {
+    let _l = hot_lock(run_dir)?;
+    let root = instances_dir(run_dir);
+    if pages > 0 {
+        crate::hugepool::Pool::host(run_dir).ensure_usable(
+            || pages + outstanding_here(&root, None).0,
+            crate::backing::POOL_SLACK_PAGES,
+        )?;
+    }
+    if ram > 0 {
+        let meminfo = std::fs::read_to_string("/proc/meminfo")
+            .map_err(|e| PropelError::io("read", Path::new("/proc/meminfo"), e))?;
+        let avail = mem_available(&meminfo)
+            .ok_or_else(|| PropelError::Internal("/proc/meminfo has no MemAvailable".into()))?;
+        ram_admits(avail, outstanding_here(&root, None).1, ram)?;
+    }
+    Ok(())
+}
+
 // ---- restore ----------------------------------------------------------------------------------
 
 /// What an admission granted a restore: a pooled slot (netns built, egress set) with its bound
@@ -281,6 +305,28 @@ fn check_restoring(held: &Held, pid: u32, what: &str) -> Result<()> {
         )),
         None => Ok(()),
     }
+}
+
+/// Pushes the metadata service's state ([`crate::vsock::mds_set`]) at `spec.metadata_version`
+/// and records it. A guest that doesn't take it fails the restore: a clone answering with its
+/// snapshot's (or another instance's) identity is worse than no clone.
+fn push_mds(held: &Held, pid: u32, spec: &SpawnSpec, record: &mut Record, recorder: &Recorder) -> Result<()> {
+    let version = spec.metadata_version.max(1);
+    crate::vsock::mds_set(
+        &held.dir.join(config::VSOCK_UDS),
+        version,
+        record.mds_instance(),
+        record.metadata_or_empty(),
+        MDS_TIMEOUT,
+    )
+    .map_err(|e| {
+        check_restoring(held, pid, "during the metadata push")
+            .err()
+            .unwrap_or_else(|| restore_failure(format!("the metadata push failed: {e}"), &held.dir))
+    })?;
+    record.metadata_version = version;
+    recorder.set_mds(record.metadata.clone(), version);
+    Ok(())
 }
 
 /// Restores `spec` in the slot `p` grants, up to the clock step; [`Live::await_ready`] finishes
@@ -384,6 +430,9 @@ pub fn restore(spec: &SpawnSpec, dir: &Path, recorder: &Recorder, mut p: Prepare
             })
     })?;
     let t_stepped = Instant::now();
+    // Who the guest is now (a clone's plugins must never see its snapshot's identity), before
+    // any client is let in.
+    push_mds(&held, pid, spec, &mut record, recorder)?;
 
     let (direct, _) = slot.game();
     let ports = ports_of(spec, &slot);
@@ -588,6 +637,10 @@ impl Live {
                 ));
             }
             std::thread::sleep(SLP_POLL);
+        }
+        if self.record.metadata_version == 0 {
+            // A cold boot: its guest started with nothing to serve.
+            push_mds(&self.held, self.pid, spec, &mut self.record, &self.recorder)?;
         }
         let now = Instant::now();
         if let Some(f) = &self.held.forwarder {

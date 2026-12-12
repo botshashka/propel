@@ -20,6 +20,7 @@
 //! stop, every instance is killed and reaped, the slots are torn down and the hugepage pool goes
 //! back to its baseline.
 
+mod checkpoint;
 mod durable;
 mod reconcile;
 
@@ -43,11 +44,11 @@ use crate::store::{Store, StoreLock};
 use crate::{PropelError, Result};
 use propel_proto::ErrorCode;
 use propel_proto::api::{
-    AssetsInfo, BlobCreated, BuildPhase, CreateInstanceRequest, CreateSnapshotRequest, CreateVolumeRequest,
-    DeleteInstanceResponse, DeleteVolumeResponse, ExecKind, Health, HealthStatus, HibernatePhase,
-    HibernateRequest, HostSummary, HugepageInfo, HugepagePolicy, Instance, InstanceState, LogEvent,
-    MemoryBackingInfo, PruneRequest, PruneResponse, ReconcileReport, ResetRequest, SlotInfo, Snapshot,
-    Volume, WaitMode, WakePolicy, WakeRequest,
+    AssetsInfo, BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, CreateInstanceRequest,
+    CreateSnapshotRequest, CreateVolumeRequest, DeleteInstanceResponse, DeleteVolumeResponse, ExecKind,
+    Health, HealthStatus, HibernatePhase, HibernateRequest, HostSummary, HugepageInfo, HugepagePolicy,
+    Instance, InstanceState, LogEvent, MemoryBackingInfo, MetadataVersion, PruneRequest, PruneResponse,
+    ReconcileReport, ResetRequest, SlotInfo, Snapshot, Volume, WaitMode, WakePolicy, WakeRequest,
 };
 use propel_proto::guest::LaunchEgress;
 use serde_json::Value;
@@ -112,6 +113,8 @@ struct Live {
     thread: Option<JoinHandle<()>>,
     /// A volume-backed instance's control block.
     durable: Option<Arc<durable::Ctl>>,
+    /// An instance without a volume: where a checkpoint hands its thread the job.
+    ckpt: Option<checkpoint::Slot>,
 }
 
 #[derive(Default)]
@@ -151,6 +154,8 @@ impl Table {
                     clock_offset_ms: 0,
                     inject_entropy: true,
                     gateway_status: None,
+                    metadata: None,
+                    metadata_version: 0,
                 }),
                 live: false,
             }))
@@ -184,6 +189,8 @@ struct Inner {
     shut: AtomicBool,
     /// Wakes on join whose thread runs ([`durable`]'s `WakeInFlight`): `busy`.
     wakes_in_flight: AtomicUsize,
+    /// Held while metadata is pushed, so versions go out in order.
+    mds: Mutex<()>,
     _daemon_lock: std::fs::File,
 }
 
@@ -229,6 +236,7 @@ struct Start {
     reserved: Option<Reserved>,
     deadline: Option<Instant>,
     report: mpsc::Sender<Result<Instance>>,
+    ckpt: checkpoint::Slot,
 }
 
 fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -334,6 +342,7 @@ impl Supervisor {
             baseline,
             shut: AtomicBool::new(false),
             wakes_in_flight: AtomicUsize::new(0),
+            mds: Mutex::new(()),
             _daemon_lock: daemon_lock,
         });
         let gateways = inner.reconcile_gateways();
@@ -541,6 +550,8 @@ impl Inner {
             chunks: None,
             volume_disk: None,
             keep_slot: false,
+            metadata: None,
+            metadata_version: 1,
         }
     }
 
@@ -563,6 +574,7 @@ impl Inner {
         let mut table = guard(&self.table);
         let me = self.clone();
         let flag = stop.clone();
+        let ckpt = checkpoint::Slot::default();
         let start = Start {
             spec,
             recorder: recorder.clone(),
@@ -571,6 +583,7 @@ impl Inner {
             reserved,
             deadline,
             report: tx,
+            ckpt: ckpt.clone(),
         };
         let thread = std::thread::Builder::new()
             .name(format!("ins-{}", &id[id.len().saturating_sub(6)..]))
@@ -586,6 +599,7 @@ impl Inner {
                 stop,
                 thread: Some(thread),
                 durable: None,
+                ckpt: Some(ckpt),
             },
         );
         Ok((id, rx))
@@ -634,6 +648,7 @@ impl Inner {
             reserved,
             deadline,
             report,
+            ckpt,
         } = s;
         let dir = recorder.dir().to_path_buf();
         let mut kvm_retried = false;
@@ -680,18 +695,10 @@ impl Inner {
             report.send(Ok(live.record().instance.clone()));
             // Its slot is its own now: a reset's reservation has done its job.
             drop(reserved);
-            match live.hold() {
-                Ended::Stopped | Ended::Interrupted(_) => break None,
-                Ended::Crashed(r) => {
-                    crate::logln!(
-                        "propel serve: {} crashed: {}",
-                        spec.id,
-                        r.instance.error.as_ref().map_or("", |e| e.message.as_str())
-                    );
-                    break Some(r.instance);
-                }
-            }
+            break self.hold_ephemeral(live, &ckpt, spec.mem_mib);
         };
+        // A checkpoint that came too late is answered by its sender going away.
+        guard(&ckpt).take();
         let mut t = guard(&self.table);
         t.live.remove(&spec.id);
         if let Some(i) = outcome {
@@ -709,6 +716,59 @@ impl Inner {
             release_pool(self.run(), crate::backing::pages_for(spec.mem_mib.into()));
         }
         self.gate.released();
+    }
+
+    /// Holds a ready instance without a volume until it is killed or crashes (`Some`: the
+    /// record to list), or a checkpoint took its VM.
+    fn hold_ephemeral(
+        &self,
+        mut live: crate::instance::linux::Live,
+        ckpt: &checkpoint::Slot,
+        mem_mib: u32,
+    ) -> Option<Instance> {
+        loop {
+            match live.hold_until(&|| guard(ckpt).is_some()) {
+                Ended::Stopped => return None,
+                Ended::Crashed(r) => {
+                    crate::logln!(
+                        "propel serve: {} crashed: {}",
+                        r.instance.id,
+                        r.instance.error.as_ref().map_or("", |e| e.message.as_str())
+                    );
+                    return Some(r.instance);
+                }
+                Ended::Interrupted(l) => {
+                    let Some(job) = guard(ckpt).take() else {
+                        live = *l;
+                        continue;
+                    };
+                    let last = l.record().instance.clone();
+                    match self.capture(*l, &job, mem_mib) {
+                        Ok(c) => {
+                            job.finish(Ok(c));
+                            return None;
+                        }
+                        Err((Some(l), e)) => {
+                            crate::logln!("propel serve: checkpoint refused, still ready: {e}");
+                            job.finish(Err(e));
+                            live = *l;
+                        }
+                        Err((None, e)) => {
+                            crate::logln!("propel serve: checkpoint failed after the pause: {e}");
+                            // Listed as failed: its VM is gone, its slot idled.
+                            let failed = Instance {
+                                state: InstanceState::Failed,
+                                error: Some(e.to_object()),
+                                pid: None,
+                                ..last
+                            };
+                            job.finish(Err(e));
+                            return Some(failed);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Stops live instance `id` and waits until everything it held is released.
@@ -1082,6 +1142,9 @@ impl Backend for Supervisor {
         if let Some(n) = &req.name {
             crate::build::check_name(n)?;
         }
+        if let Some(m) = &req.metadata {
+            instance::check_metadata(m)?;
+        }
         let names: Vec<Option<String>> = (0..req.count)
             .map(|i| instance::instance_name(req.name.as_deref(), i, req.count))
             .collect();
@@ -1114,7 +1177,10 @@ impl Backend for Supervisor {
         };
         let specs = names
             .into_iter()
-            .map(|n| inner.spec(&plan, n, None, &k))
+            .map(|n| SpawnSpec {
+                metadata: req.metadata.clone(),
+                ..inner.spec(&plan, n, None, &k)
+            })
             .collect();
         let r = inner.start_all(specs, &k);
         drop(plan);
@@ -1170,7 +1236,11 @@ impl Backend for Supervisor {
             deadline: Some(Instant::now() + Duration::from_millis(req.timeout_ms.max(1))),
         };
         let plan = inner.plan(&r.instance.snapshot, false, k.deadline)?;
-        let spec = inner.spec(&plan, r.instance.name.clone(), Some(slot), &k);
+        let spec = SpawnSpec {
+            metadata: r.metadata.clone(),
+            metadata_version: r.metadata_version + 1,
+            ..inner.spec(&plan, r.instance.name.clone(), Some(slot), &k)
+        };
         // The old instance's slot goes to its successor alone, admitted ahead of every queued
         // spawn.
         let turn = inner.gate.turn(k.deadline, true)?;
@@ -1211,6 +1281,55 @@ impl Backend for Supervisor {
             inst.timings_ms.drain = Some(d.drain_ms);
         }
         i
+    }
+
+    fn checkpoint(&self, arg: &str, req: CheckpointRequest) -> Result<CheckpointResponse> {
+        self.inner.checkpoint(arg, req)
+    }
+
+    fn set_metadata(&self, arg: &str, metadata: Value) -> Result<MetadataVersion> {
+        let inner = &self.inner;
+        inner.refuse_if_shut()?;
+        instance::check_metadata(&metadata)?;
+        let l = inner.find(arg)?;
+        let no_vm = |state: InstanceState| PropelError::InUse {
+            kind: "instance".into(),
+            id: l.id.clone(),
+            dependents: vec![format!(
+                "it is {state}: metadata reaches a ready instance's guest only{}",
+                if state.is_sleeping() {
+                    " (wake it first)"
+                } else {
+                    ""
+                }
+            )],
+        };
+        let rec = guard(&inner.table)
+            .live
+            .get(&l.id)
+            .map(|x| x.recorder.clone())
+            .filter(|_| l.live)
+            .ok_or_else(|| no_vm(l.state()))?;
+        let _order = guard(&inner.mds);
+        let r = rec.get();
+        if r.instance.state != InstanceState::Ready {
+            return Err(no_vm(r.instance.state));
+        }
+        let version = r.metadata_version + 1;
+        crate::vsock::mds_set(
+            &l.dir.join(crate::fc::config::VSOCK_UDS),
+            version,
+            r.mds_instance(),
+            metadata.clone(),
+            CONTROL_TIMEOUT,
+        )?;
+        rec.set_mds(Some(metadata), version);
+        if r.instance.volume.is_some()
+            && let Ok(Listed { record: Some(r), .. }) = inner.find(&l.id)
+        {
+            inner.persist(&r);
+        }
+        Ok(MetadataVersion { version })
     }
 
     fn exec(&self, arg: &str, kind: ExecKind) -> Result<Value> {

@@ -37,7 +37,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
 - **`propel-proto`** — wire types only (serde + serde_json + hex), because it compiles into the
   static guest init. `guest` (the host↔guest contract: fixed identity, paths, devices, the kernel
   cmdline, `launch.json`), vsock port 53 STEP line codec and the hybrid-vsock handshake, port 52
-  control NDJSON with its frame budget, `line` (bounded line reads), HTTP API v1 DTOs, and
+  control NDJSON with its frame budget (`mds_set` pushes the metadata service's state), `mds`
+  (the guest metadata service's contract: port 7172, the 64 KiB cap, `MdsInstance`), `line`
+  (bounded line reads), HTTP API v1 DTOs, and
   `ErrorCode` with its HTTP status / CLI exit-code mapping. Types embedding core schemas are
   generic (`Snapshot<M>`, `CreateSnapshotRequest<R>`), so proto never depends on core.
 - **`propel-core`** — domain model. `recipe` (strict `propel.toml`; `[server] type =
@@ -73,8 +75,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `mc::slp` (Server List Ping), `mc::handshake` (the bounded Handshake + Login Start sniffer, the gateway's own
   answers — `serve_status`, `legacy_status`, `login_disconnect`, `asleep_status` — and
   the console-safe `transfer_host` / `safe_player` / `transfer_command`), `mc::join` (the
-  build's warmup join: an offline login as `PropelWarmup` through configuration into Play, at the
-  SLP's protocol, compression and Known Packs handled, bounded by one deadline),
+  build's warmup join: an offline login as `PropelWarmup` through configuration, closed the
+  moment the server sends `FinishConfiguration` (never acknowledged, so Paper never places the
+  player), at the SLP's protocol, compression and Known Packs handled, bounded by one deadline),
   `console` (ANSI stripping for `--expect`), `boot` (server images, readiness,
   `boot::linux::Instance` — a booted VM whose one resource guard tears everything down in order
   on drop). Build stack: `resolve` (Fill v3, Modrinth v2, url, path, files, world → verified
@@ -89,8 +92,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `Hypervisor` trait; `fc::vm::Firecracker` implements it on Linux), `build` (the §5.4 pipeline
   over a `Hypervisor` and `ImageOps`, so unit tests drive it with fakes; the bake writes the
   default `bukkit.yml` (`connection-throttle: -1`) unless `[[files]]` brings one, and with
-  `snapshot.warmup_join` the snapshot boot joins once, waits for `left the game` and has the
-  guest `forget_player` before settle and prep), `snapshots` (commit,
+  `snapshot.warmup_join` the snapshot boot joins once through configuration and has the guest
+  `forget_player` (a defensive scrub) before settle and prep), `snapshots` (commit,
   the hot tier in `snapshots::hot` — hugetlbfs through a shared mapping or tmpfs; `scan_pages`
   maps the staging file, skips holes and zero pages and copies on up to 4 threads — the disk tier,
   `warm`, `rm`, `prune` (expired and stale by default; `keep_expired` / `keep_stale`), `ensure_hot`,
@@ -125,7 +128,16 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   reconcile of `instances.d` (non-asleep → `stopped`, stale leases released), and wake on join
   (`gateway`: the kept slot's forwarder `Sleeping` on the status captured at ready and before the
   pause, persisted in the record; `wake_hook` runs `wake` on a thread; `reconcile_gateways`
-  re-binds them at start; `PUT …/wake` sets the `WakePolicy`); `daemon::fake`
+  re-binds them at start; `PUT …/wake` sets the `WakePolicy`); `daemon::supervisor::checkpoint`
+  is `snap` (`POST …/checkpoint`, rules in the portable `checkpoint` module: names, admission
+  sizes, the manifest with its `lineage`): admit under a priority turn (a hugetlbfs hot file
+  created up front) → reserve the slot → `handoff::drain` → a `Job` to the instance's own thread
+  (it holds its clients, waits for 0 players online, preps, pauses, `snapshot_and_kill`s; refused
+  before the pause it hands the VM back `ready`) → hot tier → commit → the successor restored
+  from the new snapshot into the reserved slot → forks. `PUT …/metadata` pushes `mds_set` under
+  the supervisor's `mds` lock; the `Recorder` owns an instance's metadata and version (`put`
+  never overwrites them, `set_mds` does), and every restore pushes it after STEP, before ready
+  (`instance::linux::push_mds`); `daemon::fake`
   (feature `testkit`) is a scripted backend for API and CLI tests on any host. A spawn keeps
   `store.lock` (shared) and the hot tier's warm lock until its restores have reported, even while
   queued for capacity, so neither `rm`/`prune` nor a conversion removes what they restore from:
@@ -142,7 +154,7 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   (so the exit code is the daemon's), and the `propel serve --session` auto-start for root
   without systemd. `build.rs` uploads the recipe's local inputs (deduped by `HEAD /v1/blobs`),
   streams the build and writes `propel.lock`; `snapshots.rs` and `instances.rs` render
-  `snapshots …` and `spawn|reset|ls|kill|exec|logs`; `serve.rs` checks the host (evicting its
+  `snapshots …` and `spawn|reset|snap|metadata set|ls|kill|exec|logs` (`--metadata` and `metadata set` take `JSON` or `@FILE`); `serve.rs` checks the host (evicting its
   own disk-backed hot tiers when they alone leave too little for an instance) and starts the
   daemon. `--json` prints the API's own object, unchanged. `testkit.rs` runs a fake-backed
   daemon in-process for the CLI tests, and `FakeLima` (a scripted `limactl` that starts and stops
@@ -171,8 +183,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   fields confined by `propel_proto::control::forget_player_problem`; `flush` asks the
   `propel-flush` plugin to save every world, then `syncfs`es the volume), durable mode (`/dev/vdb`, the
   volume, mounted rw at `/srv/server`; `guest/propel-flush.jar` linked into `plugins/` only
-  then), the JVM with its log store,
-  and the zombie reaper. The `testkit`
+  then), the JVM with its log store, `mds` (the metadata service on `127.0.0.1:7172`: a
+  thread per connection, at most 16, bounded heads and read timeouts, long polls on a condvar,
+  its state mirrored to `/run/propel/metadata.json`), and the zombie reaper. The `testkit`
   feature is a fake VM serving the real control and STEP code behind Firecracker's hybrid-vsock
   handshake, for host-side tests on any Unix.
 - **`xtask`** — `agent` (reproducible jar), `flush-plugin` (the same for
@@ -266,6 +279,18 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   its prefix replayed before any guest byte (encryption stays end to end), or gets a Login
   `Disconnect` — never a silent close. A kept slot is leased only by its keeper; `kill` unkeeps
   it (idle), and asleep instances never count as `busy`.
+- **A checkpoint admits before it drains:** the hot tier, the staging copy, the forks and their
+  slots are admitted (a hugetlbfs hot file created) before the slot is reserved or a player is
+  transferred; a shortfall leaves the instance untouched. A volume-backed instance is refused
+  (`durable_ineligible`). Its VM is paused only once the server lists 0 players online, and is
+  never resumed: refused before the pause, the VM is handed back `ready` and its gate let live
+  again; failed after it, the dropped `Handoff`/`Reserved` idle the gate, the staging and an
+  uncommitted hot file are removed, and the instance is listed `failed`.
+- **Metadata is pushed, never pulled:** the host sends `mds_set` over vsock 52 (on every restore
+  after STEP and before ready, and on `PUT …/metadata`); the guest's service listens on its own
+  loopback only, so neither side opens a connection to the other. A failed push fails the
+  restore. Versions start at 1 and only grow per instance (a reset's or checkpoint's successor
+  is `+1`).
 - **A committed hibernate snapshot is kept:** `snapshots rm` refuses one an `asleep` instance
   wakes from (`--force` leaves it `stopped`), and `prune` (any flag) keeps one a volume's
   `committed_snapshot` or an `asleep` record names.

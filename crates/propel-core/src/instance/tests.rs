@@ -54,6 +54,8 @@ fn spec() -> SpawnSpec {
         chunks: None,
         volume_disk: None,
         keep_slot: false,
+        metadata: None,
+        metadata_version: 1,
     }
 }
 
@@ -472,5 +474,76 @@ fn an_instances_dir_is_under_the_run_dirs_instances() {
     assert_eq!(
         dir_of(Path::new("/run/propel"), A),
         crate::store::instances_dir(Path::new("/run/propel")).join(A)
+    );
+}
+
+#[test]
+fn the_recorder_owns_the_metadata_put_never_overwrites_it() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = record(A, None, InstanceState::Starting);
+    r.metadata = Some(serde_json::json!({"team": "red"}));
+    let rec = Recorder::new(d.path(), r.clone());
+    // The instance thread's own copy (stale metadata) doesn't clobber what `set_mds` set.
+    rec.set_mds(Some(serde_json::json!({"team": "blue"})), 2);
+    r.instance.state = InstanceState::Ready;
+    r.metadata = None;
+    r.metadata_version = 0;
+    rec.put(&r);
+    let got = rec.get();
+    assert_eq!(got.instance.state, InstanceState::Ready);
+    assert_eq!(
+        (got.metadata, got.metadata_version),
+        (Some(serde_json::json!({"team": "blue"})), 2)
+    );
+    let on_disk = read_record(d.path()).unwrap();
+    assert_eq!(on_disk.metadata_version, 2);
+    assert_eq!(on_disk.metadata_or_empty(), serde_json::json!({"team": "blue"}));
+}
+
+#[test]
+fn a_record_names_itself_to_the_metadata_service() {
+    let mut s = spec();
+    s.slot = Some(5);
+    s.name = Some("lobby-1".into());
+    s.metadata = Some(serde_json::json!([1]));
+    let r = initial_record(&s);
+    assert_eq!(
+        (r.metadata.clone(), r.metadata_version),
+        (Some(serde_json::json!([1])), 0)
+    );
+    let m = r.mds_instance();
+    assert_eq!(
+        (m.id.as_str(), m.name.as_deref(), m.snapshot.as_str(), m.slot),
+        (
+            r.instance.id.as_str(),
+            Some("lobby-1"),
+            r.instance.snapshot.as_str(),
+            Some(5)
+        )
+    );
+    assert_eq!(m.created_at, r.instance.created_at);
+    assert_eq!(
+        record(A, None, InstanceState::Ready).metadata_or_empty(),
+        serde_json::json!({})
+    );
+    // Version 0 (never pushed) stays out of state.json; the spec's version defaults to 1.
+    assert!(
+        serde_json::to_value(&r)
+            .unwrap()
+            .get("metadata_version")
+            .is_none()
+    );
+    let back: SpawnSpec = serde_json::from_value({
+        let mut v = serde_json::to_value(&s).unwrap();
+        v.as_object_mut().unwrap().remove("metadata_version");
+        v
+    })
+    .unwrap();
+    assert_eq!(back.metadata_version, 1);
+    assert!(check_metadata(&serde_json::json!({"k": "v"})).is_ok());
+    let big = serde_json::json!({"k": "x".repeat(64 << 10)});
+    assert_eq!(
+        check_metadata(&big).unwrap_err().code(),
+        propel_proto::ErrorCode::InvalidArgument
     );
 }

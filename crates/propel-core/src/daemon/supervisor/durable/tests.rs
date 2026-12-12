@@ -40,6 +40,8 @@ fn record(n: u32, state: InstanceState, vol: Option<&str>) -> Record {
         clock_offset_ms: 0,
         inject_entropy: true,
         gateway_status: None,
+        metadata: None,
+        metadata_version: 0,
     }
 }
 
@@ -149,6 +151,7 @@ fn a_volume_is_attached_to_its_live_or_sleeping_instance() {
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
             durable: Some(Arc::new(Ctl::new("vol_a".into(), tx))),
+            ckpt: None,
         },
     );
     t.sleeping

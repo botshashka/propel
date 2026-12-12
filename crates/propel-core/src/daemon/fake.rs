@@ -6,12 +6,13 @@ use super::Backend;
 use crate::digest::Sha256Hex;
 use crate::{PropelError, Result};
 use propel_proto::api::{
-    AssetsInfo, BlobCreated, BuildPhase, ClonedFrom, CreateInstanceRequest, CreateSnapshotRequest,
-    CreateVolumeRequest, DeleteInstanceResponse, DeleteVolumeResponse, EnvClass, ExecKind, ExecResponse,
-    Health, HealthStatus, HibernatePhase, HibernatePlayers, HibernateRequest, HostSummary, HugepageInfo,
-    HugepagePolicy, Instance, InstancePort, InstanceState, LogEvent, MemoryBacking, MemoryBackingInfo,
-    PortProto, PortRole, PruneRequest, PruneResponse, ResetRequest, ShellExecResponse, SlotInfo, Snapshot,
-    Timings, Volume, VolumeLease, VolumeServer, WaitMode, WakePolicy, WakeRequest,
+    AssetsInfo, BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, CheckpointTimings,
+    ClonedFrom, CreateInstanceRequest, CreateSnapshotRequest, CreateVolumeRequest, DeleteInstanceResponse,
+    DeleteVolumeResponse, EnvClass, ExecKind, ExecResponse, Health, HealthStatus, HibernatePhase,
+    HibernatePlayers, HibernateRequest, HostSummary, HugepageInfo, HugepagePolicy, Instance, InstancePort,
+    InstanceState, LogEvent, MemoryBacking, MemoryBackingInfo, MetadataVersion, PortProto, PortRole,
+    PruneRequest, PruneResponse, ResetRequest, ShellExecResponse, SlotInfo, Snapshot, Timings, Volume,
+    VolumeLease, VolumeServer, WaitMode, WakePolicy, WakeRequest,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -68,6 +69,12 @@ pub struct FakeState {
     pub next_volume: u32,
     /// Restores (and cold boots) `wake` performed.
     pub wakes: u32,
+    /// What each instance's guest serves as metadata (by id), and its version.
+    pub metadata: BTreeMap<String, (Value, u64)>,
+    /// The last checkpoint request, as received.
+    pub last_checkpoint: Option<CheckpointRequest>,
+    /// Set: a checkpoint's forks fail with this (the snapshot and successor still succeed).
+    pub fork_error: Option<propel_proto::error::ErrorObject>,
 }
 
 #[derive(Debug, Default)]
@@ -501,6 +508,9 @@ impl Backend for FakeBackend {
         if req.wake.is_some() && req.volume.is_none() {
             return Err(PropelError::InvalidArgument("wake needs a volume".into()));
         }
+        if let Some(m) = &req.metadata {
+            crate::instance::check_metadata(m)?;
+        }
         if let Some(why) = req.wake.as_ref().and_then(WakePolicy::problem) {
             return Err(PropelError::InvalidArgument(why));
         }
@@ -570,6 +580,8 @@ impl Backend for FakeBackend {
                     ur0: None,
                 });
             }
+            let meta = req.metadata.clone().unwrap_or_else(|| serde_json::json!({}));
+            s.metadata.insert(i.id.clone(), (meta, 1));
             if let Some(arg) = req.volume.as_deref() {
                 let v = attach(&mut s, arg, &snap, &i.id)?;
                 i.volume = Some(v.id);
@@ -623,6 +635,123 @@ impl Backend for FakeBackend {
         s.instances.retain(|x| x.id != old.id);
         s.instances.push(i.clone());
         Ok(i)
+    }
+
+    fn checkpoint(&self, arg: &str, req: CheckpointRequest) -> Result<CheckpointResponse> {
+        let mut s = self.enter(
+            "checkpoint",
+            format!("checkpoint {arg} name={:?} spawn={}", req.name, req.spawn),
+        )?;
+        s.last_checkpoint = Some(req.clone());
+        crate::checkpoint::check_request(&req)?;
+        let old = find_instance(&s.instances, arg)
+            .cloned()
+            .ok_or_else(|| not_found("running instance", arg))?;
+        if let Some(v) = &old.volume {
+            return Err(crate::checkpoint::volume_refused(
+                &old.id,
+                old.volume_name.as_deref().unwrap_or(v),
+            ));
+        }
+        let free = s
+            .capacity
+            .saturating_sub(u32::try_from(s.instances.len()).unwrap_or(u32::MAX));
+        if req.spawn > free {
+            return Err(PropelError::CapacityExhausted {
+                resource: "instances (--max-instances)".into(),
+                need: u64::from(req.spawn),
+                available: u64::from(free),
+                retry_after_s: 1,
+            });
+        }
+        let parent = s
+            .snapshots
+            .iter()
+            .find(|x| snapshot_matches(x, &old.snapshot))
+            .cloned()
+            .ok_or_else(|| not_found("snapshot", &old.snapshot))?;
+        let parent_name = parent.manifest.get("name").and_then(Value::as_str);
+        let name = req.name.clone().unwrap_or_else(|| {
+            let taken: Vec<&str> = s
+                .snapshots
+                .iter()
+                .filter_map(|x| x.manifest.get("name").and_then(Value::as_str))
+                .collect();
+            crate::checkpoint::auto_name(parent_name, taken)
+        });
+        let id = format!("snp_01JQ9C{:020}", s.snapshots.len());
+        let mut snap = parent.clone();
+        snap.manifest.insert("id".into(), Value::String(id.clone()));
+        snap.manifest.insert("name".into(), Value::String(name.clone()));
+        snap.manifest.insert(
+            crate::checkpoint::LINEAGE.into(),
+            serde_json::json!({"kind": "checkpoint", "parent_snapshot": old.snapshot, "instance": old.id}),
+        );
+        s.snapshots.push(snap.clone());
+        let transferred = s.players.remove(&old.id).unwrap_or(0);
+        let (meta, version) = s
+            .metadata
+            .remove(&old.id)
+            .unwrap_or_else(|| (serde_json::json!({}), 0));
+        let n = s.next;
+        s.next += 1;
+        let mut succ = instance(n, old.name.clone(), &id);
+        succ.snapshot_name = Some(name.clone());
+        succ.slot = old.slot;
+        succ.ports = old.ports.clone();
+        succ.transferred = Some(transferred);
+        s.metadata.insert(succ.id.clone(), (meta.clone(), version + 1));
+        s.instances.retain(|x| x.id != old.id);
+        s.instances.push(succ.clone());
+        let live: Vec<String> = s.instances.iter().filter_map(|i| i.name.clone()).collect();
+        let names = crate::instance::auto_names(Some(&name), live.iter().map(String::as_str), req.spawn);
+        let mut forks = Vec::new();
+        let fork_error = s.fork_error.clone();
+        for f in names.into_iter().filter(|_| fork_error.is_none()) {
+            let n = s.next;
+            s.next += 1;
+            let mut i = instance(n, Some(f), &id);
+            i.snapshot_name = Some(name.clone());
+            s.metadata.insert(i.id.clone(), (meta.clone(), 1));
+            s.instances.push(i.clone());
+            forks.push(i);
+        }
+        Ok(CheckpointResponse {
+            snapshot: snap,
+            instance: succ,
+            forks,
+            fork_error,
+            transferred,
+            timings_ms: CheckpointTimings {
+                drain: (transferred > 0).then_some(20.0),
+                snapshot: Some(700.0),
+                blink: Some(900.0),
+                total: Some(1000.0),
+                ..CheckpointTimings::default()
+            },
+        })
+    }
+
+    fn set_metadata(&self, arg: &str, metadata: Value) -> Result<MetadataVersion> {
+        let mut s = self.enter("set_metadata", format!("set_metadata {arg} {metadata}"))?;
+        crate::instance::check_metadata(&metadata)?;
+        let id = match find_instance(&s.instances, arg) {
+            Some(i) => i.id.clone(),
+            None => {
+                let i = find_instance(&s.exited, arg).ok_or_else(|| not_found("instance", arg))?;
+                return Err(PropelError::InUse {
+                    kind: "instance".into(),
+                    id: i.id.clone(),
+                    dependents: vec![format!(
+                        "it is {}: metadata reaches a ready instance's guest only",
+                        i.state
+                    )],
+                });
+            }
+        };
+        let version = s.metadata.get(&id).map_or(0, |m| m.1) + 1;
+        s.metadata.insert(id, (metadata, version));
+        Ok(MetadataVersion { version })
     }
 
     fn exec(&self, arg: &str, kind: ExecKind) -> Result<Value> {

@@ -101,6 +101,13 @@ pub enum Cmd {
     Spawn(SpawnArgs),
     /// Kill an instance and restore a fresh one in the same slot and port.
     Reset(ResetArgs),
+    /// Snapshot a running instance where it stands; players stay connected, and a later
+    /// `reset` rolls back to this point.
+    #[command(visible_alias = "checkpoint")]
+    Snap(SnapArgs),
+    /// What an instance's guest serves on its metadata service (127.0.0.1:7172).
+    #[command(subcommand)]
+    Metadata(MetadataCmd),
     /// List instances.
     Ls(LsArgs),
     /// Run a console line (or, with --shell, a debug guest command).
@@ -144,6 +151,8 @@ impl Cmd {
             Cmd::Build(_) => "build",
             Cmd::Spawn(_) => "spawn",
             Cmd::Reset(_) => "reset",
+            Cmd::Snap(_) => "snap",
+            Cmd::Metadata(_) => "metadata",
             Cmd::Ls(_) => "ls",
             Cmd::Exec(_) => "exec",
             Cmd::Logs(_) => "logs",
@@ -299,6 +308,43 @@ pub struct SpawnArgs {
         conflicts_with = "no_wake_on_join"
     )]
     pub wake_hold: Option<HumanDuration>,
+    /// What the guest's metadata service serves: inline JSON, or `@FILE` (at most 64 KiB).
+    #[arg(long, value_name = "JSON|@FILE")]
+    pub metadata: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct SnapArgs {
+    /// Instance id/name (default: the only running instance).
+    pub instance: Option<String>,
+    /// The new snapshot's name (default: `<snapshot>-snap-<n>`, the lowest free n).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Also restore N more instances from the new snapshot.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 0,
+        value_parser = clap::value_parser!(u32).range(0..=i64::from(MAX_SPAWN_COUNT))
+    )]
+    pub fork: u32,
+    /// How long the instance that carries on (and each fork) may take to be ready.
+    #[arg(long, value_name = "DUR", default_value_t = READY_TIMEOUT)]
+    pub timeout: HumanDuration,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MetadataCmd {
+    /// Replace what a ready instance's guest serves; long polls in the guest wake at once.
+    Set {
+        /// `[INSTANCE] JSON|@FILE` (default instance: the only running one).
+        #[arg(
+            required = true,
+            num_args = 1..=2,
+            value_names = ["INSTANCE", "JSON|@FILE"]
+        )]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Debug, Args)]

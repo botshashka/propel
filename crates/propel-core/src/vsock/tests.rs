@@ -448,3 +448,28 @@ fn call_times_out_and_unsupported_ops_are_errors() {
         .unwrap_err();
     assert!(e.to_string().contains("guest sent"), "{e}");
 }
+
+#[test]
+fn mds_set_pushes_the_instance_and_metadata_into_the_guest() {
+    let vm = fake_vm(0, 0, false);
+    let inst = propel_proto::mds::MdsInstance {
+        id: "ins_a".into(),
+        name: Some("a".into()),
+        snapshot: "snp_a".into(),
+        snapshot_name: Some("lobby".into()),
+        slot: Some(3),
+        created_at: "2026-12-12T00:00:00Z".into(),
+    };
+    let meta = serde_json::json!({"team": "red"});
+    let v = mds_set(&vm.uds, 4, inst.clone(), meta.clone(), Duration::from_secs(5)).unwrap();
+    assert_eq!(v, 4);
+    let s = vm.mds.snapshot();
+    assert_eq!(
+        (s.version, s.instance.as_ref(), &*s.metadata),
+        (4, Some(&inst), &meta)
+    );
+    // The guest refuses version 0 ("never set"): invalid_argument.
+    let e = mds_set(&vm.uds, 0, inst, meta, Duration::from_secs(5)).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::InvalidArgument, "{e}");
+    assert_eq!(vm.mds.snapshot().version, 4, "a refused push changes nothing");
+}

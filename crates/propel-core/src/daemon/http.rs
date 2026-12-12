@@ -14,13 +14,13 @@ use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, head, post};
+use axum::routing::{any, get, head, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use propel_proto::api::{
-    API_HEADER, BuildEvent, BuildPhase, CreateInstanceRequest, CreateSnapshotRequest, CreateVolumeRequest,
-    ExecRequest, HibernateEvent, HibernatePhase, HibernateRequest, MAX_SPAWN_COUNT, NDJSON, PruneRequest,
-    ResetRequest, SHA256_HEADER, WakePolicy, WakeRequest,
+    API_HEADER, BuildEvent, BuildPhase, CheckpointRequest, CreateInstanceRequest, CreateSnapshotRequest,
+    CreateVolumeRequest, ExecRequest, HibernateEvent, HibernatePhase, HibernateRequest, MAX_SPAWN_COUNT,
+    NDJSON, PruneRequest, ResetRequest, SHA256_HEADER, WakePolicy, WakeRequest,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -223,6 +223,8 @@ pub fn router(backend: Arc<dyn Backend>, activity: Arc<Activity>) -> Router {
         .route("/v1/instances", post(spawn).get(list_instances))
         .route("/v1/instances/{id}", get(get_instance).delete(kill))
         .route("/v1/instances/{id}/reset", post(reset))
+        .route("/v1/instances/{id}/checkpoint", post(checkpoint))
+        .route("/v1/instances/{id}/metadata", put(set_metadata))
         .route("/v1/instances/{id}/exec", post(exec))
         .route("/v1/instances/{id}/logs", get(logs))
         .route("/v1/instances/{id}/hibernate", post(hibernate))
@@ -474,6 +476,25 @@ async fn reset(
 ) -> Result<Response, ApiError> {
     let _g = InFlight::new(&app.activity);
     Ok(Json(blocking(&app, move |b| b.reset(&id, req)).await?).into_response())
+}
+
+async fn checkpoint(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    ApiJson(req): ApiJson<CheckpointRequest>,
+) -> Result<Response, ApiError> {
+    let _g = InFlight::new(&app.activity);
+    Ok(created(&blocking(&app, move |b| b.checkpoint(&id, req)).await?))
+}
+
+/// The body is the metadata itself (any JSON; an empty body is `{}`).
+async fn set_metadata(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    ApiJson(metadata): ApiJson<serde_json::Value>,
+) -> Result<Response, ApiError> {
+    let _g = InFlight::new(&app.activity);
+    Ok(Json(blocking(&app, move |b| b.set_metadata(&id, metadata)).await?).into_response())
 }
 
 async fn exec(

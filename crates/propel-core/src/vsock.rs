@@ -482,6 +482,27 @@ pub fn console_lines(uds: &Path, lines: &[String], deadline: Instant) -> Result<
         .collect())
 }
 
+/// The guest's metadata service state ([`Op::MdsSet`]): who it is and the client's metadata at
+/// `version`. Returns the version the guest now serves.
+pub fn mds_set(
+    uds: &Path,
+    version: u64,
+    instance: propel_proto::mds::MdsInstance,
+    metadata: serde_json::Value,
+    timeout: Duration,
+) -> Result<u64> {
+    let (mut ctl, _) = Control::connect(uds, timeout)?;
+    let r: propel_proto::control::MdsSetResult = ctl.call(
+        Op::MdsSet {
+            version,
+            instance,
+            metadata,
+        },
+        timeout,
+    )?;
+    Ok(r.version)
+}
+
 /// A debug guest command (`exec --shell`).
 pub fn shell_exec(uds: &Path, argv: &[String], timeout: Duration) -> Result<ExecResult> {
     let (mut ctl, _) = Control::connect(uds, timeout)?;

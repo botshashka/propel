@@ -124,6 +124,8 @@ fn help_and_clap_version_exit_zero_and_list_every_command() {
         "build",
         "spawn",
         "reset",
+        "snap",
+        "metadata",
         "ls",
         "exec",
         "logs",
@@ -829,6 +831,8 @@ fn command_metadata_is_total() {
         &["build"],
         &["spawn", "s"],
         &["reset"],
+        &["snap"],
+        &["metadata", "set", "{}"],
         &["ls"],
         &["exec", "i", "l"],
         &["logs", "i"],
@@ -1088,6 +1092,10 @@ fn instance_commands_parse_their_flags() {
         &["spawn", "lp-demo", "--replace"],
         &["reset"],
         &["reset", "ins_1", "--timeout", "10s"],
+        &["snap", "a", "--name", "midgame", "--fork", "2", "--timeout", "1m"],
+        &["checkpoint", "--fork", "64"],
+        &["metadata", "set", "a", "{\"k\": 1}"],
+        &["spawn", "lp-demo", "--metadata", "@meta.json"],
         &[
             "spawn",
             "lp-demo",
@@ -1123,6 +1131,19 @@ fn instance_commands_parse_their_flags() {
         Cli::try_parse_from(std::iter::once("propel").chain(args.iter().copied()))
             .unwrap_or_else(|e| panic!("{args:?}: {e}"));
     }
+    for bad in [
+        &["snap", "--fork", "65"][..],
+        &["metadata", "set"],
+        &["metadata", "set", "a", "{}", "x"],
+    ] {
+        assert!(
+            Cli::try_parse_from(std::iter::once("propel").chain(bad.iter().copied())).is_err(),
+            "{bad:?}"
+        );
+    }
+    let cli = Cli::try_parse_from(["propel", "checkpoint"]).unwrap();
+    let Cmd::Snap(a) = cli.cmd else { panic!() };
+    assert_eq!((a.fork, a.timeout.as_millis(), a.name), (0, 30_000, None));
     // The backing is the daemon's (`serve --memory-backing`), not a spawn's.
     assert!(Cli::try_parse_from(["propel", "spawn", "s", "--memory-backing", "uffd"]).is_err());
     let cli = Cli::try_parse_from(["propel", "spawn", "s", "--no-inject-entropy", "--wait", "none"]).unwrap();
