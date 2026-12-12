@@ -193,6 +193,18 @@ fn stop_guards_running_instances() {
     assert!(r.err.contains("writing 2 disk tier(s)"), "{}", r.err);
     assert!(!m.lima.calls().iter().any(|c| c.starts_with("stop")));
     m.lima.fake.state().disk_tiers_pending = 0;
+    // A push still pending: stopping would cut it short (it resumes only with
+    // --remote-push-hibernate).
+    m.lima.fake.state().pushes_pending = 1;
+    let r = m.run(&["vm", "stop"]);
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert!(
+        r.err
+            .contains("runs 0 instance(s) and 0 build(s), pushing 1 snapshot(s);"),
+        "{}",
+        r.err
+    );
+    m.lima.fake.state().pushes_pending = 0;
     assert_eq!(m.run(&["vm", "stop"]).code, 0);
 }
 

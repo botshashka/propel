@@ -1096,6 +1096,15 @@ impl Inner {
                     .ok_or_else(|| volume::no_volume(&r.instance.id))?;
                 let lease = volume::acquire(store, &vol_id)?;
                 let vol = lease.record()?;
+                if self.cfg.remote.is_none()
+                    && let Some(snap) = durable::store_needed(store, &vol, r.instance.state, &self.cfg.host)
+                {
+                    // Left asleep: a cold boot would drop the RAM it slept with.
+                    return Err(crate::daemon::remote::no_store(&format!(
+                        "waking {} (its hibernate snapshot {snap} is in an object store only)",
+                        r.instance.id
+                    )));
+                }
                 let path = durable::wake_path(store, &vol, r.instance.state, &self.cfg.host, self.cfg.uffd);
                 let mut record = r.clone();
                 record.instance.state = InstanceState::Waking;

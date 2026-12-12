@@ -124,17 +124,25 @@ impl Telemetry {
     /// The counters now; `bytes_before_login` sums the reads before `login`.
     pub fn stats(&self, login: Option<Instant>) -> ChunkStats {
         let c = self.counts();
-        let (p50, p99) = crate::uffd::percentiles(c.waits.clone());
-        ChunkStats {
+        let waits = c.waits.clone();
+        let stats = ChunkStats {
             bytes_before_login: login.map(|at| c.reads.iter().filter(|(t, _)| *t < at).map(|(_, b)| b).sum()),
             bytes_total: c.bytes,
             requests: c.requests,
             retries: c.retries,
             chunk_failures: c.failures,
             stalls_over_100ms: c.stalls,
+            fault_wait_ms_p50: None,
+            fault_wait_ms_p99: None,
+            prefetch: Default::default(),
+        };
+        // Sorted with the lock released: the handler records into it on every fault.
+        drop(c);
+        let (p50, p99) = crate::uffd::percentiles(waits);
+        ChunkStats {
             fault_wait_ms_p50: p50.map(|us| us / 1000.0),
             fault_wait_ms_p99: p99.map(|us| us / 1000.0),
-            prefetch: Default::default(),
+            ..stats
         }
     }
 }

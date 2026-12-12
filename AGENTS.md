@@ -138,7 +138,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   frames so each chunk is fetched once; `open` re-fetches a missing index and HEADs `mem.chunks` before any fork), `push`
   (immutable objects, the manifest last, then `tiers.remote` recorded locally), `pull` (an id,
   `<fp>/<id>` or a public URL; verified before the commit; `--chunks` downloads the disk tier),
-  `lease` (5 min TTL, renewed every 60 s, refcounted per snapshot), `gc` (remote prune).
+  `lease` (5 min TTL, renewed every 60 s, refcounted per snapshot; GC counts one
+  pinning for a 5 min clock-skew grace past its expiry; released under its lock), `gc` (remote prune).
   `snapshots::drop_local_memory` drops the hot tier and `mem.chunks` once the remote tier is
   ready (the index stays).
   Volumes: `volume` (`propel.volume/v1` records, `create` = reflink copy of a snapshot's server
@@ -361,11 +362,13 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   lease, the index, `mem.chunks`) starts nothing and moves no generation; one after it kills the
   VM — a durable instance is `stopped` and cold-boots on its next wake (never retried from the
   snapshot), an ephemeral one is `crashed` with `remote_fetch_failed` and the chunk.
-- **A leased remote snapshot is never collected:** a host paging from one keeps a lease (written
-  before the restore, renewed every 60 s, 5 min TTL, deleted with its last instance); remote GC
-  keeps any snapshot with an unexpired lease from any host, and a volume's committed or a live
-  instance's snapshot here; it deletes a manifest before its objects. A failed push never undoes
-  a hibernate: the local disk tier stays authoritative.
+- **A leased remote snapshot is never collected:** a host paging from one, or pushing it, keeps
+  a lease (written before the restore or upload, renewed every 60 s, 5 min TTL, deleted with its
+  last user, under its lock); remote GC keeps any snapshot whose lease from any host is within 5
+  min (clock skew) of its expiry, re-reads the leases right before it removes one, and keeps a
+  volume's committed or a live instance's snapshot here; it deletes a manifest before its
+  objects. A failed push never undoes a hibernate: the local disk tier stays authoritative (a
+  restart resumes it with `--remote-push-hibernate`).
 - **Every server type has its own durability:** Folia (no save to trust) and Velocity (stateless)
   are refused a volume (`durable_ineligible`); Fabric flushes with `save-all flush`; a proxy's
   `reset`/`snap` transfers nobody (its players are kicked).

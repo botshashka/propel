@@ -635,6 +635,8 @@ snapshot is visible only once its `manifest.json` exists, so a listing without o
 interrupted upload. A host restoring from a remote tier holds a **lease** (`h_` + 16 hex digits,
 random, kept in `$PROPEL_HOME/remote-host-id`) for as long as an instance pages from it: written
 before the restore, rewritten every 60 s with a 5 min expiry, deleted when its last instance ends.
+Remote GC counts a lease as pinning until 5 min past its `expires_at` on its own clock (hosts'
+clocks may disagree by that much), so a host that dies pins a snapshot for at most 10 min.
 
 **Lazy restore.** A snapshot whose memory is only remote (`tiers.remote` ready, no hot or disk
 tier) restores with `memory_backing: "uffd-4k"`: the native userfaultfd handler pages each 2 MiB
@@ -649,8 +651,8 @@ get 10 s in all. Then:
 |---|---|
 | before the VM is forked (the lease, the index, `mem.chunks` missing) | `503 remote_fetch_failed` (`remote_store_failed` for the lease); nothing started, an `asleep` instance stays asleep, its volume's generation unmoved |
 | after the fork, a durable instance | the VM is killed, the instance is `stopped` with `remote_fetch_failed`; its generation moved on, so the snapshot is never retried and the next `wake` cold-boots the volume |
-| after the fork, an ephemeral instance | the VM is killed, the instance is `crashed` with `remote_fetch_failed` and `details.chunk` |
-| the store unreachable at a hibernate's push | the local disk tier stays authoritative; the push is retried in the background (1 s → 60 s) and holds `--idle-exit` off |
+| after the fork, an ephemeral instance | the VM is killed with `remote_fetch_failed` and `details.chunk`: a spawn still waiting for ready fails with it (the instance listed `failed`); a ready instance is `crashed` |
+| the store unreachable at a hibernate's push | the local disk tier stays authoritative; the push is retried in the background (1 s → 60 s) and holds `--idle-exit` off (and `propel vm stop` / an upgrade on macOS); a daemon restarted meanwhile resumes it with `--remote-push-hibernate` |
 
 #### `POST /v1/snapshots/{id}/push`
 
@@ -683,6 +685,12 @@ A snapshot already here gains what it lacks.
 **Response:** `201` and the [Snapshot](#snapshot) when it is new here, `200` when it was here
 already.
 
+**Trust.** A pull verifies that every object matches its manifest, and every chunk its index —
+which proves the objects are the publisher's, not that the publisher is trustworthy. A snapshot is
+a whole machine: its `vmstate` names the drive files Firecracker reopens on load, and its memory
+runs as the guest. Pull only from a store or URL whose publisher you would let run a VM on this
+host; a public URL is a trust decision, the same as running its image.
+
 #### Remote GC
 
 `POST /v1/snapshots/prune` with `{"remote": true}` lists the store and removes, manifest first,
@@ -694,7 +702,7 @@ then its leases and objects:
 | `superseded` | a hibernate snapshot of a volume here that commits another one now |
 | `incomplete` | no manifest an hour after its last upload (an interrupted push) |
 
-and keeps (`kept`, with why): `leased` (an unexpired lease, from any host), `committed` (a volume's
+and keeps (`kept`, with why): `leased` (a lease from any host, until 5 min past its expiry), `committed` (a volume's
 or asleep instance's snapshot here), `live` (a live instance restores from it), `uploading` (no
 manifest yet), `unknown` (a manifest this build can't read) and `current`.
 
@@ -1401,14 +1409,17 @@ values when they differ. `kind` is one of:
 | `image_missing` | a drive image is gone |
 | `image_size_mismatch` | a drive image has the wrong size |
 | `memory_lost` | memory-only, and its hot file is gone: it can never be restored |
+| `host_unknown` | this host's fingerprint can't be known (no Linux host with installed runtime assets) |
 
 A snapshot whose memory is only in an object store other than the daemon's (and not public) is
-`mismatch` on `artifacts.mem.tiers.remote.store`, the daemon's store as `host`.
+`mismatch` on `artifacts.mem.tiers.remote.store`, the daemon's store as `host`. An `asleep`
+instance whose hibernate snapshot is ineligible for that reason alone (a daemon started without
+`--remote-url`) is refused its wake (`invalid_argument`, naming the flag) and stays asleep, rather
+than cold-booting without the RAM it slept with.
 
 **`artifacts.mem.tiers.remote`** (absent unless pushed or pulled): `{state: "pending" | "ready",
 store, key_prefix, format, page_bytes, compression, index_sha256, chunks_sha256, bytes, public?}`.
 `store` is the endpoint and bucket (`https://host/bucket`), or the base URL of a public pull.
-| `host_unknown` | this host's fingerprint can't be known (no Linux host with installed runtime assets) |
 
 **Captured** `POST /v1/snapshots` → `201` (a rebuild of a recipe whose image was cached; the
 fingerprint hashes and image paths are shortened):

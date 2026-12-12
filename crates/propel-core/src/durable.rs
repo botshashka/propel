@@ -148,5 +148,29 @@ pub fn wake_path(
     WakePath::Restore(Box::new(m))
 }
 
+/// The committed hibernate snapshot of volume `v` when the only thing keeping an `asleep`
+/// instance from restoring it is a daemon started without an object store (its memory is only
+/// in one): its wake is refused, the instance left asleep, rather than cold-booting it and
+/// losing the RAM it slept with.
+pub fn store_needed(
+    store: &Store,
+    v: &VolumeRecord,
+    state: InstanceState,
+    host: &HostFacts,
+) -> Option<String> {
+    if state != InstanceState::Asleep {
+        return None;
+    }
+    let id = v.committed_snapshot.as_deref()?;
+    let m = crate::snapshots::load(store, id).ok()?;
+    let el = crate::snapshots::eligibility(store, &m, Some(host), Timestamp::now());
+    let only_store = !el.reasons.is_empty()
+        && el.reasons.iter().all(|r| {
+            r.field == "artifacts.mem.tiers.remote.store"
+                && r.host.as_ref().is_some_and(serde_json::Value::is_null)
+        });
+    only_store.then(|| id.to_owned())
+}
+
 #[cfg(test)]
 mod tests;

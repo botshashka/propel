@@ -21,8 +21,9 @@
 //! thread) is served as its one page, so a 2 MiB block never costs 512 `EEXIST`s. The kernel's
 //! answers: a full copy wakes the range; a partial one (a page already present) returns the
 //! bytes done, and the rest is resumed after skipping (and waking) the present page; `EAGAIN`
-//! with nothing done means the address space is changing (a pending `UFFD_EVENT_REMOVE`), so
-//! the fault is retried after the queue is drained; `ESRCH` means Firecracker's memory is gone
+//! with nothing done means the address space is changing (a pending `UFFD_EVENT_REMOVE`, which
+//! only a balloon causes), so the fault is retried after the queue is drained, its block from
+//! the start (one `EEXIST` per page the first attempt placed); `ESRCH` means Firecracker's memory is gone
 //! (the VM exited).
 //!
 //! **Lifecycle.** One thread per instance; [`linux::UffdServer`] stops and joins it on drop (a

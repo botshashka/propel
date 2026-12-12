@@ -796,7 +796,11 @@ impl Bridge {
         if self.current(&h) {
             return Ok(h);
         }
-        let busy = h.instances > 0 || h.prepares_in_flight > 0;
+        let busy = propel_core::daemon::busy_with(
+            h.instances as usize,
+            h.prepares_in_flight as usize,
+            h.background_jobs(),
+        );
         if !busy && self.payload.present() {
             say(&upgrading(Some(&h.build_id), &self.build_id));
             return self.upgrade(say);
@@ -812,8 +816,10 @@ impl Bridge {
             &h,
             if busy {
                 format!(
-                    "it is busy ({} instance(s), {} build(s)): let them finish or `propel kill --all`, or `propel vm upgrade --force` (kills them)",
-                    h.instances, h.prepares_in_flight
+                    "it is busy ({} instance(s), {} build(s), {} background job(s)): let them finish or `propel kill --all`, or `propel vm upgrade --force` (kills them)",
+                    h.instances,
+                    h.prepares_in_flight,
+                    h.background_jobs()
                 )
             } else {
                 "this dev build can't upgrade it: `cargo xtask dist --target aarch64-apple-darwin` (or `cargo xtask lima-dev` for the daemon)".into()

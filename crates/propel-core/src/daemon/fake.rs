@@ -594,6 +594,15 @@ impl Backend for FakeBackend {
             });
         }
         let snap = &mut s.snapshots[pos];
+        // As the real one: a snapshot with neither a disk tier nor a remote one already (memory
+        // only) has nothing to upload.
+        if tiers_mut(snap).is_some_and(|t| {
+            t.get("disk").is_none_or(Value::is_null) && t.get("remote").is_none_or(Value::is_null)
+        }) {
+            return Err(PropelError::InvalidArgument(format!(
+                "snapshot {id} can't be pushed: it has no ready disk tier"
+            )));
+        }
         if let Some(t) = tiers_mut(snap) {
             t.insert("remote".into(), remote_tier(&id, false));
             if req.drop_local {

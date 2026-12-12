@@ -206,6 +206,21 @@ pub struct Health {
     pub remote: Option<RemoteInfo>,
 }
 
+impl Health {
+    /// Pushes still uploading or waiting to retry (none without a store).
+    pub fn pushes_pending(&self) -> u32 {
+        self.remote.as_ref().map_or(0, |r| r.pushes_pending)
+    }
+
+    /// The background jobs an upgrade or a stop would cut short: disk tiers still being written
+    /// and pushes still pending.
+    pub fn background_jobs(&self) -> u32 {
+        self.disk_tiers_pending
+            .unwrap_or(0)
+            .saturating_add(self.pushes_pending())
+    }
+}
+
 /// What a daemon's startup reconcile found of a previous daemon (spec §3.2): v0.1 instances never
 /// survive a restart, so everything they held is swept.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -541,7 +556,7 @@ pub struct RemotePruned {
     pub id: String,
     pub key: String,
     /// `expired`, `superseded`, `incomplete` (removed); `leased`, `committed`, `live`,
-    /// `current`, `unknown` (kept).
+    /// `uploading`, `current`, `unknown` (kept).
     pub reason: String,
     pub bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

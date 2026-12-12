@@ -2199,6 +2199,24 @@ fn snapshots_push_pull_and_prune_remote() {
         d.calls()
     );
 
+    // A memory-only snapshot (no disk tier, nothing pushed yet) has nothing to upload.
+    {
+        let mut s = d.fake.state();
+        let snap = &mut s.snapshots[0];
+        let t = snap.manifest["artifacts"]["mem"]["tiers"]
+            .as_object_mut()
+            .unwrap();
+        t.insert("disk".into(), Value::Null);
+        t.remove("remote");
+    }
+    let r = d.run(&["--json", "snapshots", "push", "lp-demo"]);
+    assert_eq!((r.code, r.error().error.code), (2, ErrorCode::InvalidArgument));
+    assert!(
+        r.error().error.message.contains("no ready disk tier"),
+        "{}",
+        r.err
+    );
+
     // No object store: every remote command says how to configure one.
     d.fake.state().remote_unset = true;
     for args in [

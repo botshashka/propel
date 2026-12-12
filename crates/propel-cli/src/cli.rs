@@ -807,7 +807,7 @@ pub struct ServeArgs {
     /// PROPEL_REMOTE_SECRET_ACCESS_KEY or AWS_*, never the URL).
     #[arg(long, value_name = "URL", env = "PROPEL_REMOTE_URL")]
     pub remote_url: Option<String>,
-    /// The store's SigV4 region (`auto` for R2) [default: PROPEL_REMOTE_REGION, else us-east-1].
+    /// The store's SigV4 region (`auto` for R2) [default: PROPEL_REMOTE_REGION, else AWS_REGION, else us-east-1].
     #[arg(long, value_name = "REGION", requires = "remote_url")]
     pub remote_region: Option<String>,
     /// `path`: the bucket is the URL's first path segment; `virtual`: the host names it.
