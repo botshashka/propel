@@ -50,14 +50,20 @@ pub fn outcome(line: &str, nonce: &str) -> Option<Outcome> {
     }
 }
 
+/// How vanilla 26.x logs a console command's feedback: `[10:23:16] [Server thread/INFO]: System
+/// chat: Saved the game` (captured from Fabric 26.3).
+const SYSTEM_CHAT: &str = "System chat: ";
+
 /// Whether `line` is the server's own `Saved the game`: the whole message after one `[…]: ` log
-/// header (vanilla's `[12:00:00] [Server thread/INFO]: ` included), so no chat line counts.
+/// header (vanilla's `[12:00:00] [Server thread/INFO]: ` included), bare or as vanilla's
+/// `System chat: ` feedback, so no player's chat line counts.
 pub fn saved(line: &str) -> bool {
     let line = strip_csi(line);
     let Some(at) = line.find("]: ") else {
         return false;
     };
-    line.starts_with('[') && line[at + 3..].trim_end() == SAVED
+    let msg = line[at + 3..].trim_end();
+    line.starts_with('[') && msg.strip_prefix(SYSTEM_CHAT).unwrap_or(msg) == SAVED
 }
 
 /// `s` without its ANSI CSI sequences (`ESC [ … final byte`).
@@ -185,6 +191,8 @@ mod tests {
             "[12:00:00 INFO]: Saved the game",
             "\u{1b}[0m[12:00:00] [Server thread/INFO]: Saved the game\u{1b}[0m",
             "[12:00:00] [Server thread/INFO]: Saved the game  ",
+            // Fabric 26.3's own line, captured.
+            "[10:23:16] [Server thread/INFO]: System chat: Saved the game",
         ] {
             assert!(saved(yes), "{yes}");
         }
@@ -196,6 +204,9 @@ mod tests {
             "[12:00:00] [Server thread/INFO]: Saving the game (this may take a moment!)",
             "[12:00:00] [Server thread/INFO]: Saved the game!",
             "x [12:00:00 INFO]: Saved the game",
+            "[12:00:00] [Server thread/INFO]: System chat: Saving the game (this may take a moment!)",
+            "[12:00:00] [Server thread/INFO]: <Bob> System chat: Saved the game",
+            "[12:00:00] [Server thread/INFO]: System chat: System chat: Saved the game",
         ] {
             assert!(!saved(no), "{no}");
         }

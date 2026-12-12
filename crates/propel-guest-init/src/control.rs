@@ -1441,8 +1441,8 @@ done"#;
 while read -r l; do
   echo "[12:00:01] [Server thread/INFO]: <Bob> Saved the game"
   if [ "$l" = "save-all flush" ]; then
-    echo "[12:00:01] [Server thread/INFO]: Saving the game (this may take a moment!)"
-    echo "[12:00:01] [Server thread/INFO]: Saved the game"
+    echo "[12:00:01] [Server thread/INFO]: System chat: Saving the game (this may take a moment!)"
+    echo "[12:00:01] [Server thread/INFO]: System chat: Saved the game"
   fi
 done"#;
 
