@@ -814,7 +814,7 @@ fn setup_and_doctor_pass_on_gvisor_without_kvm() {
     assert!(r.out.contains("! KVM"), "{}", r.out);
     assert!(
         r.out
-            .contains("✓ Backend         no KVM: gVisor (no page sharing, ~0.85 GB per Paper instance)"),
+            .contains("✓ Backend         no KVM: gVisor (no page sharing, ~1.5 GiB per Paper instance)"),
         "{}",
         r.out
     );
@@ -861,6 +861,15 @@ fn setup_and_doctor_pass_on_gvisor_without_kvm() {
     let e = crate::serve::decide(&h.ctx(), &serve_args(&["--backend", "firecracker"])).unwrap_err();
     assert_eq!(e.code(), ErrorCode::EnvUnsupported);
     assert!(e.to_string().contains("no /dev/kvm"), "{e}");
+    // Nor a remote tier, refused before the daemon starts.
+    let Err(e) = crate::serve::plan(
+        &h.ctx(),
+        &serve_args(&["--remote-url", "http://127.0.0.1:9/bucket"]),
+    ) else {
+        panic!("a remote tier on gVisor was planned");
+    };
+    assert_eq!(e.code(), ErrorCode::EnvUnsupported);
+    assert!(e.to_string().contains("remote tiers (--remote-url)"), "{e}");
 }
 
 /// Without KVM and without gVisor installed, `serve` names both and how to get gVisor.
@@ -885,7 +894,12 @@ fn a_forced_gvisor_setup_sticks_on_a_kvm_host() {
     let h = Host::new(golden("aws-kvm-nested.json"));
     let r = h.run(&["setup", "--backend", "gvisor"]);
     assert_eq!(r.code, 0, "{}", r.err);
-    assert!(r.out.contains("✓ Backend         gVisor sandboxes"), "{}", r.out);
+    assert!(
+        r.out
+            .contains("✓ Backend         gVisor sandboxes (no page sharing, ~1.5 GiB per Paper instance)\n"),
+        "{}",
+        r.out
+    );
     assert!(r.out.contains("gVisor release-20261207.3"), "{}", r.out);
     let unit = std::fs::read_to_string(h.sysroot().join(propel_core::setup::SERVICE_PATH)).unwrap();
     assert!(unit.contains(" serve --backend gvisor\n"), "{unit}");

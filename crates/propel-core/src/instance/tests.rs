@@ -585,6 +585,20 @@ fn a_gvisor_sandbox_reserves_ram_and_counts_its_cgroup() {
     assert_eq!(cgroup_of("1:name=systemd:/x\n0::/a/b\n"), Some("a/b"));
     assert_eq!(cgroup_of("0::/\n"), None, "the root: nothing to read");
     assert_eq!(cgroup_of("1:cpu:/x\n"), None, "cgroup v1 only");
+    // Only a sandbox's own cgroup counts: the service's holds every sandbox's usage.
+    let id = instance_id();
+    let own = format!("0::/propel/instances/{id}\n");
+    assert_eq!(
+        sandbox_cgroup(&own),
+        Some(format!("propel/instances/{id}").as_str())
+    );
+    assert_eq!(sandbox_cgroup("0::/system.slice/propel.service\n"), None);
+    assert_eq!(sandbox_cgroup("0::/\n"), None);
+    // Its anon and shmem (the memfd), never its page cache.
+    let stat = "anon 1048576\nfile 999999999\nkernel 4096\nshmem 2097152\nshmem_thp 0\nfile_mapped 7\n";
+    assert_eq!(sandbox_bytes(stat), 3 << 20);
+    assert_eq!(sandbox_bytes("anon x\nfile 5\n"), 0);
+    assert_eq!(sandbox_bytes(""), 0);
     // A sandbox's memory file is named like a file backing's (never loaded by Firecracker).
     assert_eq!(
         mem_backend(MemoryBacking::Memfd, Path::new("/h")),

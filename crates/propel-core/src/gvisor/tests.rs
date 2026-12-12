@@ -71,8 +71,8 @@ fn a_runtime_comes_from_a_gvisor_install_only() {
     assert_eq!(rt.roots, store.gvisor_roots());
     assert_eq!(rt.assets_hash, hash());
     // One root per server image, under the roots dir.
-    let a = rt.root_dir(Path::new("/var/lib/propel/images/sha256-a.ext4"));
-    let b = rt.root_dir(Path::new("/var/lib/propel/images/sha256-b.ext4"));
+    let a = rt.root_dir(Path::new("/var/lib/propel/images/sha256-a.ext4"), "1:2:3:4.5");
+    let b = rt.root_dir(Path::new("/var/lib/propel/images/sha256-b.ext4"), "1:2:3:4.5");
     assert_ne!(a, b);
     assert_eq!(a.parent(), Some(rt.roots.as_path()));
     // A Firecracker install has no runsc.
@@ -82,14 +82,23 @@ fn a_runtime_comes_from_a_gvisor_install_only() {
 #[test]
 fn a_root_key_names_the_rootfs_and_the_image() {
     let img = Path::new("/var/lib/propel/images/sha256-a.ext4");
-    let k = root_key(&hash(), img);
+    let k = root_key(&hash(), img, "1:2:3:4.5");
     assert!(k.starts_with("r-") && k.len() == 34, "{k}");
     assert!(k[2..].bytes().all(|b| b.is_ascii_hexdigit()));
-    assert_eq!(k, root_key(&hash(), img), "deterministic");
+    assert_eq!(k, root_key(&hash(), img, "1:2:3:4.5"), "deterministic");
     let other: Digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
         .parse()
         .unwrap();
-    assert_ne!(k, root_key(&other, img), "another rootfs, another root");
+    assert_ne!(
+        k,
+        root_key(&other, img, "1:2:3:4.5"),
+        "another rootfs, another root"
+    );
+    assert_ne!(
+        k,
+        root_key(&hash(), img, "1:2:9:4.5"),
+        "another file, another root"
+    );
 }
 
 #[test]
@@ -306,7 +315,7 @@ fn only_propel_g_with_a_number_is_an_inner_netns() {
 fn the_summaries_say_what_the_backend_costs() {
     assert_eq!(
         SUMMARY,
-        "no KVM: gVisor (no page sharing, ~0.85 GB per Paper instance)"
+        "no KVM: gVisor (no page sharing, ~1.5 GiB per Paper instance)"
     );
     assert!(FORCED.contains("--backend gvisor"));
 }
@@ -315,4 +324,73 @@ fn the_summaries_say_what_the_backend_costs() {
 #[test]
 fn the_cgroup_mount_is_the_instance_cgroups() {
     assert_eq!(CGROUP_FS, crate::fc::cgroup::CGROUP_ROOT);
+}
+
+#[test]
+fn only_port_52_exposes_the_control_server() {
+    assert!(exposes_control([25575u16, 52].into_iter()));
+    assert!(!exposes_control([25575u16, 8100, 53].into_iter()));
+    assert!(!exposes_control(std::iter::empty()));
+}
+
+fn launch() -> propel_proto::guest::LaunchConfig {
+    let mut c = propel_proto::guest::LaunchConfig::new(vec!["-Xms1G".into(), "-Xmx1G".into()]);
+    c.vm.run_mib = 77;
+    c.vm.tmp_mib = 33;
+    c
+}
+
+fn launch_tree(base: &Path) -> PathBuf {
+    let launch = launch();
+    let p = base.join("srv/server").join(propel_proto::guest::LAUNCH_PATH);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, serde_json::to_vec(&launch).unwrap()).unwrap();
+    p
+}
+
+#[test]
+fn launch_json_is_read_from_a_root_without_following_a_link() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = Path::new("srv/server");
+    let p = launch_tree(d.path());
+    let want = launch();
+    let got = read_launch(d.path(), srv).unwrap();
+    assert_eq!(
+        (got.vm.run_mib, got.vm.tmp_mib),
+        (want.vm.run_mib, want.vm.tmp_mib)
+    );
+    // A server dir read directly (a bake's scratch).
+    let got = read_launch(&d.path().join("srv/server"), Path::new("")).unwrap();
+    assert_eq!(got.vm.run_mib, want.vm.run_mib);
+
+    // The guest made it a link (to a device, or any host file): refused, never followed.
+    std::fs::remove_file(&p).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", &p).unwrap();
+    let e = read_launch(d.path(), srv).unwrap_err();
+    assert!(e.to_string().contains("symlink"), "{e}");
+    // A link higher up too.
+    std::fs::remove_file(&p).unwrap();
+    let real = d.path().join("elsewhere");
+    std::fs::rename(d.path().join("srv/server/.propel"), &real).unwrap();
+    std::os::unix::fs::symlink(&real, d.path().join("srv/server/.propel")).unwrap();
+    let e = read_launch(d.path(), srv).unwrap_err();
+    assert!(e.to_string().contains("symlink"), "{e}");
+    std::fs::remove_file(d.path().join("srv/server/.propel")).unwrap();
+
+    // Not a regular file, or too big: refused before reading.
+    std::fs::create_dir_all(&p).unwrap();
+    let e = read_launch(d.path(), srv).unwrap_err();
+    assert!(e.to_string().contains("not a regular file"), "{e}");
+    std::fs::remove_dir(&p).unwrap();
+    let f = std::fs::File::create(&p).unwrap();
+    f.set_len(LAUNCH_MAX + 1).unwrap();
+    let e = read_launch(d.path(), srv).unwrap_err();
+    assert!(e.to_string().contains("not a regular file of at most"), "{e}");
+    // Missing, or not JSON: the path names it.
+    std::fs::write(&p, b"{").unwrap();
+    let e = read_launch(d.path(), srv).unwrap_err();
+    assert!(e.to_string().contains("launch.json"), "{e}");
+    std::fs::remove_file(&p).unwrap();
+    let e = read_launch(d.path(), srv).unwrap_err();
+    assert!(e.to_string().contains("launch.json"), "{e}");
 }

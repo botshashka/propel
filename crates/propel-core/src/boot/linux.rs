@@ -593,7 +593,8 @@ pub(crate) fn snapshot_held(
 ) -> crate::Result<crate::vm::SnapshotFiles> {
     let t = Instant::now();
     if let Some(sb) = &held.sandbox {
-        sb.checkpoint(dst.path())?;
+        // Like Firecracker's snapshot/create: the whole memory is written.
+        sb.checkpoint(dst.path(), crate::fc::vm::snapshot_timeout(mem_mib))?;
         let (vmstate, mem, meta) = crate::gvisor::linux::checkpoint_files(dst.path());
         return Ok(crate::vm::SnapshotFiles {
             vmstate,

@@ -40,9 +40,9 @@ use std::path::{Path, PathBuf};
 pub mod linux;
 
 /// What `doctor` and `serve` say about the backend.
-pub const SUMMARY: &str = "no KVM: gVisor (no page sharing, ~0.85 GB per Paper instance)";
+pub const SUMMARY: &str = "no KVM: gVisor (no page sharing, ~1.5 GiB per Paper instance)";
 /// The same, when `--backend gvisor` forced it on a host with KVM.
-pub const FORCED: &str = "gVisor (--backend gvisor; no page sharing, ~0.85 GB per Paper instance)";
+pub const FORCED: &str = "gVisor (--backend gvisor; no page sharing, ~1.5 GiB per Paper instance)";
 
 /// `runsc`'s global flags besides `--root`: the platform without KVM, gVisor's own netstack
 /// (checkpointable TCP), and the root's writes kept in sandbox memory.
@@ -59,6 +59,11 @@ pub const BUNDLE_DIR: &str = "bundle";
 pub const CHECKPOINT_IMG: &str = "checkpoint.img";
 pub const PAGES_IMG: &str = "pages.img";
 pub const PAGES_META_IMG: &str = "pages_meta.img";
+/// The shm dir holding each restore's image dir (`<shm>/gvisor/<instance>`).
+pub const IMAGES_DIR: &str = "gvisor";
+/// The most of `launch.json` the host reads from a sandbox root (the guest could have written
+/// it during the bake).
+pub const LAUNCH_MAX: u64 = 1 << 20;
 /// The nsfs bind mount runsc leaves in its `--root`.
 pub const NULL_NETNS: &str = "null-netns";
 /// The sandbox's own netns: `propel-g<n>` for slot `n`.
@@ -115,18 +120,56 @@ impl Runtime {
         })
     }
 
-    /// Where the sandbox root for server image `image` lives.
-    pub fn root_dir(&self, image: &Path) -> PathBuf {
-        self.roots.join(root_key(&self.assets_hash, image))
+    /// Where the sandbox root for server image `image` (identified by `ident`, see
+    /// [`root_key`]) lives.
+    pub fn root_dir(&self, image: &Path, ident: &str) -> PathBuf {
+        self.roots.join(root_key(&self.assets_hash, image, ident))
     }
 }
 
-/// A sandbox root's directory name: one per (rootfs, server image). Server images are
-/// immutable and named by their bake key, so the path names the content; a restore finds the
-/// root its snapshot was taken on from the manifest's image path.
-pub fn root_key(assets_hash: &Digest, image: &Path) -> String {
-    let d = crate::digest::Sha256Hex::of(format!("{assets_hash}\n{}", image.display()).as_bytes());
+/// A sandbox root's directory name: one per (rootfs, server image file). An image is named by
+/// its bake key and never changes once published, but `prune` may remove it and a later bake
+/// publish different bytes under the same name, so `ident` (the file's device, inode, size and
+/// mtime) tells the two apart: a restore never runs on a previous bake's root.
+pub fn root_key(assets_hash: &Digest, image: &Path, ident: &str) -> String {
+    let d = crate::digest::Sha256Hex::of(format!("{assets_hash}\n{}\n{ident}", image.display()).as_bytes());
     format!("r-{}", &d.to_string()[..32])
+}
+
+/// Whether guest ports `ports` include the control port (refused on gVisor: a slot port is
+/// forwarded by the root daemon, past the host's guard).
+pub fn exposes_control(mut ports: impl Iterator<Item = u16>) -> bool {
+    ports.any(|p| u32::from(p) == propel_proto::vsock::CONTROL_PORT)
+}
+
+/// `launch.json` of the server dir `server` beneath `base` (`server` relative, possibly
+/// empty). The guest may have written it during the bake, so no component may be a symlink,
+/// the file must be a regular one (opened without following a link) and at most
+/// [`LAUNCH_MAX`] bytes are read.
+pub fn read_launch(base: &Path, server: &Path) -> crate::Result<guest::LaunchConfig> {
+    use crate::PropelError;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let rel = server.join(guest::LAUNCH_PATH);
+    let p = base.join(&rel);
+    crate::fsx::check_no_symlinks(base, &rel)?;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&p)
+        .map_err(|e| PropelError::io("read", &p, e))?;
+    let meta = f.metadata().map_err(|e| PropelError::io("stat", &p, e))?;
+    if !meta.is_file() || meta.len() > LAUNCH_MAX {
+        return Err(PropelError::Internal(format!(
+            "{}: not a regular file of at most {LAUNCH_MAX} bytes",
+            p.display()
+        )));
+    }
+    let mut b = Vec::new();
+    f.take(LAUNCH_MAX)
+        .read_to_end(&mut b)
+        .map_err(|e| PropelError::io("read", &p, e))?;
+    guest::LaunchConfig::parse(&b).map_err(|e| PropelError::Internal(format!("{}: {e}", p.display())))
 }
 
 /// The sandbox netns of slot `slot`.

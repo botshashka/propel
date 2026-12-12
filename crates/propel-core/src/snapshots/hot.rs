@@ -488,6 +488,17 @@ impl HotEnv for PlainDirs {
 #[derive(Debug, Clone)]
 pub struct SystemHot {
     pub store: crate::store::Store,
+    /// gVisor: a tmpfs hot file is admitted against RAM like a sandbox
+    /// ([`tmpfs_admits`]), since there it is every restore's tier, not an opt-in one.
+    pub admit_ram: bool,
+}
+
+/// Whether RAM (`meminfo`) admits a tmpfs hot file of `bytes` beside live instances' unconsumed
+/// promises `outstanding` (the same rule as a sandbox's, [`crate::instance::ram_admits`]).
+pub fn tmpfs_admits(meminfo: &str, outstanding: u64, bytes: u64) -> Result<()> {
+    let avail = crate::instance::mem_available(meminfo)
+        .ok_or_else(|| PropelError::Internal("/proc/meminfo has no MemAvailable".into()))?;
+    crate::instance::ram_admits(avail, outstanding, bytes)
 }
 
 #[cfg(target_os = "linux")]
@@ -513,6 +524,14 @@ impl HotEnv for SystemHot {
     fn create(&self, kind: &HotKind, path: &Path, bytes: u64) -> Result<HotFile> {
         self.check(kind)?;
         if *kind != HotKind::Hugetlbfs {
+            if self.admit_ram {
+                // Held until the file exists, like a sandbox's admission.
+                let _l = self.host_lock()?;
+                let meminfo = std::fs::read_to_string("/proc/meminfo")
+                    .map_err(|e| PropelError::io("read", Path::new("/proc/meminfo"), e))?;
+                let outstanding = crate::instance::linux::outstanding_here(&self.store.instances(), None).1;
+                tmpfs_admits(&meminfo, outstanding, bytes)?;
+            }
             return HotFile::create(kind, path, bytes);
         }
         // Held until the mapping exists: its pages then count as reserved, not usable. Live
@@ -695,6 +714,19 @@ mod tests {
     }
 
     #[test]
+    fn a_gvisor_tmpfs_hot_file_needs_room_in_ram() {
+        let mib = 1u64 << 20;
+        let meminfo =
+            |avail_mib: u64| format!("MemTotal: 8000000 kB\nMemAvailable: {} kB\n", avail_mib << 10);
+        // The file, live instances' unconsumed promises and the 512 MiB headroom.
+        tmpfs_admits(&meminfo(2560), 512 * mib, 1536 * mib).unwrap();
+        let e = tmpfs_admits(&meminfo(2559), 512 * mib, 1536 * mib).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted, "{e}");
+        let e = tmpfs_admits("MemTotal: 1 kB\n", 0, 1).unwrap_err();
+        assert!(e.to_string().contains("MemAvailable"), "{e}");
+    }
+
+    #[test]
     fn hot_files_are_zero_filled_and_bounded() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("x/hot.mem");
@@ -748,7 +780,10 @@ mod tests {
     fn a_hugetlbfs_hot_tier_on_the_real_host() {
         let d = tempfile::tempdir().unwrap();
         let store = crate::store::Store::new(&d.path().join("home"), &d.path().join("run"));
-        let env = SystemHot { store: store.clone() };
+        let env = SystemHot {
+            store: store.clone(),
+            admit_ram: false,
+        };
         let pool = || {
             let r = |f: &str| {
                 std::fs::read_to_string(format!("{}/{f}", crate::probe::HUGEPAGES_2M_SYSFS))

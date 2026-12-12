@@ -412,7 +412,7 @@ fn render_setup(
     };
     let backend = match r.backend {
         BackendId::Firecracker => "Firecracker microVMs".to_owned(),
-        BackendId::Gvisor => propel_core::gvisor::SUMMARY.replace("no KVM: ", "gVisor sandboxes; "),
+        BackendId::Gvisor => propel_core::gvisor::SUMMARY.replace("no KVM: gVisor", "gVisor sandboxes"),
     };
     let mut rows = vec![
         ("Backend", backend),

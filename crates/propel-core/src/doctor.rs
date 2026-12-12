@@ -522,7 +522,7 @@ pub fn linux_report_for(
         }
     };
 
-    checks.push(assets_check(&assets));
+    checks.push(assets_check(&assets, SETUP));
 
     let host = DoctorHost {
         os: Os::Linux,
@@ -548,8 +548,9 @@ pub fn linux_report_for(
 fn gvisor_report(f: &HostFacts, c: probe::Classification, assets: AssetsStatus) -> DoctorReport {
     let mut kvm = kvm_check(f, Some(c.env));
     // Without KVM: a warning, its fix how to get Firecracker back (gVisor runs here meanwhile).
-    // With KVM, gVisor was asked for (`--backend gvisor`).
-    let forced = kvm.status == Status::Pass;
+    // With KVM (root-only for this user included: the daemon is root), gVisor was asked for
+    // (`--backend gvisor`).
+    let forced = kvm.status != Status::Fail;
     let summary = if forced {
         crate::gvisor::FORCED
     } else {
@@ -571,7 +572,15 @@ fn gvisor_report(f: &HostFacts, c: probe::Classification, assets: AssetsStatus) 
         check("memory_backing", "Memory backing", Status::Pass, propel_proto::api::MemoryBacking::Memfd.as_str())
             .detail(summary),
     ];
-    checks.push(assets_check(&assets));
+    // Where KVM works a plain `setup` installs Firecracker: gVisor has to be asked for there too.
+    checks.push(assets_check(
+        &assets,
+        if forced {
+            "sudo propel setup --backend gvisor"
+        } else {
+            SETUP
+        },
+    ));
     let host = DoctorHost {
         os: Os::Linux,
         arch: f.arch.as_str().into(),
@@ -595,19 +604,21 @@ fn gvisor_report(f: &HostFacts, c: probe::Classification, assets: AssetsStatus) 
     }
 }
 
-fn assets_check(assets: &AssetsStatus) -> Check {
+/// What installs the runtime assets `auto` picks.
+const SETUP: &str = "sudo propel setup";
+
+/// The runtime assets' check; `setup` is the command that installs them.
+fn assets_check(assets: &AssetsStatus, setup: &str) -> Check {
     let a = match assets.state {
         AssetsState::Installed => check("assets", "Runtime assets", Status::Pass, assets.summary.clone()),
-        AssetsState::Missing => {
-            check("assets", "Runtime assets", Status::Fail, "not installed").fix("sudo propel setup")
-        }
+        AssetsState::Missing => check("assets", "Runtime assets", Status::Fail, "not installed").fix(setup),
         AssetsState::Outdated => check(
             "assets",
             "Runtime assets",
             Status::Fail,
             "out of date for this propel build",
         )
-        .fix("sudo propel setup"),
+        .fix(setup),
         AssetsState::DevBuild => {
             check("assets", "Runtime assets", Status::Warn, assets.summary.clone()).fix("cargo xtask dist")
         }
@@ -633,7 +644,7 @@ pub fn macos_report(m: &MacFacts) -> DoctorReport {
             format!("{chip}: no nested virtualization; the Lima VM runs gVisor (unmeasured on M1/M2)"),
         )
         .detail(format!(
-            "Firecracker needs nested virtualization: an Apple M{} or later. gVisor has no page sharing (~0.85 GB per Paper instance).",
+            "Firecracker needs nested virtualization: an Apple M{} or later. gVisor has no page sharing (~1.5 GiB per Paper instance, each admitted at its whole memory): the default 6 GiB VM fits fewer instances than with Firecracker.",
             macos::MIN_CHIP
         )),
         (_, chip) => check(

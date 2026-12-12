@@ -105,7 +105,7 @@ fn images_unpack_once_and_roots_join_rootfs_and_server() {
     image(&srv, &simg);
 
     let root = ensure_root(&rt, &simg).unwrap();
-    assert_eq!(root, rt.root_dir(&simg));
+    assert_eq!(root, rt.root_dir(&simg, &image_ident(&simg).unwrap()));
     // The rootfs, unpacked once, without lost+found.
     assert_eq!(
         std::fs::read(rt.rootfs_dir.join("sbin/propel-guest-init")).unwrap(),
@@ -129,7 +129,7 @@ fn images_unpack_once_and_roots_join_rootfs_and_server() {
     assert!(!root.join("srv/server/lost+found").exists());
     assert_eq!(
         std::fs::read_to_string(root.with_extension("image")).unwrap(),
-        simg.display().to_string()
+        format!("{}\n{}", simg.display(), image_ident(&simg).unwrap())
     );
     // Built once: a second call finds it.
     std::fs::write(root.join("marker"), b"").unwrap();
@@ -140,16 +140,52 @@ fn images_unpack_once_and_roots_join_rootfs_and_server() {
     // The sweep keeps roots whose image exists, removes the others and interrupted builds.
     let tmp = crate::fsx::temp_sibling(&rt.roots.join("r-half"));
     std::fs::create_dir_all(&tmp).unwrap();
+    let tmp_file = crate::fsx::temp_sibling(&rt.roots.join("r-x.image"));
+    std::fs::write(&tmp_file, b"").unwrap();
     let orphan = rt.roots.join("r-orphan");
     std::fs::create_dir_all(&orphan).unwrap();
     std::fs::write(rt.roots.join("r-lock.lock"), b"").unwrap();
+    std::fs::write(rt.roots.join("r-gone.image"), b"").unwrap();
+    std::fs::write(rt.roots.join("notes"), b"").unwrap();
     assert_eq!(sweep_roots(&rt.roots), 2);
-    assert!(root.is_dir() && !tmp.exists() && !orphan.exists());
-    assert!(rt.roots.join("r-lock.lock").exists(), "plain files stay");
+    assert!(root.is_dir() && !tmp.exists() && !orphan.exists() && !tmp_file.exists());
+    assert!(root.with_extension("image").exists() && root.with_extension("lock").exists());
+    assert!(
+        !rt.roots.join("r-lock.lock").exists() && !rt.roots.join("r-gone.image").exists(),
+        "a lock or record without its root goes"
+    );
+    assert!(rt.roots.join("notes").exists(), "anything else stays");
+    assert_eq!(sweep_roots(&rt.roots), 0, "nothing left to count");
+
+    // A new bake published under the same name is another root: the old one is never reused,
+    // and the sweep removes it.
+    std::fs::write(srv.join("world/level.dat"), b"rebaked").unwrap();
+    let staged = d.path().join("images/.new.ext4");
+    image(&srv, &staged);
+    std::fs::rename(&staged, &simg).unwrap();
+    let fresh = ensure_root(&rt, &simg).unwrap();
+    assert_ne!(fresh, root);
+    assert_eq!(
+        std::fs::read(fresh.join("srv/server/world/level.dat")).unwrap(),
+        b"rebaked"
+    );
+    assert_eq!(sweep_roots(&rt.roots), 1);
+    assert!(
+        !root.exists() && !root.with_extension("image").exists() && !root.with_extension("lock").exists()
+    );
+    assert!(fresh.is_dir());
+
     std::fs::remove_file(&simg).unwrap();
     assert_eq!(sweep_roots(&rt.roots), 1);
-    assert!(!root.exists() && !root.with_extension("image").exists());
+    assert!(!fresh.exists() && !fresh.with_extension("image").exists());
     assert_eq!(sweep_roots(&d.path().join("none")), 0);
+    // A record that names no identity (a previous build's) is stale, its image there or not.
+    image(&srv, &simg);
+    std::fs::create_dir_all(rt.roots.join("r-old")).unwrap();
+    std::fs::write(rt.roots.join("r-old.image"), simg.display().to_string()).unwrap();
+    assert_eq!(sweep_roots(&rt.roots), 1);
+    assert!(!rt.roots.join("r-old").exists());
+    assert!(image_ident(&d.path().join("none")).is_err());
 }
 
 #[test]
@@ -172,4 +208,17 @@ fn a_bad_image_fails_the_unpack_and_leaves_nothing() {
 fn nothing_to_unmount_is_zero() {
     let d = tempfile::tempdir().unwrap();
     assert_eq!(unmount_null_netns(d.path()), 0);
+}
+
+#[test]
+fn the_image_sweep_removes_every_restore_dir() {
+    let d = tempfile::tempdir().unwrap();
+    assert_eq!(sweep_images(&d.path().join("none")), 0);
+    let dir = d.path().join("gvisor");
+    for id in ["ins_a", "ins_b"] {
+        std::fs::create_dir_all(dir.join(id)).unwrap();
+        std::fs::write(dir.join(id).join(super::super::PAGES_IMG), b"pages").unwrap();
+    }
+    assert_eq!(sweep_images(&dir), 2);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 }

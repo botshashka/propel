@@ -99,7 +99,10 @@ impl Firecracker {
     /// A run-mode gVisor boot of `image`: its sandbox root (built once per image).
     fn gvisor_run(&self, rt: &crate::gvisor::Runtime, image: &std::path::Path) -> Result<GvisorBoot> {
         let root = crate::gvisor::linux::ensure_root(rt, image)?;
-        let launch = read_launch_dir(&root.join(propel_proto::guest::SERVER_DIR.trim_start_matches('/')))?;
+        let launch = crate::gvisor::read_launch(
+            &root,
+            std::path::Path::new(propel_proto::guest::SERVER_DIR.trim_start_matches('/')),
+        )?;
         Ok(GvisorBoot {
             runsc: rt.runsc.clone(),
             root,
@@ -114,11 +117,21 @@ impl Firecracker {
     fn gvisor_bake(&self, rt: &crate::gvisor::Runtime, spec: &VmSpec) -> Result<BakeReport> {
         crate::gvisor::linux::ensure_rootfs(rt)?;
         let img = &spec.server_image;
-        let scratch = img.with_extension("d");
-        let _ = std::fs::remove_dir_all(&scratch);
-        let _guard = crate::fsx::RemoveOnDrop::new(&scratch);
+        // The guest (root in its sandbox) writes the server dir through the gofer: kept behind
+        // a 0700 parent, so no other host user reaches what it makes there (a setuid file).
+        let private = img.with_extension("d");
+        let _ = std::fs::remove_dir_all(&private);
+        let _guard = crate::fsx::RemoveOnDrop::new(&private);
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&private)
+                .map_err(|e| PropelError::io("create", &private, e))?;
+        }
+        let scratch = private.join("server");
         crate::gvisor::linux::unpack(img, &scratch)?;
-        let launch = read_launch_dir(&scratch)?;
+        let launch = crate::gvisor::read_launch(&scratch, std::path::Path::new(""))?;
         let g = GvisorBoot {
             runsc: rt.runsc.clone(),
             root: rt.rootfs_dir.clone(),
@@ -153,14 +166,6 @@ impl Firecracker {
             log_tail,
         })
     }
-}
-
-/// `.propel/launch.json` of an unpacked server dir.
-fn read_launch_dir(server: &std::path::Path) -> Result<propel_proto::guest::LaunchConfig> {
-    let p = server.join(propel_proto::guest::LAUNCH_PATH);
-    let b = std::fs::read(&p).map_err(|e| PropelError::io("read", &p, e))?;
-    propel_proto::guest::LaunchConfig::parse(&b)
-        .map_err(|e| PropelError::Internal(format!("{}: {e}", p.display())))
 }
 
 fn handle(i: &Instance) -> VmHandle {
@@ -226,7 +231,7 @@ impl RunningVm for FcRunning {
     fn pause(self: Box<Self>) -> Result<Box<dyn PausedVm>> {
         let t = Instant::now();
         if let Err(e) = self.inst.pause_vm() {
-            let err = boot_failure(format!("pause: {e}"), &self.handle.dir, &[]);
+            let err = boot_failure(format!("pause: {}", e.bare_message()), &self.handle.dir, &[]);
             self.inst.kill();
             return Err(err);
         }
@@ -263,7 +268,7 @@ impl PausedVm for FcPaused {
     fn snapshot_and_kill(self: Box<Self>, dst: &StagingDir) -> Result<(SnapshotFiles, Exited)> {
         let created = self.inst.snapshot_into(dst, self.mem_mib);
         // The failure report reads fc.log, which outlives the VM.
-        let created = created.map_err(|e| boot_failure(e.to_string(), &self.handle.dir, &[]));
+        let created = created.map_err(|e| boot_failure(e.bare_message(), &self.handle.dir, &[]));
         let ex = exited(self.inst.kill());
         Ok((created?, ex))
     }

@@ -24,7 +24,7 @@ cargo xtask lima-dev / cargo xtask it --lima -- build …  # macOS: daemon into 
 cargo xtask mac-smoke                                    # macOS pre-release smoke (upgrade over a hot snapshot, reset, prune)
 cargo-zigbuild clippy --workspace --all-targets --target aarch64-unknown-linux-musl -- -D warnings   # and x86_64
 sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r 'select(.profile.test) | .executable')" --ignored   # root-only tests (Linux)
-PROPEL=… IT=… tests/it/run.sh <build|it2|…|it22|it22net|it14fabric|it21|upgrade|cleanup>   # KVM ITs against propel.service (root; `build` first; see kvm-it.yml); it21 = gVisor (after `setup --backend gvisor`)
+PROPEL=… IT=… tests/it/run.sh <build|it2|…|it22|it22net|it14fabric|it21|upgrade|cleanup>   # KVM ITs against propel.service (root; `build` first; see kvm-it.yml); it21 = gVisor (after `setup`, with `--backend gvisor` on a KVM host)
 ```
 
 Check locally before pushing rather than iterating through GitHub Actions: cross-check both Linux
@@ -119,24 +119,32 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   identity; `vmm.name` is `firecracker` or `gvisor`). gVisor backend (M10b, hosts without KVM):
   `gvisor` (the portable side: `Runtime` from the installed `runsc`, the OCI `config.json` —
   systrap, `--network=sandbox`, `--overlay2=root:memory` over a writable root extracted once per
-  image with `debugfs rdump` (`ensure_root`), CAP_DAC_OVERRIDE + CAP_SYS_PTRACE, the CPU quota
+  image file with `debugfs rdump` (`ensure_root`; keyed by the file's dev/inode/size/mtime too,
+  so a re-bake under the same name never reuses a stale root; `launch.json` is read from a root
+  without following links, `read_launch`), CAP_DAC_OVERRIDE + CAP_SYS_PTRACE, the CPU quota
   and memory of the VM shape, `cgroupsPath` = the instance cgroup, stdio to files — the inner
   netns `propel-g<n>` (`eth0` 172.16.0.2/30 + the fixed MAC, `gv0` 172.16.0.1/30 in the slot's
   netns), the control guard (host `OUTPUT` rejects non-root connections to `10.201.<n>.2:52`),
   `runsc` arguments: `checkpoint --compression=none`, `restore --background=false`, never
   `--detach` or `--leave-running`) and `gvisor::linux` (bake/boot/restore through `runsc` on the
   `fc-spawner` thread, in the foreground so PDEATHSIG kills the sandbox with it; teardown and
-  reconcile delete the container, unmount its `null-netns` bind mounts and the inner netns).
+  reconcile delete the container, unmount its `null-netns` bind mounts and the inner netns, and
+  a start sweeps `<shm>/gvisor` (each restore's image dir, hard-linked to its hot file); `runsc`
+  commands run under a timeout).
   `assets` has a pinned `[gvisor]` per arch (a dated release) with its own `assets_hash`,
   installed under `$PROPEL_HOME/runtime/gvisor/`; `doctor`'s `auto_backend` and the CLI's
-  `choose_backend` pick it (KVM → Firecracker, else gVisor when installed, else
-  `env_unsupported`). On gVisor `MemoryBacking::Memfd` admits `memory_mib` against
-  `MemAvailable` − 512 MiB, the guest init runs `PROPEL_MODE=run-gvisor|bake-gvisor` with its
+  `choose_backend` pick it (KVM, root-only included → Firecracker, else gVisor; `serve::decide`
+  refuses with `env_unsupported` when gVisor isn't installed). On gVisor `MemoryBacking::Memfd`
+  admits `memory_mib` against `MemAvailable` − 512 MiB less what live sandboxes' own cgroups
+  (`anon` + `shmem`) don't hold yet, and `SystemHot { admit_ram }` admits a tmpfs hot file the
+  same way, the guest init runs `PROPEL_MODE=run-gvisor|bake-gvisor` with its
   control server on TCP 52 (the instance dir's `v.sock` is a text file `tcp <addr>:52` that
   `vsock::connect_with` follows; any other port is `env_unsupported`), restores skip STEP, the
   snapshot keeps `artifacts.pages_meta`, `stats.prep_ms` is null, and the supervisor's
-  `refuse_on_gvisor` refuses `--clock-offset`, volumes/hibernate/wake, `snap`, remote tiers and an
-  extra port 52 with `env_unsupported`. Restore stack: `pagesource` (the `PageSource` trait a UFFD handler serves from:
+  `refuse_on_gvisor` refuses `--clock-offset`, volumes/hibernate/wake (the gateway's wake hook
+  and `PUT …/wake` too; `reconcile_gateways` binds none), `snap`, remote tiers (`prune --remote`
+  too; `serve --remote-url` refuses to start) and port 52 (at build and at restore) with
+  `env_unsupported`. `prune` keeps the other backend's snapshots (`fingerprint.vmm.name`). Restore stack: `pagesource` (the `PageSource` trait a UFFD handler serves from:
   `MappedFile` over the hot tier; `ChunkSource` reads the disk tier in place: a `wake` restores
   from it; both chunked sources share the `PageCache` LRU and the `Telemetry` behind
   `Instance.uffd.disk|remote`, `bytes_before_login` cut at the forwarder's first player,

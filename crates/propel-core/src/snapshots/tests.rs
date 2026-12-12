@@ -495,6 +495,26 @@ fn the_verifier_lists_every_problem_and_hashes_each_file_once() {
     std::fs::write(&m.artifacts.images[0].path, b"rootfs-BYTES").unwrap();
     assert!(v.files(&fx.store, &m).is_empty());
     assert_eq!(Verifier::default().files(&fx.store, &m).len(), 1);
+
+    // A gVisor snapshot's page index is checked too.
+    let mut gv = fx.snapshot(None, 2, 1);
+    let meta = fx.store.snapshot_dir(&gv.id).join(crate::gvisor::PAGES_META_IMG);
+    std::fs::write(&meta, b"index").unwrap();
+    gv.artifacts.set_pages_meta(&crate::manifest::FileDigest {
+        sha256: Sha256Hex::of(b"index"),
+        bytes: 5,
+        extra: Default::default(),
+    });
+    assert!(Verifier::default().files(&fx.store, &gv).is_empty());
+    std::fs::write(&meta, b"INDEX").unwrap();
+    let p = Verifier::default().files(&fx.store, &gv);
+    assert!(
+        p.len() == 1 && p[0].starts_with("pages_meta") && p[0].contains("the manifest says"),
+        "{p:?}"
+    );
+    std::fs::remove_file(&meta).unwrap();
+    let p = Verifier::default().files(&fx.store, &gv);
+    assert!(p.len() == 1 && p[0].starts_with("pages_meta"), "{p:?}");
 }
 
 #[test]
@@ -765,6 +785,25 @@ fn prune_flags_remove_expired_stale_superseded_and_corrupt() {
             .as_deref()
             .unwrap()
             .contains("fingerprint.cpu_fingerprint")
+    );
+    // Another backend's snapshots are stale here too, but only `snapshots rm` removes them:
+    // switching the host back restores them again.
+    let mut gvisor = other.clone();
+    gvisor.vmm.name = "gvisor".into();
+    let r = prune(s, &req, Some(&gvisor), now(), &PlainDirs).unwrap();
+    assert!(
+        r.removed.iter().all(|p| !p.what.starts_with("snp_")),
+        "{:?}",
+        r.removed
+    );
+    assert_eq!(
+        r.warnings
+            .iter()
+            .filter(|w| w.contains("built for the firecracker backend; `propel snapshots rm` removes it"))
+            .count(),
+        2,
+        "{:?}",
+        r.warnings
     );
 
     // Expired snapshots go by default too, unless `--keep-expired`; a request that both asks

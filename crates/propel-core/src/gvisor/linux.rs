@@ -9,6 +9,7 @@ use crate::net::slots::Slot;
 use crate::setup::{RealRunner, Runner};
 use crate::{PropelError, Result};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 fn run_plan(runner: &dyn Runner, plan: &[Vec<String>]) -> Result<()> {
     for c in plan {
@@ -26,11 +27,15 @@ fn run_all(runner: &dyn Runner, plan: &[Vec<String>]) {
     }
 }
 
+/// How long `runsc pause` and `runsc delete` may take (a wedged runsc never pins an instance's
+/// thread, its slot or a shutdown).
+pub const RUNSC_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// `runsc` failing is the sandbox's failure, with its own words.
-fn runsc(bin: &Path, args: &[String], what: &str) -> Result<()> {
-    crate::tool::run(bin, args, &[0])
+fn runsc(bin: &Path, args: &[String], what: &str, timeout: Duration) -> Result<()> {
+    crate::tool::run_within(bin, args, &[0], timeout)
         .map(drop)
-        .map_err(|e| PropelError::Internal(format!("runsc {what}: {e}")))
+        .map_err(|e| PropelError::Internal(format!("runsc {what}: {}", e.bare_message())))
 }
 
 /// A sandbox's host resources, from its netns on: dropping it deletes the sandbox (whatever is
@@ -72,21 +77,32 @@ impl Sandbox {
 
     /// `runsc pause`: the sandbox stops running; it is never resumed.
     pub fn pause(&self) -> Result<()> {
-        runsc(&self.runsc, &pause_args(&self.state, &self.id), "pause")
+        runsc(
+            &self.runsc,
+            &pause_args(&self.state, &self.id),
+            "pause",
+            RUNSC_TIMEOUT,
+        )
     }
 
-    /// `runsc checkpoint` of the paused sandbox into `dst` (uncompressed).
-    pub fn checkpoint(&self, dst: &Path) -> Result<()> {
+    /// `runsc checkpoint` of the paused sandbox into `dst` (uncompressed), within `timeout`.
+    pub fn checkpoint(&self, dst: &Path, timeout: Duration) -> Result<()> {
         runsc(
             &self.runsc,
             &checkpoint_args(&self.state, &self.id, dst),
             "checkpoint",
+            timeout,
         )
     }
 
     /// Deletes the sandbox and undoes [`Sandbox::prepare`] (best effort).
     fn destroy(&mut self) {
-        let _ = crate::tool::run(&self.runsc, &delete_args(&self.state, &self.id), &[0, 1, 128]);
+        let _ = crate::tool::run_within(
+            &self.runsc,
+            &delete_args(&self.state, &self.id),
+            &[0, 1, 128],
+            RUNSC_TIMEOUT,
+        );
         unmount_null_netns(&self.state);
         run_all(&RealRunner, &unplumb_plan(&self.slot));
         if let Some(d) = self.image.take() {
@@ -195,15 +211,40 @@ pub fn ensure_rootfs(rt: &Runtime) -> Result<()> {
     unpack(&rt.rootfs_image, &rt.rootfs_dir)
 }
 
-/// The record beside a root naming its server image (what [`sweep_roots`] checks).
+/// The record beside a root naming its server image and that file's identity (what
+/// [`sweep_roots`] checks).
 fn root_record(root: &Path) -> PathBuf {
     root.with_extension("image")
 }
 
+/// Server image `image`'s identity for [`super::root_key`]: its device, inode, size and
+/// mtime, which a new bake published under the same name changes.
+pub fn image_ident(image: &Path) -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(image).map_err(|e| PropelError::io("stat", image, e))?;
+    Ok(format!(
+        "{}:{}:{}:{}.{}",
+        m.dev(),
+        m.ino(),
+        m.size(),
+        m.mtime(),
+        m.mtime_nsec()
+    ))
+}
+
+fn record_bytes(image: &Path, ident: &str) -> Vec<u8> {
+    let mut b = image.as_os_str().as_encoded_bytes().to_vec();
+    b.push(b'\n');
+    b.extend_from_slice(ident.as_bytes());
+    b
+}
+
 /// The sandbox root for server image `image`: the rootfs hard-linked (`cp -al`) with the
-/// image's server dir unpacked into `srv/server`. Built once per image, beside its final name.
+/// image's server dir unpacked into `srv/server`. Built once per image file, beside its final
+/// name.
 pub fn ensure_root(rt: &Runtime, image: &Path) -> Result<PathBuf> {
-    let dir = rt.root_dir(image);
+    let ident = image_ident(image)?;
+    let dir = rt.root_dir(image, &ident);
     if dir.is_dir() {
         return Ok(dir);
     }
@@ -231,14 +272,27 @@ pub fn ensure_root(rt: &Runtime, image: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(&srv).map_err(|e| PropelError::io("create", &srv, e))?;
     rdump(image, &srv)?;
     let _ = std::fs::remove_dir(srv.join("lost+found"));
-    crate::fsx::write_atomic(&root_record(&dir), image.as_os_str().as_encoded_bytes(), 0o644)?;
+    crate::fsx::write_atomic(&root_record(&dir), &record_bytes(image, &ident), 0o644)?;
     std::fs::rename(&tmp, &dir).map_err(|e| PropelError::io("rename", &dir, e))?;
     guard.disarm();
     Ok(dir)
 }
 
-/// Removes the roots whose server image is gone (and leftovers of interrupted builds). Returns
-/// how many.
+/// Whether root `root`'s record still names an image file that is there, unchanged.
+fn root_current(root: &Path) -> bool {
+    let Ok(b) = std::fs::read(root_record(root)) else {
+        return false;
+    };
+    let rec = String::from_utf8_lossy(&b).into_owned();
+    let Some((image, ident)) = rec.rsplit_once('\n') else {
+        return false;
+    };
+    image_ident(Path::new(image)).is_ok_and(|now| now == ident)
+}
+
+/// Removes the roots whose server image is gone or was replaced, and the leftovers of
+/// interrupted builds (temp siblings, records and locks without a root). Run before anything
+/// may build a root. Returns how many roots and temp dirs went.
 pub fn sweep_roots(roots: &Path) -> usize {
     let Ok(rd) = std::fs::read_dir(roots) else {
         return 0;
@@ -247,22 +301,37 @@ pub fn sweep_roots(roots: &Path) -> usize {
     for e in rd.flatten() {
         let p = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
-        let stale = if crate::fsx::is_temp_sibling(&name) {
-            true
-        } else if p.is_dir() {
-            std::fs::read(root_record(&p))
-                .map(|b| !Path::new(&String::from_utf8_lossy(&b).into_owned()).exists())
-                .unwrap_or(true)
-        } else {
-            false
-        };
-        if stale {
-            let _ = std::fs::remove_dir_all(&p);
-            let _ = std::fs::remove_file(root_record(&p));
-            n += 1;
+        let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+        if crate::fsx::is_temp_sibling(&name) {
+            let _ = if is_dir {
+                std::fs::remove_dir_all(&p)
+            } else {
+                std::fs::remove_file(&p)
+            };
+            n += usize::from(is_dir);
+        } else if is_dir {
+            if !root_current(&p) {
+                let _ = std::fs::remove_dir_all(&p);
+                let _ = std::fs::remove_file(root_record(&p));
+                let _ = std::fs::remove_file(p.with_extension("lock"));
+                n += 1;
+            }
+        } else if (name.ends_with(".image") || name.ends_with(".lock")) && !p.with_extension("").is_dir() {
+            let _ = std::fs::remove_file(&p);
         }
     }
     n
+}
+
+/// Removes every restore image dir under `dir` (`<shm>/gvisor`): no sandbox outlives its
+/// daemon, and each one's hard link would pin its hot file's pages. Returns how many.
+pub fn sweep_images(dir: &Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|e| std::fs::remove_dir_all(e.path()).is_ok())
+        .count()
 }
 
 /// What a previous daemon's sandboxes left: every `null-netns` under `instances`, every

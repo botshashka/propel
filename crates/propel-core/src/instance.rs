@@ -665,6 +665,25 @@ pub fn hugetlb_anon_pages(numa_maps: &str) -> u64 {
         .sum()
 }
 
+/// A sandbox's own instance cgroup in its `/proc/<pid>/cgroup`: one named by an instance id
+/// (`None` when it ran without one, e.g. in the daemon's service cgroup, whose usage is every
+/// sandbox's).
+pub fn sandbox_cgroup(proc_cgroup: &str) -> Option<&str> {
+    cgroup_of(proc_cgroup).filter(|p| p.rsplit('/').next().is_some_and(is_instance_id))
+}
+
+/// What a sandbox's cgroup holds of its own memory, from its `memory.stat`: `anon` plus
+/// `shmem` (gVisor's memory file is a memfd). Page cache is left out: `MemAvailable` already
+/// counts it as available.
+pub fn sandbox_bytes(memory_stat: &str) -> u64 {
+    memory_stat
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(k, _)| matches!(*k, "anon" | "shmem"))
+        .filter_map(|(_, v)| v.trim().parse::<u64>().ok())
+        .sum()
+}
+
 /// `Anonymous` bytes from `/proc/<pid>/smaps_rollup`.
 pub fn anon_bytes(smaps_rollup: &str) -> u64 {
     crate::probe::meminfo_value(smaps_rollup, "Anonymous").map_or(0, |kb| kb << 10)

@@ -1083,6 +1083,8 @@ impl Inner {
     /// (nothing else gives the instance its gateway back); a failure after is the thread's to
     /// handle.
     fn begin_wake(self: &Arc<Self>, arg: &str, req: WakeRequest) -> Result<Woken> {
+        // Before any lease or generation moves: the gateway's hook calls this directly.
+        self.refuse_on_gvisor("wake (durable volumes)")?;
         let store = &self.cfg.store;
         let started = instance::mono_ns();
         let patience = Instant::now() + Duration::from_millis(req.timeout_ms.max(1)) + KILL_FLUSH;
@@ -1348,6 +1350,10 @@ impl Inner {
     /// `--max-asleep`) may name a slot another sleeper's gateway holds now, and must neither
     /// take that address nor use up the budget before it.
     pub(super) fn reconcile_gateways(self: &Arc<Self>) -> u32 {
+        // A sandbox never wakes (no volumes on gVisor): its sleepers stay asleep, unbound.
+        if self.cfg.gvisor.is_some() {
+            return 0;
+        }
         let mut t = guard(&self.table);
         let up = |r: &Record| r.instance.wake.as_ref().is_some_and(|w| w.gateway.is_some());
         let mut order: Vec<(bool, String)> = t

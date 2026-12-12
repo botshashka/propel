@@ -121,7 +121,11 @@ pub fn make_headroom(ctx: &Ctx, free: u64, want: u64) -> Vec<propel_core::snapsh
         return Vec::new();
     };
     #[cfg(target_os = "linux")]
-    let env = propel_core::snapshots::hot::SystemHot { store: store.clone() };
+    // Eviction only removes: no hot file is created through it.
+    let env = propel_core::snapshots::hot::SystemHot {
+        store: store.clone(),
+        admit_ram: false,
+    };
     #[cfg(not(target_os = "linux"))]
     let env = propel_core::snapshots::hot::PlainDirs;
     match propel_core::snapshots::make_hot_headroom(&store, free, want, &env) {
@@ -212,8 +216,16 @@ pub struct Plan {
 pub fn plan(ctx: &Ctx, a: &ServeArgs) -> Result<Plan> {
     a.validate().map_err(PropelError::InvalidArgument)?;
     // A store URL or credentials that can't work are refused before anything starts.
-    remote_config(a, &|k| std::env::var(k).ok())?;
+    let remote = remote_config(a, &|k| std::env::var(k).ok())?;
     let (facts, decision, backend) = decide(ctx, a)?;
+    if backend == BackendId::Gvisor && remote.is_some() {
+        return Err(PropelError::EnvUnsupported {
+            message: "remote tiers (--remote-url) are not supported on the gVisor backend".into(),
+            remedy: Some(
+                "run the daemon on a host with KVM (the Firecracker backend), or drop --remote-url".into(),
+            ),
+        });
+    }
     if !ctx.is_root {
         return Err(PropelError::EnvUnsupported {
             message: "`propel serve` needs root (it runs microVMs or sandboxes in network namespaces)".into(),

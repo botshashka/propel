@@ -93,8 +93,9 @@ pub fn nested_capable(f: &MacFacts) -> bool {
 
 /// The most vCPUs the VM gets by default.
 pub const MAX_DEFAULT_CPUS: u32 = 8;
-/// The most memory the VM gets by default: room for two 2 GiB Paper guests beside the L1's own
-/// needs, while leaving the Mac most of its RAM. The VM sleeps when unused (spec §5.5), and
+/// The most memory the VM gets by default: room for two 2 GiB Paper guests (Firecracker, M3+:
+/// they share their snapshot's pages; an M1/M2's gVisor sandboxes each hold their whole memory,
+/// so fewer fit) beside the L1's own needs, while leaving the Mac most of its RAM. The VM sleeps when unused (spec §5.5), and
 /// `propel vm config --memory 11GiB` gives it the proven Gate A shape for more at once.
 pub const MAX_DEFAULT_MEMORY_GIB: u32 = 6;
 /// What macOS keeps by default.

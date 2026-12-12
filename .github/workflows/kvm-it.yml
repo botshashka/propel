@@ -1779,7 +1779,7 @@ jobs:
             echo "::error::auto setup forced a backend into the unit"; exit 1
           fi
           sudo ./propel doctor | tee "$RUNNER_TEMP/doctor.txt"
-          grep -q 'no KVM: gVisor (no page sharing, ~0.85 GB per Paper instance)' "$RUNNER_TEMP/doctor.txt"
+          grep -q 'no KVM: gVisor (no page sharing, ~1.5 GiB per Paper instance)' "$RUNNER_TEMP/doctor.txt"
           {
             echo "PROPEL=$PWD/propel"
             echo "IT=$RUNNER_TEMP/it"

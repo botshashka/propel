@@ -281,6 +281,14 @@ impl PropelError {
         PropelError::Internal(e.to_string())
     }
 
+    /// The message alone, without `internal error: ` (when it becomes part of another error's).
+    pub fn bare_message(&self) -> String {
+        match self {
+            PropelError::Internal(m) => m.clone(),
+            other => other.to_string(),
+        }
+    }
+
     /// `restore_failed` with no guest log.
     pub fn restore_failed(message: impl Into<String>) -> Self {
         PropelError::RestoreFailed {
@@ -632,5 +640,14 @@ mod tests {
         // A 503 code without details falls back to the default Retry-After.
         let kvm = PropelError::Reported(ErrorObject::new(ErrorCode::InfraKvmEntryFailed, "x"));
         assert_eq!(kvm.retry_after_s(), Some(DEFAULT_RETRY_AFTER_S));
+    }
+
+    #[test]
+    fn a_bare_message_drops_only_the_internal_prefix() {
+        let e = PropelError::Internal("snapshot/create: 400".into());
+        assert_eq!(e.to_string(), "internal error: snapshot/create: 400");
+        assert_eq!(e.bare_message(), "snapshot/create: 400");
+        let t = PropelError::timeout("pause", std::time::Duration::from_secs(1));
+        assert_eq!(t.bare_message(), t.to_string());
     }
 }

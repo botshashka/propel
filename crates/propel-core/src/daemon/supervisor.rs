@@ -300,7 +300,8 @@ impl Supervisor {
             // A previous daemon's sandboxes: their `null-netns` mounts and netns, and roots
             // whose image is gone. The control port stays root's while this daemon runs.
             let swept = crate::gvisor::linux::sweep(&cfg.store.instances())
-                + crate::gvisor::linux::sweep_roots(&rt.roots);
+                + crate::gvisor::linux::sweep_roots(&rt.roots)
+                + crate::gvisor::linux::sweep_images(&cfg.store.shm().join(crate::gvisor::IMAGES_DIR));
             if swept > 0 {
                 crate::logln!("propel serve: reconcile: {swept} gVisor leftover(s) removed");
             }
@@ -429,6 +430,7 @@ impl Inner {
     fn hot_env(&self) -> SystemHot {
         SystemHot {
             store: self.cfg.store.clone(),
+            admit_ram: self.cfg.gvisor.is_some(),
         }
     }
 
@@ -635,6 +637,10 @@ impl Inner {
         let Some(rt) = &self.cfg.gvisor else {
             return Ok(None);
         };
+        // However the snapshot was built (a `--rebuild-stale` of a Firecracker recipe too).
+        if crate::gvisor::exposes_control(m.guest.ports.iter().map(|p| p.guest)) {
+            self.refuse_on_gvisor("network.ports 52 (the sandbox's control port)")?;
+        }
         let image = m
             .artifacts
             .images
@@ -642,15 +648,10 @@ impl Inner {
             .find(|i| i.role == crate::manifest::ImageRole::Server)
             .ok_or_else(|| PropelError::Internal(format!("snapshot {} names no server image", m.id)))?;
         let root = crate::gvisor::linux::ensure_root(rt, Path::new(&image.path))?;
-        let launch_path = root
-            .join(propel_proto::guest::SERVER_DIR.trim_start_matches('/'))
-            .join(propel_proto::guest::LAUNCH_PATH);
-        let launch = std::fs::read(&launch_path)
-            .map_err(|e| PropelError::io("read", &launch_path, e))
-            .and_then(|b| {
-                propel_proto::guest::LaunchConfig::parse(&b)
-                    .map_err(|e| PropelError::Internal(format!("{}: {e}", launch_path.display())))
-            })?;
+        let launch = crate::gvisor::read_launch(
+            &root,
+            Path::new(propel_proto::guest::SERVER_DIR.trim_start_matches('/')),
+        )?;
         Ok(Some(instance::GvisorRestore {
             runsc: rt.runsc.clone(),
             root,
@@ -702,7 +703,7 @@ impl Inner {
         let m = &p.m;
         let id = instance::instance_id();
         let gvisor = p.gvisor.clone().map(|g| instance::GvisorRestore {
-            image_dir: self.cfg.store.shm().join("gvisor").join(&id),
+            image_dir: self.cfg.store.shm().join(crate::gvisor::IMAGES_DIR).join(&id),
             ..g
         });
         SpawnSpec {
@@ -1220,11 +1221,7 @@ impl Backend for Supervisor {
         let recipe = convert::recipe(&req.recipe, origin)?;
         // A sandbox's control server is TCP on its own netns, and every slot port reaches the
         // guest: an extra port 52 would forward host users to it.
-        if recipe
-            .network
-            .ports
-            .contains(&(propel_proto::vsock::CONTROL_PORT as u16))
-        {
+        if crate::gvisor::exposes_control(recipe.network.ports.iter().copied()) {
             inner.refuse_on_gvisor("network.ports 52 (the sandbox's control port)")?;
         }
         let lock = convert::lock(req.lock.as_ref())?;
@@ -1354,6 +1351,7 @@ impl Backend for Supervisor {
         // A request it would refuse never stops the disk tiers being written.
         snapshots::check_prune(req)?;
         if req.remote {
+            inner.refuse_on_gvisor("a remote tier")?;
             return inner.prune_remote(req);
         }
         inner.disk.cancel_all();
@@ -1489,6 +1487,7 @@ impl Backend for Supervisor {
 
     fn set_wake_policy(&self, arg: &str, policy: WakePolicy) -> Result<Instance> {
         self.inner.refuse_if_shut()?;
+        self.inner.refuse_on_gvisor("wake on join (durable volumes)")?;
         let i = self.inner.set_wake_policy(arg, policy)?;
         Ok(self.inner.with_stats(i))
     }

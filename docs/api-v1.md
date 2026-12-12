@@ -334,7 +334,7 @@ auto|firecracker|gvisor`, `PROPEL_BACKEND`) and reported as `backend` in [Health
 - **`gvisor`** — a gVisor (`runsc`) sandbox per instance, for hosts without KVM: `auto` picks it
   when KVM is missing and `sudo propel setup` installed gVisor (setup installs it itself on a host
   without KVM, or with `--backend gvisor`, which also writes `serve --backend gvisor` into
-  `propel.service`). `doctor` and `serve` say `no KVM: gVisor (no page sharing, ~0.85 GB per
+  `propel.service`). `doctor` and `serve` say `no KVM: gVisor (no page sharing, ~1.5 GiB per
   Paper instance)`. With neither, `serve` exits `env_unsupported`. `propel doctor --backend
   gvisor` checks gVisor on a host with KVM (plain `doctor` checks what `auto` picks there).
 
@@ -346,7 +346,9 @@ On gVisor:
   `runsc restore --background=false` restores it;
 - `memory_backing` is `"memfd"`: each sandbox's memory is its own, nothing is shared between
   instances. Admission reserves the snapshot's `memory_mib` per instance against
-  `MemAvailable` − 512 MiB (Health's `hugepages` stays at 0);
+  `MemAvailable` − 512 MiB, less what live sandboxes were promised and their own cgroup's
+  `anon` + `shmem` doesn't hold yet (Health's `hugepages` stays at 0); a hot tier written on
+  tmpfs (a rehydrate from the disk tier) is admitted the same way first;
 - a snapshot's `fingerprint.vmm.name` is `"gvisor"` (its `version` the runsc release), its
   `artifacts.pages_meta` is the checkpoint's page metadata, its hot tier is the uncompressed
   pages file on tmpfs and its disk tier the same zstd-1 chunks as Firecracker's. A Firecracker
@@ -356,12 +358,19 @@ On gVisor:
   is `null` (no guest prep before the checkpoint);
 - the guest's control server listens on TCP port 52 in the sandbox (reachable on the slot's
   address by root only: the host drops other users' connections to it); a recipe exposing port
-  52 is refused at build;
+  52 is refused at build, and a snapshot exposing it (a Firecracker one rebuilt with
+  `--rebuild-stale`) at restore;
+- a bake writes the server dir as a host directory (behind a `0700` parent) that is packed back
+  into the image afterwards: the image's size bounds the result (`mke2fs` refuses a larger
+  tree), not what the bake may write meanwhile;
 - `env_unsupported` (exit 8): `--clock-offset` (a sandbox's clock is the host's), volumes and
   everything durable (`--volume`, `POST /v1/volumes`, `hibernate`, `wake`), `checkpoint`
-  (`propel snap`), and remote tiers (`push`, `pull`, a remote-only snapshot). Everything else —
-  spawn, reset (zero-kick included), exec, logs, metadata, network groups, prune — works as on
-  Firecracker.
+  (`propel snap`), and remote tiers (`push`, `pull`, `prune --remote`, a remote-only snapshot;
+  `serve --remote-url` refuses to start). `PUT …/wake` is refused too, and an `asleep` instance
+  a Firecracker daemon left stays asleep with no gateway. Everything else — spawn, reset
+  (zero-kick included), exec, logs, metadata, network groups, prune — works as on Firecracker,
+  except that prune keeps the other backend's snapshots (stale here: `fingerprint.vmm.name`)
+  for a switch back; `snapshots rm` removes one.
 
 ## Routes
 
@@ -561,7 +570,9 @@ usable manifest, `invalid` and lost snapshots (memory-only with the hot file gon
 and recipes, images and blobs that no remaining snapshot references; and, unless `keep_expired` /
 `keep_stale`, expired snapshots and stale ones (ineligible on this host for a reason other than
 expiry: a kernel, CPU or Propel upgrade changed its fingerprint, an image went missing or changed
-size, a volume moved on from a hibernate snapshot's generation). An expired snapshot that is also
+size, a volume moved on from a hibernate snapshot's generation; never one built for the other
+backend, whose `fingerprint.vmm.name` differs: a warning names it, and `snapshots rm` removes
+it). An expired snapshot that is also
 stale is removed as stale unless `keep_stale` too. So an empty body cleans everything unusable.
 The CLI (`propel snapshots prune`, `--keep-expired`, `--keep-stale`) sends `expired` and `stale`
 as `true` unless kept, so a daemon that predates these defaults removes the same. It never removes a snapshot that

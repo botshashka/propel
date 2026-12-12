@@ -59,7 +59,7 @@ const STATS_EVERY: Duration = Duration::from_secs(1);
 // ---- capacity ---------------------------------------------------------------------------------
 
 /// What a live instance's Firecracker has consumed of its reservation so far: copy-on-write
-/// hugepages, or anonymous bytes. 0 when unknown (no pid yet, or `/proc` unreadable), which only
+/// hugepages, or anonymous bytes (a sandbox's: its own cgroup's anon and shmem). 0 when unknown (no pid yet, or `/proc` unreadable), which only
 /// ever over-reserves.
 pub fn consumed(r: &Reservation) -> u64 {
     match *r {
@@ -76,11 +76,10 @@ pub fn consumed(r: &Reservation) -> u64 {
         Reservation::Sandbox { pid: Some(p), .. } => std::fs::read_to_string(format!("/proc/{p}/cgroup"))
             .ok()
             .and_then(|c| {
-                let cg = super::cgroup_of(&c)?;
-                std::fs::read_to_string(Path::new(cgroup::CGROUP_ROOT).join(cg).join("memory.current")).ok()
+                let cg = super::sandbox_cgroup(&c)?;
+                std::fs::read_to_string(Path::new(cgroup::CGROUP_ROOT).join(cg).join("memory.stat")).ok()
             })
-            .and_then(|m| m.trim().parse().ok())
-            .unwrap_or(0),
+            .map_or(0, |s| super::sandbox_bytes(&s)),
         _ => 0,
     }
 }
@@ -973,7 +972,7 @@ impl crate::vm::RunningVm for LiveVm {
                 .map_err(|e| PropelError::Internal(e.to_string())),
         };
         if let Err(e) = paused {
-            let err = boot_failure(format!("pause: {e}"), &dir, &[]);
+            let err = boot_failure(format!("pause: {}", e.bare_message()), &dir, &[]);
             kill_live(self.live);
             return Err(err);
         }
@@ -1003,7 +1002,7 @@ impl crate::vm::PausedVm for LivePaused {
     ) -> Result<(crate::vm::SnapshotFiles, crate::vm::Exited)> {
         let dir = self.vm.handle.dir.clone();
         let created = crate::boot::linux::snapshot_held(&self.vm.live.held, dst, self.vm.mem_mib)
-            .map_err(|e| boot_failure(e.to_string(), &dir, &[]));
+            .map_err(|e| boot_failure(e.bare_message(), &dir, &[]));
         let ex = kill_live(self.vm.live);
         Ok((created?, ex))
     }
@@ -1025,24 +1024,30 @@ pub fn hold_lock(dir: &Path) -> Result<File> {
 
 // ---- cleanup ----------------------------------------------------------------------------------
 
-/// Whether `pid` is a Firecracker running in `dir` (its cwd), not a recycled pid — possibly
-/// another instance's Firecracker.
-fn is_firecracker_of(pid: u32, dir: &Path) -> bool {
-    running(pid)
-        && std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == "firecracker")
-        && std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| cwd == dir)
+/// The process names an instance's VMM runs as: Firecracker, or the foreground `runsc` whose
+/// sandbox and gofer die with it (PDEATHSIG).
+const VMM_COMMS: [&str; 2] = ["firecracker", "runsc"];
+
+fn is_vmm(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| VMM_COMMS.contains(&c.trim()))
 }
 
-/// Every process named `firecracker` whose cwd is under `root` (reconcile: a previous daemon's
-/// VMs that outlived it).
+/// Whether `pid` is a Firecracker (or `runsc`) running in `dir` (its cwd), not a recycled pid —
+/// possibly another instance's.
+fn is_firecracker_of(pid: u32, dir: &Path) -> bool {
+    running(pid) && is_vmm(pid) && std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| cwd == dir)
+}
+
+/// Every process named `firecracker` (or `runsc`) whose cwd is under `root` (reconcile: a
+/// previous daemon's VMs or sandboxes that outlived it, their cgroup gone or never made).
 pub fn stray_firecrackers(root: &Path) -> Vec<u32> {
     let Ok(rd) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
     rd.flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|pid| {
-            std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == "firecracker")
+        .filter(|&pid| {
+            is_vmm(pid)
                 && std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| cwd.starts_with(root))
         })
         .collect()
@@ -1169,6 +1174,32 @@ mod tests {
         );
         assert!(!is_firecracker_of(u32::MAX, d.path()));
         assert!(stray_firecrackers(d.path()).is_empty());
+        assert!(!is_vmm(std::process::id()) && !is_vmm(u32::MAX));
+    }
+
+    /// A `runsc` running in an instance dir is the instance's: a script of that name (its comm)
+    /// blocked on its stdin stands in for one.
+    #[test]
+    fn a_runsc_in_an_instance_dir_is_found_and_matched() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("runsc");
+        std::fs::write(&bin, "#!/bin/sh\nread -r _ || :\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = d.path().join("ins");
+        std::fs::create_dir(&dir).unwrap();
+        let mut child = std::process::Command::new(&bin)
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert!(is_vmm(pid));
+        assert!(is_firecracker_of(pid, &dir));
+        assert!(!is_firecracker_of(pid, d.path()), "another instance's dir");
+        assert_eq!(stray_firecrackers(d.path()), vec![pid]);
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
     }
 
     #[test]
