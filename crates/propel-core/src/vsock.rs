@@ -610,18 +610,19 @@ pub fn mds_set(
     let left = || deadline.saturating_duration_since(Instant::now());
     let mut ctl = Control::on(connect(uds, CONTROL_PORT, left())?)?;
     ctl.hello(left())?;
-    let r: propel_proto::control::MdsSetResult = ctl.call(
-        Op::MdsSet {
-            version,
-            instance,
-            metadata,
-        },
-        left(),
-    )
-    .map_err(|e| match e {
-        PropelError::Timeout { .. } => PropelError::timeout("the guest's reply to `mds_set`", timeout),
-        e => e,
-    })?;
+    let r: propel_proto::control::MdsSetResult = ctl
+        .call(
+            Op::MdsSet {
+                version,
+                instance,
+                metadata,
+            },
+            left(),
+        )
+        .map_err(|e| match e {
+            PropelError::Timeout { .. } => PropelError::timeout("the guest's reply to `mds_set`", timeout),
+            e => e,
+        })?;
     Ok(r.version)
 }
 

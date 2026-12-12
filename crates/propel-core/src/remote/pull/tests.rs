@@ -412,3 +412,23 @@ fn trust_is_the_pulls_never_the_publishers() {
     assert!(check_trust(&src(true, true)).is_ok());
     assert!(check_trust(&src(true, false)).is_err());
 }
+
+#[test]
+fn a_pulled_manifests_images_become_this_stores_own() {
+    let (_d, s) = testkit::store();
+    let mut m = crate::manifest::tests::sample();
+    // The publisher's paths, and one a crafted manifest would name.
+    m.artifacts.images[0].path = "/somewhere/else/rootfs.ext4".into();
+    confine_images(&s, &mut m).unwrap();
+    assert!(crate::eligibility::images_problem(&s.home, &m).is_none());
+    assert_eq!(
+        Path::new(&m.artifacts.images[1].path).parent(),
+        Some(s.images_dir().as_path())
+    );
+    for bad in ["/dev/nvme0n1", "/var/lib/propel/volumes/vol_x/disk.ext4"] {
+        let mut crafted = crate::manifest::tests::sample();
+        crafted.artifacts.images[1].path = bad.into();
+        let e = confine_images(&s, &mut crafted).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::UnsupportedSnapshot, "{bad}");
+    }
+}

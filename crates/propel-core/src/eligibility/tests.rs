@@ -540,3 +540,63 @@ fn a_remote_tier_never_hides_a_local_one() {
     // The disk tier is ready: eligible whatever the store.
     assert!(check(&m, &host(), now(), &probe()).is_eligible());
 }
+
+/// Rule 5: an image is one this store holds, never a host path a manifest made up.
+#[test]
+fn image_paths_are_confined_to_the_store() {
+    let d = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::new(&d.path().join("home"), &d.path().join("run"));
+    let m = crate::manifest::tests::sample_in(&store);
+    let home = store.home.as_path();
+    let ah = &m.fingerprint.assets_hash;
+    assert!(images_problem(home, &m).is_none());
+    let server = m.artifacts.images[1].clone();
+    let rootfs = m.artifacts.images[0].clone();
+    let with = |img: &ImageRef, path: &str| ImageRef {
+        path: path.into(),
+        ..img.clone()
+    };
+    let images = store.images_dir();
+    for bad in [
+        "/dev/nvme0n1".to_owned(),
+        home.join("volumes/vol_x/disk.ext4").display().to_string(),
+        images.join("../volumes/vol_x/disk.ext4").display().to_string(),
+        images.join("sub/sha256-ab.ext4").display().to_string(),
+        images.join("notakey.ext4").display().to_string(),
+        images
+            .join(format!("sha256-{}.json", "ab".repeat(32)))
+            .display()
+            .to_string(),
+        images.join(".tmp-op_1.ext4").display().to_string(),
+        "images/x.ext4".to_owned(),
+    ] {
+        assert!(
+            image_path_problem(home, ah, &with(&server, &bad)).is_some(),
+            "{bad}"
+        );
+    }
+    // The rootfs is exactly the installed one of the snapshot's assets_hash.
+    let other = crate::assets::AssetStore::new(home).rootfs(&Digest([0x11; 32]));
+    assert!(image_path_problem(home, ah, &with(&rootfs, &other.display().to_string())).is_some());
+    assert!(image_path_problem(home, ah, &with(&rootfs, &server.path)).is_some());
+    // A role this build doesn't know is never confined.
+    let odd = ImageRef {
+        role: ImageRole::from("scratch"),
+        ..server.clone()
+    };
+    assert!(image_path_problem(home, ah, &odd).is_some());
+    // Through the store's probe: an unsupported reason, the file never stat'ed.
+    let mut crafted = m.clone();
+    crafted.artifacts.images[1].path = "/etc/shadow".into();
+    let e = check(&crafted, &host(), now(), &crate::volume::StoreProbe(&store));
+    assert!(
+        fields(&e).contains(&("artifacts.images[1].path", IneligibleKind::Unsupported)),
+        "{:?}",
+        e.reasons
+    );
+    assert!(
+        !fields(&e)
+            .iter()
+            .any(|(f, k)| *f == "artifacts.images[1].path" && *k != IneligibleKind::Unsupported)
+    );
+}

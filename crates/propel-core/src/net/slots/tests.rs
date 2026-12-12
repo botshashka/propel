@@ -440,7 +440,14 @@ fn nat_blocked_covers_metadata_private_cgnat_and_loopback_only() {
         assert!(nat_blocked(ip.parse().unwrap()), "{ip}");
     }
     // The public internet and the ITs' mock network (198.18.0.0/15, on the host's INPUT).
-    for ip in ["1.1.1.1", "8.8.8.8", "172.32.0.1", "100.128.0.1", "198.18.0.53", "192.169.0.1"] {
+    for ip in [
+        "1.1.1.1",
+        "8.8.8.8",
+        "172.32.0.1",
+        "100.128.0.1",
+        "198.18.0.53",
+        "192.169.0.1",
+    ] {
         assert!(!nat_blocked(ip.parse().unwrap()), "{ip}");
     }
 }

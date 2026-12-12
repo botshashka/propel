@@ -16,7 +16,10 @@ impl Fx {
     fn new() -> Fx {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::new(&tmp.path().join("home"), &tmp.path().join("run"));
-        let rootfs = tmp.path().join("rootfs.ext4");
+        // Where the store keeps the rootfs of the sample's `assets_hash`.
+        let rootfs = crate::assets::AssetStore::new(&store.home)
+            .rootfs(&crate::manifest::tests::sample().fingerprint.assets_hash);
+        std::fs::create_dir_all(rootfs.parent().unwrap()).unwrap();
         std::fs::write(&rootfs, b"rootfs-bytes").unwrap();
         std::fs::create_dir_all(store.images_dir()).unwrap();
         Fx {
@@ -1425,4 +1428,21 @@ fn dropping_local_memory_needs_a_ready_remote_tier_and_keeps_the_index() {
     let mut pending = after.clone();
     pending.artifacts.mem.tiers.remote = Some(remote_tier(RemoteTierState::Pending));
     assert!(is_lost(&pending));
+}
+
+#[test]
+fn a_manifest_naming_an_image_outside_the_store_is_malformed() {
+    let fx = Fx::new();
+    let mut m = fx.snapshot(Some("lobby"), 1, 1);
+    assert!(load(&fx.store, &m.id).is_ok());
+    m.artifacts.images[1].path = "/dev/nvme0n1".into();
+    write_manifest(&fx.store, &m).unwrap();
+    let e = load(&fx.store, &m.id).unwrap_err();
+    assert!(e.to_string().contains("not one this store holds"), "{e}");
+    let entry = list(&fx.store)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.id == m.id)
+        .unwrap();
+    assert!(matches!(entry.manifest, Err((Unusable::Malformed, _))));
 }

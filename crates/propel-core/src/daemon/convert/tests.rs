@@ -70,7 +70,7 @@ fn a_lock_comes_as_toml_text_or_json() {
 fn snapshots_are_served_with_eligibility_hot_state_and_size() {
     let d = tempfile::tempdir().unwrap();
     let store = Store::new(&d.path().join("home"), &d.path().join("run"));
-    let mut m = crate::manifest::tests::sample();
+    let mut m = crate::manifest::tests::sample_in(&store);
     m.artifacts.mem.bytes = 4096;
     let hot = store.hot_path(&HotKind::Tmpfs, &m.id);
     std::fs::create_dir_all(hot.parent().unwrap()).unwrap();

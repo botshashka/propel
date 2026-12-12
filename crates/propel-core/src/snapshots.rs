@@ -127,6 +127,13 @@ fn read_manifest(store: &Store, id: &str) -> std::result::Result<Manifest, (Unus
             PropelError::Internal(format!("{}: records the id {:?}", path.display(), m.id)),
         ));
     }
+    // Its images are drives a VM opens (as root) and a volume's source: only this store's.
+    if let Some(why) = crate::eligibility::images_problem(&store.home, &m) {
+        return Err((
+            Unusable::Malformed,
+            PropelError::Internal(format!("{}: {why}", path.display())),
+        ));
+    }
     Ok(m)
 }
 

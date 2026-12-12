@@ -18,7 +18,7 @@ impl Fx {
 
     /// A committed snapshot with a pending disk tier over a hot file of `mib` MiB.
     fn pending(&self, id: &str, mib: u64) -> Manifest {
-        let mut m = crate::manifest::tests::sample();
+        let mut m = crate::manifest::tests::sample_in(&self.store);
         m.id = id.into();
         let hot = self.store.hot_path(&crate::manifest::HotKind::Tmpfs, id);
         std::fs::create_dir_all(hot.parent().unwrap()).unwrap();

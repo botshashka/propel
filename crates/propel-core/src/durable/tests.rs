@@ -38,13 +38,15 @@ struct Env {
 fn env() -> Env {
     let d = tempfile::tempdir().unwrap();
     let store = Store::new(&d.path().join("home"), &d.path().join("run"));
-    let img = d.path().join("server.ext4");
+    let img = store.image(&crate::digest::Digest([1; 32]));
+    std::fs::create_dir_all(store.images_dir()).unwrap();
     std::fs::write(&img, vec![1u8; 1 << 20]).unwrap();
     let mut t = sample();
     t.artifacts.images[1].path = img.display().to_string();
     t.artifacts.images[1].bytes = 1 << 20;
     let vol = volume::create(&store, &t, Some("smp"), 8, &Copy).unwrap();
-    let rootfs_path = d.path().join("rootfs.ext4");
+    let rootfs_path = crate::assets::AssetStore::new(&store.home).rootfs(&t.fingerprint.assets_hash);
+    std::fs::create_dir_all(rootfs_path.parent().unwrap()).unwrap();
     std::fs::write(&rootfs_path, b"root").unwrap();
     let rootfs = InstalledFile {
         sha256: Sha256Hex::of(b"root"),

@@ -21,8 +21,9 @@ fn store() -> (tempfile::TempDir, Store) {
     (d, store)
 }
 
-fn new_volume(d: &tempfile::TempDir, store: &Store, name: &str) -> VolumeRecord {
-    let img = d.path().join(format!("{name}.ext4"));
+fn new_volume(_d: &tempfile::TempDir, store: &Store, name: &str) -> VolumeRecord {
+    let img = store.image(&crate::digest::Digest::of(name.as_bytes()));
+    std::fs::create_dir_all(store.images_dir()).unwrap();
     std::fs::write(&img, vec![1u8; 1 << 20]).unwrap();
     let mut t = sample();
     t.artifacts.images[1].path = img.display().to_string();

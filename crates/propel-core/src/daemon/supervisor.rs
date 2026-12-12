@@ -648,6 +648,12 @@ impl Inner {
             .iter()
             .find(|i| i.role == crate::manifest::ImageRole::Server)
             .ok_or_else(|| PropelError::Internal(format!("snapshot {} names no server image", m.id)))?;
+        // The root is unpacked from it as root: only an image this store baked.
+        if let Some(why) =
+            crate::eligibility::image_path_problem(&self.cfg.store.home, &m.fingerprint.assets_hash, image)
+        {
+            return Err(PropelError::InvalidArgument(format!("snapshot {}: {why}", m.id)));
+        }
         let root = crate::gvisor::linux::ensure_root(rt, Path::new(&image.path))?;
         let launch = crate::gvisor::read_launch(
             &root,

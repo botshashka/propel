@@ -200,6 +200,10 @@ impl ImageProbe for StoreProbe<'_> {
     fn remote_store(&self) -> Option<String> {
         self.0.remote.clone()
     }
+
+    fn home(&self) -> Option<&Path> {
+        Some(&self.0.home)
+    }
 }
 
 // ---- creation ----------------------------------------------------------------------------------
@@ -283,6 +287,16 @@ pub fn create(
         .ok_or_else(|| {
             PropelError::InvalidArgument(format!("snapshot {} has no server image", template.id))
         })?;
+    // The copy's source: only an image this store baked, never a path the manifest made up
+    // (another tenant's volume, a host file).
+    if let Some(why) =
+        crate::eligibility::image_path_problem(&store.home, &template.fingerprint.assets_hash, image)
+    {
+        return Err(PropelError::InvalidArgument(format!(
+            "snapshot {}: {why}",
+            template.id
+        )));
+    }
     let image_mib = image.bytes.div_ceil(1 << 20);
     if !(image_mib..=MAX_MIB).contains(&size_mib) {
         return Err(PropelError::InvalidArgument(format!(

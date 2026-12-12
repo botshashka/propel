@@ -318,6 +318,38 @@ fn local_tier(mut tier: RemoteTier, src: &Source) -> RemoteTier {
     tier
 }
 
+/// Rewrites `m`'s image paths to where this store keeps them: a server image under `images/`
+/// by its file name (which must be a bake key's), the rootfs at the installed path of the
+/// snapshot's `assets_hash`. Any other image is `unsupported_snapshot`.
+pub fn confine_images(store: &Store, m: &mut Manifest) -> Result<()> {
+    let assets = crate::assets::AssetStore::new(&store.home);
+    let unsupported = |i: usize, path: &str| PropelError::UnsupportedSnapshot {
+        id: m.id.clone(),
+        reasons: vec![propel_proto::api::IneligibleReason {
+            field: format!("artifacts.images[{i}].path"),
+            kind: propel_proto::api::IneligibleKind::Unsupported,
+            snapshot: Some(path.into()),
+            host: Some(store.images_dir().display().to_string().into()),
+        }],
+    };
+    let mut images = m.artifacts.images.clone();
+    for (i, img) in images.iter_mut().enumerate() {
+        let local = match &img.role {
+            crate::manifest::ImageRole::Server => Path::new(&img.path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| n.ends_with(".ext4") && Store::image_key(n).is_some())
+                .map(|n| store.images_dir().join(n))
+                .ok_or_else(|| unsupported(i, &img.path))?,
+            crate::manifest::ImageRole::Rootfs => assets.rootfs(&m.fingerprint.assets_hash),
+            _ => return Err(unsupported(i, &img.path)),
+        };
+        img.path = local.to_string_lossy().into_owned();
+    }
+    m.artifacts.images = images;
+    Ok(())
+}
+
 /// Refuses a public source whose publisher the operator didn't vouch for: a snapshot's
 /// `vmstate` names the host files Firecracker opens (as root, with no jailer yet), so a crafted
 /// one could open any host drive.
@@ -348,7 +380,11 @@ pub fn pull(
     check_trust(src)?;
     let t = Instant::now();
     let mut report = PullReport::default();
-    let (remote, tier) = fetch_manifest(os, src, id)?;
+    let (mut remote, tier) = fetch_manifest(os, src, id)?;
+    // A publisher's manifest names its images by its own paths: they become this store's own
+    // (a server image by its content-addressed name, the rootfs its `assets_hash` installs),
+    // never a host path the manifest made up — they are drives a VM opens as root.
+    confine_images(store, &mut remote)?;
     report.downloaded.push(store::MANIFEST.into());
     let tier = local_tier(tier, src);
     let cancelled = || {

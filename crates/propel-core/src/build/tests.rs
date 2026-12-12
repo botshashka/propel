@@ -442,7 +442,9 @@ impl Fx {
         std::fs::write(dir.join("plugins/a.jar"), b"a").unwrap();
         let store = Store::new(&d.path().join("home"), &d.path().join("run"));
         let pool = Pool::new(store.shm());
-        let rootfs_path = d.path().join("rootfs.ext4");
+        // Where the store keeps the rootfs of the host's `assets_hash` (below).
+        let rootfs_path = crate::assets::AssetStore::new(&store.home).rootfs(&Digest([0xa5; 32]));
+        std::fs::create_dir_all(rootfs_path.parent().unwrap()).unwrap();
         std::fs::write(&rootfs_path, b"rootfs").unwrap();
         let rootfs = InstalledFile::record(&rootfs_path).unwrap();
         let host = HostFacts {

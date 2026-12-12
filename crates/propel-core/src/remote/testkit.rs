@@ -55,7 +55,7 @@ pub fn commit(s: &Store) -> Manifest {
 }
 
 pub fn commit_as(s: &Store, id: &str) -> Manifest {
-    let mut m = crate::manifest::tests::sample();
+    let mut m = crate::manifest::tests::sample_in(s);
     m.id = id.to_owned();
     let dir = s.snapshot_dir(id);
     std::fs::create_dir_all(&dir).unwrap();

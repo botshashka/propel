@@ -1354,7 +1354,14 @@ async fn push_pull_and_remote_prune_go_to_the_object_store() {
     }
     let url = "https://cdn.example.com/s/sha256-ab/snp_01JQB000000000000000000RMT";
     // A public URL needs the publisher trusted (its vmstate is restored as root).
-    let g = send(&r, "POST", "/v1/snapshots/pull", Some(json!({"remote": url})), &[]).await;
+    let g = send(
+        &r,
+        "POST",
+        "/v1/snapshots/pull",
+        Some(json!({"remote": url})),
+        &[],
+    )
+    .await;
     assert_eq!(g.code(), "invalid_argument");
     assert!(
         g.json()["error"]["message"]

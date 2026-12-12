@@ -8,7 +8,7 @@ fn touch(p: &Path, bytes: usize) {
 
 /// A ready snapshot `id` whose hot tier (tmpfs) holds `bytes` of its 4096-byte memory.
 fn snapshot(store: &Store, id: &str, hot_bytes: usize) -> Manifest {
-    let mut m = crate::manifest::tests::sample();
+    let mut m = crate::manifest::tests::sample_in(store);
     m.id = id.into();
     m.artifacts.mem.bytes = 4096;
     let hot = store.hot_path(&HotKind::Tmpfs, id);

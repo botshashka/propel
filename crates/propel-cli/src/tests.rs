@@ -417,6 +417,7 @@ fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
     // The committed 2 GiB snapshot of the golden manifest, hot on "hugetlbfs" (a plain file).
     let store = ctx(0, 0, true).store();
     let mut m: propel_core::manifest::Manifest = serde_json::from_str(golden).unwrap();
+    propel_core::remote::pull::confine_images(&store, &mut m).unwrap();
     let hot = store.hugetlb_hot(&m.id);
     m.artifacts.mem.tiers.hot.as_mut().unwrap().path = hot.to_string_lossy().into_owned();
     std::fs::create_dir_all(store.snapshot_dir(&m.id)).unwrap();
