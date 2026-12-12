@@ -48,6 +48,14 @@ propel kill smp                     # stops the VM; the volume stays intact
 propel volumes rm smp               # the only command that deletes a volume
 ```
 
+**Server variants and proxies** — Paper, Folia, Purpur, Fabric (`fabric@26.3+0.20.1`, with
+`mods`), your own jar (`type = "paper"` + `jar`), and Velocity (`velocity@4.3.1`). A network group
+lets a proxy reach its backends at stable service addresses, one way only:
+
+```bash
+propel network create hub --proxy proxy --backend lobby=lobby-1   # lobby → 172.16.1.1:25565
+```
+
 Every command accepts `--json`, `ppl` works as a short alias, and exit codes map stably to API errors ([`docs/api-v1.md`](docs/api-v1.md)).
 
 ## How it works

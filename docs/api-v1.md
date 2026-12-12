@@ -302,7 +302,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `restore_failed` | 500 `*` | 9 | no | `{log_tail}` when there is one |
 | `guest_crashed` | 500 `*` | 9 | no | `{log_tail}` when there is one |
 | `step_failed` | 500 `*` | 9 | no | — |
-| `durable_ineligible` | 409 | 6 | no | `{instance, reason}` (hibernating an instance without a volume, or not `ready`; `reset` of a live volume-backed instance; `PUT …/wake` on an instance without a volume) |
+| `durable_ineligible` | 409 | 6 | no | `{instance, reason}` (hibernating an instance without a volume, or not `ready`; `reset` of a live volume-backed instance; `PUT …/wake` on an instance without a volume; a volume for a Folia or Velocity snapshot) |
 | `flush_failed` | 500 | 9 | no | — (the guest couldn't save the world or `syncfs` it before a hibernate; the instance stays `ready`) |
 | `infra_kvm_entry_failed` | 503 | 10 | yes | — |
 | `download_failed` | 503 `*` | 10 | yes | `{url}` |
@@ -350,6 +350,10 @@ Notes on where codes come from:
 | `GET /v1/volumes` | — | `200` `[Volume]` | |
 | `GET /v1/volumes/{id}` | — | `200` Volume | `404` |
 | `DELETE /v1/volumes/{id}` | `?force=true` | `200` `{"id","instances_removed":[id]}` | `404`, `409 in_use` |
+| `POST /v1/networks` | [CreateNetworkRequest](#post-v1networks) | `201` [Network](#network) | `400`, `404` (an instance not running), `409 name_conflict` / `in_use` (an instance already in a network) |
+| `GET /v1/networks` | — | `200` `[Network]` | |
+| `GET /v1/networks/{id}` | — | `200` Network | `404` |
+| `DELETE /v1/networks/{id}` | — | `200` Network (as it was) | `404` |
 | *reserved v0.2* | `/v1/proxies…` | — | `501 not_implemented` |
 
 ### `GET /v1/health`
@@ -1038,6 +1042,54 @@ instance holding its lease. Killing or crashing an instance never deletes its vo
 Without `force`, an attached volume is `409 in_use`. Removes the volume's directory and every
 hibernate snapshot of it. `200` `{"id": "vol_…", "instances_removed": ["ins_…"]}`.
 
+### Network groups
+
+Every instance's slot is isolated: its guest opens no connection to the host or another slot. A
+network group is the one explicit exception: its **proxies** may open connections to its
+**backends'** game port (25565), and nothing else. Backends can't reach the proxy or each other,
+and an instance outside the group can't reach either.
+
+Each backend gets a stable **service address** in its proxies' netns, `172.16.1.<k>:25565`: `k`
+is its place among the request's backends, from 1. It is the same address whatever slot the
+backend runs in, so a proxy's snapshot can name it (`[server.velocity.servers] lobby =
+"172.16.1.1:25565"`) and every clone of it reaches the backend. The proxy's connections arrive
+from its slot's address; with Velocity's MODERN forwarding (Propel's default) the backend sees the
+player's own address. A backend also needs Velocity forwarding turned on: Paper's
+`config/paper-global.yml` (`proxies.velocity.enabled: true`, `online-mode` as the proxy's, and
+`secret` the proxy's `forwarding.secret`), brought by a `[[files]]` entry.
+
+The rules follow the members' VMs: they go up when a member is ready, come down before its slot
+goes back to the pool (a kill, a crash, a hibernate), and are rewritten when a member wakes in
+another slot. A `reset` or `snap` successor takes its predecessor's place in the group. A
+backend's zero-kick `reset` has no players to transfer (they come through the proxy); Velocity's
+`try` list reconnects them. A proxy's own `reset` kicks its players.
+
+Networks live as long as the daemon: a restart forgets them (and its start removes any rules a
+previous daemon left), so create them again after one.
+
+#### `POST /v1/networks`
+
+```json
+{"name": "hub",
+ "members": [{"instance": "proxy", "role": "proxy"},
+             {"instance": "lobby-1", "role": "backend", "service": "lobby"}]}
+```
+
+| field | type | |
+|---|---|---|
+| `name` | string | `[a-z0-9][a-z0-9._-]{0,62}`, not starting with `net_`; unique (`409 name_conflict`) |
+| `members[].instance` | string | an instance id, unique id prefix or name: a running instance, or a volume-backed one that is asleep (its wake attaches it) |
+| `members[].role` | `"proxy"` \| `"backend"` | at least one of each |
+| `members[].service` | string | a backend's name in the group (required for a backend, refused for a proxy; unique) |
+
+An instance belongs to at most one network (`409 in_use`). `201` [Network](#network); the rules of
+the members already ready are up when it returns.
+
+#### `GET /v1/networks`, `GET /v1/networks/{id}`, `DELETE /v1/networks/{id}`
+
+`200` `[Network]` oldest first, or one Network (id, unique id prefix or name). `DELETE` takes the
+group's rules down (its members keep running) and returns the Network as it was.
+
 ### Reserved v0.2 routes
 
 `/v1/proxies` and `/v1/proxies/…` are fixed now and answer every method with
@@ -1304,6 +1356,15 @@ matched.
 | `created_at` | string | RFC 3339 UTC |
 | `server` | `{type, version}`, optional | the server it holds |
 | `instance` | string, optional | the instance it is attached to (live, asleep or stopped) |
+
+### Network
+
+| field | type | |
+|---|---|---|
+| `id` | string | `net_<ULID>` |
+| `name` | string | |
+| `members` | `[{instance, role, service?, address?, slot}]` | `address` is a backend's service address (`172.16.1.<k>:25565`); `slot` is the slot the member's VM runs in now, `null` while it has none (its rules are down) |
+| `created_at` | string | RFC 3339 UTC |
 
 ### Health
 

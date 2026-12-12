@@ -32,6 +32,11 @@ eula = true
 This builds Paper 26.3 at its newest stable build. Every other field has a default.
 `type = "paper@26.3#273"` pins build 273 instead.
 
+The other servers are one `type` away: `"folia@26.3"`, `"purpur@26.3"`, `"fabric@26.3"` (with
+`+<loader>` to pin Fabric's loader), and `"velocity@4.3.1"`, the proxy, which takes no `eula`.
+Bring your own jar with a bare `type` (`"paper"`, `"vanilla"` or `"velocity"`) and `jar` or `url`;
+see [`[server]`](#server).
+
 ## Annotated example
 
 Every section and field, with the default or an example value:
@@ -149,7 +154,8 @@ also refused (`… resolves to … through a symlink, outside the recipe directo
 | `schema` | integer | `1` | Must be `1`. |
 | `name` | string | none | The default snapshot name (`--name` overrides it). Must match `[a-z0-9][a-z0-9._-]{0,62}` and must not start with `snp_`, the snapshot id prefix. Not part of `recipe_hash`. |
 | `server` | table | required | See [`[server]`](#server). |
-| `plugins` | array of tables | `[]` | See [`[[plugins]]`](#plugins). It also takes [strings](#plugin-shorthand). |
+| `plugins` | array of tables | `[]` | See [`[[plugins]]`](#plugins). It also takes [strings](#plugin-shorthand). Paper, Purpur, Folia and Velocity only. |
+| `mods` | array of tables | `[]` | Fabric only: the same tables as `plugins`, installed as `mods/<file name>`; see [`[[mods]]`](#mods). |
 | `files` | array of tables | `[]` | See [`[[files]]`](#files). |
 | `world` | table | none | See [`[world]`](#world). |
 | `vm` | table | defaults | See [`[vm]`](#vm). |
@@ -161,29 +167,87 @@ also refused (`… resolves to … through a symlink, outside the recipe directo
 
 | Key | Type | Default | Rules |
 |---|---|---|---|
-| `type` | string | **required** | `"<software>@<version>"` or `"<software>@<version>#<build>"`; see below. |
-| `sha256` | string | none | Optional pin: 64 lowercase hex characters. When set, the resolved Paper jar must have exactly this sha256. |
-| `eula` | boolean | **required** | Must be present. `propel build` requires `true`. |
-| `properties` | table | `{}` | `server.properties` entries; see below. |
+| `type` | string | **required** | A managed server, `"<software>@<version>[#<build>]"` (Fabric: `[+<loader>]`), or a bare `"paper"`, `"vanilla"` or `"velocity"` with `jar` or `url`; see below. |
+| `jar` | string | none | A custom jar: a file inside the recipe directory, uploaded like any local input. Only with a bare `type`. |
+| `url` | string | none | A custom jar from `http(s)`, with `sha256` required. Only with a bare `type`; not with `jar`. |
+| `sha256` | string | none | 64 lowercase hex characters. A pin on a managed server (the resolved jar must be exactly this), required with `url`, checked against `jar`. For Purpur and Fabric, which publish no sha256, it is the only one there is. |
+| `installer` | string | the newest stable | Fabric only: the server launcher's installer version (e.g. `"1.1.2"`). |
+| `seed_files` | array of tables | `[]` | A custom jar only: `{ dest, url, sha256 }` files downloaded and verified on the host, placed at `dest` (a relative path in the server directory) before the first start, so a Paperclip jar finds its vanilla jar in `cache/` and bakes offline. `dest` must not be a path Propel writes. |
+| `eula` | boolean | **required** for Minecraft servers | Must be present, and `propel build` requires `true`. Refused for Velocity, which has no EULA. |
+| `properties` | table | `{}` | `server.properties` entries; see below. Minecraft servers only (refused for Velocity). |
+| `velocity` | table | `{}` | `[server.velocity]`: Velocity only; see below. |
+| `forwarding_secret_file` | string | none | Velocity only: a file in the recipe directory (uploaded as a blob) that becomes the proxy's `forwarding.secret`. Without it, Velocity generates one at the bake. |
 | `plugins` | array | — | Shorthand: moved to the top-level `plugins`; see [Plugin shorthand](#plugin-shorthand). |
+| `mods` | array | — | Shorthand: moved to the top-level `mods`. |
 
 #### `type`
 
 | Part | Rules |
 |---|---|
-| software | Before the `@`. v0.1 builds `paper` only: any other name parses but fails validation (`server.type: unknown server software "…" (supported: paper)`). |
-| version | Between the `@` and any `#`: a Paper version as Fill names it, only `A-Z a-z 0-9 . _ -` (e.g. `26.3`, `1.21.11-rc3`). |
-| build | After an optional `#`: an integer ≥ 1 (at most 2^32 − 1). Without it, the build is Fill's newest in the `STABLE` channel at resolution time (`propel.lock` then keeps it). |
+| software | Before the `@`: `paper`, `folia`, `purpur`, `fabric` or `velocity` (managed), or a bare `paper`, `vanilla` or `velocity` with `jar`/`url`. Any other name parses but fails validation, naming the supported ones. |
+| version | Between the `@` and any `#`/`+`: as the upstream API names it, only `A-Z a-z 0-9 . _ -` (Minecraft `26.3`; Velocity's own versions, `4.3.1`). |
+| build | After an optional `#` (not Fabric): an integer ≥ 1 (at most 2^32 − 1). Without it, the newest build in the release channel at resolution time (`propel.lock` then keeps it). |
+| loader | After an optional `+` (Fabric only): a Fabric loader version (`0.20.1`). Without it, the newest stable loader for that game version. |
 
-| `type` | Paper | build |
+| `type` | Server | resolved from |
 |---|---|---|
-| `"paper@26.3"` | 26.3 | the newest stable |
-| `"paper@26.3#273"` | 26.3 | 273 |
-| `"paper"`, `"paper@"`, `"@26.3"`, `"paper@26.3#"`, `"paper@26.3#0"`, `"paper@26.3#x"` | parse error (`recipe_invalid`), naming the missing or bad part |
+| `"paper@26.3"`, `"paper@26.3#273"` | Paper | Fill v3 (`STABLE` builds) |
+| `"folia@26.3"` | Folia | Fill v3 (`STABLE` builds) |
+| `"purpur@26.3"`, `"purpur@26.3#2662"` | Purpur | Purpur API v2 (successful builds only) |
+| `"fabric@26.3"`, `"fabric@26.3+0.20.1"` | Fabric (vanilla + Fabric loader) | Fabric Meta, Fabric Maven, Mojang |
+| `"velocity@4.3.1"`, `"velocity@4.3.1#45"` | Velocity (proxy) | Fill v3 (`STABLE` or `RECOMMENDED` builds; never `BETA`) |
+| `"paper"` / `"vanilla"` / `"velocity"` + `jar` or `url` | your jar, run as that kind | the recipe directory, or the URL checked against `sha256` |
+| `"paper"`, `"paper@"`, `"@26.3"`, `"paper@26.3#"`, `"paper@26.3#0"`, `"paper@26.3#x"`, `"fabric@26.3#5"` | parse or validation error (`recipe_invalid`), naming the missing or bad part |
+
+A custom jar runs as the kind its `type` names: `paper` for Paper and its forks (a Paperclip jar
+patches on the first start), `vanilla` for Mojang's server jar, `velocity` for a proxy.
 
 The keys of earlier pre-releases, `paper = "26.3#273"` and the separate `version` and `build`,
 are refused with the replacement spelled out:
 `server.paper: no longer supported; the server is one string now: type = "paper@26.3#273"`.
+
+#### What each server needs
+
+| | Paper, Purpur | Folia | Fabric | Velocity |
+|---|---|---|---|---|
+| `eula` | required | required | required | refused |
+| `[server.properties]` | yes | yes | yes | refused (`[server.velocity]`) |
+| `plugins` | yes | only plugins whose `plugin.yml` or `paper-plugin.yml` says `folia-supported: true` (else `recipe_invalid`: Folia would skip them silently) | refused (`mods`) | yes (Velocity plugins) |
+| `mods` | refused | refused | yes | refused |
+| bake egress | none: Paperclip's vanilla jar is seeded from the jar's own download context | none (same) | `nat`: Fabric's launcher downloads the game and its libraries, which are verified against the lock after the bake | none |
+| ready | SLP and `Done (` | SLP and `Done (` | SLP and `Done (` (no Paper timing) | SLP and `Done (` |
+| `warmup_join` | as configured | as configured | as configured | always off (a proxy has no world) |
+| volumes (`spawn --volume`) | yes (the flush plugin) | refused, `durable_ineligible` (Folia has no save to trust) | yes (`save-all flush`, then `Saved the game`) | refused, `durable_ineligible` (stateless) |
+| zero-kick `reset` / `snap` | transfers the players | transfers the players | transfers the players | no transfer: its players are kicked |
+
+#### `[server.velocity]`
+
+Velocity's `velocity.toml` is generated by Propel: the document Velocity 4.3.1 writes on its first
+start, with Propel's defaults for a proxy behind its forwarder, and this table merged over it
+(tables key by key, anything else replaced). Propel's defaults:
+
+- `online-mode = false` (set it `true` here to authenticate players);
+- `player-info-forwarding-mode = "MODERN"`, so a backend sees the client's own address;
+- `forwarding-secret-file = "forwarding.secret"` (see `forwarding_secret_file`);
+- `[servers]` with `try = []` and `[forced-hosts]` emptied;
+- `[advanced] login-ratelimit = 0`: every client reaches the proxy from the forwarder's one
+  address.
+
+`bind`, `forwarding-secret-file`, `forwarding-secret` and `config-version` are Propel's and are
+refused here; `try` belongs under `[server.velocity.servers]`. A backend is named by its
+[network group](api-v1.md#network-groups) service address:
+
+```toml
+[server]
+type = "velocity@4.3.1"
+forwarding_secret_file = "forwarding.secret"
+
+[server.velocity.servers]
+lobby = "172.16.1.1:25565"   # the network group's first backend
+try = ["lobby"]
+```
+
+The merged document is part of the resolved recipe, so a change to it is a new image.
 
 #### `[server.properties]`
 
@@ -229,6 +293,12 @@ keys are accepted. Every plugin is installed as `plugins/<file name>`.
 | `"path"` | `path` (required string) | A single `.jar` file, or a directory. For a directory, every `*.jar` directly inside it is included: not recursive, sorted by name, case-insensitive extension, hidden files skipped. A directory with no jars is an error, and so is a file that is not a `.jar`. |
 
 Any other `source`, such as `"hangar"`, is a parse error.
+
+### `[[mods]]`
+
+Fabric only. The same tables (and the same [shorthand](#plugin-shorthand)) as `[[plugins]]`;
+every mod is installed as `mods/<file name>`. A Modrinth mod is matched for the `fabric` loader
+and the server's game version.
 
 ### `[[files]]`
 
@@ -430,8 +500,12 @@ reads at boot. It contains the full JVM argument list, the jar (`paper.jar`) and
 
 | Input | Resolution |
 |---|---|
-| Paper | PaperMC Fill v3. A pinned build is fetched directly. A version without `#<build>` takes the newest build in the `STABLE` channel; if the version has none yet, the error tells you to pin one (`type = "paper@<v>#<build>"`). The jar is verified against Fill's sha256 and, if set, against `server.sha256`. |
-| Modrinth | Modrinth v2, filtered to the loaders `paper`, `bukkit`, `spigot`, `folia` and `purpur`. See [Modrinth](#modrinth). |
+| Paper, Folia | PaperMC Fill v3. A pinned build is fetched directly. A version without `#<build>` takes the newest build in the `STABLE` channel; if the version has none yet, the error tells you to pin one (`type = "paper@<v>#<build>"`). The jar is verified against Fill's sha256 and, if set, against `server.sha256`. Its vanilla jar (named with its sha256 in the jar's `META-INF/download-context`) is downloaded on the host and seeded into `cache/`, so the bake runs without egress. |
+| Velocity | Fill v3 as above; a version without `#<build>` takes the newest `STABLE` or `RECOMMENDED` build (`BETA` builds are never picked). |
+| Purpur | Purpur API v2. Only `SUCCESS` builds count; the newest one without `#<build>`. Purpur publishes an md5 only: it is checked on download, and the sha256 Propel computes is pinned in the lock (trust on first use; pin `server.sha256` to choose). The vanilla jar is seeded as for Paper. |
+| Fabric | Fabric Meta v2 picks the loader (the newest stable without `+<loader>`) and the installer; the server launcher comes from the Meta `server/jar` endpoint, which publishes no checksum (trust on first use, then the lock), and each library's sha256 from Fabric Maven's `.sha256` files. Mojang's version manifest gives the vanilla jar's sha1, checked on download. The launcher downloads the game and libraries at the bake; after it, every library and the vanilla jar in the image is checked against the lock (`download_failed` on a mismatch). |
+| Custom jar | `jar`: hashed from the recipe directory like a path plugin. `url`: downloaded and checked against `sha256`. `seed_files`: downloaded and checked against their `sha256`. |
+| Modrinth | Modrinth v2, filtered to the server's loaders: `paper`, `bukkit`, `spigot`, `folia` and `purpur` for Paper and Purpur, `folia` for Folia, `velocity` for Velocity, `fabric` (and the game version) for Fabric mods. See [Modrinth](#modrinth). |
 | URL | Downloaded and checked against the recipe's `sha256`. |
 | Path, files, world | Hashed from the local tree on every build. The client hashes them, uploads only the blobs the daemon lacks (it asks with `HEAD /v1/blobs/…` first), and sends their digests with the request. The daemon never reads your directory. |
 
@@ -491,7 +565,11 @@ file.
 |---|---|
 | `version` | `1`. |
 | `recipe_hash` | `sha256:<hex>` of the resolved recipe; see [`recipe_hash`](#recipe_hash). |
-| `[server]` | `type`, `version`, `build` (the resolved number), `url` (Fill's download URL), `sha256`. |
+| `[server]` | `type`, `version`, `build` (the resolved number; none for Fabric), `loader` and `installer` (Fabric), `jar` (a custom jar's recipe path), `url` (where the jar came from; none for a local `jar`), `md5` (Purpur's), `sha256` (the jar that runs: Fabric's server launcher). |
+| `[server.vanilla]` | The vanilla server jar: `url`, `sha1` (Mojang's, Fabric) and `sha256`. A Paperclip's is seeded into `cache/`; Fabric's is checked after the bake. |
+| `[[server.libraries]]` | Fabric: `name` (Maven coordinates) and `sha256` of every library the launcher downloads, checked after the bake. |
+| `[[mods]]` | As `[[plugins]]`, for Fabric's `mods/`. |
+| `[secret]` | Velocity's `forwarding_secret_file`: `path`, `sha256`. |
 | `[[plugins]]`, `source = "modrinth"` | `project`, `version` (as in the recipe), `version_id`, `url`, `sha512` (from Modrinth), `dest`, `sha256` (computed). |
 | `[[plugins]]`, `source = "url"` | `url`, `dest`, `sha256`. |
 | `[[plugins]]`, `source = "path"` | `path` (as in the recipe), `dest`, `sha256`. A directory path has one entry per jar. |
@@ -504,9 +582,10 @@ Plugins and files are sorted by `dest`. Reordering them in the recipe changes no
 
 The lock works like `Cargo.lock` for the remote inputs:
 
-- **Paper:** the locked server is reused when the software and version match, the recipe names
-  no build or the locked one, and any `server.sha256` pin matches. So `"paper@26.3"` stays on the
-  locked build until you delete the lock, or pin a different build.
+- **Managed servers:** the locked server is reused when the software and version match, the
+  recipe names no build (or loader) or the locked one, and any `server.sha256` pin matches. So
+  `"paper@26.3"` stays on the locked build until you delete the lock, or pin a different build.
+  A Fabric lock's libraries are what the bake is checked against.
 - **Modrinth:** a locked entry is reused when `project` and `version` match. The blob is fetched
   from the locked URL if it is missing, and checked against the locked sha256 and sha512.
 - **URL plugins** are pinned by the recipe's own `sha256`.
