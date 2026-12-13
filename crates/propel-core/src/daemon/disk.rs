@@ -1,17 +1,155 @@
 //! Background disk tiers (spec §5.4 step 10): the daemon commits a snapshot once its hot tier is
-//! in place, then compresses the hot file into the disk tier on a low-priority thread.
+//! in place, then compresses the hot file into the disk tier in the background.
 //!
 //! One job per snapshot. `snapshots rm` cancels that snapshot's job and `prune` and shutdown
-//! cancel them all — each waits for the job to stop (within one read), and a cancelled job leaves
+//! cancel them all — each waits for the job to stop (within one page), and a cancelled job leaves
 //! no chunk file behind. The manifest still says `pending`, so the next start (or the end of a
 //! prune) resumes it.
+//!
+//! A job is zstd-1 on 4 threads ([`crate::chunks::write_chunks_parallel`]): a 2 GiB guest in
+//! ~0.4 s on an idle host. It never competes with live VMs ([`Placement`]): where an idle cgroup
+//! can be made (`cpu.idle = 1`, beside the instances' cgroups) it runs in a helper process
+//! there (`propel debug compress`), which only gets CPU no VM wants; elsewhere on the daemon's
+//! threads at nice 19. And it waits while a restore is in flight ([`Restores`]): between pages
+//! on threads, the helper stopped (`SIGSTOP`) until the restores are done.
 
 use crate::snapshots;
 use crate::store::Store;
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// How often a paused job looks for its cancel (and a helper's job for its exit).
+const POLL: Duration = Duration::from_millis(10);
+
+/// Where a disk tier's compression runs.
+#[derive(Debug, Clone)]
+pub enum Placement {
+    /// The daemon's own threads, at nice 19 when `nice` (tests: as they are).
+    Threads { nice: bool },
+    /// A helper process (`exe debug compress`), moved into `cgroup` before it runs: an idle
+    /// cgroup ([`crate::fc::cgroup::IdleCgroup`]).
+    #[cfg(target_os = "linux")]
+    Helper {
+        exe: PathBuf,
+        cgroup: crate::fc::cgroup::IdleCgroup,
+    },
+}
+
+impl Placement {
+    /// The daemon's: a helper in `<cgroup root>/propel/disk` (`cpu.idle = 1`) when `cgroup` and
+    /// the kernel allow it, else its threads at nice 19 (logged).
+    pub fn for_daemon(cgroup: bool) -> Placement {
+        #[cfg(target_os = "linux")]
+        if cgroup {
+            let root = std::path::Path::new(crate::fc::cgroup::CGROUP_ROOT);
+            match crate::fc::cgroup::IdleCgroup::create(root) {
+                Ok(cg) => {
+                    return Placement::Helper {
+                        // The running binary, even once an upgrade replaced its file.
+                        exe: PathBuf::from("/proc/self/exe"),
+                        cgroup: cg,
+                    };
+                }
+                Err(e) => crate::logln!(
+                    "propel serve: disk tiers compress at nice 19 in the daemon's cgroup (no idle cgroup: {e})"
+                ),
+            }
+        }
+        let _ = cgroup;
+        Placement::Threads { nice: true }
+    }
+
+    /// An idle cgroup's `cpu.idle` (`false` while a rush needs its jobs done: they then weigh
+    /// as any cgroup does). Threads at nice 19 are left as they are.
+    fn set_idle(&self, idle: bool) {
+        #[cfg(target_os = "linux")]
+        if let Placement::Helper { cgroup, .. } = self
+            && let Err(e) = cgroup.set_idle(idle)
+        {
+            crate::logln!("propel serve: {}: cpu.idle: {e}", cgroup.path.display());
+        }
+        let _ = idle;
+    }
+}
+
+/// The restores in flight (spawns, resets, wakes, a checkpoint's successor and forks): while
+/// any runs, disk-tier compression waits, so a restore's page faults never queue behind it —
+/// unless a request short of room is waiting for a disk tier to finish ([`DiskJobs::rush`]):
+/// a hot tier can only be evicted once its disk tier is written.
+#[derive(Debug, Default)]
+pub struct Restores {
+    n: Mutex<Counts>,
+    cv: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Counts {
+    restores: u32,
+    rushes: u32,
+}
+
+/// One restore in flight; its drop ends it.
+#[derive(Debug)]
+pub struct Restoring(Arc<Restores>);
+
+impl Drop for Restoring {
+    fn drop(&mut self) {
+        let mut n = self.0.lock();
+        n.restores = n.restores.saturating_sub(1);
+        self.0.cv.notify_all();
+    }
+}
+
+/// A rush in progress ([`DiskJobs::rush`]); its drop ends it.
+#[derive(Debug)]
+struct Rushing<'a>(&'a DiskJobs);
+
+impl Drop for Rushing<'_> {
+    fn drop(&mut self) {
+        let mut n = self.0.restores.lock();
+        n.rushes = n.rushes.saturating_sub(1);
+        if n.rushes == 0 {
+            self.0.placement.set_idle(true);
+        }
+        self.0.restores.cv.notify_all();
+    }
+}
+
+impl Restores {
+    fn lock(&self) -> MutexGuard<'_, Counts> {
+        self.n.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A restore starts: compression waits until the returned guard (and every other) drops.
+    pub fn begin(self: &Arc<Self>) -> Restoring {
+        self.lock().restores += 1;
+        Restoring(self.clone())
+    }
+
+    /// Whether compression waits now: a restore is in flight and no rush overrides it.
+    pub fn active(&self) -> bool {
+        let n = self.lock();
+        n.restores > 0 && n.rushes == 0
+    }
+
+    /// Returns once compression may go on ([`Restores::active`] false), or at once when
+    /// `cancel` is set.
+    pub fn wait_idle(&self, cancel: &AtomicBool) {
+        let mut n = self.lock();
+        while n.restores > 0 && n.rushes == 0 && !cancel.load(Ordering::SeqCst) {
+            n = self
+                .cv
+                .wait_timeout(n, POLL)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+}
 
 #[derive(Debug)]
 struct Job {
@@ -26,18 +164,24 @@ pub struct DiskJobs {
     store: Store,
     jobs: Mutex<BTreeMap<String, Job>>,
     next: AtomicU64,
-    /// Lower the job threads' CPU priority (`nice 10`).
-    nice: bool,
+    placement: Placement,
+    restores: Arc<Restores>,
 }
 
 impl DiskJobs {
-    pub fn new(store: Store, nice: bool) -> Arc<DiskJobs> {
+    pub fn new(store: Store, placement: Placement) -> Arc<DiskJobs> {
         Arc::new(DiskJobs {
             store,
             jobs: Mutex::new(BTreeMap::new()),
             next: AtomicU64::new(0),
-            nice,
+            placement,
+            restores: Arc::new(Restores::default()),
         })
+    }
+
+    /// The restores in flight, which jobs wait for.
+    pub fn restores(&self) -> &Arc<Restores> {
+        &self.restores
     }
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Job>> {
@@ -72,10 +216,25 @@ impl DiskJobs {
     }
 
     fn run(&self, id: &str, cancel: &AtomicBool, generation: u64) {
-        if self.nice {
-            lower_priority();
-        }
-        match snapshots::finish_disk_tier(&self.store, id, cancel) {
+        let r = match &self.placement {
+            Placement::Threads { nice } => {
+                if *nice {
+                    // Its compression threads inherit it.
+                    lower_priority();
+                }
+                let pause = || self.restores.wait_idle(cancel);
+                snapshots::finish_disk_tier(&self.store, id, cancel, &|mem, out, c| {
+                    snapshots::compress_here(mem, out, c, &pause)
+                })
+            }
+            #[cfg(target_os = "linux")]
+            Placement::Helper { exe, cgroup } => {
+                snapshots::finish_disk_tier(&self.store, id, cancel, &|mem, out, c| {
+                    helper::compress(exe, Some(cgroup), mem, out, c, &self.restores)
+                })
+            }
+        };
+        match r {
             Ok(r) => crate::logln!(
                 "propel serve: {id}: disk tier written ({} bytes, {:.0} ms)",
                 r.bytes,
@@ -115,6 +274,39 @@ impl DiskJobs {
         }
     }
 
+    /// Finishes the disk tiers of `ids` now (each job started if none runs — say a previous
+    /// one failed): compression stops waiting for restores and, in its idle cgroup, gets CPU at
+    /// a normal weight, until every one of them ended or `wait` passed. Whether they all ended.
+    pub fn rush(self: &Arc<Self>, ids: &[String], wait: Duration) -> bool {
+        let running = || {
+            let g = self.lock();
+            ids.iter().any(|id| g.contains_key(id))
+        };
+        for id in ids {
+            self.start(id);
+        }
+        if !running() {
+            return true;
+        }
+        let _rushing = {
+            let mut n = self.restores.lock();
+            if n.rushes == 0 {
+                self.placement.set_idle(false);
+            }
+            n.rushes += 1;
+            self.restores.cv.notify_all();
+            Rushing(self)
+        };
+        let until = std::time::Instant::now() + wait;
+        while running() {
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(POLL);
+        }
+        true
+    }
+
     /// Jobs running now.
     pub fn pending(&self) -> u32 {
         u32::try_from(self.lock().len()).unwrap_or(u32::MAX)
@@ -146,14 +338,123 @@ impl DiskJobs {
     }
 }
 
-/// `nice 10` for the calling thread (Linux: a thread is its own task; elsewhere nothing, as
-/// `setpriority` would renice the whole process).
+/// `nice 19` for the calling thread and the threads it starts (Linux: a thread is its own task;
+/// elsewhere nothing, as `setpriority` would renice the whole process).
 fn lower_priority() {
     #[cfg(target_os = "linux")]
     // SAFETY: setpriority on the calling thread.
     unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
     }
+}
+
+/// The helper process side (Linux).
+#[cfg(target_os = "linux")]
+pub mod helper {
+    use super::{POLL, Restores};
+    use crate::chunks::ChunkIndex;
+    use crate::fc::cgroup::IdleCgroup;
+    use crate::{PropelError, Result};
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// [`crate::snapshots::Compress`] by `exe debug compress --src MEM --out OUT --index …`,
+    /// placed in `cgroup` before it runs and killed with the thread that started it (or a
+    /// cancel). Stopped (`SIGSTOP`) while `restores` are in flight, continued after.
+    pub fn compress(
+        exe: &Path,
+        cgroup: Option<&IdleCgroup>,
+        mem: &Path,
+        out: &Path,
+        cancel: &AtomicBool,
+        restores: &Restores,
+    ) -> Result<ChunkIndex> {
+        use std::os::fd::AsRawFd;
+        // A temp sibling, so a sweep finds it should the daemon die before it is removed.
+        let index = crate::fsx::temp_sibling(&out.with_file_name(crate::store::MEM_INDEX));
+        let _index = crate::fsx::RemoveOnDrop::new(&index);
+        let procs = cgroup
+            .map(|c| {
+                let p = c.procs_file();
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&p)
+                    .map_err(|e| PropelError::io("open", &p, e))
+            })
+            .transpose()?;
+        let fd = procs.as_ref().map(AsRawFd::as_raw_fd);
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg0("propel")
+            .args(["debug", "compress", "--src"])
+            .arg(mem)
+            .arg("--out")
+            .arg(out)
+            .arg("--index")
+            .arg(&index)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null());
+        // SAFETY: between fork and exec only async-signal-safe calls, nothing allocated: the
+        // death signal, then `0` written to the cgroup's (already open) `cgroup.procs`, which
+        // moves this process in.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if let Some(fd) = fd
+                    && libc::write(fd, b"0".as_ptr().cast(), 1) != 1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().map_err(|e| PropelError::io("run", exe, e))?;
+        drop(procs);
+        let pid = i32::try_from(child.id()).unwrap_or(i32::MAX);
+        let mut stopped = false;
+        let status = loop {
+            if let Some(st) = child
+                .try_wait()
+                .map_err(|e| PropelError::io("wait for", exe, e))?
+            {
+                break st;
+            }
+            if cancel.load(Ordering::SeqCst) {
+                // SIGKILL ends it stopped or not.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PropelError::Internal("the compression was cancelled".into()));
+            }
+            let pause = restores.active();
+            if pause != stopped {
+                // SAFETY: a signal to our own child, not yet reaped.
+                unsafe { libc::kill(pid, if pause { libc::SIGSTOP } else { libc::SIGCONT }) };
+                stopped = pause;
+            }
+            std::thread::sleep(POLL);
+        };
+        if !status.success() {
+            return Err(PropelError::Internal(format!(
+                "the compression helper ({}) exited with {status}",
+                exe.display()
+            )));
+        }
+        let raw = std::fs::read(&index).map_err(|e| PropelError::io("read", &index, e))?;
+        ChunkIndex::from_json(&raw).map_err(|e| PropelError::Internal(format!("{}: {e}", index.display())))
+    }
+}
+
+/// `propel debug compress`: a helper's own side — `src` compressed into `out` (4 threads) and
+/// its index's JSON written to `index`.
+pub fn compress_file(
+    src: &std::path::Path,
+    out: &std::path::Path,
+    index: &std::path::Path,
+) -> crate::Result<()> {
+    let ix = snapshots::compress_now(src, out, &AtomicBool::new(false))?;
+    std::fs::write(index, ix.to_json()).map_err(|e| crate::PropelError::io("write", index, e))
 }
 
 #[cfg(test)]

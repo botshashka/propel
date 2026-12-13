@@ -125,6 +125,7 @@ pub fn make_headroom(ctx: &Ctx, free: u64, want: u64) -> Vec<propel_core::snapsh
     let env = propel_core::snapshots::hot::SystemHot {
         store: store.clone(),
         admit_ram: false,
+        evict: true,
     };
     #[cfg(not(target_os = "linux"))]
     let env = propel_core::snapshots::hot::PlainDirs;
@@ -365,6 +366,7 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
         cgroup: true,
         uffd: p.uffd,
         remote,
+        prewarm: !a.no_prewarm,
     })?;
     after_exit(
         propel_core::daemon::listen::run(Arc::new(sup), &p.listen),

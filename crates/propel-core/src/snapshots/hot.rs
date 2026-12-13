@@ -128,6 +128,68 @@ impl HotFile {
         scan_pages(src, |off, data| w.write_at(off, data))
     }
 
+    /// Rehydrates the stored pages of `index` from its `mem.chunks` file `src` (every frame's
+    /// sha256 checked) on up to [`crate::chunks::THREADS`] threads, each page decompressed
+    /// straight into the hugetlbfs mapping (a tmpfs file gets only its non-zero 4 KiB runs).
+    /// Stops at the first error, or once `cancel` is set (an error too). Returns the pages written.
+    pub fn fill_chunks(
+        &mut self,
+        index: &crate::chunks::ChunkIndex,
+        src: &std::fs::File,
+        cancel: &AtomicBool,
+    ) -> Result<u64> {
+        // Its threads write disjoint pages only because the index is strictly increasing: never
+        // trust a caller for that (two threads on one page would alias the mapping).
+        index.validate().map_err(crate::chunks::ChunkError::into_propel)?;
+        let w = self.writer();
+        let count = index.pages.len();
+        let next = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let failed: Mutex<Option<PropelError>> = Mutex::new(None);
+        let fail = |e: PropelError| {
+            stop.store(true, Ordering::Relaxed);
+            failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
+        };
+        let work = || {
+            let mut dec = match crate::chunks::FrameDecoder::new() {
+                Ok(d) => d,
+                Err(e) => return fail(e.into_propel()),
+            };
+            let mut scratch = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                let pos = next.fetch_add(1, Ordering::Relaxed);
+                if pos >= count {
+                    return;
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return fail(PropelError::Internal(format!(
+                        "{}: the rehydrate was cancelled",
+                        w.path.display()
+                    )));
+                }
+                let idx = index.pages[pos].idx;
+                let len = index.page_len(idx) as usize;
+                let r = w.with_page(idx * index.page_bytes, len, &mut scratch, |out| {
+                    dec.decode(index, pos, src, out).map_err(|e| e.into_propel())
+                });
+                if let Err(e) = r {
+                    return fail(e);
+                }
+            }
+        };
+        let threads = crate::chunks::threads_for(crate::chunks::THREADS, count as u64);
+        std::thread::scope(|s| {
+            for _ in 1..threads {
+                s.spawn(work);
+            }
+            work();
+        });
+        match failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            Some(e) => Err(e),
+            None => Ok(count as u64),
+        }
+    }
+
     /// A handle that writes from several threads at once, each to its own range.
     fn writer(&mut self) -> HotWriter<'_> {
         let to = match &mut self.inner {
@@ -172,21 +234,56 @@ enum Target<'a> {
 }
 
 impl HotWriter<'_> {
-    /// Writes `data` at `off` (within the file). Concurrent calls must write disjoint ranges.
-    fn write_at(&self, off: u64, data: &[u8]) -> Result<()> {
-        if off
-            .checked_add(data.len() as u64)
-            .is_none_or(|end| end > self.len)
-        {
+    fn check_range(&self, off: u64, len: usize) -> Result<()> {
+        if off.checked_add(len as u64).is_none_or(|end| end > self.len) {
             return Err(PropelError::Internal(format!(
-                "write of {} bytes at {off} is beyond the {}-byte hot file",
-                data.len(),
+                "write of {len} bytes at {off} is beyond the {}-byte hot file",
                 self.len
             )));
         }
+        Ok(())
+    }
+
+    /// Fills the `len` bytes at `off` with `fill`: straight in the mapping (hugetlbfs), or in
+    /// `scratch` and then written like [`HotWriter::write_at`] (tmpfs). Concurrent calls must
+    /// fill disjoint ranges.
+    fn with_page(
+        &self,
+        off: u64,
+        len: usize,
+        scratch: &mut Vec<u8>,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.check_range(off, len)?;
+        match &self.to {
+            Target::File(_) => {
+                scratch.resize(len, 0);
+                fill(&mut scratch[..len])?;
+                self.write_at(off, &scratch[..len])
+            }
+            #[cfg(target_os = "linux")]
+            Target::Map(base, _) => {
+                // SAFETY: `off..off + len` is inside the mapping (checked above), which outlives
+                // `'a`; fills touch disjoint ranges, so no two threads write the same bytes.
+                let page =
+                    unsafe { std::slice::from_raw_parts_mut((*base as *mut u8).add(off as usize), len) };
+                fill(page)
+            }
+        }
+    }
+
+    /// Writes `data` at `off` (within the file). Concurrent calls must write disjoint ranges. A
+    /// hot file starts all zeros and each range is written once, so a tmpfs file is written only
+    /// its non-zero [`ZERO_RUN`] blocks: its all-zero ones stay holes, which take no RAM.
+    fn write_at(&self, off: u64, data: &[u8]) -> Result<()> {
+        self.check_range(off, data.len())?;
         match &self.to {
             Target::File(f) => {
-                crate::fsx::write_all_at(f, data, off).map_err(|e| PropelError::io("write", self.path, e))
+                for (a, b) in nonzero_runs(off, data) {
+                    crate::fsx::write_all_at(f, &data[a..b], off + a as u64)
+                        .map_err(|e| PropelError::io("write", self.path, e))?;
+                }
+                Ok(())
             }
             #[cfg(target_os = "linux")]
             Target::Map(base, _) => {
@@ -203,6 +300,97 @@ impl HotWriter<'_> {
             }
         }
     }
+}
+
+/// The block a tmpfs hot file skips when it is all zero: one 4 KiB page, the unit tmpfs
+/// allocates (a guest's memory is a third zero pages, ~37 % of a JVM's image).
+pub const ZERO_RUN: u64 = 4096;
+
+/// The non-zero runs of `data`, written at file offset `off`: `(start, end)` indices into `data`,
+/// ascending and coalesced, each block aligned to [`ZERO_RUN`] in the file (the edges may be
+/// partial blocks).
+pub fn nonzero_runs(off: u64, data: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut a = 0;
+    while a < data.len() {
+        let to_edge = (ZERO_RUN - (off + a as u64) % ZERO_RUN) as usize;
+        let b = (a + to_edge).min(data.len());
+        if !is_zero(&data[a..b]) {
+            match runs.last_mut() {
+                Some(last) if last.1 == a => last.1 = b,
+                _ => runs.push((a, b)),
+            }
+        }
+        a = b;
+    }
+    runs
+}
+
+/// Allocates `len` bytes for a memory dump at `path` (created, or replaced) before the VM writes
+/// it: Firecracker keeps a file of the right size and overwrites it in place, so its dump then
+/// never waits on tmpfs allocating (and, on a `huge=always` mount, it gets 2 MiB pages). The
+/// space is taken now — admitted with the staging copy — before any player is drained: a full
+/// filesystem refuses here (`capacity_exhausted`), never mid-dump. Where the filesystem can't
+/// allocate ahead at all, the file is only sized. Returns whether it allocated.
+pub fn preallocate(path: &Path, len: u64) -> Result<bool> {
+    let io = |e| PropelError::io("allocate", path, e);
+    let _ = std::fs::remove_file(path);
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(io)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let len_off = libc::off_t::try_from(len).map_err(|_| io(std::io::ErrorKind::InvalidInput.into()))?;
+        // SAFETY: fallocate on an open descriptor; it only allocates the file's blocks.
+        if len > 0 && unsafe { libc::fallocate(f.as_raw_fd(), 0, 0, len_off) } != 0 {
+            let e = std::io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EOPNOTSUPP | libc::ENOSYS) => {}
+                Some(libc::ENOSPC) => {
+                    drop(f);
+                    let _ = std::fs::remove_file(path);
+                    let dir = path.parent().unwrap_or(path);
+                    return Err(PropelError::CapacityExhausted {
+                        unit: "MiB".into(),
+                        resource: format!("space for the memory dump in {}", dir.display()),
+                        need: len >> 20,
+                        available: free_bytes(dir) >> 20,
+                        retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
+                    });
+                }
+                _ => {
+                    drop(f);
+                    let _ = std::fs::remove_file(path);
+                    return Err(io(e));
+                }
+            }
+        } else if len > 0 {
+            return Ok(true);
+        }
+    }
+    f.set_len(len).map_err(io)?;
+    Ok(false)
+}
+
+/// The bytes free (to an unprivileged writer) on the filesystem holding `dir`; 0 when unknown.
+#[cfg(target_os = "linux")]
+fn free_bytes(dir: &Path) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return 0;
+    };
+    let mut st = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+    // SAFETY: statvfs fills the struct it is given, for a NUL-terminated path.
+    if unsafe { libc::statvfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return 0;
+    }
+    // SAFETY: initialised by the successful call above.
+    let st = unsafe { st.assume_init() };
+    #[allow(clippy::useless_conversion)] // c_ulong / fsblkcnt_t: 32 bits on some targets
+    u64::from(st.f_bavail).saturating_mul(u64::from(st.f_frsize))
 }
 
 /// What installing a hot tier did.
@@ -442,6 +630,27 @@ pub fn fill(mut hot: HotFile, staging_mem: &Path) -> Result<(u64, u64)> {
     Ok(counted)
 }
 
+/// The dump tmpfs's mount options, the first the kernel takes: `huge=always` (2 MiB pages: a
+/// 2 GiB dump into a preallocated file in ~0.15 s rather than ~0.8 s into a fresh 4 KiB one),
+/// else plain tmpfs. Only memory dumps live there: a small file on it would take a whole 2 MiB.
+pub const DUMP_MOUNT: [&str; 2] = ["size=50%,mode=0755,huge=always", "size=50%,mode=0755"];
+
+/// Calls `try_one` with each of `attempts` in turn until one succeeds; returns its index, or the
+/// last error (an empty list: `InvalidInput`).
+pub fn first_accepted(
+    attempts: &[&str],
+    mut try_one: impl FnMut(&str) -> std::io::Result<()>,
+) -> std::io::Result<usize> {
+    let mut last = std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    for (i, a) in attempts.iter().enumerate() {
+        match try_one(a) {
+            Ok(()) => return Ok(i),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 /// Whether a hot file is present with the snapshot's memory size.
 pub fn present(path: &Path, bytes: u64) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == bytes)
@@ -496,6 +705,14 @@ pub trait HotEnv {
     fn create(&self, kind: &HotKind, path: &Path, bytes: u64) -> Result<HotFile>;
     /// A hot file of `kind` was removed: hand back what nothing uses now.
     fn release(&self, kind: &HotKind);
+    /// Allocates the staging file a VM's memory is about to be dumped to (`bytes`, the guest's
+    /// memory: [`preallocate`]), its room already held. Whether it allocated: the file then
+    /// holds that RAM itself. Nothing by default (tests, a store outside the real run dir: the
+    /// dump makes the file).
+    fn stage(&self, path: &Path, bytes: u64) -> Result<bool> {
+        let _ = (path, bytes);
+        Ok(false)
+    }
     /// Holds `bytes` of RAM for `what` (a build's 4 KiB boot and its tmpfs staging copy) against
     /// every other admission until the returned guard drops, idle hot tiers evicted on a
     /// shortfall: `capacity_exhausted` before the VM is forked, never an OOM after. Nothing to
@@ -540,6 +757,9 @@ pub struct SystemHot {
     /// always is (a 4 KiB host's hot tier and gVisor's every restore's are RAM); `false` only
     /// where no hot file is created (`serve`'s start-up eviction).
     pub admit_ram: bool,
+    /// Short of room, evict idle hot tiers and try again (everything but the start's pre-warm,
+    /// which only takes room that is free).
+    pub evict: bool,
 }
 
 /// Admits a hot file of `kind` and `bytes` on `sys` beside what live instances still hold
@@ -604,28 +824,31 @@ impl HotEnv for SystemHot {
         // short of room, the oldest idle hot tier whose disk tier is ready goes and it tries
         // again. Evicted outside `hot.lock` (its release takes it); a tier whose lock its caller
         // holds (the one being re-warmed or converted) is never the one that goes.
-        crate::instance::with_eviction(
-            || {
-                // Held until the file exists (a mapping's pages then count as reserved).
-                let _l = self.host_lock()?;
-                admit_hot(
-                    &self.pool(),
-                    &|| crate::instance::linux::outstanding_here(&instances, &[]),
-                    kind,
-                    bytes,
-                )?;
-                let f = HotFile::create(kind, path, bytes)?;
-                if *kind == HotKind::Hugetlbfs {
-                    // Its shared mapping reserved its pages already.
-                    return Ok(f);
-                }
-                // Sparse until filled: its RAM held, under the same lock, until then.
-                let res = crate::instance::Reservation::Ram { bytes, fc_pid: None };
-                let p = crate::instance::linux::hold_room_locked(&self.store.run, res)?;
-                Ok(f.holding(Box::new(p)))
-            },
-            |e| crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some(),
-        )
+        let attempt = || {
+            // Held until the file exists (a mapping's pages then count as reserved).
+            let _l = self.host_lock()?;
+            admit_hot(
+                &self.pool(),
+                &|| crate::instance::linux::outstanding_here(&instances, &[]),
+                kind,
+                bytes,
+            )?;
+            let f = HotFile::create(kind, path, bytes)?;
+            if *kind == HotKind::Hugetlbfs {
+                // Its shared mapping reserved its pages already.
+                return Ok(f);
+            }
+            // Sparse until filled: its RAM held, under the same lock, until then.
+            let res = crate::instance::Reservation::Ram { bytes, fc_pid: None };
+            let p = crate::instance::linux::hold_room_locked(&self.store.run, res)?;
+            Ok(f.holding(Box::new(p)))
+        };
+        if !self.evict {
+            return attempt();
+        }
+        crate::instance::with_eviction(attempt, |e| {
+            crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some()
+        })
     }
     fn room(
         &self,
@@ -643,6 +866,9 @@ impl HotEnv for SystemHot {
     /// go back: a tmpfs build's cold boots shrink what a killed hugetlb-2m instance left too.
     fn release(&self, _: &HotKind) {
         crate::instance::linux::release_pool(&self.store.run, 0);
+    }
+    fn stage(&self, path: &Path, bytes: u64) -> Result<bool> {
+        preallocate(path, bytes)
     }
 }
 
@@ -720,10 +946,11 @@ pub mod linux {
 
     /// Mounts `fstype` at `path` unless it is already mounted there.
     pub fn ensure_mount(path: &Path, fstype: &str, data: &str) -> Result<()> {
-        let path = &canonical(path)?;
-        if mounted(&mountinfo(), path, fstype) {
-            return Ok(());
-        }
+        ensure_mount_first(path, fstype, &[data]).map(drop)
+    }
+
+    /// `mount(2)` of a `fstype` named `propel` at `path` with `data`.
+    fn mount(path: &Path, fstype: &str, data: &str) -> std::io::Result<()> {
         let c = |s: &str| std::ffi::CString::new(s).expect("no NUL");
         let (src, target, ty, data) = (c("propel"), c(&path.to_string_lossy()), c(fstype), c(data));
         // SAFETY: plain mount(2) with NUL-terminated strings.
@@ -737,21 +964,36 @@ pub mod linux {
             )
         };
         if rc != 0 {
-            return Err(PropelError::io(
-                &format!("mount {fstype} at"),
-                path,
-                std::io::Error::last_os_error(),
-            ));
+            return Err(std::io::Error::last_os_error());
         }
         Ok(())
     }
 
-    /// `/run/propel/shm` (tmpfs, half of RAM: staging + UFFD hot tier) and
-    /// `/run/propel/hugetlbfs` (pagesize 2M).
+    /// Mounts `fstype` at `path` (unless it is mounted there already, `Ok(None)`) with the first
+    /// of `attempts` the kernel takes; `Ok(Some(i))`: the `i`-th was taken.
+    pub fn ensure_mount_first(path: &Path, fstype: &str, attempts: &[&str]) -> Result<Option<usize>> {
+        let path = &canonical(path)?;
+        if mounted(&mountinfo(), path, fstype) {
+            return Ok(None);
+        }
+        super::first_accepted(attempts, |data| mount(path, fstype, data))
+            .map(Some)
+            .map_err(|e| PropelError::io(&format!("mount {fstype} at"), path, e))
+    }
+
+    /// `/run/propel/shm` (tmpfs, half of RAM: staging + UFFD hot tier), `/run/propel/hugetlbfs`
+    /// (pagesize 2M) and `/run/propel/dump` (a tmpfs with 2 MiB pages, [`super::DUMP_MOUNT`],
+    /// for the dumps copied into it: plain tmpfs where the kernel has no `huge=`).
     pub fn ensure_runtime_mounts(store: &crate::store::Store, hugetlb: bool) -> Result<()> {
         ensure_mount(&store.shm(), "tmpfs", "size=50%,mode=0755")?;
         if hugetlb {
             ensure_mount(&store.hugetlbfs(), "hugetlbfs", "pagesize=2M,mode=0755")?;
+            if ensure_mount_first(&store.dump_dir(), "tmpfs", &super::DUMP_MOUNT)? == Some(1) {
+                crate::logln!(
+                    "propel: {} is plain tmpfs: this kernel has no huge=always (no transparent hugepages)",
+                    store.dump_dir().display()
+                );
+            }
         }
         Ok(())
     }
@@ -762,6 +1004,8 @@ pub mod linux {
         let mut want = vec![(store.shm(), "tmpfs")];
         if hugetlb {
             want.push((store.hugetlbfs(), "hugetlbfs"));
+            // A checkpoint's dump goes there: never into `/run` itself, which a dump overflows.
+            want.push((store.dump_dir(), "tmpfs"));
         }
         let missing = |(p, t): &(std::path::PathBuf, &str)| {
             std::fs::canonicalize(p).map_or(true, |c| !mounted(&info, &c, t))
@@ -877,6 +1121,7 @@ mod tests {
         let env = SystemHot {
             store: store.clone(),
             admit_ram: false,
+            evict: true,
         };
         let pool = || {
             let r = |f: &str| {
@@ -933,7 +1178,18 @@ mod tests {
             env.release(&HotKind::Hugetlbfs);
         }
         assert_eq!(pool().0, before.0, "the pool is back to its baseline");
-        for m in [store.hugetlbfs(), store.shm()] {
+        // The dump tmpfs: 2 MiB pages (or plain tmpfs without THP), a dump preallocated there.
+        let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        assert!(mounted(&info, &canon(store.dump_dir()), "tmpfs"));
+        let dump = store.dump_staging("op_T").join("mem");
+        std::fs::create_dir_all(dump.parent().unwrap()).unwrap();
+        assert!(preallocate(&dump, 4 * PAGE).unwrap(), "tmpfs allocates ahead");
+        // More than the mount holds (`size=50%`): refused up front, the file gone.
+        let e = preallocate(&dump, 1 << 50).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted, "{e}");
+        assert!(!dump.exists());
+        std::fs::remove_dir_all(dump.parent().unwrap()).unwrap();
+        for m in [store.hugetlbfs(), store.shm(), store.dump_dir()] {
             let c = std::ffi::CString::new(m.to_string_lossy().as_bytes()).unwrap();
             // SAFETY: unmounting what this test mounted.
             assert_eq!(unsafe { libc::umount(c.as_ptr()) }, 0);
@@ -1180,5 +1436,174 @@ mod tests {
             }
             assert!(gone.load(std::sync::atomic::Ordering::SeqCst));
         }
+    }
+
+    #[test]
+    fn nonzero_runs_are_aligned_to_the_file_and_coalesced() {
+        let z = ZERO_RUN as usize;
+        let mut v = vec![0u8; 4 * z];
+        v[1] = 1; // block 0
+        v[z + 5] = 1; // block 1: coalesced with 0
+        v[3 * z + 9] = 1; // block 3
+        assert_eq!(nonzero_runs(0, &v), vec![(0, 2 * z), (3 * z, 4 * z)]);
+        // At an unaligned file offset the edges are partial blocks of the file's.
+        let w = vec![1u8; 10];
+        assert_eq!(nonzero_runs(ZERO_RUN - 4, &w), vec![(0, 10)]);
+        let mut w = vec![0u8; 10];
+        w[9] = 1;
+        assert_eq!(nonzero_runs(ZERO_RUN - 4, &w), vec![(4, 10)]);
+        assert!(nonzero_runs(7, &[0u8; 9000]).is_empty());
+        assert!(nonzero_runs(0, &[]).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tmpfs_hot_file_leaves_its_zero_blocks_unwritten() {
+        let shm = tempfile::tempdir_in("/dev/shm");
+        let on_shm = shm.is_ok();
+        let d = shm.or_else(|_| tempfile::tempdir()).unwrap();
+        let p = d.path().join("hot.mem");
+        let mut h = HotFile::create(&HotKind::Tmpfs, &p, 2 * PAGE).unwrap();
+        // One 2 MiB page: a single non-zero byte in its first 4 KiB, the rest zero.
+        let mut page = vec![0u8; PAGE as usize];
+        page[100] = 7;
+        h.write_at(0, &page).unwrap();
+        let f = h.finish().unwrap();
+        // Linux's tmpfs allocates by 4 KiB: it holds one block, not the whole 2 MiB. Only there:
+        // a fallback directory (APFS on macOS, any other filesystem) may allocate around a
+        // sparse write, which says nothing about what was written.
+        if cfg!(target_os = "linux") && on_shm {
+            use std::os::unix::fs::MetadataExt;
+            let blocks = std::fs::metadata(&f).unwrap().blocks() * 512;
+            assert!(blocks < PAGE, "{blocks} bytes allocated for 4 KiB of data");
+        }
+        let back = std::fs::read(&f).unwrap();
+        assert_eq!(back[100], 7);
+        assert!(back.iter().enumerate().all(|(i, &b)| i == 100 || b == 0));
+    }
+
+    fn packed(d: &Path, img: &[u8]) -> (crate::chunks::ChunkIndex, std::fs::File) {
+        let body = d.join("mem.chunks");
+        let mut out = Vec::new();
+        let ix = crate::chunks::write_chunks(std::io::Cursor::new(img), PAGE, &mut out).unwrap();
+        std::fs::write(&body, out).unwrap();
+        (ix, std::fs::File::open(body).unwrap())
+    }
+
+    /// Pages with data at both ends, zero pages between, a short tail.
+    fn memory(pages: u64) -> Vec<u8> {
+        let mut v = vec![0u8; (pages * PAGE + 4096) as usize];
+        for p in (0..pages).step_by(2) {
+            let at = (p * PAGE) as usize;
+            v[at + (p as usize * 31) % 4096] = p as u8 + 1;
+            v[at + PAGE as usize - 1] = 0xee;
+        }
+        let n = v.len();
+        v[n - 1] = 9;
+        v
+    }
+
+    #[test]
+    fn chunks_rehydrate_in_parallel_byte_for_byte() {
+        let d = tempfile::tempdir().unwrap();
+        let img = memory(13);
+        let (ix, src) = packed(d.path(), &img);
+        let kinds: Vec<HotKind> = if cfg!(target_os = "linux") {
+            // A regular file's shared mapping stands in for hugetlbfs (same code path).
+            vec![HotKind::Tmpfs, HotKind::Hugetlbfs]
+        } else {
+            vec![HotKind::Tmpfs]
+        };
+        for kind in kinds {
+            let p = d.path().join(format!("hot-{}", kind.as_str()));
+            let len = if kind == HotKind::Hugetlbfs {
+                (img.len() as u64).div_ceil(PAGE) * PAGE
+            } else {
+                img.len() as u64
+            };
+            let mut h = HotFile::create(&kind, &p, len).unwrap();
+            let n = h.fill_chunks(&ix, &src, &AtomicBool::new(false)).unwrap();
+            assert_eq!(n, ix.pages.len() as u64);
+            let back = std::fs::read(h.finish().unwrap()).unwrap();
+            assert!(back[..img.len()] == img[..], "{kind:?}: byte for byte");
+        }
+    }
+
+    #[test]
+    fn a_rehydrate_stops_on_a_corrupt_chunk_or_a_cancel() {
+        let d = tempfile::tempdir().unwrap();
+        let img = memory(9);
+        let (ix, _) = packed(d.path(), &img);
+        let mut body = std::fs::read(d.path().join("mem.chunks")).unwrap();
+        body[ix.pages[2].off as usize + 3] ^= 0x40;
+        std::fs::write(d.path().join("bad"), &body).unwrap();
+        let bad = std::fs::File::open(d.path().join("bad")).unwrap();
+        let mut h = HotFile::create(&HotKind::Tmpfs, &d.path().join("h1"), img.len() as u64).unwrap();
+        let e = h.fill_chunks(&ix, &bad, &AtomicBool::new(false)).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::RestoreFailed, "{e}");
+        assert!(e.to_string().contains("chunk 4"), "names the chunk: {e}");
+        let good = std::fs::File::open(d.path().join("mem.chunks")).unwrap();
+        let mut h = HotFile::create(&HotKind::Tmpfs, &d.path().join("h2"), img.len() as u64).unwrap();
+        let e = h.fill_chunks(&ix, &good, &AtomicBool::new(true)).unwrap_err();
+        assert!(e.to_string().contains("cancelled"), "{e}");
+        // A hot file too small for the image is refused, not overrun.
+        let mut h = HotFile::create(&HotKind::Tmpfs, &d.path().join("h3"), PAGE).unwrap();
+        let e = h.fill_chunks(&ix, &good, &AtomicBool::new(false)).unwrap_err();
+        assert!(e.to_string().contains("beyond"), "{e}");
+    }
+
+    #[test]
+    fn a_dump_is_preallocated_at_its_size() {
+        let d = tempfile::tempdir_in("/dev/shm")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        let p = d.path().join("mem");
+        std::fs::write(&p, b"stale").unwrap();
+        let allocated = preallocate(&p, 3 * PAGE).unwrap();
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().len(),
+            3 * PAGE,
+            "replaced, at its size"
+        );
+        #[cfg(unix)]
+        if allocated {
+            use std::os::unix::fs::MetadataExt;
+            assert!(std::fs::metadata(&p).unwrap().blocks() * 512 >= 3 * PAGE);
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(!allocated);
+        assert!(std::fs::read(&p).unwrap().iter().all(|&b| b == 0));
+        assert!(!preallocate(&d.path().join("empty"), 0).unwrap());
+        assert!(preallocate(&d.path().join("no/such/dir/mem"), PAGE).is_err());
+    }
+
+    #[test]
+    fn the_dump_mount_falls_back_to_plain_tmpfs() {
+        // The kernel takes huge=always: the first.
+        let mut seen = Vec::new();
+        let i = first_accepted(&DUMP_MOUNT, |o| {
+            seen.push(o.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((i, seen.len()), (0, 1));
+        assert!(DUMP_MOUNT[0].contains("huge=always") && !DUMP_MOUNT[1].contains("huge"));
+        // A kernel without THP refuses `huge=` (EINVAL): plain tmpfs.
+        let i = first_accepted(&DUMP_MOUNT, |o| {
+            if o.contains("huge=") {
+                Err(std::io::Error::from_raw_os_error(22))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(i, 1);
+        // Nothing taken: the last error.
+        let e = first_accepted(&DUMP_MOUNT, |_| Err(std::io::Error::other("no mounts here"))).unwrap_err();
+        assert!(e.to_string().contains("no mounts here"));
+        assert_eq!(
+            first_accepted(&[], |_| Ok(())).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
     }
 }

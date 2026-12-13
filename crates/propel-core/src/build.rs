@@ -853,9 +853,14 @@ impl Builder<'_> {
 
         // 7. snapshot: pause → snapshot_and_kill (the VM dies either way).
         progress(BuildPhase::Snapshot, "pause + snapshot/create".into());
-        let shm = StagingDir::new(self.store.shm_staging(&op));
+        // A dump copied into hugetlbfs goes to the 2 MiB-page tmpfs, its file allocated first
+        // (the VM's RAM and this copy are held already).
+        let shm = StagingDir::new(self.store.mem_staging(&self.hot_kind, &op));
         let _shm = RemoveOnDrop::new(shm.path());
         std::fs::create_dir_all(shm.path()).map_err(|e| PropelError::io("create", shm.path(), e))?;
+        if !gvisor {
+            self.hot_env.stage(&shm.mem(), u64::from(r.vm.memory_mib) << 20)?;
+        }
         let paused = vm.pause()?;
         timings.insert("pause".to_owned(), paused.pause_ms());
         let (files, _exited) = paused.snapshot_and_kill(&shm)?;

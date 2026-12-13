@@ -8,8 +8,11 @@
 //!             recipes/<recipe_hash>/{recipe.json,lock.json}
 //!             snapshots/<id>/{manifest.json,vmstate,boot.log,mem.chunks,mem.index.json}
 //!             snapshots/.staging/<op>/          a snapshot being committed
+//!             verified/<sha256 of path>.json    images whose sha256 Propel checked, by stamp
 //!             store.lock                        builds and spawns share it; rm/prune/warm take it alone
 //! /run/propel/shm/staging/<op>/{mem,vmstate}     snapshot/create target (tmpfs)
+//!             dump/<op>/{mem,vmstate}           the same for a dump copied into hugetlbfs: its
+//!                                               own tmpfs, `huge=always`, the mem preallocated
 //!             shm/hot/<id>.mem                  hot tier (UFFD backing)
 //!             hugetlbfs/<id>.mem                hot tier (hugetlb backing)
 //!             hot.lock, hugepages.grown         the hot tier's host lock and pool record
@@ -140,6 +143,27 @@ impl Store {
     }
     pub fn shm_staging(&self, op: &str) -> PathBuf {
         self.shm_staging_dir().join(op)
+    }
+    /// Memory dumps that are copied into a hugetlbfs hot tier (never renamed into tmpfs): a
+    /// tmpfs of their own, `huge=always` where the kernel has it.
+    pub fn dump_dir(&self) -> PathBuf {
+        self.run.join("dump")
+    }
+    pub fn dump_staging(&self, op: &str) -> PathBuf {
+        self.dump_dir().join(op)
+    }
+    /// Where a snapshot's memory is dumped before it becomes a hot tier of `kind`: one copied
+    /// into hugetlbfs goes through [`Store::dump_staging`]; a tmpfs one is renamed from
+    /// [`Store::shm_staging`] (the same filesystem as its hot dir).
+    pub fn mem_staging(&self, kind: &HotKind, op: &str) -> PathBuf {
+        match kind {
+            HotKind::Hugetlbfs => self.dump_staging(op),
+            _ => self.shm_staging(op),
+        }
+    }
+    /// The records of images whose content Propel verified ([`crate::snapshots::stamp`]).
+    pub fn verified_dir(&self) -> PathBuf {
+        self.home.join("verified")
     }
     pub fn shm_hot_dir(&self) -> PathBuf {
         self.shm().join("hot")

@@ -163,3 +163,31 @@ fn a_refused_build_or_hibernate_holds_nothing() {
     m.check("hibernated");
     m.teardown();
 }
+
+/// After a reboot, `serve`'s pre-warm re-warms the newest disk-backed snapshot when its hot tier
+/// and one instance fit; on a host where they don't, it does nothing (never evicts, never fails),
+/// and a spawn still works as before.
+#[test]
+fn a_prewarm_after_a_reboot_takes_only_free_room() {
+    let mut m = Model::new(16 * GIB, 410 * MIB, 0, MemoryBacking::Hugetlb2m, 2 * GIB);
+    let old = m.build(true).unwrap();
+    let new = m.build(true).unwrap();
+    m.reboot();
+    assert!(m.prewarm());
+    m.check("pre-warmed");
+    let hot = |m: &Model, id: &str| Model::hot_ready(&crate::snapshots::load(&m.store, id).unwrap());
+    assert!(hot(&m, &new) && !hot(&m, &old), "the newest one is warmed");
+    m.spawn(&new).unwrap();
+    m.teardown();
+
+    // 6 GiB, a live instance of one snapshot: the other's re-warm would need an eviction.
+    let mut m = Model::new(6 * GIB, 410 * MIB, 0, MemoryBacking::Hugetlb2m, 2 * GIB);
+    let a = m.build(true).unwrap();
+    m.reboot();
+    let b = m.build(true).unwrap();
+    m.spawn(&b).unwrap();
+    assert!(!m.prewarm(), "no room without evicting");
+    assert!(hot(&m, &b) && !hot(&m, &a));
+    m.check("no pre-warm");
+    m.teardown();
+}

@@ -106,6 +106,14 @@ or the token file can't be read or written, the daemon exits before serving any 
   signal) then runs `systemctl poweroff --no-block`: the macOS Lima VM sleeps this way after
   30 minutes unused, so HTTP clients there see the API go away until a `propel` command (or
   `propel vm start`) wakes it, or `propel vm config --idle-timeout off` keeps it up.
+- At start, the daemon pre-warms one snapshot in the background: the one last restored from (else,
+  with none recorded, the newest), if its hot tier is missing (after a reboot) and its disk tier
+  is ready, and only if that hot tier and one instance of it fit beside everything else with
+  nothing evicted. A spawn, reset or checkpoint of another snapshot, a wake, a volume-backed spawn,
+  a hibernate, a build, `rm`, `prune`, `warm`, `volumes rm` or the shutdown cancels it between
+  chunks, leaving nothing behind; a spawn of that snapshot waits for it and finds the hot tier
+  ready. The log says `pre-warmed ID from its disk tier in N ms`. `propel serve
+  --no-prewarm` turns it off.
 
 ### macOS (Lima)
 
@@ -626,7 +634,15 @@ corrupted:
 
 The body is ignored. This verifies the snapshot (the vmstate and images in full, plus every
 disk-tier chunk's sha256). If the hot tier is missing, for example after a reboot, it is rebuilt
-from the disk tier. `warm` takes the store exclusively.
+from the disk tier: up to 4 threads decompress chunks straight into the hot file (a tmpfs one
+leaves its all-zero 4 KiB blocks unwritten). `warm` takes the store exclusively and always hashes
+every file in full.
+
+A spawn whose hot tier is missing re-warms it the same way, except that a server or rootfs
+image whose stamp (device, inode, size, mtime and ctime) is unchanged since Propel last hashed it
+is trusted without hashing it again; the stamps are kept in `$PROPEL_HOME/verified/`. Only the
+daemon's own local store is trusted this way: a pull, a push, `warm` and `prune --verify` hash in
+full.
 
 **Response:** `200` and the warm report:
 
@@ -926,21 +942,26 @@ is the volume; hibernate it instead).
 | `name` | string | `<snapshot name>-snap-<n>` | the new snapshot's name; the auto name takes the lowest free `n` and counts on from a checkpoint's base (`lobby-snap-1` → `lobby-snap-2`); `snap-<n>` for an unnamed snapshot. A build never takes a checkpoint as its cached snapshot, whatever its name |
 | `spawn` | integer | `0` | forks: `0..=64` more instances restored from the new snapshot, named `<name>-<n>`, with the instance's metadata |
 | `timeout_ms` | integer | `30000` | bounds the wait for capacity and each restore's wait for SLP |
+| `prep` | bool | `false` | prep the guest (GC, drop caches) before the drain, as a build does: may shrink the disk tier, adds 1–2 s to the request, never to the blink |
 
 **Pipeline.** Everything is admitted **before anyone is touched**: a priority capacity turn (what the
 old VM frees goes to its successor alone), the hot tier (a hugetlbfs file is created and its pages
 taken), the staging copy of the memory, the forks' memory and free slots for them (checked, not
 held: forks that lose that room to a spawn meanwhile come back as `fork_error`). A shortfall is
-`503 capacity_exhausted` with the instance untouched. Then the slot is reserved for the successor
+`503 capacity_exhausted` with the instance untouched. The staging file is then preallocated at
+its full size (`timings_ms.stage`; on a hugetlbfs host in `/run/propel/dump`, a tmpfs mounted
+`huge=always` when the kernel allows it, plain tmpfs otherwise), and with `prep` the guest is
+prepped, all before anyone is touched. Then the slot is reserved for the successor
 and drained exactly like a [zero-kick reset](#post-v1instancesidreset): new connections held
 (with nobody to transfer too), `minecraft:transfer` sent to each 1.20.5+ player (`transfer` on
 Fabric and a vanilla jar; a Velocity proxy transfers nobody: its players are kicked), ≤ 500 ms for
 them to leave. Once the server lists
 nobody online (≤ 5 s; otherwise `409 in_use` and the instance is left `ready`, its held
-reconnects let back in), the guest is prepped (GC, drop caches), paused, snapshotted and killed —
-never resumed. The hot tier is filled, the manifest committed (its disk tier written in the
-background, as for a build), and the successor restored from the new snapshot into the same slot
-and ports; the held reconnects are spliced into it. The forks come last.
+reconnects let back in), the guest is paused, snapshotted and killed — never resumed. The hot
+tier is filled, the manifest committed, and the successor restored from the new snapshot into the
+same slot and ports; the held reconnects are spliced into it. The forks come next, and only then
+does the snapshot's disk tier start being written in the background (as for a build) — or at
+once, should the successor or the forks fail after the commit.
 
 **Response:** `201` and
 
@@ -951,7 +972,7 @@ and ports; the held reconnects are spliced into it. The forks come last.
 | `forks` | `[Instance]` | the forks, `[]` without `spawn` |
 | `fork_error` | [error object](#error-body), optional | the forks failed (all or none are kept); the snapshot and successor stand. The CLI exits with its code |
 | `transferred` | integer | players sent `minecraft:transfer` (`transfer` on Fabric and a vanilla jar; always 0 for a Velocity proxy) |
-| `timings_ms` | object | `admit`, `drain`, `prep`, `snapshot`, `hot`, `commit`, `restore`, `blink` (the slot's dark time: drain → successor ready) and `total`, in ms; each optional |
+| `timings_ms` | object | `admit`, `stage`, `prep` (with `prep: true`), `drain`, `snapshot`, `hot`, `commit`, `restore`, `blink` (the slot's dark time: drain → successor ready) and `total`, in ms; each optional |
 
 **Failures.** Refused before the pause (players still listed, the guest's control channel gone, a
 stop), the instance stays `ready` and its slot's held connections are let in. After the pause, the
@@ -1557,7 +1578,13 @@ fingerprint hashes and image paths are shortened):
 ```
 
 The disk tier is `pending` in that response because it is compressed in the background after the
-commit (Health's `disk_tiers_pending`). `lock_changed` is absent here because the request's lock
+commit (Health's `disk_tiers_pending`). That compression runs on 4 threads at the lowest CPU
+priority: in a helper process (`propel debug compress`) placed in its own `propel/disk` cgroup
+with `cpu.idle = 1`, or, where the daemon can't make that cgroup, on threads at nice 19. It is
+paused (`SIGSTOP` / `SIGCONT` for the helper) while any spawn, reset, checkpoint successor or wake
+is restoring — except when a request is short of room and evicting idle hot tiers could make
+it once their disk tiers are written: those are then finished first (unpaused, at a normal CPU
+weight, for up to 20 s) rather than refusing it. `lock_changed` is absent here because the request's lock
 matched.
 
 ### Volume

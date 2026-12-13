@@ -756,11 +756,12 @@ pub fn snapped_lines(r: &CheckpointResponse, s: Style, verbose: bool) -> Vec<Str
     if verbose {
         let t = &r.timings_ms;
         out.push(s.dim(format!(
-            "  {} · admit {} · drain {} · prep {} · snapshot {} · hot {} · commit {} · restore {} · total {}",
+            "  {} · admit {} · stage {} · prep {} · drain {} · snapshot {} · hot {} · commit {} · restore {} · total {}",
             id,
             ms(t.admit),
-            ms(t.drain),
+            ms(t.stage),
             ms(t.prep),
+            ms(t.drain),
             ms(t.snapshot),
             ms(t.hot),
             ms(t.commit),
@@ -782,6 +783,7 @@ pub fn snap(c: &Client, a: &SnapArgs, o: Out, out: &mut dyn Write) -> Result<()>
         name: a.name.clone(),
         spawn: forks,
         timeout_ms: a.timeout.as_millis().max(1),
+        prep: a.prep,
     };
     let mut sp = Spinner::transient(o.ui, o.quiet || o.json, SLOW);
     sp.set_phase(&format!("Snapshotting {target}"), "players stay connected");

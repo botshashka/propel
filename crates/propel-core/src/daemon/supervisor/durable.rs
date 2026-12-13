@@ -949,6 +949,7 @@ impl Inner {
 
     /// `spawn` with `volume`: re-attach it, or create it from `req.snapshot` first.
     pub(super) fn spawn_volume(self: &Arc<Self>, req: CreateInstanceRequest) -> Result<Vec<Instance>> {
+        self.yield_prewarm(None);
         let store = &self.cfg.store;
         let arg = req.volume.clone().unwrap_or_default();
         if req.count != 1 {
@@ -1116,6 +1117,8 @@ impl Inner {
     /// `wake`: an asleep or stopped instance started (one start however many ask); a waking one
     /// waited for; a ready one returned as it is.
     pub(super) fn wake(self: &Arc<Self>, arg: &str, req: WakeRequest) -> Result<Instance> {
+        // Disk-tier compression yields until the wake reported (it pages from the disk tier).
+        let _restoring = self.disk.restores().begin();
         match self.begin_wake(arg, req)? {
             Woken::Ready(i) => Ok(*i),
             Woken::Report(rx) => rx.recv().unwrap_or_else(|_| {
@@ -1132,6 +1135,8 @@ impl Inner {
     fn begin_wake(self: &Arc<Self>, arg: &str, req: WakeRequest) -> Result<Woken> {
         // Before any lease or generation moves: the gateway's hook calls this directly.
         self.refuse_on_gvisor("wake (durable volumes)")?;
+        // The start's pre-warm gives way: its hot file is nothing this wake can use or evict.
+        self.yield_prewarm(None);
         let store = &self.cfg.store;
         let started = instance::mono_ns();
         let patience = Instant::now() + Duration::from_millis(req.timeout_ms.max(1)) + KILL_FLUSH;
@@ -1249,6 +1254,8 @@ impl Inner {
         if req.push {
             crate::daemon::remote::require(self.cfg.remote.as_ref(), "`hibernate --push`")?;
         }
+        // Its staging is admitted beside nothing the pre-warm holds.
+        self.yield_prewarm(None);
         let (tx, rx) = mpsc::channel();
         {
             let t = guard(&self.table);
@@ -1370,6 +1377,7 @@ impl Inner {
                 .name("wake-on-join".into())
                 .spawn(move || {
                     let _busy = busy;
+                    let _restoring = inner.disk.restores().begin();
                     match inner.begin_wake(&id, WakeRequest::default()) {
                         // No VM thread: the gateway comes back here.
                         Err(e) => {
@@ -1522,6 +1530,8 @@ impl Inner {
             .map(|m| m.id)
             .collect();
         if !snaps.is_empty() {
+            // The pre-warm holds the store (shared), and this lock is never waited for.
+            self.yield_prewarm(None);
             let r = store.lock_exclusive().map(|_l| {
                 for s in &snaps {
                     if let Err(e) = crate::snapshots::remove(store, s, None, &self.hot_env()) {

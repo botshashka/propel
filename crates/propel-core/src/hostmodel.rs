@@ -620,11 +620,12 @@ impl Model {
             }
             return Err(e);
         }
+        // The staging file is preallocated once admitted, before the drain.
+        self.host.staging.set(self.host.staging.get() + self.mem);
+        self.check("checkpoint: staging preallocated");
         let new = self.commit_snapshot(true);
         self.check("checkpoint: hot file");
-        // Pause, snapshot into tmpfs, kill; the copy goes into the hot file.
-        self.host.staging.set(self.host.staging.get() + self.mem);
-        self.check("checkpoint: staged");
+        // Pause, snapshot into the staging file, kill; the copy goes into the hot file.
         let old = self.end(i);
         self.host.staging.set(self.host.staging.get() - self.mem);
         // The successor takes over the reservation, untouched again.
@@ -693,6 +694,38 @@ impl Model {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
         }
+    }
+
+    /// `propel serve`'s pre-warm at start: the newest snapshot whose hot tier is gone and whose
+    /// disk tier is ready is re-warmed only if the hot tier and one instance fit as things are —
+    /// it never evicts, and a refusal is no error. Returns whether it re-warmed one.
+    pub fn prewarm(&mut self) -> bool {
+        let Some(mut m) = self
+            .snapshots()
+            .into_iter()
+            .filter(|m| !Self::hot_ready(m) && crate::snapshots::disk_ready(m))
+            .max_by_key(|m| m.created_at)
+        else {
+            return false;
+        };
+        let kind = self.hot_kind();
+        let (hot_pages, hot_ram) = match kind {
+            HotKind::Hugetlbfs => (crate::hugepool::pages_for_bytes(self.mem), 0),
+            _ => (0, self.mem),
+        };
+        let each = self.reservation();
+        let (pages, ram) = crate::checkpoint::room(each, 1, hot_ram);
+        let what = RamUse::of(&each).unwrap_or(RamUse::TmpfsHot);
+        let hot_before = self.snapshots().iter().filter(|m| Self::hot_ready(m)).count();
+        let fits = crate::instance::room_on(&self.host, &|| self.live(), hot_pages + pages, ram, what)
+            .and_then(|()| crate::snapshots::hot::admit_hot(&self.host, &|| self.live(), &kind, self.mem));
+        if fits.is_err() {
+            return false;
+        }
+        self.rewarm(&mut m);
+        let hot_after = self.snapshots().iter().filter(|m| Self::hot_ready(m)).count();
+        assert_eq!(hot_after, hot_before + 1, "a pre-warm evicted a hot tier");
+        true
     }
 
     /// One random step; refusals are checked, anything else fails the run.
@@ -778,7 +811,8 @@ impl Model {
             },
             _ => {
                 self.reboot();
-                ("reboot".into(), Ok(()))
+                let warmed = self.prewarm();
+                (format!("reboot (pre-warmed: {warmed})"), Ok(()))
             }
         };
         let out = match r {

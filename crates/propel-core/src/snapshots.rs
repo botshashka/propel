@@ -11,6 +11,7 @@
 //! reference (images, recipes, blobs) is collected either.
 
 pub mod hot;
+pub mod stamp;
 
 use crate::assets::download::sha256_file;
 use crate::chunks::{ChunkIndex, ChunkReader};
@@ -87,7 +88,7 @@ pub fn commit_hibernate(
         .map_err(|e| PropelError::io("read", mem, e))?
         .len();
     m.artifacts.mem.tiers.hot = None;
-    let (index, json) = write_chunk_files(&staging, m, mem, &AtomicBool::new(false))?;
+    let (index, json) = write_chunk_files(&staging, m, mem, &AtomicBool::new(false), &compress_now)?;
     m.artifacts.mem.nonzero_bytes = index.pages.len() as u64 * index.page_bytes;
     let report = record_disk_tier(m, &index, &json, t);
     m.seal()?;
@@ -322,19 +323,49 @@ pub fn disk_pending(m: &Manifest) -> bool {
         .is_some_and(|d| d.state == DiskTierState::Pending)
 }
 
-/// A reader that fails once `cancel` is set: a background disk tier stops within one read.
-struct Cancellable<'a, R> {
-    inner: R,
-    cancel: &'a AtomicBool,
+/// What compresses a memory file into a disk tier's `mem.chunks`: writes the chunks of `mem`
+/// to the new file `out` and returns their index, stopping (an error) once `cancel` is set. The
+/// daemon's background jobs run it in a helper process of an idle cgroup
+/// ([`crate::daemon::disk`]); everything else runs [`compress_here`].
+pub type Compress<'a> = &'a (dyn Fn(&Path, &Path, &AtomicBool) -> Result<ChunkIndex> + Sync);
+
+/// [`Compress`] on this process's threads ([`crate::chunks::THREADS`]), `pause` called between
+/// pages (it returns once compressing may go on).
+pub fn compress_here(
+    mem: &Path,
+    out: &Path,
+    cancel: &AtomicBool,
+    pause: &(dyn Fn() + Sync),
+) -> Result<ChunkIndex> {
+    let src = std::fs::File::open(mem).map_err(|e| PropelError::io("read", mem, e))?;
+    let f = std::fs::File::create(out).map_err(|e| PropelError::io("write", out, e))?;
+    let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
+    let between = || {
+        pause();
+        if cancel.load(Ordering::SeqCst) {
+            Err(std::io::Error::other("cancelled"))
+        } else {
+            Ok(())
+        }
+    };
+    let index = crate::chunks::write_chunks_parallel(
+        &src,
+        crate::chunks::DEFAULT_PAGE_BYTES,
+        crate::chunks::THREADS,
+        &mut w,
+        &between,
+    )
+    .map_err(|e| PropelError::Internal(format!("writing {}: {e}", out.display())))?;
+    drop(
+        w.into_inner()
+            .map_err(|e| PropelError::io("write", out, e.into_error()))?,
+    );
+    Ok(index)
 }
 
-impl<R: std::io::Read> std::io::Read for Cancellable<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.cancel.load(Ordering::SeqCst) {
-            return Err(std::io::Error::other("cancelled"));
-        }
-        self.inner.read(buf)
-    }
+/// [`compress_here`] without pauses.
+pub fn compress_now(mem: &Path, out: &Path, cancel: &AtomicBool) -> Result<ChunkIndex> {
+    compress_here(mem, out, cancel, &|| {})
 }
 
 /// The compressed chunks of `mem` (snapshot `m`'s memory) written to `snapshots/<id>/`, and the
@@ -344,32 +375,35 @@ fn write_chunk_files(
     m: &Manifest,
     mem: &Path,
     cancel: &AtomicBool,
+    compress: Compress<'_>,
 ) -> Result<(ChunkIndex, Vec<u8>)> {
     let chunks = dir.join(store::MEM_CHUNKS);
     let index_path = dir.join(store::MEM_INDEX);
     let tmp = crate::fsx::temp_sibling(&chunks);
     let guard = RemoveOnDrop::new(&tmp);
-    let src = std::fs::File::open(mem).map_err(|e| PropelError::io("read", mem, e))?;
-    let out = std::fs::File::create(&tmp).map_err(|e| PropelError::io("write", &tmp, e))?;
-    let mut w = std::io::BufWriter::with_capacity(1 << 20, out);
-    let src = Cancellable { inner: src, cancel };
-    let index = crate::chunks::write_chunks(src, crate::chunks::DEFAULT_PAGE_BYTES, &mut w).map_err(|e| {
+    let index = compress(mem, &tmp, cancel).map_err(|e| {
         if cancel.load(Ordering::SeqCst) {
             PropelError::Internal(format!("{}: the disk tier was cancelled", m.id))
         } else {
-            PropelError::Internal(format!("writing {}: {e}", chunks.display()))
+            e
         }
     })?;
-    drop(
-        w.into_inner()
-            .map_err(|e| PropelError::io("write", &tmp, e.into_error()))?,
-    );
     if index.total_bytes != m.artifacts.mem.bytes {
         return Err(PropelError::Internal(format!(
             "{} is {} bytes; the snapshot's memory is {}",
             mem.display(),
             index.total_bytes,
             m.artifacts.mem.bytes
+        )));
+    }
+    let on_disk = std::fs::metadata(&tmp)
+        .map_err(|e| PropelError::io("read", &tmp, e))?
+        .len();
+    if on_disk != index.stored_bytes() {
+        return Err(PropelError::Internal(format!(
+            "{} is {on_disk} bytes; its index says {}",
+            tmp.display(),
+            index.stored_bytes()
         )));
     }
     crate::fsx::publish(&tmp, &chunks, 0o444)?;
@@ -404,7 +438,13 @@ fn record_disk_tier(m: &mut Manifest, index: &ChunkIndex, json: &[u8], t: Instan
 /// page, all-zero pages omitted) and re-commits the manifest with it ready.
 pub fn write_disk_tier(store: &Store, m: &mut Manifest, mem: &Path) -> Result<DiskReport> {
     let t = Instant::now();
-    let (index, json) = write_chunk_files(&store.snapshot_dir(&m.id), m, mem, &AtomicBool::new(false))?;
+    let (index, json) = write_chunk_files(
+        &store.snapshot_dir(&m.id),
+        m,
+        mem,
+        &AtomicBool::new(false),
+        &compress_now,
+    )?;
     let report = record_disk_tier(m, &index, &json, t);
     write_manifest(store, m)?;
     Ok(report)
@@ -412,10 +452,15 @@ pub fn write_disk_tier(store: &Store, m: &mut Manifest, mem: &Path) -> Result<Di
 
 /// The daemon's background step 10 for snapshot `id`, whose manifest says `pending`: compresses
 /// its hot file and publishes the disk tier into the manifest as it is *then* (reloaded under
-/// the tier lock, so a hot-tier change made meanwhile is kept). Stops within one read once
-/// `cancel` is set (`snapshots rm`, shutdown), leaving no chunk file behind; a snapshot removed
-/// meanwhile is `not_found`.
-pub fn finish_disk_tier(store: &Store, id: &str, cancel: &AtomicBool) -> Result<DiskReport> {
+/// the tier lock, so a hot-tier change made meanwhile is kept). `compress` writes the chunks.
+/// Stops within one page once `cancel` is set (`snapshots rm`, shutdown), leaving no chunk file
+/// behind; a snapshot removed meanwhile is `not_found`.
+pub fn finish_disk_tier(
+    store: &Store,
+    id: &str,
+    cancel: &AtomicBool,
+    compress: Compress<'_>,
+) -> Result<DiskReport> {
     let t = Instant::now();
     let m = load(store, id)?;
     if !disk_pending(&m) {
@@ -441,7 +486,7 @@ pub fn finish_disk_tier(store: &Store, id: &str, cancel: &AtomicBool) -> Result<
         let _ = std::fs::remove_file(dir.join(store::MEM_CHUNKS));
         let _ = std::fs::remove_file(dir.join(store::MEM_INDEX));
     };
-    let (index, json) = write_chunk_files(&store.snapshot_dir(id), &m, &hot, cancel)?;
+    let (index, json) = write_chunk_files(&store.snapshot_dir(id), &m, &hot, cancel, compress)?;
     // Polled, not waited for: a spawn queued for capacity holds the tier while `rm`, `prune` or
     // a shutdown cancels this job and joins it.
     let l = crate::fsx::lock_file_unless(&tier_lock_path(store, id), cancel)?;
@@ -515,32 +560,74 @@ pub fn verify_chunks(store: &Store, m: &Manifest) -> Result<u64> {
 }
 
 /// Full-content checks of snapshot files (`warm`, `prune --verify`), each file hashed at most
-/// once however many snapshots share it.
+/// once however many snapshots share it. Every image whose sha256 matches has its stamp recorded
+/// ([`stamp`]); a re-warm's verifier ([`Verifier::trusting_stamps`]) skips the images whose
+/// stamp is unchanged since.
 #[derive(Debug, Default)]
 pub struct Verifier {
     seen: HashMap<(PathBuf, Sha256Hex, u64), Option<String>>,
+    trust_stamps: bool,
+    /// Images not hashed again: their stamp was unchanged.
+    pub trusted: u64,
 }
 
 impl Verifier {
-    fn check(&mut self, what: &str, path: &Path, want: &Sha256Hex, bytes: u64) -> Option<String> {
+    /// A daemon's re-warm of its own local snapshot: an image unchanged since Propel verified it
+    /// (its stamp) isn't hashed again. Never for `snapshots warm`, `prune --verify`, a pull or an
+    /// upload, which hash everything.
+    pub fn trusting_stamps() -> Verifier {
+        Verifier {
+            trust_stamps: true,
+            ..Verifier::default()
+        }
+    }
+
+    /// `image`: a server or rootfs image, whose stamp may stand for its hash.
+    fn check(
+        &mut self,
+        store: &Store,
+        what: &str,
+        path: &Path,
+        want: &Sha256Hex,
+        bytes: u64,
+        image: bool,
+    ) -> Option<String> {
         let key = (path.to_path_buf(), *want, bytes);
+        let trust = self.trust_stamps && image;
+        let mut trusted = false;
         let found = self.seen.entry(key).or_insert_with(|| {
-            match std::fs::metadata(path) {
+            let md = match std::fs::metadata(path) {
                 Err(e) => return Some(format!("{}: {e}", path.display())),
                 Ok(md) if md.len() != bytes => {
                     return Some(format!("{} is {} bytes, not {bytes}", path.display(), md.len()));
                 }
-                Ok(_) => {}
+                Ok(md) => md,
+            };
+            if trust && stamp::unchanged(store, path, want, bytes) {
+                trusted = true;
+                return None;
             }
+            let before = stamp::Stamp::of(&md);
             match sha256_file(path) {
                 Err(e) => Some(format!("{}: {e}", path.display())),
-                Ok(got) if got != *want => Some(format!(
-                    "{} has sha256 {got}; the manifest says {want}",
-                    path.display()
-                )),
-                Ok(_) => None,
+                Ok(got) if got != *want => {
+                    stamp::forget(store, path);
+                    Some(format!(
+                        "{} has sha256 {got}; the manifest says {want}",
+                        path.display()
+                    ))
+                }
+                Ok(_) => {
+                    if let (true, Some(seen)) = (image, before) {
+                        stamp::record(store, path, want, bytes, seen);
+                    }
+                    None
+                }
             }
         });
+        if trusted {
+            self.trusted += 1;
+        }
         found.as_ref().map(|p| format!("{what} {p}"))
     }
 
@@ -549,30 +636,46 @@ impl Verifier {
         let a = &m.artifacts;
         let mut problems: Vec<String> = Vec::new();
         problems.extend(self.check(
+            store,
             "vmstate",
             &store.snapshot_dir(&m.id).join(store::VMSTATE),
             &a.vmstate.sha256,
             a.vmstate.bytes,
+            false,
         ));
         for img in &a.images {
             problems.extend(self.check(
+                store,
                 &format!("{} image", img.role),
                 Path::new(&img.path),
                 &img.sha256,
                 img.bytes,
+                true,
             ));
         }
         // A gVisor checkpoint's page index, which every restore hands to runsc.
         if let Some(d) = a.pages_meta() {
             problems.extend(self.check(
+                store,
                 "pages_meta",
                 &store.snapshot_dir(&m.id).join(crate::gvisor::PAGES_META_IMG),
                 &d.sha256,
                 d.bytes,
+                false,
             ));
         }
         problems
     }
+}
+
+/// How much a [`warm`] checks before it trusts a snapshot's files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verify {
+    /// Everything hashed (`snapshots warm`).
+    Full,
+    /// An image unchanged since Propel verified it isn't hashed again (the daemon's re-warms of
+    /// its own store: [`ensure_hot`], the start's pre-warm).
+    TrustStamps,
 }
 
 /// What `warm` did.
@@ -588,12 +691,27 @@ pub struct WarmReport {
 }
 
 /// `snapshots warm`: verifies the snapshot (the vmstate and images in full, every disk-tier
-/// chunk's sha256) and, when the hot tier is missing, rehydrates it as `kind` from the disk tier.
-/// Re-commits the manifest when the hot tier changes.
-pub fn warm(store: &Store, m: &mut Manifest, kind: &HotKind, env: &dyn HotEnv) -> Result<WarmReport> {
+/// chunk's sha256) and, when the hot tier is missing, rehydrates it as `kind` from the disk tier
+/// ([`HotFile::fill_chunks`]: 4 threads, straight into the hot file). Re-commits the manifest
+/// when the hot tier changes. `verify` [`Verify::TrustStamps`] skips re-hashing unchanged images
+/// (a re-warm); `cancel` stops a rehydrate between chunks, leaving nothing behind.
+///
+/// [`HotFile::fill_chunks`]: hot::HotFile::fill_chunks
+pub fn warm(
+    store: &Store,
+    m: &mut Manifest,
+    kind: &HotKind,
+    env: &dyn HotEnv,
+    verify: Verify,
+    cancel: &AtomicBool,
+) -> Result<WarmReport> {
     let t = Instant::now();
     let mut timings = BTreeMap::new();
-    let problems = Verifier::default().files(store, m);
+    let mut verifier = match verify {
+        Verify::Full => Verifier::default(),
+        Verify::TrustStamps => Verifier::trusting_stamps(),
+    };
+    let problems = verifier.files(store, m);
     timings.insert("verify".to_owned(), crate::boot::ms(t.elapsed()));
     if !problems.is_empty() {
         return Err(restore_err(m, problems.join("; ")));
@@ -622,7 +740,10 @@ pub fn warm(store: &Store, m: &mut Manifest, kind: &HotKind, env: &dyn HotEnv) -
         ));
     }
     let tw = Instant::now();
-    let mut reader = chunk_reader(store, m)?;
+    let index = disk_index(store, m)?;
+    let chunks = store.snapshot_dir(&m.id).join(store::MEM_CHUNKS);
+    let src =
+        std::fs::File::open(&chunks).map_err(|e| restore_err(m, format!("{}: {e}", chunks.display())))?;
     let bytes = m.artifacts.mem.bytes;
     let dst = store.hot_path(kind, &m.id);
     env.mount(kind)?;
@@ -630,20 +751,11 @@ pub fn warm(store: &Store, m: &mut Manifest, kind: &HotKind, env: &dyn HotEnv) -
     let result = (|| {
         let guard = RemoveOnDrop::new(&tmp);
         let mut file = env.create(kind, &tmp, bytes)?;
-        let pb = reader.index().page_bytes;
-        let ids: Vec<u64> = reader.index().pages.iter().map(|e| e.idx).collect();
-        let mut buf = vec![0u8; pb as usize];
-        for &idx in &ids {
-            let len = reader.index().page_len(idx) as usize;
-            reader
-                .read_page(idx, &mut buf[..len])
-                .map_err(|e| e.into_propel())?;
-            file.write_at(idx * pb, &buf[..len])?;
-        }
+        let n = file.fill_chunks(&index, &src, cancel)?;
         file.finish()?;
         std::fs::rename(&tmp, &dst).map_err(|e| PropelError::io("rename", &tmp, e))?;
         guard.disarm();
-        Ok(ids.len() as u64)
+        Ok(n)
     })();
     let verified = match result {
         Ok(n) => n,
@@ -699,7 +811,8 @@ pub fn hot_ready_as(m: &Manifest, want: Option<&HotKind>) -> bool {
 }
 
 /// Makes snapshot `m`'s hot tier usable by a restore: present as `want` (`None`: either kind).
-/// Missing, it is rehydrated from the disk tier ([`warm`], which verifies the snapshot in full);
+/// Missing, it is rehydrated from the disk tier ([`warm`], which verifies the snapshot: its
+/// images by stamp when they are unchanged since Propel hashed them, [`Verify::TrustStamps`]);
 /// present as the other kind (a backing on another filesystem than the build's), it is copied
 /// over. `<run>/warm/<id>.lock` orders it: a tier that is ready is used under a shared hold, and
 /// one process at a time prepares one under an exclusive hold, which it keeps (the others then
@@ -739,9 +852,73 @@ pub fn ensure_hot(
     let kind = want.cloned().unwrap_or(HotKind::Tmpfs);
     let hot = match m.artifacts.mem.tiers.hot.clone() {
         Some(old) if hot_state(m) == HotState::Present => convert_hot(store, m, &old, &kind, env)?,
-        _ => warm(store, m, &kind, env)?.hot,
+        _ => warm(store, m, &kind, env, Verify::TrustStamps, &AtomicBool::new(false))?.hot,
     };
     Ok(ready(hot, Some(crate::boot::ms(t.elapsed())), alone))
+}
+
+/// Where the daemon records the snapshot it last restored from ([`mark_used`]).
+pub fn last_used_path(store: &Store) -> PathBuf {
+    store.home.join("last-used")
+}
+
+/// Records snapshot `id` as the one last restored from (best effort; written only when it
+/// changes, so a run of spawns of one snapshot writes it once).
+pub fn mark_used(store: &Store, id: &str) {
+    let p = last_used_path(store);
+    if std::fs::read_to_string(&p).is_ok_and(|s| s.trim() == id) {
+        return;
+    }
+    if let Err(e) = crate::fsx::write_atomic(&p, id.as_bytes(), 0o644) {
+        crate::logln!("propel serve: {id}: not recorded as last used ({e})");
+    }
+}
+
+/// The snapshot a daemon's start pre-warms: the one last restored from ([`mark_used`]), else the
+/// newest — if it is ready, ephemeral, eligible here, its hot tier missing and its disk tier
+/// ready (a re-warm is all it needs). `None` when there is nothing to do.
+pub fn prewarm_pick(store: &Store, host: Option<&HostFacts>, now: Timestamp) -> Option<Manifest> {
+    let wanted = |m: &Manifest| {
+        m.state == SnapshotState::Ready
+            && m.lifecycle != crate::manifest::Lifecycle::Durable
+            && hot_state(m) != HotState::Present
+            && disk_ready(m)
+            && eligibility(store, m, host, now).is_eligible()
+    };
+    let last = std::fs::read_to_string(last_used_path(store)).ok();
+    if let Some(id) = last
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| store::is_snapshot_id(id))
+    {
+        // The last used one, or nothing: an older snapshot isn't worth the room.
+        return load(store, id).ok().filter(wanted);
+    }
+    let mut all: Vec<Manifest> = list(store).ok()?.into_iter().filter_map(Entry::ok).collect();
+    all.sort_by(newest_first);
+    all.into_iter().next().filter(wanted)
+}
+
+/// The daemon start's pre-warm of snapshot `id` as `kind` ([`warm`], images trusted by stamp):
+/// under the tier lock, not waited for — `None` when another holds it (a restore preparing it),
+/// its hot tier is there already or it has no ready disk tier. `cancel` stops it between chunks
+/// (a shutdown, a restore of another snapshot needing the room), leaving nothing behind. `env`
+/// decides what room it may take (the daemon's evicts nothing for it).
+pub fn prewarm(
+    store: &Store,
+    id: &str,
+    kind: &HotKind,
+    env: &dyn HotEnv,
+    cancel: &AtomicBool,
+) -> Result<Option<WarmReport>> {
+    let Some(_alone) = crate::fsx::lock_file(&tier_lock_path(store, id), false)? else {
+        return Ok(None);
+    };
+    let mut m = load(store, id)?;
+    if hot_state(&m) == HotState::Present || !disk_ready(&m) {
+        return Ok(None);
+    }
+    warm(store, &mut m, kind, env, Verify::TrustStamps, cancel).map(Some)
 }
 
 /// Copies a present hot tier onto `kind`'s filesystem, records it and removes the old file (a
@@ -831,14 +1008,17 @@ pub fn evictable_hot(store: &Store) -> Vec<Evictable> {
 }
 
 fn evictable_as(store: &Store, kind: Option<&HotKind>) -> Vec<Evictable> {
+    idle_hot(store, |m| hot_evictable_as(m, kind))
+}
+
+/// The hot tiers `keep` admits that no live instance restores from, oldest first.
+fn idle_hot(store: &Store, keep: impl Fn(&Manifest) -> bool) -> Vec<Evictable> {
     let instances = crate::instance::list_here(&store.instances());
     let mut v: Vec<Manifest> = list(store)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|e| e.manifest.ok())
-        .filter(|m| {
-            hot_evictable_as(m, kind) && crate::instance::dependents_in(&instances, &m.id).next().is_none()
-        })
+        .filter(|m| keep(m) && crate::instance::dependents_in(&instances, &m.id).next().is_none())
         .collect();
     v.sort_by(|a, b| newest_first(b, a));
     v.into_iter()
@@ -889,6 +1069,40 @@ pub fn evict_one_for(
 /// refusal `short` names (in 2 MiB pages or MiB: either frees RAM, and a hot tier's pages go
 /// back to the kernel). One for anything else (slots, queued spawns) never evicts.
 pub fn eviction_could_help(store: &Store, except: &[&str], short: &PropelError) -> bool {
+    let Some(short_mib) = shortfall_mib(short) else {
+        return false;
+    };
+    let evictable = mib_of(&evictable_as(store, None), except);
+    evictable > 0 && evictable >= short_mib
+}
+
+/// The idle hot tiers (but `except`'s) whose disk tier is still to be written, when evicting
+/// them once it is — with every idle tier evictable now — could cover refusal `short`: what a
+/// request short of room has finished ([`crate::daemon::disk::DiskJobs::rush`]) before it is
+/// refused. Empty when they couldn't, or there are none.
+pub fn evictable_once_written(store: &Store, except: &[&str], short: &PropelError) -> Vec<String> {
+    let Some(short_mib) = shortfall_mib(short) else {
+        return Vec::new();
+    };
+    let pending: Vec<Evictable> = idle_hot(store, |m| {
+        m.state == SnapshotState::Ready
+            && !crate::eligibility::has_unsupported_values(m)
+            && disk_pending(m)
+            && hot_state(m) == HotState::Present
+    })
+    .into_iter()
+    .filter(|c| !except.contains(&c.id.as_str()))
+    .collect();
+    let all = mib_of(&pending, except) + mib_of(&evictable_as(store, None), except);
+    if pending.is_empty() || all < short_mib {
+        return Vec::new();
+    }
+    pending.into_iter().map(|c| c.id).collect()
+}
+
+/// How far short capacity refusal `short` is, in MiB (2 MiB pages or MiB: either is RAM, and a
+/// hot tier's pages go back to the kernel); `None` for anything else (slots, queued spawns).
+fn shortfall_mib(short: &PropelError) -> Option<u64> {
     let PropelError::CapacityExhausted {
         unit,
         need,
@@ -896,19 +1110,21 @@ pub fn eviction_could_help(store: &Store, except: &[&str], short: &PropelError) 
         ..
     } = short
     else {
-        return false;
+        return None;
     };
-    let short_mib = match unit.as_str() {
-        "pages" => need.saturating_sub(*available) * crate::backing::HUGEPAGE_MIB,
-        "MiB" => need.saturating_sub(*available),
-        _ => return false,
-    };
-    let evictable: u64 = evictable_as(store, None)
+    match unit.as_str() {
+        "pages" => Some(need.saturating_sub(*available) * crate::backing::HUGEPAGE_MIB),
+        "MiB" => Some(need.saturating_sub(*available)),
+        _ => None,
+    }
+}
+
+fn mib_of(tiers: &[Evictable], except: &[&str]) -> u64 {
+    tiers
         .iter()
         .filter(|c| !except.contains(&c.id.as_str()))
         .map(|c| c.pages * crate::backing::HUGEPAGE_MIB)
-        .sum();
-    evictable > 0 && evictable >= short_mib
+        .sum()
 }
 
 /// Drops snapshot `id`'s hot tier, if it still can go ([`hot_evictable_as`]): its manifest is
@@ -1348,13 +1564,19 @@ pub fn prune(
     for p in children(&store.snapshots_dir().join(store::STAGING)) {
         plan.path(p, PruneReason::Leftover);
     }
-    for p in children(&store.shm_staging_dir()) {
+    for p in children(&store.shm_staging_dir())
+        .into_iter()
+        .chain(children(&store.dump_dir()))
+    {
         plan.path(p, PruneReason::Leftover);
     }
     for p in children(&store.images_dir()) {
         if Store::is_image_tmp(&file_name(&p)) || is_temp(&p) {
             plan.path(p, PruneReason::Leftover);
         }
+    }
+    for p in stamp::stale_records(store) {
+        plan.path(p, PruneReason::Leftover);
     }
     for dir in [store.blobs_dir(), store.snapshots_dir(), store.home.clone()] {
         for p in children(&dir).into_iter().filter(|p| is_temp(p)) {

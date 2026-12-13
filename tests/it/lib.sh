@@ -160,6 +160,20 @@ record() {
   jq -c --arg it "$it" --arg runner "${RUNNER_LABEL:-local}" "{it: \$it, runner: \$runner, id, memory_backing, timings_ms, clock, uffd} + $extra" "$f" >> "$IT/results.jsonl"
 }
 
+# n, p50, p95 and p99 (nearest rank) of numbers on stdin.
+pstats() {
+  sort -g | awk '{a[NR]=$1} END {
+    if (NR == 0) { print "n=0"; exit }
+    split("50 95 99", ps, " ")
+    out = "n=" NR
+    for (i = 1; i <= 3; i++) {
+      k = int(NR * ps[i] / 100 + 0.999999); if (k < 1) k = 1; if (k > NR) k = NR
+      out = out sprintf(" p%d=%.1f", ps[i], a[k])
+    }
+    print out
+  }'
+}
+
 # Median and p95 of numbers on stdin.
 stats() {
   sort -g | awk '{a[NR]=$1} END {

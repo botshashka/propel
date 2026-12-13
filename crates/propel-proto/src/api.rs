@@ -769,6 +769,11 @@ pub struct CheckpointRequest {
     /// The successor's (and each fork's) ready timeout.
     #[serde(default = "thirty_s")]
     pub timeout_ms: u64,
+    /// Run the guest's `prep` (a full GC, dropped caches) first, before any player is drained:
+    /// it may shrink the disk tier (freed pages are zeroed), and adds 1–2 s to the request,
+    /// never to the blink. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prep: bool,
 }
 
 impl Default for CheckpointRequest {
@@ -777,6 +782,7 @@ impl Default for CheckpointRequest {
             name: None,
             spawn: 0,
             timeout_ms: DEFAULT_READY_TIMEOUT_MS,
+            prep: false,
         }
     }
 }
@@ -787,10 +793,14 @@ pub struct CheckpointTimings {
     /// The capacity admission: the new hot tier, the staging copy and the forks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admit: Option<f64>,
+    /// The staging file the dump goes to, allocated before anyone is drained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<f64>,
     /// Draining → `/transfer` sent → every player gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drain: Option<f64>,
-    /// The guest's `prep` (GC + drop caches), after the server saw its players leave.
+    /// The guest's `prep` (GC + drop caches) when the request asked for it (`prep: true`), before
+    /// the drain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prep: Option<f64>,
     /// Pause → snapshot written → VM killed.
@@ -2249,6 +2259,10 @@ mod tests {
         );
         let r: CheckpointRequest = rt(json!({"name": "midgame", "spawn": 2, "timeout_ms": 5000}));
         assert_eq!(r.name.as_deref(), Some("midgame"));
+        assert!(!r.prep, "no prep unless asked");
+        let r: CheckpointRequest = rt(json!({"prep": true, "spawn": 0, "timeout_ms": 30_000}));
+        assert!(r.prep);
+        assert_eq!(serde_json::to_value(&r).unwrap()["prep"], json!(true));
         assert!(serde_json::from_value::<CheckpointRequest>(json!({"fork": 1})).is_err());
     }
 

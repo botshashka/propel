@@ -305,6 +305,21 @@ def join(host, port, name, intent, timeout, n, online=None, ca=None):
             c.send(PS_KEEP_ALIVE, p)
 
 
+def rejoin(host, port, name, online, ca):
+    """A transfer's join (n = 2). A proxy that sent the transfer itself may not have dropped the
+    session just closed when the new login arrives (Velocity: "already connected"): a vanilla
+    client is never that quick, so that refusal is retried for up to 5 s."""
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            return join(host, port, name, 3, 30, 2, online, ca)
+        except Kicked as e:
+            if "already connected" not in str(e) or time.monotonic() > deadline:
+                raise
+            emit(event="retry", n=2, reason=str(e))
+            time.sleep(0.2)
+
+
 def serve_play(c, until):
     """Answers keep-alives and pings until `until()` says stop; returns a transfer's
     (host, port) if one arrives first."""
@@ -372,7 +387,7 @@ def main():
         emit(event="transfer", host=to[0], port=to[1])
         # As the vanilla client does: leave, then connect where the packet says, intent 3.
         c.close()
-        c = join(to[0], to[1], a.name, 3, 30, 2, a.online, a.ca)
+        c = rejoin(to[0], to[1], a.name, a.online, a.ca)
         emit(event="play", n=2, protocol=proto)
         serve_play(c, stopped)
         c.close()

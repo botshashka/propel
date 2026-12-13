@@ -1799,7 +1799,8 @@ fn snap_checkpoints_the_only_instance_and_forks() {
         propel_proto::api::CheckpointRequest {
             name: Some("midgame".into()),
             spawn: 1,
-            timeout_ms: 5000
+            timeout_ms: 5000,
+            prep: false,
         }
     );
 
@@ -1816,10 +1817,16 @@ fn snap_checkpoints_the_only_instance_and_forks() {
     let r = d.run(&["-v", "snap", "a", "--fork", "1"]);
     assert!(r.out.contains("✓ midgame-snap-2-1 "), "{}", r.out);
     assert!(
-        r.out.contains(" · drain – · prep – · snapshot 700.0 ms · "),
+        r.out
+            .contains(" · stage 150.0 ms · prep – · drain – · snapshot 700.0 ms · "),
         "{}",
         r.out
     );
+    // `--prep`: asked for, run before the drain.
+    let r = d.run(&["-v", "snap", "a", "--prep"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(d.fake.state().last_checkpoint.clone().unwrap().prep);
+    assert!(r.out.contains(" · prep 1200.0 ms · drain – · "), "{}", r.out);
     let r = d.run(&["-q", "snap", "a"]);
     assert!(
         r.out.starts_with("snp_") && r.out.lines().count() == 1,

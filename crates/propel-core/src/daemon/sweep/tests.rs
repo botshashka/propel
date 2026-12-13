@@ -34,6 +34,7 @@ fn the_sweep_removes_what_interrupted_work_left_and_keeps_ready_hot_tiers() {
 
     // Staging of both kinds.
     touch(&store.shm_staging("op_1").join("mem"), 1);
+    touch(&store.dump_staging("op_4").join("mem"), 1);
     touch(&store.snapshot_staging("op_2").join("manifest.json"), 1);
     // Scratch: a bake's image, temp siblings in images, blobs and a snapshot dir; real files
     // beside them stay.
@@ -68,7 +69,7 @@ fn the_sweep_removes_what_interrupted_work_left_and_keeps_ready_hot_tiers() {
     assert_eq!(
         s,
         Swept {
-            staging: 2,
+            staging: 3,
             scratch: 4,
             hot_files: 4,
         }
