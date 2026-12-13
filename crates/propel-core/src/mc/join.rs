@@ -16,7 +16,8 @@
 //!   server resource pack (`resource-pack`) reported loaded, keep-alives and pings answered,
 //!   cookie requests declined, `FinishConfiguration` (0x03) acknowledged;
 //! - Play: the first packet means the player is in; the client reads what the server sends (the
-//!   spawn chunks) for [`PLAY_DWELL`], then closes.
+//!   spawn chunks) for the [`PLAY_DWELL`] — at least a second, then until the server has sent
+//!   nothing for a quarter of one, at most two — and closes.
 //!
 //! The packet ids it relies on are the ones every protocol from 1.20.5 to 26.3 shares; the
 //! clientbound configuration packets that moved between versions (`SelectKnownPacks`, Add
@@ -35,8 +36,41 @@ use std::time::{Duration, Instant};
 pub const WARMUP_PLAYER: &str = "PropelWarmup";
 /// The whole warmup join may take this long.
 pub const JOIN_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long the client stays in Play, reading what the server sends after the join.
-pub const PLAY_DWELL: Duration = Duration::from_secs(2);
+/// How long the client stays in Play, reading what the server sends after the join: the spawn
+/// chunks' burst usually ends well inside a second, and a server that keeps sending is left at
+/// two.
+pub const PLAY_DWELL: Dwell = Dwell {
+    min: Duration::from_secs(1),
+    max: Duration::from_secs(2),
+    quiet: Duration::from_millis(250),
+};
+
+/// The client's stay in Play: at least `min`, then until the server has been `quiet` that long,
+/// at most `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dwell {
+    pub min: Duration,
+    pub max: Duration,
+    pub quiet: Duration,
+}
+
+impl Dwell {
+    /// When reading may stop, the last packet having come at `last`, the stay at `start`.
+    fn until(&self, start: Instant, last: Instant) -> Instant {
+        (start + self.max).min((start + self.min).max(last + self.quiet))
+    }
+}
+
+impl From<Duration> for Dwell {
+    /// Exactly `d` (unless the server lets go first).
+    fn from(d: Duration) -> Dwell {
+        Dwell {
+            min: d,
+            max: d,
+            quiet: Duration::ZERO,
+        }
+    }
+}
 /// Minecraft 1.20.5: the oldest protocol this client speaks.
 pub const MIN_PROTOCOL: i32 = 766;
 /// The longest frame the protocol allows (a 3-byte VarInt length).
@@ -445,15 +479,16 @@ impl Conn {
     }
 }
 
-/// Joins `addr` as `name` (offline) speaking `protocol`, stays in Play for `dwell`, and closes.
-/// `timeout` bounds everything but the dwell's own reads, which end it early instead.
+/// Joins `addr` as `name` (offline) speaking `protocol`, stays in Play for the `dwell`, and
+/// closes. `timeout` bounds everything but the dwell's own reads, which end it early instead.
 pub fn join(
     addr: SocketAddr,
     protocol: i32,
     name: &str,
     timeout: Duration,
-    dwell: Duration,
+    dwell: impl Into<Dwell>,
 ) -> Result<JoinReport, JoinError> {
+    let dwell = dwell.into();
     if protocol < MIN_PROTOCOL {
         return Err(JoinError::Unsupported(protocol));
     }
@@ -556,10 +591,12 @@ pub fn join(
     let play_ms = ms();
     let played_from = c.read_bytes;
     let mut play_packets = 1;
-    c.until = Instant::now() + dwell;
+    let start = Instant::now();
+    c.until = dwell.until(start, start);
     // The dwell is over, or the server let go (or garbled): either way the join happened.
     while c.recv().is_ok() {
         play_packets += 1;
+        c.until = dwell.until(start, Instant::now());
     }
     let play_bytes = c.read_bytes - played_from;
     drop(c);

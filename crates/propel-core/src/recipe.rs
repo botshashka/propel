@@ -440,16 +440,18 @@ pub struct SnapshotSpec {
     pub warmup_join: Option<bool>,
 }
 
-/// The default `snapshot.settle`: long enough for the post-boot burst (chunk saves, plugin
-/// timers) to pass, short enough not to dominate a build.
-pub const DEFAULT_SETTLE_SECS: u64 = 3;
+/// The default `snapshot.settle`: the pause before the snapshot, after the server is ready and
+/// its warmup (join) done. What a fresh start writes (the world's first save, the warmup join's
+/// player files) is behind it by then; half a second lets the last tick's work land without
+/// dominating a build.
+pub const DEFAULT_SETTLE_MS: u64 = 500;
 
 impl Default for SnapshotSpec {
     fn default() -> Self {
         Self {
             ready: ReadyCondition::Slp,
             warmup: Vec::new(),
-            settle: HumanDuration::from_secs(DEFAULT_SETTLE_SECS),
+            settle: HumanDuration::from_millis(DEFAULT_SETTLE_MS),
             prep: true,
             max_age: HumanDuration::from_secs(7 * 86_400),
             debug_exec: true,

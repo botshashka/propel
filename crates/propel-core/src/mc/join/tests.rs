@@ -26,6 +26,8 @@ pub(crate) struct Script {
     /// Play packets sent after the join, then the server closes (or holds when `hold`).
     pub play_packets: usize,
     pub hold: bool,
+    /// After the play packets, one small packet every `.0` until `.1` were sent.
+    pub trickle: Option<(Duration, usize)>,
     /// Stop answering at this stage (the client must time out).
     pub stall: Option<Stage>,
     /// Raw bytes sent instead of the stage's first packet.
@@ -49,6 +51,7 @@ impl Default for Script {
             kick_config: None,
             play_packets: 3,
             hold: false,
+            trickle: None,
             stall: None,
             garbage: None,
             uuid: None,
@@ -301,6 +304,12 @@ fn run(srv: &mut Srv, sc: &Script, seen: &Seen) {
     for i in 0..sc.play_packets {
         srv.send(0x30 + i as i32, &vec![i as u8; 1000 * (i + 1)]);
     }
+    if let Some((every, n)) = sc.trickle {
+        for _ in 0..n {
+            std::thread::sleep(every);
+            srv.send(0x26, &[0; 8]);
+        }
+    }
 }
 
 fn go(sc: Script) -> (Result<JoinReport, JoinError>, Seen) {
@@ -311,7 +320,7 @@ fn go_for(
     sc: Script,
     protocol: i32,
     timeout: Duration,
-    dwell: Duration,
+    dwell: impl Into<Dwell>,
 ) -> (Result<JoinReport, JoinError>, Seen) {
     let (addr, seen) = fake_server(sc, || {});
     (join(addr, protocol, WARMUP_PLAYER, timeout, dwell), seen)
@@ -551,6 +560,49 @@ fn malformed_streams_are_protocol_errors() {
         ..Script::default()
     });
     assert!(r.unwrap_err().to_string().contains("VarInt"));
+}
+
+#[test]
+fn the_dwell_ends_once_the_server_goes_quiet_but_not_before_its_minimum_or_after_its_maximum() {
+    let dwell = Dwell {
+        min: Duration::from_millis(300),
+        max: Duration::from_millis(900),
+        quiet: Duration::from_millis(150),
+    };
+    let stay = |trickle: Option<(Duration, usize)>| {
+        let (addr, _) = fake_server(
+            Script {
+                hold: true,
+                trickle,
+                ..Script::default()
+            },
+            || {},
+        );
+        let r = join(addr, 777, WARMUP_PLAYER, Duration::from_secs(5), dwell).unwrap();
+        (r.total_ms - r.play_ms, r.play_packets)
+    };
+    // A burst, then nothing: the minimum.
+    let (ms, _) = stay(None);
+    assert!((300.0..700.0).contains(&ms), "{ms}");
+    // Packets past the minimum keep it open until a quiet spell…
+    let (ms, n) = stay(Some((Duration::from_millis(100), 5)));
+    assert!((500.0..850.0).contains(&ms), "{ms}");
+    assert_eq!(n, 3 + 5);
+    // …but never past the maximum.
+    let (ms, _) = stay(Some((Duration::from_millis(50), 100)));
+    assert!((850.0..1300.0).contains(&ms), "{ms}");
+
+    let t0 = Instant::now();
+    assert_eq!(dwell.until(t0, t0), t0 + Duration::from_millis(300));
+    let late = t0 + Duration::from_millis(400);
+    assert_eq!(dwell.until(t0, late), late + Duration::from_millis(150));
+    assert_eq!(
+        dwell.until(t0, t0 + Duration::from_secs(5)),
+        t0 + Duration::from_millis(900)
+    );
+    let fixed = Dwell::from(Duration::from_millis(200));
+    assert_eq!(fixed.until(t0, late), t0 + Duration::from_millis(200));
+    assert!(PLAY_DWELL.min < PLAY_DWELL.max && PLAY_DWELL.quiet < PLAY_DWELL.min);
 }
 
 #[test]

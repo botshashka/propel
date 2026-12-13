@@ -93,7 +93,7 @@ dns    = ["1.1.1.1"]            # used only when egress = "nat"
 [snapshot]
 ready      = "slp"              # "slp" | "log:<regex>"
 warmup     = [ { line = "lp creategroup base", expect = "successfully created", timeout = "10s" } ]
-settle     = "3s"
+settle     = "500ms"
 warmup_join = true              # default: on unless online-mode or white-list is on
 prep       = true
 max_age    = "7d"
@@ -381,7 +381,7 @@ the recipe's `egress`.
 |---|---|---|---|
 | `ready` | string | `"slp"` | When the snapshot boot counts as ready. `"slp"`: a real Server List Ping from the host succeeds. `"log:<regex>"`: a line of the Paper log (ANSI-stripped) matches the regex, which must be non-empty and valid Rust `regex` syntax. Both also require Paper's `Done (` line. The boot has 300 s to become ready. |
 | `warmup` | array of tables | `[]` | Console commands run in order after ready; see below. |
-| `settle` | duration | `"3s"` | How long to wait after the warmup (and the warmup join) and before `prep`. `"0s"` is allowed. |
+| `settle` | duration | `"500ms"` | How long to wait after the warmup (and the warmup join) and before `prep`. `"0s"` is allowed. |
 | `warmup_join` | boolean | see rules | Logs a player in once before the snapshot; see below. Default: on unless `online-mode` or `white-list` is `true`. `true` with `online-mode = true` is a validation error. |
 | `prep` | boolean | `true` | Run `GC.run` and `drop_caches` in the guest before the pause. |
 | `max_age` | duration | `"7d"` | The snapshot's lifetime. It expires at creation + `max_age`, and an expired snapshot is not eligible for restore. Must be at least `1m`. `--max-age` overrides it. |
@@ -756,7 +756,7 @@ and `lock_changed`.
 - the snapshot `name` comes from `--name`, or is derived from the directory name;
 - the server is `type = "paper@26.3"` (`--paper` picks another version), its newest stable build;
 - `[vm]`, `[network]` and `[snapshot]` show the defaults: `memory_mib = 2048`, `vcpus = 2`,
-  `egress = "none"`, `ready = "slp"`, `settle = "3s"`, and `warmup_join = false` as a comment;
+  `egress = "none"`, `ready = "slp"`, `settle = "500ms"`, and `warmup_join = false` as a comment;
 - `[server.properties]` and the `path` and `modrinth` plugin forms are included as comments;
 - `eula = false` is written unless `--accept-eula` is given, and `propel build` refuses the recipe
   until you set it to `true`;
