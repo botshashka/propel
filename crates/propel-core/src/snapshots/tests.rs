@@ -1432,7 +1432,7 @@ fn dropping_local_memory_needs_a_ready_remote_tier_and_keeps_the_index() {
 }
 
 #[test]
-fn a_manifest_naming_an_image_outside_the_store_is_malformed() {
+fn a_manifest_naming_an_image_outside_the_store_is_unusable_and_kept() {
     let fx = Fx::new();
     let mut m = fx.snapshot(Some("lobby"), 1, 1);
     assert!(load(&fx.store, &m.id).is_ok());
@@ -1445,7 +1445,12 @@ fn a_manifest_naming_an_image_outside_the_store_is_malformed() {
         .into_iter()
         .find(|e| e.id == m.id)
         .unwrap();
-    assert!(matches!(entry.manifest, Err((Unusable::Malformed, _))));
+    assert!(matches!(entry.manifest, Err((Unusable::Unknown, _))));
+    // Never restored, and never pruned for it either (a store reached by another spelling of
+    // its path keeps an asleep instance's snapshot): kept, with a warning.
+    let r = prune(&fx.store, &PruneRequest::default(), None, now(), &PlainDirs).unwrap();
+    assert!(fx.store.snapshot_dir(&m.id).join(crate::store::MANIFEST).exists());
+    assert!(r.warnings.iter().any(|w| w.contains(&m.id)), "{:?}", r.warnings);
 }
 
 #[test]
@@ -1476,4 +1481,41 @@ fn a_running_daemon_evicts_one_idle_hot_tier_of_either_kind_never_its_own_or_a_l
     assert_eq!(evict_one(s, &[], &env), None);
     assert_eq!(load(s, &only.id).unwrap(), only);
     assert_eq!(*env.released.borrow(), [HotKind::Tmpfs, HotKind::Hugetlbfs]);
+}
+
+#[test]
+fn eviction_only_runs_for_a_shortfall_the_idle_hot_tiers_could_cover() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let a = fx.with_disk(Some("a"), 1, 1);
+    let b = fx.with_disk(Some("b"), 2, 2);
+    let env = Counting::default();
+    let mib =
+        |m: &Manifest| crate::hugepool::pages_for_bytes(m.artifacts.mem.bytes) * crate::backing::HUGEPAGE_MIB;
+    let all = mib(&a) + mib(&b);
+    let short = |unit: &str, need: u64, available: u64| PropelError::CapacityExhausted {
+        unit: unit.into(),
+        resource: "x".into(),
+        need,
+        available,
+        retry_after_s: 1,
+    };
+    // More than every idle tier together frees: the cache is left alone.
+    let too_big = short("MiB", 100 + all + 1, 100);
+    assert!(!eviction_could_help(s, &[], &too_big));
+    assert_eq!(evict_one_for(s, &[], &env, &too_big), None);
+    // Slots, queued spawns or another error: never.
+    assert!(!eviction_could_help(s, &[], &short("slots", 2, 1)));
+    assert!(!eviction_could_help(s, &[], &short("instances", 1, 0)));
+    assert!(!eviction_could_help(s, &[], &PropelError::Internal("x".into())));
+    // What the operation restores from doesn't count.
+    assert!(eviction_could_help(s, &[], &short("MiB", all, 0)));
+    assert!(!eviction_could_help(s, &[a.id.as_str()], &short("MiB", all, 0)));
+    assert!(load(s, &a.id).unwrap().artifacts.mem.tiers.hot.is_some());
+    assert!(load(s, &b.id).unwrap().artifacts.mem.tiers.hot.is_some());
+    // A shortfall they can cover (in pages too): one goes per call.
+    let one_page = short("pages", 10, 9);
+    assert!(evict_one_for(s, &[], &env, &one_page).is_some());
+    assert!(evict_one_for(s, &[], &env, &one_page).is_some());
+    assert_eq!(evict_one_for(s, &[], &env, &one_page), None, "nothing left");
 }

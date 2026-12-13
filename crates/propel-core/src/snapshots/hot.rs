@@ -40,6 +40,17 @@ pub struct HotFile {
     path: PathBuf,
     len: u64,
     inner: Inner,
+    /// The room it was admitted with, while it fills ([`HotFile::holding`]).
+    hold: Option<Hold>,
+}
+
+/// What a [`HotFile`] holds until it is finished.
+struct Hold(#[allow(dead_code)] Box<dyn std::any::Any + Send>);
+
+impl std::fmt::Debug for Hold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hold")
+    }
 }
 
 #[derive(Debug)]
@@ -89,7 +100,16 @@ impl HotFile {
             path: path.to_path_buf(),
             len,
             inner,
+            hold: None,
         })
+    }
+
+    /// Keeps `hold` (the room its RAM was admitted with) until the file is finished or dropped: a
+    /// tmpfs file is sparse, its RAM taken only as it fills, so meanwhile the hold is what keeps
+    /// other admissions from counting that RAM as free.
+    pub fn holding(mut self, hold: Box<dyn std::any::Any + Send>) -> HotFile {
+        self.hold = Some(Hold(hold));
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -590,13 +610,21 @@ impl HotEnv for SystemHot {
                 let _l = self.host_lock()?;
                 admit_hot(
                     &self.pool(),
-                    &|| crate::instance::linux::outstanding_here(&instances, None),
+                    &|| crate::instance::linux::outstanding_here(&instances, &[]),
                     kind,
                     bytes,
                 )?;
-                HotFile::create(kind, path, bytes)
+                let f = HotFile::create(kind, path, bytes)?;
+                if *kind == HotKind::Hugetlbfs {
+                    // Its shared mapping reserved its pages already.
+                    return Ok(f);
+                }
+                // Sparse until filled: its RAM held, under the same lock, until then.
+                let res = crate::instance::Reservation::Ram { bytes, fc_pid: None };
+                let p = crate::instance::linux::hold_room_locked(&self.store.run, res)?;
+                Ok(f.holding(Box::new(p)))
             },
-            || crate::snapshots::evict_one(&self.store, &[], self).is_some(),
+            |e| crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some(),
         )
     }
     fn room(
@@ -605,11 +633,11 @@ impl HotEnv for SystemHot {
         what: crate::instance::RamUse,
     ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
         let hold = crate::instance::Reservation::Ram { bytes, fc_pid: None };
-        let p = crate::instance::with_eviction(
-            || crate::instance::linux::check_room(&self.store.run, 0, bytes, what, Some(hold)),
-            || crate::snapshots::evict_one(&self.store, &[], self).is_some(),
+        let mut p = crate::instance::with_eviction(
+            || crate::instance::linux::check_room(&self.store.run, 0, bytes, what, &[hold]),
+            |e| crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some(),
         )?;
-        Ok(p.map(|p| Box::new(p) as Box<dyn std::any::Any + Send>))
+        Ok(p.pop().map(|p| Box::new(p) as Box<dyn std::any::Any + Send>))
     }
     /// Whatever kind was released, pages the pool grew that no hot file or live instance needs
     /// go back: a tmpfs build's cold boots shrink what a killed hugetlb-2m instance left too.
@@ -1124,5 +1152,33 @@ mod tests {
         let esc = "50 22 0:40 / /srv/my\\040run/shm rw - tmpfs propel rw\n";
         assert!(mounted(esc, Path::new("/srv/my run/shm"), "tmpfs"));
         assert_eq!(unescape_mountinfo(r"a\134b\011c\x"), "a\\b\tc\\x");
+    }
+
+    #[test]
+    fn a_hot_files_hold_lasts_until_it_is_finished_or_dropped() {
+        struct Flag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        for finish in [true, false] {
+            let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut h = HotFile::create(&HotKind::Tmpfs, &d.path().join(format!("h{finish}")), 4)
+                .unwrap()
+                .holding(Box::new(Flag(gone.clone())));
+            h.write_at(0, b"ab").unwrap();
+            assert!(
+                !gone.load(std::sync::atomic::Ordering::SeqCst),
+                "held while it fills"
+            );
+            if finish {
+                h.finish().unwrap();
+            } else {
+                drop(h);
+            }
+            assert!(gone.load(std::sync::atomic::Ordering::SeqCst));
+        }
     }
 }

@@ -350,20 +350,21 @@ fn eviction_retries_only_capacity_refusals_while_something_goes() {
             tries.set(tries.get() + 1);
             if tries.get() < 3 { Err(short()) } else { Ok(7) }
         },
-        || {
+        |e| {
+            assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
             evictions.set(evictions.get() + 1);
             true
         },
     );
     assert_eq!((r.unwrap(), tries.get(), evictions.get()), (7, 3, 2));
     // Nothing left to evict: the refusal stands.
-    let e = with_eviction(|| Err::<(), _>(short()), || false).unwrap_err();
+    let e = with_eviction(|| Err::<(), _>(short()), |_| false).unwrap_err();
     assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
     // Any other error ends it at once, nothing evicted.
     let evicted = std::cell::Cell::new(false);
     let e = with_eviction(
         || Err::<(), _>(PropelError::Internal("x".into())),
-        || {
+        |_| {
             evicted.set(true);
             true
         },

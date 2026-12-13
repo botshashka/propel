@@ -191,8 +191,9 @@ impl Remote {
     }
 
     /// Stops snapshot `id`'s background push and waits for it.
-    pub fn cancel_push(&self, id: &str) {
-        self.pushes.cancel(id);
+    /// Stops snapshot `id`'s background push and waits for it. Whether one was running.
+    pub fn cancel_push(&self, id: &str) -> bool {
+        self.pushes.cancel(id)
     }
 
     /// Stops every background push and waits for them.
@@ -347,11 +348,9 @@ impl PushJobs {
         }
     }
 
-    fn cancel(&self, id: &str) {
+    fn cancel(&self, id: &str) -> bool {
         let job = self.lock().remove(id);
-        if let Some(j) = job {
-            Self::stop(j);
-        }
+        job.map(Self::stop).is_some()
     }
 
     fn cancel_all(&self) -> Vec<String> {

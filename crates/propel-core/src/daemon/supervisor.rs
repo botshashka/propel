@@ -140,6 +140,9 @@ struct Table {
     /// Instances the user killed, newest last (at most [`KILLED_KEPT`]): a reset or checkpoint
     /// in flight never brings up a successor to one of them.
     killed: VecDeque<String>,
+    /// Instances a reset or checkpoint is replacing, by id: still found by `kill` (which
+    /// tombstones them) once their VM is gone and before their successor is listed.
+    replacing: BTreeMap<String, Listed>,
 }
 
 /// How many killed instance ids [`Table::killed`] remembers: far more than resets and
@@ -189,6 +192,25 @@ impl Table {
         v.sort_by(|a, b| a.id.cmp(&b.id));
         v
     }
+
+    /// The instance `arg` names, killed from now on: found and tombstoned in one step (under the
+    /// table lock), one being replaced included, even once its VM is gone and before its
+    /// successor is listed — a reset or checkpoint replacing it never brings that successor up.
+    fn tombstone(&mut self, run: &Path, arg: &str) -> Result<Listed> {
+        let mut all = self.listed(run);
+        all.extend(
+            self.replacing
+                .values()
+                .filter(|r| !self.live.contains_key(&r.id))
+                .cloned(),
+        );
+        let l = instance::find(&all, arg).cloned()?;
+        self.killed.push_back(l.id.clone());
+        while self.killed.len() > KILLED_KEPT {
+            self.killed.pop_front();
+        }
+        Ok(l)
+    }
 }
 
 /// Everything the daemon's threads share.
@@ -200,6 +222,9 @@ struct Inner {
     table: Mutex<Table>,
     /// Auto-generated names of spawns not yet in the table (see [`Inner::claim_names`]).
     claimed: Mutex<BTreeSet<String>>,
+    /// Auto-generated names of checkpoints not yet committed: two checkpoints of one parent
+    /// never pick the same one.
+    snap_names: Mutex<BTreeSet<String>>,
     builds: Mutex<BTreeMap<u64, Arc<AtomicBool>>>,
     builds_done: Condvar,
     next_build: AtomicU64,
@@ -282,16 +307,28 @@ fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Auto-generated names held by a spawn until it returns: by then its instances are in the
 /// table (or were killed), so the names are either listed or free again.
 struct Claim<'a> {
-    inner: &'a Inner,
+    set: &'a Mutex<BTreeSet<String>>,
     names: Vec<String>,
 }
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        let mut c = guard(&self.inner.claimed);
+        let mut c = guard(self.set);
         for n in &self.names {
             c.remove(n);
         }
+    }
+}
+
+/// An instance being replaced ([`Inner::replacing`]); dropping it ends that.
+struct Replacing<'a> {
+    inner: &'a Inner,
+    id: String,
+}
+
+impl Drop for Replacing<'_> {
+    fn drop(&mut self) {
+        guard(&self.inner.table).replacing.remove(&self.id);
     }
 }
 
@@ -390,6 +427,7 @@ impl Supervisor {
             disk,
             table: Mutex::new(table),
             claimed: Mutex::new(BTreeSet::new()),
+            snap_names: Mutex::new(BTreeSet::new()),
             builds: Mutex::new(BTreeMap::new()),
             builds_done: Condvar::new(),
             next_build: AtomicU64::new(0),
@@ -471,7 +509,10 @@ impl Inner {
             .filter_map(Listed::name);
         let names = instance::auto_names(base, live.chain(claimed.iter().map(String::as_str)), count);
         claimed.extend(names.iter().cloned());
-        Claim { inner: self, names }
+        Claim {
+            set: &self.claimed,
+            names,
+        }
     }
 
     fn find(&self, arg: &str) -> Result<Listed> {
@@ -545,7 +586,7 @@ impl Inner {
             retry_capacity(deadline, || {
                 instance::with_eviction(
                     || self.precheck(&m, want.as_ref(), count),
-                    || self.evict_idle_hot(&[m.id.as_str()]),
+                    |e| self.evict_idle_hot(&[m.id.as_str()], e),
                 )
             })?;
         }
@@ -553,7 +594,7 @@ impl Inner {
         let hot = retry_capacity(deadline, || {
             instance::with_eviction(
                 || snapshots::ensure_hot(store, &mut m, want.as_ref(), &env),
-                || self.evict_idle_hot(&[id.as_str()]),
+                |e| self.evict_idle_hot(&[id.as_str()], e),
             )
         })?;
         let gvisor = self.gvisor_restore(&m)?;
@@ -583,7 +624,7 @@ impl Inner {
         let each = Reservation::for_backing(self.cfg.backing.mode, mem_mib);
         let (pages, ram) = crate::checkpoint::room(each, count, hot_ram);
         let what = instance::RamUse::of(&each).unwrap_or(instance::RamUse::TmpfsHot);
-        crate::instance::linux::check_room(self.run(), hot_pages + pages, ram, what, None).map(drop)
+        crate::instance::linux::check_room(self.run(), hot_pages + pages, ram, what, &[]).map(drop)
     }
 
     /// Whether `m`'s memory is only in the object store (no hot file, no ready disk tier): its
@@ -847,7 +888,10 @@ impl Inner {
         let id = spec.id.clone();
         let mut table = guard(&self.table);
         // Checked again under the table lock the kill takes too: a successor never comes up
-        // after its predecessor was killed.
+        // after its predecessor was killed. From here a kill finds the successor instead.
+        if let Some(pred) = successor_of {
+            table.replacing.remove(pred);
+        }
         if let Some(pred) = successor_of
             && table.killed.iter().any(|k| k == pred)
         {
@@ -922,7 +966,7 @@ impl Inner {
                         held,
                     )
                 },
-                || self.evict_idle_hot(&[spec.snapshot.as_str()]),
+                |e| self.evict_idle_hot(&[spec.snapshot.as_str()], e),
             )?;
             let (slot, forwarder, release) = lease.into_parts();
             Ok(Prepared::new(slot, forwarder, release, a))
@@ -1109,14 +1153,15 @@ impl Inner {
             .ok()
     }
 
-    /// Short of room: drops the oldest idle hot tier ([`snapshots::evict_one`]) but those in
-    /// `except` (what the operation restores from). Whether one went.
-    fn evict_idle_hot(&self, except: &[&str]) -> bool {
+    /// Short of room (refusal `short`): drops the oldest idle hot tier
+    /// ([`snapshots::evict_one_for`]) but those in `except` (what the operation restores from).
+    /// Whether one went.
+    fn evict_idle_hot(&self, except: &[&str], short: &PropelError) -> bool {
         let store = &self.cfg.store;
         let Ok(_store) = store.lock_shared() else {
             return false;
         };
-        snapshots::evict_one(store, except, &self.hot_env()).is_some()
+        snapshots::evict_one_for(store, except, &self.hot_env(), short).is_some()
     }
 
     /// Lets `PUT …/metadata` reach live instance `id` again (a checkpoint refused before its
@@ -1124,6 +1169,22 @@ impl Inner {
     fn thaw_mds(&self, id: &str) {
         if let Some(l) = guard(&self.table).live.get_mut(id) {
             l.mds_frozen = false;
+        }
+    }
+
+    /// Marks `l` as being replaced (a reset, a checkpoint) until the returned guard drops or its
+    /// successor is launched: a `kill` meanwhile still finds it, even once its VM is gone.
+    fn replacing(&self, l: &Listed) -> Replacing<'_> {
+        guard(&self.table).replacing.insert(
+            l.id.clone(),
+            Listed {
+                live: false,
+                ..l.clone()
+            },
+        );
+        Replacing {
+            inner: self,
+            id: l.id.clone(),
         }
     }
 
@@ -1143,11 +1204,19 @@ impl Inner {
     }
 
     /// Starts every instance of a spawn in parallel and waits for each report; all or nothing.
-    fn start_all(self: &Arc<Self>, specs: Vec<SpawnSpec>, k: &Knobs) -> Result<Vec<Instance>> {
+    /// Each takes over one of `held` (room held for it ahead, a checkpoint's forks') while any
+    /// is left.
+    fn start_all(
+        self: &Arc<Self>,
+        specs: Vec<SpawnSpec>,
+        held: Vec<Placeholder>,
+        k: &Knobs,
+    ) -> Result<Vec<Instance>> {
         let mut started = Vec::new();
         let mut first_err = None;
+        let mut held = held.into_iter();
         for spec in specs {
-            match self.launch(spec, None, None, None, k.deadline, None) {
+            match self.launch(spec, None, None, held.next(), k.deadline, None) {
                 Ok(x) => started.push(x),
                 Err(e) => {
                     first_err = Some(e);
@@ -1200,7 +1269,7 @@ impl Inner {
         let pool = crate::hugepool::Pool::host(self.run());
         let live = guard(&self.table).live.len();
         let reserved =
-            crate::instance::linux::outstanding_here(&crate::store::instances_dir(self.run()), None).0;
+            crate::instance::linux::outstanding_here(&crate::store::instances_dir(self.run()), &[]).0;
         Health {
             status: HealthStatus::Ok,
             version: self.cfg.version.clone(),
@@ -1446,9 +1515,7 @@ impl Backend for Supervisor {
             }
         }
         inner.disk.cancel(&m.id);
-        if let Some(r) = &c.remote {
-            r.cancel_push(&m.id);
-        }
+        let pushing = c.remote.as_ref().is_some_and(|r| r.cancel_push(&m.id));
         let r = c.store.lock_exclusive().and_then(|_l| {
             // Demoted only once the store is held, so a busy store leaves them asleep; looked up
             // again, so a hibernate that committed meanwhile is refused or demoted too.
@@ -1476,9 +1543,14 @@ impl Backend for Supervisor {
                 })
             }
             Err(e) => {
-                // Refused: its disk tier carries on.
-                if snapshots::load(&c.store, &m.id).is_ok_and(|m| snapshots::disk_pending(&m)) {
-                    inner.disk.start(&m.id);
+                // Refused: its disk tier and its push carry on.
+                if let Ok(m) = snapshots::load(&c.store, &m.id) {
+                    if snapshots::disk_pending(&m) {
+                        inner.disk.start(&m.id);
+                    }
+                    if let Some(r) = c.remote.as_ref().filter(|_| pushing) {
+                        r.push_later(&m.id);
+                    }
                 }
                 Err(e)
             }
@@ -1613,7 +1685,7 @@ impl Backend for Supervisor {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let r = inner.start_all(specs, &k);
+        let r = inner.start_all(specs, Vec::new(), &k);
         drop(plan);
         drop(claim);
         r
@@ -1671,11 +1743,21 @@ impl Backend for Supervisor {
         let plan = inner.plan(&r.instance.snapshot, false, k.deadline, 0)?;
         let mut spec = inner.spec(&plan, r.instance.name.clone(), Some(slot), &k);
         spec.pages = inner.pages(&plan)?;
+        // Its metadata frozen for the successor before the gate is taken: a push in flight to
+        // this guest is waited for here, never while every other spawn queues behind the
+        // turn. A PUT from now on is refused (`in_use`) rather than lost.
+        let (metadata, version) = inner
+            .freeze_mds(&l.id)
+            .unwrap_or((r.metadata.clone(), r.metadata_version));
+        let thaw = |e: PropelError| {
+            inner.thaw_mds(&l.id);
+            e
+        };
         // The old instance's slot goes to its successor alone, admitted ahead of every queued
         // spawn.
-        let turn = inner.gate.turn(k.deadline, true)?;
+        let turn = inner.gate.turn(k.deadline, true).map_err(thaw)?;
         // Refused if the old instance no longer holds the slot (it died, and a spawn took it).
-        let reserved = inner.pool.reserve(slot, &spec.id, &l.id)?;
+        let reserved = inner.pool.reserve(slot, &spec.id, &l.id).map_err(thaw)?;
         // Players connected: transfer them, and hold their reconnects for the new instance until
         // the reset's deadline. No lock is held meanwhile (vsock round trips, then the drain).
         let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
@@ -1689,16 +1771,13 @@ impl Backend for Supervisor {
                 k.deadline.unwrap_or_else(Instant::now),
             )
         });
-        // Its metadata as of now (a PUT during the drain included), at the next version.
-        let (metadata, version) = inner
-            .freeze_mds(&l.id)
-            .unwrap_or((r.metadata.clone(), r.metadata_version));
         spec.metadata = metadata;
         spec.metadata_version = spec.metadata_version.max(version + 1);
         // Its network group's member is the successor from now on (same slot: the rules come
         // down with the old VM and go up again once the new one is ready).
         inner.groups.rename(&l.id, &spec.id);
         let held = inner.hold_for_successor(&spec);
+        let _replacing = inner.replacing(&l);
         inner.kill_id(&l.id);
         // A failure from here drops `handoff` (and, in the instance's thread, `reserved`), which
         // idles the gate if it is still handed off: no held client hangs, and none is spliced
@@ -1897,7 +1976,8 @@ impl Backend for Supervisor {
 
     fn kill(&self, arg: &str, ignore_missing: bool) -> Result<DeleteInstanceResponse> {
         let inner = &self.inner;
-        let l = match inner.find(arg) {
+        let found = guard(&inner.table).tombstone(inner.run(), arg);
+        let l = match found {
             Ok(l) => l,
             Err(PropelError::NotFound { .. }) if ignore_missing => {
                 return Ok(DeleteInstanceResponse {
@@ -1907,14 +1987,6 @@ impl Backend for Supervisor {
             }
             Err(e) => return Err(e),
         };
-        // A reset or checkpoint replacing it now never brings up its successor.
-        {
-            let mut t = guard(&inner.table);
-            t.killed.push_back(l.id.clone());
-            while t.killed.len() > KILLED_KEPT {
-                t.killed.pop_front();
-            }
-        }
         // A volume-backed instance's world is flushed first; its volume stays either way.
         inner.forget_instance(&l.id);
         // Gone for good: it leaves its network (whose rules for it came down with its slot).
@@ -2064,6 +2136,41 @@ impl Backend for Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kill_finds_and_tombstones_an_instance_being_replaced_even_with_its_vm_gone() {
+        let run = Path::new("/run/propel");
+        let mut t = Table::default();
+        let id = instance::instance_id();
+        let mut r = instance::testing::record(&id, Some("srv"), InstanceState::Ready);
+        r.metadata_version = 1;
+        let pred = Listed {
+            id: id.clone(),
+            dir: instance::dir_of(run, &id),
+            record: Some(r),
+            live: false,
+        };
+        // Neither live nor exited: only a replacement in flight knows it.
+        assert!(t.tombstone(run, "srv").is_err());
+        t.replacing.insert(id.clone(), pred);
+        // By name, then by id: found, and its successor is refused from now on.
+        assert_eq!(t.tombstone(run, "srv").unwrap().id, id);
+        assert_eq!(t.tombstone(run, &id).unwrap().id, id);
+        assert!(t.killed.iter().any(|k| *k == id));
+        // Unknown names are still not found, and tombstone nothing.
+        let n = t.killed.len();
+        assert!(matches!(
+            t.tombstone(run, "nope"),
+            Err(PropelError::NotFound { .. })
+        ));
+        assert_eq!(t.killed.len(), n);
+        // Bounded.
+        t.killed.clear();
+        for _ in 0..KILLED_KEPT + 5 {
+            t.tombstone(run, &id).unwrap();
+        }
+        assert_eq!(t.killed.len(), KILLED_KEPT);
+    }
 
     fn short<T>() -> Result<T> {
         Err(PropelError::CapacityExhausted {

@@ -710,9 +710,12 @@ impl Inner {
         live.hold_clients(deadline);
         {
             // A `PUT …/metadata` in flight lands (and persists) first; later ones see
-            // `hibernating` and are refused, so none persists over the `asleep` record.
-            let _order = self.mds.quiet(&live.record().instance.id);
+            // `hibernating` and are refused, so none persists over the `asleep` record. The
+            // records are written with this instance's key marked busy, not under the registry's
+            // lock: no other instance's push or freeze waits on these writes.
+            let quiet = self.mds.quiet(&live.record().instance.id);
             live.record_mut().instance.state = InstanceState::Hibernating;
+            let _running = quiet.begin();
             live.save();
             self.persist(live.record());
         }
@@ -786,13 +789,13 @@ impl Inner {
                     0,
                     staging_ram,
                     instance::RamUse::HibernateStaging,
-                    Some(instance::Reservation::Ram {
+                    &[instance::Reservation::Ram {
                         bytes: staging_ram,
                         fc_pid: None,
-                    }),
+                    }],
                 )
             },
-            || self.evict_idle_hot(&[]),
+            |e| self.evict_idle_hot(&[], e),
         ) {
             Ok(p) => p,
             Err(e) => return Err(self.back_to_ready(live, e)),

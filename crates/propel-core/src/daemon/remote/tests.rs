@@ -136,13 +136,13 @@ fn cancelling_stops_a_retrying_push_at_once() {
     r.push_later(ID);
     wait_for("the first attempt", || !os.log().is_empty());
     let t = Instant::now();
-    r.cancel_push(ID);
+    assert!(r.cancel_push(ID), "it was running");
     assert!(
         t.elapsed() < Duration::from_secs(5),
         "never waits out the backoff"
     );
     assert_eq!(r.pushes_pending(), 0);
-    r.cancel_push(ID);
+    assert!(!r.cancel_push(ID), "nothing left to cancel");
     r.push_later(ID);
     wait_for("the second job", || os.log().len() >= 2);
     assert_eq!(r.cancel_pushes(), [ID]);

@@ -82,8 +82,8 @@ pub fn consumed(r: &Reservation) -> u64 {
     }
 }
 
-/// The reservations of every live instance under `root` but `except`.
-pub fn live_reservations(root: &Path, except: Option<&str>) -> Vec<Reservation> {
+/// The reservations of every live instance under `root` but those in `except`.
+pub fn live_reservations(root: &Path, except: &[&str]) -> Vec<Reservation> {
     let Ok(rd) = std::fs::read_dir(root) else {
         return Vec::new();
     };
@@ -91,7 +91,7 @@ pub fn live_reservations(root: &Path, except: Option<&str>) -> Vec<Reservation> 
         .filter(|e| {
             e.file_name()
                 .to_str()
-                .is_some_and(|n| is_instance_id(n) && Some(n) != except)
+                .is_some_and(|n| is_instance_id(n) && !except.contains(&n))
         })
         .map(|e| e.path())
         .filter(|d| lock_held(d))
@@ -99,9 +99,9 @@ pub fn live_reservations(root: &Path, except: Option<&str>) -> Vec<Reservation> 
         .collect()
 }
 
-/// `(hugepages, ram bytes)` live instances under `root` (but `except`) were promised and haven't
-/// consumed.
-pub fn outstanding_here(root: &Path, except: Option<&str>) -> (u64, u64) {
+/// `(hugepages, ram bytes)` live instances under `root` (but those in `except`) were promised and
+/// haven't consumed.
+pub fn outstanding_here(root: &Path, except: &[&str]) -> (u64, u64) {
     outstanding(&live_reservations(root, except), &consumed)
 }
 
@@ -141,7 +141,7 @@ fn hot_lock(run_dir: &Path) -> Result<File> {
 /// beyond `linger` pages.
 pub fn release_pool(run_dir: &Path, linger: u64) {
     if let Ok(_l) = hot_lock(run_dir) {
-        let (promised, _) = outstanding_here(&instances_dir(run_dir), None);
+        let (promised, _) = outstanding_here(&instances_dir(run_dir), &[]);
         crate::hugepool::Pool::host(run_dir).release(promised + linger);
     }
 }
@@ -165,11 +165,16 @@ pub fn admit_over(
     over: &mut Option<Placeholder>,
 ) -> Result<Admission> {
     let _l = hot_lock(run_dir)?;
-    drop(over.take());
     let root = instances_dir(run_dir);
     let pool = crate::hugepool::Pool::host(run_dir);
-    super::admit_on(&pool, &|| outstanding_here(&root, Some(id)), res)?;
+    // The held room is the successor's own: not counted against it, yet kept (counted by every
+    // other admission) until it is admitted — a refusal, then a wait or a retry, never lets a
+    // build, a warm or a spawn take it meanwhile.
+    let held = over.as_ref().map(Placeholder::name);
+    let except: Vec<&str> = std::iter::once(id).chain(held.as_deref()).collect();
+    super::admit_on(&pool, &|| outstanding_here(&root, &except), res)?;
     crate::fsx::write_json(&dir.join(RESERVED), &res, 0o644)?;
+    drop(over.take());
     Ok(Admission {
         dir: dir.to_path_buf(),
         res,
@@ -185,6 +190,16 @@ pub struct Placeholder {
     _lock: File,
 }
 
+impl Placeholder {
+    /// Its instance dir's name.
+    pub fn name(&self) -> String {
+        self.dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+}
+
 impl Drop for Placeholder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -194,21 +209,21 @@ impl Drop for Placeholder {
 /// Checks, under the hot-tier lock, that `ram` more bytes of RAM for `what` (once the pool handed
 /// back what nothing holds) and then `pages` more 2 MiB pages (the pool grown for them, leaving
 /// that RAM) fit on top of every live instance's unconsumed promise: a checkpoint's staging
-/// copy, hot tier and forks, admitted before it drains anyone. `hold` (the forks' reservation)
-/// is then recorded as a [`Placeholder`] until they admit themselves.
+/// copy, hot tier and forks, admitted before it drains anyone. Each of `hold` (the staging copy,
+/// each fork's reservation) is then recorded as a [`Placeholder`], under the same lock, until
+/// what it was for is done or admits itself.
 pub fn check_room(
     run_dir: &Path,
     pages: u64,
     ram: u64,
     what: super::RamUse,
-    hold: Option<Reservation>,
-) -> Result<Option<Placeholder>> {
+    hold: &[Reservation],
+) -> Result<Vec<Placeholder>> {
     let _l = hot_lock(run_dir)?;
     let root = instances_dir(run_dir);
     let pool = crate::hugepool::Pool::host(run_dir);
-    super::room_on(&pool, &|| outstanding_here(&root, None), pages, ram, what)?;
-    let Some(res) = hold else { return Ok(None) };
-    placeholder(&root, res).map(Some)
+    super::room_on(&pool, &|| outstanding_here(&root, &[]), pages, ram, what)?;
+    hold.iter().map(|res| placeholder(&root, *res)).collect()
 }
 
 /// Records `res` for the instance that replaces a live one (a reset's or a checkpoint's
@@ -217,6 +232,11 @@ pub fn check_room(
 /// ([`admit_over`]). No check: it is the old instance's own room.
 pub fn hold_room(run_dir: &Path, res: Reservation) -> Result<Placeholder> {
     let _l = hot_lock(run_dir)?;
+    hold_room_locked(run_dir, res)
+}
+
+/// [`hold_room`] for a caller that already holds `hot.lock` (and admitted `res` under it).
+pub fn hold_room_locked(run_dir: &Path, res: Reservation) -> Result<Placeholder> {
     placeholder(&instances_dir(run_dir), res)
 }
 
@@ -1121,7 +1141,7 @@ mod tests {
         };
         let held = hold_room(run.path(), res).unwrap();
         // Counted by everyone else, as the instance it replaces was.
-        assert_eq!(outstanding_here(&root, None), (0, 1 << 20));
+        assert_eq!(outstanding_here(&root, &[]), (0, 1 << 20));
         let id = super::super::instance_id();
         let dir = root.join(&id);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1130,10 +1150,10 @@ mod tests {
         let a = admit_over(run.path(), &dir, &id, res, &mut over).unwrap();
         // Handed over: the placeholder is gone, the successor's own reservation counts once.
         assert!(over.is_none());
-        assert_eq!(outstanding_here(&root, None), (0, 1 << 20));
+        assert_eq!(outstanding_here(&root, &[]), (0, 1 << 20));
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         drop(a);
-        assert_eq!(outstanding_here(&root, None), (0, 0));
+        assert_eq!(outstanding_here(&root, &[]), (0, 0));
         // A plain admission takes nothing over.
         let a = admit(run.path(), &dir, &id, res).unwrap();
         assert_eq!(a.reservation(), res);
@@ -1180,9 +1200,9 @@ mod tests {
             false,
         );
         std::fs::create_dir_all(root.path().join("not-an-instance")).unwrap();
-        assert_eq!(outstanding_here(root.path(), None), (1024, 1 << 30));
-        assert_eq!(outstanding_here(root.path(), Some(a)), (0, 1 << 30));
-        assert_eq!(outstanding_here(&root.path().join("missing"), None), (0, 0));
+        assert_eq!(outstanding_here(root.path(), &[]), (1024, 1 << 30));
+        assert_eq!(outstanding_here(root.path(), &[a]), (0, 1 << 30));
+        assert_eq!(outstanding_here(&root.path().join("missing"), &[]), (0, 0));
         // Our own process stands in for Firecracker: its numa_maps has no hugetlb pages.
         let me = std::process::id();
         assert_eq!(

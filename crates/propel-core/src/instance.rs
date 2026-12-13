@@ -871,16 +871,17 @@ pub fn room_on(
     Ok(())
 }
 
-/// Runs `attempt`; while it is refused for capacity and `evict` frees something (an idle hot
-/// tier whose disk tier is ready, never the one being restored), tries again. Propel's own
-/// cache never refuses work: only a host short even without it does.
+/// Runs `attempt`; while it is refused for capacity and `evict` frees something for that
+/// refusal (an idle hot tier whose disk tier is ready, never the one being restored; nothing
+/// when even all of them couldn't cover it), tries again. Propel's own cache never refuses
+/// work: only a host short even without it does.
 pub fn with_eviction<T>(
     mut attempt: impl FnMut() -> Result<T>,
-    mut evict: impl FnMut() -> bool,
+    mut evict: impl FnMut(&PropelError) -> bool,
 ) -> Result<T> {
     loop {
         match attempt() {
-            Err(e) if e.code() == propel_proto::ErrorCode::CapacityExhausted && evict() => {}
+            Err(e) if e.code() == propel_proto::ErrorCode::CapacityExhausted && evict(&e) => {}
             other => return other,
         }
     }

@@ -128,9 +128,11 @@ fn read_manifest(store: &Store, id: &str) -> std::result::Result<Manifest, (Unus
         ));
     }
     // Its images are drives a VM opens (as root) and a volume's source: only this store's.
+    // Unusable, but never removed by `prune` for it: a store reached by another spelling of its
+    // path (moved, then linked) must not lose an asleep instance's committed snapshot.
     if let Some(why) = crate::eligibility::images_problem(&store.home, &m) {
         return Err((
-            Unusable::Malformed,
+            Unusable::Unknown,
             PropelError::Internal(format!("{}: {why}", path.display())),
         ));
     }
@@ -867,6 +869,46 @@ pub fn evict_one(store: &Store, except: &[&str], env: &dyn HotEnv) -> Option<Evi
         }
     }
     None
+}
+
+/// [`evict_one`] for refusal `short`, unless even every idle hot tier together couldn't cover it
+/// ([`eviction_could_help`]): a request too big for the host leaves the cache alone.
+pub fn evict_one_for(
+    store: &Store,
+    except: &[&str],
+    env: &dyn HotEnv,
+    short: &PropelError,
+) -> Option<Evictable> {
+    if !eviction_could_help(store, except, short) {
+        return None;
+    }
+    evict_one(store, except, env)
+}
+
+/// Whether evicting every idle hot tier but `except`'s could cover the shortfall capacity
+/// refusal `short` names (in 2 MiB pages or MiB: either frees RAM, and a hot tier's pages go
+/// back to the kernel). One for anything else (slots, queued spawns) never evicts.
+pub fn eviction_could_help(store: &Store, except: &[&str], short: &PropelError) -> bool {
+    let PropelError::CapacityExhausted {
+        unit,
+        need,
+        available,
+        ..
+    } = short
+    else {
+        return false;
+    };
+    let short_mib = match unit.as_str() {
+        "pages" => need.saturating_sub(*available) * crate::backing::HUGEPAGE_MIB,
+        "MiB" => need.saturating_sub(*available),
+        _ => return false,
+    };
+    let evictable: u64 = evictable_as(store, None)
+        .iter()
+        .filter(|c| !except.contains(&c.id.as_str()))
+        .map(|c| c.pages * crate::backing::HUGEPAGE_MIB)
+        .sum();
+    evictable > 0 && evictable >= short_mib
 }
 
 /// Drops snapshot `id`'s hot tier, if it still can go ([`hot_evictable_as`]): its manifest is

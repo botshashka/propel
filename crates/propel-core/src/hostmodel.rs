@@ -335,12 +335,12 @@ impl Model {
 
     /// Evicts one idle hot tier (never one of `except`'s or a live instance's), checking the
     /// choice.
-    fn evict(&self, except: &[&str]) -> bool {
+    fn evict(&self, except: &[&str], short: &PropelError) -> bool {
         let env = Env {
             host: &self.host,
             keep: self.live().0,
         };
-        match crate::snapshots::evict_one(&self.store, except, &env) {
+        match crate::snapshots::evict_one_for(&self.store, except, &env, short) {
             Some(e) => {
                 assert!(
                     !except.contains(&e.id.as_str()),
@@ -415,7 +415,7 @@ impl Model {
         let kind = self.hot_kind();
         crate::instance::with_eviction(
             || crate::snapshots::hot::admit_hot(&self.host, &|| self.live(), &kind, self.mem),
-            || self.evict(except),
+            |e| self.evict(except, e),
         )
     }
 
@@ -477,7 +477,7 @@ impl Model {
         let room = 2 * self.mem + VMSTATE;
         crate::instance::with_eviction(
             || crate::instance::room_on(&self.host, &|| self.live(), 0, room, RamUse::Build),
-            || self.evict(&[]),
+            |e| self.evict(&[], e),
         )?;
         let hold = self.hold(Reservation::Ram {
             bytes: room,
@@ -518,14 +518,14 @@ impl Model {
             let what = RamUse::of(&each).unwrap_or(RamUse::TmpfsHot);
             crate::instance::with_eviction(
                 || crate::instance::room_on(&self.host, &|| self.live(), hot_pages + pages, ram, what),
-                || self.evict(&[id]),
+                |e| self.evict(&[id], e),
             )?;
             self.admit_hot(&[id])?;
             self.rewarm(&mut m);
         }
         crate::instance::with_eviction(
             || crate::instance::admit_on(&self.host, &|| self.live(), each),
-            || self.evict(&[id]),
+            |e| self.evict(&[id], e),
         )?;
         self.start_instance(id);
         Ok(())
@@ -549,7 +549,7 @@ impl Model {
         drop(self.end(h));
         let r = crate::instance::with_eviction(
             || crate::instance::admit_on(&self.host, &|| self.live(), each),
-            || self.evict(&[snap.as_str()]),
+            |e| self.evict(&[snap.as_str()], e),
         );
         if let Err(e) = r {
             panic!("a reset's successor was refused its predecessor's room: {e}");
@@ -606,7 +606,7 @@ impl Model {
                     RamUse::CheckpointStaging,
                 )
             },
-            || self.evict(&[parent.as_str()]),
+            |e| self.evict(&[parent.as_str()], e),
         )?;
         if forks > 0 {
             self.hold(crate::checkpoint::forks_reservation(fork, forks));
@@ -637,7 +637,7 @@ impl Model {
             for _ in 0..forks {
                 if crate::instance::with_eviction(
                     || crate::instance::admit_on(&self.host, &|| self.live(), fork),
-                    || self.evict(&[new.as_str()]),
+                    |e| self.evict(&[new.as_str()], e),
                 )
                 .is_ok()
                 {
@@ -653,7 +653,7 @@ impl Model {
         let room = self.mem + VMSTATE;
         crate::instance::with_eviction(
             || crate::instance::room_on(&self.host, &|| self.live(), 0, room, RamUse::HibernateStaging),
-            || self.evict(&[]),
+            |e| self.evict(&[], e),
         )?;
         let hold = self.hold(Reservation::Ram {
             bytes: room,
@@ -759,7 +759,7 @@ impl Model {
                 let each = self.reservation();
                 let r = crate::instance::with_eviction(
                     || crate::instance::admit_on(&self.host, &|| self.live(), each),
-                    || self.evict(&[]),
+                    |e| self.evict(&[], e),
                 );
                 if r.is_ok() {
                     self.start_instance("snp_durable");
