@@ -318,6 +318,19 @@ fn local_tier(mut tier: RemoteTier, src: &Source) -> RemoteTier {
     tier
 }
 
+/// Whether `local`'s remote tier is `src`'s public snapshot pulled without trusting its
+/// publisher, and `src` (pulled again with `--trust-publisher`) now trusts it.
+fn untrusted_from(local: &Manifest, src: &RemoteTier) -> bool {
+    src.trusted
+        && local
+            .artifacts
+            .mem
+            .tiers
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.public && !r.trusted && r.store == src.store && r.key_prefix == src.key_prefix)
+}
+
 /// Rewrites `m`'s image paths to where this store keeps them: a server image under `images/`
 /// by its file name (which must be a bake key's), the rootfs at the installed path of the
 /// snapshot's `assets_hash`. Any other image is `unsupported_snapshot`.
@@ -403,7 +416,8 @@ pub fn pull(
         }
         let want_chunks = chunks && !snapshots::disk_ready(&local);
         let want_tier = crate::eligibility::remote_ready(&local).is_none();
-        if !want_chunks && !want_tier {
+        let want_trust = untrusted_from(&local, &tier);
+        if !want_chunks && !want_tier && !want_trust {
             report.already = true;
             report.ms = crate::boot::ms(t.elapsed());
             return Ok((local, report));
@@ -430,6 +444,11 @@ pub fn pull(
         let mut now = snapshots::load(store, id)?;
         if now.artifacts.mem.tiers.remote.is_none() {
             now.artifacts.mem.tiers.remote = Some(tier);
+        } else if untrusted_from(&now, &tier)
+            && let Some(r) = now.artifacts.mem.tiers.remote.as_mut()
+        {
+            // Pulled again from the same publisher, now trusted: restorable from here on.
+            r.trusted = true;
         }
         // A disk tier made (or being made) meanwhile stays; ours goes with the temp dir.
         if let Some(d) = disk

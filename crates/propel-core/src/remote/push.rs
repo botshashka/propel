@@ -117,6 +117,21 @@ pub fn push(
         report.already = true;
         return Ok((m, report));
     }
+    // Pushed, it would lose the mark that keeps it from being restored (and reach other hosts
+    // as this store's own): a publisher's VM state nobody trusted stays where it was pulled.
+    if m.artifacts
+        .mem
+        .tiers
+        .remote
+        .as_ref()
+        .is_some_and(|r| r.public && !r.trusted)
+    {
+        return Err(not_pushable(
+            &m,
+            "it is a public snapshot whose publisher wasn't trusted: pull it again with \
+             --trust-publisher first",
+        ));
+    }
     if snapshots::disk_pending(&m) {
         return Err(not_pushable(&m, "its disk tier is still being written"));
     }

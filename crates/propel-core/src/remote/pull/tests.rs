@@ -432,3 +432,66 @@ fn a_pulled_manifests_images_become_this_stores_own() {
         assert_eq!(e.code(), ErrorCode::UnsupportedSnapshot, "{bad}");
     }
 }
+
+#[test]
+fn pulling_a_public_snapshot_again_with_its_publisher_trusted_makes_it_restorable() {
+    let (_d, s, os, src) = remote();
+    let trusted = Source {
+        public: true,
+        trusted: true,
+        ..src
+    };
+    // Pulled before trust was recorded (or by hand): public, untrusted, ineligible.
+    let (mut m, _) = pull(&s, &os, &trusted, ID, false, &no()).unwrap();
+    m.artifacts.mem.tiers.remote.as_mut().unwrap().trusted = false;
+    snapshots::write_manifest(&s, &m).unwrap();
+    assert!(crate::eligibility::trust_reason(&m).is_some());
+
+    // Only the same publisher's snapshot is upgraded: a tier from another store or prefix stays.
+    let mine = m.artifacts.mem.tiers.remote.clone().unwrap();
+    assert!(untrusted_from(
+        &m,
+        &RemoteTier {
+            trusted: true,
+            ..mine.clone()
+        }
+    ));
+    assert!(!untrusted_from(
+        &m,
+        &RemoteTier {
+            trusted: false,
+            ..mine.clone()
+        }
+    ));
+    assert!(!untrusted_from(
+        &m,
+        &RemoteTier {
+            trusted: true,
+            key_prefix: "elsewhere".into(),
+            ..mine.clone()
+        }
+    ));
+    assert!(!untrusted_from(
+        &m,
+        &RemoteTier {
+            trusted: true,
+            store: "https://other.example.com".into(),
+            ..mine
+        }
+    ));
+    // Without trust: refused before anything is fetched.
+    let untrusted = Source {
+        trusted: false,
+        ..trusted.clone()
+    };
+    assert!(pull(&s, &os, &untrusted, ID, false, &no()).is_err());
+
+    // The remedy the refusal names: pulled again with --trust-publisher.
+    let (m3, r) = pull(&s, &os, &trusted, ID, false, &no()).unwrap();
+    assert!(!r.already);
+    let t = m3.artifacts.mem.tiers.remote.as_ref().unwrap();
+    assert!(t.public && t.trusted);
+    assert!(crate::eligibility::trust_reason(&snapshots::load(&s, ID).unwrap()).is_none());
+    // And once is enough.
+    assert!(pull(&s, &os, &trusted, ID, false, &no()).unwrap().1.already);
+}
