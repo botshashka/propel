@@ -93,10 +93,10 @@ pub fn nested_capable(f: &MacFacts) -> bool {
 
 /// The most vCPUs the VM gets by default.
 pub const MAX_DEFAULT_CPUS: u32 = 8;
-/// The most memory the VM gets by default: room for two 2 GiB Paper guests (Firecracker, M3+:
-/// they share their snapshot's pages; an M1/M2's gVisor sandboxes each hold their whole memory,
-/// so fewer fit) beside the L1's own needs, while leaving the Mac most of its RAM. The VM sleeps when unused (spec §5.5), and
-/// `propel vm config --memory 8GiB` (or more) gives it room for more at once.
+/// The most memory the VM gets by default (the least too, [`MIN_MEMORY_GIB`]): one 2 GiB Paper
+/// guest's 2 MiB pool and snapshot beside the L1's own needs, while leaving the Mac most of its
+/// RAM. The VM sleeps when unused (spec §5.5), and `propel vm config --memory 8GiB` (or more)
+/// gives it room for more at once.
 pub const MAX_DEFAULT_MEMORY_GIB: u32 = 6;
 /// What macOS keeps by default.
 pub const HOST_RESERVE_GIB: u32 = 6;
@@ -116,8 +116,9 @@ pub const DEFAULT_DISK_GIB: u32 = 60;
 pub const MIN_DISK_GIB: u32 = 20;
 
 impl VmShape {
-    /// Spec §5.5: `min(8, performance cores)` vCPUs, `min(6 GiB, RAM − 6 GiB)` (at least
-    /// [`MIN_MEMORY_GIB`]) and 60 GiB of disk. Unknown facts take the maximum.
+    /// Spec §5.5: `min(8, performance cores)` vCPUs, `RAM − 6 GiB` clamped to
+    /// [`MIN_MEMORY_GIB`]..=[`MAX_DEFAULT_MEMORY_GIB`] (6 GiB as both stand) and 60 GiB of disk.
+    /// Unknown facts take the maximum.
     pub fn default_for(f: &MacFacts) -> VmShape {
         let cpus = f
             .perf_cores

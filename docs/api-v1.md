@@ -68,7 +68,8 @@ The CLI uses this socket by default (`--host unix:PATH` or `PROPEL_HOST` to poin
 | Auth | `Authorization: Bearer <token>` on every request, every route included. The comparison is constant-time |
 | Token file | `$PROPEL_HOME/api-token`, which is `/var/lib/propel/api-token` for the system daemon. Mode `0640`, owner `root:propel` |
 | Token | 32 random bytes, hex-encoded, written on the daemon's first start. An existing file is kept, but its mode and owner are reset to `0640 root:propel` on every start |
-| Missing or wrong token | `401` `unauthorized` (CLI exit 3), with `WWW-Authenticate: Bearer` and `Propel-Api: 1` |
+| Missing or wrong token | `401` `unauthorized` (CLI exit 3), with `WWW-Authenticate: Bearer`, `Propel-Api: 1` and `Connection: close`: the connection is closed after it |
+| Connections | at most 256 at once; past that, new ones wait in the kernel's backlog. A connection with no request in flight and nothing written to it for **30 s** is closed (one that connects and sends nothing, or trickles a request's head, included); a request in flight, however long, or a stream's keepalives keep it open |
 
 The TCP listener lets clients without Unix-socket support talk to Propel: Java's `HttpClient`,
 Kotlin, Node `fetch`, Python and `curl`.
@@ -162,7 +163,8 @@ curl -N --unix-socket /run/propel/propel.sock 'http://propel/v1/instances/ins_01
   status doesn't come from its code's mapping (`invalid_argument` maps to 400).
 - The daemon has no request timeout of its own. Long requests, such as a blocking build or a spawn
   that waits for capacity, are bounded by their own `timeout_ms` / `wait_capacity_ms` and by the
-  client's timeout. The CLI allows 600 s for a plain call and 60 s of silence on a stream.
+  client's timeout. The CLI allows 600 s for a plain call (6 h for a push, a pull or a warm) and
+  60 s of silence on a stream; a spawn whose client gives up is cancelled (below).
 
 ## Streaming (NDJSON)
 
@@ -179,8 +181,13 @@ Streams are `Content-Type: application/x-ndjson`: one JSON value per line, each 
 The keepalive ensures a write happens at least every 2 s. The daemon then cancels the build, and the
 build checks the cancel flag at every step. A blocking (non-NDJSON) build is cancelled too when
 the server drops its request. A followed log stops when its client goes away. A spawn
-(`POST /v1/instances`, `…/reset`) is **not** cancelled: the instance it makes stays live after its
-client has gone, until a `DELETE` or `propel kill --all`. Give it a `name` to find it.
+(`POST /v1/instances`) is cancelled too: queued for capacity, it leaves the queue; started, every
+instance it started is killed, and none is left listed (all or nothing). A client with its own
+timeout (`curl --max-time`, an SDK's) therefore ends its spawn with it: give it at least
+`wait_capacity_ms` + the readiness timeout. A spawn that completed just as its client left can't
+tell it: its instances stay live, listed, until a `DELETE` — give it a `name` to find them. A
+reset (`…/reset`), a checkpoint (`…/checkpoint`) and a hibernate are **not** cancelled: once
+started they always finish.
 
 **Status codes on a stream.** Once a stream has started, the status is `200` and stays `200`:
 
@@ -225,13 +232,14 @@ are live, and a fifth spawn arrives without `wait_capacity_ms`:
 {
   "error": {
     "code": "capacity_exhausted",
-    "message": "capacity exhausted: instances: all 4 of this daemon's slots are in use (propel serve --max-instances) needs 1, 0 available",
+    "message": "capacity exhausted: instances: all 4 of this daemon's slots are in use (propel serve --max-instances) needs 1 slot, 0 slots available",
     "retryable": true,
     "details": {
       "available": 0,
       "need": 1,
       "resource": "instances: all 4 of this daemon's slots are in use (propel serve --max-instances)",
-      "retry_after_s": 1
+      "retry_after_s": 1,
+      "unit": "slots"
     }
   }
 }
@@ -295,7 +303,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `name_conflict` | 409 | 2 `*` | no | `{name}` |
 | `snapshot_stale` | 409 | 6 | no | `{snapshot_id, mismatch: [field], reasons: [IneligibleReason]}` |
 | `unsupported_snapshot` | 409 `*` | 6 | no | same as `snapshot_stale` |
-| `capacity_exhausted` | 503 | 7 | yes | `{resource, need, available, retry_after_s}` |
+| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages), `MiB` (RAM), `slots` or `instances` (queued spawns) |
 | `env_unsupported` | 501 | 8 | no | `{remedy}` when there is one |
 | `not_implemented` | 501 | 8 `*` | no | `{feature, available_in}` |
 | `boot_failed` | 500 `*` | 9 | no | `{log_tail: [string]}` when there is a log tail |
@@ -710,7 +718,9 @@ get 10 s in all. Then:
 Uploads the snapshot (its `vmstate`, `mem.index.json`, disk tier `mem.chunks` and `boot.log`,
 then its `manifest.json`) and records `artifacts.mem.tiers.remote` locally. It waits for a disk
 tier still being written; a snapshot without one (`store: "memory"`) is `400`. Pushing a snapshot that is already there uploads only what is
-missing; a different snapshot under the same id is refused.
+missing; a different snapshot under the same id is refused. A public snapshot pulled without
+`trust_publisher` is `400` (pushed, it would reach other hosts as this store's own): pull it
+again with `trust_publisher` first.
 
 **Request (`PushRequest`, strict; an empty body is fine):**
 
@@ -746,6 +756,8 @@ Firecracker under its jailer, that decision is explicit: a URL pull needs `trust
 the local remote tier records as `trusted: true`, and a public tier without it (pulled by an older
 build, or a manifest edited by hand) is never restored — `unsupported_snapshot` with the reason
 `artifacts.mem.tiers.remote.trusted`. A publisher's own manifest can't claim it: the pull sets it.
+Pulling the same snapshot again from the same URL with `trust_publisher` marks it trusted:
+nothing else is fetched unless it lacks something.
 
 #### Remote GC
 

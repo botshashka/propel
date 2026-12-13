@@ -212,7 +212,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   a build's, and a spawn's (`boot::with_cancel`: its capacity wait ends, what it started is
   killed),
   `/v1/proxies` → 501, `/v1/networks`), `listen` serves it on the Unix socket (peer credentials logged) and the
-  bearer-token TCP listener (at most 256 connections at once; the unit sets `LimitNOFILE=65536`), with systemd socket activation, `--idle-exit` and SIGTERM/SIGINT (SIGPIPE ignored: `main` restores its default for the CLI);
+  bearer-token TCP listener (at most 256 connections at once, one idle 30 s closed (`TCP_IDLE`: no
+  request in flight, nothing written), a 401 closes its connection; the unit sets
+  `LimitNOFILE=65536`), with systemd socket activation, `--idle-exit` and SIGTERM/SIGINT (SIGPIPE ignored: `main` restores its default for the CLI);
   `gate` is the FIFO capacity queue (`--wait-capacity`, priority turns for `reset`), `pool` the
   pre-built slot pool (each slot's `GateHandle` kept, leased or not; slots *kept* by a
   wake-on-join instance across its VMs, grown past `size` up to `--max-asleep` gateways), `handoff` the zero-kick
@@ -233,11 +235,13 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   and a hibernate with `push` (or `--remote-push-hibernate`) queues a push after its commit.
   `daemon::supervisor::checkpoint`
   is `snap` (`POST …/checkpoint`, rules in the portable `checkpoint` module: names, admission
-  sizes, the manifest with its `lineage`): admit under a priority turn (a hugetlbfs hot file
-  created up front) → reserve the slot → `handoff::drain` → a `Job` to the instance's own thread
+  sizes, the manifest with its `lineage`): admit under a priority turn, let go once admitted (a
+  hugetlbfs hot file created up front; the staging copy and each fork's room held as placeholders,
+  an auto name claimed) → reserve the slot → `handoff::drain` → a `Job` to the instance's own thread
   (it holds its clients, waits for 0 players online, preps, pauses, `snapshot_and_kill`s; refused
   before the pause it hands the VM back `ready`) → hot tier → commit → the successor restored
-  from the new snapshot into the reserved slot → forks. `PUT …/metadata` pushes `mds_set` under
+  from the new snapshot into the reserved slot under a new priority turn → forks, each taking over
+  its held room. `PUT …/metadata` pushes `mds_set` under
   the supervisor's `mds` lock; the `Recorder` owns an instance's metadata and version (`put`
   never overwrites them, `set_mds` does), and every restore pushes it after STEP, before ready
   (`instance::linux::push_mds`); `daemon::fake`
@@ -276,7 +280,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   forwarded socket `~/.propel/lima/propel-vm/sock/propel.sock` with no SSH. `Ctx::bridge` is set
   on macOS (and Windows, below); `client::connect` routes through it, and a bridged client drops
   `direct` addresses; `client::connect_awake` (`ls`, `kill`, `ping`) leaves a stopped VM asleep
-  (`VmBridge::ensure_awake`). The VM defaults to `min(6 GiB, RAM − 6 GiB)` and sleeps after 30 min
+  (`VmBridge::ensure_awake`). The VM gets 6 GiB by default (`macos::MIN_MEMORY_GIB`, also the least
+  `vm config --memory` takes: one 2 GiB guest's pool and snapshot) and sleeps after 30 min
   unused: the `lima-idle.conf` drop-in (`lima/install.sh`, the `INSTALL_SCRIPT` that setup and
   upgrades run, writes it unless one exists, and enables the unit at boot once `setup` wrote it)
   runs `propel serve --idle-exit 30m --idle-poweroff`, and `serve::after_exit` powers off only
@@ -380,7 +385,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   backend path aside, below), whatever its egress: the
   netns drops new connections from `tap0` into the slot range, and the host's `PROPEL-FORWARD` /
   `PROPEL-INPUT` chains drop new ones from `pvh+`. `nat` egress reaches the public internet only:
-  link-local (cloud metadata), RFC 1918, CGNAT and loopback are dropped (`net::slots::NAT_BLOCKED`).
+  link-local (cloud metadata), Azure's WireServer, RFC 1918, CGNAT, loopback, `0.0.0.0/8`,
+  `192.0.0.0/24`, multicast and `240.0.0.0/4` are dropped (`net::slots::NAT_BLOCKED`).
 - **A snapshot a live instance restores from is never removed**: `snapshots rm` refuses it
   (`in_use`; `--force` kills the instances first) and `prune` keeps it.
 - **A spawn admits its worst case before it forks**: under `hot.lock`, the hugepage pool (or
@@ -408,10 +414,12 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   B` never ratchets a small host out of RAM.
 - **A manifest never names a host path:** every `artifacts.images[].path` must be the store's
   own `images/sha256-<key>.ext4` or the rootfs of the snapshot's `assets_hash`
-  (`eligibility::image_path_problem`); anything else loads as malformed and is ineligible,
+  (`eligibility::image_path_problem`); anything else loads as unusable (never restored, and kept
+  by `prune` with a warning, like a schema this build doesn't know),
   never stat'ed or opened, and a pull rewrites the publisher's paths (`confine_images`). A
   public (URL) snapshot is pulled and restored only with `--trust-publisher`, recorded locally
-  (`tiers.remote.trusted`), never by the publisher's manifest.
+  (`tiers.remote.trusted`), never by the publisher's manifest; a re-pull with it marks it
+  trusted, and an untrusted one is never pushed (its tier would become this store's own).
 - **A killed instance stays killed:** a reset's or a checkpoint's successor is refused once its
   predecessor was killed (the supervisor's kill tombstones, checked under the table lock).
 - **A bridge never trusts its VM's downloads or shells:** the WSL rootfs is pinned by sha256
@@ -459,7 +467,10 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   it (idle), and asleep instances never count as `busy`.
 - **A checkpoint admits before it drains:** the hot tier, the staging copy, the forks and their
   slots are admitted (a hugetlbfs hot file created) before the slot is reserved or a player is
-  transferred; a shortfall leaves the instance untouched. A volume-backed instance is refused
+  transferred; a shortfall leaves the instance untouched. The staging copy (and a tmpfs hot tier)
+  stays held until the hot tier is filled, each fork's room until that fork is admitted. The gate
+  turn is held only for the admission and the successor's: never across the guest-paced drain,
+  capture or fill. A volume-backed instance is refused
   (`durable_ineligible`). Its VM is paused only once the server lists 0 players online, and is
   never resumed: refused before the pause, the VM is handed back `ready` and its gate let live
   again; failed after it, the dropped `Handoff`/`Reserved` idle the gate, the staging and an
@@ -469,7 +480,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   loopback only, so neither side opens a connection to the other. A failed push fails the
   restore. Versions start at 1 and only grow per instance (a reset's or checkpoint's successor
   is `+1`, its metadata re-read once the instance is frozen: `Live::mds_frozen` refuses a `PUT`
-  meanwhile with `in_use`, never loses it); a restore from a checkpoint starts past the version
+  meanwhile with `in_use`, never loses it — frozen before a reset takes its gate turn, so a push
+  in flight to that guest never holds the gate); a restore from a checkpoint starts past the version
   its guest RAM serves (`lineage.metadata_version`), and a failed push still uses its version up.
 - **Network groups are the only inter-slot path, and one way:** a group's proxy reaches its
   backends' game port through their service address only (`--ctstate DNAT --ctorigdst
