@@ -956,6 +956,8 @@ impl Backend for FakeBackend {
             fork_error,
             transferred,
             timings_ms: CheckpointTimings {
+                stage: Some(150.0),
+                prep: req.prep.then_some(1200.0),
                 drain: (transferred > 0).then_some(20.0),
                 snapshot: Some(700.0),
                 blink: Some(900.0),

@@ -10,6 +10,65 @@ use std::time::{Duration, Instant};
 
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 pub const BASE: &str = "propel/instances";
+/// The background disk tiers' cgroup, beside the instances' ([`IdleCgroup`]).
+pub const DISK: &str = "propel/disk";
+
+/// A cgroup whose processes only get CPU no other cgroup wants (`cpu.idle = 1`, Linux ≥ 5.15):
+/// the daemon's background compression runs there, beside the instances' cgroups. `nice` and
+/// `SCHED_IDLE` only order threads within one cgroup — across sibling cgroups the scheduler
+/// weighs the groups, so a reniced thread in the daemon's cgroup still takes ~0.9 CPU from
+/// saturated VMs; one in an idle cgroup takes ~0.01.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdleCgroup {
+    pub path: PathBuf,
+}
+
+impl IdleCgroup {
+    /// Makes `<root>/propel/disk` with `cpu.idle = 1`: the cpu controller enabled for the root's
+    /// and `propel`'s children first where it isn't. An `Err` (no cgroup2 mount, no cpu
+    /// controller, a kernel without `cpu.idle`, no permission) means "renice instead".
+    pub fn create(root: &Path) -> io::Result<IdleCgroup> {
+        if !root.join("cgroup.controllers").is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("{} is not a cgroup2 mount", root.display()),
+            ));
+        }
+        let parent = root.join("propel");
+        std::fs::create_dir_all(&parent)?;
+        enable_cpu(root)?;
+        enable_cpu(&parent)?;
+        let path = root.join(DISK);
+        std::fs::create_dir_all(&path)?;
+        let idle = path.join("cpu.idle");
+        if !idle.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("{} is missing (Linux < 5.15)", idle.display()),
+            ));
+        }
+        std::fs::write(&idle, "1")?;
+        if std::fs::read_to_string(&idle)?.trim() != "1" {
+            return Err(io::Error::other(format!("{} didn't take 1", idle.display())));
+        }
+        Ok(IdleCgroup { path })
+    }
+
+    /// Its `cgroup.procs`: a process that writes `0` to it moves itself in.
+    pub fn procs_file(&self) -> PathBuf {
+        self.path.join("cgroup.procs")
+    }
+}
+
+/// Enables the cpu controller for `dir`'s children, unless it is already.
+fn enable_cpu(dir: &Path) -> io::Result<()> {
+    let ctl = dir.join("cgroup.subtree_control");
+    let on = std::fs::read_to_string(&ctl)?;
+    if on.split_whitespace().any(|c| c == "cpu") {
+        return Ok(());
+    }
+    std::fs::write(&ctl, "+cpu")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceCgroup {
@@ -130,5 +189,41 @@ mod tests {
         // `propel` exists as a file, so `propel/instances` can't be created.
         std::fs::write(d.path().join("propel"), "").unwrap();
         assert!(InstanceCgroup::create(d.path(), "ins_a").is_err());
+    }
+
+    /// A stand-in hierarchy: the controller enabled where it wasn't, `cpu.idle` set; without
+    /// the file (an old kernel) or a cgroup2 mount it is an error, never a panic.
+    #[test]
+    fn an_idle_cgroup_is_made_beside_the_instances() {
+        let d = tempfile::tempdir().unwrap();
+        let e = IdleCgroup::create(d.path()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+        std::fs::write(d.path().join("cgroup.controllers"), "cpu memory").unwrap();
+        // No subtree_control at the root: refused.
+        assert!(IdleCgroup::create(d.path()).is_err());
+        std::fs::write(d.path().join("cgroup.subtree_control"), "memory").unwrap();
+        std::fs::create_dir_all(d.path().join("propel")).unwrap();
+        std::fs::write(d.path().join("propel/cgroup.subtree_control"), "cpu").unwrap();
+        // No `cpu.idle` (Linux < 5.15): unsupported.
+        let e = IdleCgroup::create(d.path()).unwrap_err();
+        assert!(e.to_string().contains("cpu.idle"), "{e}");
+        // The root had no cpu for its children: it was asked for it; `propel` had it already.
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("cgroup.subtree_control")).unwrap(),
+            "+cpu"
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("propel/cgroup.subtree_control")).unwrap(),
+            "cpu"
+        );
+        std::fs::write(d.path().join(DISK).join("cpu.idle"), "0").unwrap();
+        let cg = IdleCgroup::create(d.path()).unwrap();
+        assert_eq!(cg.path, d.path().join("propel/disk"));
+        assert_eq!(std::fs::read_to_string(cg.path.join("cpu.idle")).unwrap(), "1");
+        assert_eq!(cg.procs_file(), d.path().join("propel/disk/cgroup.procs"));
+        // A `cpu.idle` that doesn't take the value.
+        std::fs::remove_file(cg.path.join("cpu.idle")).unwrap();
+        std::fs::create_dir(cg.path.join("cpu.idle")).unwrap();
+        assert!(IdleCgroup::create(d.path()).is_err());
     }
 }

@@ -39,6 +39,16 @@ fn the_layout_matches_the_spec() {
         ),
         (s.shm_staging("op_1"), "/run/propel/shm/staging/op_1".into()),
         (s.shm_hot("snp_X"), "/run/propel/shm/hot/snp_X.mem".into()),
+        (s.dump_staging("op_1"), "/run/propel/dump/op_1".into()),
+        (
+            s.mem_staging(&HotKind::Hugetlbfs, "op_1"),
+            "/run/propel/dump/op_1".into(),
+        ),
+        (
+            s.mem_staging(&HotKind::Tmpfs, "op_1"),
+            "/run/propel/shm/staging/op_1".into(),
+        ),
+        (s.verified_dir(), "/var/lib/propel/verified".into()),
         (s.hugetlb_hot("snp_X"), "/run/propel/hugetlbfs/snp_X.mem".into()),
         (s.instances(), "/run/propel/instances".into()),
         (s.lock_file(), "/var/lib/propel/store.lock".into()),

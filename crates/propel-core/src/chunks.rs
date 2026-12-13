@@ -10,6 +10,7 @@
 use crate::digest::Sha256Hex;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::sync::atomic::AtomicBool;
 
 pub const FORMAT: &str = "propel.chunks/v1";
 pub const COMPRESSION: &str = "zstd-1";
@@ -241,6 +242,244 @@ pub fn write_chunks(
     }
     dst.flush()?;
     Ok(ix)
+}
+
+/// The most threads [`write_chunks_parallel`] and a parallel rehydrate run (fewer on a smaller
+/// host): zstd-1 on 4 threads compresses a 2 GiB guest in ~0.4 s and decompresses it in ~0.12 s.
+pub const THREADS: usize = 4;
+/// How many pages a [`write_chunks_parallel`] worker may run ahead of the writer, per thread: a
+/// bounded reorder buffer (a few MiB) however large the image.
+const AHEAD_PER_THREAD: u64 = 4;
+
+/// `threads` capped by the host's CPUs and by `work` items (at least one).
+pub fn threads_for(threads: usize, work: u64) -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let work = usize::try_from(work).unwrap_or(usize::MAX);
+    threads.min(cpus).min(work).max(1)
+}
+
+/// Compressed frames not yet written, by page (`None`: an all-zero page), and the first error.
+type Done = (
+    std::collections::BTreeMap<u64, Option<Vec<u8>>>,
+    Option<ChunkError>,
+);
+
+/// What the workers of [`write_chunks_parallel`] share.
+struct Pipeline {
+    done: std::sync::Mutex<Done>,
+    cv: std::sync::Condvar,
+    /// The next page to claim, and how many the writer has written.
+    next: std::sync::atomic::AtomicU64,
+    written: std::sync::atomic::AtomicU64,
+    /// Set on the first error (a worker's or the writer's): every worker stops.
+    stop: AtomicBool,
+}
+
+impl Pipeline {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Done> {
+        self.done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn fail(&self, e: ChunkError) {
+        self.lock().1.get_or_insert(e);
+        self.halt();
+    }
+
+    fn halt(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Under the lock: a worker between its check and its wait still sees it.
+        drop(self.lock());
+        self.cv.notify_all();
+    }
+}
+
+/// [`write_chunks`] of the file `src` on up to `threads` threads (each page read by position,
+/// compressed by one worker, written in page order by the caller's thread): the same index and
+/// bytes. `between` runs before each page is read — a pause while restores run, a cancel (its
+/// error stops the run and is returned).
+pub fn write_chunks_parallel(
+    src: &std::fs::File,
+    page_bytes: u64,
+    threads: usize,
+    mut dst: impl Write,
+    between: &(dyn Fn() -> io::Result<()> + Sync),
+) -> Result<ChunkIndex, ChunkError> {
+    use std::sync::atomic::Ordering::SeqCst;
+    check_page_bytes(page_bytes)?;
+    let total = src.metadata()?.len();
+    let pages = total.div_ceil(page_bytes);
+    let mut ix = ChunkIndex {
+        format: FORMAT.into(),
+        compression: COMPRESSION.into(),
+        page_bytes,
+        total_bytes: total,
+        pages: Vec::new(),
+    };
+    let threads = threads_for(threads, pages);
+    let ahead = AHEAD_PER_THREAD * threads as u64;
+    let p = Pipeline {
+        done: std::sync::Mutex::new((std::collections::BTreeMap::new(), None)),
+        cv: std::sync::Condvar::new(),
+        next: std::sync::atomic::AtomicU64::new(0),
+        written: std::sync::atomic::AtomicU64::new(0),
+        stop: AtomicBool::new(false),
+    };
+    let work = || {
+        let mut zstd = match zstd::bulk::Compressor::new(ZSTD_LEVEL) {
+            Ok(z) => z,
+            Err(e) => return p.fail(e.into()),
+        };
+        let mut buf = vec![0u8; page_bytes as usize];
+        loop {
+            let idx = p.next.fetch_add(1, SeqCst);
+            if idx >= pages || p.stop.load(SeqCst) {
+                return;
+            }
+            // Never more than `ahead` pages past the writer: the reorder buffer stays bounded.
+            {
+                let mut g = p.lock();
+                while !p.stop.load(SeqCst) && idx >= p.written.load(SeqCst) + ahead {
+                    g = p.cv.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                if p.stop.load(SeqCst) {
+                    return;
+                }
+            }
+            if let Err(e) = between() {
+                return p.fail(e.into());
+            }
+            let start = idx * page_bytes;
+            let n = page_bytes.min(total - start) as usize;
+            if let Err(e) = crate::fsx::read_exact_at(src, &mut buf[..n], start) {
+                return p.fail(e.into());
+            }
+            let page = &buf[..n];
+            let frame = if is_zero(page) {
+                None
+            } else {
+                let mut z = Vec::with_capacity(max_frame_len(page_bytes) as usize);
+                if let Err(e) = zstd.compress_to_buffer(page, &mut z) {
+                    return p.fail(e.into());
+                }
+                Some(z)
+            };
+            p.lock().0.insert(idx, frame);
+            p.cv.notify_all();
+        }
+    };
+    let mut off = 0;
+    let written = std::thread::scope(|s| -> Result<(), ChunkError> {
+        for _ in 0..threads {
+            s.spawn(work);
+        }
+        // Whatever ends the writer (an error, the last page), no worker waits on past it.
+        struct Halt<'a>(&'a Pipeline);
+        impl Drop for Halt<'_> {
+            fn drop(&mut self) {
+                self.0.halt();
+            }
+        }
+        let _halt = Halt(&p);
+        for idx in 0..pages {
+            let frame = {
+                let mut g = p.lock();
+                loop {
+                    if let Some(e) = g.1.take() {
+                        return Err(e);
+                    }
+                    if let Some(f) = g.0.remove(&idx) {
+                        break f;
+                    }
+                    g = p.cv.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            };
+            if let Some(z) = frame {
+                if let Err(e) = dst.write_all(&z) {
+                    p.halt();
+                    return Err(e.into());
+                }
+                ix.pages.push(ChunkEntry {
+                    idx,
+                    off,
+                    len: z.len() as u64,
+                    sha256: Sha256Hex::of(&z),
+                });
+                off += z.len() as u64;
+            }
+            p.written.store(idx + 1, SeqCst);
+            p.cv.notify_all();
+        }
+        Ok(())
+    });
+    written?;
+    dst.flush()?;
+    Ok(ix)
+}
+
+/// Decodes single stored pages of an index from its `mem.chunks` file by position (no shared
+/// cursor): each thread of a parallel rehydrate keeps its own.
+pub struct FrameDecoder {
+    zstd: zstd::bulk::Decompressor<'static>,
+    frame: Vec<u8>,
+}
+
+impl std::fmt::Debug for FrameDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameDecoder").finish_non_exhaustive()
+    }
+}
+
+impl FrameDecoder {
+    pub fn new() -> Result<Self, ChunkError> {
+        Ok(FrameDecoder {
+            zstd: zstd::bulk::Decompressor::new()?,
+            frame: Vec::new(),
+        })
+    }
+
+    /// Reads `index.pages[pos]`'s frame from `src`, checks its sha256 and decompresses it into
+    /// `out` (exactly the page's length).
+    pub fn decode(
+        &mut self,
+        index: &ChunkIndex,
+        pos: usize,
+        src: &std::fs::File,
+        out: &mut [u8],
+    ) -> Result<(), ChunkError> {
+        let e = &index.pages[pos];
+        let (idx, off) = (e.idx, e.off);
+        let corrupt = |reason: String| ChunkError::Corrupt { idx, off, reason };
+        let want = index.page_len(idx) as usize;
+        if out.len() != want {
+            return Err(ChunkError::InvalidIndex(format!(
+                "buffer is {} bytes, page {idx} is {want}",
+                out.len()
+            )));
+        }
+        // `len` is bounded by validate().
+        self.frame.resize(e.len as usize, 0);
+        match crate::fsx::read_exact_at(src, &mut self.frame, off) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(corrupt(format!("truncated: fewer than {} bytes", e.len)));
+            }
+            Err(err) => return Err(err.into()),
+        }
+        let actual = Sha256Hex::of(&self.frame);
+        if actual != e.sha256 {
+            return Err(corrupt(format!("sha256 {actual}, index says {}", e.sha256)));
+        }
+        let n = self
+            .zstd
+            .decompress_to_buffer(&self.frame, out)
+            .map_err(|err| corrupt(format!("zstd: {err}")))?;
+        if n != want {
+            return Err(corrupt(format!("decompressed to {n} bytes, expected {want}")));
+        }
+        Ok(())
+    }
 }
 
 /// Random-access reader over `mem.chunks` with per-chunk verification. One zstd context and one

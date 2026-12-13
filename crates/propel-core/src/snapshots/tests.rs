@@ -331,7 +331,15 @@ fn warm_rehydrates_an_evicted_hot_tier_byte_for_byte() {
     assert!(!is_lost(&m), "the disk tier can restore it");
 
     let env = Counting::default();
-    let r = warm(&fx.store, &mut m, &HotKind::Tmpfs, &env).unwrap();
+    let r = warm(
+        &fx.store,
+        &mut m,
+        &HotKind::Tmpfs,
+        &env,
+        Verify::Full,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
     assert!(r.rehydrated);
     assert_eq!(r.verified_chunks, 3);
     assert!(r.timings_ms["warm"] >= 0.0 && r.timings_ms.contains_key("verify"));
@@ -343,7 +351,15 @@ fn warm_rehydrates_an_evicted_hot_tier_byte_for_byte() {
     assert!(children(hot.parent().unwrap()).iter().all(|p| !is_temp(p)));
 
     // Warm again: already hot, so it only verifies.
-    let r = warm(&fx.store, &mut m, &HotKind::Tmpfs, &env).unwrap();
+    let r = warm(
+        &fx.store,
+        &mut m,
+        &HotKind::Tmpfs,
+        &env,
+        Verify::Full,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
     assert!(!r.rehydrated);
     assert_eq!(r.verified_chunks, 3);
     assert!(r.timings_ms.contains_key("verify_chunks") && !r.timings_ms.contains_key("warm"));
@@ -366,7 +382,15 @@ fn warm_moves_a_recorded_hot_tier_of_another_kind() {
     let huge = fx.store.hugetlb_hot(&m.id);
     record(&mut m, &huge);
     let env = Counting::default();
-    let r = warm(&fx.store, &mut m, &HotKind::Tmpfs, &env).unwrap();
+    let r = warm(
+        &fx.store,
+        &mut m,
+        &HotKind::Tmpfs,
+        &env,
+        Verify::Full,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
     assert!(r.rehydrated);
     assert_eq!(
         m.artifacts.mem.tiers.hot.as_ref().unwrap().path,
@@ -379,7 +403,18 @@ fn warm_moves_a_recorded_hot_tier_of_another_kind() {
     std::fs::write(&outside, b"x").unwrap();
     record(&mut m, &outside);
     std::fs::remove_file(&tmpfs).unwrap();
-    assert!(warm(&fx.store, &mut m, &HotKind::Tmpfs, &env).unwrap().rehydrated);
+    assert!(
+        warm(
+            &fx.store,
+            &mut m,
+            &HotKind::Tmpfs,
+            &env,
+            Verify::Full,
+            &AtomicBool::new(false)
+        )
+        .unwrap()
+        .rehydrated
+    );
     assert!(outside.exists(), "not a hot-tier path");
     assert!(env.released.borrow().is_empty());
 
@@ -388,7 +423,18 @@ fn warm_moves_a_recorded_hot_tier_of_another_kind() {
     std::fs::write(&huge, b"old").unwrap();
     record(&mut m, &huge);
     std::fs::remove_file(&tmpfs).unwrap();
-    assert!(warm(&fx.store, &mut m, &HotKind::Tmpfs, &env).unwrap().rehydrated);
+    assert!(
+        warm(
+            &fx.store,
+            &mut m,
+            &HotKind::Tmpfs,
+            &env,
+            Verify::Full,
+            &AtomicBool::new(false)
+        )
+        .unwrap()
+        .rehydrated
+    );
     assert!(!huge.exists());
     assert_eq!(*env.released.borrow(), [HotKind::Hugetlbfs]);
 }
@@ -411,7 +457,15 @@ fn warm_names_the_corrupt_chunk() {
     std::fs::write(&chunks, &bytes).unwrap();
 
     let env = Counting::default();
-    let e = warm(&fx.store, &mut m, &HotKind::Tmpfs, &env).unwrap_err();
+    let e = warm(
+        &fx.store,
+        &mut m,
+        &HotKind::Tmpfs,
+        &env,
+        Verify::Full,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
     assert_eq!(e.code(), ErrorCode::RestoreFailed);
     let msg = e.to_string();
     assert!(
@@ -434,7 +488,15 @@ fn warm_refuses_what_it_cannot_trust() {
     let mut lost = fx.snapshot(None, 1, 1);
     std::fs::remove_file(fx.store.shm_hot(&lost.id)).unwrap();
     assert!(is_lost(&lost));
-    let e = warm(&fx.store, &mut lost, &HotKind::Tmpfs, &PlainDirs).unwrap_err();
+    let e = warm(
+        &fx.store,
+        &mut lost,
+        &HotKind::Tmpfs,
+        &PlainDirs,
+        Verify::Full,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
     assert!(e.to_string().contains("memory-only"), "{e}");
     assert!(e.to_string().contains("propel build --force"), "{e}");
 
@@ -444,22 +506,54 @@ fn warm_refuses_what_it_cannot_trust() {
     let ix = fx.store.snapshot_dir(&m.id).join(store::MEM_INDEX);
     crate::fsx::chmod(&ix, 0o644).unwrap();
     std::fs::write(&ix, b"{}").unwrap();
-    let e = warm(&fx.store, &mut m, &HotKind::Tmpfs, &PlainDirs).unwrap_err();
+    let e = warm(
+        &fx.store,
+        &mut m,
+        &HotKind::Tmpfs,
+        &PlainDirs,
+        Verify::Full,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
     assert!(e.to_string().contains("the manifest says"), "{e}");
     // …or a missing one.
     std::fs::remove_file(&ix).unwrap();
-    let e = warm(&fx.store, &mut m, &HotKind::Tmpfs, &PlainDirs).unwrap_err();
+    let e = warm(
+        &fx.store,
+        &mut m,
+        &HotKind::Tmpfs,
+        &PlainDirs,
+        Verify::Full,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
     assert_eq!(e.code(), ErrorCode::RestoreFailed);
     // An index that matches the manifest but describes another size.
     let mut m2 = fx.with_disk(None, 3, 1);
     std::fs::remove_file(fx.store.shm_hot(&m2.id)).unwrap();
     m2.artifacts.mem.bytes += 1;
-    let e = warm(&fx.store, &mut m2, &HotKind::Tmpfs, &PlainDirs).unwrap_err();
+    let e = warm(
+        &fx.store,
+        &mut m2,
+        &HotKind::Tmpfs,
+        &PlainDirs,
+        Verify::Full,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
     assert!(e.to_string().contains("describes"), "{e}");
     m2.artifacts.mem.bytes -= 1;
     // Missing chunks file.
     std::fs::remove_file(fx.store.snapshot_dir(&m2.id).join(store::MEM_CHUNKS)).unwrap();
-    let e = warm(&fx.store, &mut m2, &HotKind::Tmpfs, &PlainDirs).unwrap_err();
+    let e = warm(
+        &fx.store,
+        &mut m2,
+        &HotKind::Tmpfs,
+        &PlainDirs,
+        Verify::Full,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
     assert!(e.to_string().contains(store::MEM_CHUNKS), "{e}");
 
     // A capacity refusal surfaces as-is.
@@ -469,14 +563,30 @@ fn warm_refuses_what_it_cannot_trust() {
         refuse: true,
         ..Default::default()
     };
-    let e = warm(&fx.store, &mut m3, &HotKind::Tmpfs, &env).unwrap_err();
+    let e = warm(
+        &fx.store,
+        &mut m3,
+        &HotKind::Tmpfs,
+        &env,
+        Verify::Full,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
     assert_eq!(e.code(), ErrorCode::CapacityExhausted);
 
     // A corrupted image fails the full verification, even when hot.
     let mut m4 = fx.with_disk(None, 5, 1);
     let server = m4.artifacts.images[1].path.clone();
     std::fs::write(&server, [0u8; 64]).unwrap();
-    let e = warm(&fx.store, &mut m4, &HotKind::Tmpfs, &PlainDirs).unwrap_err();
+    let e = warm(
+        &fx.store,
+        &mut m4,
+        &HotKind::Tmpfs,
+        &PlainDirs,
+        Verify::Full,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
     assert!(e.to_string().contains("server image"), "{e}");
 }
 
@@ -571,6 +681,7 @@ fn prune_always_collects_leftovers_broken_lost_and_unreferenced() {
     std::fs::create_dir_all(&staging).unwrap();
     std::fs::write(staging.join("vmstate"), b"12345").unwrap();
     std::fs::create_dir_all(s.shm_staging("op_B")).unwrap();
+    std::fs::create_dir_all(s.dump_staging("op_D")).unwrap();
     std::fs::write(s.image_tmp("op_C"), b"scratch").unwrap();
     std::fs::write(s.blobs_dir().join(".blob.1-0.tmp"), b"t").unwrap();
     std::fs::write(s.snapshot_dir(&live.id).join(".manifest.json.1-0.tmp"), b"t").unwrap();
@@ -605,6 +716,7 @@ fn prune_always_collects_leftovers_broken_lost_and_unreferenced() {
         (invalid.id.clone(), PruneReason::Invalid),
         ("snapshots/.staging/op_A".to_owned(), PruneReason::Leftover),
         ("shm/staging/op_B".to_owned(), PruneReason::Leftover),
+        ("dump/op_D".to_owned(), PruneReason::Leftover),
         ("images/.tmp-op_C.ext4".to_owned(), PruneReason::Leftover),
         ("blobs/sha256/.blob.1-0.tmp".to_owned(), PruneReason::Leftover),
         (
@@ -637,6 +749,7 @@ fn prune_always_collects_leftovers_broken_lost_and_unreferenced() {
     for gone in [
         staging.clone(),
         s.shm_staging("op_B"),
+        s.dump_staging("op_D"),
         s.image_tmp("op_C"),
         s.snapshot_dir(&torn),
         s.snapshot_dir(&lost.id),
@@ -1518,4 +1631,154 @@ fn eviction_only_runs_for_a_shortfall_the_idle_hot_tiers_could_cover() {
     assert!(evict_one_for(s, &[], &env, &one_page).is_some());
     assert!(evict_one_for(s, &[], &env, &one_page).is_some());
     assert_eq!(evict_one_for(s, &[], &env, &one_page), None, "nothing left");
+}
+
+/// A re-warm's verifier trusts an image's stamp once a hash recorded it; `snapshots warm`'s
+/// (`Verify::Full`) hashes every time; a changed image is hashed again, refused and its record
+/// dropped.
+#[cfg(unix)]
+#[test]
+fn a_rewarm_trusts_unchanged_images_by_stamp_and_full_warm_never_does() {
+    let fx = Fx::new();
+    let m = fx.with_disk(None, 1, 5);
+    // The first trusting pass hashes (nothing recorded yet) and records both images.
+    let mut v = Verifier::trusting_stamps();
+    assert!(v.files(&fx.store, &m).is_empty());
+    assert_eq!(v.trusted, 0);
+    let mut v = Verifier::trusting_stamps();
+    assert!(v.files(&fx.store, &m).is_empty());
+    assert_eq!(v.trusted, 2, "rootfs and server image trusted by stamp");
+    let mut full = Verifier::default();
+    assert!(full.files(&fx.store, &m).is_empty());
+    assert_eq!(full.trusted, 0, "a full verification hashes everything");
+
+    // The server image rewritten (same size): its stamp no longer matches, so it is hashed.
+    let server = PathBuf::from(&m.artifacts.images[1].path);
+    std::fs::write(&server, [0u8; 64]).unwrap();
+    let mut v = Verifier::trusting_stamps();
+    let problems = v.files(&fx.store, &m);
+    assert_eq!(v.trusted, 1, "only the rootfs");
+    assert!(
+        problems.iter().any(|p| p.contains("server image")),
+        "{problems:?}"
+    );
+    // Its record is gone: even the bytes put back are hashed before they are trusted again.
+    std::fs::write(&server, [1u8; 64]).unwrap();
+    assert!(!stamp::unchanged(
+        &fx.store,
+        &server,
+        &m.artifacts.images[1].sha256,
+        64
+    ));
+    let mut v = Verifier::trusting_stamps();
+    assert!(v.files(&fx.store, &m).is_empty());
+    assert_eq!(v.trusted, 1);
+
+    // `warm` with stamps rehydrates as `Verify::Full` does.
+    let mut m = m;
+    std::fs::remove_file(fx.store.shm_hot(&m.id)).unwrap();
+    let r = warm(
+        &fx.store,
+        &mut m,
+        &HotKind::Tmpfs,
+        &PlainDirs,
+        Verify::TrustStamps,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(r.rehydrated);
+}
+
+/// A cancelled rehydrate leaves no hot file and the manifest as it was.
+#[test]
+fn a_cancelled_warm_leaves_nothing() {
+    let fx = Fx::new();
+    let mut m = fx.with_disk(None, 1, 5);
+    let hot = fx.store.shm_hot(&m.id);
+    std::fs::remove_file(&hot).unwrap();
+    let env = Counting::default();
+    let e = warm(
+        &fx.store,
+        &mut m,
+        &HotKind::Tmpfs,
+        &env,
+        Verify::TrustStamps,
+        &AtomicBool::new(true),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("cancelled"), "{e}");
+    assert!(!hot.exists());
+    assert!(children(hot.parent().unwrap()).is_empty());
+    assert_eq!(*env.released.borrow(), [HotKind::Tmpfs]);
+    assert_eq!(hot_state(&load(&fx.store, &m.id).unwrap()), HotState::Missing);
+}
+
+/// `serve`'s pre-warm: the last used snapshot (else the newest) when its hot tier is missing and
+/// its disk tier ready; nothing while a restore holds its tier lock, nothing once it is hot.
+#[test]
+fn a_prewarm_picks_the_last_used_snapshot_and_yields_to_its_tier_lock() {
+    let fx = Fx::new();
+    let a = fx.with_disk(None, 1, 5);
+    let b = fx.with_disk(None, 2, 6);
+    let mem_only = fx.snapshot(None, 3, 7);
+    let host = host_for(&a);
+    let pick = || prewarm_pick(&fx.store, Some(&host), now()).map(|m| m.id);
+    // Everything hot: nothing wants it.
+    assert_eq!(pick(), None);
+    for m in [&a, &b, &mem_only] {
+        std::fs::remove_file(fx.store.shm_hot(&m.id)).unwrap();
+    }
+    // The newest is memory-only (lost): with no record, the newest is that one, so nothing.
+    assert_eq!(pick(), None);
+    mark_used(&fx.store, &a.id);
+    assert_eq!(pick().as_deref(), Some(a.id.as_str()));
+    mark_used(&fx.store, &a.id); // unchanged: not rewritten
+    assert_eq!(std::fs::read_to_string(last_used_path(&fx.store)).unwrap(), a.id);
+    // A last-used snapshot that is gone or unwanted means no pre-warm, never an older one.
+    mark_used(&fx.store, &mem_only.id);
+    assert_eq!(pick(), None);
+    std::fs::write(last_used_path(&fx.store), "garbage").unwrap();
+    assert_eq!(pick(), None, "the newest, memory-only, is unwanted");
+    rm(&fx.store, &mem_only.id, None, &PlainDirs).unwrap();
+    assert_eq!(pick().as_deref(), Some(b.id.as_str()), "else the newest");
+
+    // A restore preparing it holds its tier lock: the pre-warm gives way.
+    let never = AtomicBool::new(false);
+    let held = crate::fsx::lock_file_shared(&tier_lock_path(&fx.store, &b.id)).unwrap();
+    assert!(
+        prewarm(&fx.store, &b.id, &HotKind::Tmpfs, &PlainDirs, &never)
+            .unwrap()
+            .is_none()
+    );
+    drop(held);
+    // Cancelled (a request came in): an error, nothing left behind.
+    let e = prewarm(
+        &fx.store,
+        &b.id,
+        &HotKind::Tmpfs,
+        &PlainDirs,
+        &AtomicBool::new(true),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("cancelled"), "{e}");
+    assert_eq!(hot_state(&load(&fx.store, &b.id).unwrap()), HotState::Missing);
+    let r = prewarm(&fx.store, &b.id, &HotKind::Tmpfs, &PlainDirs, &never)
+        .unwrap()
+        .unwrap();
+    assert!(r.rehydrated);
+    assert_eq!(hot_state(&load(&fx.store, &b.id).unwrap()), HotState::Present);
+    // Hot already: nothing to do.
+    assert!(
+        prewarm(&fx.store, &b.id, &HotKind::Tmpfs, &PlainDirs, &never)
+            .unwrap()
+            .is_none()
+    );
+    // No disk tier: nothing to do either.
+    let c = fx.snapshot(None, 4, 8);
+    std::fs::remove_file(fx.store.shm_hot(&c.id)).unwrap();
+    assert!(
+        prewarm(&fx.store, &c.id, &HotKind::Tmpfs, &PlainDirs, &never)
+            .unwrap()
+            .is_none()
+    );
 }

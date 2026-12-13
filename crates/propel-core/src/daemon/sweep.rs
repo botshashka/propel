@@ -74,6 +74,7 @@ pub fn run(store: &Store) -> Swept {
     let staging = count(
         children(&store.shm_staging_dir())
             .into_iter()
+            .chain(children(&store.dump_dir()))
             .chain(children(&store.snapshots_dir().join(store::STAGING))),
     );
     let temp = |p: &PathBuf| crate::fsx::is_temp_sibling(&name(p));

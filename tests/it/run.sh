@@ -36,7 +36,9 @@
 #                                #   wake, the cold-boot Disconnect and Starting…, the allowlist, a
 #                                #   daemon restart keeping the gateway
 #   run.sh it17                  # snap with 2 players: transferred, the successor/a reset/a fork/a
-#                                #   fresh spawn at the checkpoint, a volume refused; no warmup trace
+#                                #   fresh spawn at the checkpoint, a volume refused; IT17_SNAPS (8)
+#                                #   snaps with no player (blink and the post-snap spawn's
+#                                #   p50/p95/p99); no warmup trace
 #                                #   on a restore, no warmup player file after a stop; 2 clones'
 #                                #   metadata, a long poll woken < 200 ms
 #   run.sh it18                  # online mode against a mock session server: Play on a spawn, a
@@ -1788,11 +1790,12 @@ drops() {
 # connection, and the service isn't reachable from the host.
 cmd_it17() {
   local f s succ fork g r a b id sid host port rc v carol uuid=eb5abcb6-ece6-3229-9839-f210e856f29f
-  local c1 c2 lp lpid t0 woke d0 out ip
+  local c1 c2 lp lpid t0 woke d0 out ip cur n
   local -a pids=()
   trap 'for p in "${pids[@]}"; do kill "$p" 2> /dev/null; done
     sp kill --all > /dev/null 2>&1; sp volumes rm --force it17-world > /dev/null 2>&1
-    sp snapshots rm --force midgame > /dev/null 2>&1; true' EXIT
+    sp snapshots rm --force midgame > /dev/null 2>&1
+    for n in $(seq 1 "${IT17_SNAPS:-8}"); do sp snapshots rm --force "it17p-$n" > /dev/null 2>&1; done; true' EXIT
   daemon_flags
 
   # (a) -----------------------------------------------------------------------------------------
@@ -1867,6 +1870,32 @@ cmd_it17() {
   disk_ready midgame
   sp snapshots rm midgame > /dev/null || die "IT-17: snapshots rm midgame"
   log "IT-17 (a): reset, fork and a fresh spawn all start at the checkpoint; snap of a volume-backed instance is durable_ineligible"
+
+  # (a2) $IT17_SNAPS (8) snaps in a row with no player: each one's blink (the paused window)
+  # and a spawn of the new snapshot right after it (its hot tier ready before the disk tier).
+  f=$IT/it17-p.json
+  spawn_it "IT-17" "$f"
+  cur=$(id_of "$f")
+  for n in $(seq 1 "${IT17_SNAPS:-8}"); do
+    s=$IT/it17-p$n.json
+    sp --json snap "$cur" --name "it17p-$n" > "$s" 2> "$s.err" || { cat "$s.err"; die "IT-17: snap $n failed"; }
+    jq -e '.instance.state == "ready" and .timings_ms.blink > 0 and (.timings_ms.prep == null)' "$s" > /dev/null \
+      || { jq . "$s" >&2; die "IT-17: snap $n's answer"; }
+    cur=$(jq -r .instance.id "$s")
+    g=$IT/it17-p$n-spawn.json
+    spawn_into "$g" "it17p-$n" || die "IT-17: the spawn after snap $n"
+    jq -nc --arg runner "${RUNNER_LABEL:-local}" --slurpfile s "$s" --slurpfile g "$g" \
+      '{it: "it17p", runner: $runner, blink_ms: $s[0].timings_ms.blink, snap_total_ms: $s[0].timings_ms.total,
+        stage_ms: $s[0].timings_ms.stage, post_snap_spawn_ms: $g[0].timings_ms.api_to_ready,
+        post_snap_spawn_load_to_slp_ms: $g[0].timings_ms.load_to_slp}' >> "$IT/results.jsonl"
+    kill_inst "$g"
+  done
+  sp kill "$cur" > /dev/null
+  for n in $(seq 1 "${IT17_SNAPS:-8}"); do
+    disk_ready "it17p-$n"
+    sp snapshots rm "it17p-$n" > /dev/null || die "IT-17: snapshots rm it17p-$n"
+  done
+  log "IT-17 (a2): ${IT17_SNAPS:-8} snaps: blink $(jq -r 'select(.it == "it17p") | .blink_ms' "$IT/results.jsonl" | pstats) ms; post-snap spawn api→ready $(jq -r 'select(.it == "it17p") | .post_snap_spawn_ms' "$IT/results.jsonl" | pstats) ms"
 
   # (b) -----------------------------------------------------------------------------------------
   f=$IT/it17-b.json
@@ -2334,9 +2363,16 @@ cmd_summary() {
   jq -r 'select(.it == "it19b") | "it19b: corrupt chunk \(.corrupt_chunk) → \(.crash_error); prune --remote removed \(.gc_removed | map("\(.id) (\(.reason))") | join(", ")), kept \(.gc_kept | map("\(.id) (\(.reason))") | join(", "))"' "$r"
   jq -r 'select(.it == "it15") | "it15: \(.concurrent_wakes) concurrent wakes → \(.restores) restore; reconcile \(.reconcile | tostring); cold boot after snapshot rm \(.cold_boot_after_snapshot_rm_ms) ms, after SIGKILL \(.cold_boot_after_kill9_ms) ms"' "$r"
   jq -r 'select(.it == "it17") | "it17 snap: \(.transferred) players, blink \(.blink_ms) ms, total \(.snap_total_ms) ms \(.snap_timings_ms | tostring); successor api→ready \(.timings_ms.api_to_ready) ms"' "$r"
+  if grep -q '"it":"it17p"' "$r"; then
+    echo "it17 snaps with no player"
+    echo "  blink ms                 $(jq -r 'select(.it == "it17p") | .blink_ms' "$r" | pstats)"
+    echo "  snap total ms            $(jq -r 'select(.it == "it17p") | .snap_total_ms' "$r" | pstats)"
+    echo "  post-snap spawn api→ready ms $(jq -r 'select(.it == "it17p") | .post_snap_spawn_ms' "$r" | pstats)"
+  fi
   jq -r 'select(.it == "tight") | "tight (~5.6 GiB): MemAvailable ≥ \(.min_mem_available_mib) MiB throughout, \(.build_evictions) hot tier(s) evicted by builds; hibernate \(.hibernate), snap \(.snap), snap --fork 1 \(.fork)"' "$r"
   if grep -q '"it":"itt' "$r"; then
-    echo "tight re-warms ms: $(jq -r 'select(.it == "itt" or .it == "itt-reboot") | .timings_ms.warm' "$r" | stats)"
+    echo "tight re-warms ms: $(jq -r 'select(.it == "itt") | .timings_ms.warm' "$r" | pstats)"
+    echo "tight cold re-warms after a reboot ms: $(jq -r 'select(.it == "itt-reboot") | .cold_rewarm_ms // .timings_ms.warm' "$r" | pstats)"
   fi
   jq -r 'select(.it == "it17c") | "it17 metadata: long poll woke \(.long_poll_wake_ms) ms after the PUT"' "$r"
   if grep -q '"it":"it13"' "$r"; then
@@ -2381,7 +2417,7 @@ deadline() {
     it14) echo $((900 + ${n:-5} * 240)) ;;
     it15) echo 1800 ;;
     it16) echo 1500 ;;
-    it17) echo 1200 ;;
+    it17) echo 1800 ;;
     it18) echo 1800 ;;
     it22) echo 3600 ;;
     it22net) echo 1800 ;;

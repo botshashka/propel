@@ -103,6 +103,8 @@ pub struct DaemonConfig {
     pub uffd: bool,
     /// The object store (`--remote-url`): push, pull, lazy remote restores, leases, remote GC.
     pub remote: Option<Arc<super::remote::Remote>>,
+    /// Pre-warm the snapshot last restored from at start, when it fits (`--no-prewarm` off).
+    pub prewarm: bool,
 }
 
 impl std::fmt::Debug for DaemonConfig {
@@ -239,7 +241,16 @@ struct Inner {
     mds: super::inflight::InFlight,
     /// Network groups (docs/api-v1.md): their rules follow their members' slots.
     groups: Arc<Groups>,
+    /// The start's pre-warm while it runs ([`Inner::start_prewarm`]).
+    prewarm: Mutex<Option<PrewarmJob>>,
     _daemon_lock: std::fs::File,
+}
+
+/// The start's pre-warm of one snapshot.
+struct PrewarmJob {
+    id: String,
+    cancel: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
 }
 
 /// The Linux [`Backend`].
@@ -264,6 +275,8 @@ struct Plan {
     /// gVisor: what its restores run (each gets its own `image_dir`).
     gvisor: Option<instance::GvisorRestore>,
     _store: StoreLock,
+    /// Background compression waits while it lives.
+    _restoring: super::disk::Restoring,
 }
 
 /// The per-instance knobs of a spawn or reset.
@@ -350,7 +363,7 @@ impl Supervisor {
                 id: cfg.store.run.display().to_string(),
                 dependents: vec!["another `propel serve` (systemctl status propel)".into()],
             })?;
-        let disk = DiskJobs::new(cfg.store.clone(), true);
+        let disk = DiskJobs::new(cfg.store.clone(), super::disk::Placement::for_daemon(cfg.cgroup));
         if let Some(rt) = &cfg.gvisor {
             // A previous daemon's sandboxes: their `null-netns` mounts and netns, and roots
             // whose image is gone. The control port stays root's while this daemon runs.
@@ -437,6 +450,7 @@ impl Supervisor {
             wakes_in_flight: AtomicUsize::new(0),
             mds: super::inflight::InFlight::new(),
             groups,
+            prewarm: Mutex::new(None),
             _daemon_lock: daemon_lock,
         });
         if let Some(r) = &inner.cfg.remote {
@@ -464,6 +478,9 @@ impl Supervisor {
         if gateways > 0 {
             crate::logln!("propel serve: reconcile: {gateways} wake-on-join gateway(s) back on their slots");
         }
+        if inner.cfg.prewarm {
+            inner.start_prewarm();
+        }
         Ok(Supervisor { inner })
     }
 }
@@ -489,6 +506,84 @@ impl Inner {
         SystemHot {
             store: self.cfg.store.clone(),
             admit_ram: true,
+            evict: true,
+        }
+    }
+
+    /// The start's pre-warm of the snapshot last restored from ([`snapshots::prewarm_pick`]),
+    /// on a thread of its own: only when its hot tier and one instance of it fit beside
+    /// everything live with nothing evicted (the pool grown for both, nothing reserved), its
+    /// images trusted by stamp. A restore of another snapshot, a build, `rm`, `prune`, `warm`, a
+    /// checkpoint and the shutdown cancel it ([`Inner::yield_prewarm`]); a restore of the same
+    /// snapshot waits for it (the tier lock) and finds the hot tier ready.
+    fn start_prewarm(self: &Arc<Self>) {
+        let now = jiff::Timestamp::now();
+        let Some(m) = snapshots::prewarm_pick(&self.cfg.store, Some(&self.cfg.host), now) else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (me, flag, id) = (self.clone(), cancel.clone(), m.id.clone());
+        let handle = std::thread::Builder::new()
+            .name("prewarm".into())
+            .spawn(move || me.prewarm(&id, &flag));
+        match handle {
+            Ok(h) => {
+                *guard(&self.prewarm) = Some(PrewarmJob {
+                    id: m.id,
+                    cancel,
+                    handle: Some(h),
+                });
+            }
+            Err(e) => crate::logln!("propel serve: {}: no pre-warm ({e})", m.id),
+        }
+    }
+
+    fn prewarm(&self, id: &str, cancel: &AtomicBool) {
+        let store = &self.cfg.store;
+        let r = (|| {
+            let _store = store.lock_shared()?;
+            let m = snapshots::load(store, id)?;
+            let kind = self.hot_want(&m).unwrap_or_else(|| self.cfg.backing.hot_kind());
+            if self.cfg.gvisor.is_some() && kind != crate::manifest::HotKind::Tmpfs {
+                return Ok(None);
+            }
+            // Comfortably: the hot tier and an instance of it, taking nothing anyone holds.
+            self.precheck(&m, Some(&kind), 1)?;
+            let env = SystemHot {
+                evict: false,
+                ..self.hot_env()
+            };
+            snapshots::prewarm(store, id, &kind, &env, cancel)
+        })();
+        match r {
+            Ok(Some(w)) => crate::logln!(
+                "propel serve: pre-warmed {id} from its disk tier in {:.0} ms",
+                w.timings_ms.values().sum::<f64>()
+            ),
+            Ok(None) => {}
+            Err(_) if cancel.load(Ordering::SeqCst) => {
+                crate::logln!("propel serve: the pre-warm of {id} gave way to a request");
+            }
+            Err(e) => crate::logln!("propel serve: no pre-warm of {id}: {e}"),
+        }
+    }
+
+    /// Stops the start's pre-warm, unless it warms `keep` (a restore of that snapshot waits for
+    /// it instead), and waits for it to end (within one chunk).
+    fn yield_prewarm(&self, keep: Option<&str>) {
+        let job = {
+            let mut g = guard(&self.prewarm);
+            match g.as_ref() {
+                Some(j) if keep == Some(j.id.as_str()) => None,
+                Some(_) => g.take(),
+                None => None,
+            }
+        };
+        if let Some(mut j) = job {
+            j.cancel.store(true, Ordering::SeqCst);
+            if let Some(h) = j.handle.take() {
+                let _ = h.join();
+            }
         }
     }
 
@@ -553,9 +648,12 @@ impl Inner {
         count: u32,
     ) -> Result<Plan> {
         let store = &self.cfg.store;
+        // Disk tiers being compressed wait until the restores are in.
+        let restoring = self.disk.restores().begin();
         let lock = store.lock_shared()?;
         let now = jiff::Timestamp::now();
         let mut m = snapshots::find(store, arg, Some(&self.cfg.host), now)?;
+        self.yield_prewarm(Some(&m.id));
         let el = snapshots::eligibility(store, &m, Some(&self.cfg.host), now);
         if !el.is_eligible() {
             if !rebuild_stale || m.lifecycle == crate::manifest::Lifecycle::Durable {
@@ -576,6 +674,7 @@ impl Inner {
                 hot: None,
                 gvisor: None,
                 _store: lock,
+                _restoring: restoring,
             });
         }
         let want = self.hot_want(&m);
@@ -598,11 +697,13 @@ impl Inner {
             )
         })?;
         let gvisor = self.gvisor_restore(&m)?;
+        snapshots::mark_used(store, &m.id);
         Ok(Plan {
             m,
             hot: Some(hot),
             gvisor,
             _store: lock,
+            _restoring: restoring,
         })
     }
 
@@ -778,6 +879,8 @@ impl Inner {
     /// Runs `f` as a build: counted in `prepares_in_flight`, cancelled by `cancel` or a shutdown.
     fn as_build<T>(&self, cancel: Arc<AtomicBool>, f: impl FnOnce() -> Result<T>) -> Result<T> {
         self.refuse_if_shut()?;
+        // A build needs its room more than a guess does.
+        self.yield_prewarm(None);
         let n = self.next_build.fetch_add(1, Ordering::SeqCst);
         guard(&self.builds).insert(n, cancel.clone());
         let r = with_cancel(cancel, f);
@@ -1514,6 +1617,7 @@ impl Backend for Supervisor {
                 inner.forget_instance(&id);
             }
         }
+        inner.yield_prewarm(None);
         inner.disk.cancel(&m.id);
         let pushing = c.remote.as_ref().is_some_and(|r| r.cancel_push(&m.id));
         let r = c.store.lock_exclusive().and_then(|_l| {
@@ -1566,6 +1670,7 @@ impl Backend for Supervisor {
             inner.refuse_on_gvisor("a remote tier")?;
             return inner.prune_remote(req);
         }
+        inner.yield_prewarm(None);
         inner.disk.cancel_all();
         // Background pushes hold the store too: stopped for the prune, and started again for
         // whatever it kept.
@@ -1606,7 +1711,15 @@ impl Backend for Supervisor {
         let c = &inner.cfg;
         let _l = c.store.lock_exclusive()?;
         let mut m = snapshots::find(&c.store, arg, Some(&c.host), jiff::Timestamp::now())?;
-        let r = snapshots::warm(&c.store, &mut m, &c.backing.hot_kind(), &inner.hot_env())?;
+        inner.yield_prewarm(None);
+        let r = snapshots::warm(
+            &c.store,
+            &mut m,
+            &c.backing.hot_kind(),
+            &inner.hot_env(),
+            snapshots::Verify::Full,
+            &AtomicBool::new(false),
+        )?;
         serde_json::to_value(r).map_err(PropelError::internal)
     }
 
@@ -2094,6 +2207,7 @@ impl Backend for Supervisor {
         for c in guard(&inner.builds).values() {
             c.store(true, Ordering::SeqCst);
         }
+        inner.yield_prewarm(None);
         inner.disk.cancel_all();
         let threads: Vec<JoinHandle<()>> = {
             let mut t = guard(&inner.table);

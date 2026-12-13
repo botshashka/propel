@@ -25,6 +25,7 @@ pub fn run(ctx: &Ctx, cmd: &DebugCmd, o: Out, out: &mut dyn Write, err: &mut dyn
         DebugCmd::Exec(a) => exec(ctx, a, o, out, err),
         DebugCmd::Logs(a) => logs(ctx, a, out),
         DebugCmd::Control(a) => control(ctx, a, out),
+        DebugCmd::Compress(a) => propel_core::daemon::disk::compress_file(&a.src, &a.out, &a.index),
     }
 }
 

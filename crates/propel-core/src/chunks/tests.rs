@@ -300,3 +300,140 @@ fn zero_detection_and_fill() {
     let mut buf = [0u8; 10];
     assert_eq!(fill(&mut Cursor::new(b"abc"), &mut buf).unwrap(), 3);
 }
+
+fn file_of(d: &std::path::Path, name: &str, bytes: &[u8]) -> std::fs::File {
+    let p = d.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    std::fs::File::open(p).unwrap()
+}
+
+#[test]
+fn parallel_compression_writes_exactly_what_the_streaming_one_does() {
+    let d = tempfile::tempdir().unwrap();
+    // Many pages (so workers run ahead and wait), zero pages between, short and zero tails.
+    let mut big = Vec::new();
+    for i in 0..61u64 {
+        if i % 4 == 1 {
+            big.extend(vec![0u8; P as usize]);
+        } else {
+            big.extend(noise(P as usize, i + 7));
+        }
+    }
+    let mut zero_tail = image(0);
+    zero_tail.extend(vec![0u8; 100]);
+    for (n, img) in [
+        image(0),
+        image(100),
+        big,
+        zero_tail,
+        Vec::new(),
+        vec![0u8; 3 * P as usize],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (want_ix, want_body) = pack(&img, P);
+        let f = file_of(d.path(), &format!("img{n}"), &img);
+        for threads in [1, 2, 4, 16] {
+            let mut body = Vec::new();
+            let ix = write_chunks_parallel(&f, P, threads, &mut body, &|| Ok(())).unwrap();
+            assert_eq!(ix, want_ix, "image {n}, {threads} thread(s)");
+            assert!(
+                body == want_body,
+                "image {n}, {threads} thread(s): the bytes differ"
+            );
+            assert_eq!(unpack(&ix, &body).unwrap(), img);
+        }
+    }
+    assert!(write_chunks_parallel(&file_of(d.path(), "x", b"x"), 4095, 4, Vec::new(), &|| Ok(())).is_err());
+}
+
+#[test]
+fn a_parallel_compression_stops_at_the_first_error() {
+    let d = tempfile::tempdir().unwrap();
+    let img: Vec<u8> = (0..40u64).flat_map(|i| noise(P as usize, i + 1)).collect();
+    let f = file_of(d.path(), "img", &img);
+    // `between` refusing (a cancel): the run ends with its error, whatever was claimed.
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let e = write_chunks_parallel(&f, P, 4, Vec::new(), &|| {
+        if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 5 {
+            Err(io::Error::other("cancelled"))
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_err();
+    assert!(e.to_string().contains("cancelled"), "{e}");
+    assert!(calls.into_inner() < 40, "it stopped early");
+    // A writer that fails: the error is returned and the workers stop.
+    struct Full;
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("disk full"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let e = write_chunks_parallel(&f, P, 4, Full, &|| Ok(())).unwrap_err();
+    assert!(e.to_string().contains("disk full"), "{e}");
+    assert!(threads_for(4, 0) == 1 && threads_for(4, 2) <= 2 && threads_for(0, 9) == 1);
+}
+
+#[test]
+fn a_frame_decoder_reads_pages_by_position_and_checks_them() {
+    let d = tempfile::tempdir().unwrap();
+    let img = image(100);
+    let (ix, body) = pack(&img, P);
+    let f = file_of(d.path(), "chunks", &body);
+    let mut dec = FrameDecoder::new().unwrap();
+    assert!(format!("{dec:?}").contains("FrameDecoder"));
+    // Out of order, from one decoder.
+    for pos in [2, 0, 1] {
+        let e = &ix.pages[pos];
+        let len = ix.page_len(e.idx) as usize;
+        let mut out = vec![0u8; len];
+        dec.decode(&ix, pos, &f, &mut out).unwrap();
+        let start = (e.idx * P) as usize;
+        assert!(out == img[start..start + len]);
+    }
+    let mut wrong = vec![0u8; 3];
+    assert!(
+        dec.decode(&ix, 0, &f, &mut wrong)
+            .unwrap_err()
+            .to_string()
+            .contains("buffer is 3 bytes")
+    );
+    // A flipped byte names its chunk; a truncated file too.
+    let mut bad = body.clone();
+    bad[ix.pages[1].off as usize] ^= 0xff;
+    let f = file_of(d.path(), "bad", &bad);
+    let mut out = vec![0u8; P as usize];
+    let e = dec.decode(&ix, 1, &f, &mut out).unwrap_err();
+    assert!(matches!(e, ChunkError::Corrupt { idx: 2, .. }), "{e}");
+    let f = file_of(d.path(), "short", &body[..body.len() - 1]);
+    let e = dec.decode(&ix, 2, &f, &mut [0u8; 100]).unwrap_err();
+    assert!(e.to_string().contains("truncated"), "{e}");
+    // A frame whose sha256 matches but that decodes to the wrong size.
+    let mut z = zstd::bulk::compress(&[7u8; 10], 1).unwrap();
+    let mut short_ix = ix.clone();
+    short_ix.pages = vec![ChunkEntry {
+        idx: 0,
+        off: 0,
+        len: z.len() as u64,
+        sha256: Sha256Hex::of(&z),
+    }];
+    let f = file_of(d.path(), "small", &z);
+    let e = dec
+        .decode(&short_ix, 0, &f, &mut vec![0u8; P as usize])
+        .unwrap_err();
+    assert!(e.to_string().contains("decompressed to 10"), "{e}");
+    // Garbage that hashes right: zstd refuses it.
+    z.fill(0x55);
+    short_ix.pages[0].sha256 = Sha256Hex::of(&z);
+    let f = file_of(d.path(), "garbage", &z);
+    let e = dec
+        .decode(&short_ix, 0, &f, &mut vec![0u8; P as usize])
+        .unwrap_err();
+    assert!(e.to_string().contains("zstd"), "{e}");
+}

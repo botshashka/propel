@@ -391,6 +391,10 @@ pub struct SnapArgs {
     /// How long the instance that carries on (and each fork) may take to be ready.
     #[arg(long, value_name = "DUR", default_value_t = READY_TIMEOUT)]
     pub timeout: HumanDuration,
+    /// Run a full GC in the guest first (before anyone is drained): a smaller disk tier, 1–2 s
+    /// longer, never a longer blink.
+    #[arg(long)]
+    pub prep: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -604,6 +608,22 @@ pub enum DebugCmd {
     Logs(DebugLogsArgs),
     /// Send one raw control request (`{"op":"health"}`) and print the reply.
     Control(DebugControlArgs),
+    /// Compress a memory file into `propel.chunks/v1` (4 threads): the daemon's disk-tier
+    /// helper, which it runs in its idle cgroup.
+    Compress(DebugCompressArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DebugCompressArgs {
+    /// The memory file (a hot tier).
+    #[arg(long, value_name = "PATH")]
+    pub src: PathBuf,
+    /// Where the chunks go (created).
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+    /// Where their index's JSON goes.
+    #[arg(long, value_name = "PATH")]
+    pub index: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -885,6 +905,10 @@ pub struct ServeArgs {
     /// Push every hibernate snapshot to the store, not only `hibernate --push`.
     #[arg(long, requires = "remote_url")]
     pub remote_push_hibernate: bool,
+    /// Don't pre-warm the last used snapshot's hot tier from its disk tier at start (by default
+    /// it is, in the background, when it and one instance fit with nothing evicted).
+    #[arg(long)]
+    pub no_prewarm: bool,
 }
 
 /// `--max-asleep`'s default.

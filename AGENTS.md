@@ -56,7 +56,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   and the recipe's table merged over it), `jar` (a minimal zip reader: Paperclip's
   `download-context`, bundled `libraries.list`, Folia's `folia-supported`), `resolved` (`recipe_hash` =
   sha256 of RFC 8785 JCS of the resolved recipe), `lock` (`propel.lock`), `manifest`
-  (`propel.snapshot/v1`), `eligibility` (restore truth table), `chunks` (`propel.chunks/v1`),
+  (`propel.snapshot/v1`), `eligibility` (restore truth table), `chunks` (`propel.chunks/v1`;
+  `write_chunks_parallel` compresses on `THREADS` = 4, byte-identical to `write_chunks`;
+  `FrameDecoder` reads and checks one frame by position),
   `error::PropelError`, `windows` (the Windows client's requirements: `WinFacts`, `wsl.exe`'s
   UTF-16LE-or-UTF-8 output, `wsl --list --verbose` read by position so a localized state still
   parses, `doctor::windows_report`; tested against `wsl.exe`'s captured bytes in
@@ -112,7 +114,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   / `/run/propel` layout, content-addressed blobs, snapshot and instance ids, `store.lock`: builds
   and spawns share it, `rm`/`prune`/`warm` take it alone; `run/locks/bake-<key>.lock` makes
   concurrent builds of one image bake it once; `run/warm/<id>.lock` orders preparing a hot tier
-  against restores using it), `hugepool` (2 MiB pool arithmetic and sysfs; Propel releases only the
+  against restores using it; `run/dump/<op>` is a hugetlbfs host's snapshot staging, a tmpfs
+  mounted `huge=always` (plain tmpfs where refused), beside `run/shm`, never in it, so small
+  files stay small; `verified/` holds image stamps; `last-used` the MRU snapshot), `hugepool` (2 MiB pool arithmetic and sysfs; Propel releases only the
   pages it grew; `files_pages` counts what its own hot files hold: the probe and `backing` credit
   those towards the one-snapshot-plus-one-instance need, so a restart never refuses over its own
   cache), `vm` (the `RunningVm` → `PausedVm` typestate and the
@@ -124,8 +128,16 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `snapshot.warmup_join` the snapshot boot joins once, waits for `left the game` and has the
   guest `forget_player` before settle and prep), `snapshots` (commit,
   the hot tier in `snapshots::hot` — hugetlbfs through a shared mapping or tmpfs; `scan_pages`
-  maps the staging file, skips holes and zero pages and copies on up to 4 threads — the disk tier,
-  `warm`, `rm`, `prune` (expired and stale by default; `keep_expired` / `keep_stale`), `ensure_hot`,
+  maps the staging file, skips holes and zero pages and copies on up to 4 threads; `fill_chunks`
+  decompresses a disk tier on up to 4 threads straight into the hot file, a tmpfs one leaving
+  its all-zero 4 KiB runs unwritten; `preallocate` (`HotEnv::stage`) fallocates a dump's staging
+  file at admission — Firecracker truncates only a file of the wrong size — the disk tier,
+  `warm` (`Verify::Full`; a spawn's `ensure_hot` re-warm is `Verify::TrustStamps`:
+  `snapshots::stamp` skips re-hashing a server or rootfs image whose dev/inode, size, mtime and
+  ctime match what was recorded when it last hashed right — recorded only if unchanged across
+  that hash; never for a pull, a push, `snapshots warm` or `prune --verify`), `prewarm_pick` /
+  `prewarm` (`serve`'s start: the last used (`mark_used`) else the newest, under the tier lock
+  taken without waiting), `rm`, `prune` (expired and stale by default; `keep_expired` / `keep_stale`), `ensure_hot`,
   `make_hot_headroom`: a tight `serve` start evicts the oldest idle hugetlbfs hot tiers whose disk
   tier is ready, never a hot-only one; `evict_one`: a running daemon short of room — a spawn, a
   build's VMs or hot tier, a hibernate's or a checkpoint's staging, any `SystemHot::create` —
@@ -219,7 +231,11 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   pre-built slot pool (each slot's `GateHandle` kept, leased or not; slots *kept* by a
   wake-on-join instance across its VMs, grown past `size` up to `--max-asleep` gateways), `handoff` the zero-kick
   reset (drain → `minecraft:transfer` per player, `transfer` on a vanilla dispatcher (`transfer_verb`) → wait → hand the gate off), `disk` the
-  background disk-tier jobs, `convert` / `sweep` the store-side pieces. `daemon::supervisor` (Linux) is the real backend: one thread per instance
+  background disk-tier jobs (`Placement`: a `propel debug compress` helper process placed by
+  `pre_exec` in the `propel/disk` cgroup with `cpu.idle = 1` (`fc::cgroup::IdleCgroup`; threads
+  can't join a domain cgroup), else threads at nice 19; 4 threads either way, paused while
+  `Restores` counts a restore in flight — `plan()` and a wake hold a `Restoring` — by SIGSTOP /
+  SIGCONT of the helper or between pages), `convert` / `sweep` the store-side pieces. `daemon::supervisor` (Linux) is the real backend: one thread per instance
   under `boot::with_cancel`, startup `reconcile`, shutdown back to baseline;
   `daemon::supervisor::durable` is the volume-backed side: `spawn --volume`, `hibernate`
   (flush → prep → pause → snapshot → compress → commit, then the superseded snapshot goes),
@@ -227,7 +243,10 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   reconcile of `instances.d` (non-asleep → `stopped`, stale leases released), and wake on join
   (`gateway`: the kept slot's forwarder `Sleeping` on the status captured at ready and before the
   pause, persisted in the record; `wake_hook` runs `wake` on a thread; `reconcile_gateways`
-  re-binds them at start; `PUT …/wake` sets the `WakePolicy`); `daemon::remote` is the daemon's store (`Remote`: the lease renewer thread, background
+  re-binds them at start; `PUT …/wake` sets the `WakePolicy`); the start's pre-warm
+  (`start_prewarm`: one thread, only if `precheck` admits the hot tier plus one instance, through
+  a `SystemHot { evict: false }`; every other restore, build, `rm`, `prune`, `warm`, checkpoint
+  and the shutdown `yield_prewarm` it, cancelled between chunks; `serve --no-prewarm`); `daemon::remote` is the daemon's store (`Remote`: the lease renewer thread, background
   `PushJobs` retried 1 s → 60 s and counted in `busy`, `Health.remote`);
   `daemon::supervisor::remote` is push (`drop_local` refused `in_use` while instances restore
   from it), pull and `prune --remote`; a spawn, reset or wake of a remote-only snapshot opens
@@ -237,11 +256,13 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   is `snap` (`POST …/checkpoint`, rules in the portable `checkpoint` module: names, admission
   sizes, the manifest with its `lineage`): admit under a priority turn, let go once admitted (a
   hugetlbfs hot file created up front; the staging copy and each fork's room held as placeholders,
-  an auto name claimed) → reserve the slot → `handoff::drain` → a `Job` to the instance's own thread
-  (it holds its clients, waits for 0 players online, preps, pauses, `snapshot_and_kill`s; refused
-  before the pause it hands the VM back `ready`) → hot tier → commit → the successor restored
-  from the new snapshot into the reserved slot under a new priority turn → forks, each taking over
-  its held room. `PUT …/metadata` pushes `mds_set` under
+  an auto name claimed) → the staging file preallocated (`timings.stage`) and, only with
+  `--prep` (`CheckpointRequest.prep`, off by default), the guest prepped → reserve the slot →
+  `handoff::drain` → a `Job` to the instance's own thread (it holds its clients, waits for 0
+  players online, pauses, `snapshot_and_kill`s; refused before the pause it hands the VM back
+  `ready`) → hot tier → commit → the successor restored from the new snapshot into the reserved
+  slot under a new priority turn → forks, each taking over its held room → only then the disk
+  tier's compression starts. `PUT …/metadata` pushes `mds_set` under
   the supervisor's `mds` lock; the `Recorder` owns an instance's metadata and version (`put`
   never overwrites them, `set_mds` does), and every restore pushes it after STEP, before ready
   (`instance::linux::push_mds`); `daemon::fake`
@@ -256,8 +277,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `propel-core/tests/golden/fake-probe/`, `PROPEL_UPDATE_GOLDEN=1` regenerates them).
   `ping.rs` is `propel ping HOST:PORT|INSTANCE`; `networks.rs` is `propel network
   create|ls|inspect|rm`; `debug.rs` is the hidden `propel debug
-  boot|step|exec|logs|control` (`boot` needs Linux + root; the rest only need the instance dir's
-  `v.sock`). `client.rs` is the daemon client: hand-rolled HTTP/1.1 over the Unix socket or
+  boot|step|exec|logs|control|compress` (`boot` needs Linux + root; `compress` is the disk
+  jobs' helper process; the rest only need the instance dir's `v.sock`). `client.rs` is the daemon client: hand-rolled HTTP/1.1 over the Unix socket or
   `--host http://…` (`PROPEL_API_TOKEN`), NDJSON streams, error bodies → `PropelError::Reported`
   (so the exit code is the daemon's), and the `propel serve --session` auto-start for root
   without systemd. `build.rs` uploads the recipe's local inputs (deduped by `HEAD /v1/blobs`),
@@ -466,8 +487,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `Disconnect` — never a silent close. A kept slot is leased only by its keeper; `kill` unkeeps
   it (idle), and asleep instances never count as `busy`.
 - **A checkpoint admits before it drains:** the hot tier, the staging copy, the forks and their
-  slots are admitted (a hugetlbfs hot file created) before the slot is reserved or a player is
-  transferred; a shortfall leaves the instance untouched. The staging copy (and a tmpfs hot tier)
+  slots are admitted (a hugetlbfs hot file created, the staging file preallocated) before the
+  slot is reserved or a player is transferred; a shortfall leaves the instance untouched. The staging copy (and a tmpfs hot tier)
   stays held until the hot tier is filled, each fork's room until that fork is admitted. The gate
   turn is held only for the admission and the successor's: never across the guest-paced drain,
   capture or fill. A volume-backed instance is refused
@@ -475,6 +496,14 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   never resumed: refused before the pause, the VM is handed back `ready` and its gate let live
   again; failed after it, the dropped `Handoff`/`Reserved` idle the gate, the staging and an
   uncommitted hot file are removed, and the instance is listed `failed`.
+- **Only a local re-warm trusts a stamp:** an image is skipped by stamp only by the daemon's own
+  re-warm of its own store (`Verify::TrustStamps`); a stamp is recorded only after a matching
+  hash and only if the file's stamp did not move during it, and a mismatch forgets it. Chunks are
+  always checked against `mem.index.json` as they are decompressed.
+- **hugetlb-2m stays the 2 MiB backing:** Firecracker's `huge_pages` is part of a snapshot's
+  machine config, so a UFFD-served 2 MiB guest needs snapshots taken from a 2 MiB-booted VM (a
+  second format), and UFFD copies per clone where a shared hugetlbfs mapping lets every clone
+  share the hot tier's pages; `uffd-2m` is not a backing.
 - **Metadata is pushed, never pulled:** the host sends `mds_set` over vsock 52 (on every restore
   after STEP and before ready, and on `PUT …/metadata`); the guest's service listens on its own
   loopback only, so neither side opens a connection to the other. A failed push fails the

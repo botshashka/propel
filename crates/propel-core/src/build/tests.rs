@@ -1530,7 +1530,8 @@ fn the_daemons_builds_commit_a_pending_disk_tier_and_finish_it_after() {
     assert!(again.cached && snapshots::disk_pending(&again.manifest));
 
     // Cancelled: no chunk file is left, the manifest still says pending.
-    let e = snapshots::finish_disk_tier(&fx.store, &m.id, &AtomicBool::new(true)).unwrap_err();
+    let e = snapshots::finish_disk_tier(&fx.store, &m.id, &AtomicBool::new(true), &snapshots::compress_now)
+        .unwrap_err();
     assert!(e.to_string().contains("cancelled"), "{e}");
     let dir = fx.store.snapshot_dir(&m.id);
     assert!(!dir.join(store::MEM_CHUNKS).exists() && !dir.join(store::MEM_INDEX).exists());
@@ -1549,7 +1550,9 @@ fn the_daemons_builds_commit_a_pending_disk_tier_and_finish_it_after() {
     let cancel = Arc::new(AtomicBool::new(false));
     let job = {
         let (store, id, cancel) = (fx.store.clone(), m.id.clone(), cancel.clone());
-        std::thread::spawn(move || snapshots::finish_disk_tier(&store, &id, &cancel))
+        std::thread::spawn(move || {
+            snapshots::finish_disk_tier(&store, &id, &cancel, &snapshots::compress_now)
+        })
     };
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert!(!job.is_finished(), "waits for the tier");
@@ -1565,14 +1568,26 @@ fn the_daemons_builds_commit_a_pending_disk_tier_and_finish_it_after() {
     let mut changed = snapshots::load(&fx.store, &m.id).unwrap();
     changed.stats.insert("marker".into(), serde_json::json!(1));
     snapshots::write_manifest(&fx.store, &changed).unwrap();
-    let r = snapshots::finish_disk_tier(&fx.store, &m.id, &AtomicBool::new(false)).unwrap();
+    let r = snapshots::finish_disk_tier(
+        &fx.store,
+        &m.id,
+        &AtomicBool::new(false),
+        &snapshots::compress_now,
+    )
+    .unwrap();
     assert_eq!(r.stored_pages, 1);
     let done = snapshots::load(&fx.store, &m.id).unwrap();
     assert!(snapshots::disk_ready(&done) && done.stats.contains_key("marker"));
     assert!(done.stats.contains_key("disk_tier_ms"));
     snapshots::verify_chunks(&fx.store, &done).unwrap();
     // Not pending any more.
-    let e = snapshots::finish_disk_tier(&fx.store, &m.id, &AtomicBool::new(false)).unwrap_err();
+    let e = snapshots::finish_disk_tier(
+        &fx.store,
+        &m.id,
+        &AtomicBool::new(false),
+        &snapshots::compress_now,
+    )
+    .unwrap_err();
     assert_eq!(e.code(), propel_proto::ErrorCode::InvalidArgument, "{e}");
 
     // A memory-only snapshot asked for durability by a deferring build is marked pending.
@@ -1595,11 +1610,23 @@ fn the_daemons_builds_commit_a_pending_disk_tier_and_finish_it_after() {
 
     // Its hot tier gone before the job ran: nothing to compress.
     std::fs::remove_file(&up.manifest.artifacts.mem.tiers.hot.as_ref().unwrap().path).unwrap();
-    let e = snapshots::finish_disk_tier(&fx.store, &up.manifest.id, &AtomicBool::new(false)).unwrap_err();
+    let e = snapshots::finish_disk_tier(
+        &fx.store,
+        &up.manifest.id,
+        &AtomicBool::new(false),
+        &snapshots::compress_now,
+    )
+    .unwrap_err();
     assert!(e.to_string().contains("hot tier is gone"), "{e}");
     // Removed meanwhile: not found.
     snapshots::remove(&fx.store, &up.manifest.id, None, &snapshots::hot::PlainDirs).unwrap();
-    let e = snapshots::finish_disk_tier(&fx.store, &up.manifest.id, &AtomicBool::new(false)).unwrap_err();
+    let e = snapshots::finish_disk_tier(
+        &fx.store,
+        &up.manifest.id,
+        &AtomicBool::new(false),
+        &snapshots::compress_now,
+    )
+    .unwrap_err();
     assert_eq!(e.code(), propel_proto::ErrorCode::NotFound, "{e}");
 }
 

@@ -1,11 +1,15 @@
 //! `POST /v1/instances/{id}/checkpoint` on Linux ([`crate::checkpoint`] has the rules).
 //!
 //! The request's thread admits (under a priority [`super::Turn`], so what the old VM frees goes
-//! to its successor alone), reserves the slot, drains it ([`super::handoff`]) and hands a [`Job`]
-//! to the instance's own thread, which owns the VM: it holds new connections, waits until the
-//! server lists nobody, preps, pauses, snapshots and kills it, and reports the files. The
-//! request's thread then installs the hot tier, commits the manifest, restores the successor
-//! into the reserved slot (taking over the hand-off) and starts the forks.
+//! to its successor alone) and allocates the staging file the dump goes to (a `huge=always`
+//! tmpfs for a hugetlbfs hot tier), runs the guest's `prep` (GC) only when asked — before any
+//! player is drained, never while they wait — reserves the slot, drains it
+//! ([`super::handoff`]) and hands a [`Job`] to the instance's own thread, which owns the VM: it
+//! holds new connections, waits until the server lists nobody, pauses, snapshots and kills it,
+//! and reports the files. The request's thread then installs the hot tier, commits the
+//! manifest, restores the successor into the reserved slot (taking over the hand-off) and
+//! starts the forks; the disk tier is compressed only after them, so it never slows their
+//! restores.
 //!
 //! Failure cleanup: refused before the pause, the VM is `ready` again and its gate live (held
 //! reconnects spliced back into it); after it, the dropped [`super::handoff::Handoff`] and
@@ -60,7 +64,6 @@ pub(super) struct Capture {
     files: SnapshotFiles,
     log_offset: Option<u64>,
     uptime_ms: Option<u64>,
-    prep_ms: f64,
     snapshot_ms: f64,
 }
 
@@ -131,6 +134,23 @@ fn ms(t: Instant) -> f64 {
     crate::boot::ms(t.elapsed())
 }
 
+/// The guest's `prep` (GC, dropped caches) over instance `id`'s control socket `uds`: best
+/// effort, logged on failure (fewer pages to copy is all it buys).
+fn prep(id: &str, uds: &std::path::Path) {
+    let r = Control::connect(uds, CONTROL_TIMEOUT).and_then(|(mut c, _)| {
+        c.call::<PrepResult>(
+            Op::Prep {
+                gc: true,
+                drop_caches: true,
+            },
+            PREP_TIMEOUT + CONTROL_TIMEOUT,
+        )
+    });
+    if let Err(e) = r {
+        crate::logln!("propel serve: checkpoint {id}: prep: {e}");
+    }
+}
+
 impl Inner {
     /// The instance thread's side: the job run on its VM. An error with the VM handed back left
     /// it `ready` (its clients let in again); one without came after the pause.
@@ -166,22 +186,12 @@ impl Inner {
                 _ => std::thread::sleep(PLAYERS_POLL),
             }
         }
-        let t = Instant::now();
+        // No `prep` here: a full dump writes every byte whatever the GC freed, so it would only
+        // lengthen the blink (`prep: true` runs it before the drain instead).
         let (mut c, _) = match Control::connect(&live.vsock(), CONTROL_TIMEOUT) {
             Ok(c) => c,
             Err(e) => return Err(back(live, e)),
         };
-        // Best effort: fewer live pages to copy.
-        if let Err(e) = c.call::<PrepResult>(
-            Op::Prep {
-                gc: true,
-                drop_caches: true,
-            },
-            PREP_TIMEOUT + CONTROL_TIMEOUT,
-        ) {
-            crate::logln!("propel serve: checkpoint {id}: prep: {e}");
-        }
-        let prep_ms = ms(t);
         // Where a restored instance's log starts, and the guest's clock at the snapshot point.
         let log_offset = c.logs(u64::MAX, 1, CONTROL_TIMEOUT).map(|r| r.next).ok();
         let uptime_ms = c
@@ -201,7 +211,6 @@ impl Inner {
             files,
             log_offset,
             uptime_ms,
-            prep_ms,
             snapshot_ms: ms(t),
         })
     }
@@ -242,6 +251,7 @@ impl Inner {
         let store = &self.cfg.store;
         let env = self.hot_env();
         let mut timings = CheckpointTimings::default();
+        self.yield_prewarm(None);
 
         // The store, shared, until the snapshot is committed and restored from: no `rm` or
         // `prune` sees it half-made or removes it under its successor.
@@ -343,10 +353,23 @@ impl Inner {
         timings.admit = Some(ms(t));
         drop(turn);
         // Where the VM's memory and state go (made now: nothing may fail between the drain and
-        // the hand-over to the instance's thread, which reopens the gate if it refuses).
-        let staging = store.shm_staging(&op);
+        // the hand-over to the instance's thread, which reopens the gate if it refuses). The
+        // memory file is allocated now, its room held already: the dump then only copies
+        // (~0.2 s for 2 GiB into 2 MiB tmpfs pages rather than ~0.8 s into fresh 4 KiB ones).
+        let t = Instant::now();
+        let staging = store.mem_staging(&kind, &op);
         std::fs::create_dir_all(&staging).map_err(|e| PropelError::io("create", &staging, e))?;
         let _staging = RemoveOnDrop::new(&staging);
+        if self.cfg.gvisor.is_none() {
+            env.stage(&StagingDir::new(&staging).mem(), mem_bytes)?;
+        }
+        timings.stage = Some(ms(t));
+        // 1b. `prep` (GC, dropped caches) only when asked, and while the players still play.
+        if req.prep {
+            let t = Instant::now();
+            prep(&l.id, &l.dir.join(crate::fc::config::VSOCK_UDS));
+            timings.prep = Some(ms(t));
+        }
 
         // 2. The slot for the successor alone, 3. its players drained and their reconnects held
         // (with nobody to transfer, new connections are held all the same: handed off).
@@ -417,7 +440,6 @@ impl Inner {
         };
         // Its thread ends right after the report: reaped, its slot left to the reservation.
         self.kill_id(&l.id);
-        timings.prep = Some(cap.prep_ms);
         timings.snapshot = Some(cap.snapshot_ms);
         // From here its VM is gone: a failure before the commit lists it `failed`.
         let failed = |e: PropelError| {
@@ -465,6 +487,7 @@ impl Inner {
         let mut stats = BTreeMap::new();
         for (k, v) in [
             ("admit", timings.admit),
+            ("stage", timings.stage),
             ("drain", timings.drain),
             ("prep", timings.prep),
             ("snapshot", timings.snapshot),
@@ -497,9 +520,6 @@ impl Inner {
         crate::snapshots::commit(store, &snap_staging, &m).map_err(&failed)?;
         snap_guard.disarm();
         hot_guard.path = None;
-        if crate::snapshots::disk_pending(&m) {
-            self.disk.start(&m.id);
-        }
         timings.commit = Some(ms(t));
         crate::logln!(
             "propel serve: checkpoint {} → {} ({name}): {transferred} player(s) held",
@@ -593,6 +613,11 @@ impl Inner {
             })
         };
         drop(plan);
+        // 9. The disk tier, only now: compressing beside the successor's and the forks'
+        // restores would double their page-fault latency.
+        if crate::snapshots::disk_pending(&m) {
+            self.disk.start(&m.id);
+        }
         timings.total = Some(ms(t0));
         let snapshot = super::convert::snapshot(store, &m, &self.cfg.host, jiff::Timestamp::now());
         crate::logln!(

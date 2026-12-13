@@ -1116,6 +1116,8 @@ impl Inner {
     /// `wake`: an asleep or stopped instance started (one start however many ask); a waking one
     /// waited for; a ready one returned as it is.
     pub(super) fn wake(self: &Arc<Self>, arg: &str, req: WakeRequest) -> Result<Instance> {
+        // Disk-tier compression yields until the wake reported (it pages from the disk tier).
+        let _restoring = self.disk.restores().begin();
         match self.begin_wake(arg, req)? {
             Woken::Ready(i) => Ok(*i),
             Woken::Report(rx) => rx.recv().unwrap_or_else(|_| {
@@ -1370,6 +1372,7 @@ impl Inner {
                 .name("wake-on-join".into())
                 .spawn(move || {
                     let _busy = busy;
+                    let _restoring = inner.disk.restores().begin();
                     match inner.begin_wake(&id, WakeRequest::default()) {
                         // No VM thread: the gateway comes back here.
                         Err(e) => {

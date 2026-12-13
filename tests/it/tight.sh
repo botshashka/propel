@@ -9,8 +9,9 @@
 #                              #   hibernate → wake, snap and snap --fork 1 (each done, or
 #                              #   refused with exit 7 and the
 #                              #   instance still ready), a spawn beside a concurrent zstd, a
-#                              #   simulated VM reboot (/run and the pool gone) and the cold
-#                              #   re-warm after it. Throughout: MemAvailable ≥ 256 MiB (sampled
+#                              #   simulated VM reboot (/run and the pool gone; TIGHT_REBOOTS,
+#                              #   3) and the cold re-warm after each (the daemon start's
+#                              #   pre-warm, or the spawn's). Throughout: MemAvailable ≥ 256 MiB (sampled
 #                              #   every 100 ms), no OOM kill (/proc/vmstat); at the end the pool holds
 #                              #   only what the hot files left need.
 #
@@ -161,6 +162,7 @@ refused_or_done() {
 
 cmd_tight() {
   local a b c f id vol=itt-world hp_boot oom0 ev snap fork hib min hot_left total grown since
+  local i t0 line rewarm pre
   daemon_flags
   trap 'ramwatch_down; balloon_down; swaps_on; sp kill --all > /dev/null 2>&1; sp volumes rm --force itt-world > /dev/null 2>&1; shm_back; true' EXIT
   a=$(jq -r .id "$IT/build.json")
@@ -248,17 +250,34 @@ cmd_tight() {
   rm -f "$IT/itt.zst"
   kill_checked "$f"
 
-  # 6. The VM reboots: /run (the hot files, Propel's record of its pool) and the pool are gone.
-  sudo systemctl stop propel.service
-  sudo umount /run/propel/hugetlbfs /run/propel/shm 2> /dev/null || true
-  echo "$hp_boot" | sudo tee "$NR_HUGEPAGES" > /dev/null
-  sudo rm -f /run/propel/hugepages.grown
-  shm_tight
-  f=$IT/itt-reboot.json
-  spawn_into "$f" "$c" || die "IT-tight: the spawn after the reboot"
-  jq -e '.timings_ms.warm > 0' "$f" > /dev/null || { jq . "$f" >&2; die "IT-tight: no cold re-warm after the reboot"; }
-  record "$f" itt-reboot
-  kill_checked "$f"
+  # 6. The VM reboots ($TIGHT_REBOOTS times): /run (the hot files, Propel's record of its pool)
+  # and the pool are gone. The daemon's start pre-warms $c (the last used) when it fits beside
+  # nothing else, or the spawn re-warms it: either way one cold re-warm, timed.
+  for i in $(seq 1 "${TIGHT_REBOOTS:-3}"); do
+    sudo systemctl stop propel.service
+    sudo umount /run/propel/hugetlbfs /run/propel/shm /run/propel/dump 2> /dev/null || true
+    echo "$hp_boot" | sudo tee "$NR_HUGEPAGES" > /dev/null
+    sudo rm -f /run/propel/hugepages.grown
+    t0=$(date '+%Y-%m-%d %H:%M:%S')
+    shm_tight
+    f=$IT/itt-reboot$i.json
+    spawn_into "$f" "$c" || die "IT-tight: the spawn after reboot $i"
+    pre=false
+    if jq -e '.timings_ms.warm > 0' "$f" > /dev/null; then
+      rewarm=$(jq .timings_ms.warm "$f")
+    elif line=$(sudo journalctl -u propel.service --since "$t0" --no-pager -o cat \
+      | grep -o "pre-warmed $c from its disk tier in [0-9.]* ms" | tail -1) && [ -n "$line" ]; then
+      rewarm=${line##* in }
+      rewarm=${rewarm% ms}
+      pre=true
+    else
+      jq . "$f" >&2
+      die "IT-tight: no cold re-warm (at the spawn or the daemon's start) after reboot $i"
+    fi
+    record "$f" itt-reboot "{cold_rewarm_ms: $rewarm, prewarmed: $pre}"
+    log "IT-tight: reboot $i: cold re-warm $rewarm ms ($([ "$pre" = true ] && echo "pre-warmed at start" || echo "at the spawn")), api→ready $(jq .timings_ms.api_to_ready "$f") ms"
+    kill_checked "$f"
+  done
 
   # 7. Clean up; the pool holds what the hot files left need, and nothing Propel forgot.
   # Every snapshot but the build's (the two builds', the checkpoints').
