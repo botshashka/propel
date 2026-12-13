@@ -218,8 +218,9 @@ pub fn bspatch(old: &[u8], patch: &[u8]) -> std::result::Result<Vec<u8>, String>
         return Err(corrupt(&format!("a {new_len}-byte output")));
     }
     let (c, d) = (32 + ctrl_len as usize, 32 + (ctrl_len + diff_len) as usize);
-    // No block is ever longer than the output needs (a control triple per output byte at most),
-    // so a small patch never inflates into more than that.
+    // No block is ever longer than the output needs (a control triple per output byte at most;
+    // Paperclip's jbsdiff allocates `newsize + 1` for both diff and extra and writes the whole
+    // buffer), so a small patch never inflates into more than that.
     let new_len = new_len as u64;
     let block = |b: &[u8], what: &str, cap: u64| -> std::result::Result<Vec<u8>, String> {
         let mut out = Vec::new();
@@ -233,8 +234,8 @@ pub fn bspatch(old: &[u8], patch: &[u8]) -> std::result::Result<Vec<u8>, String>
         Ok(out)
     };
     let ctrl = block(&patch[32..c], "control", 24 * (new_len + 1))?;
-    let diff = block(&patch[c..d], "diff", new_len)?;
-    let extra = block(&patch[d..], "extra", new_len)?;
+    let diff = block(&patch[c..d], "diff", new_len + 1)?;
+    let extra = block(&patch[d..], "extra", new_len + 1)?;
     let new_len = new_len as usize;
     let mut new = vec![0u8; new_len];
     let (mut newpos, mut oldpos, mut ci, mut di, mut ei) = (0usize, 0i64, 0usize, 0usize, 0usize);

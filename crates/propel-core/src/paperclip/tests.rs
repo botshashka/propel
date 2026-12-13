@@ -64,6 +64,9 @@ fn bspatch_applies_diff_extra_and_seeks() {
     assert_eq!(bspatch(b"abc", &p).unwrap(), b"abc-abc\0\x01");
     // An empty output needs no control triple.
     assert_eq!(bspatch(b"x", &bsdiff(&[], &[], &[], 0)).unwrap(), b"");
+    // Paperclip's jbsdiff writes `newsize + 1` bytes for both diff and extra (trailing zeros).
+    let padded = bsdiff(&[(3, 2, 0)], &[0, 0, 0, 0, 0, 0], b"de\0\0\0\0", 5);
+    assert_eq!(bspatch(b"abc", &padded).unwrap(), b"abcde");
 }
 
 #[test]
@@ -99,13 +102,14 @@ fn bspatch_refuses_corrupt_patches() {
         ("control block ends early", bsdiff(&[(1, 0, 0)], &[0], &[], 5)),
         ("negative length", bsdiff(&[(-1, 0, 0)], &[], &[], 5)),
         ("diff run past the end", bsdiff(&[(6, 0, 0)], &[0; 5], &[], 5)),
-        // No block inflates past what the output needs: a bzip2 bomb is cut off.
+        // No block inflates past what the output needs (`new_len + 1` for jbsdiff's padded
+        // diff/extra buffers): a bzip2 bomb is cut off.
         (
-            "diff block inflates past 5 bytes",
-            bsdiff(&[(5, 0, 0)], &[0; 6], &[], 5),
+            "diff block inflates past 6 bytes",
+            bsdiff(&[(5, 0, 0)], &[0; 7], &[], 5),
         ),
         (
-            "extra block inflates past 5 bytes",
+            "extra block inflates past 6 bytes",
             bsdiff(&[(0, 5, 0)], &[], &[0; 1 << 20], 5),
         ),
         (
