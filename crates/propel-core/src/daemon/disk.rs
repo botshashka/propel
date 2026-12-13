@@ -1,4 +1,4 @@
-//! Background disk tiers (spec §5.4 step 10): the daemon commits a snapshot once its hot tier is
+//! Background disk tiers (spec §5.4 step 11): the daemon commits a snapshot once its hot tier is
 //! in place, then compresses the hot file into the disk tier in the background.
 //!
 //! One job per snapshot. `snapshots rm` cancels that snapshot's job and `prune` and shutdown

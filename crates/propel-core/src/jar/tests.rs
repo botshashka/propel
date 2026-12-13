@@ -271,7 +271,7 @@ fn folia_supported_reads_true_as_folia_does() {
         ("folia-supported: YeS\n", "says folia-supported: YeS"),
         ("folia-supported: \"true\n", "says folia-supported: \"true"),
         ("folia-supported: 1\n", "says folia-supported: 1"),
-        ("  folia-supported: true\n", "does not declare"),
+        ("  folia-supported: true\n", "can't read folia-supported"),
         ("# folia-supported: true\n", "does not declare"),
         ("folia-supported: # true\n", "does not declare"),
         ("folia-supported: true\nfolia-supported:\n", "does not declare"),
@@ -295,4 +295,204 @@ fn folia_supported_reads_true_as_folia_does() {
     assert!(folia_supported(&both).unwrap_err().contains("paper-plugin.yml"));
     let none = write_jar(dir.path(), "none.jar", &[("x", b"", false)]);
     assert!(folia_supported(&none).unwrap_err().contains("no plugin.yml"));
+}
+
+#[test]
+fn world_hook_finds_startup_plugins_and_bootstrappers() {
+    let dir = tempfile::tempdir().unwrap();
+    let jar = |name: &str, files: &[(&str, &str)]| {
+        let e: Vec<(&str, &[u8], bool)> = files.iter().map(|(n, b)| (*n, b.as_bytes(), true)).collect();
+        write_jar(dir.path(), name, &e)
+    };
+    let none = [
+        jar("a.jar", &[("plugin.yml", "name: A\nmain: a.A\n")]),
+        jar("b.jar", &[("plugin.yml", "name: B\nload: POSTWORLD\n")]),
+        jar("c.jar", &[("paper-plugin.yml", "name: C\nload: \"POSTWORLD\"\n")]),
+        // A nested key is not the plugin's load order.
+        jar(
+            "d.jar",
+            &[("plugin.yml", "name: D\ncommands:\n  load: STARTUP\n")],
+        ),
+        // `load:` alone is null (POSTWORLD); a BOM and CRLF read as SnakeYAML reads them.
+        jar("d2.jar", &[("plugin.yml", "load:\nname: D2\n")]),
+        jar(
+            "d3.jar",
+            &[("plugin.yml", "\u{feff}name: D3\r\nload: POSTWORLD\r\n")],
+        ),
+        jar(
+            "d4.jar",
+            &[("paper-plugin.yml", "---\n# c\nname: D4\nbootstrapper:\n")],
+        ),
+    ];
+    for j in &none {
+        assert_eq!(world_hook(j), None, "{}", j.display());
+    }
+    let hooked = [
+        (
+            jar("e.jar", &[("plugin.yml", "load: STARTUP\n")]),
+            "says load: STARTUP",
+        ),
+        (
+            jar("f.jar", &[("plugin.yml", "load: 'start-up'\n")]),
+            "says load: 'start-up'",
+        ),
+        (
+            jar("g.jar", &[("plugin.yml", "load: startup # early\n")]),
+            "says load: startup",
+        ),
+        (
+            jar(
+                "h.jar",
+                &[("paper-plugin.yml", "name: H\nbootstrapper: h.Boot\n")],
+            ),
+            "has a bootstrapper",
+        ),
+        (
+            jar(
+                "i.jar",
+                &[
+                    ("paper-plugin.yml", "load: STARTUP\n"),
+                    ("plugin.yml", "name: I\n"),
+                ],
+            ),
+            "paper-plugin.yml says load",
+        ),
+        (
+            jar(
+                "j.jar",
+                &[
+                    ("paper-plugin.yml", "name: J\n"),
+                    ("plugin.yml", "load: STARTUP\n"),
+                ],
+            ),
+            "plugin.yml says load",
+        ),
+        (jar("k.jar", &[("x.txt", "")]), "no plugin.yml"),
+        // What this reader doesn't follow is assumed to say STARTUP.
+        (
+            jar("l.jar", &[("plugin.yml", "name: L\nload:\n  STARTUP\n")]),
+            "can't read the load order",
+        ),
+        (
+            jar("m.jar", &[("plugin.yml", "{name: M, load: STARTUP}\n")]),
+            "can't read the load order",
+        ),
+        (
+            jar("n.jar", &[("plugin.yml", "  name: N\n  load: STARTUP\n")]),
+            "can't read the load order",
+        ),
+        (
+            jar("o.jar", &[("plugin.yml", "load: !!str STARTUP\n")]),
+            "can't read the load order",
+        ),
+        (
+            jar("p.jar", &[("plugin.yml", "\u{feff}load: STARTUP\n")]),
+            "says load: STARTUP",
+        ),
+        (
+            jar("q.jar", &[("plugin.yml", "name: Q\rload: STARTUP\r")]),
+            "says load: STARTUP",
+        ),
+        (
+            jar("r.jar", &[("plugin.yml", "load : STARTUP\t# early\n")]),
+            "says load: STARTUP",
+        ),
+        (
+            jar(
+                "s.jar",
+                &[("paper-plugin.yml", "name: S\nbootstrapper:\n  s.Boot\n")],
+            ),
+            "can't tell whether its paper-plugin.yml has a bootstrapper",
+        ),
+    ];
+    for (j, want) in &hooked {
+        let why = world_hook(j).unwrap_or_else(|| panic!("{}", j.display()));
+        assert!(why.contains(want), "{want}: {why}");
+    }
+    let garbage = dir.path().join("z.jar");
+    std::fs::write(&garbage, b"not a zip").unwrap();
+    assert!(world_hook(&garbage).unwrap().contains("can't be read"));
+    let dup = write_jar(
+        dir.path(),
+        "dup.jar",
+        &[("plugin.yml", b"a", false), ("plugin.yml", b"b", false)],
+    );
+    assert!(world_hook(&dup).unwrap().contains("plugin.yml can't be read"));
+}
+
+#[test]
+fn paperclip_lists_paths_and_manifest() {
+    assert!(plain_rel_path("26.3/paper-26.3.jar"));
+    assert!(plain_rel_path("org/a/a-1.0+b.jar"));
+    for bad in ["", "/abs", "a//b", "./a", "a/..", "a/b c", "a\\b", "a:b", "ä"] {
+        assert!(!plain_rel_path(bad), "{bad:?}");
+    }
+    assert_eq!(
+        parse_main_class(" org.bukkit.craftbukkit.Main\n").unwrap(),
+        "org.bukkit.craftbukkit.Main"
+    );
+    for bad in ["", "a..b", "1a", "a b", "a/b", &"a".repeat(600)] {
+        assert!(parse_main_class(bad).is_err(), "{bad:?}");
+    }
+    // Paper 26.3 build 277's patches.list, verbatim.
+    let real = "versions\ta362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6\t23d4cc5d62184e691d72f355a7699c5e38ba4b0003acd08bc1c2e422b0509738\tc4f91a9eda417d8c2ea72130ca97caa43e4bbc8149fb83e20f8969ce810637f0\t26.3/server-26.3.jar\t26.3/server-26.3.jar.patch\t26.3/paper-26.3.jar\n";
+    let p = parse_patches(real).unwrap();
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].location, "versions");
+    assert_eq!(p[0].original, "26.3/server-26.3.jar");
+    assert_eq!(p[0].patch, "26.3/server-26.3.jar.patch");
+    assert_eq!(p[0].output, "26.3/paper-26.3.jar");
+    assert_eq!(
+        p[0].output_sha256.to_string(),
+        "c4f91a9eda417d8c2ea72130ca97caa43e4bbc8149fb83e20f8969ce810637f0"
+    );
+    assert_eq!(parse_patches("\n").unwrap(), vec![]);
+    let sha = "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6";
+    for (bad, want) in [
+        ("versions\ta\tb", "7 tab-separated"),
+        (
+            &format!("other\t{sha}\t{sha}\t{sha}\ta\tb\tc") as &str,
+            "unknown location",
+        ),
+        (&format!("versions\tzz\t{sha}\t{sha}\ta\tb\tc"), "not a sha256"),
+        (
+            &format!("versions\t{sha}\t{sha}\t{sha}\t../a\tb\tc"),
+            "plain relative",
+        ),
+    ] {
+        let e = parse_patches(bad).unwrap_err();
+        assert!(e.contains(want), "{want}: {e}");
+    }
+    // Paper 26.3 build 277's MANIFEST.MF, verbatim.
+    let mf = "Manifest-Version: 1.0\r\nMain-Class: io.papermc.paperclip.Main\r\nEnable-Native-Access: ALL-UNNAMED\r\n\r\n";
+    assert_eq!(
+        manifest_attribute(mf, "enable-native-access").as_deref(),
+        Some("ALL-UNNAMED")
+    );
+    assert_eq!(manifest_attribute(mf, "Absent"), None);
+    // Continuation lines join; a later section isn't the main one.
+    let wrapped = "Main-Class: org.ex\n ample.Main\n\nName: x\nEnable-Native-Access: ALL-UNNAMED\n";
+    assert_eq!(
+        manifest_attribute(wrapped, "Main-Class").as_deref(),
+        Some("org.example.Main")
+    );
+    assert_eq!(manifest_attribute(wrapped, "Enable-Native-Access"), None);
+}
+
+#[test]
+fn copy_streams_an_entry_and_checks_it() {
+    let big = vec![7u8; 300_000];
+    let bytes = zip(&[("big", &big, true), ("s", b"stored", false)]);
+    let mut j = Jar::open(Cursor::new(bytes)).unwrap();
+    assert!(j.contains("big") && !j.contains("nope"));
+    let mut out = Vec::new();
+    assert_eq!(j.copy("big", 1 << 20, &mut out).unwrap(), Some(300_000));
+    assert_eq!(out, big);
+    let mut out = Vec::new();
+    assert_eq!(j.copy("nope", 10, &mut out).unwrap(), None);
+    assert!(
+        j.copy("big", 10, &mut out)
+            .unwrap_err()
+            .contains("more than the 10")
+    );
 }

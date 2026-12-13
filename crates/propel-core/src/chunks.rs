@@ -1,4 +1,4 @@
-//! `propel.chunks/v1` — the disk-tier memory image format (spec §5.4 step 10; the [H] chunkify
+//! `propel.chunks/v1` — the disk-tier memory image format (spec §5.4 step 11; the [H] chunkify
 //! format plus per-chunk integrity).
 //!
 //! A guest memory file is split into fixed `page_bytes` pages (2 MiB). Each non-zero page is

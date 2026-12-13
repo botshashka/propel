@@ -26,6 +26,8 @@ pub(crate) struct Script {
     /// Play packets sent after the join, then the server closes (or holds when `hold`).
     pub play_packets: usize,
     pub hold: bool,
+    /// After the play packets, one small packet every `.0` until `.1` were sent.
+    pub trickle: Option<(Duration, usize)>,
     /// Stop answering at this stage (the client must time out).
     pub stall: Option<Stage>,
     /// Raw bytes sent instead of the stage's first packet.
@@ -49,6 +51,7 @@ impl Default for Script {
             kick_config: None,
             play_packets: 3,
             hold: false,
+            trickle: None,
             stall: None,
             garbage: None,
             uuid: None,
@@ -66,7 +69,8 @@ struct Srv {
 }
 
 impl Srv {
-    fn send(&mut self, id: i32, payload: &[u8]) {
+    /// Whether the write went through (a hung-up client fails it, sooner or later).
+    fn send(&mut self, id: i32, payload: &[u8]) -> bool {
         let mut body = Vec::new();
         write_varint(&mut body, id);
         body.extend_from_slice(payload);
@@ -84,7 +88,7 @@ impl Srv {
         let mut out = Vec::new();
         write_varint(&mut out, body.len() as i32);
         out.extend(body);
-        let _ = self.s.write_all(&out);
+        self.s.write_all(&out).is_ok()
     }
 
     fn recv(&mut self) -> Option<(i32, Vec<u8>)> {
@@ -301,6 +305,14 @@ fn run(srv: &mut Srv, sc: &Script, seen: &Seen) {
     for i in 0..sc.play_packets {
         srv.send(0x30 + i as i32, &vec![i as u8; 1000 * (i + 1)]);
     }
+    if let Some((every, n)) = sc.trickle {
+        for _ in 0..n {
+            std::thread::sleep(every);
+            if !srv.send(0x26, &[0; 8]) {
+                return;
+            }
+        }
+    }
 }
 
 fn go(sc: Script) -> (Result<JoinReport, JoinError>, Seen) {
@@ -311,7 +323,7 @@ fn go_for(
     sc: Script,
     protocol: i32,
     timeout: Duration,
-    dwell: Duration,
+    dwell: impl Into<Dwell>,
 ) -> (Result<JoinReport, JoinError>, Seen) {
     let (addr, seen) = fake_server(sc, || {});
     (join(addr, protocol, WARMUP_PLAYER, timeout, dwell), seen)
@@ -551,6 +563,80 @@ fn malformed_streams_are_protocol_errors() {
         ..Script::default()
     });
     assert!(r.unwrap_err().to_string().contains("VarInt"));
+}
+
+#[test]
+fn the_dwell_ends_once_the_server_goes_quiet_but_not_before_its_minimum_or_after_its_maximum() {
+    // Wall-clock bounds here are lower bounds, or upper bounds many seconds wide: a loaded CI
+    // runner can stall either thread for hundreds of milliseconds, and the fake server's
+    // trickle runs on its own clock, not the client's.
+    let stay = |dwell: Dwell, trickle: Option<(Duration, usize)>| {
+        let (addr, _) = fake_server(
+            Script {
+                hold: true,
+                trickle,
+                ..Script::default()
+            },
+            || {},
+        );
+        let r = join(addr, 777, WARMUP_PLAYER, Duration::from_secs(30), dwell).unwrap();
+        (r.total_ms - r.play_ms, r.play_packets)
+    };
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    let burst = u32::try_from(Script::default().play_packets).unwrap();
+
+    // A burst, then nothing: kept open until the minimum, then the quiet ends it (long before
+    // the maximum).
+    let d = Dwell {
+        min: Duration::from_millis(400),
+        quiet: Duration::from_millis(50),
+        max: Duration::from_secs(20),
+    };
+    let (t, n) = stay(d, None);
+    assert!(t >= ms(d.min) - 1.0, "ended before its minimum: {t}");
+    assert!(t < ms(d.max) / 2.0, "the quiet should have ended it: {t}");
+    assert_eq!(n, burst);
+
+    // Packets every 40 ms for 2 s, far past the minimum and past minimum + quiet: each one
+    // keeps it open, so all are counted. A stall under ~1 s between two of them can't end it.
+    let d = Dwell {
+        min: Duration::from_millis(100),
+        quiet: Duration::from_secs(1),
+        max: Duration::from_secs(25),
+    };
+    let (t, n) = stay(d, Some((Duration::from_millis(40), 50)));
+    assert_eq!(n, burst + 50, "a packet came after the dwell ended ({t} ms)");
+    assert!(t >= ms(d.quiet) - 1.0, "{t}");
+    assert!(t < ms(d.max) / 2.0, "the quiet should have ended it: {t}");
+
+    // A server that never goes quiet (a packet every 20 ms for 20 s, against a 10 s quiet): only
+    // the maximum ends it.
+    let d = Dwell {
+        min: Duration::from_millis(100),
+        quiet: Duration::from_secs(10),
+        max: Duration::from_millis(500),
+    };
+    let (t, n) = stay(d, Some((Duration::from_millis(20), 1000)));
+    assert!(t >= ms(d.max) - 1.0, "ended before its maximum: {t}");
+    assert!(t < ms(d.quiet), "ran past its maximum: {t}");
+    assert!(n < burst + 1000, "{n}");
+
+    let t0 = Instant::now();
+    let dwell = Dwell {
+        min: Duration::from_millis(300),
+        max: Duration::from_millis(900),
+        quiet: Duration::from_millis(150),
+    };
+    assert_eq!(dwell.until(t0, t0), t0 + Duration::from_millis(300));
+    let late = t0 + Duration::from_millis(400);
+    assert_eq!(dwell.until(t0, late), late + Duration::from_millis(150));
+    assert_eq!(
+        dwell.until(t0, t0 + Duration::from_secs(5)),
+        t0 + Duration::from_millis(900)
+    );
+    let fixed = Dwell::from(Duration::from_millis(200));
+    assert_eq!(fixed.until(t0, late), t0 + Duration::from_millis(200));
+    assert!(PLAY_DWELL.min < PLAY_DWELL.max && PLAY_DWELL.quiet < PLAY_DWELL.min);
 }
 
 #[test]

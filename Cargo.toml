@@ -34,6 +34,8 @@ thiserror = "2"
 toml = "1.2"
 zstd = "0.14"
 flate2 = "1.1"
+# Paperclip's bsdiff patches are bzip2 blocks; the default backend is pure Rust (libbz2-rs-sys).
+bzip2 = "0.6"
 tar = "0.4.46"
 # rustls on ring: pure Rust + a little C/asm that `cargo zigbuild` cross-compiles (aws-lc-rs would
 # need cmake for every musl target).

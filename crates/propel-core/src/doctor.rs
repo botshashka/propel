@@ -368,6 +368,49 @@ fn hugepages_check(f: &HostFacts, c: &probe::Classification) -> Check {
     }
 }
 
+/// The fix for THP that isn't `always`: now, and for every boot.
+const THP_FIX: &str = "echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled; to keep it, boot with transparent_hugepage=always";
+
+/// Transparent hugepages. Under nested virtualization every 4 KiB host page behind a guest's
+/// memory is a separate fault through two levels of page tables; with THP `always` the host
+/// backs it with 2 MiB pages, which is what makes a cold boot and a restore's first touches fast.
+/// Apple's nested KVM needs it (a cold boot takes over 10 minutes without): a failure there; any
+/// other nested host is warned; bare metal passes either way. `None`: an x86 host whose THP
+/// setting isn't readable (no THP in the kernel), which has nothing to fix.
+fn thp_check(f: &HostFacts, env: EnvClass) -> Option<Check> {
+    let sel = f.thp.as_deref().and_then(probe::sysfs_choice);
+    if sel.is_none() && f.arch == Arch::X86_64 {
+        return None;
+    }
+    let sel = sel.unwrap_or("unknown");
+    let title = "Transparent hugepages";
+    Some(if backing::thp_always(f.thp.as_deref()) {
+        check("thp", title, Status::Pass, "always")
+    } else if env == EnvClass::AppleVzNested {
+        check(
+            "thp",
+            title,
+            Status::Fail,
+            format!("{sel}: cold boots take over 10 minutes on Apple nested KVM without `always`"),
+        )
+        .fix(THP_FIX)
+    } else if env != EnvClass::BareMetal {
+        check(
+            "thp",
+            title,
+            Status::Warn,
+            format!("{sel}: nested guests boot and fault in memory slowly without `always`"),
+        )
+        .detail(format!(
+            "{env}: each 4 KiB host page behind guest memory faults through two levels of page tables; \
+             `always` backs it with 2 MiB pages"
+        ))
+        .fix(THP_FIX)
+    } else {
+        check("thp", title, Status::Pass, sel.to_owned())
+    })
+}
+
 fn uffd_check(f: &HostFacts) -> Check {
     const T: &str = "userfaultfd";
     match &f.uffd {
@@ -481,26 +524,7 @@ pub fn linux_report_for(
     checks.push(hugepages_check(f, &c));
     checks.push(uffd_check(f));
 
-    if f.arch == Arch::Aarch64 {
-        let always = backing::thp_always(f.thp.as_deref());
-        let sel = f
-            .thp
-            .as_deref()
-            .and_then(probe::sysfs_choice)
-            .unwrap_or("unknown");
-        let t = if always {
-            check("thp", "Transparent hugepages", Status::Pass, "always")
-        } else if c.env == EnvClass::AppleVzNested {
-            check(
-                "thp",
-                "Transparent hugepages",
-                Status::Fail,
-                format!("{sel}: cold boots take over 10 minutes on Apple nested KVM without `always`"),
-            )
-            .fix("echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled")
-        } else {
-            check("thp", "Transparent hugepages", Status::Pass, sel.to_owned())
-        };
+    if let Some(t) = thp_check(f, c.env) {
         checks.push(t);
     }
     if f.arch == Arch::X86_64 {

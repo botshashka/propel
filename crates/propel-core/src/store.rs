@@ -5,6 +5,9 @@
 //! $PROPEL_HOME/images/sha256-<bake key>.ext4    0444 baked server layers (+ .json: bytes, sha256)
 //!             images/.tmp-<op>.ext4             bake scratch
 //!             blobs/sha256/<hex>                inputs: paper and plugin jars, files, world tars
+//!             patched/sha256-<key>/              a Paperclip patched once (versions/, libraries/)
+//!             patched/sha256-<key>.json          its record, written last ([`crate::paperclip`])
+//!             worlds/sha256-<key>.tar            a cached base world (+ .json, written last)
 //!             recipes/<recipe_hash>/{recipe.json,lock.json}
 //!             snapshots/<id>/{manifest.json,vmstate,boot.log,mem.chunks,mem.index.json}
 //!             snapshots/.staging/<op>/          a snapshot being committed
@@ -20,6 +23,7 @@
 //!             instances/<id>/                   one restored instance: spawn.json, state.json,
 //!                                               holder.lock, reserved.json, sockets, logs
 //!             locks/bake-<key>.lock             one bake per bake key at a time
+//!             locks/patch-<key>.lock            one patch of a Paperclip at a time
 //! ```
 
 pub use crate::assets::download::Check;
@@ -119,6 +123,52 @@ impl Store {
     /// The per-bake-key lock (on the run tmpfs): one bake of a key at a time.
     pub fn bake_lock(&self, key: &Digest) -> PathBuf {
         self.run.join("locks").join(format!("bake-{}.lock", key.hex()))
+    }
+    /// Patched Paperclips ([`crate::paperclip`]).
+    pub fn patched_dir(&self) -> PathBuf {
+        self.home.join("patched")
+    }
+    /// A patched Paperclip's tree, named by its [`crate::paperclip::key`].
+    pub fn patched(&self, key: &Digest) -> PathBuf {
+        self.patched_dir().join(key.file_stem())
+    }
+    /// Its record: present only once the tree is complete.
+    pub fn patched_meta(&self, key: &Digest) -> PathBuf {
+        self.patched_dir().join(format!("{}.json", key.file_stem()))
+    }
+    pub fn patched_tmp(&self, op: &str) -> PathBuf {
+        self.patched_dir().join(format!("{IMAGE_TMP_PREFIX}{op}"))
+    }
+    /// One patch of a Paperclip at a time.
+    pub fn patch_lock(&self, key: &Digest) -> PathBuf {
+        self.run.join("locks").join(format!("patch-{}.lock", key.hex()))
+    }
+    /// Cached base worlds ([`crate::build::world`]).
+    pub fn worlds_dir(&self) -> PathBuf {
+        self.home.join("worlds")
+    }
+    /// A cached base world (a tar of the level directories), named by its world key.
+    pub fn world(&self, key: &Digest) -> PathBuf {
+        self.worlds_dir().join(format!("{}.tar", key.file_stem()))
+    }
+    /// Its record: present only once the tar is complete.
+    pub fn world_meta(&self, key: &Digest) -> PathBuf {
+        self.worlds_dir().join(format!("{}.json", key.file_stem()))
+    }
+    /// One writer or reader of a cached world at a time.
+    pub fn world_lock(&self, key: &Digest) -> PathBuf {
+        self.run.join("locks").join(format!("world-{}.lock", key.hex()))
+    }
+    pub fn world_tmp(&self, op: &str) -> PathBuf {
+        self.worlds_dir().join(format!("{IMAGE_TMP_PREFIX}{op}.tar"))
+    }
+    /// The key a `patched/` or `worlds/` entry is named by (its tree, tar or record).
+    pub fn cache_key(name: &str) -> Option<Digest> {
+        let stem = name
+            .strip_suffix(".tar")
+            .or_else(|| name.strip_suffix(".json"))
+            .unwrap_or(name);
+        Digest::from_file_stem(stem)
     }
     pub fn recipes_dir(&self) -> PathBuf {
         self.home.join("recipes")

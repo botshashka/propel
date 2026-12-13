@@ -136,7 +136,7 @@ fn defaults_apply_to_a_minimal_recipe() {
     assert_eq!(r.snapshot, SnapshotSpec::default());
     assert_eq!(r.snapshot.ready, ReadyCondition::Slp);
     assert!(r.snapshot.prep && r.snapshot.debug_exec);
-    assert_eq!(r.snapshot.settle.as_secs(), DEFAULT_SETTLE_SECS);
+    assert_eq!(r.snapshot.settle.as_millis(), DEFAULT_SETTLE_MS);
     assert_eq!(r.snapshot.warmup_join, None);
     assert!(r.warmup_join() && !r.online_mode());
 }

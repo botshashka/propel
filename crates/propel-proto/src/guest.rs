@@ -237,6 +237,41 @@ pub struct LaunchJava {
     /// Arguments after `-jar <jar>`.
     #[serde(default = "default_server_args")]
     pub server_args: Vec<String>,
+    /// Start `main_class` on `classpath` (`-cp`) instead of `-jar <jar>`: a Paperclip the host
+    /// already patched ([`DirectLaunch`]). Absent for every other image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<DirectLaunch>,
+}
+
+/// A direct launch: `java <args> -cp <classpath> <main_class> <server_args>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectLaunch {
+    /// A Java class name (`org.bukkit.craftbukkit.Main`).
+    pub main_class: String,
+    /// Plain relative paths (no `:`), joined with `:`.
+    pub classpath: Vec<String>,
+}
+
+/// Whether `p` is a plain relative path inside the server dir: no empty, `.` or `..` component,
+/// not absolute, no NUL.
+fn plain_relative(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('/')
+        && !p.contains('\0')
+        && !p.split('/').any(|c| c.is_empty() || c == "." || c == "..")
+}
+
+/// Whether `s` is a Java binary class name: `.`-separated identifiers of ASCII letters, digits,
+/// `_` and `$`, none starting with a digit.
+fn java_class_name(s: &str) -> bool {
+    s.len() <= 512
+        && s.split('.').all(|id| {
+            let mut cs = id.chars();
+            cs.next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+                && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        })
 }
 
 /// The server jar, relative to the server directory.
@@ -375,6 +410,7 @@ impl LaunchConfig {
                 args: java_args,
                 jar: default_jar(),
                 server_args: default_server_args(),
+                direct: None,
             },
             network: LaunchNetwork::default(),
             vm: LaunchVm::default(),
@@ -428,12 +464,24 @@ impl LaunchConfig {
             }
         }
         let jar = &self.java.jar;
-        if jar.is_empty()
-            || jar.starts_with('/')
-            || jar.contains('\0')
-            || jar.split('/').any(|c| c.is_empty() || c == "." || c == "..")
-        {
+        if !plain_relative(jar) {
             return bad(format!("java.jar {jar:?} must be a plain relative path"));
+        }
+        if let Some(d) = &self.java.direct {
+            if !java_class_name(&d.main_class) {
+                return bad(format!(
+                    "java.direct.main_class {:?} is not a Java class name",
+                    d.main_class
+                ));
+            }
+            if d.classpath.is_empty() {
+                return bad("java.direct.classpath is empty".into());
+            }
+            if let Some(c) = d.classpath.iter().find(|c| !plain_relative(c) || c.contains(':')) {
+                return bad(format!(
+                    "java.direct.classpath entry {c:?} must be a plain relative path without `:`"
+                ));
+            }
         }
         if self.network.egress == LaunchEgress::None && !self.network.dns.is_empty() {
             return bad("network.dns must be empty when egress is none".into());
@@ -450,14 +498,33 @@ impl LaunchConfig {
         Ok(())
     }
 
-    /// `argv` of the server process (argv[0] is [`JAVA`]).
+    /// `argv` of the server process (argv[0] is [`JAVA`]): `-jar <jar>`, or a direct launch's
+    /// `-cp <classpath> <main class>`.
     pub fn java_argv(&self) -> Vec<String> {
         let mut v = vec![JAVA.to_owned()];
         v.extend(self.java.args.iter().cloned());
-        v.push("-jar".into());
-        v.push(self.java.jar.clone());
+        match &self.java.direct {
+            Some(d) => {
+                v.push("-cp".into());
+                v.push(d.classpath.join(":"));
+                v.push(d.main_class.clone());
+            }
+            None => {
+                v.push("-jar".into());
+                v.push(self.java.jar.clone());
+            }
+        }
         v.extend(self.java.server_args.iter().cloned());
         v
+    }
+
+    /// The files the server's start needs, relative to the server dir: the jar, or a direct
+    /// launch's class path.
+    pub fn start_files(&self) -> Vec<&str> {
+        match &self.java.direct {
+            Some(d) => d.classpath.iter().map(String::as_str).collect(),
+            None => vec![self.java.jar.as_str()],
+        }
     }
 }
 
@@ -618,6 +685,44 @@ mod tests {
         );
     }
 
+    fn direct(main: &str, cp: &[&str]) -> DirectLaunch {
+        DirectLaunch {
+            main_class: main.into(),
+            classpath: cp.iter().map(|c| (*c).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_direct_launch_starts_the_main_class_on_its_class_path() {
+        let mut c = sample();
+        assert_eq!(c.start_files(), ["paper.jar"]);
+        c.java.direct = Some(direct(
+            "org.bukkit.craftbukkit.Main",
+            &["versions/26.3/paper-26.3.jar", "libraries/a/b-1.jar"],
+        ));
+        let back = LaunchConfig::parse(&c.to_json()).unwrap();
+        assert_eq!(back, c);
+        let argv = back.java_argv();
+        let n = argv.len();
+        assert_eq!(
+            &argv[n - 4..],
+            [
+                "-cp",
+                "versions/26.3/paper-26.3.jar:libraries/a/b-1.jar",
+                "org.bukkit.craftbukkit.Main",
+                "--nogui"
+            ]
+        );
+        assert!(!argv.contains(&"-jar".to_owned()));
+        assert_eq!(
+            back.start_files(),
+            ["versions/26.3/paper-26.3.jar", "libraries/a/b-1.jar"]
+        );
+        // Absent from an image that starts its jar.
+        assert!(!String::from_utf8(sample().to_json()).unwrap().contains("direct"));
+        assert!(java_class_name("io.papermc.paperclip.Main$1") && java_class_name("_x"));
+    }
+
     #[test]
     fn launch_config_rejects_every_invalid_shape() {
         type Break = Box<dyn Fn(&mut LaunchConfig)>;
@@ -636,6 +741,34 @@ mod tests {
             ("java.jar", Box::new(|c| c.java.jar = "./x.jar".into())),
             ("java.jar", Box::new(|c| c.java.jar = String::new())),
             ("java.jar", Box::new(|c| c.java.jar = "x\0.jar".into())),
+            (
+                "java.direct.main_class",
+                Box::new(|c| c.java.direct = Some(direct("org.x.1Main", &["a.jar"]))),
+            ),
+            (
+                "java.direct.main_class",
+                Box::new(|c| c.java.direct = Some(direct("org..Main", &["a.jar"]))),
+            ),
+            (
+                "java.direct.main_class",
+                Box::new(|c| c.java.direct = Some(direct(&"a".repeat(513), &["a.jar"]))),
+            ),
+            (
+                "java.direct.classpath is empty",
+                Box::new(|c| c.java.direct = Some(direct("Main", &[]))),
+            ),
+            (
+                "java.direct.classpath entry",
+                Box::new(|c| c.java.direct = Some(direct("Main", &["a.jar", "../b.jar"]))),
+            ),
+            (
+                "java.direct.classpath entry",
+                Box::new(|c| c.java.direct = Some(direct("Main", &["a.jar:b.jar"]))),
+            ),
+            (
+                "java.direct.classpath entry",
+                Box::new(|c| c.java.direct = Some(direct("Main", &["/abs.jar"]))),
+            ),
             (
                 "must be empty",
                 Box::new(|c| c.network.dns = vec![Ipv4Addr::new(1, 1, 1, 1)]),

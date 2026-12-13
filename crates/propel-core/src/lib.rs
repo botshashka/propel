@@ -49,6 +49,7 @@ pub mod manifest;
 pub mod mc;
 pub mod net;
 pub mod pagesource;
+pub mod paperclip;
 pub mod probe;
 pub mod recipe;
 pub mod remote;

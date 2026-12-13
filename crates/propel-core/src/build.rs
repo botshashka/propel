@@ -21,19 +21,21 @@ use crate::manifest::{
 };
 use crate::recipe::{ReadyCondition, Recipe, ServerType};
 use crate::resolve::{Request, Resolver};
-use crate::resolved::{ArtifactRole, ResolvedRecipe};
+use crate::resolved::{ArtifactRole, ImageKind, ResolvedRecipe};
 use crate::snapshots::{self, DiskReport, hot::HotEnv};
 use crate::store::{self, Store};
 use crate::vm::{Hypervisor, Ready, StagingDir, VmSpec};
 use crate::vsock::Control;
 use crate::{PropelError, Result};
+
+pub mod world;
 use jiff::{SignedDuration, Timestamp};
 use propel_proto::api::{BuildPhase, PortProto, PortRole};
 use propel_proto::control::{ForgetPlayerResult, HealthResult, Op, PREP_GC_TIMEOUT, PrepResult};
-use propel_proto::guest::{GAME_PORT, GuestMode, LAUNCH_PATH, LaunchEgress};
+use propel_proto::guest::{DirectLaunch, GAME_PORT, GuestMode, LAUNCH_PATH, LaunchConfig, LaunchEgress};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -227,11 +229,82 @@ pub fn verify_fabric(store: &Store, r: &ResolvedRecipe, tree: &Path) -> Result<(
     Ok(())
 }
 
-/// A baked server image in the store.
+/// A server image in the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BakedImage {
     path: PathBuf,
     meta: ImageMeta,
+    kind: ImageKind,
+    /// It starts a patched Paperclip directly.
+    direct: bool,
+}
+
+/// The smallest `vm.run_mib` a single-boot build runs with: the server's first start (its
+/// world, its default files) writes into the overlay's RAM.
+pub const SINGLE_BOOT_MIN_RUN_MIB: u32 = 256;
+
+/// How a build makes its server image (§5.4 steps 2–3).
+#[derive(Debug, Clone)]
+pub struct ImagePlan {
+    /// The image's `launch.json`: a direct launch when the Paperclip is patched.
+    pub launch: LaunchConfig,
+    pub patched: Option<crate::paperclip::Record>,
+    /// [`ImageKind::FirstStart`]: no bake boot, the snapshot boot is the server's first start.
+    pub kind: ImageKind,
+    pub world: WorldPlan,
+    /// The image's bake key.
+    pub key: Digest,
+}
+
+/// What the build does with the base world cache ([`world`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorldPlan {
+    /// Not cached, and why.
+    Off(String),
+    /// A cached world is staged into the image.
+    Stage {
+        key: Digest,
+        record: world::Record,
+        plugins: BTreeSet<Sha256Hex>,
+    },
+    /// The bake generates the world (pre-joined with `warmup_join`) and caches it.
+    Save {
+        key: Digest,
+        plugins: BTreeSet<Sha256Hex>,
+    },
+}
+
+/// Why a recipe whose Paperclip is patched still needs a bake boot, or `None`: single boot. The
+/// bake boot is the server's first start with egress `nat` (a plugin may download what it needs,
+/// as LuckPerms does its storage drivers); a snapshot boot has the recipe's egress, so a recipe
+/// with plugins goes single-boot only with `egress = "nat"`.
+pub fn single_boot_refusal(r: &ResolvedRecipe) -> Option<String> {
+    let plugin_jar = r.artifacts.iter().any(|a| {
+        a.role == ArtifactRole::Plugin
+            || a.dest
+                .strip_prefix("plugins/")
+                .is_some_and(|f| f.ends_with(".jar") && !f.contains('/'))
+    });
+    if plugin_jar && r.network.egress != crate::recipe::Egress::Nat {
+        return Some(
+            "its plugins may download what they need on their first start, which the bake does with egress"
+                .into(),
+        );
+    }
+    if r.vm.run_mib < SINGLE_BOOT_MIN_RUN_MIB {
+        return Some(format!(
+            "vm.run_mib {} is below the {SINGLE_BOOT_MIN_RUN_MIB} MiB the first start's writes need in RAM",
+            r.vm.run_mib
+        ));
+    }
+    None
+}
+
+/// The `level-seed` a single-boot image pins when the recipe sets none: derived from its bake
+/// key, so every image of the recipe — and a volume's first start from it — generates the same
+/// world (a baked image carries its world instead).
+pub fn pinned_seed(key: &Digest) -> i64 {
+    i64::from_le_bytes(key.0[..8].try_into().expect("8 bytes"))
 }
 
 /// What this build's snapshot is called and how long it lives (the options over the recipe).
@@ -347,7 +420,7 @@ pub fn server_properties(r: &ResolvedRecipe) -> String {
     s
 }
 
-/// Assembles the server directory (§5.4 step 2.1) from the blob store: every artifact at its
+/// Assembles the server directory (§5.4 step 3.1) from the blob store: every artifact at its
 /// `dest` (the world tar unpacked; the seeds a Paperclip or custom jar finds, the forwarding
 /// secret), the [`ResolvedRecipe::default_files`] no artifact replaced (Velocity's
 /// `velocity.toml` among them), a Minecraft server's `eula.txt` and `server.properties`, and
@@ -383,6 +456,48 @@ pub fn stage_server_dir(store: &Store, r: &ResolvedRecipe, dir: &Path) -> Result
     let parent = launch.parent().expect("LAUNCH_PATH has a parent");
     std::fs::create_dir_all(parent).map_err(|e| PropelError::io("create", parent, e))?;
     crate::fsx::write_atomic(&launch, &r.launch_config().to_json(), 0o644)
+}
+
+/// The server directory of an image made by `plan` ([`stage_server_dir`], then): a patched
+/// Paperclip's tree in place of its jar and seeds, the plan's `launch.json`, a single-boot
+/// image's pinned `level-seed`, and a cached base world.
+pub fn stage_image_dir(store: &Store, r: &ResolvedRecipe, plan: &ImagePlan, dir: &Path) -> Result<()> {
+    stage_server_dir(store, r, dir)?;
+    let write = |name: &str, body: &[u8]| crate::fsx::write_atomic(&dir.join(name), body, 0o644);
+    if let Some(p) = &plan.patched {
+        // Paperclip never runs: its jar and the vanilla jar it patched stay out of the image.
+        // Any other seed (a plugin, a config) stays.
+        for a in r.artifacts.iter().filter(|a| {
+            a.role == ArtifactRole::ServerJar
+                || (a.role == ArtifactRole::Seed && a.sha256 == p.vanilla_sha256)
+        }) {
+            crate::fsx::remove_any(&dir.join(&a.dest))?;
+        }
+        crate::paperclip::stage(store, p, dir)?;
+    }
+    let staged_world = match &plan.world {
+        WorldPlan::Stage { key, plugins, .. } => {
+            let _lock = crate::fsx::lock_file(&store.world_lock(key), true)?;
+            // Gone or replaced since the plan: the server generates its world instead.
+            world::stage(store, key, plugins, dir)?.is_some()
+        }
+        _ => false,
+    };
+    if plan.kind == ImageKind::FirstStart && !staged_world && !r.properties.contains_key("level-seed") {
+        let mut props = server_properties(r);
+        props.push_str(&format!("level-seed={}\n", pinned_seed(&plan.key)));
+        write("server.properties", props.as_bytes())?;
+    }
+    crate::fsx::write_atomic(&dir.join(LAUNCH_PATH), &plan.launch.to_json(), 0o644)
+}
+
+/// The progress line of a plan that stages a cached world.
+fn staged_world_line(record: &world::Record) -> String {
+    format!(
+        "cached base world ({} KiB{})",
+        record.bytes >> 10,
+        if record.prejoined { ", pre-joined" } else { "" }
+    )
 }
 
 /// The fingerprint a snapshot of `r` taken on `host` will have.
@@ -593,15 +708,17 @@ impl Builder<'_> {
             .min_by(snapshots::newest_first))
     }
 
-    /// §5.4 step 2: the server image, from the bake cache or baked now. A per-key lock makes
-    /// concurrent builds of one recipe bake it once: the second waits, then finds it cached.
+    /// §5.4 steps 2–3: the server image, from the bake cache or made now ([`ImagePlan`]). A
+    /// per-key lock makes concurrent builds of one recipe make it once: the second waits, then
+    /// finds it cached.
     fn image(
         &self,
         r: &ResolvedRecipe,
         timings: &mut BTreeMap<String, f64>,
         progress: &mut dyn FnMut(BuildPhase, String),
     ) -> Result<(BakedImage, bool)> {
-        let key = r.bake_key(&self.host.assets_hash);
+        let plan = self.plan(r, timings, progress);
+        let key = plan.key;
         let t = Instant::now();
         let lock_path = self.store.bake_lock(&key);
         let _bake_lock = match crate::fsx::lock_file(&lock_path, false)? {
@@ -617,11 +734,154 @@ impl Builder<'_> {
         if let Some(meta) = self.cached_image(&key) {
             progress(BuildPhase::Bake, format!("cached image {}", key.short()));
             let path = self.store.image(&key);
-            return Ok((BakedImage { path, meta }, true));
+            return Ok((
+                BakedImage {
+                    path,
+                    meta,
+                    kind: plan.kind,
+                    direct: plan.patched.is_some(),
+                },
+                true,
+            ));
         }
-        let image = self.bake(r, &key, progress)?;
-        timings.insert("bake".to_owned(), ms_since(t));
+        let image = match plan.kind {
+            ImageKind::FirstStart => {
+                let i = self.first_start_image(r, &plan, progress)?;
+                timings.insert("image".to_owned(), ms_since(t));
+                i
+            }
+            ImageKind::Baked => {
+                let i = self.bake(r, &plan, progress)?;
+                timings.insert("bake".to_owned(), ms_since(t));
+                i
+            }
+        };
         Ok((image, false))
+    }
+
+    /// How this build makes its image: a Paper-family server whose Paperclip patches cleanly
+    /// starts directly, and goes single-boot unless [`single_boot_refusal`]; anything else is
+    /// baked the classic way. Never fails: whatever can't be used is reported and left out.
+    fn plan(
+        &self,
+        r: &ResolvedRecipe,
+        timings: &mut BTreeMap<String, f64>,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> ImagePlan {
+        let mut launch = r.launch_config();
+        let patched = self.patched(r, timings, progress);
+        if let Some(p) = &patched {
+            if p.native_access {
+                // What the Paperclip's manifest grants a `-jar` start.
+                launch.java.args.push("--enable-native-access=ALL-UNNAMED".into());
+            }
+            launch.java.direct = Some(DirectLaunch {
+                main_class: p.main_class.clone(),
+                classpath: p.classpath.clone(),
+            });
+        }
+        let kind = match (&patched, single_boot_refusal(r)) {
+            (Some(_), None) => ImageKind::FirstStart,
+            (Some(_), Some(why)) => {
+                progress(BuildPhase::Bake, format!("baking: {why}"));
+                ImageKind::Baked
+            }
+            (None, _) => ImageKind::Baked,
+        };
+        let world = match world::eligible(self.store, r) {
+            Err(why) => WorldPlan::Off(why),
+            Ok(plugins) => {
+                let key = world::key(r, &self.host.assets_hash);
+                // A single-boot image with no recipe `level-seed` generates its world from the
+                // seed its key pins: a cached world (another seed) would make its content depend
+                // on the cache.
+                let seeded = r.properties.contains_key("level-seed");
+                match world::usable(self.store, &key, &plugins) {
+                    Some(_) if kind == ImageKind::FirstStart && !seeded => WorldPlan::Off(
+                        "a single-boot build without a level-seed generates its world from its pinned seed"
+                            .into(),
+                    ),
+                    Some(record) => WorldPlan::Stage { key, record, plugins },
+                    None if kind == ImageKind::FirstStart => {
+                        WorldPlan::Off("a single-boot build keeps its world in RAM".into())
+                    }
+                    None => WorldPlan::Save { key, plugins },
+                }
+            }
+        };
+        let key = r.bake_key_with(&self.host.assets_hash, &launch, kind);
+        ImagePlan {
+            launch,
+            patched,
+            kind,
+            world,
+            key,
+        }
+    }
+
+    /// The patched tree of a Paper-family server's Paperclip ([`crate::paperclip`]), patched
+    /// now unless cached; `None` (reported) when it isn't a Paperclip, its vanilla jar isn't one
+    /// of the recipe's inputs, or anything about it is unexpected.
+    fn patched(
+        &self,
+        r: &ResolvedRecipe,
+        timings: &mut BTreeMap<String, f64>,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> Option<crate::paperclip::Record> {
+        if !r.server.kind.paper_family() {
+            return None;
+        }
+        let title = r.server.kind.title();
+        let classic = |why: String| format!("direct launch unavailable ({why}): Paperclip starts {title}");
+        let server = r.server.sha256;
+        let ctx = match crate::jar::download_context(&self.store.blob(&server)) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                progress(BuildPhase::Bake, classic("not a Paperclip".into()));
+                return None;
+            }
+            Err(e) => {
+                progress(BuildPhase::Bake, classic(e));
+                return None;
+            }
+        };
+        let seeded = r.server.vanilla == Some(ctx.sha256)
+            || r.artifacts
+                .iter()
+                .any(|a| a.role == ArtifactRole::Seed && a.sha256 == ctx.sha256);
+        if !seeded || !self.store.blob(&ctx.sha256).is_file() {
+            progress(
+                BuildPhase::Bake,
+                classic(format!("its vanilla jar sha256:{} isn't seeded", ctx.sha256)),
+            );
+            return None;
+        }
+        let t = Instant::now();
+        match crate::paperclip::ensure(self.store, server, ctx.sha256) {
+            Ok((rec, cached)) => {
+                if cached {
+                    progress(
+                        BuildPhase::Bake,
+                        format!("patched {title} cached (direct launch)"),
+                    );
+                } else {
+                    timings.insert("patch".to_owned(), ms_since(t));
+                    progress(
+                        BuildPhase::Bake,
+                        format!(
+                            "patched {title} once ({} files, {:.1} s): direct launch",
+                            rec.files.len(),
+                            t.elapsed().as_secs_f64()
+                        ),
+                    );
+                }
+                Some(rec)
+            }
+            Err(e) => {
+                progress(BuildPhase::Bake, classic(e));
+                None
+            }
+        }
     }
 
     fn cached_image(&self, key: &Digest) -> Option<ImageMeta> {
@@ -631,31 +891,90 @@ impl Builder<'_> {
         (len == meta.bytes).then_some(meta)
     }
 
-    /// stage → `mke2fs` → bake boot (rw drive, egress `nat`) → fsck → shrink → hash → publish
-    /// `images/sha256-<key>.ext4` (0444), then its record (whose presence means the image is
-    /// complete).
-    fn bake(
+    /// Packs the staged server dir into `images/.tmp-<op>.ext4` (2 GiB of sparse scratch room
+    /// for a bake's writes).
+    fn pack(
         &self,
         r: &ResolvedRecipe,
-        key: &Digest,
+        plan: &ImagePlan,
+        op: &str,
         progress: &mut dyn FnMut(BuildPhase, String),
-    ) -> Result<BakedImage> {
-        let op = store::op_id();
-        let staging = self.store.shm_staging(&op).join("server");
-        let staging_guard = RemoveOnDrop::new(self.store.shm_staging(&op));
+    ) -> Result<(PathBuf, RemoveOnDrop, u64)> {
+        let staging = self.store.shm_staging(op).join("server");
+        let _staging_guard = RemoveOnDrop::new(self.store.shm_staging(op));
         progress(BuildPhase::Bake, "assembling the server directory".into());
-        stage_server_dir(self.store, r, &staging)?;
-        boot::check_server_dir(&staging, &r.launch_config())?;
+        stage_image_dir(self.store, r, plan, &staging)?;
+        boot::check_server_dir(&staging, &plan.launch)?;
         let images = self.store.images_dir();
         std::fs::create_dir_all(&images).map_err(|e| PropelError::io("create", &images, e))?;
-        let tmp = self.store.image_tmp(&op);
+        let tmp = self.store.image_tmp(op);
         let tmp_guard = RemoveOnDrop::new(&tmp);
         let mib = boot::image_mib(crate::assets::rootfs::tree_bytes(&staging)?, GuestMode::Bake);
         self.images.pack(&staging, &tmp, mib)?;
-        drop(staging_guard);
-        let launch = r.launch_config();
+        Ok((tmp, tmp_guard, mib))
+    }
+
+    /// shrink → hash → publish `images/sha256-<key>.ext4` (0444), then its record (whose
+    /// presence means the image is complete).
+    fn publish_image(&self, plan: &ImagePlan, tmp: &Path, tmp_guard: RemoveOnDrop) -> Result<BakedImage> {
+        let bytes = self.images.shrink(tmp, IMAGE_SLACK_MIB)?;
+        let sha256 = sha256_file(tmp).map_err(|e| PropelError::io("read", tmp, e))?;
+        let meta = ImageMeta { bytes, sha256 };
+        let path = self.store.image(&plan.key);
+        crate::fsx::publish(tmp, &path, 0o444)?;
+        tmp_guard.disarm();
+        crate::fsx::write_json(&self.store.image_meta(&plan.key), &meta, 0o444)?;
+        Ok(BakedImage {
+            path,
+            meta,
+            kind: plan.kind,
+            direct: plan.patched.is_some(),
+        })
+    }
+
+    /// A single-boot image: the server dir as staged, never started (no bake boot).
+    fn first_start_image(
+        &self,
+        r: &ResolvedRecipe,
+        plan: &ImagePlan,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> Result<BakedImage> {
+        let op = store::op_id();
+        let (tmp, tmp_guard, _) = self.pack(r, plan, &op, progress)?;
+        if let WorldPlan::Stage { record, .. } = &plan.world {
+            progress(BuildPhase::Bake, staged_world_line(record));
+        }
+        progress(
+            BuildPhase::Bake,
+            format!(
+                "single boot: no bake; {} starts for the first time in the snapshot boot",
+                r.server.kind.title()
+            ),
+        );
+        self.publish_image(plan, &tmp, tmp_guard)
+    }
+
+    /// stage → `mke2fs` → bake boot (rw drive; egress `nat` unless the server needs nothing) →
+    /// fsck → (Fabric: verify) → (cache its world) → shrink → hash → publish.
+    fn bake(
+        &self,
+        r: &ResolvedRecipe,
+        plan: &ImagePlan,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> Result<BakedImage> {
+        let op = store::op_id();
+        let (tmp, tmp_guard, mib) = self.pack(r, plan, &op, progress)?;
+        let launch = &plan.launch;
         let bake_egress = LaunchEgress::for_mode(GuestMode::Bake, &launch.network);
         let title = r.server.kind.title();
+        match &plan.world {
+            WorldPlan::Stage { record, .. } => progress(BuildPhase::Bake, staged_world_line(record)),
+            WorldPlan::Off(why) if r.server.kind.paper_family() => {
+                progress(BuildPhase::Bake, format!("base world not cached: {why}"))
+            }
+            WorldPlan::Off(_) => {}
+            WorldPlan::Save { .. } => {}
+        }
         progress(
             BuildPhase::Bake,
             format!(
@@ -663,6 +982,9 @@ impl Builder<'_> {
                 match r.server.kind {
                     ServerType::Fabric => "Fabric's launcher downloads the game".to_owned(),
                     ServerType::Velocity => "Velocity writes its defaults".to_owned(),
+                    ref k if k.paper_family() && plan.patched.is_some() => {
+                        format!("{title} starts directly, patched")
+                    }
                     ref k if k.paper_family() && r.bake_offline() => {
                         "Paperclip patches the seeded vanilla jar".to_owned()
                     }
@@ -675,22 +997,42 @@ impl Builder<'_> {
                 },
             ),
         );
+        // A world that is cached is joined once first (`warmup_join`), so its chunks are
+        // generated and saved with it: every later warmup join finds them on disk.
+        let prejoin = matches!(plan.world, WorldPlan::Save { .. }) && r.snapshot.warmup_join;
+        let mut prejoined = false;
         // Cold boots run on 4 KiB memory: hugepages nothing needs go back first (spec §3.3),
         // then the boot's RAM is held against every other admission until it is gone.
         self.hot_env.release(&self.hot_kind);
         let room = self
             .hot_env
             .room(u64::from(r.vm.memory_mib) << 20, crate::instance::RamUse::Build)?;
-        let report = self.hv.bake(&VmSpec {
-            id: format!("bake-{}", store::op_suffix(&op)),
-            server_image: tmp.clone(),
-            vcpus: r.vm.vcpus,
-            mem_mib: r.vm.memory_mib,
-            egress: bake_egress,
-            extra_ports: Vec::new(),
-            ready: Ready::Slp,
-            ready_timeout: READY_TIMEOUT,
-        })?;
+        let report = {
+            let progress = &mut *progress;
+            let prejoined = &mut prejoined;
+            let mut during = |h: &crate::vm::VmHandle| -> Result<()> {
+                if !prejoin {
+                    return Ok(());
+                }
+                boot::stop_checkpoint("before the bake's pre-join")?;
+                let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT)?;
+                *prejoined = warmup_join(h, &mut ctl, r, progress)?.is_some();
+                Ok(())
+            };
+            self.hv.bake(
+                &VmSpec {
+                    id: format!("bake-{}", store::op_suffix(&op)),
+                    server_image: tmp.clone(),
+                    vcpus: r.vm.vcpus,
+                    mem_mib: r.vm.memory_mib,
+                    egress: bake_egress,
+                    extra_ports: Vec::new(),
+                    ready: Ready::Slp,
+                    ready_timeout: READY_TIMEOUT,
+                },
+                &mut during,
+            )?
+        };
         drop(room);
         progress(
             BuildPhase::Bake,
@@ -725,17 +1067,37 @@ impl Builder<'_> {
             }
             verify_fabric(self.store, r, &out)?;
         }
-        let bytes = self.images.shrink(&tmp, IMAGE_SLACK_MIB)?;
-        let sha256 = sha256_file(&tmp).map_err(|e| PropelError::io("read", &tmp, e))?;
-        let meta = ImageMeta { bytes, sha256 };
-        let path = self.store.image(key);
-        crate::fsx::publish(&tmp, &path, 0o444)?;
-        tmp_guard.disarm();
-        crate::fsx::write_json(&self.store.image_meta(key), &meta, 0o444)?;
-        Ok(BakedImage { path, meta })
+        if let WorldPlan::Save { key, plugins } = &plan.world {
+            let scratch = self.store.shm_staging(&op).join("world");
+            let _lock = crate::fsx::lock_file(&self.store.world_lock(key), true)?;
+            match world::save(
+                self.store,
+                self.images,
+                &tmp,
+                &scratch,
+                key,
+                r,
+                plugins,
+                prejoined,
+            ) {
+                Ok(Some(rec)) => progress(
+                    BuildPhase::Bake,
+                    format!(
+                        "cached the base world ({} KiB{})",
+                        rec.bytes >> 10,
+                        if rec.prejoined { ", pre-joined" } else { "" }
+                    ),
+                ),
+                Ok(None) => {}
+                // The image is good either way: the next build generates the world again.
+                Err(e) => progress(BuildPhase::Bake, format!("base world not cached: {e}")),
+            }
+            let _ = crate::fsx::remove_any(&self.store.shm_staging(&op));
+        }
+        self.publish_image(plan, &tmp, tmp_guard)
     }
 
-    /// §5.4 steps 3–10.
+    /// §5.4 steps 4–11.
     fn snapshot(
         &self,
         r: &ResolvedRecipe,
@@ -1017,6 +1379,15 @@ fn new_manifest(t: Taken<'_>) -> Manifest {
                 ),
             ),
             ("slot".to_owned(), json!(t.vm.slot)),
+            // How the image was made: `first_start` (single boot) or `baked`.
+            (
+                "image".to_owned(),
+                json!(match t.image.kind {
+                    ImageKind::FirstStart => "first_start",
+                    ImageKind::Baked => "baked",
+                }),
+            ),
+            ("direct_launch".to_owned(), json!(t.image.direct)),
             (SNAPSHOT_LOG_OFFSET.to_owned(), json!(t.log_end)),
             ("snapshot_guest_uptime_ms".to_owned(), json!(t.guest_uptime_ms)),
         ])

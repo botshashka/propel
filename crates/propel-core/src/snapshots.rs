@@ -1,4 +1,4 @@
-//! The snapshot store (spec §2.1, §5.4 steps 8–10): committing a snapshot, its hot and disk memory
+//! The snapshot store (spec §2.1, §5.4 steps 9–11): committing a snapshot, its hot and disk memory
 //! tiers, and the lifecycle commands — `ls`, `inspect`, `rm`, `prune`, `warm`.
 //!
 //! A snapshot is visible only once `snapshots/<id>/manifest.json` exists: commit makes the
@@ -299,7 +299,7 @@ pub fn tier_lock_path(store: &Store, id: &str) -> PathBuf {
     store.run.join("warm").join(format!("{id}.lock"))
 }
 
-/// Marks `m`'s disk tier as being written in the background (`pending`, spec §5.4 step 10): the
+/// Marks `m`'s disk tier as being written in the background (`pending`, spec §5.4 step 11): the
 /// daemon commits a snapshot as soon as its hot tier is in place and compresses after.
 pub fn mark_disk_pending(m: &mut Manifest) {
     m.artifacts.mem.tiers.disk = Some(DiskTier {
@@ -1578,6 +1578,15 @@ pub fn prune(
     for p in stamp::stale_records(store) {
         plan.path(p, PruneReason::Leftover);
     }
+    for p in children(&store.patched_dir())
+        .into_iter()
+        .chain(children(&store.worlds_dir()))
+    {
+        // A tree or tar a crash left half-written, or a record's temp sibling.
+        if Store::is_image_tmp(&file_name(&p)) || is_temp(&p) {
+            plan.path(p, PruneReason::Leftover);
+        }
+    }
     for dir in [store.blobs_dir(), store.snapshots_dir(), store.home.clone()] {
         for p in children(&dir).into_iter().filter(|p| is_temp(p)) {
             plan.path(p, PruneReason::Leftover);
@@ -1757,6 +1766,8 @@ pub fn prune(
         .map(|m| store.recipe_dir(&m.fingerprint.recipe_hash))
         .collect();
     let mut live_blobs: HashSet<Sha256Hex> = HashSet::new();
+    // The patched Paperclips and base worlds a surviving recipe's next build would reuse.
+    let mut live_caches: HashSet<crate::digest::Digest> = HashSet::new();
     let mut blob_gc = gc;
     for p in children(&store.recipes_dir()) {
         if !live_recipes.contains(&p) {
@@ -1773,7 +1784,14 @@ pub fn prune(
             .ok()
             .and_then(|b| serde_json::from_slice::<ResolvedRecipe>(&b).ok())
         {
-            Some(r) => live_blobs.extend(r.artifacts.iter().map(|a| a.sha256)),
+            Some(r) => {
+                live_blobs.extend(r.artifacts.iter().map(|a| a.sha256));
+                let assets = survivors
+                    .iter()
+                    .filter(|m| store.recipe_dir(&m.fingerprint.recipe_hash) == p)
+                    .map(|m| m.fingerprint.assets_hash);
+                live_caches.extend(cache_keys(&r, assets));
+            }
             None => {
                 warnings.push(format!(
                     "{} is unreadable: no blob was collected",
@@ -1809,6 +1827,17 @@ pub fn prune(
         }
     }
 
+    if blob_gc {
+        for p in children(&store.patched_dir())
+            .into_iter()
+            .chain(children(&store.worlds_dir()))
+        {
+            if Store::cache_key(&file_name(&p)).is_some_and(|k| !live_caches.contains(&k)) {
+                plan.path(p, PruneReason::Unreferenced);
+            }
+        }
+    }
+
     let freed_bytes = plan.items.iter().map(|(_, p)| p.bytes).sum();
     if !req.dry_run {
         for (action, _) in &plan.items {
@@ -1826,6 +1855,25 @@ pub fn prune(
         kept: survivors.into_iter().map(|m| m.id).collect(),
         warnings,
     })
+}
+
+/// The `patched/` and `worlds/` keys a build of `r` would use: its Paperclip patched against
+/// each vanilla jar it seeds, and its base world under each of its snapshots' `assets_hash`.
+fn cache_keys(
+    r: &ResolvedRecipe,
+    assets: impl Iterator<Item = crate::digest::Digest>,
+) -> Vec<crate::digest::Digest> {
+    let vanillas = r.server.vanilla.into_iter().chain(
+        r.artifacts
+            .iter()
+            .filter(|a| a.role == crate::resolved::ArtifactRole::Seed)
+            .map(|a| a.sha256),
+    );
+    let mut keys: Vec<_> = vanillas
+        .map(|v| crate::paperclip::key(&r.server.sha256, &v))
+        .collect();
+    keys.extend(assets.map(|a| crate::build::world::key(r, &a)));
+    keys
 }
 
 /// A snapshot's own bytes: its dir plus its hot file.

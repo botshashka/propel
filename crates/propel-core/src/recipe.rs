@@ -440,16 +440,19 @@ pub struct SnapshotSpec {
     pub warmup_join: Option<bool>,
 }
 
-/// The default `snapshot.settle`: long enough for the post-boot burst (chunk saves, plugin
-/// timers) to pass, short enough not to dominate a build.
-pub const DEFAULT_SETTLE_SECS: u64 = 3;
+/// The default `snapshot.settle`: the pause before the snapshot, after the server is ready and
+/// its warmup (join) done, so the work the join left (its chunks unloading and, on a first
+/// start, their first save) lands before the pause instead of in every restore. Half a second
+/// left that work to the restores: on a first-start image, `uffd` restores faulted half as many
+/// pages again before their first SLP (IT-8 median 178 → 337 ms).
+pub const DEFAULT_SETTLE_MS: u64 = 3000;
 
 impl Default for SnapshotSpec {
     fn default() -> Self {
         Self {
             ready: ReadyCondition::Slp,
             warmup: Vec::new(),
-            settle: HumanDuration::from_secs(DEFAULT_SETTLE_SECS),
+            settle: HumanDuration::from_millis(DEFAULT_SETTLE_MS),
             prep: true,
             max_age: HumanDuration::from_secs(7 * 86_400),
             debug_exec: true,

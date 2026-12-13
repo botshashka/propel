@@ -1563,7 +1563,7 @@ fingerprint hashes and image paths are shortened):
   "name": "lp-demo",
   "schema": "propel.snapshot/v1",
   "state": "ready",
-  "stats": {"boot_to_ready_ms": 12382.413, "settle_ms": 3000.069, "snapshot_log_offset": 15764, "…": "…"},
+  "stats": {"boot_to_ready_ms": 12382.413, "direct_launch": true, "image": "baked", "settle_ms": 500.069, "snapshot_log_offset": 15764, "…": "…"},
   "eligible": true,
   "ineligible_reasons": [],
   "hot_state": "present",

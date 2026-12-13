@@ -27,7 +27,7 @@ cargo-zigbuild clippy --workspace --all-targets --target aarch64-unknown-linux-m
 cargo-zigbuild clippy --workspace --exclude propel-guest-init --all-targets --target x86_64-pc-windows-gnu -- -D warnings   # Windows cross-check (windows.yml tests on windows-latest)
 PROPEL_LINUX_X86_64=… cargo xtask dist --target x86_64-pc-windows-msvc   # on Windows: propel.exe with the linux-x86_64 dist embedded
 sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r 'select(.profile.test) | .executable')" --ignored   # root-only tests (Linux)
-PROPEL=… IT=… tests/it/run.sh <build|it2|…|it22|it22net|it14fabric|it21|upgrade|tight|cleanup>   # KVM ITs against propel.service (root; `build` first; see kvm-it.yml); it21 = gVisor (after `setup`, with `--backend gvisor` on a KVM host); tight = a 6 GiB Mac's VM
+PROPEL=… IT=… tests/it/run.sh <build|it2|…|it22|it22net|it14fabric|it21|upgrade|tight|cleanup>   # KVM ITs against propel.service (root; `build` first; see kvm-it.yml); it21 = gVisor (after `setup`, with `--backend gvisor` on a KVM host); tight = a 6 GiB Mac's VM; `percentiles` = the p50/p95/p99 table
 PROPEL_CHAOS_SEED=… PROPEL_CHAOS_STEPS=… cargo test -p propel-core hostmodel   # the capacity chaos run over a simulated host (64 seeds × 200 steps by default)
 ```
 
@@ -53,8 +53,14 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   paper/vanilla/velocity with `jar` or `url` + `sha256` and `seed_files`; `eula` required for
   Minecraft servers and refused for Velocity, `[server.properties]` vs `[server.velocity]`,
   `plugins` vs Fabric's `mods`), `velocity` (the generated `velocity.toml` with Propel's defaults
-  and the recipe's table merged over it), `jar` (a minimal zip reader: Paperclip's
-  `download-context`, bundled `libraries.list`, Folia's `folia-supported`), `resolved` (`recipe_hash` =
+  and the recipe's table merged over it), `jar` (a minimal zip reader over any `Read + Seek`: Paperclip's
+  `download-context`, `patches.list`, `main-class`, bundled `libraries.list`/`versions.list`
+  (strict relative paths), Folia's `folia-supported`, `world_hook`: a plugin with `load: STARTUP` or
+  a Paper `bootstrapper`, or YAML it can't follow), `paperclip` (Paperclip's patching done
+  natively on the host: bsdiff over bzip2, no block inflating past what the output needs, every
+  output checked against its listed sha256 and every patch's output on a list; `ensure` patches once per (server,
+  vanilla) under `patched/sha256-<key>/` with a `propel.patched/v1` record, `stage` copies the
+  tree into an image re-hashing it, a mismatch drops the record), `resolved` (`recipe_hash` =
   sha256 of RFC 8785 JCS of the resolved recipe), `lock` (`propel.lock`), `manifest`
   (`propel.snapshot/v1`), `eligibility` (restore truth table), `chunks` (`propel.chunks/v1`;
   `write_chunks_parallel` compresses on `THREADS` = 4, byte-identical to `write_chunks`;
@@ -71,7 +77,7 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `assets` (embedded `assets.lock.toml` → `AssetPlan` → `assets_hash`; `LocalBuildProvider`
   downloads with retry + sha256, pulls the OCI base, builds the rootfs with `mke2fs -d`),
   `setup` (group, KVM MSR reports off now and in modprobe.d, `--ci` udev rule, systemd units
-  through a `Runner`; `--backend gvisor` writes `serve --backend gvisor` into the unit), `doctor` (checks → report), `tool` (the host binaries Propel runs:
+  through a `Runner`; `--backend gvisor` writes `serve --backend gvisor` into the unit), `doctor` (checks → report; THP not `always` warns on any nested host, fails on Apple nested KVM), `tool` (the host binaries Propel runs:
   e2fsprogs, `cp`). `fsx` holds the file primitives everything shares: atomic
   `write_atomic` / `write_json` / `publish` (temp sibling + fsync + rename), `remove_any`,
   `RemoveOnDrop`, `lock_file` / `lock_file_shared` / `try_lock` (std's file locks: flock, or
@@ -103,17 +109,25 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   answers — `serve_status`, `legacy_status`, `login_disconnect`, `asleep_status` — and
   the console-safe `transfer_host` / `safe_player` / `transfer_command`), `mc::join` (the
   build's warmup join: an offline login as `PropelWarmup` through configuration into Play, at the
-  SLP's protocol, compression and Known Packs handled, bounded by one deadline),
+  SLP's protocol, compression and Known Packs handled, bounded by one deadline; `PLAY_DWELL` stays
+  in Play ≥ 1 s, then until 250 ms of quiet, ≤ 2 s),
   `console` (ANSI stripping for `--expect`), `boot` (server images, readiness,
   `boot::linux::Instance` — a booted VM whose one resource guard tears everything down in order
   on drop). Build stack: `resolve` (Fill v3 for paper/folia/velocity, Purpur v2 (md5 checked,
   sha256 TOFU), Fabric Meta + Maven `.sha256` + Mojang (`resolve::fabric`, `resolve::mojang`),
   custom jars and seeds, Modrinth v2 per loader, url, path, files, world → verified blobs +
   `propel.lock`; a Paperclip's vanilla jar is seeded from its `download-context`, so its bake runs
-  with egress none unless a plugin may fetch its libraries; `resolve::world` is the deterministic tar), `store` (the `$PROPEL_HOME`
+  with egress none unless a plugin may fetch its libraries; `resolve::fetch` queues every blob
+  download and fetches them after the API calls on a pool of 4, in queue order for errors and
+  digests, and reads a Paperclip's context through HTTP Range (`Ranged`: the tail, then the
+  entry, never a range bigger than asked; a 200 keeps the whole jar; only a Mojang vanilla URL is
+  fetched on its word) so its vanilla jar downloads beside it, the context re-read
+  from the verified jar (`confirm`); `resolve::world` is the deterministic tar), `store` (the `$PROPEL_HOME`
   / `/run/propel` layout, content-addressed blobs, snapshot and instance ids, `store.lock`: builds
   and spawns share it, `rm`/`prune`/`warm` take it alone; `run/locks/bake-<key>.lock` makes
-  concurrent builds of one image bake it once; `run/warm/<id>.lock` orders preparing a hot tier
+  concurrent builds of one image bake it once; `patched/` the patched Paperclips and `worlds/`
+  the cached base worlds (`run/locks/patch-<key>.lock`, `world-<key>.lock`; `prune` drops what no
+  surviving recipe would reuse, and their `.tmp-` leftovers); `run/warm/<id>.lock` orders preparing a hot tier
   against restores using it; `run/dump/<op>` is a hugetlbfs host's snapshot staging, a tmpfs
   mounted `huge=always` (plain tmpfs where refused) at the daemon's start (after its sweep) and
   required before a hugetlbfs hot tier or a dump, beside `run/shm`, never in it, so small
@@ -121,8 +135,20 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   pages it grew; `files_pages` counts what its own hot files hold: the probe and `backing` credit
   those towards the one-snapshot-plus-one-instance need, so a restart never refuses over its own
   cache), `vm` (the `RunningVm` → `PausedVm` typestate and the
-  `Hypervisor` trait; `fc::vm::Firecracker` implements it on Linux; `Hypervisor::backend()` names it), `build` (the §5.4 pipeline
-  over a `Hypervisor` and `ImageOps`, so unit tests drive it with fakes; the bake's egress per type
+  `Hypervisor` trait; `fc::vm::Firecracker` implements it on Linux; `Hypervisor::backend()` names it;
+  `Hypervisor::bake` runs a `during` hook against the running bake VM), `build` (the §5.4 pipeline
+  over a `Hypervisor` and `ImageOps`, so unit tests drive it with fakes; `plan` makes an
+  `ImagePlan`: a Paper-family server whose Paperclip patches cleanly starts directly
+  (`launch.json`'s `java.direct`: `-cp` + its main class, `--enable-native-access` when its
+  manifest asks; anything else keeps `-jar`), and with no plugin jar (unless egress `nat`) and
+  `run_mib` ≥ 256 skips the bake: a `first_start` image (bake key with `"image":"first_start"`,
+  `level-seed` pinned from it unless the recipe sets one) that the snapshot boot starts for the
+  first time; otherwise a classic bake, whose world `build::world` caches (`propel.world/v1`,
+  keyed by all but the plugins; pre-joined through the bake hook with `warmup_join`; reused only
+  with no plugin that can shape a world and every plugin it ran with still present (exactly
+  those, when pre-joined; by a single boot only with the recipe's own `level-seed`); a level
+  dir the guest made a symlink is never followed); stats
+  `image` (`first_start` | `baked`) and `direct_launch`; the bake's egress per type
   (`ResolvedRecipe::bake_offline`), and after a Fabric bake `verify_fabric` checks every library and
   the vanilla jar extracted from the image against the lock; the bake writes the
   default `bukkit.yml` (`connection-throttle: -1`) unless `[[files]]` brings one, and with
@@ -394,7 +420,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   the commit is owned by a guard, so a failed build leaves only what `prune` removes anyway.
 - **The bake key is the image content**: the server, artifacts, properties, the default files
   the bake writes (`bukkit.yml`; their digests are in `recipe_hash` too) and the whole
-  `launch.json` (heap, `run_mib`/`tmp_mib`, egress, `debug_exec`) plus `assets_hash`. The VM shape
+  `launch.json` (heap, `run_mib`/`tmp_mib`, egress, `debug_exec`, a direct launch's class path)
+  plus `assets_hash`, and whether the image is baked or first-started. The VM shape
   (except through a defaulted heap), extra ports and snapshot steps stay out: changing them
   re-snapshots, never re-bakes.
 - **Runtime inputs are pinned by sha256** in `assets/assets.lock.toml`, and a mismatch is

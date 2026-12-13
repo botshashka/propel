@@ -150,12 +150,12 @@ fn a_missing_object_is_not_retried() {
 #[test]
 fn the_stall_budget_ends_an_instance_whose_store_is_too_slow() {
     let (m, src) = remote(FetchPolicy {
-        stall_budget: Duration::from_millis(300),
+        stall_budget: Duration::from_millis(800),
         ..quick()
     });
-    // Each load stalls 200 ms past `STALL`. Wide margins: a slow runner may overshoot each
-    // delay by up to 100 ms.
-    m.set_delay(STALL + Duration::from_millis(200));
+    // Each load stalls 450 ms past `STALL`. Wide margins: a slow CI runner may overshoot
+    // the first delay by up to 350 ms and still let the second load start within budget.
+    m.set_delay(STALL + Duration::from_millis(450));
     // Checked before each request: the second starts within budget (and finishes past it).
     src.read_at(0, &mut [0; 4]).unwrap();
     src.read_at(2 * PAGE, &mut [0; 4]).unwrap();

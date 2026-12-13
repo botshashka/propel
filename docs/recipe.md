@@ -500,7 +500,8 @@ Fields named `sha256` take 64 lowercase hex characters. `sha512` in the lock tak
 
 The baked server image carries `.propel/launch.json` (schema `propel.launch/v1`), which guest init
 reads at boot. It contains the full JVM argument list, the jar (`paper.jar`) and its arguments
-(`--nogui`), the network (`egress` and the IPv4 `dns` list), `vm.run_mib` / `vm.tmp_mib`, and
+(`--nogui`) — or, for a Paperclip Propel patched on the host, `direct`: the main class and its
+class path (`versions/…`, `libraries/…`), started with `-cp` instead of `-jar` — the network (`egress` and the IPv4 `dns` list), `vm.run_mib` / `vm.tmp_mib`, and
 `debug_exec`.
 
 ## How inputs are resolved
@@ -696,6 +697,43 @@ files the bake writes (`defaults`: path → content), and the whole `launch.json
 whose key already has an image reuses it, and concurrent builds of one key bake it only once.
 `assets_hash` covers Propel's pinned runtime inputs and guest payload, so a Propel release that
 changes them re-bakes everything.
+
+### Patched once, started directly
+
+Paper, Folia and Purpur ship as a Paperclip: a jar that patches the vanilla server on its first
+start. Propel applies those patches on the host instead, once per (server jar, vanilla jar) pair,
+checking every file against the sha256 the Paperclip lists, and keeps the result in
+`patched/`. The image then holds the patched server and its libraries, and the JVM starts the
+server's main class directly. A Paperclip Propel can't read or patch exactly is used as before
+(the build says why: `direct launch unavailable (…)`).
+
+### Single-boot builds
+
+With the server patched, Propel skips the bake boot when nothing needs it: no plugins at all
+(any plugin may download libraries on its first start, which the bake does with egress `nat`; a
+`plugins/*.jar` placed by `[[files]]` or `seed_files` counts) unless the recipe's own egress is
+`"nat"`, so the snapshot boot can, and `vm.run_mib` ≥ 256 MiB for what a first start writes. The image is packed as is, and the
+snapshot boot is the server's first start (world generation included); the build reads `single
+boot: no bake`, and the snapshot's `stats.image` is `first_start` (`baked` otherwise). Such an
+image has a bake key of its own, and its `server.properties` pins `level-seed` (derived from
+that key) unless the recipe sets one, so a volume created from it generates the same world on its
+first start. A single-boot image starts from a cached base world (below) only when the recipe
+sets `level-seed` itself: a cached world generated from another seed would make the image's
+content depend on the cache.
+
+### Base world cache
+
+A Paper-family bake keeps the world it generated (with `warmup_join`, after one join loaded the
+spawn chunks; players' files and the session lock dropped) in `worlds/`, keyed by everything that
+shapes a fresh world except the plugins: the server, every property, every file and seed,
+Propel's default files and `assets_hash`. A later bake of the same key — a plugin added or
+updated — starts from that world instead of generating one. A world is neither kept nor reused
+when the recipe brings its own `[world]`, has mods, or has a plugin that may shape the world
+before it exists (`load: STARTUP`, or a Paper plugin's `bootstrapper`), and it is reused only
+while every plugin it ran with is still in the recipe — exactly those plugins, for a pre-joined
+world, whose joined chunks were generated with every plugin enabled (a plugin added since may
+populate new chunks). `snapshots prune` removes patched servers
+and worlds that no remaining snapshot's recipe would reuse.
 
 ### What re-bakes and what only re-snapshots
 
