@@ -284,6 +284,14 @@ mod tests {
         );
 
         let mut r = resolved(PAPER, |_| {});
+        r.artifacts.push(crate::resolved::Artifact {
+            role: ArtifactRole::Mod,
+            dest: "mods/m.jar".into(),
+            sha256: Sha256Hex([6; 32]),
+        });
+        assert_eq!(eligible(&e.store, &r).unwrap_err(), "a mod may shape the world");
+
+        let mut r = resolved(PAPER, |_| {});
         r.server.kind = crate::recipe::ServerType::Fabric;
         assert!(
             eligible(&e.store, &r)
@@ -302,8 +310,10 @@ mod tests {
     }
 
     /// An image whose `extract` copies from a directory.
+    #[cfg(unix)]
     struct Dir(Option<std::path::PathBuf>);
 
+    #[cfg(unix)]
     impl ImageOps for Dir {
         fn pack(&self, _: &Path, _: &Path, _: u64) -> Result<()> {
             unreachable!()

@@ -136,6 +136,9 @@ pub fn summary(
                 "  bake {}  ·  boot→ready {}  ·  snapshot path {}",
                 if m.stats.contains_key("bake_ms") {
                     secs("bake_ms")
+                } else if m.stats.contains_key("image_ms") {
+                    // Single boot: the image was packed, and the snapshot boot first-started it.
+                    format!("none ({} single boot)", secs("image_ms"))
                 } else {
                     "cached".to_owned()
                 },

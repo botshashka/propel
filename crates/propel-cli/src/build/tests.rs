@@ -143,6 +143,14 @@ fn the_summary_reads_well() {
     m.artifacts.mem.tiers.hot = None;
     let v = summary(&m, false, None, took, p, true);
     assert!(v[2].starts_with("  bake cached"), "{}", v[2]);
+    m.stats.insert("image_ms".into(), serde_json::json!(1500.0));
+    let single = summary(&m, false, None, took, p, true);
+    assert!(
+        single[2].starts_with("  bake none (1.5 s single boot)  ·"),
+        "{}",
+        single[2]
+    );
+    m.stats.remove("image_ms");
     assert!(v[3].ends_with("hot none"), "{}", v[3]);
     assert_eq!(v[4], "  disk tier none (--store memory: lost on reboot)");
     let terse = summary(&m, false, None, took, p, false);
