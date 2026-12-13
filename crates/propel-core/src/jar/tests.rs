@@ -271,7 +271,7 @@ fn folia_supported_reads_true_as_folia_does() {
         ("folia-supported: YeS\n", "says folia-supported: YeS"),
         ("folia-supported: \"true\n", "says folia-supported: \"true"),
         ("folia-supported: 1\n", "says folia-supported: 1"),
-        ("  folia-supported: true\n", "does not declare"),
+        ("  folia-supported: true\n", "can't read folia-supported"),
         ("# folia-supported: true\n", "does not declare"),
         ("folia-supported: # true\n", "does not declare"),
         ("folia-supported: true\nfolia-supported:\n", "does not declare"),
@@ -312,6 +312,16 @@ fn world_hook_finds_startup_plugins_and_bootstrappers() {
         jar(
             "d.jar",
             &[("plugin.yml", "name: D\ncommands:\n  load: STARTUP\n")],
+        ),
+        // `load:` alone is null (POSTWORLD); a BOM and CRLF read as SnakeYAML reads them.
+        jar("d2.jar", &[("plugin.yml", "load:\nname: D2\n")]),
+        jar(
+            "d3.jar",
+            &[("plugin.yml", "\u{feff}name: D3\r\nload: POSTWORLD\r\n")],
+        ),
+        jar(
+            "d4.jar",
+            &[("paper-plugin.yml", "---\n# c\nname: D4\nbootstrapper:\n")],
         ),
     ];
     for j in &none {
@@ -358,6 +368,42 @@ fn world_hook_finds_startup_plugins_and_bootstrappers() {
             "plugin.yml says load",
         ),
         (jar("k.jar", &[("x.txt", "")]), "no plugin.yml"),
+        // What this reader doesn't follow is assumed to say STARTUP.
+        (
+            jar("l.jar", &[("plugin.yml", "name: L\nload:\n  STARTUP\n")]),
+            "can't read the load order",
+        ),
+        (
+            jar("m.jar", &[("plugin.yml", "{name: M, load: STARTUP}\n")]),
+            "can't read the load order",
+        ),
+        (
+            jar("n.jar", &[("plugin.yml", "  name: N\n  load: STARTUP\n")]),
+            "can't read the load order",
+        ),
+        (
+            jar("o.jar", &[("plugin.yml", "load: !!str STARTUP\n")]),
+            "can't read the load order",
+        ),
+        (
+            jar("p.jar", &[("plugin.yml", "\u{feff}load: STARTUP\n")]),
+            "says load: STARTUP",
+        ),
+        (
+            jar("q.jar", &[("plugin.yml", "name: Q\rload: STARTUP\r")]),
+            "says load: STARTUP",
+        ),
+        (
+            jar("r.jar", &[("plugin.yml", "load : STARTUP\t# early\n")]),
+            "says load: STARTUP",
+        ),
+        (
+            jar(
+                "s.jar",
+                &[("paper-plugin.yml", "name: S\nbootstrapper:\n  s.Boot\n")],
+            ),
+            "can't tell whether its paper-plugin.yml has a bootstrapper",
+        ),
     ];
     for (j, want) in &hooked {
         let why = world_hook(j).unwrap_or_else(|| panic!("{}", j.display()));

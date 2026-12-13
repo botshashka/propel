@@ -2357,6 +2357,35 @@ mod fast {
     }
 
     #[test]
+    fn a_custom_paperclips_other_seeds_stay_in_its_image() {
+        let fx = Fx::new();
+        let clip = crate::paperclip::tests::fixture();
+        std::fs::copy(&clip.clip, fx.dir.join("fork.jar")).unwrap();
+        let vanilla = std::fs::read(&clip.vanilla).unwrap();
+        let extra: &[u8] = b"extra: true\n";
+        let recipe = fx.recipe(&format!(
+            "[server]\ntype = \"paper\"\njar = \"fork.jar\"\neula = true\nseed_files = [\n\
+             {{ dest = \"cache/mojang_26.3.jar\", url = \"https://piston.test/v.jar\", sha256 = \"{}\" }},\n\
+             {{ dest = \"config/extra.yml\", url = \"https://seed.test/extra.yml\", sha256 = \"{}\" }},\n]\n\
+             {SNAP}warmup_join = false\n",
+            Sha256Hex::of(&vanilla),
+            Sha256Hex::of(extra),
+        ));
+        let t = Fake::with(vec![
+            ("https://piston.test/v.jar".into(), vec![ok(&vanilla)]),
+            ("https://seed.test/extra.yml".into(), vec![ok(extra)]),
+        ]);
+        let (r, events) = fx.build_with(t, &recipe, None, &BuildOptions::default());
+        r.unwrap();
+        assert!(has(&events, "single boot: no bake"), "{events:?}");
+        let p = &fx.images.packed.borrow()[0];
+        // Only the vanilla jar Paperclip would have patched goes; every other seed stays.
+        assert_eq!(p["config/extra.yml"], "extra: true\n", "{:?}", p.keys());
+        assert!(!p.contains_key("cache/mojang_26.3.jar") && !p.contains_key("fork.jar"));
+        assert!(launch_of(p).java.direct.is_some());
+    }
+
+    #[test]
     fn a_paperclip_that_cant_be_patched_bakes_the_classic_way() {
         let fx = Fx::new();
         let clip = crate::paperclip::tests::fixture();
@@ -2486,9 +2515,26 @@ mod fast {
         );
         assert!(!out.join("world/players").exists() && !out.join("world/session.lock").exists());
 
-        // Another plugin: the world is staged into the image, no pre-join, nothing cached anew.
+        // Another plugin: the join generated those chunks without it (a chunk populator would
+        // have shaped them), so the world is generated, pre-joined and cached anew.
         plugin(&fx, "b.jar", "name: B\nload: POSTWORLD\n");
         let (r, events) = fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &force);
+        r.unwrap();
+        assert!(has(&events, "cached the base world ("), "{events:?}");
+        let b = Sha256Hex::of(&std::fs::read(fx.dir.join("plugins/b.jar")).unwrap());
+        assert_eq!(world_record(&fx).plugins, BTreeSet::from([a, b]));
+
+        // The same plugins again: the world is staged into the image, no pre-join, nothing
+        // cached anew.
+        let (r, events) = fx.build_with(
+            Fake::with(vec![]),
+            &fx.recipe(&format!(
+                "plugins = [\"./plugins\"]\n[server]\ntype = \"paper@26.3\"\neula = true\n{SNAP}\
+                 [vm]\nrun_mib = 1024\n"
+            )),
+            Some(&lock),
+            &force,
+        );
         r.unwrap();
         assert!(has(&events, "cached base world ("), "{events:?}");
         assert!(!has(&events, "warmup join as PropelWarmup\"") && !has(&events, "cached the base world"));
@@ -2511,7 +2557,6 @@ mod fast {
         let (r, events) = fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &force);
         r.unwrap();
         assert!(has(&events, "cached the base world ("), "{events:?}");
-        let b = Sha256Hex::of(&std::fs::read(fx.dir.join("plugins/b.jar")).unwrap());
         assert_eq!(world_record(&fx).plugins, BTreeSet::from([b]));
 
         // A plugin that loads at STARTUP may shape the world: never cached or reused.
@@ -2526,6 +2571,57 @@ mod fast {
             "{events:?}"
         );
         fx.assert_clean();
+    }
+
+    #[test]
+    fn a_single_boot_image_stages_a_cached_world_only_with_the_recipes_own_seed() {
+        for seed in ["", "[server.properties]\nlevel-seed = \"42\"\n"] {
+            let fx = Fx::new();
+            fx.hv.bake_serves.set(true);
+            baked_world(&fx);
+            let clip = crate::paperclip::tests::fixture();
+            let lock = paper_lock(&fx, &clip, None);
+            plugin(&fx, "a.jar", "name: A\nmain: a.A\n");
+            let text = |egress: &str| {
+                fx.recipe(&format!(
+                    "plugins = [\"./plugins\"]\n[server]\ntype = \"paper@26.3\"\neula = true\n{seed}\
+                     [network]\negress = \"{egress}\"\n{SNAP}warmup_join = false\n"
+                ))
+            };
+            // Offline plugins: a classic bake, its world cached.
+            let (r, events) = fx.build_with(
+                Fake::with(vec![]),
+                &text("none"),
+                Some(&lock),
+                &BuildOptions::default(),
+            );
+            r.unwrap();
+            assert!(has(&events, "cached the base world ("), "{events:?}");
+            // Egress nat: single boot. The cached world has the bake's seed, so only a recipe
+            // seed makes it the world this image would generate.
+            let (r, events) = fx.build_with(
+                Fake::with(vec![]),
+                &text("nat"),
+                Some(&lock),
+                &BuildOptions::default(),
+            );
+            let b = r.unwrap();
+            assert_eq!(b.manifest.stats["image"], serde_json::json!("first_start"));
+            let packed = fx.images.packed.borrow();
+            let p = packed.last().unwrap();
+            let props = &p["server.properties"];
+            assert_eq!(props.matches("level-seed=").count(), 1, "{props}");
+            if seed.is_empty() {
+                assert!(!has(&events, "cached base world ("), "{events:?}");
+                assert!(!p.contains_key("world/level.dat"));
+            } else {
+                assert!(has(&events, "cached base world ("), "{events:?}");
+                assert_eq!(p["world/level.dat"], "lvl");
+                assert!(props.contains("level-seed=42\n"));
+            }
+            drop(packed);
+            fx.assert_clean();
+        }
     }
 
     #[test]

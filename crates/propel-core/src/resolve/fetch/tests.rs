@@ -95,6 +95,59 @@ fn a_paperclip_context_is_read_through_ranges() {
     let got = resolver(&h, &s).peek_context(JAR_URL, &check_of(&small)).unwrap();
     assert!(matches!(got, Some(Peeked::Ranges(_))), "{got:?}");
     assert_eq!(ranges(&t).len(), 1);
+
+    // Unverified bytes never send the daemon anywhere but Mojang: the whole jar decides.
+    for url in [
+        "https://internal.example/server.jar",
+        "https://piston-data.mojang.com.evil.test/server.jar",
+        "http://piston-data.mojang.com/v1/objects/aa/server.jar",
+    ] {
+        let ctx = format!("{}\t{url}\tmojang_26.3.jar\n", Sha256Hex::of(VANILLA));
+        let jar = crate::jar::tests::zip(&[(crate::jar::DOWNLOAD_CONTEXT, ctx.as_bytes(), true)]);
+        let t = Fake::with(vec![(JAR_URL.into(), vec![Reply::Ranged(jar.clone())])]);
+        let h = http(t);
+        let got = resolver(&h, &s).peek_context(JAR_URL, &check_of(&jar)).unwrap();
+        assert_eq!(got, None, "{url}");
+    }
+    assert!(mojang_download(VANILLA_URL));
+    assert!(mojang_download(
+        "https://launcher.mojang.com/v1/objects/aa/server.jar"
+    ));
+}
+
+#[test]
+fn a_range_answer_is_never_bigger_than_what_was_asked() {
+    let jar = big_paperclip();
+    let n = jar.len() as u64;
+    let answer = |range: String, body: Vec<u8>| Reply::Ok(206, vec![("Content-Range", range)], body);
+    let tail = (n - TAIL) as usize;
+    let first = |t: &std::sync::Arc<Fake>| {
+        let h = http(t.clone());
+        let r = h.get(JAR_URL, &[("range", "bytes=-131072")]).unwrap();
+        (h, r)
+    };
+    // The suffix asked for TAIL bytes: a bigger range (the whole jar), or one that doesn't end
+    // at the end of the file, isn't used.
+    for (range, body) in [
+        (format!("bytes 0-{}/{n}", n - 1), jar.clone()),
+        (format!("bytes 0-9/{n}"), jar[..10].to_vec()),
+    ] {
+        let t = Fake::with(vec![(JAR_URL.into(), vec![answer(range.clone(), body)])]);
+        let (h, r) = first(&t);
+        assert!(Ranged::from_tail(&h, JAR_URL, r, None).is_none(), "{range}");
+    }
+    // A later read whose answer is bigger than the block asked for fails it.
+    let t = Fake::with(vec![(
+        JAR_URL.into(),
+        vec![
+            answer(format!("bytes {tail}-{}/{n}", n - 1), jar[tail..].to_vec()),
+            answer(format!("bytes 0-{}/{n}", n - 1), jar.clone()),
+        ],
+    )]);
+    let (h, r) = first(&t);
+    let mut r = Ranged::from_tail(&h, JAR_URL, r, None).unwrap();
+    let e = r.read(&mut [0; 4]).unwrap_err();
+    assert!(e.to_string().contains("not a partial answer"), "{e}");
 }
 
 #[test]

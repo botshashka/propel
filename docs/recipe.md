@@ -93,7 +93,7 @@ dns    = ["1.1.1.1"]            # used only when egress = "nat"
 [snapshot]
 ready      = "slp"              # "slp" | "log:<regex>"
 warmup     = [ { line = "lp creategroup base", expect = "successfully created", timeout = "10s" } ]
-settle     = "500ms"
+settle     = "3s"
 warmup_join = true              # default: on unless online-mode or white-list is on
 prep       = true
 max_age    = "7d"
@@ -381,7 +381,7 @@ the recipe's `egress`.
 |---|---|---|---|
 | `ready` | string | `"slp"` | When the snapshot boot counts as ready. `"slp"`: a real Server List Ping from the host succeeds. `"log:<regex>"`: a line of the Paper log (ANSI-stripped) matches the regex, which must be non-empty and valid Rust `regex` syntax. Both also require Paper's `Done (` line. The boot has 300 s to become ready. |
 | `warmup` | array of tables | `[]` | Console commands run in order after ready; see below. |
-| `settle` | duration | `"500ms"` | How long to wait after the warmup (and the warmup join) and before `prep`. `"0s"` is allowed. |
+| `settle` | duration | `"3s"` | How long to wait after the warmup (and the warmup join) and before `prep`. `"0s"` is allowed. |
 | `warmup_join` | boolean | see rules | Logs a player in once before the snapshot; see below. Default: on unless `online-mode` or `white-list` is `true`. `true` with `online-mode = true` is a validation error. |
 | `prep` | boolean | `true` | Run `GC.run` and `drop_caches` in the guest before the pause. |
 | `max_age` | duration | `"7d"` | The snapshot's lifetime. It expires at creation + `max_age`, and an expired snapshot is not eligible for restore. Must be at least `1m`. `--max-age` overrides it. |
@@ -709,14 +709,17 @@ server's main class directly. A Paperclip Propel can't read or patch exactly is 
 
 ### Single-boot builds
 
-With the server patched, Propel skips the bake boot when nothing needs it: no plugin that may
-download libraries on its first start (or `egress = "nat"`, so the snapshot boot can) and
-`vm.run_mib` ≥ 256 MiB for what a first start writes. The image is packed as is, and the
+With the server patched, Propel skips the bake boot when nothing needs it: no plugins at all
+(any plugin may download libraries on its first start, which the bake does with egress `nat`; a
+`plugins/*.jar` placed by `[[files]]` or `seed_files` counts) unless the recipe's own egress is
+`"nat"`, so the snapshot boot can, and `vm.run_mib` ≥ 256 MiB for what a first start writes. The image is packed as is, and the
 snapshot boot is the server's first start (world generation included); the build reads `single
 boot: no bake`, and the snapshot's `stats.image` is `first_start` (`baked` otherwise). Such an
 image has a bake key of its own, and its `server.properties` pins `level-seed` (derived from
 that key) unless the recipe sets one, so a volume created from it generates the same world on its
-first start.
+first start. A single-boot image starts from a cached base world (below) only when the recipe
+sets `level-seed` itself: a cached world generated from another seed would make the image's
+content depend on the cache.
 
 ### Base world cache
 
@@ -727,7 +730,9 @@ Propel's default files and `assets_hash`. A later bake of the same key — a plu
 updated — starts from that world instead of generating one. A world is neither kept nor reused
 when the recipe brings its own `[world]`, has mods, or has a plugin that may shape the world
 before it exists (`load: STARTUP`, or a Paper plugin's `bootstrapper`), and it is reused only
-while every plugin it ran with is still in the recipe. `snapshots prune` removes patched servers
+while every plugin it ran with is still in the recipe — exactly those plugins, for a pre-joined
+world, whose joined chunks were generated with every plugin enabled (a plugin added since may
+populate new chunks). `snapshots prune` removes patched servers
 and worlds that no remaining snapshot's recipe would reuse.
 
 ### What re-bakes and what only re-snapshots
@@ -789,7 +794,7 @@ and `lock_changed`.
 - the snapshot `name` comes from `--name`, or is derived from the directory name;
 - the server is `type = "paper@26.3"` (`--paper` picks another version), its newest stable build;
 - `[vm]`, `[network]` and `[snapshot]` show the defaults: `memory_mib = 2048`, `vcpus = 2`,
-  `egress = "none"`, `ready = "slp"`, `settle = "500ms"`, and `warmup_join = false` as a comment;
+  `egress = "none"`, `ready = "slp"`, `settle = "3s"`, and `warmup_join = false` as a comment;
 - `[server.properties]` and the `path` and `modrinth` plugin forms are included as comments;
 - `eula = false` is written unless `--accept-eula` is given, and `propel build` refuses the recipe
   until you set it to `true`;

@@ -262,7 +262,11 @@ pub enum WorldPlan {
     /// Not cached, and why.
     Off(String),
     /// A cached world is staged into the image.
-    Stage { key: Digest, record: world::Record },
+    Stage {
+        key: Digest,
+        record: world::Record,
+        plugins: BTreeSet<Sha256Hex>,
+    },
     /// The bake generates the world (pre-joined with `warmup_join`) and caches it.
     Save {
         key: Digest,
@@ -462,20 +466,20 @@ pub fn stage_image_dir(store: &Store, r: &ResolvedRecipe, plan: &ImagePlan, dir:
     let write = |name: &str, body: &[u8]| crate::fsx::write_atomic(&dir.join(name), body, 0o644);
     if let Some(p) = &plan.patched {
         // Paperclip never runs: its jar and the vanilla jar it patched stay out of the image.
-        for a in r
-            .artifacts
-            .iter()
-            .filter(|a| matches!(a.role, ArtifactRole::ServerJar | ArtifactRole::Seed))
-        {
+        // Any other seed (a plugin, a config) stays.
+        for a in r.artifacts.iter().filter(|a| {
+            a.role == ArtifactRole::ServerJar
+                || (a.role == ArtifactRole::Seed && a.sha256 == p.vanilla_sha256)
+        }) {
             crate::fsx::remove_any(&dir.join(&a.dest))?;
         }
         crate::paperclip::stage(store, p, dir)?;
     }
     let staged_world = match &plan.world {
-        WorldPlan::Stage { key, record } => {
+        WorldPlan::Stage { key, plugins, .. } => {
             let _lock = crate::fsx::lock_file(&store.world_lock(key), true)?;
-            world::stage(store, key, record, dir)?;
-            true
+            // Gone or replaced since the plan: the server generates its world instead.
+            world::stage(store, key, plugins, dir)?.is_some()
         }
         _ => false,
     };
@@ -485,6 +489,15 @@ pub fn stage_image_dir(store: &Store, r: &ResolvedRecipe, plan: &ImagePlan, dir:
         write("server.properties", props.as_bytes())?;
     }
     crate::fsx::write_atomic(&dir.join(LAUNCH_PATH), &plan.launch.to_json(), 0o644)
+}
+
+/// The progress line of a plan that stages a cached world.
+fn staged_world_line(record: &world::Record) -> String {
+    format!(
+        "cached base world ({} KiB{})",
+        record.bytes >> 10,
+        if record.prejoined { ", pre-joined" } else { "" }
+    )
 }
 
 /// The fingerprint a snapshot of `r` taken on `host` will have.
@@ -779,8 +792,16 @@ impl Builder<'_> {
             Err(why) => WorldPlan::Off(why),
             Ok(plugins) => {
                 let key = world::key(r, &self.host.assets_hash);
+                // A single-boot image with no recipe `level-seed` generates its world from the
+                // seed its key pins: a cached world (another seed) would make its content depend
+                // on the cache.
+                let seeded = r.properties.contains_key("level-seed");
                 match world::usable(self.store, &key, &plugins) {
-                    Some(record) => WorldPlan::Stage { key, record },
+                    Some(_) if kind == ImageKind::FirstStart && !seeded => WorldPlan::Off(
+                        "a single-boot build without a level-seed generates its world from its pinned seed"
+                            .into(),
+                    ),
+                    Some(record) => WorldPlan::Stage { key, record, plugins },
                     None if kind == ImageKind::FirstStart => {
                         WorldPlan::Off("a single-boot build keeps its world in RAM".into())
                     }
@@ -920,6 +941,9 @@ impl Builder<'_> {
     ) -> Result<BakedImage> {
         let op = store::op_id();
         let (tmp, tmp_guard, _) = self.pack(r, plan, &op, progress)?;
+        if let WorldPlan::Stage { record, .. } = &plan.world {
+            progress(BuildPhase::Bake, staged_world_line(record));
+        }
         progress(
             BuildPhase::Bake,
             format!(
@@ -944,14 +968,7 @@ impl Builder<'_> {
         let bake_egress = LaunchEgress::for_mode(GuestMode::Bake, &launch.network);
         let title = r.server.kind.title();
         match &plan.world {
-            WorldPlan::Stage { record, .. } => progress(
-                BuildPhase::Bake,
-                format!(
-                    "cached base world ({} KiB{})",
-                    record.bytes >> 10,
-                    if record.prejoined { ", pre-joined" } else { "" }
-                ),
-            ),
+            WorldPlan::Stage { record, .. } => progress(BuildPhase::Bake, staged_world_line(record)),
             WorldPlan::Off(why) if r.server.kind.paper_family() => {
                 progress(BuildPhase::Bake, format!("base world not cached: {why}"))
             }

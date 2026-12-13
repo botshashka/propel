@@ -1868,6 +1868,9 @@ fn prune_keeps_the_patched_jars_and_worlds_a_live_recipe_reuses() {
     // Leftovers of an interrupted patch and world save.
     std::fs::create_dir_all(s.patched_tmp("op_P")).unwrap();
     std::fs::write(s.world_tmp("op_W"), b"part").unwrap();
+    // A record's temp sibling a crash left (`fsx::write_json`).
+    std::fs::write(s.worlds_dir().join(".sha256-x.json.1-2.tmp"), b"{").unwrap();
+    std::fs::write(s.patched_dir().join(".sha256-y.json.1-2.tmp"), b"{").unwrap();
     std::fs::write(s.worlds_dir().join("README"), b"not ours").unwrap();
 
     let r = prune(s, &PruneRequest::default(), None, now(), &PlainDirs).unwrap();
@@ -1875,6 +1878,8 @@ fn prune_keeps_the_patched_jars_and_worlds_a_live_recipe_reuses() {
     let mut want = vec![
         ("patched/.tmp-op_P".to_owned(), PruneReason::Leftover),
         ("worlds/.tmp-op_W.tar".to_owned(), PruneReason::Leftover),
+        ("worlds/.sha256-x.json.1-2.tmp".to_owned(), PruneReason::Leftover),
+        ("patched/.sha256-y.json.1-2.tmp".to_owned(), PruneReason::Leftover),
         (format!("patched/{o}"), PruneReason::Unreferenced),
         (format!("patched/{o}.json"), PruneReason::Unreferenced),
         (format!("worlds/{o}.tar"), PruneReason::Unreferenced),

@@ -1582,7 +1582,8 @@ pub fn prune(
         .into_iter()
         .chain(children(&store.worlds_dir()))
     {
-        if Store::is_image_tmp(&file_name(&p)) {
+        // A tree or tar a crash left half-written, or a record's temp sibling.
+        if Store::is_image_tmp(&file_name(&p)) || is_temp(&p) {
             plan.path(p, PruneReason::Leftover);
         }
     }

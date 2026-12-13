@@ -56,8 +56,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   and the recipe's table merged over it), `jar` (a minimal zip reader over any `Read + Seek`: Paperclip's
   `download-context`, `patches.list`, `main-class`, bundled `libraries.list`/`versions.list`
   (strict relative paths), Folia's `folia-supported`, `world_hook`: a plugin with `load: STARTUP` or
-  a Paper `bootstrapper`), `paperclip` (Paperclip's patching done natively on the host: bsdiff
-  over bzip2, every output checked against its listed sha256; `ensure` patches once per (server,
+  a Paper `bootstrapper`, or YAML it can't follow), `paperclip` (Paperclip's patching done
+  natively on the host: bsdiff over bzip2, no block inflating past what the output needs, every
+  output checked against its listed sha256 and every patch's output on a list; `ensure` patches once per (server,
   vanilla) under `patched/sha256-<key>/` with a `propel.patched/v1` record, `stage` copies the
   tree into an image re-hashing it, a mismatch drops the record), `resolved` (`recipe_hash` =
   sha256 of RFC 8785 JCS of the resolved recipe), `lock` (`propel.lock`), `manifest`
@@ -119,7 +120,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   with egress none unless a plugin may fetch its libraries; `resolve::fetch` queues every blob
   download and fetches them after the API calls on a pool of 4, in queue order for errors and
   digests, and reads a Paperclip's context through HTTP Range (`Ranged`: the tail, then the
-  entry; a 200 keeps the whole jar) so its vanilla jar downloads beside it, the context re-read
+  entry, never a range bigger than asked; a 200 keeps the whole jar; only a Mojang vanilla URL is
+  fetched on its word) so its vanilla jar downloads beside it, the context re-read
   from the verified jar (`confirm`); `resolve::world` is the deterministic tar), `store` (the `$PROPEL_HOME`
   / `/run/propel` layout, content-addressed blobs, snapshot and instance ids, `store.lock`: builds
   and spawns share it, `rm`/`prune`/`warm` take it alone; `run/locks/bake-<key>.lock` makes
@@ -138,12 +140,14 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   over a `Hypervisor` and `ImageOps`, so unit tests drive it with fakes; `plan` makes an
   `ImagePlan`: a Paper-family server whose Paperclip patches cleanly starts directly
   (`launch.json`'s `java.direct`: `-cp` + its main class, `--enable-native-access` when its
-  manifest asks; anything else keeps `-jar`), and with no offline plugin (or egress `nat`) and
+  manifest asks; anything else keeps `-jar`), and with no plugin jar (unless egress `nat`) and
   `run_mib` ≥ 256 skips the bake: a `first_start` image (bake key with `"image":"first_start"`,
   `level-seed` pinned from it unless the recipe sets one) that the snapshot boot starts for the
   first time; otherwise a classic bake, whose world `build::world` caches (`propel.world/v1`,
   keyed by all but the plugins; pre-joined through the bake hook with `warmup_join`; reused only
-  with no plugin that can shape a world and every plugin it ran with still present); stats
+  with no plugin that can shape a world and every plugin it ran with still present (exactly
+  those, when pre-joined; by a single boot only with the recipe's own `level-seed`); a level
+  dir the guest made a symlink is never followed); stats
   `image` (`first_start` | `baked`) and `direct_launch`; the bake's egress per type
   (`ResolvedRecipe::bake_offline`), and after a Fabric bake `verify_fabric` checks every library and
   the vanilla jar extracted from the image against the lock; the bake writes the

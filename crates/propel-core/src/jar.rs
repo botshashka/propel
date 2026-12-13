@@ -399,9 +399,10 @@ pub fn folia_supported(path: &std::path::Path) -> Result<(), String> {
     for name in ["paper-plugin.yml", "plugin.yml"] {
         if let Some(b) = jar.read(name, MAX_TEXT)? {
             return match yaml_top_level(&String::from_utf8_lossy(&b), "folia-supported") {
-                Some(v) if yaml_true(&v) => Ok(()),
-                Some(v) => Err(format!("its {name} says folia-supported: {v}")),
-                None => Err(format!("its {name} does not declare folia-supported: true")),
+                Yaml::Value(v) if yaml_true(&v) => Ok(()),
+                Yaml::Value(v) => Err(format!("its {name} says folia-supported: {v}")),
+                Yaml::Absent => Err(format!("its {name} does not declare folia-supported: true")),
+                Yaml::Unclear => Err(format!("Propel can't read folia-supported in its {name}")),
             };
         }
     }
@@ -425,17 +426,27 @@ pub fn world_hook(path: &std::path::Path) -> Option<String> {
             Err(e) => return Some(format!("its {name} can't be read ({e})")),
         };
         found = true;
-        if name == "paper-plugin.yml" && yaml_top_level(&doc, "bootstrapper").is_some() {
-            return Some(format!("its {name} has a bootstrapper"));
+        if name == "paper-plugin.yml" {
+            match yaml_top_level(&doc, "bootstrapper") {
+                Yaml::Absent => {}
+                Yaml::Value(_) => return Some(format!("its {name} has a bootstrapper")),
+                Yaml::Unclear => {
+                    return Some(format!("Propel can't tell whether its {name} has a bootstrapper"));
+                }
+            }
         }
-        if let Some(v) = yaml_top_level(&doc, "load") {
-            let order: String = unquote(&v)
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '_')
-                .collect::<String>()
-                .to_uppercase();
-            if order == "STARTUP" {
-                return Some(format!("its {name} says load: {v}"));
+        match yaml_top_level(&doc, "load") {
+            Yaml::Absent => {}
+            Yaml::Unclear => return Some(format!("Propel can't read the load order in its {name}")),
+            Yaml::Value(v) => {
+                let order: String = unquote(&v)
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || *c == '_')
+                    .collect::<String>()
+                    .to_uppercase();
+                if order == "STARTUP" {
+                    return Some(format!("its {name} says load: {v}"));
+                }
             }
         }
     }
@@ -450,27 +461,67 @@ fn unquote(v: &str) -> &str {
         .unwrap_or(v)
 }
 
-/// The scalar of top-level key `key` (plain or quoted) in a YAML document, comments stripped
-/// (enough for the one flat key read here; a nested key is not top-level). A repeated key is
-/// its last value, as SnakeYAML reads it.
-fn yaml_top_level(doc: &str, key: &str) -> Option<String> {
+/// What a YAML document says for one top-level key.
+#[derive(Debug, PartialEq, Eq)]
+enum Yaml {
+    Absent,
+    /// Its plain or quoted scalar, comments stripped.
+    Value(String),
+    /// Something this reader doesn't follow (a flow or indented document, a value on the next
+    /// line, a tag, an anchor, a block scalar): the caller assumes the worst.
+    Unclear,
+}
+
+/// The scalar of top-level key `key` (plain or quoted) in a YAML document (enough for the one
+/// flat key read here; a nested key is not top-level). A repeated key is its last value, as
+/// SnakeYAML reads it. A BOM and any line ending (`\n`, `\r\n`, `\r`) read as SnakeYAML does.
+fn yaml_top_level(doc: &str, key: &str) -> Yaml {
+    let doc = doc.strip_prefix('\u{feff}').unwrap_or(doc);
+    let doc = doc.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = doc.lines().collect();
+    let content = |l: &str| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with('#') && t != "---"
+    };
+    // A block mapping starts at column 0; anything else (flow, indented, a directive) isn't read.
+    if lines
+        .iter()
+        .find(|l| content(l))
+        .is_some_and(|l| l.starts_with([' ', '\t', '{', '[', '%', '!', '&', '?']))
+    {
+        return Yaml::Unclear;
+    }
     let keys = [key.to_owned(), format!("\"{key}\""), format!("'{key}'")];
-    doc.lines()
-        .rev()
-        .find_map(|l| {
-            let rest = keys.iter().find_map(|k| l.strip_prefix(k.as_str()))?;
-            let v = rest.trim_start().strip_prefix(':')?;
-            if !v.is_empty() && !v.starts_with([' ', '\t']) {
-                return None;
-            }
-            let v = match v.find(" #") {
-                Some(i) => &v[..i],
-                None => v,
+    for (i, l) in lines.iter().enumerate().rev() {
+        let Some(rest) = keys.iter().find_map(|k| l.strip_prefix(k.as_str())) else {
+            continue;
+        };
+        let Some(v) = rest.trim_start_matches([' ', '\t']).strip_prefix(':') else {
+            continue;
+        };
+        if !v.is_empty() && !v.starts_with([' ', '\t']) {
+            continue;
+        }
+        let v = match v.find(" #").or_else(|| v.find("\t#")) {
+            Some(i) => &v[..i],
+            None => v,
+        };
+        let v = v.trim();
+        if v.is_empty() || v.starts_with('#') {
+            // `key:` alone is null, unless its value continues on the next (indented) line.
+            let next = lines[i + 1..].iter().find(|l| content(l));
+            return if next.is_some_and(|n| n.starts_with([' ', '\t', '-'])) {
+                Yaml::Unclear
+            } else {
+                Yaml::Absent
             };
-            let v = v.trim();
-            Some((!v.is_empty() && !v.starts_with('#')).then(|| v.to_owned()))
-        })
-        .flatten()
+        }
+        if v.starts_with(['!', '&', '*', '|', '>', '{', '[']) {
+            return Yaml::Unclear;
+        }
+        return Yaml::Value(v.to_owned());
+    }
+    Yaml::Absent
 }
 
 /// Whether Folia reads the value as true. Bukkit's `plugin.yml` loader takes

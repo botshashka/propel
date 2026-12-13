@@ -146,11 +146,20 @@ impl Resolver<'_> {
         };
         let ctx = crate::jar::Jar::open(file).and_then(crate::jar::download_context_in);
         Ok(match ctx {
-            Ok(Some(c)) => Some(Peeked::Ranges(c)),
-            // Not a Paperclip, or unreadable by ranges: the whole jar decides.
-            Ok(None) | Err(_) => None,
+            // Unverified bytes: only a Mojang URL is fetched on their word before the jar is in.
+            Ok(Some(c)) if mojang_download(&c.url) => Some(Peeked::Ranges(c)),
+            // Not a Paperclip, unreadable by ranges, or a vanilla jar from anywhere else: the
+            // whole (verified) jar decides.
+            Ok(_) | Err(_) => None,
         })
     }
+}
+
+/// Whether `url` is one of Mojang's download hosts, where a Paperclip's vanilla jar lives.
+pub fn mojang_download(url: &str) -> bool {
+    ["https://piston-data.mojang.com/", "https://launcher.mojang.com/"]
+        .iter()
+        .any(|h| url.starts_with(h))
 }
 
 /// What [`Resolver::peek_context`] learned.
@@ -189,8 +198,14 @@ pub fn content_range(v: &str) -> Option<(u64, u64, u64)> {
     (a <= b && b < len).then_some((a, b, len))
 }
 
-/// The bytes of a 206 for `first..=last`, when its `Content-Range` says so and its body has them.
-fn partial(r: crate::assets::download::HttpResponse, len: Option<u64>) -> Option<(u64, u64, Vec<u8>)> {
+/// The bytes of a 206 for `first..=last`, when its `Content-Range` says so, the range is at most
+/// `max` bytes (what was asked for: a server never makes the daemon buffer more) and its body has
+/// them.
+fn partial(
+    r: crate::assets::download::HttpResponse,
+    len: Option<u64>,
+    max: u64,
+) -> Option<(u64, u64, Vec<u8>)> {
     if r.status != 206 {
         return None;
     }
@@ -199,6 +214,9 @@ fn partial(r: crate::assets::download::HttpResponse, len: Option<u64>) -> Option
         return None;
     }
     let want = b - a + 1;
+    if want > max {
+        return None;
+    }
     let mut body = Vec::new();
     r.body.take(want + 1).read_to_end(&mut body).ok()?;
     (body.len() as u64 == want).then_some((a, total, body))
@@ -213,7 +231,11 @@ impl<'a> Ranged<'a> {
         r: crate::assets::download::HttpResponse,
         len: Option<u64>,
     ) -> Option<Ranged<'a>> {
-        let (a, total, body) = partial(r, len)?;
+        let (a, total, body) = partial(r, len, TAIL)?;
+        // A suffix range ends at the end of the file.
+        if a + body.len() as u64 != total {
+            return None;
+        }
         Some(Ranged {
             http,
             url,
@@ -236,7 +258,7 @@ impl<'a> Ranged<'a> {
             .http
             .get(self.url, &[("range", &range)])
             .map_err(|_| err(format!("{range} failed")))?;
-        match partial(r, Some(self.len)) {
+        match partial(r, Some(self.len), end - at + 1) {
             Some((a, _, body)) if a == at => {
                 self.have.push((a, body));
                 Ok(())

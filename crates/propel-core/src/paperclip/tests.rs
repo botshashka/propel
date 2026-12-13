@@ -98,9 +98,22 @@ fn bspatch_refuses_corrupt_patches() {
         }),
         ("control block ends early", bsdiff(&[(1, 0, 0)], &[0], &[], 5)),
         ("negative length", bsdiff(&[(-1, 0, 0)], &[], &[], 5)),
-        ("diff run past the end", bsdiff(&[(6, 0, 0)], &[0; 6], &[], 5)),
+        ("diff run past the end", bsdiff(&[(6, 0, 0)], &[0; 5], &[], 5)),
+        // No block inflates past what the output needs: a bzip2 bomb is cut off.
+        (
+            "diff block inflates past 5 bytes",
+            bsdiff(&[(5, 0, 0)], &[0; 6], &[], 5),
+        ),
+        (
+            "extra block inflates past 5 bytes",
+            bsdiff(&[(0, 5, 0)], &[], &[0; 1 << 20], 5),
+        ),
+        (
+            "control block inflates past 144 bytes",
+            bsdiff(&[(0, 0, 0); 7], &[], &[], 5),
+        ),
         ("diff run past the end", bsdiff(&[(4, 0, 0)], &[0; 2], &[], 5)),
-        ("extra run past the end", bsdiff(&[(0, 6, 0)], &[], &[0; 6], 5)),
+        ("extra run past the end", bsdiff(&[(0, 6, 0)], &[], &[0; 5], 5)),
         ("extra run past the end", bsdiff(&[(0, 3, 0)], &[], &[0; 2], 5)),
         (
             "offset overflow",
@@ -324,6 +337,29 @@ fn refuses_anything_unexpected() {
                         Sha256Hex::of(&diff),
                     )
                     .into_bytes(),
+                ));
+            }),
+        ),
+        (
+            // Paperclip would put its output on the class path: a direct launch can't leave it out.
+            "patches libraries/org/c/c-1.jar, which no list names",
+            Box::new(|c, _| {
+                let server = b"vanilla server classes".to_vec();
+                let paper = b"vanilla server classes, patched by Paper".to_vec();
+                let diff = simple_patch(&server, &paper);
+                let line = |out: &str| {
+                    format!(
+                        "{{loc}}\t{}\t{}\t{}\t1.0/server-1.0.jar\t1.0/server-1.0.jar.patch\t{out}\n",
+                        Sha256Hex::of(&server),
+                        Sha256Hex::of(&diff),
+                        Sha256Hex::of(&paper)
+                    )
+                };
+                c.push((
+                    "META-INF/patches.list".into(),
+                    (line("1.0/paper-1.0.jar").replace("{loc}", "versions")
+                        + &line("org/c/c-1.jar").replace("{loc}", "libraries"))
+                        .into_bytes(),
                 ));
             }),
         ),

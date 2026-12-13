@@ -218,15 +218,23 @@ pub fn bspatch(old: &[u8], patch: &[u8]) -> std::result::Result<Vec<u8>, String>
         return Err(corrupt(&format!("a {new_len}-byte output")));
     }
     let (c, d) = (32 + ctrl_len as usize, 32 + (ctrl_len + diff_len) as usize);
-    let block = |b: &[u8]| -> std::result::Result<Vec<u8>, String> {
+    // No block is ever longer than the output needs (a control triple per output byte at most),
+    // so a small patch never inflates into more than that.
+    let new_len = new_len as u64;
+    let block = |b: &[u8], what: &str, cap: u64| -> std::result::Result<Vec<u8>, String> {
         let mut out = Vec::new();
         bzip2::read::BzDecoder::new(b)
-            .take(MAX_FILE + 1)
+            .take(cap + 1)
             .read_to_end(&mut out)
             .map_err(|e| corrupt(&format!("bzip2: {e}")))?;
+        if out.len() as u64 > cap {
+            return Err(corrupt(&format!("its {what} block inflates past {cap} bytes")));
+        }
         Ok(out)
     };
-    let (ctrl, diff, extra) = (block(&patch[32..c])?, block(&patch[c..d])?, block(&patch[d..])?);
+    let ctrl = block(&patch[32..c], "control", 24 * (new_len + 1))?;
+    let diff = block(&patch[c..d], "diff", new_len)?;
+    let extra = block(&patch[d..], "extra", new_len)?;
     let new_len = new_len as usize;
     let mut new = vec![0u8; new_len];
     let (mut newpos, mut oldpos, mut ci, mut di, mut ei) = (0usize, 0i64, 0usize, 0usize, 0usize);
@@ -277,7 +285,13 @@ fn write_file(dir: &Path, rel: &str, bytes: &[u8]) -> std::result::Result<(), St
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    std::fs::write(&p, bytes).map_err(|e| format!("write {}: {e}", p.display()))
+    // Synced before the tree is renamed into place and its record written.
+    let write = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&p)?;
+        std::io::Write::write_all(&mut f, bytes)?;
+        f.sync_all()
+    };
+    write().map_err(|e| format!("write {}: {e}", p.display()))
 }
 
 /// Patches the Paperclip `clip` against the vanilla jar `vanilla` into `out` (`versions/`,
@@ -350,6 +364,18 @@ pub fn patch(
                 bytes: bytes.len() as u64,
             });
         }
+    }
+    // Paperclip puts every patch's output on its class path: one no list names would be missing
+    // from a direct launch's.
+    if let Some(p) = m
+        .patches
+        .iter()
+        .find(|p| !seen.contains(&format!("{}/{}", p.location, p.output)))
+    {
+        return Err(format!(
+            "patches.list patches {}/{}, which no list names",
+            p.location, p.output
+        ));
     }
     Ok(Record {
         schema: SCHEMA.into(),

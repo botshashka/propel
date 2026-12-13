@@ -11,6 +11,8 @@
 //! Paper `bootstrapper` ([`crate::jar::world_hook`]). A record lists the plugins that ran when it
 //! was generated, and is reused only by a recipe that still has every one of them (by digest):
 //! what a plugin left in the world on its first enable is never carried into a build without it.
+//! A pre-joined world is reused only with exactly its plugins: the join generated its chunks with
+//! every plugin enabled, so one added since (a chunk populator) would have shaped them too.
 
 use super::ImageOps;
 use crate::digest::{Digest, Sha256Hex};
@@ -100,7 +102,8 @@ pub fn level_dirs(r: &ResolvedRecipe) -> Vec<String> {
     vec![format!("{level}_nether"), format!("{level}_the_end"), level]
 }
 
-/// The cached world of `key`, when it is complete and every plugin it ran with is in `plugins`.
+/// The cached world of `key`, when it is complete and every plugin it ran with is in `plugins`
+/// (exactly those, for a pre-joined one).
 pub fn usable(store: &Store, key: &Digest, plugins: &BTreeSet<Sha256Hex>) -> Option<Record> {
     let rec: Record = serde_json::from_slice(&std::fs::read(store.world_meta(key)).ok()?).ok()?;
     let complete = rec.schema == SCHEMA
@@ -109,11 +112,27 @@ pub fn usable(store: &Store, key: &Digest, plugins: &BTreeSet<Sha256Hex>) -> Opt
             .dirs
             .iter()
             .all(|d| crate::jar::plain_rel_path(d) && !d.contains('/'));
-    (complete && rec.plugins.is_subset(plugins)).then_some(rec)
+    let plugins_fit = if rec.prejoined {
+        rec.plugins == *plugins
+    } else {
+        rec.plugins.is_subset(plugins)
+    };
+    (complete && plugins_fit).then_some(rec)
 }
 
-/// Unpacks the cached world into the server dir `dir`, its sha256 checked first.
-pub fn stage(store: &Store, key: &Digest, rec: &Record, dir: &Path) -> Result<()> {
+/// Unpacks the cached world of `key` into the server dir `dir`, its sha256 checked first, and
+/// returns its record; `Ok(None)` when no usable one is there (any more). Called under the world's
+/// lock, so the record checked is the one in place now, not the one a plan read before another
+/// build replaced it.
+pub fn stage(
+    store: &Store,
+    key: &Digest,
+    plugins: &BTreeSet<Sha256Hex>,
+    dir: &Path,
+) -> Result<Option<Record>> {
+    let Some(rec) = usable(store, key, plugins) else {
+        return Ok(None);
+    };
     let tar = store.world(key);
     let got = crate::assets::download::sha256_file(&tar).map_err(|e| PropelError::io("read", &tar, e))?;
     if got != rec.sha256 {
@@ -124,7 +143,8 @@ pub fn stage(store: &Store, key: &Digest, rec: &Record, dir: &Path) -> Result<()
             rec.sha256
         )));
     }
-    crate::resolve::world::unpack(&tar, dir)
+    crate::resolve::world::unpack(&tar, dir)?;
+    Ok(Some(rec))
 }
 
 /// What a level directory holds that is no part of a base world: players' files (a warmup
@@ -157,8 +177,16 @@ pub fn save(
     for d in level_dirs(r) {
         images.extract(img, &d, scratch)?;
         let root = scratch.join(&d);
-        if !root.is_dir() {
-            continue;
+        // The guest wrote the image: a level "directory" that is a symlink would point the
+        // removals below at the host's own files. Never followed.
+        match std::fs::symlink_metadata(&root) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(PropelError::Internal(format!(
+                    "the image's {d} is a symlink; its world isn't cached"
+                )));
+            }
+            Ok(m) if m.is_dir() => {}
+            _ => continue,
         }
         for x in NOT_WORLD {
             crate::fsx::remove_any(&root.join(x))?;
@@ -391,11 +419,29 @@ mod tests {
             usable(&e.store, &k, &BTreeSet::new()).is_none(),
             "it ran with a plugin"
         );
+        // Pre-joined: its chunks were generated with exactly these plugins.
         let more = BTreeSet::from([Sha256Hex([3; 32]), Sha256Hex([4; 32])]);
-        assert_eq!(usable(&e.store, &k, &more), Some(rec.clone()));
+        assert_eq!(
+            usable(&e.store, &k, &more),
+            None,
+            "a plugin was added since the join"
+        );
+        assert_eq!(usable(&e.store, &k, &plugins), Some(rec.clone()));
+        assert_eq!(stage(&e.store, &k, &more, &e.d.path().join("no")).unwrap(), None);
+        assert!(!e.d.path().join("no").exists());
+        // Not pre-joined: any superset of its plugins.
+        let unjoined = Record {
+            prejoined: false,
+            ..rec.clone()
+        };
+        std::fs::remove_file(e.store.world_meta(&k)).unwrap();
+        crate::fsx::write_json(&e.store.world_meta(&k), &unjoined, 0o644).unwrap();
+        assert_eq!(usable(&e.store, &k, &more), Some(unjoined));
+        std::fs::remove_file(e.store.world_meta(&k)).unwrap();
+        crate::fsx::write_json(&e.store.world_meta(&k), &rec, 0o644).unwrap();
 
         let out = e.d.path().join("server");
-        stage(&e.store, &k, &rec, &out).unwrap();
+        assert_eq!(stage(&e.store, &k, &plugins, &out).unwrap(), Some(rec.clone()));
         assert!(out.join("world/level.dat").is_file() && out.join("world_nether/level.dat").is_file());
         assert!(!out.join("world/playerdata").exists() && !out.join("world/uid.dat").exists());
 
@@ -404,16 +450,71 @@ mod tests {
         bad.dirs = vec!["../x".into()];
         std::fs::remove_file(e.store.world_meta(&k)).unwrap();
         crate::fsx::write_json(&e.store.world_meta(&k), &bad, 0o644).unwrap();
-        assert!(usable(&e.store, &k, &more).is_none());
+        assert!(usable(&e.store, &k, &plugins).is_none());
+        std::fs::remove_file(e.store.world_meta(&k)).unwrap();
+        crate::fsx::write_json(&e.store.world_meta(&k), &rec, 0o644).unwrap();
 
         // A tar that changed since: refused, its record dropped.
         let tar = e.store.world(&k);
         crate::fsx::chmod(&tar, 0o644).unwrap();
         std::fs::write(&tar, vec![0u8; rec.bytes as usize]).unwrap();
-        let err = stage(&e.store, &k, &rec, &e.d.path().join("again"))
+        let err = stage(&e.store, &k, &plugins, &e.d.path().join("again"))
             .unwrap_err()
             .to_string();
         assert!(err.contains("changed"), "{err}");
         assert!(!e.store.world_meta(&k).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_level_dir_the_guest_made_a_symlink_is_never_followed() {
+        let e = env();
+        let r = resolved(PAPER, |_| {});
+        let k = key(&r, &Digest([1; 32]));
+        // What the removals would reach through `world -> victim`.
+        let victim = e.d.path().join("victim");
+        std::fs::create_dir_all(victim.join("playerdata")).unwrap();
+        std::fs::write(victim.join("uid.dat"), "host").unwrap();
+        let src = e.d.path().join("img");
+        std::fs::create_dir_all(&src).unwrap();
+        std::os::unix::fs::symlink(&victim, src.join("world")).unwrap();
+
+        /// `extract` as `debugfs rdump` does it: a symlink comes out as a symlink.
+        struct Links(std::path::PathBuf);
+        impl ImageOps for Links {
+            fn pack(&self, _: &Path, _: &Path, _: u64) -> Result<()> {
+                unreachable!()
+            }
+            fn fsck(&self, _: &Path) -> Result<i32> {
+                unreachable!()
+            }
+            fn shrink(&self, _: &Path, _: u64) -> Result<u64> {
+                unreachable!()
+            }
+            fn extract(&self, _: &Path, dir: &str, out: &Path) -> Result<()> {
+                let src = self.0.join(dir);
+                if let Ok(target) = std::fs::read_link(&src) {
+                    std::fs::create_dir_all(out).unwrap();
+                    std::os::unix::fs::symlink(target, out.join(dir)).unwrap();
+                }
+                Ok(())
+            }
+        }
+        let scratch = e.d.path().join("scratch");
+        let err = save(
+            &e.store,
+            &Links(src),
+            Path::new("img"),
+            &scratch,
+            &k,
+            &r,
+            &BTreeSet::new(),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("world is a symlink"), "{err}");
+        assert!(victim.join("playerdata").is_dir() && victim.join("uid.dat").is_file());
+        assert!(!scratch.exists() && usable(&e.store, &k, &BTreeSet::new()).is_none());
     }
 }
