@@ -13,6 +13,11 @@ use propel_proto::api::{
     PruneRequest, PruneResponse, PullRequest, PushRequest, RemotePruneResponse, RemotePruned, Snapshot,
 };
 use serde_json::Value;
+
+/// How long `push`, `pull` and `warm` may wait on the daemon: gigabytes over a slow link (or
+/// read back from disk) outlast the plain request's 10 minutes ([`crate::client::CALL_TIMEOUT`]),
+/// while a wedged daemon still fails the command in the end (Ctrl-C ends it at once).
+pub const TRANSFER_BUDGET: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 use std::io::Write;
 
 /// `backend`'s installed runtime assets, or how to get them.
@@ -169,6 +174,10 @@ pub fn inspect_lines(s: &Snapshot<Manifest>, verbose: bool) -> Vec<String> {
             "not eligible here"
         }
     )];
+    let evicted = format!(
+        "evicted: `propel snapshots warm {}` restores it",
+        m.name.as_deref().unwrap_or(&m.id)
+    );
     let g = &m.guest.server;
     v.push(format!(
         "  server    {} {} #{} (protocol {})",
@@ -196,7 +205,7 @@ pub fn inspect_lines(s: &Snapshot<Manifest>, verbose: bool) -> Vec<String> {
             // The daemon's view: the hot file is on its host.
             match s.hot_state.as_deref() {
                 Some("present") => "present",
-                _ => "evicted: `propel snapshots warm` restores it",
+                _ => &*evicted,
             }
         ),
         None => "  hot       none".into(),
@@ -320,6 +329,24 @@ pub fn prune_lines(r: &PruneReport) -> Vec<String> {
     v
 }
 
+/// `rm`'s text: one line per snapshot removed, the freed size (the request's total) once.
+pub fn rm_lines(r: &PruneResponse, s: Style) -> Vec<String> {
+    match r.removed.as_slice() {
+        [] => Vec::new(),
+        [one] => vec![format!(
+            "{} Removed {} ({})",
+            s.ok("✓"),
+            s.strong(one),
+            human_bytes(r.freed_bytes)
+        )],
+        many => many
+            .iter()
+            .map(|id| format!("{} Removed {}", s.ok("✓"), s.strong(id)))
+            .chain([format!("  {} freed", human_bytes(r.freed_bytes))])
+            .collect(),
+    }
+}
+
 /// `warm`'s text: `✓ lp-demo  warmed  3 chunks → hugetlbfs  120 ms`. The hot file's path only
 /// with `verbose`.
 pub fn warm_line(shown: &str, r: &WarmReport, s: Style, verbose: bool) -> String {
@@ -384,18 +411,7 @@ pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Resul
             if o.quiet {
                 return Ok(());
             }
-            let s = o.style();
-            r.removed.iter().try_for_each(|id| {
-                line(
-                    out,
-                    format!(
-                        "{} Removed {} ({})",
-                        s.ok("✓"),
-                        s.strong(id),
-                        human_bytes(r.freed_bytes)
-                    ),
-                )
-            })
+            rm_lines(&r, o.style()).iter().try_for_each(|l| line(out, l))
         }
         SnapshotsCmd::Prune {
             keep_expired,
@@ -434,7 +450,7 @@ pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Resul
             let req = PushRequest {
                 drop_local: *drop_local,
             };
-            let v: Snapshot = c.call(
+            let v: Snapshot = c.patient(TRANSFER_BUDGET).call(
                 "POST",
                 &format!("/v1/snapshots/{}/push", seg(snapshot)),
                 Some(&req),
@@ -448,7 +464,11 @@ pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Resul
             }
             remote_line("Pushed", &v, o.style()).map_or(Ok(()), |l| line(out, l))
         }
-        SnapshotsCmd::Pull { remote, chunks } => {
+        SnapshotsCmd::Pull {
+            remote,
+            chunks,
+            trust_publisher,
+        } => {
             let mut sp = Spinner::transient(o.ui, o.quiet || o.json, crate::instances::SLOW);
             sp.set_phase(
                 &format!("Pulling {remote}"),
@@ -461,8 +481,11 @@ pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Resul
             let req = PullRequest {
                 remote: remote.clone(),
                 chunks: *chunks,
+                trust_publisher: *trust_publisher,
             };
-            let v: Snapshot = c.call("POST", "/v1/snapshots/pull", Some(&req))?;
+            let v: Snapshot = c
+                .patient(TRANSFER_BUDGET)
+                .call("POST", "/v1/snapshots/pull", Some(&req))?;
             sp.clear();
             if o.json {
                 return emit_json(out, &v);
@@ -476,7 +499,11 @@ pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Resul
             // Verifying and rehydrating gigabytes takes seconds.
             let mut sp = Spinner::transient(o.ui, o.quiet || o.json, crate::instances::SLOW);
             sp.set_phase(&format!("Warming {snapshot}"), "verifying chunks");
-            let v: Value = c.call::<(), _>("POST", &format!("/v1/snapshots/{}/warm", seg(snapshot)), None)?;
+            let v: Value = c.patient(TRANSFER_BUDGET).call::<(), _>(
+                "POST",
+                &format!("/v1/snapshots/{}/warm", seg(snapshot)),
+                None,
+            )?;
             sp.clear();
             if o.json {
                 return emit_json(out, &v);

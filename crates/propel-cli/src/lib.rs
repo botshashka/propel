@@ -109,12 +109,27 @@ where
         verbose: cli.global.verbose,
         ui: term,
     };
+    CHILD_EXIT.with(|c| c.set(None));
     match ctx().and_then(|ctx| dispatch(cli, &ctx, o, out, err)) {
-        Ok(()) => 0,
+        Ok(()) => CHILD_EXIT.with(std::cell::Cell::take).unwrap_or(0),
         Err(e) => {
             report(&e, o, err);
             e.exit_code()
         }
+    }
+}
+
+thread_local! {
+    /// The status a command that ran a child (`vm shell`, `exec --shell`) passes on.
+    static CHILD_EXIT: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Ends the command with a child's exit `status`, as a shell would: its own output already
+/// said what went wrong, so no `error[…]` line follows. A status outside 1–255 (a signal) is 1.
+pub(crate) fn exit_with(status: i32) {
+    if status != 0 {
+        let code = u8::try_from(status).ok().filter(|&c| c != 0).unwrap_or(1);
+        CHILD_EXIT.with(|c| c.set(Some(code)));
     }
 }
 
@@ -167,7 +182,14 @@ pub fn report(e: &PropelError, o: Out, err: &mut dyn Write) {
         return;
     }
     let s = o.ui.err();
-    let _ = writeln!(err, "{} {e}", s.error(format!("error[{}]:", e.code())));
+    let code = e.code().to_string();
+    let message = e.to_string();
+    let _ = writeln!(
+        err,
+        "{} {}",
+        s.error(format!("error[{code}]:")),
+        after_code(&code, &message)
+    );
     if let PropelError::RecipeInvalid { problems, .. } = e
         && problems.len() > 1
     {
@@ -178,6 +200,28 @@ pub fn report(e: &PropelError, o: Out, err: &mut dyn Write) {
     if let Some(h) = hint(e) {
         let _ = writeln!(err, "{}  {}", s.dim("hint:"), s.accent(h));
     }
+}
+
+/// `message` without a leading restatement of `code` (`internal error: `, `environment
+/// unsupported: `), which `error[code]:` already says.
+pub(crate) fn after_code<'a>(code: &str, message: &'a str) -> &'a str {
+    let words = code.replace('_', " ");
+    let alias = match code {
+        "env_unsupported" => Some("environment unsupported"),
+        _ => None,
+    };
+    for p in [Some(words.as_str()), alias].into_iter().flatten() {
+        for tail in [": ", " error: "] {
+            if let Some(rest) = message
+                .strip_prefix(p)
+                .and_then(|m| m.strip_prefix(tail))
+                .filter(|r| !r.is_empty())
+            {
+                return rest;
+            }
+        }
+    }
+    message
 }
 
 /// The command that helps with `e`: its `details.hint`, else one by code.
@@ -222,7 +266,7 @@ pub(crate) fn emit_json<T: Serialize>(out: &mut dyn Write, v: &T) -> Result<()> 
 }
 
 /// What helps when the macOS VM is out of memory for another instance.
-pub(crate) const MAC_MEMORY_HINT: &str = "propel vm config --memory 11GiB";
+pub(crate) const MAC_MEMORY_HINT: &str = "propel vm config --memory 8GiB";
 
 /// `e` with [`MAC_MEMORY_HINT`] when it is the bridged daemon running out of memory
 /// (`capacity_exhausted` for anything but its instance slots) and has no hint of its own.
@@ -243,7 +287,17 @@ pub(crate) fn capacity_hint(e: PropelError, with: &str) -> PropelError {
         .and_then(|d| d.get("resource"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
-    if resource.starts_with("instances") || resource.starts_with("network slots") {
+    // Only memory is what a bigger VM gives: never slots, queued spawns or instances.
+    let unit = o
+        .details
+        .as_ref()
+        .and_then(|d| d.get("unit"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if matches!(unit, "slots" | "instances")
+        || resource.starts_with("instances")
+        || resource.contains("slots")
+    {
         return e;
     }
     let mut d = match o.details.take() {

@@ -380,3 +380,31 @@ fn signal_guards_install_and_restore() {
     assert!(g.is_some());
     drop(g);
 }
+
+#[test]
+fn a_failed_phase_stays_on_screen() {
+    let w = Shared::default();
+    {
+        let mut sp = Spinner::live(
+            Box::new(w.clone()),
+            live_term(false),
+            Duration::from_millis(2),
+            Duration::ZERO,
+        )
+        .layout(Layout { phase: 9, detail: 12 });
+        sp.set_phase("snapshot", "pause");
+        sp.fail_phase();
+        sp.fail_phase(); // nothing running: nothing more
+    }
+    let t = w.text();
+    assert!(t.contains("✗ snapshot   pause         0."), "{t:?}");
+    assert_eq!(t.matches('✗').count(), 1, "{t:?}");
+    // Plain output printed the phase when it started; failing it adds nothing.
+    let mut out = Vec::new();
+    {
+        let mut sp = Spinner::new(Term::default(), false, &mut out);
+        sp.set_phase("boot", "booting");
+        sp.fail_phase();
+    }
+    assert_eq!(String::from_utf8(out).unwrap(), "[boot] booting\n");
+}

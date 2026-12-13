@@ -57,6 +57,142 @@ pub fn grow_target(total: u64, usable: u64, need: u64, slack: u64) -> Option<u64
     (usable < need).then(|| total - usable.min(total) + need + slack)
 }
 
+/// What the pool's arithmetic reads and writes: the host's sysfs knobs and Propel's record of
+/// what it grew ([`Pool`]), or a simulated host (`crate::hostmodel`). Every caller serializes
+/// through the hot-tier lock.
+pub trait PoolSys {
+    /// `nr_hugepages`.
+    fn total(&self) -> Result<u64>;
+    /// Pages a new mapping can take ([`usable`]).
+    fn usable(&self) -> Result<u64>;
+    /// Writes `nr_hugepages` (the kernel may grant fewer).
+    fn set_total(&self, n: u64) -> Result<()>;
+    /// Pages Propel added and hasn't handed back.
+    fn grown(&self) -> u64;
+    fn set_grown(&self, n: u64) -> Result<()>;
+    /// The static policy: never grown or shrunk.
+    fn fixed(&self) -> bool;
+    /// `MemAvailable` in bytes, when known: growing the pool takes its pages out of it, so a
+    /// grow must leave what 4 KiB guests were promised ([`grow_leaves_ram`]). `None` skips that
+    /// check (a sysfs stand-in in tests).
+    fn mem_available(&self) -> Option<u64>;
+}
+
+/// Whether growing the pool by `grow` pages leaves `MemAvailable` (`avail`) covering what live
+/// 4 KiB guests (and sandboxes) were promised and haven't consumed (`ram_promised`), plus the
+/// headroom: hugepages are taken out of free memory, so an unchecked grow could push the kernel
+/// into OOM-killing a live guest that was admitted against that RAM.
+pub fn grow_leaves_ram(avail: u64, grow: u64, ram_promised: u64) -> bool {
+    let floor = ram_promised + (crate::instance::RAM_HEADROOM_MIB << 20);
+    avail.saturating_sub(grow * PAGE_BYTES) >= floor
+}
+
+/// Grows `sys`'s pool until `need()` pages are usable (plus `slack`), reading the grant back: a
+/// short pool (fragmentation) is `capacity_exhausted` with the pool restored, never a partial
+/// grant. A grow that would leave less RAM than `ram_promised()` (4 KiB guests' unconsumed
+/// promises, and whatever the caller is about to take besides) plus the headroom is refused
+/// first — without the slack, then at all.
+///
+/// `need` is evaluated before each read of the free count, because it includes what running
+/// VMs may still fault in, and they keep faulting: a page one of them takes leaves the free
+/// count and its outstanding promise together, so a need computed *before* the read is never
+/// short — while one computed before the grow and checked after it would be (a VM faulting in
+/// the meantime looks like a short grant).
+///
+/// The record of grown pages is raised *before* `nr_hugepages` is (and trimmed to the grant
+/// after): a SIGKILL between the two never leaves pages Propel grew unrecorded.
+///
+/// Under the static policy ([`PoolSys::fixed`]) it never grows: `need()` must fit what is usable.
+pub fn ensure_usable(
+    sys: &dyn PoolSys,
+    need: &dyn Fn() -> u64,
+    ram_promised: &dyn Fn() -> u64,
+    slack: u64,
+) -> Result<()> {
+    let want = need();
+    let (total, free) = (sys.total()?, sys.usable()?);
+    if sys.fixed() {
+        return if free >= want {
+            Ok(())
+        } else {
+            Err(PropelError::CapacityExhausted {
+                unit: "pages".into(),
+                resource: format!(
+                    "2 MiB hugepages (the static pool of {total} is short; reserve more with hugepages= at boot)"
+                ),
+                need: want,
+                available: free,
+                retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
+            })
+        };
+    }
+    let Some(mut target) = grow_target(total, free, want, slack) else {
+        return Ok(());
+    };
+    if let Some(avail) = sys.mem_available() {
+        let promised = ram_promised();
+        if !grow_leaves_ram(avail, target - total, promised) {
+            // Without the slack, then not at all.
+            target = grow_target(total, free, want, 0).unwrap_or(total);
+            if !grow_leaves_ram(avail, target - total, promised) {
+                let headroom = crate::instance::RAM_HEADROOM_MIB;
+                return Err(PropelError::CapacityExhausted {
+                    unit: "pages".into(),
+                    resource: format!(
+                        "2 MiB hugepages (growing the pool by {} pages would leave {} MiB of RAM, short of the {} MiB 4 KiB guests were promised plus {headroom} MiB headroom)",
+                        target - total,
+                        avail.saturating_sub((target - total) * PAGE_BYTES) >> 20,
+                        promised >> 20,
+                    ),
+                    need: want,
+                    available: free,
+                    retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
+                });
+            }
+        }
+    }
+    let grown = sys.grown();
+    sys.set_grown(grown + (target - total))?;
+    if let Err(e) = sys.set_total(target) {
+        let _ = sys.set_grown(grown);
+        return Err(e);
+    }
+    let granted = sys.total()?;
+    let need = need();
+    let free_now = sys.usable()?;
+    if free_now < need {
+        let _ = sys.set_total(total);
+        let _ = sys.set_grown(grown);
+        return Err(PropelError::CapacityExhausted {
+            unit: "pages".into(),
+            resource: format!("2 MiB hugepages (the pool grew to {granted} of {target} requested)"),
+            need,
+            available: free_now,
+            retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
+        });
+    }
+    sys.set_grown(grown + granted.saturating_sub(total))
+}
+
+/// Hands back every page Propel grew that nothing uses now (after a hot file is removed or an
+/// instance is gone), keeping `keep` usable: what live instances were promised and haven't
+/// consumed yet ([`crate::instance::outstanding`]). Best effort; nothing under the static
+/// policy.
+pub fn release(sys: &dyn PoolSys, keep: u64) {
+    let grown = sys.grown();
+    if grown == 0 || sys.fixed() {
+        return;
+    }
+    if let (Ok(total), Ok(free)) = (sys.total(), sys.usable()) {
+        let back = grown.min(free.saturating_sub(keep)).min(total);
+        if back > 0 && sys.set_total(total - back).is_ok() {
+            // The kernel may keep pages it can't free yet (surplus): count what went.
+            let went = sys.total().map_or(0, |now| total.saturating_sub(now));
+            let _ = sys.set_grown(grown - went.min(grown));
+        }
+    }
+}
+
 /// The pool's sysfs directory and the file recording how many pages Propel grew it by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pool {
@@ -64,6 +200,8 @@ pub struct Pool {
     pub grown_file: PathBuf,
     /// The static policy ([`set_static`]): never grown or shrunk.
     pub fixed: bool,
+    /// Where `MemAvailable` is read (`/proc/meminfo`); `None`: unknown, never checked.
+    pub meminfo: Option<PathBuf>,
 }
 
 impl Pool {
@@ -73,6 +211,7 @@ impl Pool {
             sysfs: PathBuf::from(crate::probe::HUGEPAGES_2M_SYSFS),
             grown_file: run_dir.join("hugepages.grown"),
             fixed: is_static(),
+            meminfo: Some(PathBuf::from("/proc/meminfo")),
         }
     }
 
@@ -83,11 +222,6 @@ impl Pool {
             .trim()
             .parse()
             .map_err(|e| PropelError::Internal(format!("{}: {e}", p.display())))
-    }
-
-    fn set_total(&self, n: u64) -> Result<()> {
-        let p = self.sysfs.join("nr_hugepages");
-        std::fs::write(&p, n.to_string()).map_err(|e| PropelError::io("write", &p, e))
     }
 
     pub fn total(&self) -> Result<u64> {
@@ -106,74 +240,45 @@ impl Pool {
             .unwrap_or(0)
     }
 
+    /// [`ensure_usable`] on the host's pool.
+    pub fn ensure_usable(
+        &self,
+        need: impl Fn() -> u64,
+        ram_promised: impl Fn() -> u64,
+        slack: u64,
+    ) -> Result<()> {
+        ensure_usable(self, &need, &ram_promised, slack)
+    }
+
+    /// [`release`] on the host's pool.
+    pub fn release(&self, keep: u64) {
+        release(self, keep);
+    }
+}
+
+impl PoolSys for Pool {
+    fn total(&self) -> Result<u64> {
+        Pool::total(self)
+    }
+    fn usable(&self) -> Result<u64> {
+        Pool::usable(self)
+    }
+    fn set_total(&self, n: u64) -> Result<()> {
+        let p = self.sysfs.join("nr_hugepages");
+        std::fs::write(&p, n.to_string()).map_err(|e| PropelError::io("write", &p, e))
+    }
+    fn grown(&self) -> u64 {
+        Pool::grown(self)
+    }
     fn set_grown(&self, n: u64) -> Result<()> {
         crate::fsx::write_atomic(&self.grown_file, n.to_string().as_bytes(), 0o644)
     }
-
-    /// Grows the pool until `need()` pages are usable (plus `slack`), reading the grant back: a
-    /// short pool (fragmentation) is `capacity_exhausted` with the pool restored, never a
-    /// partial grant.
-    ///
-    /// `need` is evaluated before each read of the free count, because it includes what running
-    /// VMs may still fault in, and they keep faulting: a page one of them takes leaves the free
-    /// count and its outstanding promise together, so a need computed *before* the read is never
-    /// short — while one computed before the grow and checked after it would be (a VM faulting
-    /// in the meantime looks like a short grant).
-    ///
-    /// Under the static policy ([`Pool::fixed`]) it never grows: `need()` must fit what is usable.
-    pub fn ensure_usable(&self, need: impl Fn() -> u64, slack: u64) -> Result<()> {
-        let want = need();
-        let (total, free) = (self.total()?, self.usable()?);
-        if self.fixed {
-            return if free >= want {
-                Ok(())
-            } else {
-                Err(PropelError::CapacityExhausted {
-                    resource: format!(
-                        "2 MiB hugepages (the static pool of {total} is short; reserve more with hugepages= at boot)"
-                    ),
-                    need: want,
-                    available: free,
-                    retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
-                })
-            };
-        }
-        let Some(target) = grow_target(total, free, want, slack) else {
-            return Ok(());
-        };
-        self.set_total(target)?;
-        let granted = self.total()?;
-        let need = need();
-        let free_now = self.usable()?;
-        if free_now < need {
-            let _ = self.set_total(total);
-            return Err(PropelError::CapacityExhausted {
-                resource: format!("2 MiB hugepages (the pool grew to {granted} of {target} requested)"),
-                need,
-                available: free_now,
-                retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
-            });
-        }
-        self.set_grown(self.grown() + granted.saturating_sub(total))
+    fn fixed(&self) -> bool {
+        self.fixed
     }
-
-    /// Hands back every page Propel grew that nothing uses now (after a hot file is removed or
-    /// an instance is gone), keeping `keep` usable: what live instances were promised and haven't
-    /// consumed yet ([`crate::instance::outstanding`]). Best effort; nothing under the static
-    /// policy.
-    pub fn release(&self, keep: u64) {
-        let grown = self.grown();
-        if grown == 0 || self.fixed {
-            return;
-        }
-        if let (Ok(total), Ok(free)) = (self.total(), self.usable()) {
-            let back = grown.min(free.saturating_sub(keep)).min(total);
-            if back > 0 && self.set_total(total - back).is_ok() {
-                // The kernel may keep pages it can't free yet (surplus): count what went.
-                let went = self.total().map_or(0, |now| total.saturating_sub(now));
-                let _ = self.set_grown(grown - went.min(grown));
-            }
-        }
+    fn mem_available(&self) -> Option<u64> {
+        let text = std::fs::read_to_string(self.meminfo.as_ref()?).ok()?;
+        crate::instance::mem_available(&text)
     }
 }
 
@@ -197,6 +302,7 @@ mod tests {
             sysfs,
             grown_file: d.path().join("run/hugepages.grown"),
             fixed: false,
+            meminfo: None,
         };
         (d, pool)
     }
@@ -250,7 +356,7 @@ mod tests {
     #[test]
     fn a_pool_with_room_is_left_alone() {
         let (_d, p) = fake(2048, 2048, 0);
-        p.ensure_usable(|| 1024, 64).unwrap();
+        p.ensure_usable(|| 1024, || 0, 64).unwrap();
         assert_eq!(p.total().unwrap(), 2048);
         assert_eq!(p.grown(), 0);
         // A release hands back nothing it didn't grow: the administrator's pool stays.
@@ -262,7 +368,7 @@ mod tests {
     fn reserved_pages_are_taken() {
         let (_d, p) = fake(10, 10, 8);
         assert_eq!(p.usable().unwrap(), 2);
-        let e = p.ensure_usable(|| 4, 0).unwrap_err();
+        let e = p.ensure_usable(|| 4, || 0, 0).unwrap_err();
         assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
     }
 
@@ -270,7 +376,7 @@ mod tests {
     fn a_short_grant_is_capacity_exhausted_with_the_pool_restored() {
         // Plain files: the write "succeeds" but no page becomes free.
         let (_d, p) = fake(4, 0, 0);
-        let e = p.ensure_usable(|| 3, 64).unwrap_err();
+        let e = p.ensure_usable(|| 3, || 0, 64).unwrap_err();
         assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
         assert!(e.to_string().contains("grew to 71 of 71 requested"), "{e}");
         assert_eq!(p.total().unwrap(), 4, "restored");
@@ -285,7 +391,7 @@ mod tests {
         let (_d, p) = fake(100, 0, 100);
         std::fs::remove_file(p.sysfs.join("free_hugepages")).unwrap();
         std::os::unix::fs::symlink("nr_hugepages", p.sysfs.join("free_hugepages")).unwrap();
-        p.ensure_usable(|| 50, 0).unwrap();
+        p.ensure_usable(|| 50, || 0, 0).unwrap();
         assert_eq!((p.total().unwrap(), p.grown()), (150, 50));
         // 30 of the grown pages are now in use (a hot file): only 20 go back.
         set(&p, "resv_hugepages", 130);
@@ -320,7 +426,7 @@ mod tests {
                 60
             }
         };
-        p.ensure_usable(need, 0).unwrap();
+        p.ensure_usable(need, || 0, 0).unwrap();
         assert_eq!(calls.get(), 2);
         assert_eq!((p.total().unwrap(), p.usable().unwrap()), (190, 60));
     }
@@ -331,10 +437,11 @@ mod tests {
             sysfs: PathBuf::from("/nonexistent/hugepages"),
             grown_file: PathBuf::from("/nonexistent/grown"),
             fixed: false,
+            meminfo: None,
         };
         assert!(p.total().is_err());
         assert!(p.usable().is_err());
-        assert!(p.ensure_usable(|| 1, 0).is_err());
+        assert!(p.ensure_usable(|| 1, || 0, 0).is_err());
         assert_eq!(p.grown(), 0);
         p.release(0);
         let d = tempfile::tempdir().unwrap();
@@ -343,6 +450,7 @@ mod tests {
             sysfs: d.path().to_path_buf(),
             grown_file: d.path().join("g"),
             fixed: false,
+            meminfo: None,
         };
         assert!(p.total().unwrap_err().to_string().contains("nr_hugepages"));
     }
@@ -351,8 +459,8 @@ mod tests {
     fn a_static_pool_is_never_written_and_admits_what_is_free() {
         let (_d, mut p) = fake(100, 40, 10);
         p.fixed = true;
-        p.ensure_usable(|| 30, 64).unwrap();
-        let e = p.ensure_usable(|| 31, 64).unwrap_err();
+        p.ensure_usable(|| 30, || 0, 64).unwrap();
+        let e = p.ensure_usable(|| 31, || 0, 64).unwrap_err();
         assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
         assert!(e.to_string().contains("static pool of 100"), "{e}");
         assert_eq!(p.total().unwrap(), 100, "never written");
@@ -362,5 +470,134 @@ mod tests {
         assert_eq!(p.total().unwrap(), 100, "nor shrunk");
         assert!(!is_static());
         assert!(!Pool::host(Path::new("/run/propel")).fixed);
+    }
+
+    /// A simulated pool: every write logged, `nr_hugepages` granted up to `max`.
+    struct Sim {
+        total: std::cell::Cell<u64>,
+        used: u64,
+        max: u64,
+        grown: std::cell::Cell<u64>,
+        avail: Option<u64>,
+        log: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Sim {
+        fn new(total: u64, used: u64, avail_mib: Option<u64>) -> Sim {
+            Sim {
+                total: total.into(),
+                used,
+                max: u64::MAX,
+                grown: 0.into(),
+                avail: avail_mib.map(|m| m << 20),
+                log: Vec::new().into(),
+            }
+        }
+    }
+
+    impl PoolSys for Sim {
+        fn total(&self) -> Result<u64> {
+            Ok(self.total.get())
+        }
+        fn usable(&self) -> Result<u64> {
+            Ok(self.total.get() - self.used)
+        }
+        fn set_total(&self, n: u64) -> Result<()> {
+            self.log
+                .borrow_mut()
+                .push(format!("total {n} (grown {})", self.grown.get()));
+            self.total.set(n.min(self.max));
+            Ok(())
+        }
+        fn grown(&self) -> u64 {
+            self.grown.get()
+        }
+        fn set_grown(&self, n: u64) -> Result<()> {
+            self.log.borrow_mut().push(format!("grown {n}"));
+            self.grown.set(n);
+            Ok(())
+        }
+        fn fixed(&self) -> bool {
+            false
+        }
+        fn mem_available(&self) -> Option<u64> {
+            self.avail
+        }
+    }
+
+    #[test]
+    fn grows_leave_what_4k_guests_were_promised_plus_the_headroom() {
+        // 10 pages = 20 MiB out of 1000 MiB leaves 980: enough for 468 promised + 512.
+        assert!(grow_leaves_ram(1000 << 20, 10, 468 << 20));
+        assert!(!grow_leaves_ram(1000 << 20, 10, 469 << 20));
+        assert!(!grow_leaves_ram(10 << 20, 10, 0), "never underflows");
+    }
+
+    #[test]
+    fn a_grow_that_would_eat_promised_ram_is_refused_untouched() {
+        // 2048 MiB available; 1024 promised + 512 headroom leave 512 MiB = 256 pages to grow.
+        let s = Sim::new(100, 100, Some(2048));
+        let e = ensure_usable(&s, &|| 300, &|| 1024 << 20, 0).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
+        assert_eq!(
+            e.to_string(),
+            "capacity exhausted: 2 MiB hugepages (growing the pool by 300 pages would leave \
+             1448 MiB of RAM, short of the 1024 MiB 4 KiB guests were promised plus 512 MiB \
+             headroom) needs 300 pages, 0 pages available"
+        );
+        assert_eq!((s.total.get(), s.grown.get()), (100, 0));
+        assert!(s.log.borrow().is_empty(), "nothing written");
+        // What fits is granted.
+        ensure_usable(&s, &|| 256, &|| 1024 << 20, 0).unwrap();
+        assert_eq!((s.total.get(), s.grown.get()), (356, 256));
+    }
+
+    #[test]
+    fn the_slack_goes_before_a_grow_is_refused_over_ram() {
+        let s = Sim::new(0, 0, Some(450 + 512));
+        // 200 pages (400 MiB) fit in the 450 MiB past the headroom; 264 (528 MiB) don't.
+        ensure_usable(&s, &|| 200, &|| 0, 64).unwrap();
+        assert_eq!(s.total.get(), 200);
+        // Unknown `MemAvailable`: the slack stays.
+        let s = Sim::new(0, 0, None);
+        ensure_usable(&s, &|| 200, &|| u64::MAX / 2, 64).unwrap();
+        assert_eq!(s.total.get(), 264);
+    }
+
+    #[test]
+    fn grown_pages_are_recorded_before_the_pool_grows_and_trimmed_to_the_grant() {
+        let mut s = Sim::new(10, 10, None);
+        s.max = 15;
+        let e = ensure_usable(&s, &|| 20, &|| 0, 0).unwrap_err();
+        assert!(
+            e.to_string().contains("the pool grew to 15 of 30 requested"),
+            "{e}"
+        );
+        assert_eq!(
+            *s.log.borrow(),
+            [
+                "grown 20",
+                "total 30 (grown 20)",
+                "total 10 (grown 20)",
+                "grown 0"
+            ],
+            "recorded first, restored on a short grant"
+        );
+        s.max = u64::MAX;
+        s.log.borrow_mut().clear();
+        ensure_usable(&s, &|| 20, &|| 0, 0).unwrap();
+        assert_eq!(*s.log.borrow(), ["grown 20", "total 30 (grown 20)", "grown 20"]);
+    }
+
+    #[test]
+    fn the_hosts_mem_available_comes_from_meminfo() {
+        let (d, mut p) = fake(0, 0, 0);
+        assert_eq!(PoolSys::mem_available(&p), None);
+        let mi = d.path().join("meminfo");
+        std::fs::write(&mi, "MemTotal: 8000000 kB\nMemAvailable: 4096 kB\n").unwrap();
+        p.meminfo = Some(mi);
+        assert_eq!(PoolSys::mem_available(&p), Some(4 << 20));
+        p.meminfo = Some(d.path().join("missing"));
+        assert_eq!(PoolSys::mem_available(&p), None);
     }
 }

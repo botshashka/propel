@@ -32,6 +32,9 @@ pub struct Source {
     pub prefix: String,
     /// Read without credentials (a plain URL).
     pub public: bool,
+    /// The operator vouches for a public source's publisher (`--trust-publisher`): only then is
+    /// it pulled, since its `vmstate` is restored as root.
+    pub trusted: bool,
 }
 
 /// What `snapshots pull` was given.
@@ -115,6 +118,7 @@ pub fn locate(cfg: &RemoteConfig, os: &dyn ObjectStore, r: &PullRef) -> Result<S
         store: cfg.store_id(),
         prefix,
         public: false,
+        trusted: false,
     })
 }
 
@@ -131,6 +135,7 @@ pub fn public_source(url: &str) -> Result<(RemoteConfig, Source)> {
         store: cfg.endpoint.clone(),
         prefix: cfg.prefix.clone(),
         public: true,
+        trusted: false,
     };
     Ok((cfg, src))
 }
@@ -308,7 +313,69 @@ fn local_tier(mut tier: RemoteTier, src: &Source) -> RemoteTier {
     tier.store.clone_from(&src.store);
     tier.key_prefix.clone_from(&src.prefix);
     tier.public = src.public;
+    // Never the publisher's own word for it.
+    tier.trusted = src.public && src.trusted;
     tier
+}
+
+/// Whether `local`'s remote tier is `src`'s public snapshot pulled without trusting its
+/// publisher, and `src` (pulled again with `--trust-publisher`) now trusts it.
+fn untrusted_from(local: &Manifest, src: &RemoteTier) -> bool {
+    src.trusted
+        && local
+            .artifacts
+            .mem
+            .tiers
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.public && !r.trusted && r.store == src.store && r.key_prefix == src.key_prefix)
+}
+
+/// Rewrites `m`'s image paths to where this store keeps them: a server image under `images/`
+/// by its file name (which must be a bake key's), the rootfs at the installed path of the
+/// snapshot's `assets_hash`. Any other image is `unsupported_snapshot`.
+pub fn confine_images(store: &Store, m: &mut Manifest) -> Result<()> {
+    let assets = crate::assets::AssetStore::new(&store.home);
+    let unsupported = |i: usize, path: &str| PropelError::UnsupportedSnapshot {
+        id: m.id.clone(),
+        reasons: vec![propel_proto::api::IneligibleReason {
+            field: format!("artifacts.images[{i}].path"),
+            kind: propel_proto::api::IneligibleKind::Unsupported,
+            snapshot: Some(path.into()),
+            host: Some(store.images_dir().display().to_string().into()),
+        }],
+    };
+    let mut images = m.artifacts.images.clone();
+    for (i, img) in images.iter_mut().enumerate() {
+        let local = match &img.role {
+            crate::manifest::ImageRole::Server => Path::new(&img.path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| n.ends_with(".ext4") && Store::image_key(n).is_some())
+                .map(|n| store.images_dir().join(n))
+                .ok_or_else(|| unsupported(i, &img.path))?,
+            crate::manifest::ImageRole::Rootfs => assets.rootfs(&m.fingerprint.assets_hash),
+            _ => return Err(unsupported(i, &img.path)),
+        };
+        img.path = local.to_string_lossy().into_owned();
+    }
+    m.artifacts.images = images;
+    Ok(())
+}
+
+/// Refuses a public source whose publisher the operator didn't vouch for: a snapshot's
+/// `vmstate` names the host files Firecracker opens (as root, with no jailer yet), so a crafted
+/// one could open any host drive.
+pub fn check_trust(src: &Source) -> Result<()> {
+    if src.public && !src.trusted {
+        return Err(PropelError::InvalidArgument(format!(
+            "{}/{} is a public snapshot: restoring it runs its publisher's VM state as root on this \
+             host. Pull it only from a publisher you trust, with `--trust-publisher` \
+             (API: \"trust_publisher\": true)",
+            src.store, src.prefix
+        )));
+    }
+    Ok(())
 }
 
 /// Pulls snapshot `id` from `src` into the local store (`chunks`: the whole memory too). A
@@ -323,9 +390,14 @@ pub fn pull(
     chunks: bool,
     cancel: &AtomicBool,
 ) -> Result<(Manifest, PullReport)> {
+    check_trust(src)?;
     let t = Instant::now();
     let mut report = PullReport::default();
-    let (remote, tier) = fetch_manifest(os, src, id)?;
+    let (mut remote, tier) = fetch_manifest(os, src, id)?;
+    // A publisher's manifest names its images by its own paths: they become this store's own
+    // (a server image by its content-addressed name, the rootfs its `assets_hash` installs),
+    // never a host path the manifest made up — they are drives a VM opens as root.
+    confine_images(store, &mut remote)?;
     report.downloaded.push(store::MANIFEST.into());
     let tier = local_tier(tier, src);
     let cancelled = || {
@@ -344,7 +416,8 @@ pub fn pull(
         }
         let want_chunks = chunks && !snapshots::disk_ready(&local);
         let want_tier = crate::eligibility::remote_ready(&local).is_none();
-        if !want_chunks && !want_tier {
+        let want_trust = untrusted_from(&local, &tier);
+        if !want_chunks && !want_tier && !want_trust {
             report.already = true;
             report.ms = crate::boot::ms(t.elapsed());
             return Ok((local, report));
@@ -371,6 +444,11 @@ pub fn pull(
         let mut now = snapshots::load(store, id)?;
         if now.artifacts.mem.tiers.remote.is_none() {
             now.artifacts.mem.tiers.remote = Some(tier);
+        } else if untrusted_from(&now, &tier)
+            && let Some(r) = now.artifacts.mem.tiers.remote.as_mut()
+        {
+            // Pulled again from the same publisher, now trusted: restorable from here on.
+            r.trusted = true;
         }
         // A disk tier made (or being made) meanwhile stays; ours goes with the temp dir.
         if let Some(d) = disk

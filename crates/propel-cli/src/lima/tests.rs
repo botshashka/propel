@@ -211,8 +211,8 @@ fn real_limactl_sets_lima_home_and_reports_failures() {
     assert!(m.contains('3'), "{m}");
     assert_eq!(l.attach(&["-c", "exit 7"]).unwrap(), 7);
     assert_eq!(l.attach(&["-c", "exit 0"]).unwrap(), 0);
-    // Killed by a signal: no exit code.
-    assert_eq!(l.attach(&["-c", "kill -9 $$"]).unwrap(), 1);
+    // Killed by a signal: 128 + it, as a shell reports it.
+    assert_eq!(l.attach(&["-c", "kill -9 $$"]).unwrap(), 137);
 
     let missing = RealLimactl {
         program: d.path().join("no-limactl"),

@@ -299,10 +299,81 @@ fn outstanding_is_the_unconsumed_promise_per_resource() {
 fn ram_admission_needs_the_promise_the_others_and_headroom() {
     let gib = 1u64 << 30;
     let headroom = RAM_HEADROOM_MIB << 20;
-    ram_admits(4 * gib + headroom, 2 * gib, 2 * gib).unwrap();
-    let e = ram_admits(4 * gib + headroom - 1, 2 * gib, 2 * gib).unwrap_err();
+    ram_admits(4 * gib + headroom, 2 * gib, 2 * gib, RamUse::Guest4k).unwrap();
+    let e = ram_admits(4 * gib + headroom - 1, 2 * gib, 2 * gib, RamUse::Guest4k).unwrap_err();
     assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
-    assert!(e.to_string().contains("RAM for a 4 KiB guest"), "{e}");
+    assert_eq!(
+        e.to_string(),
+        "capacity exhausted: 4 KiB guest RAM (2048 MiB for it, 2048 MiB live guests haven't \
+         touched yet, 512 MiB headroom) needs 4608 MiB, 4607 MiB available"
+    );
+    // Each use names its own resource, never another backend's.
+    for (what, name) in [
+        (RamUse::Sandbox, "gVisor sandbox RAM"),
+        (RamUse::CheckpointStaging, "checkpoint staging RAM"),
+        (RamUse::HibernateStaging, "hibernate staging RAM"),
+        (RamUse::Build, "build RAM"),
+        (RamUse::TmpfsHot, "tmpfs hot tier RAM"),
+    ] {
+        let e = ram_admits(0, 0, gib, what).unwrap_err();
+        let s = e.to_string();
+        assert!(s.starts_with(&format!("capacity exhausted: {name} (")), "{s}");
+        assert!(!s.contains("4 KiB guest") || what == RamUse::Guest4k, "{s}");
+    }
+    assert_eq!(
+        RamUse::of(&Reservation::for_backing(MemoryBacking::Uffd4k, 1)),
+        Some(RamUse::Guest4k)
+    );
+    assert_eq!(
+        RamUse::of(&Reservation::for_backing(MemoryBacking::Memfd, 1)),
+        Some(RamUse::Sandbox)
+    );
+    assert_eq!(
+        RamUse::of(&Reservation::for_backing(MemoryBacking::Hugetlb2m, 1)),
+        None
+    );
+}
+
+#[test]
+fn eviction_retries_only_capacity_refusals_while_something_goes() {
+    let short = || PropelError::CapacityExhausted {
+        unit: "pages".into(),
+        resource: "2 MiB hugepages".into(),
+        need: 2,
+        available: 1,
+        retry_after_s: 1,
+    };
+    // Two evictions make room.
+    let (tries, evictions) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+    let r = with_eviction(
+        || {
+            tries.set(tries.get() + 1);
+            if tries.get() < 3 { Err(short()) } else { Ok(7) }
+        },
+        |e| {
+            assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
+            evictions.set(evictions.get() + 1);
+            true
+        },
+    );
+    assert_eq!((r.unwrap(), tries.get(), evictions.get()), (7, 3, 2));
+    // Nothing left to evict: the refusal stands.
+    let e = with_eviction(|| Err::<(), _>(short()), |_| false).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
+    // Any other error ends it at once, nothing evicted.
+    let evicted = std::cell::Cell::new(false);
+    let e = with_eviction(
+        || Err::<(), _>(PropelError::Internal("x".into())),
+        |_| {
+            evicted.set(true);
+            true
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        (e.code(), evicted.get()),
+        (propel_proto::ErrorCode::Internal, false)
+    );
 }
 
 #[test]

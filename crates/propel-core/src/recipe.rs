@@ -1032,6 +1032,10 @@ impl Recipe {
                 Ok(std::net::IpAddr::V6(_)) => {
                     p.push(format!("network.dns: {d:?}: the guest network is IPv4-only"));
                 }
+                Ok(std::net::IpAddr::V4(ip)) if crate::net::slots::nat_blocked(ip) => p.push(format!(
+                    "network.dns: {d:?} is a private, link-local or loopback address, which \
+                     `nat` egress never reaches: use a public resolver"
+                )),
                 Ok(_) => {}
             }
         }

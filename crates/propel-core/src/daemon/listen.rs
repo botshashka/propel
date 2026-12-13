@@ -18,6 +18,7 @@ use std::net::SocketAddr;
 use std::os::fd::{FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// The first fd systemd passes (`SD_LISTEN_FDS_START`).
@@ -236,6 +237,187 @@ impl axum::serve::Listener for PeerLogged {
     }
 }
 
+/// The most connections the TCP listener serves at once: past it, new ones wait in the kernel's
+/// backlog, so a flood of idle clients can't exhaust the daemon's file descriptors (its unit
+/// raises `LimitNOFILE` too).
+pub const MAX_TCP_CONNECTIONS: usize = 256;
+
+/// How long a TCP connection may go with no request being served and nothing written before it
+/// is closed: a client that connects and sends nothing (or trickles a request's head, or keeps
+/// asking without the token, which closes the connection anyway) can't hold one of the
+/// [`MAX_TCP_CONNECTIONS`] for long. A request in flight, however long, or a stream's keepalives
+/// keep it open.
+pub const TCP_IDLE: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(30)
+};
+
+/// What a connection's requests tell its idle timer ([`TCP_IDLE`]).
+#[derive(Debug, Default)]
+pub struct ConnState {
+    /// Requests being served on it now.
+    serving: AtomicUsize,
+    /// Counts every start and end of a request and every write: progress.
+    progress: AtomicU64,
+}
+
+/// A [`Capped`] connection's peer address and its [`ConnState`], the requests' `ConnectInfo`.
+#[derive(Debug, Clone)]
+pub struct Conn<A> {
+    pub addr: A,
+    state: Arc<ConnState>,
+}
+
+impl<L> axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Capped<L>>> for Conn<L::Addr>
+where
+    L: axum::serve::Listener,
+    L::Io: Unpin,
+    L::Addr: Clone + Sync,
+{
+    fn connect_info(s: axum::serve::IncomingStream<'_, Capped<L>>) -> Self {
+        s.remote_addr().clone()
+    }
+}
+
+/// A request on a [`Conn`]: being served until dropped.
+struct Serving(Arc<ConnState>);
+
+impl Serving {
+    fn new(state: Arc<ConnState>) -> Serving {
+        state.serving.fetch_add(1, Ordering::SeqCst);
+        state.progress.fetch_add(1, Ordering::SeqCst);
+        Serving(state)
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.0.serving.fetch_sub(1, Ordering::SeqCst);
+        self.0.progress.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The TCP router's outermost layer: a request in flight keeps its connection from idling out.
+async fn track_serving(req: Request, next: Next) -> Response {
+    let _serving = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<Conn<SocketAddr>>>()
+        .map(|c| Serving::new(c.0.state.clone()));
+    next.run(req).await
+}
+
+/// A listener that holds one of `permits` per open connection, accepting only while one is
+/// free.
+struct Capped<L> {
+    inner: L,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+impl<L> Capped<L> {
+    fn new(inner: L, max: usize) -> Capped<L> {
+        Capped {
+            inner,
+            permits: Arc::new(tokio::sync::Semaphore::new(max)),
+        }
+    }
+}
+
+impl<L: axum::serve::Listener> axum::serve::Listener for Capped<L>
+where
+    L::Io: Unpin,
+{
+    type Io = Permitted<L::Io>;
+    type Addr = Conn<L::Addr>;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the semaphore is never closed");
+        let (io, addr) = self.inner.accept().await;
+        let state = Arc::new(ConnState::default());
+        let io = Permitted {
+            io,
+            state: state.clone(),
+            idle: Box::pin(tokio::time::sleep(TCP_IDLE)),
+            seen: 0,
+            _permit: permit,
+        };
+        (io, Conn { addr, state })
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(Conn {
+            addr: self.inner.local_addr()?,
+            state: Arc::default(),
+        })
+    }
+}
+
+/// A connection and its [`Capped`] permit, handed back when it closes — which it is, at its next
+/// read, once it idled for [`TCP_IDLE`] (no request served, nothing written).
+struct Permitted<S> {
+    io: S,
+    state: Arc<ConnState>,
+    idle: std::pin::Pin<Box<tokio::time::Sleep>>,
+    /// `state.progress` when the idle timer was last set.
+    seen: u64,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Permitted<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        if this.idle.as_mut().poll(cx).is_ready() {
+            let p = this.state.progress.load(Ordering::SeqCst);
+            if this.state.serving.load(Ordering::SeqCst) == 0 && p == this.seen {
+                return std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "an idle API connection",
+                )));
+            }
+            this.seen = p;
+            this.idle.as_mut().reset(tokio::time::Instant::now() + TCP_IDLE);
+            // Registers the new deadline's wakeup.
+            let _ = this.idle.as_mut().poll(cx);
+        }
+        std::pin::Pin::new(&mut this.io).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Permitted<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let r = std::pin::Pin::new(&mut self.io).poll_write(cx, buf);
+        if matches!(r, std::task::Poll::Ready(Ok(n)) if n > 0) {
+            self.state.progress.fetch_add(1, Ordering::SeqCst);
+        }
+        r
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
 /// Constant-time equality (the token check must not leak a prefix).
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
@@ -263,6 +445,9 @@ pub async fn require_token(State(token): State<Arc<str>>, req: Request, next: Ne
     .into_response();
     r.headers_mut()
         .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    // Not kept open for another try: a client without the token holds no connection.
+    r.headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
     r.headers_mut().insert(
         propel_proto::api::API_HEADER,
         HeaderValue::from(propel_proto::API_VERSION),
@@ -273,7 +458,9 @@ pub async fn require_token(State(token): State<Arc<str>>, req: Request, next: Ne
 /// The router a TCP listener serves: every route behind the token.
 pub fn tcp_router(backend: Arc<dyn Backend>, activity: Arc<Activity>, token: &str) -> axum::Router {
     let token: Arc<str> = Arc::from(token);
-    router(backend, activity).layer(axum::middleware::from_fn_with_state(token, require_token))
+    router(backend, activity)
+        .layer(axum::middleware::from_fn_with_state(token, require_token))
+        .layer(axum::middleware::from_fn(track_serving))
 }
 
 /// Waits for Ctrl-C (Windows has no SIGTERM).
@@ -403,7 +590,12 @@ pub fn run_until(
         ));
         if let Some((l, addr, token)) = tcp {
             tasks.push(tokio::spawn(
-                axum::serve(l, tcp_router(backend.clone(), activity.clone(), &token)).into_future(),
+                axum::serve(
+                    Capped::new(l, MAX_TCP_CONNECTIONS),
+                    tcp_router(backend.clone(), activity.clone(), &token)
+                        .into_make_service_with_connect_info::<Conn<SocketAddr>>(),
+                )
+                .into_future(),
             ));
             if let Some(a) = addr {
                 crate::logln!(

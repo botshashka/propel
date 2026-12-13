@@ -253,25 +253,82 @@ impl Inner {
         let mem_mib = u32::try_from(mem_bytes >> 20).unwrap_or(u32::MAX);
 
         // 1. Admit, before anyone is touched: the hot tier (a hugetlbfs file is created now,
-        // its pages taken), the staging copy, the forks and their slots. The successor takes
-        // over its predecessor's reservation: the priority turn keeps it from anyone else.
+        // its pages taken), the staging copy, the forks and their slots, under a priority turn.
+        // The turn is let go once they are admitted: the guest-paced drain, capture and the hot
+        // tier's fill never hold every other tenant's spawn, reset or snap behind it.
         let turn = self.gate.turn(Some(deadline), true)?;
         let t = Instant::now();
-        // Named under the turn, which this checkpoint holds until its commit: two checkpoints of
-        // one parent never pick the same auto name.
-        let name = match &req.name {
-            Some(n) => n.clone(),
+        // An auto name is claimed until the commit: two checkpoints of one parent never pick
+        // the same one.
+        let (name, _name_claim) = match &req.name {
+            Some(n) => (n.clone(), None),
             None => {
                 let all = crate::snapshots::list(store)?;
+                let mut claimed = guard(&self.snap_names);
                 let names: Vec<String> = all
                     .into_iter()
                     .filter_map(|e| e.ok().and_then(|m| m.name))
+                    .chain(claimed.iter().cloned())
                     .collect();
-                rules::auto_name(parent.name.as_deref(), names.iter().map(String::as_str))
+                let n = rules::auto_name(parent.name.as_deref(), names.iter().map(String::as_str));
+                claimed.insert(n.clone());
+                drop(claimed);
+                let claim = super::Claim {
+                    set: &self.snap_names,
+                    names: vec![n.clone()],
+                };
+                (n, Some(claim))
             }
         };
+        // Slots first (the cheapest refusal), then RAM for the staging copy (and a tmpfs hot
+        // tier, and 4 KiB forks), then the pool grown for the hot tier and hugepage forks —
+        // never past that RAM — with idle hot tiers evicted on a shortfall (never the parent's).
+        let free = self.pool.free();
+        if (req.spawn as usize) > free {
+            return Err(PropelError::CapacityExhausted {
+                unit: "slots".into(),
+                resource: format!(
+                    "instances: {} fork(s) asked for, {free} slot(s) free (propel serve --max-instances)",
+                    req.spawn
+                ),
+                need: u64::from(req.spawn),
+                available: free as u64,
+                retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
+            });
+        }
         let kind = self.cfg.backing.hot_kind();
         let hot_path = store.hot_path(&kind, &id);
+        let fork = Reservation::for_backing(self.cfg.backing.mode, mem_mib);
+        let (fork_pages, fork_ram) = rules::room(fork, req.spawn, 0);
+        let (hot_pages, hot_ram) = if kind == HotKind::Hugetlbfs {
+            (crate::hugepool::pages_for_bytes(mem_bytes), 0)
+        } else {
+            (0, mem_bytes)
+        };
+        // Held under the same lock: the staging copy (and a tmpfs hot tier) until the hot tier is
+        // filled, and each fork's room until that fork admits itself. Only checked, they'd be
+        // free for a build, a hibernate or a warm to take meanwhile.
+        let staging_hold = Reservation::Ram {
+            bytes: mem_bytes + hot_ram,
+            fc_pid: None,
+        };
+        let hold: Vec<Reservation> = std::iter::once(staging_hold)
+            .chain(std::iter::repeat_n(fork, req.spawn as usize))
+            .collect();
+        let mut placeholders = instance::with_eviction(
+            || {
+                check_room(
+                    self.run(),
+                    hot_pages + fork_pages,
+                    mem_bytes + hot_ram + fork_ram,
+                    instance::RamUse::CheckpointStaging,
+                    &hold,
+                )
+            },
+            |e| self.evict_idle_hot(&[parent.id.as_str()], e),
+        )?;
+        let staging_room = placeholders.remove(0);
+        let mut fork_rooms = placeholders;
         let mut hot_guard = HotGuard {
             path: Some(hot_path.clone()),
             kind: kind.clone(),
@@ -283,22 +340,8 @@ impl Inner {
             env.check(&kind)?;
             None
         };
-        let fork = Reservation::for_backing(self.cfg.backing.mode, mem_mib);
-        let (pages, ram) = rules::room(fork, req.spawn, mem_bytes);
-        check_room(self.run(), pages, ram)?;
-        let free = self.pool.free();
-        if (req.spawn as usize) > free {
-            return Err(PropelError::CapacityExhausted {
-                resource: format!(
-                    "instances: {} fork(s) asked for, {free} slot(s) free (propel serve --max-instances)",
-                    req.spawn
-                ),
-                need: u64::from(req.spawn),
-                available: free as u64,
-                retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
-            });
-        }
         timings.admit = Some(ms(t));
+        drop(turn);
         // Where the VM's memory and state go (made now: nothing may fail between the drain and
         // the hand-over to the instance's thread, which reopens the gate if it refuses).
         let staging = store.shm_staging(&op);
@@ -331,10 +374,17 @@ impl Inner {
             .then(|| super::handoff::hold(&reserved.gate, deadline));
 
         // 4. Its metadata frozen for the successor (a PUT from here is refused, not lost), then
-        // the instance's thread pauses, snapshots and kills its VM into tmpfs staging.
+        // the instance's thread pauses, snapshots and kills its VM into tmpfs staging. A kill
+        // from here still finds it, even once its VM is gone.
         let Some((metadata, metadata_version)) = self.freeze_mds(&l.id) else {
             return Err(not_running(&l));
         };
+        let _replacing = self.replacing(&l);
+        // The instance's own room, held for its successor from before the pause: what its VM's
+        // end frees goes to no build, warm or spawn meanwhile. Let go if it is refused.
+        let room = crate::instance::linux::hold_room(self.run(), fork)
+            .inspect_err(|e| crate::logln!("propel serve: {succ_id}: its room isn't held: {e}"))
+            .ok();
         let (tx, rx) = mpsc::channel();
         let job = Job {
             staging: staging.clone(),
@@ -392,6 +442,8 @@ impl Inner {
             }
         };
         timings.hot = Some(ms(t));
+        // The staging copy is gone (or is the tmpfs hot tier now, which RAM counts itself).
+        drop(staging_room);
 
         // 6. The commit: the vmstate copied into the store, the manifest written last.
         let t = Instant::now();
@@ -465,7 +517,7 @@ impl Inner {
             started_mono_ns: started,
             deadline: Some(deadline),
         };
-        let plan = self.plan(&m.id, false, Some(deadline)).map_err(&failed)?;
+        let plan = self.plan(&m.id, false, Some(deadline), 0).map_err(&failed)?;
         // `spec` pushes past the snapshot's own version (the frozen one).
         let spec = SpawnSpec {
             id: succ_id,
@@ -475,11 +527,25 @@ impl Inner {
         // Its network group's member is the successor from now on.
         let succ = spec.id.clone();
         self.groups.rename(&l.id, &succ);
+        // Admitted ahead of every queued spawn, into the room held for it.
+        let turn = self
+            .gate
+            .turn(Some(deadline), true)
+            .inspect_err(|_| self.groups.forget(&succ))
+            .map_err(&failed)?;
         let (_, rx) = self
-            .launch(spec, Some(turn), Some(reserved), Some(deadline))
+            .launch(
+                spec,
+                Some(turn),
+                Some(reserved),
+                room,
+                Some(deadline),
+                Some(&l.id),
+            )
             .inspect_err(|_| {
-                // Never started: the member is the instance again (listed `failed`).
-                self.groups.rename(&succ, &l.id);
+                // Never started, and its predecessor's VM is gone (or it was killed): neither
+                // is a member any more.
+                self.groups.forget(&succ);
             })?;
         let mut successor = rx.recv().unwrap_or_else(|_| {
             Err(PropelError::Internal(
@@ -517,7 +583,8 @@ impl Inner {
                     ..self.spec(&plan, Some(n.clone()), None, &k)
                 })
                 .collect();
-            let forks = self.start_all(specs, &k);
+            // Each fork takes over the room held for it.
+            let forks = self.start_all(specs, std::mem::take(&mut fork_rooms), &k);
             drop(claim);
             forks.unwrap_or_else(|e| {
                 crate::logln!("propel serve: checkpoint {}: forks: {e}", m.id);

@@ -12,17 +12,22 @@
 //!    a durable snapshot restores only onto its volume's exact generation, with no lease held
 //!    (`disk_generation`, a mismatch: `snapshot_stale`). Every VM that writes a volume advances
 //!    its generation first, so a hibernate snapshot can never be restored twice;
-//! 5. every `artifacts.images[*].path` exists with the recorded size;
+//! 5. every `artifacts.images[*].path` exists with the recorded size, and is where this store
+//!    keeps an image of its role ([`image_path_problem`]): a baked server image under
+//!    `images/`, the rootfs the snapshot's `assets_hash` installed — never another host path;
 //! 6. the memory is somewhere: a ready disk tier, the hot file with the memory's size, or a ready
 //!    remote tier this host can read (its store is the daemon's, whose credentials it has, or
-//!    it is public); a remote tier on another store is a `mismatch` (`snapshot_stale`).
+//!    it is public); a remote tier on another store is a `mismatch` (`snapshot_stale`);
+//! 7. a public snapshot (pulled from a plain URL) restores only when its publisher was trusted
+//!    at the pull (`trusted`, `--trust-publisher`): its `vmstate` names the host files
+//!    Firecracker opens as root (`unsupported_snapshot` otherwise).
 //!
 //! `recipe_hash`, `memory_mib` and `vcpus` describe the snapshot itself, not the host, and are not
 //! compared here.
 
 use crate::digest::Digest;
 use crate::manifest::{
-    Arch, BootMemory, DiskMode, DiskTierState, HostKernel, HotKind, ImageRole, Lifecycle, Manifest,
+    Arch, BootMemory, DiskMode, DiskTierState, HostKernel, HotKind, ImageRef, ImageRole, Lifecycle, Manifest,
     RemoteTier, RemoteTierState, SnapshotState, Vmm,
 };
 use crate::recipe::{Egress, ServerType};
@@ -71,6 +76,49 @@ pub trait ImageProbe {
     fn remote_store(&self) -> Option<String> {
         None
     }
+
+    /// `$PROPEL_HOME`, when known: every image path must then be one of its own
+    /// ([`image_path_problem`]).
+    fn home(&self) -> Option<&Path> {
+        None
+    }
+}
+
+/// Why `img` (of a snapshot built on `assets_hash`) is not an image this store holds, if it
+/// isn't: a server image must be `images/sha256-<key>.ext4`, a rootfs the installed
+/// `runtime/rootfs/sha256-<assets_hash>.ext4`. A manifest is data a publisher (or anyone who
+/// edits it) controls, and these paths become drives a VM opens as root — or the source of a
+/// volume's copy — so nothing else is ever used.
+pub fn image_path_problem(home: &Path, assets_hash: &Digest, img: &ImageRef) -> Option<String> {
+    let path = Path::new(&img.path);
+    let ok = match &img.role {
+        ImageRole::Server => {
+            let images = crate::store::Store::new(home, Path::new("")).images_dir();
+            path.parent() == Some(images.as_path())
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".ext4") && crate::store::Store::image_key(n).is_some())
+        }
+        ImageRole::Rootfs => path == crate::assets::AssetStore::new(home).rootfs(assets_hash),
+        _ => false,
+    };
+    (!ok).then(|| {
+        format!(
+            "{} image {:?} is not one this store holds (under {})",
+            img.role.as_str(),
+            img.path,
+            home.display()
+        )
+    })
+}
+
+/// The first of `m`'s images that is not this store's ([`image_path_problem`]).
+pub fn images_problem(home: &Path, m: &Manifest) -> Option<String> {
+    m.artifacts
+        .images
+        .iter()
+        .find_map(|i| image_path_problem(home, &m.fingerprint.assets_hash, i))
 }
 
 /// [`ImageProbe`] over the local filesystem.
@@ -203,6 +251,20 @@ pub fn generation_reason(m: &Manifest, probe: &dyn ImageProbe) -> Option<Ineligi
     ))
 }
 
+/// Rule 7: a public snapshot's `vmstate` is its publisher's, restored as root, so only one
+/// pulled with `--trust-publisher` restores.
+pub fn trust_reason(m: &Manifest) -> Option<IneligibleReason> {
+    let r = m.artifacts.mem.tiers.remote.as_ref()?;
+    (r.public && !r.trusted).then(|| {
+        reason(
+            "artifacts.mem.tiers.remote.trusted",
+            IneligibleKind::Unsupported,
+            Some(json!(false)),
+            Some(json!("pull it again with --trust-publisher")),
+        )
+    })
+}
+
 /// Whether `now` is at or past the snapshot's expiry.
 pub fn is_expired(m: &Manifest, now: Timestamp) -> bool {
     now >= m.expires_at
@@ -257,9 +319,22 @@ pub fn check_here(
         compare_host(&mut r, f, host);
     }
     unsupported_values(&mut r, m);
+    r.extend(trust_reason(m));
     r.extend(generation_reason(m, probe));
     for (i, img) in m.artifacts.images.iter().enumerate() {
         let field = format!("artifacts.images[{i}].path");
+        if let Some(home) = probe.home()
+            && image_path_problem(home, &f.assets_hash, img).is_some()
+        {
+            // Never even stat'ed.
+            r.push(reason(
+                field,
+                IneligibleKind::Unsupported,
+                Some(json!(img.path)),
+                Some(json!(home.display().to_string())),
+            ));
+            continue;
+        }
         match probe.size(Path::new(&img.path)) {
             None => r.push(reason(
                 field,

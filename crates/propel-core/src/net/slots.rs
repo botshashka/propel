@@ -362,26 +362,65 @@ pub fn host_masquerade(net: &SlotNet) -> HostRule {
     )
 }
 
+/// What `nat` egress never reaches: link-local (cloud metadata services at
+/// `169.254.169.254`), Azure's WireServer (`168.63.129.16`, its guest agent's channel, on a
+/// public address), the RFC 1918 private ranges (the LAN, Docker bridges, a cloud VPC),
+/// carrier-grade NAT (`100.64.0.0/10`, Tailscale), loopback, "this network" (`0.0.0.0/8`), the
+/// IETF protocol assignments (`192.0.0.0/24`), multicast and the reserved range with the
+/// broadcast address. A guest's internet is the public internet only (the ITs' mock network,
+/// `198.18.0.0/15`, stays reachable: it is benchmarking space, not a host's).
+pub const NAT_BLOCKED: [&str; 11] = [
+    "169.254.0.0/16",
+    "168.63.129.16/32",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "0.0.0.0/8",
+    "192.0.0.0/24",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+];
+
+/// Whether `ip` lies in a range `nat` egress never reaches ([`NAT_BLOCKED`]).
+pub fn nat_blocked(ip: Ipv4Addr) -> bool {
+    NAT_BLOCKED.iter().any(|c| {
+        let (net, len) = c.split_once('/').expect("a CIDR");
+        let (net, len): (Ipv4Addr, u32) = (net.parse().expect("an address"), len.parse().expect("a length"));
+        let mask = u32::MAX.checked_shl(32 - len).unwrap_or(0);
+        u32::from(ip) & mask == u32::from(net) & mask
+    })
+}
+
 /// The host filter chains' contents, in order. `FORWARD`: a network group's connections pass
 /// (its own chain, [`crate::net::groups::HOST_CHAIN`]), anything else from one slot to another
 /// is dropped (even established: a group's flow ends with its link), replies into a slot pass,
-/// anything else into one is dropped (the LAN reaching in), and a slot's own traffic out is
-/// accepted (a Docker host's `FORWARD` policy is DROP). `INPUT`: a slot opens nothing on the
-/// host.
+/// anything else into one is dropped (the LAN reaching in), a slot's traffic to a private,
+/// link-local or loopback range ([`NAT_BLOCKED`]) is dropped, and the rest of a slot's own
+/// traffic out is accepted (a Docker host's `FORWARD` policy is DROP). `INPUT`: a slot opens
+/// nothing on the host.
 pub fn host_filter_rules() -> Vec<HostRule> {
     let rule = |chain, parts: &[&[&str]]| {
         let v: Vec<&str> = parts.iter().flat_map(|p| p.iter().copied()).collect();
         HostRule::new("filter", chain, &v)
     };
-    vec![
+    let v = vec![
         // Network groups' accepts (docs/api-v1.md, network groups), ahead of the drops.
         rule(FORWARD_CHAIN, &[&["-j", crate::net::groups::HOST_CHAIN]]),
         rule(FORWARD_CHAIN, &[&["-i", "pvh+", "-o", "pvh+", "-j", "DROP"]]),
         rule(FORWARD_CHAIN, &[&["-o", "pvh+"], &ct(true), &["-j", "ACCEPT"]]),
         rule(FORWARD_CHAIN, &[&["-o", "pvh+", "-j", "DROP"]]),
-        rule(FORWARD_CHAIN, &[&["-i", "pvh+", "-j", "ACCEPT"]]),
-        rule(INPUT_CHAIN, &[&["-i", "pvh+"], &ct(false), &["-j", "DROP"]]),
-    ]
+    ];
+    let mut v = v;
+    v.extend(
+        NAT_BLOCKED
+            .iter()
+            .map(|c| rule(FORWARD_CHAIN, &[&["-i", "pvh+", "-d", c, "-j", "DROP"]])),
+    );
+    v.push(rule(FORWARD_CHAIN, &[&["-i", "pvh+", "-j", "ACCEPT"]]));
+    v.push(rule(INPUT_CHAIN, &[&["-i", "pvh+"], &ct(false), &["-j", "DROP"]]));
+    v
 }
 
 /// The jumps from the built-in chains into Propel's.

@@ -390,3 +390,116 @@ fn the_daemon_ignores_sigpipe() {
     };
     assert_eq!(old.sa_sigaction, libc::SIG_IGN);
 }
+
+#[test]
+fn the_tcp_listener_serves_at_most_its_cap_of_connections_at_once() {
+    use axum::serve::Listener as _;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let mut capped = Capped::new(l, 1);
+        assert_eq!(capped.local_addr().unwrap().addr, addr);
+        let _c1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut first, _) = capped.accept().await;
+        let _c2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let short = std::time::Duration::from_millis(100);
+        assert!(
+            tokio::time::timeout(short, capped.accept()).await.is_err(),
+            "the second waits while the first is open"
+        );
+        // The connection is usable through its permit.
+        use tokio::io::AsyncWriteExt as _;
+        first.write_all(b"x").await.unwrap();
+        first.flush().await.unwrap();
+        first.shutdown().await.unwrap();
+        drop(first);
+        let (_second, _) = tokio::time::timeout(std::time::Duration::from_secs(5), capped.accept())
+            .await
+            .expect("accepted once the first closed");
+    });
+    const { assert!(MAX_TCP_CONNECTIONS >= 64) };
+}
+
+#[test]
+fn an_idle_tcp_connection_is_closed_but_a_request_in_flight_or_a_stream_keeps_it() {
+    use axum::serve::Listener as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let mut capped = Capped::new(l, 1);
+
+        // Connected, then silent (or trickling bytes: reads aren't progress): closed after
+        // `TCP_IDLE`, and its permit goes to the next connection.
+        let mut c1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut io, conn) = capped.accept().await;
+        assert_eq!(conn.addr, c1.local_addr().unwrap());
+        c1.write_all(b"G").await.unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(io.read(&mut buf).await.unwrap(), 1);
+        let t = std::time::Instant::now();
+        let e = io.read(&mut buf).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(t.elapsed() >= TCP_IDLE / 2, "{:?}", t.elapsed());
+        drop(io);
+        let _c2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut io, conn) = tokio::time::timeout(std::time::Duration::from_secs(5), capped.accept())
+            .await
+            .expect("the idle one's permit was handed back");
+
+        // A request being served keeps it, however long.
+        let serving = Serving::new(conn.state.clone());
+        assert!(
+            tokio::time::timeout(TCP_IDLE * 3, io.read(&mut buf))
+                .await
+                .is_err(),
+            "still open while a request is served"
+        );
+        drop(serving);
+        // And so do writes (a stream's keepalives) after it.
+        for _ in 0..3 {
+            io.write_all(b"\n").await.unwrap();
+            assert!(
+                tokio::time::timeout(TCP_IDLE / 2, io.read(&mut buf))
+                    .await
+                    .is_err()
+            );
+        }
+        let e = tokio::time::timeout(TCP_IDLE * 4, io.read(&mut buf))
+            .await
+            .expect("closed once idle")
+            .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+    });
+}
+
+#[test]
+fn a_tcp_request_without_the_token_closes_its_connection() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let r = rt.block_on(async {
+        let app = axum::Router::new()
+            .route("/x", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::<str>::from("t"),
+                require_token,
+            ));
+        let req = axum::http::Request::builder()
+            .uri("/x")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        tower::ServiceExt::oneshot(app, req).await.unwrap()
+    });
+    assert_eq!(r.status(), axum::http::StatusCode::UNAUTHORIZED);
+    assert_eq!(r.headers()[axum::http::header::CONNECTION], "close");
+}

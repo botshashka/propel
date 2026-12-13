@@ -127,6 +127,15 @@ fn read_manifest(store: &Store, id: &str) -> std::result::Result<Manifest, (Unus
             PropelError::Internal(format!("{}: records the id {:?}", path.display(), m.id)),
         ));
     }
+    // Its images are drives a VM opens (as root) and a volume's source: only this store's.
+    // Unusable, but never removed by `prune` for it: a store reached by another spelling of its
+    // path (moved, then linked) must not lose an asleep instance's committed snapshot.
+    if let Some(why) = crate::eligibility::images_problem(&store.home, &m) {
+        return Err((
+            Unusable::Unknown,
+            PropelError::Internal(format!("{}: {why}", path.display())),
+        ));
+    }
     Ok(m)
 }
 
@@ -433,10 +442,11 @@ pub fn finish_disk_tier(store: &Store, id: &str, cancel: &AtomicBool) -> Result<
         let _ = std::fs::remove_file(dir.join(store::MEM_INDEX));
     };
     let (index, json) = write_chunk_files(&store.snapshot_dir(id), &m, &hot, cancel)?;
-    let _l =
-        crate::fsx::lock_file(&tier_lock_path(store, id), true)?.expect("a blocking lock is always taken");
+    // Polled, not waited for: a spawn queued for capacity holds the tier while `rm`, `prune` or
+    // a shutdown cancels this job and joins it.
+    let l = crate::fsx::lock_file_unless(&tier_lock_path(store, id), cancel)?;
     let mut now = match load(store, id) {
-        Ok(m) if !cancel.load(Ordering::SeqCst) => m,
+        Ok(m) if l.is_some() && !cancel.load(Ordering::SeqCst) => m,
         Ok(_) => {
             unpublish();
             return Err(PropelError::Internal(format!(
@@ -677,6 +687,17 @@ pub struct HotReady {
     _hold: std::fs::File,
 }
 
+/// Whether `m`'s hot tier is present as `want` (`None`: either kind): a restore needs no warm.
+pub fn hot_ready_as(m: &Manifest, want: Option<&HotKind>) -> bool {
+    hot_state(m) == HotState::Present
+        && m.artifacts
+            .mem
+            .tiers
+            .hot
+            .as_ref()
+            .is_some_and(|h| want.is_none_or(|k| *k == h.kind))
+}
+
 /// Makes snapshot `m`'s hot tier usable by a restore: present as `want` (`None`: either kind).
 /// Missing, it is rehydrated from the disk tier ([`warm`], which verifies the snapshot in full);
 /// present as the other kind (a backing on another filesystem than the build's), it is copied
@@ -786,10 +807,11 @@ pub struct Evictable {
 }
 
 /// Whether `m`'s hot tier can go without losing anything: a ready snapshot whose disk tier is
-/// ready (a restore re-warms the hot tier from it, [`ensure_hot`]), its hot file present on
-/// hugetlbfs. A memory-only snapshot's hot tier is all it has: never; nor one with values this
-/// build doesn't know (`unsupported_snapshot`), which it leaves as it is.
-fn hot_evictable(m: &Manifest) -> bool {
+/// ready (a restore re-warms the hot tier from it, [`ensure_hot`]), its hot file present as
+/// `kind` (`None`: either kind — a tmpfs one holds RAM). A memory-only snapshot's hot tier is
+/// all it has: never; nor one with values this build doesn't know (`unsupported_snapshot`),
+/// which it leaves as it is.
+fn hot_evictable_as(m: &Manifest, kind: Option<&HotKind>) -> bool {
     m.state == SnapshotState::Ready
         && !crate::eligibility::has_unsupported_values(m)
         && disk_ready(m)
@@ -799,18 +821,24 @@ fn hot_evictable(m: &Manifest) -> bool {
             .tiers
             .hot
             .as_ref()
-            .is_some_and(|h| h.kind == HotKind::Hugetlbfs)
+            .is_some_and(|h| kind.is_none_or(|k| *k == h.kind))
 }
 
-/// The hugetlbfs hot tiers that can go ([`hot_evictable`]) and no live instance restores from,
+/// The hugetlbfs hot tiers that can go ([`hot_evictable_as`]) and no live instance restores from,
 /// oldest first.
 pub fn evictable_hot(store: &Store) -> Vec<Evictable> {
+    evictable_as(store, Some(&HotKind::Hugetlbfs))
+}
+
+fn evictable_as(store: &Store, kind: Option<&HotKind>) -> Vec<Evictable> {
     let instances = crate::instance::list_here(&store.instances());
     let mut v: Vec<Manifest> = list(store)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|e| e.manifest.ok())
-        .filter(|m| hot_evictable(m) && crate::instance::dependents_in(&instances, &m.id).next().is_none())
+        .filter(|m| {
+            hot_evictable_as(m, kind) && crate::instance::dependents_in(&instances, &m.id).next().is_none()
+        })
         .collect();
     v.sort_by(|a, b| newest_first(b, a));
     v.into_iter()
@@ -821,18 +849,91 @@ pub fn evictable_hot(store: &Store) -> Vec<Evictable> {
         .collect()
 }
 
-/// Drops snapshot `id`'s hot tier, if it still can go ([`hot_evictable`]): its manifest is
+/// A running daemon short of room (a spawn, a build, a hibernate or a checkpoint): drops the
+/// oldest idle hot tier of either kind whose disk tier is ready — never one in `except` (what
+/// the operation itself restores from), never one a live instance restores from or a restore
+/// holds, never a memory-only one. The caller holds the store lock (shared). Returns what went,
+/// `None` when nothing can.
+pub fn evict_one(store: &Store, except: &[&str], env: &dyn HotEnv) -> Option<Evictable> {
+    for c in evictable_as(store, None) {
+        if except.contains(&c.id.as_str()) {
+            continue;
+        }
+        if let Ok(Some(pages)) = evict_hot_as(store, &c.id, None, env) {
+            crate::logln!(
+                "propel serve: evicted the idle hot tier of {} ({} MiB) to make room; it re-warms from its disk tier",
+                c.id,
+                pages * crate::backing::HUGEPAGE_MIB
+            );
+            return Some(Evictable { id: c.id, pages });
+        }
+    }
+    None
+}
+
+/// [`evict_one`] for refusal `short`, unless even every idle hot tier together couldn't cover it
+/// ([`eviction_could_help`]): a request too big for the host leaves the cache alone.
+pub fn evict_one_for(
+    store: &Store,
+    except: &[&str],
+    env: &dyn HotEnv,
+    short: &PropelError,
+) -> Option<Evictable> {
+    if !eviction_could_help(store, except, short) {
+        return None;
+    }
+    evict_one(store, except, env)
+}
+
+/// Whether evicting every idle hot tier but `except`'s could cover the shortfall capacity
+/// refusal `short` names (in 2 MiB pages or MiB: either frees RAM, and a hot tier's pages go
+/// back to the kernel). One for anything else (slots, queued spawns) never evicts.
+pub fn eviction_could_help(store: &Store, except: &[&str], short: &PropelError) -> bool {
+    let PropelError::CapacityExhausted {
+        unit,
+        need,
+        available,
+        ..
+    } = short
+    else {
+        return false;
+    };
+    let short_mib = match unit.as_str() {
+        "pages" => need.saturating_sub(*available) * crate::backing::HUGEPAGE_MIB,
+        "MiB" => need.saturating_sub(*available),
+        _ => return false,
+    };
+    let evictable: u64 = evictable_as(store, None)
+        .iter()
+        .filter(|c| !except.contains(&c.id.as_str()))
+        .map(|c| c.pages * crate::backing::HUGEPAGE_MIB)
+        .sum();
+    evictable > 0 && evictable >= short_mib
+}
+
+/// Drops snapshot `id`'s hot tier, if it still can go ([`hot_evictable_as`]): its manifest is
 /// re-committed without it first (a restore then re-warms it from the disk tier), then the file
 /// is removed and its pages handed back. Under the snapshot's tier lock, not waited for: `None`
 /// when someone holds it (a restore preparing or mapping it) or the tier can no longer go.
 /// Returns the pages freed.
 pub fn evict_hot(store: &Store, id: &str, env: &dyn HotEnv) -> Result<Option<u64>> {
+    evict_hot_as(store, id, Some(&HotKind::Hugetlbfs), env)
+}
+
+fn evict_hot_as(store: &Store, id: &str, kind: Option<&HotKind>, env: &dyn HotEnv) -> Result<Option<u64>> {
     let Some(_alone) = crate::fsx::lock_file(&tier_lock_path(store, id), false)? else {
         return Ok(None);
     };
     let mut m = load(store, id)?;
+    // A live instance may have started restoring from it since it was listed.
+    if crate::instance::dependents_in(&crate::instance::list_here(&store.instances()), id)
+        .next()
+        .is_some()
+    {
+        return Ok(None);
+    }
     // A recorded path outside the hot dirs is never removed: dropping its record frees nothing.
-    if !hot_evictable(&m)
+    if !hot_evictable_as(&m, kind)
         || !m
             .artifacts
             .mem

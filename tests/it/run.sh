@@ -60,6 +60,10 @@
 #                                #   held outside Propel it evicts the older of two hot tiers to
 #                                #   start; a plain prune removes expired, stale and leftovers but
 #                                #   never what a live or an asleep instance uses
+#   run.sh tight                 # IT-tight (tests/it/tight.sh): a 6 GiB Mac's VM (~5.6 GiB
+#                                #   MemAvailable, a 3 GiB shm): 3 snapshots, re-warms, a volume's
+#                                #   wake and hibernate, snap/--fork (done or refused cleanly), a
+#                                #   VM reboot; MemAvailable ≥ 256 MiB, no OOM kill, the pool back
 #   run.sh mac-smoke             # the macOS pre-release smoke, inside propel-vm (`cargo xtask
 #                                #   mac-smoke`): build, spawn, upgrade restart over the hot
 #                                #   snapshot, spawn, reset, prune, cleanup
@@ -84,6 +88,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/remote.sh"
 # shellcheck source=tests/it/gvisor.sh
 . "$here/gvisor.sh"
+# shellcheck source=tests/it/tight.sh
+. "$here/tight.sh"
 
 SNAP=it
 FAKE_PROBE=crates/propel-core/tests/golden/fake-probe
@@ -2209,9 +2215,13 @@ cmd_strays() {
 # outlived `kill`, native Paper, the mock network; the daemon goes back to its unit's flags.
 # Snapshots, results and the mock CA stay.
 cmd_cleanup() {
-  # IT-upgrade's hugepage hog and swap, if it died holding them; a daemon it left crash-looped.
+  # IT-upgrade's hugepage hog, IT-tight's balloon, sampler, swap and shrunken tmpfs, if one died
+  # holding them; a daemon it left crash-looped.
   hog_down
+  ramwatch_down
+  balloon_down
   swaps_on
+  shm_back
   sudo systemctl reset-failed propel.socket propel.service || true
   sudo "$P" kill --all > /dev/null || log "propel kill --all failed; restarting the daemon"
   # A restart's reconcile kills what the daemon lost track of (and releases its slots, cgroups,
@@ -2324,6 +2334,10 @@ cmd_summary() {
   jq -r 'select(.it == "it19b") | "it19b: corrupt chunk \(.corrupt_chunk) → \(.crash_error); prune --remote removed \(.gc_removed | map("\(.id) (\(.reason))") | join(", ")), kept \(.gc_kept | map("\(.id) (\(.reason))") | join(", "))"' "$r"
   jq -r 'select(.it == "it15") | "it15: \(.concurrent_wakes) concurrent wakes → \(.restores) restore; reconcile \(.reconcile | tostring); cold boot after snapshot rm \(.cold_boot_after_snapshot_rm_ms) ms, after SIGKILL \(.cold_boot_after_kill9_ms) ms"' "$r"
   jq -r 'select(.it == "it17") | "it17 snap: \(.transferred) players, blink \(.blink_ms) ms, total \(.snap_total_ms) ms \(.snap_timings_ms | tostring); successor api→ready \(.timings_ms.api_to_ready) ms"' "$r"
+  jq -r 'select(.it == "tight") | "tight (~5.6 GiB): MemAvailable ≥ \(.min_mem_available_mib) MiB throughout, \(.build_evictions) hot tier(s) evicted by builds; hibernate \(.hibernate), snap \(.snap), snap --fork 1 \(.fork)"' "$r"
+  if grep -q '"it":"itt' "$r"; then
+    echo "tight re-warms ms: $(jq -r 'select(.it == "itt" or .it == "itt-reboot") | .timings_ms.warm' "$r" | stats)"
+  fi
   jq -r 'select(.it == "it17c") | "it17 metadata: long poll woke \(.long_poll_wake_ms) ms after the PUT"' "$r"
   if grep -q '"it":"it13"' "$r"; then
     echo "it13 zero-kick reset"
@@ -2379,6 +2393,7 @@ deadline() {
     it7 | it7-native | it11) echo 600 ;;
     upgrade) echo 900 ;;
     mac-smoke) echo 1500 ;;
+    tight) echo 2400 ;;
     *) echo 300 ;;
   esac
 }
@@ -2401,7 +2416,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it21 | upgrade)
+  build | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it21 | upgrade | tight)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"

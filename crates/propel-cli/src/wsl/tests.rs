@@ -883,8 +883,7 @@ fn vm_start_stop_and_shell() {
     );
     p.wsl.st().attach_status = 3;
     let r = p.run(&["vm", "shell"]);
-    assert_eq!(r.code, 1);
-    assert!(r.err.contains("exited with status 3"), "{}", r.err);
+    assert_eq!((r.code, r.err.as_str()), (3, ""));
 }
 
 #[test]
@@ -1012,6 +1011,7 @@ fn capacity_errors_get_the_wslconfig_hint() {
     p.wsl.fake.state().fail.insert(
         "spawn",
         PropelError::CapacityExhausted {
+            unit: "MiB".into(),
             resource: "memory".into(),
             need: 1,
             available: 0,

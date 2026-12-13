@@ -143,3 +143,83 @@ fn a_release_racing_an_acquire_never_deletes_the_new_lease() {
         assert!(m.get(&key("h_00")).is_err());
     }
 }
+
+/// A [`MemStore`] whose lease PUTs take a while, so a release can land in the middle of one.
+#[derive(Debug)]
+struct SlowPuts {
+    inner: Arc<MemStore>,
+    putting: std::sync::mpsc::SyncSender<()>,
+}
+
+impl crate::remote::RangeGet for SlowPuts {
+    fn get_range(
+        &self,
+        key: &str,
+        off: u64,
+        len: u64,
+    ) -> std::result::Result<Vec<u8>, crate::remote::StoreError> {
+        self.inner.get_range(key, off, len)
+    }
+}
+
+impl ObjectStore for SlowPuts {
+    fn get(&self, key: &str) -> std::result::Result<Vec<u8>, crate::remote::StoreError> {
+        self.inner.get(key)
+    }
+    fn get_to(
+        &self,
+        key: &str,
+        dst: &mut dyn std::io::Write,
+    ) -> std::result::Result<u64, crate::remote::StoreError> {
+        self.inner.get_to(key, dst)
+    }
+    fn put(
+        &self,
+        key: &str,
+        body: &mut dyn std::io::Read,
+        len: u64,
+        sha256: &crate::digest::Sha256Hex,
+    ) -> std::result::Result<(), crate::remote::StoreError> {
+        let _ = self.putting.try_send(());
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        self.inner.put(key, body, len, sha256)
+    }
+    fn head(&self, key: &str) -> std::result::Result<Option<u64>, crate::remote::StoreError> {
+        self.inner.head(key)
+    }
+    fn delete(&self, key: &str) -> std::result::Result<(), crate::remote::StoreError> {
+        self.inner.delete(key)
+    }
+    fn list(
+        &self,
+        prefix: &str,
+    ) -> std::result::Result<Vec<crate::remote::ObjectInfo>, crate::remote::StoreError> {
+        self.inner.list(prefix)
+    }
+}
+
+#[test]
+fn a_release_during_a_renewal_leaves_no_lease_behind() {
+    let inner = Arc::new(MemStore::new());
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    let slow = SlowPuts {
+        inner: inner.clone(),
+        putting: tx,
+    };
+    let l = Arc::new(Leases::new(testkit::cfg(), Arc::new(slow), "h_00".into()));
+    let g = l.acquire(SNAP).unwrap();
+    rx.recv().unwrap();
+    let renewer = {
+        let l = l.clone();
+        std::thread::spawn(move || l.renew())
+    };
+    // The renewal's PUT is in flight: the release waits for it, then deletes.
+    rx.recv().unwrap();
+    drop(g);
+    assert_eq!(renewer.join().unwrap(), 1);
+    assert_eq!(inner.head(&key("h_00")).unwrap(), None, "no lease nobody holds");
+    assert!(l.held().is_empty());
+    // Released before the renewal: nothing to rewrite.
+    assert_eq!(l.renew(), 0);
+    assert_eq!(inner.head(&key("h_00")).unwrap(), None);
+}

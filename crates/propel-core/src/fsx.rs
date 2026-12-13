@@ -364,6 +364,24 @@ pub fn lock_file(path: &Path, wait: bool) -> Result<Option<File>> {
     lock_path(path, LockKind::Exclusive, wait)
 }
 
+/// How often [`lock_file_unless`] retries.
+pub const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// An exclusive [`lock_file`], retried every [`LOCK_POLL`] until it is taken (`Some`) or
+/// `cancel` is set (`None`): a background job waiting for a lock a queued request holds still
+/// stops when it is cancelled, so whoever cancels it and joins it never waits on that request.
+pub fn lock_file_unless(path: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<Option<File>> {
+    loop {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(None);
+        }
+        if let Some(f) = lock_file(path, false)? {
+            return Ok(Some(f));
+        }
+        std::thread::sleep(LOCK_POLL);
+    }
+}
+
 /// A shared [`lock_file`], waited for: any number of holders, none alongside an exclusive one.
 pub fn lock_file_shared(path: &Path) -> Result<File> {
     Ok(lock_path(path, LockKind::Shared, true)?.expect("a blocking lock is always taken"))

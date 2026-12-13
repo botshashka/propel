@@ -20,6 +20,7 @@ fn remote() -> (tempfile::TempDir, Store, MemStore, Source) {
         store: testkit::cfg().store_id(),
         prefix: snapshot_prefix(&testkit::cfg(), &m.fingerprint_hash, ID),
         public: false,
+        trusted: false,
     };
     (d, s, os, src)
 }
@@ -255,6 +256,7 @@ fn a_public_url_is_its_own_store() {
             store: "https://cdn.example.com".into(),
             prefix: format!("x/snapshots/{}/{ID}", fp_dir()),
             public: true,
+            trusted: false,
         }
     );
     assert!(public_source("https://cdn.example.com/x/y").is_err());
@@ -276,6 +278,7 @@ fn read_index_checks_its_pin_and_its_shape() {
         chunks_sha256: Sha256Hex([0; 32]),
         bytes: 0,
         public: false,
+        trusted: false,
         extra: Map::new(),
     };
     let t = tier(&m);
@@ -348,4 +351,147 @@ fn chunks_pulled_for_a_snapshot_that_gained_a_disk_tier_meanwhile_are_discarded(
         std::fs::read_dir(s.snapshots_dir().join(store::STAGING)).map_or(true, |mut d| d.next().is_none()),
         "the temp dir is gone"
     );
+}
+
+#[test]
+fn a_public_source_is_pulled_only_with_its_publisher_trusted() {
+    let (_d, s, os, src) = remote();
+    let public = Source {
+        public: true,
+        ..src.clone()
+    };
+    os.clear_log();
+    let e = pull(&s, &os, &public, ID, false, &no()).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidArgument);
+    assert!(e.to_string().contains("--trust-publisher"), "{e}");
+    assert!(os.log().is_empty(), "nothing is fetched");
+    assert!(snapshots::load(&s, ID).is_err(), "nothing is committed");
+    let trusted = Source {
+        trusted: true,
+        ..public
+    };
+    let (m, _) = pull(&s, &os, &trusted, ID, false, &no()).unwrap();
+    let t = m.artifacts.mem.tiers.remote.as_ref().unwrap();
+    assert!(t.public && t.trusted);
+    assert!(crate::eligibility::trust_reason(&m).is_none());
+}
+
+#[test]
+fn trust_is_the_pulls_never_the_publishers() {
+    let (_d, s) = testkit::store();
+    let m = testkit::commit(&s);
+    let mut tier = crate::manifest::RemoteTier {
+        state: crate::manifest::RemoteTierState::Ready,
+        store: "x".into(),
+        key_prefix: "y".into(),
+        format: crate::chunks::FORMAT.into(),
+        page_bytes: testkit::PAGE,
+        compression: crate::chunks::COMPRESSION.into(),
+        index_sha256: m.artifacts.mem.tiers.disk.as_ref().unwrap().index_sha256,
+        chunks_sha256: Sha256Hex([0; 32]),
+        bytes: 0,
+        public: true,
+        // What a crafted manifest would claim.
+        trusted: true,
+        extra: Map::new(),
+    };
+    let src = |public, trusted| Source {
+        store: "s".into(),
+        prefix: "p".into(),
+        public,
+        trusted,
+    };
+    let t = local_tier(tier.clone(), &src(true, false));
+    assert!(t.public && !t.trusted);
+    let t = local_tier(tier.clone(), &src(false, true));
+    assert!(!t.public && !t.trusted, "only a public source carries trust");
+    tier.trusted = false;
+    let t = local_tier(tier, &src(true, true));
+    assert!(t.public && t.trusted);
+    assert!(check_trust(&src(false, false)).is_ok());
+    assert!(check_trust(&src(true, true)).is_ok());
+    assert!(check_trust(&src(true, false)).is_err());
+}
+
+#[test]
+fn a_pulled_manifests_images_become_this_stores_own() {
+    let (_d, s) = testkit::store();
+    let mut m = crate::manifest::tests::sample();
+    // The publisher's paths, and one a crafted manifest would name.
+    m.artifacts.images[0].path = "/somewhere/else/rootfs.ext4".into();
+    confine_images(&s, &mut m).unwrap();
+    assert!(crate::eligibility::images_problem(&s.home, &m).is_none());
+    assert_eq!(
+        Path::new(&m.artifacts.images[1].path).parent(),
+        Some(s.images_dir().as_path())
+    );
+    for bad in ["/dev/nvme0n1", "/var/lib/propel/volumes/vol_x/disk.ext4"] {
+        let mut crafted = crate::manifest::tests::sample();
+        crafted.artifacts.images[1].path = bad.into();
+        let e = confine_images(&s, &mut crafted).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::UnsupportedSnapshot, "{bad}");
+    }
+}
+
+#[test]
+fn pulling_a_public_snapshot_again_with_its_publisher_trusted_makes_it_restorable() {
+    let (_d, s, os, src) = remote();
+    let trusted = Source {
+        public: true,
+        trusted: true,
+        ..src
+    };
+    // Pulled before trust was recorded (or by hand): public, untrusted, ineligible.
+    let (mut m, _) = pull(&s, &os, &trusted, ID, false, &no()).unwrap();
+    m.artifacts.mem.tiers.remote.as_mut().unwrap().trusted = false;
+    snapshots::write_manifest(&s, &m).unwrap();
+    assert!(crate::eligibility::trust_reason(&m).is_some());
+
+    // Only the same publisher's snapshot is upgraded: a tier from another store or prefix stays.
+    let mine = m.artifacts.mem.tiers.remote.clone().unwrap();
+    assert!(untrusted_from(
+        &m,
+        &RemoteTier {
+            trusted: true,
+            ..mine.clone()
+        }
+    ));
+    assert!(!untrusted_from(
+        &m,
+        &RemoteTier {
+            trusted: false,
+            ..mine.clone()
+        }
+    ));
+    assert!(!untrusted_from(
+        &m,
+        &RemoteTier {
+            trusted: true,
+            key_prefix: "elsewhere".into(),
+            ..mine.clone()
+        }
+    ));
+    assert!(!untrusted_from(
+        &m,
+        &RemoteTier {
+            trusted: true,
+            store: "https://other.example.com".into(),
+            ..mine
+        }
+    ));
+    // Without trust: refused before anything is fetched.
+    let untrusted = Source {
+        trusted: false,
+        ..trusted.clone()
+    };
+    assert!(pull(&s, &os, &untrusted, ID, false, &no()).is_err());
+
+    // The remedy the refusal names: pulled again with --trust-publisher.
+    let (m3, r) = pull(&s, &os, &trusted, ID, false, &no()).unwrap();
+    assert!(!r.already);
+    let t = m3.artifacts.mem.tiers.remote.as_ref().unwrap();
+    assert!(t.public && t.trusted);
+    assert!(crate::eligibility::trust_reason(&snapshots::load(&s, ID).unwrap()).is_none());
+    // And once is enough.
+    assert!(pull(&s, &os, &trusted, ID, false, &no()).unwrap().1.already);
 }

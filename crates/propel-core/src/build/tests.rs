@@ -368,6 +368,19 @@ struct Pool {
     mounts: Cell<u32>,
     created: RefCell<Vec<u64>>,
     released: RefCell<Vec<HotKind>>,
+    /// RAM held for each boot ([`HotEnv::room`]), and how many holds are still alive.
+    rooms: RefCell<Vec<u64>>,
+    held: Arc<std::sync::atomic::AtomicU32>,
+    refuse_room: Cell<bool>,
+}
+
+/// A [`Pool::room`] hold: counted while alive.
+struct Held(Arc<std::sync::atomic::AtomicU32>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Pool {
@@ -377,6 +390,9 @@ impl Pool {
             mounts: Cell::new(0),
             created: RefCell::default(),
             released: RefCell::default(),
+            rooms: RefCell::default(),
+            held: Arc::default(),
+            refuse_room: Cell::new(false),
         }
     }
 
@@ -406,6 +422,25 @@ impl HotEnv for Pool {
     }
     fn release(&self, kind: &HotKind) {
         self.released.borrow_mut().push(kind.clone());
+    }
+    fn room(
+        &self,
+        bytes: u64,
+        what: crate::instance::RamUse,
+    ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
+        assert_eq!(what, crate::instance::RamUse::Build);
+        self.rooms.borrow_mut().push(bytes >> 20);
+        if self.refuse_room.get() {
+            return Err(PropelError::CapacityExhausted {
+                unit: "MiB".into(),
+                resource: what.resource().into(),
+                need: bytes >> 20,
+                available: 0,
+                retry_after_s: 1,
+            });
+        }
+        self.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Some(Box::new(Held(self.held.clone()))))
     }
 }
 
@@ -442,7 +477,9 @@ impl Fx {
         std::fs::write(dir.join("plugins/a.jar"), b"a").unwrap();
         let store = Store::new(&d.path().join("home"), &d.path().join("run"));
         let pool = Pool::new(store.shm());
-        let rootfs_path = d.path().join("rootfs.ext4");
+        // Where the store keeps the rootfs of the host's `assets_hash` (below).
+        let rootfs_path = crate::assets::AssetStore::new(&store.home).rootfs(&Digest([0xa5; 32]));
+        std::fs::create_dir_all(rootfs_path.parent().unwrap()).unwrap();
         std::fs::write(&rootfs_path, b"rootfs").unwrap();
         let rootfs = InstalledFile::record(&rootfs_path).unwrap();
         let host = HostFacts {
@@ -1506,6 +1543,24 @@ fn the_daemons_builds_commit_a_pending_disk_tier_and_finish_it_after() {
         &snapshots::load(&fx.store, &m.id).unwrap()
     ));
 
+    // A restore (a spawn queued for capacity) holding the tier: the job waits for it, and
+    // stops when it is cancelled, never waiting on the restore.
+    let held = crate::fsx::lock_file_shared(&snapshots::tier_lock_path(&fx.store, &m.id)).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let job = {
+        let (store, id, cancel) = (fx.store.clone(), m.id.clone(), cancel.clone());
+        std::thread::spawn(move || snapshots::finish_disk_tier(&store, &id, &cancel))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!job.is_finished(), "waits for the tier");
+    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    let e = job.join().unwrap().unwrap_err();
+    assert!(e.to_string().contains("cancelled"), "{e}");
+    drop(held);
+    assert!(snapshots::disk_pending(
+        &snapshots::load(&fx.store, &m.id).unwrap()
+    ));
+
     // Finished: ready, and a hot-tier change made meanwhile is kept (the manifest is reloaded).
     let mut changed = snapshots::load(&fx.store, &m.id).unwrap();
     changed.stats.insert("marker".into(), serde_json::json!(1));
@@ -2087,4 +2142,24 @@ fn a_gvisor_build_skips_prep_and_keeps_the_checkpoints_pages_meta() {
     let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
     let m = snapshots::load(&fx.store, &r.unwrap().manifest.id).unwrap();
     assert_eq!(m.artifacts.pages_meta(), None);
+}
+
+#[test]
+fn every_boot_holds_its_ram_until_the_vm_is_gone_or_never_starts() {
+    let fx = Fx::new();
+    let built = fx.build(&BuildOptions::default());
+    let mib = u64::from(built.manifest.fingerprint.memory_mib);
+    // The bake's VM; the snapshot VM and its staging copy (plus the vmstate's 16 MiB).
+    assert_eq!(*fx.pool.rooms.borrow(), [mib, 2 * mib + 16]);
+    assert_eq!(fx.pool.held.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let fx = Fx::new();
+    fx.pool.refuse_room.set(true);
+    let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+    assert_eq!(r.unwrap_err().code(), ErrorCode::CapacityExhausted);
+    assert!(
+        fx.calls().bakes.is_empty() && fx.calls().boots.is_empty(),
+        "nothing forked"
+    );
+    fx.assert_clean();
 }

@@ -439,6 +439,7 @@ fn remote_tier(
         chunks_sha256: Sha256Hex([2; 32]),
         bytes: 1 << 20,
         public,
+        trusted: public,
         extra: serde_json::Map::new(),
     }
 }
@@ -484,6 +485,25 @@ fn a_remote_tier_is_somewhere_only_with_its_stores_credentials() {
     m.artifacts.mem.tiers.remote = Some(remote_tier("https://cdn", RemoteTierState::Ready, true));
     assert!(memory_reason(&m, &probe()).is_none());
     assert!(check(&m, &host(), now(), &probe()).is_eligible());
+    // ...but only one whose publisher was trusted at the pull restores: its vmstate would
+    // otherwise open whatever host file its publisher named, as root.
+    m.artifacts.mem.tiers.remote.as_mut().unwrap().trusted = false;
+    let e = check(&m, &host(), now(), &probe());
+    assert_eq!(
+        fields(&e),
+        vec![("artifacts.mem.tiers.remote.trusted", IneligibleKind::Unsupported)]
+    );
+    assert_eq!(
+        e.into_result(&m.id).unwrap_err().code(),
+        propel_proto::ErrorCode::UnsupportedSnapshot
+    );
+    // Even with its memory downloaded whole: the vmstate is still the publisher's.
+    let mut whole = m.clone();
+    whole.artifacts.mem.tiers.disk = sample().artifacts.mem.tiers.disk;
+    assert_eq!(
+        fields(&check(&whole, &host(), now(), &probe())),
+        vec![("artifacts.mem.tiers.remote.trusted", IneligibleKind::Unsupported)]
+    );
     // A pending upload is nowhere yet.
     m.artifacts.mem.tiers.remote = Some(remote_tier("https://h/b", RemoteTierState::Pending, false));
     assert!(remote_ready(&m).is_none());
@@ -519,4 +539,64 @@ fn a_remote_tier_never_hides_a_local_one() {
     ));
     // The disk tier is ready: eligible whatever the store.
     assert!(check(&m, &host(), now(), &probe()).is_eligible());
+}
+
+/// Rule 5: an image is one this store holds, never a host path a manifest made up.
+#[test]
+fn image_paths_are_confined_to_the_store() {
+    let d = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::new(&d.path().join("home"), &d.path().join("run"));
+    let m = crate::manifest::tests::sample_in(&store);
+    let home = store.home.as_path();
+    let ah = &m.fingerprint.assets_hash;
+    assert!(images_problem(home, &m).is_none());
+    let server = m.artifacts.images[1].clone();
+    let rootfs = m.artifacts.images[0].clone();
+    let with = |img: &ImageRef, path: &str| ImageRef {
+        path: path.into(),
+        ..img.clone()
+    };
+    let images = store.images_dir();
+    for bad in [
+        "/dev/nvme0n1".to_owned(),
+        home.join("volumes/vol_x/disk.ext4").display().to_string(),
+        images.join("../volumes/vol_x/disk.ext4").display().to_string(),
+        images.join("sub/sha256-ab.ext4").display().to_string(),
+        images.join("notakey.ext4").display().to_string(),
+        images
+            .join(format!("sha256-{}.json", "ab".repeat(32)))
+            .display()
+            .to_string(),
+        images.join(".tmp-op_1.ext4").display().to_string(),
+        "images/x.ext4".to_owned(),
+    ] {
+        assert!(
+            image_path_problem(home, ah, &with(&server, &bad)).is_some(),
+            "{bad}"
+        );
+    }
+    // The rootfs is exactly the installed one of the snapshot's assets_hash.
+    let other = crate::assets::AssetStore::new(home).rootfs(&Digest([0x11; 32]));
+    assert!(image_path_problem(home, ah, &with(&rootfs, &other.display().to_string())).is_some());
+    assert!(image_path_problem(home, ah, &with(&rootfs, &server.path)).is_some());
+    // A role this build doesn't know is never confined.
+    let odd = ImageRef {
+        role: ImageRole::from("scratch"),
+        ..server.clone()
+    };
+    assert!(image_path_problem(home, ah, &odd).is_some());
+    // Through the store's probe: an unsupported reason, the file never stat'ed.
+    let mut crafted = m.clone();
+    crafted.artifacts.images[1].path = "/etc/shadow".into();
+    let e = check(&crafted, &host(), now(), &crate::volume::StoreProbe(&store));
+    assert!(
+        fields(&e).contains(&("artifacts.images[1].path", IneligibleKind::Unsupported)),
+        "{:?}",
+        e.reasons
+    );
+    assert!(
+        !fields(&e)
+            .iter()
+            .any(|(f, k)| *f == "artifacts.images[1].path" && *k != IneligibleKind::Unsupported)
+    );
 }

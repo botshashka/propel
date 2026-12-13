@@ -229,7 +229,7 @@ fn doctor_on_a_ready_azure_runner() {
     );
     assert_eq!(
         r.err,
-        "error[env_unsupported]: environment unsupported: Runtime assets: not installed; sudo propel setup\n"
+        "error[env_unsupported]: Runtime assets: not installed; sudo propel setup\n"
     );
 
     assert_eq!(h.run(&["setup", "--ci"]).code, 0);
@@ -613,7 +613,7 @@ fn setup_refusals() {
     assert_eq!(
         r.err,
         format!(
-            "error[env_unsupported]: environment unsupported: propel setup installs into {} and /etc, so it needs root; sudo propel setup --ci\n",
+            "error[env_unsupported]: propel setup installs into {} and /etc, so it needs root; sudo propel setup --ci\n",
             h.home().display()
         )
     );
@@ -625,7 +625,7 @@ fn setup_refusals() {
     assert_eq!(r.code, 8);
     assert_eq!(
         r.err,
-        "error[env_unsupported]: environment unsupported: dev build without guest init; use `cargo xtask dist`\n"
+        "error[env_unsupported]: dev build without guest init; use `cargo xtask dist`\n"
     );
     assert_eq!(h.installs(), 0);
     assert!(h.runner.take().is_empty());
@@ -682,7 +682,7 @@ fn setup_on_macs_checks_then_needs_the_bridge() {
     // A context without the bridge (a fake macOS probe on Linux) can't set it up.
     assert_eq!(
         r.err,
-        "error[env_unsupported]: environment unsupported: the Lima bridge is part of the macOS build of propel; run `propel setup` on the Mac itself\n"
+        "error[env_unsupported]: the Lima bridge is part of the macOS build of propel; run `propel setup` on the Mac itself\n"
     );
     let r = Host::new(mac("Apple M2", "15.1", Some("limactl version 2.1.0"))).run(&["setup", "--json"]);
     assert_eq!(r.out, "");

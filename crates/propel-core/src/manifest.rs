@@ -207,6 +207,12 @@ pub struct RemoteTier {
     /// Read without credentials (a plain `http(s)://` URL): any host can page it in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub public: bool,
+    /// A public snapshot whose publisher this host's operator vouched for when pulling it
+    /// (`--trust-publisher`): its `vmstate` (which names the host files Firecracker opens, as
+    /// root) is restored. A public tier without it is never restored. Set by the local pull
+    /// alone, whatever the publisher's manifest says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trusted: bool,
     #[serde(flatten)]
     pub extra: Extra,
 }

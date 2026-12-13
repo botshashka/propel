@@ -209,7 +209,7 @@ fn upload(c: &Client, local: &LocalInputs, sp: &mut Spinner<'_>, json: bool) -> 
 }
 
 /// How a build's finished phases line up: `✓ resolve  Paper 26.3 #273 …  0.8s`.
-pub const LAYOUT: Layout = Layout { phase: 8, detail: 44 };
+pub const LAYOUT: Layout = Layout { phase: 9, detail: 44 };
 
 /// One line of the build's NDJSON stream: progress to the spinner, the result or the error
 /// kept.
@@ -255,15 +255,25 @@ pub fn build(
     upload(c, &local, &mut sp, o.json)?;
     let req = request(a, &loaded, (!local.is_empty()).then(|| local.inputs.clone()))?;
     let mut end = None;
-    c.stream("POST", "/v1/snapshots", Some(&req), |l| {
+    let streamed = c.stream("POST", "/v1/snapshots", Some(&req), |l| {
         on_event(l, &mut sp, &mut end)
-    })?;
-    let s = end.unwrap_or_else(|| {
-        Err(PropelError::DaemonUnreachable {
-            host: c.target.to_string(),
-            message: "the build stream ended without a result (did the daemon stop?)".into(),
+    });
+    let s = streamed.and_then(|()| {
+        end.unwrap_or_else(|| {
+            Err(PropelError::DaemonUnreachable {
+                host: c.target.to_string(),
+                message: "the build stream ended without a result (did the daemon stop?)".into(),
+            })
         })
-    })?;
+    });
+    let s = match s {
+        Ok(s) => s,
+        Err(e) => {
+            // The phase it failed in stays on screen above the error.
+            sp.fail_phase();
+            return Err(e);
+        }
+    };
     sp.finish_phase(None);
     let took = sp.total();
     drop(sp);

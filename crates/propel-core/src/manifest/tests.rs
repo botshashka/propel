@@ -15,6 +15,13 @@ fn h(n: u8) -> Sha256Hex {
 }
 
 /// The spec §2.2 example with concrete values.
+/// [`sample`] with its images where `store` keeps them (as a build or a pull records them).
+pub(crate) fn sample_in(store: &crate::store::Store) -> Manifest {
+    let mut m = sample();
+    crate::remote::pull::confine_images(store, &mut m).unwrap();
+    m
+}
+
 pub(crate) fn sample() -> Manifest {
     let mut m = Manifest {
         schema: SNAPSHOT_SCHEMA.into(),
@@ -277,6 +284,7 @@ fn remote_tier() -> RemoteTier {
         chunks_sha256: h(4),
         bytes: 1 << 20,
         public: false,
+        trusted: false,
         extra: Extra::default(),
     }
 }

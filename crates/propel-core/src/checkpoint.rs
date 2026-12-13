@@ -95,6 +95,26 @@ pub fn room(fork: crate::instance::Reservation, forks: u32, staging_bytes: u64) 
     }
 }
 
+/// One reservation holding `forks` instances' worth of `fork` each, until they admit
+/// themselves.
+pub fn forks_reservation(fork: crate::instance::Reservation, forks: u32) -> crate::instance::Reservation {
+    let n = u64::from(forks);
+    match fork {
+        crate::instance::Reservation::Hugepages { pages, .. } => crate::instance::Reservation::Hugepages {
+            pages: pages * n,
+            fc_pid: None,
+        },
+        crate::instance::Reservation::Ram { bytes, .. } => crate::instance::Reservation::Ram {
+            bytes: bytes * n,
+            fc_pid: None,
+        },
+        crate::instance::Reservation::Sandbox { bytes, .. } => crate::instance::Reservation::Sandbox {
+            bytes: bytes * n,
+            pid: None,
+        },
+    }
+}
+
 /// Whether a server's status JSON (as SLP answers it) says nobody is online: the server saw
 /// every drained player leave. A status without the count says so too (nothing to wait for).
 pub fn nobody_online(status: &Value) -> bool {

@@ -230,6 +230,7 @@ fn exhausted(g: &Inner, size: usize) -> PropelError {
         format!("; {asleep} more answer for asleep instances (propel serve --max-asleep)")
     };
     PropelError::CapacityExhausted {
+        unit: "slots".into(),
         resource: format!(
             "instances: all {size} of this daemon's slots are in use (propel serve --max-instances){kept}"
         ),
@@ -621,6 +622,7 @@ impl SlotPool {
             self.cv.notify_all();
             (self.on_release)();
             return Err(PropelError::CapacityExhausted {
+                unit: "slots".into(),
                 resource: format!("asleep slots: all {max} are kept (propel serve --max-asleep)"),
                 need: 1,
                 available: 0,

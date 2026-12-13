@@ -665,6 +665,25 @@ pub fn macos_report(m: &MacFacts) -> DoctorReport {
         )
         .fix("use a Linux host with KVM"),
     });
+    if let Some(gib) = macos::tight_host(m) {
+        checks.push(
+            check(
+                "mac_memory",
+                "Memory",
+                Status::Warn,
+                format!(
+                    "{gib} GiB: the Propel VM needs {} GiB for one instance, leaving macOS {} GiB",
+                    macos::MIN_MEMORY_GIB,
+                    gib.saturating_sub(macos::MIN_MEMORY_GIB)
+                ),
+            )
+            .detail(format!(
+                "One 2 GiB instance needs its 2 MiB pool and its snapshot's ({} MiB) inside the VM, so the VM gets at least {} GiB; macOS may swap while it runs. The VM sleeps after 30 min unused.",
+                crate::backing::min_pool_pages() * crate::backing::HUGEPAGE_MIB,
+                macos::MIN_MEMORY_GIB
+            )),
+        );
+    }
     let os = m.macos_version.as_deref().and_then(macos::parse_version);
     checks.push(match (os, m.macos_version.as_deref()) {
         (Some(v), Some(s)) if v >= macos::MIN_MACOS => check("macos", "macOS", Status::Pass, s.to_owned()),

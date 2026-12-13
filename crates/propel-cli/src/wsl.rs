@@ -319,7 +319,7 @@ impl Wslctl for RealWslctl {
         let mut c = Command::new(&self.program);
         c.args(args);
         let st = c.status().map_err(|e| self.spawn_error(&e))?;
-        Ok(st.code().unwrap_or(1))
+        Ok(crate::bridge::exit_code(st))
     }
 
     fn spawn(&self, args: &[&str]) -> Result<()> {
@@ -684,13 +684,8 @@ impl VmBridge for WslBridge {
             args.push("--exec");
             args.extend(command.iter().map(String::as_str));
         }
-        match self.wslctl.attach(&args)? {
-            0 => Ok(()),
-            n => Err(PropelError::Internal(format!(
-                "`wsl.exe {}` exited with status {n}",
-                show_args(&args)
-            ))),
-        }
+        crate::exit_with(self.wslctl.attach(&args)?);
+        Ok(())
     }
 
     /// WSL2 sizes the VM all its distros share from `.wslconfig`: nothing to change here.

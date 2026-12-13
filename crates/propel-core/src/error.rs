@@ -38,7 +38,7 @@ pub enum PropelError {
     #[error("unauthorized: {message}")]
     Unauthorized { message: String },
 
-    #[error("timed out after {after_ms} ms waiting for {what}")]
+    #[error("timed out after {} waiting for {what}", human_ms(*.after_ms))]
     Timeout { what: String, after_ms: u64 },
 
     #[error("expectation {expect:?} not matched")]
@@ -69,9 +69,11 @@ pub enum PropelError {
         reasons: Vec<IneligibleReason>,
     },
 
-    #[error("capacity exhausted: {resource} needs {need}, {available} available")]
+    #[error("capacity exhausted: {resource} needs {need}{}, {available}{} available", unit_suffix(.unit, *.need), unit_suffix(.unit, *.available))]
     CapacityExhausted {
         resource: String,
+        /// What `need` and `available` count (`pages`, `MiB`, `slots`, …); empty for none.
+        unit: String,
         need: u64,
         available: u64,
         retry_after_s: u32,
@@ -125,6 +127,33 @@ pub enum PropelError {
     /// in M4), kept verbatim: its code, message, retryability and details.
     #[error("{}", .0.message)]
     Reported(ErrorObject),
+}
+
+/// `after_ms` as a person reads it: `500 ms`, `2.5 s`, `30 s`, `2 min`, `1 min 30 s`.
+pub fn human_ms(ms: u64) -> String {
+    match ms {
+        0..1_000 => format!("{ms} ms"),
+        1_000..60_000 if ms.is_multiple_of(1_000) => format!("{} s", ms / 1_000),
+        1_000..60_000 => format!("{:.1} s", ms as f64 / 1e3),
+        _ => {
+            let (m, s) = (ms / 60_000, (ms % 60_000) / 1_000);
+            if s == 0 {
+                format!("{m} min")
+            } else {
+                format!("{m} min {s} s")
+            }
+        }
+    }
+}
+
+/// ` <unit>` after a count of `n`: singular for one of a counted thing ("1 slot", "1 page"),
+/// never for a measure ("1 MiB").
+fn unit_suffix(unit: &str, n: u64) -> String {
+    match unit {
+        "" => String::new(),
+        u if n == 1 && u != "MiB" => format!(" {}", u.strip_suffix('s').unwrap_or(u)),
+        u => format!(" {u}"),
+    }
 }
 
 fn mismatch_list(reasons: &[IneligibleReason]) -> String {
@@ -241,11 +270,12 @@ impl PropelError {
             }
             PropelError::CapacityExhausted {
                 resource,
+                unit,
                 need,
                 available,
                 retry_after_s,
             } => Some(
-                json!({ "resource": resource, "need": need, "available": available, "retry_after_s": retry_after_s }),
+                json!({ "resource": resource, "unit": unit, "need": need, "available": available, "retry_after_s": retry_after_s }),
             ),
             PropelError::EnvUnsupported { remedy, .. } => remedy.as_ref().map(|r| json!({ "remedy": r })),
             PropelError::NotImplemented {
@@ -344,6 +374,53 @@ pub fn is_timeout(e: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capacity_refusal_counts_in_its_unit_singular_for_one() {
+        let e = |unit: &str, need, available| {
+            PropelError::CapacityExhausted {
+                resource: "r".into(),
+                unit: unit.into(),
+                need,
+                available,
+                retry_after_s: 1,
+            }
+            .to_string()
+        };
+        assert_eq!(
+            e("slots", 1, 0),
+            "capacity exhausted: r needs 1 slot, 0 slots available"
+        );
+        assert_eq!(
+            e("pages", 2, 1),
+            "capacity exhausted: r needs 2 pages, 1 page available"
+        );
+        assert_eq!(
+            e("MiB", 1, 0),
+            "capacity exhausted: r needs 1 MiB, 0 MiB available"
+        );
+        assert_eq!(e("", 1, 0), "capacity exhausted: r needs 1, 0 available");
+    }
+
+    #[test]
+    fn timeouts_read_in_the_units_people_use() {
+        assert_eq!(human_ms(0), "0 ms");
+        assert_eq!(human_ms(999), "999 ms");
+        assert_eq!(human_ms(1_000), "1 s");
+        assert_eq!(human_ms(2_500), "2.5 s");
+        assert_eq!(human_ms(59_000), "59 s");
+        assert_eq!(human_ms(60_000), "1 min");
+        assert_eq!(human_ms(90_000), "1 min 30 s");
+        assert_eq!(human_ms(600_000), "10 min");
+        let e = PropelError::Timeout {
+            what: "the server's SLP".into(),
+            after_ms: 120_000,
+        };
+        assert_eq!(
+            e.to_string(),
+            "timed out after 2 min waiting for the server's SLP"
+        );
+    }
     use propel_proto::api::IneligibleKind;
 
     fn reason(field: &str) -> IneligibleReason {
@@ -405,6 +482,7 @@ mod tests {
                 reasons: vec![reason("fingerprint.disk_mode")],
             },
             PropelError::CapacityExhausted {
+                unit: s("pages"),
                 resource: s("hugepages"),
                 need: 1024,
                 available: 512,
@@ -578,6 +656,7 @@ mod tests {
     #[test]
     fn retry_after_and_optional_details() {
         let cap = PropelError::CapacityExhausted {
+            unit: "slots".into(),
             resource: "slots".into(),
             need: 1,
             available: 0,
@@ -620,6 +699,7 @@ mod tests {
     #[test]
     fn a_reported_error_round_trips_verbatim() {
         let original = PropelError::CapacityExhausted {
+            unit: "pages".into(),
             resource: "2 MiB hugepages".into(),
             need: 1024,
             available: 3,

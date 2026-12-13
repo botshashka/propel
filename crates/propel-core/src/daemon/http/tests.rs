@@ -309,6 +309,58 @@ async fn a_blocking_build_whose_request_is_dropped_is_cancelled() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_spawn_whose_client_goes_away_is_cancelled() {
+    let fake = FakeBackend::new();
+    fake.state().spawn_blocks = true;
+    let (addr, server) = serve_tcp(&fake, Arc::new(Activity::default())).await;
+    let body = br#"{"snapshot":"lp-demo","wait_capacity_ms":600000}"#;
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(
+        format!(
+            "POST /v1/instances HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    s.write_all(body).await.unwrap();
+    // Queued (the fake waits as for capacity); then the client hangs up (Ctrl-C).
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!fake.state().spawn_cancelled);
+    drop(s);
+    let t = Instant::now();
+    while !fake.state().spawn_cancelled {
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "the spawn was never cancelled"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        fake.state().instances.is_empty(),
+        "a cancelled spawn left an instance"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_spawn_whose_client_stays_is_not_cancelled() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let g = send(
+        &r,
+        "POST",
+        "/v1/instances",
+        Some(json!({"snapshot": "lp-demo"})),
+        &[],
+    )
+    .await;
+    assert_eq!(g.status, StatusCode::CREATED);
+    assert!(!fake.state().spawn_cancelled);
+}
+
 #[tokio::test]
 async fn snapshot_routes_resolve_names_and_refuse_removing_one_in_use() {
     let fake = FakeBackend::new();
@@ -565,6 +617,7 @@ async fn a_followed_log_ends_when_its_client_goes_away() {
 #[test]
 fn error_responses_carry_the_status_body_and_retry_after() {
     let r = ApiError(PropelError::CapacityExhausted {
+        unit: "pages".into(),
         resource: "pool".into(),
         need: 2,
         available: 1,
@@ -1352,11 +1405,28 @@ async fn push_pull_and_remote_prune_go_to_the_object_store() {
                 .contains("--remote-url")
         );
     }
+    let url = "https://cdn.example.com/s/sha256-ab/snp_01JQB000000000000000000RMT";
+    // A public URL needs the publisher trusted (its vmstate is restored as root).
     let g = send(
         &r,
         "POST",
         "/v1/snapshots/pull",
-        Some(json!({"remote": "https://cdn.example.com/s/sha256-ab/snp_01JQB000000000000000000RMT"})),
+        Some(json!({"remote": url})),
+        &[],
+    )
+    .await;
+    assert_eq!(g.code(), "invalid_argument");
+    assert!(
+        g.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("trust_publisher")
+    );
+    let g = send(
+        &r,
+        "POST",
+        "/v1/snapshots/pull",
+        Some(json!({"remote": url, "trust_publisher": true})),
         &[],
     )
     .await;

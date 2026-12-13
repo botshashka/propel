@@ -67,6 +67,7 @@ fn remote_tier(
         chunks_sha256,
         bytes: disk.bytes,
         public: false,
+        trusted: false,
         extra: Map::new(),
     })
 }
@@ -115,6 +116,21 @@ pub fn push(
     if pushed_to(&m, cfg) {
         report.already = true;
         return Ok((m, report));
+    }
+    // Pushed, it would lose the mark that keeps it from being restored (and reach other hosts
+    // as this store's own): a publisher's VM state nobody trusted stays where it was pulled.
+    if m.artifacts
+        .mem
+        .tiers
+        .remote
+        .as_ref()
+        .is_some_and(|r| r.public && !r.trusted)
+    {
+        return Err(not_pushable(
+            &m,
+            "it is a public snapshot whose publisher wasn't trusted: pull it again with \
+             --trust-publisher first",
+        ));
     }
     if snapshots::disk_pending(&m) {
         return Err(not_pushable(&m, "its disk tier is still being written"));
@@ -185,8 +201,9 @@ pub fn push(
         Err(e) => return Err(store_err(e, "checking the remote manifest")),
     }
 
-    let _l = crate::fsx::lock_file(&snapshots::tier_lock_path(store, id), true)?
-        .expect("a blocking lock is always taken");
+    let Some(_l) = crate::fsx::lock_file_unless(&snapshots::tier_lock_path(store, id), cancel)? else {
+        return Err(cancelled(id));
+    };
     let mut now = snapshots::load(store, id)?;
     now.artifacts.mem.tiers.remote = Some(tier);
     snapshots::write_manifest(store, &now)?;

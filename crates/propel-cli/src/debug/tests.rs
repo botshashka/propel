@@ -180,7 +180,8 @@ fn shell_exec_needs_debug_exec_and_reports_its_status() {
         "-c",
         "exit 3",
     ]);
-    assert_eq!(code_of(&r), ErrorCode::Internal);
+    // The guest command's status is propel's, with nothing on stderr.
+    assert_eq!((r.code, r.err.as_str()), (3, ""));
     let first: Value = serde_json::from_str(r.out.trim()).unwrap();
     assert_eq!(first["status"], 3);
 

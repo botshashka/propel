@@ -89,6 +89,7 @@ impl Firecracker {
             }
         }
         Err(PropelError::CapacityExhausted {
+            unit: "slots".into(),
             resource: "network slots".into(),
             need: 1,
             available: 0,

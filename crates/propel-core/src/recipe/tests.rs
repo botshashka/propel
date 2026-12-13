@@ -288,7 +288,7 @@ heap = "1G"
 args = ["-XX:+UseZGC", "-XX:+AlwaysPreTouch", "-XX:G1PeriodicGCInterval=1000", "-Xmx2G", "-javaagent:/x/propel-guard-agent.jar", "-Djava.security.properties=/x", "-XX:+UseParallelGC", "-Dok=1"]
 [network]
 ports = [25565, 0, 8123, 8123]
-dns = ["dns.google"]
+dns = ["dns.google", "169.254.169.254"]
 [snapshot]
 ready = "log:("
 settle = "0s"
@@ -330,6 +330,7 @@ timeout = "0s"
         "network.ports: 0 is not allowed",
         "network.ports: duplicate 8123",
         "network.dns: \"dns.google\" is not an IP address",
+        "network.dns: \"169.254.169.254\" is a private, link-local or loopback address",
         "snapshot.ready: invalid regex",
         "snapshot.warmup[0].line",
         "snapshot.warmup[0].expect: invalid regex",

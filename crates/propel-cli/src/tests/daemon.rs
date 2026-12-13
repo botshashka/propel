@@ -4,7 +4,7 @@
 use crate::testkit::{Daemon, json, run_ctx};
 use propel_core::daemon::fake::{self, SNAPSHOT_ID};
 use propel_proto::ErrorCode;
-use propel_proto::api::{CreateInstanceRequest, InstanceState, WaitMode};
+use propel_proto::api::{CreateInstanceRequest, InstanceState, PruneResponse, WaitMode};
 use propel_proto::error::ErrorObject;
 use serde_json::{Value, json};
 
@@ -409,6 +409,17 @@ fn ls_lists_the_daemons_instances() {
     let lines = crate::instances::ls_lines(&[starting], style, false, jiff::Timestamp::now());
     assert!(lines[1].contains("\x1b[33mstarting\x1b[0m"), "{lines:?}");
     assert_eq!(crate::instances::hint(&[], true, style), None);
+    // A volume-backed one hibernates; `reset` would refuse it.
+    let mut durable = fake::instance(9, Some("w".into()), SNAPSHOT_ID);
+    durable.volume = Some("vol_1".into());
+    let plain = crate::ui::Style::PLAIN;
+    let h = crate::instances::hint(std::slice::from_ref(&durable), true, plain).unwrap();
+    assert!(!h.contains("reset") && h.contains("propel hibernate "), "{h}");
+    let h = crate::instances::hint(&[durable], false, plain).unwrap();
+    assert!(
+        h.contains("propel hibernate w ") && h.contains("propel kill w"),
+        "{h}"
+    );
 
     // --all adds the exited ones; --snapshot filters by every snapshot a name or prefix means.
     let r = d.run(&["--json", "ls", "--all"]);
@@ -515,9 +526,9 @@ fn exec_runs_console_lines_and_shell_commands() {
     let r = d.run(&["exec", I1, "--shell", "--", "uname", "-r"]);
     assert_eq!((r.code, r.out.as_str()), (0, "uname -r\n"));
     let r = d.run(&["exec", I1, "--shell", "--", "false", "x"]);
+    // The child's status is the command's, with no error line of Propel's own.
     assert_eq!(r.code, 1);
-    assert_eq!(r.out, "false x\n");
-    assert!(r.err.contains("`false x` exited with status 1"), "{}", r.err);
+    assert_eq!((r.out.as_str(), r.err.as_str()), ("false x\n", ""));
     let r = d.run(&["--json", "exec", "nope", "list"]);
     assert_eq!(r.code, 5);
 }
@@ -681,6 +692,108 @@ fn logs_print_the_paper_log() {
     let r = d.run(&["logs"]);
     assert_eq!(r.code, 2);
     assert!(r.err.ends_with("hint:  propel logs <name>\n"), "{}", r.err);
+}
+
+#[test]
+fn a_follow_ends_with_its_instance_and_fails_when_it_crashed() {
+    let d = with_instances(1);
+    let end = |state: InstanceState, error: Option<ErrorObject>| {
+        let fake = d.fake.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let mut s = fake.state();
+            let mut i = s.instances.remove(0);
+            i.state = state;
+            i.error = error;
+            s.exited.push(i);
+        })
+    };
+    let t = end(
+        InstanceState::Crashed,
+        Some(ErrorObject::new(ErrorCode::GuestCrashed, "the JVM exited 137")),
+    );
+    let r = d.run(&["logs", "-f", I1]);
+    t.join().unwrap();
+    assert_eq!(r.code, ErrorCode::GuestCrashed.exit_code(), "{}", r.err);
+    assert!(r.out.ends_with("[00:00:03 INFO]: left\n"), "{}", r.out);
+    assert!(r.err.contains("the JVM exited 137"), "{}", r.err);
+
+    // Crashed with no error recorded: still a failure, named.
+    d.fake.state().exited.clear();
+    d.run(&["-q", "spawn", "lp-demo"]);
+    let id = d.fake.state().instances[0].id.clone();
+    let t = end(InstanceState::Failed, None);
+    let r = d.run(&["logs", "-f", &id]);
+    t.join().unwrap();
+    assert_eq!(r.code, ErrorCode::GuestCrashed.exit_code(), "{}", r.err);
+    assert!(r.err.contains(" failed"), "{}", r.err);
+
+    // Stopped (a kill): the follow just ends.
+    d.fake.state().exited.clear();
+    d.run(&["-q", "spawn", "lp-demo"]);
+    let id = d.fake.state().instances[0].id.clone();
+    let t = end(InstanceState::Stopped, None);
+    let r = d.run(&["logs", "-f", &id]);
+    t.join().unwrap();
+    assert_eq!(r.code, 0, "{}", r.err);
+
+    // The stream ended before the daemon listed the VM's death: waited for, then a failure.
+    d.fake.state().exited.clear();
+    d.run(&["-q", "spawn", "lp-demo"]);
+    let id = d.fake.state().instances[0].id.clone();
+    let t = end(InstanceState::Ready, None);
+    let fake = d.fake.clone();
+    let late = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        fake.state().exited[0].state = InstanceState::Crashed;
+    });
+    let r = d.run(&["logs", "-f", &id]);
+    t.join().unwrap();
+    late.join().unwrap();
+    assert_eq!(r.code, ErrorCode::GuestCrashed.exit_code(), "{}", r.err);
+    assert!(r.err.contains(" crashed"), "{}", r.err);
+
+    // Its log ended and it stays `ready` (the server process exited, the VM runs on): a failure.
+    d.fake.state().exited.clear();
+    d.run(&["-q", "spawn", "lp-demo"]);
+    let id = d.fake.state().instances[0].id.clone();
+    let t = end(InstanceState::Ready, None);
+    let r = d.run(&["logs", "-f", &id]);
+    t.join().unwrap();
+    assert_eq!(r.code, ErrorCode::GuestCrashed.exit_code(), "{}", r.err);
+    assert!(r.err.contains("exited: its log ended"), "{}", r.err);
+}
+
+#[test]
+fn a_spawn_that_rewarmed_its_snapshot_says_so() {
+    let mut i = fake::instance(1, Some("a".into()), SNAPSHOT_ID);
+    i.timings_ms.warm = Some(1830.0);
+    let plain = crate::ui::Style::PLAIN;
+    let lines = crate::instances::spawned_lines(std::slice::from_ref(&i), plain, false, false);
+    assert!(lines[0].ends_with("memory warmed in 1830 ms"), "{lines:?}");
+    // Verbose shows it among the timings instead.
+    let lines = crate::instances::spawned_lines(&[i], plain, true, false);
+    assert!(!lines[0].contains("warmed"), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains(" · warm 1830 ms")), "{lines:?}");
+
+    // The spinner asks for the snapshot's hot tier first (an evicted one is re-warmed).
+    let d = Daemon::start();
+    let r = d.run(&["spawn", "lp-demo"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        d.calls().iter().any(|c| c.starts_with("get_snapshot")),
+        "{:?}",
+        d.calls()
+    );
+}
+
+#[test]
+fn ls_quiet_prints_one_id_per_line() {
+    let d = with_instances(2);
+    let r = d.run(&["-q", "ls"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let ids: Vec<String> = d.fake.state().instances.iter().map(|i| i.id.clone()).collect();
+    assert_eq!(r.out, format!("{}\n{}\n", ids[0], ids[1]));
 }
 
 /// The real Paper 26.3 log of an offline server (see `logfilter`).
@@ -944,7 +1057,8 @@ fn snapshots_ls_and_inspect_render_the_daemons_view() {
     d.fake.state().snapshots[0].hot_state = Some("missing".into());
     let r = d.run(&["snapshots", "inspect", "lp-demo"]);
     assert!(
-        r.out.contains("(evicted: `propel snapshots warm` restores it)"),
+        r.out
+            .contains("(evicted: `propel snapshots warm lp-demo` restores it)"),
         "{}",
         r.out
     );
@@ -972,6 +1086,20 @@ fn snapshots_rm_is_refused_while_in_use_unless_forced() {
     );
     d.fake.state().snapshots.push(fake::snapshot());
     assert_eq!(d.run(&["-q", "snapshots", "rm", "lp-demo"]).out, "");
+    let two = PruneResponse {
+        removed: vec!["snp_a".into(), "snp_b".into()],
+        freed_bytes: 3 << 20,
+    };
+    let plain = crate::ui::Style::PLAIN;
+    assert_eq!(
+        crate::snapshots::rm_lines(&two, plain),
+        ["✓ Removed snp_a", "✓ Removed snp_b", "  3 MiB freed"]
+    );
+    let none = PruneResponse {
+        removed: vec![],
+        freed_bytes: 0,
+    };
+    assert!(crate::snapshots::rm_lines(&none, plain).is_empty());
     assert_eq!(d.run(&["snapshots", "rm", "lp-demo"]).code, 5);
 }
 
@@ -2173,6 +2301,21 @@ fn snapshots_push_pull_and_prune_remote() {
     );
     let r = d.run(&["--json", "snapshots", "pull", "not-an-id"]);
     assert_eq!((r.code, r.error().error.code), (2, ErrorCode::InvalidArgument));
+    // A public URL only with the operator vouching for its publisher.
+    let url = format!(
+        "https://cdn.example.com/x/snapshots/sha256-{}/snp_01JQB000000000000000002RMT",
+        "ab".repeat(32)
+    );
+    let r = d.run(&["--json", "snapshots", "pull", &url]);
+    assert_eq!((r.code, r.error().error.code), (2, ErrorCode::InvalidArgument));
+    assert!(r.error().error.message.contains("--trust-publisher"), "{}", r.err);
+    let r = d.run(&["--json", "snapshots", "pull", &url, "--trust-publisher"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(r.json()["artifacts"]["mem"]["tiers"]["remote"]["trusted"], true);
+    assert_eq!(
+        d.calls().last().unwrap(),
+        &format!("pull_snapshot {url} chunks=false trust_publisher")
+    );
 
     let r = d.run(&["snapshots", "prune", "--remote", "--dry-run"]);
     assert_eq!(r.code, 0, "{}", r.err);

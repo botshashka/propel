@@ -535,6 +535,23 @@ fn macos_requirements() {
     assert!(!r2.ok);
     assert_eq!(get(&r2, "daemon").detail.as_deref(), Some("z"));
 
+    // An 8 GiB Mac: the VM still gets its 6 GiB, with a warning.
+    let r = macos_report(&MacFacts {
+        chip: Some("Apple M3".into()),
+        macos_version: Some("15.3".into()),
+        limactl: Some("limactl version 2.3.1".into()),
+        memory_bytes: Some(8 << 30),
+        ..MacFacts::default()
+    });
+    assert!(r.ok);
+    let c = get(&r, "mac_memory");
+    assert_eq!(c.status, Status::Warn);
+    assert_eq!(
+        c.summary,
+        "8 GiB: the Propel VM needs 6 GiB for one instance, leaving macOS 2 GiB"
+    );
+    assert!(c.detail.as_deref().unwrap().contains("4224 MiB"), "{c:?}");
+
     // M1/M2: no nested virtualization, so the Lima VM runs gVisor (a warning, not a refusal).
     let r = mac(Some("Apple M2 Max"), Some("15.0"), Some("limactl version 2.0.0"));
     assert!(r.ok);

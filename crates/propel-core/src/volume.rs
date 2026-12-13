@@ -200,6 +200,10 @@ impl ImageProbe for StoreProbe<'_> {
     fn remote_store(&self) -> Option<String> {
         self.0.remote.clone()
     }
+
+    fn home(&self) -> Option<&Path> {
+        Some(&self.0.home)
+    }
 }
 
 // ---- creation ----------------------------------------------------------------------------------
@@ -283,6 +287,16 @@ pub fn create(
         .ok_or_else(|| {
             PropelError::InvalidArgument(format!("snapshot {} has no server image", template.id))
         })?;
+    // The copy's source: only an image this store baked, never a path the manifest made up
+    // (another tenant's volume, a host file).
+    if let Some(why) =
+        crate::eligibility::image_path_problem(&store.home, &template.fingerprint.assets_hash, image)
+    {
+        return Err(PropelError::InvalidArgument(format!(
+            "snapshot {}: {why}",
+            template.id
+        )));
+    }
     let image_mib = image.bytes.div_ceil(1 << 20);
     if !(image_mib..=MAX_MIB).contains(&size_mib) {
         return Err(PropelError::InvalidArgument(format!(
@@ -453,31 +467,45 @@ pub struct Lease {
 /// inherited descriptor's lock for a moment too, which must not read as `in_use`.
 pub const LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// How often [`acquire`] (and a caller retrying [`try_acquire`]) tries a held lock again.
+pub const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
+
 /// Takes volume `id`'s lock, retrying for [`LOCK_PATIENCE`]: `in_use` when another writer holds
 /// it.
 pub fn acquire(store: &Store, id: &str) -> Result<Lease> {
-    load(store, id)?;
-    let path = dir(store, id).join(LOCK);
     let deadline = std::time::Instant::now() + LOCK_PATIENCE;
-    let lock = loop {
-        if let Some(f) = fsx::lock_file(&path, false)? {
-            break f;
+    loop {
+        if let Some(l) = try_acquire(store, id)? {
+            return Ok(l);
         }
         if std::time::Instant::now() >= deadline {
-            return Err(PropelError::InUse {
-                kind: "volume".into(),
-                id: id.to_owned(),
-                dependents: vec!["the instance it is attached to".into()],
-            });
+            return Err(held(id));
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    };
-    Ok(Lease {
+        std::thread::sleep(LOCK_RETRY);
+    }
+}
+
+/// Takes volume `id`'s lock if it is free now: `None` while another holder has it. For a caller
+/// that must not wait holding a lock of its own (it retries after letting go, for
+/// [`LOCK_PATIENCE`], then fails with [`held`]).
+pub fn try_acquire(store: &Store, id: &str) -> Result<Option<Lease>> {
+    load(store, id)?;
+    let path = dir(store, id).join(LOCK);
+    Ok(fsx::lock_file(&path, false)?.map(|lock| Lease {
         store: store.clone(),
         id: id.to_owned(),
         advanced: std::sync::atomic::AtomicBool::new(false),
         _lock: lock,
-    })
+    }))
+}
+
+/// Volume `id`'s lock stayed held past [`LOCK_PATIENCE`]: another writer has it.
+pub fn held(id: &str) -> PropelError {
+    PropelError::InUse {
+        kind: "volume".into(),
+        id: id.to_owned(),
+        dependents: vec!["the instance it is attached to".into()],
+    }
 }
 
 impl Lease {

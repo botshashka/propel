@@ -163,6 +163,14 @@ pub fn spawned_lines(v: &[Instance], s: Style, verbose: bool, reset: bool) -> Ve
         } else if let Some(ms) = t.api_to_ready {
             row.push_str(&format!("   {}", s.ok(ui::ms(ms))));
         }
+        if let Some(w) = t.warm.filter(|_| !verbose) {
+            // Its hot tier had to be made first: re-warmed from the disk tier (evicted), or
+            // copied onto the backing's filesystem.
+            row.push_str(&format!(
+                "   {}",
+                s.dim(format!("memory warmed in {}", ui::ms(w)))
+            ));
+        }
         if reset {
             row.push_str(&format!("   {}", s.dim("rolled back")));
             if let Some(n @ 1..) = i.transferred {
@@ -213,6 +221,19 @@ pub fn spawned_lines(v: &[Instance], s: Style, verbose: bool, reset: bool) -> Ve
 pub fn hint(v: &[Instance], sole: bool, s: Style) -> Option<String> {
     match v {
         [] => None,
+        // A volume-backed instance is never reset (its world lives on): it hibernates.
+        [one] if one.volume.is_some() => {
+            let h = if sole {
+                String::new()
+            } else {
+                format!(" {}", handle(one))
+            };
+            Some(s.hints(&[
+                ("logs", &format!("propel logs -f{h}")),
+                ("sleep", &format!("propel hibernate{h}")),
+                ("stop", &format!("propel kill{h}")),
+            ]))
+        }
         [_] if sole => Some(s.hints(&[
             ("logs", "propel logs -f"),
             ("reset", "propel reset"),
@@ -454,9 +475,25 @@ pub fn spawn(c: &Client, a: &SpawnArgs, snapshot: Option<String>, o: Out, out: &
         None if req.count > 1 => format!("{} × {}", req.snapshot, req.count),
         None => req.snapshot.clone(),
     };
+    // An evicted hot tier is re-warmed from its disk tier first: said, as it takes seconds. (A
+    // remote-only snapshot pages in lazily instead: nothing to warm.)
+    let cold = req.volume.is_none()
+        && !o.quiet
+        && !o.json
+        && c.get::<Snapshot>(&format!("/v1/snapshots/{}", seg(&req.snapshot)))
+            .is_ok_and(|x| {
+                x.hot_state.as_deref() == Some("missing")
+                    && x.manifest
+                        .get("artifacts")
+                        .and_then(|a| a.pointer("/mem/tiers/disk/state"))
+                        .and_then(Value::as_str)
+                        == Some("ready")
+            });
     sp.set_phase(
         &format!("Spawning {what}"),
-        if req.rebuild_stale {
+        if cold {
+            "warming its memory from disk first"
+        } else if req.rebuild_stale {
             "rebuilds it first if it is stale"
         } else if req.volume.is_some() {
             "restores its last hibernate, or boots the world"
@@ -518,6 +555,10 @@ pub fn ls(c: &Client, a: &LsArgs, o: Out, out: &mut dyn Write) -> Result<()> {
 pub fn emit_ls(v: &[Instance], o: Out, out: &mut dyn Write) -> Result<()> {
     if o.json {
         return emit_json(out, &v);
+    }
+    if o.quiet {
+        // One id per line, for scripts (`propel kill $(propel ls -q)`).
+        return v.iter().try_for_each(|i| line(out, &i.id));
     }
     ls_lines(v, o.style(), o.verbose > 0, jiff::Timestamp::now())
         .into_iter()
@@ -735,10 +776,11 @@ pub fn snapped_lines(r: &CheckpointResponse, s: Style, verbose: bool) -> Vec<Str
 }
 
 pub fn snap(c: &Client, a: &SnapArgs, o: Out, out: &mut dyn Write) -> Result<()> {
-    let target = pick(c, a.instance.as_deref(), "propel snap <name>")?;
+    let (forks, instance) = a.forks_of()?;
+    let target = pick(c, instance, "propel snap <name>")?;
     let req = CheckpointRequest {
         name: a.name.clone(),
-        spawn: a.fork,
+        spawn: forks,
         timeout_ms: a.timeout.as_millis().max(1),
     };
     let mut sp = Spinner::transient(o.ui, o.quiet || o.json, SLOW);
@@ -820,13 +862,7 @@ pub fn exec(c: &Client, a: &ExecArgs, o: Out, out: &mut dyn Write, err: &mut dyn
             write!(out, "{}", r.stdout).map_err(PropelError::internal)?;
             write!(err, "{}", r.stderr).map_err(PropelError::internal)?;
         }
-        if r.status != 0 {
-            return Err(PropelError::Internal(format!(
-                "`{}` exited with status {}",
-                a.flags.argv.join(" "),
-                r.status
-            )));
-        }
+        crate::exit_with(r.status);
         return Ok(());
     }
     let r: ExecResponse = serde_json::from_value(v).map_err(bad_answer)?;
@@ -866,7 +902,14 @@ pub fn logs_path(instance: &str, a: &LogsArgs) -> String {
 /// The Paper log: the text of each line, or with `--json` each line's [`LogEvent`]. Humans don't
 /// see an offline server's Mojang-discovery retries ([`NoiseFilter`]) unless `--raw` or `-v`.
 pub fn logs(c: &Client, a: &LogsArgs, o: Out, out: &mut dyn Write) -> Result<()> {
-    let target = pick(c, a.instance.as_deref(), "propel logs <name>")?;
+    let mut target = pick(c, a.instance.as_deref(), "propel logs <name>")?;
+    if a.follow {
+        // Followed by its id: a reset's or checkpoint's successor (same name) is another
+        // instance, whose state says nothing about how this one's log ended.
+        if let Ok(i) = c.get::<Instance>(&format!("/v1/instances/{}", seg(&target))) {
+            target = i.id;
+        }
+    }
     let mut filter = (!o.json && !a.raw && o.verbose == 0).then(NoiseFilter::new);
     let mut open = true;
     c.stream::<()>("GET", &logs_path(&target, a), None, |l| {
@@ -891,7 +934,56 @@ pub fn logs(c: &Client, a: &LogsArgs, o: Out, out: &mut dyn Write) -> Result<()>
     if open && let Some(held) = filter.as_mut().and_then(NoiseFilter::finish) {
         write_or_stop(out, &held)?;
     }
+    if a.follow && open {
+        // The follow ended with the instance: a crash is the command's failure too, so a
+        // script watching `logs -f` sees it.
+        return followed_to_the_end(c, &target);
+    }
     Ok(())
+}
+
+/// How long a `logs -f` that ended waits for its instance to leave `ready`: a VM that died is
+/// listed `crashed` once the daemon's monitor notices (every 50 ms), maybe after the stream
+/// ended.
+const FOLLOW_SETTLE: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(300)
+} else {
+    std::time::Duration::from_secs(2)
+};
+
+/// After a `logs -f` that ran until instance `target` ended: its error when it crashed or
+/// failed, or when it is still `ready` once settled (its server process exited, ending its log,
+/// in a VM that runs on); else nothing (a `kill`, a `hibernate`, a daemon gone).
+fn followed_to_the_end(c: &Client, target: &str) -> Result<()> {
+    let settled = std::time::Instant::now() + FOLLOW_SETTLE;
+    let i = loop {
+        let Ok(i) = c.get::<Instance>(&format!("/v1/instances/{}", seg(target))) else {
+            return Ok(());
+        };
+        let running = matches!(i.state, InstanceState::Ready | InstanceState::Starting);
+        if !running || std::time::Instant::now() >= settled {
+            break i;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let name = i.name.as_deref().unwrap_or(&i.id);
+    Err(match i.state {
+        InstanceState::Crashed | InstanceState::Failed => match i.error {
+            Some(e) => PropelError::Reported(e),
+            None => PropelError::GuestCrashed {
+                message: format!("instance {name} {}", i.state),
+                log_tail: Vec::new(),
+            },
+        },
+        InstanceState::Ready | InstanceState::Starting => PropelError::GuestCrashed {
+            message: format!(
+                "the server of instance {name} exited: its log ended while the instance is still {} (`propel kill {name}`)",
+                i.state
+            ),
+            log_tail: Vec::new(),
+        },
+        _ => return Ok(()),
+    })
 }
 
 /// `ping <INSTANCE>`: a running instance's forwarded game port. Through a daemon on another host

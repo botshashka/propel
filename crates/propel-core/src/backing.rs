@@ -261,7 +261,10 @@ pub fn decide(req: BackingRequest, i: &BackingInput) -> Result<BackingDecision, 
                     format!(
                         "2 MiB hugepages are required on Apple nested KVM ({why}); 4 KiB memory stalls for over 9.5 minutes there"
                     ),
-                    "enable hugetlbfs in the Lima VM (`propel vm destroy && propel setup` recreates it)",
+                    format!(
+                        "give the Lima VM room for the 2 MiB pool: `propel vm config --memory {}GiB` (or more), then retry",
+                        crate::macos::MIN_MEMORY_GIB
+                    ),
                 ))
             } else if uffd_ok {
                 ok(
@@ -279,6 +282,7 @@ pub fn decide(req: BackingRequest, i: &BackingInput) -> Result<BackingDecision, 
         BackingRequest::Hugetlb => match verdict {
             HugetlbVerdict::Ok(reason) => ok(MemoryBacking::Hugetlb2m, reason, vec![]),
             HugetlbVerdict::Short { free, .. } => Err(PropelError::CapacityExhausted {
+                unit: "pages".into(),
                 resource: "hugepages".into(),
                 need: i.need_pages,
                 available: free,

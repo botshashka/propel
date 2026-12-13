@@ -38,7 +38,8 @@ struct Env {
 fn env() -> Env {
     let d = tempfile::tempdir().unwrap();
     let store = Store::new(&d.path().join("home"), &d.path().join("run"));
-    let img = d.path().join("server.ext4");
+    let img = store.image(&crate::digest::Digest([7; 32]));
+    std::fs::create_dir_all(store.images_dir()).unwrap();
     std::fs::write(&img, vec![7u8; 3 << 20]).unwrap();
     let mut template = sample();
     let server = template
@@ -153,8 +154,26 @@ fn create_refuses_bad_names_sizes_templates_and_cleans_up_a_failure() {
         C::InvalidArgument
     );
     let mut gone = e.template.clone();
-    gone.artifacts.images[1].path = "/nonexistent/propel.ext4".into();
+    gone.artifacts.images[1].path = e
+        .store
+        .image(&crate::digest::Digest([0x99; 32]))
+        .display()
+        .to_string();
     assert_eq!(code(create(&e.store, &gone, None, 8, &ops)), C::NotFound);
+    // A manifest naming any other host file (another tenant's volume, a device) as its server
+    // image is never copied from, even when that file exists.
+    for elsewhere in [
+        e.store.home.join("volumes/vol_other/disk.ext4"),
+        e.store.images_dir().join("../volumes/vol_other/disk.ext4"),
+        e.store.images_dir().join("x.ext4"),
+        std::path::PathBuf::from("/dev/sda"),
+    ] {
+        let mut crafted = e.template.clone();
+        crafted.artifacts.images[1].path = elsewhere.display().to_string();
+        let err = create(&e.store, &crafted, None, 8, &ops).unwrap_err();
+        assert_eq!(err.code(), C::InvalidArgument, "{elsewhere:?}");
+        assert!(err.to_string().contains("not one this store holds"), "{err}");
+    }
     let failing = Fake {
         fail_grow: true,
         ..Fake::default()
@@ -242,6 +261,15 @@ fn the_lease_advances_before_write_and_is_single_writer() {
     // One writer: a second acquire (another thread or process) is refused.
     let e2 = acquire(&e.store, &v.id).unwrap_err();
     assert_eq!(e2.code(), propel_proto::ErrorCode::InUse);
+    assert_eq!(e2.to_string(), held(&v.id).to_string());
+    // Tried without waiting: nothing while it is held.
+    let t = std::time::Instant::now();
+    assert!(try_acquire(&e.store, &v.id).unwrap().is_none());
+    assert!(t.elapsed() < LOCK_PATIENCE);
+    assert_eq!(
+        try_acquire(&e.store, "vol_nope").unwrap_err().code(),
+        propel_proto::ErrorCode::NotFound
+    );
     assert_eq!(lease.advance("ins_a").unwrap(), 1);
     let r = load(&e.store, &v.id).unwrap();
     assert_eq!(
@@ -289,6 +317,8 @@ fn the_lease_advances_before_write_and_is_single_writer() {
     lease.release().unwrap();
     assert_eq!(lease.record().unwrap().committed_snapshot, None);
     drop(lease);
+    // Free again: taken at once.
+    assert!(try_acquire(&e.store, &v.id).unwrap().is_some());
     acquire(&e.store, &v.id).unwrap();
     assert_eq!(
         acquire(&e.store, "vol_nope").unwrap_err().code(),

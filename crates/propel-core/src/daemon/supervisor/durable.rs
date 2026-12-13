@@ -29,6 +29,9 @@ use crate::instance::{self, Record, Recorder, SpawnSpec};
 use crate::net::forward::{Sleep, WakeDecision, WakeHook};
 use crate::volume::{self, Lease, VolumeRecord};
 use crate::{PropelError, Result};
+
+/// What a staged `vmstate` may take besides guest memory (it is a few MiB at most).
+const STAGING_VMSTATE_BYTES: u64 = 16 << 20;
 use propel_proto::api::{
     CreateInstanceRequest, CreateVolumeRequest, DeleteVolumeResponse, HibernatePhase, HibernatePlayers,
     HibernateRequest, Instance, InstanceState, InstanceWake, MemoryBacking, Timings, Volume, WaitMode,
@@ -504,10 +507,10 @@ impl Inner {
             r.instance.log_offset = spec.log_offset.or(Some(0));
             recorder.put(&r);
             // Its previous slot (and so its address) when free, else any.
-            let p = match self.admit(&spec, &dir, None, b.deadline) {
+            let p = match self.admit(&spec, &dir, None, &mut None, b.deadline) {
                 Err(e) if spec.slot.is_some() && e.code() == propel_proto::ErrorCode::InUse => {
                     spec.slot = None;
-                    self.admit(&spec, &dir, None, b.deadline)?
+                    self.admit(&spec, &dir, None, &mut None, b.deadline)?
                 }
                 p => p?,
             };
@@ -707,9 +710,12 @@ impl Inner {
         live.hold_clients(deadline);
         {
             // A `PUT …/metadata` in flight lands (and persists) first; later ones see
-            // `hibernating` and are refused, so none persists over the `asleep` record.
-            let _order = guard(&self.mds);
+            // `hibernating` and are refused, so none persists over the `asleep` record. The
+            // records are written with this instance's key marked busy, not under the registry's
+            // lock: no other instance's push or freeze waits on these writes.
+            let quiet = self.mds.quiet(&live.record().instance.id);
             live.record_mut().instance.state = InstanceState::Hibernating;
+            let _running = quiet.begin();
             live.save();
             self.persist(live.record());
         }
@@ -772,6 +778,28 @@ impl Inner {
             Ok(h) => h,
             Err(e) => return Err(self.back_to_ready(live, e)),
         };
+        // The staging copy of guest memory is RAM (tmpfs) until it is compressed: admitted
+        // before the pause, idle hot tiers evicted on a shortfall, or the VM goes back to
+        // `ready`. Held until the VM is gone.
+        let staging_ram = (u64::from(mem_mib) << 20) + STAGING_VMSTATE_BYTES;
+        let room = match instance::with_eviction(
+            || {
+                crate::instance::linux::check_room(
+                    self.run(),
+                    0,
+                    staging_ram,
+                    instance::RamUse::HibernateStaging,
+                    &[instance::Reservation::Ram {
+                        bytes: staging_ram,
+                        fc_pid: None,
+                    }],
+                )
+            },
+            |e| self.evict_idle_hot(&[], e),
+        ) {
+            Ok(p) => p,
+            Err(e) => return Err(self.back_to_ready(live, e)),
+        };
 
         // 4. Pause, 5. snapshot: the VM dies either way from here.
         let op = format!("hibernate-{}", crate::store::snapshot_id());
@@ -786,6 +814,8 @@ impl Inner {
         let paused = live.into_vm(mem_mib).pause().map_err(|e| (None, e))?;
         phase(HibernatePhase::Snapshot, None);
         let (files, _) = paused.snapshot_and_kill(&staging).map_err(|e| (None, e))?;
+        // The VM is gone and the copy is in `MemAvailable` itself.
+        drop(room);
         timings.snapshot = Some(crate::boot::ms(t.elapsed()));
         // Everything the VM wrote is on the host's disk before a snapshot that depends on it
         // commits.
@@ -879,6 +909,11 @@ impl Inner {
                 .is_ok_and(|m| m.lifecycle == crate::manifest::Lifecycle::Durable)
         {
             return;
+        }
+        // Its background push (if any) stops first: it holds the store and would upload
+        // what is about to go.
+        if let Some(remote) = &self.cfg.remote {
+            remote.cancel_push(previous);
         }
         let r = lock_store(store, true, SUPERSEDED_PATIENCE)
             .and_then(|_l| crate::snapshots::rm(store, previous, Some(&self.cfg.host), &self.hot_env()));
@@ -981,16 +1016,28 @@ impl Inner {
             .and_then(|c| c.names.first().cloned())
             .or_else(|| req.name.clone());
         let rx = {
-            let mut t = guard(&self.table);
-            let users = t.attached(&vol.id);
-            if !users.is_empty() {
-                return Err(PropelError::InUse {
-                    kind: "volume".into(),
-                    id: vol.id.clone(),
-                    dependents: users,
-                });
-            }
-            let lease = volume::acquire(store, &vol.id)?;
+            // The lease is tried under the table lock (no one attaches the volume meanwhile),
+            // but waited for outside it: every other request needs the table.
+            let held_until = Instant::now() + volume::LOCK_PATIENCE;
+            let (mut t, lease) = loop {
+                let t = guard(&self.table);
+                let users = t.attached(&vol.id);
+                if !users.is_empty() {
+                    return Err(PropelError::InUse {
+                        kind: "volume".into(),
+                        id: vol.id.clone(),
+                        dependents: users,
+                    });
+                }
+                if let Some(l) = volume::try_acquire(store, &vol.id)? {
+                    break (t, l);
+                }
+                drop(t);
+                if Instant::now() >= held_until {
+                    return Err(volume::held(&vol.id));
+                }
+                std::thread::sleep(volume::LOCK_RETRY);
+            };
             let vol = lease.record()?;
             let path = durable::wake_path(store, &vol, InstanceState::Ready, &self.cfg.host, self.cfg.uffd);
             let mut record = self.new_record(&vol, name, req.clock_offset_ms, req.inject_entropy);
@@ -1088,6 +1135,8 @@ impl Inner {
         let store = &self.cfg.store;
         let started = instance::mono_ns();
         let patience = Instant::now() + Duration::from_millis(req.timeout_ms.max(1)) + KILL_FLUSH;
+        // Once the volume's lock is found held: how long to keep trying (outside the table lock).
+        let mut held_until: Option<Instant> = None;
         loop {
             let mut t = guard(&self.table);
             let listed = t.listed(self.run());
@@ -1098,7 +1147,16 @@ impl Inner {
                     .volume
                     .clone()
                     .ok_or_else(|| volume::no_volume(&r.instance.id))?;
-                let lease = volume::acquire(store, &vol_id)?;
+                let Some(lease) = volume::try_acquire(store, &vol_id)? else {
+                    drop(t);
+                    if Instant::now()
+                        >= *held_until.get_or_insert_with(|| Instant::now() + volume::LOCK_PATIENCE)
+                    {
+                        return Err(volume::held(&vol_id));
+                    }
+                    std::thread::sleep(volume::LOCK_RETRY);
+                    continue;
+                };
                 let vol = lease.record()?;
                 if self.cfg.remote.is_none()
                     && let Some(snap) = durable::store_needed(store, &vol, r.instance.state, &self.cfg.host)

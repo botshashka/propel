@@ -344,3 +344,32 @@ fn an_object_removed_during_the_push_fails_it_before_the_manifest() {
     let (_, r) = push(&s, &testkit::cfg(), &os2, ID, &no()).unwrap();
     assert!(r.uploaded.contains(&"vmstate".to_owned()), "{r:?}");
 }
+
+#[test]
+fn a_public_snapshot_whose_publisher_wasnt_trusted_is_never_pushed() {
+    let (_d, s) = testkit::store();
+    let local = testkit::commit(&s);
+    let cfg = testkit::cfg();
+    // As a pull before trust existed left it: public, untrusted, so ineligible.
+    let (mut pulled, _) = push(&s, &cfg, &MemStore::new(), ID, &no()).unwrap();
+    let t = pulled.artifacts.mem.tiers.remote.as_mut().unwrap();
+    t.store = "https://cdn.example.com".into();
+    t.public = true;
+    t.trusted = false;
+    snapshots::write_manifest(&s, &pulled).unwrap();
+    assert!(crate::eligibility::trust_reason(&pulled).is_some());
+
+    // Pushed, its tier would become this store's own (`public: false`), restorable here and
+    // pulled by id elsewhere with no --trust-publisher: refused, nothing sent or changed.
+    let m = MemStore::new();
+    let e = push(&s, &cfg, &m, ID, &no()).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidArgument);
+    assert!(e.to_string().contains("--trust-publisher"), "{e}");
+    assert!(m.log().iter().all(|l| l.method != "PUT"));
+    assert_eq!(snapshots::load(&s, ID).unwrap(), pulled);
+    // Trusted, it may be pushed.
+    pulled.artifacts.mem.tiers.remote.as_mut().unwrap().trusted = true;
+    snapshots::write_manifest(&s, &pulled).unwrap();
+    assert!(push(&s, &cfg, &m, ID, &no()).is_ok());
+    let _ = local;
+}

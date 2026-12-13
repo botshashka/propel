@@ -244,13 +244,17 @@ fn shell_attaches_and_passes_its_status() {
     );
     m.lima.st().attach_status = 3;
     let r = m.run(&["vm", "shell", "--", "uname", "-a"]);
-    assert_eq!(r.code, 1);
-    assert!(
-        r.err
-            .contains("`limactl shell --workdir / propel-vm uname -a` exited with status 3"),
-        "{}",
-        r.err
+    assert_eq!(
+        (r.code, r.err.as_str()),
+        (3, ""),
+        "the shell's own status, no error line"
     );
+    m.lima.st().attach_status = 300;
+    assert_eq!(m.run(&["vm", "shell"]).code, 1, "out of range: 1");
+    m.lima.st().attach_status = -9;
+    assert_eq!(m.run(&["vm", "shell"]).code, 1, "a signal: 1");
+    m.lima.st().attach_status = 0;
+    assert_eq!(m.run(&["vm", "shell"]).code, 0);
     assert_eq!(Mac::absent().run(&["vm", "shell"]).code, 5);
 }
 
@@ -651,8 +655,7 @@ fn vm_needs_the_bridge() {
     let r = run_ctx(|| Ok(Ctx::for_tests(d.path())), &["vm", "status"]);
     assert_eq!(r.code, 8);
     assert!(
-        r.err
-            .starts_with("error[env_unsupported]: environment unsupported: `propel vm`"),
+        r.err.starts_with("error[env_unsupported]: `propel vm`"),
         "{}",
         r.err
     );
@@ -1000,6 +1003,7 @@ fn a_mac_out_of_memory_hints_at_more_vm_memory() {
         m.lima.fake.state().fail.insert(
             "spawn",
             PropelError::CapacityExhausted {
+                unit: "pages".into(),
                 resource: resource.into(),
                 need: 1024,
                 available: 0,
@@ -1011,7 +1015,7 @@ fn a_mac_out_of_memory_hints_at_more_vm_memory() {
     let r = m.run(&["spawn", snap]);
     assert_eq!(r.code, 7, "{}", r.err);
     assert!(
-        r.err.contains("hint:  propel vm config --memory 11GiB"),
+        r.err.contains("hint:  propel vm config --memory 8GiB"),
         "{}",
         r.err
     );

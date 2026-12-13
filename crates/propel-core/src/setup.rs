@@ -73,6 +73,7 @@ ExecStart={} serve{}
 Delegate=yes
 KillMode=mixed
 TimeoutStopSec=15
+LimitNOFILE=65536
 Restart=on-failure
 StateDirectory=propel
 RuntimeDirectory=propel
@@ -489,6 +490,7 @@ mod tests {
             svc.contains("Delegate=yes")
                 && svc.contains("KillMode=mixed")
                 && svc.contains("TimeoutStopSec=15")
+                && svc.contains("LimitNOFILE=65536\n")
         );
         assert_eq!(
             std::fs::read_to_string(paths.path(SOCKET_PATH)).unwrap(),

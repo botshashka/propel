@@ -311,6 +311,25 @@ fn hugetlb(is_root: bool, (need, floor): (u64, u64), run_dir: Option<&Path>) -> 
         }
         // The trial measures whether `want` fits: no slack.
         let requested = crate::hugepool::grow_target(baseline, free_before, want, 0).unwrap_or(baseline);
+        // Never grown, even for a moment, into RAM live 4 KiB guests or sandboxes were promised
+        // (a doctor run beside a running daemon): not measured instead.
+        let promised = run_dir.map_or(0, |r| {
+            crate::instance::linux::outstanding_here(&crate::store::instances_dir(r), &[]).1
+        });
+        let avail = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|m| crate::instance::mem_available(&m));
+        if promised > 0
+            && let Some(avail) = avail
+            && !crate::hugepool::grow_leaves_ram(avail, requested.saturating_sub(baseline), promised)
+        {
+            f.trial_error = Some(format!(
+                "not measured: growing the pool by {} pages would take RAM live 4 KiB guests were promised ({} MiB)",
+                requested.saturating_sub(baseline),
+                promised >> 20
+            ));
+            return f;
+        }
         let (grown, granted, free_after, restored) = {
             let _deferred = DeferSignals::new();
             let grown = std::fs::write(&nr, requested.to_string());

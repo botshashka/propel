@@ -40,6 +40,17 @@ pub struct HotFile {
     path: PathBuf,
     len: u64,
     inner: Inner,
+    /// The room it was admitted with, while it fills ([`HotFile::holding`]).
+    hold: Option<Hold>,
+}
+
+/// What a [`HotFile`] holds until it is finished.
+struct Hold(#[allow(dead_code)] Box<dyn std::any::Any + Send>);
+
+impl std::fmt::Debug for Hold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hold")
+    }
 }
 
 #[derive(Debug)]
@@ -89,7 +100,16 @@ impl HotFile {
             path: path.to_path_buf(),
             len,
             inner,
+            hold: None,
         })
+    }
+
+    /// Keeps `hold` (the room its RAM was admitted with) until the file is finished or dropped: a
+    /// tmpfs file is sparse, its RAM taken only as it fills, so meanwhile the hold is what keeps
+    /// other admissions from counting that RAM as free.
+    pub fn holding(mut self, hold: Box<dyn std::any::Any + Send>) -> HotFile {
+        self.hold = Some(Hold(hold));
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -476,6 +496,18 @@ pub trait HotEnv {
     fn create(&self, kind: &HotKind, path: &Path, bytes: u64) -> Result<HotFile>;
     /// A hot file of `kind` was removed: hand back what nothing uses now.
     fn release(&self, kind: &HotKind);
+    /// Holds `bytes` of RAM for `what` (a build's 4 KiB boot and its tmpfs staging copy) against
+    /// every other admission until the returned guard drops, idle hot tiers evicted on a
+    /// shortfall: `capacity_exhausted` before the VM is forked, never an OOM after. Nothing to
+    /// hold by default (tests, a store outside the real run dir).
+    fn room(
+        &self,
+        bytes: u64,
+        what: crate::instance::RamUse,
+    ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
+        let _ = (bytes, what);
+        Ok(None)
+    }
 }
 
 /// A [`HotEnv`] that does nothing: the tier directories are plain directories (tests, or a store
@@ -504,9 +536,34 @@ impl HotEnv for PlainDirs {
 #[derive(Debug, Clone)]
 pub struct SystemHot {
     pub store: crate::store::Store,
-    /// gVisor: a tmpfs hot file is admitted against RAM like a sandbox
-    /// ([`tmpfs_admits`]), since there it is every restore's tier, not an opt-in one.
+    /// A tmpfs hot file is admitted against RAM ([`admit_hot`]) like a guest: the daemon's
+    /// always is (a 4 KiB host's hot tier and gVisor's every restore's are RAM); `false` only
+    /// where no hot file is created (`serve`'s start-up eviction).
     pub admit_ram: bool,
+}
+
+/// Admits a hot file of `kind` and `bytes` on `sys` beside what live instances still hold
+/// (`live()`, as in [`crate::instance::admit_on`]): a hugetlbfs one grows the pool for its pages
+/// (live instances' unconsumed promises stay usable, spec §3.3, T5; 4 KiB guests' promised RAM
+/// is never grown into), a tmpfs one is RAM (gVisor admits it like a sandbox).
+pub fn admit_hot(
+    sys: &dyn crate::hugepool::PoolSys,
+    live: &dyn Fn() -> (u64, u64),
+    kind: &HotKind,
+    bytes: u64,
+) -> Result<()> {
+    if *kind == HotKind::Hugetlbfs {
+        let need = crate::hugepool::pages_for_bytes(bytes);
+        crate::hugepool::ensure_usable(
+            sys,
+            &|| need + live().0,
+            &|| live().1,
+            crate::backing::POOL_SLACK_PAGES,
+        )
+    } else {
+        let (pages, ram) = live();
+        crate::instance::admit_ram(sys, pages, ram, bytes, crate::instance::RamUse::TmpfsHot)
+    }
 }
 
 /// Whether RAM (`meminfo`) admits a tmpfs hot file of `bytes` beside live instances' unconsumed
@@ -514,7 +571,7 @@ pub struct SystemHot {
 pub fn tmpfs_admits(meminfo: &str, outstanding: u64, bytes: u64) -> Result<()> {
     let avail = crate::instance::mem_available(meminfo)
         .ok_or_else(|| PropelError::Internal("/proc/meminfo has no MemAvailable".into()))?;
-    crate::instance::ram_admits(avail, outstanding, bytes)
+    crate::instance::ram_admits(avail, outstanding, bytes, crate::instance::RamUse::TmpfsHot)
 }
 
 #[cfg(target_os = "linux")]
@@ -539,27 +596,48 @@ impl HotEnv for SystemHot {
     }
     fn create(&self, kind: &HotKind, path: &Path, bytes: u64) -> Result<HotFile> {
         self.check(kind)?;
-        if *kind != HotKind::Hugetlbfs {
-            if self.admit_ram {
-                // Held until the file exists, like a sandbox's admission.
-                let _l = self.host_lock()?;
-                let meminfo = std::fs::read_to_string("/proc/meminfo")
-                    .map_err(|e| PropelError::io("read", Path::new("/proc/meminfo"), e))?;
-                let outstanding = crate::instance::linux::outstanding_here(&self.store.instances(), None).1;
-                tmpfs_admits(&meminfo, outstanding, bytes)?;
-            }
+        if *kind != HotKind::Hugetlbfs && !self.admit_ram {
             return HotFile::create(kind, path, bytes);
         }
-        // Held until the mapping exists: its pages then count as reserved, not usable. Live
-        // instances' unconsumed promises stay usable too (spec §3.3, T5).
-        let _l = self.host_lock()?;
-        let need = crate::hugepool::pages_for_bytes(bytes);
         let instances = self.store.instances();
-        self.pool().ensure_usable(
-            || need + crate::instance::linux::outstanding_here(&instances, None).0,
-            crate::backing::POOL_SLACK_PAGES,
+        // Propel's own cache never refuses a hot tier (a build's, a re-warm's, a checkpoint's):
+        // short of room, the oldest idle hot tier whose disk tier is ready goes and it tries
+        // again. Evicted outside `hot.lock` (its release takes it); a tier whose lock its caller
+        // holds (the one being re-warmed or converted) is never the one that goes.
+        crate::instance::with_eviction(
+            || {
+                // Held until the file exists (a mapping's pages then count as reserved).
+                let _l = self.host_lock()?;
+                admit_hot(
+                    &self.pool(),
+                    &|| crate::instance::linux::outstanding_here(&instances, &[]),
+                    kind,
+                    bytes,
+                )?;
+                let f = HotFile::create(kind, path, bytes)?;
+                if *kind == HotKind::Hugetlbfs {
+                    // Its shared mapping reserved its pages already.
+                    return Ok(f);
+                }
+                // Sparse until filled: its RAM held, under the same lock, until then.
+                let res = crate::instance::Reservation::Ram { bytes, fc_pid: None };
+                let p = crate::instance::linux::hold_room_locked(&self.store.run, res)?;
+                Ok(f.holding(Box::new(p)))
+            },
+            |e| crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some(),
+        )
+    }
+    fn room(
+        &self,
+        bytes: u64,
+        what: crate::instance::RamUse,
+    ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
+        let hold = crate::instance::Reservation::Ram { bytes, fc_pid: None };
+        let mut p = crate::instance::with_eviction(
+            || crate::instance::linux::check_room(&self.store.run, 0, bytes, what, &[hold]),
+            |e| crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some(),
         )?;
-        HotFile::create(kind, path, bytes)
+        Ok(p.pop().map(|p| Box::new(p) as Box<dyn std::any::Any + Send>))
     }
     /// Whatever kind was released, pages the pool grew that no hot file or live instance needs
     /// go back: a tmpfs build's cold boots shrink what a killed hugetlb-2m instance left too.
@@ -1074,5 +1152,33 @@ mod tests {
         let esc = "50 22 0:40 / /srv/my\\040run/shm rw - tmpfs propel rw\n";
         assert!(mounted(esc, Path::new("/srv/my run/shm"), "tmpfs"));
         assert_eq!(unescape_mountinfo(r"a\134b\011c\x"), "a\\b\tc\\x");
+    }
+
+    #[test]
+    fn a_hot_files_hold_lasts_until_it_is_finished_or_dropped() {
+        struct Flag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        for finish in [true, false] {
+            let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut h = HotFile::create(&HotKind::Tmpfs, &d.path().join(format!("h{finish}")), 4)
+                .unwrap()
+                .holding(Box::new(Flag(gone.clone())));
+            h.write_at(0, b"ab").unwrap();
+            assert!(
+                !gone.load(std::sync::atomic::Ordering::SeqCst),
+                "held while it fills"
+            );
+            if finish {
+                h.finish().unwrap();
+            } else {
+                drop(h);
+            }
+            assert!(gone.load(std::sync::atomic::Ordering::SeqCst));
+        }
     }
 }

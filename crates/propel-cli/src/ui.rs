@@ -705,6 +705,29 @@ impl<'a> Spinner<'a> {
         }
     }
 
+    /// Ends the current phase as the one that failed. Live: `✗ phase  detail  elapsed` stays
+    /// above the error, so a cleared spinner line never hides where it stopped (plain output
+    /// already printed the phase as it started).
+    pub fn fail_phase(&mut self) {
+        let Some(phase) = self.phase.take() else {
+            return;
+        };
+        let detail = std::mem::take(&mut self.detail);
+        if let Sink::Live(l) = &self.sink {
+            let line = marked_line(
+                self.style,
+                &self.style.error("✗"),
+                &phase,
+                &detail,
+                self.phase_start.elapsed(),
+                self.layout,
+            );
+            let mut f = lock(&l.shared);
+            f.label = None;
+            f.line(&line);
+        }
+    }
+
     /// A permanent line on stderr (above a live spinner, which carries on).
     pub fn println(&mut self, s: &str) {
         match &mut self.sink {
@@ -771,7 +794,12 @@ pub fn plain_line(phase: &str, detail: &str) -> String {
 
 /// A finished phase: `✓ phase  detail  elapsed`, columns padded to `layout`.
 pub fn finished_line(s: Style, phase: &str, detail: &str, took: Duration, layout: Layout) -> String {
-    let mut line = format!("{} {}", s.ok("✓"), s.pad(Paint::Strong, phase, layout.phase));
+    marked_line(s, &s.ok("✓"), phase, detail, took, layout)
+}
+
+/// A phase's line behind `mark` (`✓`, or `✗` for the one that failed).
+fn marked_line(s: Style, mark: &str, phase: &str, detail: &str, took: Duration, layout: Layout) -> String {
+    let mut line = format!("{mark} {}", s.pad(Paint::Strong, phase, layout.phase));
     let detail = if layout.detail > 0 {
         truncate(detail, layout.detail)
     } else {

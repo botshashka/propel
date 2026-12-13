@@ -715,21 +715,176 @@ pub fn outstanding(live: &[Reservation], consumed: &dyn Fn(&Reservation) -> u64)
     })
 }
 
-/// Whether RAM admits a new 4 KiB guest (or gVisor sandbox) of `bytes`: `MemAvailable` must cover it, every live
-/// guest's unconsumed promise and the headroom.
-pub fn ram_admits(mem_available: u64, outstanding: u64, bytes: u64) -> Result<()> {
+/// What a RAM admission is for: each refusal names its own resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RamUse {
+    /// A 4 KiB guest's anonymous (UFFD) or copy-on-write (file-4k) memory.
+    Guest4k,
+    /// A gVisor sandbox's whole memory.
+    Sandbox,
+    /// A checkpoint's (`snap`) staging copy of the memory, and its 4 KiB forks.
+    CheckpointStaging,
+    /// A hibernate's staging copy of the memory.
+    HibernateStaging,
+    /// A build: its bake VM and the snapshot boot's staging copy.
+    Build,
+    /// A tmpfs hot tier (gVisor's restores read it).
+    TmpfsHot,
+}
+
+impl RamUse {
+    pub fn resource(self) -> &'static str {
+        match self {
+            RamUse::Guest4k => "4 KiB guest RAM",
+            RamUse::Sandbox => "gVisor sandbox RAM",
+            RamUse::CheckpointStaging => "checkpoint staging RAM",
+            RamUse::HibernateStaging => "hibernate staging RAM",
+            RamUse::Build => "build RAM",
+            RamUse::TmpfsHot => "tmpfs hot tier RAM",
+        }
+    }
+
+    /// The RAM use of an instance's reservation (`None`: hugepages).
+    pub fn of(r: &Reservation) -> Option<RamUse> {
+        match r {
+            Reservation::Hugepages { .. } => None,
+            Reservation::Ram { .. } => Some(RamUse::Guest4k),
+            Reservation::Sandbox { .. } => Some(RamUse::Sandbox),
+        }
+    }
+}
+
+/// Whether RAM admits `bytes` more for `what`: `MemAvailable` must cover it, every live guest's
+/// unconsumed promise and the headroom. A refusal counts MiB and says what it is made of.
+pub fn ram_admits(mem_available: u64, outstanding: u64, bytes: u64, what: RamUse) -> Result<()> {
     let need = bytes + outstanding + (RAM_HEADROOM_MIB << 20);
     if mem_available >= need {
         return Ok(());
     }
     Err(PropelError::CapacityExhausted {
-        resource:
-            "RAM for a 4 KiB guest or a gVisor sandbox (its whole memory, plus every live guest's unconsumed share and headroom)"
-                .into(),
-        need: need >> 20,
+        unit: "MiB".into(),
+        resource: format!(
+            "{} ({} MiB for it, {} MiB live guests haven't touched yet, {RAM_HEADROOM_MIB} MiB headroom)",
+            what.resource(),
+            bytes.div_ceil(1 << 20),
+            outstanding.div_ceil(1 << 20),
+        ),
+        need: need.div_ceil(1 << 20),
         available: mem_available >> 20,
         retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
     })
+}
+
+/// A RAM admission against `sys`'s host: first the pool hands back the grown hugepages nothing
+/// holds beyond `keep_pages` (live instances' unconsumed promises) — pages a killed instance
+/// left in the pool still count as used in `MemAvailable` — then `bytes` for `what` must fit
+/// beside `ram_outstanding` and the headroom ([`ram_admits`]).
+pub fn admit_ram(
+    sys: &dyn crate::hugepool::PoolSys,
+    keep_pages: u64,
+    ram_outstanding: u64,
+    bytes: u64,
+    what: RamUse,
+) -> Result<()> {
+    crate::hugepool::release(sys, keep_pages);
+    let avail = sys
+        .mem_available()
+        .ok_or_else(|| PropelError::Internal("/proc/meminfo has no MemAvailable".into()))?;
+    ram_admits(avail, ram_outstanding, bytes, what)
+}
+
+/// Admits reservation `res` on `sys` beside what live instances still hold (`live()`: their
+/// unconsumed `(pages, bytes)`, read afresh at each check, since they keep faulting): a 2 MiB
+/// pool grown for its worst case (never past what 4 KiB guests were promised in RAM), or RAM
+/// checked against `MemAvailable` once the pool handed back what nothing holds — else
+/// `capacity_exhausted`. The daemon's [`linux::admit`] runs it under the hot-tier lock; the host
+/// model (`hostmodel`, a test) runs it against a simulated host.
+pub fn admit_on(
+    sys: &dyn crate::hugepool::PoolSys,
+    live: &dyn Fn() -> (u64, u64),
+    res: Reservation,
+) -> Result<()> {
+    match res {
+        Reservation::Hugepages { pages: need, .. } => {
+            // Live instances' share, as last read by the pool (for the refusal's message).
+            let held = std::cell::Cell::new(0);
+            crate::hugepool::ensure_usable(
+                sys,
+                &|| {
+                    held.set(live().0);
+                    need + held.get()
+                },
+                &|| live().1,
+                crate::backing::POOL_SLACK_PAGES,
+            )
+            .map_err(|e| match e {
+                PropelError::CapacityExhausted {
+                    need: n,
+                    available,
+                    retry_after_s,
+                    resource,
+                    unit,
+                } => PropelError::CapacityExhausted {
+                    unit,
+                    resource: format!(
+                        "{resource}; this instance's worst case is {need} pages and live instances hold {} more",
+                        held.get()
+                    ),
+                    need: n,
+                    available,
+                    retry_after_s,
+                },
+                other => other,
+            })
+        }
+        Reservation::Ram { bytes: need, .. } | Reservation::Sandbox { bytes: need, .. } => {
+            let (pages, bytes) = live();
+            let what = RamUse::of(&res).unwrap_or(RamUse::Guest4k);
+            admit_ram(sys, pages, bytes, need, what)
+        }
+    }
+}
+
+/// Checks on `sys` that `ram` more bytes for `what` (once the pool handed back what nothing
+/// holds) and then `pages` more 2 MiB pages (the pool grown for them, leaving that RAM) fit on
+/// top of what live instances still hold (`live()`, as in [`admit_on`]): a checkpoint's staging
+/// copy, hot tier and forks, a hibernate's staging copy, a build's VMs.
+pub fn room_on(
+    sys: &dyn crate::hugepool::PoolSys,
+    live: &dyn Fn() -> (u64, u64),
+    pages: u64,
+    ram: u64,
+    what: RamUse,
+) -> Result<()> {
+    if ram > 0 {
+        let (keep, bytes) = live();
+        admit_ram(sys, keep, bytes, ram, what)?;
+    }
+    if pages > 0 {
+        crate::hugepool::ensure_usable(
+            sys,
+            &|| pages + live().0,
+            &|| live().1 + ram,
+            crate::backing::POOL_SLACK_PAGES,
+        )?;
+    }
+    Ok(())
+}
+
+/// Runs `attempt`; while it is refused for capacity and `evict` frees something for that
+/// refusal (an idle hot tier whose disk tier is ready, never the one being restored; nothing
+/// when even all of them couldn't cover it), tries again. Propel's own cache never refuses
+/// work: only a host short even without it does.
+pub fn with_eviction<T>(
+    mut attempt: impl FnMut() -> Result<T>,
+    mut evict: impl FnMut(&PropelError) -> bool,
+) -> Result<T> {
+    loop {
+        match attempt() {
+            Err(e) if e.code() == propel_proto::ErrorCode::CapacityExhausted && evict(&e) => {}
+            other => return other,
+        }
+    }
 }
 
 /// `MemAvailable` from `/proc/meminfo`, in bytes.
