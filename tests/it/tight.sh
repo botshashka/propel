@@ -5,7 +5,8 @@
 #                              #   off) and a 3 GiB /run/propel/shm, as `propel setup` gives the
 #                              #   smallest Mac: three snapshots (each build evicting an older hot
 #                              #   tier), spawn → kill, a re-warm from disk, spawn --volume →
-#                              #   kill → wake (a cold boot after lingering pages), hibernate, snap
+#                              #   kill → re-attach (a cold boot after lingering pages) →
+#                              #   hibernate → wake, snap
 #                              #   and snap --fork 1 (each done, or refused with exit 7 and the
 #                              #   instance still ready), a spawn beside a concurrent zstd, a
 #                              #   simulated VM reboot (/run and the pool gone) and the cold
@@ -141,7 +142,7 @@ refused_or_done() {
 }
 
 cmd_tight() {
-  local a b c f id vol=itt-world w hp_boot oom0 ev snap fork hib min hot_left total grown
+  local a b c f id vol=itt-world hp_boot oom0 ev snap fork hib min hot_left total grown
   daemon_flags
   trap 'ramwatch_down; balloon_down; swaps_on; sp kill --all > /dev/null 2>&1; sp volumes rm --force itt-world > /dev/null 2>&1; true' EXIT
   a=$(jq -r .id "$IT/build.json")
@@ -186,18 +187,18 @@ cmd_tight() {
   record "$f" itt
   kill_checked "$f"
 
-  # 3. A volume: spawn → kill (the world flushed, pages lingering) → wake (a cold boot, admitted
-  # once the lingering pages are handed back) → hibernate (done, or refused with it ready).
+  # 3. A volume: spawn → kill (the world flushed, the instance forgotten, its pages lingering)
+  # → re-attached (a cold boot, admitted once the lingering pages are handed back) → hibernate
+  # (done, or refused with it ready) → wake.
   f=$IT/itt-vol.json
   spawn_into "$f" "$c" --volume "$vol" --name itt || die "IT-tight: spawn --volume"
+  sp kill "$(id_of "$f")" > /dev/null || die "IT-tight: kill of the volume's instance"
+  spawn_into "$f" --volume "$vol" --name itt || die "IT-tight: the volume's re-attach (a cold boot)"
   id=$(id_of "$f")
-  sp kill "$id" > /dev/null || die "IT-tight: kill of the volume's instance"
-  w=$IT/itt-wake.json
-  wake_into "$w" "$id"
   hib=$(refused_or_done "IT-tight hibernate" "$IT/itt-hib.json" "$id" hibernate "$id")
   if [ "$hib" = ok ]; then
     jq -e '.state == "asleep"' "$IT/itt-hib.json" > /dev/null || die "IT-tight: hibernated but not asleep"
-    wake_into "$w" "$id"
+    wake_into "$IT/itt-wake.json" "$id"
   fi
   sp kill "$id" > /dev/null
   sp volumes rm "$vol" > /dev/null || die "IT-tight: volumes rm"
