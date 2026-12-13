@@ -44,6 +44,8 @@ enum Fail {
 #[derive(Debug, Default)]
 struct Calls {
     bakes: Vec<PathBuf>,
+    /// Bakes whose `during` ran against a serving fake VM.
+    bake_hooks: u32,
     bake_egress: Vec<LaunchEgress>,
     boots: Vec<VmSpec>,
     kills: u32,
@@ -69,6 +71,8 @@ struct FakeHv {
     protocol: Cell<i64>,
     /// Stands in for the gVisor backend: no prep, a `pages_meta.img` with the checkpoint.
     gvisor: Cell<bool>,
+    /// A bake boots a serving fake VM for its `during` (a pre-join).
+    bake_serves: Cell<bool>,
 }
 
 impl FakeHv {
@@ -86,6 +90,7 @@ impl FakeHv {
             unremovable_player: Cell::new(false),
             protocol: Cell::new(777),
             gvisor: Cell::new(false),
+            bake_serves: Cell::new(false),
         }
     }
 }
@@ -197,6 +202,59 @@ impl Hypervisor for FakeHv {
                 log_tail: vec![],
             });
         }
+        Ok(Box::new(self.start(spec)))
+    }
+
+    fn bake(&self, spec: &VmSpec, during: &mut dyn FnMut(&VmHandle) -> Result<()>) -> Result<BakeReport> {
+        self.calls.lock().unwrap().bake_egress.push(spec.egress);
+        assert!(spec.id.starts_with("bake-"), "{}", spec.id);
+        self.calls.lock().unwrap().bakes.push(spec.server_image.clone());
+        if self.fail.get() == Fail::Bake {
+            return Err(PropelError::BootFailed {
+                message: "the server exited (code Some(1)) before it was ready".into(),
+                log_tail: vec![],
+            });
+        }
+        if self.bake_serves.get() {
+            // A bake whose server answers the pre-join (the build's `during`).
+            let vm = self.start(spec);
+            let done = during(&vm.handle);
+            // Like Firecracker's: the bake's instance dir goes with it.
+            let _ = std::fs::remove_dir_all(&vm.handle.dir);
+            done?;
+            self.calls.lock().unwrap().bake_hooks += 1;
+        } else {
+            during(&VmHandle {
+                id: spec.id.clone(),
+                dir: self.instances.path().join(&spec.id),
+                pid: 1,
+                slot: 0,
+                direct: "127.0.0.1:9".parse().unwrap(),
+                log_offset: 0,
+                boot_ms: 1.0,
+                paper_done_secs: None,
+                slp: None,
+            })?;
+        }
+        // Paperclip's output lands on the (rw) drive.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&spec.server_image)
+            .unwrap();
+        f.write_all(b"\nversions/26.3/paper-26.3.jar\n").unwrap();
+        Ok(BakeReport {
+            boot_ms: 9000.0,
+            paper_done_secs: Some(8.0),
+            paper_exit_code: if self.fail.get() == Fail::BakeExit { 1 } else { 0 },
+            log_tail: vec!["[ERROR] plugin crashed".into()],
+        })
+    }
+}
+
+impl FakeHv {
+    /// A running fake VM for `spec`: the guest's control server over a fake vsock, a fake game
+    /// server on its direct address.
+    fn start(&self, spec: &VmSpec) -> FakeRunning {
         let vm = fake_vm(0, 0, true, LP_CREATED);
         let server_dir = vm.dir.path().join("server");
         for f in WARMUP_FILES.iter().filter(|_| self.saves_player.get()) {
@@ -248,38 +306,14 @@ impl Hypervisor for FakeHv {
                 total_ms: 1.0,
             }),
         };
-        Ok(Box::new(FakeRunning {
+        FakeRunning {
             handle,
             _vm: vm,
             mem: self.mem.clone(),
             fail: self.fail.get(),
             calls: self.calls.clone(),
             gvisor: self.gvisor.get(),
-        }))
-    }
-
-    fn bake(&self, spec: &VmSpec) -> Result<BakeReport> {
-        self.calls.lock().unwrap().bake_egress.push(spec.egress);
-        assert!(spec.id.starts_with("bake-"), "{}", spec.id);
-        self.calls.lock().unwrap().bakes.push(spec.server_image.clone());
-        if self.fail.get() == Fail::Bake {
-            return Err(PropelError::BootFailed {
-                message: "the server exited (code Some(1)) before it was ready".into(),
-                log_tail: vec![],
-            });
         }
-        // Paperclip's output lands on the (rw) drive.
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&spec.server_image)
-            .unwrap();
-        f.write_all(b"\nversions/26.3/paper-26.3.jar\n").unwrap();
-        Ok(BakeReport {
-            boot_ms: 9000.0,
-            paper_done_secs: Some(8.0),
-            paper_exit_code: if self.fail.get() == Fail::BakeExit { 1 } else { 0 },
-            log_tail: vec!["[ERROR] plugin crashed".into()],
-        })
     }
 }
 
@@ -1418,7 +1452,7 @@ fn concurrent_builds_of_one_recipe_bake_once() {
     assert!(b.bake_cached, "the waiter finds the image the holder baked");
     let bake: Vec<&str> = events
         .iter()
-        .filter(|(p, _)| *p == BuildPhase::Bake)
+        .filter(|(p, m)| *p == BuildPhase::Bake && !m.starts_with("direct launch unavailable"))
         .map(|(_, m)| m.as_str())
         .collect();
     assert!(
@@ -2097,8 +2131,10 @@ mod variants {
             "{events:?}"
         );
 
-        // Managed with no plugin: the seeded Paperclip patches offline.
+        // Managed with no plugin: the seeded Paperclip patches offline (its world is cached, so
+        // the bake joins it first).
         let fx = Fx::new();
+        fx.hv.bake_serves.set(true);
         let recipe = fx.recipe(
             "[server]\ntype = \"paper@26.3\"\neula = true\n[snapshot]\nsettle = \"10ms\"\nprep = false\n",
         );
@@ -2189,4 +2225,324 @@ fn every_boot_holds_its_ram_until_the_vm_is_gone_or_never_starts() {
         "nothing forked"
     );
     fx.assert_clean();
+}
+
+/// Patched Paperclips: direct launch, single-boot builds and the base world cache.
+mod fast {
+    use super::*;
+    use crate::lock::{LockedServer, LockedVanilla};
+    use crate::recipe::ServerType;
+
+    const SNAP: &str = "[snapshot]\nsettle = \"10ms\"\nprep = false\n";
+
+    /// A lock pinning the patchable Paperclip fixture (and its vanilla jar `vanilla`), both in
+    /// the store: the build needs no network.
+    fn paper_lock(fx: &Fx, clip: &crate::paperclip::tests::Fixture, vanilla: Option<&Path>) -> Lock {
+        let jar = fx.store.put_blob_file(&clip.clip).unwrap().0;
+        let v = fx
+            .store
+            .put_blob_file(vanilla.unwrap_or(&clip.vanilla))
+            .unwrap()
+            .0;
+        let mut s = LockedServer::managed(
+            ServerType::Paper,
+            "26.3",
+            Some(273),
+            "https://fill.test/paper.jar",
+            jar,
+        );
+        s.vanilla = Some(LockedVanilla {
+            url: "https://piston.test/server.jar".into(),
+            sha1: None,
+            sha256: v,
+        });
+        Lock {
+            version: crate::lock::LOCK_VERSION,
+            recipe_hash: Digest([0; 32]),
+            server: s,
+            plugins: Vec::new(),
+            mods: Vec::new(),
+            files: Vec::new(),
+            secret: None,
+            world: None,
+        }
+    }
+
+    fn plugin(fx: &Fx, name: &str, yml: &str) {
+        crate::jar::tests::write_jar(
+            &fx.dir.join("plugins"),
+            name,
+            &[("plugin.yml", yml.as_bytes(), true)],
+        );
+    }
+
+    fn launch_of(packed: &BTreeMap<String, String>) -> LaunchConfig {
+        LaunchConfig::parse(packed[LAUNCH_PATH].as_bytes()).unwrap()
+    }
+
+    fn has(events: &[(BuildPhase, String)], what: &str) -> bool {
+        events.iter().any(|(_, m)| m.contains(what))
+    }
+
+    #[test]
+    fn a_patchable_paperclip_builds_with_one_boot() {
+        let fx = Fx::new();
+        let clip = crate::paperclip::tests::fixture();
+        let lock = paper_lock(&fx, &clip, None);
+        let recipe = fx.recipe(&format!("[server]\ntype = \"paper@26.3\"\neula = true\n{SNAP}"));
+        let (r, events) = fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &BuildOptions::default());
+        let b = r.unwrap();
+        assert!(fx.calls().bakes.is_empty(), "no bake boot");
+        assert_eq!(fx.calls().boots.len(), 1);
+        assert!(has(&events, "patched Paper once (3 files"), "{events:?}");
+        assert!(has(&events, "single boot: no bake"), "{events:?}");
+        assert!(b.timings_ms.contains_key("patch") && b.timings_ms.contains_key("image"));
+        assert!(!b.timings_ms.contains_key("bake"));
+        assert_eq!(b.manifest.stats["image"], serde_json::json!("first_start"));
+        assert_eq!(b.manifest.stats["direct_launch"], serde_json::json!(true));
+        {
+            let packed = fx.images.packed.borrow();
+            let p = &packed[0];
+            assert_eq!(p["versions/1.0/paper-1.0.jar"].as_bytes(), clip.paper);
+            assert_eq!(p["libraries/org/b/b-1.jar"], "library b");
+            assert!(!p.contains_key("paper.jar") && !p.contains_key("cache/mojang_26.3.jar"));
+            let l = launch_of(p);
+            let d = l.java.direct.as_ref().unwrap();
+            assert_eq!(d.main_class, "org.bukkit.craftbukkit.Main");
+            assert_eq!(d.classpath[0], "versions/1.0/paper-1.0.jar");
+            assert_eq!(l.java.args.last().unwrap(), "--enable-native-access=ALL-UNNAMED");
+            // The unbaked image pins the seed a volume's first start generates its world from.
+            let r = b.manifest_recipe(&fx);
+            let key = r.bake_key_with(&fx.host.assets_hash, &l, ImageKind::FirstStart);
+            assert!(
+                p["server.properties"].contains(&format!("level-seed={}\n", pinned_seed(&key))),
+                "{}",
+                p["server.properties"]
+            );
+            assert_eq!(
+                b.manifest.artifacts.images[1].path,
+                fx.store.image(&key).to_string_lossy()
+            );
+        }
+
+        // Again: the patched tree and the image are reused.
+        let (r, events) = fx.build_with(
+            Fake::with(vec![]),
+            &recipe,
+            Some(&lock),
+            &BuildOptions {
+                force: true,
+                ..Default::default()
+            },
+        );
+        let b = r.unwrap();
+        assert!(has(&events, "patched Paper cached (direct launch)"), "{events:?}");
+        assert!(has(&events, "cached image"), "{events:?}");
+        assert!(b.bake_cached && !b.timings_ms.contains_key("patch"));
+        assert_eq!(fx.images.packed.borrow().len(), 1);
+        fx.assert_clean();
+
+        // A recipe's own seed stays the only one.
+        let fx = Fx::new();
+        let lock = paper_lock(&fx, &clip, None);
+        let recipe = fx.recipe(&format!(
+            "[server]\ntype = \"paper@26.3\"\neula = true\n[server.properties]\nlevel-seed = \"42\"\n{SNAP}"
+        ));
+        fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &BuildOptions::default())
+            .0
+            .unwrap();
+        let props = fx.images.packed.borrow()[0]["server.properties"].clone();
+        assert_eq!(props.matches("level-seed=").count(), 1, "{props}");
+        assert!(props.contains("level-seed=42\n"));
+    }
+
+    #[test]
+    fn a_paperclip_that_cant_be_patched_bakes_the_classic_way() {
+        let fx = Fx::new();
+        let clip = crate::paperclip::tests::fixture();
+        // The vanilla jar the lock pins isn't the one the Paperclip names.
+        let other = fx._d.path().join("other.jar");
+        std::fs::write(&other, b"another vanilla").unwrap();
+        let lock = paper_lock(&fx, &clip, Some(&other));
+        let recipe = fx.recipe(&format!(
+            "[server]\ntype = \"paper@26.3\"\neula = true\n{SNAP}warmup_join = false\n"
+        ));
+        let (r, events) = fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &BuildOptions::default());
+        let b = r.unwrap();
+        assert!(
+            has(&events, "direct launch unavailable (its vanilla jar sha256:"),
+            "{events:?}"
+        );
+        assert_eq!(fx.calls().bakes.len(), 1);
+        let p = &fx.images.packed.borrow()[0];
+        assert!(p.contains_key("paper.jar") && launch_of(p).java.direct.is_none());
+        assert_eq!(b.manifest.stats["image"], serde_json::json!("baked"));
+        assert_eq!(b.manifest.stats["direct_launch"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn single_boot_needs_room_and_no_offline_plugins() {
+        let r_of = |text: &str| {
+            let fx = Fx::new();
+            let clip = crate::paperclip::tests::fixture();
+            let lock = paper_lock(&fx, &clip, None);
+            plugin(&fx, "a.jar", "name: A\n");
+            let recipe = fx.recipe(&format!(
+                "[server]\ntype = \"paper@26.3\"\neula = true\n{text}{SNAP}warmup_join = false\n"
+            ));
+            let (r, events) =
+                fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &BuildOptions::default());
+            r.unwrap();
+            let bakes = fx.calls().bakes.len();
+            let egress = fx.calls().bake_egress.clone();
+            (bakes, egress, events)
+        };
+        // Plugins with egress none: baked (online), still started directly.
+        let (bakes, egress, events) = r_of("plugins = [\"./plugins\"]\n");
+        assert_eq!((bakes, egress), (1, vec![LaunchEgress::Nat]));
+        assert!(has(&events, "baking: its plugins may download"), "{events:?}");
+        assert!(
+            has(&events, "Paper starts directly, patched; egress nat"),
+            "{events:?}"
+        );
+        // With egress nat the snapshot boot can do what the bake would.
+        let (bakes, _, events) = r_of("plugins = [\"./plugins\"]\n[network]\negress = \"nat\"\n");
+        assert_eq!(bakes, 0, "{events:?}");
+        // Too little RAM for the first start's writes.
+        let (bakes, _, events) = r_of("[vm]\nrun_mib = 128\n");
+        assert_eq!(bakes, 1);
+        assert!(has(&events, "vm.run_mib 128 is below the 256 MiB"), "{events:?}");
+    }
+
+    /// A baked world as the image holds it after the bake: the level, a player's files, the lock.
+    fn baked_world(fx: &Fx) -> PathBuf {
+        let baked = fx._d.path().join("baked");
+        for (f, body) in [
+            ("world/level.dat", "lvl"),
+            ("world/dimensions/minecraft/overworld/region/r.0.0.mca", "chunks"),
+            ("world/players/data/x.dat", "player"),
+            ("world/session.lock", "lock"),
+        ] {
+            let p = baked.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        *fx.images.baked.borrow_mut() = Some(baked.clone());
+        baked
+    }
+
+    fn world_record(fx: &Fx) -> world::Record {
+        let dir = fx.store.worlds_dir();
+        let json = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "json"))
+            .unwrap();
+        serde_json::from_slice(&std::fs::read(json).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_plugin_rebuild_reuses_the_pre_joined_base_world() {
+        let fx = Fx::new();
+        fx.hv.bake_serves.set(true);
+        baked_world(&fx);
+        let clip = crate::paperclip::tests::fixture();
+        let lock = paper_lock(&fx, &clip, None);
+        plugin(&fx, "a.jar", "name: A\nmain: a.A\n");
+        let recipe = fx.recipe(&format!(
+            "plugins = [\"./plugins\"]\n[server]\ntype = \"paper@26.3\"\neula = true\n{SNAP}"
+        ));
+        let force = BuildOptions {
+            force: true,
+            ..Default::default()
+        };
+        let (r, events) = fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &BuildOptions::default());
+        let b = r.unwrap();
+        assert_eq!(fx.calls().bake_hooks, 1);
+        assert!(
+            has(&events, "warmup join as PropelWarmup"),
+            "the bake joins first: {events:?}"
+        );
+        assert!(has(&events, "cached the base world ("), "{events:?}");
+        assert!(has(&events, ", pre-joined)"), "{events:?}");
+        assert_eq!(b.manifest.stats["image"], serde_json::json!("baked"));
+        let rec = world_record(&fx);
+        let a = Sha256Hex::of(&std::fs::read(fx.dir.join("plugins/a.jar")).unwrap());
+        assert_eq!(rec.plugins, BTreeSet::from([a]));
+        assert!(rec.prejoined);
+        assert_eq!(rec.dirs, ["world"]);
+        // The tar holds the world, never a player's files or the lock.
+        let out = fx._d.path().join("unpacked");
+        let tar = std::fs::read_dir(fx.store.worlds_dir())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "tar"))
+            .unwrap();
+        crate::resolve::world::unpack(&tar, &out).unwrap();
+        assert!(out.join("world/level.dat").is_file());
+        assert!(
+            out.join("world/dimensions/minecraft/overworld/region/r.0.0.mca")
+                .is_file()
+        );
+        assert!(!out.join("world/players").exists() && !out.join("world/session.lock").exists());
+
+        // Another plugin: the world is staged into the image, no pre-join, nothing cached anew.
+        plugin(&fx, "b.jar", "name: B\nload: POSTWORLD\n");
+        let (r, events) = fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &force);
+        r.unwrap();
+        assert!(has(&events, "cached base world ("), "{events:?}");
+        assert!(!has(&events, "warmup join as PropelWarmup\"") && !has(&events, "cached the base world"));
+        {
+            let packed = fx.images.packed.borrow();
+            let p = packed.last().unwrap();
+            assert_eq!(p["world/level.dat"], "lvl");
+            assert!(!p.contains_key("world/players/data/x.dat"));
+            assert!(
+                !p["server.properties"].contains("level-seed"),
+                "a baked image keeps its world"
+            );
+        }
+        let joins =
+            |ev: &[(BuildPhase, String)]| ev.iter().filter(|(_, m)| m.starts_with("warmup join as")).count();
+        assert_eq!(joins(&events), 1, "only the snapshot boot's: {events:?}");
+
+        // Without a, the world it ran with is never reused: generated and cached again.
+        std::fs::remove_file(fx.dir.join("plugins/a.jar")).unwrap();
+        let (r, events) = fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &force);
+        r.unwrap();
+        assert!(has(&events, "cached the base world ("), "{events:?}");
+        let b = Sha256Hex::of(&std::fs::read(fx.dir.join("plugins/b.jar")).unwrap());
+        assert_eq!(world_record(&fx).plugins, BTreeSet::from([b]));
+
+        // A plugin that loads at STARTUP may shape the world: never cached or reused.
+        plugin(&fx, "c.jar", "name: C\nload: STARTUP\n");
+        let (r, events) = fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &force);
+        r.unwrap();
+        assert!(
+            has(
+                &events,
+                "base world not cached: plugins/c.jar may shape the world: its plugin.yml says load: STARTUP"
+            ),
+            "{events:?}"
+        );
+        fx.assert_clean();
+    }
+
+    #[test]
+    fn a_failed_pre_join_fails_the_bake() {
+        let fx = Fx::new();
+        fx.hv.bake_serves.set(true);
+        fx.hv.logs_leaving.set(false);
+        let clip = crate::paperclip::tests::fixture();
+        let lock = paper_lock(&fx, &clip, None);
+        plugin(&fx, "a.jar", "name: A\n");
+        let recipe = fx.recipe(&format!(
+            "plugins = [\"./plugins\"]\n[server]\ntype = \"paper@26.3\"\neula = true\n{SNAP}"
+        ));
+        let (r, _) = fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &BuildOptions::default());
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("didn't log \"PropelWarmup left the game\""), "{e}");
+        assert!(!fx.store.worlds_dir().join("x").exists());
+        fx.assert_clean();
+    }
 }

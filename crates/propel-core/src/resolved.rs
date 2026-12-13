@@ -173,6 +173,15 @@ pub struct ResolvedServer {
     pub libraries: Vec<Library>,
 }
 
+/// What a server image holds of its server's first start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageKind {
+    /// A bake boot started the server once (and stopped it): its world and first-start files.
+    Baked,
+    /// Never started: the snapshot boot is the server's first start (a single-boot build).
+    FirstStart,
+}
+
 /// One Maven library by its coordinates (`net.fabricmc:fabric-loader:0.20.1`) and sha256.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -616,21 +625,37 @@ impl ResolvedRecipe {
     /// (`memory_mib`, `vcpus` — except through the heap they default), the extra ports and the
     /// snapshot steps are not in it: changing them re-snapshots but never re-bakes.
     pub fn server_content(&self) -> Value {
-        json!({
+        self.server_content_with(&self.launch_config(), ImageKind::Baked)
+    }
+
+    /// [`Self::server_content`] of an image that starts with `launch` (a direct launch's, which
+    /// the build derives from the patched Paperclip) and is of `kind`: an unbaked image (the
+    /// snapshot boot is its server's first start) is another image than the baked one.
+    pub fn server_content_with(&self, launch: &LaunchConfig, kind: ImageKind) -> Value {
+        let mut v = json!({
             "recipe_schema": self.recipe_schema,
             "server": self.server,
             "artifacts": self.artifacts,
             "properties": self.properties,
             "defaults": self.default_files(),
-            "launch": self.launch_config(),
-        })
+            "launch": launch,
+        });
+        if kind == ImageKind::FirstStart {
+            v["image"] = json!("first_start");
+        }
+        v
     }
 
     /// The bake cache key (spec §5.3): `sha256(JCS(server content) ‖ assets_hash)`, where
     /// `assets_hash` contributes its 32 raw bytes. It names `images/sha256-<hex>.ext4`: the same
     /// inputs on the same runtime assets always reuse one baked image.
     pub fn bake_key(&self, assets_hash: &Digest) -> Digest {
-        let mut bytes = crate::jcs::canonical_bytes(&self.server_content())
+        self.bake_key_with(assets_hash, &self.launch_config(), ImageKind::Baked)
+    }
+
+    /// The bake key of an image that starts with `launch` and is of `kind`.
+    pub fn bake_key_with(&self, assets_hash: &Digest, launch: &LaunchConfig, kind: ImageKind) -> Digest {
+        let mut bytes = crate::jcs::canonical_bytes(&self.server_content_with(launch, kind))
             .expect("resolved recipes contain only JCS-safe values");
         bytes.extend_from_slice(&assets_hash.0);
         Digest::of(&bytes)

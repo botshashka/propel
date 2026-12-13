@@ -1,0 +1,409 @@
+//! The base world cache: the world a bake generated (and, with `snapshot.warmup_join`, the
+//! chunks one join loaded), kept as a tar under `worlds/sha256-<key>.tar` and staged into the next
+//! image of the same server and world settings, so a plugin rebuild skips world generation and
+//! its warmup join finds its chunks on disk.
+//!
+//! The key is everything that shapes a freshly generated world: the resolved server (type,
+//! version, build, jar and vanilla digests), every `server.properties` value, every input that
+//! isn't a plugin (files, seeds, the default files Propel writes) and `assets_hash`. Plugins are
+//! left out — that is the point — so a world is only cached and reused when none of them can shape
+//! it before it exists: no recipe `world`, no mods, and no plugin jar with `load: STARTUP` or a
+//! Paper `bootstrapper` ([`crate::jar::world_hook`]). A record lists the plugins that ran when it
+//! was generated, and is reused only by a recipe that still has every one of them (by digest):
+//! what a plugin left in the world on its first enable is never carried into a build without it.
+
+use super::ImageOps;
+use crate::digest::{Digest, Sha256Hex};
+use crate::resolved::{ArtifactRole, ResolvedRecipe};
+use crate::store::Store;
+use crate::{PropelError, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::path::Path;
+
+pub const SCHEMA: &str = "propel.world/v1";
+
+/// `worlds/sha256-<key>.json`, written once its tar is complete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    pub schema: String,
+    /// The plugin jars (sha256) the server ran when it generated the world.
+    pub plugins: BTreeSet<Sha256Hex>,
+    /// The level directories the tar holds (`world`, and `world_nether` / `world_the_end` on a
+    /// server that keeps dimensions apart).
+    pub dirs: Vec<String>,
+    pub sha256: Sha256Hex,
+    pub bytes: u64,
+    /// A warmup join loaded its chunks before it was saved.
+    pub prejoined: bool,
+}
+
+/// The cache key of `r`'s base world.
+pub fn key(r: &ResolvedRecipe, assets_hash: &Digest) -> Digest {
+    let inputs: Vec<_> = r
+        .artifacts
+        .iter()
+        .filter(|a| a.role != ArtifactRole::Plugin)
+        .collect();
+    let defaults: std::collections::BTreeMap<_, _> = r
+        .default_files()
+        .into_iter()
+        .map(|(k, v)| (k, Sha256Hex::of(v.as_bytes()).to_string()))
+        .collect();
+    let v = json!({
+        "schema": SCHEMA,
+        "server": r.server,
+        "properties": r.properties,
+        "inputs": inputs,
+        "defaults": defaults,
+        "assets_hash": assets_hash.to_string(),
+    });
+    let mut bytes = crate::jcs::canonical_bytes(&v).expect("resolved recipes contain only JCS-safe values");
+    bytes.extend_from_slice(&assets_hash.0);
+    Digest::of(&bytes)
+}
+
+/// Whether a plugin jar is placed at `dest`.
+fn plugin_dest(dest: &str) -> bool {
+    dest.strip_prefix("plugins/")
+        .is_some_and(|f| f.ends_with(".jar") && !f.contains('/'))
+}
+
+/// The plugin jars of `r` when its world may be cached, else why not.
+pub fn eligible(store: &Store, r: &ResolvedRecipe) -> std::result::Result<BTreeSet<Sha256Hex>, String> {
+    if !r.server.kind.paper_family() {
+        return Err(format!("{} worlds aren't cached", r.server.kind.title()));
+    }
+    let mut plugins = BTreeSet::new();
+    for a in &r.artifacts {
+        match a.role {
+            ArtifactRole::World => return Err("the recipe brings its own world".into()),
+            ArtifactRole::Mod => return Err("a mod may shape the world".into()),
+            ArtifactRole::Plugin => {}
+            _ if plugin_dest(&a.dest) => {}
+            _ => continue,
+        }
+        if let Some(why) = crate::jar::world_hook(&store.blob(&a.sha256)) {
+            return Err(format!("{} may shape the world: {why}", a.dest));
+        }
+        plugins.insert(a.sha256);
+    }
+    Ok(plugins)
+}
+
+/// The level directories a server of `r` may write: `<level-name>` and Bukkit's separate
+/// dimension directories.
+pub fn level_dirs(r: &ResolvedRecipe) -> Vec<String> {
+    let level = crate::recipe::level_name(&r.properties);
+    vec![format!("{level}_nether"), format!("{level}_the_end"), level]
+}
+
+/// The cached world of `key`, when it is complete and every plugin it ran with is in `plugins`.
+pub fn usable(store: &Store, key: &Digest, plugins: &BTreeSet<Sha256Hex>) -> Option<Record> {
+    let rec: Record = serde_json::from_slice(&std::fs::read(store.world_meta(key)).ok()?).ok()?;
+    let complete = rec.schema == SCHEMA
+        && std::fs::metadata(store.world(key)).is_ok_and(|m| m.is_file() && m.len() == rec.bytes)
+        && rec
+            .dirs
+            .iter()
+            .all(|d| crate::jar::plain_rel_path(d) && !d.contains('/'));
+    (complete && rec.plugins.is_subset(plugins)).then_some(rec)
+}
+
+/// Unpacks the cached world into the server dir `dir`, its sha256 checked first.
+pub fn stage(store: &Store, key: &Digest, rec: &Record, dir: &Path) -> Result<()> {
+    let tar = store.world(key);
+    let got = crate::assets::download::sha256_file(&tar).map_err(|e| PropelError::io("read", &tar, e))?;
+    if got != rec.sha256 {
+        let _ = crate::fsx::remove_any(&store.world_meta(key));
+        return Err(PropelError::Internal(format!(
+            "the cached world {} changed (sha256 {got}, recorded {}); build again to generate it anew",
+            tar.display(),
+            rec.sha256
+        )));
+    }
+    crate::resolve::world::unpack(&tar, dir)
+}
+
+/// What a level directory holds that is no part of a base world: players' files (a warmup
+/// join's are removed already) and the lock of the server that wrote it.
+const NOT_WORLD: [&str; 6] = [
+    "players",
+    "playerdata",
+    "stats",
+    "advancements",
+    "session.lock",
+    "uid.dat",
+];
+
+/// Caches the world of the baked image `img`: its level directories copied out
+/// ([`ImageOps::extract`]) under `scratch`, players' files dropped, packed and published with
+/// its record. `Ok(None)`: the image holds no level directory.
+#[allow(clippy::too_many_arguments)]
+pub fn save(
+    store: &Store,
+    images: &dyn ImageOps,
+    img: &Path,
+    scratch: &Path,
+    key: &Digest,
+    r: &ResolvedRecipe,
+    plugins: &BTreeSet<Sha256Hex>,
+    prejoined: bool,
+) -> Result<Option<Record>> {
+    let _guard = crate::fsx::RemoveOnDrop::new(scratch);
+    let mut dirs = Vec::new();
+    for d in level_dirs(r) {
+        images.extract(img, &d, scratch)?;
+        let root = scratch.join(&d);
+        if !root.is_dir() {
+            continue;
+        }
+        for x in NOT_WORLD {
+            crate::fsx::remove_any(&root.join(x))?;
+        }
+        dirs.push(d);
+    }
+    if dirs.is_empty() {
+        return Ok(None);
+    }
+    dirs.sort();
+    let worlds = store.worlds_dir();
+    std::fs::create_dir_all(&worlds).map_err(|e| PropelError::io("create", &worlds, e))?;
+    let tmp = store.world_tmp(&crate::store::op_id());
+    let tmp_guard = crate::fsx::RemoveOnDrop::new(&tmp);
+    {
+        let f = std::fs::File::create(&tmp).map_err(|e| PropelError::io("write", &tmp, e))?;
+        let mut w = std::io::BufWriter::new(f);
+        crate::resolve::world::pack(scratch, &mut w)?;
+        std::io::Write::flush(&mut w).map_err(|e| PropelError::io("write", &tmp, e))?;
+    }
+    let sha256 = crate::assets::download::sha256_file(&tmp).map_err(|e| PropelError::io("read", &tmp, e))?;
+    let bytes = std::fs::metadata(&tmp)
+        .map_err(|e| PropelError::io("stat", &tmp, e))?
+        .len();
+    crate::fsx::publish(&tmp, &store.world(key), 0o444)?;
+    tmp_guard.disarm();
+    let rec = Record {
+        schema: SCHEMA.into(),
+        plugins: plugins.clone(),
+        dirs,
+        sha256,
+        bytes,
+        prejoined,
+    };
+    crate::fsx::write_json(&store.world_meta(key), &rec, 0o444)?;
+    Ok(Some(rec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recipe::Recipe;
+    use crate::resolved::{Resolution, ResolvedFile};
+
+    struct Env {
+        d: tempfile::TempDir,
+        store: Store,
+    }
+
+    fn env() -> Env {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(&d.path().join("home"), &d.path().join("run"));
+        Env { d, store }
+    }
+
+    impl Env {
+        /// A plugin jar with `yml` as its `plugin.yml`, in the store.
+        fn plugin(&self, name: &str, yml: &str) -> ResolvedFile {
+            let p =
+                crate::jar::tests::write_jar(self.d.path(), name, &[("plugin.yml", yml.as_bytes(), true)]);
+            ResolvedFile {
+                dest: format!("plugins/{name}"),
+                sha256: self.store.put_blob_file(&p).unwrap().0,
+            }
+        }
+    }
+
+    const PAPER: &str = "[server]\ntype = \"paper@26.3\"\neula = true\n";
+
+    fn resolved(text: &str, f: impl FnOnce(&mut Resolution)) -> ResolvedRecipe {
+        let mut res = Resolution::paper(273, Sha256Hex([7; 32]));
+        f(&mut res);
+        ResolvedRecipe::new(&Recipe::from_toml(text, None).unwrap(), &res).unwrap()
+    }
+
+    #[test]
+    fn the_key_is_what_shapes_a_world_and_never_a_plugin() {
+        let e = env();
+        let a = Digest([1; 32]);
+        let base = key(&resolved(PAPER, |_| {}), &a);
+        let p = e.plugin("p.jar", "name: P\n");
+        assert_eq!(key(&resolved(PAPER, |r| r.plugins.push(p.clone())), &a), base);
+        assert_ne!(key(&resolved(PAPER, |_| {}), &Digest([2; 32])), base);
+        assert_ne!(key(&resolved(PAPER, |r| r.server.build = Some(274)), &a), base);
+        let seeded = format!("{PAPER}[server.properties]\nlevel-seed = \"42\"\n");
+        assert_ne!(key(&resolved(&seeded, |_| {}), &a), base);
+        let motd = format!("{PAPER}[server.properties]\nmotd = \"hi\"\n");
+        assert_ne!(key(&resolved(&motd, |_| {}), &a), base, "every property counts");
+    }
+
+    #[test]
+    fn only_a_world_no_plugin_can_shape_is_cached() {
+        let e = env();
+        let p = e.plugin("p.jar", "name: P\nload: POSTWORLD\n");
+        let r = resolved(PAPER, |r| r.plugins.push(p.clone()));
+        assert_eq!(eligible(&e.store, &r).unwrap(), BTreeSet::from([p.sha256]));
+        assert!(eligible(&e.store, &resolved(PAPER, |_| {})).unwrap().is_empty());
+
+        let s = e.plugin("s.jar", "name: S\nload: startup\n");
+        let r = resolved(PAPER, |r| r.plugins.extend([p.clone(), s.clone()]));
+        let why = eligible(&e.store, &r).unwrap_err();
+        assert!(why.starts_with("plugins/s.jar may shape the world"), "{why}");
+
+        // A jar a `[[files]]` entry drops into plugins/ counts as a plugin too.
+        let text = format!("{PAPER}[[files]]\nsrc = \"./s.jar\"\ndest = \"plugins/s.jar\"\n");
+        let r = resolved(&text, |r| r.files.push(s.clone()));
+        assert!(eligible(&e.store, &r).is_err());
+        // A file elsewhere doesn't.
+        let text = format!("{PAPER}[[files]]\nsrc = \"./c.yml\"\ndest = \"plugins/S/config.yml\"\n");
+        let r = resolved(&text, |r| {
+            r.files.push(ResolvedFile {
+                dest: "plugins/S/config.yml".into(),
+                sha256: Sha256Hex([9; 32]),
+            })
+        });
+        assert!(eligible(&e.store, &r).unwrap().is_empty());
+
+        let text = format!("{PAPER}[world]\npath = \"./w\"\n");
+        let r = resolved(&text, |r| r.world = Some(Sha256Hex([5; 32])));
+        assert_eq!(
+            eligible(&e.store, &r).unwrap_err(),
+            "the recipe brings its own world"
+        );
+
+        let mut r = resolved(PAPER, |_| {});
+        r.server.kind = crate::recipe::ServerType::Fabric;
+        assert!(
+            eligible(&e.store, &r)
+                .unwrap_err()
+                .contains("worlds aren't cached")
+        );
+    }
+
+    #[test]
+    fn level_dirs_follow_level_name() {
+        let r = resolved(
+            &format!("{PAPER}[server.properties]\nlevel-name = \"lobby\"\n"),
+            |_| {},
+        );
+        assert_eq!(level_dirs(&r), ["lobby_nether", "lobby_the_end", "lobby"]);
+    }
+
+    /// An image whose `extract` copies from a directory.
+    struct Dir(Option<std::path::PathBuf>);
+
+    impl ImageOps for Dir {
+        fn pack(&self, _: &Path, _: &Path, _: u64) -> Result<()> {
+            unreachable!()
+        }
+        fn fsck(&self, _: &Path) -> Result<i32> {
+            unreachable!()
+        }
+        fn shrink(&self, _: &Path, _: u64) -> Result<u64> {
+            unreachable!()
+        }
+        fn extract(&self, _: &Path, dir: &str, out: &Path) -> Result<()> {
+            if let Some(src) = self.0.as_ref().map(|s| s.join(dir)).filter(|s| s.is_dir()) {
+                std::fs::create_dir_all(out).unwrap();
+                let st = std::process::Command::new("cp")
+                    .arg("-r")
+                    .arg(&src)
+                    .arg(out.join(dir))
+                    .status()
+                    .unwrap();
+                assert!(st.success());
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_world_is_usable_by_a_superset_of_its_plugins_and_checked_when_staged() {
+        let e = env();
+        let r = resolved(PAPER, |_| {});
+        let k = key(&r, &Digest([1; 32]));
+        let scratch = e.d.path().join("scratch");
+        // No level directory: nothing saved.
+        let none = save(
+            &e.store,
+            &Dir(None),
+            Path::new("img"),
+            &scratch,
+            &k,
+            &r,
+            &BTreeSet::new(),
+            false,
+        );
+        assert_eq!(none.unwrap(), None);
+        assert!(!scratch.exists() && usable(&e.store, &k, &BTreeSet::new()).is_none());
+
+        let src = e.d.path().join("img");
+        for f in [
+            "world/level.dat",
+            "world/playerdata/p.dat",
+            "world/uid.dat",
+            "world_nether/level.dat",
+        ] {
+            let p = src.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, f).unwrap();
+        }
+        let plugins = BTreeSet::from([Sha256Hex([3; 32])]);
+        let rec = save(
+            &e.store,
+            &Dir(Some(src)),
+            Path::new("img"),
+            &scratch,
+            &k,
+            &r,
+            &plugins,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rec.dirs, ["world", "world_nether"]);
+        assert!(rec.prejoined && !scratch.exists());
+
+        assert!(
+            usable(&e.store, &k, &BTreeSet::new()).is_none(),
+            "it ran with a plugin"
+        );
+        let more = BTreeSet::from([Sha256Hex([3; 32]), Sha256Hex([4; 32])]);
+        assert_eq!(usable(&e.store, &k, &more), Some(rec.clone()));
+
+        let out = e.d.path().join("server");
+        stage(&e.store, &k, &rec, &out).unwrap();
+        assert!(out.join("world/level.dat").is_file() && out.join("world_nether/level.dat").is_file());
+        assert!(!out.join("world/playerdata").exists() && !out.join("world/uid.dat").exists());
+
+        // A record naming a dir that isn't one plain name is never used.
+        let mut bad = rec.clone();
+        bad.dirs = vec!["../x".into()];
+        std::fs::remove_file(e.store.world_meta(&k)).unwrap();
+        crate::fsx::write_json(&e.store.world_meta(&k), &bad, 0o644).unwrap();
+        assert!(usable(&e.store, &k, &more).is_none());
+
+        // A tar that changed since: refused, its record dropped.
+        let tar = e.store.world(&k);
+        crate::fsx::chmod(&tar, 0o644).unwrap();
+        std::fs::write(&tar, vec![0u8; rec.bytes as usize]).unwrap();
+        let err = stage(&e.store, &k, &rec, &e.d.path().join("again"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("changed"), "{err}");
+        assert!(!e.store.world_meta(&k).exists());
+    }
+}

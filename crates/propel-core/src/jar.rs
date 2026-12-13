@@ -98,10 +98,28 @@ impl<R: Read + Seek> Jar<R> {
         self.entries.iter().map(|e| e.name.as_str())
     }
 
+    /// Whether the jar has an entry by this name.
+    pub fn contains(&self, name: &str) -> bool {
+        self.entries.iter().any(|e| e.name == name)
+    }
+
     /// The content of entry `name`, `None` when there is none. Refused when it inflates past
     /// `max` bytes, and when two entries carry the name: Java reads one of them, Propel can't
     /// know it checked the same one.
     pub fn read(&mut self, name: &str, max: u64) -> Result<Option<Vec<u8>>, String> {
+        let mut out = Vec::new();
+        Ok(self.copy(name, max, &mut out)?.map(|_| out))
+    }
+
+    /// Streams entry `name` into `out` (see [`Jar::read`]); its size, `None` when there is no
+    /// such entry. The CRC is checked once everything was written: a caller verifies what it
+    /// wrote (a sha256) before trusting it either way.
+    pub fn copy(
+        &mut self,
+        name: &str,
+        max: u64,
+        out: &mut dyn std::io::Write,
+    ) -> Result<Option<u64>, String> {
         let mut named = self.entries.iter().filter(|e| e.name == name);
         let Some(e) = named.next().cloned() else {
             return Ok(None);
@@ -124,24 +142,47 @@ impl<R: Read + Seek> Jar<R> {
         let skip = i64::from(u16_at(&h, 26)) + i64::from(u16_at(&h, 28));
         self.r.seek(SeekFrom::Current(skip)).map_err(io)?;
         let raw = (&mut self.r).take(e.compressed);
-        let mut out = Vec::new();
-        let n = match e.method {
-            0 => raw.take(max + 1).read_to_end(&mut out),
-            8 => flate2::read::DeflateDecoder::new(raw)
-                .take(max + 1)
-                .read_to_end(&mut out),
+        let mut crc = CrcWriter {
+            out,
+            crc: flate2::Crc::new(),
+            n: 0,
+        };
+        let copied = match e.method {
+            0 => std::io::copy(&mut raw.take(max + 1), &mut crc),
+            8 => std::io::copy(
+                &mut flate2::read::DeflateDecoder::new(raw).take(max + 1),
+                &mut crc,
+            ),
             m => return Err(format!("{name}: compression method {m} is not supported")),
-        }
-        .map_err(|e| format!("{name}: {e}"))?;
-        if n as u64 != e.size {
+        };
+        let n = copied.map_err(|e| format!("{name}: {e}"))?;
+        if n != e.size {
             return Err(format!("{name}: {n} bytes, the directory says {}", e.size));
         }
-        let mut crc = flate2::Crc::new();
-        crc.update(&out);
-        if crc.sum() != e.crc {
+        if crc.crc.sum() != e.crc {
             return Err(format!("{name}: CRC mismatch"));
         }
-        Ok(Some(out))
+        Ok(Some(crc.n))
+    }
+}
+
+/// Counts and CRCs what passes through to `out`.
+struct CrcWriter<'a> {
+    out: &'a mut dyn std::io::Write,
+    crc: flate2::Crc,
+    n: u64,
+}
+
+impl std::io::Write for CrcWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.out.write(buf)?;
+        self.crc.update(&buf[..n]);
+        self.n += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
     }
 }
 
@@ -194,7 +235,11 @@ pub fn parse_download_context(text: &str) -> Result<DownloadContext, String> {
 
 /// The download context of the Paperclip at `path`; `None` when it has none (not a Paperclip).
 pub fn download_context(path: &std::path::Path) -> Result<Option<DownloadContext>, String> {
-    let mut jar = open(path)?;
+    download_context_in(open(path)?)
+}
+
+/// [`download_context`] of an open jar (a remote one read by ranges, say).
+pub fn download_context_in<R: Read + Seek>(mut jar: Jar<R>) -> Result<Option<DownloadContext>, String> {
     match jar.read(DOWNLOAD_CONTEXT, MAX_TEXT)? {
         None => Ok(None),
         Some(b) => parse_download_context(&String::from_utf8_lossy(&b)).map(Some),
@@ -244,6 +289,109 @@ pub fn bundled(path: &std::path::Path) -> Result<(Vec<Bundled>, Vec<Bundled>), S
     Ok((list(LIBRARIES_LIST)?, list(VERSIONS_LIST)?))
 }
 
+/// A Paperclip's `META-INF/main-class`: the server's main class it starts.
+pub const MAIN_CLASS: &str = "META-INF/main-class";
+/// A Paperclip's `META-INF/patches.list`: the files it patches out of the vanilla jar.
+pub const PATCHES_LIST: &str = "META-INF/patches.list";
+pub const MANIFEST: &str = "META-INF/MANIFEST.MF";
+
+/// Whether `p` is a plain relative path a bundler list may name: `/`-separated components of
+/// `[A-Za-z0-9._+-]`, none empty, `.` or `..`, no leading `/` (so it can't leave the directory it
+/// is joined to, and needs no quoting anywhere).
+pub fn plain_rel_path(p: &str) -> bool {
+    !p.is_empty()
+        && p.split('/').all(|c| {
+            !c.is_empty()
+                && c != "."
+                && c != ".."
+                && c.chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || "._+-".contains(ch))
+        })
+}
+
+/// Parses `META-INF/main-class`: one Java binary class name (`org.bukkit.craftbukkit.Main`).
+pub fn parse_main_class(text: &str) -> Result<String, String> {
+    let name = text.trim();
+    let ident = |s: &str| {
+        let mut cs = s.chars();
+        cs.next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+            && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    };
+    if name.len() > 512 || !name.split('.').all(ident) {
+        return Err(format!("{MAIN_CLASS}: {name:?} is not a Java class name"));
+    }
+    Ok(name.to_owned())
+}
+
+/// One `META-INF/patches.list` line: `location<TAB>original sha256<TAB>patch sha256<TAB>output
+/// sha256<TAB>original path<TAB>patch path<TAB>output path`. The original is
+/// `META-INF/<location>/<original path>` in the vanilla jar, the patch the same in the Paperclip,
+/// the output `<location>/<output path>` in the server directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchLine {
+    pub location: String,
+    pub original_sha256: Sha256Hex,
+    pub patch_sha256: Sha256Hex,
+    pub output_sha256: Sha256Hex,
+    pub original: String,
+    pub patch: String,
+    pub output: String,
+}
+
+pub fn parse_patches(text: &str) -> Result<Vec<PatchLine>, String> {
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let f: Vec<&str> = l.trim_end().split('\t').collect();
+            let [location, o, p, out, op, pp, outp] = f.as_slice() else {
+                return Err(format!(
+                    "{PATCHES_LIST}: expected 7 tab-separated fields, got {l:?}"
+                ));
+            };
+            let sha = |s: &str| {
+                s.parse::<Sha256Hex>()
+                    .map_err(|_| format!("{PATCHES_LIST}: {s:?} is not a sha256"))
+            };
+            if !matches!(*location, "versions" | "libraries") {
+                return Err(format!("{PATCHES_LIST}: unknown location {location:?}"));
+            }
+            for path in [op, pp, outp] {
+                if !plain_rel_path(path) {
+                    return Err(format!("{PATCHES_LIST}: {path:?} is not a plain relative path"));
+                }
+            }
+            Ok(PatchLine {
+                location: (*location).to_owned(),
+                original_sha256: sha(o)?,
+                patch_sha256: sha(p)?,
+                output_sha256: sha(out)?,
+                original: (*op).to_owned(),
+                patch: (*pp).to_owned(),
+                output: (*outp).to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// The value of main attribute `key` in a `META-INF/MANIFEST.MF` (continuation lines joined).
+pub fn manifest_attribute(text: &str, key: &str) -> Option<String> {
+    let mut joined: Vec<String> = Vec::new();
+    for l in text.lines() {
+        if l.is_empty() {
+            break; // the main section ends at the first blank line
+        }
+        match (l.strip_prefix(' '), joined.last_mut()) {
+            (Some(cont), Some(last)) => last.push_str(cont),
+            _ => joined.push(l.to_owned()),
+        }
+    }
+    joined.iter().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(key).then(|| v.trim().to_owned())
+    })
+}
+
 /// Folia runs only plugins that declare `folia-supported: true` in their `paper-plugin.yml`
 /// (read first) or `plugin.yml`. `Ok(())`, or why not.
 pub fn folia_supported(path: &std::path::Path) -> Result<(), String> {
@@ -258,6 +406,48 @@ pub fn folia_supported(path: &std::path::Path) -> Result<(), String> {
         }
     }
     Err("it has no plugin.yml or paper-plugin.yml".into())
+}
+
+/// Why a plugin may shape the world before Paper generates it, or `None`: a `plugin.yml` or
+/// `paper-plugin.yml` that says `load: STARTUP` (read as Bukkit does: upper-cased, non-word
+/// characters dropped) or a `paper-plugin.yml` with a `bootstrapper`. A jar with neither file,
+/// or one Propel can't read, may shape it too (it can't tell).
+pub fn world_hook(path: &std::path::Path) -> Option<String> {
+    let mut jar = match open(path) {
+        Ok(j) => j,
+        Err(e) => return Some(format!("it can't be read ({e})")),
+    };
+    let mut found = false;
+    for name in ["paper-plugin.yml", "plugin.yml"] {
+        let doc = match jar.read(name, MAX_TEXT) {
+            Ok(Some(b)) => String::from_utf8_lossy(&b).into_owned(),
+            Ok(None) => continue,
+            Err(e) => return Some(format!("its {name} can't be read ({e})")),
+        };
+        found = true;
+        if name == "paper-plugin.yml" && yaml_top_level(&doc, "bootstrapper").is_some() {
+            return Some(format!("its {name} has a bootstrapper"));
+        }
+        if let Some(v) = yaml_top_level(&doc, "load") {
+            let order: String = unquote(&v)
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_')
+                .collect::<String>()
+                .to_uppercase();
+            if order == "STARTUP" {
+                return Some(format!("its {name} says load: {v}"));
+            }
+        }
+    }
+    (!found).then(|| "it has no plugin.yml or paper-plugin.yml".to_owned())
+}
+
+/// A YAML scalar without its quotes.
+fn unquote(v: &str) -> &str {
+    ['"', '\'']
+        .iter()
+        .find_map(|q| v.strip_prefix(*q).and_then(|r| r.strip_suffix(*q)))
+        .unwrap_or(v)
 }
 
 /// The scalar of top-level key `key` (plain or quoted) in a YAML document, comments stripped

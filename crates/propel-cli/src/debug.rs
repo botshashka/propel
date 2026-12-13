@@ -163,7 +163,7 @@ enum Server {
     /// A server directory, built into an image (at `out`, else in the instance dir) with this
     /// launch config.
     Dir {
-        launch: LaunchConfig,
+        launch: Box<LaunchConfig>,
         out: Option<PathBuf>,
     },
     /// A built server image, which carries its own launch config.
@@ -227,7 +227,7 @@ fn boot_plan(a: &DebugBootArgs) -> Result<Server> {
         .validate()
         .map_err(|e| PropelError::InvalidArgument(e.to_string()))?;
     Ok(Server::Dir {
-        launch,
+        launch: Box::new(launch),
         out: a.image.clone(),
     })
 }

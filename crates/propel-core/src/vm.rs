@@ -155,7 +155,8 @@ pub trait Hypervisor {
     }
     /// A run-mode boot, returned once ready (`Done (` + `spec.ready`).
     fn boot(&self, spec: &VmSpec) -> Result<Box<dyn RunningVm>>;
-    /// A bake-mode boot: ready at `Done (`, then a clean `shutdown` and power-off. The image is
-    /// left for the caller to fsck.
-    fn bake(&self, spec: &VmSpec) -> Result<BakeReport>;
+    /// A bake-mode boot: ready at `Done (`, then `during` (the build's work against the running
+    /// server, such as a pre-join), then a clean `shutdown` and power-off. A `during` that fails
+    /// kills the VM and fails the bake. The image is left for the caller to fsck.
+    fn bake(&self, spec: &VmSpec, during: &mut dyn FnMut(&VmHandle) -> Result<()>) -> Result<BakeReport>;
 }

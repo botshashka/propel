@@ -1832,3 +1832,70 @@ fn pending_disk_tiers_are_finished_for_a_shortfall_they_could_cover() {
     assert!(evictable_once_written(s, &[], &short("MiB", 1, 0)).is_empty());
     assert!(eviction_could_help(s, &[], &short("MiB", both, 0)));
 }
+
+// prune runs in the Linux daemon (its report names `/`-separated paths).
+#[cfg(unix)]
+#[test]
+fn prune_keeps_the_patched_jars_and_worlds_a_live_recipe_reuses() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let live = fx.with_disk(Some("live"), 1, 1);
+    // The live recipe seeds its Paperclip's vanilla jar.
+    let recipe =
+        crate::recipe::Recipe::from_toml("[server]\ntype = \"paper@26.3#273\"\neula = true\n", None).unwrap();
+    let mut res = crate::resolved::Resolution::paper(273, Sha256Hex([1; 32]));
+    res.seeds.push(crate::resolved::ResolvedFile {
+        dest: "cache/mojang_26.3.jar".into(),
+        sha256: Sha256Hex([8; 32]),
+    });
+    let r = ResolvedRecipe::new(&recipe, &res).unwrap();
+    let rdir = s.recipe_dir(&live.fingerprint.recipe_hash);
+    std::fs::write(rdir.join(store::RECIPE_JSON), r.canonical_json()).unwrap();
+
+    let patched = crate::paperclip::key(&Sha256Hex([1; 32]), &Sha256Hex([8; 32]));
+    let world = crate::build::world::key(&r, &live.fingerprint.assets_hash);
+    let old = Digest([9; 32]);
+    for k in [patched, old] {
+        std::fs::create_dir_all(s.patched(&k)).unwrap();
+        std::fs::write(s.patched(&k).join("x.jar"), b"jar").unwrap();
+        std::fs::write(s.patched_meta(&k), b"{}").unwrap();
+    }
+    std::fs::create_dir_all(s.worlds_dir()).unwrap();
+    for k in [world, old] {
+        std::fs::write(s.world(&k), b"tar").unwrap();
+        std::fs::write(s.world_meta(&k), b"{}").unwrap();
+    }
+    // Leftovers of an interrupted patch and world save.
+    std::fs::create_dir_all(s.patched_tmp("op_P")).unwrap();
+    std::fs::write(s.world_tmp("op_W"), b"part").unwrap();
+    std::fs::write(s.worlds_dir().join("README"), b"not ours").unwrap();
+
+    let r = prune(s, &PruneRequest::default(), None, now(), &PlainDirs).unwrap();
+    let o = old.file_stem();
+    let mut want = vec![
+        ("patched/.tmp-op_P".to_owned(), PruneReason::Leftover),
+        ("worlds/.tmp-op_W.tar".to_owned(), PruneReason::Leftover),
+        (format!("patched/{o}"), PruneReason::Unreferenced),
+        (format!("patched/{o}.json"), PruneReason::Unreferenced),
+        (format!("worlds/{o}.tar"), PruneReason::Unreferenced),
+        (format!("worlds/{o}.json"), PruneReason::Unreferenced),
+    ];
+    want.sort();
+    assert_eq!(reasons(&r), want);
+    assert!(s.patched(&patched).join("x.jar").exists() && s.patched_meta(&patched).exists());
+    assert!(s.world(&world).exists() && s.world_meta(&world).exists());
+    assert!(!s.patched(&old).exists() && !s.world(&old).exists());
+    assert!(s.worlds_dir().join("README").exists());
+
+    // Once its snapshot goes, so do they.
+    rm(s, "live", None, &PlainDirs).unwrap();
+    let r = prune(s, &PruneRequest::default(), None, now(), &PlainDirs).unwrap();
+    for p in [
+        s.patched(&patched),
+        s.patched_meta(&patched),
+        s.world(&world),
+        s.world_meta(&world),
+    ] {
+        assert!(!p.exists(), "{} survived: {:?}", p.display(), reasons(&r));
+    }
+}

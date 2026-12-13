@@ -93,12 +93,14 @@ pub fn check_java_args(args: &[String]) -> crate::Result<()> {
 /// Velocity is a proxy and has none), and Paper listens on the game port (the slot forwards
 /// nothing else).
 pub fn check_server_dir(dir: &Path, launch: &LaunchConfig) -> crate::Result<()> {
-    let jar = dir.join(&launch.java.jar);
-    if !jar.is_file() {
-        return Err(PropelError::InvalidArgument(format!(
-            "{} is missing",
-            jar.display()
-        )));
+    for f in launch.start_files() {
+        let jar = dir.join(f);
+        if !jar.is_file() {
+            return Err(PropelError::InvalidArgument(format!(
+                "{} is missing",
+                jar.display()
+            )));
+        }
     }
     let eula = std::fs::read_to_string(dir.join("eula.txt")).unwrap_or_default();
     let proxy = launch.server == propel_proto::guest::GuestServer::Velocity;

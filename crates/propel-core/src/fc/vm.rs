@@ -115,7 +115,12 @@ impl Firecracker {
 
     /// A gVisor bake: the image unpacked beside it, mounted read-write over the bare rootfs,
     /// then packed back into the image (same size) once the guest powered off cleanly.
-    fn gvisor_bake(&self, rt: &crate::gvisor::Runtime, spec: &VmSpec) -> Result<BakeReport> {
+    fn gvisor_bake(
+        &self,
+        rt: &crate::gvisor::Runtime,
+        spec: &VmSpec,
+        during: &mut dyn FnMut(&VmHandle) -> Result<()>,
+    ) -> Result<BakeReport> {
         crate::gvisor::linux::ensure_rootfs(rt)?;
         let img = &spec.server_image;
         // The guest (root in its sandbox) writes the server dir through the gofer: kept behind
@@ -140,7 +145,7 @@ impl Firecracker {
             run_mib: launch.vm.run_mib,
             tmp_mib: launch.vm.tmp_mib,
         };
-        let report = self.finish_bake(self.boot_any(spec, GuestMode::Bake, Some(g))?)?;
+        let report = self.finish_bake(self.boot_any(spec, GuestMode::Bake, Some(g))?, during)?;
         if report.paper_exit_code == 0 {
             let mib = std::fs::metadata(img)
                 .map_err(|e| PropelError::io("stat", img, e))?
@@ -152,8 +157,14 @@ impl Firecracker {
         Ok(report)
     }
 
-    /// Shuts a bake down and reports it.
-    fn finish_bake(&self, inst: Instance) -> Result<BakeReport> {
+    /// Runs `during` against the ready server, then shuts the bake down and reports it.
+    fn finish_bake(
+        &self,
+        inst: Instance,
+        during: &mut dyn FnMut(&VmHandle) -> Result<()>,
+    ) -> Result<BakeReport> {
+        // A failure drops (kills) the VM.
+        during(&handle(&inst))?;
         let dir = inst.booted.dir.clone();
         let (boot_ms, done) = (inst.booted.timings_ms.boot_ms, inst.booted.paper_done_secs);
         let code = inst.finish_bake(BAKE_SHUTDOWN);
@@ -209,11 +220,11 @@ impl Hypervisor for Firecracker {
         }))
     }
 
-    fn bake(&self, spec: &VmSpec) -> Result<BakeReport> {
+    fn bake(&self, spec: &VmSpec, during: &mut dyn FnMut(&VmHandle) -> Result<()>) -> Result<BakeReport> {
         if let Some(rt) = &self.gvisor {
-            return self.gvisor_bake(rt, spec);
+            return self.gvisor_bake(rt, spec, during);
         }
-        self.finish_bake(self.boot_any(spec, GuestMode::Bake, None)?)
+        self.finish_bake(self.boot_any(spec, GuestMode::Bake, None)?, during)
     }
 }
 
