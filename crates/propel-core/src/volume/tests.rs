@@ -261,6 +261,15 @@ fn the_lease_advances_before_write_and_is_single_writer() {
     // One writer: a second acquire (another thread or process) is refused.
     let e2 = acquire(&e.store, &v.id).unwrap_err();
     assert_eq!(e2.code(), propel_proto::ErrorCode::InUse);
+    assert_eq!(e2.to_string(), held(&v.id).to_string());
+    // Tried without waiting: nothing while it is held.
+    let t = std::time::Instant::now();
+    assert!(try_acquire(&e.store, &v.id).unwrap().is_none());
+    assert!(t.elapsed() < LOCK_PATIENCE);
+    assert_eq!(
+        try_acquire(&e.store, "vol_nope").unwrap_err().code(),
+        propel_proto::ErrorCode::NotFound
+    );
     assert_eq!(lease.advance("ins_a").unwrap(), 1);
     let r = load(&e.store, &v.id).unwrap();
     assert_eq!(
@@ -308,6 +317,8 @@ fn the_lease_advances_before_write_and_is_single_writer() {
     lease.release().unwrap();
     assert_eq!(lease.record().unwrap().committed_snapshot, None);
     drop(lease);
+    // Free again: taken at once.
+    assert!(try_acquire(&e.store, &v.id).unwrap().is_some());
     acquire(&e.store, &v.id).unwrap();
     assert_eq!(
         acquire(&e.store, "vol_nope").unwrap_err().code(),

@@ -1013,16 +1013,28 @@ impl Inner {
             .and_then(|c| c.names.first().cloned())
             .or_else(|| req.name.clone());
         let rx = {
-            let mut t = guard(&self.table);
-            let users = t.attached(&vol.id);
-            if !users.is_empty() {
-                return Err(PropelError::InUse {
-                    kind: "volume".into(),
-                    id: vol.id.clone(),
-                    dependents: users,
-                });
-            }
-            let lease = volume::acquire(store, &vol.id)?;
+            // The lease is tried under the table lock (no one attaches the volume meanwhile),
+            // but waited for outside it: every other request needs the table.
+            let held_until = Instant::now() + volume::LOCK_PATIENCE;
+            let (mut t, lease) = loop {
+                let t = guard(&self.table);
+                let users = t.attached(&vol.id);
+                if !users.is_empty() {
+                    return Err(PropelError::InUse {
+                        kind: "volume".into(),
+                        id: vol.id.clone(),
+                        dependents: users,
+                    });
+                }
+                if let Some(l) = volume::try_acquire(store, &vol.id)? {
+                    break (t, l);
+                }
+                drop(t);
+                if Instant::now() >= held_until {
+                    return Err(volume::held(&vol.id));
+                }
+                std::thread::sleep(volume::LOCK_RETRY);
+            };
             let vol = lease.record()?;
             let path = durable::wake_path(store, &vol, InstanceState::Ready, &self.cfg.host, self.cfg.uffd);
             let mut record = self.new_record(&vol, name, req.clock_offset_ms, req.inject_entropy);
@@ -1120,6 +1132,8 @@ impl Inner {
         let store = &self.cfg.store;
         let started = instance::mono_ns();
         let patience = Instant::now() + Duration::from_millis(req.timeout_ms.max(1)) + KILL_FLUSH;
+        // Once the volume's lock is found held: how long to keep trying (outside the table lock).
+        let mut held_until: Option<Instant> = None;
         loop {
             let mut t = guard(&self.table);
             let listed = t.listed(self.run());
@@ -1130,7 +1144,16 @@ impl Inner {
                     .volume
                     .clone()
                     .ok_or_else(|| volume::no_volume(&r.instance.id))?;
-                let lease = volume::acquire(store, &vol_id)?;
+                let Some(lease) = volume::try_acquire(store, &vol_id)? else {
+                    drop(t);
+                    if Instant::now()
+                        >= *held_until.get_or_insert_with(|| Instant::now() + volume::LOCK_PATIENCE)
+                    {
+                        return Err(volume::held(&vol_id));
+                    }
+                    std::thread::sleep(volume::LOCK_RETRY);
+                    continue;
+                };
                 let vol = lease.record()?;
                 if self.cfg.remote.is_none()
                     && let Some(snap) = durable::store_needed(store, &vol, r.instance.state, &self.cfg.host)
