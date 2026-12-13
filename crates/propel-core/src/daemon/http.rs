@@ -168,8 +168,8 @@ async fn blocking<T: Send + 'static>(
     f: impl FnOnce(&dyn Backend) -> crate::Result<T> + Send + 'static,
 ) -> Result<T, ApiError> {
     let b = app.backend.clone();
-    // A blocking call can't be cancelled: it runs on after its client goes away (a `spawn`
-    // waiting for capacity, a `warm`), and counts as activity until it returns, so idle exit
+    // A blocking call runs on after its client goes away (a `warm`; a build or a spawn only
+    // until it sees its cancel flag), and counts as activity until it returns, so idle exit
     // (and `--idle-poweroff`) never cuts it short.
     let work = InFlight::new(&app.activity);
     tokio::task::spawn_blocking(move || {
@@ -308,7 +308,7 @@ async fn put_blob(State(app): State<App>, headers: HeaderMap, body: Body) -> Res
     Ok(created(&created_blob))
 }
 
-/// Sets `cancel` when dropped unarmed: a blocking build whose request future went away.
+/// Sets `cancel` when dropped unarmed: a blocking build or spawn whose request future went away.
 struct CancelOnDrop(Arc<AtomicBool>, bool);
 
 impl Drop for CancelOnDrop {
@@ -458,7 +458,13 @@ async fn spawn(
         return Err(invalid(format!("count must be in 1..={MAX_SPAWN_COUNT}")));
     }
     let count = req.count;
-    let v = blocking(&app, move |b| b.spawn(req)).await?;
+    // A client that goes away (Ctrl-C while queued for capacity) cancels the spawn: whatever
+    // it started is killed, nothing is left listed.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut on_drop = CancelOnDrop(cancel.clone(), false);
+    let v = blocking(&app, move |b| crate::boot::with_cancel(cancel, || b.spawn(req))).await;
+    on_drop.1 = true;
+    let v = v?;
     Ok(match v.as_slice() {
         [one] if count == 1 => created(one),
         many => created(&many),

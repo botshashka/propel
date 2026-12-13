@@ -356,6 +356,11 @@ impl Inner {
         let Some((metadata, metadata_version)) = self.freeze_mds(&l.id) else {
             return Err(not_running(&l));
         };
+        // The instance's own room, held for its successor from before the pause: what its VM's
+        // end frees goes to no build, warm or spawn meanwhile. Let go if it is refused.
+        let room = crate::instance::linux::hold_room(self.run(), fork)
+            .inspect_err(|e| crate::logln!("propel serve: {succ_id}: its room isn't held: {e}"))
+            .ok();
         let (tx, rx) = mpsc::channel();
         let job = Job {
             staging: staging.clone(),
@@ -497,7 +502,14 @@ impl Inner {
         let succ = spec.id.clone();
         self.groups.rename(&l.id, &succ);
         let (_, rx) = self
-            .launch(spec, Some(turn), Some(reserved), Some(deadline), Some(&l.id))
+            .launch(
+                spec,
+                Some(turn),
+                Some(reserved),
+                room,
+                Some(deadline),
+                Some(&l.id),
+            )
             .inspect_err(|_| {
                 // Never started: the member is the instance again (listed `failed`).
                 self.groups.rename(&succ, &l.id);

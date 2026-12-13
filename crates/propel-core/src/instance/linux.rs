@@ -151,7 +151,21 @@ pub fn release_pool(run_dir: &Path, linger: u64) {
 /// (never past what 4 KiB guests were promised in RAM), RAM is checked against `MemAvailable`
 /// once the pool handed back what nothing holds — else `capacity_exhausted`.
 pub fn admit(run_dir: &Path, dir: &Path, id: &str, res: Reservation) -> Result<Admission> {
+    admit_over(run_dir, dir, id, res, &mut None)
+}
+
+/// [`admit`], taking over the room `over` held for it ([`hold_room`]): the placeholder goes
+/// under the same lock the admission takes, so nothing admitted meanwhile (a build's hot tier,
+/// a warm) gets what it held. Taken even when the admission is refused.
+pub fn admit_over(
+    run_dir: &Path,
+    dir: &Path,
+    id: &str,
+    res: Reservation,
+    over: &mut Option<Placeholder>,
+) -> Result<Admission> {
     let _l = hot_lock(run_dir)?;
+    drop(over.take());
     let root = instances_dir(run_dir);
     let pool = crate::hugepool::Pool::host(run_dir);
     super::admit_on(&pool, &|| outstanding_here(&root, Some(id)), res)?;
@@ -194,6 +208,19 @@ pub fn check_room(
     let pool = crate::hugepool::Pool::host(run_dir);
     super::room_on(&pool, &|| outstanding_here(&root, None), pages, ram, what)?;
     let Some(res) = hold else { return Ok(None) };
+    placeholder(&root, res).map(Some)
+}
+
+/// Records `res` for the instance that replaces a live one (a reset's or a checkpoint's
+/// successor), before the old one goes: what it held stays promised — counted by every other
+/// admission, a build's or a warm's included — until the successor takes it over
+/// ([`admit_over`]). No check: it is the old instance's own room.
+pub fn hold_room(run_dir: &Path, res: Reservation) -> Result<Placeholder> {
+    let _l = hot_lock(run_dir)?;
+    placeholder(&instances_dir(run_dir), res)
+}
+
+fn placeholder(root: &Path, res: Reservation) -> Result<Placeholder> {
     let dir = root.join(super::instance_id());
     std::fs::create_dir_all(&dir).map_err(|e| PropelError::io("create", &dir, e))?;
     let lock = match hold_lock(&dir) {
@@ -205,7 +232,7 @@ pub fn check_room(
     };
     let p = Placeholder { dir, _lock: lock };
     crate::fsx::write_json(&p.dir.join(RESERVED), &res, 0o644)?;
-    Ok(Some(p))
+    Ok(p)
 }
 
 // ---- restore ----------------------------------------------------------------------------------
@@ -1082,6 +1109,35 @@ pub fn cleanup(dir: &Path) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_room_counts_until_its_successor_takes_it_over() {
+        let run = tempfile::tempdir().unwrap();
+        let root = instances_dir(run.path());
+        std::fs::create_dir_all(&root).unwrap();
+        let res = Reservation::Ram {
+            bytes: 1 << 20,
+            fc_pid: None,
+        };
+        let held = hold_room(run.path(), res).unwrap();
+        // Counted by everyone else, as the instance it replaces was.
+        assert_eq!(outstanding_here(&root, None), (0, 1 << 20));
+        let id = super::super::instance_id();
+        let dir = root.join(&id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _holder = hold_lock(&dir).unwrap();
+        let mut over = Some(held);
+        let a = admit_over(run.path(), &dir, &id, res, &mut over).unwrap();
+        // Handed over: the placeholder is gone, the successor's own reservation counts once.
+        assert!(over.is_none());
+        assert_eq!(outstanding_here(&root, None), (0, 1 << 20));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        drop(a);
+        assert_eq!(outstanding_here(&root, None), (0, 0));
+        // A plain admission takes nothing over.
+        let a = admit(run.path(), &dir, &id, res).unwrap();
+        assert_eq!(a.reservation(), res);
+    }
 
     #[test]
     fn reservations_count_only_live_instances_but_the_one_asking() {

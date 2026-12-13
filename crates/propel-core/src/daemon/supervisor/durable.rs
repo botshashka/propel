@@ -507,10 +507,10 @@ impl Inner {
             r.instance.log_offset = spec.log_offset.or(Some(0));
             recorder.put(&r);
             // Its previous slot (and so its address) when free, else any.
-            let p = match self.admit(&spec, &dir, None, b.deadline) {
+            let p = match self.admit(&spec, &dir, None, &mut None, b.deadline) {
                 Err(e) if spec.slot.is_some() && e.code() == propel_proto::ErrorCode::InUse => {
                     spec.slot = None;
-                    self.admit(&spec, &dir, None, b.deadline)?
+                    self.admit(&spec, &dir, None, &mut None, b.deadline)?
                 }
                 p => p?,
             };

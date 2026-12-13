@@ -531,6 +531,33 @@ impl Model {
         Ok(())
     }
 
+    /// `propel reset` of instance `i`: its room held for the successor before its VM goes (the
+    /// daemon's placeholder), the snapshot's hot tier pinned by the plan (its tier lock), and
+    /// whatever the race lets in meanwhile (`build`: a concurrent build, refused or not); then the
+    /// successor takes the room over. It is never refused: what its predecessor held is its own.
+    pub fn reset(&mut self, i: usize, build: Option<bool>) -> Result<()> {
+        let snap = self.holders[i].snapshot().unwrap().to_owned();
+        let each = self.reservation();
+        let _plan =
+            crate::fsx::lock_file_shared(&crate::snapshots::tier_lock_path(&self.store, &snap)).unwrap();
+        self.hold(each);
+        self.kill(i);
+        if let Some(durable) = build {
+            let _ = self.build(durable);
+        }
+        let h = self.hold_index();
+        drop(self.end(h));
+        let r = crate::instance::with_eviction(
+            || crate::instance::admit_on(&self.host, &|| self.live(), each),
+            || self.evict(&[snap.as_str()]),
+        );
+        if let Err(e) = r {
+            panic!("a reset's successor was refused its predecessor's room: {e}");
+        }
+        self.start_instance(&snap);
+        Ok(())
+    }
+
     /// Instance `i` faults in `n` more (up to its reservation).
     fn fault_holder(&mut self, i: usize, n: u64) {
         let h = &mut self.holders[i];
@@ -693,10 +720,20 @@ impl Model {
                 Some(s) => (format!("spawn {s}"), self.spawn(&s)),
                 None => return Outcome::Skipped,
             },
-            40..60 => {
+            40..52 => {
                 self.fault(rng);
                 ("fault".into(), Ok(()))
             }
+            52..60 => match pick_inst(rng) {
+                Some(i) => {
+                    let build = rng.chance(60).then(|| rng.chance(85));
+                    (
+                        format!("reset (build meanwhile: {build:?})"),
+                        self.reset(i, build),
+                    )
+                }
+                None => return Outcome::Skipped,
+            },
             60..72 => match pick_inst(rng) {
                 Some(i) => {
                     self.kill(i);

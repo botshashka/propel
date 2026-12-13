@@ -55,6 +55,10 @@ pub struct FakeState {
     pub build_cancelled: bool,
     /// A build blocks until its cancel flag is set (to test disconnects).
     pub build_blocks: bool,
+    /// A spawn waits (as for capacity) until its client goes away ([`crate::boot::cancelled`]).
+    pub spawn_blocks: bool,
+    /// Set once a spawn saw its client go away.
+    pub spawn_cancelled: bool,
     /// The build id `health` reports (`fake` when unset): a client's handshake compares it.
     pub build_id: Option<String>,
     /// The builds `health` reports in flight.
@@ -700,6 +704,16 @@ impl Backend for FakeBackend {
     }
 
     fn spawn(&self, req: CreateInstanceRequest) -> Result<Vec<Instance>> {
+        if self.state().spawn_blocks {
+            let t = std::time::Instant::now();
+            while !crate::boot::cancelled() && t.elapsed() < std::time::Duration::from_secs(30) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if crate::boot::cancelled() {
+                self.state().spawn_cancelled = true;
+                return Err(crate::boot::stopped("the spawn: its client went away"));
+            }
+        }
         let mut s = self.enter("spawn", format!("spawn {} x{}", req.snapshot, req.count))?;
         s.last_spawn = Some(req.clone());
         if req.volume.is_some() && req.count != 1 {

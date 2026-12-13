@@ -309,6 +309,58 @@ async fn a_blocking_build_whose_request_is_dropped_is_cancelled() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_spawn_whose_client_goes_away_is_cancelled() {
+    let fake = FakeBackend::new();
+    fake.state().spawn_blocks = true;
+    let (addr, server) = serve_tcp(&fake, Arc::new(Activity::default())).await;
+    let body = br#"{"snapshot":"lp-demo","wait_capacity_ms":600000}"#;
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(
+        format!(
+            "POST /v1/instances HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    s.write_all(body).await.unwrap();
+    // Queued (the fake waits as for capacity); then the client hangs up (Ctrl-C).
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!fake.state().spawn_cancelled);
+    drop(s);
+    let t = Instant::now();
+    while !fake.state().spawn_cancelled {
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "the spawn was never cancelled"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        fake.state().instances.is_empty(),
+        "a cancelled spawn left an instance"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_spawn_whose_client_stays_is_not_cancelled() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let g = send(
+        &r,
+        "POST",
+        "/v1/instances",
+        Some(json!({"snapshot": "lp-demo"})),
+        &[],
+    )
+    .await;
+    assert_eq!(g.status, StatusCode::CREATED);
+    assert!(!fake.state().spawn_cancelled);
+}
+
 #[tokio::test]
 async fn snapshot_routes_resolve_names_and_refuse_removing_one_in_use() {
     let fake = FakeBackend::new();

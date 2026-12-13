@@ -36,7 +36,7 @@ use crate::backing::BackingDecision;
 use crate::boot::{request_stop, with_cancel};
 use crate::digest::Sha256Hex;
 use crate::eligibility::HostFacts;
-use crate::instance::linux::{Ended, Prepared, admit, hold_lock, release_pool, restore};
+use crate::instance::linux::{Ended, Placeholder, Prepared, admit_over, hold_lock, release_pool, restore};
 use crate::instance::{self, Listed, Record, Recorder, Reservation, SpawnSpec};
 use crate::manifest::Manifest;
 use crate::net::groups::Groups;
@@ -260,6 +260,8 @@ struct Start {
     lock: std::fs::File,
     turn: Option<Turn>,
     reserved: Option<Reserved>,
+    /// The room of the instance it replaces, held for it ([`Inner::hold_for_successor`]).
+    held: Option<Placeholder>,
     deadline: Option<Instant>,
     report: mpsc::Sender<Result<Instance>>,
     ckpt: checkpoint::Slot,
@@ -826,6 +828,7 @@ impl Inner {
         spec: SpawnSpec,
         turn: Option<Turn>,
         reserved: Option<Reserved>,
+        held: Option<Placeholder>,
         deadline: Option<Instant>,
         successor_of: Option<&str>,
     ) -> Result<(String, mpsc::Receiver<Result<Instance>>)> {
@@ -861,6 +864,7 @@ impl Inner {
             lock,
             turn,
             reserved,
+            held,
             deadline,
             report: tx,
             ckpt: ckpt.clone(),
@@ -886,12 +890,14 @@ impl Inner {
         Ok((id, rx))
     }
 
-    /// The gate turn, then a slot from the pool and the capacity reservation.
+    /// The gate turn, then a slot from the pool and the capacity reservation (taking over `held`,
+    /// the room of the instance it replaces).
     fn admit(
         &self,
         spec: &SpawnSpec,
         dir: &Path,
         turn: Option<Turn>,
+        held: &mut Option<Placeholder>,
         deadline: Option<Instant>,
     ) -> Result<Prepared> {
         let t = Instant::now();
@@ -908,11 +914,12 @@ impl Inner {
             })?;
             let a = instance::with_eviction(
                 || {
-                    admit(
+                    admit_over(
                         self.run(),
                         dir,
                         &spec.id,
                         Reservation::for_backing(spec.memory_backing, spec.mem_mib),
+                        held,
                     )
                 },
                 || self.evict_idle_hot(&[spec.snapshot.as_str()]),
@@ -932,6 +939,7 @@ impl Inner {
             lock,
             mut turn,
             reserved,
+            mut held,
             deadline,
             report,
             ckpt,
@@ -941,7 +949,7 @@ impl Inner {
         let mut report = Reporter(Some(report));
         let outcome: Option<Instance> = loop {
             let attempt = self
-                .admit(&spec, &dir, turn.take(), deadline)
+                .admit(&spec, &dir, turn.take(), &mut held, deadline)
                 .and_then(|p| restore(&spec, &dir, &recorder, p));
             let mut live = match attempt {
                 Ok(l) => l,
@@ -1091,6 +1099,16 @@ impl Inner {
         Some((r.metadata, r.metadata_version))
     }
 
+    /// The room of an instance about to be replaced (a reset, a checkpoint), held for its
+    /// successor `spec` before the old VM goes: a build, a warm or a spawn admitted meanwhile
+    /// can't take what the kill frees. `None` (nothing held) if it can't be recorded.
+    fn hold_for_successor(&self, spec: &SpawnSpec) -> Option<Placeholder> {
+        let res = Reservation::for_backing(spec.memory_backing, spec.mem_mib);
+        crate::instance::linux::hold_room(self.run(), res)
+            .inspect_err(|e| crate::logln!("propel serve: {}: its room isn't held: {e}", spec.id))
+            .ok()
+    }
+
     /// Short of room: drops the oldest idle hot tier ([`snapshots::evict_one`]) but those in
     /// `except` (what the operation restores from). Whether one went.
     fn evict_idle_hot(&self, except: &[&str]) -> bool {
@@ -1129,7 +1147,7 @@ impl Inner {
         let mut started = Vec::new();
         let mut first_err = None;
         for spec in specs {
-            match self.launch(spec, None, None, k.deadline, None) {
+            match self.launch(spec, None, None, None, k.deadline, None) {
                 Ok(x) => started.push(x),
                 Err(e) => {
                     first_err = Some(e);
@@ -1139,12 +1157,26 @@ impl Inner {
         }
         let mut ok = Vec::new();
         for (id, rx) in &started {
-            match rx.recv() {
-                Ok(Ok(i)) => ok.push(i),
-                Ok(Err(e)) => {
+            // A client that went away (Ctrl-C on a spawn queued for capacity) takes the whole
+            // spawn with it: every instance is killed below, nothing is left listed.
+            let got = loop {
+                if crate::boot::cancelled() {
+                    first_err = Some(crate::boot::stopped("the spawn: its client went away"));
+                    break None;
+                }
+                match rx.recv_timeout(CANCEL_POLL) {
+                    Ok(r) => break Some(Ok(r)),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break Some(Err(())),
+                }
+            };
+            match got {
+                None => break,
+                Some(Ok(Ok(i))) => ok.push(i),
+                Some(Ok(Err(e))) => {
                     first_err.get_or_insert(e);
                 }
-                Err(_) => {
+                Some(Err(())) => {
                     first_err.get_or_insert(PropelError::Internal(format!(
                         "{id}: its thread ended without a report"
                     )));
@@ -1258,7 +1290,8 @@ impl Reporter {
 }
 
 /// Runs `f` until it succeeds or fails for good: `capacity_exhausted` is waited out (its
-/// `Retry-After`, at most what is left) until `deadline`.
+/// `Retry-After`, at most what is left) until `deadline`. A stop or a cancel (the client went
+/// away: [`crate::boot::with_cancel`]) ends the wait.
 fn retry_capacity<T>(deadline: Option<Instant>, mut f: impl FnMut() -> Result<T>) -> Result<T> {
     loop {
         match f() {
@@ -1267,13 +1300,25 @@ fn retry_capacity<T>(deadline: Option<Instant>, mut f: impl FnMut() -> Result<T>
                     .and_then(|d| d.checked_duration_since(Instant::now()))
                     .filter(|d| !d.is_zero());
                 let Some(left) = left else { return Err(e) };
-                let wait = Duration::from_secs(e.retry_after_s().unwrap_or(1).into());
-                std::thread::sleep(wait.min(left));
+                let wait = Duration::from_secs(e.retry_after_s().unwrap_or(1).into()).min(left);
+                let until = Instant::now() + wait;
+                while let Some(slice) = until
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                {
+                    crate::boot::stop_checkpoint("while waiting for capacity")?;
+                    std::thread::sleep(slice.min(CANCEL_POLL));
+                }
+                crate::boot::stop_checkpoint("while waiting for capacity")?;
             }
             other => return other,
         }
     }
 }
+
+/// How often a spawn waiting (for capacity, or for its instances' reports) checks whether its
+/// client went away.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 impl Backend for Supervisor {
     fn health(&self) -> Health {
@@ -1653,13 +1698,14 @@ impl Backend for Supervisor {
         // Its network group's member is the successor from now on (same slot: the rules come
         // down with the old VM and go up again once the new one is ready).
         inner.groups.rename(&l.id, &spec.id);
+        let held = inner.hold_for_successor(&spec);
         inner.kill_id(&l.id);
         // A failure from here drops `handoff` (and, in the instance's thread, `reserved`), which
         // idles the gate if it is still handed off: no held client hangs, and none is spliced
         // into another instance.
         let succ = spec.id.clone();
         let (_, rx) = inner
-            .launch(spec, Some(turn), Some(reserved), k.deadline, Some(&l.id))
+            .launch(spec, Some(turn), Some(reserved), held, k.deadline, Some(&l.id))
             .inspect_err(|_| {
                 // Never started, and its predecessor is gone: neither is a member any more.
                 inner.groups.forget(&succ);
@@ -2012,5 +2058,59 @@ impl Backend for Supervisor {
         }
         release_pool(inner.run(), 0);
         crate::logln!("propel serve: stopped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn short<T>() -> Result<T> {
+        Err(PropelError::CapacityExhausted {
+            unit: "MiB".into(),
+            resource: "RAM".into(),
+            need: 2,
+            available: 1,
+            retry_after_s: 1,
+        })
+    }
+
+    #[test]
+    fn a_capacity_wait_ends_when_its_client_goes_away() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let f2 = flag.clone();
+        let t = Instant::now();
+        let r = with_cancel(flag, || {
+            retry_capacity(Some(Instant::now() + Duration::from_secs(60)), || {
+                f2.store(true, Ordering::SeqCst);
+                short::<()>()
+            })
+        });
+        let e = r.unwrap_err();
+        assert!(e.to_string().contains("cancelled"), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(1), "waited {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_capacity_wait_retries_until_it_fits_or_its_deadline_passes() {
+        let mut n = 0;
+        let r = retry_capacity(Some(Instant::now() + Duration::from_secs(5)), || {
+            n += 1;
+            if n < 2 { short() } else { Ok(n) }
+        });
+        assert_eq!(r.unwrap(), 2);
+        // No deadline: refused at once.
+        let mut calls = 0;
+        let e = retry_capacity(None, || {
+            calls += 1;
+            short::<()>()
+        });
+        assert_eq!(e.unwrap_err().code(), ErrorCode::CapacityExhausted);
+        assert_eq!(calls, 1);
+        // Past its deadline: the last refusal.
+        let t = Instant::now();
+        let e = retry_capacity(Some(Instant::now() + Duration::from_millis(120)), short::<()>);
+        assert_eq!(e.unwrap_err().code(), ErrorCode::CapacityExhausted);
+        assert!(t.elapsed() < Duration::from_secs(1));
     }
 }
