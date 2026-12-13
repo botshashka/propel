@@ -46,6 +46,7 @@ fn azure_runner_as_root_is_ready_on_hugetlb() {
             "hyperv_tlb_flush",
             "hugepages",
             "userfaultfd",
+            "thp",
             "kvm_msr_reports",
             "memory_backing",
             "assets"
@@ -237,9 +238,58 @@ fn lima_without_hugetlb_or_thp_fails_the_backing() {
     assert!(r.ok, "{:#?}", r.checks);
     assert_eq!(get(&r, "thp").summary, "always");
     let other_arm = arm(Some("microsoft"), None, None);
+    let r = linux_report(&other_arm, installed());
+    assert_eq!(status_of(&r, "thp"), Status::Warn);
+    assert!(
+        get(&r, "thp").summary.starts_with("madvise: "),
+        "{}",
+        get(&r, "thp").summary
+    );
+}
+
+#[test]
+fn thp_is_warned_on_every_nested_host_but_never_fails_one_apple_aside() {
+    // An Azure runner (Hyper-V nested) with THP madvise: a warning with the fix, still ready.
+    let mut f = azure_amd();
+    f.thp = Some("always [madvise] never".into());
+    let r = linux_report(&f, installed());
+    assert!(r.ok && r.failure().is_none(), "{:#?}", r.checks);
+    let t = get(&r, "thp");
+    assert_eq!(t.status, Status::Warn);
     assert_eq!(
-        get(&linux_report(&other_arm, installed()), "thp").summary,
-        "madvise"
+        t.summary,
+        "madvise: nested guests boot and fault in memory slowly without `always`"
+    );
+    assert!(
+        t.detail.as_deref().unwrap().starts_with("hyperv-nested: "),
+        "{:?}",
+        t.detail
+    );
+    let fix = t.fix.as_deref().unwrap();
+    assert!(
+        fix.contains("echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled"),
+        "{fix}"
+    );
+    assert!(fix.contains("transparent_hugepage=always"), "{fix}");
+    // `always`: a pass.
+    f.thp = Some("[always] madvise never".into());
+    assert_eq!(status_of(&linux_report(&f, installed()), "thp"), Status::Pass);
+    // Never `never` on bare metal: nothing to warn about there.
+    let mut bare = azure_amd();
+    bare.cpuid.as_mut().unwrap().hypervisor_bit = false;
+    bare.thp = Some("always madvise [never]".into());
+    let r = linux_report(&bare, installed());
+    assert_eq!(r.host.env, Some(EnvClass::BareMetal));
+    assert_eq!(status_of(&r, "thp"), Status::Pass);
+    assert_eq!(get(&r, "thp").summary, "never");
+    // No THP in the kernel on x86: no row.
+    let mut none = azure_amd();
+    none.thp = None;
+    assert!(
+        linux_report(&none, installed())
+            .checks
+            .iter()
+            .all(|c| c.id != "thp")
     );
 }
 

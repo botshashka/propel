@@ -216,7 +216,7 @@ fn doctor_on_a_ready_azure_runner() {
     // A fresh runner reports ignored MSRs: a warning, with the same fix.
     assert!(
         r.out.contains(
-            "! KVM MSR reports    on: nested KVM logs two per restore, and once they fill the console each one slows later restores\n                     hint: sudo propel setup\n"
+            "! KVM MSR reports        on: nested KVM logs two per restore, and once they fill the console each one slows later restores\n                         hint: sudo propel setup\n"
         ),
         "{}",
         r.out
@@ -242,19 +242,21 @@ fn doctor_on_a_ready_azure_runner() {
     let want = "\
 propel VERSION · Linux x86_64 · AMD EPYC 7763 64-Core Processor · hyperv-nested
 
-✓ KVM                /dev/kvm is usable (API 12)
-✓ Environment        nested under Hyper-V
-✓ Hyper-V TLB flush  Hyper-V flushes guest TLBs by hypercall: 4 KiB copy-on-write memory (file-4k) is refused here
-✓ Hugepages          2112 pages (4.1 GiB) free at peak; restored to 0
-✓ userfaultfd        available
-✓ KVM MSR reports    off
-✓ Memory backing     hugetlb-2m
+✓ KVM                    /dev/kvm is usable (API 12)
+✓ Environment            nested under Hyper-V
+✓ Hyper-V TLB flush      Hyper-V flushes guest TLBs by hypercall: 4 KiB copy-on-write memory (file-4k) is refused here
+✓ Hugepages              2112 pages (4.1 GiB) free at peak; restored to 0
+✓ userfaultfd            available
+! Transparent hugepages  madvise: nested guests boot and fault in memory slowly without `always`
+                         hint: echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled; to keep it, boot with transparent_hugepage=always
+✓ KVM MSR reports        off
+✓ Memory backing         hugetlb-2m
 "
     .replace("VERSION", env!("CARGO_PKG_VERSION"));
     assert!(r.out.starts_with(&want), "{}", r.out);
     assert!(
         r.out
-            .contains("✓ Runtime assets     installed: Firecracker 1.18.0"),
+            .contains("✓ Runtime assets         installed: Firecracker 1.18.0"),
         "{}",
         r.out
     );
@@ -269,7 +271,7 @@ propel VERSION · Linux x86_64 · AMD EPYC 7763 64-Core Processor · hyperv-nest
     let v = h.run(&["doctor", "-v"]);
     assert!(
         v.out.contains(
-            "                     CPUID 0x40000004 EAX=0x140c2c, bit 2 (remote TLB flush recommended) = 1"
+            "                         CPUID 0x40000004 EAX=0x140c2c, bit 2 (remote TLB flush recommended) = 1"
         ),
         "{}",
         v.out
@@ -280,7 +282,7 @@ propel VERSION · Linux x86_64 · AMD EPYC 7763 64-Core Processor · hyperv-nest
     );
     assert!(
         v.out.contains(
-            "✓ KVM MSR reports    off\n                     /sys/module/kvm/parameters/report_ignored_msrs = N\n"
+            "✓ KVM MSR reports        off\n                         /sys/module/kvm/parameters/report_ignored_msrs = N\n"
         ),
         "{}",
         v.out
