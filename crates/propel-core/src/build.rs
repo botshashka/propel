@@ -243,7 +243,7 @@ struct BakedImage {
 /// world, its default files) writes into the overlay's RAM.
 pub const SINGLE_BOOT_MIN_RUN_MIB: u32 = 256;
 
-/// How a build makes its server image (§5.4 step 2).
+/// How a build makes its server image (§5.4 steps 2–3).
 #[derive(Debug, Clone)]
 pub struct ImagePlan {
     /// The image's `launch.json`: a direct launch when the Paperclip is patched.
@@ -416,7 +416,7 @@ pub fn server_properties(r: &ResolvedRecipe) -> String {
     s
 }
 
-/// Assembles the server directory (§5.4 step 2.1) from the blob store: every artifact at its
+/// Assembles the server directory (§5.4 step 3.1) from the blob store: every artifact at its
 /// `dest` (the world tar unpacked; the seeds a Paperclip or custom jar finds, the forwarding
 /// secret), the [`ResolvedRecipe::default_files`] no artifact replaced (Velocity's
 /// `velocity.toml` among them), a Minecraft server's `eula.txt` and `server.properties`, and
@@ -695,7 +695,7 @@ impl Builder<'_> {
             .min_by(snapshots::newest_first))
     }
 
-    /// §5.4 step 2: the server image, from the bake cache or made now ([`ImagePlan`]). A
+    /// §5.4 steps 2–3: the server image, from the bake cache or made now ([`ImagePlan`]). A
     /// per-key lock makes concurrent builds of one recipe make it once: the second waits, then
     /// finds it cached.
     fn image(
@@ -1080,7 +1080,7 @@ impl Builder<'_> {
         self.publish_image(plan, &tmp, tmp_guard)
     }
 
-    /// §5.4 steps 3–10.
+    /// §5.4 steps 4–11.
     fn snapshot(
         &self,
         r: &ResolvedRecipe,

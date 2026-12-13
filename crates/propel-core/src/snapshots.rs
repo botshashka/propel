@@ -1,4 +1,4 @@
-//! The snapshot store (spec §2.1, §5.4 steps 8–10): committing a snapshot, its hot and disk memory
+//! The snapshot store (spec §2.1, §5.4 steps 9–11): committing a snapshot, its hot and disk memory
 //! tiers, and the lifecycle commands — `ls`, `inspect`, `rm`, `prune`, `warm`.
 //!
 //! A snapshot is visible only once `snapshots/<id>/manifest.json` exists: commit makes the
@@ -299,7 +299,7 @@ pub fn tier_lock_path(store: &Store, id: &str) -> PathBuf {
     store.run.join("warm").join(format!("{id}.lock"))
 }
 
-/// Marks `m`'s disk tier as being written in the background (`pending`, spec §5.4 step 10): the
+/// Marks `m`'s disk tier as being written in the background (`pending`, spec §5.4 step 11): the
 /// daemon commits a snapshot as soon as its hot tier is in place and compresses after.
 pub fn mark_disk_pending(m: &mut Manifest) {
     m.artifacts.mem.tiers.disk = Some(DiskTier {

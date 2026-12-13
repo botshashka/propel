@@ -1,4 +1,4 @@
-//! The hot tier (spec §5.4 step 8, §6.2): the snapshot's guest memory where a restore maps it.
+//! The hot tier (spec §5.4 step 9, §6.2): the snapshot's guest memory where a restore maps it.
 //!
 //! - **hugetlbfs** (hugetlb backing): `/run/propel/hugetlbfs/<id>.mem`, filled through a shared
 //!   `mmap` — hugetlbfs has no `write(2)` — with the pool grown first and read back, never
