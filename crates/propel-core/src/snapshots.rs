@@ -858,6 +858,11 @@ pub fn evict_one(store: &Store, except: &[&str], env: &dyn HotEnv) -> Option<Evi
             continue;
         }
         if let Ok(Some(pages)) = evict_hot_as(store, &c.id, None, env) {
+            crate::logln!(
+                "propel serve: evicted the idle hot tier of {} ({} MiB) to make room; it re-warms from its disk tier",
+                c.id,
+                pages * crate::backing::HUGEPAGE_MIB
+            );
             return Some(Evictable { id: c.id, pages });
         }
     }

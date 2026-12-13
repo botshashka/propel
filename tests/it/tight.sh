@@ -1,0 +1,269 @@
+# shellcheck shell=bash disable=SC2024 # outputs belong to the runner user, not root
+# IT-tight: a 6 GiB Mac's VM on a KVM runner, sourced by tests/it/run.sh.
+#
+#   run.sh tight               # the runner held to ~5.6 GiB MemAvailable (an mlock balloon, swap
+#                              #   off) and a 3 GiB /run/propel/shm, as `propel setup` gives the
+#                              #   smallest Mac: three snapshots (each build evicting an older hot
+#                              #   tier), spawn → kill, a re-warm from disk, spawn --volume →
+#                              #   kill → wake (a cold boot after lingering pages), hibernate, snap
+#                              #   and snap --fork 1 (each done, or refused with exit 7 and the
+#                              #   instance still ready), a spawn beside a concurrent zstd, a
+#                              #   simulated VM reboot (/run and the pool gone) and the cold
+#                              #   re-warm after it. Throughout: MemAvailable ≥ 256 MiB (sampled
+#                              #   every 100 ms), no OOM kill in dmesg; at the end the pool holds
+#                              #   only what the hot files left need.
+#
+# Run it after `build` (its snapshot is the first of the three).
+
+# What `propel setup` gives the smallest Mac (6 GiB), as MemAvailable inside it.
+TIGHT_AVAIL_MIB=5734
+TIGHT_SHM=3g
+BALLOON_PID=$IT/balloon.pid
+RAMWATCH_PID=$IT/ramwatch.pid
+RAMWATCH=$IT/ramwatch.min
+
+# `balloon_up LEAVE_MIB`: locks all of RAM but LEAVE_MIB (once caches are dropped) in a root
+# process, so the kernel can neither reclaim nor swap it: MemAvailable stays at about LEAVE_MIB.
+balloon_up() {
+  local leave=$1 avail hold
+  sync
+  echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+  avail=$(awk '$1 == "MemAvailable:" { print int($2 / 1024) }' /proc/meminfo)
+  hold=$((avail - leave))
+  [ "$hold" -gt 0 ] || { log "balloon: only $avail MiB available, nothing to hold"; return 0; }
+  rm -f "$IT/balloon.ready"
+  sudo python3 -I - "$hold" "$IT/balloon.ready" <<'PY' &
+import ctypes, mmap, os, sys, time
+n = int(sys.argv[1]) << 20
+m = mmap.mmap(-1, n, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+buf = (ctypes.c_char * n).from_buffer(m)
+libc = ctypes.CDLL(None, use_errno=True)
+# mlock faults every page in and keeps it: never reclaimed, never swapped.
+if libc.mlock(ctypes.c_void_p(ctypes.addressof(buf)), ctypes.c_size_t(n)) != 0:
+    sys.exit("balloon: mlock of %d MiB: errno %d" % (n >> 20, ctypes.get_errno()))
+with open(sys.argv[2], "w") as f:
+    f.write(str(os.getpid()))
+while True:
+    time.sleep(3600)
+PY
+  local _
+  for _ in $(seq 1 600); do
+    [ -s "$IT/balloon.ready" ] && break
+    sleep 0.1
+  done
+  [ -s "$IT/balloon.ready" ] || die "balloon: $hold MiB not locked within 60 s"
+  cp "$IT/balloon.ready" "$BALLOON_PID"
+  log "balloon: $hold MiB locked ($avail MiB were available): $(mem_line)"
+}
+balloon_down() {
+  [ -s "$BALLOON_PID" ] || return 0
+  sudo kill "$(cat "$BALLOON_PID")" 2> /dev/null || true
+  rm -f "$BALLOON_PID" "$IT/balloon.ready"
+}
+
+mem_line() { grep -E '^(MemAvailable|HugePages_(Total|Free|Rsvd))' /proc/meminfo | awk '{ print $1 $2 }' | paste -sd' '; }
+avail_mib() { awk '$1 == "MemAvailable:" { print int($2 / 1024) }' /proc/meminfo; }
+hot_state() { sp --json snapshots inspect "$1" | jq -r '.hot_state // "none"'; }
+# OOM kills the kernel logged so far.
+oom_count() { sudo dmesg | grep -ciE 'out of memory|oom-kill|invoked oom-killer' || true; }
+# 2 MiB pages Propel's hot files hold.
+hot_file_pages() {
+  sudo find /run/propel/hugetlbfs -maxdepth 1 -type f -printf '%s\n' 2> /dev/null \
+    | awk '{ n += int(($1 + 2097151) / 2097152) } END { print n + 0 }'
+}
+
+# The lowest MemAvailable (MiB) seen every 100 ms from `ramwatch_up` until `ramwatch_down`.
+ramwatch_up() {
+  avail_mib > "$RAMWATCH"
+  (
+    while :; do
+      a=$(avail_mib)
+      if [ "$a" -lt "$(cat "$RAMWATCH")" ]; then
+        echo "$a" > "$RAMWATCH"
+        log "ramwatch: MemAvailable $a MiB"
+      fi
+      sleep 0.1
+    done
+  ) &
+  echo $! > "$RAMWATCH_PID"
+}
+ramwatch_down() {
+  [ -s "$RAMWATCH_PID" ] || return 0
+  kill "$(cat "$RAMWATCH_PID")" 2> /dev/null || true
+  rm -f "$RAMWATCH_PID"
+}
+
+# The daemon's tmpfs as small as a Mac VM's: remounted, or mounted first (after a reboot the
+# daemon mounts it only once it needs it, at 50 % of RAM).
+shm_tight() {
+  daemon_wait
+  sudo mkdir -p /run/propel/shm
+  if mountpoint -q /run/propel/shm; then
+    sudo mount -o remount,size="$TIGHT_SHM" /run/propel/shm
+  else
+    sudo mount -t tmpfs -o size="$TIGHT_SHM",mode=0755 tmpfs /run/propel/shm
+  fi || die "IT-tight: /run/propel/shm at $TIGHT_SHM"
+}
+
+# `tight_build N`: another snapshot of the IT recipe (the bake cached) into $IT/itt-buildN.json;
+# its disk tier written before the next step (an idle hot tier can only go once it is).
+tight_build() {
+  local n=$1 id
+  sp --json build "$(cat "$IT/recipe-dir")" --force > "$IT/itt-build$n.json" 2> "$IT/itt-build$n.err" \
+    || { cat "$IT/itt-build$n.err" >&2; die "IT-tight: build $n refused or failed at ~$TIGHT_AVAIL_MIB MiB"; }
+  id=$(jq -r .id "$IT/itt-build$n.json")
+  disk_ready "$id"
+  log "IT-tight: build $n → $id ($(mem_line))"
+  echo "$id"
+}
+
+# `refused_or_done TAG FILE INSTANCE CMD…`: CMD succeeds (prints "ok"), or is refused with
+# capacity_exhausted (exit 7) leaving INSTANCE ready (prints "refused"); anything else fails.
+refused_or_done() {
+  local tag=$1 f=$2 inst=$3 rc=0
+  shift 3
+  sudo "$P" --json "$@" > "$f" 2> "$f.err" || rc=$?
+  case $rc in
+    0) echo ok ;;
+    7)
+      jq -e '.error.code == "capacity_exhausted"' "$f.err" > /dev/null 2>&1 \
+        || { cat "$f.err" >&2; die "$tag: exit 7 without capacity_exhausted"; }
+      inst_json "$inst" | jq -e '.state == "ready"' > /dev/null \
+        || { inst_json "$inst" >&2; die "$tag: refused, but $inst isn't ready any more"; }
+      log "$tag: refused cleanly: $(jq -r '.error.message // empty' "$f.err" 2> /dev/null | head -1)"
+      echo refused
+      ;;
+    *)
+      cat "$f.err" >&2
+      die "$tag: exit $rc (neither done nor a clean capacity refusal)"
+      ;;
+  esac
+}
+
+cmd_tight() {
+  local a b c f id vol=itt-world w hp_boot oom0 ev snap fork hib min hot_left total grown
+  daemon_flags
+  trap 'ramwatch_down; balloon_down; swaps_on; sp kill --all > /dev/null 2>&1; sp volumes rm --force itt-world > /dev/null 2>&1; true' EXIT
+  a=$(jq -r .id "$IT/build.json")
+  disk_ready "$a"
+  command -v zstd > /dev/null || die "IT-tight: zstd is missing"
+
+  # The host at rest: the daemon stopped (its pool back to what its hot files hold), the pool's
+  # size at boot, the OOM kills so far.
+  sudo systemctl stop propel.service
+  hp_boot=$(($(hp Total) - $(hot_file_pages)))
+  oom0=$(oom_count)
+  log "IT-tight: at rest: $(mem_line); boot pool $hp_boot pages, $(hot_file_pages) in hot files"
+
+  # 0. A 6 GiB Mac: what Propel's hot files hold counts as its own, the rest is ~5.6 GiB.
+  swaps_off
+  balloon_up $((TIGHT_AVAIL_MIB - $(hot_file_pages) * 2))
+  shm_tight
+  ramwatch_up
+  health | jq -c '.memory_backing' >&2
+
+  # 1. Three snapshots: each build needs its VM and staging copy, so it evicts an older idle
+  # hot tier (whose disk tier is ready) rather than refuse.
+  b=$(tight_build 2)
+  c=$(tight_build 3)
+  ev=0
+  for id in "$a" "$b"; do
+    [ "$(hot_state "$id")" = present ] || ev=$((ev + 1))
+  done
+  [ "$(hot_state "$c")" = present ] || die "IT-tight: the newest snapshot $c has no hot tier"
+  [ "$ev" -gt 0 ] || die "IT-tight: three 2 GiB hot tiers at ~$TIGHT_AVAIL_MIB MiB, none evicted"
+  sudo journalctl -u propel.service --no-pager -o cat | grep 'evicted the idle hot tier' >&2 \
+    || die "IT-tight: an eviction the daemon didn't log"
+  log "IT-tight: three snapshots ($a $b $c), $ev hot tier(s) evicted"
+
+  # 2. spawn → kill of the newest; then the oldest re-warms from disk, evicting what is idle.
+  f=$IT/itt-1.json
+  spawn_into "$f" "$c" || die "IT-tight: a lone instance of $c doesn't fit"
+  kill_checked "$f"
+  f=$IT/itt-2.json
+  spawn_into "$f" "$a" || die "IT-tight: the re-warm of $a doesn't fit"
+  jq -e '.timings_ms.warm > 0' "$f" > /dev/null || { jq . "$f" >&2; die "IT-tight: $a wasn't re-warmed"; }
+  record "$f" itt
+  kill_checked "$f"
+
+  # 3. A volume: spawn → kill (the world flushed, pages lingering) → wake (a cold boot, admitted
+  # once the lingering pages are handed back) → hibernate (done, or refused with it ready).
+  f=$IT/itt-vol.json
+  spawn_into "$f" "$c" --volume "$vol" --name itt || die "IT-tight: spawn --volume"
+  id=$(id_of "$f")
+  sp kill "$id" > /dev/null || die "IT-tight: kill of the volume's instance"
+  w=$IT/itt-wake.json
+  wake_into "$w" "$id"
+  hib=$(refused_or_done "IT-tight hibernate" "$IT/itt-hib.json" "$id" hibernate "$id")
+  if [ "$hib" = ok ]; then
+    jq -e '.state == "asleep"' "$IT/itt-hib.json" > /dev/null || die "IT-tight: hibernated but not asleep"
+    wake_into "$w" "$id"
+  fi
+  sp kill "$id" > /dev/null
+  sp volumes rm "$vol" > /dev/null || die "IT-tight: volumes rm"
+
+  # 4. snap, then snap --fork 1 (whatever fits; a refusal never touches the instance).
+  f=$IT/itt-snap.json
+  spawn_into "$f" "$c" || die "IT-tight: the instance to snap"
+  id=$(id_of "$f")
+  snap=$(refused_or_done "IT-tight snap" "$IT/itt-snap1.json" "$id" snap "$id")
+  if [ "$snap" = ok ]; then
+    jq -e --arg id "$id" '.instance.state == "ready" and .instance.id != $id' "$IT/itt-snap1.json" > /dev/null \
+      || { jq . "$IT/itt-snap1.json" >&2; die "IT-tight: the snap's successor isn't ready"; }
+    id=$(jq -r .instance.id "$IT/itt-snap1.json")
+  fi
+  fork=$(refused_or_done "IT-tight snap --fork 1" "$IT/itt-snap2.json" "$id" snap "$id" --fork 1)
+  if [ "$fork" = ok ]; then
+    jq -e '.instance.state == "ready" and ((.forks | length) == 1 and .forks[0].state == "ready" or has("fork_error"))' \
+      "$IT/itt-snap2.json" > /dev/null || { jq . "$IT/itt-snap2.json" >&2; die "IT-tight: snap --fork 1's answer"; }
+    # A fork that didn't fit is reported beside a checkpoint that did.
+    if jq -e 'has("fork_error")' "$IT/itt-snap2.json" > /dev/null; then fork=checkpoint-only; fi
+  fi
+  sp kill --all > /dev/null
+
+  # 5. A spawn while zstd compresses beside it (memory and CPU taken outside Propel).
+  head -c 1536M /dev/urandom | zstd -T0 -3 -q -o "$IT/itt.zst" -f &
+  local zp=$!
+  f=$IT/itt-zstd.json
+  spawn_into "$f" "$c" || die "IT-tight: the spawn beside zstd"
+  wait "$zp" || die "IT-tight: zstd failed"
+  rm -f "$IT/itt.zst"
+  kill_checked "$f"
+
+  # 6. The VM reboots: /run (the hot files, Propel's record of its pool) and the pool are gone.
+  sudo systemctl stop propel.service
+  sudo umount /run/propel/hugetlbfs /run/propel/shm 2> /dev/null || true
+  echo "$hp_boot" | sudo tee "$NR_HUGEPAGES" > /dev/null
+  sudo rm -f /run/propel/hugepages.grown
+  shm_tight
+  f=$IT/itt-reboot.json
+  spawn_into "$f" "$c" || die "IT-tight: the spawn after the reboot"
+  jq -e '.timings_ms.warm > 0' "$f" > /dev/null || { jq . "$f" >&2; die "IT-tight: no cold re-warm after the reboot"; }
+  record "$f" itt-reboot
+  kill_checked "$f"
+
+  # 7. Clean up; the pool holds what the hot files left need, and nothing Propel forgot.
+  # Every snapshot but the build's (the two builds', the checkpoints').
+  for id in $(sp --json snapshots ls | jq -r --arg a "$a" '.[] | select(.id != $a) | .id'); do
+    sp snapshots rm "$id" > /dev/null || die "IT-tight: snapshots rm $id"
+  done
+  ramwatch_down
+  sudo systemctl stop propel.service
+  hot_left=$(hot_file_pages)
+  total=$(hp Total)
+  grown=$(sudo cat /run/propel/hugepages.grown 2> /dev/null || echo 0)
+  # All Propel grew beyond what its hot files hold went back; what it records is what it grew.
+  [ "$grown" -le "$hot_left" ] || die "IT-tight: Propel keeps $grown grown pages, its hot files hold $hot_left"
+  [ "$total" -eq $((hp_boot + grown)) ] \
+    || die "IT-tight: the pool holds $total pages, not the boot's $hp_boot + $grown Propel grew ($(mem_line))"
+  min=$(cat "$RAMWATCH")
+  [ "$min" -ge 256 ] || die "IT-tight: MemAvailable fell to $min MiB"
+  [ "$(oom_count)" -eq "$oom0" ] || { sudo dmesg | grep -iE 'out of memory|oom-kill' | tail -5 >&2; die "IT-tight: the kernel OOM-killed"; }
+  balloon_down
+  swaps_on
+  trap - EXIT
+  jq -nc --arg runner "${RUNNER_LABEL:-local}" --argjson min "$min" --argjson ev "$ev" \
+    --arg snap "$snap" --arg fork "$fork" --arg hib "$hib" \
+    '{it: "tight", runner: $runner, min_mem_available_mib: $min, build_evictions: $ev, snap: $snap, fork: $fork, hibernate: $hib}' >> "$IT/results.jsonl"
+  log "IT-tight: MemAvailable ≥ $min MiB throughout, no OOM kill; snap $snap, --fork 1 $fork, hibernate $hib"
+}

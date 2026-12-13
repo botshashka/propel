@@ -579,16 +579,25 @@ impl HotEnv for SystemHot {
         if *kind != HotKind::Hugetlbfs && !self.admit_ram {
             return HotFile::create(kind, path, bytes);
         }
-        // Held until the file exists (a mapping's pages then count as reserved, not usable).
-        let _l = self.host_lock()?;
         let instances = self.store.instances();
-        admit_hot(
-            &self.pool(),
-            &|| crate::instance::linux::outstanding_here(&instances, None),
-            kind,
-            bytes,
-        )?;
-        HotFile::create(kind, path, bytes)
+        // Propel's own cache never refuses a hot tier (a build's, a re-warm's, a checkpoint's):
+        // short of room, the oldest idle hot tier whose disk tier is ready goes and it tries
+        // again. Evicted outside `hot.lock` (its release takes it); a tier whose lock its caller
+        // holds (the one being re-warmed or converted) is never the one that goes.
+        crate::instance::with_eviction(
+            || {
+                // Held until the file exists (a mapping's pages then count as reserved).
+                let _l = self.host_lock()?;
+                admit_hot(
+                    &self.pool(),
+                    &|| crate::instance::linux::outstanding_here(&instances, None),
+                    kind,
+                    bytes,
+                )?;
+                HotFile::create(kind, path, bytes)
+            },
+            || crate::snapshots::evict_one(&self.store, &[], self).is_some(),
+        )
     }
     fn room(
         &self,

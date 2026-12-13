@@ -1098,17 +1098,7 @@ impl Inner {
         let Ok(_store) = store.lock_shared() else {
             return false;
         };
-        match snapshots::evict_one(store, except, &self.hot_env()) {
-            Some(e) => {
-                crate::logln!(
-                    "propel serve: evicted the idle hot tier of {} ({} MiB) to make room; it re-warms from its disk tier",
-                    e.id,
-                    e.pages * crate::backing::HUGEPAGE_MIB
-                );
-                true
-            }
-            None => false,
-        }
+        snapshots::evict_one(store, except, &self.hot_env()).is_some()
     }
 
     /// Lets `PUT …/metadata` reach live instance `id` again (a checkpoint refused before its
