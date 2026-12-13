@@ -6,8 +6,8 @@
 #                              #   smallest Mac: three snapshots (each build evicting an older hot
 #                              #   tier), spawn → kill, a re-warm from disk, spawn --volume →
 #                              #   kill → re-attach (a cold boot after lingering pages) →
-#                              #   hibernate → wake, snap
-#                              #   and snap --fork 1 (each done, or refused with exit 7 and the
+#                              #   hibernate → wake, snap and snap --fork 1 (each done, or
+#                              #   refused with exit 7 and the
 #                              #   instance still ready), a spawn beside a concurrent zstd, a
 #                              #   simulated VM reboot (/run and the pool gone) and the cold
 #                              #   re-warm after it. Throughout: MemAvailable ≥ 256 MiB (sampled
