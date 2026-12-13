@@ -27,7 +27,8 @@ cargo-zigbuild clippy --workspace --all-targets --target aarch64-unknown-linux-m
 cargo-zigbuild clippy --workspace --exclude propel-guest-init --all-targets --target x86_64-pc-windows-gnu -- -D warnings   # Windows cross-check (windows.yml tests on windows-latest)
 PROPEL_LINUX_X86_64=… cargo xtask dist --target x86_64-pc-windows-msvc   # on Windows: propel.exe with the linux-x86_64 dist embedded
 sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r 'select(.profile.test) | .executable')" --ignored   # root-only tests (Linux)
-PROPEL=… IT=… tests/it/run.sh <build|it2|…|it22|it22net|it14fabric|it21|upgrade|cleanup>   # KVM ITs against propel.service (root; `build` first; see kvm-it.yml); it21 = gVisor (after `setup`, with `--backend gvisor` on a KVM host)
+PROPEL=… IT=… tests/it/run.sh <build|it2|…|it22|it22net|it14fabric|it21|upgrade|tight|cleanup>   # KVM ITs against propel.service (root; `build` first; see kvm-it.yml); it21 = gVisor (after `setup`, with `--backend gvisor` on a KVM host); tight = a 6 GiB Mac's VM
+PROPEL_CHAOS_SEED=… PROPEL_CHAOS_STEPS=… cargo test -p propel-core hostmodel   # the capacity chaos run over a simulated host (64 seeds × 200 steps by default)
 ```
 
 Check locally before pushing rather than iterating through GitHub Actions: cross-check both Linux
@@ -94,7 +95,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   from outside; the pool's forwarders sniff the game port's handshake (listener 0 only) to track
   `ConnectedPlayer`s and rewrite a transfer's intent 3 → 2; `Sleeping` is the wake-on-join
   gateway: cached status, one coalesced wake per admitted login, held logins replayed or sent a
-  Login `Disconnect`), `vsock` (STEP on 53, control on 52),
+  Login `Disconnect`), `vsock` (STEP on 53, control on 52: one deadline per call, at most
+  `MAX_STALE_FRAMES` stray frames skipped),
   `mc::slp` (Server List Ping), `mc::handshake` (the bounded Handshake + Login Start sniffer, the gateway's own
   answers — `serve_status`, `legacy_status`, `login_disconnect`, `asleep_status` — and
   the console-safe `transfer_host` / `safe_player` / `transfer_command`), `mc::join` (the
@@ -125,7 +127,11 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   maps the staging file, skips holes and zero pages and copies on up to 4 threads — the disk tier,
   `warm`, `rm`, `prune` (expired and stale by default; `keep_expired` / `keep_stale`), `ensure_hot`,
   `make_hot_headroom`: a tight `serve` start evicts the oldest idle hugetlbfs hot tiers whose disk
-  tier is ready, never a hot-only one), `hostfp` (this host's fingerprint: vmm, kernel, CPU
+  tier is ready, never a hot-only one; `evict_one`: a running daemon short of room — a spawn, a
+  build's VMs or hot tier, a hibernate's or a checkpoint's staging, any `SystemHot::create` —
+  drops the oldest idle hot tier of either kind and retries (`instance::with_eviction`), logged;
+  never one in `except`, one a live instance maps or one whose tier lock a restore holds),
+  `hostfp` (this host's fingerprint: vmm, kernel, CPU
   identity; `vmm.name` is `firecracker` or `gvisor`). gVisor backend (M10b, hosts without KVM):
   `gvisor` (the portable side: `Runtime` from the installed `runsc`, the OCI `config.json` —
   systrap, `--network=sandbox`, `--overlay2=root:memory` over a writable root extracted once per
@@ -146,8 +152,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `choose_backend` pick it (KVM, root-only included → Firecracker, else gVisor; `serve::decide`
   refuses with `env_unsupported` when gVisor isn't installed). On gVisor `MemoryBacking::Memfd`
   admits `memory_mib` against `MemAvailable` − 512 MiB less what live sandboxes' own cgroups
-  (`anon` + `shmem`) don't hold yet, and `SystemHot { admit_ram }` admits a tmpfs hot file the
-  same way, the guest init runs `PROPEL_MODE=run-gvisor|bake-gvisor` with its
+  (`anon` + `shmem`) don't hold yet, and the daemon's `SystemHot { admit_ram }` admits a tmpfs
+  hot file the same way (on either backend), the guest init runs `PROPEL_MODE=run-gvisor|bake-gvisor` with its
   control server on TCP 52 (the instance dir's `v.sock` is a text file `tcp <addr>:52` that
   `vsock::connect_with` follows; any other port is `env_unsupported`), restores skip STEP, the
   snapshot keeps `artifacts.pages_meta`, `stats.prep_ms` is null, and the supervisor's
@@ -176,22 +182,37 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   then `remote_fetch_failed` with the chunk; a `Spill` (an unlinked sparse file) keeps fetched
   frames so each chunk is fetched once; `open` re-fetches a missing index and HEADs `mem.chunks` before any fork), `push`
   (immutable objects, the manifest last, then `tiers.remote` recorded locally), `pull` (an id,
-  `<fp>/<id>` or a public URL; verified before the commit; `--chunks` downloads the disk tier),
+  `<fp>/<id>` or a public URL — that one only with `--trust-publisher` (`trust_publisher`),
+  recorded as `tiers.remote.trusted`; verified before the commit; `confine_images` rewrites the
+  publisher's image paths to this store's; `--chunks` downloads the disk tier),
   `lease` (5 min TTL, renewed every 60 s, refcounted per snapshot; GC counts one
   pinning for a 5 min clock-skew grace past its expiry; released under its lock), `gc` (remote prune).
   `snapshots::drop_local_memory` drops the hot tier and `mem.chunks` once the remote tier is
   ready (the index stays).
   Volumes: `volume` (`propel.volume/v1` records, `create` = reflink copy of a snapshot's server
-  image + one `resize2fs`, `volume.lock` (an `in_use` flock, retried for 250 ms), `Lease` acquire → `advance` →
+  image + one `resize2fs`, `volume.lock` (an `in_use` flock, retried for 250 ms; `try_acquire` for a
+  caller that must wait outside a lock of its own, the supervisor's table), `Lease` acquire → `advance` →
   `sleep` / `release`, `release_stale`, `rm`), `durable` (the hibernate manifest and `wake_path`:
   restore the committed snapshot if eligible at the volume's generation, else cold-boot), and
   `snapshots::commit_hibernate` (a disk-tier-only `lifecycle: durable` snapshot).
+  Capacity (`instance`): `admit_on` / `room_on` are the pure admission rules over a
+  `hugepool::PoolSys` (`ensure_usable` writes `hugepages.grown` before it raises
+  `nr_hugepages`, and never grows past the RAM 4 KiB guests and sandboxes were promised:
+  `grow_leaves_ram`); `instance::linux::check_room` admits a build's VMs, a hibernate's and a
+  checkpoint's staging (`RamUse` names what in the refusal, with its unit); `hold_room` /
+  `admit_over` hand a reset's or a checkpoint's predecessor's room to its successor under
+  `hot.lock`. `hostmodel` (tests only) is a simulated host (RAM, a 2 MiB pool with partial
+  grants, tmpfs, hot files) under a real store, driven by seeded chaos steps (build, spawn,
+  fault, kill, reset with a build interleaved, snap --fork, hibernate, wake, rm, reboot) that
+  check no leak, no overcommit, clean refusals and that no live tier is evicted.
   `instance::linux` is the restore sequence and its lifetime: admission,
   restore, the wait for SLP, then `hold` until a stop or the VM's exit (`crashed`, with the
   logs' tails). Daemon (`daemon`): the `Backend` trait is every API operation; `http` is the
-  axum router over it (routes, NDJSON streams with keepalives, client disconnect → cancel,
+  axum router over it (routes, NDJSON streams with keepalives, client disconnect → cancel —
+  a build's, and a spawn's (`boot::with_cancel`: its capacity wait ends, what it started is
+  killed),
   `/v1/proxies` → 501, `/v1/networks`), `listen` serves it on the Unix socket (peer credentials logged) and the
-  bearer-token TCP listener, with systemd socket activation, `--idle-exit` and SIGTERM/SIGINT (SIGPIPE ignored: `main` restores its default for the CLI);
+  bearer-token TCP listener (at most 256 connections at once; the unit sets `LimitNOFILE=65536`), with systemd socket activation, `--idle-exit` and SIGTERM/SIGINT (SIGPIPE ignored: `main` restores its default for the CLI);
   `gate` is the FIFO capacity queue (`--wait-capacity`, priority turns for `reset`), `pool` the
   pre-built slot pool (each slot's `GateHandle` kept, leased or not; slots *kept* by a
   wake-on-join instance across its VMs, grown past `size` up to `--max-asleep` gateways), `handoff` the zero-kick
@@ -311,7 +332,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `PROPEL_BUILD_ID` for both; for `x86_64-pc-windows-msvc` it embeds the linux-x86_64 one given in
   `PROPEL_LINUX_X86_64` (else built), no guest init, into `propel.exe`), `lima-dev` (install a fresh daemon into `propel-vm`) and
   `it --lima -- ARGS` (run `tests/it/run.sh` inside `propel-vm`; `tests/it/variants.sh` holds
-  IT-22, IT-22d (network) and IT-14-fabric; `tests/it/gvisor.sh` holds IT-21 (the gVisor
+  IT-22, IT-22d (network) and IT-14-fabric; `tests/it/tight.sh` holds IT-tight (kvm-it.yml's
+  `tight-ram`: an mlock balloon leaves ~5.6 GiB, a 3 GiB shm; MemAvailable ≥ 256 MiB, no OOM); `tests/it/gvisor.sh` holds IT-21 (the gVisor
   backend; kvm-it.yml's `gvisor-x64`, forced, and `gvisor-arm64`, auto on a runner without KVM); `tests/it/remote.sh` holds IT-19a/b against
   `tests/it/objstore.py`, a stdlib S3 subset with fault switches in its own netns behind netem; `mac-smoke` is `it --lima --
   mac-smoke`, the macOS pre-release check). CI: `ci.yml` (Linux, KVM ITs
@@ -357,7 +379,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
 - **A guest never opens a connection to the host or another slot** (a network group's proxy →
   backend path aside, below), whatever its egress: the
   netns drops new connections from `tap0` into the slot range, and the host's `PROPEL-FORWARD` /
-  `PROPEL-INPUT` chains drop new ones from `pvh+`.
+  `PROPEL-INPUT` chains drop new ones from `pvh+`. `nat` egress reaches the public internet only:
+  link-local (cloud metadata), RFC 1918, CGNAT and loopback are dropped (`net::slots::NAT_BLOCKED`).
 - **A snapshot a live instance restores from is never removed**: `snapshots rm` refuses it
   (`in_use`; `--force` kills the instances first) and `prune` keeps it.
 - **A spawn admits its worst case before it forks**: under `hot.lock`, the hugepage pool (or
@@ -365,16 +388,32 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   still fault in. Every pool writer holds `hot.lock`, the doctor's trial included. An instance's
   end hands its reservation back but keeps one instance's worth of grown pages for the next
   spawn; a build's cold boots, `snapshots rm` / `prune`, reconcile and shutdown shrink the pool.
+  Growing the pool never takes RAM promised to 4 KiB guests or sandboxes, and the pages Propel
+  grew are recorded before the kernel is asked for them (a SIGKILL never leaks them). A build
+  admits its bake and snapshot VMs' RAM (the staging copy included), a hibernate its staging
+  before the pause, a checkpoint its staging, hot tier and forks before it drains; a refusal
+  leaves the instance `ready`. A reset's or a checkpoint's successor takes over its
+  predecessor's room, held from before the old VM goes, so nothing admitted meanwhile takes it.
 - **Idle exit never cuts work short**: `daemon::busy_with` (every `Backend::busy`) holds the
   daemon up while an instance lives, a build runs or a disk tier is still being written (and the
   supervisor's while a network exists: networks live in memory alone); a
   request's backend call counts as activity until it returns, even after its client left (the
   guard moves into the `spawn_blocking` closure, `http::blocking`); and `--idle-poweroff` powers
   off only after `ExitReason::Idle` and a finished shutdown — never on a signal or an error.
-- **Propel's own cache never refuses a start**: the pages its hugetlbfs hot files hold count
-  towards the backing's need, and when they alone leave too little for one instance, `serve`
-  evicts the oldest idle hot tiers whose disk tier is ready (never a hot-only one, never one a
-  live instance or a warm holds); only a host short even counting them exits 8.
+- **Propel's own cache never refuses a start or a request**: the pages its hugetlbfs hot files
+  hold count towards the backing's need, and when they alone leave too little for one instance,
+  `serve` evicts the oldest idle hot tiers whose disk tier is ready (never a hot-only one, never
+  one a live instance or a warm holds); only a host short even counting them exits 8. A running
+  daemon does the same for any request short of room (`evict_one`), so `spawn A; kill A; spawn
+  B` never ratchets a small host out of RAM.
+- **A manifest never names a host path:** every `artifacts.images[].path` must be the store's
+  own `images/sha256-<key>.ext4` or the rootfs of the snapshot's `assets_hash`
+  (`eligibility::image_path_problem`); anything else loads as malformed and is ineligible,
+  never stat'ed or opened, and a pull rewrites the publisher's paths (`confine_images`). A
+  public (URL) snapshot is pulled and restored only with `--trust-publisher`, recorded locally
+  (`tiers.remote.trusted`), never by the publisher's manifest.
+- **A killed instance stays killed:** a reset's or a checkpoint's successor is refused once its
+  predecessor was killed (the supervisor's kill tombstones, checked under the table lock).
 - **A bridge never trusts its VM's downloads or shells:** the WSL rootfs is pinned by sha256
   (a mismatch is `download_failed`, the file discarded), the daemon piped into the distro is
   checked against its sha256 there, every command Propel runs inside the distro passes its argv
