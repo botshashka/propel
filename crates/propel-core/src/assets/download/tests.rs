@@ -11,6 +11,36 @@ pub(crate) enum Reply {
     Io,
     /// Headers fine, body fails after these bytes.
     BrokenBody(Vec<u8>),
+    /// A file served like a CDN does: a `Range` request (`bytes=a-b`, `bytes=a-`, `bytes=-n`)
+    /// gets a 206 with its `Content-Range`, any other request the whole file.
+    Ranged(Vec<u8>),
+}
+
+/// The 206 (or 416) `Reply::Ranged` gives for `range`.
+fn ranged(file: &[u8], range: &str) -> HttpResponse {
+    let len = file.len() as u64;
+    let spec = range.strip_prefix("bytes=").unwrap();
+    let (a, b) = spec.split_once('-').unwrap();
+    let (first, last) = match (a.parse::<u64>().ok(), b.parse::<u64>().ok()) {
+        (None, Some(n)) => (len.saturating_sub(n), len - 1),
+        (Some(a), None) => (a, len - 1),
+        (Some(a), Some(b)) => (a, b.min(len - 1)),
+        _ => panic!("bad range {range}"),
+    };
+    if first > last || first >= len {
+        return HttpResponse {
+            status: 416,
+            headers: vec![],
+            body: Box::new(std::io::empty()),
+        };
+    }
+    HttpResponse {
+        status: 206,
+        headers: vec![("Content-Range".into(), format!("bytes {first}-{last}/{len}"))],
+        body: Box::new(std::io::Cursor::new(
+            file[first as usize..=last as usize].to_vec(),
+        )),
+    }
 }
 
 pub(crate) fn ok(body: &[u8]) -> Reply {
@@ -87,6 +117,16 @@ impl Transport for Fake {
                 headers: headers.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
                 body: Box::new(std::io::Cursor::new(body)),
             }),
+            Reply::Ranged(file) => Ok(
+                match headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("range")) {
+                    Some((_, r)) => ranged(&file, r),
+                    None => HttpResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: Box::new(std::io::Cursor::new(file)),
+                    },
+                },
+            ),
             Reply::BrokenBody(b) => Ok(HttpResponse {
                 status: 200,
                 headers: vec![],

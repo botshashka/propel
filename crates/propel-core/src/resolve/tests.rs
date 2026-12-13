@@ -221,6 +221,65 @@ fn a_fresh_resolution_fetches_verifies_and_locks_everything() {
     assert_eq!(&back, l);
 }
 
+/// A CDN that serves ranges: the Paperclip's context is read through them, the vanilla jar
+/// downloads beside it, and the lock is the one a server without ranges gives.
+#[test]
+fn a_ranged_paperclip_downloads_beside_its_vanilla_jar_to_the_same_lock() {
+    let plain = resolve(&env(), online(), &with_url(&full_recipe()), None, false).unwrap();
+    let e = env();
+    let t = online();
+    t.replies
+        .lock()
+        .unwrap()
+        .insert(REAL_PAPER_URL.into(), vec![Reply::Ranged(PAPER.clone())].into());
+    let out = resolve(&e, t.clone(), &with_url(&full_recipe()), None, false).unwrap();
+    assert_eq!(out.lock, plain.lock);
+    assert_eq!(out.downloads, 4);
+    let log = t.log.lock().unwrap().clone();
+    let ranged: Vec<_> = log
+        .iter()
+        .filter(|(u, h)| u == REAL_PAPER_URL && h.iter().any(|(k, _)| k == "range"))
+        .collect();
+    assert_eq!(ranged.len(), 1, "{log:?}");
+    let first_vanilla = log.iter().position(|(u, _)| u == VANILLA_URL).unwrap();
+    let whole_paper = log
+        .iter()
+        .position(|(u, h)| u == REAL_PAPER_URL && h.is_empty())
+        .unwrap();
+    let lp_api = log.iter().position(|(u, _)| *u == lp_versions_url()).unwrap();
+    assert!(
+        lp_api < first_vanilla && lp_api < whole_paper,
+        "downloads after the API calls: {log:?}"
+    );
+
+    // A jar whose whole differs from its ranges (a CDN swapping objects mid-build) is refused.
+    let e = env();
+    let t = online();
+    // Another context in ranges than in the verified jar.
+    let ctx = format!("{}\t{VANILLA_URL}\tmojang_26.3.jar\n", Sha256Hex::of(VANILLA));
+    let swapped = ctx.replace(
+        &Sha256Hex::of(VANILLA).to_string(),
+        &Sha256Hex::of(b"x").to_string(),
+    );
+    let other = crate::jar::tests::zip(&[
+        (crate::jar::DOWNLOAD_CONTEXT, swapped.as_bytes(), true),
+        ("tag", b"273", false),
+    ]);
+    t.replies.lock().unwrap().insert(
+        REAL_PAPER_URL.into(),
+        vec![Reply::Ranged(other), ok(&PAPER)].into(),
+    );
+    // The vanilla jar it named is the right one's bytes under another digest: refused.
+    t.replies
+        .lock()
+        .unwrap()
+        .insert(VANILLA_URL.into(), vec![ok(b"x")].into());
+    let err = resolve(&e, t, &with_url(&full_recipe()), None, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("differs from what its ranges said"), "{err}");
+}
+
 #[test]
 fn a_matching_lock_pins_remote_inputs_and_needs_no_network() {
     let e = env();
