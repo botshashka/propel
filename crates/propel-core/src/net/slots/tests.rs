@@ -129,11 +129,16 @@ fn egress_toggles_the_netns_default_route_and_nat_needs_host_rules_once() {
             format!("iptables -w -t filter -A PROPEL-FORWARD -o pvh+ {est} -j ACCEPT"),
             "iptables -w -t filter -A PROPEL-FORWARD -o pvh+ -j DROP".into(),
             "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 169.254.0.0/16 -j DROP".into(),
+            "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 168.63.129.16/32 -j DROP".into(),
             "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 10.0.0.0/8 -j DROP".into(),
             "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 172.16.0.0/12 -j DROP".into(),
             "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 192.168.0.0/16 -j DROP".into(),
             "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 100.64.0.0/10 -j DROP".into(),
             "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 127.0.0.0/8 -j DROP".into(),
+            "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 0.0.0.0/8 -j DROP".into(),
+            "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 192.0.0.0/24 -j DROP".into(),
+            "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 224.0.0.0/4 -j DROP".into(),
+            "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 240.0.0.0/4 -j DROP".into(),
             "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -j ACCEPT".into(),
             format!("iptables -w -t filter -C PROPEL-INPUT -i pvh+ {new} -j DROP"),
             "iptables -w -t filter -N PROPEL-INPUT".into(),
@@ -210,11 +215,16 @@ fn host_filter_rules_drop_new_connections_into_slots_and_onto_the_host() {
             // `nat` egress is the public internet only: cloud metadata, the LAN, Docker
             // bridges, CGNAT and loopback are dropped before the accept.
             "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 169.254.0.0/16 -j DROP",
+            "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 168.63.129.16/32 -j DROP",
             "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 10.0.0.0/8 -j DROP",
             "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 172.16.0.0/12 -j DROP",
             "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 192.168.0.0/16 -j DROP",
             "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 100.64.0.0/10 -j DROP",
             "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 127.0.0.0/8 -j DROP",
+            "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 0.0.0.0/8 -j DROP",
+            "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 192.0.0.0/24 -j DROP",
+            "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 224.0.0.0/4 -j DROP",
+            "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -d 240.0.0.0/4 -j DROP",
             "iptables -w -t filter -A PROPEL-FORWARD -i pvh+ -j ACCEPT",
             "iptables -w -t filter -A PROPEL-INPUT -i pvh+ -m conntrack ! --ctstate RELATED,ESTABLISHED -j DROP",
         ]
@@ -424,7 +434,7 @@ fn a_gvisor_slot_has_no_tap_and_isolates_its_veth() {
 }
 
 #[test]
-fn nat_blocked_covers_metadata_private_cgnat_and_loopback_only() {
+fn nat_blocked_covers_metadata_private_cgnat_loopback_and_special_ranges_only() {
     for ip in [
         "169.254.169.254",
         "10.0.0.1",
@@ -436,6 +446,12 @@ fn nat_blocked_covers_metadata_private_cgnat_and_loopback_only() {
         "100.64.0.1",
         "100.127.255.254",
         "127.0.0.1",
+        "168.63.129.16",
+        "0.0.0.0",
+        "192.0.0.170",
+        "224.0.0.251",
+        "239.255.255.250",
+        "255.255.255.255",
     ] {
         assert!(nat_blocked(ip.parse().unwrap()), "{ip}");
     }
@@ -447,6 +463,9 @@ fn nat_blocked_covers_metadata_private_cgnat_and_loopback_only() {
         "100.128.0.1",
         "198.18.0.53",
         "192.169.0.1",
+        "168.63.129.17",
+        "192.0.2.1",
+        "223.255.255.255",
     ] {
         assert!(!nat_blocked(ip.parse().unwrap()), "{ip}");
     }

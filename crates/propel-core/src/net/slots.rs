@@ -363,16 +363,24 @@ pub fn host_masquerade(net: &SlotNet) -> HostRule {
 }
 
 /// What `nat` egress never reaches: link-local (cloud metadata services at
-/// `169.254.169.254`), the RFC 1918 private ranges (the LAN, Docker bridges, a cloud VPC),
-/// carrier-grade NAT (`100.64.0.0/10`, Tailscale) and loopback. A guest's internet is the
-/// public internet only.
-pub const NAT_BLOCKED: [&str; 6] = [
+/// `169.254.169.254`), Azure's WireServer (`168.63.129.16`, its guest agent's channel, on a
+/// public address), the RFC 1918 private ranges (the LAN, Docker bridges, a cloud VPC),
+/// carrier-grade NAT (`100.64.0.0/10`, Tailscale), loopback, "this network" (`0.0.0.0/8`), the
+/// IETF protocol assignments (`192.0.0.0/24`), multicast and the reserved range with the
+/// broadcast address. A guest's internet is the public internet only (the ITs' mock network,
+/// `198.18.0.0/15`, stays reachable: it is benchmarking space, not a host's).
+pub const NAT_BLOCKED: [&str; 11] = [
     "169.254.0.0/16",
+    "168.63.129.16/32",
     "10.0.0.0/8",
     "172.16.0.0/12",
     "192.168.0.0/16",
     "100.64.0.0/10",
     "127.0.0.0/8",
+    "0.0.0.0/8",
+    "192.0.0.0/24",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
 ];
 
 /// Whether `ip` lies in a range `nat` egress never reaches ([`NAT_BLOCKED`]).
