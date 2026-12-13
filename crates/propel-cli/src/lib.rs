@@ -287,7 +287,17 @@ pub(crate) fn capacity_hint(e: PropelError, with: &str) -> PropelError {
         .and_then(|d| d.get("resource"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
-    if resource.starts_with("instances") || resource.starts_with("network slots") {
+    // Only memory is what a bigger VM gives: never slots, queued spawns or instances.
+    let unit = o
+        .details
+        .as_ref()
+        .and_then(|d| d.get("unit"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if matches!(unit, "slots" | "instances")
+        || resource.starts_with("instances")
+        || resource.contains("slots")
+    {
         return e;
     }
     let mut d = match o.details.take() {

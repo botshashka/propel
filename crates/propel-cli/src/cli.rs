@@ -340,6 +340,38 @@ pub struct SpawnArgs {
     pub metadata: Option<String>,
 }
 
+/// What followed `snap --fork`: a count, or (a bare `--fork` before the instance) its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForkArg {
+    Count(u32),
+    Instance(String),
+}
+
+fn parse_fork(s: &str) -> Result<ForkArg, String> {
+    match s.parse::<u32>() {
+        Ok(n) if n <= MAX_SPAWN_COUNT => Ok(ForkArg::Count(n)),
+        Ok(n) => Err(format!("{n} is not in 0..={MAX_SPAWN_COUNT}")),
+        Err(_) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+            Err(format!("{s} is not in 0..={MAX_SPAWN_COUNT}"))
+        }
+        Err(_) => Ok(ForkArg::Instance(s.to_owned())),
+    }
+}
+
+impl SnapArgs {
+    /// `(forks, instance)`: `snap --fork web` is one fork of `web`, as `snap web --fork` is.
+    pub fn forks_of(&self) -> Result<(u32, Option<&str>), propel_core::PropelError> {
+        match (&self.fork, self.instance.as_deref()) {
+            (None, i) => Ok((0, i)),
+            (Some(ForkArg::Count(n)), i) => Ok((*n, i)),
+            (Some(ForkArg::Instance(w)), None) => Ok((1, Some(w))),
+            (Some(ForkArg::Instance(w)), Some(i)) => Err(propel_core::PropelError::InvalidArgument(format!(
+                "--fork takes a count, not {w:?} (the instance is {i:?}): `propel snap {i} --fork N`"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct SnapArgs {
     /// Instance id/name (default: the only running instance).
@@ -351,12 +383,11 @@ pub struct SnapArgs {
     #[arg(
         long,
         value_name = "N",
-        default_value_t = 0,
         num_args = 0..=1,
         default_missing_value = "1",
-        value_parser = clap::value_parser!(u32).range(0..=i64::from(MAX_SPAWN_COUNT))
+        value_parser = parse_fork
     )]
-    pub fork: u32,
+    pub fork: Option<ForkArg>,
     /// How long the instance that carries on (and each fork) may take to be ready.
     #[arg(long, value_name = "DUR", default_value_t = READY_TIMEOUT)]
     pub timeout: HumanDuration,

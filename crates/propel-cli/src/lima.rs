@@ -206,7 +206,7 @@ impl Limactl for RealLimactl {
 
     fn attach(&self, args: &[&str]) -> Result<i32> {
         let st = self.command(args).status().map_err(|e| self.spawn_error(&e))?;
-        Ok(st.code().unwrap_or(1))
+        Ok(crate::bridge::exit_code(st))
     }
 }
 

@@ -319,7 +319,7 @@ impl Wslctl for RealWslctl {
         let mut c = Command::new(&self.program);
         c.args(args);
         let st = c.status().map_err(|e| self.spawn_error(&e))?;
-        Ok(st.code().unwrap_or(1))
+        Ok(crate::bridge::exit_code(st))
     }
 
     fn spawn(&self, args: &[&str]) -> Result<()> {

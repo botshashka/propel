@@ -1211,14 +1211,28 @@ fn instance_commands_parse_their_flags() {
     }
     let cli = Cli::try_parse_from(["propel", "checkpoint"]).unwrap();
     let Cmd::Snap(a) = cli.cmd else { panic!() };
-    assert_eq!((a.fork, a.timeout.as_millis(), a.name), (0, 30_000, None));
-    // `--fork` alone is one fork; an instance after it is still the instance.
-    let cli = Cli::try_parse_from(["propel", "snap", "a", "--fork"]).unwrap();
-    let Cmd::Snap(a) = cli.cmd else { panic!() };
-    assert_eq!((a.fork, a.instance.as_deref()), (1, Some("a")));
-    let cli = Cli::try_parse_from(["propel", "snap", "--fork", "3", "a"]).unwrap();
-    let Cmd::Snap(a) = cli.cmd else { panic!() };
-    assert_eq!((a.fork, a.instance.as_deref()), (3, Some("a")));
+    assert_eq!(
+        (a.forks_of().unwrap(), a.timeout.as_millis(), a.name.as_deref()),
+        ((0, None), 30_000, None)
+    );
+    // `--fork` alone is one fork, before or after the instance; with a count, the count.
+    let snap = |args: &[&str]| {
+        let cli = Cli::try_parse_from(["propel", "snap"].iter().chain(args)).unwrap();
+        let Cmd::Snap(a) = cli.cmd else { panic!() };
+        a
+    };
+    for (args, want) in [
+        (&["a", "--fork"][..], (1, Some("a"))),
+        (&["--fork", "a"], (1, Some("a"))),
+        (&["--fork"], (1, None)),
+        (&["--fork", "3", "a"], (3, Some("a"))),
+        (&["--fork=2", "a"], (2, Some("a"))),
+        (&["a", "--fork", "0"], (0, Some("a"))),
+    ] {
+        assert_eq!(snap(args).forks_of().unwrap(), want, "{args:?}");
+    }
+    // A word after `--fork` with an instance besides: neither is guessed.
+    assert!(snap(&["--fork", "b", "a"]).forks_of().is_err());
     // The backing is the daemon's (`serve --memory-backing`), not a spawn's.
     assert!(Cli::try_parse_from(["propel", "spawn", "s", "--memory-backing", "uffd"]).is_err());
     let cli = Cli::try_parse_from(["propel", "spawn", "s", "--no-inject-entropy", "--wait", "none"]).unwrap();
@@ -1258,6 +1272,17 @@ fn the_mac_memory_hint_goes_only_on_memory_refusals_without_a_hint() {
         "network slots: every slot is locked",
     ] {
         assert_eq!(hint(&mac_capacity_hint(cap(slots))), None, "{slots}");
+    }
+    // Counted in slots or queued spawns, whatever the resource says: no memory hint.
+    for unit in ["slots", "instances"] {
+        let e = PropelError::CapacityExhausted {
+            unit: unit.into(),
+            resource: "asleep gateways: --max-asleep 4 reached".into(),
+            need: 1,
+            available: 0,
+            retry_after_s: 5,
+        };
+        assert_eq!(hint(&mac_capacity_hint(e)), None, "{unit}");
     }
     // A hint of its own is kept; other errors pass through.
     let own = hinted(

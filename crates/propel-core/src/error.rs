@@ -69,7 +69,7 @@ pub enum PropelError {
         reasons: Vec<IneligibleReason>,
     },
 
-    #[error("capacity exhausted: {resource} needs {need}{}, {available}{} available", unit_suffix(.unit), unit_suffix(.unit))]
+    #[error("capacity exhausted: {resource} needs {need}{}, {available}{} available", unit_suffix(.unit, *.need), unit_suffix(.unit, *.available))]
     CapacityExhausted {
         resource: String,
         /// What `need` and `available` count (`pages`, `MiB`, `slots`, …); empty for none.
@@ -146,11 +146,13 @@ pub fn human_ms(ms: u64) -> String {
     }
 }
 
-fn unit_suffix(unit: &str) -> String {
-    if unit.is_empty() {
-        String::new()
-    } else {
-        format!(" {unit}")
+/// ` <unit>` after a count of `n`: singular for one of a counted thing ("1 slot", "1 page"),
+/// never for a measure ("1 MiB").
+fn unit_suffix(unit: &str, n: u64) -> String {
+    match unit {
+        "" => String::new(),
+        u if n == 1 && u != "MiB" => format!(" {}", u.strip_suffix('s').unwrap_or(u)),
+        u => format!(" {u}"),
     }
 }
 
@@ -372,6 +374,33 @@ pub fn is_timeout(e: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capacity_refusal_counts_in_its_unit_singular_for_one() {
+        let e = |unit: &str, need, available| {
+            PropelError::CapacityExhausted {
+                resource: "r".into(),
+                unit: unit.into(),
+                need,
+                available,
+                retry_after_s: 1,
+            }
+            .to_string()
+        };
+        assert_eq!(
+            e("slots", 1, 0),
+            "capacity exhausted: r needs 1 slot, 0 slots available"
+        );
+        assert_eq!(
+            e("pages", 2, 1),
+            "capacity exhausted: r needs 2 pages, 1 page available"
+        );
+        assert_eq!(
+            e("MiB", 1, 0),
+            "capacity exhausted: r needs 1 MiB, 0 MiB available"
+        );
+        assert_eq!(e("", 1, 0), "capacity exhausted: r needs 1, 0 available");
+    }
 
     #[test]
     fn timeouts_read_in_the_units_people_use() {

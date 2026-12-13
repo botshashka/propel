@@ -179,3 +179,14 @@ fn output_within_captures_or_kills() {
     .unwrap_err();
     assert!(e.to_string().contains("spawn: entity not found"), "{e}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_childs_exit_is_its_code_or_128_plus_its_signal() {
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(exit_code(std::process::ExitStatus::from_raw(3 << 8)), 3);
+    assert_eq!(exit_code(std::process::ExitStatus::from_raw(0)), 0);
+    // SIGKILL, SIGINT.
+    assert_eq!(exit_code(std::process::ExitStatus::from_raw(9)), 137);
+    assert_eq!(exit_code(std::process::ExitStatus::from_raw(2)), 130);
+}

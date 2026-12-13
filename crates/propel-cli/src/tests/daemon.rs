@@ -736,6 +736,32 @@ fn a_follow_ends_with_its_instance_and_fails_when_it_crashed() {
     let r = d.run(&["logs", "-f", &id]);
     t.join().unwrap();
     assert_eq!(r.code, 0, "{}", r.err);
+
+    // The stream ended before the daemon listed the VM's death: waited for, then a failure.
+    d.fake.state().exited.clear();
+    d.run(&["-q", "spawn", "lp-demo"]);
+    let id = d.fake.state().instances[0].id.clone();
+    let t = end(InstanceState::Ready, None);
+    let fake = d.fake.clone();
+    let late = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        fake.state().exited[0].state = InstanceState::Crashed;
+    });
+    let r = d.run(&["logs", "-f", &id]);
+    t.join().unwrap();
+    late.join().unwrap();
+    assert_eq!(r.code, ErrorCode::GuestCrashed.exit_code(), "{}", r.err);
+    assert!(r.err.contains(" crashed"), "{}", r.err);
+
+    // Its log ended and it stays `ready` (the server process exited, the VM runs on): a failure.
+    d.fake.state().exited.clear();
+    d.run(&["-q", "spawn", "lp-demo"]);
+    let id = d.fake.state().instances[0].id.clone();
+    let t = end(InstanceState::Ready, None);
+    let r = d.run(&["logs", "-f", &id]);
+    t.join().unwrap();
+    assert_eq!(r.code, ErrorCode::GuestCrashed.exit_code(), "{}", r.err);
+    assert!(r.err.contains("exited: its log ended"), "{}", r.err);
 }
 
 #[test]
@@ -744,10 +770,10 @@ fn a_spawn_that_rewarmed_its_snapshot_says_so() {
     i.timings_ms.warm = Some(1830.0);
     let plain = crate::ui::Style::PLAIN;
     let lines = crate::instances::spawned_lines(std::slice::from_ref(&i), plain, false, false);
-    assert!(lines[0].ends_with("warmed from disk in 1830 ms"), "{lines:?}");
+    assert!(lines[0].ends_with("memory warmed in 1830 ms"), "{lines:?}");
     // Verbose shows it among the timings instead.
     let lines = crate::instances::spawned_lines(&[i], plain, true, false);
-    assert!(!lines[0].contains("warmed from disk"), "{lines:?}");
+    assert!(!lines[0].contains("warmed"), "{lines:?}");
     assert!(lines.iter().any(|l| l.contains(" · warm 1830 ms")), "{lines:?}");
 
     // The spinner asks for the snapshot's hot tier first (an evicted one is re-warmed).

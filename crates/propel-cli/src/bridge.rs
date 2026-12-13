@@ -790,6 +790,16 @@ pub fn output_within(
 }
 
 /// The elapsed time of a setup, for its report.
+/// The exit code a shell reports for a child that ended with `st`: its own code, or 128 + the
+/// signal that killed it (Unix).
+pub fn exit_code(st: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    if let Some(sig) = std::os::unix::process::ExitStatusExt::signal(&st) {
+        return 128 + sig;
+    }
+    st.code().unwrap_or(1)
+}
+
 pub fn elapsed_ms(t0: Instant) -> u64 {
     u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
