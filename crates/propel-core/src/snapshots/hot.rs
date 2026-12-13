@@ -138,6 +138,9 @@ impl HotFile {
         src: &std::fs::File,
         cancel: &AtomicBool,
     ) -> Result<u64> {
+        // Its threads write disjoint pages only because the index is strictly increasing: never
+        // trust a caller for that (two threads on one page would alias the mapping).
+        index.validate().map_err(crate::chunks::ChunkError::into_propel)?;
         let w = self.writer();
         let count = index.pages.len();
         let next = AtomicUsize::new(0);
@@ -326,8 +329,9 @@ pub fn nonzero_runs(off: u64, data: &[u8]) -> Vec<(usize, usize)> {
 /// Allocates `len` bytes for a memory dump at `path` (created, or replaced) before the VM writes
 /// it: Firecracker keeps a file of the right size and overwrites it in place, so its dump then
 /// never waits on tmpfs allocating (and, on a `huge=always` mount, it gets 2 MiB pages). The
-/// space is taken now — admitted with the staging copy — before any player is drained. Where
-/// the filesystem can't allocate ahead, the file is only sized. Returns whether it allocated.
+/// space is taken now — admitted with the staging copy — before any player is drained: a full
+/// filesystem refuses here (`capacity_exhausted`), never mid-dump. Where the filesystem can't
+/// allocate ahead at all, the file is only sized. Returns whether it allocated.
 pub fn preallocate(path: &Path, len: u64) -> Result<bool> {
     let io = |e| PropelError::io("allocate", path, e);
     let _ = std::fs::remove_file(path);
@@ -341,12 +345,52 @@ pub fn preallocate(path: &Path, len: u64) -> Result<bool> {
         use std::os::fd::AsRawFd;
         let len_off = libc::off_t::try_from(len).map_err(|_| io(std::io::ErrorKind::InvalidInput.into()))?;
         // SAFETY: fallocate on an open descriptor; it only allocates the file's blocks.
-        if len > 0 && unsafe { libc::fallocate(f.as_raw_fd(), 0, 0, len_off) } == 0 {
+        if len > 0 && unsafe { libc::fallocate(f.as_raw_fd(), 0, 0, len_off) } != 0 {
+            let e = std::io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EOPNOTSUPP | libc::ENOSYS) => {}
+                Some(libc::ENOSPC) => {
+                    drop(f);
+                    let _ = std::fs::remove_file(path);
+                    let dir = path.parent().unwrap_or(path);
+                    return Err(PropelError::CapacityExhausted {
+                        unit: "MiB".into(),
+                        resource: format!("space for the memory dump in {}", dir.display()),
+                        need: len >> 20,
+                        available: free_bytes(dir) >> 20,
+                        retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
+                    });
+                }
+                _ => {
+                    drop(f);
+                    let _ = std::fs::remove_file(path);
+                    return Err(io(e));
+                }
+            }
+        } else if len > 0 {
             return Ok(true);
         }
     }
     f.set_len(len).map_err(io)?;
     Ok(false)
+}
+
+/// The bytes free (to an unprivileged writer) on the filesystem holding `dir`; 0 when unknown.
+#[cfg(target_os = "linux")]
+fn free_bytes(dir: &Path) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return 0;
+    };
+    let mut st = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+    // SAFETY: statvfs fills the struct it is given, for a NUL-terminated path.
+    if unsafe { libc::statvfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return 0;
+    }
+    // SAFETY: initialised by the successful call above.
+    let st = unsafe { st.assume_init() };
+    #[allow(clippy::useless_conversion)] // c_ulong / fsblkcnt_t: 32 bits on some targets
+    u64::from(st.f_bavail).saturating_mul(u64::from(st.f_frsize))
 }
 
 /// What installing a hot tier did.
@@ -662,11 +706,12 @@ pub trait HotEnv {
     /// A hot file of `kind` was removed: hand back what nothing uses now.
     fn release(&self, kind: &HotKind);
     /// Allocates the staging file a VM's memory is about to be dumped to (`bytes`, the guest's
-    /// memory: [`preallocate`]), its room already held. Nothing by default (tests, a store
-    /// outside the real run dir: the dump makes the file).
-    fn stage(&self, path: &Path, bytes: u64) -> Result<()> {
+    /// memory: [`preallocate`]), its room already held. Whether it allocated: the file then
+    /// holds that RAM itself. Nothing by default (tests, a store outside the real run dir: the
+    /// dump makes the file).
+    fn stage(&self, path: &Path, bytes: u64) -> Result<bool> {
         let _ = (path, bytes);
-        Ok(())
+        Ok(false)
     }
     /// Holds `bytes` of RAM for `what` (a build's 4 KiB boot and its tmpfs staging copy) against
     /// every other admission until the returned guard drops, idle hot tiers evicted on a
@@ -822,8 +867,8 @@ impl HotEnv for SystemHot {
     fn release(&self, _: &HotKind) {
         crate::instance::linux::release_pool(&self.store.run, 0);
     }
-    fn stage(&self, path: &Path, bytes: u64) -> Result<()> {
-        preallocate(path, bytes).map(drop)
+    fn stage(&self, path: &Path, bytes: u64) -> Result<bool> {
+        preallocate(path, bytes)
     }
 }
 
@@ -959,6 +1004,8 @@ pub mod linux {
         let mut want = vec![(store.shm(), "tmpfs")];
         if hugetlb {
             want.push((store.hugetlbfs(), "hugetlbfs"));
+            // A checkpoint's dump goes there: never into `/run` itself, which a dump overflows.
+            want.push((store.dump_dir(), "tmpfs"));
         }
         let missing = |(p, t): &(std::path::PathBuf, &str)| {
             std::fs::canonicalize(p).map_or(true, |c| !mounted(&info, &c, t))
@@ -1137,6 +1184,10 @@ mod tests {
         let dump = store.dump_staging("op_T").join("mem");
         std::fs::create_dir_all(dump.parent().unwrap()).unwrap();
         assert!(preallocate(&dump, 4 * PAGE).unwrap(), "tmpfs allocates ahead");
+        // More than the mount holds (`size=50%`): refused up front, the file gone.
+        let e = preallocate(&dump, 1 << 50).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted, "{e}");
+        assert!(!dump.exists());
         std::fs::remove_dir_all(dump.parent().unwrap()).unwrap();
         for m in [store.hugetlbfs(), store.shm(), store.dump_dir()] {
             let c = std::ffi::CString::new(m.to_string_lossy().as_bytes()).unwrap();
@@ -1408,10 +1459,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_tmpfs_hot_file_leaves_its_zero_blocks_unwritten() {
-        use std::os::unix::fs::MetadataExt;
-        let d = tempfile::tempdir_in("/dev/shm")
-            .or_else(|_| tempfile::tempdir())
-            .unwrap();
+        let shm = tempfile::tempdir_in("/dev/shm");
+        let on_shm = shm.is_ok();
+        let d = shm.or_else(|_| tempfile::tempdir()).unwrap();
         let p = d.path().join("hot.mem");
         let mut h = HotFile::create(&HotKind::Tmpfs, &p, 2 * PAGE).unwrap();
         // One 2 MiB page: a single non-zero byte in its first 4 KiB, the rest zero.
@@ -1419,9 +1469,14 @@ mod tests {
         page[100] = 7;
         h.write_at(0, &page).unwrap();
         let f = h.finish().unwrap();
-        let blocks = std::fs::metadata(&f).unwrap().blocks() * 512;
-        // A filesystem that allocates by 4 KiB (tmpfs) holds one block, not the whole 2 MiB.
-        assert!(blocks < PAGE, "{blocks} bytes allocated for 4 KiB of data");
+        // Linux's tmpfs allocates by 4 KiB: it holds one block, not the whole 2 MiB. Only there:
+        // a fallback directory (APFS on macOS, any other filesystem) may allocate around a
+        // sparse write, which says nothing about what was written.
+        if cfg!(target_os = "linux") && on_shm {
+            use std::os::unix::fs::MetadataExt;
+            let blocks = std::fs::metadata(&f).unwrap().blocks() * 512;
+            assert!(blocks < PAGE, "{blocks} bytes allocated for 4 KiB of data");
+        }
         let back = std::fs::read(&f).unwrap();
         assert_eq!(back[100], 7);
         assert!(back.iter().enumerate().all(|(i, &b)| i == 100 || b == 0));

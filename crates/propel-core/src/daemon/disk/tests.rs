@@ -149,6 +149,18 @@ fn restores_in_flight_hold_compression_until_they_end() {
     drop(b);
     assert!(waiter.join().unwrap() >= Duration::from_millis(120));
     assert!(!r.active());
+    // A rush lets compression go on (and wakes a waiter) while a restore runs.
+    let jobs = DiskJobs::new(Fx::new().store, Placement::Threads { nice: false });
+    let restoring = jobs.restores().begin();
+    let rushing = {
+        jobs.restores().lock().rushes += 1;
+        Rushing(&jobs)
+    };
+    assert!(!jobs.restores().active());
+    jobs.restores().wait_idle(&AtomicBool::new(false));
+    drop(rushing);
+    assert!(jobs.restores().active());
+    drop(restoring);
 }
 
 #[test]
@@ -172,6 +184,33 @@ fn a_job_on_threads_pauses_between_pages_while_a_restore_runs() {
     jobs.cancel(B);
     assert_eq!(jobs.pending(), 0);
     assert!(snapshots::disk_pending(&fx.load(B)));
+    drop(restoring);
+}
+
+#[test]
+fn a_rush_finishes_disk_tiers_while_a_restore_runs() {
+    let fx = Fx::new();
+    fx.pending(A, 8);
+    let jobs = DiskJobs::new(fx.store.clone(), Placement::Threads { nice: false });
+    let restoring = jobs.restores().begin();
+    jobs.start(A);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(jobs.pending(), 1, "paused by the restore");
+    // The rush overrides the pause only while it runs.
+    assert!(jobs.rush(&[A.to_owned()], Duration::from_secs(30)));
+    assert!(snapshots::disk_ready(&fx.load(A)));
+    assert!(jobs.restores().active(), "the restore pauses compression again");
+    // One with no job running starts it; nothing to rush returns at once.
+    fx.pending(B, 4);
+    assert!(jobs.rush(&[B.to_owned()], Duration::from_secs(30)));
+    assert!(snapshots::disk_ready(&fx.load(B)));
+    assert!(jobs.rush(&[], Duration::ZERO));
+    // Out of time: false, the job left running (paused again), and cancellable.
+    let c = "snp_01JQ7Z0000000000000000000C";
+    fx.pending(c, 64);
+    assert!(!jobs.rush(&[c.to_owned()], Duration::ZERO));
+    jobs.cancel(c);
+    assert_eq!(jobs.pending(), 0);
     drop(restoring);
 }
 
@@ -239,10 +278,12 @@ mod helper_process {
         let r = Arc::new(Restores::default());
         let ix = helper::compress(&exe, None, &mem, &out, &AtomicBool::new(false), &r).unwrap();
         assert_eq!(ix, want);
-        assert!(
-            !out.with_file_name("out.index").exists(),
-            "its index file is removed"
-        );
+        let left: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .filter(|n| n.contains(crate::store::MEM_INDEX))
+            .collect();
+        assert!(left.is_empty(), "its index file is removed: {left:?}");
         // Stopped while a restore runs: it finishes only after the restore ends.
         let restoring = r.begin();
         let (r2, exe2, mem2, out2) = (r.clone(), exe.clone(), mem.clone(), out.clone());
@@ -282,7 +323,7 @@ mod helper_process {
             &r,
         )
         .unwrap_err();
-        assert!(e.to_string().contains("out.index"), "{e}");
+        assert!(e.to_string().contains(crate::store::MEM_INDEX), "{e}");
         // Cancelled: killed at once.
         let cancel = Arc::new(AtomicBool::new(false));
         let (c2, exe, mem2, out2) = (

@@ -1782,3 +1782,53 @@ fn a_prewarm_picks_the_last_used_snapshot_and_yields_to_its_tier_lock() {
             .is_none()
     );
 }
+
+/// A request short of room has the disk tiers of idle hot tiers finished only when evicting
+/// them (with what can go now) could cover it; never a memory-only one, a live one or its own.
+#[test]
+fn pending_disk_tiers_are_finished_for_a_shortfall_they_could_cover() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let a = fx.with_disk(Some("a"), 1, 1);
+    let mut p = fx.snapshot(Some("p"), 2, 2);
+    mark_disk_pending(&mut p);
+    write_manifest(s, &p).unwrap();
+    let only = fx.snapshot(Some("m"), 3, 3);
+    assert!(disk_pending(&p) && hot_state(&p) == HotState::Present);
+    assert!(!disk_pending(&only));
+    let mib =
+        |m: &Manifest| crate::hugepool::pages_for_bytes(m.artifacts.mem.bytes) * crate::backing::HUGEPAGE_MIB;
+    let short = |unit: &str, need: u64, available: u64| PropelError::CapacityExhausted {
+        unit: unit.into(),
+        resource: "x".into(),
+        need,
+        available,
+        retry_after_s: 1,
+    };
+    let both = mib(&a) + mib(&p);
+    assert_eq!(
+        evictable_once_written(s, &[], &short("MiB", both, 0)),
+        [p.id.clone()]
+    );
+    let pages = both / crate::backing::HUGEPAGE_MIB;
+    assert_eq!(
+        evictable_once_written(s, &[], &short("pages", pages, 0)),
+        [p.id.clone()]
+    );
+    // More than both together: nothing is rushed for nothing.
+    assert!(evictable_once_written(s, &[], &short("MiB", both + 1, 0)).is_empty());
+    // Not what the request restores from, not slots, not another error.
+    assert!(evictable_once_written(s, &[p.id.as_str()], &short("MiB", 1, 0)).is_empty());
+    assert!(evictable_once_written(s, &[], &short("slots", 2, 1)).is_empty());
+    assert!(evictable_once_written(s, &[], &PropelError::Internal("x".into())).is_empty());
+    // A live instance restores from it: never.
+    let live = live_instance(s, &p);
+    assert!(evictable_once_written(s, &[], &short("MiB", 1, 0)).is_empty());
+    drop(live);
+    // Once written, it is plainly evictable instead.
+    let mut p = load(s, &p.id).unwrap();
+    let hot = PathBuf::from(&p.artifacts.mem.tiers.hot.as_ref().unwrap().path);
+    write_disk_tier(s, &mut p, &hot).unwrap();
+    assert!(evictable_once_written(s, &[], &short("MiB", 1, 0)).is_empty());
+    assert!(eviction_could_help(s, &[], &short("MiB", both, 0)));
+}

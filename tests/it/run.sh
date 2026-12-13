@@ -1895,7 +1895,10 @@ cmd_it17() {
     disk_ready "it17p-$n"
     sp snapshots rm "it17p-$n" > /dev/null || die "IT-17: snapshots rm it17p-$n"
   done
-  log "IT-17 (a2): ${IT17_SNAPS:-8} snaps: blink $(jq -r 'select(.it == "it17p") | .blink_ms' "$IT/results.jsonl" | pstats) ms; post-snap spawn api→ready $(jq -r 'select(.it == "it17p") | .post_snap_spawn_ms' "$IT/results.jsonl" | pstats) ms"
+  # This run's answers only: results.jsonl keeps earlier runs' rows.
+  blinks=$(for n in $(seq 1 "${IT17_SNAPS:-8}"); do jq -r .timings_ms.blink "$IT/it17-p$n.json"; done | pstats)
+  spawns=$(for n in $(seq 1 "${IT17_SNAPS:-8}"); do jq -r .timings_ms.api_to_ready "$IT/it17-p$n-spawn.json"; done | pstats)
+  log "IT-17 (a2): ${IT17_SNAPS:-8} snaps: blink $blinks ms; post-snap spawn api→ready $spawns ms"
 
   # (b) -----------------------------------------------------------------------------------------
   f=$IT/it17-b.json

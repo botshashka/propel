@@ -1008,14 +1008,17 @@ pub fn evictable_hot(store: &Store) -> Vec<Evictable> {
 }
 
 fn evictable_as(store: &Store, kind: Option<&HotKind>) -> Vec<Evictable> {
+    idle_hot(store, |m| hot_evictable_as(m, kind))
+}
+
+/// The hot tiers `keep` admits that no live instance restores from, oldest first.
+fn idle_hot(store: &Store, keep: impl Fn(&Manifest) -> bool) -> Vec<Evictable> {
     let instances = crate::instance::list_here(&store.instances());
     let mut v: Vec<Manifest> = list(store)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|e| e.manifest.ok())
-        .filter(|m| {
-            hot_evictable_as(m, kind) && crate::instance::dependents_in(&instances, &m.id).next().is_none()
-        })
+        .filter(|m| keep(m) && crate::instance::dependents_in(&instances, &m.id).next().is_none())
         .collect();
     v.sort_by(|a, b| newest_first(b, a));
     v.into_iter()
@@ -1066,6 +1069,40 @@ pub fn evict_one_for(
 /// refusal `short` names (in 2 MiB pages or MiB: either frees RAM, and a hot tier's pages go
 /// back to the kernel). One for anything else (slots, queued spawns) never evicts.
 pub fn eviction_could_help(store: &Store, except: &[&str], short: &PropelError) -> bool {
+    let Some(short_mib) = shortfall_mib(short) else {
+        return false;
+    };
+    let evictable = mib_of(&evictable_as(store, None), except);
+    evictable > 0 && evictable >= short_mib
+}
+
+/// The idle hot tiers (but `except`'s) whose disk tier is still to be written, when evicting
+/// them once it is — with every idle tier evictable now — could cover refusal `short`: what a
+/// request short of room has finished ([`crate::daemon::disk::DiskJobs::rush`]) before it is
+/// refused. Empty when they couldn't, or there are none.
+pub fn evictable_once_written(store: &Store, except: &[&str], short: &PropelError) -> Vec<String> {
+    let Some(short_mib) = shortfall_mib(short) else {
+        return Vec::new();
+    };
+    let pending: Vec<Evictable> = idle_hot(store, |m| {
+        m.state == SnapshotState::Ready
+            && !crate::eligibility::has_unsupported_values(m)
+            && disk_pending(m)
+            && hot_state(m) == HotState::Present
+    })
+    .into_iter()
+    .filter(|c| !except.contains(&c.id.as_str()))
+    .collect();
+    let all = mib_of(&pending, except) + mib_of(&evictable_as(store, None), except);
+    if pending.is_empty() || all < short_mib {
+        return Vec::new();
+    }
+    pending.into_iter().map(|c| c.id).collect()
+}
+
+/// How far short capacity refusal `short` is, in MiB (2 MiB pages or MiB: either is RAM, and a
+/// hot tier's pages go back to the kernel); `None` for anything else (slots, queued spawns).
+fn shortfall_mib(short: &PropelError) -> Option<u64> {
     let PropelError::CapacityExhausted {
         unit,
         need,
@@ -1073,19 +1110,21 @@ pub fn eviction_could_help(store: &Store, except: &[&str], short: &PropelError) 
         ..
     } = short
     else {
-        return false;
+        return None;
     };
-    let short_mib = match unit.as_str() {
-        "pages" => need.saturating_sub(*available) * crate::backing::HUGEPAGE_MIB,
-        "MiB" => need.saturating_sub(*available),
-        _ => return false,
-    };
-    let evictable: u64 = evictable_as(store, None)
+    match unit.as_str() {
+        "pages" => Some(need.saturating_sub(*available) * crate::backing::HUGEPAGE_MIB),
+        "MiB" => Some(need.saturating_sub(*available)),
+        _ => None,
+    }
+}
+
+fn mib_of(tiers: &[Evictable], except: &[&str]) -> u64 {
+    tiers
         .iter()
         .filter(|c| !except.contains(&c.id.as_str()))
         .map(|c| c.pages * crate::backing::HUGEPAGE_MIB)
-        .sum();
-    evictable > 0 && evictable >= short_mib
+        .sum()
 }
 
 /// Drops snapshot `id`'s hot tier, if it still can go ([`hot_evictable_as`]): its manifest is
@@ -1535,6 +1574,9 @@ pub fn prune(
         if Store::is_image_tmp(&file_name(&p)) || is_temp(&p) {
             plan.path(p, PruneReason::Leftover);
         }
+    }
+    for p in stamp::stale_records(store) {
+        plan.path(p, PruneReason::Leftover);
     }
     for dir in [store.blobs_dir(), store.snapshots_dir(), store.home.clone()] {
         for p in children(&dir).into_iter().filter(|p| is_temp(p)) {

@@ -152,3 +152,28 @@ fn main_never_holds_the_stdio_locks() {
         "main.rs must not lock stdout/stderr:\n{code}"
     );
 }
+
+/// The daemon's disk-tier helper is this binary run with exactly this argv
+/// (`propel_core::daemon::disk::helper`): renaming a flag here would break it.
+#[test]
+fn debug_compress_takes_the_daemons_helper_argv() {
+    let d = tempfile::tempdir().unwrap();
+    let (mem, out, index) = (d.path().join("mem"), d.path().join("out"), d.path().join("ix"));
+    let mut body = vec![0u8; 4 << 20];
+    body[0] = 7;
+    body[(4 << 20) - 1] = 9;
+    std::fs::write(&mem, &body).unwrap();
+    Command::cargo_bin("propel")
+        .unwrap()
+        .args(["debug", "compress", "--src"])
+        .arg(&mem)
+        .arg("--out")
+        .arg(&out)
+        .arg("--index")
+        .arg(&index)
+        .assert()
+        .success();
+    let ix = propel_core::chunks::ChunkIndex::from_json(&std::fs::read(&index).unwrap()).unwrap();
+    assert_eq!(ix.total_bytes, 4 << 20);
+    assert_eq!(std::fs::metadata(&out).unwrap().len(), ix.stored_bytes());
+}

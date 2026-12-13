@@ -151,6 +151,21 @@ fn prep(id: &str, uds: &std::path::Path) {
     }
 }
 
+/// Starts a committed snapshot's disk tier when dropped: on the checkpoint's success, after the
+/// successor and the forks; on any failure after the commit, at once.
+struct DiskAfter {
+    disk: Option<Arc<super::super::disk::DiskJobs>>,
+    id: String,
+}
+
+impl Drop for DiskAfter {
+    fn drop(&mut self) {
+        if let Some(d) = &self.disk {
+            d.start(&self.id);
+        }
+    }
+}
+
 impl Inner {
     /// The instance thread's side: the job run on its VM. An error with the VM handed back left
     /// it `ready` (its clients let in again); one without came after the pause.
@@ -360,9 +375,22 @@ impl Inner {
         let staging = store.mem_staging(&kind, &op);
         std::fs::create_dir_all(&staging).map_err(|e| PropelError::io("create", &staging, e))?;
         let _staging = RemoveOnDrop::new(&staging);
-        if self.cfg.gvisor.is_none() {
-            env.stage(&StagingDir::new(&staging).mem(), mem_bytes)?;
-        }
+        let staging_room =
+            if self.cfg.gvisor.is_none() && env.stage(&StagingDir::new(&staging).mem(), mem_bytes)? {
+                // The allocated file holds its RAM itself now (shmem, gone from `MemAvailable`):
+                // only a tmpfs hot tier's room stays held, or everything admitted until the dump
+                // would count the staging copy twice.
+                instance::linux::replace_room(
+                    self.run(),
+                    staging_room,
+                    Reservation::Ram {
+                        bytes: hot_ram,
+                        fc_pid: None,
+                    },
+                )?
+            } else {
+                staging_room
+            };
         timings.stage = Some(ms(t));
         // 1b. `prep` (GC, dropped caches) only when asked, and while the players still play.
         if req.prep {
@@ -519,6 +547,12 @@ impl Inner {
         .map_err(&failed)?;
         crate::snapshots::commit(store, &snap_staging, &m).map_err(&failed)?;
         snap_guard.disarm();
+        // Its disk tier is written whatever happens next: a successor or a fork that fails must
+        // never leave it hot-only (unevictable, and gone with a reboot).
+        let disk_after = DiskAfter {
+            disk: crate::snapshots::disk_pending(&m).then(|| self.disk.clone()),
+            id: m.id.clone(),
+        };
         hot_guard.path = None;
         timings.commit = Some(ms(t));
         crate::logln!(
@@ -615,9 +649,7 @@ impl Inner {
         drop(plan);
         // 9. The disk tier, only now: compressing beside the successor's and the forks'
         // restores would double their page-fault latency.
-        if crate::snapshots::disk_pending(&m) {
-            self.disk.start(&m.id);
-        }
+        drop(disk_after);
         timings.total = Some(ms(t0));
         let snapshot = super::convert::snapshot(store, &m, &self.cfg.host, jiff::Timestamp::now());
         crate::logln!(

@@ -235,6 +235,15 @@ pub fn hold_room(run_dir: &Path, res: Reservation) -> Result<Placeholder> {
     hold_room_locked(run_dir, res)
 }
 
+/// Swaps the room `old` holds for `res` (no more than it held: nothing is admitted) under
+/// `hot.lock`, so nothing admitted meanwhile sees neither or both.
+pub fn replace_room(run_dir: &Path, old: Placeholder, res: Reservation) -> Result<Placeholder> {
+    let _l = hot_lock(run_dir)?;
+    let new = hold_room_locked(run_dir, res)?;
+    drop(old);
+    Ok(new)
+}
+
 /// [`hold_room`] for a caller that already holds `hot.lock` (and admitted `res` under it).
 pub fn hold_room_locked(run_dir: &Path, res: Reservation) -> Result<Placeholder> {
     placeholder(&instances_dir(run_dir), res)
@@ -1157,6 +1166,28 @@ mod tests {
         // A plain admission takes nothing over.
         let a = admit(run.path(), &dir, &id, res).unwrap();
         assert_eq!(a.reservation(), res);
+    }
+
+    #[test]
+    fn a_replaced_room_counts_only_what_it_holds_now() {
+        let run = tempfile::tempdir().unwrap();
+        let root = instances_dir(run.path());
+        std::fs::create_dir_all(&root).unwrap();
+        let ram = |bytes| Reservation::Ram { bytes, fc_pid: None };
+        let held = hold_room(run.path(), ram(3 << 20)).unwrap();
+        assert_eq!(outstanding_here(&root, &[]), (0, 3 << 20));
+        // A staging file allocated: only the tmpfs hot tier's part stays held.
+        let held = replace_room(run.path(), held, ram(1 << 20)).unwrap();
+        assert_eq!(outstanding_here(&root, &[]), (0, 1 << 20));
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            1,
+            "the old one is gone"
+        );
+        let held = replace_room(run.path(), held, ram(0)).unwrap();
+        assert_eq!(outstanding_here(&root, &[]), (0, 0));
+        drop(held);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
 
     #[test]

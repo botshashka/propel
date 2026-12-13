@@ -115,8 +115,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   and spawns share it, `rm`/`prune`/`warm` take it alone; `run/locks/bake-<key>.lock` makes
   concurrent builds of one image bake it once; `run/warm/<id>.lock` orders preparing a hot tier
   against restores using it; `run/dump/<op>` is a hugetlbfs host's snapshot staging, a tmpfs
-  mounted `huge=always` (plain tmpfs where refused), beside `run/shm`, never in it, so small
-  files stay small; `verified/` holds image stamps; `last-used` the MRU snapshot), `hugepool` (2 MiB pool arithmetic and sysfs; Propel releases only the
+  mounted `huge=always` (plain tmpfs where refused) at the daemon's start (after its sweep) and
+  required before a hugetlbfs hot tier or a dump, beside `run/shm`, never in it, so small
+  files stay small; `verified/` holds image stamps (`prune` drops records whose file is gone or garbled); `last-used` the MRU snapshot), `hugepool` (2 MiB pool arithmetic and sysfs; Propel releases only the
   pages it grew; `files_pages` counts what its own hot files hold: the probe and `backing` credit
   those towards the one-snapshot-plus-one-instance need, so a restart never refuses over its own
   cache), `vm` (the `RunningVm` → `PausedVm` typestate and the
@@ -131,12 +132,14 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   maps the staging file, skips holes and zero pages and copies on up to 4 threads; `fill_chunks`
   decompresses a disk tier on up to 4 threads straight into the hot file, a tmpfs one leaving
   its all-zero 4 KiB runs unwritten; `preallocate` (`HotEnv::stage`) fallocates a dump's staging
-  file at admission — Firecracker truncates only a file of the wrong size — the disk tier,
+  file at admission (Firecracker truncates only a file of the wrong size; `ENOSPC` refuses with
+  `capacity_exhausted`, and a checkpoint then holds only its tmpfs hot tier's room, the file
+  holding its own), the disk tier,
   `warm` (`Verify::Full`; a spawn's `ensure_hot` re-warm is `Verify::TrustStamps`:
   `snapshots::stamp` skips re-hashing a server or rootfs image whose dev/inode, size, mtime and
   ctime match what was recorded when it last hashed right — recorded only if unchanged across
   that hash; never for a pull, a push, `snapshots warm` or `prune --verify`), `prewarm_pick` /
-  `prewarm` (`serve`'s start: the last used (`mark_used`) else the newest, under the tier lock
+  `prewarm` (`serve`'s start: the last used (`mark_used`), else with none recorded the newest, under the tier lock
   taken without waiting), `rm`, `prune` (expired and stale by default; `keep_expired` / `keep_stale`), `ensure_hot`,
   `make_hot_headroom`: a tight `serve` start evicts the oldest idle hugetlbfs hot tiers whose disk
   tier is ready, never a hot-only one; `evict_one`: a running daemon short of room — a spawn, a
@@ -234,8 +237,12 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   background disk-tier jobs (`Placement`: a `propel debug compress` helper process placed by
   `pre_exec` in the `propel/disk` cgroup with `cpu.idle = 1` (`fc::cgroup::IdleCgroup`; threads
   can't join a domain cgroup), else threads at nice 19; 4 threads either way, paused while
-  `Restores` counts a restore in flight — `plan()` and a wake hold a `Restoring` — by SIGSTOP /
-  SIGCONT of the helper or between pages), `convert` / `sweep` the store-side pieces. `daemon::supervisor` (Linux) is the real backend: one thread per instance
+  `Restores` counts a restore in flight — `plan()` (from after a rebuild) and a wake hold a
+  `Restoring` — by SIGSTOP / SIGCONT of the helper or between pages; `DiskJobs::rush` overrides
+  the pause and sets the cgroup's `cpu.idle = 0` until the named jobs end: the supervisor's
+  `evict_idle_hot`, short of room with nothing evictable, rushes the idle hot tiers whose disk
+  tier is pending when evicting them could cover it (`snapshots::evictable_once_written`), for
+  at most `RUSH_WAIT`), `convert` / `sweep` the store-side pieces. `daemon::supervisor` (Linux) is the real backend: one thread per instance
   under `boot::with_cancel`, startup `reconcile`, shutdown back to baseline;
   `daemon::supervisor::durable` is the volume-backed side: `spawn --volume`, `hibernate`
   (flush → prep → pause → snapshot → compress → commit, then the superseded snapshot goes),
@@ -245,8 +252,11 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   pause, persisted in the record; `wake_hook` runs `wake` on a thread; `reconcile_gateways`
   re-binds them at start; `PUT …/wake` sets the `WakePolicy`); the start's pre-warm
   (`start_prewarm`: one thread, only if `precheck` admits the hot tier plus one instance, through
-  a `SystemHot { evict: false }`; every other restore, build, `rm`, `prune`, `warm`, checkpoint
-  and the shutdown `yield_prewarm` it, cancelled between chunks; `serve --no-prewarm`); `daemon::remote` is the daemon's store (`Remote`: the lease renewer thread, background
+  a `SystemHot { evict: false }`; every other restore (wakes, `spawn --volume` and hibernates
+  too), build, `rm`, `prune`, `warm`, `volumes rm`, checkpoint and the shutdown `yield_prewarm`
+  it, cancelled between chunks, while a restore of its own snapshot joins it uncancelled;
+  `serve --no-prewarm`); a checkpoint's `DiskAfter` starts its snapshot's disk tier after the
+  successor and forks, or at once on any failure after the commit; `daemon::remote` is the daemon's store (`Remote`: the lease renewer thread, background
   `PushJobs` retried 1 s → 60 s and counted in `busy`, `Health.remote`);
   `daemon::supervisor::remote` is push (`drop_local` refused `in_use` while instances restore
   from it), pull and `prune --remote`; a spawn, reset or wake of a remote-only snapshot opens
@@ -431,8 +441,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   hold count towards the backing's need, and when they alone leave too little for one instance,
   `serve` evicts the oldest idle hot tiers whose disk tier is ready (never a hot-only one, never
   one a live instance or a warm holds); only a host short even counting them exits 8. A running
-  daemon does the same for any request short of room (`evict_one`), so `spawn A; kill A; spawn
-  B` never ratchets a small host out of RAM.
+  daemon does the same for any request short of room (`evict_one`), first finishing the disk
+  tiers of idle hot tiers that are still being written when that could cover it
+  (`DiskJobs::rush`), so `spawn A; kill A; spawn B` never ratchets a small host out of RAM.
 - **A manifest never names a host path:** every `artifacts.images[].path` must be the store's
   own `images/sha256-<key>.ext4` or the rootfs of the snapshot's `assets_hash`
   (`eligibility::image_path_problem`); anything else loads as unusable (never restored, and kept

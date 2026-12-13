@@ -123,6 +123,24 @@ pub fn forget(store: &Store, path: &Path) {
     let _ = std::fs::remove_file(record_path(store, path));
 }
 
+/// The records `prune` removes: unreadable ones and those whose file is gone (an image removed
+/// by `rm` or `prune`). A record of a file that exists stays, whatever it says: one that no
+/// longer matches is never trusted anyway ([`unchanged`]).
+pub fn stale_records(store: &Store) -> Vec<std::path::PathBuf> {
+    let Ok(rd) = std::fs::read_dir(store.verified_dir()) else {
+        return Vec::new();
+    };
+    rd.filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter(|p| {
+            let rec = std::fs::read(p)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<Record>(&raw).ok());
+            rec.is_none_or(|r| std::fs::symlink_metadata(&r.path).is_err())
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +197,27 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
         assert!(!unchanged(&s, &p, &sha, 8));
         assert!(Stamp::at(&p).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn records_of_gone_files_and_garbled_ones_are_stale() {
+        let (d, s) = store();
+        assert!(stale_records(&s).is_empty(), "no verified dir: none");
+        let (kept, gone) = (d.path().join("kept"), d.path().join("gone"));
+        for p in [&kept, &gone] {
+            std::fs::write(p, b"abcd").unwrap();
+            record_now(&s, p, &Sha256Hex::of(b"abcd"), 4);
+        }
+        std::fs::remove_file(&gone).unwrap();
+        let garbled = s.verified_dir().join("garbled.json");
+        std::fs::write(&garbled, b"{").unwrap();
+        std::fs::write(s.verified_dir().join("other.txt"), b"not a record").unwrap();
+        let mut stale = stale_records(&s);
+        stale.sort();
+        let mut want = vec![record_path(&s, &gone), garbled];
+        want.sort();
+        assert_eq!(stale, want);
     }
 
     #[cfg(unix)]

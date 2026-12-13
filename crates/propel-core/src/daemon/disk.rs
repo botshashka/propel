@@ -63,14 +63,34 @@ impl Placement {
         let _ = cgroup;
         Placement::Threads { nice: true }
     }
+
+    /// An idle cgroup's `cpu.idle` (`false` while a rush needs its jobs done: they then weigh
+    /// as any cgroup does). Threads at nice 19 are left as they are.
+    fn set_idle(&self, idle: bool) {
+        #[cfg(target_os = "linux")]
+        if let Placement::Helper { cgroup, .. } = self
+            && let Err(e) = cgroup.set_idle(idle)
+        {
+            crate::logln!("propel serve: {}: cpu.idle: {e}", cgroup.path.display());
+        }
+        let _ = idle;
+    }
 }
 
 /// The restores in flight (spawns, resets, wakes, a checkpoint's successor and forks): while
-/// any runs, disk-tier compression waits, so a restore's page faults never queue behind it.
+/// any runs, disk-tier compression waits, so a restore's page faults never queue behind it —
+/// unless a request short of room is waiting for a disk tier to finish ([`DiskJobs::rush`]):
+/// a hot tier can only be evicted once its disk tier is written.
 #[derive(Debug, Default)]
 pub struct Restores {
-    n: Mutex<u32>,
+    n: Mutex<Counts>,
     cv: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Counts {
+    restores: u32,
+    rushes: u32,
 }
 
 /// One restore in flight; its drop ends it.
@@ -80,31 +100,48 @@ pub struct Restoring(Arc<Restores>);
 impl Drop for Restoring {
     fn drop(&mut self) {
         let mut n = self.0.lock();
-        *n = n.saturating_sub(1);
+        n.restores = n.restores.saturating_sub(1);
         self.0.cv.notify_all();
     }
 }
 
+/// A rush in progress ([`DiskJobs::rush`]); its drop ends it.
+#[derive(Debug)]
+struct Rushing<'a>(&'a DiskJobs);
+
+impl Drop for Rushing<'_> {
+    fn drop(&mut self) {
+        let mut n = self.0.restores.lock();
+        n.rushes = n.rushes.saturating_sub(1);
+        if n.rushes == 0 {
+            self.0.placement.set_idle(true);
+        }
+        self.0.restores.cv.notify_all();
+    }
+}
+
 impl Restores {
-    fn lock(&self) -> MutexGuard<'_, u32> {
+    fn lock(&self) -> MutexGuard<'_, Counts> {
         self.n.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// A restore starts: compression waits until the returned guard (and every other) drops.
     pub fn begin(self: &Arc<Self>) -> Restoring {
-        *self.lock() += 1;
+        self.lock().restores += 1;
         Restoring(self.clone())
     }
 
-    /// Whether a restore is in flight.
+    /// Whether compression waits now: a restore is in flight and no rush overrides it.
     pub fn active(&self) -> bool {
-        *self.lock() > 0
+        let n = self.lock();
+        n.restores > 0 && n.rushes == 0
     }
 
-    /// Returns once no restore is in flight, or at once when `cancel` is set.
+    /// Returns once compression may go on ([`Restores::active`] false), or at once when
+    /// `cancel` is set.
     pub fn wait_idle(&self, cancel: &AtomicBool) {
         let mut n = self.lock();
-        while *n > 0 && !cancel.load(Ordering::SeqCst) {
+        while n.restores > 0 && n.rushes == 0 && !cancel.load(Ordering::SeqCst) {
             n = self
                 .cv
                 .wait_timeout(n, POLL)
@@ -237,6 +274,39 @@ impl DiskJobs {
         }
     }
 
+    /// Finishes the disk tiers of `ids` now (each job started if none runs — say a previous
+    /// one failed): compression stops waiting for restores and, in its idle cgroup, gets CPU at
+    /// a normal weight, until every one of them ended or `wait` passed. Whether they all ended.
+    pub fn rush(self: &Arc<Self>, ids: &[String], wait: Duration) -> bool {
+        let running = || {
+            let g = self.lock();
+            ids.iter().any(|id| g.contains_key(id))
+        };
+        for id in ids {
+            self.start(id);
+        }
+        if !running() {
+            return true;
+        }
+        let _rushing = {
+            let mut n = self.restores.lock();
+            if n.rushes == 0 {
+                self.placement.set_idle(false);
+            }
+            n.rushes += 1;
+            self.restores.cv.notify_all();
+            Rushing(self)
+        };
+        let until = std::time::Instant::now() + wait;
+        while running() {
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(POLL);
+        }
+        true
+    }
+
     /// Jobs running now.
     pub fn pending(&self) -> u32 {
         u32::try_from(self.lock().len()).unwrap_or(u32::MAX)
@@ -301,10 +371,8 @@ pub mod helper {
         restores: &Restores,
     ) -> Result<ChunkIndex> {
         use std::os::fd::AsRawFd;
-        let index = out.with_file_name(format!(
-            "{}.index",
-            out.file_name().unwrap_or_default().to_string_lossy()
-        ));
+        // A temp sibling, so a sweep finds it should the daemon die before it is removed.
+        let index = crate::fsx::temp_sibling(&out.with_file_name(crate::store::MEM_INDEX));
         let _index = crate::fsx::RemoveOnDrop::new(&index);
         let procs = cgroup
             .map(|c| {

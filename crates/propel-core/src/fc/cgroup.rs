@@ -54,6 +54,11 @@ impl IdleCgroup {
         Ok(IdleCgroup { path })
     }
 
+    /// Sets its `cpu.idle`: `false` gives its processes a normal cgroup's weight.
+    pub fn set_idle(&self, idle: bool) -> io::Result<()> {
+        std::fs::write(self.path.join("cpu.idle"), if idle { "1" } else { "0" })
+    }
+
     /// Its `cgroup.procs`: a process that writes `0` to it moves itself in.
     pub fn procs_file(&self) -> PathBuf {
         self.path.join("cgroup.procs")

@@ -949,6 +949,7 @@ impl Inner {
 
     /// `spawn` with `volume`: re-attach it, or create it from `req.snapshot` first.
     pub(super) fn spawn_volume(self: &Arc<Self>, req: CreateInstanceRequest) -> Result<Vec<Instance>> {
+        self.yield_prewarm(None);
         let store = &self.cfg.store;
         let arg = req.volume.clone().unwrap_or_default();
         if req.count != 1 {
@@ -1134,6 +1135,8 @@ impl Inner {
     fn begin_wake(self: &Arc<Self>, arg: &str, req: WakeRequest) -> Result<Woken> {
         // Before any lease or generation moves: the gateway's hook calls this directly.
         self.refuse_on_gvisor("wake (durable volumes)")?;
+        // The start's pre-warm gives way: its hot file is nothing this wake can use or evict.
+        self.yield_prewarm(None);
         let store = &self.cfg.store;
         let started = instance::mono_ns();
         let patience = Instant::now() + Duration::from_millis(req.timeout_ms.max(1)) + KILL_FLUSH;
@@ -1251,6 +1254,8 @@ impl Inner {
         if req.push {
             crate::daemon::remote::require(self.cfg.remote.as_ref(), "`hibernate --push`")?;
         }
+        // Its staging is admitted beside nothing the pre-warm holds.
+        self.yield_prewarm(None);
         let (tx, rx) = mpsc::channel();
         {
             let t = guard(&self.table);
@@ -1525,6 +1530,8 @@ impl Inner {
             .map(|m| m.id)
             .collect();
         if !snaps.is_empty() {
+            // The pre-warm holds the store (shared), and this lock is never waited for.
+            self.yield_prewarm(None);
             let r = store.lock_exclusive().map(|_l| {
                 for s in &snaps {
                     if let Err(e) = crate::snapshots::remove(store, s, None, &self.hot_env()) {

@@ -391,8 +391,8 @@ pub struct SnapArgs {
     /// How long the instance that carries on (and each fork) may take to be ready.
     #[arg(long, value_name = "DUR", default_value_t = READY_TIMEOUT)]
     pub timeout: HumanDuration,
-    /// Run a full GC in the guest first (before anyone is drained): a smaller disk tier, 1–2 s
-    /// longer, never a longer blink.
+    /// Run a full GC and drop caches in the guest first (before anyone is drained): may shrink
+    /// the disk tier; adds 1–2 s to the request, never to the blink.
     #[arg(long)]
     pub prep: bool,
 }

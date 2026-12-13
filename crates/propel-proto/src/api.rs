@@ -769,9 +769,9 @@ pub struct CheckpointRequest {
     /// The successor's (and each fork's) ready timeout.
     #[serde(default = "thirty_s")]
     pub timeout_ms: u64,
-    /// Run the guest's `prep` (a full GC, dropped caches) first, before any player is drained.
-    /// Off by default: the snapshot is a full dump whatever the GC freed, so it only adds its
-    /// 1–2 s (to the request, never to the blink).
+    /// Run the guest's `prep` (a full GC, dropped caches) first, before any player is drained:
+    /// it may shrink the disk tier (freed pages are zeroed), and adds 1–2 s to the request,
+    /// never to the blink. Off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prep: bool,
 }

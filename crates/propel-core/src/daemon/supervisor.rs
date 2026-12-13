@@ -376,6 +376,20 @@ impl Supervisor {
             crate::gvisor::linux::guard_control(&cfg.net.cidr(), true)?;
         }
         let mut report = reconcile::run(&cfg.store, cfg.net);
+        // After the sweep (a mount would hide a previous daemon's leftovers under it): a daemon
+        // started over an older one's mounts (an upgrade) has its dump tmpfs before any
+        // checkpoint stages a dump there.
+        if cfg.gvisor.is_none() && cfg.backing.hot_kind() == crate::manifest::HotKind::Hugetlbfs {
+            use crate::snapshots::hot::HotEnv;
+            let env = SystemHot {
+                store: cfg.store.clone(),
+                admit_ram: true,
+                evict: false,
+            };
+            if let Err(e) = env.mount(&crate::manifest::HotKind::Hugetlbfs) {
+                crate::logln!("propel serve: the hot tier's filesystems: {e}");
+            }
+        }
         let (sleeping, released, stopped) = durable::reconcile(&cfg.store);
         report.leases_released = released;
         report.instances_stopped = stopped;
@@ -513,9 +527,10 @@ impl Inner {
     /// The start's pre-warm of the snapshot last restored from ([`snapshots::prewarm_pick`]),
     /// on a thread of its own: only when its hot tier and one instance of it fit beside
     /// everything live with nothing evicted (the pool grown for both, nothing reserved), its
-    /// images trusted by stamp. A restore of another snapshot, a build, `rm`, `prune`, `warm`, a
-    /// checkpoint and the shutdown cancel it ([`Inner::yield_prewarm`]); a restore of the same
-    /// snapshot waits for it (the tier lock) and finds the hot tier ready.
+    /// images trusted by stamp. A restore of another snapshot (wakes and volume-backed spawns
+    /// too), a hibernate, a build, `rm`, `prune`, `warm`, `volumes rm`, a checkpoint and the
+    /// shutdown cancel it ([`Inner::yield_prewarm`]); a restore of the same snapshot waits for it
+    /// and finds the hot tier ready.
     fn start_prewarm(self: &Arc<Self>) {
         let now = jiff::Timestamp::now();
         let Some(m) = snapshots::prewarm_pick(&self.cfg.store, Some(&self.cfg.host), now) else {
@@ -568,19 +583,15 @@ impl Inner {
         }
     }
 
-    /// Stops the start's pre-warm, unless it warms `keep` (a restore of that snapshot waits for
-    /// it instead), and waits for it to end (within one chunk).
+    /// Stops the start's pre-warm and waits for it to end (within one chunk) — unless it warms
+    /// `keep`: a restore of that snapshot lets it finish and waits for it, so its admission
+    /// then finds the hot tier made rather than counting it beside the one being made.
     fn yield_prewarm(&self, keep: Option<&str>) {
-        let job = {
-            let mut g = guard(&self.prewarm);
-            match g.as_ref() {
-                Some(j) if keep == Some(j.id.as_str()) => None,
-                Some(_) => g.take(),
-                None => None,
-            }
-        };
+        let job = guard(&self.prewarm).take();
         if let Some(mut j) = job {
-            j.cancel.store(true, Ordering::SeqCst);
+            if keep != Some(j.id.as_str()) {
+                j.cancel.store(true, Ordering::SeqCst);
+            }
             if let Some(h) = j.handle.take() {
                 let _ = h.join();
             }
@@ -648,8 +659,6 @@ impl Inner {
         count: u32,
     ) -> Result<Plan> {
         let store = &self.cfg.store;
-        // Disk tiers being compressed wait until the restores are in.
-        let restoring = self.disk.restores().begin();
         let lock = store.lock_shared()?;
         let now = jiff::Timestamp::now();
         let mut m = snapshots::find(store, arg, Some(&self.cfg.host), now)?;
@@ -661,6 +670,9 @@ impl Inner {
             }
             m = self.rebuild(&m)?;
         }
+        // Disk tiers being compressed wait until the restores are in (not across a rebuild's
+        // bake); one short of room finishes them anyway ([`Inner::evict_idle_hot`]).
+        let restoring = self.disk.restores().begin();
         if m.lifecycle == crate::manifest::Lifecycle::Durable {
             return Err(PropelError::InvalidArgument(format!(
                 "snapshot {} is a hibernate snapshot: `propel wake` its instance instead",
@@ -1264,6 +1276,23 @@ impl Inner {
         let Ok(_store) = store.lock_shared() else {
             return false;
         };
+        if snapshots::evict_one_for(store, except, &self.hot_env(), short).is_some() {
+            return true;
+        }
+        // Nothing can go yet, but idle hot tiers whose disk tier is still being written (paused
+        // by restores, or starved in its idle cgroup) can once it is: Propel's own cache never
+        // refuses a request, so they are finished now.
+        let pending = snapshots::evictable_once_written(store, except, short);
+        if pending.is_empty() {
+            return false;
+        }
+        crate::logln!(
+            "propel serve: short of room: finishing the disk tier of {} to evict its hot tier",
+            pending.join(", ")
+        );
+        if !self.disk.rush(&pending, RUSH_WAIT) {
+            crate::logln!("propel serve: the disk tiers took longer than {RUSH_WAIT:?}");
+        }
         snapshots::evict_one_for(store, except, &self.hot_env(), short).is_some()
     }
 
@@ -1460,6 +1489,10 @@ impl Reporter {
         self.0.is_none()
     }
 }
+
+/// How long a request short of room waits for idle hot tiers' disk tiers to be written
+/// ([`Inner::evict_idle_hot`]): a 2 GiB guest's takes ~0.4 s on an idle host.
+const RUSH_WAIT: Duration = Duration::from_secs(20);
 
 /// Runs `f` until it succeeds or fails for good: `capacity_exhausted` is waited out (its
 /// `Retry-After`, at most what is left) until `deadline`. A stop or a cancel (the client went
@@ -1709,9 +1742,10 @@ impl Backend for Supervisor {
     fn warm(&self, arg: &str) -> Result<Value> {
         let inner = &self.inner;
         let c = &inner.cfg;
+        // First: the pre-warm holds the store (shared), and this lock is never waited for.
+        inner.yield_prewarm(None);
         let _l = c.store.lock_exclusive()?;
         let mut m = snapshots::find(&c.store, arg, Some(&c.host), jiff::Timestamp::now())?;
-        inner.yield_prewarm(None);
         let r = snapshots::warm(
             &c.store,
             &mut m,

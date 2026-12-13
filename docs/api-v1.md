@@ -106,12 +106,13 @@ or the token file can't be read or written, the daemon exits before serving any 
   signal) then runs `systemctl poweroff --no-block`: the macOS Lima VM sleeps this way after
   30 minutes unused, so HTTP clients there see the API go away until a `propel` command (or
   `propel vm start`) wakes it, or `propel vm config --idle-timeout off` keeps it up.
-- At start, the daemon pre-warms one snapshot in the background: the one last restored from (else
-  the newest), if its hot tier is missing (after a reboot) and its disk tier is ready, and only if
-  that hot tier and one instance of it fit beside everything else with nothing evicted. A request
-  for another snapshot, a build, `rm`, `prune`, `warm`, a checkpoint or the shutdown cancels it
-  between chunks, leaving nothing behind; a spawn of that snapshot waits for it and finds the hot
-  tier ready. The log says `pre-warmed ID from its disk tier in N ms`. `propel serve
+- At start, the daemon pre-warms one snapshot in the background: the one last restored from (else,
+  with none recorded, the newest), if its hot tier is missing (after a reboot) and its disk tier
+  is ready, and only if that hot tier and one instance of it fit beside everything else with
+  nothing evicted. A spawn, reset or checkpoint of another snapshot, a wake, a volume-backed spawn,
+  a hibernate, a build, `rm`, `prune`, `warm`, `volumes rm` or the shutdown cancels it between
+  chunks, leaving nothing behind; a spawn of that snapshot waits for it and finds the hot tier
+  ready. The log says `pre-warmed ID from its disk tier in N ms`. `propel serve
   --no-prewarm` turns it off.
 
 ### macOS (Lima)
@@ -941,7 +942,7 @@ is the volume; hibernate it instead).
 | `name` | string | `<snapshot name>-snap-<n>` | the new snapshot's name; the auto name takes the lowest free `n` and counts on from a checkpoint's base (`lobby-snap-1` → `lobby-snap-2`); `snap-<n>` for an unnamed snapshot. A build never takes a checkpoint as its cached snapshot, whatever its name |
 | `spawn` | integer | `0` | forks: `0..=64` more instances restored from the new snapshot, named `<name>-<n>`, with the instance's metadata |
 | `timeout_ms` | integer | `30000` | bounds the wait for capacity and each restore's wait for SLP |
-| `prep` | bool | `false` | prep the guest (GC, drop caches) before the drain, as a build does; off by default, so the paused window holds only the capture |
+| `prep` | bool | `false` | prep the guest (GC, drop caches) before the drain, as a build does: may shrink the disk tier, adds 1–2 s to the request, never to the blink |
 
 **Pipeline.** Everything is admitted **before anyone is touched**: a priority capacity turn (what the
 old VM frees goes to its successor alone), the hot tier (a hugetlbfs file is created and its pages
@@ -959,7 +960,8 @@ nobody online (≤ 5 s; otherwise `409 in_use` and the instance is left `ready`,
 reconnects let back in), the guest is paused, snapshotted and killed — never resumed. The hot
 tier is filled, the manifest committed, and the successor restored from the new snapshot into the
 same slot and ports; the held reconnects are spliced into it. The forks come next, and only then
-does the snapshot's disk tier start being written in the background (as for a build).
+does the snapshot's disk tier start being written in the background (as for a build) — or at
+once, should the successor or the forks fail after the commit.
 
 **Response:** `201` and
 
@@ -1580,7 +1582,9 @@ commit (Health's `disk_tiers_pending`). That compression runs on 4 threads at th
 priority: in a helper process (`propel debug compress`) placed in its own `propel/disk` cgroup
 with `cpu.idle = 1`, or, where the daemon can't make that cgroup, on threads at nice 19. It is
 paused (`SIGSTOP` / `SIGCONT` for the helper) while any spawn, reset, checkpoint successor or wake
-is restoring. `lock_changed` is absent here because the request's lock
+is restoring — except when a request is short of room and evicting idle hot tiers could make
+it once their disk tiers are written: those are then finished first (unpaused, at a normal CPU
+weight, for up to 20 s) rather than refusing it. `lock_changed` is absent here because the request's lock
 matched.
 
 ### Volume
