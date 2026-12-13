@@ -3,8 +3,8 @@
 #
 #   run.sh it22 PAYLOAD        # (a) folia, purpur, fabric, custom paper and velocity: build (lock
 #                              #   written, --locked cached), the guard agent's sites=8, spawn →
-#                              #   SLP → Play → exec, rollback, a +24h restore; (b) Paperclip bakes
-#                              #   with egress none, a tampered Fabric library refused after the
+#                              #   SLP → Play → exec, rollback, a +24h restore; (b) Paperclip builds
+#                              #   with egress none (or no bake), a tampered Fabric library refused after the
 #                              #   bake; (c) zero-kick reset with a player on each Minecraft type,
 #                              #   a volume refused on Folia, a plugin without folia-supported refused
 #   run.sh it22net             # (d) a network group: Velocity proxy → Paper backend (MODERN
@@ -212,10 +212,14 @@ cmd_it22() {
   # don't fit a runner. Fabric's stays for the tamper test and IT-14-fabric.
   for k in folia purpur fabric custom velocity; do
     v22_build "$k"
-    # (b) Paperclip's vanilla jar is seeded: the bake needs no network. Velocity needs none
+    # (b) Paperclip's vanilla jar is seeded: the bake needs no network, or there is no bake at all
+    # (patched on the host, a single boot with the recipe's egress, none). Velocity needs none
     # either; Fabric's launcher downloads the game.
     case $k in
-      folia | purpur | velocity) grep -F 'egress none' "$IT/it22-$k-build.json.err" > /dev/null || die "IT-22 $k: the bake had egress" ;;
+      folia | purpur | velocity)
+        grep -qE '^\[bake\] (baking \(.*egress none|single boot: no bake)' "$IT/it22-$k-build.json.err" \
+          || die "IT-22 $k: the bake had egress"
+        ;;
       fabric) grep -F 'egress nat' "$IT/it22-fabric-build.json.err" > /dev/null || die "IT-22 fabric: the bake had no egress" ;;
     esac
     v22_variant "$k"

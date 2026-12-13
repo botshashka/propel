@@ -176,10 +176,12 @@ cmd_rebuild() {
   build_rebuild "$1"
 }
 
-# `build_record FILE KIND WALL_MS`: a build's wall time and how it made its image, in results.
+# `build_record FILE KIND WALL_MS`: a build's wall time and how it made its image, in results. A
+# build that made no image (cached, or its image reused) is recorded as such, never as KIND.
 build_record() {
   jq -c --arg runner "${RUNNER_LABEL:-local}" --arg kind "$2" --argjson wall "$3" \
-    '{it: "build", runner: $runner, kind: $kind, wall_ms: $wall, image: .stats.image, direct_launch: .stats.direct_launch,
+    '{it: "build", runner: $runner, wall_ms: $wall, image: .stats.image, direct_launch: .stats.direct_launch,
+      kind: (if (.cached // false) then "cached" elif (.stats | has("bake_ms") or has("image_ms")) then $kind else "image_cached" end),
       critical_path_ms: .stats.critical_path_ms, timings_ms: (.stats | with_entries(select(.key | endswith("_ms"))))}' "$1" >> "$IT/results.jsonl"
   log "build ($2): ${3} ms wall, $(jq -r '"image \(.stats.image // "?"), direct launch \(.stats.direct_launch // "?"), critical path \(.stats.critical_path_ms) ms"' "$1")"
 }
@@ -1080,12 +1082,12 @@ baseline_ok() {
   done
 }
 
-# `crash_build TAG WANT [NEED_FC]`: a build of the IT-6 recipe, its daemon SIGKILLed once the
-# client printed a line matching WANT (and, with NEED_FC, a VM runs).
+# `crash_build TAG WANT [NEED_FC]`: a build of the IT-6 recipe (CRASH_RECIPE, when set), its
+# daemon SIGKILLed once the client printed a line matching WANT (and, with NEED_FC, a VM runs).
 crash_build() {
-  local tag=$1 want=$2 need_fc=${3:-} pid rc=0 n
+  local tag=$1 want=$2 need_fc=${3:-} recipe=${CRASH_RECIPE:-$RECIPE6} pid rc=0 n
   n=$(sp --json snapshots ls | jq length)
-  sudo "$P" build "$RECIPE6" > "$IT/it6a-$tag.out" 2> "$IT/it6a-$tag.err" < /dev/null &
+  sudo "$P" build "$recipe" > "$IT/it6a-$tag.out" 2> "$IT/it6a-$tag.err" < /dev/null &
   pid=$!
   local deadline=$(($(mono_ms) + 900000))
   until grep -qE "$want" "$IT/it6a-$tag.err" && { [ -z "$need_fc" ] || [ "$(fc_n)" != 0 ]; }; do
@@ -1104,16 +1106,21 @@ crash_build() {
 }
 
 cmd_it6() {
-  local dir=$1 f i
+  local dir=$1 f i r
   RECIPE6=$IT/it6-recipe
-  # The IT recipe with one more property: its own bake, so (a) can kill one.
-  rm -rf "$RECIPE6"
-  mkdir -p "$RECIPE6"
-  cp "$dir/PropelProbe.jar" "$dir/ca.pem" "$RECIPE6/"
+  RECIPE6S=$IT/it6s-recipe
+  # The IT recipe with one more property: its own image. RECIPE6's run_mib is below what a
+  # single boot needs, so it bakes and (a) can kill the bake; RECIPE6S is a single boot.
+  for r in "$RECIPE6" "$RECIPE6S"; do
+    rm -rf "$r"
+    mkdir -p "$r"
+    cp "$dir/PropelProbe.jar" "$dir/ca.pem" "$r/"
+  done
   sed -e 's/^name = "it"$/name = "it6"/' \
     -e 's/^properties = { level-seed = "propel-it" }$/properties = { level-seed = "propel-it", motd = "it6" }/' \
-    "$dir/propel.toml" > "$RECIPE6/propel.toml"
-  grep -q 'motd = "it6"' "$RECIPE6/propel.toml" || die "IT-6: the recipe variant didn't apply"
+    "$dir/propel.toml" > "$RECIPE6S/propel.toml"
+  grep -q 'motd = "it6"' "$RECIPE6S/propel.toml" || die "IT-6: the recipe variant didn't apply"
+  { cat "$RECIPE6S/propel.toml"; printf '\n[vm]\nrun_mib = 192\n'; } > "$RECIPE6/propel.toml"
   mocknet_up
   daemon_flags --max-instances 4
   sudo systemctl restart propel.service
@@ -1121,7 +1128,8 @@ cmd_it6() {
   ADMIN_PAGES=$(($(hp Total) - $(hot_pages)))
   baseline_ok "IT-6 start"
 
-  # (a) SIGKILL mid-build, in each phase.
+  # (a) SIGKILL mid-build, in each phase, and in a single boot's first start.
+  CRASH_RECIPE=$RECIPE6S crash_build first-start '^\[bake\] single boot: no bake' fc
   crash_build bake '^\[bake\] baking' fc
   crash_build boot '^\[boot\] booting the snapshot VM' fc
   crash_build settle '^\[settle\]' fc
@@ -1218,7 +1226,7 @@ cmd_it6() {
   log "IT-6e: rm → in_use; rm --force with a spawn in flight → in_use, the spawn ready"
   jq -n --slurpfile b "$IT/it6b-health.json" --slurpfile k <(jq -s . "$IT/it6-kill9.jsonl") \
     --argjson stop "$(cat "$IT/it6c-stop.ms")" --slurpfile d "$IT/it6d-ls.json" --arg victim "$victim" '{
-    a_phases_killed: ["bake", "boot", "settle", "snapshot"], kill9: $k[0],
+    a_phases_killed: ["first-start", "bake", "boot", "settle", "snapshot"], kill9: $k[0],
     b_reconcile: $b[0].reconcile, c_sigterm_stop_ms: $stop,
     d_crashed: ($d[0][] | select(.id == $victim) | {state, error: .error.code}),
     e_rm: "in_use", e_rm_force: "in_use", e_queued_spawn: "ready"}' > "$IT/it6.json"
@@ -2501,7 +2509,8 @@ cmd_percentiles() {
   for row in "${PERCENTILES[@]}"; do
     label=${row%%|*}
     filter=${row#*|}
-    p=$({ cat "${files[@]}" 2> /dev/null | jq -r "$filter" 2> /dev/null | grep -E '^[0-9.]+$' || true; } | pstats)
+    # Line by line: a truncated line (a job killed mid-append) drops itself, not every line after.
+    p=$({ cat "${files[@]}" 2> /dev/null | jq -rR "(fromjson? // empty) | $filter" 2> /dev/null | grep -E '^[0-9.]+$' || true; } | pstats)
     [ "$p" != "n=0" ] || continue
     sed -E 's/^n=([0-9]+) p50=([0-9.]+) p95=([0-9.]+) p99=([0-9.]+)$/| '"$label"' | \1 | \2 | \3 | \4 |/' <<< "$p"
   done
