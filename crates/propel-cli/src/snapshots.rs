@@ -13,6 +13,11 @@ use propel_proto::api::{
     PruneRequest, PruneResponse, PullRequest, PushRequest, RemotePruneResponse, RemotePruned, Snapshot,
 };
 use serde_json::Value;
+
+/// How long `push`, `pull` and `warm` may wait on the daemon: gigabytes over a slow link (or
+/// read back from disk) outlast the plain request's 10 minutes ([`crate::client::CALL_TIMEOUT`]),
+/// while a wedged daemon still fails the command in the end (Ctrl-C ends it at once).
+pub const TRANSFER_BUDGET: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 use std::io::Write;
 
 /// `backend`'s installed runtime assets, or how to get them.
@@ -445,7 +450,7 @@ pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Resul
             let req = PushRequest {
                 drop_local: *drop_local,
             };
-            let v: Snapshot = c.call(
+            let v: Snapshot = c.patient(TRANSFER_BUDGET).call(
                 "POST",
                 &format!("/v1/snapshots/{}/push", seg(snapshot)),
                 Some(&req),
@@ -478,7 +483,9 @@ pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Resul
                 chunks: *chunks,
                 trust_publisher: *trust_publisher,
             };
-            let v: Snapshot = c.call("POST", "/v1/snapshots/pull", Some(&req))?;
+            let v: Snapshot = c
+                .patient(TRANSFER_BUDGET)
+                .call("POST", "/v1/snapshots/pull", Some(&req))?;
             sp.clear();
             if o.json {
                 return emit_json(out, &v);
@@ -492,7 +499,11 @@ pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Resul
             // Verifying and rehydrating gigabytes takes seconds.
             let mut sp = Spinner::transient(o.ui, o.quiet || o.json, crate::instances::SLOW);
             sp.set_phase(&format!("Warming {snapshot}"), "verifying chunks");
-            let v: Value = c.call::<(), _>("POST", &format!("/v1/snapshots/{}/warm", seg(snapshot)), None)?;
+            let v: Value = c.patient(TRANSFER_BUDGET).call::<(), _>(
+                "POST",
+                &format!("/v1/snapshots/{}/warm", seg(snapshot)),
+                None,
+            )?;
             sp.clear();
             if o.json {
                 return emit_json(out, &v);
