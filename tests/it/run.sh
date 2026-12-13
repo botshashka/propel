@@ -2215,12 +2215,13 @@ cmd_strays() {
 # outlived `kill`, native Paper, the mock network; the daemon goes back to its unit's flags.
 # Snapshots, results and the mock CA stay.
 cmd_cleanup() {
-  # IT-upgrade's hugepage hog, IT-tight's balloon and sampler and swap, if one died holding
-  # them; a daemon it left crash-looped.
+  # IT-upgrade's hugepage hog, IT-tight's balloon, sampler, swap and shrunken tmpfs, if one died
+  # holding them; a daemon it left crash-looped.
   hog_down
   ramwatch_down
   balloon_down
   swaps_on
+  shm_back
   sudo systemctl reset-failed propel.socket propel.service || true
   sudo "$P" kill --all > /dev/null || log "propel kill --all failed; restarting the daemon"
   # A restart's reconcile kills what the daemon lost track of (and releases its slots, cgroups,

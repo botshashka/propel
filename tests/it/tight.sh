@@ -11,7 +11,7 @@
 #                              #   instance still ready), a spawn beside a concurrent zstd, a
 #                              #   simulated VM reboot (/run and the pool gone) and the cold
 #                              #   re-warm after it. Throughout: MemAvailable ≥ 256 MiB (sampled
-#                              #   every 100 ms), no OOM kill in dmesg; at the end the pool holds
+#                              #   every 100 ms), no OOM kill (/proc/vmstat); at the end the pool holds
 #                              #   only what the hot files left need.
 #
 # Run it after `build` (its snapshot is the first of the three).
@@ -20,6 +20,7 @@
 TIGHT_AVAIL_MIB=5734
 TIGHT_SHM=3g
 BALLOON_PID=$IT/balloon.pid
+BALLOON_SUDO=$IT/balloon.sudo.pid
 RAMWATCH_PID=$IT/ramwatch.pid
 RAMWATCH=$IT/ramwatch.min
 
@@ -33,6 +34,7 @@ balloon_up() {
   hold=$((avail - leave))
   [ "$hold" -gt 0 ] || { log "balloon: only $avail MiB available, nothing to hold"; return 0; }
   rm -f "$IT/balloon.ready"
+  # Recorded at once: a balloon that never reports ready (a slow mlock) is still taken down.
   sudo python3 -I - "$hold" "$IT/balloon.ready" <<'PY' &
 import ctypes, mmap, os, sys, time
 n = int(sys.argv[1]) << 20
@@ -47,6 +49,7 @@ with open(sys.argv[2], "w") as f:
 while True:
     time.sleep(3600)
 PY
+  echo $! > "$BALLOON_SUDO"
   local _
   for _ in $(seq 1 600); do
     [ -s "$IT/balloon.ready" ] && break
@@ -57,16 +60,20 @@ PY
   log "balloon: $hold MiB locked ($avail MiB were available): $(mem_line)"
 }
 balloon_down() {
-  [ -s "$BALLOON_PID" ] || return 0
-  sudo kill "$(cat "$BALLOON_PID")" 2> /dev/null || true
-  rm -f "$BALLOON_PID" "$IT/balloon.ready"
+  local f
+  # The locker (its pid, once it reported, or as it is writing it), then the sudo before it.
+  for f in "$BALLOON_PID" "$IT/balloon.ready" "$BALLOON_SUDO"; do
+    [ -s "$f" ] && sudo kill "$(cat "$f")" 2> /dev/null
+  done
+  rm -f "$BALLOON_PID" "$IT/balloon.ready" "$BALLOON_SUDO"
+  true
 }
 
 mem_line() { grep -E '^(MemAvailable|HugePages_(Total|Free|Rsvd))' /proc/meminfo | awk '{ print $1 $2 }' | paste -sd' '; }
 avail_mib() { awk '$1 == "MemAvailable:" { print int($2 / 1024) }' /proc/meminfo; }
 hot_state() { sp --json snapshots inspect "$1" | jq -r '.hot_state // "none"'; }
-# OOM kills the kernel logged so far.
-oom_count() { sudo dmesg | grep -ciE 'out of memory|oom-kill|invoked oom-killer' || true; }
+# OOM kills since boot (the kernel's own counter: a rotated dmesg loses none).
+oom_count() { awk '$1 == "oom_kill" { print $2 }' /proc/vmstat; }
 # 2 MiB pages Propel's hot files hold.
 hot_file_pages() {
   sudo find /run/propel/hugetlbfs -maxdepth 1 -type f -printf '%s\n' 2> /dev/null \
@@ -95,7 +102,7 @@ ramwatch_down() {
 }
 
 # The daemon's tmpfs as small as a Mac VM's: remounted, or mounted first (after a reboot the
-# daemon mounts it only once it needs it, at 50 % of RAM).
+# daemon mounts it only once it needs it, at 50 % of RAM). `shm_back` gives it its own size.
 shm_tight() {
   daemon_wait
   sudo mkdir -p /run/propel/shm
@@ -104,6 +111,10 @@ shm_tight() {
   else
     sudo mount -t tmpfs -o size="$TIGHT_SHM",mode=0755 tmpfs /run/propel/shm
   fi || die "IT-tight: /run/propel/shm at $TIGHT_SHM"
+}
+shm_back() {
+  mountpoint -q /run/propel/shm && sudo mount -o remount,size=50% /run/propel/shm
+  true
 }
 
 # `tight_build N`: another snapshot of the IT recipe (the bake cached) into $IT/itt-buildN.json;
@@ -119,7 +130,8 @@ tight_build() {
 }
 
 # `refused_or_done TAG FILE INSTANCE CMD…`: CMD succeeds (prints "ok"), or is refused with
-# capacity_exhausted (exit 7) leaving INSTANCE ready (prints "refused"); anything else fails.
+# capacity_exhausted (exit 7) leaving INSTANCE ready (prints "refused"), or (a snap --fork) made
+# its checkpoint and refused only its forks (prints "checkpoint-only"); anything else fails.
 refused_or_done() {
   local tag=$1 f=$2 inst=$3 rc=0
   shift 3
@@ -129,6 +141,12 @@ refused_or_done() {
     7)
       jq -e '.error.code == "capacity_exhausted"' "$f.err" > /dev/null 2>&1 \
         || { cat "$f.err" >&2; die "$tag: exit 7 without capacity_exhausted"; }
+      # A checkpoint made, its successor ready, only its forks refused: INSTANCE was replaced.
+      if jq -e 'has("fork_error") and .instance.state == "ready"' "$f" > /dev/null 2>&1; then
+        log "$tag: the checkpoint was made, its forks refused cleanly"
+        echo checkpoint-only
+        return 0
+      fi
       inst_json "$inst" | jq -e '.state == "ready"' > /dev/null \
         || { inst_json "$inst" >&2; die "$tag: refused, but $inst isn't ready any more"; }
       log "$tag: refused cleanly: $(jq -r '.error.message // empty' "$f.err" 2> /dev/null | head -1)"
@@ -142,9 +160,9 @@ refused_or_done() {
 }
 
 cmd_tight() {
-  local a b c f id vol=itt-world hp_boot oom0 ev snap fork hib min hot_left total grown
+  local a b c f id vol=itt-world hp_boot oom0 ev snap fork hib min hot_left total grown since
   daemon_flags
-  trap 'ramwatch_down; balloon_down; swaps_on; sp kill --all > /dev/null 2>&1; sp volumes rm --force itt-world > /dev/null 2>&1; true' EXIT
+  trap 'ramwatch_down; balloon_down; swaps_on; sp kill --all > /dev/null 2>&1; sp volumes rm --force itt-world > /dev/null 2>&1; shm_back; true' EXIT
   a=$(jq -r .id "$IT/build.json")
   disk_ready "$a"
   command -v zstd > /dev/null || die "IT-tight: zstd is missing"
@@ -152,6 +170,7 @@ cmd_tight() {
   # The host at rest: the daemon stopped (its pool back to what its hot files hold), the pool's
   # size at boot, the OOM kills so far.
   sudo systemctl stop propel.service
+  since=$(date '+%Y-%m-%d %H:%M:%S')
   hp_boot=$(($(hp Total) - $(hot_file_pages)))
   oom0=$(oom_count)
   log "IT-tight: at rest: $(mem_line); boot pool $hp_boot pages, $(hot_file_pages) in hot files"
@@ -173,7 +192,7 @@ cmd_tight() {
   done
   [ "$(hot_state "$c")" = present ] || die "IT-tight: the newest snapshot $c has no hot tier"
   [ "$ev" -gt 0 ] || die "IT-tight: three 2 GiB hot tiers at ~$TIGHT_AVAIL_MIB MiB, none evicted"
-  sudo journalctl -u propel.service --no-pager -o cat | grep 'evicted the idle hot tier' >&2 \
+  sudo journalctl -u propel.service --since "$since" --no-pager -o cat | grep 'evicted the idle hot tier' >&2 \
     || die "IT-tight: an eviction the daemon didn't log"
   log "IT-tight: three snapshots ($a $b $c), $ev hot tier(s) evicted"
 
@@ -215,10 +234,8 @@ cmd_tight() {
   fi
   fork=$(refused_or_done "IT-tight snap --fork 1" "$IT/itt-snap2.json" "$id" snap "$id" --fork 1)
   if [ "$fork" = ok ]; then
-    jq -e '.instance.state == "ready" and ((.forks | length) == 1 and .forks[0].state == "ready" or has("fork_error"))' \
+    jq -e '.instance.state == "ready" and (.forks | length) == 1 and .forks[0].state == "ready"' \
       "$IT/itt-snap2.json" > /dev/null || { jq . "$IT/itt-snap2.json" >&2; die "IT-tight: snap --fork 1's answer"; }
-    # A fork that didn't fit is reported beside a checkpoint that did.
-    if jq -e 'has("fork_error")' "$IT/itt-snap2.json" > /dev/null; then fork=checkpoint-only; fi
   fi
   sp kill --all > /dev/null
 
@@ -262,6 +279,7 @@ cmd_tight() {
   [ "$(oom_count)" -eq "$oom0" ] || { sudo dmesg | grep -iE 'out of memory|oom-kill' | tail -5 >&2; die "IT-tight: the kernel OOM-killed"; }
   balloon_down
   swaps_on
+  shm_back
   trap - EXIT
   jq -nc --arg runner "${RUNNER_LABEL:-local}" --argjson min "$min" --argjson ev "$ev" \
     --arg snap "$snap" --arg fork "$fork" --arg hib "$hib" \
