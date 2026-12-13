@@ -27,7 +27,12 @@
 # "nat"` through a mock network on the host (DNS + TLS, tests/it/mocknet.py). A push runs the
 # smoke counts; a dispatch with `full` runs IT-2 50× and IT-4 10× + 10× with 60 s watches.
 # run.sh holds the CI regression gates: IT-2 load→SLP median ≤ 130 ms, p95 ≤ 180 ms, API→ready
-# median ≤ 150 ms; IT-8 (forced uffd) median ≤ 300 ms.
+# median ≤ 150 ms; IT-8 (forced uffd) median ≤ 300 ms; IT-13's warmed first join (20 restores)
+# SLP → Play p95 < 1 s. The job also times the IT recipe's cold build and a plugin rebuild.
+#
+# The `summary` job merges every Firecracker job's results into one p50/p95/p99 table of the
+# headline latencies: hot spawn, cold re-warm after a reboot, zero-kick reset, snap (blink,
+# total, the post-snap spawn), durable wake, build (cold, plugin rebuild), warmed first join.
 #
 # The `daemon` job is spec §7.2 IT-5 (4 parallel instances, a 5th refused) and IT-6 (the
 # daemon SIGKILLed mid-build in each phase and with 4 instances, SIGTERM, a dead Firecracker, a
@@ -825,6 +830,9 @@ jobs:
       - name: build the IT snapshot (mock DNS + TLS up)
         run: |
           tests/it/run.sh build work/it
+
+      - name: a plugin rebuild (timed)
+        run: tests/it/run.sh rebuild work/it
 
       - name: IT-12 backing guards
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it12 ') }}
@@ -1952,3 +1960,32 @@ jobs:
             ${{ runner.temp }}/it/*.log
             ${{ runner.temp }}/it/*.txt
             ${{ runner.temp }}/it/*.client
+
+  # One table of the headline latencies over every Firecracker job's results (both restore
+  # lanes merged): hot spawns, the cold re-warm after a reboot, zero-kick resets, snaps, durable
+  # wakes, builds (cold and a plugin rebuild) and IT-13's warmed first joins, each as p50/p95/p99
+  # (tests/it/run.sh percentiles). The gVisor jobs report their own.
+  summary:
+    needs: [snapshot, restore, daemon, durable, gateway, variants, network, remote, upgrade, tight-ram]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: kvm-it-*
+          path: results
+      - name: p50 / p95 / p99
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(find results -name results.jsonl -not -path '*gvisor*' | sort)
+          {
+            echo "### Latency percentiles (${#files[@]} result files)"
+            echo
+            if [ "${#files[@]}" = 0 ]; then
+              echo "no results"
+            else
+              IT=$RUNNER_TEMP/it PROPEL=true tests/it/run.sh percentiles "${files[@]}"
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"

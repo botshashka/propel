@@ -6,6 +6,8 @@
 # `propel serve` flags restarts it with them (lib.sh `daemon_flags`).
 #
 #   run.sh build RECIPE_DIR      # propel build of the IT snapshot (mock network up first)
+#   run.sh rebuild RECIPE_DIR    # after build: a plugin rebuild (PropelProbe.jar changed), timed,
+#                                #   its snapshot removed again
 #   run.sh it1 RECIPE_DIR        # prepare: a cold build (bake uncached) ≤ 120 s, the second one
 #                                #   cached, a forced one's critical path on the cached bake ≤ 45 s;
 #                                #   its snapshots are removed again (kvm-acceptance.yml)
@@ -23,7 +25,8 @@
 #   run.sh it12                  # backing guards (env_unsupported, exit 8) on faked hosts
 #   run.sh it5                   # spawn --count 4: ladders, concurrent chunk-gen, a 5th → exit 7
 #   run.sh it13 [N]              # zero-kick reset: a joined player is transferred, held and spliced
-#                                #   into the new instance, N times; then N 0-player resets
+#                                #   into the new instance, N times; then N 0-player resets; then
+#                                #   IT13_JOINS (20) restores' first joins (SLP → Play p95 < 1 s)
 #   run.sh it6 RECIPE_DIR        # daemon crash & cleanup (a)–(e); RECIPE_DIR is the IT recipe's
 #   run.sh it14 [N]              # volumes: a cold boot and a restore in another instance dir write
 #                                #   the volume (G-DRV); N mutate → hibernate → wake cycles (+7d
@@ -71,6 +74,8 @@
 #                                #   snapshot, spawn, reset, prune, cleanup
 #   run.sh leftovers             # nothing of any instance is left
 #   run.sh summary               # markdown metrics from results.jsonl
+#   run.sh percentiles [FILE…]   # the p50/p95/p99 table of the headline latencies (a markdown
+#                                #   table) over results.jsonl, or over FILE… (kvm-it's summary job)
 #   run.sh acceptance            # every metric of this run as one JSON object (acceptance.json)
 #   run.sh strays                # what a run left running (instances, VMs, native Paper)
 #   run.sh cleanup               # stop all of that and the mock network, for a rerun
@@ -142,13 +147,16 @@ kill_checked() {
 }
 
 cmd_build() {
-  local dir=$1
+  local dir=$1 t0 wall
   mocknet_up
   cp "$MOCK/ca.pem" "$dir/ca.pem"
   # IT-13 builds the same recipe without the warmup join.
   realpath "$dir" > "$IT/recipe-dir"
+  t0=$(mono_ms)
   sudo "$P" --json build "$dir" > "$IT/build.json" 2> "$IT/build.err" || { cat "$IT/build.err"; die "build"; }
+  wall=$(($(mono_ms) - t0))
   cat "$IT/build.err"
+  build_record "$IT/build.json" cold "$wall"
   jq -c '{id, name, stats}' "$IT/build.json"
   jq -e '.state == "ready" and .name == "it"' "$IT/build.json" > /dev/null
   # The daemon compresses the disk tier after the build returns; IT-11 needs it.
@@ -160,6 +168,42 @@ cmd_build() {
   sudo grep -F '[PROBE] dns done' "$boot" > /dev/null || die "the DNS warmup didn't run"
   sudo grep -F '[PROBE] dns pos.it.test' "$boot" | grep -F 198.18.0.10 > /dev/null \
     || die "pos.it.test didn't resolve through the mock DNS at build time"
+}
+
+# A plugin rebuild of RECIPE_DIR after `build` (kvm-it's restore job): its wall time for the
+# percentiles.
+cmd_rebuild() {
+  build_rebuild "$1"
+}
+
+# `build_record FILE KIND WALL_MS`: a build's wall time and how it made its image, in results.
+build_record() {
+  jq -c --arg runner "${RUNNER_LABEL:-local}" --arg kind "$2" --argjson wall "$3" \
+    '{it: "build", runner: $runner, kind: $kind, wall_ms: $wall, image: .stats.image, direct_launch: .stats.direct_launch,
+      critical_path_ms: .stats.critical_path_ms, timings_ms: (.stats | with_entries(select(.key | endswith("_ms"))))}' "$1" >> "$IT/results.jsonl"
+  log "build ($2): ${3} ms wall, $(jq -r '"image \(.stats.image // "?"), direct launch \(.stats.direct_launch // "?"), critical path \(.stats.critical_path_ms) ms"' "$1")"
+}
+
+# A plugin rebuild, the dev loop's build: the IT recipe with PropelProbe.jar changed (one more
+# entry, still the same plugin), its lock kept. Its snapshot goes again at once.
+build_rebuild() {
+  local re=$IT/rebuild t0 wall
+  sudo rm -rf "$re"
+  cp -r "$1" "$re"
+  sed -i 's/^name = "it"$/name = "it-rebuild"/' "$re/propel.toml"
+  python3 -I - "$re/PropelProbe.jar" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "a") as z:
+    z.writestr("propel-it-rebuild.txt", "a plugin rebuild\n")
+PY
+  t0=$(mono_ms)
+  sudo "$P" --json build "$re" > "$IT/build-rebuild.json" 2> "$IT/build-rebuild.err" \
+    || { cat "$IT/build-rebuild.err"; die "the plugin rebuild"; }
+  wall=$(($(mono_ms) - t0))
+  jq -e '.state == "ready" and .name == "it-rebuild" and (.cached // false) == false' "$IT/build-rebuild.json" > /dev/null \
+    || die "the plugin rebuild didn't make a new snapshot"
+  build_record "$IT/build-rebuild.json" plugin_rebuild "$wall"
+  sp snapshots rm --force it-rebuild > /dev/null
 }
 
 # Spec §7.2 IT-1 and the §7.3 "Prepare" bars, on RECIPE_DIR (a copy: the lock is written next to
@@ -175,8 +219,9 @@ cmd_it1() {
   cat "$IT/it1-cold.err"
   id=$(jq -r .id "$IT/it1-cold.json")
   jq -c '{id, name, stats}' "$IT/it1-cold.json"
-  jq -e '(.cached // false) == false and .state == "ready" and .stats.bake_ms > 0' "$IT/it1-cold.json" > /dev/null \
-    || die "IT-1: the cold build didn't bake"
+  # A single-boot build has no bake: its image is first started by the snapshot boot.
+  jq -e '(.cached // false) == false and .state == "ready" and (.stats.bake_ms > 0 or (.stats.image == "first_start" and .stats.image_ms > 0))' "$IT/it1-cold.json" > /dev/null \
+    || die "IT-1: the cold build made no image"
   sudo cp "/var/lib/propel/snapshots/$id/boot.log" "$IT/it1-boot.log"
   grep -F 'rewrote sites=8 {java/util/Timer=6, java/util/TimerTask=1, java/util/TimerThread=1}' "$IT/it1-boot.log" > /dev/null \
     || die "IT-1: the guard agent's sites=8 isn't in the snapshot's boot log"
@@ -191,12 +236,12 @@ cmd_it1() {
     || { cat "$IT/it1-forced.err"; die "IT-1: the forced build"; }
   forced=$(($(mono_ms) - t0))
   fid=$(jq -r .id "$IT/it1-forced.json")
-  jq -e --arg id "$id" '(.cached // false) == false and .id != $id and (.stats | has("bake_ms") | not)' "$IT/it1-forced.json" > /dev/null \
-    || die "IT-1: the forced build baked again"
+  jq -e --arg id "$id" '(.cached // false) == false and .id != $id and (.stats | has("bake_ms") or has("image_ms") | not)' "$IT/it1-forced.json" > /dev/null \
+    || die "IT-1: the forced build made its image again"
   jq -n --argjson cold "$cold" --argjson forced "$forced" --slurpfile c "$IT/it1-cold.json" --slurpfile f "$IT/it1-forced.json" '{
     cold_build_wall_ms: $cold, cold_stats: $c[0].stats, forced_build_wall_ms: $forced, forced_stats: $f[0].stats,
     cold_ok: ($cold <= 120000), critical_path_ok: ($f[0].stats.critical_path_ms <= 45000)}' | tee "$IT/it1.json"
-  log "IT-1: cold build ${cold} ms (bake $(jq .stats.bake_ms "$IT/it1-cold.json") ms); critical path on the cached bake $(jq .stats.critical_path_ms "$IT/it1-forced.json") ms"
+  log "IT-1: cold build ${cold} ms (bake $(jq '.stats.bake_ms // .stats.image_ms' "$IT/it1-cold.json") ms, image $(jq -r '.stats.image // "baked"' "$IT/it1-cold.json")); critical path on the cached bake $(jq .stats.critical_path_ms "$IT/it1-forced.json") ms"
   # Its snapshots go again: the ITs after it need their hugepages.
   disk_ready "$id"
   sp snapshots rm "$fid" > /dev/null
@@ -454,10 +499,20 @@ cmd_it13() {
     record "$r" it13z "{wall_ms: $wall}"
     f=$r
   done
-  # A plain first join of a freshly restored (warmed) instance: no transfer, no hold.
-  first_join warm
-  warm="$join_slp $join_con"
   kill_checked "$f"
+  # Plain first joins of freshly restored (warmed) instances: no transfer, no hold. Each restore
+  # is one sample; the gate is their p95.
+  local j joins=${IT13_JOINS:-20}
+  for j in $(seq 1 "$joins"); do
+    f=$IT/it13-w$j.json
+    spawn_it "IT-13 join #$j" "$f"
+    host=$(game_host "$f")
+    first_join "w$j"
+    record "$f" it13w "{slp_to_play_ms: $join_slp, connect_to_play_ms: $join_con}"
+    kill_checked "$f"
+  done
+  med() { jq -r "select(.it == \"it13w\") | .$1" "$IT/results.jsonl" | stats | sed -n 's/.*median=\([0-9.]*\).*/\1/p'; }
+  warm="$(med slp_to_play_ms) $(med connect_to_play_ms)"
 
   # The baseline: the same recipe without the warmup join.
   dir=$IT/it13-virgin
@@ -497,7 +552,10 @@ cmd_it13() {
     '{it: "it13j", runner: $runner, warm_slp_to_play_ms: $w[0], warm_connect_to_play_ms: $w[1], virgin_slp_to_play_ms: $v[0], virgin_connect_to_play_ms: $v[1]}' >> "$IT/results.jsonl"
   log "IT-13: $n/$n resets kept both players; transfer → Play: $(jq -r 'select(.it == "it13") | .transfer_to_play_ms, .transfer_to_play_b_ms' "$IT/results.jsonl" | stats)"
   log "IT-13: virgin transfer → Play: $ga ms"
-  log "IT-13: first join SLP → Play: warmed ${warm%% *} ms, virgin ${virgin%% *} ms"
+  log "IT-13: first join SLP → Play: warmed median ${warm%% *} ms, virgin ${virgin%% *} ms"
+  local jp
+  jp=$(jq -r 'select(.it == "it13w") | .slp_to_play_ms' "$IT/results.jsonl" | pstats)
+  log "IT-13: warmed first join SLP → Play over $joins restores: $jp"
   log "IT-13: zero-kick reset api→ready: $(jq -r 'select(.it == "it13") | .timings_ms.api_to_ready' "$IT/results.jsonl" | stats)"
   log "IT-13: 0-player reset api→ready: $ms"
   # A 0-player reset pays nothing for zero-kick: it stays a restore (CI's spawn bar is 150 ms).
@@ -512,9 +570,9 @@ cmd_it13() {
   awk -v w="$wmed" -v v="$ga" 'BEGIN { exit !(w < v) }' \
     || die "IT-13: the warmed reconnect (median $wmed ms) isn't faster than the virgin one ($ga ms)"
   # The full warmup join into Play (its dwell warms C2 and the Play, chunk and Netty paths) leaves
-  # both sub-second.
-  awk -v w="${warm%% *}" -v r="$wmed" 'BEGIN { exit !(w < 1000 && r < 1000) }' \
-    || die "IT-13: the warmed first join (${warm%% *} ms) or reconnect (median $wmed ms) isn't sub-second"
+  # both sub-second: every restore's first join up to the p95, and the reconnects' median.
+  awk -v w="$(sed -n 's/.* p95=\([0-9.]*\).*/\1/p' <<< "$jp")" -v r="$wmed" 'BEGIN { exit !(w != "" && w < 1000 && r < 1000) }' \
+    || die "IT-13: the warmed first joins ($jp) or reconnects (median $wmed ms) aren't sub-second"
 }
 
 # The mock zone after the snapshot: both answers flipped, the TLS names added.
@@ -2186,18 +2244,24 @@ cmd_upgrade() {
 # upgrade sequence again with the hot snapshot in place → spawn → zero-kick reset → a plain
 # prune → cleanup.
 cmd_mac_smoke() {
-  local dir=$IT/smoke f g id t0
+  local dir=$IT/smoke f g id t0 tb i
   t0=$(mono_ms)
   mkdir -p "$dir"
   printf '%s\n' 'name = "smoke"' '' '[server]' 'type = "paper@26.3#273"' 'eula = true' > "$dir/propel.toml"
+  tb=$(mono_ms)
   sp --json build "$dir" > "$IT/smoke-build.json" 2> "$IT/smoke-build.err" || { cat "$IT/smoke-build.err"; die "mac-smoke: build"; }
+  build_record "$IT/smoke-build.json" cold $(($(mono_ms) - tb))
   id=$(jq -r .id "$IT/smoke-build.json")
   disk_ready "$id"
   log "mac-smoke: built $id (cached: $(jq -r '.cached // false' "$IT/smoke-build.json"))"
-  f=$IT/smoke-1.json
-  spawn_into "$f" smoke || die "mac-smoke: spawn"
-  "$P" ping "$(game_host "$f")" --json --timeout 5s | jq -e '.version' > /dev/null || die "mac-smoke: SLP"
-  kill_checked "$f"
+  # A few hot spawns: the percentiles below.
+  for i in $(seq 1 "${SMOKE_SPAWNS:-5}"); do
+    f=$IT/smoke-1-$i.json
+    spawn_into "$f" smoke || die "mac-smoke: spawn #$i"
+    "$P" ping "$(game_host "$f")" --json --timeout 5s | jq -e '.version' > /dev/null || die "mac-smoke: SLP"
+    record "$f" it2
+    kill_checked "$f"
+  done
   sudo test -f "$(hot_of "$id")" || die "mac-smoke: no hot tier to restart over"
   # Setup as the installed binary, as lima/install.sh runs it: the unit must never name this
   # run's copy under /tmp.
@@ -2208,6 +2272,7 @@ cmd_mac_smoke() {
   g=$IT/smoke-reset.json
   sp --json reset "$(id_of "$f")" > "$g" 2> "$g.err" || { cat "$g.err" >&2; die "mac-smoke: reset"; }
   jq -e '.state == "ready"' "$g" > /dev/null || { jq . "$g" >&2; die "mac-smoke: not ready after the reset"; }
+  record "$g" it13z
   "$P" ping "$(game_host "$g")" --json --timeout 5s > /dev/null || die "mac-smoke: SLP after the reset"
   kill_checked "$g"
   sp --json snapshots prune > "$IT/smoke-prune.json" || die "mac-smoke: prune"
@@ -2215,6 +2280,7 @@ cmd_mac_smoke() {
   sp snapshots rm "$id" > /dev/null
   sp --json snapshots prune > /dev/null
   log "mac-smoke: passed in $((($(mono_ms) - t0) / 1000)) s"
+  cmd_percentiles "$IT/results.jsonl" >&2
 }
 
 cmd_leftovers() {
@@ -2401,6 +2467,44 @@ cmd_summary() {
     [ -f "$v" ] && jq -c '{inject, urandom_differ, native_prng_differ, uuid_differ, drbg_differ, ur0_differ, rng_injected}' "$v"
   done
   echo '```'
+  echo
+  cmd_percentiles "$IT/results.jsonl"
+}
+
+# The headline latencies, one row each: `label|jq filter over one result` (empty: no sample).
+PERCENTILES=(
+  'hot spawn api→ready ms|select(.it == "it2") | .timings_ms.api_to_ready'
+  'hot spawn load→SLP ms|select(.it == "it2") | .timings_ms.load_to_slp'
+  'cold re-warm after a reboot ms|select(.it == "itt-reboot") | .cold_rewarm_ms // .timings_ms.warm'
+  'zero-kick reset api→ready ms|select(.it == "it13") | .timings_ms.api_to_ready'
+  'zero-kick reset wall ms|select(.it == "it13") | .wall_ms'
+  'zero-kick reset transfer→Play ms|select(.it == "it13") | .transfer_to_play_ms, .transfer_to_play_b_ms'
+  '0-player reset api→ready ms|select(.it == "it13z") | .timings_ms.api_to_ready'
+  'snap blink ms|select(.it == "it17p") | .blink_ms'
+  'snap total ms|select(.it == "it17p") | .snap_total_ms'
+  'post-snap spawn api→ready ms|select(.it == "it17p") | .post_snap_spawn_ms'
+  'durable wake api→ready ms|select(.it == "it14") | .timings_ms.api_to_ready'
+  'durable wake → Play ms (local disk tier)|select(.it == "it19a" and .arm == "local") | .wall_ms // empty'
+  'propel build, cold, wall ms|select(.it == "build" and .kind == "cold") | .wall_ms'
+  'propel build, plugin rebuild, wall ms|select(.it == "build" and .kind == "plugin_rebuild") | .wall_ms'
+  'propel build, plugin rebuild, critical path ms|select(.it == "build" and .kind == "plugin_rebuild") | .critical_path_ms // empty'
+  'warmed first join SLP→Play ms|select(.it == "it13w") | .slp_to_play_ms'
+)
+
+# `percentiles [FILE…]`: the PERCENTILES rows over FILE… (default: this run's results.jsonl) as a
+# markdown table; a metric no IT measured is left out.
+cmd_percentiles() {
+  local files=("$@") row label filter p
+  [ "${#files[@]}" -gt 0 ] || files=("$IT/results.jsonl")
+  echo '| metric | n | p50 | p95 | p99 |'
+  echo '|---|---:|---:|---:|---:|'
+  for row in "${PERCENTILES[@]}"; do
+    label=${row%%|*}
+    filter=${row#*|}
+    p=$({ cat "${files[@]}" 2> /dev/null | jq -r "$filter" 2> /dev/null | grep -E '^[0-9.]+$' || true; } | pstats)
+    [ "$p" != "n=0" ] || continue
+    sed -E 's/^n=([0-9]+) p50=([0-9.]+) p95=([0-9.]+) p99=([0-9.]+)$/| '"$label"' | \1 | \2 | \3 | \4 |/' <<< "$p"
+  done
 }
 
 # `deadline CMD ARGS…`: the most a subcommand may take, in seconds, from its counts (a green run
@@ -2410,13 +2514,14 @@ deadline() {
   local n=${2:-}
   case $1 in
     build) echo 900 ;;
+    rebuild) echo 900 ;;
     it1) echo 1200 ;;
     it2 | it3) echo $((180 + ${n:-10} * 30)) ;;
     it4) echo $((180 + ${3:-3} * (${4:-20} + 60))) ;;
     it8) echo $((300 + ${n:-20} * 30)) ;;
     it9) echo $((300 + ${n:-1} * 180)) ;;
     it5 | it10) echo 900 ;;
-    it13) echo $((480 + ${n:-3} * 60)) ;;
+    it13) echo $((480 + ${n:-3} * 60 + ${IT13_JOINS:-20} * 30)) ;;
     it14) echo $((900 + ${n:-5} * 240)) ;;
     it15) echo 1800 ;;
     it16) echo 1500 ;;
@@ -2455,7 +2560,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it21 | upgrade | tight)
+  build | rebuild | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it21 | upgrade | tight)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"
@@ -2465,6 +2570,6 @@ case $cmd in
     preflight
     cmd_mac_smoke "$@"
     ;;
-  leftovers | summary | strays | cleanup | recover | acceptance) "cmd_$cmd" "$@" ;;
+  leftovers | summary | percentiles | strays | cleanup | recover | acceptance) "cmd_$cmd" "$@" ;;
   *) die "unknown command $cmd" ;;
 esac
