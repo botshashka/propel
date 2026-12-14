@@ -394,7 +394,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   control server (vsock 52; `forget_player` deletes a player's files under `/srv/server`, its
   fields confined by `propel_proto::control::forget_player_problem`; `flush` asks the
   `propel-flush` plugin to save every world — Fabric: `save-all flush` until `Saved the game`, then `list` as a best-effort tick barrier (2 s);
-  Folia and Velocity: unsupported — then `syncfs`es the volume; `shutdown` sends the type's stop
+  Folia and Velocity: unsupported — then `syncfs`es the volume, also when the save fails (a
+  `kill --force` keeps what the server finished writing: `server.properties`, rewritten at every
+  start, isn't left empty); `shutdown` sends the type's stop
   command), durable mode (`/dev/vdb`, the
   volume, mounted rw at `/srv/server`; `guest/propel-flush.jar` linked into `plugins/` only
   then), the JVM with its log store (an exit the host didn't ask for outside a bake prints its

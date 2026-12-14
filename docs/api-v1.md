@@ -1116,11 +1116,12 @@ it from the `?all=true` list. With `ignore_missing` and no match, `id` echoes th
 
 A volume-backed instance that is `ready` saves its world first (the guest's `flush`, bounded at
 30 s). A save that fails answers `500 flush_failed` and leaves the instance running, unless
-`force=true`: then it stops with what its volume already holds. One whose server is gone already
-(its JVM exited, its VM ended) has nothing to save and is deleted. The save keeps the world as it
-was when it ran, moments before the VM stops: blocks changed in between, and whatever a plugin
-keeps outside the world (its own files it hasn't written, an external database), are not
-promised. Deleting one never deletes its volume: the volume is detached and keeps its data; an
+`force=true`: then it stops with what its server finished writing (the guest syncs the volume even
+when the save fails, so a file the server rewrote, like `server.properties` at every start, isn't
+left empty). One whose server is gone already (its JVM exited, its VM ended) has nothing to save
+and is deleted. The save keeps the world as it was when it ran, moments before the VM stops:
+blocks changed in between, and whatever a plugin keeps outside the world (its own files it hasn't
+written, an external database), are not promised. Deleting one never deletes its volume: the volume is detached and keeps its data; an
 `asleep` instance's record goes, its volume keeps the hibernate snapshot until the next attach.
 Only `DELETE /v1/volumes/{id}` removes a world.
 
