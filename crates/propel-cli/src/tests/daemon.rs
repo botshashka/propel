@@ -1636,6 +1636,50 @@ fn kill_never_deletes_a_volume_and_rm_needs_force_while_attached() {
 }
 
 #[test]
+fn a_spawn_says_when_it_made_a_new_volume_and_when_its_snapshot_went_unused() {
+    let d = Daemon::start();
+    let r = d.run(&["spawn", "lp-demo", "--volume", "world"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        r.out
+            .starts_with("✓ Created volume world from lp-demo (a new world)\n"),
+        "{}",
+        r.out
+    );
+    d.run(&["kill"]);
+    // Re-attached with a snapshot named: it says the volume's own world is used.
+    let r = d.run(&["spawn", "lp-demo", "--volume", "world"]);
+    assert!(!r.out.contains("Created"), "{}", r.out);
+    assert!(
+        r.out
+            .starts_with("  volume world already exists: its own world is used, not lp-demo's\n"),
+        "{}",
+        r.out
+    );
+    d.run(&["kill"]);
+    // Without one, or with -q / --json, neither.
+    let r = d.run(&["spawn", "--volume", "world"]);
+    assert!(!r.out.contains("volume world"), "{}", r.out);
+    d.run(&["kill"]);
+    // -q asks nothing; a lookup that fails says nothing (the spawn decides).
+    let asked = d.calls().iter().filter(|c| c.starts_with("get_volume")).count();
+    let r = d.run(&["-q", "spawn", "lp-demo", "--volume", "w2"]);
+    assert!(!r.out.contains("Created"), "{}", r.out);
+    assert_eq!(
+        d.calls().iter().filter(|c| c.starts_with("get_volume")).count(),
+        asked
+    );
+    d.run(&["kill", "--all"]);
+    d.fake
+        .state()
+        .fail
+        .insert("get_volume", propel_core::PropelError::Internal("x".into()));
+    let r = d.run(&["spawn", "lp-demo", "--volume", "w3"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(!r.out.contains("volume w3"), "{}", r.out);
+}
+
+#[test]
 fn hibernate_streams_its_phases_and_wake_brings_it_back() {
     let d = Daemon::start();
     d.run(&["spawn", "lp-demo", "--volume", "w", "--name", "smp"]);
@@ -1688,6 +1732,35 @@ fn hibernate_streams_its_phases_and_wake_brings_it_back() {
     d.run(&["spawn", "lp-demo", "--name", "plain"]);
     let r = d.run(&["--json", "hibernate", "plain"]);
     assert_eq!(r.error().error.code, ErrorCode::DurableIneligible);
+}
+
+#[test]
+fn a_kill_whose_save_fails_is_refused_unless_forced() {
+    let d = Daemon::start();
+    d.run(&["spawn", "lp-demo", "--volume", "w", "--name", "smp"]);
+    d.run(&["spawn", "lp-demo", "--name", "plain"]);
+    d.fake.state().fail.insert(
+        "kill_flush",
+        propel_core::PropelError::FlushFailed {
+            message: "smp's world could not be saved, so it is still running".into(),
+        },
+    );
+    // Exit 9, the instance still listed; one without a volume has nothing to save.
+    let r = d.run(&["kill", "smp", "plain"]);
+    assert_eq!(r.code, 9, "{}", r.err);
+    assert_eq!(r.out, "✓ Stopped plain\n");
+    assert!(r.err.starts_with("error[flush_failed]: "), "{}", r.err);
+    assert_eq!(d.run(&["--json", "ls"]).json()[0]["name"], "smp");
+    // --force stops it with what its volume holds; the volume stays.
+    let r = d.run(&["kill", "smp", "--force"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        d.calls().contains(&"kill smp --force".to_owned()),
+        "{:?}",
+        d.calls()
+    );
+    assert_eq!(d.run(&["--json", "ls"]).json(), json!([]));
+    assert_eq!(d.run(&["--json", "volumes", "ls"]).json()[0]["name"], "w");
 }
 
 #[test]

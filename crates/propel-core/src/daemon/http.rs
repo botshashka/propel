@@ -494,6 +494,7 @@ async fn get_instance(State(app): State<App>, Path(id): Path<String>) -> Result<
 #[serde(default, deny_unknown_fields)]
 struct KillQuery {
     ignore_missing: bool,
+    force: bool,
 }
 
 async fn kill(
@@ -502,7 +503,7 @@ async fn kill(
     ApiQuery(q): ApiQuery<KillQuery>,
 ) -> Result<Response, ApiError> {
     let _g = InFlight::new(&app.activity);
-    Ok(Json(blocking(&app, move |b| b.kill(&id, q.ignore_missing)).await?).into_response())
+    Ok(Json(blocking(&app, move |b| b.kill(&id, q.ignore_missing, q.force)).await?).into_response())
 }
 
 async fn reset(

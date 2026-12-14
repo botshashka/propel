@@ -139,6 +139,15 @@ fn a_stopped_record_drops_its_vm_and_keeps_the_error() {
 }
 
 #[test]
+fn a_kill_that_cannot_save_says_so_and_how_to_force_it() {
+    let e = unsaved("ins_a", &PropelError::Internal("no answer".into()));
+    assert_eq!(e.code(), propel_proto::ErrorCode::FlushFailed);
+    let m = e.to_string();
+    assert!(m.contains("ins_a") && m.contains("still running"), "{m}");
+    assert!(m.contains("kill --force") && m.contains("no answer"), "{m}");
+}
+
+#[test]
 fn a_volume_is_attached_to_its_live_or_sleeping_instance() {
     let mut t = Table::default();
     let (tx, _rx) = mpsc::channel();

@@ -35,6 +35,11 @@
 #   run.sh it15                  # 3 concurrent wakes → 1 restore; kill keeps the volume; volumes
 #                                #   rm in_use while attached; a deleted hibernate snapshot and a
 #                                #   daemon SIGKILL both cold-boot (no stale RAM)
+#   run.sh it15w                 # world safety: a disposable --replace over a live volume
+#                                #   instance saves its world first; a kill whose save fails is
+#                                #   refused (exit 9) until --force; a player past the forwarder
+#                                #   refuses a hibernate; a JVM killed in the guest ends the
+#                                #   instance (volume: stopped; disposable: crashed, its tail)
 #   run.sh it16                  # wake on join: 30 SLPs asleep (no VM, p99 ≤ 5 ms), 4 logins → 1
 #                                #   wake, the cold-boot Disconnect and Starting…, the allowlist, a
 #                                #   daemon restart keeping the gateway
@@ -1514,6 +1519,113 @@ cmd_it15() {
       cold_boot_after_kill9_ms: $kill9[0].timings_ms.api_to_ready}' | tee -a "$IT/results.jsonl"
 }
 
+# `java_signal FILE SIG`: sends SIG to the JVM of the instance in FILE (its pid from the guest's
+# health, which answers whatever the JVM does).
+java_signal() {
+  local pid
+  pid=$(idebug "$1" control '{"op":"health"}' | jq -r .java.pid)
+  gsh "$1" "kill -$2 $pid" > /dev/null || die "$(id_of "$1"): kill -$2 java ($pid)"
+}
+
+# `nobody_online FILE`: waits ≤ 10 s until the game port of the instance in FILE lists 0
+# players (the server sees a client's disconnect a tick after it goes).
+nobody_online() {
+  local _ addr
+  addr=$(jq -r '.ports[] | select(.guest == 25565) | .direct' "$1")
+  for _ in $(seq 1 20); do
+    mcping "$addr" 1 | jq -e -s 'any(.[]; .event == "pings" and .status.players.online == 0)' > /dev/null && return 0
+    sleep 0.5
+  done
+  die "$(id_of "$1"): the server still lists players"
+}
+
+cmd_it15w() {
+  local vol=it15w-world f id i host c=$IT/it15w-c fw=$IT/it15w-fw
+  local -a pids=()
+  daemon_flags
+  trap 'touch "$c.stop" "$fw.stop"; sp kill --all --force > /dev/null 2>&1; sp volumes rm --force it15w-world > /dev/null 2>&1; true' EXIT
+  f=$IT/it15w-0.json
+  spawn_into "$f" "$SNAP" --volume "$vol" --name it15w || die "IT-15w: spawn --volume failed"
+  id=$(id_of "$f")
+  # (a) A disposable spawn --replace over the live volume instance saves its world first. A
+  # block in a force-loaded chunk reaches the disk only through a save (Paper autosaves every
+  # 5 min); the marker is synced by the save's syncfs.
+  probe "$f" /bump | jq -e '.dbBump == 1' > /dev/null || die "IT-15w: /bump"
+  sp exec "$id" "forceload add 0 0" --expect "force loaded" --timeout 10s > /dev/null || die "IT-15w: forceload"
+  sp exec "$id" "setblock 0 300 0 minecraft:gold_block" --expect "Changed the block" --timeout 10s > /dev/null \
+    || die "IT-15w: setblock"
+  marker "$id" a
+  spawn_it "IT-15w (a)" "$IT/it15w-r.json" --name it15w --replace
+  [ "$(id_of "$IT/it15w-r.json")" != "$id" ] || die "IT-15w: --replace kept $id"
+  vol_json "$vol" | jq -e '.instance == null and .lease == null' > /dev/null || die "IT-15w: --replace didn't detach the volume"
+  sp kill it15w > /dev/null
+  f=$IT/it15w-1.json
+  spawn_into "$f" --volume "$vol" --name it15w || die "IT-15w: re-attach after --replace"
+  id=$(id_of "$f")
+  probe "$f" /state | jq -e '.dbBump == 1' > /dev/null || die "IT-15w: --replace lost the save: $(probe "$f" /state)"
+  [ "$(markers "$id")" = "a" ] || die "IT-15w: --replace lost the marker: $(markers "$id")"
+  sp exec "$id" "execute if block 0 300 0 minecraft:gold_block" --expect "Test passed" --timeout 20s > /dev/null \
+    || die "IT-15w: --replace lost the unsaved block (no save before the kill)"
+  log "IT-15w: (a) a disposable --replace saved the volume's world first"
+  # (b) A frozen JVM can't save: the kill is refused (exit 9, still ready), --force stops it.
+  marker "$id" b
+  java_signal "$f" STOP
+  refused_code "IT-15w (b)" 9 flush_failed "$IT/it15w-kill" sp --json kill "$id"
+  inst_json "$id" | jq -e '.state == "ready"' > /dev/null || die "IT-15w: the refused kill stopped $id"
+  java_signal "$f" CONT
+  sp kill "$id" > /dev/null || die "IT-15w: kill after the JVM resumed"
+  f=$IT/it15w-2.json
+  spawn_into "$f" --volume "$vol" --name it15w || die "IT-15w: re-attach after the kill"
+  id=$(id_of "$f")
+  [ "$(markers "$id")" = "a b" ] || die "IT-15w: the saved kill lost the marker: $(markers "$id")"
+  java_signal "$f" STOP
+  sp kill "$id" --force > /dev/null || die "IT-15w: kill --force"
+  vol_json "$vol" | jq -e '.instance == null and .lease == null' > /dev/null || die "IT-15w: kill --force didn't detach the volume"
+  log "IT-15w: (b) a kill that can't save is refused (exit 9) until --force"
+  # (c) A player joined past the forwarder (its direct address) refuses a hibernate; so does
+  # one through it, and the refusal leaves that one connected (the gate is never touched).
+  f=$IT/it15w-3.json
+  spawn_into "$f" --volume "$vol" --name it15w || die "IT-15w: re-attach for (c)"
+  id=$(id_of "$f")
+  host=$(jq -r '.ports[] | select(.guest == 25565) | .direct' "$f")
+  client Direct "$c" --no-transfer
+  client_event "$c" '.event == "play"' 30
+  refused_code "IT-15w (c) direct" 2 in_use "$IT/it15w-hib1" sp --json hibernate "$id"
+  stop_clients "$c"
+  host=$(game_host "$f")
+  client Forwarded "$fw" --no-transfer
+  client_event "$fw" '.event == "play"' 30
+  refused_code "IT-15w (c) forwarded" 2 in_use "$IT/it15w-hib2" sp --json hibernate "$id"
+  sleep 1
+  if jq -e -s 'any(.[]; .event == "error" or .event == "kicked")' "$fw" > /dev/null; then
+    cat "$fw" "$fw.err" >&2
+    die "IT-15w: the refused hibernate disconnected its player"
+  fi
+  stop_clients "$fw"
+  nobody_online "$f"
+  hibernate_into "$IT/it15w-h.json" "$id"
+  wake_into "$IT/it15w-w.json" "$id"
+  log "IT-15w: (c) players past and through the forwarder refused the hibernate; it went once they left"
+  # (d) The JVM killed in the guest ends the instance: a volume's is stopped (and wakes by a
+  # cold boot), a disposable one is crashed with the server's last lines.
+  java_signal "$IT/it15w-w.json" KILL
+  state_within "$id" stopped 30 > /dev/null
+  f=$IT/it15w-4.json
+  wake_into "$f" "$id"
+  cold_booted "$f" || { jq . "$f" >&2; die "IT-15w: a stopped volume instance didn't cold-boot"; }
+  sp kill "$id" > /dev/null
+  spawn_it "IT-15w (d)" "$IT/it15w-e.json" --name it15w-e
+  id=$(id_of "$IT/it15w-e.json")
+  java_signal "$IT/it15w-e.json" KILL
+  i=$(state_within "$id" crashed 30)
+  jq -e '.error | tostring | contains("[server]")' <<< "$i" > /dev/null || { echo "$i" >&2; die "IT-15w: the crash carries no server tail"; }
+  sp kill "$id" > /dev/null
+  sp volumes rm "$vol" > /dev/null
+  [ "$(fc_n)" = 0 ] || die "IT-15w: firecracker left"
+  trap - EXIT
+  log "IT-15w: (d) a JVM killed in the guest ended both instances (stopped, crashed)"
+}
+
 # ---- IT-16 / IT-18: the wake-on-join gateway; online mode end to end --------------------------
 
 # `mcping ADDR N`: N Server List Pings through ADDR, one connection each (mcjoin.py's `pings`
@@ -1543,17 +1655,20 @@ kicked_login() {
 nearest_rank() { jq --argjson p "$1" '.ms | sort | .[((length * $p / 100) | ceil) - 1] | . * 1000 | round / 1000' "$2"; }
 
 # `ready_within ID SECS`: waits until instance ID is `ready`; its JSON on stdout.
-ready_within() {
-  local id=$1 _ j
-  for _ in $(seq 1 $(($2 * 2))); do
-    if j=$(inst_json "$id" 2> /dev/null) && jq -e '.state == "ready"' <<< "$j" > /dev/null; then
+ready_within() { state_within "$1" ready "$2"; }
+
+# `state_within ID STATE SECS`: waits until `ls --all` lists ID in STATE; its object on stdout.
+state_within() {
+  local id=$1 want=$2 _ j
+  for _ in $(seq 1 $(($3 * 2))); do
+    if j=$(inst_json "$id" 2> /dev/null) && jq -e --arg s "$want" '.state == $s' <<< "$j" > /dev/null; then
       echo "$j"
       return 0
     fi
     sleep 0.5
   done
   inst_json "$id" >&2 || true
-  die "$id isn't ready within $2 s"
+  die "$id isn't $want within $3 s"
 }
 
 # Spec §6.6 wake on join (IT-16) on the IT snapshot, through a volume-backed instance's own game
@@ -2569,7 +2684,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | rebuild | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it21 | upgrade | tight)
+  build | rebuild | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it21 | upgrade | tight)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"

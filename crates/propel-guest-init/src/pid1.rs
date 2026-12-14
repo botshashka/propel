@@ -412,7 +412,6 @@ pub fn run() -> ! {
         }
     }
 
-    let mut reported = false;
     loop {
         let ts = libc::timespec {
             tv_sec: 0,
@@ -425,26 +424,55 @@ pub fn run() -> ! {
         if st.state != JavaState::Exited {
             continue;
         }
-        if !reported {
-            log(&format!("the JVM exited with {}", st.exit_code.unwrap_or(-1)));
-            reported = true;
-        }
-        if mode == GuestMode::Bake || shutdown.is_requested() {
-            if shutdown.is_requested() {
-                // The host is waiting for the shutdown reply. `wait_replied` only means it left
-                // our socket; give the vsock device a moment to deliver it before the VM dies.
-                shutdown.wait_replied(Duration::from_secs(5));
-                std::thread::sleep(Duration::from_millis(100));
+        log(&format!("the JVM exited with {}", st.exit_code.unwrap_or(-1)));
+        let requested = shutdown.is_requested();
+        if requested {
+            // The host is waiting for the shutdown reply. `wait_replied` only means it left
+            // our socket; give the vsock device a moment to deliver it before the VM dies.
+            shutdown.wait_replied(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(100));
+        } else if unexpected_exit(mode) {
+            // Nothing serves players any more: the VM goes, so the host sees it end (`crashed`,
+            // or a volume's `stopped`) instead of a `ready` instance with no server. The
+            // console is what the host's crash report tails, so the server's last lines go there,
+            // once the pump has read them (it closes the store at the pipe's end, bounded).
+            let until = std::time::Instant::now() + PUMP_GRACE;
+            while !logs.is_closed() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
             }
-            power_off(mode, reaper, &sigset, gvisor);
+            for line in logs.tail(EXIT_TAIL_LINES) {
+                eprintln!("[server] {line}");
+            }
         }
+        power_off(mode, reaper, &sigset, gvisor);
     }
+}
+
+/// How many of the server's last log lines go to the console when its JVM exits on its own.
+const EXIT_TAIL_LINES: usize = 40;
+
+/// How long an exited JVM's last output may take to reach the log store before it is tailed.
+const PUMP_GRACE: Duration = Duration::from_secs(2);
+
+/// Whether a JVM exit that the host did not ask for is a server gone wrong (a crash, an
+/// out-of-memory kill, an operator's `/stop`): every mode but a bake, whose server stops itself.
+fn unexpected_exit(mode: GuestMode) -> bool {
+    mode != GuestMode::Bake
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    /// A served instance whose JVM dies is ended (the VM powers off); a bake's server stopping
+    /// is the bake finishing.
+    #[test]
+    fn only_a_bake_expects_its_jvm_to_exit() {
+        assert!(!unexpected_exit(GuestMode::Bake));
+        assert!(unexpected_exit(GuestMode::Run));
+        assert!(unexpected_exit(GuestMode::Durable));
+    }
 
     /// gVisor's control transport: every TCP connection reaches the handler as a stream it
     /// reads and writes like a vsock one.

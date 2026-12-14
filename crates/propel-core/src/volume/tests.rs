@@ -131,6 +131,14 @@ fn create_refuses_bad_names_sizes_templates_and_cleans_up_a_failure() {
         code(create(&e.store, &durable, None, 8, &ops)),
         C::InvalidArgument
     );
+    let mut checkpoint = e.template.clone();
+    checkpoint.extra.insert(
+        crate::checkpoint::LINEAGE.into(),
+        serde_json::json!({"kind": "checkpoint", "parent_snapshot": "snp_x"}),
+    );
+    let err = create(&e.store, &checkpoint, None, 8, &ops).unwrap_err();
+    assert_eq!(err.code(), C::DurableIneligible);
+    assert!(err.to_string().contains("built snapshot it came from"), "{err}");
     for (kind, needle) in [
         (crate::recipe::ServerType::Folia, "region's own thread"),
         (crate::recipe::ServerType::Velocity, "no world"),
@@ -243,6 +251,65 @@ fn find_resolves_ids_prefixes_and_names() {
             .contains("propel.volume/v9")
     );
     assert!(list(&e.store).is_empty());
+}
+
+/// An unreadable record may be the volume a name means: lookups by name or prefix and named
+/// creations refuse rather than say `not_found` (a spawn would then make a second world).
+#[test]
+fn an_unreadable_record_makes_name_lookups_and_named_creations_fail_closed() {
+    let e = env();
+    let ops = Fake::default();
+    let a = create(&e.store, &e.template, Some("smp"), 8, &ops).unwrap();
+    let b = create(&e.store, &e.template, Some("lobby"), 8, &ops).unwrap();
+    // Being made (no record yet): not broken.
+    std::fs::create_dir_all(dir(&e.store, &crate::store::new_id(ID_PREFIX))).unwrap();
+    assert!(scan(&e.store).broken.is_empty());
+    assert!(scan(&e.store).fail_closed("x").is_ok());
+    std::fs::write(record_path(&e.store, &b.id), b"{").unwrap();
+    let s = scan(&e.store);
+    assert_eq!(s.ok.iter().map(|v| &v.id).collect::<Vec<_>>(), [&a.id]);
+    assert_eq!(s.broken.len(), 1);
+    // Readable ones still resolve; anything else is refused, naming the broken record.
+    assert_eq!(find(&e.store, "smp").unwrap().id, a.id);
+    assert_eq!(find(&e.store, &a.id).unwrap().id, a.id);
+    for arg in ["lobby", "nope", &b.id[..14]] {
+        let err = find(&e.store, arg).unwrap_err();
+        assert_eq!(err.code(), propel_proto::ErrorCode::Internal, "{arg}");
+        assert!(
+            err.to_string().contains(&b.id) && err.to_string().contains("volumes rm"),
+            "{err}"
+        );
+    }
+    let err = create(&e.store, &e.template, Some("lobby"), 8, &ops).unwrap_err();
+    assert!(err.to_string().contains("is free"), "{err}");
+    // Unnamed creations don't depend on names; a second broken one is counted.
+    let c = create(&e.store, &e.template, None, 8, &ops).unwrap();
+    std::fs::write(record_path(&e.store, &c.id), b"[").unwrap();
+    let err = scan(&e.store).fail_closed("go on").unwrap_err();
+    assert!(err.to_string().contains("and 1 more; repair it"), "{err}");
+    // Removable by its full id; a readable or missing one is refused here.
+    assert_eq!(
+        rm_unreadable(&e.store, &a.id).unwrap_err().code(),
+        propel_proto::ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        rm_unreadable(&e.store, &crate::store::new_id(ID_PREFIX))
+            .unwrap_err()
+            .code(),
+        propel_proto::ErrorCode::NotFound
+    );
+    let held = acquire(&e.store, &a.id).unwrap();
+    std::fs::write(record_path(&e.store, &a.id), b"{").unwrap();
+    assert_eq!(
+        rm_unreadable(&e.store, &a.id).unwrap_err().code(),
+        propel_proto::ErrorCode::InUse
+    );
+    drop(held);
+    rm_unreadable(&e.store, &a.id).unwrap();
+    rm_unreadable(&e.store, &b.id).unwrap();
+    rm_unreadable(&e.store, &c.id).unwrap();
+    assert!(scan(&e.store).broken.is_empty() && scan(&e.store).ok.is_empty());
+    assert!(!dir(&e.store, &b.id).exists());
 }
 
 #[test]
@@ -431,6 +498,12 @@ fn a_volume_backed_instance_refuses_with_a_way_forward() {
         e.to_string().contains("2 connected player(s); pass --kick"),
         "{}",
         e
+    );
+    let e = players_unknown("ins_a");
+    assert_eq!(e.code(), ErrorCode::InUse);
+    assert!(
+        e.to_string().contains("status didn't answer); pass --kick"),
+        "{e}"
     );
 }
 

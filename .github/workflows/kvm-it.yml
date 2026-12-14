@@ -145,7 +145,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
-          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it16 it17 it18 it22 it22net it14fabric it19a it19b it21 upgrade tight "
+          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it15w it16 it17 it18 it22 it22net it14fabric it19a it19b it21 upgrade tight "
           if [[ ! $ONLY =~ ^[a-z0-9\ ]*$ ]]; then
             echo "::error::only: \"$ONLY\" must be IT names separated by spaces (e.g. \"it2 it8\")"
             exit 1
@@ -1036,7 +1036,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it14 ') || contains(format(' {0} ', inputs.only), ' it15 ') }}
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it14 ') || contains(format(' {0} ', inputs.only), ' it15 ') || contains(format(' {0} ', inputs.only), ' it15w ') }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
@@ -1093,6 +1093,10 @@ jobs:
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it15 ') }}
         run: tests/it/run.sh it15
 
+      - name: IT-15w world safety (replace saves, unsavable kill refused, proxied player, JVM death)
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it15w ') }}
+        run: tests/it/run.sh it15w
+
       - name: nothing left
         run: tests/it/run.sh leftovers
 
@@ -1105,7 +1109,7 @@ jobs:
           systemctl status propel.socket propel.service --no-pager
           sudo journalctl -u propel.service -n 400 --no-pager
           cat /run/systemd/system/propel.service.d/it.conf
-          tail -n 20 "$IT"/it14-*.err "$IT"/it15-*.err
+          tail -n 20 "$IT"/it14-*.err "$IT"/it15-*.err "$IT"/it15w-*.err
           sudo find /var/lib/propel/volumes /var/lib/propel/instances.d -maxdepth 2 2> /dev/null
           sudo sh -c 'cat /var/lib/propel/volumes/*/volume.json' 2> /dev/null
           for d in /run/propel/instances/*; do
