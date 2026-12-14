@@ -1589,6 +1589,11 @@ cmd_it15w() {
   f=$IT/it15w-3.json
   spawn_into "$f" --volume "$vol" --name it15w || die "IT-15w: re-attach for (c)"
   id=$(id_of "$f")
+  # The forced kill must not have cost the server its own settings (written at its start).
+  if ! sp exec "$id" --shell -- grep -qx 'online-mode=false' /srv/server/server.properties; then
+    sp exec "$id" --shell -- sh -c 'ls -l /srv/server/server.properties; cat /srv/server/server.properties' >&2 || true
+    die "IT-15w: after kill --force the volume's server.properties lost online-mode=false"
+  fi
   host=$(jq -r '.ports[] | select(.guest == 25565) | .direct' "$f")
   client Direct "$c" --no-transfer
   client_event "$c" '.event == "play"' 30
