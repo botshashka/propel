@@ -261,10 +261,11 @@ fn an_unreadable_record_makes_name_lookups_and_named_creations_fail_closed() {
     let ops = Fake::default();
     let a = create(&e.store, &e.template, Some("smp"), 8, &ops).unwrap();
     let b = create(&e.store, &e.template, Some("lobby"), 8, &ops).unwrap();
-    // Being made (no record yet): not broken.
-    std::fs::create_dir_all(dir(&e.store, &crate::store::new_id(ID_PREFIX))).unwrap();
-    assert!(scan(&e.store).broken.is_empty());
+    // A creation is staged elsewhere: none in progress counts.
+    std::fs::create_dir_all(e.store.home.join("volumes").join(format!("{STAGING_PREFIX}x"))).unwrap();
+    assert!(scan(&e.store).complete());
     assert!(scan(&e.store).fail_closed("x").is_ok());
+    assert_eq!(scan(&e.store).unsure(), None);
     std::fs::write(record_path(&e.store, &b.id), b"{").unwrap();
     let s = scan(&e.store);
     assert_eq!(s.ok.iter().map(|v| &v.id).collect::<Vec<_>>(), [&a.id]);
@@ -310,6 +311,64 @@ fn an_unreadable_record_makes_name_lookups_and_named_creations_fail_closed() {
     rm_unreadable(&e.store, &c.id).unwrap();
     assert!(scan(&e.store).broken.is_empty() && scan(&e.store).ok.is_empty());
     assert!(!dir(&e.store, &b.id).exists());
+}
+
+/// A published volume always has its record: a directory without one (a deleted or lost
+/// `volume.json`) may still hold a world, so it is broken, never a volume that isn't there.
+#[test]
+fn a_volume_directory_without_its_record_is_broken_not_missing() {
+    let e = env();
+    let ops = Fake::default();
+    let a = create(&e.store, &e.template, Some("smp"), 8, &ops).unwrap();
+    std::fs::remove_file(record_path(&e.store, &a.id)).unwrap();
+    let err = load(&e.store, &a.id).unwrap_err();
+    assert_eq!(err.code(), propel_proto::ErrorCode::Internal, "{err}");
+    assert!(err.to_string().contains("missing"), "{err}");
+    let s = scan(&e.store);
+    assert!(s.ok.is_empty() && !s.complete());
+    assert_eq!(s.broken[0].0, a.id);
+    assert_eq!(
+        s.unsure().unwrap(),
+        format!("volume {} (its record is unreadable)", a.id)
+    );
+    // Its name can't be taken by a second world; a lookup by it refuses.
+    assert_eq!(
+        find(&e.store, "smp").unwrap_err().code(),
+        propel_proto::ErrorCode::Internal
+    );
+    assert!(create(&e.store, &e.template, Some("smp"), 8, &ops).is_err());
+    // A volume that never existed is still `not_found`.
+    let none = crate::store::new_id(ID_PREFIX);
+    assert_eq!(
+        load(&e.store, &none).unwrap_err().code(),
+        propel_proto::ErrorCode::NotFound
+    );
+    // `volumes rm ID --force` removes it.
+    rm_unreadable(&e.store, &a.id).unwrap();
+    assert!(!dir(&e.store, &a.id).exists() && scan(&e.store).complete());
+}
+
+/// A volumes directory that can't be listed hides every volume: name lookups, named creations
+/// and the snapshots a volume may pin all fail closed, never "no volumes".
+#[test]
+fn a_volumes_directory_that_cannot_be_listed_fails_closed() {
+    let e = env();
+    // None made yet: complete and empty.
+    assert!(scan(&e.store).complete() && scan(&e.store).ok.is_empty());
+    let root = e.store.home.join("volumes");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::write(&root, b"not a directory").unwrap();
+    let s = scan(&e.store);
+    assert!(s.ok.is_empty() && s.broken.is_empty() && !s.complete());
+    assert!(s.listing.as_deref().unwrap().contains("volumes"), "{s:?}");
+    assert!(s.unsure().unwrap().starts_with("an unlisted volume"));
+    let err = s.fail_closed("find volume \"w\"").unwrap_err();
+    assert_eq!(err.code(), propel_proto::ErrorCode::Internal);
+    assert!(err.to_string().contains("couldn't be listed"), "{err}");
+    assert_eq!(
+        find(&e.store, "w").unwrap_err().code(),
+        propel_proto::ErrorCode::Internal
+    );
 }
 
 #[test]

@@ -109,12 +109,14 @@ pub fn next_metadata_version(record: u64, path: &WakePath) -> u64 {
 /// How many players a hibernate refuses or kicks: the forwarder's count (`forwarded`), else the
 /// server's own from its status (a player behind a network group's proxy never passes the
 /// forwarder; `status` is asked only when the forwarder has none). `None`: no status answered,
-/// so nobody can say.
+/// or one without a count, so nobody can say.
 pub fn players_online(forwarded: usize, status: impl FnOnce() -> Option<serde_json::Value>) -> Option<usize> {
     if forwarded > 0 {
         return Some(forwarded);
     }
-    status().map(|s| usize::try_from(crate::checkpoint::online(&s)).unwrap_or(usize::MAX))
+    status()
+        .and_then(|s| crate::checkpoint::online(&s))
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
 }
 
 /// The guest ports a volume's VM exposes, game port first.

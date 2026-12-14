@@ -114,7 +114,19 @@ pub fn load(store: &Store, id: &str) -> Result<VolumeRecord> {
     let p = record_path(store, id);
     let bytes = match std::fs::read(&p) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(not_found(id)),
+        // A published volume always has its record (`create` renames a staging directory that
+        // holds it, `rm` renames the directory away first): a directory without one is damage,
+        // and its disk may still hold a world.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return match std::fs::symlink_metadata(dir(store, id)) {
+                Ok(_) => Err(PropelError::Internal(format!(
+                    "{}: missing, but the volume's directory (and maybe its disk) is there",
+                    p.display()
+                ))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(not_found(id)),
+                Err(e) => Err(PropelError::io("stat", &dir(store, id), e)),
+            };
+        }
         Err(e) => return Err(PropelError::io("read", &p, e)),
     };
     let r: VolumeRecord =
@@ -140,12 +152,37 @@ fn save(store: &Store, r: &VolumeRecord) -> Result<()> {
 pub struct Scan {
     pub ok: Vec<VolumeRecord>,
     pub broken: Vec<(String, PropelError)>,
+    /// The volumes directory couldn't be listed in full (why): any volume may be missing.
+    pub listing: Option<String>,
 }
 
 impl Scan {
-    /// Refuses what a broken record makes unsafe to decide (`doing`, e.g. "find volume \"w\""):
-    /// it may be the volume meant, so going on could make a second world under its name.
+    /// Whether every volume was listed and read.
+    pub fn complete(&self) -> bool {
+        self.broken.is_empty() && self.listing.is_none()
+    }
+
+    /// What an incomplete scan may hide, for a refusal or a kept snapshot's warning: `None` when
+    /// complete.
+    pub fn unsure(&self) -> Option<String> {
+        if let Some(why) = &self.listing {
+            return Some(format!(
+                "an unlisted volume (the volumes couldn't be listed: {why})"
+            ));
+        }
+        let (id, _) = self.broken.first()?;
+        Some(format!("volume {id} (its record is unreadable)"))
+    }
+
+    /// Refuses what an incomplete scan makes unsafe to decide (`doing`, e.g. "find volume
+    /// \"w\""): an unlisted or unreadable volume may be the one meant, so going on could make a
+    /// second world under its name.
     pub fn fail_closed(&self, doing: &str) -> Result<()> {
+        if let Some(why) = &self.listing {
+            return Err(PropelError::Internal(format!(
+                "can't {doing}: the volumes couldn't be listed ({why})"
+            )));
+        }
         match self.broken.first() {
             None => Ok(()),
             Some((id, e)) => Err(PropelError::Internal(format!(
@@ -163,19 +200,28 @@ impl Scan {
 /// Reads every volume record ([`Scan`]).
 pub fn scan(store: &Store) -> Scan {
     let mut s = Scan::default();
-    let Ok(rd) = std::fs::read_dir(store.home.join("volumes")) else {
-        return s;
+    let root = store.home.join("volumes");
+    let rd = match std::fs::read_dir(&root) {
+        Ok(rd) => rd,
+        // No volume made yet.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return s,
+        Err(e) => {
+            s.listing = Some(format!("{}: {e}", root.display()));
+            return s;
+        }
     };
-    let mut ids: Vec<String> = rd
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| is_volume_id(n))
-        .collect();
+    let mut ids = Vec::new();
+    for e in rd {
+        match e {
+            Ok(e) => ids.extend(e.file_name().into_string().ok().filter(|n| is_volume_id(n))),
+            Err(e) => s.listing = Some(format!("{}: {e}", root.display())),
+        }
+    }
     ids.sort();
     for id in ids {
         match load(store, &id) {
             Ok(r) => s.ok.push(r),
-            // No record (yet): a volume being made, or a half-made one reconcile removes.
+            // Gone since the listing (a `rm`).
             Err(PropelError::NotFound { .. }) => {}
             Err(e) => s.broken.push((id, e)),
         }
@@ -667,7 +713,7 @@ pub fn rm(store: &Store, id: &str) -> Result<u64> {
     remove_locked(store, id, lease)
 }
 
-/// Removes volume `id` whose record exists but can't be read (`volumes rm ID --force`): its
+/// Removes volume `id` whose record can't be read or is missing (`volumes rm ID --force`): its
 /// lock taken as any removal's (`in_use` while a writer holds it). A readable or missing record
 /// is refused: those go through [`rm`].
 pub fn rm_unreadable(store: &Store, id: &str) -> Result<u64> {

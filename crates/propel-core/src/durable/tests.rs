@@ -121,8 +121,9 @@ fn a_hibernate_counts_the_players_the_server_lists_too() {
     };
     assert_eq!(players_online(0, || status(json!(2))), Some(2));
     assert_eq!(players_online(3, || panic!("asked")), Some(3));
-    assert_eq!(players_online(0, || status(json!("x"))), Some(0));
-    assert_eq!(players_online(0, || Some(json!({"version": {}}))), Some(0));
+    // A status without a usable count says nothing: a plain hibernate refuses on it.
+    assert_eq!(players_online(0, || status(json!("x"))), None);
+    assert_eq!(players_online(0, || Some(json!({"version": {}}))), None);
     assert_eq!(players_online(0, || status(json!(0))), Some(0));
     assert_eq!(players_online(0, || None), None);
 }

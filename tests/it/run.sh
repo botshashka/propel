@@ -39,7 +39,9 @@
 #                                #   instance saves its world first; a kill whose save fails is
 #                                #   refused (exit 9) until --force; a player past the forwarder
 #                                #   refuses a hibernate; a JVM killed in the guest ends the
-#                                #   instance (volume: stopped; disposable: crashed, its tail)
+#                                #   instance (volume: stopped; disposable: crashed, its tail);
+#                                #   a re-attach restoring a hibernate snapshot pushes past its
+#                                #   metadata version; a daemon restart saves the world first
 #   run.sh it16                  # wake on join: 30 SLPs asleep (no VM, p99 ≤ 5 ms), 4 logins → 1
 #                                #   wake, the cold-boot Disconnect and Starting…, the allowlist, a
 #                                #   daemon restart keeping the gateway
@@ -1540,7 +1542,7 @@ nobody_online() {
 }
 
 cmd_it15w() {
-  local vol=it15w-world f id i host c=$IT/it15w-c fw=$IT/it15w-fw
+  local vol=it15w-world f id i v host c=$IT/it15w-c fw=$IT/it15w-fw
   local -a pids=()
   daemon_flags
   trap 'touch "$c.stop" "$fw.stop"; sp kill --all --force > /dev/null 2>&1; sp volumes rm --force it15w-world > /dev/null 2>&1; true' EXIT
@@ -1620,10 +1622,50 @@ cmd_it15w() {
   i=$(state_within "$id" crashed 30)
   jq -e '.error | tostring | contains("[server]")' <<< "$i" > /dev/null || { echo "$i" >&2; die "IT-15w: the crash carries no server tail"; }
   sp kill "$id" > /dev/null
+  log "IT-15w: (d) a JVM killed in the guest ended both instances (stopped, crashed)"
+  # (e) Re-attaching a volume whose instance was forgotten while asleep restores its hibernate
+  # snapshot, whose guest RAM serves the metadata version it last had: the new instance's push
+  # must go past it, or the guest would keep serving the stale document.
+  f=$IT/it15w-5.json
+  spawn_into "$f" --volume "$vol" --name it15w --metadata '{"v": 1}' || die "IT-15w: re-attach for (e)"
+  id=$(id_of "$f")
+  v=$(mds "$f" /v1/metadata | mds_version)
+  [ -n "$v" ] || die "IT-15w: no metadata version served"
+  sp --json metadata set "$id" '{"v": 2}' | jq -e --argjson v $((v + 1)) '.version == $v' > /dev/null \
+    || die "IT-15w: metadata set"
+  hibernate_into "$IT/it15w-h2.json" "$id"
+  sp kill "$id" > /dev/null || die "IT-15w: kill of the asleep instance"
+  f=$IT/it15w-6.json
+  spawn_into "$f" --volume "$vol" --name it15w --metadata '{"v": 3}' || die "IT-15w: re-attach after the asleep kill"
+  restored "$f" || { jq . "$f" >&2; die "IT-15w: the re-attach didn't restore the hibernate snapshot"; }
+  id=$(id_of "$f")
+  i=$(mds "$f" /v1/metadata)
+  if ! [ "$(mds_version <<< "$i")" -gt $((v + 1)) ] || ! mds_body <<< "$i" | jq -e '. == {"v": 3}' > /dev/null; then
+    echo "$i" >&2
+    die "IT-15w: the re-attach serves its snapshot's stale metadata (served version $((v + 1)))"
+  fi
+  log "IT-15w: (e) a re-attach restoring a hibernate snapshot pushed past the version its RAM served"
+  # (f) A daemon restart saves the world before stopping it: a block only a save persists is
+  # there after the wake, which cold-boots the `stopped` instance.
+  marker "$id" f
+  sp exec "$id" "forceload add 16 0" --expect "force loaded" --timeout 10s > /dev/null || die "IT-15w: forceload (f)"
+  sp exec "$id" "setblock 16 300 0 minecraft:diamond_block" --expect "Changed the block" --timeout 10s > /dev/null \
+    || die "IT-15w: setblock (f)"
+  sudo systemctl restart propel.service
+  daemon_wait
+  inst_json "$id" | jq -e '.state == "stopped"' > /dev/null || { inst_json "$id" >&2; die "IT-15w: not stopped after the restart"; }
+  [ "$(fc_n)" = 0 ] || die "IT-15w: a VM runs after the restart"
+  f=$IT/it15w-7.json
+  wake_into "$f" "$id"
+  cold_booted "$f" || { jq . "$f" >&2; die "IT-15w: the wake after the restart didn't cold-boot"; }
+  markers "$id" | grep -qw f || die "IT-15w: the restart lost the marker: $(markers "$id")"
+  sp exec "$id" "execute if block 16 300 0 minecraft:diamond_block" --expect "Test passed" --timeout 20s > /dev/null \
+    || die "IT-15w: the restart lost the unsaved block (no save before the shutdown)"
+  sp kill "$id" > /dev/null
+  log "IT-15w: (f) a daemon restart saved the world before stopping it"
   sp volumes rm "$vol" > /dev/null
   [ "$(fc_n)" = 0 ] || die "IT-15w: firecracker left"
   trap - EXIT
-  log "IT-15w: (d) a JVM killed in the guest ended both instances (stopped, crashed)"
 }
 
 # ---- IT-16 / IT-18: the wake-on-join gateway; online mode end to end --------------------------

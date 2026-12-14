@@ -232,8 +232,10 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   ready (the index stays).
   Volumes: `volume` (`propel.volume/v1` records, `create` = reflink copy of a snapshot's server
   image + one `resize2fs` (a checkpoint refused: its world is in its RAM), `scan` (`ok` + the
-  `broken` records it can't read: while any exists, a lookup by name or prefix and a named create
-  fail closed with `internal`, and `prune` keeps every hibernate snapshot; `rm_unreadable` is
+  `broken` records it can't read (a volume directory without its record included: `load` says
+  `internal`, not `not_found`) + `listing`, why the directory couldn't be listed in full: while
+  it isn't `complete`, a lookup by name or prefix, a named create and remote GC fail closed with
+  `internal`, and `prune` keeps every hibernate snapshot; `rm_unreadable` is
   `volumes rm ID --force` for one), `volume.lock` (an `in_use` flock, retried for 250 ms; `try_acquire` for a
   caller that must wait outside a lock of its own, the supervisor's table), `Lease` acquire → `advance` →
   `sleep` / `release`, `release_stale`, `rm`), `durable` (the hibernate manifest and `wake_path`:
@@ -277,11 +279,12 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `daemon::supervisor::durable` is the volume-backed side: `spawn --volume`, `hibernate`
   (flush → prep → pause → snapshot → compress → commit, then the superseded snapshot goes),
   `wake` (concurrent wakes share one `Ctl` report), kill's save (`flush_before_kill`: a failure
-  is `flush_failed` and the instance runs on, unless `force` — `DELETE …?force=true`, `kill
+  is `flush_failed` and the instance runs on, unless its VM ended meanwhile or `force` — `DELETE …?force=true`, `kill
   --force`; `end_instance` is how a kill, a `--replace` and a forced removal end one, and
   `save_worlds` saves `--replace`'s holders before the spawn's plan or volume), hibernate's
   player count (the forwarder's, else the server's status: `durable::players_online`, none
-  answering refuses; the gate is held only once it proceeds), a shutdown saving each world then
+  answering or no count refuses; the gate is held only once it proceeds, and a plain hibernate
+  asks the server once more after the hold), a shutdown saving each world then
   stopping it, the volume routes and the
   reconcile of `instances.d` (non-asleep → `stopped`, stale leases released), and wake on join
   (`gateway`: the kept slot's forwarder `Sleeping` on the status captured at ready and before the
@@ -592,7 +595,7 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
 - **A committed hibernate snapshot is kept:** `snapshots rm` refuses one an `asleep` instance
   wakes from (`--force` leaves it `stopped`), and `prune` (any flag) keeps one a volume's
   `committed_snapshot` or an `asleep` record names, and every one while a volume record is
-  unreadable.
+  unreadable or the volumes can't be listed.
 
 ## Public-Repo Privacy Hygiene
 

@@ -729,6 +729,21 @@ impl Inner {
         }
         // New connections wait from here; the old instance's end refuses them.
         live.hold_clients(deadline);
+        // A player who joined between the count and the hold was cut by it: a plain hibernate
+        // asks the server once more and refuses (its clients let back in) rather than go on.
+        if job.req.players == HibernatePlayers::Refuse {
+            match durable::players_online(0, || live.status_json()) {
+                Some(0) => {}
+                Some(n) => {
+                    let e = volume::players_connected(&id, u32::try_from(n).unwrap_or(u32::MAX));
+                    return Err(self.back_to_ready(live, e));
+                }
+                None => {
+                    let e = volume::players_unknown(&id);
+                    return Err(self.back_to_ready(live, e));
+                }
+            }
+        }
         {
             // A `PUT …/metadata` in flight lands (and persists) first; later ones see
             // `hibernating` and are refused, so none persists over the `asleep` record. The
@@ -948,8 +963,9 @@ impl Inner {
 
     /// Saves live volume-backed instance `id`'s world before a kill or a shutdown cuts it off.
     /// `Ok` when there is nothing to save (no volume, not `ready`, its JVM already gone, or its
-    /// VM ended meanwhile); `flush_failed` when the world could not be saved and the instance
-    /// still runs.
+    /// VM ended meanwhile); `flush_failed` when the world could not be saved and its VM hasn't
+    /// ended. A save covers the world up to its end: what players do in the moments between it
+    /// and the VM stopping is not kept.
     pub(super) fn flush_before_kill(&self, id: &str) -> Result<()> {
         let dir = instance::dir_of(self.run(), id);
         let ready = || {
@@ -975,12 +991,25 @@ impl Inner {
             Err(PropelError::GuestCrashed { .. }) => Ok(()),
             Err(e) => {
                 // A VM that powered off (its JVM gone) fails the call before its thread has seen
-                // it end: given a few of that thread's checks to notice.
+                // it end: given a few of that thread's checks to notice. Only its end lets the
+                // kill go on; a VM merely past `ready` (a hibernate meanwhile) may still hold
+                // what wasn't saved.
+                let ended = || {
+                    guard(&self.table).live.get(id).is_none_or(|l| {
+                        matches!(
+                            l.recorder.get().instance.state,
+                            InstanceState::Stopped
+                                | InstanceState::Crashed
+                                | InstanceState::Failed
+                                | InstanceState::Gone
+                        )
+                    })
+                };
                 let until = Instant::now() + VM_END_GRACE;
-                while ready() && Instant::now() < until {
+                while !ended() && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                if ready() { Err(unsaved(id, &e)) } else { Ok(()) }
+                if ended() { Ok(()) } else { Err(unsaved(id, &e)) }
             }
         }
     }
@@ -1579,6 +1608,11 @@ impl Inner {
             if logged.insert(id.clone()) {
                 crate::logln!("propel serve: volume {id} not listed: its record is unreadable: {e}");
             }
+        }
+        if let Some(why) = &scan.listing
+            && logged.insert(String::new())
+        {
+            crate::logln!("propel serve: volumes not listed in full: {why}");
         }
         drop(logged);
         scan.ok.iter().map(|v| self.volume_view(v)).collect()

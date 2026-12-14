@@ -1117,7 +1117,10 @@ it from the `?all=true` list. With `ignore_missing` and no match, `id` echoes th
 A volume-backed instance that is `ready` saves its world first (the guest's `flush`, bounded at
 30 s). A save that fails answers `500 flush_failed` and leaves the instance running, unless
 `force=true`: then it stops with what its volume already holds. One whose server is gone already
-(its JVM exited) has nothing to save and is deleted. Deleting one never deletes its volume: the volume is detached and keeps its data; an
+(its JVM exited, its VM ended) has nothing to save and is deleted. The save keeps the world as it
+was when it ran, moments before the VM stops: blocks changed in between, and whatever a plugin
+keeps outside the world (its own files it hasn't written, an external database), are not
+promised. Deleting one never deletes its volume: the volume is detached and keeps its data; an
 `asleep` instance's record goes, its volume keeps the hibernate snapshot until the next attach.
 Only `DELETE /v1/volumes/{id}` removes a world.
 
@@ -1130,7 +1133,7 @@ hibernate snapshot on disk, then the VM exits. While asleep it holds no VM, slot
 
 | field | type | default | |
 |---|---|---|---|
-| `players` | `"refuse"` \| `"kick"` | `"refuse"` | players are those the forwarder carries or the server's own status lists, whichever is more (a network group's proxy connects past the forwarder). `refuse`: any makes it `409 in_use`. `kick`: `kick @a`, then wait up to 5 s for both counts to reach 0 (the flush saves whatever is left either way) |
+| `players` | `"refuse"` \| `"kick"` | `"refuse"` | players are those the forwarder carries or the server's own status lists, whichever is more (a network group's proxy connects past the forwarder). `refuse`: any makes it `409 in_use`, and so does a server whose status doesn't answer or lists no count (nobody can say); the server is asked once more after new connections are held, so a player who joined meanwhile refuses it too (its clients are let back in). `kick`: `kick @a`, then wait up to 5 s for both counts to reach 0 (the flush saves whatever is left either way) |
 | `timeout_ms` | integer | `120000` | the client's budget; the daemon finishes a started hibernate even when the client leaves |
 | `push` | bool | `false` | once committed, push the snapshot to the [object store](#object-store) in the background (`400` without one). A failed upload is retried, never undoing the hibernate |
 
@@ -1250,10 +1253,11 @@ instance holding its lease. Killing or crashing an instance never deletes its vo
 Without `force`, an attached volume is `409 in_use`. Removes the volume's directory and every
 hibernate snapshot of it. `200` `{"id": "vol_…", "instances_removed": ["ins_…"]}`.
 
-A volume whose `volume.json` can't be read (garbled, or a newer schema) is left out of
-`GET /v1/volumes` (the daemon logs it), and while one exists, looking a volume up by name or prefix
-and creating a named one fail closed with `500 internal` naming it: it may be the world that name
-means. `DELETE` with its full id and `force=true` removes it (its hibernate snapshots go to the
+A volume whose `volume.json` can't be read (garbled, a newer schema, or missing while its directory
+is there) is left out of `GET /v1/volumes` (the daemon logs it), and while one exists, or the
+volumes directory can't be listed, looking a volume up by name or prefix, creating a named one
+and `prune --remote` fail closed with `500 internal` naming it: it may be the world that name
+means, or pin a snapshot. `DELETE` with its full id and `force=true` removes it (its hibernate snapshots go to the
 next `prune`).
 
 ### Network groups

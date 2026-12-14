@@ -120,10 +120,13 @@ impl Inner {
     }
 
     /// What this host knows pins remote snapshots: volumes' committed snapshots, asleep
-    /// instances' and live instances' snapshots.
-    fn known(&self) -> gc::Known {
+    /// instances' and live instances' snapshots. Refused while a volume can't be read or listed:
+    /// its committed snapshot is unknown, and remote GC would take it for unpinned.
+    fn known(&self) -> Result<gc::Known> {
         let mut k = gc::Known::default();
-        for v in crate::volume::list(&self.cfg.store) {
+        let volumes = crate::volume::scan(&self.cfg.store);
+        volumes.fail_closed("collect remote snapshots")?;
+        for v in volumes.ok {
             if let Some(c) = &v.committed_snapshot {
                 k.committed.insert(c.clone());
             }
@@ -139,12 +142,12 @@ impl Inner {
                 k.live.insert(r.instance.snapshot.clone());
             }
         }
-        k
+        Ok(k)
     }
 
     pub(super) fn prune_remote(&self, req: &PruneRequest) -> Result<Value> {
         let r = require(self.cfg.remote.as_ref(), "`snapshots prune --remote`")?;
-        let resp = gc::prune(&r.cfg, &*r.os, &self.known(), Timestamp::now(), req.dry_run)?;
+        let resp = gc::prune(&r.cfg, &*r.os, &self.known()?, Timestamp::now(), req.dry_run)?;
         for p in &resp.removed {
             crate::logln!(
                 "propel serve: remote GC: {} {} ({}, {} bytes)",
