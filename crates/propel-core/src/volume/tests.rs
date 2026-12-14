@@ -306,11 +306,15 @@ fn an_unreadable_record_makes_name_lookups_and_named_creations_fail_closed() {
         propel_proto::ErrorCode::InUse
     );
     drop(held);
-    rm_unreadable(&e.store, &a.id).unwrap();
-    rm_unreadable(&e.store, &b.id).unwrap();
-    rm_unreadable(&e.store, &c.id).unwrap();
-    assert!(scan(&e.store).broken.is_empty() && scan(&e.store).ok.is_empty());
-    assert!(!dir(&e.store, &b.id).exists());
+    // Volumes are the Linux daemon's; Windows can't rename a directory with a file open in it.
+    #[cfg(unix)]
+    {
+        rm_unreadable(&e.store, &a.id).unwrap();
+        rm_unreadable(&e.store, &b.id).unwrap();
+        rm_unreadable(&e.store, &c.id).unwrap();
+        assert!(scan(&e.store).broken.is_empty() && scan(&e.store).ok.is_empty());
+        assert!(!dir(&e.store, &b.id).exists());
+    }
 }
 
 /// A published volume always has its record: a directory without one (a deleted or lost
@@ -343,9 +347,12 @@ fn a_volume_directory_without_its_record_is_broken_not_missing() {
         load(&e.store, &none).unwrap_err().code(),
         propel_proto::ErrorCode::NotFound
     );
-    // `volumes rm ID --force` removes it.
-    rm_unreadable(&e.store, &a.id).unwrap();
-    assert!(!dir(&e.store, &a.id).exists() && scan(&e.store).complete());
+    // `volumes rm ID --force` removes it (on the Linux daemon: see above).
+    #[cfg(unix)]
+    {
+        rm_unreadable(&e.store, &a.id).unwrap();
+        assert!(!dir(&e.store, &a.id).exists() && scan(&e.store).complete());
+    }
 }
 
 /// A volumes directory that can't be listed hides every volume: name lookups, named creations

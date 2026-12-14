@@ -128,6 +128,52 @@ fn a_hibernate_counts_the_players_the_server_lists_too() {
     assert_eq!(players_online(0, || None), None);
 }
 
+/// A player only the server lists is asked about again until the deadline (one who just left
+/// drops off its list); forwarded players and a silent server count at once.
+#[test]
+fn a_hibernate_waits_briefly_for_players_only_the_server_lists() {
+    use std::time::{Duration, Instant};
+    let later = Instant::now() + Duration::from_secs(60);
+    let poll = Duration::from_millis(1);
+    let script = |answers: Vec<(usize, Option<usize>)>| {
+        let mut it = answers.into_iter();
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let n = std::rc::Rc::clone(&asked);
+        (
+            move || {
+                n.set(n.get() + 1);
+                it.next().expect("asked too often")
+            },
+            asked,
+        )
+    };
+    // Left: the server's list empties.
+    let (ask, asked) = script(vec![(0, Some(1)), (0, Some(1)), (0, Some(0))]);
+    assert_eq!(players_settled(ask, later, poll), Some(0));
+    assert_eq!(asked.get(), 3);
+    // Forwarded, or nobody can say: at once.
+    let (ask, asked) = script(vec![(2, Some(2))]);
+    assert_eq!(players_settled(ask, later, poll), Some(2));
+    assert_eq!(asked.get(), 1);
+    let (ask, _) = script(vec![(0, None)]);
+    assert_eq!(players_settled(ask, later, poll), None);
+    // One who joined through the forwarder meanwhile ends the wait.
+    let (ask, _) = script(vec![(0, Some(1)), (1, Some(1))]);
+    assert_eq!(players_settled(ask, later, poll), Some(1));
+    // Still listed at the deadline (behind a proxy): counted.
+    let mut asked = 0;
+    let n = players_settled(
+        || {
+            asked += 1;
+            (0, Some(1))
+        },
+        Instant::now() + Duration::from_millis(20),
+        poll,
+    );
+    assert_eq!(n, Some(1));
+    assert!(asked > 1);
+}
+
 /// A re-attach (a new record at 0) restoring a snapshot whose guest served version 5 pushes 6;
 /// a record ahead of it wins, and a cold boot has only the record to go past.
 #[test]

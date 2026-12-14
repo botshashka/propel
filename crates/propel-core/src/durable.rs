@@ -119,6 +119,25 @@ pub fn players_online(forwarded: usize, status: impl FnOnce() -> Option<serde_js
         .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
 }
 
+/// The players a plain hibernate refuses on: `ask` gives the forwarder's count and
+/// [`players_online`]'s, asked again every `poll` until `until` while only the server lists any.
+/// A player who just left through the forwarder stays on the server's list until it notices the
+/// connection closed; one behind a network group's proxy stays, and is counted once `until`
+/// passes. Forwarded players, and a status that doesn't answer, count at once.
+pub fn players_settled(
+    mut ask: impl FnMut() -> (usize, Option<usize>),
+    until: std::time::Instant,
+    poll: std::time::Duration,
+) -> Option<usize> {
+    loop {
+        let (forwarded, n) = ask();
+        if forwarded > 0 || n.is_none_or(|n| n == 0) || std::time::Instant::now() >= until {
+            return n;
+        }
+        std::thread::sleep(poll);
+    }
+}
+
 /// The guest ports a volume's VM exposes, game port first.
 pub fn ports(v: &VolumeRecord) -> Vec<u16> {
     v.template.guest.ports.iter().map(|p| p.guest).collect()

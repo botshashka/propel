@@ -283,7 +283,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   --force`; `end_instance` is how a kill, a `--replace` and a forced removal end one, and
   `save_worlds` saves `--replace`'s holders before the spawn's plan or volume), hibernate's
   player count (the forwarder's, else the server's status: `durable::players_online`, none
-  answering or no count refuses; the gate is held only once it proceeds, and a plain hibernate
+  answering or no count refuses; players only the server lists get `LEAVE_GRACE` (3 s,
+  `durable::players_settled`) to leave its list; the gate is held only once it proceeds, and a plain hibernate
   asks the server once more after the hold), a shutdown saving each world then
   stopping it, the volume routes and the
   reconcile of `instances.d` (non-asleep → `stopped`, stale leases released), and wake on join

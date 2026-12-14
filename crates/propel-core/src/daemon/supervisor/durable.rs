@@ -58,6 +58,9 @@ const KICK_POLL: Duration = Duration::from_millis(250);
 /// How long a failed save waits for its instance's thread to see the VM end (a few of its
 /// checks) before calling the world unsaved.
 const VM_END_GRACE: Duration = Duration::from_millis(500);
+/// How long a hibernate waits for players only the server still lists (one who just left) to
+/// leave its list before it counts them.
+const LEAVE_GRACE: Duration = Duration::from_secs(3);
 /// How often a wake that found its instance between two states looks again.
 const WAKE_POLL: Duration = Duration::from_millis(50);
 /// How long a hibernate waits for the store a `prune`/`rm` holds alone (its VM still `ready`).
@@ -701,8 +704,15 @@ impl Inner {
         // 1. Players: refused, or kicked and waited out. Counted before the gate is touched
         // (any change of it ends every forwarded session); the server's own count covers
         // players that never passed the forwarder (a network group's proxy).
-        let online = || durable::players_online(live.players().len(), || live.status_json());
-        let players = online();
+        let count = || {
+            let forwarded = live.players().len();
+            (
+                forwarded,
+                durable::players_online(forwarded, || live.status_json()),
+            )
+        };
+        let online = || count().1;
+        let players = durable::players_settled(count, Instant::now() + LEAVE_GRACE, KICK_POLL);
         if players != Some(0) {
             if job.req.players == HibernatePlayers::Refuse {
                 let e = match players {

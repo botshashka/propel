@@ -1133,7 +1133,7 @@ hibernate snapshot on disk, then the VM exits. While asleep it holds no VM, slot
 
 | field | type | default | |
 |---|---|---|---|
-| `players` | `"refuse"` \| `"kick"` | `"refuse"` | players are those the forwarder carries or the server's own status lists, whichever is more (a network group's proxy connects past the forwarder). `refuse`: any makes it `409 in_use`, and so does a server whose status doesn't answer or lists no count (nobody can say); the server is asked once more after new connections are held, so a player who joined meanwhile refuses it too (its clients are let back in). `kick`: `kick @a`, then wait up to 5 s for both counts to reach 0 (the flush saves whatever is left either way) |
+| `players` | `"refuse"` \| `"kick"` | `"refuse"` | players are those the forwarder carries or the server's own status lists, whichever is more (a network group's proxy connects past the forwarder). `refuse`: any makes it `409 in_use` (players only the server lists get up to 3 s to leave its list first: one who just left), and so does a server whose status doesn't answer or lists no count (nobody can say); the server is asked once more after new connections are held, so a player who joined meanwhile refuses it too (its clients are let back in). `kick`: `kick @a`, then wait up to 5 s for both counts to reach 0 (the flush saves whatever is left either way) |
 | `timeout_ms` | integer | `120000` | the client's budget; the daemon finishes a started hibernate even when the client leaves |
 | `push` | bool | `false` | once committed, push the snapshot to the [object store](#object-store) in the background (`400` without one). A failed upload is retried, never undoing the hibernate |
 
