@@ -233,7 +233,7 @@ cmd_it22() {
   done
   # (b) A Fabric library that isn't what the lock pins: the bake is refused after it ran.
   rm -rf "$V22/fabric-tampered"
-  cp -r "$V22/fabric" "$V22/fabric-tampered"
+  cp -R "$V22/fabric" "$V22/fabric-tampered"
   sed -i 's/^name = "v-fabric"/name = "v-fabric-tampered"/' "$V22/fabric-tampered/propel.toml"
   awk '/^\[\[server\.libraries\]\]/ { lib = 1 }
     lib && !done && /^sha256 = "/ { c = substr($0, length($0) - 1, 1); $0 = substr($0, 1, length($0) - 2) (c == "0" ? "1" : "0") "\""; done = 1 }

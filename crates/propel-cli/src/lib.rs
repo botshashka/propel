@@ -7,6 +7,7 @@ pub(crate) mod cli;
 pub(crate) mod client;
 pub mod ctx;
 pub(crate) mod debug;
+pub mod external;
 pub(crate) mod host;
 pub(crate) mod instances;
 pub mod lima;
@@ -103,8 +104,11 @@ where
         Ok(c) => c,
         Err(e) => return clap_error(&e, args.iter().any(|a| a == "--json"), out, err),
     };
+    // Everything after a plugin's name is the plugin's, but if there is no such plugin, propel is
+    // the one to answer, and `--json` there still asks for a JSON error.
+    let plugin_json = matches!(&cli.cmd, Cmd::External(a) if a.iter().any(|a| a == "--json"));
     let o = Out {
-        json: cli.global.json,
+        json: cli.global.json || plugin_json,
         quiet: cli.global.quiet,
         verbose: cli.global.verbose,
         ui: term,
@@ -381,6 +385,7 @@ fn dispatch_cmd(cli: &Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn
                 remedy: Some("on Linux the daemon runs natively: `sudo propel setup`".into()),
             }),
         },
+        Cmd::External(args) => Err(external::run(&ctx.plugins, &cli.global, args)),
     }
 }
 

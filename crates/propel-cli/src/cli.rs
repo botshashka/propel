@@ -8,6 +8,7 @@ use propel_proto::api::{
     DEFAULT_EXEC_IDLE_MS, DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_HIBERNATE_TIMEOUT_MS, DEFAULT_READY_TIMEOUT_MS,
     DEFAULT_SPAWN_COUNT, MAX_SPAWN_COUNT,
 };
+use std::ffi::OsString;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -18,7 +19,8 @@ use std::path::PathBuf;
     version,
     about = "Instant, disposable Minecraft servers restored from microVM snapshots",
     propagate_version = true,
-    disable_help_subcommand = true
+    disable_help_subcommand = true,
+    after_help = "Any other `propel NAME …` runs the plugin `propel-NAME`, found next to propel or on PATH."
 )]
 pub struct Cli {
     #[command(flatten)]
@@ -143,6 +145,9 @@ pub enum Cmd {
     /// Developer tools: cold-boot a server, step its clock, talk to its guest (hidden).
     #[command(subcommand, hide = true)]
     Debug(DebugCmd),
+    /// Any other name, with everything after it unparsed: a plugin (`crate::external`).
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
 }
 
 impl Cmd {
@@ -171,6 +176,7 @@ impl Cmd {
             Cmd::Vm(_) => "vm",
             Cmd::Version => "version",
             Cmd::Debug(_) => "debug",
+            Cmd::External(_) => "external",
         }
     }
 }

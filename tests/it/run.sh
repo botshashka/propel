@@ -198,7 +198,7 @@ build_record() {
 build_rebuild() {
   local re=$IT/rebuild t0 wall
   sudo rm -rf "$re"
-  cp -r "$1" "$re"
+  cp -R "$1" "$re"
   sed -i 's/^name = "it"$/name = "it-rebuild"/' "$re/propel.toml"
   python3 -I - "$re/PropelProbe.jar" <<'PY'
 import sys, zipfile
@@ -526,7 +526,7 @@ cmd_it13() {
   # The baseline: the same recipe without the warmup join.
   dir=$IT/it13-virgin
   sudo rm -rf "$dir"
-  cp -r "$(cat "$IT/recipe-dir")" "$dir"
+  cp -R "$(cat "$IT/recipe-dir")" "$dir"
   rm -f "$dir/propel.lock"
   sed -i 's/^name = "it"$/name = "it-virgin"/' "$dir/propel.toml"
   printf 'warmup_join = false\n' >> "$dir/propel.toml"
@@ -1663,7 +1663,7 @@ cmd_it15w() {
   f=$IT/it15w-7.json
   wake_into "$f" "$id"
   cold_booted "$f" || { jq . "$f" >&2; die "IT-15w: the wake after the restart didn't cold-boot"; }
-  markers "$id" | grep -qw f || die "IT-15w: the restart lost the marker: $(markers "$id")"
+  grep -qw f <<< "$(markers "$id")" || die "IT-15w: the restart lost the marker: $(markers "$id")"
   sp exec "$id" "execute if block 16 300 0 minecraft:diamond_block" --expect "Test passed" --timeout 20s > /dev/null \
     || die "IT-15w: the restart lost the unsaved block (no save before the shutdown)"
   sp kill "$id" > /dev/null

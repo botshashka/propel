@@ -177,3 +177,165 @@ fn debug_compress_takes_the_daemons_helper_argv() {
     assert_eq!(ix.total_bytes, 4 << 20);
     assert_eq!(std::fs::metadata(&out).unwrap().len(), ix.stored_bytes());
 }
+
+/// Plugins (`propel NAME` → `propel-NAME`), run for real: the plugin takes the process's place.
+#[cfg(unix)]
+mod plugins {
+    use super::*;
+    use std::io::Write as _;
+    use std::os::unix::process::ExitStatusExt;
+    use std::path::Path;
+    use std::process::Stdio;
+
+    /// Writes the executable `path` from a child process: written here, its open write fd would
+    /// be inherited by whatever another test thread forks meanwhile, and running it before that
+    /// child execs fails with ETXTBSY ("Text file busy").
+    fn write_exe(path: &Path, body: &str) {
+        let mut c = std::process::Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+        assert!(c.wait().unwrap().success());
+    }
+
+    fn propel(path: &Path) -> Command {
+        let mut c = Command::cargo_bin("propel").unwrap();
+        c.env("PATH", format!("{}:/usr/bin:/bin", path.display()))
+            .env_remove("PROPEL_HOST");
+        c
+    }
+
+    const REPORT: &str = r#"#!/bin/sh
+for a in "$@"; do echo "arg=$a"; done
+echo "bin=$PROPEL_BIN host=${PROPEL_HOST-unset} json=${PROPEL_JSON-unset} v=${PROPEL_VERBOSE-unset}"
+read -r line; echo "stdin=$line"
+echo "to stderr" >&2
+exit 42
+"#;
+
+    #[test]
+    fn a_plugin_gets_argv_env_and_stdio_and_its_exit_code_is_propels() {
+        let d = tempfile::tempdir().unwrap();
+        write_exe(&d.path().join("propel-dev"), REPORT);
+        let out = propel(d.path())
+            .env("PROPEL_JSON", "stale")
+            .args(["--host", "http://127.0.0.1:7171", "-v", "new"])
+            .args(["my plugin", "--help", "--json", "", "$HOME"])
+            .write_stdin("hello\n")
+            .output()
+            .unwrap();
+        let bin = assert_cmd::cargo::cargo_bin("propel");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!(
+                "arg=create\narg=my plugin\narg=--help\narg=--json\narg=\narg=$HOME\n\
+                 bin={} host=http://127.0.0.1:7171 json=unset v=1\nstdin=hello\n",
+                bin.display()
+            )
+        );
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), "to stderr\n");
+        assert_eq!(out.status.code(), Some(42));
+    }
+
+    #[test]
+    fn a_plugin_killed_by_a_signal_dies_of_it() {
+        let d = tempfile::tempdir().unwrap();
+        write_exe(&d.path().join("propel-foo"), "#!/bin/sh\nkill -TERM $$\n");
+        let out = propel(d.path()).arg("foo").output().unwrap();
+        assert_eq!((out.status.signal(), out.status.code()), (Some(15), None));
+    }
+
+    /// Ctrl-C and a supervisor's signals reach the plugin alone, with no `propel` in between to
+    /// die first: it is the process that was started.
+    #[test]
+    fn a_plugin_runs_in_propels_own_process() {
+        let d = tempfile::tempdir().unwrap();
+        write_exe(&d.path().join("propel-foo"), "#!/bin/sh\necho $$\n");
+        let c = std::process::Command::new(assert_cmd::cargo::cargo_bin("propel"))
+            .env("PATH", d.path())
+            .arg("foo")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = c.id();
+        let out = c.wait_with_output().unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), pid.to_string());
+    }
+
+    #[test]
+    fn a_plugin_beside_propel_runs_before_one_on_path() {
+        let d = tempfile::tempdir().unwrap();
+        let (bin, path) = (d.path().join("bin"), d.path().join("path"));
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        // Copied by a child process too, for the same ETXTBSY.
+        let copied = std::process::Command::new("cp")
+            .arg(assert_cmd::cargo::cargo_bin("propel"))
+            .arg(&bin)
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        write_exe(&path.join("propel-dev"), "#!/bin/sh\necho path $1\n");
+        let dev = || {
+            let mut c = Command::new(bin.join("propel"));
+            c.env("PATH", &path).arg("dev");
+            c
+        };
+        dev().assert().success().stdout("path dev\n");
+        write_exe(&bin.join("propel-dev"), "#!/bin/sh\necho beside $1\n");
+        dev().assert().success().stdout("beside dev\n");
+    }
+
+    #[test]
+    fn a_plugin_that_cannot_start_is_propels_error() {
+        let d = tempfile::tempdir().unwrap();
+        write_exe(&d.path().join("propel-foo"), "#!/nonexistent/interpreter\n");
+        propel(d.path())
+            .arg("foo")
+            .assert()
+            .code(8)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::starts_with("error[env_unsupported]: can't run "))
+            .stderr(predicate::str::contains("propel-foo: "));
+    }
+}
+
+/// A batch file is a plugin on Windows, and its exit code passes through whole.
+#[cfg(windows)]
+#[test]
+fn a_batch_plugin_gets_argv_and_env_and_its_exit_code_is_propels() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("propel-dev.cmd"),
+        "@echo off\r\necho %1 %2 %PROPEL_HOST%\r\nexit 4242\r\n",
+    )
+    .unwrap();
+    let mut path = vec![d.path().to_path_buf()];
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    Command::cargo_bin("propel")
+        .unwrap()
+        .env("PATH", std::env::join_paths(path).unwrap())
+        .args(["--host", "http://127.0.0.1:7171", "new", "my-plugin"])
+        .assert()
+        .code(4242)
+        .stdout(predicate::str::contains("create my-plugin http://127.0.0.1:7171"));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_plugin_that_cannot_start_is_propels_error_on_windows() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("propel-foo.exe"), "not a valid PE image").unwrap();
+    Command::cargo_bin("propel")
+        .unwrap()
+        .env("PATH", d.path())
+        .arg("foo")
+        .assert()
+        .code(8)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::starts_with("error[env_unsupported]: can't run "))
+        .stderr(predicate::str::contains("propel-foo.exe: "));
+}

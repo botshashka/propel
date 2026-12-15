@@ -56,6 +56,19 @@ No JDK is needed for `cargo build`: the guard agent jar is committed and verifie
 
 Without systemd on Linux, running `propel` as root automatically starts a session daemon (`propel serve --session --idle-exit 10m`).
 
+## Plugins
+
+`propel NAME ARGS…` with a `NAME` that isn't a built-in command runs the program `propel-NAME` with `ARGS` exactly as typed, `--help` and `--json` included. It is looked up next to the `propel` executable first, then on `PATH` (relative entries are skipped). On Windows it is a `.exe`, `.cmd` or `.bat`. Names take ASCII letters, digits, `-` and `_`. `propel dev`, `propel create` and `propel new` run Propel Dev: `propel-dev dev`, `propel-dev create` and `propel-dev create`.
+
+The plugin replaces the `propel` process on Unix, so signals and the exit status are its own; on Windows `propel` waits and exits with its code. Its environment is `propel`'s own plus:
+
+| Variable | Set to |
+|---|---|
+| `PROPEL_BIN` | The `propel` that started it, to call back into |
+| `PROPEL_HOST` | The daemon address, when `--host` (or `PROPEL_HOST`) gave one |
+| `PROPEL_JSON`, `PROPEL_QUIET` | `1` when `--json` or `--quiet` came before `NAME`, else unset |
+| `PROPEL_VERBOSE` | How many `-v` came before `NAME`, else unset |
+
 ## macOS VM tuning (`propel vm`)
 
 On Apple M3+, Propel manages a small Ubuntu 24.04 Lima VM (`propel-vm`, nested KVM, 6 GiB RAM default, auto-poweroff after 30 minutes idle, in-place daemon upgrades once idle). Commands talk over the forwarded Unix socket (`~/.propel/lima/propel-vm/sock/propel.sock`) with no SSH per command; game ports forward to `127.0.0.1:256xx` and the HTTP API to `127.0.0.1:7171` (token in `~/.propel/api-token`) while awake. `propel ls`, `propel kill`, and `propel ping` never wake a sleeping VM.

@@ -335,6 +335,11 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `$PROPEL_HOME`, the run dir, sysroot, runner, HTTP transport, payload, provider); `host.rs` renders
   `doctor` / `setup`. `PROPEL_FAKE_PROBE=<json>` replaces the probe (golden files in
   `propel-core/tests/golden/fake-probe/`, `PROPEL_UPDATE_GOLDEN=1` regenerates them).
+  `external.rs` runs plugins: `propel NAME ARGS…` with no built-in NAME is `propel-NAME ARGS…`
+  (`dev` / `create` / `new` → `propel-dev dev|create|create`), looked up beside the executable,
+  then in `PATH`'s absolute entries, its arguments never parsed; it `exec`s on Unix (Windows waits
+  and exits with its code), so nothing may need to run after it, and an in-process test must never
+  resolve one (`Ctx::for_tests` finds none: `tests/binary.rs` runs them for real).
   `ping.rs` is `propel ping HOST:PORT|INSTANCE`; `networks.rs` is `propel network
   create|ls|inspect|rm`; `debug.rs` is the hidden `propel debug
   boot|step|exec|logs|control|compress` (`boot` needs Linux + root; `compress` is the disk
