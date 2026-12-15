@@ -479,7 +479,30 @@ impl Guest {
     /// the plugin, `save-all flush` on Fabric — a wait (bounded by `timeout_ms`, 0 =
     /// [`FLUSH_TIMEOUT`]) for its acknowledgement, then `syncfs(2)` of the volume (a writeback
     /// error is `flush_failed`). A server with no live save (Folia, Velocity) is `unsupported`.
+    ///
+    /// A save that fails (a frozen or dead JVM, no acknowledgement, the plugin's error) still
+    /// `syncfs`es the volume before it answers: the host kills the VM next (`kill --force`), and
+    /// what the server already wrote — `server.properties`, rewritten by every start — would
+    /// otherwise be lost with the guest's page cache, a truncated file left on the disk.
     fn flush(&self, timeout_ms: u64) -> Result<FlushResult, Fail> {
+        let mechanism = self.flush_mechanism()?;
+        let saved = self.save(mechanism, timeout_ms);
+        let s = Instant::now();
+        let synced = crate::flush::sync_fs(&self.paths.server_dir);
+        let dir = self.paths.server_dir.display();
+        match (saved, synced) {
+            (Ok(mut r), Ok(())) => {
+                r.sync_ms = s.elapsed().as_millis() as u64;
+                Ok(r)
+            }
+            (Ok(_), Err(e)) => Err((Code::FlushFailed, format!("syncfs {dir}: {e}"))),
+            (Err(f), Ok(())) => Err(f),
+            (Err((code, why)), Err(e)) => Err((code, format!("{why} (and syncfs {dir} failed too: {e})"))),
+        }
+    }
+
+    /// How this guest's server saves, if it is in durable mode and has a live save at all.
+    fn flush_mechanism(&self) -> Result<FlushMechanism, Fail> {
         if self.mode != GuestMode::Durable {
             return Err((
                 Code::Unsupported,
@@ -489,12 +512,16 @@ impl Guest {
                 ),
             ));
         }
-        let Some(mechanism) = self.server().flush() else {
-            return Err((
+        self.server().flush().ok_or_else(|| {
+            (
                 Code::Unsupported,
                 format!("{:?} has no live world save to flush with", self.server()),
-            ));
-        };
+            )
+        })
+    }
+
+    /// [`Guest::flush`] past its mechanism: the save and its acknowledgement (the caller syncs).
+    fn save(&self, mechanism: FlushMechanism, timeout_ms: u64) -> Result<FlushResult, Fail> {
         self.java_running()?;
         let timeout = match timeout_ms {
             0 => FLUSH_TIMEOUT,
@@ -556,17 +583,9 @@ impl Guest {
                 done = true;
             }
             if done {
-                let flush_ms = saved_ms.unwrap_or_else(|| t.elapsed().as_millis() as u64);
-                let s = Instant::now();
-                crate::flush::sync_fs(&self.paths.server_dir).map_err(|e| {
-                    (
-                        Code::FlushFailed,
-                        format!("syncfs {}: {e}", self.paths.server_dir.display()),
-                    )
-                })?;
                 return Ok(FlushResult {
-                    flush_ms,
-                    sync_ms: s.elapsed().as_millis() as u64,
+                    flush_ms: saved_ms.unwrap_or_else(|| t.elapsed().as_millis() as u64),
+                    sync_ms: 0, // the caller's syncfs
                     mechanism: name.into(),
                 });
             }
@@ -1438,6 +1457,10 @@ done"#;
         let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 300 });
         assert_eq!(e.code, Code::FlushFailed);
         assert!(e.message.contains("within 300 ms"), "{e}");
+        assert!(
+            !e.message.contains("syncfs"),
+            "a sync that worked isn't news: {e}"
+        );
 
         let (_d, g) = durable(r#"echo "Done (1s)"; read -r l; exit 0"#);
         let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 10_000 });
@@ -1454,6 +1477,52 @@ done"#;
         g.mode = GuestMode::Durable;
         let e = Host::connect(&Arc::new(g)).fail(Op::Flush { timeout_ms: 0 });
         assert_eq!(e.code, Code::JavaNotRunning);
+    }
+
+    #[test]
+    fn a_failed_save_still_syncs_what_the_server_wrote() {
+        // The host kills the VM after a failed save (`kill --force`): the volume is synced
+        // first, whatever failed. With its dir gone the sync fails, which the error names.
+        let silent = r#"echo "Done (1s)"; while read -r l; do echo "> $l"; done"#;
+        let (_d, g) = durable(silent);
+        std::fs::remove_dir(&g.paths.server_dir).unwrap();
+        let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 300 });
+        assert_eq!(e.code, Code::FlushFailed);
+        assert!(
+            e.message.contains("within 300 ms")
+                && e.message.contains("syncfs")
+                && e.message.contains("failed too"),
+            "{e}"
+        );
+        // The plugin's own failure, and a JVM already gone, sync too.
+        let (_d, g) = durable(
+            r#"echo "Done (1s)"; while read -r l; do echo "[PropelFlush] failed ${l#propel:flush }: disk full"; done"#,
+        );
+        std::fs::remove_dir(&g.paths.server_dir).unwrap();
+        let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 5000 });
+        assert!(
+            e.message.contains("disk full") && e.message.contains("failed too"),
+            "{e}"
+        );
+        let f = fixture(false, false);
+        let mut g = crate::testkit::guest(
+            &f.dir,
+            f.guest.logs.clone(),
+            f.guest.java.clone(),
+            false,
+            f.dir.join("jcmd"),
+        );
+        g.mode = GuestMode::Durable;
+        let e = Host::connect(&Arc::new(g)).fail(Op::Flush { timeout_ms: 0 });
+        assert_eq!(e.code, Code::JavaNotRunning);
+        // Not durable, or no live save: nothing is synced (there is no volume).
+        let (_d, g) = durable_as(silent, GuestServer::Folia);
+        std::fs::remove_dir(&g.paths.server_dir).unwrap();
+        let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 300 });
+        assert!(
+            e.code == Code::Unsupported && !e.message.contains("syncfs"),
+            "{e}"
+        );
     }
 
     /// [`durable`] with `server` in its launch config.

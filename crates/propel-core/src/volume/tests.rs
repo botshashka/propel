@@ -131,6 +131,14 @@ fn create_refuses_bad_names_sizes_templates_and_cleans_up_a_failure() {
         code(create(&e.store, &durable, None, 8, &ops)),
         C::InvalidArgument
     );
+    let mut checkpoint = e.template.clone();
+    checkpoint.extra.insert(
+        crate::checkpoint::LINEAGE.into(),
+        serde_json::json!({"kind": "checkpoint", "parent_snapshot": "snp_x"}),
+    );
+    let err = create(&e.store, &checkpoint, None, 8, &ops).unwrap_err();
+    assert_eq!(err.code(), C::DurableIneligible);
+    assert!(err.to_string().contains("built snapshot it came from"), "{err}");
     for (kind, needle) in [
         (crate::recipe::ServerType::Folia, "region's own thread"),
         (crate::recipe::ServerType::Velocity, "no world"),
@@ -243,6 +251,131 @@ fn find_resolves_ids_prefixes_and_names() {
             .contains("propel.volume/v9")
     );
     assert!(list(&e.store).is_empty());
+}
+
+/// An unreadable record may be the volume a name means: lookups by name or prefix and named
+/// creations refuse rather than say `not_found` (a spawn would then make a second world).
+#[test]
+fn an_unreadable_record_makes_name_lookups_and_named_creations_fail_closed() {
+    let e = env();
+    let ops = Fake::default();
+    let a = create(&e.store, &e.template, Some("smp"), 8, &ops).unwrap();
+    let b = create(&e.store, &e.template, Some("lobby"), 8, &ops).unwrap();
+    // A creation is staged elsewhere: none in progress counts.
+    std::fs::create_dir_all(e.store.home.join("volumes").join(format!("{STAGING_PREFIX}x"))).unwrap();
+    assert!(scan(&e.store).complete());
+    assert!(scan(&e.store).fail_closed("x").is_ok());
+    assert_eq!(scan(&e.store).unsure(), None);
+    std::fs::write(record_path(&e.store, &b.id), b"{").unwrap();
+    let s = scan(&e.store);
+    assert_eq!(s.ok.iter().map(|v| &v.id).collect::<Vec<_>>(), [&a.id]);
+    assert_eq!(s.broken.len(), 1);
+    // Readable ones still resolve; anything else is refused, naming the broken record.
+    assert_eq!(find(&e.store, "smp").unwrap().id, a.id);
+    assert_eq!(find(&e.store, &a.id).unwrap().id, a.id);
+    for arg in ["lobby", "nope", &b.id[..14]] {
+        let err = find(&e.store, arg).unwrap_err();
+        assert_eq!(err.code(), propel_proto::ErrorCode::Internal, "{arg}");
+        assert!(
+            err.to_string().contains(&b.id) && err.to_string().contains("volumes rm"),
+            "{err}"
+        );
+    }
+    let err = create(&e.store, &e.template, Some("lobby"), 8, &ops).unwrap_err();
+    assert!(err.to_string().contains("is free"), "{err}");
+    // Unnamed creations don't depend on names; a second broken one is counted.
+    let c = create(&e.store, &e.template, None, 8, &ops).unwrap();
+    std::fs::write(record_path(&e.store, &c.id), b"[").unwrap();
+    let err = scan(&e.store).fail_closed("go on").unwrap_err();
+    assert!(err.to_string().contains("and 1 more; repair it"), "{err}");
+    // Removable by its full id; a readable or missing one is refused here.
+    assert_eq!(
+        rm_unreadable(&e.store, &a.id).unwrap_err().code(),
+        propel_proto::ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        rm_unreadable(&e.store, &crate::store::new_id(ID_PREFIX))
+            .unwrap_err()
+            .code(),
+        propel_proto::ErrorCode::NotFound
+    );
+    let held = acquire(&e.store, &a.id).unwrap();
+    std::fs::write(record_path(&e.store, &a.id), b"{").unwrap();
+    assert_eq!(
+        rm_unreadable(&e.store, &a.id).unwrap_err().code(),
+        propel_proto::ErrorCode::InUse
+    );
+    drop(held);
+    // Volumes are the Linux daemon's; Windows can't rename a directory with a file open in it.
+    #[cfg(unix)]
+    {
+        rm_unreadable(&e.store, &a.id).unwrap();
+        rm_unreadable(&e.store, &b.id).unwrap();
+        rm_unreadable(&e.store, &c.id).unwrap();
+        assert!(scan(&e.store).broken.is_empty() && scan(&e.store).ok.is_empty());
+        assert!(!dir(&e.store, &b.id).exists());
+    }
+}
+
+/// A published volume always has its record: a directory without one (a deleted or lost
+/// `volume.json`) may still hold a world, so it is broken, never a volume that isn't there.
+#[test]
+fn a_volume_directory_without_its_record_is_broken_not_missing() {
+    let e = env();
+    let ops = Fake::default();
+    let a = create(&e.store, &e.template, Some("smp"), 8, &ops).unwrap();
+    std::fs::remove_file(record_path(&e.store, &a.id)).unwrap();
+    let err = load(&e.store, &a.id).unwrap_err();
+    assert_eq!(err.code(), propel_proto::ErrorCode::Internal, "{err}");
+    assert!(err.to_string().contains("missing"), "{err}");
+    let s = scan(&e.store);
+    assert!(s.ok.is_empty() && !s.complete());
+    assert_eq!(s.broken[0].0, a.id);
+    assert_eq!(
+        s.unsure().unwrap(),
+        format!("volume {} (its record is unreadable)", a.id)
+    );
+    // Its name can't be taken by a second world; a lookup by it refuses.
+    assert_eq!(
+        find(&e.store, "smp").unwrap_err().code(),
+        propel_proto::ErrorCode::Internal
+    );
+    assert!(create(&e.store, &e.template, Some("smp"), 8, &ops).is_err());
+    // A volume that never existed is still `not_found`.
+    let none = crate::store::new_id(ID_PREFIX);
+    assert_eq!(
+        load(&e.store, &none).unwrap_err().code(),
+        propel_proto::ErrorCode::NotFound
+    );
+    // `volumes rm ID --force` removes it (on the Linux daemon: see above).
+    #[cfg(unix)]
+    {
+        rm_unreadable(&e.store, &a.id).unwrap();
+        assert!(!dir(&e.store, &a.id).exists() && scan(&e.store).complete());
+    }
+}
+
+/// A volumes directory that can't be listed hides every volume: name lookups, named creations
+/// and the snapshots a volume may pin all fail closed, never "no volumes".
+#[test]
+fn a_volumes_directory_that_cannot_be_listed_fails_closed() {
+    let e = env();
+    // None made yet: complete and empty.
+    assert!(scan(&e.store).complete() && scan(&e.store).ok.is_empty());
+    let root = e.store.home.join("volumes");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::write(&root, b"not a directory").unwrap();
+    let s = scan(&e.store);
+    assert!(s.ok.is_empty() && s.broken.is_empty() && !s.complete());
+    assert!(s.listing.as_deref().unwrap().contains("volumes"), "{s:?}");
+    assert!(s.unsure().unwrap().starts_with("an unlisted volume"));
+    let err = s.fail_closed("find volume \"w\"").unwrap_err();
+    assert_eq!(err.code(), propel_proto::ErrorCode::Internal);
+    assert!(err.to_string().contains("couldn't be listed"), "{err}");
+    assert_eq!(
+        find(&e.store, "w").unwrap_err().code(),
+        propel_proto::ErrorCode::Internal
+    );
 }
 
 #[test]
@@ -431,6 +564,12 @@ fn a_volume_backed_instance_refuses_with_a_way_forward() {
         e.to_string().contains("2 connected player(s); pass --kick"),
         "{}",
         e
+    );
+    let e = players_unknown("ins_a");
+    assert_eq!(e.code(), ErrorCode::InUse);
+    assert!(
+        e.to_string().contains("status didn't answer); pass --kick"),
+        "{e}"
     );
 }
 

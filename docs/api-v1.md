@@ -190,7 +190,8 @@ The keepalive ensures a write happens at least every 2 s. The daemon then cancel
 build checks the cancel flag at every step. A blocking (non-NDJSON) build is cancelled too when
 the server drops its request. A followed log stops when its client goes away. A spawn
 (`POST /v1/instances`) is cancelled too: queued for capacity, it leaves the queue; started, every
-instance it started is killed, and none is left listed (all or nothing). A client with its own
+instance it started is killed, and none is left listed (all or nothing); a `volume` spawn keeps
+its volume (and saves the world if it got as far as `ready`). A client with its own
 timeout (`curl --max-time`, an SDK's) therefore ends its spawn with it: give it at least
 `wait_capacity_ms` + the readiness timeout. A spawn that completed just as its client left can't
 tell it: its instances stay live, listed, until a `DELETE` — give it a `name` to find them. A
@@ -319,7 +320,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `guest_crashed` | 500 `*` | 9 | no | `{log_tail}` when there is one |
 | `step_failed` | 500 `*` | 9 | no | — |
 | `durable_ineligible` | 409 | 6 | no | `{instance, reason}` (hibernating an instance without a volume, or not `ready`; `reset` of a live volume-backed instance; `PUT …/wake` on an instance without a volume; a volume for a Folia or Velocity snapshot) |
-| `flush_failed` | 500 | 9 | no | — (the guest couldn't save the world or `syncfs` it before a hibernate; the instance stays `ready`) |
+| `flush_failed` | 500 | 9 | no | — (the guest couldn't save the world or `syncfs` it before a hibernate, a kill or a `replace`; the instance stays `ready`) |
 | `infra_kvm_entry_failed` | 503 | 10 | yes | — |
 | `download_failed` | 503 `*` | 10 | yes | `{url}` |
 | `remote_fetch_failed` | 503 | 10 | yes | `{chunk}` when one chunk failed (its index in `mem.index.json`): a remote tier couldn't be read within the fetch policy (3 attempts per chunk, a corrupt frame retried once, 2 s per request, 10 s of stalls — chunk loads' wait beyond 100 ms — in all) |
@@ -403,7 +404,7 @@ On gVisor:
 | `POST /v1/snapshots/{id}/warm` | — | `200` warm report | `404`, `409 in_use`, `500 restore_failed` |
 | `POST /v1/snapshots/{id}/push` | [PushRequest](#post-v1snapshotsidpush) | `200` Snapshot | `400` (no object store, no disk tier), `404`, `409 in_use` (`drop_local` while live instances restore from it), `503 remote_store_failed` |
 | `POST /v1/snapshots/pull` | [PullRequest](#post-v1snapshotspull) | `201` Snapshot (new here), `200` Snapshot (already here) | `400` (no object store for an id, a different snapshot under that id here), `404`, `503 remote_store_failed` / `remote_fetch_failed` |
-| `POST /v1/instances` | [CreateInstanceRequest](#post-v1instances) | `201` Instance (`count: 1`) or `[Instance]` (`count > 1`) | `400`, `404`, `409 snapshot_stale` / `unsupported_snapshot` / `name_conflict` / `in_use`, `503 capacity_exhausted` / `infra_kvm_entry_failed`, `500 restore_failed` / `step_failed` |
+| `POST /v1/instances` | [CreateInstanceRequest](#post-v1instances) | `201` Instance (`count: 1`) or `[Instance]` (`count > 1`) | `400`, `404`, `409 snapshot_stale` / `unsupported_snapshot` / `name_conflict` / `in_use`, `503 capacity_exhausted` / `infra_kvm_entry_failed`, `500 restore_failed` / `step_failed` / `flush_failed` (a `replace` whose holder's world couldn't be saved) / `internal` (a `volume` looked up while a volume record is unreadable) |
 | `GET /v1/instances` | `?all=true` | `200` `[Instance]` | |
 | `GET /v1/instances/{id}` | — | `200` Instance | `404` |
 | `POST /v1/instances/{id}/reset` | `{"timeout_ms"?}` | `200` Instance (the new one) | `404` (also an `asleep` or `stopped` one: not running), `409 durable_ineligible` (a live volume-backed one), `503 capacity_exhausted`, `500 restore_failed` |
@@ -411,13 +412,13 @@ On gVisor:
 | `PUT /v1/instances/{id}/metadata` | any JSON (≤ 64 KiB; empty body: `{}`) | `200` `{"version": n}` | `400` (too big, not JSON), `404`, `409 in_use` (not `ready`: asleep, stopped, starting) |
 | `POST /v1/instances/{id}/exec` | [ExecRequest](#post-v1instancesidexec) | `200` console or shell result | `400`, `404`, `408 timeout`, `422 expect_not_matched`, `501 env_unsupported` |
 | `GET /v1/instances/{id}/logs` | `?from=N&follow=true` | `200` NDJSON of LogEvent | `404` |
-| `DELETE /v1/instances/{id}` | `?ignore_missing=true` | `200` `{"id","state":"gone"}` | `404` |
+| `DELETE /v1/instances/{id}` | `?ignore_missing=true`, `?force=true` | `200` `{"id","state":"gone"}` | `404`, `500 flush_failed` (a world it could not save; still running) |
 | `POST /v1/instances/{id}/hibernate` | [HibernateRequest](#post-v1instancesidhibernate) | `200` Instance (`asleep`) or an NDJSON stream | `404`, `409 durable_ineligible` / `in_use` (players) / `snapshot_stale`, `500 flush_failed` |
 | `POST /v1/instances/{id}/wake` | [WakeRequest](#post-v1instancesidwake) | `200` Instance (`ready`) | `400` (an instance without a volume, or a `failed`/`crashed` one), `404`, `408 timeout` (it never settled out of `hibernating`), `409 in_use`, `503 capacity_exhausted` / `remote_fetch_failed` / `remote_store_failed`, `500 boot_failed` |
 | `PUT /v1/instances/{id}/wake` | [WakePolicy](#wake-on-join) | `200` Instance | `400` (a bad policy), `404`, `409 durable_ineligible` (an instance without a volume) |
-| `POST /v1/volumes` | [CreateVolumeRequest](#post-v1volumes) | `201` [Volume](#volume) | `400`, `404`, `409 name_conflict` |
+| `POST /v1/volumes` | [CreateVolumeRequest](#post-v1volumes) | `201` [Volume](#volume) | `400`, `404`, `409 name_conflict` / `durable_ineligible` (a checkpoint, a Folia or Velocity server) |
 | `GET /v1/volumes` | — | `200` `[Volume]` | |
-| `GET /v1/volumes/{id}` | — | `200` Volume | `404` |
+| `GET /v1/volumes/{id}` | — | `200` Volume | `404`, `500 internal` (a name or prefix while a volume record is unreadable) |
 | `DELETE /v1/volumes/{id}` | `?force=true` | `200` `{"id","instances_removed":[id]}` | `404`, `409 in_use` |
 | `POST /v1/networks` | [CreateNetworkRequest](#post-v1networks) | `201` [Network](#network) | `400`, `404` (an instance not running), `409 name_conflict` / `in_use` (an instance already in a network) |
 | `GET /v1/networks` | — | `200` `[Network]` | |
@@ -815,7 +816,7 @@ Restores `count` instances of a snapshot. The response comes once all of them ar
 | `timeout_ms` | integer | `30000` | how long after the clock step to wait for the first SLP answer. Missing it is `500 restore_failed` (`no SLP answer on … within N ms of the clock step`), not `408` |
 | `wait_capacity_ms` | integer | `0` | `0`: when capacity is short, fail at once with `503 capacity_exhausted`. `> 0`: queue in FIFO order (counted in Health's `capacity_waiters`) for up to this long, then fail the same way |
 | `rebuild_stale` | bool | `false` | if the snapshot is ineligible here, rebuild it from its recorded recipe and spawn from the result (the request blocks for the build) |
-| `replace` | bool | `false` | kill live instances that already hold the requested names, once the snapshot is ready to restore. Without it, a taken name is `409 name_conflict` |
+| `replace` | bool | `false` | kill the instances that already hold the requested names (live ones, and volume-backed ones asleep or stopped), once the snapshot is ready to restore; a volume-backed one's world is saved first, as `DELETE` does (a failed save is `500 flush_failed`), and its volume stays. Without it, a taken name is `409 name_conflict` |
 | `inject_entropy` | bool | `true` | inject 32 bytes of host entropy with the clock step. Turn it off only to test the guest's own reseed |
 | `wake` | [WakePolicy](#wake-on-join) | on, 25 s hold, anyone | with `volume` only (`400` otherwise): the instance's wake-on-join gateway |
 | `metadata` | any JSON | `{}` | what the guest's [metadata service](#metadata-service) serves; at most 64 KiB encoded (`400` otherwise). Each instance of a `count > 1` spawn gets the same; set them apart with `PUT …/metadata` |
@@ -1108,12 +1109,19 @@ answering.
 | query | default | |
 |---|---|---|
 | `ignore_missing` | `false` | answer `200` instead of `404` when nothing matches |
+| `force` | `false` | stop a volume-backed instance even when its world can't be saved first |
 
 `200` `{"id": "ins_…", "state": "gone"}`. Deleting an exited (`failed` / `crashed`) instance removes
 it from the `?all=true` list. With `ignore_missing` and no match, `id` echoes the argument.
 
 A volume-backed instance that is `ready` saves its world first (the guest's `flush`, bounded at
-30 s). Deleting one never deletes its volume: the volume is detached and keeps its data; an
+30 s). A save that fails answers `500 flush_failed` and leaves the instance running, unless
+`force=true`: then it stops with what its server finished writing (the guest syncs the volume even
+when the save fails, so a file the server rewrote, like `server.properties` at every start, isn't
+left empty). One whose server is gone already (its JVM exited, its VM ended) has nothing to save
+and is deleted. The save keeps the world as it was when it ran, moments before the VM stops:
+blocks changed in between, and whatever a plugin keeps outside the world (its own files it hasn't
+written, an external database), are not promised. Deleting one never deletes its volume: the volume is detached and keeps its data; an
 `asleep` instance's record goes, its volume keeps the hibernate snapshot until the next attach.
 Only `DELETE /v1/volumes/{id}` removes a world.
 
@@ -1126,7 +1134,7 @@ hibernate snapshot on disk, then the VM exits. While asleep it holds no VM, slot
 
 | field | type | default | |
 |---|---|---|---|
-| `players` | `"refuse"` \| `"kick"` | `"refuse"` | `refuse`: connected players make it `409 in_use`. `kick`: `kick @a`, then wait up to 5 s for their sessions to end |
+| `players` | `"refuse"` \| `"kick"` | `"refuse"` | players are those the forwarder carries or the server's own status lists, whichever is more (a network group's proxy connects past the forwarder). `refuse`: any makes it `409 in_use` (players only the server lists get up to 3 s to leave its list first: one who just left), and so does a server whose status doesn't answer or lists no count (nobody can say); the server is asked once more after new connections are held, so a player who joined meanwhile refuses it too (its clients are let back in). `kick`: `kick @a`, then wait up to 5 s for both counts to reach 0 (the flush saves whatever is left either way) |
 | `timeout_ms` | integer | `120000` | the client's budget; the daemon finishes a started hibernate even when the client leaves |
 | `push` | bool | `false` | once committed, push the snapshot to the [object store](#object-store) in the background (`400` without one). A failed upload is retried, never undoing the hibernate |
 
@@ -1227,7 +1235,7 @@ instance holding its lease. Killing or crashing an instance never deletes its vo
 
 | field | type | default | |
 |---|---|---|---|
-| `from_snapshot` | string | required | the snapshot whose server image becomes the world (a normal, not a hibernate, snapshot) |
+| `from_snapshot` | string | required | the snapshot whose server image becomes the world: a built snapshot, not a hibernate one, nor a checkpoint (`409 durable_ineligible`: its world is in its memory, not its server image) |
 | `name` | string | none | `[a-z0-9][a-z0-9._-]{0,62}`, not starting with `vol_`; unique (`409 name_conflict`) |
 | `size_mib` | integer | `8192` | the disk's size; at least the image's |
 
@@ -1245,6 +1253,13 @@ instance holding its lease. Killing or crashing an instance never deletes its vo
 
 Without `force`, an attached volume is `409 in_use`. Removes the volume's directory and every
 hibernate snapshot of it. `200` `{"id": "vol_…", "instances_removed": ["ins_…"]}`.
+
+A volume whose `volume.json` can't be read (garbled, a newer schema, or missing while its directory
+is there) is left out of `GET /v1/volumes` (the daemon logs it), and while one exists, or the
+volumes directory can't be listed, looking a volume up by name or prefix, creating a named one
+and `prune --remote` fail closed with `500 internal` naming it: it may be the world that name
+means, or pin a snapshot. `DELETE` with its full id and `force=true` removes it (its hibernate snapshots go to the
+next `prune`).
 
 ### Network groups
 
@@ -1358,11 +1373,11 @@ group's rules down (its members keep running) and returns the Network as it was.
 | `ready` | answered an SLP; the forwarder is open | yes |
 | `killing` | a kill or a daemon shutdown is releasing it | yes |
 | `failed` | never became ready (restore failed, or no SLP answer within `timeout_ms`); `error` says why | only with `?all=true` |
-| `crashed` | was ready, then its VM exited or its UFFD handler failed; `error` carries the logs' tails | only with `?all=true` |
+| `crashed` | was ready, then its VM exited or its UFFD handler failed; `error` carries the logs' tails. A server whose JVM exits without the host asking (a crash, an out-of-memory kill, an operator's `/stop`) powers its VM off, so it ends here too, the server's last lines in the tail | only with `?all=true` |
 | `hibernating` | volume-backed: a `hibernate` is saving it | yes |
 | `asleep` | volume-backed: hibernated; no VM, slot or RAM; `wake` restores it | yes |
 | `waking` | volume-backed: a `wake` is restoring or cold-booting it | yes |
-| `stopped` | volume-backed: its VM ended without a hibernate (crash, daemon restart, a failed hibernate, its snapshot removed); `wake` cold-boots it from the volume | yes |
+| `stopped` | volume-backed: its VM ended without a hibernate (crash, its server's JVM exiting, daemon restart, a failed hibernate, its snapshot removed); `wake` cold-boots it from the volume | yes |
 | `gone` | only in `DELETE` responses | no |
 
 Lifecycle: `starting → ready → killing → (removed)`, `starting → failed`, `ready → crashed`. A

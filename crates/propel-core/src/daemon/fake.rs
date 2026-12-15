@@ -36,6 +36,7 @@ pub struct FakeState {
     pub exited: Vec<Instance>,
     pub blobs: BTreeMap<Sha256Hex, Vec<u8>>,
     /// Errors to return, by method name (`"spawn"`, `"build"`, …); kept until removed.
+    /// `"kill_flush"` fails the save before an unforced kill of a volume-backed instance.
     pub fail: BTreeMap<&'static str, PropelError>,
     /// `method arg…` per call, in order.
     pub calls: Vec<String>,
@@ -1047,12 +1048,17 @@ impl Backend for FakeBackend {
         Ok(())
     }
 
-    fn kill(&self, arg: &str, ignore_missing: bool) -> Result<DeleteInstanceResponse> {
-        let mut s = self.enter("kill", format!("kill {arg}"))?;
+    fn kill(&self, arg: &str, ignore_missing: bool, force: bool) -> Result<DeleteInstanceResponse> {
+        let forced = if force { " --force" } else { "" };
+        let mut s = self.enter("kill", format!("kill {arg}{forced}"))?;
         let all: Vec<Instance> = s.instances.iter().chain(&s.exited).cloned().collect();
-        match find_instance(&all, arg).map(|i| i.id.clone()) {
-            Some(id) => {
-                if let Some(slot) = all.iter().find(|i| i.id == id).and_then(|i| i.slot) {
+        match find_instance(&all, arg) {
+            Some(i) => {
+                if let Some(e) = s.fail.get("kill_flush").filter(|_| i.volume.is_some() && !force) {
+                    return Err(e.clone());
+                }
+                let id = i.id.clone();
+                if let Some(slot) = i.slot {
                     self.groups().detach_slot(slot as u16);
                 }
                 s.instances.retain(|i| i.id != id);

@@ -462,6 +462,7 @@ fn emit_spawned(
 }
 
 pub fn spawn(c: &Client, a: &SpawnArgs, snapshot: Option<String>, o: Out, out: &mut dyn Write) -> Result<()> {
+    let explicit = snapshot.is_some();
     let snapshot = match snapshot {
         Some(s) => s,
         // Re-attaching a volume needs no snapshot: the daemon says when a new one does.
@@ -469,6 +470,16 @@ pub fn spawn(c: &Client, a: &SpawnArgs, snapshot: Option<String>, o: Out, out: &
         None => only_snapshot(c)?,
     };
     let req = spawn_request(a, snapshot)?;
+    // Whether the volume exists yet, when it will be said: a new one is a new world (a
+    // mistyped name would otherwise start an empty world silently).
+    let volume = req.volume.as_deref().filter(|_| !(o.quiet || o.json)).map(|v| {
+        match c.get::<propel_proto::api::Volume>(&format!("/v1/volumes/{}", seg(v))) {
+            Ok(_) if explicit => VolumeIs::ThereSnapshotUnused,
+            Ok(_) => VolumeIs::There,
+            Err(e) if e.code() == ErrorCode::NotFound => VolumeIs::New,
+            Err(_) => VolumeIs::Unknown,
+        }
+    });
     let mut sp = Spinner::transient(o.ui, o.quiet || o.json, SLOW);
     let what = match &req.volume {
         Some(v) => format!("volume {v}"),
@@ -512,7 +523,38 @@ pub fn spawn(c: &Client, a: &SpawnArgs, snapshot: Option<String>, o: Out, out: &
         serde_json::from_value(v).map(|i| vec![i])
     }
     .map_err(bad_answer)?;
+    if let (Some(name), Some(is)) = (&req.volume, volume) {
+        let s = o.style();
+        match is {
+            VolumeIs::New => line(
+                out,
+                format!(
+                    "{} Created volume {} from {} (a new world)",
+                    s.ok("✓"),
+                    s.strong(name),
+                    req.snapshot
+                ),
+            )?,
+            VolumeIs::ThereSnapshotUnused => line(
+                out,
+                s.dim(format!(
+                    "  volume {name} already exists: its own world is used, not {}'s",
+                    req.snapshot
+                )),
+            )?,
+            VolumeIs::There | VolumeIs::Unknown => {}
+        }
+    }
     emit_spawned(c, &for_client(c, v), many, false, o, out)
+}
+
+/// Whether a spawn's volume existed before it (and whether a snapshot was named for nothing).
+#[derive(Debug, Clone, Copy)]
+enum VolumeIs {
+    There,
+    ThereSnapshotUnused,
+    New,
+    Unknown,
 }
 
 /// Live instances (and the exited ones with `all`).
@@ -1051,8 +1093,13 @@ pub fn kill(c: &Client, a: &KillArgs, o: Out, out: &mut dyn Write) -> Result<()>
     // Every target is tried; the first failure is the result, after what did go is reported.
     let mut done: Vec<(DeleteInstanceResponse, String)> = Vec::new();
     let mut failed = None;
+    let query = if a.force { "?force=true" } else { "" };
     for (t, shown) in &targets {
-        match c.call::<(), DeleteInstanceResponse>("DELETE", &format!("/v1/instances/{}", seg(t)), None) {
+        match c.call::<(), DeleteInstanceResponse>(
+            "DELETE",
+            &format!("/v1/instances/{}{query}", seg(t)),
+            None,
+        ) {
             Ok(r) => done.push((r, shown.clone())),
             Err(e) if a.ignore_missing && e.code() == ErrorCode::NotFound => {}
             Err(e) => {

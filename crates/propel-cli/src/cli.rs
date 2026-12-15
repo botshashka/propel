@@ -739,6 +739,10 @@ pub struct KillArgs {
     pub snapshot: Option<String>,
     #[arg(long)]
     pub ignore_missing: bool,
+    /// Kill a volume-backed instance even when its world can't be saved first (it keeps what
+    /// its volume holds).
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Debug, Subcommand)]

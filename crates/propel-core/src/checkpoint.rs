@@ -118,10 +118,12 @@ pub fn forks_reservation(fork: crate::instance::Reservation, forks: u32) -> crat
 /// Whether a server's status JSON (as SLP answers it) says nobody is online: the server saw
 /// every drained player leave. A status without the count says so too (nothing to wait for).
 pub fn nobody_online(status: &Value) -> bool {
-    status
-        .pointer("/players/online")
-        .and_then(Value::as_u64)
-        .is_none_or(|n| n == 0)
+    online(status).is_none_or(|n| n == 0)
+}
+
+/// How many players a status lists online: `None` when it has no count (or not a number).
+pub fn online(status: &Value) -> Option<u64> {
+    status.pointer("/players/online").and_then(Value::as_u64)
 }
 
 /// The metadata version a snapshot's guest RAM serves: what its checkpoint's instance had pushed

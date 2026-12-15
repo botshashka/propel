@@ -29,7 +29,8 @@ pub const COLD_BOOT_READY: std::time::Duration = std::time::Duration::from_secs(
 pub const STAT_INSTANCE: &str = "hibernate_instance";
 pub const STAT_VOLUME: &str = "hibernate_volume";
 
-/// The manifest of instance `instance`'s hibernate snapshot of volume `v` at `generation`:
+/// The manifest of instance `instance`'s hibernate snapshot of volume `v` at `generation`, its
+/// guest serving metadata version `metadata_version`:
 /// the volume's template with this host's fingerprint, `lifecycle: durable`,
 /// `disk_mode: durable-volume` and the generation; the root filesystem the VM booted as its only
 /// image (the volume is no image: the generation rule guards it). Its artifacts are filled in
@@ -41,6 +42,7 @@ pub fn hibernate_manifest(
     rootfs: &InstalledFile,
     instance: &str,
     log_offset: Option<u64>,
+    metadata_version: u64,
 ) -> Manifest {
     let mut m = v.template.clone();
     m.id = crate::store::snapshot_id();
@@ -86,9 +88,54 @@ pub fn hibernate_manifest(
     }
     m.extra.insert(
         "lineage".into(),
-        json!({"kind": "hibernate", "instance": instance, "parent_snapshot": v.template.id}),
+        json!({"kind": "hibernate", "instance": instance, "parent_snapshot": v.template.id,
+               "metadata_version": metadata_version}),
     );
     m
+}
+
+/// The metadata version a VM of a volume pushes: past both its record's (`record`) and, when it
+/// restores a hibernate snapshot, the one that snapshot's guest RAM serves (the instance that
+/// hibernated may be gone, and its record with it: a re-attach starts a new one at 0), so a long
+/// poll captured in the snapshot always wakes.
+pub fn next_metadata_version(record: u64, path: &WakePath) -> u64 {
+    let served = match path {
+        WakePath::Restore(m) => crate::checkpoint::metadata_version(m),
+        WakePath::ColdBoot(_) => 0,
+    };
+    record.max(served) + 1
+}
+
+/// How many players a hibernate refuses or kicks: the forwarder's count (`forwarded`), else the
+/// server's own from its status (a player behind a network group's proxy never passes the
+/// forwarder; `status` is asked only when the forwarder has none). `None`: no status answered,
+/// or one without a count, so nobody can say.
+pub fn players_online(forwarded: usize, status: impl FnOnce() -> Option<serde_json::Value>) -> Option<usize> {
+    if forwarded > 0 {
+        return Some(forwarded);
+    }
+    status()
+        .and_then(|s| crate::checkpoint::online(&s))
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+}
+
+/// The players a plain hibernate refuses on: `ask` gives the forwarder's count and
+/// [`players_online`]'s, asked again every `poll` until `until` while only the server lists any.
+/// A player who just left through the forwarder stays on the server's list until it notices the
+/// connection closed; one behind a network group's proxy stays, and is counted once `until`
+/// passes. Forwarded players, and a status that doesn't answer, count at once.
+pub fn players_settled(
+    mut ask: impl FnMut() -> (usize, Option<usize>),
+    until: std::time::Instant,
+    poll: std::time::Duration,
+) -> Option<usize> {
+    loop {
+        let (forwarded, n) = ask();
+        if forwarded > 0 || n.is_none_or(|n| n == 0) || std::time::Instant::now() >= until {
+            return n;
+        }
+        std::thread::sleep(poll);
+    }
 }
 
 /// The guest ports a volume's VM exposes, game port first.

@@ -114,7 +114,19 @@ pub fn load(store: &Store, id: &str) -> Result<VolumeRecord> {
     let p = record_path(store, id);
     let bytes = match std::fs::read(&p) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(not_found(id)),
+        // A published volume always has its record (`create` renames a staging directory that
+        // holds it, `rm` renames the directory away first): a directory without one is damage,
+        // and its disk may still hold a world.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return match std::fs::symlink_metadata(dir(store, id)) {
+                Ok(_) => Err(PropelError::Internal(format!(
+                    "{}: missing, but the volume's directory (and maybe its disk) is there",
+                    p.display()
+                ))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(not_found(id)),
+                Err(e) => Err(PropelError::io("stat", &dir(store, id), e)),
+            };
+        }
         Err(e) => return Err(PropelError::io("read", &p, e)),
     };
     let r: VolumeRecord =
@@ -134,28 +146,107 @@ fn save(store: &Store, r: &VolumeRecord) -> Result<()> {
     fsx::write_json(&record_path(store, &r.id), r, 0o644)
 }
 
+/// Every volume record: the readable ones, oldest first, and the ones that exist but can't be
+/// read (id, why), which may hold any name or world.
+#[derive(Debug, Default)]
+pub struct Scan {
+    pub ok: Vec<VolumeRecord>,
+    pub broken: Vec<(String, PropelError)>,
+    /// The volumes directory couldn't be listed in full (why): any volume may be missing.
+    pub listing: Option<String>,
+}
+
+impl Scan {
+    /// Whether every volume was listed and read.
+    pub fn complete(&self) -> bool {
+        self.broken.is_empty() && self.listing.is_none()
+    }
+
+    /// What an incomplete scan may hide, for a refusal or a kept snapshot's warning: `None` when
+    /// complete.
+    pub fn unsure(&self) -> Option<String> {
+        if let Some(why) = &self.listing {
+            return Some(format!(
+                "an unlisted volume (the volumes couldn't be listed: {why})"
+            ));
+        }
+        let (id, _) = self.broken.first()?;
+        Some(format!("volume {id} (its record is unreadable)"))
+    }
+
+    /// Refuses what an incomplete scan makes unsafe to decide (`doing`, e.g. "find volume
+    /// \"w\""): an unlisted or unreadable volume may be the one meant, so going on could make a
+    /// second world under its name.
+    pub fn fail_closed(&self, doing: &str) -> Result<()> {
+        if let Some(why) = &self.listing {
+            return Err(PropelError::Internal(format!(
+                "can't {doing}: the volumes couldn't be listed ({why})"
+            )));
+        }
+        match self.broken.first() {
+            None => Ok(()),
+            Some((id, e)) => Err(PropelError::Internal(format!(
+                "can't {doing}: volume {id}'s record is unreadable ({e}){}; repair it, or remove it \
+                 with `propel volumes rm {id} --force`",
+                match self.broken.len() {
+                    1 => String::new(),
+                    n => format!(", and {} more", n - 1),
+                }
+            ))),
+        }
+    }
+}
+
+/// Reads every volume record ([`Scan`]).
+pub fn scan(store: &Store) -> Scan {
+    let mut s = Scan::default();
+    let root = store.home.join("volumes");
+    let rd = match std::fs::read_dir(&root) {
+        Ok(rd) => rd,
+        // No volume made yet.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return s,
+        Err(e) => {
+            s.listing = Some(format!("{}: {e}", root.display()));
+            return s;
+        }
+    };
+    let mut ids = Vec::new();
+    for e in rd {
+        match e {
+            Ok(e) => ids.extend(e.file_name().into_string().ok().filter(|n| is_volume_id(n))),
+            Err(e) => s.listing = Some(format!("{}: {e}", root.display())),
+        }
+    }
+    ids.sort();
+    for id in ids {
+        match load(store, &id) {
+            Ok(r) => s.ok.push(r),
+            // Gone since the listing (a `rm`).
+            Err(PropelError::NotFound { .. }) => {}
+            Err(e) => s.broken.push((id, e)),
+        }
+    }
+    s
+}
+
 /// Every readable volume, oldest first.
 pub fn list(store: &Store) -> Vec<VolumeRecord> {
-    let Ok(rd) = std::fs::read_dir(store.home.join("volumes")) else {
-        return Vec::new();
-    };
-    let mut v: Vec<VolumeRecord> = rd
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| is_volume_id(n))
-        .filter_map(|id| load(store, &id).ok())
-        .collect();
-    v.sort_by(|a, b| a.id.cmp(&b.id));
-    v
+    scan(store).ok
 }
 
 /// Resolves a volume argument: an id, a unique id prefix (`vol_` plus at least 4), or a name.
+/// An argument no readable record matches fails closed while any record is unreadable: that
+/// one may be it (a spawn would otherwise make a new world under its name).
 pub fn find(store: &Store, arg: &str) -> Result<VolumeRecord> {
     if is_volume_id(arg) {
         return load(store, arg);
     }
-    let all = list(store);
-    if let Some(hits) = crate::store::by_id_prefix(&all, |v| &v.id, ID_PREFIX, arg) {
+    let scan = scan(store);
+    let all = &scan.ok;
+    let broken_hit = scan.broken.iter().any(|(id, _)| id.starts_with(arg));
+    if let Some(hits) = crate::store::by_id_prefix(all, |v| &v.id, ID_PREFIX, arg)
+        && !broken_hit
+    {
         match hits.as_slice() {
             [v] => return Ok((*v).clone()),
             [] => {}
@@ -167,9 +258,11 @@ pub fn find(store: &Store, arg: &str) -> Result<VolumeRecord> {
             }
         }
     }
-    all.into_iter()
-        .find(|v| v.name.as_deref() == Some(arg))
-        .ok_or_else(|| not_found(arg))
+    if let Some(v) = all.iter().find(|v| v.name.as_deref() == Some(arg)) {
+        return Ok(v.clone());
+    }
+    scan.fail_closed(&format!("find volume {arg:?}"))?;
+    Err(not_found(arg))
 }
 
 /// What the generation rule reads: the record's generation and lease.
@@ -258,10 +351,11 @@ pub fn create(
     ops: &dyn VolumeOps,
 ) -> Result<VolumeRecord> {
     let name_taken = |n: &str| -> Result<()> {
-        if list(store).iter().any(|v| v.name.as_deref() == Some(n)) {
+        let scan = scan(store);
+        if scan.ok.iter().any(|v| v.name.as_deref() == Some(n)) {
             return Err(PropelError::NameConflict { name: n.to_owned() });
         }
-        Ok(())
+        scan.fail_closed(&format!("tell whether volume name {n:?} is free"))
     };
     if let Some(n) = name {
         check_name(n)?;
@@ -272,6 +366,16 @@ pub fn create(
             "snapshot {} is a hibernate snapshot; create a volume from a built snapshot",
             template.id
         )));
+    }
+    // A checkpoint's world is in its RAM and its overlay, never in its server image: a volume
+    // copied from that image would hold the base world, not what the checkpoint shows.
+    if crate::checkpoint::is_checkpoint(template) {
+        return Err(PropelError::DurableIneligible {
+            id: template.id.clone(),
+            reason: "a checkpoint's world lives in its memory, not its server image; \
+                     create the volume from the built snapshot it came from"
+                .into(),
+        });
     }
     if let Some(reason) = durable_refusal(&template.guest.server.kind) {
         return Err(PropelError::DurableIneligible {
@@ -449,6 +553,17 @@ pub fn players_connected(instance: &str, players: u32) -> PropelError {
     }
 }
 
+/// A hibernate refused because the server's player list couldn't be read (no status answer).
+pub fn players_unknown(instance: &str) -> PropelError {
+    PropelError::InUse {
+        kind: "instance".into(),
+        id: instance.to_owned(),
+        dependents: vec![
+            "players the server may list (its status didn't answer); pass --kick to disconnect them".into(),
+        ],
+    }
+}
+
 // ---- the lease ---------------------------------------------------------------------------------
 
 /// The single-writer lease on a volume: `volume.lock` held. The record's `lease` names the
@@ -490,13 +605,19 @@ pub fn acquire(store: &Store, id: &str) -> Result<Lease> {
 /// [`LOCK_PATIENCE`], then fails with [`held`]).
 pub fn try_acquire(store: &Store, id: &str) -> Result<Option<Lease>> {
     load(store, id)?;
-    let path = dir(store, id).join(LOCK);
-    Ok(fsx::lock_file(&path, false)?.map(|lock| Lease {
-        store: store.clone(),
-        id: id.to_owned(),
-        advanced: std::sync::atomic::AtomicBool::new(false),
-        _lock: lock,
-    }))
+    lock(store, id)
+}
+
+/// Takes volume `id`'s lock if it is free now, whatever its record holds.
+fn lock(store: &Store, id: &str) -> Result<Option<Lease>> {
+    Ok(
+        fsx::lock_file(&dir(store, id).join(LOCK), false)?.map(|lock| Lease {
+            store: store.clone(),
+            id: id.to_owned(),
+            advanced: std::sync::atomic::AtomicBool::new(false),
+            _lock: lock,
+        }),
+    )
 }
 
 /// Volume `id`'s lock stayed held past [`LOCK_PATIENCE`]: another writer has it.
@@ -589,6 +710,28 @@ pub fn release_stale(store: &Store, live: &dyn Fn(&str) -> bool) -> Vec<String> 
 /// attached to no instance.
 pub fn rm(store: &Store, id: &str) -> Result<u64> {
     let lease = acquire(store, id)?;
+    remove_locked(store, id, lease)
+}
+
+/// Removes volume `id` whose record can't be read or is missing (`volumes rm ID --force`): its
+/// lock taken as any removal's (`in_use` while a writer holds it). A readable or missing record
+/// is refused: those go through [`rm`].
+pub fn rm_unreadable(store: &Store, id: &str) -> Result<u64> {
+    match load(store, id) {
+        Ok(_) => {
+            return Err(PropelError::InvalidArgument(format!(
+                "volume {id}'s record is readable; remove it as usual"
+            )));
+        }
+        Err(e @ PropelError::NotFound { .. }) => return Err(e),
+        Err(_) => {}
+    }
+    let lease = lock(store, id)?.ok_or_else(|| held(id))?;
+    remove_locked(store, id, lease)
+}
+
+/// Removes volume `id`, its lock held (`lease`).
+fn remove_locked(store: &Store, id: &str, lease: Lease) -> Result<u64> {
     let d = dir(store, id);
     let bytes = std::fs::metadata(d.join(DISK)).map(|m| m.len()).unwrap_or(0);
     // Renamed out of the way first, the lock still held: from here the volume is gone for every

@@ -1598,7 +1598,10 @@ pub fn prune(
     let instances = crate::instance::list_here(&store.instances());
     // A volume's committed hibernate snapshot (and an asleep instance's) is its RAM: kept whatever
     // else holds, as `rm` refuses it (`rm --force` is the way to drop it).
-    let volumes = crate::volume::list(store);
+    // An unreadable volume record may name any of them: then every hibernate snapshot is kept.
+    let volume_scan = crate::volume::scan(store);
+    let volumes = &volume_scan.ok;
+    let unsure_volumes = volume_scan.unsure();
     let asleep: Vec<crate::instance::Record> = crate::instance::persisted(store)
         .into_iter()
         .filter(|r| r.instance.state == propel_proto::api::InstanceState::Asleep)
@@ -1679,7 +1682,12 @@ pub fn prune(
             None
         };
         let verdict = verdict.filter(|(reason, _)| {
-            let deps = in_use(&m.id);
+            let mut deps = in_use(&m.id);
+            if m.lifecycle == crate::manifest::Lifecycle::Durable
+                && let Some(why) = &unsure_volumes
+            {
+                deps.push(why.clone());
+            }
             if !deps.is_empty() {
                 warnings.push(format!(
                     "kept {} ({}): in use by {}",

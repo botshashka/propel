@@ -231,7 +231,12 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `snapshots::drop_local_memory` drops the hot tier and `mem.chunks` once the remote tier is
   ready (the index stays).
   Volumes: `volume` (`propel.volume/v1` records, `create` = reflink copy of a snapshot's server
-  image + one `resize2fs`, `volume.lock` (an `in_use` flock, retried for 250 ms; `try_acquire` for a
+  image + one `resize2fs` (a checkpoint refused: its world is in its RAM), `scan` (`ok` + the
+  `broken` records it can't read (a volume directory without its record included: `load` says
+  `internal`, not `not_found`) + `listing`, why the directory couldn't be listed in full: while
+  it isn't `complete`, a lookup by name or prefix, a named create and remote GC fail closed with
+  `internal`, and `prune` keeps every hibernate snapshot; `rm_unreadable` is
+  `volumes rm ID --force` for one), `volume.lock` (an `in_use` flock, retried for 250 ms; `try_acquire` for a
   caller that must wait outside a lock of its own, the supervisor's table), `Lease` acquire → `advance` →
   `sleep` / `release`, `release_stale`, `rm`), `durable` (the hibernate manifest and `wake_path`:
   restore the committed snapshot if eligible at the volume's generation, else cold-boot), and
@@ -248,14 +253,15 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   check no leak, no overcommit, clean refusals and that no live tier is evicted.
   `instance::linux` is the restore sequence and its lifetime: admission,
   restore, the wait for SLP, then `hold` until a stop or the VM's exit (`crashed`, with the
-  logs' tails). Daemon (`daemon`): the `Backend` trait is every API operation; `http` is the
+  logs' tails; its JVM dying included, since the guest then powers off). Daemon (`daemon`): the `Backend` trait is every API operation; `http` is the
   axum router over it (routes, NDJSON streams with keepalives, client disconnect → cancel —
   a build's, and a spawn's (`boot::with_cancel`: its capacity wait ends, what it started is
-  killed),
+  killed; a `spawn --volume`'s instance is forgotten, its volume kept),
   `/v1/proxies` → 501, `/v1/networks`), `listen` serves it on the Unix socket (peer credentials logged) and the
   bearer-token TCP listener (at most 256 connections at once, one idle 30 s closed (`TCP_IDLE`: no
   request in flight, nothing written), a 401 closes its connection; the unit sets
-  `LimitNOFILE=65536`), with systemd socket activation, `--idle-exit` and SIGTERM/SIGINT (SIGPIPE ignored: `main` restores its default for the CLI);
+  `LimitNOFILE=65536` and `TimeoutStopSec=90` (`setup::STOP_TIMEOUT_SECS`, which a supervisor
+  test keeps above a shutdown's worst case with every world's save)), with systemd socket activation, `--idle-exit` and SIGTERM/SIGINT (SIGPIPE ignored: `main` restores its default for the CLI);
   `gate` is the FIFO capacity queue (`--wait-capacity`, priority turns for `reset`), `pool` the
   pre-built slot pool (each slot's `GateHandle` kept, leased or not; slots *kept* by a
   wake-on-join instance across its VMs, grown past `size` up to `--max-asleep` gateways), `handoff` the zero-kick
@@ -272,7 +278,15 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   under `boot::with_cancel`, startup `reconcile`, shutdown back to baseline;
   `daemon::supervisor::durable` is the volume-backed side: `spawn --volume`, `hibernate`
   (flush → prep → pause → snapshot → compress → commit, then the superseded snapshot goes),
-  `wake` (concurrent wakes share one `Ctl` report), kill's flush, the volume routes and the
+  `wake` (concurrent wakes share one `Ctl` report), kill's save (`flush_before_kill`: a failure
+  is `flush_failed` and the instance runs on, unless its VM ended meanwhile or `force` — `DELETE …?force=true`, `kill
+  --force`; `end_instance` is how a kill, a `--replace` and a forced removal end one, and
+  `save_worlds` saves `--replace`'s holders before the spawn's plan or volume), hibernate's
+  player count (the forwarder's, else the server's status: `durable::players_online`, none
+  answering or no count refuses; players only the server lists get `LEAVE_GRACE` (3 s,
+  `durable::players_settled`) to leave its list; the gate is held only once it proceeds, and a plain hibernate
+  asks the server once more after the hold), a shutdown saving each world then
+  stopping it, the volume routes and the
   reconcile of `instances.d` (non-asleep → `stopped`, stale leases released), and wake on join
   (`gateway`: the kept slot's forwarder `Sleeping` on the status captured at ready and before the
   pause, persisted in the record; `wake_hook` runs `wake` on a thread; `reconcile_gateways`
@@ -380,10 +394,13 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   control server (vsock 52; `forget_player` deletes a player's files under `/srv/server`, its
   fields confined by `propel_proto::control::forget_player_problem`; `flush` asks the
   `propel-flush` plugin to save every world — Fabric: `save-all flush` until `Saved the game`, then `list` as a best-effort tick barrier (2 s);
-  Folia and Velocity: unsupported — then `syncfs`es the volume; `shutdown` sends the type's stop
+  Folia and Velocity: unsupported — then `syncfs`es the volume, also when the save fails (a
+  `kill --force` keeps what the server finished writing: `server.properties`, rewritten at every
+  start, isn't left empty); `shutdown` sends the type's stop
   command), durable mode (`/dev/vdb`, the
   volume, mounted rw at `/srv/server`; `guest/propel-flush.jar` linked into `plugins/` only
-  then), the JVM with its log store, `mds` (the metadata service on `127.0.0.1:7172`: a
+  then), the JVM with its log store (an exit the host didn't ask for outside a bake prints its
+  `tail` to the console and powers the VM off), `mds` (the metadata service on `127.0.0.1:7172`: a
   thread per connection, at most 16, bounded heads and read timeouts, long polls on a condvar,
   its state mirrored to `/run/propel/metadata.json`), and the zombie reaper. The `testkit`
   feature is a fake VM serving the real control and STEP code behind Firecracker's hybrid-vsock
@@ -548,8 +565,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   restore. Versions start at 1 and only grow per instance (a reset's or checkpoint's successor
   is `+1`, its metadata re-read once the instance is frozen: `Live::mds_frozen` refuses a `PUT`
   meanwhile with `in_use`, never loses it — frozen before a reset takes its gate turn, so a push
-  in flight to that guest never holds the gate); a restore from a checkpoint starts past the version
-  its guest RAM serves (`lineage.metadata_version`), and a failed push still uses its version up.
+  in flight to that guest never holds the gate); a restore from a checkpoint or a hibernate
+  snapshot starts past the version its guest RAM serves (`lineage.metadata_version`; a wake or
+  re-attach pushes `durable::next_metadata_version`), and a failed push still uses its version up.
 - **Network groups are the only inter-slot path, and one way:** a group's proxy reaches its
   backends' game port through their service address only (`--ctstate DNAT --ctorigdst
   172.16.1.<k>`, on the host only `pvh<n>` → `pvh<m>`, `10.201.<n>.2` →
@@ -579,7 +597,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `reset`/`snap` transfers nobody (its players are kicked).
 - **A committed hibernate snapshot is kept:** `snapshots rm` refuses one an `asleep` instance
   wakes from (`--force` leaves it `stopped`), and `prune` (any flag) keeps one a volume's
-  `committed_snapshot` or an `asleep` record names.
+  `committed_snapshot` or an `asleep` record names, and every one while a volume record is
+  unreadable or the volumes can't be listed.
 
 ## Public-Repo Privacy Hygiene
 

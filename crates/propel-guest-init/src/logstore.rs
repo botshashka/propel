@@ -306,7 +306,38 @@ impl LogStore {
             .unwrap_or_else(|e| e.into_inner());
         g.end() > offset || g.closed
     }
+
+    /// The last `n` complete lines (fewer if the store holds fewer), oldest first: what the
+    /// host's crash report shows once the JVM is gone. Reads at most [`TAIL_BYTES`] back; a
+    /// line cut by that window is left out.
+    pub fn tail(&self, n: usize) -> Vec<String> {
+        let (earliest, end) = {
+            let g = self.lock();
+            (g.earliest(), g.end())
+        };
+        let from = end.saturating_sub(TAIL_BYTES).max(earliest);
+        // One read stays within a segment: keep reading across a rotation up to `end`.
+        let mut lines = Vec::new();
+        let mut at = from;
+        while at < end {
+            match self.read(at, TAIL_BYTES) {
+                Ok((l, next)) if next > at => {
+                    lines.extend(l);
+                    at = next;
+                }
+                _ => break,
+            }
+        }
+        if from > earliest && !lines.is_empty() {
+            lines.remove(0); // most likely the end of a line that started before `from`
+        }
+        let skip = lines.len().saturating_sub(n);
+        lines.into_iter().skip(skip).map(|l| l.text).collect()
+    }
 }
+
+/// How far back [`LogStore::tail`] reads.
+pub const TAIL_BYTES: u64 = 16 << 10;
 
 /// Copies `src` into `store` until EOF, then closes the store.
 pub fn pump(mut src: impl Read, store: &LogStore) {
@@ -598,5 +629,43 @@ mod tests {
         pump(Flaky(0), &s);
         assert!(s.is_closed());
         assert_eq!(texts(&s.read(0, 0).unwrap().0), ["ok"]);
+    }
+
+    #[test]
+    fn tail_is_the_last_complete_lines_oldest_first() {
+        let (_d, s) = store(ROTATE_AT);
+        assert!(s.tail(5).is_empty());
+        s.append(b"a\nb\nc\npartial").unwrap();
+        assert_eq!(s.tail(5), ["a", "b", "c"]);
+        assert_eq!(s.tail(2), ["b", "c"]);
+        assert!(s.tail(0).is_empty());
+    }
+
+    #[test]
+    fn tail_reads_a_bounded_window_and_drops_the_line_it_cuts() {
+        let (_d, s) = store(ROTATE_AT);
+        let long = "x".repeat(usize::try_from(TAIL_BYTES).unwrap());
+        s.line(&long).unwrap();
+        for i in 0..10 {
+            s.line(&format!("line {i}")).unwrap();
+        }
+        let t = s.tail(100);
+        assert_eq!(
+            t.first().map(String::as_str),
+            Some("line 0"),
+            "the cut long line is left out"
+        );
+        assert_eq!(t.len(), 10);
+        assert_eq!(s.tail(3), ["line 7", "line 8", "line 9"]);
+    }
+
+    #[test]
+    fn tail_reads_across_a_rotation() {
+        let s = LogStore::in_memory(10);
+        for i in 0..6 {
+            s.line(&format!("l{i}")).unwrap();
+        }
+        let t = s.tail(2);
+        assert_eq!(t, ["l4", "l5"]);
     }
 }

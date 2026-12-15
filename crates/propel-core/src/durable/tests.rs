@@ -74,6 +74,7 @@ fn hibernate(e: &Env) -> Manifest {
         &e.rootfs,
         "ins_01JQ9Z0000000000000000000A",
         Some(42),
+        5,
     );
     let vmstate = e.d.path().join("vmstate");
     std::fs::write(&vmstate, b"state").unwrap();
@@ -89,7 +90,7 @@ fn hibernate(e: &Env) -> Manifest {
 #[test]
 fn the_hibernate_manifest_binds_the_snapshot_to_the_volume_generation() {
     let e = env();
-    let m = hibernate_manifest(&e.vol, 7, &host(), &e.rootfs, "ins_x", None);
+    let m = hibernate_manifest(&e.vol, 7, &host(), &e.rootfs, "ins_x", None, 3);
     assert!(crate::store::is_snapshot_id(&m.id));
     assert_ne!(m.id, e.vol.template.id);
     assert_eq!((m.name.clone(), m.lifecycle.clone()), (None, Lifecycle::Durable));
@@ -102,11 +103,88 @@ fn the_hibernate_manifest_binds_the_snapshot_to_the_volume_generation() {
     assert_eq!(m.stats[STAT_VOLUME], json!(e.vol.id));
     assert!(!m.stats.contains_key(crate::build::SNAPSHOT_LOG_OFFSET));
     assert_eq!(m.extra["lineage"]["kind"], "hibernate");
+    assert_eq!(crate::checkpoint::metadata_version(&m), 3);
     assert_eq!(ports(&e.vol), [25565, 8123]);
     assert_eq!(egress(&e.vol), LaunchEgress::None);
     let mut nat = e.vol.clone();
     nat.template.guest.egress = crate::recipe::Egress::Nat;
     assert_eq!(egress(&nat), LaunchEgress::Nat);
+}
+
+/// With nobody through the forwarder, the server's own count decides (players behind a network
+/// group's proxy); no status answer is unknown, never 0. The server isn't asked while the
+/// forwarder has players.
+#[test]
+fn a_hibernate_counts_the_players_the_server_lists_too() {
+    let status = |n: serde_json::Value| {
+        Some(json!({"version": {"protocol": 774}, "players": {"online": n, "max": 20}}))
+    };
+    assert_eq!(players_online(0, || status(json!(2))), Some(2));
+    assert_eq!(players_online(3, || panic!("asked")), Some(3));
+    // A status without a usable count says nothing: a plain hibernate refuses on it.
+    assert_eq!(players_online(0, || status(json!("x"))), None);
+    assert_eq!(players_online(0, || Some(json!({"version": {}}))), None);
+    assert_eq!(players_online(0, || status(json!(0))), Some(0));
+    assert_eq!(players_online(0, || None), None);
+}
+
+/// A player only the server lists is asked about again until the deadline (one who just left
+/// drops off its list); forwarded players and a silent server count at once.
+#[test]
+fn a_hibernate_waits_briefly_for_players_only_the_server_lists() {
+    use std::time::{Duration, Instant};
+    let later = Instant::now() + Duration::from_secs(60);
+    let poll = Duration::from_millis(1);
+    let script = |answers: Vec<(usize, Option<usize>)>| {
+        let mut it = answers.into_iter();
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let n = std::rc::Rc::clone(&asked);
+        (
+            move || {
+                n.set(n.get() + 1);
+                it.next().expect("asked too often")
+            },
+            asked,
+        )
+    };
+    // Left: the server's list empties.
+    let (ask, asked) = script(vec![(0, Some(1)), (0, Some(1)), (0, Some(0))]);
+    assert_eq!(players_settled(ask, later, poll), Some(0));
+    assert_eq!(asked.get(), 3);
+    // Forwarded, or nobody can say: at once.
+    let (ask, asked) = script(vec![(2, Some(2))]);
+    assert_eq!(players_settled(ask, later, poll), Some(2));
+    assert_eq!(asked.get(), 1);
+    let (ask, _) = script(vec![(0, None)]);
+    assert_eq!(players_settled(ask, later, poll), None);
+    // One who joined through the forwarder meanwhile ends the wait.
+    let (ask, _) = script(vec![(0, Some(1)), (1, Some(1))]);
+    assert_eq!(players_settled(ask, later, poll), Some(1));
+    // Still listed at the deadline (behind a proxy): counted.
+    let mut asked = 0;
+    let n = players_settled(
+        || {
+            asked += 1;
+            (0, Some(1))
+        },
+        Instant::now() + Duration::from_millis(20),
+        poll,
+    );
+    assert_eq!(n, Some(1));
+    assert!(asked > 1);
+}
+
+/// A re-attach (a new record at 0) restoring a snapshot whose guest served version 5 pushes 6;
+/// a record ahead of it wins, and a cold boot has only the record to go past.
+#[test]
+fn a_restore_pushes_past_the_metadata_version_its_snapshot_serves() {
+    let e = env();
+    let m = hibernate(&e);
+    let restore = WakePath::Restore(Box::new(m));
+    assert_eq!(next_metadata_version(0, &restore), 6);
+    assert_eq!(next_metadata_version(9, &restore), 10);
+    assert_eq!(next_metadata_version(0, &WakePath::ColdBoot("x".into())), 1);
+    assert_eq!(next_metadata_version(4, &WakePath::ColdBoot("x".into())), 5);
 }
 
 #[test]
@@ -207,6 +285,20 @@ fn prune_retires_hibernate_snapshots_by_generation_never_by_count() {
         ..Default::default()
     });
     assert!(removed(&r).is_empty(), "{:?}", r.removed);
+    // With the volume's record unreadable, nothing says which one it commits: both are kept.
+    let rec = store.home.join("volumes").join(&e.vol.id).join("volume.json");
+    let good = std::fs::read(&rec).unwrap();
+    std::fs::write(&rec, b"{").unwrap();
+    let r = prune(&propel_proto::api::PruneRequest::default());
+    assert!(removed(&r).is_empty(), "{:?}", r.removed);
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains(&first.id) && w.contains("unreadable")),
+        "{:?}",
+        r.warnings
+    );
+    std::fs::write(&rec, good).unwrap();
     // A plain prune removes the superseded one (its generation moved on, so it is stale) and
     // keeps the committed one.
     let r = prune(&propel_proto::api::PruneRequest::default());

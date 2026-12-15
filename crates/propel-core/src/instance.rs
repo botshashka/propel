@@ -330,6 +330,16 @@ pub struct Listed {
 }
 
 impl Listed {
+    /// Whether it holds its name against a new instance: running, or volume-backed and asleep
+    /// or stopped (its wake comes back under it). An exited (`failed`, `crashed`) one doesn't.
+    pub fn holds_name(&self) -> bool {
+        self.live
+            || self
+                .record
+                .as_ref()
+                .is_some_and(|r| r.instance.volume.is_some() && r.instance.state.is_sleeping())
+    }
+
     /// The state to report: a record whose holder died without saying so is `crashed`.
     pub fn state(&self) -> InstanceState {
         match (&self.record, self.live) {

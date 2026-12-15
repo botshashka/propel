@@ -195,6 +195,23 @@ impl Table {
         v
     }
 
+    /// Removes live entry `id` if it is still the one `stop` belongs to (each [`Live`] has its
+    /// own stop flag): a newer one under the same id stays.
+    fn remove_live(&mut self, id: &str, stop: &Arc<AtomicBool>) -> Option<Live> {
+        if self.live.get(id).is_some_and(|l| Arc::ptr_eq(&l.stop, stop)) {
+            self.live.remove(id)
+        } else {
+            None
+        }
+    }
+
+    /// Takes back one tombstone of `id` (a kill that was refused): the instance lives on.
+    fn untombstone(&mut self, id: &str) {
+        if let Some(i) = self.killed.iter().rposition(|k| k == id) {
+            self.killed.remove(i);
+        }
+    }
+
     /// The instance `arg` names, killed from now on: found and tombstoned in one step (under the
     /// table lock), one being replaced included, even once its VM is gone and before its
     /// successor is listed — a reset or checkpoint replacing it never brings that successor up.
@@ -231,6 +248,8 @@ struct Inner {
     builds_done: Condvar,
     next_build: AtomicU64,
     reconcile: ReconcileReport,
+    /// Volume records already logged as unreadable (once each, however often volumes are listed).
+    broken_volumes: Mutex<BTreeSet<String>>,
     /// `nr_hugepages` once the reconcile handed back what a previous daemon grew.
     baseline: u64,
     shut: AtomicBool,
@@ -459,6 +478,7 @@ impl Supervisor {
             builds_done: Condvar::new(),
             next_build: AtomicU64::new(0),
             reconcile: report,
+            broken_volumes: Mutex::default(),
             baseline,
             shut: AtomicBool::new(false),
             wakes_in_flight: AtomicUsize::new(0),
@@ -1320,19 +1340,20 @@ impl Inner {
         }
     }
 
-    /// Stops live instance `id` and waits until everything it held is released.
+    /// Stops live instance `id` and waits until everything it held is released. Only the
+    /// entry it stopped is removed: one a wake listed under the same id meanwhile stays (and a
+    /// caller that wants it gone too, `forget_instance`, finds it live again).
     fn kill_id(&self, id: &str) {
-        let thread = {
-            let mut t = guard(&self.table);
-            t.live.get_mut(id).and_then(|l| {
-                l.stop.store(true, Ordering::SeqCst);
-                l.thread.take()
-            })
+        let Some((stop, thread)) = guard(&self.table).live.get_mut(id).map(|l| {
+            l.stop.store(true, Ordering::SeqCst);
+            (Arc::clone(&l.stop), l.thread.take())
+        }) else {
+            return;
         };
         if let Some(h) = thread {
             let _ = h.join();
         }
-        guard(&self.table).live.remove(id);
+        guard(&self.table).remove_live(id, &stop);
     }
 
     /// Starts every instance of a spawn in parallel and waits for each report; all or nothing.
@@ -1360,27 +1381,14 @@ impl Inner {
         for (id, rx) in &started {
             // A client that went away (Ctrl-C on a spawn queued for capacity) takes the whole
             // spawn with it: every instance is killed below, nothing is left listed.
-            let got = loop {
-                if crate::boot::cancelled() {
-                    first_err = Some(crate::boot::stopped("the spawn: its client went away"));
-                    break None;
+            match report_or_cancel(id, rx) {
+                Err(e) => {
+                    first_err = Some(e);
+                    break;
                 }
-                match rx.recv_timeout(CANCEL_POLL) {
-                    Ok(r) => break Some(Ok(r)),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break Some(Err(())),
-                }
-            };
-            match got {
-                None => break,
-                Some(Ok(Ok(i))) => ok.push(i),
-                Some(Ok(Err(e))) => {
+                Ok(Ok(i)) => ok.push(i),
+                Ok(Err(e)) => {
                     first_err.get_or_insert(e);
-                }
-                Some(Err(())) => {
-                    first_err.get_or_insert(PropelError::Internal(format!(
-                        "{id}: its thread ended without a report"
-                    )));
                 }
             }
         }
@@ -1525,6 +1533,26 @@ fn retry_capacity<T>(deadline: Option<Instant>, mut f: impl FnMut() -> Result<T>
 /// client went away.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 
+/// Waits for instance `id`'s first report on `rx`: `Err` once this request's client went away
+/// (its caller stops what it started), else the report (a thread that ended without one is an
+/// error too).
+fn report_or_cancel(id: &str, rx: &mpsc::Receiver<Result<Instance>>) -> Result<Result<Instance>> {
+    loop {
+        if crate::boot::cancelled() {
+            return Err(crate::boot::stopped("the spawn: its client went away"));
+        }
+        match rx.recv_timeout(CANCEL_POLL) {
+            Ok(r) => return Ok(r),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Ok(Err(PropelError::Internal(format!(
+                    "{id}: its thread ended without a report"
+                ))));
+            }
+        }
+    }
+}
+
 impl Backend for Supervisor {
     fn health(&self) -> Health {
         self.inner.health()
@@ -1646,8 +1674,9 @@ impl Backend for Supervisor {
             return Err(refuse(first));
         }
         if force {
+            // Forced: a world that can't be saved is stopped with what its volume holds.
             for id in instance::force_victims(&inner.listed(), &m.id) {
-                inner.forget_instance(&id);
+                inner.end_instance(&id, true)?;
             }
         }
         inner.yield_prewarm(None);
@@ -1796,23 +1825,25 @@ impl Backend for Supervisor {
             .map(|i| instance::instance_name(req.name.as_deref(), i, req.count))
             .collect();
         // Names first: a conflict fails before anything is restored.
-        let taken: Vec<String> = inner
+        let taken: Vec<Listed> = inner
             .listed()
             .into_iter()
-            .filter(|l| l.live && names.iter().flatten().any(|n| l.name() == Some(n.as_str())))
-            .map(|l| l.id)
+            .filter(|l| l.holds_name() && names.iter().flatten().any(|n| l.name() == Some(n.as_str())))
             .collect();
-        if let Some(id) = taken.first()
+        if let Some(l) = taken.first()
             && !req.replace
         {
-            let l = inner.find(id)?;
             return Err(PropelError::NameConflict {
                 name: l.name().unwrap_or_default().to_owned(),
             });
         }
+        // Volume-backed holders save their worlds before the plan takes its locks (a failed
+        // save refuses the replace); ending them after it saves again, quickly.
+        let ids: Vec<String> = taken.iter().map(|l| l.id.clone()).collect();
+        inner.save_worlds(&ids)?;
         let plan = inner.plan(&req.snapshot, req.rebuild_stale, k.deadline, req.count)?;
-        for id in &taken {
-            inner.kill_id(id);
+        for id in &ids {
+            inner.end_instance(id, false)?;
         }
         // Auto names come from the snapshot's name, so after the plan; held until the instances
         // are listed.
@@ -2121,7 +2152,7 @@ impl Backend for Supervisor {
         }
     }
 
-    fn kill(&self, arg: &str, ignore_missing: bool) -> Result<DeleteInstanceResponse> {
+    fn kill(&self, arg: &str, ignore_missing: bool, force: bool) -> Result<DeleteInstanceResponse> {
         let inner = &self.inner;
         let found = guard(&inner.table).tombstone(inner.run(), arg);
         let l = match found {
@@ -2134,10 +2165,12 @@ impl Backend for Supervisor {
             }
             Err(e) => return Err(e),
         };
-        // A volume-backed instance's world is flushed first; its volume stays either way.
-        inner.forget_instance(&l.id);
-        // Gone for good: it leaves its network (whose rules for it came down with its slot).
-        inner.groups.forget(&l.id);
+        // A volume-backed instance's world is saved first (a failed save refuses the kill unless
+        // forced, and the instance lives on); its volume stays either way.
+        if let Err(e) = inner.end_instance(&l.id, force) {
+            guard(&inner.table).untombstone(&l.id);
+            return Err(e);
+        }
         Ok(DeleteInstanceResponse {
             id: l.id,
             state: InstanceState::Gone,
@@ -2224,17 +2257,30 @@ impl Backend for Supervisor {
         inner.shut.store(true, Ordering::SeqCst);
         inner.gate.close();
         inner.pool.close();
-        // Volume-backed instances save their worlds before their VMs go (in parallel, bounded),
-        // and before the stop flag: every held VM ends on it, which would cut the flush off.
-        let durable: Vec<String> = guard(&inner.table)
-            .live
-            .iter()
-            .filter(|(_, l)| l.durable.is_some())
-            .map(|(id, _)| id.clone())
-            .collect();
+        // Each volume-backed instance saves its world, then stops at once (in parallel, each
+        // bounded); every other instance stops now, with nothing to save. The global stop comes
+        // only after the saves: every held VM ends on it, which would cut a save off.
+        let durable: Vec<String> = {
+            let t = guard(&inner.table);
+            for l in t.live.values().filter(|l| l.durable.is_none()) {
+                l.stop.store(true, Ordering::SeqCst);
+            }
+            t.live
+                .iter()
+                .filter(|(_, l)| l.durable.is_some())
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
         std::thread::scope(|s| {
             for id in &durable {
-                s.spawn(move || inner.flush_before_kill(id));
+                s.spawn(move || {
+                    if let Err(e) = inner.flush_before_kill(id) {
+                        crate::logln!("propel serve: stopping unsaved: {e}");
+                    }
+                    if let Some(l) = guard(&inner.table).live.get(id) {
+                        l.stop.store(true, Ordering::SeqCst);
+                    }
+                });
             }
         });
         request_stop();
@@ -2285,6 +2331,21 @@ impl Backend for Supervisor {
 mod tests {
     use super::*;
 
+    /// systemd kills the whole unit at `TimeoutStopSec`: a stop must be able to finish every
+    /// world's save (the flush's budget, then its control call's), let the builds go and tear
+    /// down, with room to spare, or a slow save is cut off mid-write.
+    #[test]
+    fn the_service_stop_timeout_outlasts_a_full_shutdown() {
+        // The flush's connect, then its call (its budget plus the control timeout).
+        let worst = CONTROL_TIMEOUT + durable::KILL_FLUSH + CONTROL_TIMEOUT + BUILD_STOP_WAIT;
+        let margin = Duration::from_secs(30);
+        assert!(
+            worst + margin <= Duration::from_secs(crate::setup::STOP_TIMEOUT_SECS),
+            "{worst:?} + {margin:?} > TimeoutStopSec={}",
+            crate::setup::STOP_TIMEOUT_SECS
+        );
+    }
+
     #[test]
     fn a_kill_finds_and_tombstones_an_instance_being_replaced_even_with_its_vm_gone() {
         let run = Path::new("/run/propel");
@@ -2318,6 +2379,74 @@ mod tests {
             t.tombstone(run, &id).unwrap();
         }
         assert_eq!(t.killed.len(), KILLED_KEPT);
+    }
+
+    fn live(dir: &Path, id: &str) -> Live {
+        Live {
+            recorder: Recorder::new(dir, instance::testing::record(id, None, InstanceState::Ready)),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            durable: None,
+            ckpt: None,
+            mds_frozen: false,
+        }
+    }
+
+    /// A name is held by a running instance and by a volume-backed one asleep or stopped (its
+    /// wake comes back under it), never by an exited one.
+    #[test]
+    fn who_holds_a_name() {
+        let run = Path::new("/run/propel");
+        let listed = |state, volume: Option<&str>, live| {
+            let id = instance::instance_id();
+            let mut r = instance::testing::record(&id, Some("srv"), state);
+            r.instance.volume = volume.map(str::to_owned);
+            Listed {
+                dir: instance::dir_of(run, &id),
+                id,
+                record: Some(r),
+                live,
+            }
+        };
+        assert!(listed(InstanceState::Ready, None, true).holds_name());
+        assert!(listed(InstanceState::Asleep, Some("vol_x"), false).holds_name());
+        assert!(listed(InstanceState::Stopped, Some("vol_x"), false).holds_name());
+        assert!(!listed(InstanceState::Crashed, None, false).holds_name());
+        assert!(!listed(InstanceState::Crashed, Some("vol_x"), false).holds_name());
+        assert!(!listed(InstanceState::Asleep, None, false).holds_name());
+    }
+
+    /// A kill that joined one VM's thread removes only that entry: a wake that listed a new one
+    /// under the same id meanwhile stays (its killer finds it live again).
+    #[test]
+    fn a_kill_removes_only_the_live_entry_it_stopped() {
+        let d = tempfile::tempdir().unwrap();
+        let mut t = Table::default();
+        let id = instance::instance_id();
+        t.live.insert(id.clone(), live(d.path(), &id));
+        let old = Arc::clone(&t.live[&id].stop);
+        // Replaced by a newer entry: the old flag removes nothing.
+        t.live.insert(id.clone(), live(d.path(), &id));
+        assert!(t.remove_live(&id, &old).is_none());
+        assert!(t.live.contains_key(&id));
+        let new = Arc::clone(&t.live[&id].stop);
+        assert!(t.remove_live(&id, &new).is_some());
+        assert!(t.remove_live(&id, &new).is_none());
+    }
+
+    /// A refused kill takes its tombstone back (one of them), so the instance's future resets
+    /// and checkpoints aren't refused as if it had been killed.
+    #[test]
+    fn a_refused_kill_takes_back_its_tombstone() {
+        let mut t = Table::default();
+        t.killed.extend(["a".to_owned(), "b".to_owned(), "a".to_owned()]);
+        t.untombstone("a");
+        assert_eq!(t.killed, ["a", "b"]);
+        t.untombstone("nope");
+        assert_eq!(t.killed, ["a", "b"]);
+        t.untombstone("a");
+        t.untombstone("a");
+        assert_eq!(t.killed, ["b"]);
     }
 
     fn short<T>() -> Result<T> {

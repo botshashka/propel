@@ -123,7 +123,9 @@ pub trait Backend: Send + Sync + 'static {
 
     /// `DELETE /v1/instances/{id}`: `not_found` unless `ignore_missing`. Kills the VM and
     /// forgets the instance; a volume it had stays (only [`Backend::delete_volume`] removes one).
-    fn kill(&self, arg: &str, ignore_missing: bool) -> Result<DeleteInstanceResponse>;
+    /// A volume-backed instance's world is saved first: a failed save is `flush_failed` and
+    /// leaves it running, unless `force`.
+    fn kill(&self, arg: &str, ignore_missing: bool, force: bool) -> Result<DeleteInstanceResponse>;
 
     /// `POST /v1/instances/{id}/hibernate`: flush, snapshot and stop a volume-backed instance
     /// (`asleep`). `progress` gets each phase. Refused while players are connected (unless

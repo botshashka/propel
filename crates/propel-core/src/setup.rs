@@ -56,8 +56,15 @@ WantedBy=sockets.target
     )
 }
 
+/// How long systemd lets the daemon stop (`TimeoutStopSec`) before it kills the whole unit.
+/// A stop saves every volume-backed world first (a flush can take its full budget, then the
+/// control call's), so this stays above the daemon's worst-case shutdown; a test in the
+/// supervisor holds the two together.
+pub const STOP_TIMEOUT_SECS: u64 = 90;
+
 /// The service unit for the daemon at `exe` (spec §3.2: delegated cgroup, `KillMode=mixed`,
-/// 15 s stop timeout). `force_gvisor` (`setup --backend gvisor`) runs `serve --backend gvisor`.
+/// a [`STOP_TIMEOUT_SECS`] stop timeout). `force_gvisor` (`setup --backend gvisor`) runs
+/// `serve --backend gvisor`.
 pub fn service_unit(exe: &Path, force_gvisor: bool) -> String {
     format!(
         "\
@@ -72,7 +79,7 @@ Type=simple
 ExecStart={} serve{}
 Delegate=yes
 KillMode=mixed
-TimeoutStopSec=15
+TimeoutStopSec={STOP_TIMEOUT_SECS}
 LimitNOFILE=65536
 Restart=on-failure
 StateDirectory=propel
@@ -489,7 +496,7 @@ mod tests {
         assert!(
             svc.contains("Delegate=yes")
                 && svc.contains("KillMode=mixed")
-                && svc.contains("TimeoutStopSec=15")
+                && svc.contains("TimeoutStopSec=90")
                 && svc.contains("LimitNOFILE=65536\n")
         );
         assert_eq!(

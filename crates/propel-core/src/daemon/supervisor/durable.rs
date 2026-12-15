@@ -51,7 +51,16 @@ const KICK_WAIT: Duration = Duration::from_secs(5);
 /// A best-effort prep before the pause (GC, drop caches).
 const PREP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a `kill` (or a shutdown) of a ready volume-backed instance gives its flush.
-const KILL_FLUSH: Duration = Duration::from_secs(30);
+pub(super) const KILL_FLUSH: Duration = Duration::from_secs(30);
+/// How often a kicking hibernate looks for its players gone (a status ping each, once the
+/// forwarder has none).
+const KICK_POLL: Duration = Duration::from_millis(250);
+/// How long a failed save waits for its instance's thread to see the VM end (a few of its
+/// checks) before calling the world unsaved.
+const VM_END_GRACE: Duration = Duration::from_millis(500);
+/// How long a hibernate waits for players only the server still lists (one who just left) to
+/// leave its list before it counts them.
+const LEAVE_GRACE: Duration = Duration::from_secs(3);
 /// How often a wake that found its instance between two states looks again.
 const WAKE_POLL: Duration = Duration::from_millis(50);
 /// How long a hibernate waits for the store a `prune`/`rm` holds alone (its VM still `ready`).
@@ -226,6 +235,16 @@ fn stopped(mut r: Record, error: Option<&PropelError>) -> Record {
     r
 }
 
+/// A kill refused because instance `id`'s world could not be saved first (`e`): it still runs.
+fn unsaved(id: &str, e: &PropelError) -> PropelError {
+    PropelError::FlushFailed {
+        message: format!(
+            "{id}'s world could not be saved, so it is still running \
+             (`kill --force` stops it with what its volume holds): {e}"
+        ),
+    }
+}
+
 impl Table {
     /// The instances attached to volume `id` (live, asleep or stopped).
     pub(super) fn attached(&self, id: &str) -> Vec<String> {
@@ -339,7 +358,7 @@ impl Inner {
             volume_disk: Some(volume::disk(store, &b.vol.id)),
             keep_slot: on_join(&b.record),
             metadata: b.record.metadata.clone(),
-            metadata_version: b.record.metadata_version + 1,
+            metadata_version: durable::next_metadata_version(b.record.metadata_version, path),
             pages: None,
             gvisor: None,
         }
@@ -682,32 +701,59 @@ impl Inner {
         };
         let mut timings = Timings::default();
 
-        // 1. Players: refused, or kicked and waited out.
-        let players = live.players();
-        if !players.is_empty() {
+        // 1. Players: refused, or kicked and waited out. Counted before the gate is touched
+        // (any change of it ends every forwarded session); the server's own count covers
+        // players that never passed the forwarder (a network group's proxy).
+        let count = || {
+            let forwarded = live.players().len();
+            (
+                forwarded,
+                durable::players_online(forwarded, || live.status_json()),
+            )
+        };
+        let online = || count().1;
+        let players = durable::players_settled(count, Instant::now() + LEAVE_GRACE, KICK_POLL);
+        if players != Some(0) {
             if job.req.players == HibernatePlayers::Refuse {
-                let n = u32::try_from(players.len()).unwrap_or(u32::MAX);
-                return Err((Some(Box::new(live)), volume::players_connected(&id, n)));
+                let e = match players {
+                    Some(n) => volume::players_connected(&id, u32::try_from(n).unwrap_or(u32::MAX)),
+                    None => volume::players_unknown(&id),
+                };
+                return Err((Some(Box::new(live)), e));
             }
             let t = Instant::now();
-            phase(
-                HibernatePhase::Drain,
-                Some(format!("kicking {} player(s)", players.len())),
-            );
-            live.hold_clients(deadline);
+            let n = players.map_or_else(String::new, |n| format!("{n} "));
+            phase(HibernatePhase::Drain, Some(format!("kicking {n}player(s)")));
+            // Kicked by the server, so they see why (the gate is held only after the wait).
             if let Err(e) =
                 crate::vsock::console_lines(&live.vsock(), &[KICK.into()], Instant::now() + CONTROL_TIMEOUT)
             {
                 crate::logln!("propel serve: hibernate {id}: kick: {e}");
             }
+            // Past the wait, the flush still saves what anyone left behind.
             let until = Instant::now() + KICK_WAIT;
-            while !live.players().is_empty() && Instant::now() < until {
-                std::thread::sleep(WAKE_POLL);
+            while online() != Some(0) && Instant::now() < until {
+                std::thread::sleep(KICK_POLL);
             }
             timings.drain = Some(crate::boot::ms(t.elapsed()));
         }
         // New connections wait from here; the old instance's end refuses them.
         live.hold_clients(deadline);
+        // A player who joined between the count and the hold was cut by it: a plain hibernate
+        // asks the server once more and refuses (its clients let back in) rather than go on.
+        if job.req.players == HibernatePlayers::Refuse {
+            match durable::players_online(0, || live.status_json()) {
+                Some(0) => {}
+                Some(n) => {
+                    let e = volume::players_connected(&id, u32::try_from(n).unwrap_or(u32::MAX));
+                    return Err(self.back_to_ready(live, e));
+                }
+                None => {
+                    let e = volume::players_unknown(&id);
+                    return Err(self.back_to_ready(live, e));
+                }
+            }
+        }
         {
             // A `PUT …/metadata` in flight lands (and persists) first; later ones see
             // `hibernating` and are refused, so none persists over the `asleep` record. The
@@ -760,6 +806,8 @@ impl Inner {
         timings.prep = Some(crate::boot::ms(t.elapsed()));
         // What the gateway serves while it sleeps: the server's own status, nobody online.
         let status = live.status_json();
+        // The metadata version its RAM serves (no `PUT` lands while it is `hibernating`).
+        let mds_version = live.record().metadata_version;
         // Where the woken instance's log starts.
         let log_offset = c
             .logs(u64::MAX, 1, CONTROL_TIMEOUT)
@@ -835,6 +883,7 @@ impl Inner {
             &self.cfg.assets.rootfs,
             &id,
             log_offset,
+            mds_version,
         );
         let report = crate::snapshots::commit_hibernate(store, &mut m, &files.vmstate, &files.mem, &op)
             .map_err(|e| (None, e))?;
@@ -922,16 +971,20 @@ impl Inner {
         }
     }
 
-    /// Asks live volume-backed instance `id` to flush its world (best effort, before a kill or
-    /// a shutdown cuts it off).
-    pub(super) fn flush_before_kill(&self, id: &str) {
+    /// Saves live volume-backed instance `id`'s world before a kill or a shutdown cuts it off.
+    /// `Ok` when there is nothing to save (no volume, not `ready`, its JVM already gone, or its
+    /// VM ended meanwhile); `flush_failed` when the world could not be saved and its VM hasn't
+    /// ended. A save covers the world up to its end: what players do in the moments between it
+    /// and the VM stopping is not kept.
+    pub(super) fn flush_before_kill(&self, id: &str) -> Result<()> {
         let dir = instance::dir_of(self.run(), id);
-        let ready = guard(&self.table)
-            .live
-            .get(id)
-            .is_some_and(|l| l.durable.is_some() && l.recorder.get().instance.state == InstanceState::Ready);
-        if !ready {
-            return;
+        let ready = || {
+            guard(&self.table).live.get(id).is_some_and(|l| {
+                l.durable.is_some() && l.recorder.get().instance.state == InstanceState::Ready
+            })
+        };
+        if !ready() {
+            return Ok(());
         }
         let r = crate::vsock::Control::connect(&dir.join(crate::fc::config::VSOCK_UDS), CONTROL_TIMEOUT)
             .and_then(|(mut c, _)| {
@@ -942,8 +995,32 @@ impl Inner {
                     KILL_FLUSH + CONTROL_TIMEOUT,
                 )
             });
-        if let Err(e) = r {
-            crate::logln!("propel serve: {id}: flush before the kill: {e}");
+        match r {
+            Ok(_) => Ok(()),
+            // No JVM left to save anything: what the volume holds is all there is.
+            Err(PropelError::GuestCrashed { .. }) => Ok(()),
+            Err(e) => {
+                // A VM that powered off (its JVM gone) fails the call before its thread has seen
+                // it end: given a few of that thread's checks to notice. Only its end lets the
+                // kill go on; a VM merely past `ready` (a hibernate meanwhile) may still hold
+                // what wasn't saved.
+                let ended = || {
+                    guard(&self.table).live.get(id).is_none_or(|l| {
+                        matches!(
+                            l.recorder.get().instance.state,
+                            InstanceState::Stopped
+                                | InstanceState::Crashed
+                                | InstanceState::Failed
+                                | InstanceState::Gone
+                        )
+                    })
+                };
+                let until = Instant::now() + VM_END_GRACE;
+                while !ended() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if ended() { Ok(()) } else { Err(unsaved(id, &e)) }
+            }
         }
     }
 
@@ -966,6 +1043,21 @@ impl Inner {
         }
         if let Some(m) = &req.metadata {
             instance::check_metadata(m)?;
+        }
+        // The name first: a conflict fails before a volume is made for it.
+        let taken = req.name.as_deref().and_then(|n| {
+            self.listed()
+                .into_iter()
+                .find(|l| l.holds_name() && l.name() == Some(n))
+        });
+        if let Some(l) = &taken {
+            if !req.replace {
+                return Err(PropelError::NameConflict {
+                    name: l.name().unwrap_or_default().to_owned(),
+                });
+            }
+            // Its world saved before a volume is made for this spawn (a failed save refuses it).
+            self.save_worlds(std::slice::from_ref(&l.id))?;
         }
         let vol = match volume::find(store, &arg) {
             Ok(v) => v,
@@ -997,16 +1089,10 @@ impl Inner {
         let started = instance::mono_ns();
         let deadline =
             (req.wait_capacity_ms > 0).then(|| Instant::now() + Duration::from_millis(req.wait_capacity_ms));
-        if let Some(n) = &req.name {
-            let taken = self.listed().into_iter().find(|l| {
-                (l.live || l.record.as_ref().is_some_and(Record::is_kept)) && l.name() == Some(n.as_str())
-            });
-            if let Some(l) = taken {
-                if !req.replace {
-                    return Err(PropelError::NameConflict { name: n.clone() });
-                }
-                self.forget_instance(&l.id);
-            }
+        if let Some(l) = &taken {
+            // Saved above, so this save is quick; a volume made for this spawn stays if it fails
+            // (only `volumes rm` deletes one).
+            self.end_instance(&l.id, false)?;
         }
         // Named like any spawn's instance when the client asked for it: after the snapshot the
         // volume came from (`survival-1`).
@@ -1016,7 +1102,7 @@ impl Inner {
             .as_ref()
             .and_then(|c| c.names.first().cloned())
             .or_else(|| req.name.clone());
-        let rx = {
+        let (id, rx) = {
             // The lease is tried under the table lock (no one attaches the volume meanwhile),
             // but waited for outside it: every other request needs the table.
             let held_until = Instant::now() + volume::LOCK_PATIENCE;
@@ -1044,7 +1130,8 @@ impl Inner {
             let mut record = self.new_record(&vol, name, req.clock_offset_ms, req.inject_entropy);
             record.metadata.clone_from(&req.metadata);
             set_policy(&mut record, policy);
-            self.start_durable(
+            let id = record.instance.id.clone();
+            let rx = self.start_durable(
                 &mut t,
                 Boot {
                     record,
@@ -1059,13 +1146,20 @@ impl Inner {
                     forget_on_failure: true,
                     prior: None,
                 },
-            )?
+            )?;
+            (id, rx)
         };
-        let i = rx.recv().unwrap_or_else(|_| {
-            Err(PropelError::Internal(
-                "the instance's thread ended without a report".into(),
-            ))
-        })?;
+        // A client that went away takes its spawn with it (as `start_all`): the instance is
+        // stopped and forgotten, its volume kept (a world that got as far as `ready` is saved).
+        let i = match super::report_or_cancel(&id, &rx) {
+            Ok(r) => r?,
+            Err(e) => {
+                if let Err(e) = self.forget_instance(&id, true) {
+                    crate::logln!("propel serve: {id}: {e}");
+                }
+                return Err(e);
+            }
+        };
         drop(claim);
         Ok(vec![i])
     }
@@ -1298,9 +1392,10 @@ impl Inner {
         }
     }
 
-    /// Forgets a non-live (asleep or stopped) instance, or kills a live one (its thread then
-    /// forgets it). The volume stays.
-    pub(super) fn forget_instance(&self, id: &str) {
+    /// Forgets a non-live (asleep or stopped) instance, or saves a live one's world and kills it
+    /// (its thread then forgets it). The volume stays. A save that fails leaves the instance
+    /// running (`flush_failed`) unless `force`, which kills it with what its volume holds.
+    pub(super) fn forget_instance(&self, id: &str, force: bool) -> Result<()> {
         loop {
             // Asleep (or stopped) and gone in one step, so a wake can't take it live in between;
             // a hibernate that finished as the kill came in left it asleep: forgotten all the same.
@@ -1313,12 +1408,41 @@ impl Inner {
                 t.exited.retain(|i| i.id != id);
                 drop(t);
                 let _ = instance::forget(&self.cfg.store, id);
-                return;
+                return Ok(());
             }
             drop(t);
-            self.flush_before_kill(id);
+            match self.flush_before_kill(id) {
+                Ok(()) => {}
+                Err(e) if force => crate::logln!("propel serve: {id}: killed unsaved (forced): {e}"),
+                Err(e) => return Err(e),
+            }
             self.kill_id(id);
         }
+    }
+
+    /// Ends instance `id` for good, as `kill` does: [`Inner::forget_instance`] (a failed save
+    /// refuses it unless `force`), then it leaves its network (whose rules for it came down with
+    /// its slot).
+    pub(super) fn end_instance(&self, id: &str, force: bool) -> Result<()> {
+        self.forget_instance(id, force)?;
+        self.groups.forget(id);
+        Ok(())
+    }
+
+    /// Saves the worlds of the volume-backed instances among `ids` that run (in parallel, each
+    /// bounded), before something slow is held: the first failure (the scope still waits for
+    /// every save).
+    pub(super) fn save_worlds(&self, ids: &[String]) -> Result<()> {
+        std::thread::scope(|s| {
+            let saves: Vec<_> = ids
+                .iter()
+                .map(|id| s.spawn(move || self.flush_before_kill(id)))
+                .collect();
+            saves.into_iter().try_for_each(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(PropelError::Internal("a world save panicked".into())))
+            })
+        })
     }
 
     /// `r` has no VM: its slot becomes its wake-on-join gateway (with `on_join`; the slot kept or
@@ -1488,10 +1612,20 @@ impl Inner {
     }
 
     pub(super) fn list_volumes(&self) -> Vec<Volume> {
-        volume::list(&self.cfg.store)
-            .iter()
-            .map(|v| self.volume_view(v))
-            .collect()
+        let scan = volume::scan(&self.cfg.store);
+        let mut logged = guard(&self.broken_volumes);
+        for (id, e) in &scan.broken {
+            if logged.insert(id.clone()) {
+                crate::logln!("propel serve: volume {id} not listed: its record is unreadable: {e}");
+            }
+        }
+        if let Some(why) = &scan.listing
+            && logged.insert(String::new())
+        {
+            crate::logln!("propel serve: volumes not listed in full: {why}");
+        }
+        drop(logged);
+        scan.ok.iter().map(|v| self.volume_view(v)).collect()
     }
 
     pub(super) fn get_volume(&self, arg: &str) -> Result<Volume> {
@@ -1502,7 +1636,23 @@ impl Inner {
     /// instances first); the volume's hibernate snapshots go with it.
     pub(super) fn delete_volume(&self, arg: &str, force: bool) -> Result<DeleteVolumeResponse> {
         let store = &self.cfg.store;
-        let v = volume::find(store, arg)?;
+        let v = match volume::find(store, arg) {
+            // A record that can't be read can still be removed, by its full id and forced (what
+            // it held is unknowable): its instances go first, as with any forced removal.
+            Err(e) if force && volume::is_volume_id(arg) && !matches!(e, PropelError::NotFound { .. }) => {
+                let users = guard(&self.table).attached(arg);
+                for u in &users {
+                    self.end_instance(u, true)?;
+                }
+                volume::rm_unreadable(store, arg)?;
+                crate::logln!("propel serve: volume {arg} removed (its record was unreadable: {e})");
+                return Ok(DeleteVolumeResponse {
+                    id: arg.to_owned(),
+                    instances_removed: users,
+                });
+            }
+            r => r?,
+        };
         let users = guard(&self.table).attached(&v.id);
         if !users.is_empty() && !force {
             return Err(PropelError::InUse {
@@ -1511,8 +1661,9 @@ impl Inner {
                 dependents: users,
             });
         }
+        // Forced: the volume goes, so there is no world to save.
         for u in &users {
-            self.forget_instance(u);
+            self.end_instance(u, true)?;
         }
         // An attach that raced the kills holds the lease: `in_use`.
         volume::rm(store, &v.id)?;

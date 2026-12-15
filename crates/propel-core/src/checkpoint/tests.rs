@@ -74,6 +74,9 @@ fn nobody_is_online_once_the_status_says_zero_or_says_nothing() {
     assert!(!nobody_online(&json!({"players": {"online": 2, "max": 20}})));
     assert!(nobody_online(&json!({"version": {"protocol": 777}})));
     assert!(nobody_online(&json!({"players": {"online": "x"}})));
+    assert_eq!(online(&json!({"players": {"online": 3}})), Some(3));
+    assert_eq!(online(&json!({"players": {"online": "x"}})), None);
+    assert_eq!(online(&json!({"version": {}})), None);
 }
 
 fn captured<'a>(hot: &'a Path, timings: BTreeMap<String, f64>) -> Captured<'a> {
