@@ -14,6 +14,7 @@ milestone plan; §8 lists what each milestone must prove.
 ## Build & Test
 
 ```bash
+scripts/pre-push.sh [--fast|--strict]                    # CI's push gates locally (privacy, fmt, clippy ×4, tests, shellcheck)
 cargo test --workspace                                   # all unit + CLI tests
 cargo test -p propel-core recipe::                       # one module
 cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings   # CI gates
@@ -31,9 +32,18 @@ PROPEL=… IT=… tests/it/run.sh <build|it2|…|it22|it22net|it14fabric|it21|up
 PROPEL_CHAOS_SEED=… PROPEL_CHAOS_STEPS=… cargo test -p propel-core hostmodel   # the capacity chaos run over a simulated host (64 seeds × 200 steps by default)
 ```
 
-Check locally before pushing rather than iterating through GitHub Actions: cross-check both Linux
-musl targets (`cargo zigbuild` / Linux clippy) from any host, and run KVM-touching changes on a
-real KVM host — natively on Linux, or in a Lima VM with nested virtualization on Apple M3+.
+Check locally before pushing rather than iterating through GitHub Actions: `scripts/pre-push.sh`
+runs every push gate this host can (both Linux musl targets and the Windows target cross-checked
+through `cargo-zigbuild`), and KVM-touching changes run on a real KVM host — natively on Linux, or
+in a Lima VM with nested virtualization on Apple M3+. Wine is no stand-in for `windows.yml`: it
+lets a directory with an open file be renamed, which Windows refuses.
+
+- **A change to runtime behaviour** (what a guest command, an exit, a refusal, a default or a
+  timing does) **is grepped for in `tests/it/*.sh` before pushing:** an IT step that relies on the
+  old behaviour is updated in the same change.
+- **A KVM IT re-run covers only what the change touches:** `gh workflow run kvm-it.yml --ref BRANCH
+  -f only="it15w it17"` (the names in `kvm-it.yml`'s `known` list); the full run is for a change to
+  the guest payload, the boot path or before a release.
 To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per literal run id, never a
 `while` / `for id in $ids` loop (zsh does not word-split `$ids`, so the loop never ends).
 

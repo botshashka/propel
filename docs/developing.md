@@ -22,6 +22,7 @@ Licensed under the Apache License, Version 2.0 (see ../LICENSE-APACHE).
 ## Building & testing from source
 
 ```bash
+scripts/pre-push.sh                         # what CI checks on a push: privacy, fmt, clippy (+ cross targets), tests, shellcheck
 cargo test --workspace
 cargo run -p propel-cli -- doctor           # what this host supports, with a fix under every failure
 cargo xtask dist                            # static guest init + propel with it embedded → target/dist/<triple>/
@@ -47,7 +48,9 @@ PROPEL_LINUX_X86_64=path/to/propel PROPEL_BUILD_ID=<the same id> \
 cargo test --workspace --exclude propel-guest-init                      # on Windows
 ```
 
-From Linux, `cargo zigbuild clippy --workspace --exclude propel-guest-init --all-targets --target x86_64-pc-windows-gnu -- -D warnings` cross-checks the Windows build (`windows.yml` runs the tests on `windows-latest`).
+From Linux, `cargo-zigbuild clippy --workspace --exclude propel-guest-init --all-targets --target x86_64-pc-windows-gnu -- -D warnings` cross-checks the Windows build (`windows.yml` runs the tests on `windows-latest`).
+
+`scripts/pre-push.sh` runs the checks CI runs on a push, as far as the host can: install `cargo-zigbuild`, `zig`, `shellcheck` and the rustup targets `aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl` and `x86_64-pc-windows-gnu` for the cross-target clippy, or pass `--fast` to skip it (`--strict` fails on anything skipped). `ln -s ../../scripts/pre-push.sh .git/hooks/pre-push` runs it before every `git push`. The KVM integration tests aren't in it: run them on a KVM host (`tests/it/run.sh`), or dispatch the affected ones with `gh workflow run kvm-it.yml --ref BRANCH -f only="it15w it17"`.
 
 No JDK is needed for `cargo build`: the guard agent jar is committed and verified against `guest/agent/SHA256` at build time. See [`AGENTS.md`](../AGENTS.md) for architecture details and invariants.
 
