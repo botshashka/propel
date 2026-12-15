@@ -163,6 +163,9 @@ fn help_and_clap_version_exit_zero_and_list_every_command() {
     for g in ["--json", "--host", "--quiet", "--verbose"] {
         assert!(r.out.contains(g), "missing {g}");
     }
+    // Plugins are explained, not listed as a command.
+    assert!(r.out.contains("`propel-NAME`"), "{}", r.out);
+    assert!(!r.out.to_lowercase().contains("external"), "{}", r.out);
     let v = propel(&["--version"]);
     assert_eq!(
         (v.code, v.out.trim()),
@@ -915,6 +918,8 @@ fn command_metadata_is_total() {
         let cli = Cli::try_parse_from(std::iter::once("propel").chain(args.iter().copied())).unwrap();
         assert_eq!(cli.cmd.name(), args[0]);
     }
+    let plugin = Cli::try_parse_from(["propel", "frobnicate"]).unwrap();
+    assert_eq!(plugin.cmd.name(), "external");
 }
 
 #[test]

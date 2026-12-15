@@ -59,6 +59,9 @@ pub struct Ctx {
     /// the Unix socket in the run dir; an `ADDR` is its token-authenticated TCP listener (Windows
     /// has no Unix socket to the daemon: the CLI's tests serve their fake daemon there on TCP).
     pub local_http: Option<String>,
+    /// Where `propel NAME` looks for the plugin `propel-NAME`. Tests run in-process, where running
+    /// a plugin would replace the test binary: [`Ctx::for_tests`] finds none.
+    pub plugins: crate::external::Search,
 }
 
 impl std::fmt::Debug for Ctx {
@@ -168,6 +171,7 @@ impl Ctx {
                 .ok()
                 .and_then(|t| clean_token(&t)),
             autostart: cfg!(target_os = "linux") && propel_core::is_root(),
+            plugins: crate::external::Search::from_env(),
         })
     }
 
@@ -193,6 +197,7 @@ impl Ctx {
             autostart: false,
             bridge: None,
             local_http: None,
+            plugins: crate::external::Search::default(),
         }
     }
 
