@@ -45,7 +45,8 @@ runner-run missed the warm-restore and API→ready bars, and 5 of 26 runner-runs
   snapshot produces the same stream in every clone, on AWS and Azure alike
   ([IT-9](#it-9-what-differs-across-clones)). Create a `SecureRandom.getInstance("DRBG")` after
   the restore when each clone needs its own randomness. `/dev/urandom`, `NativePRNG` and
-  `UUID.randomUUID()` do differ;
+  `UUID.randomUUID()` do differ. *Fixed after these runs: a restore now renews the JVM's
+  generators, DRBG included ([`guest/renew`](../guest/renew/README.md)), and IT-9 gates it;*
 - parallel spawns queue for admission: 4 at once reach ready in 400–740 ms each
   ([Admission under parallel load](#admission-under-parallel-load));
 - §7.3's macOS bridge row is a manual check on a maintainer's Apple M3, [pending](#macos-bridge-manual-row).

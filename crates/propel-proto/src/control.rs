@@ -125,7 +125,14 @@ pub enum Op {
         instance: crate::mds::MdsInstance,
         metadata: Value,
     },
+    /// Gives the JVM's random generators new seeds: a clone's go on from its snapshot's state, the
+    /// same in each. Answers once they have them, or after [`RENEW_TIMEOUT`].
+    RenewRandom,
 }
+
+/// How long the guest waits for the JVM's answer to `renew_random`. The agent in it gives a busy
+/// server's thread 5 s before it answers without it.
+pub const RENEW_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// The default bound on `flush`'s wait for the plugin's `done` line.
 pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -145,6 +152,7 @@ impl Op {
             Op::ForgetPlayer { .. } => "forget_player",
             Op::Flush { .. } => "flush",
             Op::MdsSet { .. } => "mds_set",
+            Op::RenewRandom => "renew_random",
         }
     }
 
@@ -288,7 +296,7 @@ impl DecodeError {
     }
 }
 
-const KNOWN_OPS: [&str; 11] = [
+const KNOWN_OPS: [&str; 12] = [
     "hello",
     "health",
     "console",
@@ -300,6 +308,7 @@ const KNOWN_OPS: [&str; 11] = [
     "forget_player",
     "flush",
     "mds_set",
+    "renew_random",
 ];
 
 /// Whether `name` is a vanilla player name: 1–16 of `A–Z a–z 0–9 _`, so never a target selector,
@@ -577,6 +586,17 @@ pub struct MdsSetResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenewRandomResult {
+    /// `Random`s and `SecureRandom`s that had chosen their own seed.
+    pub generators: u64,
+    /// Threads, for their `ThreadLocalRandom`.
+    pub threads: u64,
+    /// Minecraft's own generators: `renewed`, `none` (not a server whose are known), `busy` (its
+    /// thread hasn't come to it yet, but will) or `failed: …`.
+    pub server: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecResult {
     pub status: i32,
     pub stdout: String,
@@ -661,6 +681,7 @@ mod tests {
                                    "slot":3,"created_at":"2026-12-12T00:00:00Z"},
                        "metadata":{"match":7}}),
             ),
+            (Op::RenewRandom, json!({"id":1,"op":"renew_random"})),
         ]
     }
 
@@ -832,6 +853,11 @@ mod tests {
         });
         rt(ShutdownResult { exit_code: 0 });
         rt(MdsSetResult { version: 3 });
+        rt(RenewRandomResult {
+            generators: 120,
+            threads: 46,
+            server: "renewed".into(),
+        });
         rt(ForgetPlayerResult {
             removed: vec!["world/playerdata/x.dat".into(), "usercache.json".into()],
         });

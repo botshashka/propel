@@ -1,0 +1,57 @@
+# propel-renew-agent
+
+A Java agent that gives every server restored from one snapshot random numbers of its own.
+
+Propel reseeds the guest's kernel after each restore, but a generator in the JVM's heap never asks
+the kernel again: it goes on from the snapshot's state, the same in every clone. Without this agent,
+the first entity that two clones spawn has the same UUID in both, and shuffled lists, loot and
+whatever a plugin draws from `Random` come out the same.
+
+It ships on the runtime rootfs as `/opt/propel/propel-renew-agent.jar`, and every server starts with
+it (`-javaagent:…=/run/propel-renew.sock`). After a restore's clock step the host asks guest init
+(control `renew_random`), guest init connects to the agent's socket, and the agent answers one line
+once it is done. No client is let in before that, and the instance's metadata is pushed after it.
+`propel spawn --no-inject-entropy` skips it.
+
+## What is renewed
+
+| Generator | How |
+|---|---|
+| `Random` without a seed: `new Random()`, `Math.random()`, `Collections.shuffle` | The constructor reports each to a list of weak references (`Rewriter`, `Unseeded`) |
+| `SecureRandom` that keeps its state in the heap (`DRBG`, an unseeded `SHA1PRNG`) | the same |
+| `ThreadLocalRandom` of every platform thread, and with it Kotlin's `Random` | `Thread.threadLocalRandomSeed` |
+| The counters that new `Random`s, `SplittableRandom`s and `RandomGenerator`s take a seed from | their static fields |
+| Paper and Purpur: the generator all entities share, the server's and each world's | on the server's thread, between two ticks |
+
+**A generator that was given a seed is never touched**, in its constructor or by `setSeed`: it is
+meant to repeat itself. `NativePRNG`, Java's default `SecureRandom`, reads the kernel's generator and
+needs nothing.
+
+## What is not
+
+- A `SplittableRandom` or another `RandomGenerator` that the server held when the snapshot was taken.
+- The `ThreadLocalRandom` of a virtual thread that was parked then.
+- A `Random` subclass that calls `setSeed` in its own constructor: it counts as seeded.
+- Fabric's worlds. (An entity there has its own generator, seeded from the clock.)
+- Numbers drawn before the snapshot: a `Random` filled a list at startup, and every clone has that
+  list.
+
+## What it costs
+
+- `new Random()` takes about 0.3 µs more. Drawing from one costs nothing extra.
+- A restore waits for the server's thread to come around once, mostly while it waits for the server
+  anyway: in a nested VM on an Apple M3, load→SLP had a median of 363 ms with the renewal and 343 ms
+  without (25 restores each, in turns).
+- A server's thread that is stuck delays `ready` by up to 5 s.
+
+If the agent can't install itself or doesn't answer, the server runs all the same, and its log or the
+daemon's says so.
+
+## Building
+
+`cargo xtask renew-agent` builds `guest/propel-renew-agent.jar` reproducibly with the pinned Temurin
+(`guest/agent/jdk.toml`), runs `check/` with it in that JDK and writes `SHA256`; `--check` (CI)
+requires byte identity. `check/` has stand-ins for the few Minecraft classes that the agent looks
+for. IT-9 compares two real clones.
+
+The guard agent's jar holds exactly its Gate B sources, so this one is separate.

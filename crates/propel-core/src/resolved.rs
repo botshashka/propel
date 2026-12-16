@@ -290,6 +290,11 @@ pub fn jvm_args(heap_mib: u32, extra: &[String]) -> Vec<String> {
         format!("-Xmx{heap}"),
         "-XX:+UseG1GC".to_owned(),
         format!("-javaagent:/{}", rootfs::AGENT_PATH),
+        format!(
+            "-javaagent:/{}={}",
+            rootfs::RENEW_PATH,
+            propel_proto::guest::RENEW_SOCKET
+        ),
         "-Dsun.net.inetaddr.ttl=0".to_owned(),
         format!("-Djava.security.properties=/{}", rootfs::JAVA_SECURITY_PATH),
     ];

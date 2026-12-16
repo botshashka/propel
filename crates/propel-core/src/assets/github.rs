@@ -60,6 +60,7 @@ mod tests {
                 guest_init: b"init".to_vec(),
                 agent_jar: b"jar".to_vec(),
                 flush_jar: b"flush".to_vec(),
+                renew_jar: b"renew".to_vec(),
             },
         );
         let p = GitHubReleaseProvider;

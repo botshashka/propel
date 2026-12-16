@@ -353,7 +353,7 @@ Each entry of `java.args` must start with `-`; it is then trimmed and refused if
 | `-XX:+AlwaysPreTouch` | exact | Pulls the whole heap back in on every restore. |
 | `-XX:G1PeriodicGCInterval…` | prefix | Pulls the whole heap back in on wake. |
 | `-Xms…`, `-Xmx…`, `-XX:MaxHeapSize=…`, `-XX:InitialHeapSize=…`, `-XX:MinHeapSize=…` | prefix | Set the heap with `java.heap` (Propel sets `-Xms` = `-Xmx`). |
-| `-javaagent:…` whose value contains `propel-guard-agent` | prefix + substring | Propel always installs the guard agent; a second copy re-rewrites `java.util.Timer`. |
+| `-javaagent:…` whose value contains `propel-guard-agent` or `propel-renew-agent` | prefix + substring | Propel always installs its own agents; a second copy rewrites the same classes again. |
 | `-Djava.security.properties=…` | prefix | Propel owns `java.security.properties` (the DNS cache TTL override). |
 | `-XX:+UseSerialGC…`, `-XX:+UseParallelGC…`, `-XX:+UseShenandoahGC…` | prefix | Only G1 is measured for snapshot/restore in v0.1. |
 
@@ -489,7 +489,7 @@ Fields named `sha256` take 64 lowercase hex characters. `sha512` in the lock tak
 | Value | Derived as |
 |---|---|
 | Heap | `java.heap`, or `vm.memory_mib / 2` (integer division). The default recipe gets a 1 GiB heap in a 2 GiB guest. |
-| JVM arguments | `-Xms<heap> -Xmx<heap> -XX:+UseG1GC -javaagent:/opt/propel/propel-guard-agent.jar -Dsun.net.inetaddr.ttl=0 -Djava.security.properties=/opt/propel/java.security.override`, then `java.args`. The heap is written in the largest exact unit (`1G`, `1536M`). |
+| JVM arguments | `-Xms<heap> -Xmx<heap> -XX:+UseG1GC -javaagent:/opt/propel/propel-guard-agent.jar -javaagent:/opt/propel/propel-renew-agent.jar=/run/propel-renew.sock -Dsun.net.inetaddr.ttl=0 -Djava.security.properties=/opt/propel/java.security.override`, then `java.args`. The heap is written in the largest exact unit (`1G`, `1536M`). |
 | Server command | `java <args> -jar paper.jar --nogui` in the server directory. |
 | `server.properties` | Propel's defaults merged with `[server.properties]`, plus `server-port=25565`. |
 | `eula.txt` | `eula=true`. |

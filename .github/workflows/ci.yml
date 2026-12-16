@@ -128,6 +128,8 @@ jobs:
         run: cargo xtask agent --check
       - name: rebuild the flush plugin with the same JDK and require byte identity
         run: cargo xtask flush-plugin --check
+      - name: rebuild the random renewal agent, check it in that JDK and require byte identity
+        run: cargo xtask renew-agent --check
       - name: the agent installs and rewrites java.util.Timer (sites=8)
         run: |
           java=$(find .xtask/jdk -path '*/bin/java' -type f | head -1)

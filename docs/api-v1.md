@@ -817,7 +817,7 @@ Restores `count` instances of a snapshot. The response comes once all of them ar
 | `wait_capacity_ms` | integer | `0` | `0`: when capacity is short, fail at once with `503 capacity_exhausted`. `> 0`: queue in FIFO order (counted in Health's `capacity_waiters`) for up to this long, then fail the same way |
 | `rebuild_stale` | bool | `false` | if the snapshot is ineligible here, rebuild it from its recorded recipe and spawn from the result (the request blocks for the build) |
 | `replace` | bool | `false` | kill the instances that already hold the requested names (live ones, and volume-backed ones asleep or stopped), once the snapshot is ready to restore; a volume-backed one's world is saved first, as `DELETE` does (a failed save is `500 flush_failed`), and its volume stays. Without it, a taken name is `409 name_conflict` |
-| `inject_entropy` | bool | `true` | inject 32 bytes of host entropy with the clock step. Turn it off only to test the guest's own reseed |
+| `inject_entropy` | bool | `true` | inject 32 bytes of host entropy with the clock step, and renew the server's random generators. Turn it off only to test what clones share |
 | `wake` | [WakePolicy](#wake-on-join) | on, 25 s hold, anyone | with `volume` only (`400` otherwise): the instance's wake-on-join gateway |
 | `metadata` | any JSON | `{}` | what the guest's [metadata service](#metadata-service) serves; at most 64 KiB encoded (`400` otherwise). Each instance of a `count > 1` spawn gets the same; set them apart with `PUT …/metadata` |
 
@@ -1437,8 +1437,9 @@ All values are milliseconds (floats). A field is absent when its step didn't run
 | `vmm_spawn` | from the Firecracker fork until its API socket answers |
 | `load` | the `PUT /snapshot/load` call |
 | `step` | the clock step over vsock (one or two STEP rounds, including entropy injection) |
-| `slp` | from the end of the clock step to the first SLP answer on the `direct` address |
-| `load_to_slp` | from sending `PUT /snapshot/load` to the first SLP answer. This is the warm-restore acceptance metric |
+| `renew` | giving the server's random generators new seeds, so that clones don't share their numbers. Runs while the server is polled, so it overlaps with `slp`. Absent with `inject_entropy: false` |
+| `slp` | from the end of the clock step until the server answers an SLP on the `direct` address and `renew` and the metadata push are done |
+| `load_to_slp` | the same from sending `PUT /snapshot/load`. This is the warm-restore acceptance metric |
 | `api_to_ready` | from the daemon receiving the spawn (or reset) request to ready, measured on `CLOCK_MONOTONIC`. It covers planning, queueing, `admit`, the restore and `slp` (and a zero-kick reset's `drain`) |
 | `flush`, `prep`, `snapshot`, `compress`, `commit` | a `hibernate`'s phases |
 | `hibernate` | the whole `hibernate` call |

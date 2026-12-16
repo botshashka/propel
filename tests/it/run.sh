@@ -19,7 +19,8 @@
 #   run.sh it7 [BACKING]         # a restored instance running the same bench (daemon forced to
 #                                #   BACKING unless auto)
 #   run.sh it8 [N]               # forced-uffd daemon: IT-2 N times (CI gate: median ≤ 300 ms)
-#   run.sh it9 [N]               # 2 clones' entropy, injection on (gated) and off (recorded)
+#   run.sh it9 [N]               # 2 clones' random numbers: all differ with injection on but a
+#                                #   seeded Random's; with it off the plugin's own repeat
 #   run.sh it10                  # tampered fingerprint/expiry → snapshot_stale; --rebuild-stale
 #   run.sh it11                  # evicted hot tier rehydrates on spawn; a bad chunk fails it
 #   run.sh it12                  # backing guards (env_unsupported, exit 8) on faked hosts
@@ -783,7 +784,11 @@ clones() {
   jq -n --argjson a "$a" --argjson b "$b" --arg inject "$inject" --slurpfile f "$f" '{inject: $inject,
     urandom_differ: ($a.urandom != $b.urandom), native_prng_differ: ($a.nativePrng != $b.nativePrng),
     uuid_differ: ($a.uuid != $b.uuid), drbg_differ: ($a.drbg != $b.drbg),
+    plain_differ: ($a.plain != $b.plain), math_differ: ($a.math != $b.math),
+    worker_differ: ($a.worker != $b.worker), entity_differ: ($a.entity != $b.entity),
+    seeded_same: ($a.seeded != null and $a.seeded == $b.seeded),
     ur0_differ: ($f[0][0].clock.ur0 != $f[0][1].clock.ur0),
+    renew_ms: [$f[0][].timings_ms.renew],
     rng_injected: [$f[0][].clock.rng_injected], a: $a, b: $b}' | tee "$f.verdict"
   sp kill "$(jq -r '.[0].id' "$f")" "$(jq -r '.[1].id' "$f")" > /dev/null
   for x in 0 1; do record "$f.$x" it9 "{inject: \"$inject\"}"; done
@@ -796,9 +801,15 @@ cmd_it9() {
     clones "on-$i" on
     jq -e '.urandom_differ and .native_prng_differ and .uuid_differ and all(.rng_injected[]; . > 0)' \
       "$IT/it9-on-$i.json.verdict" > /dev/null || die "IT-9: clones share entropy with injection on"
+    jq -e '.drbg_differ and .plain_differ and .math_differ and .worker_differ and .entity_differ
+           and all(.renew_ms[]; . > 0)' "$IT/it9-on-$i.json.verdict" > /dev/null \
+      || die "IT-9: clones share their JVM's random numbers"
+    jq -e .seeded_same "$IT/it9-on-$i.json.verdict" > /dev/null || die "IT-9: a seeded Random lost its seed"
     clones "off-$i" off
-    jq -e 'all(.rng_injected[]; . == 0)' "$IT/it9-off-$i.json.verdict" > /dev/null \
-      || die "IT-9: --no-inject-entropy still injected"
+    # The plugin's own generators repeat without the renewal: what "on" compares can tell.
+    jq -e 'all(.rng_injected[]; . == 0) and all(.renew_ms[]; . == null) and .seeded_same
+           and (.drbg_differ or .plain_differ | not)' "$IT/it9-off-$i.json.verdict" > /dev/null \
+      || die "IT-9: --no-inject-entropy still renewed something"
   done
 }
 
@@ -2531,7 +2542,7 @@ cmd_acceptance() {
   jq -s --arg runner "${RUNNER_LABEL:-local}" \
     --slurpfile it1 <(cat "$IT/it1.json" 2> /dev/null || echo null) \
     --slurpfile it6 <(cat "$IT/it6.json" 2> /dev/null || echo null) \
-    --slurpfile it9 <(cat "$IT"/it9-*.json.verdict 2> /dev/null | jq -s 'map({inject, urandom_differ, native_prng_differ, uuid_differ, drbg_differ, ur0_differ})') \
+    --slurpfile it9 <(cat "$IT"/it9-*.json.verdict 2> /dev/null | jq -s 'map({inject, urandom_differ, native_prng_differ, uuid_differ, drbg_differ, plain_differ, math_differ, worker_differ, entity_differ, seeded_same, ur0_differ, renew_ms})') \
     --slurpfile passed <(jq -s . "$IT/passed.jsonl" 2> /dev/null || echo '[]') '
     def st: sort as $a | ($a | length) as $n
       | if $n == 0 then null else
@@ -2632,7 +2643,7 @@ cmd_summary() {
   jq -r 'select(.it == "it7") | "IT-7 \(.memory_backing): restored steady \(.bench.steady_mspt) ms worst \(.bench.worst_tick_ms) ms chunkgen \(.bench.chunkgen_ms) ms | native steady \(.native.steady_mspt) worst \(.native.worst_tick_ms) chunkgen \(.native.chunkgen_ms) | can'"'"'t keep up \(.cant_keep_up)"' "$r"
   jq -r 'select(.it == "it8") | .uffd_final | "uffd: faults \(.demand_faults) copied \(.bytes_copied) zero \(.zero_blocks) p50 \(.fault_us_p50) us p99 \(.fault_us_p99) us"' "$r" | tail -3
   for v in "$IT"/it9-*.json.verdict; do
-    [ -f "$v" ] && jq -c '{inject, urandom_differ, native_prng_differ, uuid_differ, drbg_differ, ur0_differ, rng_injected}' "$v"
+    [ -f "$v" ] && jq -c '{inject, urandom_differ, native_prng_differ, uuid_differ, drbg_differ, plain_differ, math_differ, worker_differ, entity_differ, seeded_same, ur0_differ, rng_injected, renew_ms}' "$v"
   done
   echo '```'
   echo

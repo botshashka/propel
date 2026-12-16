@@ -693,7 +693,8 @@ pub struct CreateInstanceRequest {
     /// Kill running instances with the requested names once the new ones can be restored.
     #[serde(default, skip_serializing_if = "is_false")]
     pub replace: bool,
-    /// Inject host entropy with the clock step (off only for tests of the guest's own reseed).
+    /// Inject host entropy with the clock step and renew the JVM's random generators (off only for
+    /// tests of what clones share).
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub inject_entropy: bool,
     /// Without a `name`: name each instance `<snapshot name>-<n>` (`srv-<n>` for an unnamed
@@ -945,6 +946,9 @@ pub struct Timings {
     pub load: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<f64>,
+    /// The JVM's random generators renewed, after the clock step and while `slp` runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renew: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slp: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

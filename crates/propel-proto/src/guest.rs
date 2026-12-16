@@ -53,6 +53,10 @@ pub const AGENT_JAR: &str = "/opt/propel/propel-guard-agent.jar";
 /// The flush plugin on the rootfs; durable mode links it into `<server>/plugins/` before Java
 /// starts (never in a bake or run boot, so a snapshot's image never carries it).
 pub const FLUSH_JAR: &str = "/opt/propel/propel-flush.jar";
+/// Renews the JVM's random generators after a restore (`guest/renew`); a Java agent like the guard.
+pub const RENEW_JAR: &str = "/opt/propel/propel-renew-agent.jar";
+/// Where it listens, its argument: each connection is one renewal, answered by one line.
+pub const RENEW_SOCKET: &str = "/run/propel-renew.sock";
 /// Its name under `<server>/plugins/`.
 pub const FLUSH_PLUGIN_LINK: &str = "plugins/propel-flush.jar";
 /// The durable drive, relative to the instance directory (Firecracker's cwd): a symlink to the

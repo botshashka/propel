@@ -570,6 +570,25 @@ fn a_guest_flooding_stale_frames_fails_the_call() {
 }
 
 #[test]
+fn renew_random_reaches_the_agent_in_the_guests_jvm() {
+    let vm = fake_vm(0, 0, false);
+    let e = renew_random(&vm.uds, Duration::from_secs(5)).unwrap_err();
+    assert!(e.to_string().contains("connect "), "no agent: {e}");
+    propel_guest_init::testkit::renew_agent(
+        &vm.guest.paths.renew_socket,
+        "ok generators=7 threads=3 server=renewed\n",
+    );
+    let r = renew_random(&vm.uds, Duration::from_secs(5)).unwrap();
+    assert_eq!((r.generators, r.threads, r.server.as_str()), (7, 3, "renewed"));
+
+    let d = tempfile::tempdir().unwrap();
+    let uds = wedged_after_hello(&vm.uds, d.path());
+    let e = renew_random(&uds, Duration::from_millis(300)).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::Timeout, "{e}");
+    assert!(e.to_string().contains("renew_random"), "{e}");
+}
+
+#[test]
 fn mds_set_against_a_wedged_guest_ends_at_its_deadline() {
     let vm = fake_vm(0, 0, false);
     let d = tempfile::tempdir().unwrap();

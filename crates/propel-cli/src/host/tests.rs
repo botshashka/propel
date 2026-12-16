@@ -126,6 +126,7 @@ fn payload() -> Result<GuestPayload> {
         guest_init: b"\x7fELF init".to_vec(),
         agent_jar: b"PK jar".to_vec(),
         flush_jar: b"PK flush".to_vec(),
+        renew_jar: b"PK renew".to_vec(),
     })
 }
 

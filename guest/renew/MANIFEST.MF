@@ -1,0 +1,3 @@
+Premain-Class: dev.propel.renew.RenewAgent
+Can-Retransform-Classes: true
+Can-Redefine-Classes: true

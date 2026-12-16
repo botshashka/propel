@@ -242,6 +242,8 @@ pub struct GuestPayload {
     pub agent_jar: Vec<u8>,
     /// Durable mode's flush plugin (linked into `plugins/` only by a durable boot).
     pub flush_jar: Vec<u8>,
+    /// Gives each restored JVM random numbers of its own.
+    pub renew_jar: Vec<u8>,
 }
 
 impl GuestPayload {
@@ -251,6 +253,7 @@ impl GuestPayload {
             guest_init: crate::embedded::guest_init()?.to_vec(),
             agent_jar: crate::embedded::AGENT_JAR.to_vec(),
             flush_jar: crate::embedded::FLUSH_JAR.to_vec(),
+            renew_jar: crate::embedded::RENEW_JAR.to_vec(),
         })
     }
 }
@@ -367,6 +370,7 @@ impl AssetPlan {
             "guest_init": Sha256Hex::of(&self.payload.guest_init),
             "guard_agent": Sha256Hex::of(&self.payload.agent_jar),
             "flush_plugin": Sha256Hex::of(&self.payload.flush_jar),
+            "renew_agent": Sha256Hex::of(&self.payload.renew_jar),
         })
     }
 

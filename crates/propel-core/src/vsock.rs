@@ -10,7 +10,7 @@ use crate::error::{duration_ms, is_timeout};
 use crate::{PropelError, Result};
 use propel_proto::control::{
     ConsoleResult, ControlError, ControlErrorCode, Event, ExecResult, GuestFrame, HelloResult, LogLine,
-    LogsResult, MAX_LINE_BYTES, Op, PROTOCOL, Reply, Request,
+    LogsResult, MAX_LINE_BYTES, Op, PROTOCOL, RenewRandomResult, Reply, Request,
 };
 use propel_proto::line::{Line, read_line};
 use propel_proto::step::{StepReady, StepRequest, StepResponse};
@@ -624,6 +624,18 @@ pub fn mds_set(
             e => e,
         })?;
     Ok(r.version)
+}
+
+/// New random numbers for the guest's JVM ([`Op::RenewRandom`]).
+pub fn renew_random(uds: &Path, timeout: Duration) -> Result<RenewRandomResult> {
+    let deadline = Instant::now() + timeout;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let mut ctl = Control::on(connect(uds, CONTROL_PORT, left())?)?;
+    ctl.hello(left())?;
+    ctl.call(Op::RenewRandom, left()).map_err(|e| match e {
+        PropelError::Timeout { .. } => PropelError::timeout("the guest's reply to `renew_random`", timeout),
+        e => e,
+    })
 }
 
 /// A debug guest command (`exec --shell`).
