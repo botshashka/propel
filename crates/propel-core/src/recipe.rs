@@ -1292,7 +1292,7 @@ fn velocity_problems(t: &toml::Table) -> Vec<String> {
     p
 }
 
-fn is_http(url: &str) -> bool {
+pub(crate) fn is_http(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://")
 }
 

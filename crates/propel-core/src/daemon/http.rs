@@ -7,24 +7,25 @@
 //! progress (with a keepalive event every [`KEEPALIVE`], so a client that went away is noticed by
 //! the next write and its build cancelled), and the Paper log.
 
-use super::Backend;
+use super::{Backend, OpenBlob};
 use crate::PropelError;
 use crate::digest::Sha256Hex;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, head, post, put};
+use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use propel_proto::api::{
     API_HEADER, BuildEvent, BuildPhase, CheckpointRequest, CreateInstanceRequest, CreateNetworkRequest,
     CreateSnapshotRequest, CreateVolumeRequest, ExecRequest, HibernateEvent, HibernatePhase,
     HibernateRequest, MAX_SPAWN_COUNT, NDJSON, PruneRequest, PullRequest, PushRequest, ResetRequest,
-    SHA256_HEADER, WakePolicy, WakeRequest,
+    ResolvePluginsRequest, SHA256_HEADER, WakePolicy, WakeRequest,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,6 +43,8 @@ pub const LOG_KEEPALIVE: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(10)
 };
+/// The most of a blob read at once for its response.
+const BLOB_READ: usize = 256 << 10;
 /// How long a log request waits for its first line (or error) before it starts streaming.
 const LOG_FIRST_WAIT: Duration = Duration::from_millis(500);
 
@@ -215,8 +218,9 @@ pub fn router(backend: Arc<dyn Backend>, activity: Arc<Activity>) -> Router {
     let app = App { backend, activity };
     Router::new()
         .route("/v1/health", get(health))
-        .route("/v1/blobs/{blob}", head(has_blob))
+        .route("/v1/blobs/{blob}", get(get_blob))
         .route("/v1/blobs", post(put_blob).layer(DefaultBodyLimit::disable()))
+        .route("/v1/plugins/resolve", post(resolve_plugins))
         .route("/v1/snapshots", post(create_snapshot).get(list_snapshots))
         .route("/v1/snapshots/prune", post(prune))
         .route("/v1/snapshots/pull", post(pull_snapshot))
@@ -284,15 +288,42 @@ fn parse_sha(s: &str) -> Result<Sha256Hex, ApiError> {
         .map_err(|_| invalid(format!("{s:?} is not sha256:<64 hex digits>")))
 }
 
-async fn has_blob(State(app): State<App>, Path(blob): Path<String>) -> Result<StatusCode, ApiError> {
-    let _g = InFlight::new(&app.activity);
+/// `GET`, and `HEAD` too: axum answers that with the same status and headers, and no body.
+async fn get_blob(State(app): State<App>, Path(blob): Path<String>) -> Result<Response, ApiError> {
+    let guard = InFlight::new(&app.activity);
     let sha = parse_sha(&blob)?;
-    let found = blocking(&app, move |b| Ok(b.has_blob(&sha))).await?;
-    Ok(if found {
-        StatusCode::OK
-    } else {
-        StatusCode::NOT_FOUND
-    })
+    let blob = blocking(&app, move |b| b.open_blob(&sha)).await?;
+    Ok(blob_response(blob, guard))
+}
+
+/// The blob's bytes, read as its client takes them: never whole in memory, and no thread waits on a
+/// slow client. A read that fails cuts the response short of its `Content-Length`.
+fn blob_response(blob: OpenBlob, guard: InFlight) -> Response {
+    let stream = futures_util::stream::try_unfold((blob.data, guard), |(mut data, guard)| async move {
+        tokio::task::spawn_blocking(move || {
+            let mut buf = Vec::with_capacity(BLOB_READ);
+            data.by_ref().take(BLOB_READ as u64).read_to_end(&mut buf)?;
+            Ok::<_, std::io::Error>((!buf.is_empty()).then(|| (Bytes::from(buf), (data, guard))))
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    });
+    let mut r = Response::new(Body::from_stream(stream));
+    let h = r.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(blob.bytes));
+    r
+}
+
+async fn resolve_plugins(
+    State(app): State<App>,
+    ApiJson(req): ApiJson<ResolvePluginsRequest>,
+) -> Result<Response, ApiError> {
+    let _g = InFlight::new(&app.activity);
+    Ok(Json(blocking(&app, move |b| b.resolve_plugins(&req)).await?).into_response())
 }
 
 async fn put_blob(State(app): State<App>, headers: HeaderMap, body: Body) -> Result<Response, ApiError> {

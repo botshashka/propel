@@ -15,7 +15,8 @@ pub(crate) const FILL: &str = "https://fill.test/v3";
 pub(crate) const MODRINTH: &str = "https://modrinth.test/v2";
 const REAL_PAPER_SHA: &str = "2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364";
 const REAL_PAPER_URL: &str = "https://fill-data.papermc.io/v1/objects/2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364/paper-26.3-273.jar";
-const LP_URL: &str = "https://cdn.modrinth.com/data/Vebnzrzj/versions/b0mk8uS6/LuckPerms-Bukkit-5.5.71.jar";
+pub(crate) const LP_URL: &str =
+    "https://cdn.modrinth.com/data/Vebnzrzj/versions/b0mk8uS6/LuckPerms-Bukkit-5.5.71.jar";
 /// A Paperclip-shaped jar: its download context names [`VANILLA`].
 pub(crate) static PAPER: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| paperclip(b"273"));
 
@@ -33,11 +34,11 @@ pub(crate) const VANILLA_URL: &str =
 pub(crate) const LP: &[u8] = b"fake luckperms jar";
 const FOO: &[u8] = b"fake foo jar";
 
-fn golden(p: &str) -> String {
+pub(crate) fn golden(p: &str) -> String {
     std::fs::read_to_string(format!("{}/tests/golden/{p}", env!("CARGO_MANIFEST_DIR"))).unwrap()
 }
 
-fn sha512_hex(b: &[u8]) -> String {
+pub(crate) fn sha512_hex(b: &[u8]) -> String {
     use sha2::Digest as _;
     hex::encode(sha2::Sha512::digest(b))
 }

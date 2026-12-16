@@ -27,13 +27,28 @@ use propel_proto::api::{
     BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, CreateInstanceRequest,
     CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest, DeleteInstanceResponse,
     DeleteVolumeResponse, ExecKind, Health, HibernatePhase, HibernateRequest, Instance, LogEvent,
-    MetadataVersion, Network, PruneRequest, PruneResponse, PullRequest, PushRequest, ResetRequest, Snapshot,
-    Volume, WakePolicy, WakeRequest,
+    MetadataVersion, Network, PruneRequest, PruneResponse, PullRequest, PushRequest, ResetRequest,
+    ResolvePluginsRequest, ResolvePluginsResponse, Snapshot, Volume, WakePolicy, WakeRequest,
 };
 use serde_json::Value;
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+
+/// A blob being read.
+pub struct OpenBlob {
+    /// Exactly what `data` yields.
+    pub bytes: u64,
+    pub data: Box<dyn Read + Send>,
+}
+
+impl std::fmt::Debug for OpenBlob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenBlob")
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
+}
 
 /// What the API does, behind the HTTP layer. Every method blocks (the HTTP layer runs it on
 /// tokio's blocking pool) and resolves instance and snapshot arguments itself: a full id, a
@@ -42,11 +57,15 @@ pub trait Backend: Send + Sync + 'static {
     /// `GET /v1/health`: cheap, never fails.
     fn health(&self) -> Health;
 
-    /// `HEAD /v1/blobs/sha256:{hex}`.
-    fn has_blob(&self, sha256: &Sha256Hex) -> bool;
-
     /// `POST /v1/blobs`: stores `body`, which must hash to `sha256`.
     fn put_blob(&self, sha256: Sha256Hex, body: &mut dyn Read) -> Result<BlobCreated>;
+
+    /// `GET` and `HEAD /v1/blobs/sha256:{hex}`: the blob opened for reading; `not_found` when it isn't there.
+    fn open_blob(&self, sha256: &Sha256Hex) -> Result<OpenBlob>;
+
+    /// `POST /v1/plugins/resolve`: remote plugins resolved as a build would, their jars in the
+    /// store, in the request's order.
+    fn resolve_plugins(&self, req: &ResolvePluginsRequest) -> Result<ResolvePluginsResponse>;
 
     /// `POST /v1/snapshots`: builds (or finds cached) the requested snapshot. `progress` gets each
     /// phase; `cancel` is set when the client goes away (every step checks it).

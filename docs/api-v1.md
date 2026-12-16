@@ -18,6 +18,7 @@ pretty-printed, and `…` marks a value trimmed for length. All other examples a
 - [Routes](#routes)
   - [Health](#get-v1health)
   - [Blobs](#blobs)
+  - [Plugins](#plugins)
   - [Snapshots](#snapshots)
   - [Instances](#instances)
   - [Reserved v0.2 routes](#reserved-v02-routes)
@@ -31,7 +32,7 @@ pretty-printed, and `…` marks a value trimmed for length. All other examples a
 | API version | `1` (`propel_proto::API_VERSION`) |
 | Version header | every response carries `Propel-Api: 1`: successes, errors, 404/405 fallbacks and the TCP listener's 401 |
 | Request bodies | `application/json` (the `Content-Type` header is not checked); raw bytes for `POST /v1/blobs` |
-| Responses | `application/json`, or `application/x-ndjson` for streams |
+| Responses | `application/json`, `application/x-ndjson` for streams, or `application/octet-stream` for `GET /v1/blobs/…` |
 | Ids | snapshots `snp_<ULID>`, instances `ins_<ULID>`, volumes `vol_<ULID>`, networks `net_<ULID>` (a 26-character Crockford ULID) |
 
 Clients should check the `Propel-Api` header. The CLI refuses an answer that lacks it ("the answer
@@ -155,7 +156,7 @@ curl -N --unix-socket /run/propel/propel.sock 'http://propel/v1/instances/ins_01
 
 - **JSON bodies are strict.** Every request object rejects unknown fields. A typo such as
   `"dry-run"` or `"cnt"` is `400 invalid_argument`, never silently ignored. This applies to
-  `CreateSnapshotRequest`, `UploadedInputs`, `UploadedFile`, `PruneRequest`,
+  `CreateSnapshotRequest`, `ResolvePluginsRequest` and its URL plugins, `UploadedInputs`, `UploadedFile`, `PruneRequest`,
   `CreateInstanceRequest`, `ResetRequest` and `ExecRequest`. Malformed or mistyped JSON is also
   `400 invalid_argument` (`request body: …`).
 - **An empty body (or one that is only whitespace) means `{}`.** Routes whose body fields are all
@@ -395,7 +396,9 @@ On gVisor:
 |---|---|---|---|
 | `GET /v1/health` | — | `200` [Health](#health) | none (never fails) |
 | `HEAD /v1/blobs/sha256:{hex}` | — | `200` present / `404` absent (no body) | `400` malformed digest |
+| `GET /v1/blobs/sha256:{hex}` | — | `200` the blob's bytes | `400` malformed digest, `404` absent |
 | `POST /v1/blobs` | raw bytes + `Propel-Sha256` header | `201` `{"sha256","bytes"}` | `400` missing header or hash mismatch, `409 in_use` |
+| `POST /v1/plugins/resolve` | [ResolvePluginsRequest](#post-v1pluginsresolve) | `200` [ResolvePluginsResponse](#post-v1pluginsresolve) | `400` (a malformed request, a local path), `422 recipe_invalid` (an unknown project or version, a bad `lock`), `409 in_use`, `503 download_failed` |
 | `POST /v1/snapshots` | [CreateSnapshotRequest](#post-v1snapshots) | `201` Snapshot, `200` Snapshot with `cached: true`, or an NDJSON stream | `422 recipe_invalid`, `400`, `409 in_use`, `503 download_failed`, `500 boot_failed` / `step_failed` |
 | `GET /v1/snapshots` | — | `200` `[Snapshot]` | |
 | `GET /v1/snapshots/{id}` | — | `200` Snapshot | `404` |
@@ -434,18 +437,34 @@ This route is cheap and never fails. It returns the [Health](#health) object. Cl
 ### Blobs
 
 Blobs carry a recipe's local inputs (`path` plugins, `files`, the `world` directory's deterministic
-tar) from the client to the daemon. They are content-addressed by sha256.
+tar) from the client to the daemon, and the jars of [resolved plugins](#plugins) back. They are
+content-addressed by sha256. A blob that no snapshot's recipe uses stays until the next
+[prune](#post-v1snapshotsprune).
 
 #### `HEAD /v1/blobs/sha256:{hex}`
 
 Checks whether a blob is already stored, so the client can skip the upload. The path segment
-takes `sha256:<64 hex digits>` or the bare hex.
+takes `sha256:<64 hex digits>` or the bare hex. The answer has the status and headers of the `GET`
+below, and never a body.
 
 | status | meaning |
 |---|---|
-| `200` | present (empty body) |
-| `404` | absent (empty body) |
+| `200` | present; `Content-Length` is its size |
+| `404` | absent |
 | `400` | not a sha256 digest |
+
+#### `GET /v1/blobs/sha256:{hex}`
+
+The blob itself, streamed from the store. The path segment is the same as for `HEAD`.
+
+| status | body |
+|---|---|
+| `200` | the blob's bytes: `Content-Type: application/octet-stream`, with its exact `Content-Length` |
+| `400 invalid_argument` | not a sha256 digest |
+| `404 not_found` | absent, with `details: {"kind":"blob","id":"sha256:<hex>"}` |
+
+A blob that can't be read to its end cuts the connection before `Content-Length` bytes were sent. A
+download that has started is finished even when the blob is removed meanwhile.
 
 #### `POST /v1/blobs`
 
@@ -460,6 +479,69 @@ The body is the blob's raw bytes, streamed. There is no size limit.
 | `201` | `{"sha256": "<bare hex>", "bytes": <n>}` |
 | `400 invalid_argument` | the header is missing or malformed, the body doesn't hash to it, or the body failed mid-upload. Nothing is stored |
 | `409 in_use` | the store is held exclusively (`snapshots rm` / `prune` / `warm` running) |
+
+### Plugins
+
+#### `POST /v1/plugins/resolve`
+
+Turns remote plugins into jars in the store, the way a [build](#post-v1snapshots) of a recipe that
+names them does: the same sources and checks, the same lock pins, and no download of a jar that the
+store has (a Modrinth jar is found by the sha512 that Modrinth publishes). It is for a client that
+needs the jars themselves: each is then served by [`GET /v1/blobs/{sha256}`](#get-v1blobssha256hex).
+
+**Request (`ResolvePluginsRequest`, strict):**
+
+| field | type | default | |
+|---|---|---|---|
+| `server_type` | string | required | the server the plugins are for: `paper`, `folia`, `purpur`, `fabric` or `velocity`, or a recipe's `server.type` (`paper@26.3`; a build or loader it pins changes nothing here). It decides which Modrinth versions fit. For Fabric, the plugins are mods, and the version filters them; without one, the version of a Fabric `lock` does, else none |
+| `plugins` | array | required | what to resolve (below); may be empty |
+| `lock` | string | none | the text of a `propel.lock`. A Modrinth plugin (or Fabric mod) that it pins for this server is taken as pinned, without asking Modrinth; the rest is resolved anew |
+| `offline` | bool | `false` | use the `lock` and the store alone. A Modrinth plugin without a pin, or a jar that isn't in the store, is `download_failed` |
+
+A plugin is one of:
+
+- `"modrinth:<project>@<version>"`: an exact version, as in a recipe;
+- `{"url": "https://…/Name-1.0.jar", "sha256": "sha256:<hex>"}` (or the bare hex), both required.
+
+A local path is refused: the daemon never reads one.
+
+```json
+{"server_type": "paper@26.2",
+ "plugins": ["modrinth:bkcommonlib@2.0.2",
+             {"url": "https://cdn.modrinth.com/data/P1OZGk5p/versions/yUv4dWFN/ViaVersion-5.13.1.jar",
+              "sha256": "sha256:8c3ddd053a536b77f1a7fedb2846b08c216000f9dd6f40e3f2980ef28938a29f"}]}
+```
+
+**Response (`ResolvePluginsResponse`):** `200`, once every jar is in the store, with one entry per
+requested plugin, in the request's order.
+
+| field | type | |
+|---|---|---|
+| `plugins[].filename` | string | the jar's file name, never a path: what a build installs it as in `plugins/` (or `mods/`) |
+| `plugins[].sha256` | string | `sha256:<hex>` |
+| `plugins[].bytes` | integer | its size |
+
+```json
+{"plugins": [{"filename": "BKCommonLib-2.0.2-2034.jar",
+              "sha256": "sha256:8fce8623ef5f3a94293798d6ec1bec569bf062eae78aa3591637e2fe3639b7c7",
+              "bytes": 9480633},
+             {"filename": "ViaVersion-5.13.1.jar",
+              "sha256": "sha256:8c3ddd053a536b77f1a7fedb2846b08c216000f9dd6f40e3f2980ef28938a29f",
+              "bytes": 6609382}]}
+```
+
+**Errors.** The first in the request's order, and nothing is returned for the others; jars that were
+downloaded stay in the store.
+
+| code | when |
+|---|---|
+| `400 invalid_argument` | malformed JSON, an unknown field or server software, a plugin that isn't one of the two forms or is a local path. The message names every such plugin (`plugins[2]: …`) |
+| `422 recipe_invalid` | Modrinth has no such project or version for this server, a plugin can't run on Folia, or `lock` isn't a lock |
+| `409 in_use` | the store is held exclusively (`snapshots rm` / `prune` / `warm` running) |
+| `503 download_failed` | an API or a download failed after its retries, or a jar isn't what its digest says |
+
+The request isn't cancelled when its client leaves: what it downloads is there for the next one. A
+prune between the answer and a `GET` removes the jars (`404`); resolve them again.
 
 ### Snapshots
 

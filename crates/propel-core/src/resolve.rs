@@ -33,6 +33,7 @@ pub mod fetch;
 pub mod fill;
 pub mod modrinth;
 pub mod mojang;
+pub mod plugins;
 pub mod purpur;
 pub mod uploads;
 pub mod world;
@@ -195,6 +196,10 @@ pub fn url_file_name(url: &str) -> Option<String> {
     ok.then(|| name.to_owned())
 }
 
+fn no_jar_name(url: &str) -> String {
+    format!("{url:?} does not end in a jar file name (…/Name-1.0.jar)")
+}
+
 /// Plugins or mods: where they go and which Modrinth versions fit.
 struct JarKind<'a> {
     /// `plugins` or `mods` (the recipe key).
@@ -207,7 +212,41 @@ struct JarKind<'a> {
     target: crate::lock::ModrinthTarget,
 }
 
-impl JarKind<'_> {
+impl<'a> JarKind<'a> {
+    /// A `kind` server's `plugins`.
+    fn plugins(kind: &ServerType) -> JarKind<'a> {
+        JarKind {
+            key: "plugins",
+            loaders: match kind {
+                ServerType::Folia => &modrinth::FOLIA_LOADERS,
+                ServerType::Velocity => &modrinth::VELOCITY_LOADERS,
+                _ => &modrinth::SERVER_LOADERS,
+            },
+            game_versions: Vec::new(),
+            label: match kind {
+                ServerType::Folia => "Folia".into(),
+                ServerType::Velocity => "Velocity".into(),
+                _ => "Paper/Bukkit".into(),
+            },
+            target: crate::lock::ModrinthTarget::plugins(kind),
+        }
+    }
+
+    /// Fabric's `mods` for game version `version`; without one, for whichever they run on.
+    fn mods(version: Option<&'a str>) -> JarKind<'a> {
+        let target = crate::lock::ModrinthTarget::mods(version.unwrap_or_default());
+        JarKind {
+            key: "mods",
+            loaders: &modrinth::FABRIC_LOADERS,
+            game_versions: version.into_iter().collect(),
+            label: version.map_or("Fabric".into(), |v| format!("Fabric {v}")),
+            target: crate::lock::ModrinthTarget {
+                game_version: target.game_version.filter(|v| !v.is_empty()),
+                ..target
+            },
+        }
+    }
+
     fn dest(&self, file: &str) -> String {
         format!("{}/{file}", self.key)
     }
@@ -227,6 +266,15 @@ fn read_body(r: impl Read) -> std::result::Result<Vec<u8>, VerifyError> {
         )));
     }
     Ok(v)
+}
+
+/// The sha256s that finished downloads (`got`, by job) pin in `list`.
+fn pin(list: &mut [LockedPlugin], pending: Pending, got: &[Sha256Hex]) {
+    for (at, job) in pending {
+        if let LockedPlugin::Modrinth { sha256, .. } = &mut list[at] {
+            *sha256 = got[job];
+        }
+    }
 }
 
 /// A one-line description of the first way `new` differs from `old`.
@@ -304,29 +352,8 @@ impl Resolver<'_> {
         let mut fetches = Fetches::default();
 
         let kind = &r.server.kind;
-        let version = r.server.version().unwrap_or_default();
-        let plugin_kind = JarKind {
-            key: "plugins",
-            loaders: match kind {
-                ServerType::Folia => &modrinth::FOLIA_LOADERS,
-                ServerType::Velocity => &modrinth::VELOCITY_LOADERS,
-                _ => &modrinth::SERVER_LOADERS,
-            },
-            game_versions: Vec::new(),
-            label: match kind {
-                ServerType::Folia => "Folia".into(),
-                ServerType::Velocity => "Velocity".into(),
-                _ => "Paper/Bukkit".into(),
-            },
-            target: crate::lock::ModrinthTarget::plugins(kind),
-        };
-        let mod_kind = JarKind {
-            key: "mods",
-            loaders: &modrinth::FABRIC_LOADERS,
-            game_versions: vec![version],
-            label: format!("Fabric {version}"),
-            target: crate::lock::ModrinthTarget::mods(version),
-        };
+        let plugin_kind = JarKind::plugins(kind);
+        let mod_kind = JarKind::mods(r.server.version());
         // The server, its API and the plugins' asked at once.
         let urls: Vec<String> = [
             (&plugin_kind, &r.plugins, req.lock.map(|l| &l.plugins)),
@@ -390,28 +417,14 @@ impl Resolver<'_> {
         // Every blob at once; then the digests first pinned by these downloads.
         let got = self.fetch_all(&fetches.jobs, progress)?;
         for (list, pending) in [(&mut plugins, plugins_pending), (&mut mods, mods_pending)] {
-            for (at, job) in pending {
-                if let LockedPlugin::Modrinth { sha256, .. } = &mut list[at] {
-                    *sha256 = got[job];
-                }
-            }
+            pin(list, pending, &got);
         }
         if let Some(ctx) = &peeked {
             let whole = crate::jar::download_context(&self.store.blob(&server.sha256))
                 .map_err(|m| download_failed(&server.url, m))?;
             fetch::confirm(ctx, whole.as_ref(), &server.url)?;
         }
-        if *kind == ServerType::Folia {
-            for p in &plugins {
-                crate::jar::folia_supported(&self.store.blob(&p.sha256())).map_err(|why| {
-                    invalid(format!(
-                        "plugins: {} can't run on Folia: {why} (Folia loads only plugins whose \
-                         plugin.yml or paper-plugin.yml says folia-supported: true)",
-                        p.dest()
-                    ))
-                })?;
-            }
-        }
+        self.check_folia(kind, &plugins, &invalid)?;
 
         // Files and the world: always hashed from the local tree.
         let mut files = Vec::new();
@@ -504,6 +517,28 @@ impl Resolver<'_> {
             lock_changed,
             downloads,
         })
+    }
+
+    /// Folia loads only the plugins that say they support it: one that doesn't is refused here.
+    fn check_folia(
+        &self,
+        kind: &ServerType,
+        plugins: &[LockedPlugin],
+        invalid: &dyn Fn(String) -> PropelError,
+    ) -> Result<()> {
+        if *kind != ServerType::Folia {
+            return Ok(());
+        }
+        for p in plugins {
+            crate::jar::folia_supported(&self.store.blob(&p.sha256())).map_err(|why| {
+                invalid(format!(
+                    "plugins: {} can't run on Folia: {why} (Folia loads only plugins whose \
+                     plugin.yml or paper-plugin.yml says folia-supported: true)",
+                    p.dest()
+                ))
+            })?;
+        }
+        Ok(())
     }
 
     /// GETs an API URL: the body of a 2xx, the status and body of a non-retryable status, or
@@ -783,62 +818,18 @@ impl Resolver<'_> {
         for (i, p) in list.iter().enumerate() {
             match p {
                 Plugin::Modrinth { project, version } => {
-                    let locked = locked
-                        .and_then(|l| l.iter().find(|l| l.resolves(p, &kind.target)))
-                        .cloned();
-                    let entry = match locked {
-                        Some(l) => l,
-                        None if req.locked => {
-                            return Err(stale(format!("modrinth:{project}@{version} is not locked")));
-                        }
-                        None => {
-                            let (mut entry, check) =
-                                self.modrinth(i, kind, project, version, answers, progress, invalid)?;
-                            if let LockedPlugin::Modrinth {
-                                url, sha512, sha256, ..
-                            } = &mut entry
-                            {
-                                match self.store.lookup_sha512(sha512) {
-                                    Some(have) => *sha256 = have,
-                                    None => {
-                                        *downloads += 1;
-                                        pending.push((out.len(), fetches.add(url, check)));
-                                    }
-                                }
-                            }
-                            out.push(entry);
-                            continue;
-                        }
-                    };
-                    if let LockedPlugin::Modrinth {
-                        url, sha512, sha256, ..
-                    } = &entry
-                    {
-                        let check = Check {
-                            sha256: Some(*sha256),
-                            sha512: Some(*sha512),
-                            ..Check::default()
-                        };
-                        *downloads += fetches.want(self.store, url, check);
+                    let locked = locked.and_then(|l| l.iter().find(|l| l.resolves(p, &kind.target)));
+                    if locked.is_none() && req.locked {
+                        return Err(stale(format!("modrinth:{project}@{version} is not locked")));
                     }
+                    let (entry, job) = self.modrinth_jar(
+                        i, kind, project, version, locked, progress, invalid, answers, downloads, fetches,
+                    )?;
+                    pending.extend(job.map(|job| (out.len(), job)));
                     out.push(entry);
                 }
                 Plugin::Url { url, sha256 } => {
-                    let file = url_file_name(url).ok_or_else(|| {
-                        invalid(format!(
-                            "{key}[{i}].url: {url:?} does not end in a jar file name (…/Name-1.0.jar)"
-                        ))
-                    })?;
-                    let check = Check {
-                        sha256: Some(*sha256),
-                        ..Check::default()
-                    };
-                    *downloads += fetches.want(self.store, url, check);
-                    out.push(LockedPlugin::Url {
-                        url: url.clone(),
-                        dest: kind.dest(&file),
-                        sha256: *sha256,
-                    });
+                    out.push(self.url_jar(i, kind, url, sha256, invalid, downloads, fetches)?);
                 }
                 Plugin::Path { path } if req.inputs.is_some() => {
                     let inputs = req.inputs.expect("checked");
@@ -866,6 +857,79 @@ impl Resolver<'_> {
             }
         }
         Ok((out, pending))
+    }
+
+    /// Entry `i`, a Modrinth jar: as `locked` pins it, else from the API. Queued when the store
+    /// doesn't have it; the job comes back when only that download tells its sha256.
+    #[allow(clippy::too_many_arguments)]
+    fn modrinth_jar(
+        &self,
+        i: usize,
+        kind: &JarKind,
+        project: &str,
+        version: &str,
+        locked: Option<&LockedPlugin>,
+        progress: &mut dyn FnMut(String),
+        invalid: &dyn Fn(String) -> PropelError,
+        answers: &mut Answers,
+        downloads: &mut u32,
+        fetches: &mut Fetches,
+    ) -> Result<(LockedPlugin, Option<usize>)> {
+        if let Some(entry) = locked {
+            if let LockedPlugin::Modrinth {
+                url, sha512, sha256, ..
+            } = entry
+            {
+                let check = Check {
+                    sha256: Some(*sha256),
+                    sha512: Some(*sha512),
+                    ..Check::default()
+                };
+                *downloads += fetches.want(self.store, url, check);
+            }
+            return Ok((entry.clone(), None));
+        }
+        let (mut entry, check) = self.modrinth(i, kind, project, version, answers, progress, invalid)?;
+        let mut job = None;
+        if let LockedPlugin::Modrinth {
+            url, sha512, sha256, ..
+        } = &mut entry
+        {
+            match self.store.lookup_sha512(sha512) {
+                Some(have) => *sha256 = have,
+                None => {
+                    *downloads += 1;
+                    job = Some(fetches.add(url, check));
+                }
+            }
+        }
+        Ok((entry, job))
+    }
+
+    /// Entry `i`, a jar at `url`; queued when the store doesn't have it.
+    #[allow(clippy::too_many_arguments)]
+    fn url_jar(
+        &self,
+        i: usize,
+        kind: &JarKind,
+        url: &str,
+        sha256: &Sha256Hex,
+        invalid: &dyn Fn(String) -> PropelError,
+        downloads: &mut u32,
+        fetches: &mut Fetches,
+    ) -> Result<LockedPlugin> {
+        let file = url_file_name(url)
+            .ok_or_else(|| invalid(format!("{}[{i}].url: {}", kind.key, no_jar_name(url))))?;
+        let check = Check {
+            sha256: Some(*sha256),
+            ..Check::default()
+        };
+        *downloads += fetches.want(self.store, url, check);
+        Ok(LockedPlugin::Url {
+            url: url.to_owned(),
+            dest: kind.dest(&file),
+            sha256: *sha256,
+        })
     }
 
     /// Paper, Folia or Velocity from Fill v3.

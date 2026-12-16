@@ -2,8 +2,10 @@
 //! tests run against it (feature `testkit`). Every call is recorded; any method can be made to
 //! fail with [`FakeState::fail`].
 
-use super::Backend;
+use super::{Backend, OpenBlob};
 use crate::digest::Sha256Hex;
+use crate::recipe::Plugin;
+use crate::resolve::plugins::PluginList;
 use crate::{PropelError, Result};
 use propel_proto::api::{
     AssetsInfo, BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, CheckpointTimings,
@@ -12,8 +14,8 @@ use propel_proto::api::{
     HibernatePhase, HibernatePlayers, HibernateRequest, HostSummary, HugepageInfo, HugepagePolicy, Instance,
     InstancePort, InstanceState, LogEvent, MemoryBacking, MemoryBackingInfo, MetadataVersion, Network,
     PortProto, PortRole, PruneRequest, PruneResponse, PullRequest, PushRequest, ResetRequest,
-    ShellExecResponse, SlotInfo, Snapshot, Timings, Volume, VolumeLease, VolumeServer, WaitMode, WakePolicy,
-    WakeRequest,
+    ResolvePluginsRequest, ResolvePluginsResponse, ResolvedPlugin, ShellExecResponse, SlotInfo, Snapshot,
+    Timings, Volume, VolumeLease, VolumeServer, WaitMode, WakePolicy, WakeRequest,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -35,6 +37,10 @@ pub struct FakeState {
     /// Exited (`crashed`/`failed`) instances, shown with `all`.
     pub exited: Vec<Instance>,
     pub blobs: BTreeMap<Sha256Hex, Vec<u8>>,
+    /// The store and the network that `resolve_plugins` resolves with, as the daemon does: what it
+    /// downloads is a blob here too. Without one, every Modrinth plugin has a jar ([`plugin_jar`]),
+    /// and a URL's is there once it was uploaded.
+    pub resolver: Option<(crate::store::Store, Arc<crate::assets::download::Http>)>,
     /// Errors to return, by method name (`"spawn"`, `"build"`, …); kept until removed.
     /// `"kill_flush"` fails the save before an unforced kill of a volume-backed instance.
     pub fail: BTreeMap<&'static str, PropelError>,
@@ -87,6 +93,14 @@ pub struct FakeState {
     pub pushes_pending: u32,
     /// What `health` reports runs instances (a bridged VM's daemon picks gVisor without KVM).
     pub backend: propel_proto::api::BackendId,
+}
+
+/// The jar of Modrinth plugin `project` at `version`: its file name and bytes.
+pub fn plugin_jar(project: &str, version: &str) -> (String, Vec<u8>) {
+    (
+        format!("{project}-{version}.jar"),
+        format!("the jar of {project} {version}").into_bytes(),
+    )
 }
 
 /// The store the fake's remote tiers name.
@@ -427,10 +441,65 @@ impl Backend for FakeBackend {
         }
     }
 
-    fn has_blob(&self, sha256: &Sha256Hex) -> bool {
-        let mut s = self.state();
-        s.calls.push(format!("has_blob {sha256}"));
-        s.blobs.contains_key(sha256)
+    fn open_blob(&self, sha256: &Sha256Hex) -> Result<OpenBlob> {
+        let s = self.enter("open_blob", format!("open_blob {sha256}"))?;
+        if let Some(data) = s.blobs.get(sha256) {
+            return Ok(OpenBlob {
+                bytes: data.len() as u64,
+                data: Box::new(std::io::Cursor::new(data.clone())),
+            });
+        }
+        let (store, _) = s
+            .resolver
+            .as_ref()
+            .ok_or_else(|| not_found("blob", &format!("sha256:{sha256}")))?;
+        let (f, bytes) = store.open_blob(sha256)?;
+        Ok(OpenBlob {
+            bytes,
+            data: Box::new(f),
+        })
+    }
+
+    fn resolve_plugins(&self, req: &ResolvePluginsRequest) -> Result<ResolvePluginsResponse> {
+        let list = PluginList::parse(req)?;
+        let mut s = self.enter(
+            "resolve_plugins",
+            format!("resolve_plugins {}", list.plugins().len()),
+        )?;
+        if let Some((store, http)) = s.resolver.clone() {
+            drop(s);
+            return crate::resolve::Resolver {
+                http: &http,
+                store: &store,
+                endpoints: crate::resolve::Endpoints::default(),
+            }
+            .plugins(&list);
+        }
+        let mut plugins = Vec::new();
+        for p in list.plugins() {
+            let (filename, sha256) = match p {
+                Plugin::Modrinth { project, version } => {
+                    let (name, jar) = plugin_jar(project, version);
+                    let sha256 = Sha256Hex::of(&jar);
+                    s.blobs.insert(sha256, jar);
+                    (Some(name), sha256)
+                }
+                Plugin::Url { url, sha256 } => (crate::resolve::url_file_name(url), *sha256),
+                Plugin::Path { .. } => unreachable!("refused by PluginList::parse"),
+            };
+            let Some(jar) = s.blobs.get(&sha256) else {
+                return Err(crate::assets::download::download_failed(
+                    &format!("sha256:{sha256}"),
+                    "the fake daemon has no network",
+                ));
+            };
+            plugins.push(ResolvedPlugin {
+                filename: filename.unwrap_or_default(),
+                sha256: format!("sha256:{sha256}"),
+                bytes: jar.len() as u64,
+            });
+        }
+        Ok(ResolvePluginsResponse { plugins })
     }
 
     fn put_blob(&self, sha256: Sha256Hex, body: &mut dyn Read) -> Result<BlobCreated> {

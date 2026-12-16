@@ -148,6 +148,247 @@ async fn blobs_dedupe_and_verify_on_receipt() {
 }
 
 #[tokio::test]
+async fn a_blob_is_served_whole_with_its_length() {
+    let fake = FakeBackend::new();
+    let activity = Arc::new(Activity::default());
+    let r = router(fake.clone(), activity.clone());
+    // Several reads' worth, and none.
+    let big: Vec<u8> = (0..2 * BLOB_READ + 17).map(|i| (i % 251) as u8).collect();
+    for data in [&big[..], b"jar bytes", b""] {
+        let sha = Sha256Hex::of(data);
+        fake.state().blobs.insert(sha, data.to_vec());
+        for path in [format!("/v1/blobs/sha256:{sha}"), format!("/v1/blobs/{sha}")] {
+            let g = send(&r, "GET", &path, None, &[]).await;
+            assert_eq!(g.status, StatusCode::OK);
+            assert_eq!(g.headers[header::CONTENT_TYPE], "application/octet-stream");
+            assert_eq!(g.headers[header::CONTENT_LENGTH], data.len().to_string());
+            assert_eq!(g.headers[API_HEADER], "1");
+            assert!(g.body == data, "{} bytes of {}", g.body.len(), data.len());
+        }
+    }
+    let path = format!("/v1/blobs/sha256:{}", Sha256Hex::of(&big));
+    // `HEAD` says the same of it, without the bytes.
+    let g = send(&r, "HEAD", &path, None, &[]).await;
+    assert_eq!((g.status, g.body.len()), (StatusCode::OK, 0));
+    assert_eq!(g.headers[header::CONTENT_TYPE], "application/octet-stream");
+    assert_eq!(g.headers[header::CONTENT_LENGTH], big.len().to_string());
+    assert!(activity.idle_for(Duration::ZERO));
+    // A download is activity until its last byte was taken, or its client left.
+    let req = HttpRequest::get(&path).body(Body::empty()).unwrap();
+    let resp = r.clone().oneshot(req).await.unwrap();
+    assert!(!activity.idle_for(Duration::ZERO));
+    drop(resp);
+    assert!(activity.idle_for(Duration::ZERO));
+}
+
+#[tokio::test]
+async fn a_blob_that_is_not_there_or_not_one_is_an_error() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let sha = Sha256Hex::of(b"never uploaded");
+    let g = send(&r, "GET", &format!("/v1/blobs/{sha}"), None, &[]).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::NOT_FOUND, "not_found")
+    );
+    assert_eq!(
+        g.json()["error"]["details"],
+        json!({"kind": "blob", "id": format!("sha256:{sha}")})
+    );
+    let upper = sha.to_string().to_uppercase();
+    for bad in ["sha256:xyz", "xyz", "..%2F..%2Fapi-token", "sha512:00", &upper] {
+        let g = send(&r, "GET", &format!("/v1/blobs/{bad}"), None, &[]).await;
+        assert_eq!(
+            (g.status, g.code().as_str()),
+            (StatusCode::BAD_REQUEST, "invalid_argument"),
+            "{bad}"
+        );
+    }
+}
+
+/// A read that fails midway.
+struct Breaks(usize);
+
+impl Read for Breaks {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.0 == 0 {
+            return Err(std::io::Error::other("the disk is gone"));
+        }
+        let n = buf.len().min(self.0);
+        self.0 -= n;
+        Ok(n)
+    }
+}
+
+#[tokio::test]
+async fn a_blob_that_cannot_be_read_to_its_end_never_looks_complete() {
+    let guard = InFlight::new(&Arc::new(Activity::default()));
+    let blob = OpenBlob {
+        bytes: 2 * BLOB_READ as u64,
+        data: Box::new(Breaks(BLOB_READ + 1)),
+    };
+    let r = blob_response(blob, guard);
+    assert!(axum::body::to_bytes(r.into_body(), usize::MAX).await.is_err());
+}
+
+/// The fake over a store and a scripted network of its own.
+fn resolving(routes: crate::assets::download::tests::Routes) -> (tempfile::TempDir, Arc<FakeBackend>) {
+    use crate::assets::download::tests::{Fake, http};
+    let d = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::new(&d.path().join("home"), &d.path().join("run"));
+    let fake = FakeBackend::new();
+    fake.state().resolver = Some((store, Arc::new(http(Fake::with(routes)))));
+    (d, fake)
+}
+
+#[tokio::test]
+async fn resolved_plugins_can_be_fetched_as_blobs() {
+    use crate::assets::download::tests::ok;
+    use crate::resolve::modrinth;
+    use crate::resolve::tests::{LP, LP_URL, modrinth_versions};
+    let foo = "https://example.org/Foo-1.2.jar";
+    let (_d, fake) = resolving(vec![
+        (
+            modrinth::versions_url(modrinth::BASE, "luckperms"),
+            vec![ok(modrinth_versions().as_bytes())],
+        ),
+        (LP_URL.into(), vec![ok(LP)]),
+        (foo.into(), vec![ok(b"foo")]),
+    ]);
+    let r = app(&fake);
+    let body = json!({
+        "server_type": "paper@26.3",
+        "plugins": [
+            {"url": foo, "sha256": format!("sha256:{}", Sha256Hex::of(b"foo"))},
+            "modrinth:luckperms@5.5.71",
+        ],
+    });
+    let g = send(&r, "POST", "/v1/plugins/resolve", Some(body), &[]).await;
+    assert_eq!(g.status, StatusCode::OK, "{:?}", g.body);
+    let lp = format!("sha256:{}", Sha256Hex::of(LP));
+    assert_eq!(
+        g.json(),
+        json!({"plugins": [
+            {"filename": "Foo-1.2.jar", "sha256": format!("sha256:{}", Sha256Hex::of(b"foo")), "bytes": 3},
+            {"filename": "LuckPerms-Bukkit-5.5.71.jar", "sha256": lp, "bytes": LP.len()},
+        ]})
+    );
+    let blob = format!("/v1/blobs/{lp}");
+    assert_eq!(send(&r, "HEAD", &blob, None, &[]).await.status, StatusCode::OK);
+    let g = send(&r, "GET", &blob, None, &[]).await;
+    assert_eq!((g.status, &g.body[..]), (StatusCode::OK, LP));
+    let gone = format!("/v1/blobs/{}", Sha256Hex::of(b"gone"));
+    let g = send(&r, "GET", &gone, None, &[]).await;
+    assert_eq!(g.code(), "not_found");
+}
+
+#[tokio::test]
+async fn plugins_resolve_errors_have_their_codes_status() {
+    use crate::assets::download::tests::status;
+    use crate::resolve::modrinth;
+    let (_d, fake) = resolving(vec![
+        (modrinth::versions_url(modrinth::BASE, "down"), vec![status(503)]),
+        (modrinth::versions_url(modrinth::BASE, "gone"), vec![status(404)]),
+    ]);
+    let r = app(&fake);
+    let path = "/v1/plugins/resolve";
+    for (body, code, what) in [
+        (json!({}), "invalid_argument", "server_type"),
+        (json!({"server_type": "paper"}), "invalid_argument", "plugins"),
+        (
+            json!({"server_type": "paper", "plugins": [], "bogus": 1}),
+            "invalid_argument",
+            "bogus",
+        ),
+        (
+            json!({"server_type": "paper", "plugins": [{"path": "a.jar"}]}),
+            "invalid_argument",
+            "a plugin is",
+        ),
+        (
+            json!({"server_type": "paper", "plugins": [{"url": "https://e.org/a.jar"}]}),
+            "invalid_argument",
+            "a plugin is",
+        ),
+        (
+            json!({"server_type": "paper", "plugins": ["./libs/a.jar"]}),
+            "invalid_argument",
+            "local path",
+        ),
+        (
+            json!({"server_type": "vanilla", "plugins": []}),
+            "invalid_argument",
+            "server_type",
+        ),
+        (
+            json!({"server_type": "paper", "plugins": ["modrinth:gone@1"]}),
+            "recipe_invalid",
+            "no project",
+        ),
+        (
+            json!({"server_type": "paper", "plugins": [], "lock": "nope"}),
+            "recipe_invalid",
+            "propel.lock",
+        ),
+        (
+            json!({"server_type": "paper", "plugins": ["modrinth:down@1"]}),
+            "download_failed",
+            "HTTP 503",
+        ),
+        (
+            json!({"server_type": "paper", "plugins": ["modrinth:down@1"], "offline": true}),
+            "download_failed",
+            "offline",
+        ),
+    ] {
+        let g = send(&r, "POST", path, Some(body.clone()), &[]).await;
+        assert_eq!(g.code(), code, "{body}: {:?}", g.body);
+        let http = match code {
+            "invalid_argument" => 400,
+            "recipe_invalid" => 422,
+            _ => 503,
+        };
+        assert_eq!(g.status.as_u16(), http);
+        assert_eq!(g.headers.contains_key(header::RETRY_AFTER), http == 503);
+        let m = g.json()["error"]["message"].as_str().unwrap().to_owned();
+        assert!(m.contains(what), "{what}: {m}");
+    }
+    let empty = json!({"server_type": "paper", "plugins": []});
+    let g = send(&r, "POST", path, Some(empty), &[]).await;
+    assert_eq!((g.status, g.json()), (StatusCode::OK, json!({"plugins": []})));
+    let g = send(&r, "GET", path, None, &[]).await;
+    assert_eq!(g.status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+/// Without a network of its own the fake still answers every Modrinth plugin.
+#[tokio::test]
+async fn the_fake_daemon_resolves_plugins_to_jars_it_serves() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let path = "/v1/plugins/resolve";
+    let url = |data: &[u8]| json!({"url": "https://e.org/Up.jar", "sha256": Sha256Hex::of(data).to_string()});
+    fake.state().blobs.insert(Sha256Hex::of(b"up"), b"up".to_vec());
+    let body = json!({"server_type": "paper", "plugins": ["modrinth:luckperms@5.5.71", url(b"up")]});
+    let g = send(&r, "POST", path, Some(body), &[]).await;
+    let (name, jar) = crate::daemon::fake::plugin_jar("luckperms", "5.5.71");
+    let v = g.json();
+    assert_eq!(
+        (&v["plugins"][0]["filename"], &v["plugins"][1]["filename"]),
+        (&json!(name), &json!("Up.jar"))
+    );
+    let blob = format!("/v1/blobs/{}", v["plugins"][0]["sha256"].as_str().unwrap());
+    assert_eq!(send(&r, "GET", &blob, None, &[]).await.body, jar);
+    let body = json!({"server_type": "paper", "plugins": [url(b"never uploaded")]});
+    let g = send(&r, "POST", path, Some(body.clone()), &[]).await;
+    assert_eq!(g.code(), "download_failed");
+    fake.state()
+        .fail
+        .insert("resolve_plugins", PropelError::Internal("x".into()));
+    let g = send(&r, "POST", path, Some(body), &[]).await;
+    assert_eq!(g.code(), "internal");
+}
+
+#[tokio::test]
 async fn a_blocking_build_returns_the_snapshot_and_cached_is_200() {
     let fake = FakeBackend::new();
     let r = app(&fake);

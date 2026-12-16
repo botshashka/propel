@@ -96,6 +96,20 @@ impl Store {
     pub fn blob(&self, sha: &Sha256Hex) -> PathBuf {
         self.blobs_dir().join(sha.to_string())
     }
+    /// Blob `sha` opened for reading, and its size. Once open it stays readable, whatever removes
+    /// it meanwhile.
+    pub fn open_blob(&self, sha: &Sha256Hex) -> Result<(std::fs::File, u64)> {
+        let path = self.blob(sha);
+        let f = std::fs::File::open(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => PropelError::NotFound {
+                kind: "blob".into(),
+                id: format!("sha256:{sha}"),
+            },
+            _ => PropelError::io("open", &path, e),
+        })?;
+        let bytes = f.metadata().map_err(|e| PropelError::io("read", &path, e))?.len();
+        Ok((f, bytes))
+    }
     /// The index of blobs by sha512, the only digest Modrinth publishes: each file is named by a
     /// blob's sha512 and holds its sha256. Only a hint: an entry whose blob is gone counts for
     /// nothing.

@@ -25,12 +25,12 @@ mod durable;
 mod reconcile;
 mod remote;
 
-use super::Backend;
 use super::convert;
 use super::disk::DiskJobs;
 use super::gate::{Gate, Turn};
 use super::handoff;
 use super::pool::{LeaseRequest, PoolConfig, Reserved, SlotPool};
+use super::{Backend, OpenBlob};
 use crate::assets::installed::InstalledAssets;
 use crate::backing::BackingDecision;
 use crate::boot::{request_stop, with_cancel};
@@ -50,8 +50,9 @@ use propel_proto::api::{
     CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest, DeleteInstanceResponse,
     DeleteVolumeResponse, ExecKind, Health, HealthStatus, HibernatePhase, HibernateRequest, HostSummary,
     HugepageInfo, HugepagePolicy, Instance, InstanceState, LogEvent, MemoryBackingInfo, MetadataVersion,
-    Network, PruneRequest, PruneResponse, PullRequest, PushRequest, ReconcileReport, ResetRequest, SlotInfo,
-    Snapshot, Volume, WaitMode, WakePolicy, WakeRequest,
+    Network, PruneRequest, PruneResponse, PullRequest, PushRequest, ReconcileReport, ResetRequest,
+    ResolvePluginsRequest, ResolvePluginsResponse, SlotInfo, Snapshot, Volume, WaitMode, WakePolicy,
+    WakeRequest,
 };
 use propel_proto::guest::LaunchEgress;
 use serde_json::Value;
@@ -1558,10 +1559,6 @@ impl Backend for Supervisor {
         self.inner.health()
     }
 
-    fn has_blob(&self, sha256: &Sha256Hex) -> bool {
-        self.inner.cfg.store.blob(sha256).is_file()
-    }
-
     fn put_blob(&self, sha256: Sha256Hex, body: &mut dyn Read) -> Result<BlobCreated> {
         let store = &self.inner.cfg.store;
         let _l = store.lock_shared()?;
@@ -1581,6 +1578,29 @@ impl Backend for Supervisor {
             sha256: sha.to_string(),
             bytes,
         })
+    }
+
+    fn open_blob(&self, sha256: &Sha256Hex) -> Result<OpenBlob> {
+        let (f, bytes) = self.inner.cfg.store.open_blob(sha256)?;
+        Ok(OpenBlob {
+            bytes,
+            data: Box::new(f),
+        })
+    }
+
+    fn resolve_plugins(&self, req: &ResolvePluginsRequest) -> Result<ResolvePluginsResponse> {
+        let list = crate::resolve::plugins::PluginList::parse(req)?;
+        let cfg = &self.inner.cfg;
+        self.inner.refuse_if_shut()?;
+        // No prune takes a jar between its download and the answer.
+        let _l = cfg.store.lock_shared()?;
+        let http = crate::assets::download::Http::new(cfg.transport.clone());
+        crate::resolve::Resolver {
+            http: &http,
+            store: &cfg.store,
+            endpoints: crate::resolve::Endpoints::default(),
+        }
+        .plugins(&list)
     }
 
     fn build(

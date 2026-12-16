@@ -136,7 +136,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   digests, and reads a Paperclip's context through HTTP Range (`Ranged`: the tail, then the
   entry, never a range bigger than asked; a 200 keeps the whole jar; only a Mojang vanilla URL is
   fetched on its word) so its vanilla jar downloads beside it, the context re-read
-  from the verified jar (`confirm`); `resolve::world` is the deterministic tar), `store` (the `$PROPEL_HOME`
+  from the verified jar (`confirm`); `resolve::plugins` is `POST /v1/plugins/resolve`: remote plugins
+  without a recipe, through the same per-jar steps (`modrinth_jar`, `url_jar`), never a local path;
+  `resolve::world` is the deterministic tar), `store` (the `$PROPEL_HOME`
   / `/run/propel` layout, content-addressed blobs, snapshot and instance ids, `store.lock`: builds
   and spawns share it, `rm`/`prune`/`warm` take it alone; `run/locks/bake-<key>.lock` makes
   concurrent builds of one image bake it once; `patched/` the patched Paperclips and `worlds/`

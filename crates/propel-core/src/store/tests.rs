@@ -301,3 +301,21 @@ fn an_index_that_cannot_be_written_never_fails_an_ingest() {
     assert!(s.blob(&sha).is_file());
     assert_eq!(s.lookup_sha512(&want.sha512.unwrap()), None);
 }
+
+#[test]
+fn an_open_blob_is_read_whole_even_when_it_is_removed_meanwhile() {
+    let (_d, s) = store();
+    let sha = Sha256Hex::of(b"jar");
+    let e = s.open_blob(&sha).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::NotFound);
+    assert!(e.to_string().contains(&format!("blob \"sha256:{sha}\"")), "{e}");
+    s.ingest(&b"jar"[..], &Check::default()).unwrap();
+    let (mut f, bytes) = s.open_blob(&sha).unwrap();
+    // (Windows keeps an open file from being removed.)
+    if cfg!(unix) {
+        std::fs::remove_file(s.blob(&sha)).unwrap();
+    }
+    let mut got = Vec::new();
+    std::io::Read::read_to_end(&mut f, &mut got).unwrap();
+    assert_eq!((&got[..], bytes), (&b"jar"[..], 3));
+}
