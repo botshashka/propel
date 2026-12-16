@@ -3,7 +3,10 @@ package dev.propel.renew;
 import java.lang.instrument.Instrumentation;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /** Puts the parts together, once per JVM. */
 public final class Renewer {
@@ -48,13 +51,21 @@ public final class Renewer {
     /** One line: what was renewed. */
     String renew() throws Exception {
         // The server's thread is in the middle of a tick: it gets there while the rest is done here.
-        MinecraftGenerators.Renewal server = minecraft.start();
+        CompletableFuture<String> server = minecraft.start();
         int generators;
         int threads;
         try (Entropy entropy = new Entropy()) {
             threads = java.renew(entropy);
             generators = Unseeded.renew(entropy);
         }
-        return "ok generators=" + generators + " threads=" + threads + " server=" + server.await(SERVER_TIMEOUT_MS);
+        return "ok generators=" + generators + " threads=" + threads + " server=" + resultOf(server);
+    }
+
+    private static String resultOf(CompletableFuture<String> server) throws Exception {
+        try {
+            return server.get(SERVER_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            return "busy"; // It still gets to it, before anything else that is queued later.
+        }
     }
 }

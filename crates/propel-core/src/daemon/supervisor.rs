@@ -2047,6 +2047,7 @@ impl Backend for Supervisor {
             r.mds_instance(),
             metadata.clone(),
             CONTROL_TIMEOUT,
+            || Ok(()),
         );
         // The guest may have taken it with only the answer lost: the version is used up either
         // way, so no later push serves other metadata under it.

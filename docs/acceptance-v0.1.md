@@ -307,7 +307,8 @@ instance seeded before the snapshot is copied, state and all, into every clone. 
 reseeding nor Propel's injection reaches it, because the instance doesn't read the kernel's RNG
 again on each call. The spec's IT-9 doesn't gate DRBG. Code that needs per-clone randomness from
 `SecureRandom.getInstance("DRBG")` should create the instance after the restore. **This goes in
-the v0.1 release notes** ([Result](#result-73-passes-on-aws-and-azure)).
+the v0.1 release notes** ([Result](#result-73-passes-on-aws-and-azure)). *Fixed after these runs: a
+restore renews it, and IT-9 gates it.*
 
 ## Examples, run live against the daemon
 

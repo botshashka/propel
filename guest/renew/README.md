@@ -4,8 +4,8 @@ A Java agent that gives every server restored from one snapshot random numbers o
 
 Propel reseeds the guest's kernel after each restore, but a generator in the JVM's heap never asks
 the kernel again: it goes on from the snapshot's state, the same in every clone. Without this agent,
-the first entity that two clones spawn has the same UUID in both, and shuffled lists, loot and
-whatever a plugin draws from `Random` come out the same.
+the first entity that two clones spawn has the same UUID in both, and shuffled lists and whatever
+a plugin draws from `Random` come out the same.
 
 It ships on the runtime rootfs as `/opt/propel/propel-renew-agent.jar`, and every server starts with
 it (`-javaagent:…=/run/propel-renew.sock`). After a restore's clock step the host asks guest init
@@ -24,7 +24,8 @@ once it is done. No client is let in before that, and the instance's metadata is
 | Paper and Purpur: the generator all entities share, the server's and each world's | on the server's thread, between two ticks |
 
 **A generator that was given a seed is never touched**, in its constructor or by `setSeed`: it is
-meant to repeat itself. `NativePRNG`, Java's default `SecureRandom`, reads the kernel's generator and
+meant to repeat itself. Among the `SecureRandom`s that is only `SHA1PRNG`: to any other, a seed is one
+more source. `NativePRNG`, Java's default `SecureRandom`, reads the kernel's generator and
 needs nothing.
 
 ## What is not
@@ -32,6 +33,12 @@ needs nothing.
 - A `SplittableRandom` or another `RandomGenerator` that the server held when the snapshot was taken.
 - The `ThreadLocalRandom` of a virtual thread that was parked then.
 - A `Random` subclass that calls `setSeed` in its own constructor: it counts as seeded.
+- A `Random` subclass with a `setSeed` of its own. Where its numbers come from can't be told, and one
+  of them is CraftBukkit's, around the generator of a chunk, which the world's seed decides.
+- Minecraft's static generators but the entities': among others those for the UUIDs of boss bars and
+  for `ItemFactory.enchantItem`. Nor the counter that picks where in a chunk lightning strikes.
+- Anything made after another agent has retransformed `java.util.Random`: the JVM then starts from the
+  JDK's own class again.
 - Fabric's worlds. (An entity there has its own generator, seeded from the clock.)
 - Numbers drawn before the snapshot: a `Random` filled a list at startup, and every clone has that
   list.
@@ -39,6 +46,8 @@ needs nothing.
 ## What it costs
 
 - `new Random()` takes about 0.3 µs more. Drawing from one costs nothing extra.
+- Each is on the list until the collector has found it gone: about 6 ms more of a young collection's
+  pause for every 100,000 that were made since the last one.
 - A restore waits for the server's thread to come around once, mostly while it waits for the server
   anyway: in a nested VM on an Apple M3, load→SLP had a median of 363 ms with the renewal and 343 ms
   without (25 restores each, in turns).

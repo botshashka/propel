@@ -45,7 +45,7 @@ public final class ProbePlugin extends JavaPlugin {
     // RNG state created before the snapshot: clones share it unless the guest renews it.
     private SecureRandom nativePrng, drbg;
     private final Random plain = new Random();
-    // A seed of its own choice: clones must go on sharing it.
+    // Given a seed: clones must go on sharing it.
     private final Random seeded = new Random(42);
 
     @Override public void onEnable() {

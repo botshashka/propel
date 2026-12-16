@@ -772,7 +772,8 @@ cmd_it8() {
 
 # Two clones; `inject` on/off. Prints the per-source comparison.
 clones() {
-  local tag=$1 inject=$2 f=$IT/it9-$1.json a b
+  local tag=$1 inject=$2 f=$IT/it9-$1.json a b since
+  since=$(date +%s)
   local args=(--count 2)
   [ "$inject" = on ] || args+=(--no-inject-entropy)
   spawn_into "$f" "$SNAP" "${args[@]}" || die "IT-9 $tag: spawn"
@@ -792,6 +793,11 @@ clones() {
     rng_injected: [$f[0][].clock.rng_injected], a: $a, b: $b}' | tee "$f.verdict"
   sp kill "$(jq -r '.[0].id' "$f")" "$(jq -r '.[1].id' "$f")" > /dev/null
   for x in 0 1; do record "$f.$x" it9 "{inject: \"$inject\"}"; done
+  # Two servers may have ticked differently, so that a comparison alone can miss this.
+  if sudo journalctl -u propel.service --since "@$since" --no-pager -o cat \
+    | grep -E "Minecraft's random generators: |may repeat the snapshot's" >&2; then
+    die "IT-9 $tag: a renewal was incomplete"
+  fi
 }
 
 cmd_it9() {
@@ -2542,7 +2548,7 @@ cmd_acceptance() {
   jq -s --arg runner "${RUNNER_LABEL:-local}" \
     --slurpfile it1 <(cat "$IT/it1.json" 2> /dev/null || echo null) \
     --slurpfile it6 <(cat "$IT/it6.json" 2> /dev/null || echo null) \
-    --slurpfile it9 <(cat "$IT"/it9-*.json.verdict 2> /dev/null | jq -s 'map({inject, urandom_differ, native_prng_differ, uuid_differ, drbg_differ, plain_differ, math_differ, worker_differ, entity_differ, seeded_same, ur0_differ, renew_ms})') \
+    --slurpfile it9 <(cat "$IT"/it9-*.json.verdict 2> /dev/null | jq -s 'map(del(.a, .b))') \
     --slurpfile passed <(jq -s . "$IT/passed.jsonl" 2> /dev/null || echo '[]') '
     def st: sort as $a | ($a | length) as $n
       | if $n == 0 then null else
@@ -2643,7 +2649,7 @@ cmd_summary() {
   jq -r 'select(.it == "it7") | "IT-7 \(.memory_backing): restored steady \(.bench.steady_mspt) ms worst \(.bench.worst_tick_ms) ms chunkgen \(.bench.chunkgen_ms) ms | native steady \(.native.steady_mspt) worst \(.native.worst_tick_ms) chunkgen \(.native.chunkgen_ms) | can'"'"'t keep up \(.cant_keep_up)"' "$r"
   jq -r 'select(.it == "it8") | .uffd_final | "uffd: faults \(.demand_faults) copied \(.bytes_copied) zero \(.zero_blocks) p50 \(.fault_us_p50) us p99 \(.fault_us_p99) us"' "$r" | tail -3
   for v in "$IT"/it9-*.json.verdict; do
-    [ -f "$v" ] && jq -c '{inject, urandom_differ, native_prng_differ, uuid_differ, drbg_differ, plain_differ, math_differ, worker_differ, entity_differ, seeded_same, ur0_differ, rng_injected, renew_ms}' "$v"
+    [ -f "$v" ] && jq -c 'del(.a, .b)' "$v"
   done
   echo '```'
   echo

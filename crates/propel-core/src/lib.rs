@@ -6,7 +6,7 @@
 //! - [`chunks`]: the `propel.chunks/v1` memory-image codec.
 //! - [`error`]: [`PropelError`] with its HTTP status and CLI exit code; [`fsx`]: atomic writes;
 //!   [`tool`]: the host tools Propel runs (e2fsprogs, `cp`).
-//! - [`embedded`]: build-time artefacts (guard agent jar, guest init).
+//! - [`embedded`]: build-time artefacts (the jars of `guest/`, guest init).
 //! - [`probe`]: host facts and environment classification, [`backing`]: the memory-backing
 //!   decision, [`doctor`]: both as `propel doctor` checks, [`macos`] / [`windows`]: the macOS
 //!   and Windows clients' requirements.

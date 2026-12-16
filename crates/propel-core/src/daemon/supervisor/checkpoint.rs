@@ -27,7 +27,7 @@ use crate::vm::{SnapshotFiles, StagingDir};
 use crate::vsock::Control;
 use crate::{PropelError, Result};
 use propel_proto::api::{CheckpointRequest, CheckpointResponse, CheckpointTimings};
-use propel_proto::control::{HealthResult, Op, PrepResult};
+use propel_proto::control::{HealthResult, Op, PREP_TIMEOUT, PrepResult};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -38,7 +38,6 @@ use std::time::{Duration, Instant};
 const PLAYERS_GONE: Duration = Duration::from_secs(5);
 const PLAYERS_POLL: Duration = Duration::from_millis(20);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
-const PREP_TIMEOUT: Duration = propel_proto::control::PREP_GC_TIMEOUT;
 /// Beyond the request's own timeout: how long its thread waits for the instance's report
 /// (the snapshot of a large guest takes its time).
 const CAPTURE_GRACE: Duration = Duration::from_secs(120);
@@ -143,7 +142,7 @@ fn prep(id: &str, uds: &std::path::Path) {
                 gc: true,
                 drop_caches: true,
             },
-            PREP_TIMEOUT + CONTROL_TIMEOUT,
+            PREP_TIMEOUT,
         )
     });
     if let Err(e) = r {

@@ -5,7 +5,9 @@ import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -18,7 +20,10 @@ import java.util.concurrent.ConcurrentHashMap;
  * call this ({@link Rewriter}), on any thread and in hot code: nothing here locks or throws.
  */
 public final class Unseeded {
-    private static final Set<Object> ALL = ConcurrentHashMap.newKeySet();
+    /** How many that are gone are forgotten for each new one: more than one, so that they can't pile up. */
+    private static final int FORGOTTEN_PER_NEW = 4;
+
+    private static final Set<Entry> ALL = ConcurrentHashMap.newKeySet();
     private static final ReferenceQueue<Random> GONE = new ReferenceQueue<>();
 
     private Unseeded() {}
@@ -26,7 +31,13 @@ public final class Unseeded {
     /** {@code random} has been made without a seed. */
     public static void made(Random random) {
         try {
-            for (Reference<?> gone; (gone = GONE.poll()) != null; ) ALL.remove(gone);
+            // Not all at once: after a collection there may be a hundred thousand, and this may be the
+            // server's thread.
+            for (int i = 0; i < FORGOTTEN_PER_NEW; i++) {
+                Reference<?> gone = GONE.poll();
+                if (gone == null) break;
+                ALL.remove(gone);
+            }
             // It reads the kernel's generator, which Propel reseeds.
             if (random instanceof SecureRandom s && s.getAlgorithm().startsWith("NativePRNG")) return;
             ALL.add(new Entry(random));
@@ -51,9 +62,12 @@ public final class Unseeded {
     static int renew(Entropy entropy) {
         // Seeding removes them, so they are collected first and put back.
         List<Random> randoms = new ArrayList<>();
-        for (Object entry : ALL) {
-            Random random = ((Entry) entry).get();
-            if (random != null) randoms.add(random);
+        Map<Class<?>, Boolean> takesSeeds = new HashMap<>();
+        for (Entry entry : ALL) {
+            Random random = entry.get();
+            if (random != null && takesSeeds.computeIfAbsent(random.getClass(), Unseeded::hasOwnState)) {
+                randoms.add(random);
+            }
         }
         int renewed = 0;
         for (Random random : randoms) {
@@ -62,11 +76,27 @@ public final class Unseeded {
                 else random.setSeed(entropy.nextLong());
                 renewed++;
             } catch (Throwable ignored) {
-                // ThreadLocalRandom's only instance, or a subclass that takes no seed.
+                // A provider that takes no seed: it goes on as it is.
             }
             made(random);
         }
         return renewed;
+    }
+
+    /**
+     * Whether a {@code type}'s numbers come from the state that {@link Random} or {@link SecureRandom}
+     * keeps. A subclass with a {@code setSeed} of its own may draw them from somewhere else: CraftBukkit
+     * wraps the generator of a chunk, which the world's seed decides, and {@code Random()} ran for that
+     * wrapper without one. Whether it was given a seed can't be told, so it keeps what it has.
+     */
+    private static boolean hasOwnState(Class<?> type) {
+        boolean secure = SecureRandom.class.isAssignableFrom(type);
+        Class<?> base = secure ? SecureRandom.class : Random.class;
+        try {
+            return type.getMethod("setSeed", secure ? byte[].class : long.class).getDeclaringClass() == base;
+        } catch (ReflectiveOperationException | LinkageError e) {
+            return false;
+        }
     }
 
     /** Found by the generator's identity, and gone with it. */

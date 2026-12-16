@@ -1300,7 +1300,7 @@ mod tests {
         let _: PrepResult = h.ok(prep());
 
         let asked = crate::testkit::renew_agent(
-            &f.dir.join(crate::testkit::RENEW_SOCKET),
+            &f.guest.paths.renew_socket,
             "ok generators=7 threads=3 server=busy\n",
         );
         let r: RenewRandomResult = h.ok(Op::RenewRandom);

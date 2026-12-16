@@ -519,11 +519,7 @@ fn ensure_jdk(root: &Path, pin: &JdkPin) -> Result<PathBuf> {
         );
         fs::rename(&part, &file)?;
     }
-    let staging = home_dir.with_file_name(format!("{}-{key}.staging", pin.version));
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
-    }
-    fs::create_dir_all(&staging)?;
+    let staging = empty_dir(home_dir.with_file_name(format!("{}-{key}.staging", pin.version)))?;
     run(Command::new("tar").arg("-xzf").arg(&file).arg("-C").arg(&staging))?;
     if home_dir.exists() {
         fs::remove_dir_all(&home_dir)?;

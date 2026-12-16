@@ -1,9 +1,10 @@
+import java.lang.ref.Reference;
 import java.net.StandardProtocolFamily;
 import java.net.UnixDomainSocketAddress;
 import java.nio.channels.Channels;
 import java.nio.channels.SocketChannel;
 import java.security.SecureRandom;
-import java.util.HashMap;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -11,6 +12,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.random.RandomGenerator;
+import java.util.stream.Stream;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.entity.Entity;
@@ -43,7 +45,7 @@ final class RenewCheck {
         System.out.println("renew check OK: " + checks + " checks");
     }
 
-    /** A generator that draws the same as {@code seed} would. */
+    /** {@code random} and a second one in the same state, which draws the same from here on. */
     private static Random[] twins(Random random) {
         // A Random's state can't be read, but two of its ints give it away.
         long high = random.nextInt();
@@ -80,31 +82,55 @@ final class RenewCheck {
     }
 
     private static void subclasses(String socket) throws Exception {
-        class Counting extends Random {
+        // One that only adds methods is a Random like any other.
+        Random[] plain = twins(new Random() {});
+        // CraftBukkit's chunk generation: Random() runs without a seed, but what draws has one.
+        class Wrapper extends Random {
             private static final long serialVersionUID = 1;
-            private int seeds;
+            private final Random wrapped;
+
+            Wrapper(Random wrapped) {
+                this.wrapped = wrapped;
+            }
 
             @Override
             public synchronized void setSeed(long seed) {
-                super.setSeed(seed);
-                seeds++;
+                if (wrapped != null) wrapped.setSeed(seed); // Not yet while Random constructs.
+            }
+
+            @Override
+            protected int next(int bits) {
+                return wrapped.nextInt() >>> (32 - bits);
             }
         }
-        class Refusing extends Random {
+        // A generator of its own, whose state Random() knows nothing of.
+        class Xorshift extends Random {
             private static final long serialVersionUID = 1;
-            private final boolean ready = Boolean.parseBoolean("true"); // Not yet while Random constructs.
+            private long state;
+
+            Xorshift(long seed) {
+                state = seed;
+            }
 
             @Override
             public synchronized void setSeed(long seed) {
-                if (ready) throw new UnsupportedOperationException();
+                state = seed;
+            }
+
+            @Override
+            protected int next(int bits) {
+                state ^= state << 13;
+                state ^= state >>> 7;
+                state ^= state << 17;
+                return (int) (state >>> (64 - bits));
             }
         }
-        Counting counting = new Counting();
-        int before = counting.seeds;
-        Refusing refusing = new Refusing();
-        String reply = renew(socket);
-        check(counting.seeds == before + 1, "a subclass gets its seed through setSeed");
-        check(reply.startsWith("ok "), "one that takes none stops nothing: " + reply + refusing.ready);
+        Random wrapper = new Wrapper(new Random(42));
+        Random xorshift = new Xorshift(42);
+        renew(socket);
+        check(plain[0].nextLong() != plain[1].nextLong(), "a subclass is renewed");
+        check(wrapper.nextLong() == new Wrapper(new Random(42)).nextLong(), "what a wrapper draws from is kept");
+        check(xorshift.nextLong() == new Xorshift(42).nextLong(), "a subclass's own state is kept");
     }
 
     private static void secureRandoms(String socket) throws Exception {
@@ -138,7 +164,7 @@ final class RenewCheck {
         int before = count(renew(socket), "generators");
         Random made = maker.make();
         int after = count(renew(socket), "generators");
-        java.lang.ref.Reference.reachabilityFence(made);
+        Reference.reachabilityFence(made);
         return after - before;
     }
 
@@ -149,7 +175,7 @@ final class RenewCheck {
         CountDownLatch renewed = new CountDownLatch(1);
         Map<Integer, Long> predicted = new ConcurrentHashMap<>();
         Map<Integer, Long> drawn = new ConcurrentHashMap<>();
-        List<Thread> threads = new java.util.ArrayList<>();
+        List<Thread> threads = new ArrayList<>();
         for (int i = 0; i < count; i++) {
             int id = i;
             Thread thread = new Thread(() -> {
@@ -180,7 +206,7 @@ final class RenewCheck {
         renewed.countDown();
         for (Thread thread : threads) thread.join();
         for (int i = 0; i < count; i++) check(!predicted.get(i).equals(drawn.get(i)), "thread " + i + " is renewed");
-        check(new HashMap<>(drawn).values().stream().distinct().count() == count, "each with a seed of its own");
+        check(drawn.values().stream().distinct().count() == count, "each with a seed of its own");
         check(RandomGenerator.getDefault().nextLong() != 0, "new generators still work");
     }
 
@@ -198,14 +224,18 @@ final class RenewCheck {
     }
 
     private static void minecraft(String socket, MinecraftServer server) throws Exception {
-        List<RandomSource> sources =
-                List.of(Entity.SHARED_RANDOM, server.random(), server.world.getHandle().random);
-        long[] first = new long[sources.size()];
-        for (int i = 0; i < first.length; i++) first[i] = sources.get(i).nextLong();
+        List<Entity.Source> sources = Stream.of(Entity.SHARED_RANDOM, server.random(), server.world.getHandle().random)
+                .map(Entity.Source.class::cast)
+                .toList();
+        List<Random[]> twins = new ArrayList<>();
+        for (Entity.Source source : sources) {
+            twins.add(twins(source.random));
+            source.seededOn = null;
+        }
         check(renew(socket).endsWith("server=renewed"), "the server's own are renewed");
-        for (int i = 0; i < first.length; i++) {
-            check(sources.get(i).nextLong() != first[i], "source " + i + " is renewed");
-            Thread on = ((Entity.Source) sources.get(i)).seededOn;
+        for (int i = 0; i < sources.size(); i++) {
+            check(twins.get(i)[0].nextLong() != twins.get(i)[1].nextLong(), "source " + i + " is renewed");
+            Thread on = sources.get(i).seededOn;
             check(on != null && on.getName().equals("Server thread"), "source " + i + " on the server's thread: " + on);
         }
         check(Entity.refused == 0, "the entities' generator takes each of Propel's seeds");

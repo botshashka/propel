@@ -953,7 +953,8 @@ pub struct Timings {
     pub slp: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_to_ready: Option<f64>,
-    /// `PUT /snapshot/load` sent → the first good SLP: the warm-restore acceptance metric.
+    /// `PUT /snapshot/load` sent → a good SLP, with `renew` and the metadata push done: the
+    /// warm-restore acceptance metric.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_to_slp: Option<f64>,
     /// Slot, forwarder, hugepage admission and cgroup before the fork.

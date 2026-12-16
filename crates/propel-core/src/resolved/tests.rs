@@ -145,6 +145,7 @@ fn recipe_hash_changes_with_every_server_relevant_input() {
         spec_example().replace("prep     = true", "prep = false"),
         spec_example().replace("max_age  = \"7d\"", "max_age = \"1d\""),
         spec_example().replace("debug_exec = true", "debug_exec = false"),
+        spec_example().replace("debug_exec = true", "debug_exec = true\nbake = true"),
         spec_example().replace("ready    = \"slp\"", "ready = \"log:Done\""),
         spec_example().replace("lp creategroup base", "lp creategroup other"),
         spec_example().replace(

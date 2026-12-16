@@ -10,9 +10,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
-import java.util.concurrent.CountDownLatch;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
-import java.util.concurrent.TimeUnit;
 
 /**
  * The generators that a Paper or Purpur server brings along ({@code RandomSource}, which is no
@@ -31,6 +31,11 @@ final class MinecraftGenerators implements ClassFileTransformer {
 
     private final Instrumentation inst;
     private volatile ClassLoader loader;
+    /**
+     * Null until the first renewal has looked. That one is before the snapshot, as looking for a class
+     * that isn't there goes through every library of the server. The listener's thread only.
+     */
+    private Optional<Method> getServer;
 
     MinecraftGenerators(Instrumentation inst) {
         this.inst = inst;
@@ -47,45 +52,39 @@ final class MinecraftGenerators implements ClassFileTransformer {
         return null;
     }
 
-    /** A renewal on the server's thread, or why there is none. */
-    static final class Renewal {
-        private final CountDownLatch done = new CountDownLatch(1);
-        private volatile String result = "busy";
-
-        private Renewal end(String result) {
-            this.result = result;
-            done.countDown();
-            return this;
-        }
-
-        /** What became of it, for the reply: {@code none}, {@code renewed}, {@code busy} or why not. */
-        String await(long timeoutMs) throws InterruptedException {
-            // A server that takes longer still gets to it, before anything else that is queued later.
-            done.await(timeoutMs, TimeUnit.MILLISECONDS);
-            return result;
-        }
-    }
-
-    /** Has the server's thread do it, and returns at once. */
-    Renewal start() {
-        Renewal renewal = new Renewal();
+    /**
+     * Has the server's thread do it, and returns at once. The result is for the reply: {@code none},
+     * {@code renewed} or why not.
+     */
+    CompletableFuture<String> start() {
+        CompletableFuture<String> renewal = new CompletableFuture<>();
         ClassLoader loader = this.loader;
-        if (loader == null || exists(REGIONIZED, loader)) return renewal.end("none");
-        Object server;
+        if (loader == null) return CompletableFuture.completedFuture("none");
         try {
-            server = Class.forName(SERVER, false, loader).getMethod("getServer").invoke(null);
-        } catch (NoSuchMethodException e) {
-            return renewal.end("none"); // Not one of the Paper family.
-        } catch (ReflectiveOperationException e) {
-            return renewal.end(reason(e));
-        }
-        if (server == null) return renewal.end("none"); // It hasn't got that far.
-        try {
-            ((Executor) server).execute(() -> renewal.end(renewOnServerThread(server, loader)));
-        } catch (RuntimeException e) {
-            renewal.end(reason(e));
+            if (getServer == null) getServer = findServer(loader);
+            Object server = getServer.isPresent() ? getServer.get().invoke(null) : null;
+            // Not one of the Paper family, or it hasn't got that far.
+            if (server == null) return CompletableFuture.completedFuture("none");
+            ((Executor) server).execute(() -> renewal.complete(renewOnServerThread(server, loader)));
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            renewal.complete(reason(e));
         }
         return renewal;
+    }
+
+    /** Paper's and Purpur's way to their server. */
+    private static Optional<Method> findServer(ClassLoader loader) throws ClassNotFoundException {
+        try {
+            Class.forName(REGIONIZED, false, loader);
+            return Optional.empty();
+        } catch (ClassNotFoundException notFolia) {
+            // Go on.
+        }
+        try {
+            return Optional.of(Class.forName(SERVER, false, loader).getMethod("getServer"));
+        } catch (NoSuchMethodException e) {
+            return Optional.empty();
+        }
     }
 
     private static String renewOnServerThread(Object server, ClassLoader loader) {
@@ -104,19 +103,22 @@ final class MinecraftGenerators implements ClassFileTransformer {
             List<Object> owners = new ArrayList<>(List.of(server));
             Object worlds = Class.forName("org.bukkit.Bukkit", false, loader).getMethod("getWorlds").invoke(null);
             for (Object world : (Collection<?>) worlds) owners.add(world.getClass().getMethod("getHandle").invoke(world));
-            for (Object owner : owners) {
-                for (Class<?> c = owner.getClass(); c != Object.class; c = c.getSuperclass()) {
-                    for (Field field : c.getDeclaredFields()) {
-                        if (Modifier.isStatic(field.getModifiers()) || !source.isAssignableFrom(field.getType())) continue;
-                        field.setAccessible(true);
-                        Object random = field.get(owner);
-                        if (random != null) setSeed.invoke(random, entropy.nextLong());
-                    }
-                }
-            }
+            for (Object owner : owners) seedFields(owner, source, setSeed, entropy);
             return "renewed";
         } catch (Throwable e) {
             return reason(e);
+        }
+    }
+
+    /** Every field of {@code owner}'s that holds a {@code source}, its superclasses' included. */
+    private static void seedFields(Object owner, Class<?> source, Method setSeed, Entropy entropy) throws Exception {
+        for (Class<?> c = owner.getClass(); c != Object.class; c = c.getSuperclass()) {
+            for (Field field : c.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers()) || !source.isAssignableFrom(field.getType())) continue;
+                field.setAccessible(true);
+                Object random = field.get(owner);
+                if (random != null) setSeed.invoke(random, entropy.nextLong());
+            }
         }
     }
 
@@ -140,15 +142,6 @@ final class MinecraftGenerators implements ClassFileTransformer {
             setSeed.invoke(random, entropy.nextLong());
         } finally {
             locked.setBoolean(random, before);
-        }
-    }
-
-    private static boolean exists(String name, ClassLoader loader) {
-        try {
-            Class.forName(name, false, loader);
-            return true;
-        } catch (ClassNotFoundException e) {
-            return false;
         }
     }
 

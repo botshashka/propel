@@ -271,9 +271,7 @@ fn a_tampered_download_fails_with_exit_10_and_installs_nothing() {
 fn refuses_a_dev_build_before_touching_anything() {
     let fx = fixture(GuestPayload {
         guest_init: vec![],
-        agent_jar: b"jar".to_vec(),
-        flush_jar: b"flush".to_vec(),
-        renew_jar: b"renew".to_vec(),
+        ..payload()
     });
     let t = Fake::with(vec![]);
     let d = tempfile::tempdir().unwrap();

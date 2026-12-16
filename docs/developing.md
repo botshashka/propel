@@ -53,7 +53,7 @@ From Linux, `cargo-zigbuild clippy --workspace --exclude propel-guest-init --all
 
 `scripts/pre-push.sh` runs the checks CI runs on a push, as far as the host can: install `cargo-zigbuild`, `zig`, `shellcheck` and the rustup targets `aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl` and `x86_64-pc-windows-gnu` for the cross-target clippy, or pass `--fast` to skip it (`--strict` fails on anything skipped). `ln -s ../../scripts/pre-push.sh .git/hooks/pre-push` runs it before every `git push`. The KVM integration tests aren't in it: run them on a KVM host (`tests/it/run.sh`), or dispatch the affected ones with `gh workflow run kvm-it.yml --ref BRANCH -f only="it15w it17"`.
 
-No JDK is needed for `cargo build`: the guard agent jar is committed and verified against `guest/agent/SHA256` at build time. See [`AGENTS.md`](../AGENTS.md) for architecture details and invariants.
+No JDK is needed for `cargo build`: the jars in `guest/` are committed, each verified against its `SHA256` at build time. See [`AGENTS.md`](../AGENTS.md) for architecture details and invariants.
 
 Without systemd on Linux, running `propel` as root automatically starts a session daemon (`propel serve --session --idle-exit 10m`).
 

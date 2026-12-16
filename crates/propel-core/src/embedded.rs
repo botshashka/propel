@@ -24,41 +24,21 @@ mod tests {
     use super::*;
     use crate::digest::Sha256Hex;
 
-    fn pinned_sha() -> String {
-        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../../guest/agent/SHA256");
-        std::fs::read_to_string(p)
-            .unwrap()
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .to_owned()
-    }
-
     #[test]
-    fn embedded_agent_matches_the_committed_pin() {
-        // Re-hashed here too, against a stale `OUT_DIR`.
-        assert_eq!(Sha256Hex::of(AGENT_JAR).to_string(), AGENT_SHA256);
-        assert_eq!(AGENT_SHA256, pinned_sha());
-        // A jar is a zip: local file header magic.
-        assert_eq!(&AGENT_JAR[..4], b"PK\x03\x04");
-    }
-
-    #[test]
-    fn embedded_flush_plugin_matches_the_committed_pin() {
-        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../../guest/flush/SHA256");
-        let pinned = std::fs::read_to_string(p).unwrap();
-        assert_eq!(Sha256Hex::of(FLUSH_JAR).to_string(), FLUSH_SHA256);
-        assert_eq!(Some(FLUSH_SHA256), pinned.split_whitespace().next());
-        assert_eq!(&FLUSH_JAR[..4], b"PK\x03\x04");
-    }
-
-    #[test]
-    fn embedded_renew_agent_matches_the_committed_pin() {
-        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../../guest/renew/SHA256");
-        let pinned = std::fs::read_to_string(p).unwrap();
-        assert_eq!(Sha256Hex::of(RENEW_JAR).to_string(), RENEW_SHA256);
-        assert_eq!(Some(RENEW_SHA256), pinned.split_whitespace().next());
-        assert_eq!(&RENEW_JAR[..4], b"PK\x03\x04");
+    fn embedded_jars_match_the_committed_pins() {
+        for (dir, jar, sha) in [
+            ("agent", AGENT_JAR, AGENT_SHA256),
+            ("flush", FLUSH_JAR, FLUSH_SHA256),
+            ("renew", RENEW_JAR, RENEW_SHA256),
+        ] {
+            let pin = format!("{}/../../guest/{dir}/SHA256", env!("CARGO_MANIFEST_DIR"));
+            let pin = std::fs::read_to_string(pin).unwrap();
+            // Re-hashed here too, against a stale `OUT_DIR`.
+            assert_eq!(Sha256Hex::of(jar).to_string(), sha, "{dir}");
+            assert_eq!(Some(sha), pin.split_whitespace().next(), "{dir}");
+            // A jar is a zip: local file header magic.
+            assert_eq!(&jar[..4], b"PK\x03\x04", "{dir}");
+        }
     }
 
     #[test]

@@ -536,4 +536,4 @@ pub fn provider_for(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

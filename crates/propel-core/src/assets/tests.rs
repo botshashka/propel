@@ -1,6 +1,6 @@
 use super::*;
 
-fn payload() -> GuestPayload {
+pub(crate) fn payload() -> GuestPayload {
     GuestPayload {
         guest_init: b"init".to_vec(),
         agent_jar: b"jar".to_vec(),
@@ -456,4 +456,11 @@ fn gvisor_store_layout() {
         Path::new("/var/lib/propel/runtime/gvisor.lock.json")
     );
     assert_eq!(s.installed_lock_for(BackendId::Firecracker), s.installed_lock());
+}
+
+#[test]
+fn a_recipe_may_not_name_either_of_propels_agents() {
+    for jar in [propel_proto::guest::AGENT_JAR, propel_proto::guest::RENEW_JAR] {
+        assert!(rootfs::AGENT_FILE_STEMS.iter().any(|s| jar.contains(s)), "{jar}");
+    }
 }

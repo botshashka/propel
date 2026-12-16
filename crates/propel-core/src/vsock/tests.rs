@@ -461,7 +461,15 @@ fn mds_set_pushes_the_instance_and_metadata_into_the_guest() {
         created_at: "2026-12-12T00:00:00Z".into(),
     };
     let meta = serde_json::json!({"team": "red"});
-    let v = mds_set(&vm.uds, 4, inst.clone(), meta.clone(), Duration::from_secs(5)).unwrap();
+    let v = mds_set(
+        &vm.uds,
+        4,
+        inst.clone(),
+        meta.clone(),
+        Duration::from_secs(5),
+        go_on,
+    )
+    .unwrap();
     assert_eq!(v, 4);
     let s = vm.mds.snapshot();
     assert_eq!(
@@ -469,7 +477,7 @@ fn mds_set_pushes_the_instance_and_metadata_into_the_guest() {
         (4, Some(&inst), &meta)
     );
     // The guest refuses version 0 ("never set"): invalid_argument.
-    let e = mds_set(&vm.uds, 0, inst, meta, Duration::from_secs(5)).unwrap_err();
+    let e = mds_set(&vm.uds, 0, inst, meta, Duration::from_secs(5), go_on).unwrap_err();
     assert_eq!(e.code(), propel_proto::ErrorCode::InvalidArgument, "{e}");
     assert_eq!(vm.mds.snapshot().version, 4, "a refused push changes nothing");
 }
@@ -569,21 +577,63 @@ fn a_guest_flooding_stale_frames_fails_the_call() {
     t.join().unwrap();
 }
 
+fn go_on() -> Result<()> {
+    Ok(())
+}
+
+#[test]
+fn a_cancelled_call_says_nothing_to_the_vm_that_listens_now() {
+    let vm = fake_vm(0, 0, false);
+    let asked = propel_guest_init::testkit::renew_agent(
+        &vm.guest.paths.renew_socket,
+        "ok generators=7 threads=3 server=renewed\n",
+    );
+    let over = || Err(PropelError::Internal("the restore is over".into()));
+    let e = renew_random(&vm.uds, Duration::from_secs(5), over).unwrap_err();
+    assert!(e.to_string().contains("the restore is over"), "{e}");
+    let inst = propel_proto::mds::MdsInstance {
+        id: "ins_a".into(),
+        name: None,
+        snapshot: "snp_a".into(),
+        snapshot_name: None,
+        slot: None,
+        created_at: "2026-12-12T00:00:00Z".into(),
+    };
+    let e = mds_set(
+        &vm.uds,
+        1,
+        inst,
+        serde_json::json!({}),
+        Duration::from_secs(5),
+        over,
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("the restore is over"), "{e}");
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(vm.mds.snapshot().version, 0);
+
+    // Nor does it wait for one.
+    let t = Instant::now();
+    let nobody = vm.dir.path().join("nobody.sock");
+    renew_random(&nobody, Duration::from_secs(30), over).unwrap_err();
+    assert!(t.elapsed() < Duration::from_secs(5));
+}
+
 #[test]
 fn renew_random_reaches_the_agent_in_the_guests_jvm() {
     let vm = fake_vm(0, 0, false);
-    let e = renew_random(&vm.uds, Duration::from_secs(5)).unwrap_err();
+    let e = renew_random(&vm.uds, Duration::from_secs(5), go_on).unwrap_err();
     assert!(e.to_string().contains("connect "), "no agent: {e}");
     propel_guest_init::testkit::renew_agent(
         &vm.guest.paths.renew_socket,
         "ok generators=7 threads=3 server=renewed\n",
     );
-    let r = renew_random(&vm.uds, Duration::from_secs(5)).unwrap();
+    let r = renew_random(&vm.uds, Duration::from_secs(5), go_on).unwrap();
     assert_eq!((r.generators, r.threads, r.server.as_str()), (7, 3, "renewed"));
 
     let d = tempfile::tempdir().unwrap();
     let uds = wedged_after_hello(&vm.uds, d.path());
-    let e = renew_random(&uds, Duration::from_millis(300)).unwrap_err();
+    let e = renew_random(&uds, Duration::from_millis(300), go_on).unwrap_err();
     assert_eq!(e.code(), propel_proto::ErrorCode::Timeout, "{e}");
     assert!(e.to_string().contains("renew_random"), "{e}");
 }
@@ -602,7 +652,15 @@ fn mds_set_against_a_wedged_guest_ends_at_its_deadline() {
         created_at: "2026-12-12T00:00:00Z".into(),
     };
     let t0 = Instant::now();
-    let e = mds_set(&uds, 1, inst, serde_json::json!({}), Duration::from_millis(300)).unwrap_err();
+    let e = mds_set(
+        &uds,
+        1,
+        inst,
+        serde_json::json!({}),
+        Duration::from_millis(300),
+        go_on,
+    )
+    .unwrap_err();
     let took = t0.elapsed();
     assert_eq!(e.code(), propel_proto::ErrorCode::Timeout, "{e}");
     assert!(e.to_string().contains("mds_set"), "{e}");

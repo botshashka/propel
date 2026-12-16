@@ -88,7 +88,7 @@ public final class PropelInstance implements AutoCloseable {
     return timingsMs().getOrDefault("api_to_ready", Double.NaN);
   }
 
-  /** Snapshot load to the first good Server List Ping: the warm-restore metric. */
+  /** Snapshot load to a good Server List Ping from a server that is ready: the warm-restore metric. */
   public double loadToSlpMs() {
     return timingsMs().getOrDefault("load_to_slp", Double.NaN);
   }

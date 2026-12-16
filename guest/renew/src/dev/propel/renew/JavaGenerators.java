@@ -5,6 +5,7 @@ import java.lang.invoke.VarHandle;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.ThreadLocalRandom;
@@ -73,8 +74,6 @@ final class JavaGenerators {
         Thread[] found = new Thread[root.activeCount() + 64];
         int count;
         while ((count = root.enumerate(found)) == found.length) found = new Thread[found.length * 2];
-        Thread[] threads = new Thread[count];
-        System.arraycopy(found, 0, threads, 0, count);
-        return threads;
+        return Arrays.copyOf(found, count);
     }
 }

@@ -6,7 +6,8 @@
 //! bound forwarder, capacity) → forwarder holding (`starting`) → cgroup → UFFD handler
 //! (uffd-4k) → `fc-spawner` forks Firecracker → `PUT /snapshot/load` with `resume_vm: true` →
 //! two-phase STEP over vsock with host entropy → SLP polled every millisecond on the direct
-//! address → forwarder live. Every step's resources live in one [`Held`] guard, so any failure —
+//! address, and beside it the guest's new random numbers and then its metadata ([`Arrival`]) →
+//! forwarder live. Every step's resources live in one [`Held`] guard, so any failure —
 //! or the instance's end — releases them in order.
 
 use super::{
@@ -33,6 +34,7 @@ use std::fs::File;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// `PUT /snapshot/load`: Firecracker maps the memory and loads device state (tens of ms).
@@ -374,7 +376,35 @@ fn remote_cause(held: &Held) -> Option<PropelError> {
 /// numbers, then who it is now. In this order, since the metadata wakes plugins that may draw
 /// numbers. [`Live::await_ready`] lets no client in before both are there.
 #[derive(Debug)]
-struct Arrival(std::thread::JoinHandle<(Option<f64>, Result<u64>)>);
+struct Arrival {
+    thread: std::thread::JoinHandle<(Option<f64>, Result<u64>)>,
+    cancel: CancelOnDrop,
+}
+
+/// Ends an [`Arrival`] whose restore is over. A retry boots another VM behind the same `v.sock`,
+/// which must not get this one's metadata, nor any before its own random numbers.
+///
+/// Nobody joins the thread: what it has connected to by then is the old VM, and it looks at the
+/// flag after each connect.
+#[derive(Debug, Default)]
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl CancelOnDrop {
+    /// An error once this was dropped.
+    fn check(&self) -> impl Fn() -> Result<()> + Clone + Send + 'static {
+        let over = self.0.clone();
+        move || match over.load(Ordering::SeqCst) {
+            true => Err(PropelError::Internal("the restore is over".into())),
+            false => Ok(()),
+        }
+    }
+}
 
 impl Arrival {
     fn start(dir: &Path, spec: &SpawnSpec, record: &Record) -> Result<Arrival> {
@@ -382,37 +412,45 @@ impl Arrival {
             let timeout = RENEW_TIMEOUT.min(Duration::from_millis(spec.timeout_ms));
             (dir.join(config::VSOCK_UDS), spec.id.clone(), timeout)
         });
-        let push = mds_push(dir, spec, record);
+        let cancel = CancelOnDrop::default();
+        let check = cancel.check();
+        let push = mds_push(dir, spec, record, check.clone());
         std::thread::Builder::new()
             .name("arrival".into())
             .spawn(move || {
                 (
-                    renew.map(|(uds, id, timeout)| renew_random(&uds, &id, timeout)),
+                    renew.map(|(uds, id, timeout)| renew_random(&uds, &id, timeout, check)),
                     push(),
                 )
             })
-            .map(Arrival)
+            .map(|thread| Arrival { thread, cancel })
             .map_err(|e| PropelError::Internal(format!("spawn the arrival thread: {e}")))
     }
 }
 
 /// The metadata service's state ([`crate::vsock::mds_set`]) at `spec.metadata_version`, ready to be
-/// pushed; the push answers the version.
-fn mds_push(dir: &Path, spec: &SpawnSpec, record: &Record) -> impl FnOnce() -> Result<u64> + Send + 'static {
+/// pushed; the push answers the version. An error from `abort` ends it.
+fn mds_push(
+    dir: &Path,
+    spec: &SpawnSpec,
+    record: &Record,
+    abort: impl Fn() -> Result<()> + Send + 'static,
+) -> impl FnOnce() -> Result<u64> + Send + 'static {
     let uds = dir.join(config::VSOCK_UDS);
     let version = spec.metadata_version.max(1);
     let (instance, metadata) = (record.mds_instance(), record.metadata_or_empty());
-    move || crate::vsock::mds_set(&uds, version, instance, metadata, MDS_TIMEOUT).map(|_| version)
+    move || crate::vsock::mds_set(&uds, version, instance, metadata, MDS_TIMEOUT, abort).map(|_| version)
 }
 
 /// Has the guest's JVM renew its random generators ([`crate::vsock::renew_random`]), which go on
 /// from the snapshot's state, the same in every clone; how long that took. A server that can't is
 /// logged and goes on: it only shares its random numbers with its siblings.
-fn renew_random(uds: &Path, id: &str, timeout: Duration) -> f64 {
+fn renew_random(uds: &Path, id: &str, timeout: Duration, abort: impl Fn() -> Result<()>) -> f64 {
     let t = Instant::now();
-    match crate::vsock::renew_random(uds, timeout) {
+    match crate::vsock::renew_random(uds, timeout, &abort) {
         Ok(r) if matches!(r.server.as_str(), "renewed" | "none") => {}
         Ok(r) => crate::logln!("instance {id}: Minecraft's random generators: {}", r.server),
+        Err(_) if abort().is_err() => {} // Its VM is gone, and what ended it is reported.
         Err(e) => crate::logln!("instance {id}: its random numbers may repeat the snapshot's: {e}"),
     }
     ms(t.elapsed())
@@ -850,10 +888,10 @@ impl Live {
     /// it. A guest that doesn't take its metadata fails the restore: a clone answering with its
     /// snapshot's (or another instance's) identity is worse than no clone.
     fn arrive(&mut self, spec: &SpawnSpec) -> Result<()> {
-        const WHAT: &str = "during the metadata push";
+        const WHAT: &str = "before the guest had its metadata";
         let pushed = match self.arrival.take() {
-            None => mds_push(&self.held.dir, spec, &self.record)(),
-            Some(Arrival(thread)) => {
+            None => mds_push(&self.held.dir, spec, &self.record, || Ok(()))(),
+            Some(Arrival { thread, cancel }) => {
                 while !thread.is_finished() {
                     check_restoring(&self.held, self.pid, WHAT)?;
                     std::thread::sleep(SLP_POLL);
@@ -861,6 +899,7 @@ impl Live {
                 let (renew, pushed) = thread
                     .join()
                     .map_err(|_| PropelError::Internal("the arrival thread panicked".into()))?;
+                drop(cancel);
                 self.record.instance.timings_ms.renew = renew;
                 pushed
             }
@@ -1189,6 +1228,20 @@ pub fn cleanup(dir: &Path) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dropped_arrival_is_cancelled() {
+        let cancel = CancelOnDrop::default();
+        let check = cancel.check();
+        assert!(check().is_ok());
+        let arrival = Arrival {
+            thread: std::thread::spawn(|| (None, Ok(1))),
+            cancel,
+        };
+        assert!(check().is_ok());
+        drop(arrival);
+        assert!(check().unwrap_err().to_string().contains("the restore is over"));
+    }
 
     #[test]
     fn a_held_room_counts_until_its_successor_takes_it_over() {

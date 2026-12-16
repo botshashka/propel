@@ -92,7 +92,7 @@ mod tests {
     #[test]
     fn asks_by_connecting_and_names_what_went_wrong() {
         let d = tempfile::tempdir().unwrap();
-        let at = |name: &str, answer: &'static str| {
+        let at = |name: &str, answer: &str| {
             let socket = d.path().join(name);
             renew_agent(&socket, answer);
             socket
@@ -104,8 +104,8 @@ mod tests {
         assert!(e.starts_with("connect "), "{e}");
         let e = renew(&at("silent", ""), TIMEOUT).unwrap_err();
         assert!(e.contains("without an answer"), "{e}");
-        let e = renew(&at("long", concat!("err ", include_str!("renew.rs"))), TIMEOUT);
-        assert!(e.is_err(), "{e:?}");
+        let e = renew(&at("long", &"x".repeat(MAX_ANSWER + 1)), TIMEOUT).unwrap_err();
+        assert!(e.contains("exceeds"), "{e}");
     }
 
     #[test]

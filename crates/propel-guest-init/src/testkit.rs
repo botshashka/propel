@@ -50,11 +50,9 @@ pub fn wait_for_line(logs: &LogStore, needle: &str) -> u64 {
 /// Where a test guest under `dir` keeps the metadata service's state file.
 pub const MDS_STATE_FILE: &str = "metadata.json";
 
-/// Where a test guest under `dir` looks for the renew agent; nobody listens until [`renew_agent`].
-pub const RENEW_SOCKET: &str = "renew.sock";
-
 /// A renew agent on `socket` that answers each connection with `answer`; how many it got.
-pub fn renew_agent(socket: &Path, answer: &'static str) -> Arc<AtomicU32> {
+pub fn renew_agent(socket: &Path, answer: impl Into<String>) -> Arc<AtomicU32> {
+    let answer = answer.into();
     let asked = Arc::new(AtomicU32::new(0));
     let l = UnixListener::bind(socket).unwrap();
     let n = asked.clone();
@@ -69,7 +67,8 @@ pub fn renew_agent(socket: &Path, answer: &'static str) -> Arc<AtomicU32> {
 }
 
 /// A run-mode [`Guest`] whose files live under `dir` and whose `jcmd` is `jcmd`. Its metadata
-/// service state is fresh (version 0) and written to `dir/`[`MDS_STATE_FILE`].
+/// service state is fresh (version 0) and written to `dir/`[`MDS_STATE_FILE`]. Nobody listens on its
+/// `renew_socket` until [`renew_agent`].
 pub fn guest(dir: &Path, logs: Arc<LogStore>, java: Arc<Java>, debug_exec: bool, jcmd: PathBuf) -> Guest {
     let mut launch = LaunchConfig::new(vec!["-Xmx1G".into()]);
     launch.debug_exec = debug_exec;
@@ -86,7 +85,7 @@ pub fn guest(dir: &Path, logs: Arc<LogStore>, java: Arc<Java>, debug_exec: bool,
             drop_caches: dir.join("drop_caches"),
             jcmd,
             server_dir: dir.join("server"),
-            renew_socket: dir.join(RENEW_SOCKET),
+            renew_socket: dir.join("renew.sock"),
         },
         shutdown: Arc::new(Shutdown::default()),
         mds: Arc::new(Mds::new(Some(dir.join(MDS_STATE_FILE)))),

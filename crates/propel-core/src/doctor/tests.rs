@@ -637,14 +637,7 @@ fn assets_status_evaluation() {
     let d = tempfile::tempdir().unwrap();
     let store = AssetStore::new(d.path());
     let lock = AssetLock::embedded();
-    let payload = || {
-        Ok(GuestPayload {
-            guest_init: b"init".to_vec(),
-            agent_jar: b"jar".to_vec(),
-            flush_jar: b"flush".to_vec(),
-            renew_jar: b"renew".to_vec(),
-        })
-    };
+    let payload = || Ok(crate::assets::tests::payload());
     let s = AssetsStatus::evaluate(&store, &lock, Arch::X86_64, payload());
     assert_eq!((s.state, s.installed), (AssetsState::Missing, None));
     let dev = AssetsStatus::evaluate(

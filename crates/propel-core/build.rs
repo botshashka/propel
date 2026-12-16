@@ -1,7 +1,5 @@
-//! Embeds the guard agent jar (verified against `guest/agent/SHA256`), the durable flush plugin
-//! (against `guest/flush/SHA256`), the renew agent (against `guest/renew/SHA256`) and the guest init
-//! binary
-//! (`PROPEL_GUEST_INIT`, or a zero-byte stub).
+//! Embeds the committed jars of `guest/` (each verified against its `SHA256`) and the guest init
+//! binary (`PROPEL_GUEST_INIT`, or a zero-byte stub).
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};

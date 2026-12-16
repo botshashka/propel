@@ -96,6 +96,7 @@ warmup     = [ { line = "lp creategroup base", expect = "successfully created", 
 settle     = "3s"
 warmup_join = true              # default: on unless online-mode or white-list is on
 prep       = true
+bake       = false              # true: never a single-boot build
 max_age    = "7d"
 debug_exec = true
 ```
@@ -384,6 +385,7 @@ the recipe's `egress`.
 | `settle` | duration | `"3s"` | How long to wait after the warmup (and the warmup join) and before `prep`. `"0s"` is allowed. |
 | `warmup_join` | boolean | see rules | Logs a player in once before the snapshot; see below. Default: on unless `online-mode` or `white-list` is `true`. `true` with `online-mode = true` is a validation error. |
 | `prep` | boolean | `true` | Run `GC.run` and `drop_caches` in the guest before the pause. |
+| `bake` | boolean | `false` | Always start the server once before the snapshot's own start, also where a [single-boot build](#single-boot-builds) would do without: for a plugin that prepares something as the first start ends. |
 | `max_age` | duration | `"7d"` | The snapshot's lifetime. It expires at creation + `max_age`, and an expired snapshot is not eligible for restore. Must be at least `1m`. `--max-age` overrides it. |
 | `debug_exec` | boolean | `true` | Enables the guest control channel's `exec` operation (a root shell in the guest, used by `propel exec --shell`). It is written into `launch.json`. |
 
@@ -712,7 +714,7 @@ server's main class directly. A Paperclip Propel can't read or patch exactly is 
 With the server patched, Propel skips the bake boot when nothing needs it: no plugins at all
 (any plugin may download libraries on its first start, which the bake does with egress `nat`; a
 `plugins/*.jar` placed by `[[files]]` or `seed_files` counts) unless the recipe's own egress is
-`"nat"`, so the snapshot boot can, and `vm.run_mib` ≥ 256 MiB for what a first start writes. The image is packed as is, and the
+`"nat"`, so the snapshot boot can, and `vm.run_mib` ≥ 256 MiB for what a first start writes. `snapshot.bake = true` asks for the bake boot all the same. The image is packed as is, and the
 snapshot boot is the server's first start (world generation included); the build reads `single
 boot: no bake`, and the snapshot's `stats.image` is `first_start` (`baked` otherwise). Such an
 image has a bake key of its own, and its `server.properties` pins `level-seed` (derived from

@@ -25,7 +25,7 @@ public class Entity {
 
     /** Like Minecraft's, it is no {@link Random}, and belongs to one thread. */
     public static class Source implements RandomSource {
-        private final Random random = new Random(1);
+        public final Random random = new Random(1);
         public Thread seededOn;
 
         @Override

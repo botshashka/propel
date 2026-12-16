@@ -1428,7 +1428,7 @@ leaves nothing listed (all or nothing). A `wait: "none"` instance that fails lat
 #### `timings_ms`
 
 All values are milliseconds (floats). A field is absent when its step didn't run: for example,
-`slp`, `api_to_ready` and `load_to_slp` are absent on a `wait: "none"` response.
+`renew`, `slp`, `api_to_ready` and `load_to_slp` are absent on a `wait: "none"` response.
 
 | field | measures |
 |---|---|

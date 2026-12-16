@@ -10,8 +10,14 @@ use serde_json::Value;
 use std::fmt;
 use std::time::Duration;
 
-/// `prep`'s `jcmd GC.run` limit in the guest; the host waits this plus a margin for the reply.
+/// `prep`'s `jcmd GC.run` limit in the guest.
 pub const PREP_GC_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long the host waits for a whole `prep`: the rehearsal of `renew_random`, the GC, and a margin
+/// for the dropped caches and the reply.
+pub const PREP_TIMEOUT: Duration = RENEW_TIMEOUT
+    .saturating_add(PREP_GC_TIMEOUT)
+    .saturating_add(Duration::from_secs(30));
 
 /// Control protocol version negotiated by `hello`.
 pub const PROTOCOL: u32 = 1;

@@ -327,7 +327,7 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   tier's compression starts. `PUT …/metadata` pushes `mds_set` under
   the supervisor's `mds` lock; the `Recorder` owns an instance's metadata and version (`put`
   never overwrites them, `set_mds` does), and every restore pushes it after STEP, before ready
-  (`instance::linux::push_mds`); `daemon::fake`
+  (`Arrival` in `instance/linux.rs`); `daemon::fake`
   (feature `testkit`) is a scripted backend for API and CLI tests on any host. A spawn keeps
   `store.lock` (shared) and the hot tier's warm lock until its restores have reported, even while
   queued for capacity, so neither `rm`/`prune` nor a conversion removes what they restore from:
@@ -583,7 +583,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   reseeds the guest's kernel, then `renew_random` has `guest/renew`'s agent reseed the JVM's
   generators that had chosen their own seed (`Random`, `SecureRandom`, `ThreadLocalRandom`,
   Paper's), before the metadata push wakes any plugin and before ready (`Arrival` in
-  `instance/linux.rs`, on a thread beside the SLP poll). What was given a seed is left alone.
+  `instance/linux.rs`, on a thread beside the SLP poll, cancelled with its restore: a retry's VM
+  listens on the same `v.sock`). What was given a seed is left alone, and so is a subclass with a
+  `setSeed` of its own, which may hide a seeded one (CraftBukkit's chunk generation does).
   Minecraft's are renewed on the server's thread only (`LegacyRandomSource` throws on another), and
   the shared entity generator's one permitted `setSeed` stays a plugin's. A failure is logged,
   never fatal. `guest/renew/README.md` lists what isn't reached.
