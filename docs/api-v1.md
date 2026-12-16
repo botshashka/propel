@@ -313,7 +313,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `name_conflict` | 409 | 2 `*` | no | `{name}` |
 | `snapshot_stale` | 409 | 6 | no | `{snapshot_id, mismatch: [field], reasons: [IneligibleReason]}` |
 | `unsupported_snapshot` | 409 `*` | 6 | no | same as `snapshot_stale` |
-| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages), `MiB` (RAM), `slots` or `instances` (queued spawns) |
+| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM), `slots` or `instances` (queued spawns) |
 | `env_unsupported` | 501 | 8 | no | `{remedy}` when there is one |
 | `not_implemented` | 501 | 8 `*` | no | `{feature, available_in}` |
 | `boot_failed` | 500 `*` | 9 | no | `{log_tail: [string]}` when there is a log tail |
