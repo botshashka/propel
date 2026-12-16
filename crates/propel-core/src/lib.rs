@@ -97,6 +97,9 @@ pub fn version_info(build_id: &str) -> propel_proto::api::VersionInfo {
 }
 
 #[cfg(test)]
+pub(crate) mod testkit;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn version_info_reflects_the_embedded_artefacts() {

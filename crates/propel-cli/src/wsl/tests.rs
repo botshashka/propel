@@ -1048,10 +1048,8 @@ fn a_missing_wsl_exe_is_env_unsupported_with_the_install_command() {
 /// A stub `wsl.exe` (a shell script) for the real runner's plumbing.
 #[cfg(unix)]
 fn stub(dir: &Path, body: &str) -> RealWslctl {
-    use std::os::unix::fs::PermissionsExt;
     let p = dir.join("wsl.exe");
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testkit::write_exe(&p, &format!("#!/bin/sh\n{body}\n"));
     RealWslctl { program: p }
 }
 

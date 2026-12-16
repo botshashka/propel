@@ -1378,11 +1378,9 @@ mod tests {
     /// blocked on its stdin stands in for one.
     #[test]
     fn a_runsc_in_an_instance_dir_is_found_and_matched() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let bin = d.path().join("runsc");
-        std::fs::write(&bin, "#!/bin/sh\nread -r _ || :\n").unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testkit::write_exe(&bin, "#!/bin/sh\nread -r _ || :\n");
         let dir = d.path().join("ins");
         std::fs::create_dir(&dir).unwrap();
         let mut child = std::process::Command::new(&bin)

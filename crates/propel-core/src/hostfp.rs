@@ -403,8 +403,7 @@ mod tests {
         use crate::assets::installed::{InstalledAssets, InstalledFile};
         let d = tempfile::tempdir().unwrap();
         let fc = d.path().join("firecracker");
-        std::fs::write(&fc, "#!/bin/sh\necho 'Firecracker v1.18.0'\n").unwrap();
-        crate::fsx::chmod(&fc, 0o755).unwrap();
+        crate::testkit::write_exe(&fc, "#!/bin/sh\necho 'Firecracker v1.18.0'\n");
         let file = |p: &std::path::Path| InstalledFile {
             path: p.to_path_buf(),
             sha256: crate::digest::Sha256Hex([1; 32]),
@@ -429,7 +428,7 @@ mod tests {
         assert_eq!(h.vmm.sha256, crate::digest::Sha256Hex([1; 32]));
         assert_eq!(h.assets_hash, Digest([2; 32]));
         assert_eq!(h.arch, Arch::host().unwrap());
-        std::fs::write(&fc, "#!/bin/sh\necho nope\n").unwrap();
+        crate::testkit::write_exe(&fc, "#!/bin/sh\necho nope\n");
         assert!(current(&a).unwrap_err().to_string().contains("printed no"));
         a.firecracker.as_mut().unwrap().path = d.path().join("missing");
         assert!(current(&a).is_err());
@@ -438,12 +437,10 @@ mod tests {
 
         // gVisor: `runsc --version`, named `gvisor` in the fingerprint.
         let runsc = d.path().join("runsc");
-        std::fs::write(
+        crate::testkit::write_exe(
             &runsc,
             "#!/bin/sh\necho 'runsc version release-20261207.3'\necho 'spec: 1.2.1'\n",
-        )
-        .unwrap();
-        crate::fsx::chmod(&runsc, 0o755).unwrap();
+        );
         a.backend = BackendId::Gvisor;
         a.runsc = Some(file(&runsc));
         let h = current(&a).unwrap();
@@ -451,7 +448,7 @@ mod tests {
             (h.vmm.name.as_str(), h.vmm.version.as_str()),
             ("gvisor", "release-20261207.3")
         );
-        std::fs::write(&runsc, "#!/bin/sh\necho nope\n").unwrap();
+        crate::testkit::write_exe(&runsc, "#!/bin/sh\necho nope\n");
         assert!(
             current(&a)
                 .unwrap_err()
