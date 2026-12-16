@@ -692,6 +692,12 @@ fn prune_always_collects_leftovers_broken_lost_and_unreferenced() {
     std::fs::write(s.images_dir().join("README"), b"not ours").unwrap();
     std::fs::write(s.blob(&Sha256Hex([9; 32])), b"old blob").unwrap();
     std::fs::write(s.blobs_dir().join("not-a-digest"), b"kept").unwrap();
+    // The sha512 index: an entry for a blob that stays, one for a blob that goes, a torn one.
+    let h512 = |d: u8| crate::digest::Sha512Hex([d; 64]);
+    s.record_sha512(&h512(1), &Sha256Hex([1; 32]));
+    s.record_sha512(&h512(9), &Sha256Hex([9; 32]));
+    std::fs::write(s.sha512_index(&h512(8)), b"torn").unwrap();
+    std::fs::write(s.sha512_index_dir().join(".x.1-0.tmp"), b"t").unwrap();
     std::fs::create_dir_all(s.recipe_dir(&Digest([9; 32]))).unwrap();
 
     // Dry run: everything is reported, nothing is touched.
@@ -719,6 +725,9 @@ fn prune_always_collects_leftovers_broken_lost_and_unreferenced() {
         ("dump/op_D".to_owned(), PruneReason::Leftover),
         ("images/.tmp-op_C.ext4".to_owned(), PruneReason::Leftover),
         ("blobs/sha256/.blob.1-0.tmp".to_owned(), PruneReason::Leftover),
+        ("blobs/sha512/.x.1-0.tmp".to_owned(), PruneReason::Leftover),
+        (format!("blobs/sha512/{}", h512(8)), PruneReason::Unreferenced),
+        (format!("blobs/sha512/{}", h512(9)), PruneReason::Unreferenced),
         (
             format!("snapshots/{}/.manifest.json.1-0.tmp", live.id),
             PruneReason::Leftover,
@@ -765,6 +774,7 @@ fn prune_always_collects_leftovers_broken_lost_and_unreferenced() {
     assert!(s.shm_hot(&live.id).exists());
     assert!(s.image(&Digest([1; 32])).exists() && s.image_meta(&Digest([1; 32])).exists());
     assert!(s.blob(&Sha256Hex([1; 32])).exists());
+    assert_eq!(s.lookup_sha512(&h512(1)), Some(Sha256Hex([1; 32])));
     assert!(s.recipe_dir(&Digest([1; 32])).exists());
     assert!(s.images_dir().join("README").exists());
     assert!(s.blobs_dir().join("not-a-digest").exists());

@@ -1874,6 +1874,7 @@ fn snap_checkpoints_the_only_instance_and_forks() {
             spawn: 1,
             timeout_ms: 5000,
             prep: false,
+            restore_successor: None,
         }
     );
 

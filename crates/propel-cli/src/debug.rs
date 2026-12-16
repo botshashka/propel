@@ -312,6 +312,7 @@ fn hold(
         mode,
         vcpus: a.vcpus,
         mem_mib: a.memory_mib,
+        fast_boot: false,
         net: SlotNet::default(),
         slot: a.slot,
         // The image's launch config records the egress, which the slot must match.

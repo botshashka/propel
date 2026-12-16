@@ -610,7 +610,13 @@ impl Inner {
     fn hold_durable(&self, mut live: Vm, b: &Boot, recorder: &Recorder, ctl: &Ctl, mem_mib: u32) -> Outcome {
         let id = b.record.instance.id.clone();
         loop {
-            match live.hold_until(&|| ctl.pending()) {
+            let wait = |tick| {
+                ctl.pending() || {
+                    std::thread::sleep(tick);
+                    ctl.pending()
+                }
+            };
+            match live.hold_until(&wait) {
                 Ended::Stopped => {
                     let _ = b.lease.release();
                     if self.shut.load(Ordering::SeqCst) {

@@ -798,6 +798,7 @@ pub fn cold_boot(
         mode: propel_proto::guest::GuestMode::Durable,
         vcpus: boot.vcpus,
         mem_mib: spec.mem_mib,
+        fast_boot: false,
     };
     let t_load = Instant::now();
     for c in cfg.calls() {
@@ -945,13 +946,19 @@ impl Live {
     /// Holds the VM until a stop or its end. A stop releases everything (`killing`, then gone);
     /// a crash is recorded (`crashed`, with the logs' tails) and released.
     pub fn hold(self) -> Ended {
-        self.hold_until(&|| false)
+        self.hold_until(&|tick| {
+            std::thread::sleep(tick);
+            false
+        })
     }
 
-    /// [`Live::hold`], also handing the live VM back once `interrupt` returns `true` (checked
-    /// every [`MONITOR`] tick, after the stop flag and the VM's health).
-    pub fn hold_until(mut self, interrupt: &dyn Fn() -> bool) -> Ended {
+    /// [`Live::hold`], also handing the live VM back once `interrupt` returns `true`. It is what
+    /// the thread waits in between two checks of the stop flag and the VM's health: it takes at
+    /// most the tick it is given, and returns as soon as it has a reason to (both are checked once
+    /// more before the VM is handed back).
+    pub fn hold_until(mut self, interrupt: &dyn Fn(Duration) -> bool) -> Ended {
         let mut last_stats = Instant::now();
+        let mut interrupted = false;
         loop {
             if stop_requested() {
                 self.record.instance.state = InstanceState::Killing;
@@ -984,10 +991,10 @@ impl Live {
                     self.record = self.recorder.put(&self.record);
                 }
             }
-            if interrupt() {
+            if interrupted {
                 return Ended::Interrupted(Box::new(self));
             }
-            std::thread::sleep(MONITOR);
+            interrupted = interrupt(MONITOR);
         }
     }
 

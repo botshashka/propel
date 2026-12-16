@@ -146,6 +146,7 @@ fn recipe_hash_changes_with_every_server_relevant_input() {
         spec_example().replace("max_age  = \"7d\"", "max_age = \"1d\""),
         spec_example().replace("debug_exec = true", "debug_exec = false"),
         spec_example().replace("debug_exec = true", "debug_exec = true\nbake = true"),
+        spec_example().replace("debug_exec = true", "debug_exec = true\nbake = false"),
         spec_example().replace("ready    = \"slp\"", "ready = \"log:Done\""),
         spec_example().replace("lp creategroup base", "lp creategroup other"),
         spec_example().replace(
@@ -164,6 +165,28 @@ fn recipe_hash_changes_with_every_server_relevant_input() {
     res.plugins[0].sha256 = sha(9);
     let changed = ResolvedRecipe::new(&Recipe::from_toml(&spec_example(), None).unwrap(), &res).unwrap();
     assert_ne!(changed.recipe_hash(), base);
+}
+
+/// Left out, `true` and `false` are three different answers; a recipe without it hashes as it did
+/// before there was one.
+#[test]
+fn bake_is_left_out_asked_for_or_refused() {
+    for (line, bake, skip_bake) in [
+        ("", false, false),
+        ("\nbake = true", true, false),
+        ("\nbake = false", false, true),
+    ] {
+        let r = resolved(&spec_example().replace("debug_exec = true", &format!("debug_exec = true{line}")));
+        assert_eq!(
+            (r.snapshot.bake, r.snapshot.skip_bake),
+            (bake, skip_bake),
+            "{line:?}"
+        );
+        let json = String::from_utf8(r.canonical_json()).unwrap();
+        assert_eq!(json.contains("\"bake\":true"), bake, "{json}");
+        assert_eq!(json.contains("\"skip_bake\":true"), skip_bake, "{json}");
+        assert_eq!(serde_json::from_str::<ResolvedRecipe>(&json).unwrap(), r);
+    }
 }
 
 #[test]

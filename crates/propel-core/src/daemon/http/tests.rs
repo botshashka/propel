@@ -1062,6 +1062,22 @@ async fn checkpoint_route_snapshots_in_place_and_forks() {
     assert_eq!(v["snapshot"]["name"], "midgame");
     assert_eq!(v["forks"][0]["name"], "midgame-1");
     assert_eq!(v["forks"][0]["snapshot"], v["snapshot"]["id"]);
+    // Without a successor the instance ends with its snapshot, which can be spawned by name.
+    let path = "/v1/instances/midgame-1/checkpoint";
+    let body = json!({"name": "layer", "restore_successor": false});
+    let g = send(&r, "POST", path, Some(body), &[]).await;
+    assert_eq!(g.status, StatusCode::CREATED);
+    let v = g.json();
+    assert_eq!(v["snapshot"]["name"], "layer");
+    assert!(v.get("instance").is_none(), "{v}");
+    let g = send(&r, "GET", "/v1/instances/midgame-1", None, &[]).await;
+    assert_eq!(g.status, StatusCode::NOT_FOUND);
+    let spawn = json!({"snapshot": "layer", "name": "from-layer"});
+    let g = send(&r, "POST", "/v1/instances", Some(spawn), &[]).await;
+    assert_eq!(
+        (g.status, &g.json()["snapshot"]),
+        (StatusCode::CREATED, &v["snapshot"]["id"])
+    );
     // Refusals: a bad body, a bad name, too many forks, a missing instance.
     for (body, code) in [
         (json!({"bogus": 1}), "invalid_argument"),

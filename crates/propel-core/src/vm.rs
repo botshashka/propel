@@ -53,6 +53,9 @@ pub struct VmSpec {
     pub server_image: PathBuf,
     pub vcpus: u32,
     pub mem_mib: u32,
+    /// Boot the kernel without `init_on_free=1`: much sooner up, but a `prep` would free nothing.
+    /// For a VM that gets none.
+    pub fast_boot: bool,
     /// The slot's egress (a bake always has `nat`).
     pub egress: LaunchEgress,
     /// Guest ports behind host ports `i = 1..` (run mode).

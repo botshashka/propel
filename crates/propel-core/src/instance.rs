@@ -785,10 +785,12 @@ pub fn ram_admits(mem_available: u64, outstanding: u64, bytes: u64, what: RamUse
     })
 }
 
-/// A RAM admission against `sys`'s host: first the pool hands back the grown hugepages nothing
-/// holds beyond `keep_pages` (live instances' unconsumed promises) — pages a killed instance
-/// left in the pool still count as used in `MemAvailable` — then `bytes` for `what` must fit
-/// beside `ram_outstanding` and the headroom ([`ram_admits`]).
+/// A RAM admission against `sys`'s host: `bytes` for `what` must fit beside `ram_outstanding` and
+/// the headroom ([`ram_admits`]). Only when they don't, the pool hands back the grown hugepages
+/// nothing holds beyond `keep_pages` (live instances' unconsumed promises) — pages a killed
+/// instance left in the pool still count as used in `MemAvailable` — and it is asked again. With
+/// room to spare they stay: the next hot tier or instance takes them, and a pool shrunk here to be
+/// grown again moments later costs the kernel over a second for 2 GiB.
 pub fn admit_ram(
     sys: &dyn crate::hugepool::PoolSys,
     keep_pages: u64,
@@ -796,11 +798,19 @@ pub fn admit_ram(
     bytes: u64,
     what: RamUse,
 ) -> Result<()> {
-    crate::hugepool::release(sys, keep_pages);
-    let avail = sys
-        .mem_available()
-        .ok_or_else(|| PropelError::Internal("/proc/meminfo has no MemAvailable".into()))?;
-    ram_admits(avail, ram_outstanding, bytes, what)
+    let fits = || {
+        let avail = sys
+            .mem_available()
+            .ok_or_else(|| PropelError::Internal("/proc/meminfo has no MemAvailable".into()))?;
+        ram_admits(avail, ram_outstanding, bytes, what)
+    };
+    match fits() {
+        Err(PropelError::CapacityExhausted { .. }) => {
+            crate::hugepool::release(sys, keep_pages);
+            fits()
+        }
+        other => other,
+    }
 }
 
 /// Admits reservation `res` on `sys` beside what live instances still hold (`live()`: their

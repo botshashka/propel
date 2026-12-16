@@ -439,9 +439,11 @@ pub struct SnapshotSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warmup_join: Option<bool>,
     /// Starts the server once before the snapshot's own start, also where a single-boot build would
-    /// do without: for a plugin that prepares something as the first start ends.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub bake: bool,
+    /// do without: for a plugin that prepares something as the first start ends. `false` never
+    /// does for the plugins' sake: they get their first start without egress (unless the recipe
+    /// gives it). Default: Propel decides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bake: Option<bool>,
 }
 
 /// The default `snapshot.settle`: the pause before the snapshot, after the server is ready and
@@ -461,7 +463,7 @@ impl Default for SnapshotSpec {
             max_age: HumanDuration::from_secs(7 * 86_400),
             debug_exec: true,
             warmup_join: None,
-            bake: false,
+            bake: None,
         }
     }
 }

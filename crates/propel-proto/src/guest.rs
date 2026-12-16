@@ -69,10 +69,14 @@ pub const SERVER_DEVICE: &str = "/dev/vdb";
 
 // ---- kernel command line ------------------------------------------------------------------
 
-/// The cmdline of every boot of every snapshot (spec §4.1). `init_on_free=1` is
+/// The cmdline of every boot whose memory `prep` may work on (spec §4.1). There `init_on_free=1` is
 /// non-negotiable: without it pre-snapshot prep frees nothing [H f8].
 pub const KERNEL_CMDLINE: &str = "console=ttyS0 reboot=k panic=1 ro root=/dev/vda rootfstype=ext4 \
      init=/sbin/propel-guest-init quiet loglevel=3 init_on_free=1";
+/// [`KERNEL_CMDLINE`] without `init_on_free=1`, for a boot that never gets a `prep`: the kernel
+/// clears all of the guest's memory with it as it starts, 1.6–4 s of a 2 GiB guest's boot.
+pub const KERNEL_CMDLINE_FAST: &str = "console=ttyS0 reboot=k panic=1 ro root=/dev/vda rootfstype=ext4 \
+     init=/sbin/propel-guest-init quiet loglevel=3";
 /// The cmdline token selecting the guest mode.
 pub const MODE_TOKEN: &str = "propel.mode";
 
@@ -82,10 +86,20 @@ pub use crate::control::GuestMode;
 /// The full cmdline for `mode`: bake and durable append `propel.mode=…`; a run boot is exactly
 /// [`KERNEL_CMDLINE`].
 pub fn kernel_cmdline(mode: GuestMode) -> String {
+    boot_cmdline(mode, false)
+}
+
+/// [`kernel_cmdline`], on [`KERNEL_CMDLINE_FAST`] with `fast_boot`.
+pub fn boot_cmdline(mode: GuestMode, fast_boot: bool) -> String {
+    let base = if fast_boot {
+        KERNEL_CMDLINE_FAST
+    } else {
+        KERNEL_CMDLINE
+    };
     match mode {
-        GuestMode::Run => KERNEL_CMDLINE.to_owned(),
-        GuestMode::Bake => format!("{KERNEL_CMDLINE} {MODE_TOKEN}=bake"),
-        GuestMode::Durable => format!("{KERNEL_CMDLINE} {MODE_TOKEN}=durable"),
+        GuestMode::Run => base.to_owned(),
+        GuestMode::Bake => format!("{base} {MODE_TOKEN}=bake"),
+        GuestMode::Durable => format!("{base} {MODE_TOKEN}=durable"),
     }
 }
 
@@ -585,6 +599,17 @@ mod tests {
         );
         for m in [GuestMode::Run, GuestMode::Bake, GuestMode::Durable] {
             assert_eq!(parse_mode(&kernel_cmdline(m)), Ok(m));
+        }
+    }
+
+    #[test]
+    fn a_fast_boot_differs_only_in_init_on_free() {
+        for m in [GuestMode::Run, GuestMode::Bake, GuestMode::Durable] {
+            let (slow, fast) = (boot_cmdline(m, false), boot_cmdline(m, true));
+            assert_eq!(slow, kernel_cmdline(m));
+            assert!(!fast.contains("init_on_free"), "{fast}");
+            assert_eq!(slow.replace(" init_on_free=1", ""), fast);
+            assert_eq!(parse_mode(&fast), Ok(m));
         }
     }
 

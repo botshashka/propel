@@ -943,7 +943,8 @@ is the volume; hibernate it instead).
 | `name` | string | `<snapshot name>-snap-<n>` | the new snapshot's name; the auto name takes the lowest free `n` and counts on from a checkpoint's base (`lobby-snap-1` → `lobby-snap-2`); `snap-<n>` for an unnamed snapshot. A build never takes a checkpoint as its cached snapshot, whatever its name |
 | `spawn` | integer | `0` | forks: `0..=64` more instances restored from the new snapshot, named `<name>-<n>`, with the instance's metadata |
 | `timeout_ms` | integer | `30000` | bounds the wait for capacity and each restore's wait for SLP |
-| `prep` | bool | `false` | prep the guest (GC, drop caches) before the drain, as a build does: may shrink the disk tier, adds 1–2 s to the request, never to the blink |
+| `prep` | bool | `false` | prep the guest (GC, drop caches) before the drain, as a build does: may shrink the disk tier (hardly with a snapshot built with `snapshot.prep = false`, whose kernel runs without `init_on_free=1`), adds 1–2 s to the request, never to the blink |
+| `restore_successor` | bool | `true` | `false`: no instance carries on. The old one ends with its snapshot, its players are disconnected and its slot is free; `spawn` forks start all the same |
 
 **Pipeline.** Everything is admitted **before anyone is touched**: a priority capacity turn (what the
 old VM frees goes to its successor alone), the hot tier (a hugetlbfs file is created and its pages
@@ -969,11 +970,11 @@ once, should the successor or the forks fail after the commit.
 | field | type | |
 |---|---|---|
 | `snapshot` | [Snapshot](#snapshot) | the new one: `lifecycle: "ephemeral"`, `lineage: {"kind": "checkpoint", "parent_snapshot", "instance", "metadata_version"}`, the recipe and identity of its parent, `stats.checkpoint_*_ms` |
-| `instance` | [Instance](#instance) | the successor: a new `ins_` id with the old `name`, `slot` and `ports`, `snapshot` the new one. Like a reset's, it carries `transferred` and `timings_ms.drain` when players were transferred |
+| `instance` | [Instance](#instance), optional | absent with `restore_successor: false`; else the successor: a new `ins_` id with the old `name`, `slot` and `ports`, `snapshot` the new one. Like a reset's, it carries `transferred` and `timings_ms.drain` when players were transferred |
 | `forks` | `[Instance]` | the forks, `[]` without `spawn` |
 | `fork_error` | [error object](#error-body), optional | the forks failed (all or none are kept); the snapshot and successor stand. The CLI exits with its code |
 | `transferred` | integer | players sent `minecraft:transfer` (`transfer` on Fabric and a vanilla jar; always 0 for a Velocity proxy) |
-| `timings_ms` | object | `admit`, `stage`, `prep` (with `prep: true`), `drain`, `snapshot`, `hot`, `commit`, `restore`, `blink` (the slot's dark time: drain → successor ready) and `total`, in ms; each optional |
+| `timings_ms` | object | `admit`, `stage`, `prep` (with `prep: true`), `drain`, `snapshot`, `hot`, `commit`, `restore` and `blink` (the slot's dark time: drain → successor ready; both only with a successor) and `total`, in ms; each optional |
 
 **Failures.** Refused before the pause (players still listed, the guest's control channel gone, a
 stop), the instance stays `ready` and its slot's held connections are let in. After the pause, the

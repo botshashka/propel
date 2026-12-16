@@ -257,9 +257,12 @@ pub struct ResolvedSnapshot {
     /// hashes as it did before the field existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub warmup_join: bool,
-    /// `snapshot.bake`. Absent when off, as above.
+    /// `snapshot.bake = true`. Absent when off, as above.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bake: bool,
+    /// `snapshot.bake = false`, which is not the same as leaving it out. Absent when off, as above.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_bake: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -541,7 +544,8 @@ impl ResolvedRecipe {
                 max_age_s: snap.max_age.as_secs(),
                 debug_exec: snap.debug_exec,
                 warmup_join: recipe.warmup_join(),
-                bake: snap.bake,
+                bake: snap.bake == Some(true),
+                skip_bake: snap.bake == Some(false),
             },
         };
         crate::jcs::canonical_bytes(&resolved).map_err(|e| invalid(e.to_string()))?;

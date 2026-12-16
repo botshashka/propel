@@ -129,7 +129,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   sha256 TOFU), Fabric Meta + Maven `.sha256` + Mojang (`resolve::fabric`, `resolve::mojang`),
   custom jars and seeds, Modrinth v2 per loader, url, path, files, world → verified blobs +
   `propel.lock`; a Paperclip's vanilla jar is seeded from its `download-context`, so its bake runs
-  with egress none unless a plugin may fetch its libraries; `resolve::fetch` queues every blob
+  with egress none unless a plugin may fetch its libraries; the Modrinth answers of an unlocked
+  recipe are asked for beside the server's (`Resolver::ahead`) and taken in recipe order, and a jar
+  whose sha512 the store knows (`Store::lookup_sha512`) is not downloaded; `resolve::fetch` queues every blob
   download and fetches them after the API calls on a pool of 4, in queue order for errors and
   digests, and reads a Paperclip's context through HTTP Range (`Ranged`: the tail, then the
   entry, never a range bigger than asked; a 200 keeps the whole jar; only a Mojang vanilla URL is
@@ -167,7 +169,7 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `snapshot.warmup_join` the snapshot boot joins once, waits for `left the game` and has the
   guest `forget_player` before settle and prep), `snapshots` (commit,
   the hot tier in `snapshots::hot` — hugetlbfs through a shared mapping or tmpfs; `scan_pages`
-  maps the staging file, skips holes and zero pages and copies on up to 4 threads; `fill_chunks`
+  maps the staging file, skips holes and zero pages and copies on up to 8 threads; `fill_chunks`
   decompresses a disk tier on up to 4 threads straight into the hot file, a tmpfs one leaving
   its all-zero 4 KiB runs unwritten; `preallocate` (`HotEnv::stage`) fallocates a dump's staging
   file at admission (Firecracker truncates only a file of the wrong size; `ENOSPC` refuses with
@@ -323,7 +325,7 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `handoff::drain` → a `Job` to the instance's own thread (it holds its clients, waits for 0
   players online, pauses, `snapshot_and_kill`s; refused before the pause it hands the VM back
   `ready`) → hot tier → commit → the successor restored from the new snapshot into the reserved
-  slot under a new priority turn → forks, each taking over its held room → only then the disk
+  slot under a new priority turn (not with `restore_successor: false`) → forks, each taking over its held room → only then the disk
   tier's compression starts. `PUT …/metadata` pushes `mds_set` under
   the supervisor's `mds` lock; the `Recorder` owns an instance's metadata and version (`put`
   never overwrites them, `set_mds` does), and every restore pushes it after STEP, before ready
@@ -488,7 +490,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `MemAvailable` − 512 MiB) must cover the new reservation plus what every live instance may
   still fault in. Every pool writer holds `hot.lock`, the doctor's trial included. An instance's
   end hands its reservation back but keeps one instance's worth of grown pages for the next
-  spawn; a build's cold boots, `snapshots rm` / `prune`, reconcile and shutdown shrink the pool.
+  spawn or hot tier; a RAM admission that is short without them (`admit_ram`: a build's cold boots,
+  a checkpoint's staging copy), `snapshots rm` / `prune`, reconcile and shutdown shrink the pool.
   Growing the pool never takes RAM promised to 4 KiB guests or sandboxes, and the pages Propel
   grew are recorded before the kernel is asked for them (a SIGKILL never leaks them). A build
   admits its bake and snapshot VMs' RAM (the staging copy included), a hibernate its staging

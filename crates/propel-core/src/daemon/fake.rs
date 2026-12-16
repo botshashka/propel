@@ -926,17 +926,22 @@ impl Backend for FakeBackend {
                                "metadata_version": version}),
         );
         s.snapshots.push(snap.clone());
-        let transferred = s.players.remove(&old.id).unwrap_or(0);
-        let n = s.next;
-        s.next += 1;
-        let mut succ = instance(n, old.name.clone(), &id);
-        succ.snapshot_name = Some(name.clone());
-        succ.slot = old.slot;
-        succ.ports = old.ports.clone();
-        succ.transferred = Some(transferred);
-        s.metadata.insert(succ.id.clone(), (meta.clone(), version + 1));
+        let carry_on = req.restore_successor.unwrap_or(true);
+        // Nobody is sent to a successor that won't be there.
+        let transferred = s.players.remove(&old.id).filter(|_| carry_on).unwrap_or(0);
         s.instances.retain(|x| x.id != old.id);
-        s.instances.push(succ.clone());
+        let succ = carry_on.then(|| {
+            let n = s.next;
+            s.next += 1;
+            let mut succ = instance(n, old.name.clone(), &id);
+            succ.snapshot_name = Some(name.clone());
+            succ.slot = old.slot;
+            succ.ports = old.ports.clone();
+            succ.transferred = Some(transferred);
+            s.metadata.insert(succ.id.clone(), (meta.clone(), version + 1));
+            s.instances.push(succ.clone());
+            succ
+        });
         let live: Vec<String> = s.instances.iter().filter_map(|i| i.name.clone()).collect();
         let names = crate::instance::auto_names(Some(&name), live.iter().map(String::as_str), req.spawn);
         let mut forks = Vec::new();

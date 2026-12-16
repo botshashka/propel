@@ -221,6 +221,117 @@ fn a_fresh_resolution_fetches_verifies_and_locks_everything() {
     assert_eq!(&back, l);
 }
 
+/// Without a lock every build resolves anew, yet a Modrinth jar that is in the store is not
+/// downloaded again: its sha512, which is all the API names it by, finds it.
+#[test]
+fn an_unlocked_modrinth_jar_in_the_store_is_not_downloaded_again() {
+    let e = env();
+    let first = resolve(&e, online(), &full_recipe(), None, false).unwrap();
+    let t = online();
+    let again = resolve(&e, t.clone(), &full_recipe(), None, false).unwrap();
+    assert_eq!(again.lock, first.lock, "the same sha256 is pinned");
+    assert_eq!(again.downloads, 0);
+    let mut urls = t.urls();
+    urls.sort();
+    let mut api = [stable_url(), lp_versions_url()];
+    api.sort();
+    assert_eq!(urls, api, "only the APIs were asked");
+    // Its blob gone, it is fetched again.
+    std::fs::remove_file(e.store.blob(&Sha256Hex::of(LP))).unwrap();
+    let t = online();
+    let out = resolve(&e, t.clone(), &full_recipe(), None, false).unwrap();
+    assert_eq!((out.downloads, &out.lock), (1, &first.lock));
+    assert!(t.urls().contains(&LP_URL.to_owned()));
+}
+
+/// Answers the server's API only once every other API was asked: resolving one after the other
+/// would never get past it.
+struct Overlap {
+    fake: Arc<Fake>,
+    asked: std::sync::Mutex<Vec<String>>,
+    cv: std::sync::Condvar,
+}
+
+impl crate::assets::download::Transport for Overlap {
+    fn get(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> std::io::Result<crate::assets::download::HttpResponse> {
+        let mut asked = self.asked.lock().unwrap();
+        asked.push(url.to_owned());
+        self.cv.notify_all();
+        if url == stable_url() {
+            let lp = lp_versions_url();
+            let wait = std::time::Duration::from_secs(20);
+            let (_g, out) = self
+                .cv
+                .wait_timeout_while(asked, wait, |a| !a.contains(&lp))
+                .unwrap();
+            assert!(!out.timed_out(), "the plugins' API waits for the server's");
+        } else {
+            drop(asked);
+        }
+        self.fake.get(url, headers)
+    }
+}
+
+#[test]
+fn the_plugins_api_is_asked_beside_the_servers_and_the_servers_error_comes_first() {
+    let e = env();
+    let recipe = full_recipe();
+    let run = |routes| {
+        let h = Http {
+            transport: Arc::new(Overlap {
+                fake: Fake::with(routes),
+                asked: Default::default(),
+                cv: Default::default(),
+            }),
+            ..http(Fake::with(vec![]))
+        };
+        let r = Resolver {
+            http: &h,
+            store: &e.store,
+            endpoints: Endpoints {
+                fill: FILL.into(),
+                modrinth: MODRINTH.into(),
+                ..Endpoints::default()
+            },
+        };
+        let mut log = Vec::new();
+        let req = Request {
+            recipe: &recipe,
+            dir: &e.dir,
+            origin: None,
+            lock: None,
+            locked: false,
+            inputs: None,
+        };
+        (r.resolve(&req, &mut |m| log.push(m)), log)
+    };
+    // Both fail: the server's failure is the error, whichever came back first.
+    let failing = vec![
+        (stable_url(), vec![status(410)]),
+        (lp_versions_url(), vec![Reply::Ok(404, vec![], vec![])]),
+    ];
+    let err = run(failing).0.unwrap_err().to_string();
+    assert!(err.contains("HTTP 410"), "{err}");
+    let (out, log) = run(vec![
+        (stable_url(), vec![ok(fill_stable().as_bytes())]),
+        (REAL_PAPER_URL.into(), vec![ok(&PAPER)]),
+        (VANILLA_URL.into(), vec![ok(VANILLA)]),
+        (lp_versions_url(), vec![ok(modrinth_versions().as_bytes())]),
+        (LP_URL.into(), vec![ok(LP)]),
+    ]);
+    assert_eq!(out.unwrap().lock.plugins.len(), 3);
+    // What is reported keeps the recipe's order.
+    let at = |what: &str| log.iter().position(|l| l.contains(what)).unwrap();
+    assert!(
+        at("Resolving Paper") < at("Resolving modrinth:luckperms"),
+        "{log:?}"
+    );
+}
+
 /// A CDN that serves ranges: the Paperclip's context is read through them, the vanilla jar
 /// downloads beside it, and the lock is the one a server without ranges gives.
 #[test]
@@ -379,6 +490,8 @@ fn a_pinned_build_different_from_the_lock_re_resolves() {
 #[test]
 fn fill_errors_are_recipe_or_download_errors() {
     let e = env();
+    // The plugins' API is asked meanwhile; whatever it says, the server's error is the one.
+    let no_lp = || (lp_versions_url(), vec![Reply::Ok(404, vec![], vec![])]);
     let recipe = Recipe::from_toml("[server]\ntype = \"paper@26.3#99999\"\neula = true\n", None).unwrap();
     let t = Fake::with(vec![(
         format!("{FILL}/projects/paper/versions/26.3/builds/99999"),
@@ -415,13 +528,13 @@ fn fill_errors_are_recipe_or_download_errors() {
         "{err}"
     );
 
-    let t = Fake::with(vec![(stable_url(), vec![status(503)])]);
+    let t = Fake::with(vec![(stable_url(), vec![status(503)]), no_lp()]);
     let err = resolve(&e, t, &full_recipe(), None, false).unwrap_err();
     assert_eq!(err.code(), propel_proto::ErrorCode::DownloadFailed);
-    let t = Fake::with(vec![(stable_url(), vec![status(403)])]);
+    let t = Fake::with(vec![(stable_url(), vec![status(403)]), no_lp()]);
     let err = resolve(&e, t, &full_recipe(), None, false).unwrap_err();
     assert!(err.to_string().contains("HTTP 403"), "{err}");
-    let t = Fake::with(vec![(stable_url(), vec![ok(b"{}")])]);
+    let t = Fake::with(vec![(stable_url(), vec![ok(b"{}")]), no_lp()]);
     let err = resolve(&e, t, &full_recipe(), None, false).unwrap_err();
     assert!(err.to_string().contains("unexpected Fill builds"), "{err}");
 
@@ -450,7 +563,7 @@ fn fill_errors_are_recipe_or_download_errors() {
 
     // An API response is capped: a larger one fails instead of parsing a truncated document.
     let huge = vec![b' '; (MAX_API_BODY + 1) as usize];
-    let t = Fake::with(vec![(stable_url(), vec![ok(&huge)])]);
+    let t = Fake::with(vec![(stable_url(), vec![ok(&huge)]), no_lp()]);
     let err = resolve(&e, t, &full_recipe(), None, false).unwrap_err();
     assert_eq!(err.code(), propel_proto::ErrorCode::DownloadFailed);
     assert!(err.to_string().contains("larger than 16 MiB"), "{err}");

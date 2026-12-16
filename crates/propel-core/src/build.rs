@@ -279,7 +279,8 @@ pub enum WorldPlan {
 /// Why a recipe whose Paperclip is patched still needs a bake boot, or `None`: single boot. The
 /// bake boot is the server's first start with egress `nat` (a plugin may download what it needs,
 /// as LuckPerms does its storage drivers); a snapshot boot has the recipe's egress, so a recipe
-/// with plugins goes single-boot only with `egress = "nat"`.
+/// with plugins goes single-boot only with `egress = "nat"`, or when it says itself that they need
+/// no such start (`snapshot.bake = false`).
 pub fn single_boot_refusal(r: &ResolvedRecipe) -> Option<String> {
     if r.snapshot.bake {
         return Some("snapshot.bake asks for a start of its own".into());
@@ -290,7 +291,7 @@ pub fn single_boot_refusal(r: &ResolvedRecipe) -> Option<String> {
                 .strip_prefix("plugins/")
                 .is_some_and(|f| f.ends_with(".jar") && !f.contains('/'))
     });
-    if plugin_jar && r.network.egress != crate::recipe::Egress::Nat {
+    if plugin_jar && !r.snapshot.skip_bake && r.network.egress != crate::recipe::Egress::Nat {
         return Some(
             "its plugins may download what they need on their first start, which the bake does with egress"
                 .into(),
@@ -1006,9 +1007,8 @@ impl Builder<'_> {
         // generated and saved with it: every later warmup join finds them on disk.
         let prejoin = matches!(plan.world, WorldPlan::Save { .. }) && r.snapshot.warmup_join;
         let mut prejoined = false;
-        // Cold boots run on 4 KiB memory: hugepages nothing needs go back first (spec §3.3),
-        // then the boot's RAM is held against every other admission until it is gone.
-        self.hot_env.release(&self.hot_kind);
+        // The boot's RAM is held against every other admission until it is gone. Hugepages nothing
+        // needs go back only when it is short without them ([`HotEnv::room`]).
         let room = self
             .hot_env
             .room(u64::from(r.vm.memory_mib) << 20, crate::instance::RamUse::Build)?;
@@ -1030,6 +1030,8 @@ impl Builder<'_> {
                     server_image: tmp.clone(),
                     vcpus: r.vm.vcpus,
                     mem_mib: r.vm.memory_mib,
+                    // Only its disk is kept.
+                    fast_boot: true,
                     egress: bake_egress,
                     extra_ports: Vec::new(),
                     ready: Ready::Slp,
@@ -1118,9 +1120,10 @@ impl Builder<'_> {
 
         // 3. boot
         progress(BuildPhase::Boot, "booting the snapshot VM".into());
-        self.hot_env.release(&self.hot_kind);
         // The VM's RAM and, at its snapshot, the tmpfs copy of it: held until the VM is gone
         // (the copy then shows in `MemAvailable` itself, which the hot tier is admitted against).
+        // Hugepages that nothing holds stay in the pool when all this fits beside them: the hot
+        // tier takes them, and growing them anew takes the kernel over a second for 2 GiB.
         let room = self.hot_env.room(
             (u64::from(r.vm.memory_mib) << 21) + (16 << 20),
             crate::instance::RamUse::Build,
@@ -1130,6 +1133,7 @@ impl Builder<'_> {
             server_image: image.path.clone(),
             vcpus: r.vm.vcpus,
             mem_mib: r.vm.memory_mib,
+            fast_boot: !r.snapshot.prep,
             egress: r.launch_config().network.egress,
             extra_ports: r.network.ports.clone(),
             ready: ready_of(r)?,
@@ -1147,6 +1151,19 @@ impl Builder<'_> {
                 h.paper_done_secs.unwrap_or_default()
             ),
         );
+
+        // gVisor: no prep (its checkpoint copies out what the sandbox holds; the guest's page
+        // cache is the host's), recorded as `prep_ms: null`.
+        let gvisor = self.hv.backend() == propel_proto::api::BackendId::Gvisor;
+        // A dump copied into hugetlbfs goes to the 2 MiB-page tmpfs. Its file is allocated while the
+        // server is warmed up and settles (the VM's RAM and this copy are held already).
+        let shm = StagingDir::new(self.store.mem_staging(&self.hot_kind, &op));
+        let _shm = RemoveOnDrop::new(shm.path());
+        std::fs::create_dir_all(shm.path()).map_err(|e| PropelError::io("create", shm.path(), e))?;
+        let staging = (!gvisor).then(|| {
+            self.hot_env
+                .stage_ahead(&shm.mem(), u64::from(r.vm.memory_mib) << 20)
+        });
 
         // 4–6 on the control channel; any failure kills the VM (the box drops).
         let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT)?;
@@ -1187,9 +1204,6 @@ impl Builder<'_> {
         let t = Instant::now();
         sleep_checked(settle)?;
         timings.insert("settle".to_owned(), ms_since(t));
-        // gVisor: no prep (its checkpoint copies out what the sandbox holds; the guest's page
-        // cache is the host's), recorded as `prep_ms: null`.
-        let gvisor = self.hv.backend() == propel_proto::api::BackendId::Gvisor;
         if r.snapshot.prep && !gvisor {
             boot::stop_checkpoint("before prep")?;
             progress(BuildPhase::Prep, "GC.run + drop_caches".into());
@@ -1224,13 +1238,10 @@ impl Builder<'_> {
 
         // 7. snapshot: pause → snapshot_and_kill (the VM dies either way).
         progress(BuildPhase::Snapshot, "pause + snapshot/create".into());
-        // A dump copied into hugetlbfs goes to the 2 MiB-page tmpfs, its file allocated first
-        // (the VM's RAM and this copy are held already).
-        let shm = StagingDir::new(self.store.mem_staging(&self.hot_kind, &op));
-        let _shm = RemoveOnDrop::new(shm.path());
-        std::fs::create_dir_all(shm.path()).map_err(|e| PropelError::io("create", shm.path(), e))?;
-        if !gvisor {
-            self.hot_env.stage(&shm.mem(), u64::from(r.vm.memory_mib) << 20)?;
+        if let Some(s) = staging {
+            let t = Instant::now();
+            s.finish()?;
+            timings.insert("stage".to_owned(), ms_since(t));
         }
         let paused = vm.pause()?;
         timings.insert("pause".to_owned(), paused.pause_ms());

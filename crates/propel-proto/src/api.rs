@@ -775,6 +775,11 @@ pub struct CheckpointRequest {
     /// never to the blink. Off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prep: bool,
+    /// Whether an instance carries on from the new snapshot in the old one's place (default:
+    /// yes). `false` ends the instance with its snapshot: its players are disconnected, its slot
+    /// is free.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_successor: Option<bool>,
 }
 
 impl Default for CheckpointRequest {
@@ -784,6 +789,7 @@ impl Default for CheckpointRequest {
             spawn: 0,
             timeout_ms: DEFAULT_READY_TIMEOUT_MS,
             prep: false,
+            restore_successor: None,
         }
     }
 }
@@ -829,7 +835,9 @@ pub struct CheckpointTimings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckpointResponse<S = Snapshot> {
     pub snapshot: S,
-    pub instance: Instance,
+    /// The successor; absent only when none was wanted (`restore_successor: false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<Instance>,
     #[serde(default)]
     pub forks: Vec<Instance>,
     /// Why the forks failed (none were kept); the snapshot and the successor stand.
@@ -2268,6 +2276,8 @@ mod tests {
         let r: CheckpointRequest = rt(json!({"prep": true, "spawn": 0, "timeout_ms": 30_000}));
         assert!(r.prep);
         assert_eq!(serde_json::to_value(&r).unwrap()["prep"], json!(true));
+        let r: CheckpointRequest = rt(json!({"restore_successor": false, "spawn": 0, "timeout_ms": 30_000}));
+        assert_eq!(r.restore_successor, Some(false));
         assert!(serde_json::from_value::<CheckpointRequest>(json!({"fork": 1})).is_err());
     }
 
@@ -2288,6 +2298,11 @@ mod tests {
         assert_eq!(r.timings_ms, CheckpointTimings::default());
         let wire = serde_json::to_value(&r).unwrap();
         assert!(wire.get("fork_error").is_none());
+        assert_eq!(wire["instance"]["id"], json!("ins_b"));
+        // Without a successor there is no `instance` at all.
+        let r: CheckpointResponse =
+            serde_json::from_value(json!({"snapshot": snapshot, "transferred": 0})).unwrap();
+        assert!(r.instance.is_none() && serde_json::to_value(&r).unwrap().get("instance").is_none());
         assert_eq!(wire["timings_ms"], json!({}));
         // Full: every timing, a fork error.
         let full: CheckpointResponse = rt(json!({

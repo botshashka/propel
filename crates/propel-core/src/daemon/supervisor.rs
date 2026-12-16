@@ -1199,7 +1199,7 @@ impl Inner {
         mem_mib: u32,
     ) -> Option<Instance> {
         loop {
-            match live.hold_until(&|| ckpt.pending()) {
+            match live.hold_until(&|tick| ckpt.wait(tick)) {
                 Ended::Stopped => return None,
                 Ended::Crashed(r) => {
                     crate::logln!(

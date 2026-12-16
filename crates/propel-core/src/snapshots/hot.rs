@@ -31,7 +31,7 @@ use std::time::Instant;
 /// The hot tier's page: one hugetlb page.
 pub const PAGE: u64 = crate::hugepool::PAGE_BYTES;
 /// The most threads [`scan_pages`] runs (fewer on a smaller host or a smaller file).
-pub const COPY_THREADS: usize = 4;
+pub const COPY_THREADS: usize = 8;
 
 /// A hot-tier file being filled. Dropping it unfinished leaves a partial file for the caller's
 /// cleanup guard to remove.
@@ -693,6 +693,48 @@ pub fn mounted(mountinfo: &str, path: &Path, fstype: &str) -> bool {
     })
 }
 
+/// A staging file that is being allocated ([`HotEnv::stage_ahead`]). Dropped, it waits for the end of
+/// that, so whoever removes its directory next removes the file too.
+#[derive(Debug)]
+pub struct Staging(Option<StagingWork>);
+
+#[derive(Debug)]
+enum StagingWork {
+    Done(Result<bool>),
+    Running(std::thread::JoinHandle<Result<bool>>),
+}
+
+impl Staging {
+    /// [`preallocate`] on a thread of its own.
+    pub fn start(path: &Path, bytes: u64) -> Staging {
+        let path = path.to_path_buf();
+        Staging(Some(StagingWork::Running(std::thread::spawn(move || {
+            preallocate(&path, bytes)
+        }))))
+    }
+
+    /// Waits until the file is there; whether it is allocated.
+    pub fn finish(mut self) -> Result<bool> {
+        self.wait()
+    }
+
+    fn wait(&mut self) -> Result<bool> {
+        match self.0.take() {
+            None => Ok(false),
+            Some(StagingWork::Done(r)) => r,
+            Some(StagingWork::Running(t)) => t
+                .join()
+                .unwrap_or_else(|_| Err(PropelError::internal("allocating the staging file panicked"))),
+        }
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = self.wait();
+    }
+}
+
 /// The host side of a hot tier: its filesystems, the room a hot file takes and giving it back.
 pub trait HotEnv {
     /// Mounts the filesystems `kind` lives on (and the shm staging area). A mount hides whatever
@@ -713,10 +755,17 @@ pub trait HotEnv {
         let _ = (path, bytes);
         Ok(false)
     }
+    /// [`HotEnv::stage`] while the caller goes on: 2 GiB of 2 MiB pages take the kernel over a
+    /// second when it has to compact memory for them.
+    fn stage_ahead(&self, path: &Path, bytes: u64) -> Staging {
+        Staging(Some(StagingWork::Done(self.stage(path, bytes))))
+    }
     /// Holds `bytes` of RAM for `what` (a build's 4 KiB boot and its tmpfs staging copy) against
-    /// every other admission until the returned guard drops, idle hot tiers evicted on a
-    /// shortfall: `capacity_exhausted` before the VM is forked, never an OOM after. Nothing to
-    /// hold by default (tests, a store outside the real run dir).
+    /// every other admission until the returned guard drops. On a shortfall the 2 MiB pool hands
+    /// back what nothing holds, then idle hot tiers are evicted; with room to spare the pool is
+    /// left as it is, for the hot tier that follows. `capacity_exhausted` before the VM is
+    /// forked, never an OOM after. Nothing to hold by default (tests, a store outside the real run
+    /// dir).
     fn room(
         &self,
         bytes: u64,
@@ -869,6 +918,9 @@ impl HotEnv for SystemHot {
     }
     fn stage(&self, path: &Path, bytes: u64) -> Result<bool> {
         preallocate(path, bytes)
+    }
+    fn stage_ahead(&self, path: &Path, bytes: u64) -> Staging {
+        Staging::start(path, bytes)
     }
 }
 
@@ -1082,6 +1134,26 @@ mod tests {
         assert_eq!(e.code(), propel_proto::ErrorCode::EnvUnsupported);
         assert!(scan_pages(&d.path().join("missing"), |_, _| Ok(())).is_err());
         assert!(install(&PlainDirs, &HotKind::Tmpfs, &d.path().join("missing"), &p).is_err());
+    }
+
+    #[test]
+    fn a_staging_file_is_there_once_finished_and_never_outlives_its_drop() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("mem");
+        let allocated = Staging::start(&p, PAGE).finish().unwrap();
+        assert!(allocated || !cfg!(target_os = "linux"));
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), PAGE);
+        // A failure is reported where it is waited for.
+        let missing = d.path().join("none/mem");
+        assert!(Staging::start(&missing, PAGE).finish().is_err());
+        // A build that fails meanwhile: nothing is written once the drop is over.
+        let dir = d.path().join("op");
+        std::fs::create_dir(&dir).unwrap();
+        drop(Staging::start(&dir.join("mem"), PAGE));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!dir.exists());
+        // Where nothing is allocated ahead, there is nothing to wait for.
+        assert!(!PlainDirs.stage_ahead(&p, PAGE).finish().unwrap());
     }
 
     #[cfg(not(target_os = "linux"))]

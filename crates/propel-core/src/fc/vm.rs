@@ -58,6 +58,7 @@ impl Firecracker {
             mode,
             vcpus: s.vcpus,
             mem_mib: s.mem_mib,
+            fast_boot: s.fast_boot,
             net: self.net,
             slot,
             egress: s.egress,
@@ -321,6 +322,7 @@ mod tests {
             server_image: "/img".into(),
             vcpus: 2,
             mem_mib: 2048,
+            fast_boot: true,
             egress: propel_proto::guest::LaunchEgress::None,
             extra_ports: vec![8123],
             ready: Ready::Log(regex::Regex::new("x").unwrap()),
@@ -328,6 +330,7 @@ mod tests {
         };
         let b = fc.spec_with(&spec, GuestMode::Run, 7, None);
         assert_eq!(b.mode, GuestMode::Run);
+        assert!(b.fast_boot);
         assert_eq!(snapshot_timeout(2048), Duration::from_secs(60));
         assert_eq!(snapshot_timeout(32 * 1024), Duration::from_secs(160));
         assert!(!b.forward);

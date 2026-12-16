@@ -17,7 +17,8 @@
 //!   egress; the build checks every file it wrote against the lock afterwards.
 //! - **A custom jar**: a local `jar` (hashed like a `path` plugin) or a `url` with its required
 //!   `sha256`, plus its `seed_files`.
-//! - **Modrinth** ([`modrinth`]): an exact version → the primary jar, verified by size + sha512.
+//! - **Modrinth** ([`modrinth`]): an exact version → the primary jar, verified by size + sha512,
+//!   and not downloaded at all when the store has a blob with that sha512.
 //! - **URL**: the recipe's sha256 is required and verified.
 //! - **Path**: a `.jar`, or every `*.jar` of a directory; **files** and the **world** directory
 //!   (a deterministic tar, [`world`]) — all hashed from the local tree on every build.
@@ -48,8 +49,10 @@ use crate::store::{Check, Store};
 use crate::{PropelError, Result};
 use fetch::{Fetches, Peeked};
 use propel_proto::api::UploadedInputs;
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Largest API response read (Fill's build list is ~55 KB; Modrinth's version lists ~100 KB).
 const MAX_API_BODY: u64 = 16 << 20;
@@ -59,6 +62,19 @@ enum ApiReply {
     Ok(Vec<u8>),
     /// A non-retryable status and its body.
     Status(u16, Vec<u8>),
+}
+
+/// API answers asked for ahead of their turn ([`Resolver::ahead`]), by URL. Each is taken where the
+/// recipe's order would have made the request, so progress, errors and the lock are the same as if
+/// it had been made there.
+#[derive(Default)]
+struct Answers(HashMap<String, Result<ApiReply>>);
+
+impl Answers {
+    /// The answer for `url`, once: a second use asks again.
+    fn take(&mut self, url: &str) -> Option<Result<ApiReply>> {
+        self.0.remove(url)
+    }
 }
 
 /// Locked jars whose sha256 a queued download pins: (index in the list, job).
@@ -287,8 +303,43 @@ impl Resolver<'_> {
         // Blob downloads, made at once after the API calls ([`fetch`]).
         let mut fetches = Fetches::default();
 
-        // The server.
-        let (server, peeked) = self.server(req, progress, &invalid, &stale, &mut downloads, &mut fetches)?;
+        let kind = &r.server.kind;
+        let version = r.server.version().unwrap_or_default();
+        let plugin_kind = JarKind {
+            key: "plugins",
+            loaders: match kind {
+                ServerType::Folia => &modrinth::FOLIA_LOADERS,
+                ServerType::Velocity => &modrinth::VELOCITY_LOADERS,
+                _ => &modrinth::SERVER_LOADERS,
+            },
+            game_versions: Vec::new(),
+            label: match kind {
+                ServerType::Folia => "Folia".into(),
+                ServerType::Velocity => "Velocity".into(),
+                _ => "Paper/Bukkit".into(),
+            },
+            target: crate::lock::ModrinthTarget::plugins(kind),
+        };
+        let mod_kind = JarKind {
+            key: "mods",
+            loaders: &modrinth::FABRIC_LOADERS,
+            game_versions: vec![version],
+            label: format!("Fabric {version}"),
+            target: crate::lock::ModrinthTarget::mods(version),
+        };
+        // The server, its API and the plugins' asked at once.
+        let urls: Vec<String> = [
+            (&plugin_kind, &r.plugins, req.lock.map(|l| &l.plugins)),
+            (&mod_kind, &r.mods, req.lock.map(|l| &l.mods)),
+        ]
+        .into_iter()
+        .filter(|_| !req.locked)
+        .flat_map(|(kind, list, locked)| self.unlocked_urls(kind, list, locked))
+        .collect();
+        let (server, mut answers) = self.ahead(&urls, || {
+            self.server(req, progress, &invalid, &stale, &mut downloads, &mut fetches)
+        })?;
+        let (server, peeked) = server;
         for f in &r.server.seed_files {
             let check = Check {
                 sha256: Some(f.sha256),
@@ -311,23 +362,6 @@ impl Resolver<'_> {
         };
 
         // Plugins and mods, in recipe order.
-        let kind = &r.server.kind;
-        let version = r.server.version().unwrap_or_default();
-        let plugin_kind = JarKind {
-            key: "plugins",
-            loaders: match kind {
-                ServerType::Folia => &modrinth::FOLIA_LOADERS,
-                ServerType::Velocity => &modrinth::VELOCITY_LOADERS,
-                _ => &modrinth::SERVER_LOADERS,
-            },
-            game_versions: Vec::new(),
-            label: match kind {
-                ServerType::Folia => "Folia".into(),
-                ServerType::Velocity => "Velocity".into(),
-                _ => "Paper/Bukkit".into(),
-            },
-            target: crate::lock::ModrinthTarget::plugins(kind),
-        };
         let (mut plugins, plugins_pending) = self.jars(
             req,
             &plugin_kind,
@@ -336,16 +370,10 @@ impl Resolver<'_> {
             progress,
             &invalid,
             &stale,
+            &mut answers,
             &mut downloads,
             &mut fetches,
         )?;
-        let mod_kind = JarKind {
-            key: "mods",
-            loaders: &modrinth::FABRIC_LOADERS,
-            game_versions: vec![version],
-            label: format!("Fabric {version}"),
-            target: crate::lock::ModrinthTarget::mods(version),
-        };
         let (mut mods, mods_pending) = self.jars(
             req,
             &mod_kind,
@@ -354,6 +382,7 @@ impl Resolver<'_> {
             progress,
             &invalid,
             &stale,
+            &mut answers,
             &mut downloads,
             &mut fetches,
         )?;
@@ -493,6 +522,74 @@ impl Resolver<'_> {
             Err(Fail::Exhausted(m)) => Err(download_failed(url, m)),
             Err(Fail::Fatal(e)) => Err(e),
         }
+    }
+
+    /// Runs `work` while `urls` are asked for on at most [`fetch::THREADS`] threads; what it gave
+    /// and the answers. Its failure is the error, whatever the answers, and no request starts after
+    /// it.
+    fn ahead<T>(&self, urls: &[String], work: impl FnOnce() -> Result<T>) -> Result<(T, Answers)> {
+        let next = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let workers: Vec<_> = (0..fetch::THREADS.min(urls.len()))
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut got = Vec::new();
+                        while !stop.load(Ordering::SeqCst)
+                            && let Some(url) = urls.get(next.fetch_add(1, Ordering::SeqCst))
+                        {
+                            got.push((url.clone(), self.api_get(url)));
+                        }
+                        got
+                    })
+                })
+                .collect();
+            let done = work();
+            stop.store(done.is_err(), Ordering::SeqCst);
+            let got: Vec<_> = workers.into_iter().map(|w| w.join()).collect();
+            let done = done?;
+            let mut answers = Answers::default();
+            for g in got {
+                answers
+                    .0
+                    .extend(g.unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+            }
+            Ok((done, answers))
+        })
+    }
+
+    /// The Modrinth requests that resolving `list` beside `locked` takes, each once.
+    fn unlocked_urls(
+        &self,
+        kind: &JarKind,
+        list: &[Plugin],
+        locked: Option<&Vec<LockedPlugin>>,
+    ) -> Vec<String> {
+        let mut urls = Vec::new();
+        for p in list {
+            let Plugin::Modrinth { project, .. } = p else {
+                continue;
+            };
+            let is_locked = locked.is_some_and(|l| l.iter().any(|l| l.resolves(p, &kind.target)));
+            // An invalid project is refused where its turn comes, never asked for.
+            if is_locked || !modrinth::valid_project(project) {
+                continue;
+            }
+            let url = self.modrinth_url(kind, project);
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+        urls
+    }
+
+    fn modrinth_url(&self, kind: &JarKind, project: &str) -> String {
+        modrinth::versions_url_for(
+            &self.endpoints.modrinth,
+            project,
+            kind.loaders,
+            &kind.game_versions,
+        )
     }
 
     /// A 2xx body, else `download_failed`.
@@ -675,6 +772,7 @@ impl Resolver<'_> {
         progress: &mut dyn FnMut(String),
         invalid: &dyn Fn(String) -> PropelError,
         stale: &dyn Fn(String) -> PropelError,
+        answers: &mut Answers,
         downloads: &mut u32,
         fetches: &mut Fetches,
     ) -> Result<(Vec<LockedPlugin>, Pending)> {
@@ -694,11 +792,19 @@ impl Resolver<'_> {
                             return Err(stale(format!("modrinth:{project}@{version} is not locked")));
                         }
                         None => {
-                            *downloads += 1;
-                            let (entry, check) =
-                                self.modrinth(i, kind, project, version, progress, invalid)?;
-                            if let LockedPlugin::Modrinth { url, .. } = &entry {
-                                pending.push((out.len(), fetches.add(url, check)));
+                            let (mut entry, check) =
+                                self.modrinth(i, kind, project, version, answers, progress, invalid)?;
+                            if let LockedPlugin::Modrinth {
+                                url, sha512, sha256, ..
+                            } = &mut entry
+                            {
+                                match self.store.lookup_sha512(sha512) {
+                                    Some(have) => *sha256 = have,
+                                    None => {
+                                        *downloads += 1;
+                                        pending.push((out.len(), fetches.add(url, check)));
+                                    }
+                                }
                             }
                             out.push(entry);
                             continue;
@@ -1130,12 +1236,14 @@ impl Resolver<'_> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn modrinth(
         &self,
         i: usize,
         kind: &JarKind,
         project: &str,
         version: &str,
+        answers: &mut Answers,
         progress: &mut dyn FnMut(String),
         invalid: &dyn Fn(String) -> PropelError,
     ) -> Result<(LockedPlugin, Check)> {
@@ -1146,13 +1254,8 @@ impl Resolver<'_> {
             )));
         }
         progress(format!("Resolving modrinth:{project}@{version}"));
-        let url = modrinth::versions_url_for(
-            &self.endpoints.modrinth,
-            project,
-            kind.loaders,
-            &kind.game_versions,
-        );
-        let body = match self.api_get(&url)? {
+        let url = self.modrinth_url(kind, project);
+        let body = match answers.take(&url).unwrap_or_else(|| self.api_get(&url))? {
             ApiReply::Ok(b) => b,
             ApiReply::Status(404, _) => {
                 return Err(invalid(format!(

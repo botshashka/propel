@@ -252,3 +252,52 @@ fn derived_names_round_trip() {
     assert_eq!(op_suffix("op_01ABC"), "01ABC");
     assert_eq!(op_suffix("x"), "x");
 }
+
+#[test]
+fn a_blob_checked_by_sha512_is_found_by_it_while_it_is_there() {
+    let (_d, s) = store();
+    let sha256 = Sha256Hex::of(b"jar");
+    let sha512 = Sha512Hex(sha2::Sha512::digest(b"jar").into());
+    assert_eq!(s.lookup_sha512(&sha512), None);
+    // Ingested without one, it isn't known by it.
+    s.ingest(&b"jar"[..], &Check::default()).unwrap();
+    assert_eq!(s.lookup_sha512(&sha512), None);
+    let want = Check {
+        sha512: Some(sha512),
+        ..Check::default()
+    };
+    s.ingest(&b"jar"[..], &want).unwrap();
+    assert_eq!(s.lookup_sha512(&sha512), Some(sha256));
+    assert_eq!(
+        s.sha512_index(&sha512),
+        s.home.join("blobs/sha512").join(sha512.to_string())
+    );
+    // A content that fails its check is not recorded.
+    let other = Sha512Hex([7; 64]);
+    let bad = Check {
+        sha512: Some(other),
+        ..Check::default()
+    };
+    s.ingest(&b"jar"[..], &bad).unwrap_err();
+    assert_eq!(s.lookup_sha512(&other), None);
+    // Neither an unreadable entry nor one whose blob was removed is an answer.
+    std::fs::write(s.sha512_index(&other), b"not a digest").unwrap();
+    assert_eq!(s.lookup_sha512(&other), None);
+    std::fs::remove_file(s.blob(&sha256)).unwrap();
+    assert_eq!(s.lookup_sha512(&sha512), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_index_that_cannot_be_written_never_fails_an_ingest() {
+    let (_d, s) = store();
+    std::fs::create_dir_all(s.home.join("blobs")).unwrap();
+    std::fs::write(s.sha512_index_dir(), b"in the way").unwrap();
+    let want = Check {
+        sha512: Some(Sha512Hex(sha2::Sha512::digest(b"jar").into())),
+        ..Check::default()
+    };
+    let (sha, _) = s.ingest(&b"jar"[..], &want).unwrap();
+    assert!(s.blob(&sha).is_file());
+    assert_eq!(s.lookup_sha512(&want.sha512.unwrap()), None);
+}

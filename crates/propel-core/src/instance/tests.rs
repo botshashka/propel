@@ -707,3 +707,75 @@ fn a_gvisor_spawn_spec_records_its_backend() {
     assert_eq!(back.gvisor, s.gvisor);
     assert!(serde_json::to_value(spec()).unwrap().get("gvisor").is_none());
 }
+
+/// A host of plain numbers: the pool's pages come out of `MemAvailable`, a page is free unless held.
+struct PoolHost {
+    ram: u64,
+    pool: std::cell::Cell<u64>,
+    grown: std::cell::Cell<u64>,
+    /// Every `nr_hugepages` written.
+    writes: std::cell::RefCell<Vec<u64>>,
+}
+
+impl crate::hugepool::PoolSys for PoolHost {
+    fn total(&self) -> Result<u64> {
+        Ok(self.pool.get())
+    }
+    fn usable(&self) -> Result<u64> {
+        Ok(self.pool.get())
+    }
+    fn set_total(&self, n: u64) -> Result<()> {
+        self.pool.set(n);
+        self.writes.borrow_mut().push(n);
+        Ok(())
+    }
+    fn grown(&self) -> u64 {
+        self.grown.get()
+    }
+    fn set_grown(&self, n: u64) -> Result<()> {
+        self.grown.set(n);
+        Ok(())
+    }
+    fn fixed(&self) -> bool {
+        false
+    }
+    fn mem_available(&self) -> Option<u64> {
+        Some(self.ram - self.pool.get() * crate::hugepool::PAGE_BYTES)
+    }
+}
+
+/// The pages the last instance left behind are still there for the hot tier of the build (or the
+/// checkpoint) that is admitted next, unless its VM needs their RAM.
+#[test]
+fn a_ram_admission_takes_idle_hugepages_only_when_short() {
+    let gib = 1u64 << 30;
+    let pages = 2 * gib / crate::hugepool::PAGE_BYTES;
+    let host = |ram| PoolHost {
+        ram,
+        pool: pages.into(),
+        grown: pages.into(),
+        writes: Default::default(),
+    };
+    let none = || (0, 0);
+    // A build's VM and staging copy fit beside the pool: it is not touched, and neither does the
+    // hot tier after them have to grow it.
+    let h = host(8 * gib);
+    room_on(&h, &none, 0, 4 * gib, RamUse::Build).unwrap();
+    crate::hugepool::ensure_usable(&h, &|| pages, &|| 0, 64).unwrap();
+    assert_eq!((h.pool.get(), h.writes.borrow().len()), (pages, 0));
+    // A checkpoint asks for both at once.
+    room_on(&h, &none, pages, 2 * gib, RamUse::CheckpointStaging).unwrap();
+    assert!(h.writes.borrow().is_empty(), "{:?}", h.writes.borrow());
+    // Short of RAM, the pool goes first, and that is enough.
+    let h = host(5 * gib);
+    room_on(&h, &none, 0, 4 * gib, RamUse::Build).unwrap();
+    assert_eq!((h.pool.get(), h.grown.get()), (0, 0));
+    // What live instances were promised stays, however short.
+    let h = host(5 * gib);
+    let e = room_on(&h, &|| (pages, 0), 0, 4 * gib, RamUse::Build).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted, "{e}");
+    assert_eq!(h.pool.get(), pages);
+    // Short even without the pool: refused.
+    let e = room_on(&host(4 * gib), &none, 0, 4 * gib, RamUse::Build).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted, "{e}");
+}
