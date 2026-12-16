@@ -43,6 +43,8 @@ fn the_sweep_removes_what_interrupted_work_left_and_keeps_ready_hot_tiers() {
     touch(&store.images_dir().join("sha256-keep.ext4"), 1);
     touch(&store.blobs_dir().join(".blob.tmp"), 1);
     touch(&store.blobs_dir().join("keep"), 1);
+    touch(&store.sha512_index_dir().join(".entry.tmp"), 1);
+    touch(&store.sha512_index_dir().join("keep"), 1);
     let a = snapshot(&store, A, 4096);
     touch(&store.snapshot_dir(A).join(".mem.chunks.tmp"), 1);
     // Hot files: A's is kept; B's is the wrong size; C has no manifest; a file of the other
@@ -70,7 +72,7 @@ fn the_sweep_removes_what_interrupted_work_left_and_keeps_ready_hot_tiers() {
         s,
         Swept {
             staging: 3,
-            scratch: 4,
+            scratch: 5,
             hot_files: 4,
         }
     );
@@ -78,6 +80,7 @@ fn the_sweep_removes_what_interrupted_work_left_and_keeps_ready_hot_tiers() {
     assert!(store.hot_path(&HotKind::Hugetlbfs, D).exists());
     assert!(store.images_dir().join("sha256-keep.ext4").exists());
     assert!(store.blobs_dir().join("keep").exists());
+    assert!(store.sha512_index_dir().join("keep").exists());
     assert!(store.snapshot_dir(A).join(store::MANIFEST).exists());
     assert_eq!(run(&store), Swept::default(), "idempotent");
 }

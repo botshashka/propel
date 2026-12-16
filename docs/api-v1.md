@@ -70,7 +70,7 @@ The CLI uses this socket by default (`--host unix:PATH` or `PROPEL_HOST` to poin
 | Token file | `$PROPEL_HOME/api-token`, which is `/var/lib/propel/api-token` for the system daemon. Mode `0640`, owner `root:propel` |
 | Token | 32 random bytes, hex-encoded, written on the daemon's first start. An existing file is kept, but its mode and owner are reset to `0640 root:propel` on every start |
 | Missing or wrong token | `401` `unauthorized` (CLI exit 3), with `WWW-Authenticate: Bearer`, `Propel-Api: 1` and `Connection: close`: the connection is closed after it |
-| Connections | at most 256 at once; past that, new ones wait in the kernel's backlog. A connection with no request in flight and nothing written to it for **30 s** is closed (one that connects and sends nothing, or trickles a request's head, included); a request in flight, however long, or a stream's keepalives keep it open |
+| Connections | at most 256 at once; past that, new ones wait in the kernel's backlog. A connection with no request in flight and nothing written to it for **30 s** is closed (one that connects and sends nothing, or trickles a request's head, included); a request in flight, however long, or a stream's keepalives keep it open. A blob download is kept open by the bytes its client takes: one that takes none for that long is closed |
 
 The TCP listener lets clients without Unix-socket support talk to Propel: Java's `HttpClient`,
 Kotlin, Node `fetch`, Python and `curl`.
@@ -439,7 +439,8 @@ This route is cheap and never fails. It returns the [Health](#health) object. Cl
 Blobs carry a recipe's local inputs (`path` plugins, `files`, the `world` directory's deterministic
 tar) from the client to the daemon, and the jars of [resolved plugins](#plugins) back. They are
 content-addressed by sha256. A blob that no snapshot's recipe uses stays until the next
-[prune](#post-v1snapshotsprune).
+[prune](#post-v1snapshotsprune). Whoever may use the API can read every blob whose digest they know,
+Velocity's forwarding secret included (its digest is in `propel.lock`).
 
 #### `HEAD /v1/blobs/sha256:{hex}`
 
@@ -530,13 +531,14 @@ requested plugin, in the request's order.
               "bytes": 6609382}]}
 ```
 
-**Errors.** The first in the request's order, and nothing is returned for the others; jars that were
-downloaded stay in the store.
+**Errors.** Every plugin is looked up before any jar is downloaded: the error is the first failed lookup
+in the request's order, else the first failed download. Nothing is returned for the others; jars that
+were downloaded stay in the store.
 
 | code | when |
 |---|---|
-| `400 invalid_argument` | malformed JSON, an unknown field or server software, a plugin that isn't one of the two forms or is a local path. The message names every such plugin (`plugins[2]: …`) |
-| `422 recipe_invalid` | Modrinth has no such project or version for this server, a plugin can't run on Folia, or `lock` isn't a lock |
+| `400 invalid_argument` | malformed JSON, an unknown field or server software, a plugin that isn't one of the two forms or is a local path. The message names every plugin that can't be one (`plugins[2]: …`); one of another JSON shape fails the whole body (`request body: …`) |
+| `422 recipe_invalid` | Modrinth has no such project or version for this server, a plugin can't run on Folia, two different jars have one file name, a file name (Modrinth's or the `lock`'s) is no plain `.jar` name, or `lock` isn't a lock |
 | `409 in_use` | the store is held exclusively (`snapshots rm` / `prune` / `warm` running) |
 | `503 download_failed` | an API or a download failed after its retries, or a jar isn't what its digest says |
 
@@ -685,7 +687,7 @@ daemon sends the full report:
 
 | field | type | |
 |---|---|---|
-| `removed` | `[string]` | snapshot ids, and paths relative to the store (`images/…`, `blobs/sha256/…`, `recipes/…`) |
+| `removed` | `[string]` | snapshot ids, and paths relative to the store (`images/…`, `blobs/sha256/…`, `blobs/sha512/…`, `recipes/…`) |
 | `freed_bytes` | integer | |
 | `dry_run` | bool | |
 | `details` | `[{what, reason, bytes, detail?}]` | one per removed item. `reason` is one of `leftover`, `broken`, `invalid`, `lost`, `expired`, `stale`, `corrupt`, `superseded`, `orphan_hot`, `unreferenced` |
@@ -1045,7 +1047,9 @@ reconnects let back in), the guest is paused, snapshotted and killed — never r
 tier is filled, the manifest committed, and the successor restored from the new snapshot into the
 same slot and ports; the held reconnects are spliced into it. The forks come next, and only then
 does the snapshot's disk tier start being written in the background (as for a build) — or at
-once, should the successor or the forks fail after the commit.
+once, should the successor or the forks fail after the commit. With `restore_successor: false` nobody
+is transferred: the players are disconnected, connections held meanwhile are closed, and the slot is
+free before the forks start.
 
 **Response:** `201` and
 

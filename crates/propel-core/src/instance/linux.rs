@@ -111,8 +111,8 @@ pub fn outstanding_here(root: &Path, except: &[&str]) -> (u64, u64) {
 
 /// An admitted instance's reservation (`reserved.json`). Dropping it removes the record: the
 /// promise is gone, while the pages it was promised stay in the pool for the next spawn (the
-/// daemon shrinks the pool to its baseline when it stops; builds' cold boots and `snapshots
-/// rm`/`prune` shrink it too).
+/// daemon shrinks the pool to its baseline when it stops; a RAM admission that is short without
+/// them and `snapshots rm`/`prune` shrink it too).
 #[derive(Debug)]
 pub struct Admission {
     dir: PathBuf,
@@ -152,8 +152,8 @@ pub fn release_pool(run_dir: &Path, linger: u64) {
 
 /// Admits instance `id` (directory `dir`) under the host-wide hot-tier lock: its worst case on
 /// top of every live instance's unconsumed promise must fit — the 2 MiB pool is grown for it
-/// (never past what 4 KiB guests were promised in RAM), RAM is checked against `MemAvailable`
-/// once the pool handed back what nothing holds — else `capacity_exhausted`.
+/// (never past what 4 KiB guests were promised in RAM), RAM is checked against `MemAvailable`,
+/// where it is short once the pool handed back what nothing holds — else `capacity_exhausted`.
 pub fn admit(run_dir: &Path, dir: &Path, id: &str, res: Reservation) -> Result<Admission> {
     admit_over(run_dir, dir, id, res, &mut None)
 }
@@ -210,8 +210,8 @@ impl Drop for Placeholder {
     }
 }
 
-/// Checks, under the hot-tier lock, that `ram` more bytes of RAM for `what` (once the pool handed
-/// back what nothing holds) and then `pages` more 2 MiB pages (the pool grown for them, leaving
+/// Checks, under the hot-tier lock, that `ram` more bytes of RAM for `what` (where it is short,
+/// once the pool handed back what nothing holds) and then `pages` more 2 MiB pages (the pool grown for them, leaving
 /// that RAM) fit on top of every live instance's unconsumed promise: a checkpoint's staging
 /// copy, hot tier and forks, admitted before it drains anyone. Each of `hold` (the staging copy,
 /// each fork's reservation) is then recorded as a [`Placeholder`], under the same lock, until
@@ -952,11 +952,11 @@ impl Live {
         })
     }
 
-    /// [`Live::hold`], also handing the live VM back once `interrupt` returns `true`. It is what
-    /// the thread waits in between two checks of the stop flag and the VM's health: it takes at
-    /// most the tick it is given, and returns as soon as it has a reason to (both are checked once
-    /// more before the VM is handed back).
-    pub fn hold_until(mut self, interrupt: &dyn Fn(Duration) -> bool) -> Ended {
+    /// [`Live::hold`], also handing the live VM back once `wait` returns `true`. `wait` is the
+    /// pause between two checks of the stop flag and the VM's health: it blocks for the tick it is
+    /// given, or until it has a reason to return `true` (both are checked once more before the VM
+    /// is handed back).
+    pub fn hold_until(mut self, wait: &dyn Fn(Duration) -> bool) -> Ended {
         let mut last_stats = Instant::now();
         let mut interrupted = false;
         loop {
@@ -994,7 +994,7 @@ impl Live {
             if interrupted {
                 return Ended::Interrupted(Box::new(self));
             }
-            interrupted = interrupt(MONITOR);
+            interrupted = wait(MONITOR);
         }
     }
 

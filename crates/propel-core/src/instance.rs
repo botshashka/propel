@@ -816,9 +816,9 @@ pub fn admit_ram(
 /// Admits reservation `res` on `sys` beside what live instances still hold (`live()`: their
 /// unconsumed `(pages, bytes)`, read afresh at each check, since they keep faulting): a 2 MiB
 /// pool grown for its worst case (never past what 4 KiB guests were promised in RAM), or RAM
-/// checked against `MemAvailable` once the pool handed back what nothing holds — else
-/// `capacity_exhausted`. The daemon's [`linux::admit`] runs it under the hot-tier lock; the host
-/// model (`hostmodel`, a test) runs it against a simulated host.
+/// checked against `MemAvailable` ([`admit_ram`]) — else `capacity_exhausted`. The daemon's
+/// [`linux::admit`] runs it under the hot-tier lock; the host model (`hostmodel`, a test) runs it
+/// against a simulated host.
 pub fn admit_on(
     sys: &dyn crate::hugepool::PoolSys,
     live: &dyn Fn() -> (u64, u64),
@@ -865,10 +865,10 @@ pub fn admit_on(
     }
 }
 
-/// Checks on `sys` that `ram` more bytes for `what` (once the pool handed back what nothing
-/// holds) and then `pages` more 2 MiB pages (the pool grown for them, leaving that RAM) fit on
-/// top of what live instances still hold (`live()`, as in [`admit_on`]): a checkpoint's staging
-/// copy, hot tier and forks, a hibernate's staging copy, a build's VMs.
+/// Checks on `sys` that `ram` more bytes for `what` ([`admit_ram`]) and then `pages` more 2 MiB
+/// pages (the pool grown for them, leaving that RAM) fit on top of what live instances still hold
+/// (`live()`, as in [`admit_on`]): a checkpoint's staging copy, hot tier and forks, a hibernate's
+/// staging copy, a build's VMs.
 pub fn room_on(
     sys: &dyn crate::hugepool::PoolSys,
     live: &dyn Fn() -> (u64, u64),
@@ -878,7 +878,8 @@ pub fn room_on(
 ) -> Result<()> {
     if ram > 0 {
         let (keep, bytes) = live();
-        admit_ram(sys, keep, bytes, ram, what)?;
+        // What `pages` is about to take stays: handed back, it would only be grown again.
+        admit_ram(sys, keep + pages, bytes, ram, what)?;
     }
     if pages > 0 {
         crate::hugepool::ensure_usable(

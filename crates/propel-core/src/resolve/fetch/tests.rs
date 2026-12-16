@@ -265,12 +265,12 @@ fn fetch_all_downloads_side_by_side_in_queue_order() {
     let h = http(t.clone());
     let mut f = Fetches::default();
     for (i, b) in bodies.iter().enumerate().take(8) {
-        assert_eq!(f.want(&s, &url(i), check_of(b)), 1);
+        f.want(&s, &url(i), check_of(b));
     }
     // Queued or stored already: not again.
-    assert_eq!(f.want(&s, "https://mirror.test/0.jar", check_of(&bodies[0])), 0);
+    f.want(&s, "https://mirror.test/0.jar", check_of(&bodies[0]));
     let tofu = f.add(&url(8), Check::default());
-    assert_eq!(tofu, 8);
+    assert_eq!((tofu, f.downloads), (8, 9));
     let mut seen = Vec::new();
     let got = resolver(&h, &s)
         .fetch_all(&f.jobs, &mut |m| seen.push(m))
@@ -281,11 +281,9 @@ fn fetch_all_downloads_side_by_side_in_queue_order() {
     want.sort();
     assert_eq!(seen, want);
     assert_eq!(t.urls().len(), 9);
-    assert_eq!(
-        Fetches::default().want(&s, &url(0), check_of(&bodies[0])),
-        0,
-        "stored"
-    );
+    let mut f = Fetches::default();
+    f.want(&s, &url(0), check_of(&bodies[0]));
+    assert!(f.jobs.is_empty() && f.downloads == 0, "stored");
     assert!(resolver(&h, &s).fetch_all(&[], &mut |_| {}).unwrap().is_empty());
 }
 

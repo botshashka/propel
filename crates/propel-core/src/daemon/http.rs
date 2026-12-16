@@ -282,10 +282,7 @@ async fn health(State(app): State<App>) -> Result<Response, ApiError> {
 
 /// `sha256:<hex>` (or bare hex) → the digest.
 fn parse_sha(s: &str) -> Result<Sha256Hex, ApiError> {
-    s.strip_prefix("sha256:")
-        .unwrap_or(s)
-        .parse()
-        .map_err(|_| invalid(format!("{s:?} is not sha256:<64 hex digits>")))
+    Sha256Hex::from_api(s).map_err(invalid)
 }
 
 /// `GET`, and `HEAD` too: axum answers that with the same status and headers, and no body.

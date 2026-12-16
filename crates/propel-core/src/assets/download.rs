@@ -149,6 +149,9 @@ pub fn retryable_status(status: u16) -> bool {
     status == 429 || (500..=599).contains(&status)
 }
 
+/// How long a pause between two tries lasts before it looks again whether its outcome is wanted.
+const PAUSE_STEP: Duration = Duration::from_millis(100);
+
 /// Retrying GETs over a [`Transport`].
 pub struct Http {
     pub transport: Arc<dyn Transport>,
@@ -195,7 +198,29 @@ impl Http {
         }
     }
 
-    fn retrying<T>(&self, mut attempt: impl FnMut() -> Step<T>) -> Result<T, Fail> {
+    /// Waits `d` before another try; `false` as soon as `wanted` says that nobody needs it.
+    fn pause(&self, d: Duration, wanted: Option<&dyn Fn() -> bool>) -> bool {
+        let Some(wanted) = wanted else {
+            (self.sleep)(d);
+            return true;
+        };
+        let mut left = d;
+        while wanted() {
+            if left.is_zero() {
+                return true;
+            }
+            let step = left.min(PAUSE_STEP);
+            (self.sleep)(step);
+            left -= step;
+        }
+        false
+    }
+
+    fn retrying<T>(
+        &self,
+        wanted: Option<&dyn Fn() -> bool>,
+        mut attempt: impl FnMut() -> Step<T>,
+    ) -> Result<T, Fail> {
         let mut last = String::new();
         for n in 1..=self.policy.attempts {
             match attempt() {
@@ -203,8 +228,10 @@ impl Http {
                 Step::Stop(f) => return Err(f),
                 Step::Retry { why, retry_after } => {
                     last = why;
-                    if n < self.policy.attempts {
-                        (self.sleep)(self.policy.delay(n, retry_after.as_deref()));
+                    if n < self.policy.attempts
+                        && !self.pause(self.policy.delay(n, retry_after.as_deref()), wanted)
+                    {
+                        return Err(Fail::Exhausted(format!("{last}, and no longer needed")));
                     }
                 }
             }
@@ -234,7 +261,7 @@ impl Http {
     /// GETs `url`, retrying 429/5xx and transport errors. Returns the first non-retryable
     /// response: 2xx as `Ok`, anything else as `Fail::Status`.
     pub fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, Fail> {
-        self.retrying(|| match self.request(url, headers) {
+        self.retrying(None, || match self.request(url, headers) {
             Ok(r) => Step::Done(r),
             Err(s) => s,
         })
@@ -259,9 +286,20 @@ impl Http {
         &self,
         url: &str,
         headers: &[(&str, &str)],
+        sink: impl FnMut(Box<dyn Read + Send>) -> Result<T, VerifyError>,
+    ) -> Result<T, Fail> {
+        self.download_while(url, headers, None, sink)
+    }
+
+    /// [`Http::download_with`] that gives up between two tries once `wanted` says `false`.
+    pub fn download_while<T>(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        wanted: Option<&dyn Fn() -> bool>,
         mut sink: impl FnMut(Box<dyn Read + Send>) -> Result<T, VerifyError>,
     ) -> Result<T, Fail> {
-        self.retrying(|| {
+        self.retrying(wanted, || {
             let r = match self.request(url, headers) {
                 Ok(r) => r,
                 Err(s) => return s,

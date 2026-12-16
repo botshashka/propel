@@ -406,10 +406,14 @@ struct Pool {
     mounts: Cell<u32>,
     created: RefCell<Vec<u64>>,
     released: RefCell<Vec<HotKind>>,
-    /// RAM held for each boot ([`HotEnv::room`]), and how many holds are still alive.
-    rooms: RefCell<Vec<u64>>,
+    /// RAM held for each boot ([`HotEnv::room`]), by its parts, and how many holds are still alive.
+    rooms: RefCell<Vec<Vec<u64>>>,
     held: Arc<std::sync::atomic::AtomicU32>,
     refuse_room: Cell<bool>,
+    /// Each staging file's size, and the holds alive once it was there ([`HotEnv::stage_ahead`]).
+    staged: RefCell<Vec<(u64, u32)>>,
+    /// What [`HotEnv::stage`] says: allocated or not, or no room on its tmpfs (`None`).
+    allocates: Cell<Option<bool>>,
 }
 
 /// A [`Pool::room`] hold: counted while alive.
@@ -431,6 +435,8 @@ impl Pool {
             rooms: RefCell::default(),
             held: Arc::default(),
             refuse_room: Cell::new(false),
+            staged: RefCell::default(),
+            allocates: Cell::new(Some(true)),
         }
     }
 
@@ -461,24 +467,45 @@ impl HotEnv for Pool {
     fn release(&self, kind: &HotKind) {
         self.released.borrow_mut().push(kind.clone());
     }
-    fn room(
+    fn stage(&self, _: &Path, _: u64) -> Result<bool> {
+        self.allocates
+            .get()
+            .ok_or_else(|| no_room("the staging tmpfs", 0))
+    }
+    fn stage_ahead(
         &self,
+        path: &Path,
         bytes: u64,
-        what: crate::instance::RamUse,
-    ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
+        room: Option<snapshots::hot::Hold>,
+    ) -> snapshots::hot::Staging {
+        let s = snapshots::hot::Staging::over(self.stage(path, bytes), room);
+        let held = self.held.load(std::sync::atomic::Ordering::SeqCst);
+        self.staged.borrow_mut().push((bytes >> 20, held));
+        s
+    }
+    fn room(&self, parts: &[u64], what: crate::instance::RamUse) -> Result<Vec<snapshots::hot::Hold>> {
         assert_eq!(what, crate::instance::RamUse::Build);
-        self.rooms.borrow_mut().push(bytes >> 20);
+        self.rooms
+            .borrow_mut()
+            .push(parts.iter().map(|b| b >> 20).collect());
         if self.refuse_room.get() {
-            return Err(PropelError::CapacityExhausted {
-                unit: "MiB".into(),
-                resource: what.resource().into(),
-                need: bytes >> 20,
-                available: 0,
-                retry_after_s: 1,
-            });
+            return Err(no_room(what.resource(), parts.iter().sum::<u64>() >> 20));
         }
-        self.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(Some(Box::new(Held(self.held.clone()))))
+        let hold = |_: &u64| {
+            self.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            snapshots::hot::Hold::new(Held(self.held.clone()))
+        };
+        Ok(parts.iter().map(hold).collect())
+    }
+}
+
+fn no_room(resource: &str, need: u64) -> PropelError {
+    PropelError::CapacityExhausted {
+        unit: "MiB".into(),
+        resource: resource.into(),
+        need,
+        available: 0,
+        retry_after_s: 1,
     }
 }
 
@@ -2183,6 +2210,8 @@ fn a_gvisor_build_skips_prep_and_keeps_the_checkpoints_pages_meta() {
     let (r, _) = fx.build_with(online(), &fx.recipe(&text), None, &BuildOptions::default());
     let b = r.unwrap();
     let m = snapshots::load(&fx.store, &b.manifest.id).unwrap();
+    // `runsc` writes its own files: nothing is allocated for it.
+    assert!(fx.pool.staged.borrow().is_empty() && !m.stats.contains_key("stage_ms"));
     assert_eq!(m.stats.get("prep_ms"), Some(&Value::Null));
     assert!(!m.stats.contains_key("prep_gc_ms"));
     let pm = m.artifacts.pages_meta().unwrap();
@@ -2212,12 +2241,32 @@ fn every_boot_holds_its_ram_until_the_vm_is_gone_or_never_starts() {
     let fx = Fx::new();
     let built = fx.build(&BuildOptions::default());
     let mib = u64::from(built.manifest.fingerprint.memory_mib);
-    // The bake's VM; the snapshot VM and its staging copy (plus the vmstate's 16 MiB).
-    assert_eq!(*fx.pool.rooms.borrow(), [mib, 2 * mib + 16]);
+    // The bake's VM; the snapshot VM (plus the vmstate's 16 MiB) and its staging copy.
+    assert_eq!(*fx.pool.rooms.borrow(), [vec![mib], vec![mib + 16, mib]]);
+    // Once allocated, the copy's file holds its RAM itself: only the VM's stays held.
+    assert_eq!(*fx.pool.staged.borrow(), [(mib, 1)]);
+    assert!(built.manifest.stats.contains_key("stage_ms"));
     // Hugepages that nothing holds are left for the hot tier ([`HotEnv::room`] takes them back when
     // it is short).
     assert!(fx.pool.released.borrow().is_empty());
     assert_eq!(fx.pool.held.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // A file that is only sized takes its RAM as it is written: held until the VM is gone.
+    let fx = Fx::new();
+    fx.pool.allocates.set(Some(false));
+    fx.build(&BuildOptions::default());
+    assert_eq!(*fx.pool.staged.borrow(), [(mib, 2)]);
+    assert_eq!(fx.pool.held.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // No room for the file after all: the VM goes, and nothing stays behind.
+    let fx = Fx::new();
+    fx.pool.allocates.set(None);
+    let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+    assert_eq!(r.unwrap_err().code(), ErrorCode::CapacityExhausted);
+    assert_eq!(fx.calls().boots.len(), 1);
+    assert_eq!(fx.calls().snapshots, 0);
+    assert_eq!(fx.pool.held.load(std::sync::atomic::Ordering::SeqCst), 0);
+    fx.assert_clean();
 
     let fx = Fx::new();
     fx.pool.refuse_room.set(true);
@@ -2466,12 +2515,13 @@ mod fast {
         let (bakes, _, events) = built("plugins = [\"./plugins\"]\n", "bake = false\n");
         assert_eq!(bakes, 0, "{events:?}");
         assert!(has(&events, "single boot: no bake"), "{events:?}");
-        // Which gives the first start's writes no more room.
-        let (bakes, _, events) = built(
+        // Which gives the first start's writes no more room. The bake it takes then is that same
+        // start: without egress.
+        let (bakes, egress, events) = built(
             "plugins = [\"./plugins\"]\n[vm]\nrun_mib = 128\n",
             "bake = false\n",
         );
-        assert_eq!(bakes, 1);
+        assert_eq!((bakes, egress), (1, vec![LaunchEgress::None]));
         assert!(has(&events, "vm.run_mib 128 is below the 256 MiB"), "{events:?}");
         // Too little RAM for the first start's writes.
         let (bakes, _, events) = r_of("[vm]\nrun_mib = 128\n");

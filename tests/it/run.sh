@@ -1127,6 +1127,7 @@ baseline_ok() {
   [ "$(fc_n)" = 0 ] || die "$tag: firecracker running"
   [ -z "$(sudo ls -A /var/lib/propel/snapshots/.staging 2> /dev/null)" ] || die "$tag: snapshot staging left"
   [ -z "$(sudo ls -A /run/propel/shm/staging 2> /dev/null)" ] || die "$tag: shm staging left"
+  [ -z "$(sudo ls -A /run/propel/dump 2> /dev/null)" ] || die "$tag: dump staging left"
   if sudo ls -A /var/lib/propel/images | grep -E '^\.'; then die "$tag: a scratch image is left"; fi
   [ -z "$(sudo ls -A "$INSTANCES" 2> /dev/null)" ] || { sudo ls -la "$INSTANCES"; die "$tag: instance dirs left"; }
   [ "$(hp Rsvd)" = "$(hot_holes)" ] || die "$tag: $(hp Rsvd) hugepages reserved, not the hot files' $(hot_holes)"
@@ -2071,7 +2072,7 @@ cmd_it17() {
   local -a pids=()
   trap 'for p in "${pids[@]}"; do kill "$p" 2> /dev/null; done
     sp kill --all > /dev/null 2>&1; sp volumes rm --force it17-world > /dev/null 2>&1
-    sp snapshots rm --force midgame > /dev/null 2>&1
+    sp snapshots rm --force midgame > /dev/null 2>&1; sp snapshots rm --force it17-layer > /dev/null 2>&1
     for n in $(seq 1 "${IT17_SNAPS:-8}"); do sp snapshots rm --force "it17p-$n" > /dev/null 2>&1; done; true' EXIT
   daemon_flags
 
@@ -2127,7 +2128,23 @@ cmd_it17() {
   spawn_into "$g" midgame || die "IT-17: spawn midgame failed"
   probe "$g" /bump | jq -e '.mem == 3' > /dev/null || die "IT-17: a fresh midgame instance isn't at the checkpoint's state"
   kill_inst "$g"
-  kill_inst "$r"
+  # A checkpoint that nothing follows: the instance ends with it, its slot and port free, and its
+  # fork (which needs no successor either) is at its state. The CLI has no flag for it.
+  g=$IT/it17-layer.json
+  sudo curl -fsS --max-time 60 --unix-socket "$SOCK" -H 'content-type: application/json' \
+    -d '{"name": "it17-layer", "restore_successor": false, "spawn": 1}' \
+    "http://propel/v1/instances/$(id_of "$r")/checkpoint" > "$g" || die "IT-17: the checkpoint without a successor failed"
+  jq -e '.snapshot.name == "it17-layer" and (has("instance") | not) and .transferred == 0
+    and (has("fork_error") | not) and (.forks | length) == 1 and .forks[0].state == "ready"
+    and .timings_ms.blink == null' "$g" > /dev/null || { jq . "$g" >&2; die "IT-17: the answer without a successor"; }
+  jq '.forks[0]' "$g" > "$g.fork"
+  sp --json ls --all | jq -e --arg id "$(id_of "$r")" --arg f "$(id_of "$g.fork")" \
+    'all(.[]; .id != $id) and any(.[]; .id == $f)' > /dev/null \
+    || die "IT-17: the instance outlived a checkpoint without a successor"
+  probe "$g.fork" /bump | jq -e '.mem == 4' > /dev/null || die "IT-17: the layer's fork isn't at its state"
+  kill_inst "$g.fork"
+  disk_ready it17-layer
+  sp snapshots rm it17-layer > /dev/null || die "IT-17: snapshots rm it17-layer"
   no_half_open "IT-17 after the kills" "$port"
   record "$succ" it17 "{blink_ms: $(jq .timings_ms.blink "$s"), snap_total_ms: $(jq .timings_ms.total "$s"), snap_timings_ms: $(jq -c .timings_ms "$s"), transferred: 2}"
   # A volume-backed instance: durable_ineligible (exit 6), untouched.

@@ -995,7 +995,7 @@ impl Backend for FakeBackend {
                                "metadata_version": version}),
         );
         s.snapshots.push(snap.clone());
-        let carry_on = req.restore_successor.unwrap_or(true);
+        let carry_on = req.restore_successor;
         // Nobody is sent to a successor that won't be there.
         let transferred = s.players.remove(&old.id).filter(|_| carry_on).unwrap_or(0);
         s.instances.retain(|x| x.id != old.id);

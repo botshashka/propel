@@ -834,7 +834,7 @@ pub fn snap(c: &Client, a: &SnapArgs, o: Out, out: &mut dyn Write) -> Result<()>
         spawn: forks,
         timeout_ms: a.timeout.as_millis().max(1),
         prep: a.prep,
-        restore_successor: None,
+        restore_successor: true,
     };
     let mut sp = Spinner::transient(o.ui, o.quiet || o.json, SLOW);
     sp.set_phase(&format!("Snapshotting {target}"), "players stay connected");

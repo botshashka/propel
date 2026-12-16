@@ -70,7 +70,13 @@ pub(super) struct Capture {
 /// closes it when it ends, so a job offered too late is refused at once (never left waiting
 /// for a thread that will not take it).
 #[derive(Debug, Clone, Default)]
-pub(super) struct Slot(Arc<(Mutex<SlotState>, Condvar)>);
+pub(super) struct Slot(Arc<Shared>);
+
+#[derive(Debug, Default)]
+struct Shared {
+    state: Mutex<SlotState>,
+    offered: Condvar,
+}
 
 #[derive(Debug, Default)]
 struct SlotState {
@@ -81,36 +87,36 @@ struct SlotState {
 impl Slot {
     /// Hands `job` to the instance's thread; `Err` gives it back when that thread has ended.
     pub(super) fn offer(&self, job: Job) -> std::result::Result<(), Job> {
-        let mut g = guard(&self.0.0);
+        let mut g = guard(&self.0.state);
         if g.closed {
             return Err(job);
         }
         g.job = Some(job);
-        self.0.1.notify_all();
+        self.0.offered.notify_all();
         Ok(())
     }
 
     /// The thread's side: waits at most `tick` for a job; whether there is one.
     pub(super) fn wait(&self, tick: Duration) -> bool {
-        let g = guard(&self.0.0);
-        let waited = self.0.1.wait_timeout_while(g, tick, |s| s.job.is_none());
+        let g = guard(&self.0.state);
+        let waited = self.0.offered.wait_timeout_while(g, tick, |s| s.job.is_none());
         waited.unwrap_or_else(|p| p.into_inner()).0.job.is_some()
     }
 
     /// The waiting job, if any (the thread's side, or a request that gave up).
     pub(super) fn take(&self) -> Option<Job> {
-        guard(&self.0.0).job.take()
+        guard(&self.0.state).job.take()
     }
 
     /// Whether the instance's thread has ended.
     pub(super) fn closed(&self) -> bool {
-        guard(&self.0.0).closed
+        guard(&self.0.state).closed
     }
 
     /// The thread ends: a waiting job is dropped (its request sees its sender go) and later
     /// offers are refused.
     pub(super) fn close(&self) {
-        let mut g = guard(&self.0.0);
+        let mut g = guard(&self.0.state);
         g.closed = true;
         g.job = None;
     }
@@ -265,7 +271,7 @@ impl Inner {
             .and_then(|x| x.ckpt.clone())
             .ok_or_else(|| not_running(&l))?;
         let deadline = Instant::now() + Duration::from_millis(req.timeout_ms.max(1));
-        let carry_on = req.restore_successor.unwrap_or(true);
+        let carry_on = req.restore_successor;
         let store = &self.cfg.store;
         let env = self.hot_env();
         let mut timings = CheckpointTimings::default();
@@ -356,7 +362,7 @@ impl Inner {
             |e| self.evict_idle_hot(&[parent.id.as_str()], e),
         )?;
         let staging_room = placeholders.remove(0);
-        let mut fork_rooms = placeholders;
+        let fork_rooms = placeholders;
         let mut hot_guard = HotGuard {
             path: Some(hot_path.clone()),
             kind: kind.clone(),
@@ -581,13 +587,14 @@ impl Inner {
             started_mono_ns: started,
             deadline: Some(deadline),
         };
-        let plan = self.plan(&m.id, false, Some(deadline), 0).map_err(&failed)?;
+        let mut plan = None;
         let successor = if carry_on {
+            let plan = plan.insert(self.plan(&m.id, false, Some(deadline), 0).map_err(&failed)?);
             // `spec` pushes past the snapshot's own version (the frozen one).
             let spec = SpawnSpec {
                 id: succ_id,
                 metadata: metadata.clone(),
-                ..self.spec(&plan, r.instance.name.clone(), Some(slot), &k)
+                ..self.spec(plan, r.instance.name.clone(), Some(slot), &k)
             };
             // Its network group's member is the successor from now on.
             let succ = spec.id.clone();
@@ -640,9 +647,11 @@ impl Inner {
         // 8. The forks: fresh instances of the new snapshot, all or none. Their failure is
         // reported beside what was made (the snapshot and the successor stay).
         let mut fork_error = None;
-        let forks = if req.spawn == 0 {
-            Vec::new()
-        } else {
+        let fork = || {
+            let plan = match plan {
+                Some(p) => p,
+                None => self.plan(&m.id, false, Some(deadline), 0)?,
+            };
             let k = Knobs {
                 wait_ready: true,
                 started_mono_ns: instance::mono_ns(),
@@ -658,15 +667,19 @@ impl Inner {
                 })
                 .collect();
             // Each fork takes over the room held for it.
-            let forks = self.start_all(specs, std::mem::take(&mut fork_rooms), &k);
-            drop(claim);
-            forks.unwrap_or_else(|e| {
+            self.start_all(specs, fork_rooms, &k)
+        };
+        let forks = if req.spawn == 0 {
+            // With the successor's plan, which would keep the disk tier waiting.
+            drop(fork);
+            Vec::new()
+        } else {
+            fork().unwrap_or_else(|e| {
                 crate::logln!("propel serve: checkpoint {}: forks: {e}", m.id);
                 fork_error = Some(e.to_object());
                 Vec::new()
             })
         };
-        drop(plan);
         // 9. The disk tier, only now: compressing beside the successor's and the forks'
         // restores would double their page-fault latency.
         drop(disk_after);

@@ -659,8 +659,8 @@ pub struct ResolvePluginsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock: Option<String>,
     /// Use only `lock` and what the store has, never the network (default: no).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub offline: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub offline: bool,
 }
 
 /// One plugin to resolve.
@@ -835,8 +835,8 @@ pub struct CheckpointRequest {
     /// Whether an instance carries on from the new snapshot in the old one's place (default:
     /// yes). `false` ends the instance with its snapshot: its players are disconnected, its slot
     /// is free.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restore_successor: Option<bool>,
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub restore_successor: bool,
 }
 
 impl Default for CheckpointRequest {
@@ -846,7 +846,7 @@ impl Default for CheckpointRequest {
             spawn: 0,
             timeout_ms: DEFAULT_READY_TIMEOUT_MS,
             prep: false,
-            restore_successor: None,
+            restore_successor: true,
         }
     }
 }
@@ -2325,7 +2325,7 @@ mod tests {
         }));
         assert!(matches!(&r.plugins[1], ResolvePluginSpec::Url(u) if u.sha256 == "00"));
         let r: ResolvePluginsRequest = rt(json!({"server_type": "paper", "plugins": []}));
-        assert_eq!((r.lock, r.offline), (None, None));
+        assert_eq!((r.lock, r.offline), (None, false));
         for bad in [
             json!(1),
             json!({"url": "https://e.org/a.jar"}),
@@ -2360,7 +2360,10 @@ mod tests {
         assert!(r.prep);
         assert_eq!(serde_json::to_value(&r).unwrap()["prep"], json!(true));
         let r: CheckpointRequest = rt(json!({"restore_successor": false, "spawn": 0, "timeout_ms": 30_000}));
-        assert_eq!(r.restore_successor, Some(false));
+        assert!(!r.restore_successor);
+        // Absent is yes, and yes is not sent.
+        let r: CheckpointRequest = rt(json!({"spawn": 0, "timeout_ms": 30_000}));
+        assert!(r.restore_successor);
         assert!(serde_json::from_value::<CheckpointRequest>(json!({"fork": 1})).is_err());
     }
 

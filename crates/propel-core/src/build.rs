@@ -282,16 +282,10 @@ pub enum WorldPlan {
 /// with plugins goes single-boot only with `egress = "nat"`, or when it says itself that they need
 /// no such start (`snapshot.bake = false`).
 pub fn single_boot_refusal(r: &ResolvedRecipe) -> Option<String> {
-    if r.snapshot.bake {
+    if r.snapshot.bake == Some(true) {
         return Some("snapshot.bake asks for a start of its own".into());
     }
-    let plugin_jar = r.artifacts.iter().any(|a| {
-        a.role == ArtifactRole::Plugin
-            || a.dest
-                .strip_prefix("plugins/")
-                .is_some_and(|f| f.ends_with(".jar") && !f.contains('/'))
-    });
-    if plugin_jar && !r.snapshot.skip_bake && r.network.egress != crate::recipe::Egress::Nat {
+    if r.plugins_want_egress() && r.network.egress != crate::recipe::Egress::Nat {
         return Some(
             "its plugins may download what they need on their first start, which the bake does with egress"
                 .into(),
@@ -1009,9 +1003,10 @@ impl Builder<'_> {
         let mut prejoined = false;
         // The boot's RAM is held against every other admission until it is gone. Hugepages nothing
         // needs go back only when it is short without them ([`HotEnv::room`]).
-        let room = self
-            .hot_env
-            .room(u64::from(r.vm.memory_mib) << 20, crate::instance::RamUse::Build)?;
+        let room = self.hot_env.room(
+            &[u64::from(r.vm.memory_mib) << 20],
+            crate::instance::RamUse::Build,
+        )?;
         let report = {
             let progress = &mut *progress;
             let prejoined = &mut prejoined;
@@ -1120,14 +1115,16 @@ impl Builder<'_> {
 
         // 3. boot
         progress(BuildPhase::Boot, "booting the snapshot VM".into());
-        // The VM's RAM and, at its snapshot, the tmpfs copy of it: held until the VM is gone
-        // (the copy then shows in `MemAvailable` itself, which the hot tier is admitted against).
+        // The VM's RAM (and its vmstate's), held until the VM is gone, and the tmpfs copy of it,
+        // held until that shows in `MemAvailable` itself, which the hot tier is admitted against.
         // Hugepages that nothing holds stay in the pool when all this fits beside them: the hot
         // tier takes them, and growing them anew takes the kernel over a second for 2 GiB.
-        let room = self.hot_env.room(
-            (u64::from(r.vm.memory_mib) << 21) + (16 << 20),
+        let mem_bytes = u64::from(r.vm.memory_mib) << 20;
+        let mut room = self.hot_env.room(
+            &[mem_bytes + (16 << 20), mem_bytes],
             crate::instance::RamUse::Build,
         )?;
+        let mut copy_room = room.pop();
         let vm = self.hv.boot(&VmSpec {
             id: format!("bld-{}", store::op_suffix(&op)),
             server_image: image.path.clone(),
@@ -1160,10 +1157,7 @@ impl Builder<'_> {
         let shm = StagingDir::new(self.store.mem_staging(&self.hot_kind, &op));
         let _shm = RemoveOnDrop::new(shm.path());
         std::fs::create_dir_all(shm.path()).map_err(|e| PropelError::io("create", shm.path(), e))?;
-        let staging = (!gvisor).then(|| {
-            self.hot_env
-                .stage_ahead(&shm.mem(), u64::from(r.vm.memory_mib) << 20)
-        });
+        let staging = (!gvisor).then(|| self.hot_env.stage_ahead(&shm.mem(), mem_bytes, copy_room.take()));
 
         // 4–6 on the control channel; any failure kills the VM (the box drops).
         let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT)?;
@@ -1240,13 +1234,13 @@ impl Builder<'_> {
         progress(BuildPhase::Snapshot, "pause + snapshot/create".into());
         if let Some(s) = staging {
             let t = Instant::now();
-            s.finish()?;
+            copy_room = s.finish()?;
             timings.insert("stage".to_owned(), ms_since(t));
         }
         let paused = vm.pause()?;
         timings.insert("pause".to_owned(), paused.pause_ms());
         let (files, _exited) = paused.snapshot_and_kill(&shm)?;
-        drop(room);
+        drop((room, copy_room));
         timings.insert("snapshot_create".to_owned(), files.create_ms);
 
         // 8. hot

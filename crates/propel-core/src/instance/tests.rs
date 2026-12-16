@@ -710,7 +710,8 @@ fn a_gvisor_spawn_spec_records_its_backend() {
 
 /// A host of plain numbers: the pool's pages come out of `MemAvailable`, a page is free unless held.
 struct PoolHost {
-    ram: u64,
+    /// `None`: `/proc/meminfo` doesn't say.
+    ram: Option<u64>,
     pool: std::cell::Cell<u64>,
     grown: std::cell::Cell<u64>,
     /// Every `nr_hugepages` written.
@@ -740,7 +741,7 @@ impl crate::hugepool::PoolSys for PoolHost {
         false
     }
     fn mem_available(&self) -> Option<u64> {
-        Some(self.ram - self.pool.get() * crate::hugepool::PAGE_BYTES)
+        Some(self.ram? - self.pool.get() * crate::hugepool::PAGE_BYTES)
     }
 }
 
@@ -751,7 +752,7 @@ fn a_ram_admission_takes_idle_hugepages_only_when_short() {
     let gib = 1u64 << 30;
     let pages = 2 * gib / crate::hugepool::PAGE_BYTES;
     let host = |ram| PoolHost {
-        ram,
+        ram: Some(ram),
         pool: pages.into(),
         grown: pages.into(),
         writes: Default::default(),
@@ -770,6 +771,10 @@ fn a_ram_admission_takes_idle_hugepages_only_when_short() {
     let h = host(5 * gib);
     room_on(&h, &none, 0, 4 * gib, RamUse::Build).unwrap();
     assert_eq!((h.pool.get(), h.grown.get()), (0, 0));
+    // But not the pages that the same admission is for: they would be grown again at once.
+    let h = host(4 * gib);
+    room_on(&h, &none, pages / 2, 2 * gib, RamUse::CheckpointStaging).unwrap();
+    assert_eq!(*h.writes.borrow(), [pages / 2]);
     // What live instances were promised stays, however short.
     let h = host(5 * gib);
     let e = room_on(&h, &|| (pages, 0), 0, 4 * gib, RamUse::Build).unwrap_err();
@@ -778,4 +783,9 @@ fn a_ram_admission_takes_idle_hugepages_only_when_short() {
     // Short even without the pool: refused.
     let e = room_on(&host(4 * gib), &none, 0, 4 * gib, RamUse::Build).unwrap_err();
     assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted, "{e}");
+    // A host that can't be read isn't short: the pool stays.
+    let h = PoolHost { ram: None, ..host(0) };
+    let e = room_on(&h, &none, 0, gib, RamUse::Build).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::Internal, "{e}");
+    assert!(h.writes.borrow().is_empty());
 }

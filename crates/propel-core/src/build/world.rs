@@ -67,12 +67,6 @@ pub fn key(r: &ResolvedRecipe, assets_hash: &Digest) -> Digest {
     Digest::of(&bytes)
 }
 
-/// Whether a plugin jar is placed at `dest`.
-fn plugin_dest(dest: &str) -> bool {
-    dest.strip_prefix("plugins/")
-        .is_some_and(|f| f.ends_with(".jar") && !f.contains('/'))
-}
-
 /// The plugin jars of `r` when its world may be cached, else why not.
 pub fn eligible(store: &Store, r: &ResolvedRecipe) -> std::result::Result<BTreeSet<Sha256Hex>, String> {
     if !r.server.kind.paper_family() {
@@ -83,8 +77,7 @@ pub fn eligible(store: &Store, r: &ResolvedRecipe) -> std::result::Result<BTreeS
         match a.role {
             ArtifactRole::World => return Err("the recipe brings its own world".into()),
             ArtifactRole::Mod => return Err("a mod may shape the world".into()),
-            ArtifactRole::Plugin => {}
-            _ if plugin_dest(&a.dest) => {}
+            _ if a.is_plugin_jar() => {}
             _ => continue,
         }
         if let Some(why) = crate::jar::world_hook(&store.blob(&a.sha256)) {

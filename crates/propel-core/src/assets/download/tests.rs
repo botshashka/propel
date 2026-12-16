@@ -78,7 +78,8 @@ impl Fake {
     }
 }
 
-struct Broken(std::io::Cursor<Vec<u8>>);
+/// A body that fails after these bytes.
+pub(crate) struct Broken(pub std::io::Cursor<Vec<u8>>);
 impl Read for Broken {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self.0.read(buf)? {
@@ -88,6 +89,44 @@ impl Read for Broken {
             )),
             n => Ok(n),
         }
+    }
+}
+
+/// Holds a request back until others were made too: one after the other would never get past it.
+pub(crate) struct Held {
+    fake: Arc<Fake>,
+    /// URL → those it waits for.
+    waits: HashMap<String, Vec<String>>,
+    asked: Mutex<Vec<String>>,
+    cv: std::sync::Condvar,
+}
+
+impl Held {
+    pub(crate) fn new(fake: Arc<Fake>, waits: impl IntoIterator<Item = (String, Vec<String>)>) -> Arc<Held> {
+        Arc::new(Held {
+            fake,
+            waits: waits.into_iter().collect(),
+            asked: Default::default(),
+            cv: Default::default(),
+        })
+    }
+}
+
+impl Transport for Held {
+    fn get(&self, url: &str, headers: &[(&str, &str)]) -> std::io::Result<HttpResponse> {
+        let mut asked = self.asked.lock().unwrap();
+        asked.push(url.to_owned());
+        self.cv.notify_all();
+        let need = self.waits.get(url).cloned().unwrap_or_default();
+        let (asked, out) = self
+            .cv
+            .wait_timeout_while(asked, Duration::from_secs(20), |a| {
+                !need.iter().all(|n| a.contains(n))
+            })
+            .unwrap();
+        drop(asked);
+        assert!(!out.timed_out(), "{url} was asked for alone");
+        self.fake.get(url, headers)
     }
 }
 
@@ -395,4 +434,23 @@ fn ureq_transport_speaks_real_http() {
     server.join().unwrap();
     assert!(t.get("http://127.0.0.1:1/", &[]).is_err());
     assert!(format!("{t:?}").contains("UreqTransport"));
+}
+
+#[test]
+fn a_download_nobody_wants_any_more_is_not_tried_again() {
+    let t = Fake::with(vec![("https://e.org/a".into(), vec![status(503)])]);
+    let h = http(t.clone());
+    let asked = || t.urls().len();
+    let get = |wanted: &dyn Fn() -> bool| {
+        h.download_while("https://e.org/a", &[], Some(wanted), |_| Ok(()))
+            .unwrap_err()
+    };
+    let Fail::Exhausted(why) = get(&|| asked() < 2) else {
+        panic!("a 503 is retried")
+    };
+    assert_eq!(asked(), 2);
+    assert_eq!(why, "HTTP 503, and no longer needed");
+    // Wanted to the end, it has every try.
+    get(&|| true);
+    assert_eq!(asked(), 2 + h.policy.attempts as usize);
 }

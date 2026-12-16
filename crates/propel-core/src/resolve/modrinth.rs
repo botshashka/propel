@@ -162,7 +162,7 @@ pub fn pick_for(versions: &[Version], project: &str, want: &str, kind: &str) -> 
             ));
         }
     };
-    if !file.filename.ends_with(".jar") || file.filename.contains('/') || file.filename.starts_with('.') {
+    if !crate::recipe::is_plain_jar_name(&file.filename) {
         return Err(format!(
             "modrinth: {project} {}: primary file {:?} is not a plugin jar",
             v.version_number, file.filename

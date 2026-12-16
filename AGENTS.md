@@ -130,9 +130,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   custom jars and seeds, Modrinth v2 per loader, url, path, files, world → verified blobs +
   `propel.lock`; a Paperclip's vanilla jar is seeded from its `download-context`, so its bake runs
   with egress none unless a plugin may fetch its libraries; the Modrinth answers of an unlocked
-  recipe are asked for beside the server's (`Resolver::ahead`) and taken in recipe order, and a jar
-  whose sha512 the store knows (`Store::lookup_sha512`) is not downloaded; `resolve::fetch` queues every blob
-  download and fetches them after the API calls on a pool of 4, in queue order for errors and
+  recipe are asked for beside the server's (`Resolver::ahead`; none after one that failed) and
+  taken in recipe order, and a jar whose sha512 the store knows (`Store::lookup_sha512`) is not
+  downloaded; `resolve::fetch` queues every blob download and fetches them after the API calls on a pool of 4, in queue order for errors and
   digests, and reads a Paperclip's context through HTTP Range (`Ranged`: the tail, then the
   entry, never a range bigger than asked; a 200 keeps the whole jar; only a Mojang vanilla URL is
   fetched on its word) so its vanilla jar downloads beside it, the context re-read
@@ -156,9 +156,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   over a `Hypervisor` and `ImageOps`, so unit tests drive it with fakes; `plan` makes an
   `ImagePlan`: a Paper-family server whose Paperclip patches cleanly starts directly
   (`launch.json`'s `java.direct`: `-cp` + its main class, `--enable-native-access` when its
-  manifest asks; anything else keeps `-jar`), and with no plugin jar (unless egress `nat`) and
-  `run_mib` ≥ 256 skips the bake: a `first_start` image (bake key with `"image":"first_start"`,
-  `level-seed` pinned from it unless the recipe sets one) that the snapshot boot starts for the
+  manifest asks; anything else keeps `-jar`), and with no plugin jar (unless egress `nat` or
+  `snapshot.bake = false`), `run_mib` ≥ 256 and no `snapshot.bake = true` skips the bake: a
+  `first_start` image (bake key with `"image":"first_start"`, `level-seed` pinned from it unless the recipe sets one) that the snapshot boot starts for the
   first time; otherwise a classic bake, whose world `build::world` caches (`propel.world/v1`,
   keyed by all but the plugins; pre-joined through the bake hook with `warmup_join`; reused only
   with no plugin that can shape a world and every plugin it ran with still present (exactly
@@ -174,7 +174,9 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   maps the staging file, skips holes and zero pages and copies on up to 8 threads; `fill_chunks`
   decompresses a disk tier on up to 4 threads straight into the hot file, a tmpfs one leaving
   its all-zero 4 KiB runs unwritten; `preallocate` (`HotEnv::stage`) fallocates a dump's staging
-  file at admission (Firecracker truncates only a file of the wrong size; `ENOSPC` refuses with
+  file at admission, a build's on a thread of its own once its VM is up (`stage_ahead`: waited for
+  before the pause, the file's room let go once it is allocated; Firecracker truncates only a file
+  of the wrong size; `ENOSPC` refuses with
   `capacity_exhausted`, and a checkpoint then holds only its tmpfs hot tier's room, the file
   holding its own), the disk tier,
   `warm` (`Verify::Full`; a spawn's `ensure_hot` re-warm is `Verify::TrustStamps`:

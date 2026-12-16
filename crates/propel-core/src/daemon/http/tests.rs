@@ -206,26 +206,13 @@ async fn a_blob_that_is_not_there_or_not_one_is_an_error() {
     }
 }
 
-/// A read that fails midway.
-struct Breaks(usize);
-
-impl Read for Breaks {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.0 == 0 {
-            return Err(std::io::Error::other("the disk is gone"));
-        }
-        let n = buf.len().min(self.0);
-        self.0 -= n;
-        Ok(n)
-    }
-}
-
 #[tokio::test]
 async fn a_blob_that_cannot_be_read_to_its_end_never_looks_complete() {
+    use crate::assets::download::tests::Broken;
     let guard = InFlight::new(&Arc::new(Activity::default()));
     let blob = OpenBlob {
         bytes: 2 * BLOB_READ as u64,
-        data: Box::new(Breaks(BLOB_READ + 1)),
+        data: Box::new(Broken(std::io::Cursor::new(vec![0; BLOB_READ + 1]))),
     };
     let r = blob_response(blob, guard);
     assert!(axum::body::to_bytes(r.into_body(), usize::MAX).await.is_err());

@@ -479,17 +479,19 @@ impl Model {
             || crate::instance::room_on(&self.host, &|| self.live(), 0, room, RamUse::Build),
             |e| self.evict(&[], e),
         )?;
-        let hold = self.hold(Reservation::Ram {
-            bytes: room,
-            fc_pid: None,
-        });
-        // The snapshot VM faults its memory in, it is copied to tmpfs, then killed.
+        let ram = |bytes| Reservation::Ram { bytes, fc_pid: None };
+        let hold = self.hold(ram(self.mem + VMSTATE));
+        let copy = self.hold(ram(self.mem));
+        // The snapshot VM faults its memory in while the file for its copy is allocated, which
+        // holds its RAM itself from then on; then the VM is dumped and killed.
+        self.host.staging.set(self.host.staging.get() + self.mem);
+        self.holders[copy].consumed = self.mem;
+        self.check("build: allocating the copy");
+        self.end(copy);
+        self.check("build: the copy is allocated");
         self.host.anon.set(self.host.anon.get() + self.mem);
         self.holders[hold].consumed = self.mem;
         self.check("build: the VM ran");
-        self.host.staging.set(self.host.staging.get() + self.mem);
-        self.holders[hold].consumed = 2 * self.mem;
-        self.check("build: staged");
         self.host.anon.set(self.host.anon.get() - self.mem);
         self.end(hold);
         self.check("build: the VM is gone");

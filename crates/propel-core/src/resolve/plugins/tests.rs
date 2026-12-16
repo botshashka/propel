@@ -1,6 +1,6 @@
 use super::*;
 use crate::assets::download::Http;
-use crate::assets::download::tests::{Fake, Reply, http, ok, status};
+use crate::assets::download::tests::{Fake, Held, Reply, http, ok, status};
 use crate::digest::Sha256Hex;
 use crate::lock::{LOCK_VERSION, LockedServer};
 use crate::resolve::tests::{LP, LP_URL, MODRINTH, golden, modrinth_versions, sha512_hex};
@@ -8,7 +8,6 @@ use crate::resolve::{Endpoints, modrinth};
 use crate::store::Store;
 use propel_proto::ErrorCode;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 const FOO: &[u8] = b"fake foo jar";
@@ -45,13 +44,8 @@ fn jars(r: &ResolvePluginsResponse) -> Vec<(&str, Sha256Hex, u64)> {
     r.plugins
         .iter()
         .map(|p| {
-            let sha = p
-                .sha256
-                .strip_prefix("sha256:")
-                .expect("prefixed")
-                .parse()
-                .unwrap();
-            (p.filename.as_str(), sha, p.bytes)
+            let sha: crate::digest::Digest = p.sha256.parse().expect("prefixed");
+            (p.filename.as_str(), sha.into(), p.bytes)
         })
         .collect()
 }
@@ -122,37 +116,6 @@ fn locked_lp(dest: &str) -> LockedPlugin {
     }
 }
 
-/// Holds a request back until others were made too: one after the other would never get past it.
-struct Held {
-    fake: Arc<Fake>,
-    /// URL → those it waits for.
-    waits: HashMap<String, Vec<String>>,
-    asked: std::sync::Mutex<Vec<String>>,
-    cv: std::sync::Condvar,
-}
-
-impl crate::assets::download::Transport for Held {
-    fn get(
-        &self,
-        url: &str,
-        headers: &[(&str, &str)],
-    ) -> std::io::Result<crate::assets::download::HttpResponse> {
-        let mut asked = self.asked.lock().unwrap();
-        asked.push(url.to_owned());
-        self.cv.notify_all();
-        let need = self.waits.get(url).cloned().unwrap_or_default();
-        let (asked, out) = self
-            .cv
-            .wait_timeout_while(asked, std::time::Duration::from_secs(20), |a| {
-                !need.iter().all(|n| a.contains(n))
-            })
-            .unwrap();
-        drop(asked);
-        assert!(!out.timed_out(), "{url} was asked for alone");
-        self.fake.get(url, headers)
-    }
-}
-
 #[test]
 fn plugins_are_resolved_side_by_side_in_the_requests_order_and_downloaded_once() {
     let (_d, store) = store();
@@ -167,19 +130,13 @@ fn plugins_are_resolved_side_by_side_in_the_requests_order_and_downloaded_once()
         urls.push(url);
     }
     let fake = Fake::with(routes);
-    let t = Held {
-        fake: fake.clone(),
-        waits: apis
-            .iter()
-            .map(|a| (a.clone(), apis.clone()))
-            // The first jar is downloaded last.
-            .chain([(urls[0].clone(), urls[1..].to_vec())])
-            .collect(),
-        asked: Default::default(),
-        cv: Default::default(),
-    };
+    let waits = apis
+        .iter()
+        .map(|a| (a.clone(), apis.clone()))
+        // The first jar is downloaded last.
+        .chain([(urls[0].clone(), urls[1..].to_vec())]);
     let h = Http {
-        transport: Arc::new(t),
+        transport: Held::new(fake.clone(), waits),
         ..http(Fake::with(vec![]))
     };
     let req = request(
@@ -218,6 +175,55 @@ fn plugins_are_resolved_side_by_side_in_the_requests_order_and_downloaded_once()
         twice.plugins,
         [first.plugins[3].clone(), first.plugins[3].clone()]
     );
+}
+
+/// A build refuses them too: both would be `plugins/Foo-1.2.jar`.
+#[test]
+fn two_different_jars_of_one_name_are_refused() {
+    let (_d, store) = store();
+    let other = "https://mirror.example.org/Foo-1.2.jar";
+    let t = Fake::with(vec![
+        (FOO_URL.into(), vec![ok(FOO)]),
+        (other.into(), vec![ok(b"another foo")]),
+    ]);
+    let list = |sha: Sha256Hex| json!([foo(), {"url": other, "sha256": sha.to_string()}]);
+    let e = resolve(&store, &t, &request("paper", list(Sha256Hex::of(b"another foo")))).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::RecipeInvalid);
+    assert!(
+        e.to_string()
+            .contains("two different plugins write \"plugins/Foo-1.2.jar\""),
+        "{e}"
+    );
+    // The same jar from two places is one jar.
+    let r = resolve(&store, &t, &request("paper", list(Sha256Hex::of(FOO)))).unwrap();
+    assert_eq!(r.plugins[0], r.plugins[1]);
+}
+
+/// The order of the request decides what is reported, so a failure makes every later answer
+/// worthless: an outage costs one plugin's tries, not every plugin's.
+#[test]
+fn no_api_is_asked_for_what_comes_after_a_failure() {
+    let (_d, store) = store();
+    let names: Vec<String> = (0..12).map(|i| format!("p{i:02}")).collect();
+    let plugins: Vec<String> = names.iter().map(|n| format!("modrinth:{n}@5.5.71")).collect();
+    let req = request("paper", json!(plugins));
+    for (first, code) in [
+        (status(404), ErrorCode::RecipeInvalid),
+        (status(503), ErrorCode::DownloadFailed),
+    ] {
+        let t = Fake::with(names.iter().map(|n| (api(n), vec![first.clone()])).collect());
+        let e = resolve(&store, &t, &req).unwrap_err();
+        assert_eq!(e.code(), code);
+        let s = e.to_string();
+        assert!(s.contains("p00") && !s.contains("no longer needed"), "{s}");
+        // Those asked for beside it: a thread that saw a failure takes no more.
+        let asked: std::collections::BTreeSet<String> = t.urls().into_iter().collect();
+        assert!(
+            asked.len() <= crate::resolve::fetch::THREADS,
+            "{} were asked",
+            asked.len()
+        );
+    }
 }
 
 #[test]
@@ -284,7 +290,7 @@ fn offline_uses_the_lock_and_the_store_alone() {
     let (_d, store) = store();
     let offline = |plugins, lock: Option<&str>| ResolvePluginsRequest {
         lock: lock.map(str::to_owned),
-        offline: Some(true),
+        offline: true,
         ..request("paper", plugins)
     };
     let pins = lock(ServerType::Paper, vec![locked_lp("plugins/LP.jar")]);
@@ -323,18 +329,13 @@ fn every_server_gets_the_plugins_of_its_loader() {
             ..request(server, json!(["modrinth:x@1"]))
         };
         let list = PluginList::parse(&req).unwrap();
-        let kind = if list.kind.takes_mods() {
-            JarKind::mods(list.version.as_deref())
-        } else {
-            JarKind::plugins(&list.kind)
-        };
         let h = http(Fake::with(vec![]));
         let r = Resolver {
             http: &h,
             store: &store,
             endpoints: Endpoints::default(),
         };
-        let url = r.modrinth_url(&kind, "x");
+        let url = r.modrinth_url(&list.jar_kind(), "x");
         url.rsplit_once('?')
             .unwrap()
             .1
@@ -391,6 +392,14 @@ fn fabric_mods_take_their_pins_from_the_locks_mods() {
     };
     let r = resolve(&store, &Fake::with(vec![]), &req).unwrap();
     assert_eq!(r.plugins[0].filename, "lp-fabric.jar");
+    // For another game version it is none.
+    let other = ResolvePluginsRequest {
+        server_type: "fabric@26.4".into(),
+        offline: true,
+        ..req
+    };
+    let e = resolve(&store, &Fake::with(vec![]), &other).unwrap_err();
+    assert!(e.to_string().contains("no lock pins"), "{e}");
 }
 
 #[test]
@@ -505,6 +514,11 @@ fn a_malformed_request_is_an_invalid_argument_that_names_every_problem() {
         (
             "paper",
             json!(["modrinth:x"]),
+            "expected modrinth:<project>@<exact version>",
+        ),
+        (
+            "paper",
+            json!(["modrinth:x@ "]),
             "expected modrinth:<project>@<exact version>",
         ),
         (

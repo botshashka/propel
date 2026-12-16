@@ -53,6 +53,14 @@ impl Sha256Hex {
     pub fn of(bytes: &[u8]) -> Self {
         Self(sha256(bytes))
     }
+
+    /// A digest as the HTTP API takes it: `sha256:<hex>` or the bare hex.
+    pub fn from_api(s: &str) -> Result<Self, String> {
+        s.strip_prefix("sha256:")
+            .unwrap_or(s)
+            .parse()
+            .map_err(|_| format!("{s:?} is not sha256:<64 hex digits>"))
+    }
 }
 
 impl Digest {

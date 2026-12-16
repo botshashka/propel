@@ -1,5 +1,5 @@
 use super::*;
-use crate::assets::download::tests::{Fake, Reply, http, ok, status};
+use crate::assets::download::tests::{Fake, Held, Reply, http, ok, status};
 use crate::recipe::Recipe;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -245,49 +245,14 @@ fn an_unlocked_modrinth_jar_in_the_store_is_not_downloaded_again() {
     assert!(t.urls().contains(&LP_URL.to_owned()));
 }
 
-/// Answers the server's API only once every other API was asked: resolving one after the other
-/// would never get past it.
-struct Overlap {
-    fake: Arc<Fake>,
-    asked: std::sync::Mutex<Vec<String>>,
-    cv: std::sync::Condvar,
-}
-
-impl crate::assets::download::Transport for Overlap {
-    fn get(
-        &self,
-        url: &str,
-        headers: &[(&str, &str)],
-    ) -> std::io::Result<crate::assets::download::HttpResponse> {
-        let mut asked = self.asked.lock().unwrap();
-        asked.push(url.to_owned());
-        self.cv.notify_all();
-        if url == stable_url() {
-            let lp = lp_versions_url();
-            let wait = std::time::Duration::from_secs(20);
-            let (_g, out) = self
-                .cv
-                .wait_timeout_while(asked, wait, |a| !a.contains(&lp))
-                .unwrap();
-            assert!(!out.timed_out(), "the plugins' API waits for the server's");
-        } else {
-            drop(asked);
-        }
-        self.fake.get(url, headers)
-    }
-}
-
 #[test]
 fn the_plugins_api_is_asked_beside_the_servers_and_the_servers_error_comes_first() {
     let e = env();
     let recipe = full_recipe();
     let run = |routes| {
         let h = Http {
-            transport: Arc::new(Overlap {
-                fake: Fake::with(routes),
-                asked: Default::default(),
-                cv: Default::default(),
-            }),
+            // The server's API answers only once the plugins' was asked.
+            transport: Held::new(Fake::with(routes), [(stable_url(), vec![lp_versions_url()])]),
             ..http(Fake::with(vec![]))
         };
         let r = Resolver {
@@ -924,7 +889,7 @@ fn uploaded_inputs_stand_in_for_the_recipe_directory() {
     );
     bad(
         with(&|i| i.plugins.get_mut(&0).unwrap()[0].sha256 = "zz".into()),
-        "is not a sha256",
+        "is not sha256:<64 hex digits>",
     );
     bad(
         with(&|i| i.plugins.get_mut(&0).unwrap()[0].sha256 = Sha256Hex::of(b"never").to_string()),

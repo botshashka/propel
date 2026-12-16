@@ -190,11 +190,11 @@ impl ModrinthTarget {
         }
     }
 
-    /// Fabric mods for game version `version`.
-    pub fn mods(version: &str) -> Self {
+    /// Fabric mods for game version `version`; without one, for whichever they run on.
+    pub fn mods(version: Option<&str>) -> Self {
         ModrinthTarget {
             loader: Some("fabric".into()),
-            game_version: Some(version.to_owned()),
+            game_version: version.map(str::to_owned),
         }
     }
 
@@ -202,7 +202,7 @@ impl ModrinthTarget {
     pub fn of(recipe: &Recipe) -> (Self, Self) {
         (
             Self::plugins(&recipe.server.kind),
-            Self::mods(recipe.server.version().unwrap_or_default()),
+            Self::mods(recipe.server.version()),
         )
     }
 }
@@ -791,8 +791,8 @@ dest = "./plugins/LuckPerms/config.yml"
             project: "lithium".into(),
             version: "0.15.0".into(),
         };
-        assert!(lock.mods[0].resolves(&lithium, &ModrinthTarget::mods("26.3")));
-        assert!(!lock.mods[0].resolves(&lithium, &ModrinthTarget::mods("26.4")));
+        assert!(lock.mods[0].resolves(&lithium, &ModrinthTarget::mods(Some("26.3"))));
+        assert!(!lock.mods[0].resolves(&lithium, &ModrinthTarget::mods(Some("26.4"))));
         assert!(!lock.mods[0].resolves(&lithium, &ModrinthTarget::plugins(&ServerType::Paper)));
         assert!(text.contains("game_version = \"26.3\""), "{text}");
         assert_eq!(res.server.loader.as_deref(), Some("0.20.1"));

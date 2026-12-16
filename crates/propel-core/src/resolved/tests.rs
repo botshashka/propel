@@ -171,20 +171,19 @@ fn recipe_hash_changes_with_every_server_relevant_input() {
 /// before there was one.
 #[test]
 fn bake_is_left_out_asked_for_or_refused() {
-    for (line, bake, skip_bake) in [
-        ("", false, false),
-        ("\nbake = true", true, false),
-        ("\nbake = false", false, true),
+    for (line, bake) in [
+        ("", None),
+        ("\nbake = true", Some(true)),
+        ("\nbake = false", Some(false)),
     ] {
         let r = resolved(&spec_example().replace("debug_exec = true", &format!("debug_exec = true{line}")));
-        assert_eq!(
-            (r.snapshot.bake, r.snapshot.skip_bake),
-            (bake, skip_bake),
-            "{line:?}"
-        );
+        assert_eq!(r.snapshot.bake, bake, "{line:?}");
+        // Its plugins' first start has egress, unless the recipe says that they need none.
+        assert_eq!(r.plugins_want_egress(), bake != Some(false));
         let json = String::from_utf8(r.canonical_json()).unwrap();
-        assert_eq!(json.contains("\"bake\":true"), bake, "{json}");
-        assert_eq!(json.contains("\"skip_bake\":true"), skip_bake, "{json}");
+        let written = bake.map(|b| format!("\"bake\":{b}"));
+        assert_eq!(json.contains("\"bake\""), written.is_some(), "{json}");
+        assert!(written.is_none_or(|w| json.contains(&w)), "{json}");
         assert_eq!(serde_json::from_str::<ResolvedRecipe>(&json).unwrap(), r);
     }
 }
