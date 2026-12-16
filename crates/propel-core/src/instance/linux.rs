@@ -6,7 +6,8 @@
 //! bound forwarder, capacity) → forwarder holding (`starting`) → cgroup → UFFD handler
 //! (uffd-4k) → `fc-spawner` forks Firecracker → `PUT /snapshot/load` with `resume_vm: true` →
 //! two-phase STEP over vsock with host entropy → SLP polled every millisecond on the direct
-//! address → forwarder live. Every step's resources live in one [`Held`] guard, so any failure —
+//! address, and beside it the guest's new random numbers and then its metadata ([`Arrival`]) →
+//! forwarder live. Every step's resources live in one [`Held`] guard, so any failure —
 //! or the instance's end — releases them in order.
 
 use super::{
@@ -33,6 +34,7 @@ use std::fs::File;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// `PUT /snapshot/load`: Firecracker maps the memory and loads device state (tens of ms).
@@ -47,6 +49,8 @@ const SLP_TIMEOUT: Duration = Duration::from_millis(500);
 const GVISOR_CONTROL_RETRY: Duration = Duration::from_millis(2);
 /// The metadata push's whole exchange (connect included).
 const MDS_TIMEOUT: Duration = Duration::from_secs(10);
+/// The random renewal's whole exchange (connect included): the guest's own limit and a margin.
+const RENEW_TIMEOUT: Duration = propel_proto::control::RENEW_TIMEOUT.saturating_add(Duration::from_secs(1));
 /// How long [`Live::status_json`] gives the server (a loaded one may answer slower).
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often a ready instance's thread checks its VM and its stop flag.
@@ -320,9 +324,9 @@ pub struct Live {
     targets: Vec<Option<SocketAddr>>,
     /// From the clock step (a cold boot: `InstanceStart`) to the first SLP answer.
     ready_timeout: Duration,
-    /// Whether its guest got the metadata service's state: a restore pushes it after the clock
-    /// step, a cold boot (a fresh guest, whatever its record says) once the server answers.
-    mds_pushed: bool,
+    /// What a restored guest is being given since its clock step. `None` for a cold boot: nothing
+    /// in it repeats a snapshot's numbers, and it gets its metadata once the server answers.
+    arrival: Option<Arrival>,
 }
 
 /// A boot-style failure (with the logs' tails) relabelled for an instance by `as_kind`;
@@ -368,26 +372,88 @@ fn remote_cause(held: &Held) -> Option<PropelError> {
         .filter(|e| e.code() == propel_proto::ErrorCode::RemoteFetchFailed)
 }
 
-/// Pushes the metadata service's state ([`crate::vsock::mds_set`]) at `spec.metadata_version`
-/// and records it. A guest that doesn't take it fails the restore: a clone answering with its
-/// snapshot's (or another instance's) identity is worse than no clone.
-fn push_mds(held: &Held, pid: u32, spec: &SpawnSpec, record: &mut Record, recorder: &Recorder) -> Result<()> {
+/// What a restored guest is given while its server comes back, on a thread of its own: new random
+/// numbers, then who it is now. In this order, since the metadata wakes plugins that may draw
+/// numbers. [`Live::await_ready`] lets no client in before both are there.
+#[derive(Debug)]
+struct Arrival {
+    thread: std::thread::JoinHandle<(Option<f64>, Result<u64>)>,
+    cancel: CancelOnDrop,
+}
+
+/// Ends an [`Arrival`] whose restore is over. A retry boots another VM behind the same `v.sock`,
+/// which must not get this one's metadata, nor any before its own random numbers.
+///
+/// Nobody joins the thread: what it has connected to by then is the old VM, and it looks at the
+/// flag after each connect.
+#[derive(Debug, Default)]
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl CancelOnDrop {
+    /// An error once this was dropped.
+    fn check(&self) -> impl Fn() -> Result<()> + Clone + Send + 'static {
+        let over = self.0.clone();
+        move || match over.load(Ordering::SeqCst) {
+            true => Err(PropelError::Internal("the restore is over".into())),
+            false => Ok(()),
+        }
+    }
+}
+
+impl Arrival {
+    fn start(dir: &Path, spec: &SpawnSpec, record: &Record) -> Result<Arrival> {
+        let renew = spec.inject_entropy.then(|| {
+            let timeout = RENEW_TIMEOUT.min(Duration::from_millis(spec.timeout_ms));
+            (dir.join(config::VSOCK_UDS), spec.id.clone(), timeout)
+        });
+        let cancel = CancelOnDrop::default();
+        let check = cancel.check();
+        let push = mds_push(dir, spec, record, check.clone());
+        std::thread::Builder::new()
+            .name("arrival".into())
+            .spawn(move || {
+                (
+                    renew.map(|(uds, id, timeout)| renew_random(&uds, &id, timeout, check)),
+                    push(),
+                )
+            })
+            .map(|thread| Arrival { thread, cancel })
+            .map_err(|e| PropelError::Internal(format!("spawn the arrival thread: {e}")))
+    }
+}
+
+/// The metadata service's state ([`crate::vsock::mds_set`]) at `spec.metadata_version`, ready to be
+/// pushed; the push answers the version. An error from `abort` ends it.
+fn mds_push(
+    dir: &Path,
+    spec: &SpawnSpec,
+    record: &Record,
+    abort: impl Fn() -> Result<()> + Send + 'static,
+) -> impl FnOnce() -> Result<u64> + Send + 'static {
+    let uds = dir.join(config::VSOCK_UDS);
     let version = spec.metadata_version.max(1);
-    crate::vsock::mds_set(
-        &held.dir.join(config::VSOCK_UDS),
-        version,
-        record.mds_instance(),
-        record.metadata_or_empty(),
-        MDS_TIMEOUT,
-    )
-    .map_err(|e| {
-        check_restoring(held, pid, "during the metadata push")
-            .err()
-            .unwrap_or_else(|| restore_failure(format!("the metadata push failed: {e}"), &held.dir))
-    })?;
-    record.metadata_version = version;
-    recorder.set_mds(record.metadata.clone(), version);
-    Ok(())
+    let (instance, metadata) = (record.mds_instance(), record.metadata_or_empty());
+    move || crate::vsock::mds_set(&uds, version, instance, metadata, MDS_TIMEOUT, abort).map(|_| version)
+}
+
+/// Has the guest's JVM renew its random generators ([`crate::vsock::renew_random`]), which go on
+/// from the snapshot's state, the same in every clone; how long that took. A server that can't is
+/// logged and goes on: it only shares its random numbers with its siblings.
+fn renew_random(uds: &Path, id: &str, timeout: Duration, abort: impl Fn() -> Result<()>) -> f64 {
+    let t = Instant::now();
+    match crate::vsock::renew_random(uds, timeout, &abort) {
+        Ok(r) if matches!(r.server.as_str(), "renewed" | "queued" | "none") => {}
+        Ok(r) => crate::logln!("instance {id}: Minecraft's random generators: {}", r.server),
+        Err(_) if abort().is_err() => {} // Its VM is gone, and what ended it is reported.
+        Err(e) => crate::logln!("instance {id}: its random numbers may repeat the snapshot's: {e}"),
+    }
+    ms(t.elapsed())
 }
 
 /// Restores `spec` in the slot `p` grants, up to the clock step; [`Live::await_ready`] finishes
@@ -498,9 +564,7 @@ pub fn restore(spec: &SpawnSpec, dir: &Path, recorder: &Recorder, mut p: Prepare
             })
     })?;
     let t_stepped = Instant::now();
-    // Who the guest is now (a clone's plugins must never see its snapshot's identity), before
-    // any client is let in.
-    push_mds(&held, pid, spec, &mut record, recorder)?;
+    let arrival = Arrival::start(dir, spec, &record)?;
 
     let (direct, _) = slot.game();
     let ports = ports_of(spec, &slot);
@@ -534,7 +598,7 @@ pub fn restore(spec: &SpawnSpec, dir: &Path, recorder: &Recorder, mut p: Prepare
         t_stepped,
         targets,
         ready_timeout: timeout,
-        mds_pushed: true,
+        arrival: Some(arrival),
     })
 }
 
@@ -608,7 +672,7 @@ fn restore_gvisor(
     drop(restored);
     let load = t_load.elapsed();
     let t_stepped = Instant::now();
-    push_mds(&held, pid, spec, &mut record, recorder)?;
+    let arrival = Arrival::start(&dir, spec, &record)?;
 
     let (direct, _) = slot.game();
     record.instance.ports = ports_of(spec, &slot);
@@ -631,7 +695,7 @@ fn restore_gvisor(
         t_stepped,
         targets,
         ready_timeout: timeout,
-        mds_pushed: true,
+        arrival: Some(arrival),
     })
 }
 
@@ -760,7 +824,7 @@ pub fn cold_boot(
         t_stepped: Instant::now(),
         targets,
         ready_timeout: timeout,
-        mds_pushed: false,
+        arrival: None,
     })
 }
 
@@ -784,8 +848,8 @@ impl Live {
         &self.record
     }
 
-    /// Polls SLP on the direct address every millisecond until Paper answers, then opens the
-    /// forwarder: `ready`.
+    /// Polls SLP on the direct address every millisecond until Paper answers, waits for the
+    /// guest's [`Arrival`], then opens the forwarder: `ready`.
     pub fn await_ready(&mut self, spec: &SpawnSpec) -> Result<()> {
         let deadline = self.t_stepped + self.ready_timeout;
         loop {
@@ -805,11 +869,7 @@ impl Live {
             }
             std::thread::sleep(SLP_POLL);
         }
-        if !self.mds_pushed {
-            // A cold boot: its guest started with nothing to serve.
-            push_mds(&self.held, self.pid, spec, &mut self.record, &self.recorder)?;
-            self.mds_pushed = true;
-        }
+        self.arrive(spec)?;
         let now = Instant::now();
         if let Some(f) = &self.held.forwarder {
             f.live(self.targets.clone());
@@ -821,6 +881,36 @@ impl Live {
         self.record.instance.state = InstanceState::Ready;
         self.refresh_stats();
         self.record = self.recorder.put(&self.record);
+        Ok(())
+    }
+
+    /// Waits for what the guest must have before any client is let in ([`Arrival`]), and records
+    /// it. A guest that doesn't take its metadata fails the restore: a clone answering with its
+    /// snapshot's (or another instance's) identity is worse than no clone.
+    fn arrive(&mut self, spec: &SpawnSpec) -> Result<()> {
+        const WHAT: &str = "before the guest had its metadata";
+        let pushed = match self.arrival.take() {
+            None => mds_push(&self.held.dir, spec, &self.record, || Ok(()))(),
+            Some(Arrival { thread, cancel }) => {
+                while !thread.is_finished() {
+                    check_restoring(&self.held, self.pid, WHAT)?;
+                    std::thread::sleep(SLP_POLL);
+                }
+                let (renew, pushed) = thread
+                    .join()
+                    .map_err(|_| PropelError::Internal("the arrival thread panicked".into()))?;
+                drop(cancel);
+                self.record.instance.timings_ms.renew = renew;
+                pushed
+            }
+        };
+        let version = pushed.map_err(|e| {
+            check_restoring(&self.held, self.pid, WHAT)
+                .err()
+                .unwrap_or_else(|| restore_failure(format!("the metadata push failed: {e}"), &self.held.dir))
+        })?;
+        self.record.metadata_version = version;
+        self.recorder.set_mds(self.record.metadata.clone(), version);
         Ok(())
     }
 
@@ -1140,6 +1230,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_dropped_arrival_is_cancelled() {
+        let cancel = CancelOnDrop::default();
+        let check = cancel.check();
+        assert!(check().is_ok());
+        let arrival = Arrival {
+            thread: std::thread::spawn(|| (None, Ok(1))),
+            cancel,
+        };
+        assert!(check().is_ok());
+        drop(arrival);
+        assert!(check().unwrap_err().to_string().contains("the restore is over"));
+    }
+
+    #[test]
     fn a_held_room_counts_until_its_successor_takes_it_over() {
         let run = tempfile::tempdir().unwrap();
         let root = instances_dir(run.path());
@@ -1274,11 +1378,9 @@ mod tests {
     /// blocked on its stdin stands in for one.
     #[test]
     fn a_runsc_in_an_instance_dir_is_found_and_matched() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let bin = d.path().join("runsc");
-        std::fs::write(&bin, "#!/bin/sh\nread -r _ || :\n").unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testkit::write_exe(&bin, "#!/bin/sh\nread -r _ || :\n");
         let dir = d.path().join("ins");
         std::fs::create_dir(&dir).unwrap();
         let mut child = std::process::Command::new(&bin)

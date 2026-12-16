@@ -9,6 +9,10 @@
 //!   `guest/propel-flush.jar` (durable mode's flush plugin) from `guest/flush/src` and
 //!   `resources`, compiled against the compile-only Bukkit stubs in `guest/flush/stubs` (never
 //!   packaged), with the agent's pinned JDK; the sha256 goes to `guest/flush/SHA256`.
+//! - `cargo xtask renew-agent [--check] [--jdk JAVA_HOME]`: the same for
+//!   `guest/propel-renew-agent.jar` (a restored JVM's own random numbers) from `guest/renew/src`,
+//!   pinned in `guest/renew/SHA256`. Each run also tries the agent out in that JDK
+//!   (`guest/renew/check`).
 //! - `cargo xtask dist [--target TRIPLE]`: builds the same-arch static-musl guest init, then
 //!   `propel` with it embedded (`PROPEL_GUEST_INIT`), into `<target-dir>/dist/<triple>/`. For
 //!   `*-apple-darwin` it first builds the `aarch64-unknown-linux-musl` dist and embeds that
@@ -43,6 +47,8 @@ const JAR_PATH: &str = "guest/propel-guard-agent.jar";
 const AGENT_DIR: &str = "guest/agent";
 const FLUSH_JAR_PATH: &str = "guest/propel-flush.jar";
 const FLUSH_DIR: &str = "guest/flush";
+const RENEW_JAR_PATH: &str = "guest/propel-renew-agent.jar";
+const RENEW_DIR: &str = "guest/renew";
 /// The flush plugin's class files target the oldest JDK a supported server runs on.
 const FLUSH_RELEASE: &str = "21";
 
@@ -60,6 +66,15 @@ enum Xtask {
     },
     /// Reproducibly build the durable flush plugin jar with the pinned JDK.
     FlushPlugin {
+        /// Rebuild into scratch space and fail unless it is byte-identical to the committed jar.
+        #[arg(long)]
+        check: bool,
+        /// Build with this JAVA_HOME instead of downloading the pinned JDK.
+        #[arg(long, value_name = "JAVA_HOME")]
+        jdk: Option<PathBuf>,
+    },
+    /// Reproducibly build the random renewal agent jar with the pinned JDK, and check it there.
+    RenewAgent {
         /// Rebuild into scratch space and fail unless it is byte-identical to the committed jar.
         #[arg(long)]
         check: bool,
@@ -93,6 +108,7 @@ fn main() -> Result<()> {
     match Xtask::parse() {
         Xtask::Agent { check, jdk } => agent(check, jdk),
         Xtask::FlushPlugin { check, jdk } => flush_plugin(check, jdk),
+        Xtask::RenewAgent { check, jdk } => renew_agent(check, jdk),
         Xtask::Dist { target } => dist(target).map(drop),
         Xtask::LimaDev => lima_dev(),
         Xtask::It { lima, args } => it(lima, &args),
@@ -161,6 +177,17 @@ struct JdkPin {
     platform: BTreeMap<String, JdkAsset>,
 }
 
+impl JdkPin {
+    /// `25` of `25.0.5.1+2`.
+    fn major(&self) -> Result<&str> {
+        self.version
+            .split(['.', '+'])
+            .next()
+            .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()))
+            .with_context(|| format!("jdk.toml version {:?} has no major version", self.version))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JdkAsset {
@@ -172,50 +199,21 @@ fn agent(check: bool, jdk: Option<PathBuf>) -> Result<()> {
     let root = root();
     let agent_dir = root.join(AGENT_DIR);
     let sources = verify_gate_b_sources(&agent_dir)?;
+    let (pin, java_home) = pinned_jdk(&root, jdk)?;
 
-    let pin: JdkPin =
-        toml::from_str(&fs::read_to_string(agent_dir.join("jdk.toml"))?).context("guest/agent/jdk.toml")?;
-    let java_home = match jdk {
-        Some(h) => h,
-        None => ensure_jdk(&root, &pin)?,
-    };
-    verify_jdk(&java_home, &pin)?;
-
-    let scratch = root.join(".xtask/agent-build");
-    if scratch.exists() {
-        fs::remove_dir_all(&scratch)?;
-    }
-    let classes = scratch.join("classes");
-    fs::create_dir_all(&classes)?;
-
-    let release = pin
-        .version
-        .split(['.', '+'])
-        .next()
-        .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()))
-        .with_context(|| format!("jdk.toml version {:?} has no major version", pin.version))?;
+    let scratch = empty_dir(root.join(".xtask/agent-build"))?;
+    let classes = empty_dir(scratch.join("classes"))?;
     let mut javac = Command::new(java_home.join("bin/javac"));
     javac
         .current_dir(agent_dir.join("src"))
-        .args(["--release", release, "-Xlint:all", "-d"])
+        .args(["--release", pin.major()?, "-Xlint:all", "-d"])
         .arg(&classes)
         .args(&sources);
     run(&mut javac)?;
 
-    // Entries are listed explicitly in sorted order (directory traversal order differs between
-    // filesystems), stored uncompressed (deflate output depends on the zlib the JDK links), and
-    // stamped with a fixed date.
-    let class_files = sorted_files(&classes, Some("class"))?;
     let jar_out = scratch.join("propel-guard-agent.jar");
-    let mut jar = Command::new(java_home.join("bin/jar"));
-    jar.arg("--create")
-        .arg(format!("--file={}", jar_out.display()))
-        .arg(format!("--manifest={}", agent_dir.join("MANIFEST.MF").display()))
-        .arg(format!("--date={JAR_DATE}"))
-        .arg("--no-compress");
-    for c in &class_files {
-        jar.arg("-C").arg(&classes).arg(c);
-    }
+    let mut jar = jar_command(&java_home, &jar_out, &agent_dir.join("MANIFEST.MF"));
+    add_entries(&mut jar, &classes, &sorted_files(&classes, Some("class"))?);
     run(&mut jar)?;
 
     publish_jar(
@@ -287,13 +285,7 @@ fn publish_jar(
 fn flush_plugin(check: bool, jdk: Option<PathBuf>) -> Result<()> {
     let root = root();
     let dir = root.join(FLUSH_DIR);
-    let pin: JdkPin = toml::from_str(&fs::read_to_string(root.join(AGENT_DIR).join("jdk.toml"))?)
-        .context("guest/agent/jdk.toml")?;
-    let java_home = match jdk {
-        Some(h) => h,
-        None => ensure_jdk(&root, &pin)?,
-    };
-    verify_jdk(&java_home, &pin)?;
+    let (pin, java_home) = pinned_jdk(&root, jdk)?;
 
     let sources = sorted_files(&dir.join("src"), Some("java"))?;
     ensure!(!sources.is_empty(), "no plugin sources under {FLUSH_DIR}/src");
@@ -303,12 +295,8 @@ fn flush_plugin(check: bool, jdk: Option<PathBuf>) -> Result<()> {
         "{FLUSH_DIR}/resources must hold plugin.yml"
     );
 
-    let scratch = root.join(".xtask/flush-build");
-    if scratch.exists() {
-        fs::remove_dir_all(&scratch)?;
-    }
-    let classes = scratch.join("classes");
-    fs::create_dir_all(&classes)?;
+    let scratch = empty_dir(root.join(".xtask/flush-build"))?;
+    let classes = empty_dir(scratch.join("classes"))?;
     let mut javac = Command::new(java_home.join("bin/javac"));
     javac
         .current_dir(dir.join("src"))
@@ -332,18 +320,9 @@ fn flush_plugin(check: bool, jdk: Option<PathBuf>) -> Result<()> {
     );
 
     let jar_out = scratch.join("propel-flush.jar");
-    let mut jar = Command::new(java_home.join("bin/jar"));
-    jar.arg("--create")
-        .arg(format!("--file={}", jar_out.display()))
-        .arg(format!("--manifest={}", dir.join("MANIFEST.MF").display()))
-        .arg(format!("--date={JAR_DATE}"))
-        .arg("--no-compress");
-    for c in &class_files {
-        jar.arg("-C").arg(&classes).arg(c);
-    }
-    for r in &resources {
-        jar.arg("-C").arg(dir.join("resources")).arg(r);
-    }
+    let mut jar = jar_command(&java_home, &jar_out, &dir.join("MANIFEST.MF"));
+    add_entries(&mut jar, &classes, &class_files);
+    add_entries(&mut jar, &dir.join("resources"), &resources);
     run(&mut jar)?;
     publish_jar(
         &root,
@@ -354,6 +333,90 @@ fn flush_plugin(check: bool, jdk: Option<PathBuf>) -> Result<()> {
         &pin,
         "flush-plugin",
     )
+}
+
+/// Builds `guest/propel-renew-agent.jar` from `guest/renew/src` like the guard agent, and runs
+/// `guest/renew/check` with it in the pinned JDK: the agent reaches into that JDK's classes, so a
+/// new one may break it without a compiler noticing.
+fn renew_agent(check: bool, jdk: Option<PathBuf>) -> Result<()> {
+    let root = root();
+    let dir = root.join(RENEW_DIR);
+    let (pin, java_home) = pinned_jdk(&root, jdk)?;
+    let scratch = empty_dir(root.join(".xtask/renew-build"))?;
+    let compile = |from: &Path, to: &Path| {
+        let sources = sorted_files(from, Some("java"))?;
+        ensure!(!sources.is_empty(), "no sources under {}", from.display());
+        run(Command::new(java_home.join("bin/javac"))
+            .current_dir(from)
+            .args(["--release", pin.major()?, "-Xlint:all", "-Werror", "-d"])
+            .arg(to)
+            .args(&sources))
+    };
+
+    let classes = empty_dir(scratch.join("classes"))?;
+    compile(&dir.join("src"), &classes)?;
+    let jar_out = scratch.join("propel-renew-agent.jar");
+    let mut jar = jar_command(&java_home, &jar_out, &dir.join("MANIFEST.MF"));
+    add_entries(&mut jar, &classes, &sorted_files(&classes, Some("class"))?);
+    run(&mut jar)?;
+
+    let check_classes = empty_dir(scratch.join("check"))?;
+    compile(&dir.join("check"), &check_classes)?;
+    // Relative: a socket's path has room for about 100 bytes.
+    run(Command::new(java_home.join("bin/java"))
+        .current_dir(&scratch)
+        .arg("-javaagent:propel-renew-agent.jar=renew.sock")
+        .args(["-cp", "check", "RenewCheck", "renew.sock"]))?;
+
+    publish_jar(
+        &root,
+        check,
+        &jar_out,
+        RENEW_JAR_PATH,
+        &dir.join("SHA256"),
+        &pin,
+        "renew-agent",
+    )
+}
+
+/// `guest/agent/jdk.toml` and the JDK that it pins (`jdk`, or downloaded), verified.
+fn pinned_jdk(root: &Path, jdk: Option<PathBuf>) -> Result<(JdkPin, PathBuf)> {
+    let pin: JdkPin = toml::from_str(&fs::read_to_string(root.join(AGENT_DIR).join("jdk.toml"))?)
+        .context("guest/agent/jdk.toml")?;
+    let java_home = match jdk {
+        Some(h) => h,
+        None => ensure_jdk(root, &pin)?,
+    };
+    verify_jdk(&java_home, &pin)?;
+    Ok((pin, java_home))
+}
+
+fn empty_dir(dir: PathBuf) -> Result<PathBuf> {
+    if dir.exists() {
+        fs::remove_dir_all(&dir)?;
+    }
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// `jar --create` with what makes it reproducible, entries still to be added: stored uncompressed
+/// (deflate output depends on the zlib the JDK links) and stamped with a fixed date.
+fn jar_command(java_home: &Path, out: &Path, manifest: &Path) -> Command {
+    let mut jar = Command::new(java_home.join("bin/jar"));
+    jar.arg("--create")
+        .arg(format!("--file={}", out.display()))
+        .arg(format!("--manifest={}", manifest.display()))
+        .arg(format!("--date={JAR_DATE}"))
+        .arg("--no-compress");
+    jar
+}
+
+/// Each entry by its name, in the sorted order given: a directory's traversal order differs
+/// between filesystems.
+fn add_entries(jar: &mut Command, dir: &Path, entries: &[String]) {
+    for e in entries {
+        jar.arg("-C").arg(dir).arg(e);
+    }
 }
 
 /// T8: the agent ships byte-identical to Gate B's sources; any rewrite reopens Gate B. The pin
@@ -456,11 +519,7 @@ fn ensure_jdk(root: &Path, pin: &JdkPin) -> Result<PathBuf> {
         );
         fs::rename(&part, &file)?;
     }
-    let staging = home_dir.with_file_name(format!("{}-{key}.staging", pin.version));
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
-    }
-    fs::create_dir_all(&staging)?;
+    let staging = empty_dir(home_dir.with_file_name(format!("{}-{key}.staging", pin.version)))?;
     run(Command::new("tar").arg("-xzf").arg(&file).arg("-C").arg(&staging))?;
     if home_dir.exists() {
         fs::remove_dir_all(&home_dir)?;
@@ -889,11 +948,19 @@ mod tests {
             }
         ));
         assert!(matches!(
+            Xtask::try_parse_from(["xtask", "renew-agent", "--check"]).unwrap(),
+            Xtask::RenewAgent {
+                check: true,
+                jdk: None
+            }
+        ));
+        assert!(matches!(
             Xtask::try_parse_from(["xtask", "dist"]).unwrap(),
             Xtask::Dist { target: None }
         ));
         for bad in [
             &["xtask", "flush-plugin", "--chek"][..],
+            &["xtask", "renew-agent", "--chek"][..],
             &["xtask", "agent", "--chek"][..],
             &["xtask", "agent", "--jdk"],
             &["xtask", "nope"],

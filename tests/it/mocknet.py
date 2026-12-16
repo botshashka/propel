@@ -184,8 +184,15 @@ def serve(state):
                 return self.reply(204)
             self.reply(200, {"id": profile, "name": name, "properties": []})
 
+    class YggServer(http.server.ThreadingHTTPServer):
+        # HTTPServer's own bind looks its address up in the DNS, which takes longer to time out
+        # in propel-vm than `mocknet_up` waits. Nothing here needs the name.
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
     ygg_leaf(state)
-    ygg = http.server.ThreadingHTTPServer((YGG_IP, 443), Ygg)
+    ygg = YggServer((YGG_IP, 443), Ygg)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(os.path.join(state, "ygg.pem"), os.path.join(state, "ygg.key"))
     ygg.socket = ctx.wrap_socket(ygg.socket, server_side=True, do_handshake_on_connect=False)

@@ -21,6 +21,7 @@ cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings
 PROPEL_UPDATE_GOLDEN=1 cargo test -p propel-core          # regenerate golden files (review the diff!)
 cargo xtask agent [--check]                              # guard agent jar (pinned Temurin, reproducible)
 cargo xtask flush-plugin [--check]                       # durable mode's flush plugin jar (same JDK)
+cargo xtask renew-agent [--check]                        # the random renewal agent jar (same JDK), checked in that JDK
 cargo xtask dist [--target TRIPLE]                       # static guest init embedded into propel
 cargo xtask lima-dev / cargo xtask it --lima -- build …  # macOS: daemon into propel-vm / ITs there
 cargo xtask mac-smoke                                    # macOS pre-release smoke (upgrade over a hot snapshot, reset, prune)
@@ -52,7 +53,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
 - **`propel-proto`** — wire types only (serde + serde_json + hex), because it compiles into the
   static guest init. `guest` (the host↔guest contract: fixed identity, paths, devices, the kernel
   cmdline, `launch.json`), vsock port 53 STEP line codec and the hybrid-vsock handshake, port 52
-  control NDJSON with its frame budget (`mds_set` pushes the metadata service's state), `mds`
+  control NDJSON with its frame budget (`mds_set` pushes the metadata service's state,
+  `renew_random` gives the JVM's generators new seeds), `mds`
   (the guest metadata service's contract: port 7172, the 64 KiB cap, `MdsInstance`), `line`
   (bounded line reads), HTTP API v1 DTOs, and
   `ErrorCode` with its HTTP status / CLI exit-code mapping. Types embedding core schemas are
@@ -78,8 +80,8 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   `error::PropelError`, `windows` (the Windows client's requirements: `WinFacts`, `wsl.exe`'s
   UTF-16LE-or-UTF-8 output, `wsl --list --verbose` read by position so a localized state still
   parses, `doctor::windows_report`; tested against `wsl.exe`'s captured bytes in
-  `tests/golden/wsl/`). `build.rs` verifies `guest/propel-guard-agent.jar` against
-  `guest/agent/SHA256` and embeds it, plus `PROPEL_GUEST_INIT` (zero-byte stub when unset).
+  `tests/golden/wsl/`). `build.rs` verifies each jar in `guest/` against
+  its `SHA256` and embeds it, plus `PROPEL_GUEST_INIT` (zero-byte stub when unset).
   Host side: `probe` (pure `classify` over `HostFacts`; `probe/linux.rs` collects them: KVM
   ioctls, CPUID incl. Hyper-V leaf 0x40000004, DMI, hugepage trial, userfaultfd,
   `kvm.report_ignored_msrs`), `backing` (pure `decide`: auto → hugetlb-2m → uffd-4k → refuse;
@@ -325,7 +327,7 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   tier's compression starts. `PUT …/metadata` pushes `mds_set` under
   the supervisor's `mds` lock; the `Recorder` owns an instance's metadata and version (`put`
   never overwrites them, `set_mds` does), and every restore pushes it after STEP, before ready
-  (`instance::linux::push_mds`); `daemon::fake`
+  (`Arrival` in `instance/linux.rs`); `daemon::fake`
   (feature `testkit`) is a scripted backend for API and CLI tests on any host. A spawn keeps
   `store.lock` (shared) and the hot tier's warm lock until its restores have reported, even while
   queued for capacity, so neither `rm`/`prune` nor a conversion removes what they restore from:
@@ -417,11 +419,14 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   then), the JVM with its log store (an exit the host didn't ask for outside a bake prints its
   `tail` to the console and powers the VM off), `mds` (the metadata service on `127.0.0.1:7172`: a
   thread per connection, at most 16, bounded heads and read timeouts, long polls on a condvar,
-  its state mirrored to `/run/propel/metadata.json`), and the zombie reaper. The `testkit`
+  its state mirrored to `/run/propel/metadata.json`), `renew` (asks the renew agent in the JVM,
+  `guest/propel-renew-agent.jar`, over `/run/propel-renew.sock`: one connection, one line), and the
+  zombie reaper. The `testkit`
   feature is a fake VM serving the real control and STEP code behind Firecracker's hybrid-vsock
   handshake, for host-side tests on any Unix.
 - **`xtask`** — `agent` (reproducible jar), `flush-plugin` (the same for
-  `guest/propel-flush.jar` from `guest/flush/`, against compile-only Bukkit stubs), `dist` (guest init + propel; for
+  `guest/propel-flush.jar` from `guest/flush/`, against compile-only Bukkit stubs), `renew-agent` (the same for `guest/propel-renew-agent.jar`
+  from `guest/renew/`, whose `check/` it runs in the pinned JDK), `dist` (guest init + propel; for
   `aarch64-apple-darwin` it builds the linux-aarch64 `propel` first and embeds it, with one
   `PROPEL_BUILD_ID` for both; for `x86_64-pc-windows-msvc` it embeds the linux-x86_64 one given in
   `PROPEL_LINUX_X86_64` (else built), no guest init, into `propel.exe`), `lima-dev` (install a fresh daemon into `propel-vm`) and
@@ -574,6 +579,16 @@ To watch GitHub Actions runs from the shell, run `gh run watch <id>` once per li
   machine config, so a UFFD-served 2 MiB guest needs snapshots taken from a 2 MiB-booted VM (a
   second format), and UFFD copies per clone where a shared hugetlbfs mapping lets every clone
   share the hot tier's pages; `uffd-2m` is not a backing.
+- **No clone shares its siblings' random numbers, and no seeded generator loses its seed:** the STEP
+  reseeds the guest's kernel, then `renew_random` has `guest/renew`'s agent reseed the JVM's
+  generators that had chosen their own seed (`Random`, `SecureRandom`, `ThreadLocalRandom`,
+  Paper's), before the metadata push wakes any plugin and before ready (`Arrival` in
+  `instance/linux.rs`, on a thread beside the SLP poll, cancelled with its restore: a retry's VM
+  listens on the same `v.sock`). What was given a seed is left alone, and so is a subclass with a
+  `setSeed` of its own, which may hide a seeded one (CraftBukkit's chunk generation does).
+  Minecraft's are renewed on the server's thread only (`LegacyRandomSource` throws on another), and
+  the shared entity generator's one permitted `setSeed` stays a plugin's. A failure is logged,
+  never fatal. `guest/renew/README.md` lists what isn't reached.
 - **Metadata is pushed, never pulled:** the host sends `mds_set` over vsock 52 (on every restore
   after STEP and before ready, and on `PUT …/metadata`); the guest's service listens on its own
   loopback only, so neither side opens a connection to the other. A failed push fails the

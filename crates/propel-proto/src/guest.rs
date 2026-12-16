@@ -55,6 +55,10 @@ pub const AGENT_JAR: &str = "/opt/propel/propel-guard-agent.jar";
 pub const FLUSH_JAR: &str = "/opt/propel/propel-flush.jar";
 /// Its name under `<server>/plugins/`.
 pub const FLUSH_PLUGIN_LINK: &str = "plugins/propel-flush.jar";
+/// Renews the JVM's random generators after a restore (`guest/renew`); a Java agent like the guard.
+pub const RENEW_JAR: &str = "/opt/propel/propel-renew-agent.jar";
+/// Where it listens, its argument: each connection is one renewal, answered by one line.
+pub const RENEW_SOCKET: &str = "/run/propel-renew.sock";
 /// The durable drive, relative to the instance directory (Firecracker's cwd): a symlink to the
 /// volume's `disk.ext4`, so a snapshot restored in another instance dir finds the same volume.
 pub const VOLUME_DRIVE: &str = "vol.ext4";

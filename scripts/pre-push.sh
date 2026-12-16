@@ -20,7 +20,7 @@
 # Not covered (CI or a KVM host only): the KVM integration tests (kvm-it.yml: dispatch the
 # affected ones with `gh workflow run kvm-it.yml --ref BRANCH -f only="it15w it17"`), the
 # root-only `--ignored` tests, tests on real Windows and macOS, and the reproducible jar builds
-# (`cargo xtask agent --check`, `cargo xtask flush-plugin --check`; they need the pinned JDK).
+# (`cargo xtask agent --check`, also `flush-plugin` and `renew-agent`; they need the pinned JDK).
 set -uo pipefail
 
 fast=0

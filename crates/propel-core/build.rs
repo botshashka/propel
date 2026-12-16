@@ -1,6 +1,5 @@
-//! Embeds the guard agent jar (verified against `guest/agent/SHA256`), the durable flush plugin
-//! (against `guest/flush/SHA256`) and the guest init binary
-//! (`PROPEL_GUEST_INIT`, or a zero-byte stub).
+//! Embeds the committed jars of `guest/` (each verified against its `SHA256`) and the guest init
+//! binary (`PROPEL_GUEST_INIT`, or a zero-byte stub).
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -10,45 +9,48 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// A committed jar, which must match its pinned digest: its path and that digest.
+fn committed_jar(root: &Path, jar: &str, sha_file: &str, xtask: &str) -> (PathBuf, String) {
+    let path = root.join(jar);
+    let sha_path = root.join(sha_file);
+    println!("cargo:rerun-if-changed={}", path.display());
+    println!("cargo:rerun-if-changed={}", sha_path.display());
+    let bytes = fs::read(&path)
+        .unwrap_or_else(|e| panic!("read {}: {e} (run `cargo xtask {xtask}`)", path.display()));
+    let pinned = fs::read_to_string(&sha_path).unwrap_or_else(|e| panic!("read {}: {e}", sha_path.display()));
+    let pinned = pinned.split_whitespace().next().unwrap_or_default();
+    let actual = sha256_hex(&bytes);
+    if pinned != actual {
+        panic!(
+            "{jar} sha256 {actual} does not match {sha_file} {pinned}; rebuild with `cargo xtask {xtask}`"
+        );
+    }
+    (path, actual)
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let root = manifest_dir.join("../..").canonicalize().expect("workspace root");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
 
-    // ---- guard agent: committed jar must match the pinned digest ----
-    let jar = root.join("guest/propel-guard-agent.jar");
-    let sha_file = root.join("guest/agent/SHA256");
-    println!("cargo:rerun-if-changed={}", jar.display());
-    println!("cargo:rerun-if-changed={}", sha_file.display());
-    let jar_bytes =
-        fs::read(&jar).unwrap_or_else(|e| panic!("read {}: {e} (run `cargo xtask agent`)", jar.display()));
-    let pinned = fs::read_to_string(&sha_file).unwrap_or_else(|e| panic!("read {}: {e}", sha_file.display()));
-    let pinned = pinned.split_whitespace().next().unwrap_or_default();
-    let actual = sha256_hex(&jar_bytes);
-    if pinned != actual {
-        panic!(
-            "guest/propel-guard-agent.jar sha256 {actual} does not match guest/agent/SHA256 {pinned}; \
-             rebuild with `cargo xtask agent`"
-        );
-    }
-
-    // ---- flush plugin: committed jar must match the pinned digest ----
-    let flush = root.join("guest/propel-flush.jar");
-    let flush_sha_file = root.join("guest/flush/SHA256");
-    println!("cargo:rerun-if-changed={}", flush.display());
-    println!("cargo:rerun-if-changed={}", flush_sha_file.display());
-    let flush_bytes = fs::read(&flush)
-        .unwrap_or_else(|e| panic!("read {}: {e} (run `cargo xtask flush-plugin`)", flush.display()));
-    let flush_pinned = fs::read_to_string(&flush_sha_file)
-        .unwrap_or_else(|e| panic!("read {}: {e}", flush_sha_file.display()));
-    let flush_pinned = flush_pinned.split_whitespace().next().unwrap_or_default();
-    let flush_actual = sha256_hex(&flush_bytes);
-    if flush_pinned != flush_actual {
-        panic!(
-            "guest/propel-flush.jar sha256 {flush_actual} does not match guest/flush/SHA256 {flush_pinned}; \
-             rebuild with `cargo xtask flush-plugin`"
-        );
-    }
+    let (agent, agent_sha) = committed_jar(
+        &root,
+        "guest/propel-guard-agent.jar",
+        "guest/agent/SHA256",
+        "agent",
+    );
+    let (flush, flush_sha) = committed_jar(
+        &root,
+        "guest/propel-flush.jar",
+        "guest/flush/SHA256",
+        "flush-plugin",
+    );
+    let (renew, renew_sha) = committed_jar(
+        &root,
+        "guest/propel-renew-agent.jar",
+        "guest/renew/SHA256",
+        "renew-agent",
+    );
 
     // ---- guest init: real binary from `cargo xtask dist`, else a zero-byte stub ----
     println!("cargo:rerun-if-env-changed=PROPEL_GUEST_INIT");
@@ -73,14 +75,17 @@ fn main() {
         None => "None".to_owned(),
     };
     let generated = format!(
-        "pub const AGENT_JAR: &[u8] = include_bytes!({jar});\n\
-         pub const AGENT_SHA256: &str = {actual:?};\n\
+        "pub const AGENT_JAR: &[u8] = include_bytes!({agent});\n\
+         pub const AGENT_SHA256: &str = {agent_sha:?};\n\
          pub const FLUSH_JAR: &[u8] = include_bytes!({flush});\n\
-         pub const FLUSH_SHA256: &str = {flush_actual:?};\n\
+         pub const FLUSH_SHA256: &str = {flush_sha:?};\n\
+         pub const RENEW_JAR: &[u8] = include_bytes!({renew});\n\
+         pub const RENEW_SHA256: &str = {renew_sha:?};\n\
          pub const GUEST_INIT: &[u8] = include_bytes!({init});\n\
          pub const GUEST_INIT_SHA256: Option<&str> = {init_sha_lit};\n",
-        jar = lit(&jar),
+        agent = lit(&agent),
         flush = lit(&flush),
+        renew = lit(&renew),
         init = lit(&init_path),
     );
     fs::write(out.join("embedded.rs"), generated).unwrap();

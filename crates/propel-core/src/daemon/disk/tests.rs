@@ -243,12 +243,15 @@ fn the_helper_side_writes_chunks_and_their_index() {
 #[cfg(target_os = "linux")]
 mod helper_process {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn script(d: &std::path::Path, body: &str) -> std::path::PathBuf {
         let p = d.join("propel-helper");
-        std::fs::write(&p, format!("#!/bin/sh\n[ \"$1 $2 $3 $5 $7\" = \"debug compress --src --out --index\" ] || exit 3\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testkit::write_exe(
+            &p,
+            &format!(
+                "#!/bin/sh\n[ \"$1 $2 $3 $5 $7\" = \"debug compress --src --out --index\" ] || exit 3\n{body}\n"
+            ),
+        );
         p
     }
 

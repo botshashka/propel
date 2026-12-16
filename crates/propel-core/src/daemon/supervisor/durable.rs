@@ -48,7 +48,8 @@ use std::time::{Duration, Instant};
 const KICK: &str = "kick @a The server is going to sleep";
 /// How long a kick waits for the players' sessions to end.
 const KICK_WAIT: Duration = Duration::from_secs(5);
-/// A best-effort prep before the pause (GC, drop caches).
+/// A best-effort prep before the pause (GC, drop caches). Shorter than the guest's own limits: a
+/// server that is slow at it goes to sleep without.
 const PREP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a `kill` (or a shutdown) of a ready volume-backed instance gives its flush.
 pub(super) const KILL_FLUSH: Duration = Duration::from_secs(30);

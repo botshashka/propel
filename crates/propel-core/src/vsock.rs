@@ -10,7 +10,7 @@ use crate::error::{duration_ms, is_timeout};
 use crate::{PropelError, Result};
 use propel_proto::control::{
     ConsoleResult, ControlError, ControlErrorCode, Event, ExecResult, GuestFrame, HelloResult, LogLine,
-    LogsResult, MAX_LINE_BYTES, Op, PROTOCOL, Reply, Request,
+    LogsResult, MAX_LINE_BYTES, MdsSetResult, Op, PROTOCOL, RenewRandomResult, Reply, Request,
 };
 use propel_proto::line::{Line, read_line};
 use propel_proto::step::{StepReady, StepRequest, StepResponse};
@@ -596,34 +596,56 @@ pub fn console_lines(uds: &Path, lines: &[String], deadline: Instant) -> Result<
         .collect())
 }
 
+/// One request on a connection of its own: the connect, the hello and the call share one deadline.
+/// `abort` is asked while the connect is retried and once it succeeded: another VM may listen on
+/// the same socket by then.
+fn call_once<T: serde::de::DeserializeOwned>(
+    uds: &Path,
+    op: Op,
+    timeout: Duration,
+    abort: impl Fn() -> Result<()>,
+) -> Result<T> {
+    let deadline = Instant::now() + timeout;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let name = op.name();
+    let stream = connect_with(uds, CONTROL_PORT, left(), CONNECT_RETRY, &abort)?;
+    abort()?;
+    let mut ctl = Control::on(stream)?;
+    ctl.hello(left())?;
+    ctl.call(op, left()).map_err(|e| match e {
+        PropelError::Timeout { .. } => {
+            PropelError::timeout(format!("the guest's reply to `{name}`"), timeout)
+        }
+        e => e,
+    })
+}
+
 /// The guest's metadata service state ([`Op::MdsSet`]): who it is and the client's metadata at
-/// `version`. Returns the version the guest now serves.
+/// `version`. Returns the version the guest now serves. An error from `abort` ends the wait for
+/// the guest to listen.
 pub fn mds_set(
     uds: &Path,
     version: u64,
     instance: propel_proto::mds::MdsInstance,
     metadata: serde_json::Value,
     timeout: Duration,
+    abort: impl Fn() -> Result<()>,
 ) -> Result<u64> {
-    // The connect, the hello and the push share one deadline.
-    let deadline = Instant::now() + timeout;
-    let left = || deadline.saturating_duration_since(Instant::now());
-    let mut ctl = Control::on(connect(uds, CONTROL_PORT, left())?)?;
-    ctl.hello(left())?;
-    let r: propel_proto::control::MdsSetResult = ctl
-        .call(
-            Op::MdsSet {
-                version,
-                instance,
-                metadata,
-            },
-            left(),
-        )
-        .map_err(|e| match e {
-            PropelError::Timeout { .. } => PropelError::timeout("the guest's reply to `mds_set`", timeout),
-            e => e,
-        })?;
-    Ok(r.version)
+    let op = Op::MdsSet {
+        version,
+        instance,
+        metadata,
+    };
+    call_once::<MdsSetResult>(uds, op, timeout, abort).map(|r| r.version)
+}
+
+/// New random numbers for the guest's JVM ([`Op::RenewRandom`]); `abort` as for [`mds_set`].
+pub fn renew_random(
+    uds: &Path,
+    timeout: Duration,
+    abort: impl Fn() -> Result<()>,
+) -> Result<RenewRandomResult> {
+    call_once(uds, Op::RenewRandom, timeout, abort)
 }
 
 /// A debug guest command (`exec --shell`).

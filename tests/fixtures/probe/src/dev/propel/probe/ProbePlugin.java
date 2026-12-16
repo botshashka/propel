@@ -42,8 +42,11 @@ public final class ProbePlugin extends JavaPlugin {
     // bench state
     private volatile long benchStartNanos, benchEndNanos; private final AtomicInteger benchChunks = new AtomicInteger();
     private volatile int benchTarget;
-    // RNG state created before the snapshot: clones share it unless the guest reseeds.
+    // RNG state created before the snapshot: clones share it unless the guest renews it.
     private SecureRandom nativePrng, drbg;
+    private final Random plain = new Random();
+    // Given a seed: clones must go on sharing it.
+    private final Random seeded = new Random(42);
 
     @Override public void onEnable() {
         enableNanos = System.nanoTime(); enableWall = System.currentTimeMillis();
@@ -93,6 +96,8 @@ public final class ProbePlugin extends JavaPlugin {
             nativePrng = SecureRandom.getInstance("NativePRNG"); nativePrng.nextBytes(new byte[16]);
             drbg = SecureRandom.getInstance("DRBG"); drbg.nextBytes(new byte[16]);
             UUID.randomUUID(); // initialises UUID's own SecureRandom before the snapshot
+            Math.random(); // and Math's own Random
+            ses.submit(() -> ThreadLocalRandom.current().nextLong()).get(); // and this thread's seed
         } catch (Exception e) { getLogger().warning("[PROBE] rng: " + e); }
         getLogger().info("[PROBE] enabled; http :8123 bound, sqlite open, timers armed");
     }
@@ -257,7 +262,13 @@ public final class ProbePlugin extends JavaPlugin {
         byte[] u = new byte[16], n = new byte[16], d = new byte[16];
         try (InputStream in = new FileInputStream("/dev/urandom")) { in.readNBytes(u, 0, 16); } catch (IOException e) { return "{\"err\":" + js(e.toString()) + "}"; }
         nativePrng.nextBytes(n); drbg.nextBytes(d);
-        return String.format(Locale.ROOT, "{\"urandom\":\"%s\",\"nativePrng\":\"%s\",\"drbg\":\"%s\",\"uuid\":\"%s\"}", hex(u), hex(n), hex(d), UUID.randomUUID());
+        long worker; UUID entity;
+        try {
+            worker = ses.submit(() -> ThreadLocalRandom.current().nextLong()).get(5, TimeUnit.SECONDS);
+            entity = Bukkit.getScheduler().callSyncMethod(this, () -> { World w = Bukkit.getWorlds().get(0); return w.createEntity(w.getSpawnLocation(), org.bukkit.entity.Marker.class).getUniqueId(); }).get(5, TimeUnit.SECONDS);
+        } catch (Exception e) { return "{\"err\":" + js(e.toString()) + "}"; }
+        return String.format(Locale.ROOT, "{\"urandom\":\"%s\",\"nativePrng\":\"%s\",\"drbg\":\"%s\",\"uuid\":\"%s\",\"plain\":\"%x\",\"math\":\"%a\",\"worker\":\"%x\",\"entity\":\"%s\",\"seeded\":\"%x\"}",
+            hex(u), hex(n), hex(d), UUID.randomUUID(), plain.nextLong(), Math.random(), worker, entity, seeded.nextLong());
     }
 
     /** A lookup through the JVM's resolver (and its caches: positive TTL 0, negative per java.security). */

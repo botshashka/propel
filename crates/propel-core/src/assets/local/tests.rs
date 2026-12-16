@@ -144,6 +144,7 @@ fn installs_everything_then_a_second_run_downloads_nothing() {
         "opt/jdk/bin/jcmd",
         "opt/propel/propel-guard-agent.jar",
         "opt/propel/propel-flush.jar",
+        "opt/propel/propel-renew-agent.jar",
         "opt/propel/java.security.override",
         "etc/hosts",
         "etc/resolv.conf",
@@ -270,8 +271,7 @@ fn a_tampered_download_fails_with_exit_10_and_installs_nothing() {
 fn refuses_a_dev_build_before_touching_anything() {
     let fx = fixture(GuestPayload {
         guest_init: vec![],
-        agent_jar: b"jar".to_vec(),
-        flush_jar: b"flush".to_vec(),
+        ..payload()
     });
     let t = Fake::with(vec![]);
     let d = tempfile::tempdir().unwrap();

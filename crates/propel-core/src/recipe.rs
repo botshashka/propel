@@ -438,6 +438,10 @@ pub struct SnapshotSpec {
     /// on ([`Recipe::warmup_join`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warmup_join: Option<bool>,
+    /// Starts the server once before the snapshot's own start, also where a single-boot build would
+    /// do without: for a plugin that prepares something as the first start ends.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub bake: bool,
 }
 
 /// The default `snapshot.settle`: the pause before the snapshot, after the server is ready and
@@ -457,6 +461,7 @@ impl Default for SnapshotSpec {
             max_age: HumanDuration::from_secs(7 * 86_400),
             debug_exec: true,
             warmup_join: None,
+            bake: false,
         }
     }
 }
@@ -627,8 +632,12 @@ pub fn java_arg_problem(arg: &str) -> Option<&'static str> {
     .any(|f| a.starts_with(f))
     {
         Some("set the heap with java.heap (Propel sets -Xms = -Xmx)")
-    } else if a.starts_with("-javaagent:") && a.contains(crate::assets::rootfs::AGENT_FILE_STEM) {
-        Some("the guard agent is always installed by Propel; a second copy re-rewrites java.util.Timer")
+    } else if a.starts_with("-javaagent:")
+        && crate::assets::rootfs::AGENT_FILE_STEMS
+            .iter()
+            .any(|s| a.contains(s))
+    {
+        Some("Propel always installs its own agents; a second copy rewrites the same classes again")
     } else if a.starts_with("-Djava.security.properties=") {
         Some("Propel owns java.security.properties (DNS cache TTL override)")
     } else if a.starts_with("-XX:+UseSerialGC")

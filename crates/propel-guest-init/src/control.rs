@@ -8,8 +8,8 @@ use crate::reaper::Reaper;
 use propel_proto::control::{
     ConsoleResult, ControlErrorCode as Code, Event, ExecResult, FLUSH_TIMEOUT, FlushResult,
     ForgetPlayerResult, GuestFrame, GuestMode, HealthResult, HelloResult, JavaState, LogsResult,
-    MAX_LINE_BYTES, MdsSetResult, MemInfo, Op, PROTOCOL, PrepResult, REPLY_BUDGET, Reply, Request,
-    ShutdownResult, encoded_len, forget_player_problem, truncate_encoded,
+    MAX_LINE_BYTES, MdsSetResult, MemInfo, Op, PROTOCOL, PrepResult, RENEW_TIMEOUT, REPLY_BUDGET,
+    RenewRandomResult, Reply, Request, ShutdownResult, encoded_len, forget_player_problem, truncate_encoded,
 };
 use propel_proto::guest::{FlushMechanism, GuestServer, LaunchConfig};
 use propel_proto::line::{Line, read_line};
@@ -100,6 +100,8 @@ pub struct Paths {
     pub jcmd: PathBuf,
     /// Paper's working directory (`forget_player` acts inside it).
     pub server_dir: PathBuf,
+    /// Where the renew agent in the JVM listens.
+    pub renew_socket: PathBuf,
 }
 
 impl Default for Paths {
@@ -110,6 +112,7 @@ impl Default for Paths {
             drop_caches: "/proc/sys/vm/drop_caches".into(),
             jcmd: propel_proto::guest::JCMD.into(),
             server_dir: propel_proto::guest::SERVER_DIR.into(),
+            renew_socket: propel_proto::guest::RENEW_SOCKET.into(),
         }
     }
 }
@@ -384,10 +387,19 @@ impl Guest {
         Ok(LogsResult { lines, next })
     }
 
+    fn renew_random(&self) -> Result<RenewRandomResult, Fail> {
+        self.java_running()?;
+        crate::renew::renew(&self.paths.renew_socket, RENEW_TIMEOUT).map_err(|e| (Code::Internal, e))
+    }
+
     fn prep(&self, gc: bool, drop_caches: bool) -> Result<PrepResult, Fail> {
         let mut res = PrepResult { gc_ms: 0, drop_ms: 0 };
         if gc {
             let pid = self.java_running()?;
+            // A rehearsal: each restore waits for this one, and its first run loads classes.
+            if let Err((_, e)) = self.renew_random() {
+                let _ = writeln!(io::stderr(), "propel-guest-init: prep: renew_random: {e}");
+            }
             let t = Instant::now();
             let argv = [
                 self.paths.jcmd.display().to_string(),
@@ -643,6 +655,7 @@ impl Guest {
                     .map(|version| MdsSetResult { version })
                     .map_err(|e| (Code::BadRequest, format!("mds_set: {e}"))),
             ),
+            Op::RenewRandom => reply(id, self.renew_random()),
             Op::LogsFollow { .. } => Reply::err(id, Code::Internal, "logs.follow is a stream"),
         }
     }
@@ -1269,6 +1282,36 @@ mod tests {
         let e = forget_cached(&cache, WARM_UUID, "PropelWarmup").unwrap_err();
         assert!(e.1.starts_with("write usercache.json"), "{e:?}");
         assert!(std::fs::read_to_string(&cache).unwrap().contains("PropelWarmup"));
+    }
+
+    #[test]
+    fn renew_random_asks_the_agent_in_the_jvm() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let f = fixture(true, true);
+        let mut h = Host::connect(&f.guest);
+        // A JVM without the agent: an error, and prep goes on without its rehearsal.
+        let e = h.fail(Op::RenewRandom);
+        assert_eq!(e.code, Code::Internal);
+        assert!(e.message.starts_with("connect "), "{}", e.message);
+        let prep = || Op::Prep {
+            gc: true,
+            drop_caches: false,
+        };
+        let _: PrepResult = h.ok(prep());
+
+        let asked = crate::testkit::renew_agent(
+            &f.guest.paths.renew_socket,
+            "ok generators=7 threads=3 server=busy\n",
+        );
+        let r: RenewRandomResult = h.ok(Op::RenewRandom);
+        assert_eq!((r.generators, r.threads, r.server.as_str()), (7, 3, "busy"));
+        assert_eq!(asked.load(SeqCst), 1);
+        let _: PrepResult = h.ok(prep());
+        assert_eq!(asked.load(SeqCst), 2, "prep rehearses it");
+
+        let g2 = fixture(true, false);
+        let mut h2 = Host::connect(&g2.guest);
+        assert_eq!(h2.fail(Op::RenewRandom).code, Code::JavaNotRunning);
     }
 
     #[test]

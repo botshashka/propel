@@ -44,7 +44,7 @@ fn resolved(text: &str) -> ResolvedRecipe {
 
 /// The spec example's hash, pinned. If this changes, every existing snapshot's `recipe_hash`
 /// changes with it: that is a schema change and must be deliberate.
-const GOLDEN_RECIPE_HASH: &str = "sha256:738a7a0e3754f45d275f226247c18237d4b7c449cb63899bf87610abcc779bc9";
+const GOLDEN_RECIPE_HASH: &str = "sha256:65905555a6ac6813d462a70c9fb260d26e4c2080e94636e3a9771626f179ca10";
 
 #[test]
 fn recipe_hash_is_pinned_for_the_spec_example() {
@@ -145,6 +145,7 @@ fn recipe_hash_changes_with_every_server_relevant_input() {
         spec_example().replace("prep     = true", "prep = false"),
         spec_example().replace("max_age  = \"7d\"", "max_age = \"1d\""),
         spec_example().replace("debug_exec = true", "debug_exec = false"),
+        spec_example().replace("debug_exec = true", "debug_exec = true\nbake = true"),
         spec_example().replace("ready    = \"slp\"", "ready = \"log:Done\""),
         spec_example().replace("lp creategroup base", "lp creategroup other"),
         spec_example().replace(
@@ -195,6 +196,7 @@ fn derives_the_exact_jvm_args_and_defaults() {
             "-Xmx1G",
             "-XX:+UseG1GC",
             "-javaagent:/opt/propel/propel-guard-agent.jar",
+            "-javaagent:/opt/propel/propel-renew-agent.jar=/run/propel-renew.sock",
             "-Dsun.net.inetaddr.ttl=0",
             "-Djava.security.properties=/opt/propel/java.security.override"
         ]

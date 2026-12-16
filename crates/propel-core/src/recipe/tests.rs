@@ -135,7 +135,7 @@ fn defaults_apply_to_a_minimal_recipe() {
     assert_eq!(r.network.egress, Egress::None);
     assert_eq!(r.snapshot, SnapshotSpec::default());
     assert_eq!(r.snapshot.ready, ReadyCondition::Slp);
-    assert!(r.snapshot.prep && r.snapshot.debug_exec);
+    assert!(r.snapshot.prep && r.snapshot.debug_exec && !r.snapshot.bake);
     assert_eq!(r.snapshot.settle.as_millis(), DEFAULT_SETTLE_MS);
     assert_eq!(r.snapshot.warmup_join, None);
     assert!(r.warmup_join() && !r.online_mode());
@@ -285,7 +285,7 @@ run_mib = 1
 tmp_mib = 1
 [java]
 heap = "1G"
-args = ["-XX:+UseZGC", "-XX:+AlwaysPreTouch", "-XX:G1PeriodicGCInterval=1000", "-Xmx2G", "-javaagent:/x/propel-guard-agent.jar", "-Djava.security.properties=/x", "-XX:+UseParallelGC", "-Dok=1"]
+args = ["-XX:+UseZGC", "-XX:+AlwaysPreTouch", "-XX:G1PeriodicGCInterval=1000", "-Xmx2G", "-javaagent:/x/propel-guard-agent.jar", "-javaagent:/x/propel-renew-agent.jar", "-Djava.security.properties=/x", "-XX:+UseParallelGC", "-Dok=1"]
 [network]
 ports = [25565, 0, 8123, 8123]
 dns = ["dns.google", "169.254.169.254"]
@@ -323,9 +323,10 @@ timeout = "0s"
         "java.args[1] \"-XX:+AlwaysPreTouch\"",
         "java.args[2] \"-XX:G1PeriodicGCInterval=1000\"",
         "java.args[3] \"-Xmx2G\"",
-        "java.args[4]",
-        "java.args[5]",
-        "java.args[6] \"-XX:+UseParallelGC\"",
+        "java.args[4] \"-javaagent:/x/propel-guard-agent.jar\"",
+        "java.args[5] \"-javaagent:/x/propel-renew-agent.jar\"",
+        "java.args[6]",
+        "java.args[7] \"-XX:+UseParallelGC\"",
         "network.ports: 25565 is not allowed",
         "network.ports: 0 is not allowed",
         "network.ports: duplicate 8123",

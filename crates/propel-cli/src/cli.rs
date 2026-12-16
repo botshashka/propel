@@ -313,8 +313,8 @@ pub struct SpawnArgs {
     /// Kill a running instance with the same name first.
     #[arg(long)]
     pub replace: bool,
-    /// Don't inject host entropy with the clock step (clones then share the snapshot's CRNG
-    /// state until the guest reseeds; for tests).
+    /// Don't inject host entropy with the clock step, nor renew the JVM's random generators
+    /// (clones then share the snapshot's random numbers; for tests).
     #[arg(long)]
     pub no_inject_entropy: bool,
     /// Mount a persistent volume (name or id) as the server dir: an existing one is re-attached,

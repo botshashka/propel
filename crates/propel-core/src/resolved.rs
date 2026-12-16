@@ -257,6 +257,9 @@ pub struct ResolvedSnapshot {
     /// hashes as it did before the field existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub warmup_join: bool,
+    /// `snapshot.bake`. Absent when off, as above.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bake: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,6 +293,11 @@ pub fn jvm_args(heap_mib: u32, extra: &[String]) -> Vec<String> {
         format!("-Xmx{heap}"),
         "-XX:+UseG1GC".to_owned(),
         format!("-javaagent:/{}", rootfs::AGENT_PATH),
+        format!(
+            "-javaagent:/{}={}",
+            rootfs::RENEW_PATH,
+            propel_proto::guest::RENEW_SOCKET
+        ),
         "-Dsun.net.inetaddr.ttl=0".to_owned(),
         format!("-Djava.security.properties=/{}", rootfs::JAVA_SECURITY_PATH),
     ];
@@ -533,6 +541,7 @@ impl ResolvedRecipe {
                 max_age_s: snap.max_age.as_secs(),
                 debug_exec: snap.debug_exec,
                 warmup_join: recipe.warmup_join(),
+                bake: snap.bake,
             },
         };
         crate::jcs::canonical_bytes(&resolved).map_err(|e| invalid(e.to_string()))?;

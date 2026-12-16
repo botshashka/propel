@@ -60,7 +60,7 @@ Every command accepts `--json`, `ppl` works as a short alias, and exit codes map
 
 ## How it works
 
-- **Hardware isolation & memory restore:** Each instance runs in a Firecracker KVM microVM (a gVisor sandbox on hosts without KVM) with its own network namespace. `spawn` restores guest memory from 2 MiB hugepages (`hugetlbfs`) or demand-pages compressed chunks via `userfaultfd`, steps the guest wall clock over `vsock`, and reseeds kernel entropy before admitting traffic. VMs are never resumed in place; rollback is kill-and-restore.
+- **Hardware isolation & memory restore:** Each instance runs in a Firecracker KVM microVM (a gVisor sandbox on hosts without KVM) with its own network namespace. `spawn` restores guest memory from 2 MiB hugepages (`hugetlbfs`) or demand-pages compressed chunks via `userfaultfd`, steps the guest wall clock over `vsock`, and reseeds the kernel's and the JVM's random generators before admitting traffic. VMs are never resumed in place; rollback is kill-and-restore.
 - **Zero-kick rollbacks:** On `propel reset`, the forwarder holds incoming reconnects, sends vanilla `minecraft:transfer` (1.20.5+), swaps the VM behind the same port, rewrites the reconnect's transfer intent so stock `accepts-transfers=false` servers admit it, and splices clients into the fresh instance.
 - **JVM clock-jump & volume safety:** A 130-line JDK 25 bytecode agent moves `java.util.Timer` onto a monotonic clock without modifying Paper or disabling its watchdog. Persistent volumes enforce single-writer `disk_generation` leases and main-thread world flushes (`World#save(true)`), falling back to a clean cold boot if a disk has moved past its snapshot.
 

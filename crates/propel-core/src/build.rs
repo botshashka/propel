@@ -31,7 +31,9 @@ use crate::{PropelError, Result};
 pub mod world;
 use jiff::{SignedDuration, Timestamp};
 use propel_proto::api::{BuildPhase, PortProto, PortRole};
-use propel_proto::control::{ForgetPlayerResult, HealthResult, Op, PREP_GC_TIMEOUT, PrepResult};
+use propel_proto::control::{
+    ForgetPlayerResult, HealthResult, Op, PREP_TIMEOUT, PrepResult, RenewRandomResult,
+};
 use propel_proto::guest::{DirectLaunch, GAME_PORT, GuestMode, LAUNCH_PATH, LaunchConfig, LaunchEgress};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -53,8 +55,8 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a build waits, after its warmup join, for Paper to log the player leaving (it has
 /// saved the player's files by then, so removing them now is final).
 pub const WARMUP_LEFT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
-/// The guest's `GC.run` limit plus drop_caches and the reply.
-const PREP_TIMEOUT: Duration = PREP_GC_TIMEOUT.saturating_add(Duration::from_secs(30));
+/// The guest's own limit on a renewal, and a margin for the reply.
+const RENEW_TIMEOUT: Duration = propel_proto::control::RENEW_TIMEOUT.saturating_add(Duration::from_secs(2));
 
 /// The e2fsprogs side of a bake, behind a trait so the pipeline is testable anywhere.
 pub trait ImageOps {
@@ -279,6 +281,9 @@ pub enum WorldPlan {
 /// as LuckPerms does its storage drivers); a snapshot boot has the recipe's egress, so a recipe
 /// with plugins goes single-boot only with `egress = "nat"`.
 pub fn single_boot_refusal(r: &ResolvedRecipe) -> Option<String> {
+    if r.snapshot.bake {
+        return Some("snapshot.bake asks for a start of its own".into());
+    }
     let plugin_jar = r.artifacts.iter().any(|a| {
         a.role == ArtifactRole::Plugin
             || a.dest
@@ -1199,6 +1204,10 @@ impl Builder<'_> {
             timings.insert("prep".to_owned(), ms_since(t));
             timings.insert("prep_gc".to_owned(), p.gc_ms as f64);
             timings.insert("prep_drop_caches".to_owned(), p.drop_ms as f64);
+        } else if let Err(e) = ctl.call::<RenewRandomResult>(Op::RenewRandom, RENEW_TIMEOUT) {
+            // `prep` rehearses the renewal that each restore waits for; here nothing else has. A
+            // server without it only answers its first one slower.
+            crate::logln!("snapshot {id}: no rehearsal of renew_random: {e}");
         }
         // The Paper log so far, for boot.log (the guard agent's report is in it).
         let mut paper_log = Vec::new();

@@ -2411,13 +2411,13 @@ mod fast {
 
     #[test]
     fn single_boot_needs_room_and_no_offline_plugins() {
-        let r_of = |text: &str| {
+        let built = |text: &str, snapshot: &str| {
             let fx = Fx::new();
             let clip = crate::paperclip::tests::fixture();
             let lock = paper_lock(&fx, &clip, None);
             plugin(&fx, "a.jar", "name: A\n");
             let recipe = fx.recipe(&format!(
-                "[server]\ntype = \"paper@26.3\"\neula = true\n{text}{SNAP}warmup_join = false\n"
+                "[server]\ntype = \"paper@26.3\"\neula = true\n{text}{SNAP}warmup_join = false\n{snapshot}"
             ));
             let (r, events) =
                 fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &BuildOptions::default());
@@ -2426,6 +2426,7 @@ mod fast {
             let egress = fx.calls().bake_egress.clone();
             (bakes, egress, events)
         };
+        let r_of = |text: &str| built(text, "");
         // Plugins with egress none: baked (online), still started directly.
         let (bakes, egress, events) = r_of("plugins = [\"./plugins\"]\n");
         assert_eq!((bakes, egress), (1, vec![LaunchEgress::Nat]));
@@ -2437,6 +2438,13 @@ mod fast {
         // With egress nat the snapshot boot can do what the bake would.
         let (bakes, _, events) = r_of("plugins = [\"./plugins\"]\n[network]\negress = \"nat\"\n");
         assert_eq!(bakes, 0, "{events:?}");
+        // Unless the recipe asks for the bake.
+        let (bakes, _, events) = built(
+            "plugins = [\"./plugins\"]\n[network]\negress = \"nat\"\n",
+            "bake = true\n",
+        );
+        assert_eq!(bakes, 1);
+        assert!(has(&events, "baking: snapshot.bake asks"), "{events:?}");
         // Too little RAM for the first start's writes.
         let (bakes, _, events) = r_of("[vm]\nrun_mib = 128\n");
         assert_eq!(bakes, 1);

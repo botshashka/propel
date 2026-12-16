@@ -45,7 +45,8 @@ runner-run missed the warm-restore and API→ready bars, and 5 of 26 runner-runs
   snapshot produces the same stream in every clone, on AWS and Azure alike
   ([IT-9](#it-9-what-differs-across-clones)). Create a `SecureRandom.getInstance("DRBG")` after
   the restore when each clone needs its own randomness. `/dev/urandom`, `NativePRNG` and
-  `UUID.randomUUID()` do differ;
+  `UUID.randomUUID()` do differ. *Fixed after these runs: a restore now renews the JVM's
+  generators, DRBG included ([`guest/renew`](../guest/renew/README.md)), and IT-9 gates it;*
 - parallel spawns queue for admission: 4 at once reach ready in 400–740 ms each
   ([Admission under parallel load](#admission-under-parallel-load));
 - §7.3's macOS bridge row is a manual check on a maintainer's Apple M3, [pending](#macos-bridge-manual-row).
@@ -207,6 +208,11 @@ hosts**: warm restore median ≤ 130 ms and p95 ≤ 180 ms, API → ready median
 ≤ 300 ms. They are set in `tests/it/run.sh` (`it2`, `it8`) and `tests/it/gate.sh`. A regression
 of 47–75 ms on the AMD runners seen (medians 55–83.4 ms) still fails them.
 
+Since then the fixed bars were raised once more (warm restore ≤ 200 ms median and ≤ 270 ms p95,
+API → ready ≤ 230 ms, IT-8 ≤ 450 ms), and the renewal of random numbers got a bar of its own,
+relative to restores without it on the same runner: [spec §7.3](v0.1-spec.md). The numbers below and
+above are those of M6.
+
 The gates are not the claim. Propel's documented number is the measured one: **~60–90 ms typical
 on GitHub Actions runners, up to ~120 ms on slower Azure Xeon SKUs**. The headroom on the slowest
 hosts seen is small: 10.8 ms (Xeon 8573C, warm median) and 13.1 ms (EPYC 7763, IT-8).
@@ -306,7 +312,8 @@ instance seeded before the snapshot is copied, state and all, into every clone. 
 reseeding nor Propel's injection reaches it, because the instance doesn't read the kernel's RNG
 again on each call. The spec's IT-9 doesn't gate DRBG. Code that needs per-clone randomness from
 `SecureRandom.getInstance("DRBG")` should create the instance after the restore. **This goes in
-the v0.1 release notes** ([Result](#result-73-passes-on-aws-and-azure)).
+the v0.1 release notes** ([Result](#result-73-passes-on-aws-and-azure)). *Fixed after these runs: a
+restore renews it, and IT-9 gates it.*
 
 ## Examples, run live against the daemon
 

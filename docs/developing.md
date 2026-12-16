@@ -11,13 +11,13 @@ Licensed under the Apache License, Version 2.0 (see ../LICENSE-APACHE).
 | `crates/propel-cli` | The `propel` binary (`ppl` alias), including the macOS Lima and Windows WSL2 bridges |
 | `crates/propel-guest-init` | Guest PID 1 (static musl): mounts, networking, STEP and control servers, JVM lifecycle |
 | `assets/assets.lock.toml` | Pinned runtime inputs (Firecracker, guest kernel, Temurin JDK, Debian base layer by SHA-256) |
-| `guest/` | Guest rootfs files, the Gate B guard agent (verbatim sources + committed jar), and the durable-mode flush plugin |
+| `guest/` | Guest rootfs files, the Gate B guard agent (verbatim sources + committed jar), the durable-mode flush plugin, and the [random renewal agent](../guest/renew/README.md) |
 | `lima/` | macOS Lima VM template and daemon install script |
 | `wsl/` | The Windows distro's daemon install script (`lima/install.sh` with WSL's idle drop-in) |
 | `examples/` | [`junit-ci`](../examples/junit-ci) (JUnit 5 adapter) and [`api-demo`](../examples/api-demo) (curl + CLI) |
 | `.github/actions/setup-propel` | GitHub Action for KVM runners |
 | `tests/it/` | KVM integration suite (`kvm-it.yml` and `kvm-acceptance.yml`) |
-| `xtask/` | `cargo xtask agent`, `flush-plugin`, `dist`, `lima-dev`, `it --lima` |
+| `xtask/` | `cargo xtask agent`, `flush-plugin`, `renew-agent`, `dist`, `lima-dev`, `it --lima` |
 
 ## Building & testing from source
 
@@ -29,6 +29,7 @@ cargo xtask dist                            # static guest init + propel with it
 sudo target/dist/<triple>/propel setup      # Linux: install runtime assets and the daemon from that build
 cargo xtask agent --check                   # verify the guard agent jar rebuilds byte-identically
 cargo xtask flush-plugin --check            # verify the durable-mode flush plugin jar rebuilds too
+cargo xtask renew-agent --check             # the same for the random renewal agent, and try it out in its JDK
 ```
 
 On macOS (with `cargo-zigbuild` and `zig` for Linux cross-compilation):
@@ -52,7 +53,7 @@ From Linux, `cargo-zigbuild clippy --workspace --exclude propel-guest-init --all
 
 `scripts/pre-push.sh` runs the checks CI runs on a push, as far as the host can: install `cargo-zigbuild`, `zig`, `shellcheck` and the rustup targets `aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl` and `x86_64-pc-windows-gnu` for the cross-target clippy, or pass `--fast` to skip it (`--strict` fails on anything skipped). `ln -s ../../scripts/pre-push.sh .git/hooks/pre-push` runs it before every `git push`. The KVM integration tests aren't in it: run them on a KVM host (`tests/it/run.sh`), or dispatch the affected ones with `gh workflow run kvm-it.yml --ref BRANCH -f only="it15w it17"`.
 
-No JDK is needed for `cargo build`: the guard agent jar is committed and verified against `guest/agent/SHA256` at build time. See [`AGENTS.md`](../AGENTS.md) for architecture details and invariants.
+No JDK is needed for `cargo build`: the jars in `guest/` are committed, each verified against its `SHA256` at build time. See [`AGENTS.md`](../AGENTS.md) for architecture details and invariants.
 
 Without systemd on Linux, running `propel` as root automatically starts a session daemon (`propel serve --session --idle-exit 10m`).
 
@@ -92,7 +93,7 @@ On Windows 11, Propel imports its own WSL 2 distro (`propel`: Canonical's Ubuntu
 
 ## Known limitations (pre-release)
 
-- **JDK `DRBG` `SecureRandom` is not reseeded across clones:** A `SecureRandom.getInstance("DRBG")` instantiated before snapshotting repeats across clones. `/dev/urandom`, `NativePRNG` (Java's default `new SecureRandom()`), and `UUID.randomUUID()` are fresh per clone (verified in IT-9).
+- **Some random generators still repeat across clones:** A restore gives the JVM's generators new seeds (`Random`, `SecureRandom`, `ThreadLocalRandom`, Paper's own; verified in IT-9), and leaves alone those that were given a seed. Not reached are a `SplittableRandom` or another `RandomGenerator` held since before the snapshot, a virtual thread parked then, and Fabric's worlds ([`guest/renew`](../guest/renew/README.md)).
 - **In-flight spawn cancellation:** Disconnecting an HTTP client mid-`POST /v1/instances` does not cancel the in-flight spawn; pass a `name` or run `propel kill --all` at the end of CI jobs.
 - **Admission queuing:** Concurrent spawns are admitted sequentially; 4 parallel JUnit tests (8 servers) measured `api_to_ready` p50 560.9 ms / p95 674.7 ms on AWS.
 - **CPU SKU variance:** Warm restores measure 60–90 ms median across typical AWS and Azure GHA runners, up to ~120 ms on slower Azure Xeon Platinum 8573C runners ([`docs/acceptance-v0.1.md`](acceptance-v0.1.md)).

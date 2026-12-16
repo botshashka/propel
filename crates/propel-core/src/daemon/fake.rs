@@ -189,6 +189,7 @@ pub fn instance(n: u32, name: Option<String>, snapshot: &str) -> Instance {
         timings_ms: Timings {
             load: Some(8.0),
             step: Some(11.0),
+            renew: Some(4.0),
             load_to_slp: Some(60.0),
             api_to_ready: Some(80.0),
             ..Timings::default()

@@ -49,18 +49,14 @@ impl AssetProvider for GitHubReleaseProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::assets::{AssetLock, GuestPayload, NoProgress};
+    use crate::assets::{AssetLock, NoProgress};
 
     #[test]
     fn stub_names_the_prebuilt_image_and_refuses() {
         let plan = AssetPlan::new(
             &AssetLock::embedded(),
             Arch::X86_64,
-            GuestPayload {
-                guest_init: b"init".to_vec(),
-                agent_jar: b"jar".to_vec(),
-                flush_jar: b"flush".to_vec(),
-            },
+            crate::assets::tests::payload(),
         );
         let p = GitHubReleaseProvider;
         assert_eq!(p.kind(), ProviderKind::GithubRelease);

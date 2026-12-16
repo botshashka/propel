@@ -96,6 +96,7 @@ warmup     = [ { line = "lp creategroup base", expect = "successfully created", 
 settle     = "3s"
 warmup_join = true              # default: on unless online-mode or white-list is on
 prep       = true
+bake       = false              # true: never a single-boot build
 max_age    = "7d"
 debug_exec = true
 ```
@@ -353,7 +354,7 @@ Each entry of `java.args` must start with `-`; it is then trimmed and refused if
 | `-XX:+AlwaysPreTouch` | exact | Pulls the whole heap back in on every restore. |
 | `-XX:G1PeriodicGCInterval…` | prefix | Pulls the whole heap back in on wake. |
 | `-Xms…`, `-Xmx…`, `-XX:MaxHeapSize=…`, `-XX:InitialHeapSize=…`, `-XX:MinHeapSize=…` | prefix | Set the heap with `java.heap` (Propel sets `-Xms` = `-Xmx`). |
-| `-javaagent:…` whose value contains `propel-guard-agent` | prefix + substring | Propel always installs the guard agent; a second copy re-rewrites `java.util.Timer`. |
+| `-javaagent:…` whose value contains `propel-guard-agent` or `propel-renew-agent` | prefix + substring | Propel always installs its own agents; a second copy rewrites the same classes again. |
 | `-Djava.security.properties=…` | prefix | Propel owns `java.security.properties` (the DNS cache TTL override). |
 | `-XX:+UseSerialGC…`, `-XX:+UseParallelGC…`, `-XX:+UseShenandoahGC…` | prefix | Only G1 is measured for snapshot/restore in v0.1. |
 
@@ -384,6 +385,7 @@ the recipe's `egress`.
 | `settle` | duration | `"3s"` | How long to wait after the warmup (and the warmup join) and before `prep`. `"0s"` is allowed. |
 | `warmup_join` | boolean | see rules | Logs a player in once before the snapshot; see below. Default: on unless `online-mode` or `white-list` is `true`. `true` with `online-mode = true` is a validation error. |
 | `prep` | boolean | `true` | Run `GC.run` and `drop_caches` in the guest before the pause. |
+| `bake` | boolean | `false` | Always start the server once before the snapshot's own start, also where a [single-boot build](#single-boot-builds) would do without: for a plugin that prepares something as the first start ends. |
 | `max_age` | duration | `"7d"` | The snapshot's lifetime. It expires at creation + `max_age`, and an expired snapshot is not eligible for restore. Must be at least `1m`. `--max-age` overrides it. |
 | `debug_exec` | boolean | `true` | Enables the guest control channel's `exec` operation (a root shell in the guest, used by `propel exec --shell`). It is written into `launch.json`. |
 
@@ -489,7 +491,7 @@ Fields named `sha256` take 64 lowercase hex characters. `sha512` in the lock tak
 | Value | Derived as |
 |---|---|
 | Heap | `java.heap`, or `vm.memory_mib / 2` (integer division). The default recipe gets a 1 GiB heap in a 2 GiB guest. |
-| JVM arguments | `-Xms<heap> -Xmx<heap> -XX:+UseG1GC -javaagent:/opt/propel/propel-guard-agent.jar -Dsun.net.inetaddr.ttl=0 -Djava.security.properties=/opt/propel/java.security.override`, then `java.args`. The heap is written in the largest exact unit (`1G`, `1536M`). |
+| JVM arguments | `-Xms<heap> -Xmx<heap> -XX:+UseG1GC -javaagent:/opt/propel/propel-guard-agent.jar -javaagent:/opt/propel/propel-renew-agent.jar=/run/propel-renew.sock -Dsun.net.inetaddr.ttl=0 -Djava.security.properties=/opt/propel/java.security.override`, then `java.args`. The heap is written in the largest exact unit (`1G`, `1536M`). |
 | Server command | `java <args> -jar paper.jar --nogui` in the server directory. |
 | `server.properties` | Propel's defaults merged with `[server.properties]`, plus `server-port=25565`. |
 | `eula.txt` | `eula=true`. |
@@ -712,7 +714,7 @@ server's main class directly. A Paperclip Propel can't read or patch exactly is 
 With the server patched, Propel skips the bake boot when nothing needs it: no plugins at all
 (any plugin may download libraries on its first start, which the bake does with egress `nat`; a
 `plugins/*.jar` placed by `[[files]]` or `seed_files` counts) unless the recipe's own egress is
-`"nat"`, so the snapshot boot can, and `vm.run_mib` ≥ 256 MiB for what a first start writes. The image is packed as is, and the
+`"nat"`, so the snapshot boot can, and `vm.run_mib` ≥ 256 MiB for what a first start writes. `snapshot.bake = true` asks for the bake boot all the same. The image is packed as is, and the
 snapshot boot is the server's first start (world generation included); the build reads `single
 boot: no bake`, and the snapshot's `stats.image` is `first_start` (`baked` otherwise). Such an
 image has a bake key of its own, and its `server.properties` pins `level-seed` (derived from

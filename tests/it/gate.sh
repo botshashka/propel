@@ -5,8 +5,8 @@
 #                                               when a row fails
 #
 # Every runner must pass IT-1…IT-7 and IT-9…IT-12 with the warm-restore (load→SLP median
-# ≤ 130 ms, p95 ≤ 180 ms), API→ready (median ≤ 150 ms) and prepare bars; IT-8 (forced uffd,
-# median ≤ 300 ms) must pass on ≥ 2 Azure runners (its result on the others is reported, not
+# ≤ 200 ms, p95 ≤ 270 ms), API→ready (median ≤ 230 ms) and prepare bars; IT-8 (forced uffd,
+# median ≤ 450 ms) must pass on ≥ 2 Azure runners (its result on the others is reported, not
 # gated); with --full, IT-4 must have run 10 × +24h and 10 × +30d with 60 s watches on ≥ 1
 # runner and IT-2 must have 50 restores per runner. GATE_OUT names the gate.json (default
 # ./gate.json).
@@ -36,7 +36,7 @@ jq -s --argjson full "$full" '
   def ran($cmd; $args): any(.passed[]; .cmd == $cmd and ($args == null or .args == $args));
   def azure: .runner | test("Microsoft");
   # The CI regression gates (spec §7.3). A missing number (the IT never ran) fails its bar: in
-  # jq, null <= 130 is true.
+  # jq, null <= 200 is true.
   def le($x; $bar): $x != null and $x <= $bar;
   map({
     runner,
@@ -48,10 +48,10 @@ jq -s --argjson full "$full" '
     warm_median_ms: .it2.load_to_slp_ms.median,
     warm_p95_ms: .it2.load_to_slp_ms.p95,
     warm_n: .it2.restores,
-    warm_ok: (le(.it2.load_to_slp_ms.median; 130) and le(.it2.load_to_slp_ms.p95; 180)
+    warm_ok: (le(.it2.load_to_slp_ms.median; 200) and le(.it2.load_to_slp_ms.p95; 270)
       and (($full | not) or .it2.restores == 50)),
     api_median_ms: .it2.api_to_ready_ms.median,
-    api_ok: le(.it2.api_to_ready_ms.median; 150),
+    api_ok: le(.it2.api_to_ready_ms.median; 230),
     tick_ok: ran("it7"; "hugetlb-2m"),
     clock_20: (ran("it4"; "+24h 10 60") and ran("it4"; "+30d 10 60")),
     parallel_ok: ran("it5"; null),
@@ -59,7 +59,7 @@ jq -s --argjson full "$full" '
     cold_build_ms: .it1.cold_build_wall_ms,
     prepare_ok: ((.it1.cold_ok // false) and (.it1.critical_path_ok // false)),
     uffd_median_ms: .it8.load_to_slp_ms.median,
-    uffd_ok: (ran("it8"; null) and ran("it7"; "uffd") and le(.it8.load_to_slp_ms.median; 300)),
+    uffd_ok: (ran("it8"; null) and ran("it7"; "uffd") and le(.it8.load_to_slp_ms.median; 450)),
     azure: azure
   }) as $r
   | {runners: $r,

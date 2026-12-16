@@ -13,6 +13,11 @@ type = "paper@26.3#273"
 eula = true
 properties = { level-seed = "propel-it" }
 
+[java]
+# It installs translations in the background, and has no message at all while it does: a command that
+# is answered just then prints `luckperms.command.…` instead of what the tests expect.
+args = ["-Dluckperms.auto-install-translations=false"]
+
 [network]
 egress = "nat"
 dns = ["198.18.0.53"]

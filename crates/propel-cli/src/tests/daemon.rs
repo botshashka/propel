@@ -50,7 +50,7 @@ fn spawn_prints_the_daemons_instance() {
             "slot": 0,
             "memory_backing": "hugetlb-2m",
             "ports": [{"guest": 25565, "proto": "tcp", "role": "game", "host": "127.0.0.1:25600", "direct": "10.201.0.2:25565"}],
-            "timings_ms": {"load": 8.0, "step": 11.0, "api_to_ready": 80.0, "load_to_slp": 60.0},
+            "timings_ms": {"load": 8.0, "step": 11.0, "renew": 4.0, "api_to_ready": 80.0, "load_to_slp": 60.0},
             "pid": 1001,
             "created_at": "2026-12-09T00:00:00Z",
             "log_offset": 0
