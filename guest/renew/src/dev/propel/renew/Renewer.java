@@ -11,8 +11,8 @@ import java.util.concurrent.TimeoutException;
 /** Puts the parts together, once per JVM. */
 public final class Renewer {
     /**
-     * How long the server's thread may take to get to it. No player gets in before it does, so
-     * there is nothing to gain from a shorter wait. Guest init waits a little longer.
+     * How long the server's thread may take to get to it, where the entities' generator can't be
+     * renewed without it. Guest init waits a little longer.
      */
     private static final long SERVER_TIMEOUT_MS = 5_000;
 
@@ -50,18 +50,27 @@ public final class Renewer {
 
     /** One line: what was renewed. */
     String renew() throws Exception {
-        // The server's thread is in the middle of a tick: it gets there while the rest is done here.
+        // The server's thread is in the middle of a slow tick: it gets there while the rest is done here.
         CompletableFuture<String> server = minecraft.start();
         int generators;
         int threads;
+        boolean entities;
         try (Entropy entropy = new Entropy()) {
+            entities = minecraft.renewEntities(entropy);
             threads = java.renew(entropy);
             generators = Unseeded.renew(entropy);
         }
-        return "ok generators=" + generators + " threads=" + threads + " server=" + resultOf(server);
+        return "ok generators=" + generators + " threads=" + threads + " server=" + resultOf(server, entities);
     }
 
-    private static String resultOf(CompletableFuture<String> server) throws Exception {
+    private static String resultOf(CompletableFuture<String> server, boolean entities) throws Exception {
+        if (entities && !server.isDone()) {
+            // Two servers with the same entities would break a world. The rest can wait for the tick to end.
+            server.thenAccept(result -> {
+                if (!result.equals("renewed")) System.out.println("[propel-renew] the server's generators: " + result);
+            });
+            return "queued";
+        }
         try {
             return server.get(SERVER_TIMEOUT_MS, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {

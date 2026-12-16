@@ -26,8 +26,8 @@
 # tests/it/run.sh against one snapshot of Paper + LuckPerms + PropelProbe built with `egress =
 # "nat"` through a mock network on the host (DNS + TLS, tests/it/mocknet.py). A push runs the
 # smoke counts; a dispatch with `full` runs IT-2 50× and IT-4 10× + 10× with 60 s watches.
-# run.sh holds the CI regression gates: IT-2 load→SLP median ≤ 130 ms, p95 ≤ 180 ms, API→ready
-# median ≤ 150 ms; IT-8 (forced uffd) median ≤ 300 ms; IT-13's warmed first join (20 restores)
+# run.sh holds the CI regression gates: IT-2 load→SLP median ≤ 200 ms, p95 ≤ 270 ms, API→ready
+# median ≤ 230 ms; IT-8 (forced uffd) median ≤ 450 ms; either ≤ 1.3 × without the renewal; IT-13's warmed first join (20 restores)
 # SLP → Play p95 < 1 s. The job also times the IT recipe's cold build and a plugin rebuild.
 #
 # The `summary` job merges every Firecracker job's results into one p50/p95/p99 table of the

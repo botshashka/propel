@@ -208,6 +208,11 @@ hosts**: warm restore median ≤ 130 ms and p95 ≤ 180 ms, API → ready median
 ≤ 300 ms. They are set in `tests/it/run.sh` (`it2`, `it8`) and `tests/it/gate.sh`. A regression
 of 47–75 ms on the AMD runners seen (medians 55–83.4 ms) still fails them.
 
+Since then the fixed bars were raised once more (warm restore ≤ 200 ms median and ≤ 270 ms p95,
+API → ready ≤ 230 ms, IT-8 ≤ 450 ms), and the renewal of random numbers got a bar of its own,
+relative to restores without it on the same runner: [spec §7.3](v0.1-spec.md). The numbers below and
+above are those of M6.
+
 The gates are not the claim. Propel's documented number is the measured one: **~60–90 ms typical
 on GitHub Actions runners, up to ~120 ms on slower Azure Xeon SKUs**. The headroom on the slowest
 hosts seen is small: 10.8 ms (Xeon 8573C, warm median) and 13.1 ms (EPYC 7763, IT-8).

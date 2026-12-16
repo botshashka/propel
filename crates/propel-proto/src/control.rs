@@ -132,12 +132,13 @@ pub enum Op {
         metadata: Value,
     },
     /// Gives the JVM's random generators new seeds: a clone's go on from its snapshot's state, the
-    /// same in each. Answers once they have them, or after [`RENEW_TIMEOUT`].
+    /// same in each. Answers once they have them, or after [`RENEW_TIMEOUT`]. It doesn't wait for
+    /// those that only the server's thread can renew ([`RenewRandomResult::server`]).
     RenewRandom,
 }
 
-/// How long the guest waits for the JVM's answer to `renew_random`. The agent in it gives a busy
-/// server's thread 5 s before it answers without it.
+/// How long the guest waits for the JVM's answer to `renew_random`. Where the agent in it has to wait
+/// for the server's thread, it gives it 5 s before it answers without it.
 pub const RENEW_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// The default bound on `flush`'s wait for the plugin's `done` line.
@@ -597,8 +598,9 @@ pub struct RenewRandomResult {
     pub generators: u64,
     /// Threads, for their `ThreadLocalRandom`.
     pub threads: u64,
-    /// Minecraft's own generators: `renewed`, `none` (not a server whose are known), `busy` (its
-    /// thread hasn't come to it yet, but will) or `failed: …`.
+    /// Minecraft's own generators: `renewed`, `queued` (the entities' is, and the server's thread will
+    /// come to the others), `none` (not a server whose are known), `busy` (its thread hasn't come to
+    /// any yet, but will) or `failed: …`.
     pub server: String,
 }
 

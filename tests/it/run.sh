@@ -12,13 +12,15 @@
 #                                #   cached, a forced one's critical path on the cached bake ≤ 45 s;
 #                                #   its snapshots are removed again (kvm-acceptance.yml)
 #   run.sh it2 [N]               # spawn → ladder → kill, N times (CI gate: load→SLP median
-#                                #   ≤ 130 ms, p95 ≤ 180 ms; API→ready median ≤ 150 ms)
+#                                #   ≤ 200 ms, p95 ≤ 270 ms; API→ready median ≤ 230 ms; median ≤ 1.3 ×
+#                                #   that of restores without the renewal, in turns)
 #   run.sh it3 [N]               # rollback: nothing of the previous instance survives; files intact
 #   run.sh it4 OFFSET N WATCH_S  # clock step: timers, nanoTime, wall, DNS, TLS over a watch
 #   run.sh it7-native SERVER_DIR # native Paper on 2 host CPUs: the bench baseline
 #   run.sh it7 [BACKING]         # a restored instance running the same bench (daemon forced to
 #                                #   BACKING unless auto)
-#   run.sh it8 [N]               # forced-uffd daemon: IT-2 N times (CI gate: median ≤ 300 ms)
+#   run.sh it8 [N]               # forced-uffd daemon: IT-2 N times (CI gate: median ≤ 450 ms, and
+#                                #   IT-2's ≤ 1.3 ×)
 #   run.sh it9 [N]               # 2 clones' random numbers: all differ with injection on but a
 #                                #   seeded Random's; with it off the plugin's own repeat
 #   run.sh it10                  # tampered fingerprint/expiry → snapshot_stale; --rebuild-stale
@@ -283,24 +285,53 @@ cmd_it2() {
       die "IT-2 #$i: the pool went from $pool to $(hp Total) pages"
     fi
     record "$f" it2 "{wall_ms: $(cat "$f.wall"), fc_anon_2m: $anon2m, host: $(host_state)}"
+    without_renewal it2 "$i"
     log "IT-2 #$i ok: load→SLP $(jq .timings_ms.load_to_slp "$f") ms"
   done
   sudo dmesg -T > "$IT/dmesg-it2.log" 2>&1 || true
   # `setup --ci` silences KVM's ignored-MSR reports: on a nested runner each restore logs two,
   # and a full framebuffer console turns every line into a screen scroll that slows restores.
   if grep -F 'Unhandled WRMSR' "$IT/dmesg-it2.log"; then die "IT-2: KVM still reports ignored MSRs"; fi
-  # Spec §7.3 warm restore, as a CI regression gate: median ≤ 130 ms, p95 ≤ 180 ms. Typical
-  # GitHub runners measure 60–90 ms; the margin absorbs slower Azure Xeon SKUs (8573C: up to
-  # ~120 ms) and still catches a real regression.
+  # Spec §7.3 warm restore: median ≤ 200 ms, p95 ≤ 270 ms. Typical GitHub runners measure
+  # 60–90 ms and the slowest up to ~130 ms, so this only catches a restore that became much slower.
   local files=()
   for i in $(seq 1 "$n"); do files+=("$IT/it2-$i.json"); done
-  slp_gate IT-2 130 180 "${files[@]}"
-  # Spec §7.3 API→ready: median ≤ 150 ms (the daemon's slots and cgroups are pre-built).
+  slp_gate IT-2 200 270 "${files[@]}"
+  renewal_gate it2 "$n"
+  # Spec §7.3 API→ready: median ≤ 230 ms (the daemon's slots and cgroups are pre-built).
   local a
   a=$(jq -r .timings_ms.api_to_ready "${files[@]}" | stats)
   log "IT-2: api→ready $a"
   [[ $a =~ median=([0-9.]+) ]] || die "IT-2: no api→ready samples"
-  awk -v v="${BASH_REMATCH[1]}" 'BEGIN { exit !(v <= 150) }' || die "IT-2: api→ready median ${BASH_REMATCH[1]} ms > 150 ms"
+  awk -v v="${BASH_REMATCH[1]}" 'BEGIN { exit !(v <= 230) }' || die "IT-2: api→ready median ${BASH_REMATCH[1]} ms > 230 ms"
+}
+
+# `without_renewal IT N`: one more restore, without new random numbers for the JVM, for
+# `renewal_gate`. It follows each measured one, so that both see the same runner.
+without_renewal() {
+  local it=$1 i=$2 f=$IT/$1-without-$2.json
+  spawn_it "$it without renewal #$i" "$f" --no-inject-entropy
+  kill_checked "$f"
+  record "$f" "$it-without"
+}
+
+# `renewal_gate IT N`: what the renewal adds to a restore. Runners differ too much for a fixed bar
+# that would notice it.
+renewal_gate() {
+  local it=$1 n=$2 i with=() without=() a b
+  for i in $(seq 1 "$n"); do
+    with+=("$IT/$it-$i.json")
+    without+=("$IT/$it-without-$i.json")
+  done
+  a=$(jq -r .timings_ms.load_to_slp "${with[@]}" | stats)
+  b=$(jq -r .timings_ms.load_to_slp "${without[@]}" | stats)
+  log "$it: load→SLP with the renewal $a, without $b"
+  [[ $a =~ median=([0-9.]+) ]] || die "$it: no samples with the renewal"
+  a=${BASH_REMATCH[1]}
+  [[ $b =~ median=([0-9.]+) ]] || die "$it: no samples without the renewal"
+  b=${BASH_REMATCH[1]}
+  awk -v a="$a" -v b="$b" 'BEGIN { exit !(a <= 1.3 * b) }' \
+    || die "$it: the renewal makes a restore slower: median $a ms, without it $b ms"
 }
 
 # `slp_gate TAG MEDIAN_MAX P95_MAX FILE…`: load→SLP over this run's restores (their instance
@@ -568,7 +599,7 @@ cmd_it13() {
   log "IT-13: warmed first join SLP → Play over $joins restores: $jp"
   log "IT-13: zero-kick reset api→ready: $(jq -r 'select(.it == "it13") | .timings_ms.api_to_ready' "$IT/results.jsonl" | stats)"
   log "IT-13: 0-player reset api→ready: $ms"
-  # A 0-player reset pays nothing for zero-kick: it stays a restore (CI's spawn bar is 150 ms).
+  # A 0-player reset pays nothing for zero-kick: it stays a restore (CI's spawn bar is 230 ms).
   awk -v m="$(sed -n 's/.*median=\([0-9.]*\).*/\1/p' <<< "$ms")" 'BEGIN { exit !(m <= 400) }' \
     || die "IT-13: the 0-player reset median ($ms) is over 400 ms"
   # The warmup join's point: a warmed first join and reconnect beat the virgin ones.
@@ -757,13 +788,14 @@ cmd_it8() {
     sudo jq -c .uffd "$(idir "$f")/state.json" > "$f.uffd" || true
     kill_checked "$f"
     record "$f" it8 "{uffd_final: $(cat "$f.uffd")}"
+    without_renewal it8 "$i"
     log "IT-8 #$i ok: load→SLP $(jq .timings_ms.load_to_slp "$f") ms, $(cat "$f.uffd")"
   done
-  # Spec IT-8, as a CI regression gate: median ≤ 300 ms (no p95 bar). Measured 150–290 ms on
-  # GitHub runners; EPYC 7763 hosts sit at 220–290 ms.
+  # Spec IT-8: median ≤ 450 ms (no p95 bar). Measured 150–320 ms on GitHub runners.
   local files=()
   for i in $(seq 1 "$n"); do files+=("$IT/it8-$i.json"); done
-  slp_gate IT-8 300 "" "${files[@]}"
+  slp_gate IT-8 450 "" "${files[@]}"
+  renewal_gate it8 "$n"
   # No handler thread or socket outlives its instance.
   local socks
   socks=$(sudo find /run/propel -name 'uffd.sock')

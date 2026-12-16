@@ -68,7 +68,7 @@ final class RenewCheck {
         Random expected = new Random(42);
 
         String reply = renew(socket);
-        check(reply.matches("ok generators=\\d+ threads=\\d+ server=renewed"), reply);
+        check(reply.matches("ok generators=\\d+ threads=\\d+ server=(renewed|queued)"), reply);
 
         check(unseeded[0].nextLong() != unseeded[1].nextLong(), "an unseeded Random is renewed");
         long want = expected.nextLong();
@@ -227,14 +227,16 @@ final class RenewCheck {
         List<Entity.Source> sources = Stream.of(Entity.SHARED_RANDOM, server.random(), server.world.getHandle().random)
                 .map(Entity.Source.class::cast)
                 .toList();
-        List<Random[]> twins = new ArrayList<>();
+        List<Long> predicted = new ArrayList<>();
         for (Entity.Source source : sources) {
-            twins.add(twins(source.random));
+            predicted.add(source.peek());
             source.seededOn = null;
         }
-        check(renew(socket).endsWith("server=renewed"), "the server's own are renewed");
+        String reply = renew(socket);
+        check(reply.matches(".* server=(renewed|queued)"), reply);
+        server.thread.submit(() -> {}).get();
         for (int i = 0; i < sources.size(); i++) {
-            check(twins.get(i)[0].nextLong() != twins.get(i)[1].nextLong(), "source " + i + " is renewed");
+            check(sources.get(i).nextLong() != predicted.get(i), "source " + i + " is renewed");
             Thread on = sources.get(i).seededOn;
             check(on != null && on.getName().equals("Server thread"), "source " + i + " on the server's thread: " + on);
         }
@@ -244,6 +246,7 @@ final class RenewCheck {
         Entity.SHARED_RANDOM.setSeed(1);
         check(Entity.refused == 1, "but no other");
         renew(socket);
+        server.thread.submit(() -> {}).get();
         Entity.SHARED_RANDOM.setSeed(1);
         check(Entity.refused == 2, "nor after a renewal");
     }
@@ -270,16 +273,29 @@ final class RenewCheck {
                 Thread.currentThread().interrupt();
             }
         });
-        RandomSource random = server.random();
-        long start = System.nanoTime();
+        Entity.Source entities = (Entity.Source) Entity.SHARED_RANDOM;
+        Entity.Source own = (Entity.Source) server.random();
+        own.seededOn = null;
+        long entity = entities.peek();
         String reply = renew(socket);
+        check(reply.endsWith("server=queued"), reply);
+        check(entities.peek() != entity, "the entities' generator doesn't wait for the server");
+        check(own.seededOn == null, "the server's own does");
+
+        // One that can't be renewed from here has to wait, but not for long.
+        Entity.SHARED_RANDOM = new Entity.TwoNumbers();
+        long start = System.nanoTime();
+        reply = renew(socket);
         long ms = (System.nanoTime() - start) / 1_000_000;
         check(reply.endsWith("server=busy"), reply);
-        check(ms < 8_000, "it doesn't wait for long: " + ms + " ms");
-        ((Entity.Source) random).seededOn = null;
+        check(ms >= 4_000 && ms < 8_000, "it waits for a while: " + ms + " ms");
+
         over.countDown();
         server.thread.submit(() -> {}).get();
-        check(((Entity.Source) random).seededOn != null, "the server gets to it later");
+        check(own.seededOn != null, "the server gets to it later");
+        Entity.Source other = (Entity.Source) Entity.SHARED_RANDOM;
+        check(other.seededOn != null, "and to the one that it was waited for");
+        check(renew(socket).endsWith("server=renewed"), "which is waited for again");
         server.thread.shutdownNow();
         check(renew(socket).contains("server=failed: "), "a server that takes no tasks is reported");
     }

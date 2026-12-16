@@ -10,7 +10,8 @@ a plugin draws from `Random` come out the same.
 It ships on the runtime rootfs as `/opt/propel/propel-renew-agent.jar`, and every server starts with
 it (`-javaagent:…=/run/propel-renew.sock`). After a restore's clock step the host asks guest init
 (control `renew_random`), guest init connects to the agent's socket, and the agent answers one line
-once it is done. No client is let in before that, and the instance's metadata is pushed after it.
+once it is done. No client is let in before that, and the instance's metadata is pushed after it. What
+only the server's thread can renew follows when that thread comes around (below).
 `propel spawn --no-inject-entropy` skips it.
 
 ## What is renewed
@@ -21,7 +22,12 @@ once it is done. No client is let in before that, and the instance's metadata is
 | `SecureRandom` that keeps its state in the heap (`DRBG`, an unseeded `SHA1PRNG`) | the same |
 | `ThreadLocalRandom` of every platform thread, and with it Kotlin's `Random` | `Thread.threadLocalRandomSeed` |
 | The counters that new `Random`s, `SplittableRandom`s and `RandomGenerator`s take a seed from | their static fields |
-| Paper and Purpur: the generator all entities share, the server's and each world's | on the server's thread, between two ticks |
+| Paper and Purpur: the generator all entities share, and draw their UUIDs from | its one `long`, at once |
+| Paper and Purpur: the server's and each world's | on the server's thread, between two ticks |
+
+After a restore the server's thread is in the middle of a slow tick, so nobody waits for it: the answer
+says `server=queued`, and what that tick still draws from the server's or a world's generator repeats.
+Where the entities' generator isn't Paper's one `long`, the agent does wait, for up to 5 s.
 
 **A generator that was given a seed is never touched**, in its constructor or by `setSeed`: it is
 meant to repeat itself. Among the `SecureRandom`s that is only `SHA1PRNG`: to any other, a seed is one
@@ -48,10 +54,9 @@ needs nothing.
 - `new Random()` takes about 0.3 µs more. Drawing from one costs nothing extra.
 - Each is on the list until the collector has found it gone: about 6 ms more of a young collection's
   pause for every 100,000 that were made since the last one.
-- A restore waits for the server's thread to come around once, mostly while it waits for the server
-  anyway: in a nested VM on an Apple M3, load→SLP had a median of 363 ms with the renewal and 343 ms
-  without (25 restores each, in turns).
-- A server's thread that is stuck delays `ready` by up to 5 s.
+- Nothing measurable for a restore, as it is done while the server comes back: in a nested VM on an
+  Apple M3, load→SLP had a median of 360 ms with the renewal and 367 ms without (30 restores each, in
+  turns). IT-2 and IT-8 make the same comparison and fail above 1.3 ×.
 
 If the agent can't install itself or doesn't answer, the server runs all the same, and its log or the
 daemon's says so.

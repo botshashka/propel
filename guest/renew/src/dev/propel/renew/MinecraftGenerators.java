@@ -1,7 +1,10 @@
 package dev.propel.renew;
 
+import java.io.IOException;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -20,7 +23,8 @@ import java.util.concurrent.Executor;
  * and each world's.
  *
  * <p>They belong to the server's thread. One of them throws when it notices another, so they are
- * renewed there, between two ticks.
+ * renewed there, between two ticks. After a restore that thread is busy for a while, and nobody should
+ * have to wait for it, so the entities' gets a first seed at once ({@link #renewEntities}).
  *
  * <p>Folia draws from each thread's {@code ThreadLocalRandom} instead. On Fabric an entity has its own
  * generator, seeded from the clock; its worlds' are out of reach here, as nothing leads to the server.
@@ -28,6 +32,9 @@ import java.util.concurrent.Executor;
 final class MinecraftGenerators implements ClassFileTransformer {
     private static final String SERVER = "net.minecraft.server.MinecraftServer";
     private static final String REGIONIZED = "io.papermc.paper.threadedregions.RegionizedServer";
+
+    /** A linear congruential generator of Java's kind keeps 48 bits. */
+    private static final long STATE_BITS = (1L << 48) - 1;
 
     private final Instrumentation inst;
     private volatile ClassLoader loader;
@@ -72,6 +79,49 @@ final class MinecraftGenerators implements ClassFileTransformer {
         return renewal;
     }
 
+    /**
+     * Gives the entities' generator a new state from this thread. Paper's is one {@code long} without
+     * any lock or check. False if this server's is something else, which then has to wait for its thread.
+     */
+    boolean renewEntities(Entropy entropy) {
+        ClassLoader loader = this.loader;
+        // Entity is not to be initialized from here, which a server that runs has long done.
+        if (loader == null || getServer == null || getServer.isEmpty()) return false;
+        try {
+            if (getServer.get().invoke(null) == null) return false;
+            Object random = sharedRandom(loader);
+            Field state = onlyLong(random.getClass());
+            if (state == null) return false;
+            VarHandle handle = MethodHandles.privateLookupIn(state.getDeclaringClass(), MethodHandles.lookup())
+                    .unreflectVarHandle(state);
+            // If the server's thread draws at this moment, it writes back the successor of the state that
+            // it had read. It won't do so twice.
+            for (int round = 0; round < 2; round++) handle.setVolatile(random, entropy.nextLong() & STATE_BITS);
+            return true;
+        } catch (IOException | ReflectiveOperationException | RuntimeException | LinkageError e) {
+            return false;
+        }
+    }
+
+    private static Object sharedRandom(ClassLoader loader) throws ReflectiveOperationException {
+        return Class.forName("net.minecraft.world.entity.Entity", false, loader)
+                .getField("SHARED_RANDOM")
+                .get(null);
+    }
+
+    /** The one field of a {@code type}, its superclasses' included, that can hold its state. Null if there are more. */
+    private static Field onlyLong(Class<?> type) {
+        Field only = null;
+        for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+            for (Field field : c.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers()) || field.getType() != long.class) continue;
+                if (only != null) return null;
+                only = field;
+            }
+        }
+        return only;
+    }
+
     /** Paper's and Purpur's way to their server. */
     private static Optional<Method> findServer(ClassLoader loader) throws ClassNotFoundException {
         try {
@@ -97,8 +147,7 @@ final class MinecraftGenerators implements ClassFileTransformer {
                     .findFirst()
                     .orElseThrow(() -> new NoSuchMethodException("RandomSource.setSeed"));
 
-            Class<?> entity = Class.forName("net.minecraft.world.entity.Entity", false, loader);
-            seedOnce(entity.getField("SHARED_RANDOM").get(null), setSeed, entropy);
+            seedOnce(sharedRandom(loader), setSeed, entropy);
 
             List<Object> owners = new ArrayList<>(List.of(server));
             Object worlds = Class.forName("org.bukkit.Bukkit", false, loader).getMethod("getWorlds").invoke(null);

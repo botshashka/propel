@@ -448,7 +448,7 @@ fn mds_push(
 fn renew_random(uds: &Path, id: &str, timeout: Duration, abort: impl Fn() -> Result<()>) -> f64 {
     let t = Instant::now();
     match crate::vsock::renew_random(uds, timeout, &abort) {
-        Ok(r) if matches!(r.server.as_str(), "renewed" | "none") => {}
+        Ok(r) if matches!(r.server.as_str(), "renewed" | "queued" | "none") => {}
         Ok(r) => crate::logln!("instance {id}: Minecraft's random generators: {}", r.server),
         Err(_) if abort().is_err() => {} // Its VM is gone, and what ended it is reported.
         Err(e) => crate::logln!("instance {id}: its random numbers may repeat the snapshot's: {e}"),

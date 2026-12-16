@@ -59,11 +59,11 @@ mod tests {
     fn reads_the_agents_answers() {
         // As the agent prints them (`guest/renew/check` matches the same lines).
         assert_eq!(
-            parse("ok generators=118 threads=46 server=renewed\n"),
+            parse("ok generators=118 threads=46 server=queued\n"),
             Ok(RenewRandomResult {
                 generators: 118,
                 threads: 46,
-                server: "renewed".into()
+                server: "queued".into()
             })
         );
         let failed = "failed: java.util.concurrent.RejectedExecutionException: a b=c";
