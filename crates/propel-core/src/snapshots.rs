@@ -1587,7 +1587,12 @@ pub fn prune(
             plan.path(p, PruneReason::Leftover);
         }
     }
-    for dir in [store.blobs_dir(), store.snapshots_dir(), store.home.clone()] {
+    for dir in [
+        store.blobs_dir(),
+        store.sha512_index_dir(),
+        store.snapshots_dir(),
+        store.home.clone(),
+    ] {
         for p in children(&dir).into_iter().filter(|p| is_temp(p)) {
             plan.path(p, PruneReason::Leftover);
         }
@@ -1830,6 +1835,16 @@ pub fn prune(
                 .parse::<Sha256Hex>()
                 .is_ok_and(|sha| !live_blobs.contains(&sha))
             {
+                plan.path(p, PruneReason::Unreferenced);
+            }
+        }
+        // An index entry goes with the blob it names.
+        for p in children(&store.sha512_index_dir()) {
+            let named = file_name(&p).parse::<crate::digest::Sha512Hex>().is_ok();
+            let blob = std::fs::read_to_string(&p)
+                .ok()
+                .and_then(|s| s.trim().parse::<Sha256Hex>().ok());
+            if named && blob.is_none_or(|sha| !live_blobs.contains(&sha)) {
                 plan.path(p, PruneReason::Unreferenced);
             }
         }

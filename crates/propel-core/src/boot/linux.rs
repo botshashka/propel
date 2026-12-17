@@ -45,6 +45,8 @@ pub struct BootSpec {
     pub mode: GuestMode,
     pub vcpus: u32,
     pub mem_mib: u32,
+    /// Boot the kernel without `init_on_free=1` ([`crate::vm::VmSpec::fast_boot`]).
+    pub fast_boot: bool,
     pub net: SlotNet,
     pub slot: u16,
     /// The slot's egress; must match the image's launch config (its DNS assumes it).
@@ -365,6 +367,7 @@ impl Instance {
                     mode: spec.mode,
                     vcpus: spec.vcpus,
                     mem_mib: spec.mem_mib,
+                    fast_boot: spec.fast_boot,
                 };
                 let calls = cfg.calls();
                 let t_cfg = Instant::now();

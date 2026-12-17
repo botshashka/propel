@@ -7,7 +7,7 @@
 //! `vol.ext4` too: a symlink in the instance directory to the volume's `disk.ext4`, so a
 //! hibernate snapshot restored in another instance directory reopens the same volume.
 
-use propel_proto::guest::{GUEST_CID, GUEST_MAC, GuestMode, VOLUME_DRIVE, kernel_cmdline};
+use propel_proto::guest::{GUEST_CID, GUEST_MAC, GuestMode, VOLUME_DRIVE, boot_cmdline};
 /// The TAP inside every slot netns, and the vsock socket relative to the instance directory
 /// (Firecracker's cwd) — shared with the guest side of the contract.
 pub use propel_proto::guest::{TAP, VSOCK_UDS};
@@ -27,6 +27,8 @@ pub struct BootConfig {
     pub mode: GuestMode,
     pub vcpus: u32,
     pub mem_mib: u32,
+    /// Boot without `init_on_free=1` ([`propel_proto::guest::KERNEL_CMDLINE_FAST`]).
+    pub fast_boot: bool,
 }
 
 /// One `PUT` API call (every boot-time call is a `PUT`).
@@ -47,7 +49,7 @@ impl BootConfig {
         vec![
             put(
                 "/boot-source",
-                json!({"kernel_image_path": self.kernel, "boot_args": kernel_cmdline(self.mode)}),
+                json!({"kernel_image_path": self.kernel, "boot_args": boot_cmdline(self.mode, self.fast_boot)}),
             ),
             put(
                 "/drives/rootfs",
@@ -93,6 +95,7 @@ pub fn args() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use propel_proto::guest::kernel_cmdline;
 
     fn cfg(mode: GuestMode) -> BootConfig {
         BootConfig {
@@ -102,6 +105,7 @@ mod tests {
             mode,
             vcpus: 2,
             mem_mib: 2048,
+            fast_boot: false,
         }
     }
 
@@ -143,6 +147,23 @@ mod tests {
         );
         // Never hugepage-backed boot memory.
         assert!(calls.iter().all(|c| c.body.get("huge_pages").is_none()));
+    }
+
+    #[test]
+    fn a_fast_boot_leaves_init_on_free_out_and_changes_nothing_else() {
+        for mode in [GuestMode::Run, GuestMode::Bake] {
+            let slow = cfg(mode).calls();
+            let mut fast = BootConfig {
+                fast_boot: true,
+                ..cfg(mode)
+            }
+            .calls();
+            let args = |c: &Call| c.body["boot_args"].as_str().unwrap().to_owned();
+            assert!(args(&slow[0]).contains(" init_on_free=1"));
+            assert_eq!(args(&fast[0]), args(&slow[0]).replace(" init_on_free=1", ""));
+            fast[0] = slow[0].clone();
+            assert_eq!(fast, slow);
+        }
     }
 
     #[test]

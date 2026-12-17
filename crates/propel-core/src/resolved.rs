@@ -143,6 +143,18 @@ pub struct Artifact {
     pub sha256: Sha256Hex,
 }
 
+impl Artifact {
+    /// Whether the server loads it as a plugin: one of the recipe's, or a jar that `[[files]]` or
+    /// `seed_files` place in `plugins/`.
+    pub fn is_plugin_jar(&self) -> bool {
+        self.role == ArtifactRole::Plugin
+            || self
+                .dest
+                .strip_prefix("plugins/")
+                .is_some_and(|f| f.ends_with(".jar") && !f.contains('/'))
+    }
+}
+
 /// The resolved server. A Paper server's JSON shape is unchanged from v0.1; the fields a type
 /// has no use for are absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,9 +269,9 @@ pub struct ResolvedSnapshot {
     /// hashes as it did before the field existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub warmup_join: bool,
-    /// `snapshot.bake`. Absent when off, as above.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub bake: bool,
+    /// `snapshot.bake`, where leaving it out is an answer of its own. Absent then, as above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bake: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -590,26 +602,26 @@ impl ResolvedRecipe {
         launch
     }
 
+    /// Whether a plugin may want egress on its first start: many fetch their own libraries there
+    /// (LuckPerms downloads its storage drivers and disables itself without them). Not where the
+    /// recipe says otherwise (`snapshot.bake = false`).
+    pub fn plugins_want_egress(&self) -> bool {
+        self.snapshot.bake != Some(false) && self.artifacts.iter().any(Artifact::is_plugin_jar)
+    }
+
     /// Whether the bake runs offline: everything the server's first start needs is in the
     /// image. A Paperclip (managed, or custom with `seed_files`) finds its vanilla jar seeded;
     /// Velocity and a vanilla jar download nothing; Fabric's launcher downloads the game and its
-    /// libraries (verified after the bake), and an unseeded custom Paper jar may patch. A
-    /// plugin keeps the bake online: many fetch their own libraries on their first start
-    /// (LuckPerms downloads its storage drivers and disables itself without them) — a
-    /// `plugins/*.jar` placed by `[[files]]` or `seed_files` as much as a recipe plugin.
+    /// libraries (verified after the bake), and an unseeded custom Paper jar may patch. Plugins
+    /// keep the bake online ([`ResolvedRecipe::plugins_want_egress`]).
     pub fn bake_offline(&self) -> bool {
-        let has = |role| self.artifacts.iter().any(|a| a.role == role);
-        let plugin_jar = |dest: &str| {
-            dest.strip_prefix("plugins/")
-                .is_some_and(|f| f.ends_with(".jar") && !f.contains('/'))
-        };
-        if has(ArtifactRole::Plugin) || self.artifacts.iter().any(|a| plugin_jar(&a.dest)) {
+        if self.plugins_want_egress() {
             return false;
         }
         match &self.server.kind {
             ServerType::Fabric => false,
             ServerType::Velocity | ServerType::Vanilla => true,
-            k if k.paper_family() => has(ArtifactRole::Seed),
+            k if k.paper_family() => self.artifacts.iter().any(|a| a.role == ArtifactRole::Seed),
             _ => false,
         }
     }

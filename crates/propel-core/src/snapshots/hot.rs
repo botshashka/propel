@@ -31,7 +31,7 @@ use std::time::Instant;
 /// The hot tier's page: one hugetlb page.
 pub const PAGE: u64 = crate::hugepool::PAGE_BYTES;
 /// The most threads [`scan_pages`] runs (fewer on a smaller host or a smaller file).
-pub const COPY_THREADS: usize = 4;
+pub const COPY_THREADS: usize = 8;
 
 /// A hot-tier file being filled. Dropping it unfinished leaves a partial file for the caller's
 /// cleanup guard to remove.
@@ -44,8 +44,15 @@ pub struct HotFile {
     hold: Option<Hold>,
 }
 
-/// What a [`HotFile`] holds until it is finished.
-struct Hold(#[allow(dead_code)] Box<dyn std::any::Any + Send>);
+/// Room held against every other admission until it is dropped ([`HotEnv::room`], or what a
+/// [`HotFile`] holds until it is finished).
+pub struct Hold(#[allow(dead_code)] Box<dyn std::any::Any + Send>);
+
+impl Hold {
+    pub fn new(what: impl std::any::Any + Send) -> Hold {
+        Hold(Box::new(what))
+    }
+}
 
 impl std::fmt::Debug for Hold {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -107,8 +114,8 @@ impl HotFile {
     /// Keeps `hold` (the room its RAM was admitted with) until the file is finished or dropped: a
     /// tmpfs file is sparse, its RAM taken only as it fills, so meanwhile the hold is what keeps
     /// other admissions from counting that RAM as free.
-    pub fn holding(mut self, hold: Box<dyn std::any::Any + Send>) -> HotFile {
-        self.hold = Some(Hold(hold));
+    pub fn holding(mut self, hold: Hold) -> HotFile {
+        self.hold = Some(hold);
         self
     }
 
@@ -538,11 +545,7 @@ pub fn scan_pages(src: &Path, page: impl Fn(u64, &[u8]) -> Result<()> + Sync) ->
     let nonzero = AtomicU64::new(0);
     let stop = AtomicBool::new(false);
     let failed: Mutex<Option<PropelError>> = Mutex::new(None);
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(COPY_THREADS)
-        .min(pages.len())
-        .max(1);
+    let threads = crate::chunks::threads_for(COPY_THREADS, pages.len() as u64);
     let work = || {
         let mem = view.slice();
         while !stop.load(Ordering::Relaxed) {
@@ -693,6 +696,62 @@ pub fn mounted(mountinfo: &str, path: &Path, fstype: &str) -> bool {
     })
 }
 
+/// A staging file that is being allocated ([`HotEnv::stage_ahead`]). Dropped, it waits for the end of
+/// that, so whoever removes its directory next removes the file too.
+#[derive(Debug)]
+pub struct Staging(Option<StagingWork>);
+
+#[derive(Debug)]
+enum StagingWork {
+    Done(Result<Option<Hold>>),
+    Running(std::thread::JoinHandle<Result<Option<Hold>>>),
+}
+
+/// What is left of `room` once the staging file it is for was allocated (or not): an allocated
+/// file holds its RAM itself (shmem, gone from `MemAvailable`), and counting both would refuse
+/// others what is free.
+fn room_left(allocated: Result<bool>, room: Option<Hold>) -> Result<Option<Hold>> {
+    let allocated = allocated?;
+    Ok(room.filter(|_| !allocated))
+}
+
+impl Staging {
+    /// [`preallocate`] on a thread of its own, `room` held for the file until it is allocated.
+    pub fn start(path: &Path, bytes: u64, room: Option<Hold>) -> Staging {
+        let path = path.to_path_buf();
+        Staging(Some(StagingWork::Running(std::thread::spawn(move || {
+            room_left(preallocate(&path, bytes), room)
+        }))))
+    }
+
+    /// One whose allocation is over, with `room` held for it until then.
+    pub fn over(allocated: Result<bool>, room: Option<Hold>) -> Staging {
+        Staging(Some(StagingWork::Done(room_left(allocated, room))))
+    }
+
+    /// Waits until the file is there; its room, if that still has to be held: the file isn't
+    /// allocated, so it takes its RAM only as it is written.
+    pub fn finish(mut self) -> Result<Option<Hold>> {
+        self.wait()
+    }
+
+    fn wait(&mut self) -> Result<Option<Hold>> {
+        match self.0.take() {
+            None => Ok(None),
+            Some(StagingWork::Done(r)) => r,
+            Some(StagingWork::Running(t)) => t
+                .join()
+                .unwrap_or_else(|_| Err(PropelError::internal("allocating the staging file panicked"))),
+        }
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = self.wait();
+    }
+}
+
 /// The host side of a hot tier: its filesystems, the room a hot file takes and giving it back.
 pub trait HotEnv {
     /// Mounts the filesystems `kind` lives on (and the shm staging area). A mount hides whatever
@@ -713,17 +772,20 @@ pub trait HotEnv {
         let _ = (path, bytes);
         Ok(false)
     }
-    /// Holds `bytes` of RAM for `what` (a build's 4 KiB boot and its tmpfs staging copy) against
-    /// every other admission until the returned guard drops, idle hot tiers evicted on a
-    /// shortfall: `capacity_exhausted` before the VM is forked, never an OOM after. Nothing to
-    /// hold by default (tests, a store outside the real run dir).
-    fn room(
-        &self,
-        bytes: u64,
-        what: crate::instance::RamUse,
-    ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
-        let _ = (bytes, what);
-        Ok(None)
+    /// [`HotEnv::stage`] while the caller goes on: 2 GiB of 2 MiB pages take the kernel over a
+    /// second when it has to compact memory for them. `room` is what was held for the file.
+    fn stage_ahead(&self, path: &Path, bytes: u64, room: Option<Hold>) -> Staging {
+        Staging::over(self.stage(path, bytes), room)
+    }
+    /// Holds RAM for `what` (a build's 4 KiB boot and its tmpfs staging copy) against every other
+    /// admission: `parts` bytes, admitted together, each until its hold (in their order) drops.
+    /// On a shortfall the 2 MiB pool hands back what nothing holds, then idle hot tiers are
+    /// evicted; with room to spare the pool is left as it is, for the hot tier that follows.
+    /// `capacity_exhausted` before the VM is forked, never an OOM after. No holds by default
+    /// (tests, a store outside the real run dir).
+    fn room(&self, parts: &[u64], what: crate::instance::RamUse) -> Result<Vec<Hold>> {
+        let _ = (parts, what);
+        Ok(Vec::new())
     }
 }
 
@@ -841,7 +903,7 @@ impl HotEnv for SystemHot {
             // Sparse until filled: its RAM held, under the same lock, until then.
             let res = crate::instance::Reservation::Ram { bytes, fc_pid: None };
             let p = crate::instance::linux::hold_room_locked(&self.store.run, res)?;
-            Ok(f.holding(Box::new(p)))
+            Ok(f.holding(Hold::new(p)))
         };
         if !self.evict {
             return attempt();
@@ -850,25 +912,27 @@ impl HotEnv for SystemHot {
             crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some()
         })
     }
-    fn room(
-        &self,
-        bytes: u64,
-        what: crate::instance::RamUse,
-    ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
-        let hold = crate::instance::Reservation::Ram { bytes, fc_pid: None };
-        let mut p = crate::instance::with_eviction(
-            || crate::instance::linux::check_room(&self.store.run, 0, bytes, what, &[hold]),
+    fn room(&self, parts: &[u64], what: crate::instance::RamUse) -> Result<Vec<Hold>> {
+        let holds: Vec<_> = parts
+            .iter()
+            .map(|&bytes| crate::instance::Reservation::Ram { bytes, fc_pid: None })
+            .collect();
+        let placeholders = crate::instance::with_eviction(
+            || crate::instance::linux::check_room(&self.store.run, 0, parts.iter().sum(), what, &holds),
             |e| crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some(),
         )?;
-        Ok(p.pop().map(|p| Box::new(p) as Box<dyn std::any::Any + Send>))
+        Ok(placeholders.into_iter().map(Hold::new).collect())
     }
     /// Whatever kind was released, pages the pool grew that no hot file or live instance needs
-    /// go back: a tmpfs build's cold boots shrink what a killed hugetlb-2m instance left too.
+    /// go back.
     fn release(&self, _: &HotKind) {
         crate::instance::linux::release_pool(&self.store.run, 0);
     }
     fn stage(&self, path: &Path, bytes: u64) -> Result<bool> {
         preallocate(path, bytes)
+    }
+    fn stage_ahead(&self, path: &Path, bytes: u64, room: Option<Hold>) -> Staging {
+        Staging::start(path, bytes, room)
     }
 }
 
@@ -1082,6 +1146,36 @@ mod tests {
         assert_eq!(e.code(), propel_proto::ErrorCode::EnvUnsupported);
         assert!(scan_pages(&d.path().join("missing"), |_, _| Ok(())).is_err());
         assert!(install(&PlainDirs, &HotKind::Tmpfs, &d.path().join("missing"), &p).is_err());
+    }
+
+    #[test]
+    fn a_staging_file_is_there_once_finished_and_never_outlives_its_drop() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("mem");
+        // Its room is held until the file holds its RAM itself, which only Linux allocates.
+        let held = std::sync::Arc::new(());
+        let room = || Some(Hold::new(held.clone()));
+        let left = Staging::start(&p, PAGE, room()).finish().unwrap();
+        assert!(left.is_none() || !cfg!(target_os = "linux"));
+        assert_eq!(
+            std::sync::Arc::strong_count(&held),
+            1 + usize::from(left.is_some())
+        );
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), PAGE);
+        drop(left);
+        // A failure is reported where it is waited for.
+        let missing = d.path().join("none/mem");
+        assert!(Staging::start(&missing, PAGE, room()).finish().is_err());
+        assert_eq!(std::sync::Arc::strong_count(&held), 1);
+        // A build that fails meanwhile: nothing is written once the drop is over.
+        let dir = d.path().join("op");
+        std::fs::create_dir(&dir).unwrap();
+        drop(Staging::start(&dir.join("mem"), PAGE, None));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!dir.exists());
+        // Where nothing is allocated ahead, the dump needs its room still.
+        let left = PlainDirs.stage_ahead(&p, PAGE, room()).finish().unwrap();
+        assert!(left.is_some());
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -1423,7 +1517,7 @@ mod tests {
             let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut h = HotFile::create(&HotKind::Tmpfs, &d.path().join(format!("h{finish}")), 4)
                 .unwrap()
-                .holding(Box::new(Flag(gone.clone())));
+                .holding(Hold::new(Flag(gone.clone())));
             h.write_at(0, b"ab").unwrap();
             assert!(
                 !gone.load(std::sync::atomic::Ordering::SeqCst),

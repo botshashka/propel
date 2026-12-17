@@ -47,6 +47,8 @@ struct Calls {
     /// Bakes whose `during` ran against a serving fake VM.
     bake_hooks: u32,
     bake_egress: Vec<LaunchEgress>,
+    /// Every boot's [`VmSpec::fast_boot`], the bakes' included, in order.
+    fast_boots: Vec<bool>,
     boots: Vec<VmSpec>,
     kills: u32,
     snapshots: u32,
@@ -196,6 +198,7 @@ impl Hypervisor for FakeHv {
 
     fn boot(&self, spec: &VmSpec) -> Result<Box<dyn RunningVm>> {
         self.calls.lock().unwrap().boots.push(spec.clone());
+        self.calls.lock().unwrap().fast_boots.push(spec.fast_boot);
         if self.fail.get() == Fail::Boot {
             return Err(PropelError::BootFailed {
                 message: "not ready in time".into(),
@@ -207,6 +210,7 @@ impl Hypervisor for FakeHv {
 
     fn bake(&self, spec: &VmSpec, during: &mut dyn FnMut(&VmHandle) -> Result<()>) -> Result<BakeReport> {
         self.calls.lock().unwrap().bake_egress.push(spec.egress);
+        self.calls.lock().unwrap().fast_boots.push(spec.fast_boot);
         assert!(spec.id.starts_with("bake-"), "{}", spec.id);
         self.calls.lock().unwrap().bakes.push(spec.server_image.clone());
         if self.fail.get() == Fail::Bake {
@@ -402,10 +406,14 @@ struct Pool {
     mounts: Cell<u32>,
     created: RefCell<Vec<u64>>,
     released: RefCell<Vec<HotKind>>,
-    /// RAM held for each boot ([`HotEnv::room`]), and how many holds are still alive.
-    rooms: RefCell<Vec<u64>>,
+    /// RAM held for each boot ([`HotEnv::room`]), by its parts, and how many holds are still alive.
+    rooms: RefCell<Vec<Vec<u64>>>,
     held: Arc<std::sync::atomic::AtomicU32>,
     refuse_room: Cell<bool>,
+    /// Each staging file's size, and the holds alive once it was there ([`HotEnv::stage_ahead`]).
+    staged: RefCell<Vec<(u64, u32)>>,
+    /// What [`HotEnv::stage`] says: allocated or not, or no room on its tmpfs (`None`).
+    allocates: Cell<Option<bool>>,
 }
 
 /// A [`Pool::room`] hold: counted while alive.
@@ -427,6 +435,8 @@ impl Pool {
             rooms: RefCell::default(),
             held: Arc::default(),
             refuse_room: Cell::new(false),
+            staged: RefCell::default(),
+            allocates: Cell::new(Some(true)),
         }
     }
 
@@ -457,24 +467,45 @@ impl HotEnv for Pool {
     fn release(&self, kind: &HotKind) {
         self.released.borrow_mut().push(kind.clone());
     }
-    fn room(
+    fn stage(&self, _: &Path, _: u64) -> Result<bool> {
+        self.allocates
+            .get()
+            .ok_or_else(|| no_room("the staging tmpfs", 0))
+    }
+    fn stage_ahead(
         &self,
+        path: &Path,
         bytes: u64,
-        what: crate::instance::RamUse,
-    ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
+        room: Option<snapshots::hot::Hold>,
+    ) -> snapshots::hot::Staging {
+        let s = snapshots::hot::Staging::over(self.stage(path, bytes), room);
+        let held = self.held.load(std::sync::atomic::Ordering::SeqCst);
+        self.staged.borrow_mut().push((bytes >> 20, held));
+        s
+    }
+    fn room(&self, parts: &[u64], what: crate::instance::RamUse) -> Result<Vec<snapshots::hot::Hold>> {
         assert_eq!(what, crate::instance::RamUse::Build);
-        self.rooms.borrow_mut().push(bytes >> 20);
+        self.rooms
+            .borrow_mut()
+            .push(parts.iter().map(|b| b >> 20).collect());
         if self.refuse_room.get() {
-            return Err(PropelError::CapacityExhausted {
-                unit: "MiB".into(),
-                resource: what.resource().into(),
-                need: bytes >> 20,
-                available: 0,
-                retry_after_s: 1,
-            });
+            return Err(no_room(what.resource(), parts.iter().sum::<u64>() >> 20));
         }
-        self.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(Some(Box::new(Held(self.held.clone()))))
+        let hold = |_: &u64| {
+            self.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            snapshots::hot::Hold::new(Held(self.held.clone()))
+        };
+        Ok(parts.iter().map(hold).collect())
+    }
+}
+
+fn no_room(resource: &str, need: u64) -> PropelError {
+    PropelError::CapacityExhausted {
+        unit: "MiB".into(),
+        resource: resource.into(),
+        need,
+        available: 0,
+        retry_after_s: 1,
     }
 }
 
@@ -778,8 +809,8 @@ fn a_cold_build_bakes_snapshots_and_commits_both_tiers() {
         fx.pool.created.borrow().is_empty(),
         "tmpfs renames the staged file in"
     );
-    // Idle hugepages go back before each cold boot (bake, snapshot boot); nothing else.
-    assert_eq!(*fx.pool.released.borrow(), [HotKind::Tmpfs, HotKind::Tmpfs]);
+    // Idle hugepages stay in the pool: the snapshot's own hot tier takes them.
+    assert!(fx.pool.released.borrow().is_empty());
     // Disk tier: ready, one stored page.
     let disk = m.artifacts.mem.tiers.disk.as_ref().unwrap();
     assert_eq!(disk.state, DiskTierState::Ready);
@@ -1260,11 +1291,7 @@ fn a_commit_failure_after_the_hot_copy_removes_it_and_returns_the_pages() {
     std::fs::write(fx.store.snapshots_dir().join(store::STAGING), b"in the way").unwrap();
     let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
     assert!(r.is_err());
-    assert_eq!(
-        fx.pool.released.borrow().len(),
-        3,
-        "the pages are handed back (after the two cold boots' releases)"
-    );
+    assert_eq!(fx.pool.released.borrow().len(), 1, "the pages are handed back");
     let hot = fx.store.shm().join("hot");
     assert_eq!(
         std::fs::read_dir(&hot).unwrap().count(),
@@ -2183,6 +2210,8 @@ fn a_gvisor_build_skips_prep_and_keeps_the_checkpoints_pages_meta() {
     let (r, _) = fx.build_with(online(), &fx.recipe(&text), None, &BuildOptions::default());
     let b = r.unwrap();
     let m = snapshots::load(&fx.store, &b.manifest.id).unwrap();
+    // `runsc` writes its own files: nothing is allocated for it.
+    assert!(fx.pool.staged.borrow().is_empty() && !m.stats.contains_key("stage_ms"));
     assert_eq!(m.stats.get("prep_ms"), Some(&Value::Null));
     assert!(!m.stats.contains_key("prep_gc_ms"));
     let pm = m.artifacts.pages_meta().unwrap();
@@ -2212,9 +2241,32 @@ fn every_boot_holds_its_ram_until_the_vm_is_gone_or_never_starts() {
     let fx = Fx::new();
     let built = fx.build(&BuildOptions::default());
     let mib = u64::from(built.manifest.fingerprint.memory_mib);
-    // The bake's VM; the snapshot VM and its staging copy (plus the vmstate's 16 MiB).
-    assert_eq!(*fx.pool.rooms.borrow(), [mib, 2 * mib + 16]);
+    // The bake's VM; the snapshot VM (plus the vmstate's 16 MiB) and its staging copy.
+    assert_eq!(*fx.pool.rooms.borrow(), [vec![mib], vec![mib + 16, mib]]);
+    // Once allocated, the copy's file holds its RAM itself: only the VM's stays held.
+    assert_eq!(*fx.pool.staged.borrow(), [(mib, 1)]);
+    assert!(built.manifest.stats.contains_key("stage_ms"));
+    // Hugepages that nothing holds are left for the hot tier ([`HotEnv::room`] takes them back when
+    // it is short).
+    assert!(fx.pool.released.borrow().is_empty());
     assert_eq!(fx.pool.held.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // A file that is only sized takes its RAM as it is written: held until the VM is gone.
+    let fx = Fx::new();
+    fx.pool.allocates.set(Some(false));
+    fx.build(&BuildOptions::default());
+    assert_eq!(*fx.pool.staged.borrow(), [(mib, 2)]);
+    assert_eq!(fx.pool.held.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // No room for the file after all: the VM goes, and nothing stays behind.
+    let fx = Fx::new();
+    fx.pool.allocates.set(None);
+    let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+    assert_eq!(r.unwrap_err().code(), ErrorCode::CapacityExhausted);
+    assert_eq!(fx.calls().boots.len(), 1);
+    assert_eq!(fx.calls().snapshots, 0);
+    assert_eq!(fx.pool.held.load(std::sync::atomic::Ordering::SeqCst), 0);
+    fx.assert_clean();
 
     let fx = Fx::new();
     fx.pool.refuse_room.set(true);
@@ -2225,6 +2277,20 @@ fn every_boot_holds_its_ram_until_the_vm_is_gone_or_never_starts() {
         "nothing forked"
     );
     fx.assert_clean();
+}
+
+/// `init_on_free=1` is for `prep`: a boot that gets none does without.
+#[test]
+fn only_a_boot_that_is_prepped_zeroes_its_freed_memory() {
+    for (prep, fast) in [(false, true), (true, false)] {
+        let fx = Fx::new();
+        let recipe = fx.recipe(&RECIPE.replace("prep = false", &format!("prep = {prep}")));
+        // The fake guest has no JVM to prep: that build ends there, its boots behind it.
+        let (r, _) = fx.build_with(online(), &recipe, None, &BuildOptions::default());
+        assert_eq!(r.is_ok(), !prep);
+        // The bake never gets one, whatever the recipe says.
+        assert_eq!(fx.calls().fast_boots, [true, fast], "prep = {prep}");
+    }
 }
 
 /// Patched Paperclips: direct launch, single-boot builds and the base world cache.
@@ -2445,6 +2511,18 @@ mod fast {
         );
         assert_eq!(bakes, 1);
         assert!(has(&events, "baking: snapshot.bake asks"), "{events:?}");
+        // Or the recipe says that they need no start with egress of their own.
+        let (bakes, _, events) = built("plugins = [\"./plugins\"]\n", "bake = false\n");
+        assert_eq!(bakes, 0, "{events:?}");
+        assert!(has(&events, "single boot: no bake"), "{events:?}");
+        // Which gives the first start's writes no more room. The bake it takes then is that same
+        // start: without egress.
+        let (bakes, egress, events) = built(
+            "plugins = [\"./plugins\"]\n[vm]\nrun_mib = 128\n",
+            "bake = false\n",
+        );
+        assert_eq!((bakes, egress), (1, vec![LaunchEgress::None]));
+        assert!(has(&events, "vm.run_mib 128 is below the 256 MiB"), "{events:?}");
         // Too little RAM for the first start's writes.
         let (bakes, _, events) = r_of("[vm]\nrun_mib = 128\n");
         assert_eq!(bakes, 1);

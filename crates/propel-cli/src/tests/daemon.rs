@@ -1874,6 +1874,7 @@ fn snap_checkpoints_the_only_instance_and_forks() {
             spawn: 1,
             timeout_ms: 5000,
             prep: false,
+            restore_successor: true,
         }
     );
 
@@ -1905,6 +1906,17 @@ fn snap_checkpoints_the_only_instance_and_forks() {
         r.out.starts_with("snp_") && r.out.lines().count() == 1,
         "{}",
         r.out
+    );
+
+    // An answer without a successor (the CLI never asks for one): nothing carries on, and there
+    // is nothing to roll back.
+    let mut v = d.run(&["--json", "snap", "a", "--name", "layer"]).json();
+    v.as_object_mut().unwrap().remove("instance").unwrap();
+    v["timings_ms"].as_object_mut().unwrap().remove("blink");
+    let layer = serde_json::from_value(v).unwrap();
+    assert_eq!(
+        crate::instances::snapped_lines(&layer, crate::ui::Style::PLAIN, false),
+        ["✓ layer   snapshot", "  spawn: propel spawn layer"]
     );
 
     // Forks that failed: everything else printed, the forks' error is the exit code.

@@ -263,7 +263,8 @@ impl TryFrom<ServerToml> for Server {
                     CUSTOM_TYPES.join(", ")
                 ));
             }
-            let (kind, version, build) = parse_server_type(&t.spec)?;
+            let (kind, version, build) =
+                parse_server_type(&t.spec).map_err(|e| format!("server.type: {e}"))?;
             (kind, ServerSource::Managed { version, build })
         } else {
             let source = match (t.jar, t.url) {
@@ -439,9 +440,11 @@ pub struct SnapshotSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warmup_join: Option<bool>,
     /// Starts the server once before the snapshot's own start, also where a single-boot build would
-    /// do without: for a plugin that prepares something as the first start ends.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub bake: bool,
+    /// do without: for a plugin that prepares something as the first start ends. `false` never
+    /// does for the plugins' sake: they get their first start without egress (unless the recipe
+    /// gives it, or a bake that the server itself needs does). Default: Propel decides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bake: Option<bool>,
 }
 
 /// The default `snapshot.settle`: the pause before the snapshot, after the server is ready and
@@ -461,7 +464,7 @@ impl Default for SnapshotSpec {
             max_age: HumanDuration::from_secs(7 * 86_400),
             debug_exec: true,
             warmup_join: None,
-            bake: false,
+            bake: None,
         }
     }
 }
@@ -1290,7 +1293,7 @@ fn velocity_problems(t: &toml::Table) -> Vec<String> {
     p
 }
 
-fn is_http(url: &str) -> bool {
+pub(crate) fn is_http(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://")
 }
 
@@ -1304,33 +1307,31 @@ pub const EULA_FALSE: &str = "server.eula: must be true — accept the Minecraft
 /// The `[server] type` string: `<software>@<version>[#<build>]`, e.g. `"paper@26.3"` (the
 /// newest stable build) or `"paper@26.3#273"` (a pinned one); Fabric pins its loader instead,
 /// `"fabric@26.3+0.20.1"`. The software parses open (an unknown one is a validation problem,
-/// named as such); the version is checked by validation.
+/// named as such); the version is checked by validation. An error doesn't name the key it is about.
 pub fn parse_server_type(s: &str) -> std::result::Result<(ServerType, String, Build), String> {
     const EG: &str = "e.g. \"paper@26.3\", or \"paper@26.3#273\" to pin a build";
     let Some((software, rest)) = s.split_once('@') else {
         let kind = ServerType::from(s);
         return Err(if kind.managed() {
             format!(
-                "server.type: {s:?} needs a version: type = \"{s}@<version>\" ({EG}), or a \
+                "{s:?} needs a version: type = \"{s}@<version>\" ({EG}), or a \
                  custom jar: jar = \"<path>\" or url + sha256"
             )
         } else if kind.is_known() {
-            format!("server.type: {s:?} needs a custom jar: jar = \"<path>\" or url + sha256")
+            format!("{s:?} needs a custom jar: jar = \"<path>\" or url + sha256")
         } else {
-            format!("server.type: {s:?}: expected <software>@<version>[#<build>] ({EG})")
+            format!("{s:?}: expected <software>@<version>[#<build>] ({EG})")
         });
     };
     if software.is_empty() {
-        return Err(format!(
-            "server.type: {s:?}: the server software is missing ({EG})"
-        ));
+        return Err(format!("{s:?}: the server software is missing ({EG})"));
     }
     let (version, build) = match rest.split_once('#') {
         None => match rest.split_once('+') {
             None => (rest, Build::LatestStable),
             Some((_, "")) => {
                 return Err(format!(
-                    "server.type: {s:?}: the loader after '+' is missing (e.g. \"fabric@26.3+0.20.1\")"
+                    "{s:?}: the loader after '+' is missing (e.g. \"fabric@26.3+0.20.1\")"
                 ));
             }
             Some((v, l)) => (v, Build::Loader(l.to_owned())),
@@ -1338,14 +1339,12 @@ pub fn parse_server_type(s: &str) -> std::result::Result<(ServerType, String, Bu
         Some((v, b)) => match b.parse::<u32>() {
             Ok(n) if n > 0 && b.bytes().all(|c| c.is_ascii_digit()) => (v, Build::Number(n)),
             _ => {
-                return Err(format!(
-                    "server.type: {s:?}: the build after '#' must be a number ≥ 1 ({EG})"
-                ));
+                return Err(format!("{s:?}: the build after '#' must be a number ≥ 1 ({EG})"));
             }
         },
     };
     if version.is_empty() {
-        return Err(format!("server.type: {s:?}: the version is missing ({EG})"));
+        return Err(format!("{s:?}: the version is missing ({EG})"));
     }
     Ok((ServerType::from(software), version.to_owned(), build))
 }
@@ -1392,16 +1391,18 @@ fn legacy_server_keys(server: &toml::Table) -> Option<String> {
 pub fn parse_plugin_shorthand(s: &str) -> std::result::Result<Plugin, String> {
     if let Some(rest) = s.strip_prefix("modrinth:") {
         return match rest.split_once('@') {
-            Some((project, version)) if !project.is_empty() && !version.is_empty() => Ok(Plugin::Modrinth {
-                project: project.to_owned(),
-                version: version.to_owned(),
-            }),
+            Some((project, version)) if !project.trim().is_empty() && !version.trim().is_empty() => {
+                Ok(Plugin::Modrinth {
+                    project: project.to_owned(),
+                    version: version.to_owned(),
+                })
+            }
             _ => Err(format!(
                 "plugin {s:?}: expected modrinth:<project>@<exact version>, e.g. modrinth:luckperms@5.5.71"
             )),
         };
     }
-    if s.starts_with("https://") || s.starts_with("http://") {
+    if is_http(s) {
         return Err(format!(
             "plugin {s:?}: a URL plugin needs its sha256 — use a [[plugins]] table with \
              source = \"url\", url and sha256"
@@ -1485,6 +1486,11 @@ pub fn is_plugin_jar_name(name: &str) -> bool {
         && Path::new(name)
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
+}
+
+/// Whether `name` is a plugin jar's file name and nothing else: no path, on any platform.
+pub fn is_plain_jar_name(name: &str) -> bool {
+    !name.contains(['/', '\\', '\0']) && is_plugin_jar_name(name)
 }
 
 /// Expands a `source = "path"` plugin relative to the recipe directory: a `.jar` file yields

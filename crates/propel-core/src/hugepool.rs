@@ -83,15 +83,25 @@ pub trait PoolSys {
 /// headroom: hugepages are taken out of free memory, so an unchecked grow could push the kernel
 /// into OOM-killing a live guest that was admitted against that RAM.
 pub fn grow_leaves_ram(avail: u64, grow: u64, ram_promised: u64) -> bool {
-    let floor = ram_promised + (crate::instance::RAM_HEADROOM_MIB << 20);
-    avail.saturating_sub(grow * PAGE_BYTES) >= floor
+    avail >= ram_floor(ram_promised) && grow <= growable(avail, ram_promised)
+}
+
+/// The most pages the pool can grow by under [`grow_leaves_ram`].
+fn growable(avail: u64, ram_promised: u64) -> u64 {
+    avail.saturating_sub(ram_floor(ram_promised)) / PAGE_BYTES
+}
+
+fn ram_floor(ram_promised: u64) -> u64 {
+    ram_promised.saturating_add(crate::instance::RAM_HEADROOM_MIB << 20)
 }
 
 /// Grows `sys`'s pool until `need()` pages are usable (plus `slack`), reading the grant back: a
 /// short pool (fragmentation) is `capacity_exhausted` with the pool restored, never a partial
 /// grant. A grow that would leave less RAM than `ram_promised()` (4 KiB guests' unconsumed
 /// promises, and whatever the caller is about to take besides) plus the headroom is refused
-/// first — without the slack, then at all.
+/// first — without the slack, then at all. That refusal counts as available what the pool could
+/// have grown to as well: the rest is what freeing RAM has to bring
+/// ([`crate::snapshots::eviction_could_help`]).
 ///
 /// `need` is evaluated before each read of the free count, because it includes what running
 /// VMs may still fault in, and they keep faulting: a page one of them takes leaves the free
@@ -145,7 +155,7 @@ pub fn ensure_usable(
                         promised >> 20,
                     ),
                     need: want,
-                    available: free,
+                    available: free + growable(avail, promised),
                     retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
                 });
             }
@@ -543,10 +553,26 @@ mod tests {
             e.to_string(),
             "capacity exhausted: 2 MiB hugepages (growing the pool by 300 pages would leave \
              1448 MiB of RAM, short of the 1024 MiB 4 KiB guests were promised plus 512 MiB \
-             headroom) needs 300 pages, 0 pages available"
+             headroom) needs 300 pages, 256 pages available"
         );
         assert_eq!((s.total.get(), s.grown.get()), (100, 0));
         assert!(s.log.borrow().is_empty(), "nothing written");
+        // Free pages count beside those. Freeing what is missing is enough, in either form: 44
+        // pages more in the pool, or their RAM.
+        let short = |total, avail| {
+            let s = Sim::new(total, 100, Some(avail));
+            match ensure_usable(&s, &|| 310, &|| 1024 << 20, 0) {
+                Ok(()) => None,
+                Err(PropelError::CapacityExhausted { need, available, .. }) => Some((need, available)),
+                Err(e) => panic!("{e}"),
+            }
+        };
+        assert_eq!(short(110, 2048), Some((310, 266)));
+        assert_eq!(short(110 + 43, 2048), Some((310, 309)));
+        assert_eq!(short(110 + 44, 2048), None);
+        assert_eq!(short(110, 2048 + 88), None);
+        // Less RAM than the floor already: nothing can be grown.
+        assert_eq!(short(110, 1000), Some((310, 10)));
         // What fits is granted.
         ensure_usable(&s, &|| 256, &|| 1024 << 20, 0).unwrap();
         assert_eq!((s.total.get(), s.grown.get()), (356, 256));

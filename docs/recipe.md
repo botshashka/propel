@@ -96,7 +96,7 @@ warmup     = [ { line = "lp creategroup base", expect = "successfully created", 
 settle     = "3s"
 warmup_join = true              # default: on unless online-mode or white-list is on
 prep       = true
-bake       = false              # true: never a single-boot build
+# bake     = true               # true: never a single-boot build; false: one despite plugins
 max_age    = "7d"
 debug_exec = true
 ```
@@ -384,8 +384,8 @@ the recipe's `egress`.
 | `warmup` | array of tables | `[]` | Console commands run in order after ready; see below. |
 | `settle` | duration | `"3s"` | How long to wait after the warmup (and the warmup join) and before `prep`. `"0s"` is allowed. |
 | `warmup_join` | boolean | see rules | Logs a player in once before the snapshot; see below. Default: on unless `online-mode` or `white-list` is `true`. `true` with `online-mode = true` is a validation error. |
-| `prep` | boolean | `true` | Run `GC.run` and `drop_caches` in the guest before the pause. |
-| `bake` | boolean | `false` | Always start the server once before the snapshot's own start, also where a [single-boot build](#single-boot-builds) would do without: for a plugin that prepares something as the first start ends. |
+| `prep` | boolean | `true` | Run `GC.run` and `drop_caches` in the guest before the pause. Without it the guest's kernel also boots without `init_on_free=1`, which only `prep` needs: 1.6–4 s sooner, for a disk tier that compresses less well. |
+| `bake` | boolean | Propel decides | `true`: always start the server once before the snapshot's own start, also where a [single-boot build](#single-boot-builds) would do without: for a plugin that prepares something as the first start ends. `false`: a single-boot build also with plugins that get no egress, for ones that download nothing on their first start. Where a single boot is impossible for another reason (no patched Paperclip, `vm.run_mib` too small), the server is baked all the same, without egress where the server itself needs none. |
 | `max_age` | duration | `"7d"` | The snapshot's lifetime. It expires at creation + `max_age`, and an expired snapshot is not eligible for restore. Must be at least `1m`. `--max-age` overrides it. |
 | `debug_exec` | boolean | `true` | Enables the guest control channel's `exec` operation (a root shell in the guest, used by `propel exec --shell`). It is written into `launch.json`. |
 
@@ -533,7 +533,7 @@ does not exist, is `recipe_invalid`.
 unique: zero matches list the newest versions, and several are reported as ambiguous. The version's
 primary file, or its only file, must be a `.jar`. It is verified by size and sha512, because
 Modrinth publishes no sha256. Propel computes the sha256 on download and records both digests in
-the lock.
+the lock. A jar whose sha512 the store already has is not downloaded again.
 
 ## `propel.lock`
 
@@ -656,7 +656,7 @@ The resolved recipe contains:
 | `vm` | `memory_mib`, `vcpus`, `run_mib`, `tmp_mib` |
 | `java` | `heap_mib` and the complete JVM argument list |
 | `network` | `ports`, `egress`, and `dns` (empty unless `egress = "nat"`, then defaulted) |
-| `snapshot` | `ready`, `warmup` (`line`, `expect`, `timeout_ms`), `settle_ms`, `warmup_join` (only when on), `prep`, `max_age_s`, `debug_exec` |
+| `snapshot` | `ready`, `warmup` (`line`, `expect`, `timeout_ms`), `settle_ms`, `warmup_join` (only when on), `bake` (only when the recipe sets it), `prep`, `max_age_s`, `debug_exec` |
 
 **These do not change `recipe_hash`:**
 
@@ -714,7 +714,7 @@ server's main class directly. A Paperclip Propel can't read or patch exactly is 
 With the server patched, Propel skips the bake boot when nothing needs it: no plugins at all
 (any plugin may download libraries on its first start, which the bake does with egress `nat`; a
 `plugins/*.jar` placed by `[[files]]` or `seed_files` counts) unless the recipe's own egress is
-`"nat"`, so the snapshot boot can, and `vm.run_mib` ≥ 256 MiB for what a first start writes. `snapshot.bake = true` asks for the bake boot all the same. The image is packed as is, and the
+`"nat"`, so the snapshot boot can, and `vm.run_mib` ≥ 256 MiB for what a first start writes. `snapshot.bake = false` goes single-boot with plugins all the same (they get no egress on their first start), and `snapshot.bake = true` asks for the bake boot. The image is packed as is, and the
 snapshot boot is the server's first start (world generation included); the build reads `single
 boot: no bake`, and the snapshot's `stats.image` is `first_start` (`baked` otherwise). Such an
 image has a bake key of its own, and its `server.properties` pins `level-seed` (derived from
@@ -747,6 +747,7 @@ and worlds that no remaining snapshot's recipe would reuse.
 | `network.egress`, `network.dns` (with `nat`) | yes | yes |
 | `vm.run_mib`, `vm.tmp_mib`, `snapshot.debug_exec` | yes | yes |
 | Propel's runtime assets (`assets_hash`) | yes | yes |
+| `snapshot.bake` | when it changes whether the build is [single-boot](#single-boot-builds), or the bake's egress | yes |
 | `vm.memory_mib` when `java.heap` is set, `vm.vcpus` | no | yes |
 | `network.ports` | no | yes |
 | `snapshot.ready`, `warmup`, `settle`, `warmup_join`, `prep`, `max_age` | no | yes |

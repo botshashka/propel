@@ -644,6 +644,63 @@ pub struct BlobCreated {
     pub bytes: u64,
 }
 
+// ---- plugins -------------------------------------------------------------------------------
+
+/// `POST /v1/plugins/resolve`: remote plugins turned into blobs in the store, as a build of a
+/// recipe that names them would.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvePluginsRequest {
+    /// The server they are for, which decides what fits: its software (`paper`), or a recipe's
+    /// `server.type` (`paper@26.3`).
+    pub server_type: String,
+    pub plugins: Vec<ResolvePluginSpec>,
+    /// The text of a `propel.lock`: what it pins is taken as pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<String>,
+    /// Use only `lock` and what the store has, never the network (default: no).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub offline: bool,
+}
+
+/// One plugin to resolve.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    untagged,
+    expecting = "a plugin is \"modrinth:<project>@<version>\" or {\"url\", \"sha256\"}"
+)]
+pub enum ResolvePluginSpec {
+    /// `modrinth:<project>@<exact version>`, a recipe's shorthand.
+    Shorthand(String),
+    Url(ResolvePluginUrl),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvePluginUrl {
+    /// `http(s)`, its path ending in the jar's file name.
+    pub url: String,
+    /// What the jar must hash to: `sha256:<hex>` or the bare hex.
+    pub sha256: String,
+}
+
+/// `POST /v1/plugins/resolve` → 200.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvePluginsResponse {
+    /// One per requested plugin, in the request's order.
+    pub plugins: Vec<ResolvedPlugin>,
+}
+
+/// A plugin's jar, in the store: `GET /v1/blobs/{sha256}` serves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedPlugin {
+    /// The plain file name a build installs it as.
+    pub filename: String,
+    /// `sha256:<hex>`.
+    pub sha256: String,
+    pub bytes: u64,
+}
+
 // ---- instances -----------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -775,6 +832,11 @@ pub struct CheckpointRequest {
     /// never to the blink. Off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prep: bool,
+    /// Whether an instance carries on from the new snapshot in the old one's place (default:
+    /// yes). `false` ends the instance with its snapshot: its players are disconnected, its slot
+    /// is free.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub restore_successor: bool,
 }
 
 impl Default for CheckpointRequest {
@@ -784,6 +846,7 @@ impl Default for CheckpointRequest {
             spawn: 0,
             timeout_ms: DEFAULT_READY_TIMEOUT_MS,
             prep: false,
+            restore_successor: true,
         }
     }
 }
@@ -829,7 +892,9 @@ pub struct CheckpointTimings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckpointResponse<S = Snapshot> {
     pub snapshot: S,
-    pub instance: Instance,
+    /// The successor; absent only when none was wanted (`restore_successor: false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<Instance>,
     #[serde(default)]
     pub forks: Vec<Instance>,
     /// Why the forks failed (none were kept); the snapshot and the successor stand.
@@ -2251,6 +2316,32 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_to_resolve_is_a_shorthand_or_a_url_with_its_sha256() {
+        let r: ResolvePluginsRequest = rt(json!({
+            "server_type": "paper@26.3",
+            "plugins": ["modrinth:luckperms@5.5.71", {"url": "https://e.org/a.jar", "sha256": "00"}],
+            "lock": "version = 1",
+            "offline": true,
+        }));
+        assert!(matches!(&r.plugins[1], ResolvePluginSpec::Url(u) if u.sha256 == "00"));
+        let r: ResolvePluginsRequest = rt(json!({"server_type": "paper", "plugins": []}));
+        assert_eq!((r.lock, r.offline), (None, false));
+        for bad in [
+            json!(1),
+            json!({"url": "https://e.org/a.jar"}),
+            json!({"url": "https://e.org/a.jar", "sha256": "00", "bogus": 1}),
+            json!({"path": "a.jar"}),
+        ] {
+            let e = serde_json::from_value::<ResolvePluginSpec>(bad).unwrap_err();
+            assert!(e.to_string().contains("modrinth:<project>@<version>"), "{e}");
+        }
+        assert!(serde_json::from_value::<ResolvePluginsRequest>(json!({"plugins": []})).is_err());
+        let r: ResolvePluginsResponse =
+            rt(json!({"plugins": [{"filename": "a.jar", "sha256": "sha256:00", "bytes": 2}]}));
+        assert_eq!(r.plugins[0].bytes, 2);
+    }
+
+    #[test]
     fn checkpoint_request_defaults_and_refuses_unknown_fields() {
         let r: CheckpointRequest = serde_json::from_value(json!({})).unwrap();
         assert_eq!(r, CheckpointRequest::default());
@@ -2268,6 +2359,11 @@ mod tests {
         let r: CheckpointRequest = rt(json!({"prep": true, "spawn": 0, "timeout_ms": 30_000}));
         assert!(r.prep);
         assert_eq!(serde_json::to_value(&r).unwrap()["prep"], json!(true));
+        let r: CheckpointRequest = rt(json!({"restore_successor": false, "spawn": 0, "timeout_ms": 30_000}));
+        assert!(!r.restore_successor);
+        // Absent is yes, and yes is not sent.
+        let r: CheckpointRequest = rt(json!({"spawn": 0, "timeout_ms": 30_000}));
+        assert!(r.restore_successor);
         assert!(serde_json::from_value::<CheckpointRequest>(json!({"fork": 1})).is_err());
     }
 
@@ -2288,6 +2384,11 @@ mod tests {
         assert_eq!(r.timings_ms, CheckpointTimings::default());
         let wire = serde_json::to_value(&r).unwrap();
         assert!(wire.get("fork_error").is_none());
+        assert_eq!(wire["instance"]["id"], json!("ins_b"));
+        // Without a successor there is no `instance` at all.
+        let r: CheckpointResponse =
+            serde_json::from_value(json!({"snapshot": snapshot, "transferred": 0})).unwrap();
+        assert!(r.instance.is_none() && serde_json::to_value(&r).unwrap().get("instance").is_none());
         assert_eq!(wire["timings_ms"], json!({}));
         // Full: every timing, a fork error.
         let full: CheckpointResponse = rt(json!({

@@ -33,26 +33,24 @@ pub struct Fetch {
 #[derive(Debug, Default)]
 pub struct Fetches {
     pub jobs: Vec<Fetch>,
+    /// Blobs this resolve takes from the network: the queued ones and those fetched at once.
+    pub downloads: u32,
 }
 
 impl Fetches {
-    /// Queues `url` unless its blob (`check.sha256`) is in the store or already queued; how many
-    /// downloads that adds (0 or 1).
-    pub fn want(&mut self, store: &crate::store::Store, url: &str, check: Check) -> u32 {
+    /// Queues `url` unless its blob (`check.sha256`) is in the store or already queued.
+    pub fn want(&mut self, store: &crate::store::Store, url: &str, check: Check) {
         let sha = check.sha256.expect("a wanted blob has its sha256");
         if store.blob(&sha).is_file() || self.jobs.iter().any(|j| j.check.sha256 == Some(sha)) {
-            return 0;
+            return;
         }
-        self.jobs.push(Fetch {
-            url: url.to_owned(),
-            check,
-        });
-        1
+        self.add(url, check);
     }
 
     /// Queues `url`, whose sha256 isn't known yet (pinned on first resolve); its index, for
     /// [`Resolver::fetch_all`]'s result.
     pub fn add(&mut self, url: &str, check: Check) -> usize {
+        self.downloads += 1;
         self.jobs.push(Fetch {
             url: url.to_owned(),
             check,

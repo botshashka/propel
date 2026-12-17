@@ -50,7 +50,7 @@ The spec was updated to match each of these:
   pool keeps the departing instance's pages usable for the next spawn instead of shrinking:
   growing the pool by 2 GiB took 250–300 ms of every hugetlb-2m spawn on GHA. At most one
   instance's worth idles after the last kill (the daemon keeps its whole pool until it stops);
-  a build's cold boots and `snapshots rm` / `prune` shrink it.
+  a RAM admission that is short without it and `snapshots rm` / `prune` shrink it.
 - **A snapshot a live instance restores from is never removed.** `snapshots rm` refuses it
   (`in_use`; `--force` kills its instances first) and `prune` keeps it with a warning.
 - **The hot tier follows the backing.** hugetlb-2m needs it on hugetlbfs and file-4k on tmpfs;

@@ -18,6 +18,7 @@ pretty-printed, and `…` marks a value trimmed for length. All other examples a
 - [Routes](#routes)
   - [Health](#get-v1health)
   - [Blobs](#blobs)
+  - [Plugins](#plugins)
   - [Snapshots](#snapshots)
   - [Instances](#instances)
   - [Reserved v0.2 routes](#reserved-v02-routes)
@@ -31,7 +32,7 @@ pretty-printed, and `…` marks a value trimmed for length. All other examples a
 | API version | `1` (`propel_proto::API_VERSION`) |
 | Version header | every response carries `Propel-Api: 1`: successes, errors, 404/405 fallbacks and the TCP listener's 401 |
 | Request bodies | `application/json` (the `Content-Type` header is not checked); raw bytes for `POST /v1/blobs` |
-| Responses | `application/json`, or `application/x-ndjson` for streams |
+| Responses | `application/json`, `application/x-ndjson` for streams, or `application/octet-stream` for `GET /v1/blobs/…` |
 | Ids | snapshots `snp_<ULID>`, instances `ins_<ULID>`, volumes `vol_<ULID>`, networks `net_<ULID>` (a 26-character Crockford ULID) |
 
 Clients should check the `Propel-Api` header. The CLI refuses an answer that lacks it ("the answer
@@ -69,7 +70,7 @@ The CLI uses this socket by default (`--host unix:PATH` or `PROPEL_HOST` to poin
 | Token file | `$PROPEL_HOME/api-token`, which is `/var/lib/propel/api-token` for the system daemon. Mode `0640`, owner `root:propel` |
 | Token | 32 random bytes, hex-encoded, written on the daemon's first start. An existing file is kept, but its mode and owner are reset to `0640 root:propel` on every start |
 | Missing or wrong token | `401` `unauthorized` (CLI exit 3), with `WWW-Authenticate: Bearer`, `Propel-Api: 1` and `Connection: close`: the connection is closed after it |
-| Connections | at most 256 at once; past that, new ones wait in the kernel's backlog. A connection with no request in flight and nothing written to it for **30 s** is closed (one that connects and sends nothing, or trickles a request's head, included); a request in flight, however long, or a stream's keepalives keep it open |
+| Connections | at most 256 at once; past that, new ones wait in the kernel's backlog. A connection with no request in flight and nothing written to it for **30 s** is closed (one that connects and sends nothing, or trickles a request's head, included); a request in flight, however long, or a stream's keepalives keep it open. A blob download is kept open by the bytes its client takes: one that takes none for that long is closed |
 
 The TCP listener lets clients without Unix-socket support talk to Propel: Java's `HttpClient`,
 Kotlin, Node `fetch`, Python and `curl`.
@@ -155,7 +156,7 @@ curl -N --unix-socket /run/propel/propel.sock 'http://propel/v1/instances/ins_01
 
 - **JSON bodies are strict.** Every request object rejects unknown fields. A typo such as
   `"dry-run"` or `"cnt"` is `400 invalid_argument`, never silently ignored. This applies to
-  `CreateSnapshotRequest`, `UploadedInputs`, `UploadedFile`, `PruneRequest`,
+  `CreateSnapshotRequest`, `ResolvePluginsRequest` and its URL plugins, `UploadedInputs`, `UploadedFile`, `PruneRequest`,
   `CreateInstanceRequest`, `ResetRequest` and `ExecRequest`. Malformed or mistyped JSON is also
   `400 invalid_argument` (`request body: …`).
 - **An empty body (or one that is only whitespace) means `{}`.** Routes whose body fields are all
@@ -312,7 +313,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `name_conflict` | 409 | 2 `*` | no | `{name}` |
 | `snapshot_stale` | 409 | 6 | no | `{snapshot_id, mismatch: [field], reasons: [IneligibleReason]}` |
 | `unsupported_snapshot` | 409 `*` | 6 | no | same as `snapshot_stale` |
-| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages), `MiB` (RAM), `slots` or `instances` (queued spawns) |
+| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM), `slots` or `instances` (queued spawns) |
 | `env_unsupported` | 501 | 8 | no | `{remedy}` when there is one |
 | `not_implemented` | 501 | 8 `*` | no | `{feature, available_in}` |
 | `boot_failed` | 500 `*` | 9 | no | `{log_tail: [string]}` when there is a log tail |
@@ -395,7 +396,9 @@ On gVisor:
 |---|---|---|---|
 | `GET /v1/health` | — | `200` [Health](#health) | none (never fails) |
 | `HEAD /v1/blobs/sha256:{hex}` | — | `200` present / `404` absent (no body) | `400` malformed digest |
+| `GET /v1/blobs/sha256:{hex}` | — | `200` the blob's bytes | `400` malformed digest, `404` absent |
 | `POST /v1/blobs` | raw bytes + `Propel-Sha256` header | `201` `{"sha256","bytes"}` | `400` missing header or hash mismatch, `409 in_use` |
+| `POST /v1/plugins/resolve` | [ResolvePluginsRequest](#post-v1pluginsresolve) | `200` [ResolvePluginsResponse](#post-v1pluginsresolve) | `400` (a malformed request, a local path), `422 recipe_invalid` (an unknown project or version, a bad `lock`), `409 in_use`, `503 download_failed` |
 | `POST /v1/snapshots` | [CreateSnapshotRequest](#post-v1snapshots) | `201` Snapshot, `200` Snapshot with `cached: true`, or an NDJSON stream | `422 recipe_invalid`, `400`, `409 in_use`, `503 download_failed`, `500 boot_failed` / `step_failed` |
 | `GET /v1/snapshots` | — | `200` `[Snapshot]` | |
 | `GET /v1/snapshots/{id}` | — | `200` Snapshot | `404` |
@@ -434,18 +437,35 @@ This route is cheap and never fails. It returns the [Health](#health) object. Cl
 ### Blobs
 
 Blobs carry a recipe's local inputs (`path` plugins, `files`, the `world` directory's deterministic
-tar) from the client to the daemon. They are content-addressed by sha256.
+tar) from the client to the daemon, and the jars of [resolved plugins](#plugins) back. They are
+content-addressed by sha256. A blob that no snapshot's recipe uses stays until the next
+[prune](#post-v1snapshotsprune). Whoever may use the API can read every blob whose digest they know,
+Velocity's forwarding secret included (its digest is in `propel.lock`).
 
 #### `HEAD /v1/blobs/sha256:{hex}`
 
 Checks whether a blob is already stored, so the client can skip the upload. The path segment
-takes `sha256:<64 hex digits>` or the bare hex.
+takes `sha256:<64 hex digits>` or the bare hex. The answer has the status and headers of the `GET`
+below, and never a body.
 
 | status | meaning |
 |---|---|
-| `200` | present (empty body) |
-| `404` | absent (empty body) |
+| `200` | present; `Content-Length` is its size |
+| `404` | absent |
 | `400` | not a sha256 digest |
+
+#### `GET /v1/blobs/sha256:{hex}`
+
+The blob itself, streamed from the store. The path segment is the same as for `HEAD`.
+
+| status | body |
+|---|---|
+| `200` | the blob's bytes: `Content-Type: application/octet-stream`, with its exact `Content-Length` |
+| `400 invalid_argument` | not a sha256 digest |
+| `404 not_found` | absent, with `details: {"kind":"blob","id":"sha256:<hex>"}` |
+
+A blob that can't be read to its end cuts the connection before `Content-Length` bytes were sent. A
+download that has started is finished even when the blob is removed meanwhile.
 
 #### `POST /v1/blobs`
 
@@ -460,6 +480,70 @@ The body is the blob's raw bytes, streamed. There is no size limit.
 | `201` | `{"sha256": "<bare hex>", "bytes": <n>}` |
 | `400 invalid_argument` | the header is missing or malformed, the body doesn't hash to it, or the body failed mid-upload. Nothing is stored |
 | `409 in_use` | the store is held exclusively (`snapshots rm` / `prune` / `warm` running) |
+
+### Plugins
+
+#### `POST /v1/plugins/resolve`
+
+Turns remote plugins into jars in the store, the way a [build](#post-v1snapshots) of a recipe that
+names them does: the same sources and checks, the same lock pins, and no download of a jar that the
+store has (a Modrinth jar is found by the sha512 that Modrinth publishes). It is for a client that
+needs the jars themselves: each is then served by [`GET /v1/blobs/{sha256}`](#get-v1blobssha256hex).
+
+**Request (`ResolvePluginsRequest`, strict):**
+
+| field | type | default | |
+|---|---|---|---|
+| `server_type` | string | required | the server the plugins are for: `paper`, `folia`, `purpur`, `fabric` or `velocity`, or a recipe's `server.type` (`paper@26.3`; a build or loader it pins changes nothing here). It decides which Modrinth versions fit. For Fabric, the plugins are mods, and the version filters them; without one, the version of a Fabric `lock` does, else none |
+| `plugins` | array | required | what to resolve (below); may be empty |
+| `lock` | string | none | the text of a `propel.lock`. A Modrinth plugin (or Fabric mod) that it pins for this server is taken as pinned, without asking Modrinth; the rest is resolved anew |
+| `offline` | bool | `false` | use the `lock` and the store alone. A Modrinth plugin without a pin, or a jar that isn't in the store, is `download_failed` |
+
+A plugin is one of:
+
+- `"modrinth:<project>@<version>"`: an exact version, as in a recipe;
+- `{"url": "https://…/Name-1.0.jar", "sha256": "sha256:<hex>"}` (or the bare hex), both required.
+
+A local path is refused: the daemon never reads one.
+
+```json
+{"server_type": "paper@26.2",
+ "plugins": ["modrinth:bkcommonlib@2.0.2",
+             {"url": "https://cdn.modrinth.com/data/P1OZGk5p/versions/yUv4dWFN/ViaVersion-5.13.1.jar",
+              "sha256": "sha256:8c3ddd053a536b77f1a7fedb2846b08c216000f9dd6f40e3f2980ef28938a29f"}]}
+```
+
+**Response (`ResolvePluginsResponse`):** `200`, once every jar is in the store, with one entry per
+requested plugin, in the request's order.
+
+| field | type | |
+|---|---|---|
+| `plugins[].filename` | string | the jar's file name, never a path: what a build installs it as in `plugins/` (or `mods/`) |
+| `plugins[].sha256` | string | `sha256:<hex>` |
+| `plugins[].bytes` | integer | its size |
+
+```json
+{"plugins": [{"filename": "BKCommonLib-2.0.2-2034.jar",
+              "sha256": "sha256:8fce8623ef5f3a94293798d6ec1bec569bf062eae78aa3591637e2fe3639b7c7",
+              "bytes": 9480633},
+             {"filename": "ViaVersion-5.13.1.jar",
+              "sha256": "sha256:8c3ddd053a536b77f1a7fedb2846b08c216000f9dd6f40e3f2980ef28938a29f",
+              "bytes": 6609382}]}
+```
+
+**Errors.** Every plugin is looked up before any jar is downloaded: the error is the first failed lookup
+in the request's order, else the first failed download. Nothing is returned for the others; jars that
+were downloaded stay in the store.
+
+| code | when |
+|---|---|
+| `400 invalid_argument` | malformed JSON, an unknown field or server software, a plugin that isn't one of the two forms or is a local path. The message names every plugin that can't be one (`plugins[2]: …`); one of another JSON shape fails the whole body (`request body: …`) |
+| `422 recipe_invalid` | Modrinth has no such project or version for this server, a plugin can't run on Folia, two different jars have one file name, a file name (Modrinth's or the `lock`'s) is no plain `.jar` name, or `lock` isn't a lock |
+| `409 in_use` | the store is held exclusively (`snapshots rm` / `prune` / `warm` running) |
+| `503 download_failed` | an API or a download failed after its retries, or a jar isn't what its digest says |
+
+The request isn't cancelled when its client leaves: what it downloads is there for the next one. A
+prune between the answer and a `GET` removes the jars (`404`); resolve them again.
 
 ### Snapshots
 
@@ -603,7 +687,7 @@ daemon sends the full report:
 
 | field | type | |
 |---|---|---|
-| `removed` | `[string]` | snapshot ids, and paths relative to the store (`images/…`, `blobs/sha256/…`, `recipes/…`) |
+| `removed` | `[string]` | snapshot ids, and paths relative to the store (`images/…`, `blobs/sha256/…`, `blobs/sha512/…`, `recipes/…`) |
 | `freed_bytes` | integer | |
 | `dry_run` | bool | |
 | `details` | `[{what, reason, bytes, detail?}]` | one per removed item. `reason` is one of `leftover`, `broken`, `invalid`, `lost`, `expired`, `stale`, `corrupt`, `superseded`, `orphan_hot`, `unreferenced` |
@@ -943,7 +1027,8 @@ is the volume; hibernate it instead).
 | `name` | string | `<snapshot name>-snap-<n>` | the new snapshot's name; the auto name takes the lowest free `n` and counts on from a checkpoint's base (`lobby-snap-1` → `lobby-snap-2`); `snap-<n>` for an unnamed snapshot. A build never takes a checkpoint as its cached snapshot, whatever its name |
 | `spawn` | integer | `0` | forks: `0..=64` more instances restored from the new snapshot, named `<name>-<n>`, with the instance's metadata |
 | `timeout_ms` | integer | `30000` | bounds the wait for capacity and each restore's wait for SLP |
-| `prep` | bool | `false` | prep the guest (GC, drop caches) before the drain, as a build does: may shrink the disk tier, adds 1–2 s to the request, never to the blink |
+| `prep` | bool | `false` | prep the guest (GC, drop caches) before the drain, as a build does: may shrink the disk tier (hardly with a snapshot built with `snapshot.prep = false`, whose kernel runs without `init_on_free=1`), adds 1–2 s to the request, never to the blink |
+| `restore_successor` | bool | `true` | `false`: no instance carries on. The old one ends with its snapshot, its players are disconnected and its slot is free; `spawn` forks start all the same |
 
 **Pipeline.** Everything is admitted **before anyone is touched**: a priority capacity turn (what the
 old VM frees goes to its successor alone), the hot tier (a hugetlbfs file is created and its pages
@@ -962,18 +1047,20 @@ reconnects let back in), the guest is paused, snapshotted and killed — never r
 tier is filled, the manifest committed, and the successor restored from the new snapshot into the
 same slot and ports; the held reconnects are spliced into it. The forks come next, and only then
 does the snapshot's disk tier start being written in the background (as for a build) — or at
-once, should the successor or the forks fail after the commit.
+once, should the successor or the forks fail after the commit. With `restore_successor: false` nobody
+is transferred: the players are disconnected, connections held meanwhile are closed, and the slot is
+free before the forks start.
 
 **Response:** `201` and
 
 | field | type | |
 |---|---|---|
 | `snapshot` | [Snapshot](#snapshot) | the new one: `lifecycle: "ephemeral"`, `lineage: {"kind": "checkpoint", "parent_snapshot", "instance", "metadata_version"}`, the recipe and identity of its parent, `stats.checkpoint_*_ms` |
-| `instance` | [Instance](#instance) | the successor: a new `ins_` id with the old `name`, `slot` and `ports`, `snapshot` the new one. Like a reset's, it carries `transferred` and `timings_ms.drain` when players were transferred |
+| `instance` | [Instance](#instance), optional | absent with `restore_successor: false`; else the successor: a new `ins_` id with the old `name`, `slot` and `ports`, `snapshot` the new one. Like a reset's, it carries `transferred` and `timings_ms.drain` when players were transferred |
 | `forks` | `[Instance]` | the forks, `[]` without `spawn` |
 | `fork_error` | [error object](#error-body), optional | the forks failed (all or none are kept); the snapshot and successor stand. The CLI exits with its code |
 | `transferred` | integer | players sent `minecraft:transfer` (`transfer` on Fabric and a vanilla jar; always 0 for a Velocity proxy) |
-| `timings_ms` | object | `admit`, `stage`, `prep` (with `prep: true`), `drain`, `snapshot`, `hot`, `commit`, `restore`, `blink` (the slot's dark time: drain → successor ready) and `total`, in ms; each optional |
+| `timings_ms` | object | `admit`, `stage`, `prep` (with `prep: true`), `drain`, `snapshot`, `hot`, `commit`, `restore` and `blink` (the slot's dark time: drain → successor ready; both only with a successor) and `total`, in ms; each optional |
 
 **Failures.** Refused before the pause (players still listed, the guest's control channel gone, a
 stop), the instance stays `ready` and its slot's held connections are let in. After the pause, the

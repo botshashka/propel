@@ -5,6 +5,7 @@
 //! $PROPEL_HOME/images/sha256-<bake key>.ext4    0444 baked server layers (+ .json: bytes, sha256)
 //!             images/.tmp-<op>.ext4             bake scratch
 //!             blobs/sha256/<hex>                inputs: paper and plugin jars, files, world tars
+//!             blobs/sha512/<hex>                the sha256 of the blob with this sha512 (an index)
 //!             patched/sha256-<key>/              a Paperclip patched once (versions/, libraries/)
 //!             patched/sha256-<key>.json          its record, written last ([`crate::paperclip`])
 //!             worlds/sha256-<key>.tar            a cached base world (+ .json, written last)
@@ -28,7 +29,7 @@
 
 pub use crate::assets::download::Check;
 use crate::assets::download::{VerifyError, copy_verified, sha256_file};
-use crate::digest::{Digest, Sha256Hex};
+use crate::digest::{Digest, Sha256Hex, Sha512Hex};
 use crate::fsx::RemoveOnDrop;
 use crate::manifest::HotKind;
 use crate::{PropelError, Result};
@@ -94,6 +95,43 @@ impl Store {
     }
     pub fn blob(&self, sha: &Sha256Hex) -> PathBuf {
         self.blobs_dir().join(sha.to_string())
+    }
+    /// Blob `sha` opened for reading, and its size. Once open it stays readable, whatever removes
+    /// it meanwhile.
+    pub fn open_blob(&self, sha: &Sha256Hex) -> Result<(std::fs::File, u64)> {
+        let path = self.blob(sha);
+        let f = std::fs::File::open(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => PropelError::NotFound {
+                kind: "blob".into(),
+                id: format!("sha256:{sha}"),
+            },
+            _ => PropelError::io("open", &path, e),
+        })?;
+        let bytes = f.metadata().map_err(|e| PropelError::io("read", &path, e))?.len();
+        Ok((f, bytes))
+    }
+    /// The index of blobs by sha512, the only digest Modrinth publishes: each file is named by a
+    /// blob's sha512 and holds its sha256. Only a hint: an entry whose blob is gone counts for
+    /// nothing.
+    pub fn sha512_index_dir(&self) -> PathBuf {
+        self.home.join("blobs/sha512")
+    }
+    pub fn sha512_index(&self, sha512: &Sha512Hex) -> PathBuf {
+        self.sha512_index_dir().join(sha512.to_string())
+    }
+    /// The blob in the store whose content has this sha512, as recorded when it was ingested.
+    pub fn lookup_sha512(&self, sha512: &Sha512Hex) -> Option<Sha256Hex> {
+        let text = std::fs::read_to_string(self.sha512_index(sha512)).ok()?;
+        let sha256: Sha256Hex = text.trim().parse().ok()?;
+        self.blob(&sha256).is_file().then_some(sha256)
+    }
+    /// Records that blob `sha256` has this sha512. Best effort: without it the blob is only
+    /// downloaded again.
+    pub fn record_sha512(&self, sha512: &Sha512Hex, sha256: &Sha256Hex) {
+        let path = self.sha512_index(sha512);
+        if let Err(e) = crate::fsx::write_atomic(&path, sha256.to_string().as_bytes(), 0o644) {
+            crate::logln!("propel: {} was not recorded: {e}", path.display());
+        }
     }
     pub fn images_dir(&self) -> PathBuf {
         self.home.join("images")
@@ -346,7 +384,8 @@ impl Store {
     }
 
     /// Streams `body` into the blob store through [`copy_verified`]: every expectation in `want`
-    /// is checked before the blob is published, and a partial file never survives a failure.
+    /// is checked before the blob is published, and a partial file never survives a failure. A
+    /// blob checked against a sha512 is found by it from then on ([`Store::lookup_sha512`]).
     pub fn ingest(&self, body: impl Read, want: &Check) -> Result<(Sha256Hex, u64), VerifyError> {
         let dir = self.blobs_dir();
         let local = |what: &str, p: &Path, e: std::io::Error| VerifyError::Local(PropelError::io(what, p, e));
@@ -358,6 +397,9 @@ impl Store {
         drop(f);
         crate::fsx::publish(&tmp, &self.blob(&sha256), 0o444).map_err(VerifyError::Local)?;
         guard.disarm();
+        if let Some(sha512) = &want.sha512 {
+            self.record_sha512(sha512, &sha256);
+        }
         Ok((sha256, total))
     }
 }

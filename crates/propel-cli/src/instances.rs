@@ -774,24 +774,28 @@ pub fn snapped_lines(r: &CheckpointResponse, s: Style, verbose: bool) -> Vec<Str
         "{} {}   {}{}",
         s.ok("✓"),
         s.strong(name),
-        s.dim(format!("snapshot of {}", handle(&r.instance))),
+        s.dim(r.instance.as_ref().map_or("snapshot".to_owned(), |i| {
+            format!("snapshot of {}", handle(i))
+        })),
         r.timings_ms
             .blink
             .map(|b| s.dim(format!(" · {} blink", ui::ms(b))))
             .unwrap_or_default()
     )];
-    let mut row = format!(
-        "{} {}   {}",
-        s.accent("⟳"),
-        s.strong(handle(&r.instance)),
-        s.accent(address(&r.instance))
-    );
-    row.push_str(&format!("   {}", s.dim("carries on")));
-    if r.transferred > 0 {
-        let players = if r.transferred == 1 { "player" } else { "players" };
-        row.push_str(&s.dim(format!(" · {} {players} transferred", r.transferred)));
+    if let Some(i) = &r.instance {
+        let mut row = format!(
+            "{} {}   {}",
+            s.accent("⟳"),
+            s.strong(handle(i)),
+            s.accent(address(i))
+        );
+        row.push_str(&format!("   {}", s.dim("carries on")));
+        if r.transferred > 0 {
+            let players = if r.transferred == 1 { "player" } else { "players" };
+            row.push_str(&s.dim(format!(" · {} {players} transferred", r.transferred)));
+        }
+        out.push(row);
     }
-    out.push(row);
     if !r.forks.is_empty() {
         out.extend(spawned_lines(&r.forks, s, false, false));
     }
@@ -811,10 +815,14 @@ pub fn snapped_lines(r: &CheckpointResponse, s: Style, verbose: bool) -> Vec<Str
             ms(t.total)
         )));
     }
-    out.push(s.hints(&[
-        ("rollback", &format!("propel reset {}", handle(&r.instance))),
-        ("spawn", &format!("propel spawn {name}")),
-    ]));
+    let spawn = format!("propel spawn {name}");
+    let rollback = r.instance.as_ref().map(|i| format!("propel reset {}", handle(i)));
+    let hints: Vec<(&str, &str)> = rollback
+        .iter()
+        .map(|r| ("rollback", r.as_str()))
+        .chain([("spawn", spawn.as_str())])
+        .collect();
+    out.push(s.hints(&hints));
     out
 }
 
@@ -826,6 +834,7 @@ pub fn snap(c: &Client, a: &SnapArgs, o: Out, out: &mut dyn Write) -> Result<()>
         spawn: forks,
         timeout_ms: a.timeout.as_millis().max(1),
         prep: a.prep,
+        restore_successor: true,
     };
     let mut sp = Spinner::transient(o.ui, o.quiet || o.json, SLOW);
     sp.set_phase(&format!("Snapshotting {target}"), "players stay connected");
@@ -839,9 +848,8 @@ pub fn snap(c: &Client, a: &SnapArgs, o: Out, out: &mut dyn Write) -> Result<()>
         Some(&req),
     )?;
     sp.clear();
-    let mut v = for_client(c, std::iter::once(r.instance).chain(r.forks).collect());
-    r.forks = v.split_off(1);
-    r.instance = v.remove(0);
+    r.instance = for_client(c, Vec::from_iter(r.instance)).pop();
+    r.forks = for_client(c, r.forks);
     if o.json {
         emit_json(out, &r)?;
     } else if o.quiet {

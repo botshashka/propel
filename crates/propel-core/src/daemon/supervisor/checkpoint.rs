@@ -31,7 +31,7 @@ use propel_proto::control::{HealthResult, Op, PREP_TIMEOUT, PrepResult};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long the server gets to list nobody once its players were drained.
@@ -66,11 +66,17 @@ pub(super) struct Capture {
     snapshot_ms: f64,
 }
 
-/// An instance's checkpoint slot: the job its thread takes at its next monitor tick. Its thread
+/// An instance's checkpoint slot: the job its thread takes as soon as it is offered. Its thread
 /// closes it when it ends, so a job offered too late is refused at once (never left waiting
 /// for a thread that will not take it).
 #[derive(Debug, Clone, Default)]
-pub(super) struct Slot(Arc<Mutex<SlotState>>);
+pub(super) struct Slot(Arc<Shared>);
+
+#[derive(Debug, Default)]
+struct Shared {
+    state: Mutex<SlotState>,
+    offered: Condvar,
+}
 
 #[derive(Debug, Default)]
 struct SlotState {
@@ -81,33 +87,36 @@ struct SlotState {
 impl Slot {
     /// Hands `job` to the instance's thread; `Err` gives it back when that thread has ended.
     pub(super) fn offer(&self, job: Job) -> std::result::Result<(), Job> {
-        let mut g = guard(&self.0);
+        let mut g = guard(&self.0.state);
         if g.closed {
             return Err(job);
         }
         g.job = Some(job);
+        self.0.offered.notify_all();
         Ok(())
     }
 
-    /// Whether a job waits for the thread.
-    pub(super) fn pending(&self) -> bool {
-        guard(&self.0).job.is_some()
+    /// The thread's side: waits at most `tick` for a job; whether there is one.
+    pub(super) fn wait(&self, tick: Duration) -> bool {
+        let g = guard(&self.0.state);
+        let waited = self.0.offered.wait_timeout_while(g, tick, |s| s.job.is_none());
+        waited.unwrap_or_else(|p| p.into_inner()).0.job.is_some()
     }
 
     /// The waiting job, if any (the thread's side, or a request that gave up).
     pub(super) fn take(&self) -> Option<Job> {
-        guard(&self.0).job.take()
+        guard(&self.0.state).job.take()
     }
 
     /// Whether the instance's thread has ended.
     pub(super) fn closed(&self) -> bool {
-        guard(&self.0).closed
+        guard(&self.0.state).closed
     }
 
     /// The thread ends: a waiting job is dropped (its request sees its sender go) and later
     /// offers are refused.
     pub(super) fn close(&self) {
-        let mut g = guard(&self.0);
+        let mut g = guard(&self.0.state);
         g.closed = true;
         g.job = None;
     }
@@ -262,6 +271,7 @@ impl Inner {
             .and_then(|x| x.ckpt.clone())
             .ok_or_else(|| not_running(&l))?;
         let deadline = Instant::now() + Duration::from_millis(req.timeout_ms.max(1));
+        let carry_on = req.restore_successor;
         let store = &self.cfg.store;
         let env = self.hot_env();
         let mut timings = CheckpointTimings::default();
@@ -352,7 +362,7 @@ impl Inner {
             |e| self.evict_idle_hot(&[parent.id.as_str()], e),
         )?;
         let staging_room = placeholders.remove(0);
-        let mut fork_rooms = placeholders;
+        let fork_rooms = placeholders;
         let mut hot_guard = HotGuard {
             path: Some(hot_path.clone()),
             kind: kind.clone(),
@@ -407,8 +417,12 @@ impl Inner {
         let reserved = self.pool.reserve(slot, &succ_id, &l.id)?;
         let blink = Instant::now();
         let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
-        // A proxy has no `transfer` to send: its players are cut (by the hold below).
-        let handoff = super::handoff::transfer_verb(&parent.guest.server.kind).and_then(|verb| {
+        // A proxy has no `transfer` to send: its players are cut (by the hold below), and so are
+        // those with no successor to reconnect to.
+        let verb = carry_on
+            .then(|| super::handoff::transfer_verb(&parent.guest.server.kind))
+            .flatten();
+        let handoff = verb.and_then(|verb| {
             super::handoff::drain(
                 &reserved.gate,
                 verb,
@@ -432,9 +446,12 @@ impl Inner {
         let _replacing = self.replacing(&l);
         // The instance's own room, held for its successor from before the pause: what its VM's
         // end frees goes to no build, warm or spawn meanwhile. Let go if it is refused.
-        let room = crate::instance::linux::hold_room(self.run(), fork)
-            .inspect_err(|e| crate::logln!("propel serve: {succ_id}: its room isn't held: {e}"))
-            .ok();
+        let room = carry_on
+            .then(|| crate::instance::linux::hold_room(self.run(), fork))
+            .and_then(|r| {
+                r.inspect_err(|e| crate::logln!("propel serve: {succ_id}: its room isn't held: {e}"))
+                    .ok()
+            });
         let (tx, rx) = mpsc::channel();
         let job = Job {
             staging: staging.clone(),
@@ -570,58 +587,71 @@ impl Inner {
             started_mono_ns: started,
             deadline: Some(deadline),
         };
-        let plan = self.plan(&m.id, false, Some(deadline), 0).map_err(&failed)?;
-        // `spec` pushes past the snapshot's own version (the frozen one).
-        let spec = SpawnSpec {
-            id: succ_id,
-            metadata: metadata.clone(),
-            ..self.spec(&plan, r.instance.name.clone(), Some(slot), &k)
-        };
-        // Its network group's member is the successor from now on.
-        let succ = spec.id.clone();
-        self.groups.rename(&l.id, &succ);
-        // Admitted ahead of every queued spawn, into the room held for it.
-        let turn = self
-            .gate
-            .turn(Some(deadline), true)
-            .inspect_err(|_| self.groups.forget(&succ))
-            .map_err(&failed)?;
-        let (_, rx) = self
-            .launch(
-                spec,
-                Some(turn),
-                Some(reserved),
-                room,
-                Some(deadline),
-                Some(&l.id),
-            )
-            .inspect_err(|_| {
-                // Never started, and its predecessor's VM is gone (or it was killed): neither
-                // is a member any more.
-                self.groups.forget(&succ);
+        let mut plan = None;
+        let successor = if carry_on {
+            let plan = plan.insert(self.plan(&m.id, false, Some(deadline), 0).map_err(&failed)?);
+            // `spec` pushes past the snapshot's own version (the frozen one).
+            let spec = SpawnSpec {
+                id: succ_id,
+                metadata: metadata.clone(),
+                ..self.spec(plan, r.instance.name.clone(), Some(slot), &k)
+            };
+            // Its network group's member is the successor from now on.
+            let succ = spec.id.clone();
+            self.groups.rename(&l.id, &succ);
+            // Admitted ahead of every queued spawn, into the room held for it.
+            let turn = self
+                .gate
+                .turn(Some(deadline), true)
+                .inspect_err(|_| self.groups.forget(&succ))
+                .map_err(&failed)?;
+            let (_, rx) = self
+                .launch(
+                    spec,
+                    Some(turn),
+                    Some(reserved),
+                    room,
+                    Some(deadline),
+                    Some(&l.id),
+                )
+                .inspect_err(|_| {
+                    // Never started, and its predecessor's VM is gone (or it was killed): neither
+                    // is a member any more.
+                    self.groups.forget(&succ);
+                })?;
+            let mut successor = rx.recv().unwrap_or_else(|_| {
+                Err(PropelError::Internal(
+                    "the checkpoint's successor ended without a report".into(),
+                ))
             })?;
-        let mut successor = rx.recv().unwrap_or_else(|_| {
-            Err(PropelError::Internal(
-                "the checkpoint's successor ended without a report".into(),
-            ))
-        })?;
-        if let Some(h) = handoff {
-            let d = h.done();
-            successor.transferred = Some(d.transferred);
-            successor.timings_ms.drain = Some(d.drain_ms);
-        }
-        if let Some(h) = held {
-            h.done();
-        }
-        timings.restore = Some(ms(t));
-        timings.blink = Some(ms(blink));
+            if let Some(h) = handoff {
+                let d = h.done();
+                successor.transferred = Some(d.transferred);
+                successor.timings_ms.drain = Some(d.drain_ms);
+            }
+            if let Some(h) = held {
+                h.done();
+            }
+            timings.restore = Some(ms(t));
+            timings.blink = Some(ms(blink));
+            Some(successor)
+        } else {
+            // Nothing follows it: its slot is free again (the clients it held closed), and its
+            // network group has a member less.
+            drop(held);
+            drop(reserved);
+            self.groups.forget(&l.id);
+            None
+        };
 
         // 8. The forks: fresh instances of the new snapshot, all or none. Their failure is
         // reported beside what was made (the snapshot and the successor stay).
         let mut fork_error = None;
-        let forks = if req.spawn == 0 {
-            Vec::new()
-        } else {
+        let fork = || {
+            let plan = match plan {
+                Some(p) => p,
+                None => self.plan(&m.id, false, Some(deadline), 0)?,
+            };
             let k = Knobs {
                 wait_ready: true,
                 started_mono_ns: instance::mono_ns(),
@@ -637,26 +667,33 @@ impl Inner {
                 })
                 .collect();
             // Each fork takes over the room held for it.
-            let forks = self.start_all(specs, std::mem::take(&mut fork_rooms), &k);
-            drop(claim);
-            forks.unwrap_or_else(|e| {
+            self.start_all(specs, fork_rooms, &k)
+        };
+        let forks = if req.spawn == 0 {
+            // With the successor's plan, which would keep the disk tier waiting.
+            drop(fork);
+            Vec::new()
+        } else {
+            fork().unwrap_or_else(|e| {
                 crate::logln!("propel serve: checkpoint {}: forks: {e}", m.id);
                 fork_error = Some(e.to_object());
                 Vec::new()
             })
         };
-        drop(plan);
         // 9. The disk tier, only now: compressing beside the successor's and the forks'
         // restores would double their page-fault latency.
         drop(disk_after);
         timings.total = Some(ms(t0));
         let snapshot = super::convert::snapshot(store, &m, &self.cfg.host, jiff::Timestamp::now());
         crate::logln!(
-            "propel serve: checkpoint {} → {}: successor {} ready, blink {:.1} ms, {} fork(s), {:.1} ms in all",
+            "propel serve: checkpoint {} → {}: {}, {} fork(s), {:.1} ms in all",
             l.id,
             m.id,
-            successor.id,
-            timings.blink.unwrap_or_default(),
+            successor.as_ref().map_or("no successor".to_owned(), |s| format!(
+                "successor {} ready, blink {:.1} ms",
+                s.id,
+                timings.blink.unwrap_or_default()
+            )),
             forks.len(),
             timings.total.unwrap_or_default()
         );
@@ -688,13 +725,14 @@ mod tests {
     #[test]
     fn a_slot_hands_one_job_to_its_thread_and_refuses_once_closed() {
         let slot = Slot::default();
-        assert!(!slot.pending() && !slot.closed());
+        let no_wait = Duration::ZERO;
+        assert!(!slot.wait(no_wait) && !slot.closed());
         let (j, rx) = job();
         slot.offer(j).unwrap();
-        assert!(slot.pending());
+        assert!(slot.wait(no_wait));
         // The thread takes it and answers; a request that gave up makes `finish` say so.
         let taken = slot.take().unwrap();
-        assert!(!slot.pending() && slot.take().is_none());
+        assert!(!slot.wait(no_wait) && slot.take().is_none());
         drop(rx);
         assert!(!taken.finish(Err(PropelError::Internal("x".into()))));
 
@@ -702,7 +740,7 @@ mod tests {
         let (j, rx) = job();
         slot.offer(j).unwrap();
         slot.close();
-        assert!(slot.closed() && !slot.pending());
+        assert!(slot.closed() && !slot.wait(no_wait));
         assert!(matches!(
             rx.recv_timeout(Duration::from_secs(5)),
             Err(mpsc::RecvTimeoutError::Disconnected)
@@ -710,7 +748,23 @@ mod tests {
         // A job offered after it ended is given back, never left for nobody.
         let (j, _rx) = job();
         assert!(slot.offer(j).is_err());
-        assert!(!slot.pending());
+        assert!(!slot.wait(no_wait));
+    }
+
+    #[test]
+    fn an_offer_wakes_the_waiting_thread_at_once() {
+        let slot = Slot::default();
+        let thread = {
+            let slot = slot.clone();
+            std::thread::spawn(move || {
+                let t = Instant::now();
+                (slot.wait(Duration::from_secs(60)), t.elapsed())
+            })
+        };
+        let (j, _rx) = job();
+        slot.offer(j).unwrap();
+        let (found, after) = thread.join().unwrap();
+        assert!(found && after < Duration::from_secs(30), "{after:?}");
     }
 
     #[test]

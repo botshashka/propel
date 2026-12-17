@@ -82,7 +82,9 @@ pub fn run(store: &Store) -> Swept {
         .into_iter()
         .filter(|p| Store::is_image_tmp(&name(p)) || temp(p))
         .collect();
-    scratch.extend(children(&store.blobs_dir()).into_iter().filter(temp));
+    for dir in [store.blobs_dir(), store.sha512_index_dir()] {
+        scratch.extend(children(&dir).into_iter().filter(temp));
+    }
     for dir in children(&store.snapshots_dir()) {
         if store::is_snapshot_id(&name(&dir)) {
             scratch.extend(children(&dir).into_iter().filter(temp));

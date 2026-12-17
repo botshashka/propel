@@ -25,12 +25,12 @@ mod durable;
 mod reconcile;
 mod remote;
 
-use super::Backend;
 use super::convert;
 use super::disk::DiskJobs;
 use super::gate::{Gate, Turn};
 use super::handoff;
 use super::pool::{LeaseRequest, PoolConfig, Reserved, SlotPool};
+use super::{Backend, OpenBlob};
 use crate::assets::installed::InstalledAssets;
 use crate::backing::BackingDecision;
 use crate::boot::{request_stop, with_cancel};
@@ -50,8 +50,9 @@ use propel_proto::api::{
     CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest, DeleteInstanceResponse,
     DeleteVolumeResponse, ExecKind, Health, HealthStatus, HibernatePhase, HibernateRequest, HostSummary,
     HugepageInfo, HugepagePolicy, Instance, InstanceState, LogEvent, MemoryBackingInfo, MetadataVersion,
-    Network, PruneRequest, PruneResponse, PullRequest, PushRequest, ReconcileReport, ResetRequest, SlotInfo,
-    Snapshot, Volume, WaitMode, WakePolicy, WakeRequest,
+    Network, PruneRequest, PruneResponse, PullRequest, PushRequest, ReconcileReport, ResetRequest,
+    ResolvePluginsRequest, ResolvePluginsResponse, SlotInfo, Snapshot, Volume, WaitMode, WakePolicy,
+    WakeRequest,
 };
 use propel_proto::guest::LaunchEgress;
 use serde_json::Value;
@@ -913,12 +914,14 @@ impl Inner {
         self.refuse_if_shut()?;
         // A build needs its room more than a guess does.
         self.yield_prewarm(None);
-        let n = self.next_build.fetch_add(1, Ordering::SeqCst);
-        guard(&self.builds).insert(n, cancel.clone());
-        let r = with_cancel(cancel, f);
-        guard(&self.builds).remove(&n);
-        self.builds_done.notify_all();
-        r
+        run_build(
+            &self.builds,
+            &self.next_build,
+            &self.builds_done,
+            &self.gate,
+            cancel,
+            f,
+        )
     }
 
     /// `--rebuild-stale`: a fresh snapshot of the stale one's recorded recipe.
@@ -1199,7 +1202,7 @@ impl Inner {
         mem_mib: u32,
     ) -> Option<Instance> {
         loop {
-            match live.hold_until(&|| ckpt.pending()) {
+            match live.hold_until(&|tick| ckpt.wait(tick)) {
                 Ended::Stopped => return None,
                 Ended::Crashed(r) => {
                     crate::logln!(
@@ -1502,6 +1505,25 @@ impl Reporter {
 /// ([`Inner::evict_idle_hot`]): a 2 GiB guest's takes ~0.4 s on an idle host.
 const RUSH_WAIT: Duration = Duration::from_secs(20);
 
+/// Tracks one build in `builds`, runs `f` under `cancel`, and signals both `builds_done` and the
+/// capacity `gate` once it finishes so queued spawns retry with the freed room.
+fn run_build<T>(
+    builds: &Mutex<BTreeMap<u64, Arc<AtomicBool>>>,
+    next_build: &AtomicU64,
+    builds_done: &Condvar,
+    gate: &Gate,
+    cancel: Arc<AtomicBool>,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let n = next_build.fetch_add(1, Ordering::SeqCst);
+    guard(builds).insert(n, cancel.clone());
+    let r = with_cancel(cancel, f);
+    guard(builds).remove(&n);
+    builds_done.notify_all();
+    gate.released();
+    r
+}
+
 /// Runs `f` until it succeeds or fails for good: `capacity_exhausted` is waited out (its
 /// `Retry-After`, at most what is left) until `deadline`. A stop or a cancel (the client went
 /// away: [`crate::boot::with_cancel`]) ends the wait.
@@ -1558,10 +1580,6 @@ impl Backend for Supervisor {
         self.inner.health()
     }
 
-    fn has_blob(&self, sha256: &Sha256Hex) -> bool {
-        self.inner.cfg.store.blob(sha256).is_file()
-    }
-
     fn put_blob(&self, sha256: Sha256Hex, body: &mut dyn Read) -> Result<BlobCreated> {
         let store = &self.inner.cfg.store;
         let _l = store.lock_shared()?;
@@ -1581,6 +1599,29 @@ impl Backend for Supervisor {
             sha256: sha.to_string(),
             bytes,
         })
+    }
+
+    fn open_blob(&self, sha256: &Sha256Hex) -> Result<OpenBlob> {
+        let (f, bytes) = self.inner.cfg.store.open_blob(sha256)?;
+        Ok(OpenBlob {
+            bytes,
+            data: Box::new(f),
+        })
+    }
+
+    fn resolve_plugins(&self, req: &ResolvePluginsRequest) -> Result<ResolvePluginsResponse> {
+        let list = crate::resolve::plugins::PluginList::parse(req)?;
+        let cfg = &self.inner.cfg;
+        self.inner.refuse_if_shut()?;
+        // No prune takes a jar between its download and the answer.
+        let _l = cfg.store.lock_shared()?;
+        let http = crate::assets::download::Http::new(cfg.transport.clone());
+        crate::resolve::Resolver {
+            http: &http,
+            store: &cfg.store,
+            endpoints: crate::resolve::Endpoints::default(),
+        }
+        .plugins(&list)
     }
 
     fn build(
@@ -2497,5 +2538,52 @@ mod tests {
         let e = retry_capacity(Some(Instant::now() + Duration::from_millis(120)), short::<()>);
         assert_eq!(e.unwrap_err().code(), ErrorCode::CapacityExhausted);
         assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_finished_build_wakes_a_spawn_queued_for_capacity() {
+        let builds = Mutex::new(BTreeMap::new());
+        let next_build = AtomicU64::new(0);
+        let builds_done = Condvar::new();
+        let gate = Gate::new();
+        let holding = Arc::new(AtomicBool::new(true));
+        let attempted = Arc::new(AtomicBool::new(false));
+
+        let g = gate.clone();
+        let h = holding.clone();
+        let a = attempted.clone();
+        let waiter = std::thread::spawn(move || {
+            let turn = g.turn(Some(Instant::now() + Duration::from_secs(5)), false)?;
+            turn.admit(|| {
+                a.store(true, Ordering::SeqCst);
+                if h.load(Ordering::SeqCst) { short() } else { Ok(()) }
+            })
+        });
+
+        let wait_started = Instant::now();
+        while !attempted.load(Ordering::SeqCst) || gate.waiters() == 0 {
+            assert!(wait_started.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let t = Instant::now();
+        let res: Result<()> = run_build(
+            &builds,
+            &next_build,
+            &builds_done,
+            &gate,
+            Arc::new(AtomicBool::new(false)),
+            || {
+                holding.store(false, Ordering::SeqCst);
+                Err(crate::boot::stopped("cancelled"))
+            },
+        );
+        assert!(res.is_err());
+        waiter.join().unwrap().unwrap();
+        assert!(
+            t.elapsed() < Duration::from_secs(1),
+            "queued spawn waited {:?}",
+            t.elapsed()
+        );
     }
 }
