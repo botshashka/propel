@@ -1240,7 +1240,7 @@ fn names_properties_and_dumpe2fs() {
 #[test]
 fn e2fs_packs_checks_and_shrinks_with_slack() {
     if crate::tool::e2fsprogs("mke2fs").is_err() || crate::tool::e2fsprogs("resize2fs").is_err() {
-        eprintln!("skipped: no e2fsprogs");
+        crate::logln!("skipped: no e2fsprogs");
         return;
     }
     let d = tempfile::tempdir().unwrap();
@@ -1264,7 +1264,7 @@ fn e2fs_packs_checks_and_shrinks_with_slack() {
 #[test]
 fn e2fs_extracts_a_directory_without_mounting() {
     if crate::tool::e2fsprogs("mke2fs").is_err() || crate::tool::e2fsprogs("debugfs").is_err() {
-        eprintln!("skipped: no e2fsprogs");
+        crate::logln!("skipped: no e2fsprogs");
         return;
     }
     let d = tempfile::tempdir().unwrap();

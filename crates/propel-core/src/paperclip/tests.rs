@@ -492,7 +492,7 @@ fn cached_after(store: &Store, k: &Digest, s: &Sha256Hex, v: &Sha256Hex) -> Opti
 fn patches_a_real_paperclip() {
     let (Ok(clip), Ok(vanilla)) = (std::env::var("PROPEL_PAPERCLIP"), std::env::var("PROPEL_VANILLA")) else {
         // The root-only `--ignored` run doesn't set them: nothing to compare.
-        eprintln!("skipped: set PROPEL_PAPERCLIP and PROPEL_VANILLA");
+        crate::logln!("skipped: set PROPEL_PAPERCLIP and PROPEL_VANILLA");
         return;
     };
     let s = Sha256Hex::of(&std::fs::read(&clip).unwrap());
@@ -500,7 +500,7 @@ fn patches_a_real_paperclip() {
     let out = tempfile::tempdir().unwrap();
     let t = std::time::Instant::now();
     let r = patch(Path::new(&clip), Path::new(&vanilla), s, v, out.path()).unwrap();
-    eprintln!(
+    crate::logln!(
         "patched {} files in {:?}: {}",
         r.files.len(),
         t.elapsed(),

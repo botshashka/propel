@@ -263,6 +263,10 @@ mod tests {
     /// Spec §3.2: SIGKILL of the parent process leaves 0 children within 1 s. The parent is this
     /// test binary re-run as a helper that spawns `sleep`, prints its pid, and waits to be killed.
     #[test]
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "the helper's stdout is what the parent test reads"
+    )]
     fn sigkilling_the_parent_kills_every_child_within_one_second() {
         const ENV: &str = "PROPEL_TEST_PDEATHSIG_PARENT";
         if std::env::var_os(ENV).is_some() {

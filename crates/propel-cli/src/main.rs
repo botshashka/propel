@@ -1,3 +1,6 @@
+//! The `propel` binary (alias `ppl`): the whole program is [`propel_cli::run`], given the real
+//! arguments and the process's unlocked stdout and stderr.
+
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

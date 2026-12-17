@@ -42,6 +42,10 @@ pub fn render(args: std::fmt::Arguments<'_>) -> String {
 
 /// Logs one line on stderr (see the module docs). A failed write is dropped: logging never fails
 /// the daemon.
+#[allow(
+    clippy::disallowed_macros,
+    reason = "the one sanctioned eprint!: tests (the harness captures it, not fd 2) and Windows"
+)]
 pub fn line(args: std::fmt::Arguments<'_>) {
     let s = render(args);
     #[cfg(unix)]
@@ -119,6 +123,7 @@ mod tests {
     /// so a worker thread's first log line blocked forever. The fd path takes no lock.
     #[test]
     fn a_held_stderr_lock_does_not_block_a_log_line() {
+        #[allow(clippy::disallowed_methods, reason = "the hang this test reproduces")]
         let held = std::io::stderr().lock();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {

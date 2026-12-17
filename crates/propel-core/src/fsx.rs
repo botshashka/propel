@@ -220,13 +220,22 @@ pub fn is_temp_sibling(name: &str) -> bool {
     name.starts_with('.') && name.ends_with(".tmp")
 }
 
+/// `f.sync_all()`, the one fsync every writer goes through. Unit tests skip the flush itself
+/// (the file is still opened, so its errors stay): no test can observe durability, which takes a
+/// power cut, and on macOS, where `sync_all` is `F_FULLFSYNC`, the flushes were ~90% of
+/// propel-core's test time. Only `cfg(test)`: every other build, `testkit` included, flushes.
+#[allow(clippy::disallowed_methods, reason = "the one sanctioned sync_all")]
+pub fn fsync(f: &File) -> std::io::Result<()> {
+    if cfg!(test) { Ok(()) } else { f.sync_all() }
+}
+
 /// fsyncs a directory, making the renames and creations inside it durable. On Windows (where a
 /// directory can't be opened as a file) it only checks that `dir` exists: NTFS makes a rename
 /// atomic, but flushes its log lazily, so a rename just done may be lost to a power cut there
 /// (the file is then the old one, never a torn one).
 pub fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
-    let r = File::open(dir).and_then(|f| f.sync_all());
+    let r = File::open(dir).and_then(|f| fsync(&f));
     #[cfg(not(unix))]
     let r = std::fs::metadata(dir).and_then(|m| {
         if m.is_dir() {
@@ -245,7 +254,7 @@ pub fn sync_file(p: &Path) -> Result<()> {
     let f = File::open(p);
     #[cfg(not(unix))]
     let f = std::fs::OpenOptions::new().write(true).open(p);
-    f.and_then(|f| f.sync_all())
+    f.and_then(|f| fsync(&f))
         .map_err(|e| PropelError::io("sync", p, e))
 }
 

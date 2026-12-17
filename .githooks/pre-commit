@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# The two checks quick enough for every commit: no personal data in tracked files, and rustfmt
+# when the commit stages Rust. The rest runs before a push (.githooks/pre-push).
+set -uo pipefail
+root=$(git rev-parse --show-toplevel)
+cd "$root" || exit 1
+"$root/scripts/privacy-check.sh" > /dev/null || exit 1
+if grep -q '\.rs$' < <(git diff --cached --name-only --diff-filter=ACMR); then
+  cargo fmt --all --check > /dev/null 2>&1 || {
+    echo "pre-commit: not rustfmt-clean; run \`cargo fmt --all\`" >&2
+    exit 1
+  }
+fi

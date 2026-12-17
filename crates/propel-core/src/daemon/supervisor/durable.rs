@@ -876,7 +876,7 @@ impl Inner {
         // commits.
         let disk = volume::disk(store, &b.vol.id);
         std::fs::File::open(&disk)
-            .and_then(|f| f.sync_all())
+            .and_then(|f| crate::fsx::fsync(&f))
             .map_err(|e| (None, PropelError::io("sync", &disk, e)))?;
 
         // 6. Compress, 7. commit: the snapshot, then the volume, then the instance.

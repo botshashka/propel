@@ -2,9 +2,15 @@ use super::*;
 
 const GIB: u64 = 1 << 30;
 
-/// The seeds and steps to run: `PROPEL_CHAOS_SEED` (one seed) and `PROPEL_CHAOS_STEPS`, else
-/// 64 seeds × 200 steps.
-fn plan() -> (Vec<u64>, usize) {
+/// The chaos run is split into this many tests so libtest runs them in parallel: as one test, its
+/// 64 seeds took ~95 s of a ~105 s `cargo test` on one core while the others idled.
+const SHARDS: u64 = 16;
+/// Seeds per shard: 64 in all.
+const SEEDS_PER_SHARD: u64 = 4;
+
+/// The seeds and steps shard `shard` runs: `PROPEL_CHAOS_SEED` (one seed, in shard 0 alone) and
+/// `PROPEL_CHAOS_STEPS`, else its 4 of seeds 0..64 × 200 steps.
+fn plan(shard: u64) -> (Vec<u64>, usize) {
     let steps = std::env::var("PROPEL_CHAOS_STEPS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -13,8 +19,9 @@ fn plan() -> (Vec<u64>, usize) {
         .ok()
         .and_then(|s| s.parse().ok())
     {
-        Some(one) => vec![one],
-        None => (0..64).collect(),
+        Some(one) if shard == 0 => vec![one],
+        Some(_) => vec![],
+        None => (shard * SEEDS_PER_SHARD..(shard + 1) * SEEDS_PER_SHARD).collect(),
     };
     (seeds, steps)
 }
@@ -34,9 +41,11 @@ fn host_for(seed: u64) -> (Model, Rng) {
     (Model::new(ram, os, baseline, backing, mem), rng)
 }
 
-#[test]
-fn chaos_keeps_every_capacity_invariant() {
-    let (seeds, steps) = plan();
+fn chaos_shard(shard: u64) {
+    let (seeds, steps) = plan(shard);
+    if seeds.is_empty() {
+        return;
+    }
     let mut totals = [0usize; 3];
     for seed in seeds {
         let (mut m, mut rng) = host_for(seed);
@@ -63,10 +72,47 @@ fn chaos_keeps_every_capacity_invariant() {
     if std::env::var_os("PROPEL_CHAOS_SEED").is_none() {
         assert!(totals[1] > 0, "nothing was ever refused: {totals:?}");
     }
-    eprintln!(
-        "chaos: {} done, {} refused, {} skipped",
-        totals[0], totals[1], totals[2]
+    crate::logln!(
+        "chaos shard {shard}: {} done, {} refused, {} skipped",
+        totals[0],
+        totals[1],
+        totals[2]
     );
+}
+
+macro_rules! chaos_shards {
+    ($($name:ident = $shard:literal),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                chaos_shard($shard);
+            }
+        )*
+        #[test]
+        fn the_shards_cover_every_seed_once() {
+            let shards = [$($shard),*];
+            assert_eq!(shards, std::array::from_fn::<u64, { SHARDS as usize }, _>(|i| i as u64));
+        }
+    };
+}
+
+chaos_shards! {
+    chaos_keeps_every_capacity_invariant_00 = 0,
+    chaos_keeps_every_capacity_invariant_01 = 1,
+    chaos_keeps_every_capacity_invariant_02 = 2,
+    chaos_keeps_every_capacity_invariant_03 = 3,
+    chaos_keeps_every_capacity_invariant_04 = 4,
+    chaos_keeps_every_capacity_invariant_05 = 5,
+    chaos_keeps_every_capacity_invariant_06 = 6,
+    chaos_keeps_every_capacity_invariant_07 = 7,
+    chaos_keeps_every_capacity_invariant_08 = 8,
+    chaos_keeps_every_capacity_invariant_09 = 9,
+    chaos_keeps_every_capacity_invariant_10 = 10,
+    chaos_keeps_every_capacity_invariant_11 = 11,
+    chaos_keeps_every_capacity_invariant_12 = 12,
+    chaos_keeps_every_capacity_invariant_13 = 13,
+    chaos_keeps_every_capacity_invariant_14 = 14,
+    chaos_keeps_every_capacity_invariant_15 = 15,
 }
 
 /// A 6 GiB VM (what `propel setup` gives a Mac at least) after three builds of a 2 GiB server:

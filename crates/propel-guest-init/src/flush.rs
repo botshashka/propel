@@ -124,6 +124,7 @@ pub fn nonce() -> String {
 /// Writes the filesystem holding `dir` back to its disk: `syncfs(2)`, which (unlike `sync(2)`)
 /// reports a writeback error — the volume's disk failing, its host out of space — so a flush
 /// never claims a save the disk did not take.
+#[allow(clippy::disallowed_methods, reason = "the guest init has no propel_core::fsx")]
 pub fn sync_fs(dir: &Path) -> io::Result<()> {
     let f = std::fs::File::open(dir)?;
     #[cfg(target_os = "linux")]

@@ -231,6 +231,10 @@ fn exec(c: &mut Command) -> std::io::Error {
     }
     match c.status() {
         // Not through `run`'s `u8`: a Windows exit code has 32 bits.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the plugin's own 32-bit exit code, passed through"
+        )]
         Ok(s) => std::process::exit(s.code().unwrap_or(1)),
         Err(e) => e,
     }

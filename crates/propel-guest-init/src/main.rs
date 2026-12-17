@@ -4,7 +4,8 @@ fn main() {
     // SAFETY: getpid has no preconditions.
     let pid = unsafe { libc::getpid() };
     if pid != 1 {
-        println!("{}", propel_guest_init::banner());
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), "{}", propel_guest_init::banner());
         return;
     }
     #[cfg(target_os = "linux")]

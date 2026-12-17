@@ -23,6 +23,9 @@ on:
       - ".github/actions/dist/**"
       - ".github/workflows/windows.yml"
       - ".gitattributes"
+      - "scripts/pre-push.sh"
+      - "scripts/privacy-check.sh"
+      - "clippy.toml"
   workflow_dispatch:
 
 # Superseded PR runs are cancelled; every push to main is verified to completion.
@@ -45,7 +48,9 @@ jobs:
   # clippy and every unit test on x86_64-pc-windows-msvc (the guest init is Linux-only): the
   # WSL bridge tests cover setup (download, import, wsl.conf, install over stdin, token mirror),
   # the build-id handshake, a 401's re-mirror, every `vm` command, doctor, and the CLI's own
-  # daemon tests over TCP.
+  # daemon tests over TCP. Run through scripts/pre-push.sh in Git Bash, so a Windows developer's
+  # pre-push gate is the one CI runs (privacy, fmt, clippy, tests, shell syntax; no cross
+  # targets or shellcheck here).
   test:
     runs-on: windows-latest
     timeout-minutes: 45
@@ -53,8 +58,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
       - run: systeminfo | head -n 20 || true
-      - run: cargo clippy --workspace --exclude propel-guest-init --all-targets -- -D warnings
-      - run: cargo test --workspace --exclude propel-guest-init --no-fail-fast
+      - run: scripts/pre-push.sh
 
   # The daemon the Windows client embeds: the x86_64 static-musl dist (with its guest init),
   # built on Linux, where the musl guest init builds.
@@ -99,7 +103,7 @@ jobs:
         run: |
           set -euo pipefail
           d=target/dist/x86_64-pc-windows-msvc
-          linux=linux-daemon/propel
+          linux="linux-daemon/propel"
           ls -l "$d"
           cat "$d/SHA256SUMS"
           "$d/propel.exe" version --json | tee version.json

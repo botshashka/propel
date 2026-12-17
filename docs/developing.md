@@ -22,6 +22,7 @@ Licensed under the Apache License, Version 2.0 (see ../LICENSE-APACHE).
 ## Building & testing from source
 
 ```bash
+scripts/install-hooks.sh                    # once per clone: the git hooks in .githooks/ (below)
 scripts/pre-push.sh                         # what CI checks on a push: privacy, fmt, clippy (+ cross targets), tests, shellcheck
 cargo test --workspace
 cargo run -p propel-cli -- doctor           # what this host supports, with a fix under every failure
@@ -51,9 +52,9 @@ cargo test --workspace --exclude propel-guest-init                      # on Win
 
 From Linux, `cargo-zigbuild clippy --workspace --exclude propel-guest-init --all-targets --target x86_64-pc-windows-gnu -- -D warnings` cross-checks the Windows build (`windows.yml` runs the tests on `windows-latest`).
 
-`scripts/pre-push.sh` runs the checks CI runs on a push, as far as the host can: install `cargo-zigbuild`, `zig`, `shellcheck` and the rustup targets `aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl` and `x86_64-pc-windows-gnu` for the cross-target clippy, or pass `--fast` to skip it (`--strict` fails on anything skipped). `ln -s ../../scripts/pre-push.sh .git/hooks/pre-push` runs it before every `git push`. The KVM integration tests aren't in it: run them on a KVM host (`tests/it/run.sh`), or dispatch the affected ones with `gh workflow run kvm-it.yml --ref BRANCH -f only="it15w it17"`.
+`scripts/pre-push.sh` runs the checks CI runs on a push, as far as the host can: install `cargo-zigbuild`, `zig`, `shellcheck` and the rustup targets `aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl` and `x86_64-pc-windows-gnu` for the cross-target clippy, or pass `--fast` to skip it (`--strict` fails on anything skipped). `scripts/install-hooks.sh` sets `core.hooksPath` to `.githooks/`: before a commit, the privacy check and (when it stages Rust) rustfmt; its message must be a [Conventional Commit](https://www.conventionalcommits.org/) (`scripts/check-commit-msg.sh`, which CI also runs on PR titles); before a push, `pre-push.sh --hook`, which skips the Rust checks when the push changes nothing cargo builds or tests (docs, workflows, scripts). With a warm cache a full run takes under a minute, mostly `cargo test`; `PROPEL_PRE_PUSH_FAST=1` drops the cross-target clippy, and `git push --no-verify` skips the hook once. On Windows the hooks run in Git Bash, and `windows.yml` runs `pre-push.sh` itself. The KVM integration tests aren't in it: run them on a KVM host (`tests/it/run.sh`), or dispatch the affected ones with `gh workflow run kvm-it.yml --ref BRANCH -f only="it15w it17"`.
 
-No JDK is needed for `cargo build`: the jars in `guest/` are committed, each verified against its `SHA256` at build time. See [`AGENTS.md`](../AGENTS.md) for architecture details and invariants.
+No JDK is needed for `cargo build`: the jars in `guest/` are committed, each verified against its `SHA256` at build time. Architecture lives in each module's `//!` doc; [`AGENTS.md`](../AGENTS.md) lists the invariants.
 
 Without systemd on Linux, running `propel` as root automatically starts a session daemon (`propel serve --session --idle-exit 10m`).
 
