@@ -135,7 +135,7 @@ pub fn sync_fs(dir: &Path) -> io::Result<()> {
         }
     }
     #[cfg(not(target_os = "linux"))]
-    f.sync_all()?;
+    crate::fsync(&f)?;
     Ok(())
 }
 

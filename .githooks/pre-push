@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# scripts/pre-push.sh as the git hook (see its header).
+exec "$(git rev-parse --show-toplevel)/scripts/pre-push.sh" --hook "$@"

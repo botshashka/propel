@@ -319,7 +319,7 @@ pub fn install_gvisor(
                 let dst = tmp.join(GVISOR_BIN).join(bin);
                 let mut out = fs::File::create(&dst).map_err(|er| PropelError::io("create", &dst, er))?;
                 std::io::copy(&mut { e }, &mut out).map_err(|er| PropelError::io("write", &dst, er))?;
-                out.sync_all().map_err(|er| PropelError::io("sync", &dst, er))?;
+                fsx::fsync(&out).map_err(|er| PropelError::io("sync", &dst, er))?;
                 fsx::chmod(&dst, 0o755)?;
             }
         }

@@ -214,7 +214,7 @@ impl HotFile {
     /// Flushes and closes it.
     pub fn finish(self) -> Result<PathBuf> {
         match self.inner {
-            Inner::File(f) => f.sync_all().map_err(|e| PropelError::io("sync", &self.path, e))?,
+            Inner::File(f) => crate::fsx::fsync(&f).map_err(|e| PropelError::io("sync", &self.path, e))?,
             #[cfg(target_os = "linux")]
             Inner::Map(m) => drop(m),
         }

@@ -1,0 +1,22 @@
+name: pr-title
+
+# A PR's title becomes its squash commit's subject on main: Conventional Commits (AGENTS.md),
+# checked by the same script as the commit-msg hook. Its own workflow, since ci.yml doesn't run
+# when only the title is edited.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  conventional:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: the title is a Conventional Commit
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: scripts/check-commit-msg.sh --title "$TITLE"

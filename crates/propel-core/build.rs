@@ -1,6 +1,11 @@
 //! Embeds the committed jars of `guest/` (each verified against its `SHA256`) and the guest init
 //! binary (`PROPEL_GUEST_INIT`, or a zero-byte stub).
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "a build script talks to cargo through `println!`"
+)]
+
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::{env, fs};

@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Conventional Commits (AGENTS.md): the same check the PR-title workflow runs.
+exec "$(git rev-parse --show-toplevel)/scripts/check-commit-msg.sh" "$1"

@@ -1,0 +1,6 @@
+# Modules `cargo xtask coverage-gate` leaves alone (see xtask/src/coverage.rs): a new module
+# whose line coverage in CI's unit-test report can't reach the bar, with where it is tested.
+#
+#   <repo-relative path>  <reason>
+#
+# e.g. crates/propel-core/src/daemon/supervisor/foo.rs  root + KVM only: IT-15 and IT-17 drive it

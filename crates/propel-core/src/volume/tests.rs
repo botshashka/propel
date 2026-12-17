@@ -450,8 +450,9 @@ fn the_lease_advances_before_write_and_is_single_writer() {
     lease.release().unwrap();
     assert_eq!(lease.record().unwrap().committed_snapshot, None);
     drop(lease);
-    // Free again: taken at once.
-    assert!(try_acquire(&e.store, &v.id).unwrap().is_some());
+    // Free again (within LOCK_PATIENCE: another test's child may hold the descriptor until its
+    // exec, as in the daemon).
+    drop(acquire(&e.store, &v.id).unwrap());
     acquire(&e.store, &v.id).unwrap();
     assert_eq!(
         acquire(&e.store, "vol_nope").unwrap_err().code(),

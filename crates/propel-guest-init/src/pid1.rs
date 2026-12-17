@@ -13,7 +13,7 @@ use crate::step;
 use propel_proto::control::{GuestMode, JavaState};
 use propel_proto::guest::{self, LaunchConfig};
 use propel_proto::vsock::{CONTROL_PORT, STEP_PORT};
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -21,7 +21,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn log(msg: &str) {
-    eprintln!("propel-guest-init: {msg}");
+    // Never `eprintln!`: a failed console write must not panic PID 1.
+    let _ = writeln!(io::stderr(), "propel-guest-init: {msg}");
 }
 
 /// An init error: on the console and in the Paper log, where the host's failure report reads it.
@@ -272,6 +273,10 @@ fn power_off(mode: GuestMode, reaper: &Reaper, sigset: &libc::sigset_t, gvisor: 
     if gvisor {
         // SAFETY: plain sync; the bake's server dir is a host bind mount, written through.
         unsafe { libc::sync() };
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a gVisor bake ends with PID 1's exit, which ends the sandbox"
+        )]
         std::process::exit(0);
     }
     let server = std::ffi::CString::new(guest::SERVER_DIR).expect("no NUL in SERVER_DIR");
@@ -440,8 +445,9 @@ pub fn run() -> ! {
             while !logs.is_closed() && std::time::Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(20));
             }
+            let mut console = io::stderr();
             for line in logs.tail(EXIT_TAIL_LINES) {
-                eprintln!("[server] {line}");
+                let _ = writeln!(console, "[server] {line}");
             }
         }
         power_off(mode, reaper, &sigset, gvisor);

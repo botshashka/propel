@@ -113,7 +113,7 @@ impl ImageOps for E2fs {
             .map_err(|e| PropelError::io("open", img, e))?;
         f.set_len(target)
             .map_err(|e| PropelError::io("truncate", img, e))?;
-        f.sync_all().map_err(|e| PropelError::io("sync", img, e))?;
+        crate::fsx::fsync(&f).map_err(|e| PropelError::io("sync", img, e))?;
         Ok(target)
     }
 
@@ -1649,7 +1649,7 @@ fn write_boot_log(path: &Path, paper: &[String], instance_dir: &Path) -> Result<
     ) {
         writeln!(f, "{}", strip_ansi(&l)).map_err(io)?;
     }
-    f.sync_all().map_err(io)
+    crate::fsx::fsync(&f).map_err(io)
 }
 
 #[cfg(all(test, unix))]

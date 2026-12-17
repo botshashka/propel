@@ -290,7 +290,7 @@ fn write_file(dir: &Path, rel: &str, bytes: &[u8]) -> std::result::Result<(), St
     let write = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&p)?;
         std::io::Write::write_all(&mut f, bytes)?;
-        f.sync_all()
+        crate::fsx::fsync(&f)
     };
     write().map_err(|e| format!("write {}: {e}", p.display()))
 }

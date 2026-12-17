@@ -31,6 +31,16 @@ pub mod testkit;
 use propel_proto::{control as ctl, vsock};
 use std::io;
 
+/// `f.sync_all()`: the guest init's one fsync (the host's is `propel_core::fsx::fsync`, which
+/// this crate can't depend on).
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the guest init's one sanctioned sync_all"
+)]
+pub(crate) fn fsync(f: &std::fs::File) -> io::Result<()> {
+    f.sync_all()
+}
+
 pub fn banner() -> String {
     format!(
         "propel-guest-init {} (control protocol v{} on vsock {}, STEP on vsock {})",

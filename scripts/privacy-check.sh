@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # Fails if personal data (AGENTS.md "Public-Repo Privacy Hygiene") is in any tracked file, binaries
-# included, or — with `--commits <rev-range>` — in any commit's author, committer or message.
+# included; with `--cached`, in the index (what a commit would record: the pre-commit hook); with
+# `--commits <rev-range>`, in any commit's author, committer or message.
 # Every occurrence is checked on its own, so an allowed match can't hide a real one on the same
 # line. The patterns use bracket classes so this script never matches itself.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-mode=files range=
+mode=files range=''
+cached=()
 case "${1:-}" in
   "") ;;
+  --cached) cached=(--cached) ;;
   --commits) mode=commits range=${2:?--commits needs a revision range} ;;
-  *) echo "usage: $0 [--commits <rev-range>]" >&2; exit 2 ;;
+  *) echo "usage: $0 [--cached | --commits <rev-range>]" >&2; exit 2 ;;
 esac
 if [ "$mode" = commits ]; then
   # Read once up front so a bad range fails here instead of looking like "no matches".
@@ -22,7 +25,7 @@ fi
 matches() {
   local re=$1 rc=0
   if [ "$mode" = files ]; then
-    git grep -noaiE "$re" -- . || rc=$?
+    git grep ${cached[@]+"${cached[@]}"} -noaiE "$re" -- . || rc=$?
   else
     printf '%s\n' "$log" | grep -noaiE "$re" | sed 's/^/log:/' || rc=$?
   fi

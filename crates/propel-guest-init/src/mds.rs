@@ -186,7 +186,7 @@ fn write_state(path: &Path, s: &Snapshot) -> io::Result<()> {
     let r = std::fs::File::create(&tmp)
         .and_then(|mut f| {
             f.write_all(&body)?;
-            f.sync_all()
+            crate::fsync(&f)
         })
         .and_then(|()| std::fs::rename(&tmp, path));
     if r.is_err() {

@@ -146,10 +146,6 @@ jobs:
             echo "RUNNER_LABEL=r${{ matrix.runner }}/$(dmi sys_vendor)"
           } >> "$GITHUB_ENV"
 
-      - name: shellcheck
-        timeout-minutes: 5
-        run: shellcheck -x tests/it/lib.sh tests/it/run.sh tests/it/gate.sh examples/api-demo/demo.sh .github/actions/setup-propel/install.sh
-
       - name: payload (PropelProbe; native server for IT-7)
         timeout-minutes: 10
         run: |

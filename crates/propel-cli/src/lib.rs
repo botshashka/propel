@@ -440,7 +440,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .write(true)
         .create_new(true)
         .open(path)?;
-    let r = f.write_all(bytes).and_then(|()| f.sync_all());
+    let r = f.write_all(bytes).and_then(|()| propel_core::fsx::fsync(&f));
     if r.is_err() {
         let _ = std::fs::remove_file(path);
     }

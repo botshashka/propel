@@ -31,6 +31,14 @@
 //!   spawn → the upgrade sequence over the hot snapshot → spawn → zero-kick reset → a plain
 //!   `prune` → cleanup inside `propel-vm`.
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "a developer tool: its prints are its interface, on one thread"
+)]
+
+mod coverage;
+mod policy;
+
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use serde::Deserialize;
@@ -102,6 +110,22 @@ enum Xtask {
     /// The macOS pre-release smoke: `it --lima -- mac-smoke` (build, spawn, an upgrade over the
     /// hot snapshot, spawn, reset, prune, cleanup inside `propel-vm`).
     MacSmoke,
+    /// Fail unless every Rust module added since BASE has enough line coverage in an lcov report
+    /// (or an exemption with its reason in xtask/coverage-exempt.txt).
+    CoverageGate {
+        /// The `cargo llvm-cov --lcov` report.
+        #[arg(long, value_name = "FILE")]
+        lcov: PathBuf,
+        /// What the change is compared to, e.g. `origin/main`.
+        #[arg(long, value_name = "REF")]
+        base: String,
+        /// The least line coverage of a new module, in percent.
+        #[arg(long, value_name = "PCT", default_value_t = coverage::DEFAULT_MIN)]
+        min: f64,
+        /// Also append the table here (CI's job summary).
+        #[arg(long, env = "GITHUB_STEP_SUMMARY", value_name = "FILE")]
+        summary: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -113,6 +137,12 @@ fn main() -> Result<()> {
         Xtask::LimaDev => lima_dev(),
         Xtask::It { lima, args } => it(lima, &args),
         Xtask::MacSmoke => it(true, &mac_smoke_args()),
+        Xtask::CoverageGate {
+            lcov,
+            base,
+            min,
+            summary,
+        } => coverage::run(&root(), &lcov, &base, min, summary.as_deref()),
     }
 }
 

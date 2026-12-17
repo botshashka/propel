@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# What the commit records, checked: no personal data in the index, and rustfmt on each staged
+# Rust file (its staged content, so partial staging is judged as committed). The rest runs before
+# a push (.githooks/pre-push).
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)" || exit 1
+cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+case ":$PATH:" in *":$cargo_bin:"*) ;; *) [ -d "$cargo_bin" ] && PATH="$cargo_bin:$PATH" ;; esac
+
+if ! found=$(scripts/privacy-check.sh --cached); then
+  printf '%s\n' "$found"
+  exit 1
+fi
+
+unformatted=()
+while IFS= read -r -d '' f; do
+  # On stdin, `rustfmt --check` exits 0 even with a diff: what it prints is the verdict.
+  [ -z "$(git show ":$f" | rustfmt --check --config-path rustfmt.toml 2>&1)" ] || unformatted+=("$f")
+done < <(git diff --cached --name-only --diff-filter=ACMR -z -- '*.rs')
+if [ "${#unformatted[@]}" -gt 0 ]; then
+  if ! command -v rustfmt > /dev/null 2>&1; then
+    echo "pre-commit: rustfmt not found on PATH" >&2
+  else
+    echo "pre-commit: not rustfmt-clean as staged (run \`cargo fmt --all\` and stage it):" >&2
+    printf '  %s\n' "${unformatted[@]}" >&2
+  fi
+  exit 1
+fi
