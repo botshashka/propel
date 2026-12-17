@@ -883,7 +883,7 @@ impl Recipe {
         Self::verdict(origin, self.problems())
     }
 
-    /// [`Self::validate`] plus the explicit EULA acceptance `propel build` requires (reported first).
+    /// [`Self::validate`] plus the explicit EULA acceptance `propel-engine build` requires (reported first).
     pub fn validate_for_build(&self, origin: Option<&str>) -> Result<()> {
         let mut p = self.problems();
         if !self.server.kind.is_proxy() && self.server.eula != Some(true) {

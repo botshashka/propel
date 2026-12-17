@@ -23,7 +23,7 @@ import java.util.Map;
  * Thread-safe; {@link #close()} releases its connections.
  */
 public final class PropelClient implements AutoCloseable {
-  /** Where {@code propel serve} listens by default. */
+  /** Where {@code propel-engine serve} listens by default. */
   public static final URI DEFAULT_URL = URI.create("http://127.0.0.1:7171");
   /** The daemon's token file on Linux (mode 0640, group {@code propel}). */
   public static final Path TOKEN_FILE = Path.of("/var/lib/propel/api-token");

@@ -411,7 +411,7 @@ pub fn pull(
             || local.artifacts.vmstate.sha256 != remote.artifacts.vmstate.sha256
         {
             return Err(PropelError::InvalidArgument(format!(
-                "a different snapshot {id} is here already: `propel snapshots rm {id}` first"
+                "a different snapshot {id} is here already: `propel-engine snapshots rm {id}` first"
             )));
         }
         let want_chunks = chunks && !snapshots::disk_ready(&local);

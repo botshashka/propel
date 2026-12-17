@@ -23,7 +23,7 @@ pub enum HostSnapshot {
 }
 
 /// Where the Windows client reaches its daemon: WSL2 forwards the distro's loopback listener
-/// (`propel serve --http 127.0.0.1:7171`) to Windows' own loopback.
+/// (`propel-engine serve --http 127.0.0.1:7171`) to Windows' own loopback.
 pub const WSL_API: &str = crate::cli::DEFAULT_HTTP;
 
 /// `PROPEL_FAKE_PROBE=<file>`: a JSON [`HostSnapshot`] replacing the real probe — the "fake
@@ -59,9 +59,6 @@ pub struct Ctx {
     /// the Unix socket in the run dir; an `ADDR` is its token-authenticated TCP listener (Windows
     /// has no Unix socket to the daemon: the CLI's tests serve their fake daemon there on TCP).
     pub local_http: Option<String>,
-    /// Where `propel NAME` looks for the plugin `propel-NAME`. Tests run in-process, where running
-    /// a plugin would replace the test binary: [`Ctx::for_tests`] finds none.
-    pub plugins: crate::external::Search,
 }
 
 impl std::fmt::Debug for Ctx {
@@ -163,7 +160,7 @@ impl Ctx {
             is_root: propel_core::is_root(),
             exe: std::env::current_exe()
                 .and_then(|p| p.canonicalize())
-                .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/propel")),
+                .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/propel-engine")),
             sudo_user: std::env::var("SUDO_USER").ok(),
             payload: GuestPayload::embedded,
             provider: None,
@@ -172,7 +169,6 @@ impl Ctx {
                 .ok()
                 .and_then(|t| clean_token(&t)),
             autostart: cfg!(target_os = "linux") && propel_core::is_root(),
-            plugins: crate::external::Search::from_env(),
         })
     }
 
@@ -189,7 +185,7 @@ impl Ctx {
             runner: Box::new(RealRunner),
             transport: Arc::new(UreqTransport::default()),
             is_root: false,
-            exe: PathBuf::from("/usr/local/bin/propel"),
+            exe: PathBuf::from("/usr/local/bin/propel-engine"),
             sudo_user: None,
             payload: GuestPayload::embedded,
             provider: None,
@@ -198,7 +194,6 @@ impl Ctx {
             autostart: false,
             bridge: None,
             local_http: None,
-            plugins: crate::external::Search::default(),
         }
     }
 

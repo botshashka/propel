@@ -262,7 +262,7 @@ pub fn decide(req: BackingRequest, i: &BackingInput) -> Result<BackingDecision, 
                         "2 MiB hugepages are required on Apple nested KVM ({why}); 4 KiB memory stalls for over 9.5 minutes there"
                     ),
                     format!(
-                        "give the Lima VM room for the 2 MiB pool: `propel vm config --memory {}GiB` (or more), then retry",
+                        "give the Lima VM room for the 2 MiB pool: `propel-engine vm config --memory {}GiB` (or more), then retry",
                         crate::macos::MIN_MEMORY_GIB
                     ),
                 ))

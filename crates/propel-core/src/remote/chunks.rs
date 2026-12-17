@@ -219,7 +219,7 @@ pub fn open(
     let index = match super::pull::read_index(&local, tier, mem) {
         Ok(i) => i,
         Err(why) => {
-            crate::logln!("propel serve: {}: {why}; fetching the index again", m.id);
+            crate::logln!("propel-engine serve: {}: {why}; fetching the index again", m.id);
             let key = format!("{}/{}", tier.key_prefix, crate::store::MEM_INDEX);
             let raw = with_retries(&policy, || os.get(&key)).map_err(|e| failed(e.to_string()))?;
             crate::fsx::write_atomic(&local, &raw, 0o644)?;
@@ -245,7 +245,7 @@ pub fn open(
             Ok(spill) => src.with_spill(spill),
             Err(e) => {
                 crate::logln!(
-                    "propel serve: {}: no spill file ({e}): a re-read chunk is fetched again",
+                    "propel-engine serve: {}: no spill file ({e}): a re-read chunk is fetched again",
                     m.id
                 );
                 src

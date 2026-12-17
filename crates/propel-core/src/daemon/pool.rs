@@ -6,7 +6,7 @@
 //! lease's. Building a slot is ~10 `ip`/`iptables` commands (tens of ms each), so the pool builds
 //! every slot in the background at startup ([`SlotPool::warm`]) and keeps them across leases:
 //! between two leases a slot only forgets the previous guest's connections (`conntrack -F`).
-//! The pool's size is the daemon's instance cap (`propel serve --max-instances`): a spawn that
+//! The pool's size is the daemon's instance cap (`propel-engine serve --max-instances`): a spawn that
 //! finds every slot leased is `capacity_exhausted`.
 //!
 //! `reset` keeps an instance's address: it [`SlotPool::reserve`]s the slot for the new instance
@@ -227,12 +227,12 @@ fn exhausted(g: &Inner, size: usize) -> PropelError {
     let kept = if asleep == 0 {
         String::new()
     } else {
-        format!("; {asleep} more answer for asleep instances (propel serve --max-asleep)")
+        format!("; {asleep} more answer for asleep instances (propel-engine serve --max-asleep)")
     };
     PropelError::CapacityExhausted {
         unit: "slots".into(),
         resource: format!(
-            "instances: all {size} of this daemon's slots are in use (propel serve --max-instances){kept}"
+            "instances: all {size} of this daemon's slots are in use (propel-engine serve --max-instances){kept}"
         ),
         need: 1,
         available: 0,
@@ -623,7 +623,7 @@ impl SlotPool {
             (self.on_release)();
             return Err(PropelError::CapacityExhausted {
                 unit: "slots".into(),
-                resource: format!("asleep slots: all {max} are kept (propel serve --max-asleep)"),
+                resource: format!("asleep slots: all {max} are kept (propel-engine serve --max-asleep)"),
                 need: 1,
                 available: 0,
                 retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,

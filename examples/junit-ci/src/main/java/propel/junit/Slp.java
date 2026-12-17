@@ -18,7 +18,7 @@ import java.util.Map;
 
 /**
  * Minecraft's Server List Ping (handshake → status → ping/pong), the same readiness check {@code
- * propel spawn} and {@code propel ping} use.
+ * propel-engine spawn} and {@code propel-engine ping} use.
  */
 public final class Slp {
   /** The protocol number sent in the handshake; a status request works with any. */

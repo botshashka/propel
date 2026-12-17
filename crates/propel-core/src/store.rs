@@ -288,7 +288,7 @@ impl Store {
     pub fn hot_lock(&self) -> PathBuf {
         hot_lock_path(&self.run)
     }
-    /// Held by the one running daemon (`propel serve`) for its lifetime.
+    /// Held by the one running daemon (`propel-engine serve`) for its lifetime.
     pub fn daemon_lock(&self) -> PathBuf {
         self.run.join("daemon.lock")
     }
@@ -300,7 +300,7 @@ impl Store {
     pub fn lock_shared(&self) -> Result<StoreLock> {
         self.lock(
             crate::fsx::LockKind::Shared,
-            "a running `propel snapshots rm`/`prune`/`warm` (wait for it to finish, then re-run)",
+            "a running `propel-engine snapshots rm`/`prune`/`warm` (wait for it to finish, then re-run)",
         )
     }
 
@@ -308,7 +308,7 @@ impl Store {
     pub fn lock_exclusive(&self) -> Result<StoreLock> {
         self.lock(
             crate::fsx::LockKind::Exclusive,
-            "a running `propel build` or snapshot command (wait for it to finish, then re-run)",
+            "a running `propel-engine build` or snapshot command (wait for it to finish, then re-run)",
         )
     }
 

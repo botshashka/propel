@@ -1,4 +1,4 @@
-//! `propel uninstall`: on Linux against a temp sysroot, a scripted systemd and the fake daemon on
+//! `propel-engine uninstall`: on Linux against a temp sysroot, a scripted systemd and the fake daemon on
 //! its socket; on macOS against a fake `limactl` whose VM runs the fake daemon; on Windows
 //! against a fake `wsl.exe` (those run on every host).
 
@@ -30,7 +30,7 @@ mod unix {
     /// What a CI setup from a user's binary leaves in `sys`: the units, the udev rule and the
     /// root-owned copy the unit runs.
     fn install(sys: &SystemPaths) {
-        let exe = Path::new("/home/u/bin/propel");
+        let exe = Path::new("/home/u/bin/propel-engine");
         let file = sys.host(exe);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "propel").unwrap();
@@ -97,10 +97,10 @@ mod unix {
         assert_eq!(e.code, ErrorCode::EnvUnsupported);
         assert_eq!(
             e.details.unwrap()["remedy"],
-            "sudo propel uninstall --force --purge"
+            "sudo propel-engine uninstall --force --purge"
         );
         let r = uninstall(|| Ok(Ctx::for_tests(dir.path())), &[]);
-        assert!(r.err.contains("sudo propel uninstall\n"), "{}", r.err);
+        assert!(r.err.contains("sudo propel-engine uninstall\n"), "{}", r.err);
     }
 
     #[test]
@@ -122,7 +122,7 @@ mod unix {
             .map(|p| p.as_str().unwrap())
             .collect();
         for want in [
-            "/usr/local/lib/propel/propel",
+            "/usr/local/lib/propel/propel-engine",
             "/usr/local/lib/propel",
             "/etc/systemd/system/propel.service",
             "/etc/systemd/system/propel.socket",
@@ -151,7 +151,7 @@ mod unix {
         assert_eq!(
             r.out,
             "Nothing to remove: propel isn't set up here.\n\
-             Kept the daemon's data (snapshots, images, volumes) in /var/lib/propel: `sudo propel uninstall --purge` removes it.\n"
+             Kept the daemon's data (snapshots, images, volumes) in /var/lib/propel: `sudo propel-engine uninstall --purge` removes it.\n"
         );
     }
 
@@ -171,14 +171,14 @@ mod unix {
             "{}",
             e.message
         );
-        assert_eq!(e.details.unwrap()["hint"], "sudo propel uninstall --force");
+        assert_eq!(e.details.unwrap()["hint"], "sudo propel-engine uninstall --force");
         assert!(d.ctx().system.path(SERVICE_PATH).exists(), "nothing removed");
         assert!(!sd.lines().iter().any(|l| l.contains("disable")));
         // The hint keeps --purge.
         let r = uninstall(|| Ok(root_ctx(&d, &sd)), &["--json", "--purge"]);
         assert_eq!(
             r.error().error.details.unwrap()["hint"],
-            "sudo propel uninstall --force --purge"
+            "sudo propel-engine uninstall --force --purge"
         );
 
         // Forced: not even asked.
@@ -188,7 +188,7 @@ mod unix {
         assert_eq!(d.calls().len(), n);
         assert!(
             r.out.starts_with(
-                "Stopped and disabled propel.socket, propel.service.\n  removed /usr/local/lib/propel/propel\n"
+                "Stopped and disabled propel.socket, propel.service.\n  removed /usr/local/lib/propel/propel-engine\n"
             ),
             "{}",
             r.out
@@ -265,7 +265,7 @@ mod unix {
             "{}",
             e.message
         );
-        assert_eq!(e.details.unwrap()["hint"], "sudo propel uninstall --force");
+        assert_eq!(e.details.unwrap()["hint"], "sudo propel-engine uninstall --force");
         assert_eq!(uninstall(ctx, &["--json", "--force"]).code, 0);
         // This host's own socket named explicitly is no other host.
         assert_eq!(
@@ -338,12 +338,12 @@ mod unix {
             "{}",
             e.message
         );
-        assert_eq!(e.details.unwrap()["hint"], "propel uninstall --purge");
+        assert_eq!(e.details.unwrap()["hint"], "propel-engine uninstall --purge");
         assert_eq!(m.deletes(), 0);
         assert!(m.token().exists());
         let r = m.run(&["--force"]);
         assert!(
-            r.err.contains("hint:  propel uninstall --force --purge"),
+            r.err.contains("hint:  propel-engine uninstall --force --purge"),
             "{}",
             r.err
         );
@@ -455,7 +455,10 @@ mod unix {
             "{}",
             e.message
         );
-        assert_eq!(e.details.unwrap()["hint"], "propel uninstall --force --purge");
+        assert_eq!(
+            e.details.unwrap()["hint"],
+            "propel-engine uninstall --force --purge"
+        );
         assert_eq!(m.deletes(), 0);
         assert!(m.token().exists());
 
@@ -494,7 +497,10 @@ mod unix {
             "{}",
             e.message
         );
-        assert_eq!(e.details.unwrap()["hint"], "propel uninstall --force --purge");
+        assert_eq!(
+            e.details.unwrap()["hint"],
+            "propel-engine uninstall --force --purge"
+        );
         assert_eq!(m.deletes(), 0);
         assert_eq!(m.run(&["--json", "--purge", "--force"]).code, 0);
         assert_eq!(m.deletes(), 1);

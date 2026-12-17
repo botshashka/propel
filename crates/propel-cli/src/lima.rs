@@ -11,7 +11,7 @@
 //!    running one is given time (and started again if it powers off meanwhile), then health
 //!    again;
 //! 3. the build-id handshake: a daemon of another build is upgraded in place when it holds no
-//!    instance and no build (the embedded linux-aarch64 `propel` is copied in and the service
+//!    instance and no build (the embedded linux-aarch64 `propel-engine` is copied in and the service
 //!    restarted), and is otherwise `version_mismatch` (exit 3) — except for the commands that
 //!    drain it (`ls`, `kill`: [`Policy::Lenient`]).
 //!
@@ -21,7 +21,7 @@
 //! A daemon that can't start (systemd gave up on `propel.service`: a crash loop ends in
 //! `start-limit-hit`) isn't waited out: from [`Timing::diagnose`] on, the wait asks systemd
 //! ([`DIAGNOSE_SCRIPT`]) and stops at a failed unit with its last journal lines and the repair,
-//! `propel vm upgrade --force` — which reinstalls without waiting for health first, starting a
+//! `propel-engine vm upgrade --force` — which reinstalls without waiting for health first, starting a
 //! stopped VM. The install script resets failed units before it restarts the service.
 //!
 //! The VM sleeps when unused: its daemon runs with `--idle-exit 30m --idle-poweroff` (a systemd
@@ -66,7 +66,7 @@ pub const PAYLOAD_FILE: &str = "bin/propel-linux-aarch64";
 /// The rendered template, under `LIMA_HOME`.
 pub const RENDERED: &str = "propel-vm.yaml";
 /// The client-side lock that serialises starting the VM, upgrading its daemon and `setup`
-/// between concurrent `propel` commands, under `LIMA_HOME` (Lima skips dot files).
+/// between concurrent `propel-engine` commands, under `LIMA_HOME` (Lima skips dot files).
 pub const BRIDGE_LOCK: &str = ".propel-bridge.lock";
 /// The systemd drop-in inside the VM that sets the daemon's idle timeout ([`idle_dropin`]).
 pub const IDLE_DROPIN: &str = "/etc/systemd/system/propel.service.d/lima-idle.conf";
@@ -76,10 +76,10 @@ pub const IDLE_DROPIN: &str = "/etc/systemd/system/propel.service.d/lima-idle.co
 /// single quotes.
 pub fn idle_dropin(t: IdleTimeout) -> String {
     idle_dropin_with(
-        "# Installed by propel on macOS; change it with: propel vm config --idle-timeout DUR|off\n",
-        "# Idle timeout off: propel-vm runs until propel vm stop.\n",
+        "# Installed by propel on macOS; change it with: propel-engine vm config --idle-timeout DUR|off\n",
+        "# Idle timeout off: propel-vm runs until propel-engine vm stop.\n",
         "# After {d} with no instance, build, disk tier or request, the daemon shuts down\n\
-         # cleanly and powers propel-vm off; the next propel command starts it again.\n",
+         # cleanly and powers propel-vm off; the next command starts it again.\n",
         " --idle-poweroff",
         t,
     )
@@ -90,7 +90,7 @@ pub fn write_idle(t: IdleTimeout) -> String {
     write_dropin(IDLE_DROPIN, &idle_dropin(t))
 }
 
-/// What `propel vm config --idle-timeout` runs inside the VM, as root: the drop-in, then the
+/// What `propel-engine vm config --idle-timeout` runs inside the VM, as root: the drop-in, then the
 /// daemon restarted on it.
 pub fn idle_script(t: IdleTimeout) -> String {
     format!(
@@ -101,15 +101,17 @@ pub fn idle_script(t: IdleTimeout) -> String {
 }
 
 /// What runs inside the VM, as root, after the upload (`lima/install.sh`, which `cargo xtask
-/// lima-dev` runs too): install the binary (and the `ppl` alias), write the default idle drop-in
-/// ([`idle_dropin`]) unless one exists, so a setting survives upgrades, let the binary install
-/// its runtime and systemd units (idempotent: seconds once installed), enable the daemon at boot
-/// if it wrote the default drop-in (only now: on a fresh VM the unit exists only after `setup`),
-/// and restart the daemon on the new binary. Its drop-in is [`write_idle`] and its enable
-/// [`boot_idle`] of the default, as a test checks.
+/// lima-dev` runs too): install the binary (removing a pre-rename `propel` and its `ppl`
+/// alias), write the default idle drop-in ([`idle_dropin`]) unless one exists, so a setting
+/// survives upgrades (one that still runs the pre-rename `/usr/local/bin/propel serve` is pointed
+/// at [`GUEST_BIN`], its `--idle-exit` kept), let the binary install its runtime and systemd
+/// units (idempotent: seconds once installed), enable the daemon at boot if it wrote the default
+/// drop-in (only now: on a fresh VM the unit exists only after `setup`), and restart the daemon
+/// on the new binary. Its drop-in is [`write_idle`] and its enable [`boot_idle`] of the default,
+/// as a test checks.
 pub const INSTALL_SCRIPT: &str = include_str!("../../../lima/install.sh");
 
-/// The `aarch64-unknown-linux-musl` `propel` this client installs into the Lima VM.
+/// The `aarch64-unknown-linux-musl` `propel-engine` this client installs into the Lima VM.
 impl Payload {
     /// The Lima VM's: `env_unsupported` for a dev build without the payload: it has nothing to install.
     pub fn require(&self) -> Result<&'static [u8]> {
@@ -117,8 +119,9 @@ impl Payload {
             Ok(self.bytes)
         } else {
             Err(PropelError::EnvUnsupported {
-                message: "this propel is a dev build without the linux-aarch64 daemon the Lima VM runs"
-                    .into(),
+                message:
+                    "this propel-engine is a dev build without the linux-aarch64 daemon the Lima VM runs"
+                        .into(),
                 remedy: Some("cargo xtask dist --target aarch64-apple-darwin".into()),
             })
         }
@@ -243,7 +246,7 @@ impl LimaInstance {
         self.status == "Running"
     }
 
-    /// Stopped (by its idle timeout, `propel vm stop` or a reboot of the Mac): nothing runs in
+    /// Stopped (by its idle timeout, `propel-engine vm stop` or a reboot of the Mac): nothing runs in
     /// it, so nothing can be listed or killed there.
     pub fn asleep(&self) -> bool {
         self.status == "Stopped"
@@ -298,7 +301,7 @@ impl std::fmt::Debug for Bridge {
 
 /// The progress line of an upgrade from build `from` (`None`: a daemon that doesn't answer) to
 /// `to`: a spinner phase on a terminal (`⠋ Upgrading the propel daemon in propel-vm (build A →
-/// B) 14.2s`) while `propel --quiet setup` rebuilds the runtime and the daemon restarts.
+/// B) 14.2s`) while `propel-engine --quiet setup` rebuilds the runtime and the daemon restarts.
 pub fn upgrading(from: Option<&str>, to: &str) -> String {
     crate::bridge::upgrading_in(VM, from, to)
 }
@@ -519,7 +522,7 @@ impl VmBridge for Bridge {
         if m.running {
             if let Some(what) = crate::vm::busy(self) {
                 return Err(PropelError::InvalidArgument(format!(
-                    "{VM} runs {what}; Lima changes a stopped VM, and stopping it ends them: let them finish or `propel kill --all`, then this again"
+                    "{VM} runs {what}; Lima changes a stopped VM, and stopping it ends them: let them finish or `propel-engine kill --all`, then this again"
                 )));
             }
             say(&format!("Stopping {VM} to reconfigure it…"));
@@ -589,7 +592,7 @@ impl VmBridge for Bridge {
         }
     }
 
-    /// `propel setup` on macOS (spec §5.5 step 1): create and start `propel-vm`, install this
+    /// `propel-engine setup` on macOS (spec §5.5 step 1): create and start `propel-vm`, install this
     /// build's daemon in it (with the default idle timeout), wait for the forwarded socket,
     /// mirror the token. A second run with everything in place changes nothing (one `limactl
     /// list`, one health request).
@@ -635,7 +638,7 @@ impl VmBridge for Bridge {
             .is_ok_and(|h| self.current(&h));
         if !current {
             say(&format!(
-                "Installing propel {} and its runtime in {VM} (the first time downloads ~300 MiB)…",
+                "Installing propel-engine {} and its runtime in {VM} (the first time downloads ~300 MiB)…",
                 self.build_id
             ));
             self.install()?;

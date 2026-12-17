@@ -1314,7 +1314,7 @@ fn a_checkpoint_of_the_snapshot_is_never_a_cache_hit() {
         ..Default::default()
     };
     let first = fx.build(&opts);
-    // `propel snap --name <the recipe's name>`: same fingerprint, name and max_age, newer, and
+    // `propel-engine snap --name <the recipe's name>`: same fingerprint, name and max_age, newer, and
     // restorable — but mid-game.
     let id = crate::store::snapshot_id();
     let hot_kind = first
@@ -1569,7 +1569,10 @@ fn a_stale_snapshot_rebuilds_offline_from_its_stored_recipe() {
     std::fs::remove_dir_all(&dir).unwrap();
     let e = fx.rebuild(&first.manifest).0.unwrap_err();
     assert_eq!(e.code(), ErrorCode::NotFound);
-    assert!(e.to_string().contains("rebuild it with `propel build`"), "{e}");
+    assert!(
+        e.to_string().contains("rebuild it with `propel-engine build`"),
+        "{e}"
+    );
 }
 
 #[test]

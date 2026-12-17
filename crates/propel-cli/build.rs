@@ -2,7 +2,7 @@
 //! `env!("PROPEL_BUILD_ID_RESOLVED")`. It lives in the leaf crate so a new commit recompiles only
 //! the CLI.
 //!
-//! Also embeds the Linux `propel` a bridge installs into its VM, or a zero-byte stub, with its
+//! Also embeds the Linux `propel-engine` a bridge installs into its VM, or a zero-byte stub, with its
 //! sha256: `aarch64-unknown-linux-musl` for the macOS Lima bridge (`PROPEL_LINUX_AARCH64`, set by
 //! `cargo xtask dist --target aarch64-apple-darwin`) and `x86_64-unknown-linux-musl` for the
 //! Windows WSL2 bridge (`PROPEL_LINUX_X86_64`, set by `cargo xtask dist --target

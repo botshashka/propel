@@ -60,7 +60,7 @@ pub(crate) fn azure_amd() -> HostFacts {
         },
         detect_virt: Some("microsoft".into()),
         dmesg_remote_tlb_flush: Some(true),
-        // The kernel's default, which a fresh runner has before `propel setup`.
+        // The kernel's default, which a fresh runner has before `propel-engine setup`.
         kvm_report_ignored_msrs: Some(true),
         ..facts(Arch::X86_64)
     }

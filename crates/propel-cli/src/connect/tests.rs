@@ -1,4 +1,4 @@
-//! `propel connect`: the whole CLI against the fake daemon on its socket or TCP listener (Linux),
+//! `propel-engine connect`: the whole CLI against the fake daemon on its socket or TCP listener (Linux),
 //! a scripted systemd, a hand-rolled daemon of another API version, and a fake `limactl` whose VM
 //! runs the fake daemon (macOS; the WSL2 bridge shares every flow but its primitives).
 
@@ -205,7 +205,7 @@ fn no_start_never_wakes_an_inactive_service() {
     let r = connect(ctx, &["--no-start"]);
     assert!(
         r.out.starts_with(&format!(
-            "daemon    running propel {} (build fake) on firecracker\n",
+            "daemon    running propel-engine {} (build fake) on firecracker\n",
             env!("CARGO_PKG_VERSION")
         )) && r.out.contains("\nfeatures  blobs guest.renew_entropy "),
         "{}",
@@ -288,7 +288,7 @@ fn without_setup_it_is_daemon_unreachable() {
         assert_eq!(r.code, 3, "{args:?}: {}", r.err);
         let e = r.error().error;
         assert_eq!(e.code, ErrorCode::DaemonUnreachable);
-        assert!(e.message.contains("sudo propel setup"), "{}", e.message);
+        assert!(e.message.contains("sudo propel-engine setup"), "{}", e.message);
     }
     // A socket that can't be reached for another reason than nothing listening (here a path
     // too long for a socket address) is reported, not hidden.
@@ -549,7 +549,7 @@ fn bridged_without_setup_is_daemon_unreachable() {
         assert_eq!(r.code, 3, "{}", r.err);
         let e = r.error().error;
         assert_eq!(e.code, ErrorCode::DaemonUnreachable);
-        assert!(e.message.contains("propel setup"), "{}", e.message);
+        assert!(e.message.contains("propel-engine setup"), "{}", e.message);
     }
     assert!(!m.token().exists());
 }

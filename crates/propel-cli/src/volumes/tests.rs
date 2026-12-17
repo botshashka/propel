@@ -9,7 +9,7 @@ fn plain() -> Style {
 fn ls_and_inspect_render_every_field() {
     assert_eq!(
         ls_lines(&[], plain(), false),
-        ["No volumes. propel spawn SNAPSHOT --volume NAME makes one."]
+        ["No volumes. propel-engine spawn SNAPSHOT --volume NAME makes one."]
     );
     let mut a = fake::volume(1, Some("smp".into()), fake::SNAPSHOT_ID);
     a.generation = 3;

@@ -1,4 +1,4 @@
-//! `propel doctor` (spec §5.1, §6): the host probe and backing decision as a list of checks, each
+//! `propel-engine doctor` (spec §5.1, §6): the host probe and backing decision as a list of checks, each
 //! with a plain-English summary and, when it fails, the one command that fixes it. Building the
 //! report is pure; the CLI renders it as text or as the `propel.doctor/v1` JSON below.
 
@@ -259,7 +259,7 @@ fn kvm_check(f: &HostFacts, env: Option<EnvClass>) -> Check {
             Status::Warn,
             "/dev/kvm is root-only here (fine for the daemon, which runs as root)".into(),
         )
-        .fix("sudo propel doctor"),
+        .fix("sudo propel-engine doctor"),
         KvmVerdict::Unusable { summary, fix } => Check {
             fix,
             ..c(Status::Fail, summary)
@@ -352,7 +352,7 @@ fn hugepages_check(f: &HostFacts, c: &probe::Classification) -> Check {
                 Status::Skip,
                 "available; pool size not measured without root".into(),
             )
-            .fix("sudo propel doctor")
+            .fix("sudo propel-engine doctor")
             .detail(detail),
             Some(t) => ch(
                 Status::Pass,
@@ -424,7 +424,7 @@ fn uffd_check(f: &HostFacts) -> Check {
             Status::Skip,
             "root-only here (fine: the daemon runs as root)",
         )
-        .fix("sudo propel doctor"),
+        .fix("sudo propel-engine doctor"),
         UffdFacts::Denied { message } | UffdFacts::Unavailable { message } => check(
             "userfaultfd",
             T,
@@ -456,7 +456,7 @@ fn msr_reports_check(f: &HostFacts, env: EnvClass) -> Check {
             Status::Warn,
             "on: nested KVM logs two per restore, and once they fill the console each one slows later restores",
         )
-        .fix("sudo propel setup"),
+        .fix("sudo propel-engine setup"),
         None => c(Status::Skip, "unknown: the kvm module parameter isn't readable"),
     }
     .detail(detail)
@@ -476,7 +476,7 @@ pub fn linux_report(f: &HostFacts, assets: AssetsStatus) -> DoctorReport {
     linux_report_for(f, assets, auto_backend(f))
 }
 
-/// The Linux report for `backend` (`propel doctor --backend`): gVisor is checked as gVisor even
+/// The Linux report for `backend` (`propel-engine doctor --backend`): gVisor is checked as gVisor even
 /// where KVM works; Firecracker fails without KVM.
 pub fn linux_report_for(
     f: &HostFacts,
@@ -606,7 +606,7 @@ fn gvisor_report(f: &HostFacts, c: probe::Classification, assets: AssetsStatus) 
     checks.push(assets_check(
         &assets,
         if forced {
-            "sudo propel setup --backend gvisor"
+            "sudo propel-engine setup --backend gvisor"
         } else {
             SETUP
         },
@@ -635,7 +635,7 @@ fn gvisor_report(f: &HostFacts, c: probe::Classification, assets: AssetsStatus) 
 }
 
 /// What installs the runtime assets `auto` picks.
-const SETUP: &str = "sudo propel setup";
+const SETUP: &str = "sudo propel-engine setup";
 
 /// The runtime assets' check; `setup` is the command that installs them.
 fn assets_check(assets: &AssetsStatus, setup: &str) -> Check {
@@ -646,7 +646,7 @@ fn assets_check(assets: &AssetsStatus, setup: &str) -> Check {
             "assets",
             "Runtime assets",
             Status::Fail,
-            "out of date for this propel build",
+            "out of date for this propel-engine build",
         )
         .fix(setup),
         AssetsState::DevBuild => {
@@ -799,13 +799,13 @@ pub fn windows_report(w: &crate::windows::WinFacts) -> DoctorReport {
     checks.push(if w.arch == "x86_64" && native == "x86_64" {
         check("x86_64", "x86_64", Status::Pass, "x86_64")
     } else if w.arch == "x86_64" {
-        // Windows on Arm runs this x86_64 propel.exe emulated, but its WSL2 runs arm64 Linux.
+        // Windows on Arm runs this x86_64 propel-engine.exe emulated, but its WSL2 runs arm64 Linux.
         check(
             "x86_64",
             "x86_64",
             Status::Fail,
             format!(
-                "Windows on {native}: this x86_64 propel.exe runs emulated, and WSL2 here runs {native} Linux, which the x86_64 daemon Propel installs can't"
+                "Windows on {native}: this x86_64 propel-engine.exe runs emulated, and WSL2 here runs {native} Linux, which the x86_64 daemon Propel installs can't"
             ),
         )
         .fix("use an x86_64 Windows PC, a Mac, or a Linux host with KVM")
@@ -844,7 +844,7 @@ pub fn windows_report(w: &crate::windows::WinFacts) -> DoctorReport {
             Status::Fail,
             "WSL is not installed (or is the old inbox WSL without `wsl --version`)",
         )
-        .fix("wsl --install --no-distribution (as administrator), reboot, then `propel setup`"),
+        .fix("wsl --install --no-distribution (as administrator), reboot, then `propel-engine setup`"),
         (_, None) => check("wsl", "WSL", Status::Fail, "wsl.exe is not available")
             .fix("enable the Windows Subsystem for Linux: wsl --install --no-distribution (as administrator), then reboot"),
     });

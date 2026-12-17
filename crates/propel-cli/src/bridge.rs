@@ -13,7 +13,7 @@
 //!    [`Timing::diagnose`] on, systemd is asked whether the daemon failed ([`DIAGNOSE_SCRIPT`]),
 //!    which ends the wait with its last journal lines;
 //! 3. the build-id handshake: a daemon of another build is upgraded in place when it holds no
-//!    instance and no build (the embedded Linux `propel` is installed and the service
+//!    instance and no build (the embedded Linux `propel-engine` is installed and the service
 //!    restarted), and is otherwise `version_mismatch` (exit 3) — except for the commands that
 //!    drain it (`ls`, `kill`: [`Policy::Lenient`]).
 //!
@@ -38,14 +38,14 @@ use std::time::{Duration, Instant};
 /// How long the VM stays up unused by default: warm across a coding break, yet all of the
 /// host's memory back soon after walking away.
 pub const DEFAULT_IDLE_TIMEOUT: HumanDuration = HumanDuration::from_secs(30 * 60);
-/// The shortest idle timeout `propel vm config` accepts: below it the VM would stop between two
+/// The shortest idle timeout `propel-engine vm config` accepts: below it the VM would stop between two
 /// commands.
 pub const MIN_IDLE_TIMEOUT: HumanDuration = HumanDuration::from_secs(60);
 
 /// How long the VM's daemon waits, unused, before it shuts down (and the VM with it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdleTimeout {
-    /// Never: the VM runs until `propel vm stop`.
+    /// Never: the VM runs until `propel-engine vm stop`.
     Off,
     After(HumanDuration),
 }
@@ -112,7 +112,7 @@ pub fn write_dropin(path: &str, dropin: &str) -> String {
 
 /// Shell (as root) that makes the daemon start at boot when there is a timeout (so a VM booted
 /// by anything sleeps again when unused) or only on demand when there is none. The unit must
-/// exist: `propel setup` writes it.
+/// exist: `propel-engine setup` writes it.
 pub fn boot_idle(t: IdleTimeout) -> &'static str {
     match t {
         IdleTimeout::Off => "systemctl disable --quiet propel.service",
@@ -121,9 +121,9 @@ pub fn boot_idle(t: IdleTimeout) -> &'static str {
 }
 
 /// Where the daemon binary goes inside the VM (the systemd unit runs it).
-pub const GUEST_BIN: &str = "/usr/local/bin/propel";
+pub const GUEST_BIN: &str = "/usr/local/bin/propel-engine";
 /// The upload's staging path inside the VM.
-pub const GUEST_STAGING: &str = "/tmp/propel.new";
+pub const GUEST_STAGING: &str = "/tmp/propel-engine.new";
 /// The daemon's API token inside the VM.
 pub const GUEST_TOKEN: &str = "/var/lib/propel/api-token";
 
@@ -255,7 +255,7 @@ pub fn tail_of(text: &str) -> String {
 }
 
 /// The progress line of an upgrade of the daemon in `vm` from build `from` (`None`: a daemon
-/// that doesn't answer) to `to`: a spinner phase on a terminal while `propel --quiet setup`
+/// that doesn't answer) to `to`: a spinner phase on a terminal while `propel-engine --quiet setup`
 /// rebuilds the runtime and the daemon restarts.
 pub fn upgrading_in(vm: &str, from: Option<&str>, to: &str) -> String {
     match from {
@@ -264,7 +264,7 @@ pub fn upgrading_in(vm: &str, from: Option<&str>, to: &str) -> String {
     }
 }
 
-/// The Linux `propel` a client installs into its VM (`aarch64` for Lima, `x86_64` for WSL).
+/// The Linux `propel-engine` a client installs into its VM (`aarch64` for Lima, `x86_64` for WSL).
 #[derive(Debug, Clone, Copy)]
 pub struct Payload {
     pub bytes: &'static [u8],
@@ -304,7 +304,7 @@ pub struct Machine {
     /// The platform's own word for its state, lower case (`running`, `stopped`, `broken`, …).
     pub status: String,
     pub running: bool,
-    /// Stopped (by its idle timeout, `propel vm stop` or a reboot of the host): nothing runs in
+    /// Stopped (by its idle timeout, `propel-engine vm stop` or a reboot of the host): nothing runs in
     /// it, so nothing can be listed or killed there.
     pub asleep: bool,
     pub cpus: Option<u32>,
@@ -329,7 +329,7 @@ pub struct DaemonInfo {
     pub backend: Option<String>,
 }
 
-/// `propel vm status`.
+/// `propel-engine vm status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VmStatus {
     pub name: &'static str,
@@ -361,7 +361,7 @@ pub struct VmStatus {
     pub daemon_error: Option<String>,
 }
 
-/// `propel setup` on macOS and Windows.
+/// `propel-engine setup` on macOS and Windows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SetupReport {
     pub schema: &'static str,
@@ -424,7 +424,7 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
     /// Where [`VmBridge::mirror_token`] puts the daemon's API token on this host.
     fn token_path(&self) -> PathBuf;
     /// The daemon's token-authenticated TCP API as this host reaches it
-    /// (`http://127.0.0.1:7171`): what `propel connect` hands to clients.
+    /// (`http://127.0.0.1:7171`): what `propel-engine connect` hands to clients.
     fn api_url(&self) -> String;
     /// Removes what this client keeps for the VM beyond [`VmBridge::local_files`] (Lima's state,
     /// the rootfs download), once the VM is deleted (`uninstall --purge`): only what Propel
@@ -469,7 +469,7 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
     fn install(&self) -> Result<()>;
     /// Copies the daemon's API token to this host (user-only), for the TCP API.
     fn mirror_token(&self) -> Result<PathBuf>;
-    /// `propel setup` on this platform: the VM created and started, this build's daemon in it,
+    /// `propel-engine setup` on this platform: the VM created and started, this build's daemon in it,
     /// its token mirrored. `shape` is the Lima VM's; WSL2 sizes its VM itself.
     fn setup(&self, shape: VmShape, force: bool, say: &mut dyn FnMut(&str)) -> Result<SetupReport>;
     /// [`VmStatus`] from what [`VmBridge::machine`] listed (the daemon's part is added by
@@ -519,7 +519,7 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
         } else {
             Err(PropelError::EnvUnsupported {
                 message: format!(
-                    "this propel is a dev build without the {} daemon the {} runs",
+                    "this propel-engine is a dev build without the {} daemon the {} runs",
                     self.arch(),
                     self.kind()
                 ),
@@ -573,14 +573,14 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
             if t.elapsed() >= diagnose_at {
                 if let Some(why) = self.failed_daemon() {
                     return Err(unreachable(format!(
-                        "{why}\n  repair it with `propel vm upgrade --force` (reinstalls and restarts the daemon), or look inside with `propel vm shell`"
+                        "{why}\n  repair it with `propel-engine vm upgrade --force` (reinstalls and restarts the daemon), or look inside with `propel-engine vm shell`"
                     )));
                 }
                 diagnose_at = t.elapsed() + timing.diagnose;
             }
             if t.elapsed() >= timing.ready {
                 return Err(unreachable(format!(
-                    "no answer from the daemon in {} within {} s ({e}); look inside with `propel vm shell` (`sudo systemctl status propel.socket propel.service`)",
+                    "no answer from the daemon in {} within {} s ({e}); look inside with `propel-engine vm shell` (`sudo systemctl status propel.socket propel.service`)",
                     self.name(),
                     timing.ready.as_secs()
                 )));
@@ -593,7 +593,7 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
         PropelError::DaemonUnreachable {
             host: self.host(),
             message: format!(
-                "{} doesn't exist yet: run `propel setup` (one-time, a few minutes)",
+                "{} doesn't exist yet: run `propel-engine setup` (one-time, a few minutes)",
                 self.name()
             ),
         }
@@ -637,7 +637,7 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
             Ok(h) => crate::connect::same_api(h).map(Some),
             Err(e) if e.code() == ErrorCode::Unauthorized => Err(PropelError::Unauthorized {
                 message: format!(
-                    "{e}; `propel connect` (without --no-start) mirrors the daemon's token again"
+                    "{e}; `propel-engine connect` (without --no-start) mirrors the daemon's token again"
                 ),
             }),
             Err(_) => match self.machine()? {
@@ -698,7 +698,7 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
         }
         if policy == Policy::Lenient && h.api == propel_proto::API_VERSION {
             say(&format!(
-                "warning: the daemon in {} is build {} (this propel is {}); it is upgraded once it is idle",
+                "warning: the daemon in {} is build {} (this propel-engine is {}); it is upgraded once it is idle",
                 self.name(),
                 h.build_id,
                 self.build_id()
@@ -709,7 +709,7 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
             &h,
             if busy {
                 format!(
-                    "it is busy ({} instance(s), {} build(s), {} background job(s)): let them finish or `propel kill --all`, or `propel vm upgrade --force` (kills them)",
+                    "it is busy ({} instance(s), {} build(s), {} background job(s)): let them finish or `propel-engine kill --all`, or `propel-engine vm upgrade --force` (kills them)",
                     h.instances,
                     h.prepares_in_flight,
                     h.background_jobs()
@@ -732,7 +732,7 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
             Err(self.mismatch(
                 &h,
                 format!(
-                    "the embedded {} propel is of another build; rebuild with `cargo xtask dist --target {}`",
+                    "the embedded {} propel-engine is of another build; rebuild with `cargo xtask dist --target {}`",
                     self.arch(),
                     self.dist_target()
                 ),

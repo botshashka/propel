@@ -1,4 +1,4 @@
-//! `propel network create|ls|inspect|rm`: clients of the daemon's `/v1/networks` routes
+//! `propel-engine network create|ls|inspect|rm`: clients of the daemon's `/v1/networks` routes
 //! (docs/api-v1.md#network-groups). `--json` prints the daemon's answer as it is.
 
 use crate::cli::NetworkCmd;
@@ -53,7 +53,7 @@ pub fn ls_lines(v: &[Network], s: Style, verbose: bool) -> Vec<String> {
     if v.is_empty() {
         return vec![format!(
             "No networks. {} makes one.",
-            s.accent("propel network create NAME --proxy INSTANCE --backend SERVICE=INSTANCE")
+            s.accent("propel-engine network create NAME --proxy INSTANCE --backend SERVICE=INSTANCE")
         )];
     }
     let rows: Vec<Vec<Cell>> = v

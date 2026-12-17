@@ -1,5 +1,5 @@
 # The v0.1 acceptance suite (spec §7.3) on 4 GitHub-hosted KVM runners at once, plus the examples
-# run live against a real daemon. Every runner installs Propel the way users do (the setup-propel
+# run live against a real daemon. Every runner installs the engine the way integrators do (the setup-engine
 # action, `binary-path` for this build), records what it runs on (meta.txt: cloud, CPU, kernel,
 # hypervisor, memory, hugepages), then runs spec §7.2's ITs through tests/it/run.sh:
 #
@@ -73,7 +73,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: propel-acceptance
-          path: target/dist/${{ env.TARGET }}/propel
+          path: target/dist/${{ env.TARGET }}/propel-engine
 
   accept:
     needs: build
@@ -86,7 +86,7 @@ jobs:
       matrix:
         runner: [1, 2, 3, 4]
     env:
-      PROPEL: /usr/local/bin/propel
+      PROPEL: /usr/local/bin/propel-engine
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
@@ -104,11 +104,11 @@ jobs:
             echo "apt attempt $i failed; retrying"; sleep 20
           done
           exit 1
-      - uses: ./.github/actions/setup-propel
+      - uses: ./.github/actions/setup-engine
         id: propel
         timeout-minutes: 15
         with:
-          binary-path: ./propel
+          binary-path: ./propel-engine
 
       - name: meta.txt
         timeout-minutes: 5
@@ -138,7 +138,7 @@ jobs:
             echo "--- lscpu"
             lscpu
           } | tee "$RUNNER_TEMP/it/meta.txt"
-          propel doctor --json > "$RUNNER_TEMP/it/doctor.json" || true
+          propel-engine doctor --json > "$RUNNER_TEMP/it/doctor.json" || true
           jq -c '{env: .host.env, backing: .backing}' "$RUNNER_TEMP/it/doctor.json" || true
           cp "$RUNNER_TEMP/propel-setup.json" "$RUNNER_TEMP/propel-health.json" "$RUNNER_TEMP/it/"
           {
@@ -333,11 +333,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: ./.github/actions/setup-propel
+      - uses: ./.github/actions/setup-engine
         id: propel
         timeout-minutes: 15
         with:
-          binary-path: ./propel
+          binary-path: ./propel-engine
 
       - name: Maven
         timeout-minutes: 5
@@ -371,7 +371,7 @@ jobs:
         timeout-minutes: 20
         run: |
           set -euo pipefail
-          propel build examples/junit-ci 2>&1 | tee "$OUT/junit-ci-build.log"
+          propel-engine build examples/junit-ci 2>&1 | tee "$OUT/junit-ci-build.log"
           cd examples/junit-ci
           for i in 1 2 3; do mvn -B -ntp -q dependency:go-offline > /dev/null && break; echo "maven download attempt $i failed"; sleep 15; done
           mvn -B -ntp -Dpropel.required=true test 2>&1 | tee "$OUT/junit-ci.log"
@@ -384,7 +384,7 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: |
-          propel --json ls --all | tee "$OUT/ls-after.json" | jq -e 'all(.[]; .state != "ready" and .state != "starting")'
+          propel-engine --json ls --all | tee "$OUT/ls-after.json" | jq -e 'all(.[]; .state != "ready" and .state != "starting")'
           test "$(pgrep -cx firecracker || true)" = 0
 
       - name: diagnostics
@@ -392,7 +392,7 @@ jobs:
         if: failure() || cancelled()
         run: |
           set +e
-          propel ls --all
+          propel-engine ls --all
           sudo journalctl -u propel.service -n 300 --no-pager
           ls -la examples/junit-ci/target/surefire-reports
           tail -100 examples/junit-ci/target/surefire-reports/*.txt

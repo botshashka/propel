@@ -28,7 +28,7 @@ class MyPluginTest {
 ## Run it
 
 ```bash
-propel build examples/junit-ci                    # the `junit-ci` snapshot
+propel-engine build examples/junit-ci                    # the `junit-ci` snapshot
 cd examples/junit-ci && mvn -B test               # Maven 3.9+, JDK 25
 ```
 
@@ -47,7 +47,7 @@ daemon running and `PROPEL_API_TOKEN` exported; `kvm-acceptance.yml` runs this e
 - `@PropelTest` takes `waitCapacityMs` (default 120 s: how long a spawn may queue when every slot
   is busy) and `timeoutMs` (default 30 s: how long it may take to become ready).
 - A spawn the client gives up on (a JUnit `@Timeout` interrupt mid-spawn) is not cancelled by the
-  daemon; end a CI job with `propel kill --all`.
+  daemon; end a CI job with `propel-engine kill --all`.
 
 ## License
 

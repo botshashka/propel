@@ -19,7 +19,7 @@
 //!   `%LOCALAPPDATA%\propel\api-token` (a per-user directory); a daemon that answers `401` (a
 //!   distro set up again) has it mirrored again, once.
 //! - **Its shape** (CPUs, memory) is WSL2's own: `%UserProfile%\.wslconfig`, then
-//!   `wsl --shutdown`. `propel vm config --cpus/--memory/--disk` is refused here.
+//!   `wsl --shutdown`. `propel-engine vm config --cpus/--memory/--disk` is refused here.
 //!
 //! Every command in the distro runs as root without a shell on the Windows side (`wsl.exe -d
 //! propel -u root --exec sh -c SCRIPT`), with `WSL_UTF8=1` so `wsl.exe`'s own messages are
@@ -52,7 +52,7 @@ pub const DISK: &str = "ext4.vhdx";
 /// Downloads kept between setups, under `%LOCALAPPDATA%\propel`.
 pub const CACHE_DIR: &str = "cache";
 /// The client-side lock that serialises starting the distro, upgrading its daemon and `setup`
-/// between concurrent `propel` commands, under `%LOCALAPPDATA%\propel`.
+/// between concurrent `propel-engine` commands, under `%LOCALAPPDATA%\propel`.
 pub const BRIDGE_LOCK: &str = ".propel-bridge.lock";
 
 /// The distro's root filesystem: Canonical's Ubuntu 24.04 LTS WSL image, pinned (spec §5.6).
@@ -95,10 +95,10 @@ pub const IDLE_DROPIN: &str = "/etc/systemd/system/propel.service.d/wsl-idle.con
 /// once the daemon (and so its holder) ends.
 pub fn idle_dropin(t: IdleTimeout) -> String {
     idle_dropin_with(
-        "# Installed by propel on Windows; change it with: propel vm config --idle-timeout DUR|off\n",
-        "# Idle timeout off: the propel distro runs until propel vm stop.\n",
+        "# Installed by propel on Windows; change it with: propel-engine vm config --idle-timeout DUR|off\n",
+        "# Idle timeout off: the propel distro runs until propel-engine vm stop.\n",
         "# After {d} with no instance, build, disk tier or request, the daemon shuts down\n\
-         # cleanly and the propel distro stops; the next propel command starts it again.\n",
+         # cleanly and the propel distro stops; the next command starts it again.\n",
         "",
         t,
     )
@@ -109,7 +109,7 @@ pub fn write_idle(t: IdleTimeout) -> String {
     write_dropin(IDLE_DROPIN, &idle_dropin(t))
 }
 
-/// What `propel vm config --idle-timeout` runs inside the distro, as root: the drop-in, then the
+/// What `propel-engine vm config --idle-timeout` runs inside the distro, as root: the drop-in, then the
 /// daemon restarted on it.
 pub fn idle_script(t: IdleTimeout) -> String {
     format!(
@@ -121,7 +121,7 @@ pub fn idle_script(t: IdleTimeout) -> String {
 
 /// What [`INSTALL_SCRIPT`] checks first: systemd runs in the distro (the daemon is its
 /// service), which needs a WSL that boots it (`/etc/wsl.conf`, WSL 0.67.6 or later).
-pub const SYSTEMD_CHECK: &str = r#"[ -d /run/systemd/system ] || { echo 'systemd is not running in the propel distro: /etc/wsl.conf needs [boot] systemd=true (run "wsl --update", then "propel setup" again)' >&2; exit 1; };"#;
+pub const SYSTEMD_CHECK: &str = r#"[ -d /run/systemd/system ] || { echo 'systemd is not running in the propel distro: /etc/wsl.conf needs [boot] systemd=true (run "wsl --update", then "propel-engine setup" again)' >&2; exit 1; };"#;
 
 /// What runs inside the distro, as root, after the binary is piped to [`GUEST_STAGING`]:
 /// `wsl/install.sh`, the Lima VM's `lima/install.sh` with WSL's drop-in, after
@@ -165,7 +165,7 @@ pub const WSL_MEMORY_HINT: &str =
 
 /// How `wsl --install` is suggested when WSL 2 is missing.
 pub const INSTALL_WSL: &str =
-    "`wsl --install --no-distribution` (as administrator), reboot, then `propel setup`";
+    "`wsl --install --no-distribution` (as administrator), reboot, then `propel-engine setup`";
 
 /// Runs `wsl.exe`.
 pub trait Wslctl: Send + Sync {
@@ -512,7 +512,7 @@ impl WslBridge {
             Some(v) if v >= propel_core::windows::MIN_WSL => Ok(line.to_owned()),
             _ => Err(PropelError::EnvUnsupported {
                 message: format!("WSL {line:?} is too old: propel needs WSL 2.0 or later"),
-                remedy: Some("`wsl --update`, then `propel setup`".into()),
+                remedy: Some("`wsl --update`, then `propel-engine setup`".into()),
             }),
         }
     }
@@ -694,7 +694,9 @@ impl VmBridge for WslBridge {
                     "the {DISTRO} distro runs on WSL {}, and the daemon needs WSL 2",
                     d.version
                 ),
-                remedy: Some(format!("`wsl --set-version {DISTRO} 2`, then `propel setup`")),
+                remedy: Some(format!(
+                    "`wsl --set-version {DISTRO} 2`, then `propel-engine setup`"
+                )),
             });
         }
         let names = if known_state(&d.state) {
@@ -728,7 +730,7 @@ impl VmBridge for WslBridge {
         remove_empty_dir(&self.distro_dir).map(drop)
     }
 
-    /// The mirrored token. The rootfs download stays cached: `propel setup` imports it again.
+    /// The mirrored token. The rootfs download stays cached: `propel-engine setup` imports it again.
     fn local_files(&self) -> Vec<PathBuf> {
         vec![self.token_path()]
     }
@@ -834,9 +836,9 @@ impl VmBridge for WslBridge {
         }
     }
 
-    /// `propel setup` on Windows (spec §5.6): WSL 2 checked, the pinned rootfs downloaded and
+    /// `propel-engine setup` on Windows (spec §5.6): WSL 2 checked, the pinned rootfs downloaded and
     /// imported as the `propel` distro (WSL 2), its `wsl.conf` set (systemd), this build's
-    /// daemon installed (`propel setup` inside picks Firecracker where the distro has KVM, else
+    /// daemon installed (`propel-engine setup` inside picks Firecracker where the distro has KVM, else
     /// gVisor), its token mirrored. A second run with everything in place changes nothing (two
     /// `wsl.exe` calls, one health request). `shape` is the Lima VM's: WSL2 sizes its own.
     fn setup(&self, _shape: VmShape, force: bool, say: &mut dyn FnMut(&str)) -> Result<SetupReport> {
@@ -896,7 +898,7 @@ impl VmBridge for WslBridge {
             .is_ok_and(|h| self.current(&h));
         if !current {
             say(&format!(
-                "Installing propel {} and its runtime in {DISTRO} (the first time downloads ~300 MiB)…",
+                "Installing propel-engine {} and its runtime in {DISTRO} (the first time downloads ~300 MiB)…",
                 self.build_id
             ));
             self.install()?;

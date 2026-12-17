@@ -218,7 +218,7 @@ impl axum::serve::Listener for PeerLogged {
                 Ok((s, a)) => {
                     if let Ok(c) = s.peer_cred() {
                         crate::logln!(
-                            "propel serve: connection from pid {} uid {} gid {}",
+                            "propel-engine serve: connection from pid {} uid {} gid {}",
                             c.pid().map_or_else(|| "?".to_owned(), |p| p.to_string()),
                             c.uid(),
                             c.gid()
@@ -494,7 +494,7 @@ pub fn run(backend: Arc<dyn Backend>, cfg: &ListenConfig) -> Result<ExitReason> 
     run_until(backend, cfg, stop_signal(), |_| {})
 }
 
-/// The daemon ignores SIGPIPE: `propel`'s `main` restores its default for the CLI (`propel … |
+/// The daemon ignores SIGPIPE: `propel-engine`'s `main` restores its default for the CLI (`propel-engine … |
 /// head` ends quietly), but in the daemon one write to a Unix socket whose peer is gone — a
 /// killed VM's vsock, an API client that hung up — would end it at once, unlogged, and systemd
 /// counts death by SIGPIPE as a clean exit. Ignored, that write fails with `EPIPE` instead.
@@ -599,7 +599,7 @@ pub fn run_until(
             ));
             if let Some(a) = addr {
                 crate::logln!(
-                    "propel serve: http://{a} (bearer token in {})",
+                    "propel-engine serve: http://{a} (bearer token in {})",
                     cfg.token_path.display()
                 );
             }
@@ -607,7 +607,7 @@ pub fn run_until(
         }
         #[cfg(unix)]
         crate::logln!(
-            "propel serve: listening on {}{}",
+            "propel-engine serve: listening on {}{}",
             cfg.unix.display(),
             if activated { " (socket-activated)" } else { "" }
         );
@@ -619,7 +619,7 @@ pub fn run_until(
                 Some(d) => loop {
                     tokio::time::sleep(IDLE_CHECK).await;
                     if activity.idle_for(d) && !backend.busy() {
-                        crate::logln!("propel serve: idle for {} s; exiting", d.as_secs());
+                        crate::logln!("propel-engine serve: idle for {} s; exiting", d.as_secs());
                         break;
                     }
                 },
@@ -627,7 +627,7 @@ pub fn run_until(
         };
         let reason = tokio::select! {
             () = stop => {
-                crate::logln!("propel serve: stopping");
+                crate::logln!("propel-engine serve: stopping");
                 ExitReason::Signal
             }
             () = idle => ExitReason::Idle,

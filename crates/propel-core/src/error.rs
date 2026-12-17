@@ -493,7 +493,7 @@ mod tests {
                 remedy: Some(s("gVisor backend is v0.2")),
             },
             PropelError::NotImplemented {
-                feature: s("propel spawn"),
+                feature: s("propel-engine spawn"),
                 available_in: Some(s("M3b")),
             },
             PropelError::BootFailed {
@@ -580,15 +580,15 @@ mod tests {
         let e = PropelError::VersionMismatch {
             client: "abc".into(),
             daemon: "def".into(),
-            remedy: Some("propel vm upgrade --force".into()),
+            remedy: Some("propel-engine vm upgrade --force".into()),
         };
         assert_eq!(
             e.to_string(),
-            "version mismatch: client build abc, daemon build def; propel vm upgrade --force"
+            "version mismatch: client build abc, daemon build def; propel-engine vm upgrade --force"
         );
         assert_eq!(
             e.details().unwrap(),
-            json!({"client": "abc", "daemon": "def", "remedy": "propel vm upgrade --force"})
+            json!({"client": "abc", "daemon": "def", "remedy": "propel-engine vm upgrade --force"})
         );
         assert_eq!(e.exit_code(), 3);
     }
@@ -609,7 +609,7 @@ mod tests {
         );
         assert_eq!(
             msgs[15],
-            "propel spawn is not implemented in this build (planned: M3b)"
+            "propel-engine spawn is not implemented in this build (planned: M3b)"
         );
         assert_eq!(
             PropelError::RecipeInvalid {

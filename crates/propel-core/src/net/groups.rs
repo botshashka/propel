@@ -328,7 +328,7 @@ impl GroupManager<'_> {
             if let Err(e) = run(self.runner, &r.argv("-D"))
                 && run(self.runner, &r.argv("-C")).is_ok()
             {
-                crate::logln!("propel serve: network groups: host rule stays up: {e}");
+                crate::logln!("propel-engine serve: network groups: host rule stays up: {e}");
                 now.push(r.clone());
             }
         }
@@ -554,7 +554,7 @@ impl Groups {
                     st.netns.insert(n, Some(new));
                 }
                 Err(e) => {
-                    crate::logln!("propel serve: network groups: slot {n}: {e}");
+                    crate::logln!("propel-engine serve: network groups: slot {n}: {e}");
                     // Unknown now: the next change rewrites it.
                     st.netns.insert(n, None);
                     first.get_or_insert(e);
@@ -569,7 +569,7 @@ impl Groups {
         let (now, r) = mgr.sync_host(&st.host, &host);
         st.host = now;
         if let Err(e) = r {
-            crate::logln!("propel serve: network groups: host: {e}");
+            crate::logln!("propel-engine serve: network groups: host: {e}");
             first.get_or_insert(e);
         }
         // Only once its rules are down: nothing can bring a forgotten connection back.

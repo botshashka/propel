@@ -1,5 +1,5 @@
 # The cold-boot integration test on a real GitHub-hosted KVM runner (spec §8): the real guest init baked into
-# the rootfs by `sudo propel setup --ci`, then `propel debug boot` cold-boots Paper 26.3 b273 +
+# the rootfs by `sudo propel-engine setup --ci`, then `propel-engine debug boot` cold-boots Paper 26.3 b273 +
 # LuckPerms 5.5.71 (watch-files: true) + the bundled spark + PropelProbe:
 #
 # - SLP answers via `direct` (10.201.0.2:25565) and `host` (127.0.0.1:25600);
@@ -9,14 +9,14 @@
 # - `exec --expect` matches LuckPerms' coloured output after ANSI stripping;
 # - the guest opens no connection to the host end of its slot (10.201.0.1);
 # - `STEP +24h` returns READY rc=0 and the guest wall clock moves +24h;
-# - SIGKILL of the `propel debug boot` process leaves 0 firecracker processes within 1 s.
+# - SIGKILL of the `propel-engine debug boot` process leaves 0 firecracker processes within 1 s.
 #
-# Every job but `boot` talks to the daemon as `propel setup --ci` installs it: systemd's
+# Every job but `boot` talks to the daemon as `propel-engine setup --ci` installs it: systemd's
 # `propel.socket` starts `propel.service` on the first request.
 #
 # The `snapshot` job is spec §7.2 IT-1 and IT-11 (M3a scope) plus the API's own checks:
 # socket activation, the socket's and token's modes, `curl --unix-socket` health and an instance
-# round trip, bearer auth on 127.0.0.1:7171. Then `propel build` of the same server from a 3-line
+# round trip, bearer auth on 127.0.0.1:7171. Then `propel-engine build` of the same server from a 3-line
 # recipe — bake, snapshot, hot tier, the disk tier in the background, the second build `cached`,
 # the snapshot critical path on a cached bake ≤ 45 s; the disk tier rehydrates an evicted hot
 # tier byte for byte and a corrupted chunk is `restore_failed` naming it; prune GCs the store.
@@ -62,7 +62,7 @@
 # a lazy instance holds, and `snapshots prune --remote`.
 #
 # The `upgrade` job is IT-upgrade: the upgrade sequence (lima/install.sh's: `reset-failed`,
-# `propel setup`, restart) restarts the daemon with a 2 GiB hot snapshot in its hugetlbfs and
+# `propel-engine setup`, restart) restarts the daemon with a 2 GiB hot snapshot in its hugetlbfs and
 # its disk tier committed; the hot pages count as Propel's, the daemon starts first time and a
 # spawn right after restores from it. With a second hot snapshot and the rest of memory held by
 # hugepages outside Propel (swap off), the restart evicts the older hot tier (only one whose disk
@@ -169,7 +169,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: propel-kvm-it
-          path: target/dist/${{ env.TARGET }}/propel
+          path: target/dist/${{ env.TARGET }}/propel-engine
       # The payload once, for every job: Paper, LuckPerms and PropelProbe.jar (compiled against
       # Paper's patched libraries, with sqlite-jdbc from Maven Central). A dozen jobs fetching
       # them at once got 429s from the CDNs.
@@ -219,7 +219,7 @@ jobs:
         timeout-minutes: 10
         run: |
           chmod +x propel
-          ./propel version
+          ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^MemTotal' /proc/meminfo
           ls -l /dev/kvm
           # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
@@ -236,9 +236,9 @@ jobs:
         timeout-minutes: 10
         run: |
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
-          sudo ./propel setup --ci --json > setup.json
+          sudo ./propel-engine setup --ci --json > setup.json
           jq -c '{fresh, assets_hash, provider}' setup.json
-          want=$(./propel version --json | jq -r .guest_init_sha256)
+          want=$(./propel-engine version --json | jq -r .guest_init_sha256)
           test -n "$want" && test "$want" != null
           rootfs=$(sudo jq -r .rootfs.path /var/lib/propel/runtime/assets.lock.json)
           sudo debugfs -R "dump -p /sbin/propel-guest-init $RUNNER_TEMP/guest-init" "$rootfs"
@@ -265,7 +265,7 @@ jobs:
         timeout-minutes: 15
         run: |
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
-          sudo ./propel debug boot work/server --bake --image work/server.ext4 --json --timeout 600s \
+          sudo ./propel-engine debug boot work/server --bake --image work/server.ext4 --json --timeout 600s \
             > bake.json 2> bake.err || { cat bake.err; exit 1; }
           cat bake.err
           jq -c '{boot_ms: .booted.timings_ms.boot_ms, done_s: .booted.paper_done_secs, bake}' bake.json
@@ -279,7 +279,7 @@ jobs:
         run: |
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
           # Its own session, HUP ignored: the held boot must outlive this step's shell.
-          sudo setsid nohup ./propel debug boot work/server.ext4 --port 8123 --json --keep --timeout 300s \
+          sudo setsid nohup ./propel-engine debug boot work/server.ext4 --port 8123 --json --keep --timeout 300s \
             > boot.json 2> boot.err < /dev/null &
           job=$!
           for _ in $(seq 1 600); do
@@ -296,12 +296,12 @@ jobs:
           jq -e '.slp.version == "Paper 26.3" and .guest.mode == "run"' boot.json
           ok=0
           for i in 1 2 3; do
-            if ./propel ping 10.201.0.2:25565 --timeout 10s; then ok=1; break; fi
+            if ./propel-engine ping 10.201.0.2:25565 --timeout 10s; then ok=1; break; fi
             echo "ping $i failed"
           done
           test "$ok" = 1
           # `./sp …`: propel as root, talking to this instance.
-          printf '#!/bin/sh\nexec sudo env PROPEL_INSTANCE_DIR=%s %s/propel "$@"\n' "$(cat instance.dir)" "$PWD" > sp
+          printf '#!/bin/sh\nexec sudo env PROPEL_INSTANCE_DIR=%s %s/propel-engine "$@"\n' "$(cat instance.dir)" "$PWD" > sp
           chmod +x sp
 
       - name: SLP via direct and host
@@ -310,10 +310,10 @@ jobs:
           set -euo pipefail
           pgrep -a firecracker && pgrep -ax propel
           for a in 10.201.0.2:25565 127.0.0.1:25600; do
-            ./propel ping "$a" --json | tee -a slp.jsonl
+            ./propel-engine ping "$a" --json | tee -a slp.jsonl
           done
           jq -s -e 'length == 2 and all(.[]; .version == "Paper 26.3" and .protocol > 0)' slp.jsonl
-          ./propel ping 127.0.0.1:25600
+          ./propel-engine ping 127.0.0.1:25600
 
       - name: Gate A ladder at boot
         timeout-minutes: 5
@@ -403,7 +403,7 @@ jobs:
           test "$moved" -ge 86390 && test "$moved" -le 86460
           # Still serving afterwards.
           sleep 5
-          ./propel ping 127.0.0.1:25600 --json | jq -e '.version == "Paper 26.3"'
+          ./propel-engine ping 127.0.0.1:25600 --json | jq -e '.version == "Paper 26.3"'
           ./sp debug logs | sed 's/\x1b\[[0-9;]*m//g' > paper-after-step.log
           if grep -E "Can't keep up|Watchdog|Server thread dump" paper-after-step.log; then exit 1; fi
 
@@ -445,10 +445,10 @@ jobs:
           d=$(cat instance.dir)
           sudo ls -la "$d"
           sudo tail -n 50 "$d/fc.log"; sudo tail -n 80 "$d/serial.log"
-          sudo env PROPEL_INSTANCE_DIR="$d" timeout 20 ./propel debug control '{"op":"health"}'
-          sudo env PROPEL_INSTANCE_DIR="$d" timeout 20 ./propel debug logs | tail -n 60
-          sudo timeout 15 ./propel ping 10.201.0.2:25565
-          sudo timeout 20 tcpdump -ni pvh0 -c 20 'tcp port 25565' & sleep 1; ./propel ping 10.201.0.2:25565 --timeout 3s; wait
+          sudo env PROPEL_INSTANCE_DIR="$d" timeout 20 ./propel-engine debug control '{"op":"health"}'
+          sudo env PROPEL_INSTANCE_DIR="$d" timeout 20 ./propel-engine debug logs | tail -n 60
+          sudo timeout 15 ./propel-engine ping 10.201.0.2:25565
+          sudo timeout 20 tcpdump -ni pvh0 -c 20 'tcp port 25565' & sleep 1; ./propel-engine ping 10.201.0.2:25565 --timeout 3s; wait
 
       - name: summary
         timeout-minutes: 5
@@ -495,7 +495,7 @@ jobs:
         timeout-minutes: 10
         run: |
           chmod +x propel
-          ./propel version
+          ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^MemTotal' /proc/meminfo
           # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
           apt_install() {
@@ -506,7 +506,7 @@ jobs:
             return 1
           }
           apt_install e2fsprogs iproute2 iptables conntrack jq curl
-          sudo ./propel setup --ci --json | tee setup.json | jq -c '{fresh, assets_hash, provider, system}'
+          sudo ./propel-engine setup --ci --json | tee setup.json | jq -c '{fresh, assets_hash, provider, system}'
           mkdir -p work/lp
           # The 3-line recipe (spec §5.3) plus the LuckPerms warmup.
           cat > work/lp/propel.toml <<'TOML'
@@ -538,7 +538,7 @@ jobs:
           systemctl is-active propel.service
           test "$(systemctl show -p MainPID --value propel.service)" = "$(jq .pid health.json)"
           # A second run of setup changes nothing and leaves the daemon alone.
-          sudo ./propel setup --ci --json | jq -e '.system.socket_started == false'
+          sudo ./propel-engine setup --ci --json | jq -e '.system.socket_started == false'
           test "$(systemctl show -p MainPID --value propel.service)" = "$(jq .pid health.json)"
 
       - name: bearer auth on 127.0.0.1:7171
@@ -552,9 +552,9 @@ jobs:
           curl -s --max-time 30 http://127.0.0.1:7171/v1/health | jq -e '.error.code == "unauthorized"'
           test "$(code -H "Authorization: Bearer $(sudo cat /var/lib/propel/api-token)")" = 200
           # The CLI over TCP: PROPEL_API_TOKEN, exit 3 without it.
-          PROPEL_API_TOKEN="$(sudo cat /var/lib/propel/api-token)" ./propel --host http://127.0.0.1:7171 --json snapshots ls | jq -e 'type == "array"'
+          PROPEL_API_TOKEN="$(sudo cat /var/lib/propel/api-token)" ./propel-engine --host http://127.0.0.1:7171 --json snapshots ls | jq -e 'type == "array"'
           set +e
-          ./propel --host http://127.0.0.1:7171 --json snapshots ls 2> unauth.err
+          ./propel-engine --host http://127.0.0.1:7171 --json snapshots ls 2> unauth.err
           rc=$?
           set -e
           cat unauth.err
@@ -566,7 +566,7 @@ jobs:
         run: |
           set -euo pipefail
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
-          sudo ./propel --json build work/lp > build1.json 2> build1.err || { cat build1.err; exit 1; }
+          sudo ./propel-engine --json build work/lp > build1.json 2> build1.err || { cat build1.err; exit 1; }
           cat build1.err
           jq -c '{id, name, cached, stats, hot: .artifacts.mem.tiers.hot, disk: .artifacts.mem.tiers.disk}' build1.json
           jq -e '(.cached // false) == false and .state == "ready" and .name == "lp-demo"' build1.json
@@ -578,7 +578,7 @@ jobs:
           # The daemon compresses the disk tier after the build returns.
           for _ in $(seq 1 600); do
             # shellcheck disable=SC2024 # the output files belong to the runner user, not root
-            sudo ./propel --json snapshots inspect "$id" > inspect1.json
+            sudo ./propel-engine --json snapshots inspect "$id" > inspect1.json
             if jq -e '.artifacts.mem.tiers.disk.state == "ready"' inspect1.json > /dev/null; then break; fi
             sleep 0.5
           done
@@ -612,10 +612,10 @@ jobs:
         run: |
           set -euo pipefail
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
-          sudo ./propel --json build work/lp --locked > build2.json 2> build2.err || { cat build2.err; exit 1; }
+          sudo ./propel-engine --json build work/lp --locked > build2.json 2> build2.err || { cat build2.err; exit 1; }
           jq -e --arg id "$SNAP" '.cached == true and .id == $id' build2.json
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
-          sudo ./propel --json build --recipe work/lp/propel.toml --force > build3.json 2> build3.err \
+          sudo ./propel-engine --json build --recipe work/lp/propel.toml --force > build3.json 2> build3.err \
             || { cat build3.err; exit 1; }
           cat build3.err
           jq -c '{id, stats}' build3.json
@@ -628,13 +628,13 @@ jobs:
           echo "SNAP3=$snap3" >> "$GITHUB_ENV"
           # IT-11 below needs its disk tier, which the daemon finishes in the background.
           for _ in $(seq 1 600); do
-            sudo ./propel --json snapshots inspect "$snap3" | jq -e '.artifacts.mem.tiers.disk.state == "ready"' > /dev/null && break
+            sudo ./propel-engine --json snapshots inspect "$snap3" | jq -e '.artifacts.mem.tiers.disk.state == "ready"' > /dev/null && break
             sleep 0.5
           done
-          sudo ./propel --json snapshots inspect "$snap3" | jq -e '.artifacts.mem.tiers.disk.state == "ready"'
-          sudo ./propel snapshots ls
-          sudo ./propel snapshots inspect lp-demo
-          sudo ./propel --json snapshots ls | jq -e 'length == 2 and all(.[]; .eligible == true and .hot_state == "present")'
+          sudo ./propel-engine --json snapshots inspect "$snap3" | jq -e '.artifacts.mem.tiers.disk.state == "ready"'
+          sudo ./propel-engine snapshots ls
+          sudo ./propel-engine snapshots inspect lp-demo
+          sudo ./propel-engine --json snapshots ls | jq -e 'length == 2 and all(.[]; .eligible == true and .hot_state == "present")'
 
       - name: curl --unix-socket POST /v1/instances round-trips
         timeout-minutes: 5
@@ -646,7 +646,7 @@ jobs:
           jq -c '{id, state, slot, ports, timings_ms}' inst.json
           jq -e '.state == "ready" and (.id | startswith("ins_")) and .timings_ms.api_to_ready > 0' inst.json
           id=$(jq -r .id inst.json)
-          ./propel ping "$(jq -r '.ports[0].host' inst.json)" --json | jq -e '.version == "Paper 26.3"'
+          ./propel-engine ping "$(jq -r '.ports[0].host' inst.json)" --json | jq -e '.version == "Paper 26.3"'
           api "http://propel/v1/instances/$id" | jq -e --arg id "$id" '.id == $id and .state == "ready"'
           api -X DELETE "http://propel/v1/instances/$id" | tee del.json; echo
           api "http://propel/v1/instances?all=true" | jq -e 'length == 0'
@@ -664,15 +664,15 @@ jobs:
           hot=$(jq -r .artifacts.mem.tiers.hot.path build3.json)
           want=$(sudo sha256sum "$hot" | cut -d' ' -f1)
           sudo rm "$hot"
-          sudo ./propel --json snapshots ls | jq -e --arg id "$SNAP3" '.[] | select(.id == $id) | .hot_state == "missing"'
+          sudo ./propel-engine --json snapshots ls | jq -e --arg id "$SNAP3" '.[] | select(.id == $id) | .hot_state == "missing"'
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
-          sudo ./propel --json snapshots warm "$SNAP3" > warm.json
+          sudo ./propel-engine --json snapshots warm "$SNAP3" > warm.json
           jq . warm.json
           jq -e '.rehydrated == true and .verified_chunks > 0 and .timings_ms.warm > 0' warm.json
           got=$(sudo sha256sum "$hot" | cut -d' ' -f1)
           echo "hot tier sha256 before $want, after $got"
           test "$got" = "$want"
-          sudo ./propel --json snapshots warm "$SNAP3" | jq -e '.rehydrated == false'
+          sudo ./propel-engine --json snapshots warm "$SNAP3" | jq -e '.rehydrated == false'
 
       - name: IT-11 a corrupted chunk is restore_failed naming the chunk
         timeout-minutes: 5
@@ -689,7 +689,7 @@ jobs:
           sudo rm "$(jq -r .artifacts.mem.tiers.hot.path build3.json)"
           set +e
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
-          sudo ./propel --json snapshots warm "$SNAP3" > warm-bad.json 2> warm-bad.err
+          sudo ./propel-engine --json snapshots warm "$SNAP3" > warm-bad.json 2> warm-bad.err
           rc=$?
           set -e
           cat warm-bad.err
@@ -698,22 +698,22 @@ jobs:
             '.error.code == "restore_failed" and (.error.message | contains($want))' warm-bad.err
           test ! -e "$(jq -r .artifacts.mem.tiers.hot.path build3.json)"
           # prune --verify finds it too.
-          sudo ./propel --json snapshots prune --verify --dry-run | tee prune-verify.json
+          sudo ./propel-engine --json snapshots prune --verify --dry-run | tee prune-verify.json
           jq -e --arg id "$SNAP3" 'any(.removed[]; . == $id)' prune-verify.json
 
       - name: prune GCs the store
         timeout-minutes: 5
         run: |
           set -euo pipefail
-          sudo ./propel snapshots rm "$SNAP3"
-          sudo ./propel snapshots rm lp-demo
-          sudo ./propel --json snapshots prune | tee prune.json
+          sudo ./propel-engine snapshots rm "$SNAP3"
+          sudo ./propel-engine snapshots rm lp-demo
+          sudo ./propel-engine --json snapshots prune | tee prune.json
           jq -e '.freed_bytes > 0 and (.removed | any(startswith("images/"))) and (.removed | any(startswith("blobs/")))' prune.json
           test -z "$(sudo ls -A /var/lib/propel/images)"
           test -z "$(sudo ls -A /var/lib/propel/blobs/sha256)"
           test -z "$(sudo ls -A /var/lib/propel/snapshots | grep -v '^.staging$' || true)"
           test -z "$(sudo find /run/propel/hugetlbfs /run/propel/shm/hot -type f 2>/dev/null || true)"
-          sudo ./propel snapshots ls
+          sudo ./propel-engine snapshots ls
 
       - name: diagnostics
         timeout-minutes: 10
@@ -733,7 +733,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "### propel build (IT-1, IT-11) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
+            echo "### propel-engine build (IT-1, IT-11) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
             echo '```'
             jq -r '"cold build: bake_ms=\(.stats.bake_ms) boot_to_ready_ms=\(.stats.boot_to_ready_ms) warmup_ms=\(.stats.warmup_ms) warmup_join_ms=\(.stats.warmup_join_ms) (join→Play \(.stats.warmup_join_play_ms)) settle_ms=\(.stats.settle_ms) prep_ms=\(.stats.prep_ms) snapshot_create_ms=\(.stats.snapshot_create_ms) hot_copy_ms=\(.stats.hot_copy_ms) (alloc \(.stats.hot_alloc_ms)) critical_path_ms=\(.stats.critical_path_ms) disk_tier_ms=\(.stats.disk_tier_ms) (background)"' inspect1.json 2>/dev/null || true
             jq -r '"daemon: health pid \(.pid), \(.slots.total) slots pre-built, reconcile \(.reconcile | tostring)"' health.json 2>/dev/null || true
@@ -792,7 +792,7 @@ jobs:
         timeout-minutes: 10
         run: |
           chmod +x propel
-          ./propel version
+          ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
           # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
@@ -804,10 +804,10 @@ jobs:
             return 1
           }
           apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
-          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider, kvm_msr_reports: .system.kvm_msr_reports}'
+          sudo ./propel-engine setup --ci --json | jq -c '{fresh, assets_hash, provider, kvm_msr_reports: .system.kvm_msr_reports}'
           echo "report_ignored_msrs=$(cat /sys/module/kvm/parameters/report_ignored_msrs)"
           {
-            echo "PROPEL=$PWD/propel"
+            echo "PROPEL=$PWD/propel-engine"
             echo "IT=$RUNNER_TEMP/it"
             echo "RUNNER_LABEL=${{ matrix.lane }}/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
           } >> "$GITHUB_ENV"
@@ -949,7 +949,7 @@ jobs:
         timeout-minutes: 10
         run: |
           chmod +x propel
-          ./propel version
+          ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
           # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
@@ -961,9 +961,9 @@ jobs:
             return 1
           }
           apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
-          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          sudo ./propel-engine setup --ci --json | jq -c '{fresh, assets_hash, provider}'
           {
-            echo "PROPEL=$PWD/propel"
+            echo "PROPEL=$PWD/propel-engine"
             echo "IT=$RUNNER_TEMP/it"
             echo "RUNNER_LABEL=daemon/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
           } >> "$GITHUB_ENV"
@@ -1054,7 +1054,7 @@ jobs:
         timeout-minutes: 10
         run: |
           chmod +x propel
-          ./propel version
+          ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
           # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
@@ -1066,9 +1066,9 @@ jobs:
             return 1
           }
           apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
-          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          sudo ./propel-engine setup --ci --json | jq -c '{fresh, assets_hash, provider}'
           {
-            echo "PROPEL=$PWD/propel"
+            echo "PROPEL=$PWD/propel-engine"
             echo "IT=$RUNNER_TEMP/it"
             echo "RUNNER_LABEL=durable/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
           } >> "$GITHUB_ENV"
@@ -1161,7 +1161,7 @@ jobs:
         timeout-minutes: 10
         run: |
           chmod +x propel
-          ./propel version
+          ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
           # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
@@ -1173,9 +1173,9 @@ jobs:
             return 1
           }
           apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
-          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          sudo ./propel-engine setup --ci --json | jq -c '{fresh, assets_hash, provider}'
           {
-            echo "PROPEL=$PWD/propel"
+            echo "PROPEL=$PWD/propel-engine"
             echo "IT=$RUNNER_TEMP/it"
             echo "RUNNER_LABEL=gateway/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
           } >> "$GITHUB_ENV"
@@ -1272,7 +1272,7 @@ jobs:
         timeout-minutes: 10
         run: |
           chmod +x propel
-          ./propel version
+          ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
           # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
@@ -1284,9 +1284,9 @@ jobs:
             return 1
           }
           apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
-          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          sudo ./propel-engine setup --ci --json | jq -c '{fresh, assets_hash, provider}'
           {
-            echo "PROPEL=$PWD/propel"
+            echo "PROPEL=$PWD/propel-engine"
             echo "IT=$RUNNER_TEMP/it"
             echo "RUNNER_LABEL=variants/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
           } >> "$GITHUB_ENV"
@@ -1370,7 +1370,7 @@ jobs:
         timeout-minutes: 10
         run: |
           chmod +x propel
-          ./propel version
+          ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
           # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
@@ -1382,9 +1382,9 @@ jobs:
             return 1
           }
           apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
-          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          sudo ./propel-engine setup --ci --json | jq -c '{fresh, assets_hash, provider}'
           {
-            echo "PROPEL=$PWD/propel"
+            echo "PROPEL=$PWD/propel-engine"
             echo "IT=$RUNNER_TEMP/it"
             echo "RUNNER_LABEL=network/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
           } >> "$GITHUB_ENV"
@@ -1466,7 +1466,7 @@ jobs:
         timeout-minutes: 10
         run: |
           chmod +x propel
-          ./propel version
+          ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
           # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
@@ -1480,9 +1480,9 @@ jobs:
           apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
           # IT-19's shaped link (tc netem).
           sudo modprobe sch_netem || { apt_install "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem; }
-          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          sudo ./propel-engine setup --ci --json | jq -c '{fresh, assets_hash, provider}'
           {
-            echo "PROPEL=$PWD/propel"
+            echo "PROPEL=$PWD/propel-engine"
             echo "IT=$RUNNER_TEMP/it"
             echo "RUNNER_LABEL=remote/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
           } >> "$GITHUB_ENV"
@@ -1580,7 +1580,7 @@ jobs:
         timeout-minutes: 10
         run: |
           chmod +x propel
-          ./propel version
+          ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
           # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
@@ -1592,9 +1592,9 @@ jobs:
             return 1
           }
           apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
-          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          sudo ./propel-engine setup --ci --json | jq -c '{fresh, assets_hash, provider}'
           {
-            echo "PROPEL=$PWD/propel"
+            echo "PROPEL=$PWD/propel-engine"
             echo "IT=$RUNNER_TEMP/it"
             echo "RUNNER_LABEL=upgrade/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
           } >> "$GITHUB_ENV"
@@ -1680,7 +1680,7 @@ jobs:
         timeout-minutes: 10
         run: |
           chmod +x propel
-          ./propel version
+          ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|MemAvailable|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
           # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
@@ -1692,9 +1692,9 @@ jobs:
             return 1
           }
           apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography zstd
-          sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          sudo ./propel-engine setup --ci --json | jq -c '{fresh, assets_hash, provider}'
           {
-            echo "PROPEL=$PWD/propel"
+            echo "PROPEL=$PWD/propel-engine"
             echo "IT=$RUNNER_TEMP/it"
             echo "RUNNER_LABEL=tight/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
           } >> "$GITHUB_ENV"
@@ -1777,7 +1777,7 @@ jobs:
         timeout-minutes: 10
         run: |
           chmod +x propel
-          ./propel version
+          ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^MemTotal' /proc/meminfo
           # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
           apt_install() {
@@ -1789,14 +1789,14 @@ jobs:
           }
           apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
           # This runner has KVM: gVisor only because setup forces it (into the unit too).
-          sudo ./propel setup --ci --backend gvisor --json | jq -c '{fresh, backend, assets_hash, provider}'
-          sudo ./propel setup --ci --backend gvisor --json | jq -e '.backend == "gvisor"' > /dev/null
+          sudo ./propel-engine setup --ci --backend gvisor --json | jq -c '{fresh, backend, assets_hash, provider}'
+          sudo ./propel-engine setup --ci --backend gvisor --json | jq -e '.backend == "gvisor"' > /dev/null
           grep -q -- '--backend gvisor' /etc/systemd/system/propel.service
           # Doctor checks Firecracker here unless asked for gVisor.
-          sudo ./propel doctor --backend gvisor | tee "$RUNNER_TEMP/doctor.txt"
+          sudo ./propel-engine doctor --backend gvisor | tee "$RUNNER_TEMP/doctor.txt"
           grep -q 'gVisor (--backend gvisor; no page sharing' "$RUNNER_TEMP/doctor.txt"
           {
-            echo "PROPEL=$PWD/propel"
+            echo "PROPEL=$PWD/propel-engine"
             echo "IT=$RUNNER_TEMP/it"
             echo "RUNNER_LABEL=gvisor-x64/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
           } >> "$GITHUB_ENV"
@@ -1877,8 +1877,8 @@ jobs:
       - name: runner
         timeout-minutes: 10
         run: |
-          cp target/dist/aarch64-unknown-linux-musl/propel propel
-          ./propel version
+          cp target/dist/aarch64-unknown-linux-musl/propel-engine propel-engine
+          ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^MemTotal' /proc/meminfo
           # IT-21b is the host gVisor exists for: no KVM at all, and `auto` picks gVisor.
           if [ -e /dev/kvm ]; then
@@ -1894,15 +1894,15 @@ jobs:
             return 1
           }
           apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
-          sudo ./propel setup --ci --json | jq -c '{fresh, backend, assets_hash, provider}'
-          sudo ./propel setup --ci --json | jq -e '.backend == "gvisor"' > /dev/null
+          sudo ./propel-engine setup --ci --json | jq -c '{fresh, backend, assets_hash, provider}'
+          sudo ./propel-engine setup --ci --json | jq -e '.backend == "gvisor"' > /dev/null
           if grep -- '--backend' /etc/systemd/system/propel.service; then
             echo "::error::auto setup forced a backend into the unit"; exit 1
           fi
-          sudo ./propel doctor | tee "$RUNNER_TEMP/doctor.txt"
+          sudo ./propel-engine doctor | tee "$RUNNER_TEMP/doctor.txt"
           grep -q 'no KVM: gVisor (no page sharing, ~1.5 GiB per Paper instance)' "$RUNNER_TEMP/doctor.txt"
           {
-            echo "PROPEL=$PWD/propel"
+            echo "PROPEL=$PWD/propel-engine"
             echo "IT=$RUNNER_TEMP/it"
             echo "RUNNER_LABEL=gvisor-arm64/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
           } >> "$GITHUB_ENV"

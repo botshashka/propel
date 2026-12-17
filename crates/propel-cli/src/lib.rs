@@ -1,4 +1,4 @@
-//! The `propel` CLI. [`run`] is the whole program, with its output streams injected so tests can
+//! The `propel-engine` CLI. [`run`] is the whole program, with its output streams injected so tests can
 //! drive it in-process; `main` only wires stdio and the exit code.
 
 pub mod bridge;
@@ -8,7 +8,6 @@ pub(crate) mod client;
 pub(crate) mod connect;
 pub mod ctx;
 pub(crate) mod debug;
-pub mod external;
 pub(crate) mod host;
 pub(crate) mod instances;
 pub mod lima;
@@ -64,7 +63,7 @@ impl Out {
     }
 }
 
-/// Runs `propel` with `args` (including argv[0]) on the real machine and terminal; returns the
+/// Runs `propel-engine` with `args` (including argv[0]) on the real machine and terminal; returns the
 /// exit code.
 pub fn run<I, T>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> u8
 where
@@ -106,11 +105,8 @@ where
         Ok(c) => c,
         Err(e) => return clap_error(&e, args.iter().any(|a| a == "--json"), out, err),
     };
-    // Everything after a plugin's name is the plugin's, but if there is no such plugin, propel is
-    // the one to answer, and `--json` there still asks for a JSON error.
-    let plugin_json = matches!(&cli.cmd, Cmd::External(a) if a.iter().any(|a| a == "--json"));
     let o = Out {
-        json: cli.global.json || plugin_json,
+        json: cli.global.json,
         quiet: cli.global.quiet,
         verbose: cli.global.verbose,
         ui: term,
@@ -241,7 +237,7 @@ pub fn hint(e: &PropelError) -> Option<String> {
         return Some(h.to_owned());
     }
     match e.code() {
-        ErrorCode::SnapshotStale => Some("propel spawn --rebuild-stale".into()),
+        ErrorCode::SnapshotStale => Some("propel-engine spawn --rebuild-stale".into()),
         _ => None,
     }
 }
@@ -272,7 +268,7 @@ pub(crate) fn emit_json<T: Serialize>(out: &mut dyn Write, v: &T) -> Result<()> 
 }
 
 /// What helps when the macOS VM is out of memory for another instance.
-pub(crate) const MAC_MEMORY_HINT: &str = "propel vm config --memory 8GiB";
+pub(crate) const MAC_MEMORY_HINT: &str = "propel-engine vm config --memory 8GiB";
 
 /// `e` with [`MAC_MEMORY_HINT`] when it is the bridged daemon running out of memory
 /// (`capacity_exhausted` for anything but its instance slots) and has no hint of its own.
@@ -385,11 +381,11 @@ fn dispatch_cmd(cli: &Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn
         Cmd::Vm(c) => match &ctx.bridge {
             Some(b) => vm::run(b.as_ref(), c, o, out, err),
             None => Err(PropelError::EnvUnsupported {
-                message: "`propel vm` manages the macOS Lima bridge and the Windows WSL2 bridge".into(),
-                remedy: Some("on Linux the daemon runs natively: `sudo propel setup`".into()),
+                message: "`propel-engine vm` manages the macOS Lima bridge and the Windows WSL2 bridge"
+                    .into(),
+                remedy: Some("on Linux the daemon runs natively: `sudo propel-engine setup`".into()),
             }),
         },
-        Cmd::External(args) => Err(external::run(&ctx.plugins, &cli.global, args)),
     }
 }
 
@@ -408,7 +404,7 @@ fn version(o: Out, out: &mut dyn Write) -> Result<()> {
     };
     writeln!(
         out,
-        "propel {}\n  build       {}\n  api         v{}\n  agent       {}\n  guest-init  {init}",
+        "propel-engine {}\n  build       {}\n  api         v{}\n  agent       {}\n  guest-init  {init}",
         v.version, v.build_id, v.api, v.agent_sha256
     )
     .map_err(PropelError::internal)?;
@@ -524,10 +520,10 @@ pub(crate) fn init_next(dir: &Path) -> String {
     } else {
         format!("cd {} && ", dir.display())
     };
-    format!("next: {cd}propel build && propel spawn")
+    format!("next: {cd}propel-engine build && propel-engine spawn")
 }
 
-/// Resolves `propel build [RECIPE]` to a file: a directory means `<dir>/propel.toml`.
+/// Resolves `propel-engine build [RECIPE]` to a file: a directory means `<dir>/propel.toml`.
 pub fn recipe_path(arg: &Path) -> PathBuf {
     if arg.is_dir() {
         arg.join(recipe::RECIPE_FILE)

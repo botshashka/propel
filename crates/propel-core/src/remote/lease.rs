@@ -159,7 +159,7 @@ impl Leases {
         // PUT can't land before this DELETE and be removed by it.
         if let Err(e) = self.os.delete(&lease_key(&self.cfg, snapshot, &self.host)) {
             // It lapses within TTL anyway.
-            crate::logln!("propel serve: warning: removing the lease on {snapshot}: {e}");
+            crate::logln!("propel-engine serve: warning: removing the lease on {snapshot}: {e}");
         }
         drop(held);
     }
@@ -182,7 +182,7 @@ impl Leases {
             drop(held);
             match r {
                 Ok(()) => ok += 1,
-                Err(e) => crate::logln!("propel serve: warning: renewing the lease on {s}: {e}"),
+                Err(e) => crate::logln!("propel-engine serve: warning: renewing the lease on {s}: {e}"),
             }
         }
         ok

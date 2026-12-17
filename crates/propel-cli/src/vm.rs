@@ -1,7 +1,7 @@
-//! `propel vm start|stop|status|shell|destroy|config|upgrade` (spec §5.1, §5.5, §5.6): managing
+//! `propel-engine vm start|stop|status|shell|destroy|config|upgrade` (spec §5.1, §5.5, §5.6): managing
 //! the VM the daemon runs in — `propel-vm` (Lima) on macOS, the `propel` WSL2 distro on Windows —
-//! through its [`VmBridge`]; plus the bridge's rows of `propel doctor` and the rendering of
-//! `propel setup` there.
+//! through its [`VmBridge`]; plus the bridge's rows of `propel-engine doctor` and the rendering of
+//! `propel-engine setup` there.
 
 use crate::bridge::{IdleTimeout, Machine, Policy, SetupReport, VmBridge, VmStatus};
 use crate::cli::VmCmd;
@@ -14,7 +14,7 @@ use std::io::Write;
 use std::time::Duration;
 
 pub fn run(b: &dyn VmBridge, c: &VmCmd, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
-    // On a terminal, what takes a while (starting the VM, an upgrade's `propel --quiet setup`
+    // On a terminal, what takes a while (starting the VM, an upgrade's `propel-engine --quiet setup`
     // and restart) is a live spinner phase with a timer; elsewhere, one line per message.
     // `vm shell` hands the terminal over: no spinner there.
     let shell = matches!(c, VmCmd::Shell { .. });
@@ -115,7 +115,7 @@ fn run_with(b: &dyn VmBridge, c: &VmCmd, say: &mut dyn FnMut(&str)) -> Result<Do
 fn not_set_up(b: &dyn VmBridge) -> PropelError {
     PropelError::NotFound {
         kind: b.kind().into(),
-        id: format!("{} (run `propel setup` to create it)", b.name()),
+        id: format!("{} (run `propel-engine setup` to create it)", b.name()),
     }
 }
 
@@ -177,7 +177,7 @@ fn stop(b: &dyn VmBridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<()> 
     }
     if !force && let Some(what) = busy(b) {
         return Err(PropelError::InvalidArgument(format!(
-            "{vm} runs {what}; stopping it ends them: `propel vm stop --force`"
+            "{vm} runs {what}; stopping it ends them: `propel-engine vm stop --force`"
         )));
     }
     say(&format!("Stopping {vm}…"));
@@ -206,7 +206,7 @@ fn destroy(b: &dyn VmBridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<D
     let vm = b.name();
     if !force {
         return Err(PropelError::InvalidArgument(format!(
-            "this deletes {vm} with every snapshot, image and instance in it, with no undo: `propel vm destroy --force`"
+            "this deletes {vm} with every snapshot, image and instance in it, with no undo: `propel-engine vm destroy --force`"
         )));
     }
     let deleted = b.machine()?.is_some();
@@ -244,7 +244,7 @@ fn show_destroyed(d: &Destroyed, o: Out, out: &mut dyn Write) -> Result<()> {
     line(
         out,
         if d.deleted {
-            format!("Deleted {}. `propel setup` creates it again.", d.name)
+            format!("Deleted {}. `propel-engine setup` creates it again.", d.name)
         } else {
             format!("{} doesn't exist; nothing to delete.", d.name)
         },
@@ -282,11 +282,13 @@ fn set_idle(b: &dyn VmBridge, t: IdleTimeout, say: &mut dyn FnMut(&str)) -> Resu
     }
     if let Some(what) = busy(b) {
         return Err(PropelError::InvalidArgument(format!(
-            "{vm} runs {what}; a new idle timeout restarts its daemon and ends them: let them finish or `propel kill --all`, then this again"
+            "{vm} runs {what}; a new idle timeout restarts its daemon and ends them: let them finish or `propel-engine kill --all`, then this again"
         )));
     }
     say(&match t {
-        IdleTimeout::Off => format!("Turning {vm}'s idle timeout off (it runs until `propel vm stop`)…"),
+        IdleTimeout::Off => {
+            format!("Turning {vm}'s idle timeout off (it runs until `propel-engine vm stop`)…")
+        }
         IdleTimeout::After(d) => format!("Setting {vm} to {} after {d} unused…", b.idle_end()),
     });
     b.set_idle_timeout(t)
@@ -320,7 +322,7 @@ fn upgrade(b: &dyn VmBridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<(
                 client: b.build_id().to_owned(),
                 daemon: h.build_id,
                 remedy: Some(format!(
-                    "{vm} runs {what}; upgrading restarts the daemon and ends them: `propel vm upgrade --force`"
+                    "{vm} runs {what}; upgrading restarts the daemon and ends them: `propel-engine vm upgrade --force`"
                 )),
             });
         } else {
@@ -341,7 +343,10 @@ fn upgrade(b: &dyn VmBridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<(
 /// `vm status` (and what the other `vm` commands print when done).
 pub fn status_lines(s: &VmStatus) -> Vec<String> {
     if s.status == "absent" {
-        return vec![format!("{} is not set up: `propel setup` creates it.", s.name)];
+        return vec![format!(
+            "{} is not set up: `propel-engine setup` creates it.",
+            s.name
+        )];
     }
     let shape = match (s.cpus, s.memory_gib, s.disk_gib) {
         (Some(c), Some(m), Some(d)) => format!("  ·  {c} CPUs, {m} GiB memory, {d} GiB disk"),
@@ -350,7 +355,7 @@ pub fn status_lines(s: &VmStatus) -> Vec<String> {
     let mut v = vec![format!("{}  {}{shape}", s.name, s.status)];
     match (&s.daemon, &s.daemon_error) {
         (Some(d), _) => v.push(format!(
-            "  daemon  propel {} (build {}{}), {} instance(s), {} build(s) running",
+            "  daemon  propel-engine {} (build {}{}), {} instance(s), {} build(s) running",
             d.version,
             d.build_id,
             if d.current { "" } else { ", not this build's" },
@@ -396,7 +401,7 @@ fn show(s: &VmStatus, o: Out, out: &mut dyn Write) -> Result<()> {
     status_lines(s).into_iter().try_for_each(|l| line(out, l))
 }
 
-/// The bridge's rows of `propel doctor` on macOS and Windows: the embedded daemon, the VM and
+/// The bridge's rows of `propel-engine doctor` on macOS and Windows: the embedded daemon, the VM and
 /// its daemon (and, on WSL2, the backend it chose). No side effects: nothing is started.
 pub fn doctor_checks(b: &dyn VmBridge, tool_ok: bool) -> Vec<Check> {
     let (vm, kind, payload) = (b.name(), b.kind(), b.payload());
@@ -442,7 +447,9 @@ pub fn doctor_checks(b: &dyn VmBridge, tool_ok: bool) -> Vec<Check> {
         }
     };
     v.push(match s.status.as_str() {
-        "absent" => Check::new(vm, kind, Status::Warn, format!("{vm} is not set up")).fix("propel setup"),
+        "absent" => {
+            Check::new(vm, kind, Status::Warn, format!("{vm} is not set up")).fix("propel-engine setup")
+        }
         "running" => Check::new(vm, kind, Status::Pass, status_lines(&s)[0].clone()),
         "stopped" => Check::new(
             vm,
@@ -451,7 +458,7 @@ pub fn doctor_checks(b: &dyn VmBridge, tool_ok: bool) -> Vec<Check> {
             format!("{} (asleep: the next command starts it)", status_lines(&s)[0]),
         ),
         other => Check::new(vm, kind, Status::Fail, format!("{vm} is {other}"))
-            .fix("propel vm stop --force && propel vm start"),
+            .fix("propel-engine vm stop --force && propel-engine vm start"),
     });
     v.push(match (&s.daemon, &s.daemon_error) {
         (Some(d), _) if d.current => Check::new(
@@ -465,14 +472,14 @@ pub fn doctor_checks(b: &dyn VmBridge, tool_ok: bool) -> Vec<Check> {
             "Daemon",
             Status::Warn,
             format!(
-                "build {}, not this propel's {} (upgraded automatically once idle)",
+                "build {}, not this propel-engine's {} (upgraded automatically once idle)",
                 d.build_id,
                 b.build_id()
             ),
         )
-        .fix("propel vm upgrade"),
+        .fix("propel-engine vm upgrade"),
         (None, Some(e)) => Check::new("daemon", "Daemon", Status::Fail, format!("not answering: {e}"))
-            .fix("propel vm stop --force && propel vm start"),
+            .fix("propel-engine vm stop --force && propel-engine vm start"),
         (None, None) => Check::new("daemon", "Daemon", Status::Skip, "starts with the VM"),
     });
     match s.daemon.as_ref().and_then(|d| d.backend.as_deref()) {
@@ -487,7 +494,7 @@ pub fn doctor_checks(b: &dyn VmBridge, tool_ok: bool) -> Vec<Check> {
     v
 }
 
-/// `propel setup` on macOS and Windows, for humans.
+/// `propel-engine setup` on macOS and Windows, for humans.
 pub fn setup_lines(r: &SetupReport, st: crate::ui::Style) -> Vec<String> {
     let vm = match (r.created, r.started) {
         (true, _) => "created and started",
@@ -528,7 +535,7 @@ pub fn setup_lines(r: &SetupReport, st: crate::ui::Style) -> Vec<String> {
         st.ok("Setup complete"),
         st.ok(format!("{:.1}s", r.elapsed_ms as f64 / 1e3)),
         st.dim("next:"),
-        st.accent("propel init --accept-eula && propel build && propel spawn")
+        st.accent("propel-engine init --accept-eula && propel-engine build && propel-engine spawn")
     ));
     v
 }

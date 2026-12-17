@@ -12,7 +12,7 @@ struct Run {
 fn propel(args: &[&str]) -> Run {
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let argv = std::iter::once("propel").chain(args.iter().copied());
+    let argv = std::iter::once("propel-engine").chain(args.iter().copied());
     let code = run(argv, &mut out, &mut err);
     Run {
         code,
@@ -21,11 +21,11 @@ fn propel(args: &[&str]) -> Run {
     }
 }
 
-/// `propel ARGS` against a test machine under `d` ([`Ctx::for_tests`]).
+/// `propel-engine ARGS` against a test machine under `d` ([`Ctx::for_tests`]).
 fn run_in(d: &std::path::Path, args: &[&str]) -> Run {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run_with(
-        std::iter::once("propel").chain(args.iter().copied()),
+        std::iter::once("propel-engine").chain(args.iter().copied()),
         || Ok(crate::ctx::Ctx::for_tests(d)),
         &mut out,
         &mut err,
@@ -88,7 +88,7 @@ fn version_human_lists_every_digest() {
     assert_eq!(r.code, 0);
     assert!(
         r.out
-            .starts_with(&format!("propel {}\n", env!("CARGO_PKG_VERSION")))
+            .starts_with(&format!("propel-engine {}\n", env!("CARGO_PKG_VERSION")))
     );
     assert!(r.out.contains(&pinned_agent_sha()));
     assert!(r.out.contains("api         v1"));
@@ -165,13 +165,18 @@ fn help_and_clap_version_exit_zero_and_list_every_command() {
     for g in ["--json", "--host", "--quiet", "--verbose"] {
         assert!(r.out.contains(g), "missing {g}");
     }
-    // Plugins are explained, not listed as a command.
-    assert!(r.out.contains("`propel-NAME`"), "{}", r.out);
-    assert!(!r.out.to_lowercase().contains("external"), "{}", r.out);
+    // No plugin dispatch: the front door `propel` owns modules.
+    assert!(r.out.starts_with("Instant"), "{}", r.out);
+    assert!(
+        r.out.contains("Usage: propel-engine [OPTIONS] <COMMAND>"),
+        "{}",
+        r.out
+    );
+    assert!(!r.out.contains("plugin"), "{}", r.out);
     let v = propel(&["--version"]);
     assert_eq!(
         (v.code, v.out.trim()),
-        (0, format!("propel {}", env!("CARGO_PKG_VERSION")).as_str())
+        (0, format!("propel-engine {}", env!("CARGO_PKG_VERSION")).as_str())
     );
     assert_eq!(propel(&["snapshots", "--help"]).code, 0);
 }
@@ -267,7 +272,7 @@ fn serve_checks_everything_before_it_starts() {
         let r = serve(true, args);
         assert_eq!(r.code, 8, "{args:?}: {}", r.err);
         assert!(
-            r.err.contains("no runtime assets") && r.err.contains("sudo propel setup"),
+            r.err.contains("no runtime assets") && r.err.contains("sudo propel-engine setup"),
             "{}",
             r.err
         );
@@ -287,7 +292,8 @@ fn serve_plans_its_listeners_and_host_summary() {
     let mut ctx = Ctx::for_tests(d.path());
     ctx.fake_probe = Some(crate::ctx::load_fake_probe(Path::new(ready)).unwrap());
     let args = |argv: &[&str]| {
-        let cli = Cli::try_parse_from(["propel", "serve"].into_iter().chain(argv.iter().copied())).unwrap();
+        let cli =
+            Cli::try_parse_from(["propel-engine", "serve"].into_iter().chain(argv.iter().copied())).unwrap();
         let Cmd::Serve(a) = cli.cmd else { panic!() };
         a
     };
@@ -353,7 +359,7 @@ fn serve_plans_its_listeners_and_host_summary() {
     );
     assert_eq!(bad(&["--remote-url", "ftp://h/b"]), ErrorCode::InvalidArgument);
     // The store's flags need --remote-url.
-    assert!(Cli::try_parse_from(["propel", "serve", "--remote-push-hibernate"]).is_err());
+    assert!(Cli::try_parse_from(["propel-engine", "serve", "--remote-push-hibernate"]).is_err());
     let l = crate::serve::listen_config(&ctx, &args(&["--http", "off"]), None).unwrap();
     assert_eq!((l.http, l.activation, l.idle_exit), (None, true, None));
     let mut bad = args(&[]);
@@ -414,7 +420,7 @@ fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
     };
     let args = || {
         use clap::Parser;
-        let Cmd::Serve(a) = Cli::try_parse_from(["propel", "serve"]).unwrap().cmd else {
+        let Cmd::Serve(a) = Cli::try_parse_from(["propel-engine", "serve"]).unwrap().cmd else {
             panic!()
         };
         a
@@ -499,7 +505,7 @@ fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
     drop(held);
     // `--memory-backing uffd` doesn't measure the pool: no eviction either.
     use clap::Parser;
-    let Cmd::Serve(u) = Cli::try_parse_from(["propel", "serve", "--memory-backing", "uffd"])
+    let Cmd::Serve(u) = Cli::try_parse_from(["propel-engine", "serve", "--memory-backing", "uffd"])
         .unwrap()
         .cmd
     else {
@@ -533,7 +539,8 @@ fn idle_poweroff_runs_only_after_an_idle_exit() {
     use clap::Parser;
     use propel_core::daemon::listen::ExitReason;
     let args = |argv: &[&str]| {
-        let cli = Cli::try_parse_from(["propel", "serve"].into_iter().chain(argv.iter().copied())).unwrap();
+        let cli =
+            Cli::try_parse_from(["propel-engine", "serve"].into_iter().chain(argv.iter().copied())).unwrap();
         let Cmd::Serve(a) = cli.cmd else { panic!() };
         a
     };
@@ -580,7 +587,7 @@ fn idle_poweroff_runs_only_after_an_idle_exit() {
     }
 }
 
-/// Without the bridge (every non-macOS build), `propel vm` explains itself. (With it: vm/tests.rs.)
+/// Without the bridge (every non-macOS build), `propel-engine vm` explains itself. (With it: vm/tests.rs.)
 #[test]
 fn vm_is_macos_only() {
     let d = tempfile::tempdir().unwrap();
@@ -596,7 +603,7 @@ fn vm_is_macos_only() {
         let r = run_in(d.path(), sub);
         assert_eq!(r.code, 8, "{sub:?}");
         assert!(
-            r.err.starts_with("error[env_unsupported]: `propel vm`"),
+            r.err.starts_with("error[env_unsupported]: `propel-engine vm`"),
             "{}",
             r.err
         );
@@ -606,7 +613,7 @@ fn vm_is_macos_only() {
 #[test]
 fn serve_defaults_enable_loopback_http_and_validate_flags() {
     use clap::Parser;
-    let cli = Cli::try_parse_from(["propel", "serve"]).unwrap();
+    let cli = Cli::try_parse_from(["propel-engine", "serve"]).unwrap();
     let Cmd::Serve(a) = cli.cmd else { panic!() };
     assert_eq!(a.listen, Host::Unix("/run/propel/propel.sock".into()));
     assert_eq!(
@@ -681,7 +688,7 @@ fn hosts_parse_and_display() {
     );
     // PROPEL_HOST is honoured (clap env) — checked through the parser directly.
     use clap::Parser;
-    let cli = Cli::try_parse_from(["propel", "--host", "unix:/tmp/a.sock", "version"]).unwrap();
+    let cli = Cli::try_parse_from(["propel-engine", "--host", "unix:/tmp/a.sock", "version"]).unwrap();
     assert_eq!(cli.global.host, Some(Host::Unix("/tmp/a.sock".into())));
 }
 
@@ -697,7 +704,7 @@ fn init_scaffolds_a_recipe_that_needs_the_eula() {
     assert!(r.out.contains("accept the Minecraft EULA"), "{}", r.out);
     assert!(
         r.out.ends_with(&format!(
-            "next: cd {} && propel build && propel spawn\n",
+            "next: cd {} && propel-engine build && propel-engine spawn\n",
             proj.display()
         )),
         "{}",
@@ -705,7 +712,7 @@ fn init_scaffolds_a_recipe_that_needs_the_eula() {
     );
     assert_eq!(
         crate::init_next(std::path::Path::new(".")),
-        "next: propel build && propel spawn"
+        "next: propel-engine build && propel-engine spawn"
     );
     let text = std::fs::read_to_string(proj.join("propel.toml")).unwrap();
     let recipe = Recipe::from_toml(&text, None).unwrap();
@@ -919,11 +926,13 @@ fn command_metadata_is_total() {
         &["version"],
         &["debug", "logs"],
     ] {
-        let cli = Cli::try_parse_from(std::iter::once("propel").chain(args.iter().copied())).unwrap();
+        let cli = Cli::try_parse_from(std::iter::once("propel-engine").chain(args.iter().copied())).unwrap();
         assert_eq!(cli.cmd.name(), args[0]);
     }
-    let plugin = Cli::try_parse_from(["propel", "frobnicate"]).unwrap();
-    assert_eq!(plugin.cmd.name(), "external");
+    for unknown in ["frobnicate", "dev", "new", "create"] {
+        let e = Cli::try_parse_from(["propel-engine", unknown]).unwrap_err();
+        assert_eq!(e.kind(), clap::error::ErrorKind::InvalidSubcommand, "{unknown}");
+    }
 }
 
 #[test]
@@ -958,25 +967,29 @@ fn clap_errors_become_one_line_json() {
 #[test]
 fn cli_defaults_come_from_the_api() {
     use clap::Parser;
-    let cli = Cli::try_parse_from(["propel", "spawn", "s"]).unwrap();
+    let cli = Cli::try_parse_from(["propel-engine", "spawn", "s"]).unwrap();
     let Cmd::Spawn(a) = cli.cmd else { panic!() };
     assert_eq!(a.count, propel_proto::api::DEFAULT_SPAWN_COUNT);
     assert_eq!(a.timeout.as_millis(), propel_proto::api::DEFAULT_READY_TIMEOUT_MS);
-    let cli = Cli::try_parse_from(["propel", "exec", "i", "list"]).unwrap();
+    let cli = Cli::try_parse_from(["propel-engine", "exec", "i", "list"]).unwrap();
     let Cmd::Exec(a) = cli.cmd else { panic!() };
     assert_eq!(a.flags.idle.as_millis(), propel_proto::api::DEFAULT_EXEC_IDLE_MS);
     assert_eq!(
         a.flags.timeout.as_millis(),
         propel_proto::api::DEFAULT_EXEC_TIMEOUT_MS
     );
-    assert!(Cli::try_parse_from(["propel", "spawn", "s", "--count", "64"]).is_ok());
+    assert!(Cli::try_parse_from(["propel-engine", "spawn", "s", "--count", "64"]).is_ok());
 }
 
 #[test]
 fn spawn_wake_flags_become_the_requests_policy() {
     use clap::Parser;
     let spawn = |argv: &[&str]| {
-        let cli = Cli::try_parse_from(["propel", "spawn", "s"].into_iter().chain(argv.iter().copied()));
+        let cli = Cli::try_parse_from(
+            ["propel-engine", "spawn", "s"]
+                .into_iter()
+                .chain(argv.iter().copied()),
+        );
         let Cmd::Spawn(a) = cli.unwrap().cmd else { panic!() };
         crate::instances::spawn_request(&a, "s".into())
     };
@@ -1027,7 +1040,12 @@ fn spawn_wake_flags_become_the_requests_policy() {
         &["--volume", "w", "--no-wake-on-join", "--known-players", "f"],
     ] {
         assert!(
-            Cli::try_parse_from(["propel", "spawn", "s"].into_iter().chain(argv.iter().copied())).is_err(),
+            Cli::try_parse_from(
+                ["propel-engine", "spawn", "s"]
+                    .into_iter()
+                    .chain(argv.iter().copied())
+            )
+            .is_err(),
             "{argv:?}"
         );
     }
@@ -1036,8 +1054,9 @@ fn spawn_wake_flags_become_the_requests_policy() {
 #[test]
 fn serve_max_asleep_defaults_to_64_and_stays_in_range() {
     use clap::Parser;
-    let parse =
-        |argv: &[&str]| Cli::try_parse_from(["propel", "serve"].into_iter().chain(argv.iter().copied()));
+    let parse = |argv: &[&str]| {
+        Cli::try_parse_from(["propel-engine", "serve"].into_iter().chain(argv.iter().copied()))
+    };
     let Cmd::Serve(a) = parse(&[]).unwrap().cmd else {
         panic!()
     };
@@ -1205,7 +1224,7 @@ fn instance_commands_parse_their_flags() {
         &["logs", "ins_1", "-f", "--from", "10"],
         &["ping", "lp-demo", "--timeout", "1s"],
     ] {
-        Cli::try_parse_from(std::iter::once("propel").chain(args.iter().copied()))
+        Cli::try_parse_from(std::iter::once("propel-engine").chain(args.iter().copied()))
             .unwrap_or_else(|e| panic!("{args:?}: {e}"));
     }
     for bad in [
@@ -1214,11 +1233,11 @@ fn instance_commands_parse_their_flags() {
         &["metadata", "set", "a", "{}", "x"],
     ] {
         assert!(
-            Cli::try_parse_from(std::iter::once("propel").chain(bad.iter().copied())).is_err(),
+            Cli::try_parse_from(std::iter::once("propel-engine").chain(bad.iter().copied())).is_err(),
             "{bad:?}"
         );
     }
-    let cli = Cli::try_parse_from(["propel", "checkpoint"]).unwrap();
+    let cli = Cli::try_parse_from(["propel-engine", "checkpoint"]).unwrap();
     let Cmd::Snap(a) = cli.cmd else { panic!() };
     assert_eq!(
         (a.forks_of().unwrap(), a.timeout.as_millis(), a.name.as_deref()),
@@ -1226,7 +1245,7 @@ fn instance_commands_parse_their_flags() {
     );
     // `--fork` alone is one fork, before or after the instance; with a count, the count.
     let snap = |args: &[&str]| {
-        let cli = Cli::try_parse_from(["propel", "snap"].iter().chain(args)).unwrap();
+        let cli = Cli::try_parse_from(["propel-engine", "snap"].iter().chain(args)).unwrap();
         let Cmd::Snap(a) = cli.cmd else { panic!() };
         a
     };
@@ -1243,16 +1262,24 @@ fn instance_commands_parse_their_flags() {
     // A word after `--fork` with an instance besides: neither is guessed.
     assert!(snap(&["--fork", "b", "a"]).forks_of().is_err());
     // The backing is the daemon's (`serve --memory-backing`), not a spawn's.
-    assert!(Cli::try_parse_from(["propel", "spawn", "s", "--memory-backing", "uffd"]).is_err());
-    let cli = Cli::try_parse_from(["propel", "spawn", "s", "--no-inject-entropy", "--wait", "none"]).unwrap();
+    assert!(Cli::try_parse_from(["propel-engine", "spawn", "s", "--memory-backing", "uffd"]).is_err());
+    let cli = Cli::try_parse_from([
+        "propel-engine",
+        "spawn",
+        "s",
+        "--no-inject-entropy",
+        "--wait",
+        "none",
+    ])
+    .unwrap();
     let Cmd::Spawn(a) = cli.cmd else { panic!() };
     assert!(a.no_inject_entropy);
     assert_eq!(a.wait, WaitArg::None);
     assert_eq!(a.timeout.as_millis(), 30_000, "30 s by default");
-    let cli = Cli::try_parse_from(["propel", "spawn"]).unwrap();
+    let cli = Cli::try_parse_from(["propel-engine", "spawn"]).unwrap();
     let Cmd::Spawn(a) = cli.cmd else { panic!() };
     assert!(!a.no_inject_entropy && a.snapshot.is_none());
-    let cli = Cli::try_parse_from(["propel", "serve", "--memory-backing", "hugetlb-2m"]).unwrap();
+    let cli = Cli::try_parse_from(["propel-engine", "serve", "--memory-backing", "hugetlb-2m"]).unwrap();
     let Cmd::Serve(a) = cli.cmd else { panic!() };
     assert_eq!(
         a.memory_backing,
@@ -1297,12 +1324,12 @@ fn the_mac_memory_hint_goes_only_on_memory_refusals_without_a_hint() {
     let own = hinted(
         ErrorCode::CapacityExhausted,
         "full",
-        "propel kill --all",
+        "propel-engine kill --all",
         serde_json::json!({}),
     );
     assert_eq!(
         hint(&mac_capacity_hint(own)).as_deref(),
-        Some("propel kill --all")
+        Some("propel-engine kill --all")
     );
     let other = mac_capacity_hint(PropelError::InvalidArgument("x".into()));
     assert_eq!((other.code(), hint(&other)), (ErrorCode::InvalidArgument, None));

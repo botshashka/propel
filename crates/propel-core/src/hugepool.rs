@@ -10,7 +10,7 @@ use crate::{PropelError, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// `propel serve --hugepages static`: the pool is the host's boot-time reservation; Propel never
+/// `propel-engine serve --hugepages static`: the pool is the host's boot-time reservation; Propel never
 /// writes `nr_hugepages` and admits against what is free.
 static STATIC: AtomicBool = AtomicBool::new(false);
 

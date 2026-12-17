@@ -1,4 +1,4 @@
-//! `propel connect [--no-start]` (docs/api-v1.md, "Machine CLI"): where a client reaches this
+//! `propel-engine connect [--no-start]` (docs/api-v1.md, "Machine CLI"): where a client reaches this
 //! host's daemon, for software that talks to the HTTP API itself. One short-lived run that
 //! prints a [`Connection`] and exits: no proxy, nothing left running but the daemon.
 //!
@@ -41,7 +41,7 @@ use std::time::Duration;
 /// wedged one fails the command instead of hanging it.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// What `propel connect --json` prints (API v1: fields are only ever added).
+/// What `propel-engine connect --json` prints (API v1: fields are only ever added).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Connection {
     /// The API version this binary speaks (`Propel-Api`).
@@ -225,7 +225,7 @@ pub fn same_api(h: Health) -> Result<Health> {
             client: env!("PROPEL_BUILD_ID_RESOLVED").to_owned(),
             daemon: h.build_id,
             remedy: Some(format!(
-                "the daemon speaks API v{}, this propel v{}: install matching versions",
+                "the daemon speaks API v{}, this propel-engine v{}: install matching versions",
                 h.api,
                 propel_proto::API_VERSION
             )),
@@ -243,7 +243,7 @@ fn show(c: &Connection, o: Out, out: &mut dyn Write) -> Result<()> {
     }
     let state = match &c.backend {
         Some(b) => format!(
-            "running propel {} (build {}) on {b}",
+            "running propel-engine {} (build {}) on {b}",
             c.engine.version, c.engine.build_id
         ),
         None if c.on_demand => "not running (the next request starts it)".to_owned(),

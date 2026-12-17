@@ -333,7 +333,7 @@ impl Resolver<'_> {
             PropelError::recipe_invalid(
                 lock_origin.as_deref(),
                 format!(
-                    "--locked: propel.lock is out of date: {what} (run `propel build` without --locked to update it)"
+                    "--locked: propel.lock is out of date: {what} (run `propel-engine build` without --locked to update it)"
                 ),
             )
         };

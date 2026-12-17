@@ -547,7 +547,7 @@ fn a_volume_backed_instance_refuses_with_a_way_forward() {
     let m = e.to_string();
     assert!(m.starts_with("instance ins_a: it writes volume world"), "{m}");
     assert!(
-        m.contains("propel hibernate") && m.contains("propel spawn --volume world"),
+        m.contains("propel-engine hibernate") && m.contains("propel-engine spawn --volume world"),
         "{m}"
     );
     let e = no_volume("ins_a");

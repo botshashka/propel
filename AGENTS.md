@@ -2,9 +2,9 @@
 
 ## What This Is
 
-Propel (`propel`, alias `ppl`) restores disposable Paper Minecraft servers from Firecracker
-microVM snapshots. One static Rust binary is both the root daemon (`propel serve`: VMs, hugepages,
-UFFD, network slots) and the CLI/HTTP client; macOS and Windows clients run that daemon in a VM of
+The Propel engine (`propel-engine`) restores disposable Paper Minecraft servers from Firecracker
+microVM snapshots. One static Rust binary is both the root daemon (`propel-engine serve`: VMs,
+hugepages, UFFD, network slots) and the CLI/HTTP client; macOS and Windows clients run that daemon in a VM of
 their own (Lima, a WSL2 distro) through a bridge. Hosts without `/dev/kvm` run the gVisor backend
 (`runsc` checkpoint/restore) instead.
 
@@ -22,7 +22,7 @@ cargo test --workspace                         # all unit + CLI tests
 cargo test -p propel-core recipe::             # one module
 PROPEL_UPDATE_GOLDEN=1 cargo test -p propel-core   # regenerate golden files (review the diff!)
 cargo xtask agent|flush-plugin|renew-agent [--check]   # the committed guest jars, rebuilt reproducibly
-cargo xtask dist [--target TRIPLE]             # static guest init embedded into propel
+cargo xtask dist [--target TRIPLE]             # static guest init embedded into propel-engine
 cargo xtask lima-dev / cargo xtask it --lima -- build …   # macOS: daemon into propel-vm / ITs there
 PROPEL=… IT=… tests/it/run.sh <build|it2|…|cleanup>       # KVM ITs on Linux as root (`build` first; names in kvm-it.yml)
 sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r 'select(.profile.test) | .executable')" --ignored   # root-only tests
@@ -63,9 +63,8 @@ Gotchas the code won't tell you up front:
 - `clippy.toml` bans std's print macros and stdout/stderr locks (a held lock deadlocked the
   daemon: use `logln!` or `run`'s handles), `process::exit` and `File::sync_all` (`fsx::fsync`,
   which propel-core's Unix unit tests skip); an exception is an `#[allow]` with a `reason`.
-- `propel NAME` with no built-in `NAME` `exec`s `propel-NAME` (`external.rs`), so nothing may need
-  to run after it, and an in-process test must never resolve one (`Ctx::for_tests` finds none;
-  `tests/binary.rs` runs them for real).
+- The engine dispatches no plugins or modules (the front door `propel`, `propelmc/propel`, does):
+  an unknown subcommand is clap's usage error, and its stable surface is `docs/api-v1.md`'s.
 - propel-core and propel-cli also build and test on `x86_64-pc-windows-msvc`: Unix-only tests are
   `#[cfg(unix)]`, file primitives go through `fsx`'s portable shims.
 

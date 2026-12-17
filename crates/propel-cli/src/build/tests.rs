@@ -166,7 +166,7 @@ fn the_summary_reads_well() {
 fn args(argv: &[&str]) -> BuildArgs {
     use clap::Parser as _;
     match crate::cli::Cli::try_parse_from(
-        std::iter::once("propel")
+        std::iter::once("propel-engine")
             .chain(["build"])
             .chain(argv.iter().copied()),
     )

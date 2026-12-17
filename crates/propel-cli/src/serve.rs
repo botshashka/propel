@@ -1,4 +1,4 @@
-//! `propel serve` (spec §3.2, §5.2): decides the memory backing once, starts the supervisor
+//! `propel-engine serve` (spec §3.2, §5.2): decides the memory backing once, starts the supervisor
 //! (reconcile, slot pool, background disk tiers) and serves the API until SIGTERM/SIGINT or
 //! `--idle-exit` — after which `--idle-poweroff` powers the machine off (spec §5.5: the Lima VM
 //! sleeps when unused).
@@ -23,12 +23,13 @@ pub fn backing_request(a: MemoryBackingArg) -> BackingRequest {
 
 /// The host, the backend and the backing every restore will use, decided before anything
 /// starts: a host or request with no safe backing is refused (spec §6.2, IT-12). `--backend
-/// auto` runs Firecracker where KVM works, else gVisor when `propel setup` installed it.
+/// auto` runs Firecracker where KVM works, else gVisor when `propel-engine setup` installed it.
 pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<(Box<HostFacts>, BackingDecision, BackendId)> {
     let req = backing_request(a.memory_backing);
     let not_linux = || PropelError::EnvUnsupported {
-        message: "`propel serve` runs Firecracker microVMs or gVisor sandboxes, which need Linux".into(),
-        remedy: Some("on macOS the Lima bridge runs the daemon (`propel vm start`)".into()),
+        message: "`propel-engine serve` runs Firecracker microVMs or gVisor sandboxes, which need Linux"
+            .into(),
+        remedy: Some("on macOS the Lima bridge runs the daemon (`propel-engine vm start`)".into()),
     };
     let HostSnapshot::Linux(quick) = ctx.probe(ProbeDepth::Quick) else {
         return Err(not_linux());
@@ -47,7 +48,9 @@ pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<(Box<HostFacts>, BackingDecisi
                 match crate::host::choose_backend(BackendArg::Firecracker, &quick) {
                     Err(PropelError::EnvUnsupported { message, .. }) => PropelError::EnvUnsupported {
                         message: format!("{message}, and gVisor (the backend without KVM) is not installed"),
-                        remedy: Some("sudo propel setup (it installs gVisor on a host without KVM)".into()),
+                        remedy: Some(
+                            "sudo propel-engine setup (it installs gVisor on a host without KVM)".into(),
+                        ),
                     },
                     other => other
                         .err()
@@ -133,7 +136,7 @@ pub fn make_headroom(ctx: &Ctx, free: u64, want: u64) -> Vec<propel_core::snapsh
         Ok(evicted) => {
             for e in &evicted {
                 propel_core::logln!(
-                    "propel serve: evicted the hot tier of {} ({} 2 MiB pages; re-warmed from its disk tier on demand): only {free} of the {want} pages an instance needs were free",
+                    "propel-engine serve: evicted the hot tier of {} ({} 2 MiB pages; re-warmed from its disk tier on demand): only {free} of the {want} pages an instance needs were free",
                     e.id,
                     e.pages
                 );
@@ -141,13 +144,13 @@ pub fn make_headroom(ctx: &Ctx, free: u64, want: u64) -> Vec<propel_core::snapsh
             let have = free + evicted.iter().map(|e| e.pages).sum::<u64>();
             if have < want {
                 propel_core::logln!(
-                    "propel serve: warning: only {have} of the {want} 2 MiB pages an instance needs are free; the rest is held by hot tiers that can't be evicted (memory-only, in use, or without a ready disk tier): spawns are refused until `propel snapshots rm` frees them"
+                    "propel-engine serve: warning: only {have} of the {want} 2 MiB pages an instance needs are free; the rest is held by hot tiers that can't be evicted (memory-only, in use, or without a ready disk tier): spawns are refused until `propel-engine snapshots rm` frees them"
                 );
             }
             evicted
         }
         Err(e) => {
-            propel_core::logln!("propel serve: warning: no hot tier evicted ({e})");
+            propel_core::logln!("propel-engine serve: warning: no hot tier evicted ({e})");
             Vec::new()
         }
     }
@@ -229,8 +232,11 @@ pub fn plan(ctx: &Ctx, a: &ServeArgs) -> Result<Plan> {
     }
     if !ctx.is_root {
         return Err(PropelError::EnvUnsupported {
-            message: "`propel serve` needs root (it runs microVMs or sandboxes in network namespaces)".into(),
-            remedy: Some("sudo systemctl start propel.socket (installed by `sudo propel setup`)".into()),
+            message: "`propel-engine serve` needs root (it runs microVMs or sandboxes in network namespaces)"
+                .into(),
+            remedy: Some(
+                "sudo systemctl start propel.socket (installed by `sudo propel-engine setup`)".into(),
+            ),
         });
     }
     let uffd = backend == BackendId::Firecracker
@@ -258,7 +264,7 @@ pub const POWEROFF: &[&str] = &["systemctl", "poweroff", "--no-block"];
 pub fn after_exit(ended: Result<ExitReason>, a: &ServeArgs, runner: &dyn Runner) -> Result<()> {
     match ended? {
         ExitReason::Idle if a.idle_poweroff => {
-            propel_core::logln!("propel serve: idle; powering off (--idle-poweroff)");
+            propel_core::logln!("propel-engine serve: idle; powering off (--idle-poweroff)");
             runner.run(POWEROFF)
         }
         ExitReason::Idle | ExitReason::Signal => Ok(()),
@@ -310,7 +316,7 @@ pub fn serve(ctx: &Ctx, a: &ServeArgs) -> Result<()> {
     propel_core::daemon::listen::ignore_sigpipe();
     let p = plan(ctx, a)?;
     for w in &p.decision.warnings {
-        propel_core::logln!("propel serve: warning: {w}");
+        propel_core::logln!("propel-engine serve: warning: {w}");
     }
     run(ctx, a, p)
 }
@@ -318,8 +324,9 @@ pub fn serve(ctx: &Ctx, a: &ServeArgs) -> Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn run(_: &Ctx, _: &ServeArgs, _: Plan) -> Result<()> {
     Err(PropelError::EnvUnsupported {
-        message: "`propel serve` runs Firecracker microVMs or gVisor sandboxes, which need Linux".into(),
-        remedy: Some("run it on a Linux host (`propel doctor` checks one)".into()),
+        message: "`propel-engine serve` runs Firecracker microVMs or gVisor sandboxes, which need Linux"
+            .into(),
+        remedy: Some("run it on a Linux host (`propel-engine doctor` checks one)".into()),
     })
 }
 
@@ -329,7 +336,7 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
     use std::sync::Arc;
     let host = propel_core::hostfp::current(&p.assets)?;
     propel_core::logln!(
-        "propel serve: {} backend, {} memory backing ({})",
+        "propel-engine serve: {} backend, {} memory backing ({})",
         p.backend,
         p.decision.mode,
         p.decision.reason

@@ -7,17 +7,17 @@ Licensed under the Apache License, Version 2.0 (see ../LICENSE-APACHE).
 | Path | What |
 |---|---|
 | `crates/propel-proto` | Wire types shared by host and guest: host↔guest contract, vsock STEP + control codecs, HTTP API v1 DTOs, error codes |
-| `crates/propel-core` | Recipe / lock / manifest schemas, host probe and memory-backing decision, runtime assets, boot/build/restore/volume stacks, `propel serve` daemon |
-| `crates/propel-cli` | The `propel` binary (`ppl` alias), including the macOS Lima and Windows WSL2 bridges |
+| `crates/propel-core` | Recipe / lock / manifest schemas, host probe and memory-backing decision, runtime assets, boot/build/restore/volume stacks, `propel-engine serve` daemon |
+| `crates/propel-cli` | The `propel-engine` binary, including the macOS Lima and Windows WSL2 bridges |
 | `crates/propel-guest-init` | Guest PID 1 (static musl): mounts, networking, STEP and control servers, JVM lifecycle |
 | `assets/assets.lock.toml` | Pinned runtime inputs (Firecracker, guest kernel, Temurin JDK, Debian base layer by SHA-256) |
 | `guest/` | Guest rootfs files, the Gate B guard agent (verbatim sources + committed jar), the durable-mode flush plugin, and the [random renewal agent](../guest/renew/README.md) |
 | `lima/` | macOS Lima VM template and daemon install script |
 | `wsl/` | The Windows distro's daemon install script (`lima/install.sh` with WSL's idle drop-in) |
 | `examples/` | [`junit-ci`](../examples/junit-ci) (JUnit 5 adapter) and [`api-demo`](../examples/api-demo) (curl + CLI) |
-| `.github/actions/setup-propel` | GitHub Action for KVM runners |
+| `.github/actions/setup-engine` | GitHub Action for KVM runners (engine CI, HTTP API integrators) |
 | `tests/it/` | KVM integration suite (`kvm-it.yml` and `kvm-acceptance.yml`) |
-| `xtask/` | `cargo xtask agent`, `flush-plugin`, `renew-agent`, `dist`, `lima-dev`, `it --lima` |
+| `xtask/` | `cargo xtask agent`, `flush-plugin`, `renew-agent`, `dist`, `lima-dev`, `it --lima`, `engine-manifest` |
 
 ## Building & testing from source
 
@@ -45,8 +45,8 @@ On Windows the client is built from the Linux daemon it embeds: build the `x86_6
 
 ```bash
 cargo xtask dist --target x86_64-unknown-linux-musl                     # on Linux
-PROPEL_LINUX_X86_64=path/to/propel PROPEL_BUILD_ID=<the same id> \
-  cargo xtask dist --target x86_64-pc-windows-msvc                      # on Windows → propel.exe
+PROPEL_LINUX_X86_64=path/to/propel-engine PROPEL_BUILD_ID=<the same id> \
+  cargo xtask dist --target x86_64-pc-windows-msvc                      # on Windows → propel-engine.exe
 cargo test --workspace --exclude propel-guest-init                      # on Windows
 ```
 
@@ -56,46 +56,39 @@ From Linux, `cargo-zigbuild clippy --workspace --exclude propel-guest-init --all
 
 No JDK is needed for `cargo build`: the jars in `guest/` are committed, each verified against its `SHA256` at build time. Architecture lives in each module's `//!` doc; [`AGENTS.md`](../AGENTS.md) lists the invariants.
 
-Without systemd on Linux, running `propel` as root automatically starts a session daemon (`propel serve --session --idle-exit 10m`).
+Without systemd on Linux, running `propel-engine` as root automatically starts a session daemon (`propel-engine serve --session --idle-exit 10m`).
 
-## Plugins
+## Binary, modules and releases
 
-`propel NAME ARGS…` with a `NAME` that isn't a built-in command runs the program `propel-NAME` with `ARGS` exactly as typed, `--help` and `--json` included. It is looked up next to the `propel` executable first, then on `PATH` (relative entries are skipped). On Windows it is a `.exe`, `.cmd` or `.bat`. Names take ASCII letters, digits, `-` and `_`. `propel dev`, `propel create` and `propel new` run Propel Dev: `propel-dev dev`, `propel-dev create` and `propel-dev create`.
+The binary is `propel-engine`: the daemon, the VM bridges and an internal CLI. People reach it through the front door `propel` (`propelmc/propel`), which installs modules such as Propel Dev and dispatches `propel <module> …` to them; the engine has no module dispatch of its own, and an unknown subcommand is a usage error (exit 2). Its stable machine contract is the HTTP API and the few CLI invocations [`docs/api-v1.md`](api-v1.md#machine-cli) lists.
 
-The plugin replaces the `propel` process on Unix, so signals and the exit status are its own; on Windows `propel` waits and exits with its code. Its environment is `propel`'s own plus:
+A `v*` tag runs `release.yml`: the four `propel-engine-<target>` binaries, `engine.json` (the manifest the front door installs from: version, build id, API version, each target's file and sha256, written and checked by `cargo xtask engine-manifest`), `SHA256SUMS`, and minisign signatures of both (`engine.json.minisig`, `SHA256SUMS.minisig`, by the `MINISIGN_SECRET_KEY` secret, with `MINISIGN_PASSWORD` if the key has one), in a draft release a maintainer publishes.
 
-| Variable | Set to |
-|---|---|
-| `PROPEL_BIN` | The `propel` that started it, to call back into |
-| `PROPEL_HOST` | The daemon address, when `--host` (or `PROPEL_HOST`) gave one |
-| `PROPEL_JSON`, `PROPEL_QUIET` | `1` when `--json` or `--quiet` came before `NAME`, else unset |
-| `PROPEL_VERBOSE` | How many `-v` came before `NAME`, else unset |
+## macOS VM tuning (`propel-engine vm`)
 
-## macOS VM tuning (`propel vm`)
-
-On Apple M3+, Propel manages a small Ubuntu 24.04 Lima VM (`propel-vm`, nested KVM, 6 GiB RAM default, auto-poweroff after 30 minutes idle, in-place daemon upgrades once idle). Commands talk over the forwarded Unix socket (`~/.propel/lima/propel-vm/sock/propel.sock`) with no SSH per command; game ports forward to `127.0.0.1:256xx` and the HTTP API to `127.0.0.1:7171` (token in `~/.propel/api-token`) while awake. `propel ls`, `propel kill`, and `propel ping` never wake a sleeping VM.
+On Apple M3+, Propel manages a small Ubuntu 24.04 Lima VM (`propel-vm`, nested KVM, 6 GiB RAM default, auto-poweroff after 30 minutes idle, in-place daemon upgrades once idle). Commands talk over the forwarded Unix socket (`~/.propel/lima/propel-vm/sock/propel.sock`) with no SSH per command; game ports forward to `127.0.0.1:256xx` and the HTTP API to `127.0.0.1:7171` (token in `~/.propel/api-token`) while awake. `propel-engine ls`, `propel-engine kill`, and `propel-engine ping` never wake a sleeping VM.
 
 When you want to override defaults:
 
-- `propel vm config --memory 8GiB` (or more) — raise the RAM ceiling for more parallel servers
-- `propel vm config --idle-timeout 2h` (or `off`) — change when the VM auto-powers off
-- `propel vm stop` / `propel vm start` / `propel vm status` — inspect or control the VM directly
-- `propel vm destroy --force` — delete the VM and all snapshots/volumes inside it
+- `propel-engine vm config --memory 8GiB` (or more) — raise the RAM ceiling for more parallel servers
+- `propel-engine vm config --idle-timeout 2h` (or `off`) — change when the VM auto-powers off
+- `propel-engine vm stop` / `propel-engine vm start` / `propel-engine vm status` — inspect or control the VM directly
+- `propel-engine vm destroy --force` — delete the VM and all snapshots/volumes inside it
 
-## Windows distro tuning (`propel vm`)
+## Windows distro tuning (`propel-engine vm`)
 
-On Windows 11, Propel imports its own WSL 2 distro (`propel`: Canonical's Ubuntu 24.04 WSL rootfs, pinned by SHA-256, cached in `%LOCALAPPDATA%\propel\cache`, its disk in `%LOCALAPPDATA%\propel\wsl`), turns systemd on in its `/etc/wsl.conf`, pipes the embedded Linux daemon in over `wsl.exe`'s stdin and runs `propel setup` there (Firecracker when the distro has `/dev/kvm`, else gVisor). Commands talk to the daemon's TCP listener on `127.0.0.1:7171` (WSL's localhost forwarding) with the token mirrored to `%LOCALAPPDATA%\propel\api-token`. WSL stops a distro nothing holds, so starting it spawns a detached `wsl.exe` session that starts the daemon and lasts exactly as long as it runs: after 30 minutes idle the daemon exits and the distro stops with it. `propel ls`, `propel kill`, and `propel ping` never wake a stopped distro.
+On Windows 11, Propel imports its own WSL 2 distro (`propel`: Canonical's Ubuntu 24.04 WSL rootfs, pinned by SHA-256, cached in `%LOCALAPPDATA%\propel\cache`, its disk in `%LOCALAPPDATA%\propel\wsl`), turns systemd on in its `/etc/wsl.conf`, pipes the embedded Linux daemon in over `wsl.exe`'s stdin and runs `propel-engine setup` there (Firecracker when the distro has `/dev/kvm`, else gVisor). Commands talk to the daemon's TCP listener on `127.0.0.1:7171` (WSL's localhost forwarding) with the token mirrored to `%LOCALAPPDATA%\propel\api-token`. WSL stops a distro nothing holds, so starting it spawns a detached `wsl.exe` session that starts the daemon and lasts exactly as long as it runs: after 30 minutes idle the daemon exits and the distro stops with it. `propel-engine ls`, `propel-engine kill`, and `propel-engine ping` never wake a stopped distro.
 
-- `nestedVirtualization=true` under `[wsl2]` in `%UserProfile%\.wslconfig`, then `wsl --shutdown` — Firecracker instead of gVisor (`propel doctor` shows which runs)
-- `memory=12GB` / `processors=8` in the same section — WSL 2 sizes the VM all its distros share (`propel vm config --cpus/--memory/--disk` is refused on Windows)
-- `propel vm config --idle-timeout 2h` (or `off`) — change when the distro stops
-- `propel vm stop` / `start` / `status` / `shell` — `wsl --terminate propel` and friends, through the bridge
-- `propel vm destroy --force` — `wsl --unregister propel` (every snapshot and volume in it) and its directory
+- `nestedVirtualization=true` under `[wsl2]` in `%UserProfile%\.wslconfig`, then `wsl --shutdown` — Firecracker instead of gVisor (`propel-engine doctor` shows which runs)
+- `memory=12GB` / `processors=8` in the same section — WSL 2 sizes the VM all its distros share (`propel-engine vm config --cpus/--memory/--disk` is refused on Windows)
+- `propel-engine vm config --idle-timeout 2h` (or `off`) — change when the distro stops
+- `propel-engine vm stop` / `start` / `status` / `shell` — `wsl --terminate propel` and friends, through the bridge
+- `propel-engine vm destroy --force` — `wsl --unregister propel` (every snapshot and volume in it) and its directory
 
 ## Known limitations (pre-release)
 
 - **Some random generators still repeat across clones:** A restore gives the JVM's generators new seeds (`Random`, `SecureRandom`, `ThreadLocalRandom`, Paper's own; verified in IT-9), and leaves alone those that were given a seed. Not reached are a `SplittableRandom` or another `RandomGenerator` held since before the snapshot, a virtual thread parked then, and Fabric's worlds ([`guest/renew`](../guest/renew/README.md)).
-- **In-flight spawn cancellation:** Disconnecting an HTTP client mid-`POST /v1/instances` does not cancel the in-flight spawn; pass a `name` or run `propel kill --all` at the end of CI jobs.
+- **In-flight spawn cancellation:** Disconnecting an HTTP client mid-`POST /v1/instances` does not cancel the in-flight spawn; pass a `name` or run `propel-engine kill --all` at the end of CI jobs.
 - **Admission queuing:** Concurrent spawns are admitted sequentially; 4 parallel JUnit tests (8 servers) measured `api_to_ready` p50 560.9 ms / p95 674.7 ms on AWS.
 - **CPU SKU variance:** Warm restores measure 60–90 ms median across typical AWS and Azure GHA runners, up to ~120 ms on slower Azure Xeon Platinum 8573C runners ([`docs/acceptance-v0.1.md`](acceptance-v0.1.md)).
 - **Windows is a preview:** the WSL 2 bridge is tested in CI against a scripted `wsl.exe` and a fake daemon (hosted Windows runners have no WSL 2); its run on real Windows 11 hardware (setup, Firecracker under nested virtualization, idle stop; spec §7.3's M-WSL row) is still pending.

@@ -2,13 +2,16 @@
 # Copyright the Propel contributors. Licensed under the Apache License, Version 2.0 (see
 # LICENSE-APACHE at the repository root and README.md next to this file).
 #
-# setup-propel: install `propel` on a GitHub-hosted Linux runner with /dev/kvm and start its
-# daemon the way `propel setup --ci` installs it (systemd's `propel.socket`, socket-activated).
-name: setup-propel
+# setup-engine: install `propel-engine` on a GitHub-hosted Linux runner with /dev/kvm and start
+# its daemon the way `propel-engine setup --ci` installs it (systemd's `propel.socket`,
+# socket-activated). For engine CI and HTTP API integrators; plugin CI uses the front door's
+# action (`propelmc/propel`) and `propel dev run`.
+name: setup-engine
 description: >-
-  Install Propel (disposable Paper Minecraft servers restored from Firecracker snapshots) on a
-  Linux KVM runner: the binary, its runtime assets, the KVM udev rule and the socket-activated
-  daemon, reachable by the runner user over /run/propel/propel.sock and http://127.0.0.1:7171.
+  Install the Propel engine (disposable Paper Minecraft servers restored from Firecracker
+  snapshots) on a Linux KVM runner: the `propel-engine` binary, its runtime assets, the KVM udev
+  rule and the socket-activated daemon, reachable by the runner user over
+  /run/propel/propel.sock and http://127.0.0.1:7171.
 author: Propel contributors
 branding:
   icon: zap
@@ -17,13 +20,13 @@ branding:
 inputs:
   version:
     description: >-
-      Release tag of propelmc/propel to download (e.g. `v0.1.0`), or `latest`. The binary is
+      Release tag of propelmc/engine to download (e.g. `v0.1.0`), or `latest`. The binary is
       verified against the release's SHA256SUMS. Ignored when `binary-path` is set.
     required: false
     default: latest
   binary-path:
     description: >-
-      Path to an already-built `propel` (a `cargo xtask dist` build) to install instead of a
+      Path to an already-built `propel-engine` (a `cargo xtask dist` build) to install instead of a
       release download.
     required: false
     default: ""
@@ -33,7 +36,7 @@ inputs:
     default: "true"
   run-setup:
     description: >-
-      Run `sudo propel setup --ci` (runtime assets, KVM udev rule, `propel` group, systemd units)
+      Run `sudo propel-engine setup --ci` (runtime assets, KVM udev rule, `propel` group, systemd units)
       and start the daemon.
     required: false
     default: "true"
@@ -50,16 +53,16 @@ inputs:
 
 outputs:
   binary:
-    description: The installed binary (`/usr/local/bin/propel`; `ppl` links to it).
+    description: The installed binary (`/usr/local/bin/propel-engine`).
     value: ${{ steps.install.outputs.binary }}
   version:
-    description: The installed Propel version (`propel version --json` .version).
+    description: The installed engine version (`propel-engine version --json` .version).
     value: ${{ steps.install.outputs.version }}
   build-id:
-    description: The installed build id (`propel version --json` .build_id).
+    description: The installed build id (`propel-engine version --json` .build_id).
     value: ${{ steps.install.outputs.build-id }}
   assets-hash:
-    description: The runtime assets' hash (`propel setup --json` .assets_hash); empty without `run-setup`.
+    description: The runtime assets' hash (`propel-engine setup --json` .assets_hash); empty without `run-setup`.
     value: ${{ steps.setup.outputs.assets-hash }}
 
 runs:
@@ -70,7 +73,7 @@ runs:
       run: |
         set -euo pipefail
         if [ "$(uname -s)" != Linux ]; then
-          echo "::error::setup-propel needs a Linux runner with /dev/kvm (this one is $(uname -s)); on macOS use \`propel setup\` (Lima, Apple M3 or later)"
+          echo "::error::setup-engine needs a Linux runner with /dev/kvm (this one is $(uname -s)); on macOS use \`propel-engine setup\` (Lima, Apple M3 or later)"
           exit 1
         fi
         if [ ! -e /dev/kvm ]; then
@@ -104,7 +107,7 @@ runs:
           echo "::warning::conntrack isn't installable from this runner's apt mirror; Propel runs without it (no conntrack flush between a slot's leases)"
         fi
 
-    - name: install propel
+    - name: install propel-engine
       id: install
       shell: bash
       env:
@@ -112,7 +115,7 @@ runs:
         BINARY_PATH: ${{ inputs.binary-path }}
       run: bash "$GITHUB_ACTION_PATH/install.sh"
 
-    - name: propel setup --ci
+    - name: propel-engine setup --ci
       id: setup
       if: inputs.run-setup == 'true'
       shell: bash
@@ -121,7 +124,7 @@ runs:
         out=$RUNNER_TEMP/propel-setup.json
         # sudo-rs ignores `sudo -E`: nothing here depends on the caller's environment.
         # shellcheck disable=SC2024 # the output belongs to the runner user, not root
-        sudo /usr/local/bin/propel setup --ci --json > "$out"
+        sudo /usr/local/bin/propel-engine setup --ci --json > "$out"
         jq -c '{fresh, assets_hash, provider}' "$out"
         echo "assets-hash=$(jq -r .assets_hash "$out")" >> "$GITHUB_OUTPUT"
         # The KVM udev rule (`--ci`) leaves /dev/kvm usable by everyone.

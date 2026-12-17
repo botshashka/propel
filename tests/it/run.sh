@@ -2,10 +2,10 @@
 # shellcheck disable=SC2024 # outputs belong to the runner user, not root
 # The integration tests of spec §7.2, one per subcommand, run by kvm-it.yml's `restore` and
 # `daemon` jobs from the repo root after `build`. Every command talks to systemd's
-# `propel.service` (socket-activated, as `propel setup` installs it); an IT that needs other
-# `propel serve` flags restarts it with them (lib.sh `daemon_flags`).
+# `propel.service` (socket-activated, as `propel-engine setup` installs it); an IT that needs other
+# `propel-engine serve` flags restarts it with them (lib.sh `daemon_flags`).
 #
-#   run.sh build RECIPE_DIR      # propel build of the IT snapshot (mock network up first)
+#   run.sh build RECIPE_DIR      # propel-engine build of the IT snapshot (mock network up first)
 #   run.sh rebuild RECIPE_DIR    # after build: a plugin rebuild (PropelProbe.jar changed), timed,
 #                                #   its snapshot removed again
 #   run.sh it1 RECIPE_DIR        # prepare: a cold build (bake uncached) ≤ 120 s, the second one
@@ -150,7 +150,7 @@ kill_checked() {
   sp kill "$id" > /dev/null || die "$id: kill failed"
   sudo test ! -e "$d" || die "$id: $d is left"
   local ls
-  ls=$(sudo "$P" --json ls --all) || die "$id: propel ls --all failed"
+  ls=$(sudo "$P" --json ls --all) || die "$id: propel-engine ls --all failed"
   jq -e --arg id "$id" 'all(.[]; .id != $id)' <<< "$ls" > /dev/null || die "$id: still listed"
   # Restores run one at a time: none is left.
   if pgrep -x firecracker > /dev/null; then die "$id: firecracker survived"; fi
@@ -452,7 +452,7 @@ first_join() {
 
 # Spec §4.3 zero-kick reset (§7.2 IT-13), with the build's warmup join. Two protocol clients
 # (mcjoin.py: Paper 26.3, protocol 777, offline mode), Alice and Bob, join the instance's host
-# address into Play. `propel reset` must send each `ClientboundTransferPacket` naming that same
+# address into Play. `propel-engine reset` must send each `ClientboundTransferPacket` naming that same
 # address, hold their reconnects (intent 3 — the snapshot keeps Paper's `accepts-transfers=false`,
 # so the forwarder's rewrite to 2 is what lets them in) while the old VM is killed and the new
 # one restored, and splice both into the new one: Play again, listed by the new instance, whose
@@ -951,7 +951,7 @@ PY
   kill_checked "$f"
 }
 
-# `refused TAG WHAT WANT CMD…`: CMD (a `propel --json …`) must be refused with exit 8,
+# `refused TAG WHAT WANT CMD…`: CMD (a `propel-engine --json …`) must be refused with exit 8,
 # `env_unsupported` and WANT in the message. Exit 8 alone proves nothing: `not_implemented`
 # exits 8 too. `serve` decides its backing before it checks for root, so these run unprivileged:
 # a guard that lets the backing through ends in "needs root" instead.
@@ -1017,7 +1017,7 @@ spawn4() {
 alive() {
   local tag=$1 f ls
   shift
-  ls=$(sp --json ls) || die "$tag: propel ls failed"
+  ls=$(sp --json ls) || die "$tag: propel-engine ls failed"
   for f in "$@"; do
     jq -e --arg id "$(id_of "$f")" 'any(.[]; .id == $id and .state == "ready")' <<< "$ls" > /dev/null \
       || { echo "$ls" >&2; die "$tag: $(id_of "$f") isn't ready"; }
@@ -1026,7 +1026,7 @@ alive() {
   done
 }
 
-# `refused_code TAG RC CODE OUT_PREFIX CMD…`: CMD (a `propel --json …`) exits RC with error CODE.
+# `refused_code TAG RC CODE OUT_PREFIX CMD…`: CMD (a `propel-engine --json …`) exits RC with error CODE.
 refused_code() {
   local tag=$1 want_rc=$2 code=$3 out=$4 rc=0
   shift 4
@@ -1297,7 +1297,7 @@ vol_json() { sp --json volumes inspect "$1"; }
 # `inst_json ID`: the instance's API object (asleep and stopped ones too).
 inst_json() { sp --json ls --all | jq -e --arg id "$1" '.[] | select(.id == $id)'; }
 
-# `hibernate_into FILE ID [ARGS…]`: `propel --json hibernate ID ARGS…` into FILE, checked asleep.
+# `hibernate_into FILE ID [ARGS…]`: `propel-engine --json hibernate ID ARGS…` into FILE, checked asleep.
 hibernate_into() {
   local f=$1 id=$2
   shift 2
@@ -1306,7 +1306,7 @@ hibernate_into() {
     || { jq . "$f" >&2; die "$id: not asleep after hibernate"; }
 }
 
-# `wake_into FILE ID [ARGS…]`: `propel --json wake ID ARGS…` into FILE, checked ready.
+# `wake_into FILE ID [ARGS…]`: `propel-engine --json wake ID ARGS…` into FILE, checked ready.
 wake_into() {
   local f=$1 id=$2
   shift 2
@@ -1364,7 +1364,7 @@ calm_ok() {
   sleep "${3:-3}"
   s2=$(timer_sample "$f")
   timers_ok "$(id_of "$f") ($tag)" "$s1" "$s2" catchup
-  out=$(sp logs --raw "$(id_of "$f")" | strip_ansi) || die "$tag: propel logs failed"
+  out=$(sp logs --raw "$(id_of "$f")" | strip_ansi) || die "$tag: propel-engine logs failed"
   bad=$(grep -E 'Watchdog|Can.t keep up|DO NOT REPORT' <<< "$out") || rc=$?
   [ "$rc" -le 1 ] || die "$tag: the log scan failed (grep exit $rc)"
   [ -z "$bad" ] || { printf '%s\n' "$bad" >&2; die "$tag: watchdog or lag lines since the wake"; }
@@ -2056,7 +2056,7 @@ drops() {
   done | awk '{ n += $1 } END { print n + 0 }'
 }
 
-# (a) `propel snap --name midgame --fork 1` with Alice and Bob in Play: both transferred and
+# (a) `propel-engine snap --name midgame --fork 1` with Alice and Bob in Play: both transferred and
 # spliced into the successor (same slot and address), whose state is the checkpoint's; a reset of
 # the successor, the fork and a fresh `spawn midgame` all start at the checkpoint, not the
 # recipe's snapshot; no half-open socket is left; a volume-backed instance is refused.
@@ -2277,17 +2277,17 @@ cmd_it17() {
 NR_HUGEPAGES=/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
 
 # `upgrade_restart TAG [SETUP FLAGS…]`: the upgrade sequence of lima/install.sh (how propel-vm
-# upgrades) against this host's daemon — failed units reset, `propel setup`, daemon-reload,
+# upgrades) against this host's daemon — failed units reset, `propel-engine setup`, daemon-reload,
 # restart — then the daemon must answer and stay up: no exit 8, no systemd restart (a crash loop
 # ends in `start-limit-hit`, propel.socket with it). Sets UPGRADE_SINCE (epoch s) for journal greps.
-# `propel setup` runs as SETUP_BIN (default $P): the unit's ExecStart names that binary when it
+# `propel-engine setup` runs as SETUP_BIN (default $P): the unit's ExecStart names that binary when it
 # is in /usr/local/bin (or /usr/bin), else setup's root-owned copy of it in /usr/local/lib/propel.
 upgrade_restart() {
   local tag=$1 since pid
   shift
   since=$(date +%s)
   sudo systemctl reset-failed propel.socket propel.service || true
-  sudo "${SETUP_BIN:-$P}" --quiet setup "$@" || die "$tag: propel setup"
+  sudo "${SETUP_BIN:-$P}" --quiet setup "$@" || die "$tag: propel-engine setup"
   sudo systemctl daemon-reload
   sudo systemctl restart propel.service
   daemon_wait
@@ -2500,7 +2500,7 @@ cmd_mac_smoke() {
   sudo test -f "$(hot_of "$id")" || die "mac-smoke: no hot tier to restart over"
   # Setup as the installed binary, as lima/install.sh runs it: the unit must never name this
   # run's copy under /tmp.
-  SETUP_BIN=/usr/local/bin/propel upgrade_restart "mac-smoke"
+  SETUP_BIN=/usr/local/bin/propel-engine upgrade_restart "mac-smoke"
   log "mac-smoke: restarted over the hot snapshot: $(health | jq -r .memory_backing.reason)"
   f=$IT/smoke-2.json
   spawn_into "$f" smoke || die "mac-smoke: the spawn after the restart"
@@ -2556,7 +2556,7 @@ cmd_cleanup() {
   swaps_on
   shm_back
   sudo systemctl reset-failed propel.socket propel.service || true
-  sudo "$P" kill --all > /dev/null || log "propel kill --all failed; restarting the daemon"
+  sudo "$P" kill --all > /dev/null || log "propel-engine kill --all failed; restarting the daemon"
   # A restart's reconcile kills what the daemon lost track of (and releases its slots, cgroups,
   # reservations and directories).
   sudo rm -f "$DROPIN"
@@ -2720,9 +2720,9 @@ PERCENTILES=(
   'post-snap spawn api→ready ms|select(.it == "it17p") | .post_snap_spawn_ms'
   'durable wake api→ready ms|select(.it == "it14") | .timings_ms.api_to_ready'
   'durable wake → Play ms (local disk tier)|select(.it == "it19a" and .arm == "local") | .wall_ms // empty'
-  'propel build, cold, wall ms|select(.it == "build" and .kind == "cold") | .wall_ms'
-  'propel build, plugin rebuild, wall ms|select(.it == "build" and .kind == "plugin_rebuild") | .wall_ms'
-  'propel build, plugin rebuild, critical path ms|select(.it == "build" and .kind == "plugin_rebuild") | .critical_path_ms // empty'
+  'propel-engine build, cold, wall ms|select(.it == "build" and .kind == "cold") | .wall_ms'
+  'propel-engine build, plugin rebuild, wall ms|select(.it == "build" and .kind == "plugin_rebuild") | .wall_ms'
+  'propel-engine build, plugin rebuild, critical path ms|select(.it == "build" and .kind == "plugin_rebuild") | .critical_path_ms // empty'
   'warmed first join SLP→Play ms|select(.it == "it13w") | .slp_to_play_ms'
 )
 

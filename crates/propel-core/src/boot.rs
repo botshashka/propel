@@ -1,4 +1,4 @@
-//! Cold boot of a server image: `propel debug boot`, and the bake and boot steps of `build`
+//! Cold boot of a server image: `propel-engine debug boot`, and the bake and boot steps of `build`
 //! (spec §5.4).
 //!
 //! The portable half — image sizing, the `mke2fs` call, server-dir and argument checks, `Done (`

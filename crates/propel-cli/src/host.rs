@@ -1,4 +1,4 @@
-//! `propel doctor` and `propel setup`: the host-facing commands.
+//! `propel-engine doctor` and `propel-engine setup`: the host-facing commands.
 //! Human output is a checklist with one plain-English line per item and the exact fix command
 //! under anything that failed; `--json` prints the core report types verbatim.
 
@@ -35,7 +35,7 @@ fn mark(st: Status, s: Style) -> String {
     }
 }
 
-/// `propel 0.1.0 · macOS arm64 · Apple M3 Pro`: the one header `doctor` and `setup` print.
+/// `propel-engine 0.1.0 · macOS arm64 · Apple M3 Pro`: the one header `doctor` and `setup` print.
 pub fn header(os: Os, arch: &str, cpu: Option<&str>, env: Option<&str>, s: Style) -> String {
     let (os, arch) = match (os, arch) {
         (Os::Macos, "aarch64") => ("macOS", "arm64"),
@@ -46,7 +46,7 @@ pub fn header(os: Os, arch: &str, cpu: Option<&str>, env: Option<&str>, s: Style
     };
     let mut h = format!(
         "{} {}",
-        s.accent(s.paint(crate::ui::Paint::Strong, "propel")),
+        s.accent(s.paint(crate::ui::Paint::Strong, "propel-engine")),
         env!("CARGO_PKG_VERSION")
     );
     h.push_str(&s.dim(format!(" · {os} {arch}")));
@@ -128,7 +128,7 @@ pub fn render_doctor(out: &mut dyn Write, r: &DoctorReport, s: Style, verbose: b
             format!(
                 "{}: run the hints above, then {} again.",
                 s.error(format!("{fails} {p}")),
-                s.accent("propel doctor")
+                s.accent("propel-engine doctor")
             ),
         )
     }
@@ -204,7 +204,7 @@ pub struct SetupResult {
     /// Assets were (re)installed by this run; `false` = already installed, nothing downloaded.
     pub fresh: bool,
     pub provider: ProviderKind,
-    /// The runtime installed: what `propel serve --backend auto` runs here.
+    /// The runtime installed: what `propel-engine serve --backend auto` runs here.
     pub backend: BackendId,
     pub arch: Arch,
     pub assets_hash: Digest,
@@ -215,7 +215,7 @@ pub struct SetupResult {
     pub system: SystemReport,
 }
 
-/// `propel setup` on macOS and Windows: the host checked (`r`, doctor's report), then the
+/// `propel-engine setup` on macOS and Windows: the host checked (`r`, doctor's report), then the
 /// bridge's VM set up with this build's daemon ([`crate::bridge::VmBridge::setup`]). `missing`
 /// is the error (and remedy) without a bridge: a fake probe of the other platform.
 #[allow(clippy::too_many_arguments)]
@@ -275,7 +275,7 @@ fn macos_setup(
     let shape = propel_core::macos::VmShape::default_for(m);
     let missing = (
         "the Lima bridge is part of the macOS build of propel",
-        "run `propel setup` on the Mac itself",
+        "run `propel-engine setup` on the Mac itself",
     );
     bridge_setup(ctx, &r, shape, missing, a, o, out, err)
 }
@@ -298,7 +298,7 @@ fn windows_setup(
     };
     let missing = (
         "the WSL2 bridge is part of the Windows build of propel",
-        "run `propel setup` on the Windows PC itself",
+        "run `propel-engine setup` on the Windows PC itself",
     );
     bridge_setup(ctx, &r, shape, missing, a, o, out, err)
 }
@@ -338,10 +338,13 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
     if !ctx.is_root {
         return Err(PropelError::EnvUnsupported {
             message: format!(
-                "propel setup installs into {} and /etc, so it needs root",
+                "propel-engine setup installs into {} and /etc, so it needs root",
                 ctx.propel_home.display()
             ),
-            remedy: Some(format!("sudo propel setup{}", if a.ci { " --ci" } else { "" })),
+            remedy: Some(format!(
+                "sudo propel-engine setup{}",
+                if a.ci { " --ci" } else { "" }
+            )),
         });
     }
     // Fail before downloading anything: a dev build can't produce a bootable rootfs.
@@ -579,7 +582,7 @@ fn render_setup(
             s.ok("Setup complete"),
             s.ok(format!("{total_secs:.1}s")),
             s.dim("next:"),
-            s.accent("propel doctor")
+            s.accent("propel-engine doctor")
         ),
     )
 }

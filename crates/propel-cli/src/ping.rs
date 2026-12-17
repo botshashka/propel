@@ -1,4 +1,4 @@
-//! `propel ping <TARGET>`: a real Server List Ping (handshake → status → ping/pong) to an
+//! `propel-engine ping <TARGET>`: a real Server List Ping (handshake → status → ping/pong) to an
 //! address, or to an instance's forwarded game port.
 
 use crate::Out;
@@ -50,7 +50,7 @@ pub fn render(r: &SlpResult, s: Style) -> String {
 }
 
 pub fn ping(c: &crate::client::Client, a: &PingArgs, o: Out, out: &mut dyn Write) -> Result<()> {
-    let target = crate::instances::pick(c, a.target.as_deref(), "propel ping <name>")?;
+    let target = crate::instances::pick(c, a.target.as_deref(), "propel-engine ping <name>")?;
     let addrs = match address(&target) {
         Some(addrs) => addrs?,
         None => crate::instances::ping_target(c, &target)?,
@@ -67,7 +67,7 @@ pub fn ping(c: &crate::client::Client, a: &PingArgs, o: Out, out: &mut dyn Write
 /// instance runs there.
 pub fn ping_asleep(a: &PingArgs, vm: &str) -> Result<()> {
     match a.target.as_deref() {
-        None => crate::instances::sole(&[], "propel ping <name>").map(drop),
+        None => crate::instances::sole(&[], "propel-engine ping <name>").map(drop),
         Some(t) => Err(crate::instances::asleep_not_found("running instance", t, vm)),
     }
 }

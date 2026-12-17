@@ -105,16 +105,16 @@ jobs:
       - name: binaries are static
         run: |
           d=target/dist/${{ matrix.target }}
-          for b in "$d/propel" "$d/propel-guest-init"; do
+          for b in "$d/propel-engine" "$d/propel-guest-init"; do
             f=$(file "$b")
             echo "$f"
             grep -Eq 'statically linked|static-pie linked' <<< "$f"
           done
-      - name: propel version embeds the real guest init and the pinned agent
+      - name: propel-engine version embeds the real guest init and the pinned agent
         if: startsWith(matrix.target, 'x86_64')
         run: |
           d=target/dist/${{ matrix.target }}
-          "$d/propel" version --json | tee version.json
+          "$d/propel-engine" version --json | tee version.json
           jq -e --arg a "$(awk '{print $1}' guest/agent/SHA256)" \
                 --arg g "$(sha256sum "$d/propel-guest-init" | awk '{print $1}')" \
                 '.agent_sha256 == $a and .guest_init_sha256 == $g and .api == 1' version.json
@@ -123,7 +123,7 @@ jobs:
         run: PROPEL_GUEST_INIT="$PWD/target/dist/${{ matrix.target }}/propel-guest-init" cargo test -p propel-core -p propel-cli
       - uses: actions/upload-artifact@v7
         with:
-          name: propel-${{ matrix.target }}
+          name: propel-engine-${{ matrix.target }}
           path: target/dist/${{ matrix.target }}/
 
   agent-repro:

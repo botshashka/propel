@@ -498,7 +498,7 @@ fn warm_refuses_what_it_cannot_trust() {
     )
     .unwrap_err();
     assert!(e.to_string().contains("memory-only"), "{e}");
-    assert!(e.to_string().contains("propel build --force"), "{e}");
+    assert!(e.to_string().contains("propel-engine build --force"), "{e}");
 
     // A tampered index.
     let mut m = fx.with_disk(None, 2, 1);
@@ -930,7 +930,9 @@ fn prune_flags_remove_expired_stale_superseded_and_corrupt() {
     assert_eq!(
         r.warnings
             .iter()
-            .filter(|w| w.contains("built for the firecracker backend; `propel snapshots rm` removes it"))
+            .filter(
+                |w| w.contains("built for the firecracker backend; `propel-engine snapshots rm` removes it")
+            )
             .count(),
         2,
         "{:?}",
@@ -1065,7 +1067,7 @@ fn prune_spares_unsupported_snapshots_and_refuses_keep_last_zero() {
     };
     let e = prune(s, &zero, None, now(), &PlainDirs).unwrap_err();
     assert_eq!(e.code(), ErrorCode::InvalidArgument);
-    assert!(e.to_string().contains("propel snapshots rm"), "{e}");
+    assert!(e.to_string().contains("propel-engine snapshots rm"), "{e}");
 }
 
 #[test]
@@ -1123,7 +1125,7 @@ fn a_name_prefers_the_newest_eligible_snapshot() {
     std::fs::remove_file(fx.store.shm_hot(&old.id)).unwrap();
     assert_eq!(find(&fx.store, "lp", Some(&host), now()).unwrap().id, new.id);
     let e = find(&fx.store, &new.id[..8], None, now()).unwrap_err();
-    assert!(e.to_string().contains("propel snapshots ls"), "{e}");
+    assert!(e.to_string().contains("propel-engine snapshots ls"), "{e}");
 }
 
 #[test]

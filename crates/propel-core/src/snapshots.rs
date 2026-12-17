@@ -217,7 +217,7 @@ pub fn find(store: &Store, arg: &str, host: Option<&HostFacts>, now: Timestamp) 
             [] => {}
             many => {
                 return Err(PropelError::InvalidArgument(format!(
-                    "{arg:?} matches {} snapshots ({}); give more of the id (`propel snapshots ls` lists them)",
+                    "{arg:?} matches {} snapshots ({}); give more of the id (`propel-engine snapshots ls` lists them)",
                     many.len(),
                     many.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(", ")
                 )));
@@ -736,7 +736,7 @@ pub fn warm(
     if !disk_ready(m) {
         return Err(restore_err(
             m,
-            "is memory-only (`--store memory`) and its hot tier is gone; rebuild it with `propel build --force`",
+            "is memory-only (`--store memory`) and its hot tier is gone; rebuild it with `propel-engine build --force`",
         ));
     }
     let tw = Instant::now();
@@ -870,7 +870,7 @@ pub fn mark_used(store: &Store, id: &str) {
         return;
     }
     if let Err(e) = crate::fsx::write_atomic(&p, id.as_bytes(), 0o644) {
-        crate::logln!("propel serve: {id}: not recorded as last used ({e})");
+        crate::logln!("propel-engine serve: {id}: not recorded as last used ({e})");
     }
 }
 
@@ -1041,7 +1041,7 @@ pub fn evict_one(store: &Store, except: &[&str], env: &dyn HotEnv) -> Option<Evi
         }
         if let Ok(Some(pages)) = evict_hot_as(store, &c.id, None, env) {
             crate::logln!(
-                "propel serve: evicted the idle hot tier of {} ({} MiB) to make room; it re-warms from its disk tier",
+                "propel-engine serve: evicted the idle hot tier of {} ({} MiB) to make room; it re-warms from its disk tier",
                 c.id,
                 pages * crate::backing::HUGEPAGE_MIB
             );
@@ -1239,7 +1239,10 @@ pub fn make_hot_headroom(store: &Store, free: u64, want: u64, env: &dyn HotEnv) 
             }
             Ok(None) => {}
             Err(e) => {
-                crate::logln!("propel serve: warning: the hot tier of {} stays ({e})", c.id);
+                crate::logln!(
+                    "propel-engine serve: warning: the hot tier of {} stays ({e})",
+                    c.id
+                );
                 break;
             }
         }
@@ -1522,7 +1525,8 @@ fn stale_fields(el: &crate::eligibility::Eligibility) -> Vec<&str> {
 pub fn check_prune(req: &PruneRequest) -> Result<()> {
     if req.keep_last == Some(0) {
         return Err(PropelError::InvalidArgument(
-            "--keep-last must be at least 1 (`propel snapshots rm` removes a snapshot outright)".into(),
+            "--keep-last must be at least 1 (`propel-engine snapshots rm` removes a snapshot outright)"
+                .into(),
         ));
     }
     if req.remote && (req.keep_last.is_some() || req.verify || req.keep_expired || req.keep_stale) {
@@ -1667,7 +1671,7 @@ pub fn prune(
                 // Another backend's (a host switched with `setup --backend`): it restores again
                 // once the host switches back, so only `snapshots rm` removes it.
                 warnings.push(format!(
-                    "kept {} (stale): built for the {} backend; `propel snapshots rm` removes it",
+                    "kept {} (stale): built for the {} backend; `propel-engine snapshots rm` removes it",
                     m.id, m.fingerprint.vmm.name
                 ));
                 None

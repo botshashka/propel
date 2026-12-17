@@ -2,8 +2,8 @@
 
 Licensed under the Apache License, Version 2.0 (see ../LICENSE-APACHE).
 
-This is the reference for the HTTP/JSON API that the Propel daemon (`propel serve`) serves. The
-`propel` CLI is a client of this API. With `--json`, it prints the API's objects unchanged, and its
+This is the reference for the HTTP/JSON API that the Propel daemon (`propel-engine serve`) serves. The
+`propel-engine` CLI is a client of this API (and so is the front door `propel`, with its modules). With `--json`, it prints the API's objects unchanged, and its
 exit codes come from the same error codes. Everything below describes what the code does. Where the
 code goes beyond or differs from `docs/v0.1-spec.md` §5.2, the code wins.
 
@@ -57,10 +57,10 @@ The daemon serves the same router on two listeners.
 
 | | |
 |---|---|
-| Path | `/run/propel/propel.sock` (`propel serve --listen unix:PATH` to change it) |
+| Path | `/run/propel/propel.sock` (`propel-engine serve --listen unix:PATH` to change it) |
 | Owner / mode | `root:propel`, `0660`. Access control is the file mode: root and members of the `propel` group can connect |
 | Auth | none beyond the file mode |
-| Logging | each connection's peer credentials are logged: `propel serve: connection from pid P uid U gid G` |
+| Logging | each connection's peer credentials are logged: `propel-engine serve: connection from pid P uid U gid G` |
 
 The CLI uses this socket by default (`--host unix:PATH` or `PROPEL_HOST` to point it elsewhere).
 
@@ -78,7 +78,7 @@ The CLI uses this socket by default (`--host unix:PATH` or `PROPEL_HOST` to poin
 The TCP listener lets clients without Unix-socket support talk to Propel: Java's `HttpClient`,
 Kotlin, Node `fetch`, Python and `curl`.
 
-**`propel serve --http ADDR|off`:**
+**`propel-engine serve --http ADDR|off`:**
 
 | value | effect |
 |---|---|
@@ -92,14 +92,14 @@ or the token file can't be read or written, the daemon exits before serving any 
 
 ### Startup, socket activation and shutdown
 
-- `propel setup` installs `propel.socket` (`ListenStream=/run/propel/propel.sock`,
+- `propel-engine setup` installs `propel.socket` (`ListenStream=/run/propel/propel.sock`,
   `SocketGroup=propel`, `SocketMode=0660`) and `propel.service`, and enables only the socket. The
   daemon therefore starts on the first connection to the Unix socket. Until then, nothing listens on
   `127.0.0.1:7171`. Any Unix-socket request starts the daemon, for example
-  `curl --unix-socket /run/propel/propel.sock http://propel/v1/health` or `propel ls`.
+  `curl --unix-socket /run/propel/propel.sock http://propel/v1/health` or `propel-engine ls`.
 - With socket activation (`LISTEN_FDS`), the daemon takes the first Unix and the first TCP
   listening socket systemd passes. If systemd passes no TCP socket, the daemon binds `--http`
-  itself. `propel serve --session` binds its own sockets and ignores `LISTEN_FDS`.
+  itself. `propel-engine serve --session` binds its own sockets and ignores `LISTEN_FDS`.
 - If the daemon binds the Unix socket itself, a stale socket file is replaced. A socket that a live
   daemon answers on is `in_use`.
 - On SIGTERM or SIGINT, or after `--idle-exit DUR` with no requests and nothing running (no
@@ -108,15 +108,15 @@ or the token file can't be read or written, the daemon exits before serving any 
   streams, such as a followed log, are cut. A spawn, reset or build still in flight gets `503`
   `daemon_unreachable` ("it is shutting down"). With `--idle-poweroff`, an idle exit (never a
   signal) then runs `systemctl poweroff --no-block`: the macOS Lima VM sleeps this way after
-  30 minutes unused, so HTTP clients there see the API go away until a `propel` command (or
-  `propel vm start`) wakes it, or `propel vm config --idle-timeout off` keeps it up.
+  30 minutes unused, so HTTP clients there see the API go away until a `propel-engine` command (or
+  `propel-engine vm start`) wakes it, or `propel-engine vm config --idle-timeout off` keeps it up.
 - At start, the daemon pre-warms one snapshot in the background: the one last restored from (else,
   with none recorded, the newest), if its hot tier is missing (after a reboot) and its disk tier
   is ready, and only if that hot tier and one instance of it fit beside everything else with
   nothing evicted. A spawn, reset or checkpoint of another snapshot, a wake, a volume-backed spawn,
   a hibernate, a build, `rm`, `prune`, `warm`, `volumes rm` or the shutdown cancels it between
   chunks, leaving nothing behind; a spawn of that snapshot waits for it and finds the hot tier
-  ready. The log says `pre-warmed ID from its disk tier in N ms`. `propel serve
+  ready. The log says `pre-warmed ID from its disk tier in N ms`. `propel-engine serve
   --no-prewarm` turns it off.
 
 ### macOS (Lima)
@@ -127,7 +127,7 @@ On macOS, the daemon runs inside the Lima VM `propel-vm`. The Lima template forw
 |---|---|
 | `/run/propel/propel.sock` | `~/.propel/lima/propel-vm/sock/propel.sock` (what the CLI uses) |
 | `127.0.0.1:7171` | `127.0.0.1:7171` |
-| `/var/lib/propel/api-token` | mirrored to `~/.propel/api-token` (`0600`) by `propel setup`, each daemon upgrade and each `propel connect` (not `--no-start`) |
+| `/var/lib/propel/api-token` | mirrored to `~/.propel/api-token` (`0600`) by `propel-engine setup`, each daemon upgrade and each `propel-engine connect` (not `--no-start`) |
 
 A port's `direct` address (`10.201.<slot>.2:<port>`) is inside the VM, so it can't be reached from
 macOS. The CLI drops these addresses when it uses the bridge. Other HTTP clients should use `host`.
@@ -245,12 +245,12 @@ are live, and a fifth spawn arrives without `wait_capacity_ms`:
 {
   "error": {
     "code": "capacity_exhausted",
-    "message": "capacity exhausted: instances: all 4 of this daemon's slots are in use (propel serve --max-instances) needs 1 slot, 0 slots available",
+    "message": "capacity exhausted: instances: all 4 of this daemon's slots are in use (propel-engine serve --max-instances) needs 1 slot, 0 slots available",
     "retryable": true,
     "details": {
       "available": 0,
       "need": 1,
-      "resource": "instances: all 4 of this daemon's slots are in use (propel serve --max-instances)",
+      "resource": "instances: all 4 of this daemon's slots are in use (propel-engine serve --max-instances)",
       "retry_after_s": 1,
       "unit": "slots"
     }
@@ -264,11 +264,11 @@ are live, and a fifth spawn arrives without `wait_capacity_ms`:
 {
   "error": {
     "code": "in_use",
-    "message": "store \"/var/lib/propel\" is in use by a running `propel build` or snapshot command (wait for it to finish, then re-run)",
+    "message": "store \"/var/lib/propel\" is in use by a running `propel-engine build` or snapshot command (wait for it to finish, then re-run)",
     "retryable": false,
     "details": {
       "dependents": [
-        "a running `propel build` or snapshot command (wait for it to finish, then re-run)"
+        "a running `propel-engine build` or snapshot command (wait for it to finish, then re-run)"
       ],
       "id": "/var/lib/propel",
       "kind": "store"
@@ -346,17 +346,17 @@ Notes on where codes come from:
 
 ## Backends
 
-The daemon runs every VM on one backend, chosen once at start (`propel serve --backend
+The daemon runs every VM on one backend, chosen once at start (`propel-engine serve --backend
 auto|firecracker|gvisor`, `PROPEL_BACKEND`) and reported as `backend` in [Health](#health), in
-`propel doctor --json` and on every [Instance](#instance):
+`propel-engine doctor --json` and on every [Instance](#instance):
 
 - **`firecracker`** — Firecracker microVMs on KVM. `auto` picks it wherever `/dev/kvm` works;
   `--backend firecracker` without KVM is `env_unsupported` with doctor's reason.
 - **`gvisor`** — a gVisor (`runsc`) sandbox per instance, for hosts without KVM: `auto` picks it
-  when KVM is missing and `sudo propel setup` installed gVisor (setup installs it itself on a host
+  when KVM is missing and `sudo propel-engine setup` installed gVisor (setup installs it itself on a host
   without KVM, or with `--backend gvisor`, which also writes `serve --backend gvisor` into
   `propel.service`). `doctor` and `serve` say `no KVM: gVisor (no page sharing, ~1.5 GiB per
-  Paper instance)`. With neither, `serve` exits `env_unsupported`. `propel doctor --backend
+  Paper instance)`. With neither, `serve` exits `env_unsupported`. `propel-engine doctor --backend
   gvisor` checks gVisor on a host with KVM (plain `doctor` checks what `auto` picks there).
 
 On gVisor:
@@ -386,7 +386,7 @@ On gVisor:
   tree), not what the bake may write meanwhile;
 - `env_unsupported` (exit 8): `--clock-offset` (a sandbox's clock is the host's), volumes and
   everything durable (`--volume`, `POST /v1/volumes`, `hibernate`, `wake`), `checkpoint`
-  (`propel snap`), and remote tiers (`push`, `pull`, `prune --remote`, a remote-only snapshot;
+  (`propel-engine snap`), and remote tiers (`push`, `pull`, `prune --remote`, a remote-only snapshot;
   `serve --remote-url` refuses to start). `PUT …/wake` is refused too, and an `asleep` instance
   a Firecracker daemon left stays asleep with no gateway. Everything else — spawn, reset
   (zero-kick included), exec, logs, metadata, network groups, prune — works as on Firecracker,
@@ -404,7 +404,7 @@ as an empty list).
 |---|---|---|---|
 | `blobs` | `HEAD` / `GET` / `POST /v1/blobs` | yes | yes |
 | `guest.renew_entropy` | every restore renews the guest kernel's and the JVM's random state | yes | yes |
-| `instances.checkpoint` | `POST /v1/instances/{id}/checkpoint` (`propel snap`) | yes | no |
+| `instances.checkpoint` | `POST /v1/instances/{id}/checkpoint` (`propel-engine snap`) | yes | no |
 | `instances.clock_offset` | `clock_offset_ms` on `POST /v1/instances` | yes | no |
 | `instances.metadata` | `PUT /v1/instances/{id}/metadata` and the guest [metadata service](#metadata-service) | yes | yes |
 | `networks` | `/v1/networks`: one-way [network groups](#network-groups) | yes | yes |
@@ -417,7 +417,7 @@ checks each request against this same list.
 
 A feature is what the backend can do, not whether it is configured: `snapshots.remote` says the
 daemon can push, pull and page remote tiers, and Health's `remote` (present only with
-`propel serve --remote-url`) says whether an object store is set up to do it with.
+`propel-engine serve --remote-url`) says whether an object store is set up to do it with.
 
 Stability rules within API v1:
 
@@ -431,21 +431,47 @@ Stability rules within API v1:
 
 ## Machine CLI
 
-The HTTP API is the integration contract. Of the `propel` CLI, only these invocations are part of
-it, with the same stability rules as the API (fields are only ever added); every other command's
+The HTTP API is the integration contract. Of the `propel-engine` CLI, only these invocations are
+part of it, with the same stability rules as the API (fields are only ever added); every other command's
 output is for people. With `--json`, the result is one JSON object on stdout, progress goes to
 stderr, and a failure is the [error body](#error-body) on stderr with its exit code.
 
 | command | |
 |---|---|
-| `propel connect --json [--no-start]` | where to reach the daemon (below) |
-| `propel uninstall [--force] [--purge] [--json]` | the reverse of `setup` (below) |
-| `propel setup --json [--ci]` | installs the runtime and the daemon (Linux), or the VM with this build's daemon (macOS, Windows). On Linux, `system.daemon_exe` is the binary the service runs (the one setup ran as when it is root's alone in `/usr/local/bin` or `/usr/bin`, else setup's root-owned copy in `/usr/local/lib/propel`), `system.daemon_copy` is that copy's change (`created`, `updated`, `unchanged`; `null` without one), and `system.restart_pending` is `true` while the running daemon has yet to pick up a changed unit or runs another build than setup's (every setup run says so until it has): setup never restarts a busy daemon, or one it can't ask (`sudo systemctl restart propel.service` once it is idle) |
-| `propel doctor --json` | the host's readiness report |
-| `propel version --json` | this binary's version, build id and embedded digests |
-| `propel vm config --json [--cpus N] [--memory GiB] [--disk GiB] [--idle-timeout DUR\|off]` | the VM's shape and idle timeout (macOS, Windows) |
+| `propel-engine connect --json [--no-start]` | where to reach the daemon (below) |
+| `propel-engine uninstall [--force] [--purge] [--json]` | the reverse of `setup` (below) |
+| `propel-engine setup --json [--ci]` | installs the runtime and the daemon (Linux), or the VM with this build's daemon (macOS, Windows). On Linux, `system.daemon_exe` is the binary the service runs (the one setup ran as when it is root's alone in `/usr/local/bin` or `/usr/bin`, else setup's root-owned copy in `/usr/local/lib/propel`), `system.daemon_copy` is that copy's change (`created`, `updated`, `unchanged`; `null` without one), and `system.restart_pending` is `true` while the running daemon has yet to pick up a changed unit or runs another build than setup's (every setup run says so until it has): setup never restarts a busy daemon, or one it can't ask (`sudo systemctl restart propel.service` once it is idle) |
+| `propel-engine doctor --json` | the host's readiness report |
+| `propel-engine version --json` | this binary's version, build id and embedded digests |
+| `propel-engine vm config --json [--cpus N] [--memory GiB] [--disk GiB] [--idle-timeout DUR\|off]` | the VM's shape and idle timeout (macOS, Windows) |
 
-### `propel connect --json [--no-start]`
+The binary is `propel-engine` (it was `propel` before the front door CLI took that name). It runs
+no plugins or modules: an unknown subcommand is a usage error (exit 2, `invalid_argument`).
+
+Each `propelmc/engine` release publishes, beside the four `propel-engine-<target>` binaries, an
+`engine.json` manifest (schema version 1):
+
+```json
+{
+  "schema_version": 1,
+  "version": "0.2.0",
+  "build_id": "1e7c19e00000",
+  "api": 1,
+  "targets": {
+    "x86_64-unknown-linux-musl": { "file": "propel-engine-x86_64-unknown-linux-musl", "sha256": "<64-hex>" },
+    "aarch64-unknown-linux-musl": { "file": "propel-engine-aarch64-unknown-linux-musl", "sha256": "<64-hex>" },
+    "aarch64-apple-darwin": { "file": "propel-engine-aarch64-apple-darwin", "sha256": "<64-hex>" },
+    "x86_64-pc-windows-msvc": { "file": "propel-engine-x86_64-pc-windows-msvc.exe", "sha256": "<64-hex>" }
+  }
+}
+```
+
+`api` is the API major version the binaries serve (`GET /v1/health` `.api`, `version --json`
+`.api`). `SHA256SUMS` lists the same binaries, and both files are signed with the release key
+(`engine.json.minisig`, `SHA256SUMS.minisig`, minisign): verify a signature before trusting the
+file's URLs or hashes.
+
+### `propel-engine connect --json [--no-start]`
 
 Run once when a client starts, when its cached endpoint stops answering, or after a `401`: it
 reports where the daemon is, and starts it unless `--no-start`. It is short-lived (no proxy, no
@@ -494,23 +520,23 @@ resident agent). On a Linux host with `--host http://127.0.0.1:7171`:
   reported as it is), and no token mirrored, so it never repairs a rotated token: after a `401`,
   run `connect` without `--no-start`. A sleeping VM (or a daemon that doesn't answer yet) is
   `running: false` and left as it is; a stale mirrored token there is `unauthorized`.
-- **Errors.** `daemon_unreachable` (exit 3): nothing set up (`propel setup` first), or a daemon
+- **Errors.** `daemon_unreachable` (exit 3): nothing set up (`propel-engine setup` first), or a daemon
   that doesn't answer. `version_mismatch` (exit 3): a daemon of another API version (`--no-start`
   too, on every platform), or (macOS,
   Windows, without `--no-start`) a busy daemon of another build. `unauthorized` (exit 3): a wrong
   token for `--host`, or a stale mirrored one under `--no-start`.
 
-### `propel uninstall [--force] [--purge] [--json]`
+### `propel-engine uninstall [--force] [--purge] [--json]`
 
-Removes what `propel setup` installed on this host. It never removes the daemon `--host` /
+Removes what `propel-engine setup` installed on this host. It never removes the daemon `--host` /
 `PROPEL_HOST` names: naming another one (anything but Linux's own `unix:/run/propel/propel.sock`)
 is refused with `invalid_argument` (exit 2). A second run finds nothing to remove and succeeds. `--purge` means the same on every host: the daemon's data
 (snapshots, images, volumes) goes too; without it, whatever holds that data stays.
 
-- **Linux** (root): refused with `in_use` (exit 2, hint `sudo propel uninstall --force`) while the
+- **Linux** (root): refused with `in_use` (exit 2, hint `sudo propel-engine uninstall --force`) while the
   daemon is busy (Health's `busy`: instances, builds, background jobs, network groups); an idle
   or stopped daemon is asked without being started, and one that can't be asked is refused with
-  `daemon_unreachable` (exit 3, hint `sudo propel uninstall --force`).
+  `daemon_unreachable` (exit 3, hint `sudo propel-engine uninstall --force`).
   Then `propel.socket` and `propel.service` are stopped and disabled, `/usr/local/lib/propel`
   (Propel's own: the root-owned copy of the binary, with anything else in it) is removed, then
   the units, their drop-ins and links, the udev rule and the modprobe option
@@ -526,10 +552,10 @@ is refused with `invalid_argument` (exit 2). A second run finds nothing to remov
   the data was kept when `/var/lib/propel` exists.
 - **macOS and Windows**: the VM (`propel-vm`, the `propel` distro) holds every snapshot, image
   and volume, so an existing one is deleted only with `--purge`: without it, `invalid_argument`
-  (exit 2, hint `propel uninstall --purge`). It is refused with `in_use` (exit 2) while its
+  (exit 2, hint `propel-engine uninstall --purge`). It is refused with `in_use` (exit 2) while its
   daemon is busy (asked even when the VM isn't listed as running), and with `daemon_unreachable`
   (exit 3) while it runs but its daemon can't be asked (both hint `--force`); a sleeping VM runs
-  nothing. Then the VM is deleted, as `propel vm destroy --force` does, with the mirrored token
+  nothing. Then the VM is deleted, as `propel-engine vm destroy --force` does, with the mirrored token
   and the bridge's files, and the bridge's own state goes: Lima's state in its home
   (`~/.propel/lima`: the entries Lima reserves, `_config`, `_disks`, `_networks`, and what is
   left of `propel-vm`), or the rootfs download, and the distro's and cache directories when that
@@ -595,7 +621,7 @@ elsewhere).
 ### `GET /v1/health`
 
 This route is cheap and never fails. It returns the [Health](#health) object. Clients use its
-`build_id` to compare against `propel version --json`.
+`build_id` to compare against `propel-engine version --json`.
 
 ### Blobs
 
@@ -838,7 +864,7 @@ size, a volume moved on from a hibernate snapshot's generation; never one built 
 backend, whose `fingerprint.vmm.name` differs: a warning names it, and `snapshots rm` removes
 it). An expired snapshot that is also
 stale is removed as stale unless `keep_stale` too. So an empty body cleans everything unusable.
-The CLI (`propel snapshots prune`, `--keep-expired`, `--keep-stale`) sends `expired` and `stale`
+The CLI (`propel-engine snapshots prune`, `--keep-expired`, `--keep-stale`) sends `expired` and `stale`
 as `true` unless kept, so a daemon that predates these defaults removes the same. It never removes a snapshot that
 a live instance restores from, a volume's committed hibernate snapshot (or one an `asleep`
 instance wakes from, even when stale on this host: `DELETE …?force=true` drops it), or one this
@@ -931,7 +957,7 @@ memory-only and its hot tier is gone.
 
 ### Object store
 
-`propel serve --remote-url URL` (or `PROPEL_REMOTE_URL`) gives the daemon an S3-compatible object
+`propel-engine serve --remote-url URL` (or `PROPEL_REMOTE_URL`) gives the daemon an S3-compatible object
 store (AWS S3, Cloudflare R2, MinIO, …) to push snapshots to, pull them from and page their
 memory in from lazily. `URL` is `http(s)://host[:port]/bucket[/prefix]` (path-style, the default)
 or, with `--remote-addressing virtual`, `http(s)://bucket.host[:port][/prefix]`. The region is
@@ -975,7 +1001,7 @@ get 10 s in all. Then:
 | before the VM is forked (the lease, the index, `mem.chunks` missing) | `503 remote_fetch_failed` (`remote_store_failed` for the lease); nothing started, an `asleep` instance stays asleep, its volume's generation unmoved |
 | after the fork, a durable instance | the VM is killed, the instance is `stopped` with `remote_fetch_failed`; its generation moved on, so the snapshot is never retried and the next `wake` cold-boots the volume |
 | after the fork, an ephemeral instance | the VM is killed with `remote_fetch_failed` and `details.chunk`: a spawn still waiting for ready fails with it (the instance listed `failed`); a ready instance is `crashed` |
-| the store unreachable at a hibernate's push | the local disk tier stays authoritative; the push is retried in the background (1 s → 60 s) and holds `--idle-exit` off (and `propel vm stop` / an upgrade on macOS); a daemon restarted meanwhile resumes it with `--remote-push-hibernate` |
+| the store unreachable at a hibernate's push | the local disk tier stays authoritative; the push is retried in the background (1 s → 60 s) and holds `--idle-exit` off (and `propel-engine vm stop` / an upgrade on macOS); a daemon restarted meanwhile resumes it with `--remote-push-hibernate` |
 
 #### `POST /v1/snapshots/{id}/push`
 
@@ -1455,7 +1481,7 @@ gateway back on its slot (reconcile). At most `--max-asleep` (default 64, up to 
 up at once, on slots beyond `--max-instances`: a running instance never waits for an asleep one's
 slot, and an instance asleep past the cap has none (`wake.gateway` absent) until its next sleep.
 Asleep instances are not work: they don't keep `--idle-exit` from exiting (on macOS the Lima VM
-then stops, and with it the gateways; the next `propel` command starts it again).
+then stops, and with it the gateways; the next `propel-engine` command starts it again).
 
 **`WakePolicy`** (strict in `CreateInstanceRequest.wake` and `PUT /v1/instances/{id}/wake`; an Instance's `wake.policy` is read leniently, so a later version's fields don't break a client):
 
@@ -1463,7 +1489,7 @@ then stops, and with it the gateways; the next `propel` command starts it again)
 |---|---|---|---|
 | `on_join` | bool | `true` | `false`: no gateway; the instance wakes only through `POST …/wake` |
 | `hold_ms` | integer | `25000` | `1000..=29000`: how long a waking login is held (the vanilla client times out a silent server at 30 s) |
-| `known_players` | `[string]`, optional | anyone | only these names (case-insensitive, at most 10000 player names) wake it; `[]` lets no login wake it (`propel spawn --known-players` refuses an empty file). `Login Start` is unauthenticated: this keeps scanners and bots from waking it, not impostors out (`online-mode` and the server's whitelist decide who plays) |
+| `known_players` | `[string]`, optional | anyone | only these names (case-insensitive, at most 10000 player names) wake it; `[]` lets no login wake it (`propel-engine spawn --known-players` refuses an empty file). `Login Start` is unauthenticated: this keeps scanners and bots from waking it, not impostors out (`online-mode` and the server's whitelist decide who plays) |
 | `starting_motd` | string, optional | `"Starting… "` | the MOTD prefix while it wakes (≤ 256 characters, no control characters) |
 | `cold_boot_message` | string, optional | `"Server is starting up — please reconnect in a moment."` | what a login held past `hold_ms` is told (same limits) |
 
@@ -1845,7 +1871,7 @@ fingerprint hashes and image paths are shortened):
 
 The disk tier is `pending` in that response because it is compressed in the background after the
 commit (Health's `disk_tiers_pending`). That compression runs on 4 threads at the lowest CPU
-priority: in a helper process (`propel debug compress`) placed in its own `propel/disk` cgroup
+priority: in a helper process (`propel-engine debug compress`) placed in its own `propel/disk` cgroup
 with `cpu.idle = 1`, or, where the daemon can't make that cgroup, on threads at nice 19. It is
 paused (`SIGSTOP` / `SIGCONT` for the helper) while any spawn, reset, checkpoint successor or wake
 is restoring — except when a request is short of room and evicting idle hot tiers could make
@@ -1883,7 +1909,7 @@ matched.
 |---|---|---|
 | `status` | `"ok"` \| `"degraded"` | the v0.1 daemon always reports `ok` |
 | `version` | string | |
-| `build_id` | string | compare with `propel version --json` |
+| `build_id` | string | compare with `propel-engine version --json` |
 | `api` | integer | `1` |
 | `backend` | `"firecracker"` \| `"gvisor"` | the [backend](#backends) every VM runs on, decided at startup |
 | `host` | `{arch, env, kernel, cpu, kvm}` | `env`: `bare-metal`, `hyperv-nested`, `kvm-nested`, `other-nested`, `apple-vz-nested`, `arm-nested` |

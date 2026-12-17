@@ -1,5 +1,5 @@
 name: propel dist
-description: Build the static guest init and `propel` with it embedded (`cargo xtask dist`; a darwin target also embeds the linux-aarch64 propel).
+description: Build the static guest init and `propel-engine` with it embedded (`cargo xtask dist`; a darwin target also embeds the linux-aarch64 propel-engine).
 inputs:
   target:
     description: Target triple.

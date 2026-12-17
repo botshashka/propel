@@ -70,10 +70,10 @@ jobs:
         run: |
           set -euo pipefail
           d=target/dist/aarch64-apple-darwin
-          linux=target/dist/aarch64-unknown-linux-musl/propel
-          file "$d/propel" | tee /dev/stderr | grep 'Mach-O 64-bit executable arm64' > /dev/null
+          linux=target/dist/aarch64-unknown-linux-musl/propel-engine
+          file "$d/propel-engine" | tee /dev/stderr | grep 'Mach-O 64-bit executable arm64' > /dev/null
           file "$linux" | tee /dev/stderr | grep -E 'ELF 64-bit.*aarch64.*(statically linked|static-pie linked)' > /dev/null
-          "$d/propel" version --json | tee version.json
+          "$d/propel-engine" version --json | tee version.json
           jq -e --arg s "$(shasum -a 256 "$linux" | awk '{print $1}')" \
                 --arg a "$(awk '{print $1}' guest/agent/SHA256)" \
                 '.linux_aarch64_sha256 == $s and .agent_sha256 == $a and .api == 1' version.json
@@ -82,12 +82,12 @@ jobs:
           test "$id" = "$(git rev-parse --short=12 HEAD)"
           strings "$linux" > linux.strings
           grep -F "$id" linux.strings > /dev/null
-          "$d/propel" version > version.txt
+          "$d/propel-engine" version > version.txt
           grep -E '^  lima-vm     [0-9a-f]{64} \(linux-aarch64 daemon\)$' version.txt
       - name: smoke the darwin binary (help, doctor, M1/M2 on gVisor, setup refusal, a stubbed limactl)
         run: |
           set -euo pipefail
-          p=$PWD/target/dist/aarch64-apple-darwin/propel
+          p=$PWD/target/dist/aarch64-apple-darwin/propel-engine
           export PROPEL_HOME=$RUNNER_TEMP/ph
           "$p" --help > help.txt
           grep 'Manage propel-vm' help.txt
@@ -109,7 +109,7 @@ jobs:
           echo '{"macos":{"chip":"Apple M2","macos_version":"15.3","limactl":"limactl version 2.3.1"}}' > m2.json
           echo '{"macos":{"chip":"Apple M3","macos_version":"14.6","limactl":"limactl version 2.3.1"}}' > old.json
           PROPEL_FAKE_PROBE=m3.json "$p" doctor --json | tee m3-doctor.json | jq .
-          jq -e '(.checks[] | select(.id == "propel-vm") | .status == "warn" and .fix == "propel setup") and .ok' m3-doctor.json
+          jq -e '(.checks[] | select(.id == "propel-vm") | .status == "warn" and .fix == "propel-engine setup") and .ok' m3-doctor.json
           # An M2 passes doctor with a warning: no nested virtualization, its VM runs gVisor.
           PROPEL_FAKE_PROBE=m2.json "$p" doctor --json | tee m2-doctor.json | jq .
           jq -e '(.checks[] | select(.id == "apple_silicon") | .status == "warn") and .ok' m2-doctor.json
@@ -122,7 +122,7 @@ jobs:
           # A daemon command with no VM: exit 3 and the one-line fix, no SSH (no shell/copy).
           code=0; "$p" --json ls 2> ls.err || code=$?
           cat ls.err "$RUNNER_TEMP/limactl.log"; test "$code" = 3
-          jq -e '.error.code == "daemon_unreachable" and (.error.message | contains("propel setup"))' ls.err
+          jq -e '.error.code == "daemon_unreachable" and (.error.message | contains("propel-engine setup"))' ls.err
           if grep -E '^(shell|copy) ' "$RUNNER_TEMP/limactl.log"; then echo "SSH during a command" >&2; exit 1; fi
           # An address ping never touches the bridge.
           : > "$RUNNER_TEMP/limactl.log"
@@ -131,5 +131,5 @@ jobs:
           test ! -s "$RUNNER_TEMP/limactl.log"
       - uses: actions/upload-artifact@v7
         with:
-          name: propel-aarch64-apple-darwin
+          name: propel-engine-aarch64-apple-darwin
           path: target/dist/aarch64-apple-darwin/

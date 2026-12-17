@@ -187,7 +187,7 @@ impl Scan {
             None => Ok(()),
             Some((id, e)) => Err(PropelError::Internal(format!(
                 "can't {doing}: volume {id}'s record is unreadable ({e}){}; repair it, or remove it \
-                 with `propel volumes rm {id} --force`",
+                 with `propel-engine volumes rm {id} --force`",
                 match self.broken.len() {
                     1 => String::new(),
                     n => format!(", and {} more", n - 1),
@@ -516,8 +516,8 @@ pub fn reset_refused(instance: &str, label: &str) -> PropelError {
     PropelError::DurableIneligible {
         id: instance.to_owned(),
         reason: format!(
-            "it writes volume {label}, and reset restores a fresh snapshot; use `propel hibernate` \
-             and `propel wake`, or `propel kill` (the volume stays) and `propel spawn --volume {label}`"
+            "it writes volume {label}, and reset restores a fresh snapshot; use `propel-engine hibernate` \
+             and `propel-engine wake`, or `propel-engine kill` (the volume stays) and `propel-engine spawn --volume {label}`"
         ),
     }
 }

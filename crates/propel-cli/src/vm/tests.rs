@@ -1,4 +1,4 @@
-//! `propel vm …`, macOS `doctor`/`setup`, and daemon commands through the bridge: the whole CLI
+//! `propel-engine vm …`, macOS `doctor`/`setup`, and daemon commands through the bridge: the whole CLI
 //! against a fake `limactl` whose VM runs a fake daemon on the bridge's socket.
 
 use crate::bridge::VmBridge;
@@ -101,8 +101,9 @@ fn status_json_and_human() {
     assert_eq!(v.get("daemon_error"), None);
     let r = m.run(&["vm", "status"]);
     assert!(
-        r.out
-            .starts_with("propel-vm  running  ·  8 CPUs, 11 GiB memory, 60 GiB disk\n  daemon  propel "),
+        r.out.starts_with(
+            "propel-vm  running  ·  8 CPUs, 11 GiB memory, 60 GiB disk\n  daemon  propel-engine "
+        ),
         "{}",
         r.out
     );
@@ -121,7 +122,10 @@ fn status_json_and_human() {
     );
     let m = Mac::absent();
     let r = m.run(&["vm", "status"]);
-    assert_eq!(r.out, "propel-vm is not set up: `propel setup` creates it.\n");
+    assert_eq!(
+        r.out,
+        "propel-vm is not set up: `propel-engine setup` creates it.\n"
+    );
     let m = Mac::running("b1").stopped();
     let r = m.run(&["vm", "status"]);
     assert!(
@@ -146,7 +150,7 @@ fn start_starts_and_upgrades_and_needs_setup() {
     );
     let r = Mac::absent().run(&["vm", "start", "--json"]);
     assert_eq!(r.code, 3);
-    assert!(r.error().error.message.contains("propel setup"));
+    assert!(r.error().error.message.contains("propel-engine setup"));
 }
 
 #[test]
@@ -158,7 +162,7 @@ fn stop_guards_running_instances() {
     assert!(
         r.err
             .contains("runs 1 instance(s) and 0 build(s) (ins_01JQ8000000000000000000001)")
-            && r.err.contains("propel vm stop --force"),
+            && r.err.contains("propel-engine vm stop --force"),
         "{}",
         r.err
     );
@@ -263,7 +267,7 @@ fn destroy_needs_force_and_cleans_up() {
     let m = Mac::running("b1");
     let r = m.run(&["vm", "destroy"]);
     assert_eq!(r.code, 2);
-    assert!(r.err.contains("propel vm destroy --force"), "{}", r.err);
+    assert!(r.err.contains("propel-engine vm destroy --force"), "{}", r.err);
     for f in ["api-token", "bin/propel-linux-aarch64", "lima/propel-vm.yaml"] {
         let p = m.home().join(f);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -271,7 +275,10 @@ fn destroy_needs_force_and_cleans_up() {
     }
     let r = m.run(&["vm", "destroy", "--force"]);
     assert_eq!(r.code, 0, "{}", r.err);
-    assert_eq!(r.out, "Deleted propel-vm. `propel setup` creates it again.\n");
+    assert_eq!(
+        r.out,
+        "Deleted propel-vm. `propel-engine setup` creates it again.\n"
+    );
     assert!(m.lima.calls().contains(&"delete --force propel-vm".to_owned()));
     for f in ["api-token", "bin/propel-linux-aarch64", "lima/propel-vm.yaml"] {
         assert!(!m.home().join(f).exists(), "{f}");
@@ -309,7 +316,7 @@ fn config_changes_the_shape_of_an_idle_vm() {
     let r = m.run(&["vm", "config", "--cpus", "4"]);
     assert_eq!(r.code, 2);
     assert!(
-        r.err.contains("runs 1 instance(s)") && r.err.contains("propel kill --all"),
+        r.err.contains("runs 1 instance(s)") && r.err.contains("propel-engine kill --all"),
         "{}",
         r.err
     );
@@ -432,7 +439,12 @@ fn upgrade_current_idle_busy_and_forced() {
     m.lima.fake.state().instances = vec![propel_core::daemon::fake::instance(1, None, "snp")];
     let r = m.run(&["vm", "upgrade", "--json"]);
     assert_eq!(r.code, 3);
-    assert!(r.error().error.message.contains("propel vm upgrade --force"));
+    assert!(
+        r.error()
+            .error
+            .message
+            .contains("propel-engine vm upgrade --force")
+    );
     let r = m.run(&["vm", "upgrade", "--force", "--json"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert_eq!(r.json()["daemon"]["build_id"], "b1");
@@ -452,7 +464,7 @@ fn upgrade_current_idle_busy_and_forced() {
 #[test]
 fn upgrade_force_repairs_a_dead_daemon_without_waiting() {
     let journal = [
-        "propel serve: only 1111 2 MiB pages could be freed of the 2112 one snapshot + one instance need",
+        "propel-engine serve: only 1111 2 MiB pages could be freed of the 2112 one snapshot + one instance need",
         "propel.service: Start request repeated too quickly.",
     ];
     let mut m = Mac::running("old");
@@ -472,7 +484,7 @@ fn upgrade_force_repairs_a_dead_daemon_without_waiting() {
         "{msg}"
     );
     assert!(msg.contains("only 1111 2 MiB pages"), "{msg}");
-    assert!(msg.contains("propel vm upgrade --force"), "{msg}");
+    assert!(msg.contains("propel-engine vm upgrade --force"), "{msg}");
     // Any other command says the same, as fast.
     let t = std::time::Instant::now();
     let r = m.run(&["spawn", "x"]);
@@ -528,7 +540,7 @@ fn upgrade_force_repairs_a_dead_daemon_without_waiting() {
     // An absent VM can't be repaired: setup creates it.
     let r = Mac::absent().run(&["vm", "upgrade", "--force", "--json"]);
     assert_eq!(r.error().error.code, ErrorCode::NotFound, "{}", r.err);
-    assert!(r.err.contains("propel setup"), "{}", r.err);
+    assert!(r.err.contains("propel-engine setup"), "{}", r.err);
 }
 
 /// `vm` messages on a live spinner: phases (`…`) get a timer, the rest is printed above it.
@@ -638,7 +650,7 @@ fn vm_on_a_live_spinner_never_marks_a_failure_done() {
     let text = buf.text();
     let done = text.find("✓ Deleting propel-vm").expect(&text);
     let result = text
-        .find("Deleted propel-vm. `propel setup` creates it again.\n")
+        .find("Deleted propel-vm. `propel-engine setup` creates it again.\n")
         .expect(&text);
     assert!(done < result, "{text}");
     // On a line of its own: after the finished phase and the cursor shown again.
@@ -655,7 +667,7 @@ fn vm_needs_the_bridge() {
     let r = run_ctx(|| Ok(Ctx::for_tests(d.path())), &["vm", "status"]);
     assert_eq!(r.code, 8);
     assert!(
-        r.err.starts_with("error[env_unsupported]: `propel vm`"),
+        r.err.starts_with("error[env_unsupported]: `propel-engine vm`"),
         "{}",
         r.err
     );
@@ -697,7 +709,7 @@ fn doctor_adds_the_bridge_rows() {
     m.probe = Some(mac_facts("Apple M3", lima));
     let v = m.run(&["doctor", "--json"]).json();
     assert_eq!(check(&v, "daemon")["status"], "warn");
-    assert_eq!(check(&v, "daemon")["fix"], "propel vm upgrade");
+    assert_eq!(check(&v, "daemon")["fix"], "propel-engine vm upgrade");
 
     // Stopped: fine, it starts on demand; the daemon row is skipped.
     let mut m = Mac::running("b1").stopped();
@@ -731,7 +743,7 @@ fn doctor_adds_the_bridge_rows() {
     let r = m.run(&["doctor", "--json"]);
     assert_eq!(r.code, 0);
     let v = r.json();
-    assert_eq!(check(&v, VM)["fix"], "propel setup");
+    assert_eq!(check(&v, VM)["fix"], "propel-engine setup");
     assert_eq!(check(&v, "linux_daemon")["status"], "warn");
     assert_eq!(
         check(&v, "linux_daemon")["fix"],
@@ -781,7 +793,7 @@ fn setup_on_a_mac_end_to_end() {
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(
         r.out
-            .starts_with(&format!("propel {} · macOS", env!("CARGO_PKG_VERSION")))
+            .starts_with(&format!("propel-engine {} · macOS", env!("CARGO_PKG_VERSION")))
             && r.out.contains("\n\n✓ Apple silicon"),
         "{}",
         r.out
@@ -803,7 +815,7 @@ fn setup_on_a_mac_end_to_end() {
     );
     assert!(
         r.out
-            .contains("next: propel init --accept-eula && propel build && propel spawn")
+            .contains("next: propel-engine init --accept-eula && propel-engine build && propel-engine spawn")
     );
     // Progress on stderr; the VM got the host's default shape (4 P-cores, 16 GiB → 6 GiB).
     assert!(
@@ -937,7 +949,7 @@ fn busy_mismatches_refuse_work_but_allow_draining() {
 #[test]
 fn ls_kill_and_ping_never_wake_a_sleeping_vm() {
     let m = Mac::running("b1").stopped();
-    let none = "No instances. propel spawn restores one.\n";
+    let none = "No instances. propel-engine spawn restores one.\n";
     let nothing = "No running instances.\n";
     for (args, out) in [
         (&["ls"][..], none),
@@ -967,7 +979,7 @@ fn ls_kill_and_ping_never_wake_a_sleeping_vm() {
     let r = m.run(&["ping"]);
     assert_eq!(r.code, 5);
     assert!(
-        r.err.contains("no running instance") && r.err.contains("propel spawn"),
+        r.err.contains("no running instance") && r.err.contains("propel-engine spawn"),
         "{}",
         r.err
     );
@@ -1015,7 +1027,7 @@ fn a_mac_out_of_memory_hints_at_more_vm_memory() {
     let r = m.run(&["spawn", snap]);
     assert_eq!(r.code, 7, "{}", r.err);
     assert!(
-        r.err.contains("hint:  propel vm config --memory 8GiB"),
+        r.err.contains("hint:  propel-engine vm config --memory 8GiB"),
         "{}",
         r.err
     );
@@ -1024,7 +1036,7 @@ fn a_mac_out_of_memory_hints_at_more_vm_memory() {
     assert_eq!(d["hint"], crate::MAC_MEMORY_HINT);
     assert_eq!(d["retry_after_s"], 5, "the daemon's details are kept");
     // Out of instance slots: more memory wouldn't help.
-    refuse("instances: all 8 of this daemon's slots are in use (propel serve --max-instances)");
+    refuse("instances: all 8 of this daemon's slots are in use (propel-engine serve --max-instances)");
     let r = m.run(&["spawn", snap]);
     assert_eq!(r.code, 7);
     assert!(!r.err.contains("hint:"), "{}", r.err);

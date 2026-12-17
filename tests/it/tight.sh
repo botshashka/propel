@@ -2,7 +2,7 @@
 # IT-tight: a 6 GiB Mac's VM on a KVM runner, sourced by tests/it/run.sh.
 #
 #   run.sh tight               # the runner held to ~5.6 GiB MemAvailable (an mlock balloon, swap
-#                              #   off) and a 3 GiB /run/propel/shm, as `propel setup` gives the
+#                              #   off) and a 3 GiB /run/propel/shm, as `propel-engine setup` gives the
 #                              #   smallest Mac: three snapshots (each build evicting an older hot
 #                              #   tier), spawn → kill, a re-warm from disk, spawn --volume →
 #                              #   kill → re-attach (a cold boot after lingering pages) →
@@ -17,7 +17,7 @@
 #
 # Run it after `build` (its snapshot is the first of the three).
 
-# What `propel setup` gives the smallest Mac (6 GiB), as MemAvailable inside it.
+# What `propel-engine setup` gives the smallest Mac (6 GiB), as MemAvailable inside it.
 TIGHT_AVAIL_MIB=5734
 TIGHT_SHM=3g
 BALLOON_PID=$IT/balloon.pid

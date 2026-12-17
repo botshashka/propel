@@ -95,7 +95,7 @@ pub fn nested_capable(f: &MacFacts) -> bool {
 pub const MAX_DEFAULT_CPUS: u32 = 8;
 /// The most memory the VM gets by default (the least too, [`MIN_MEMORY_GIB`]): one 2 GiB Paper
 /// guest's 2 MiB pool and snapshot beside the L1's own needs, while leaving the Mac most of its
-/// RAM. The VM sleeps when unused (spec §5.5), and `propel vm config --memory 8GiB` (or more)
+/// RAM. The VM sleeps when unused (spec §5.5), and `propel-engine vm config --memory 8GiB` (or more)
 /// gives it room for more at once.
 pub const MAX_DEFAULT_MEMORY_GIB: u32 = 6;
 /// What macOS keeps by default.
@@ -112,7 +112,7 @@ pub fn tight_host(f: &MacFacts) -> Option<u32> {
     (gib < MIN_MEMORY_GIB + HOST_RESERVE_GIB).then_some(gib)
 }
 pub const DEFAULT_DISK_GIB: u32 = 60;
-/// The smallest disk `propel vm config` accepts: the OS, the runtime and a few snapshots.
+/// The smallest disk `propel-engine vm config` accepts: the OS, the runtime and a few snapshots.
 pub const MIN_DISK_GIB: u32 = 20;
 
 impl VmShape {

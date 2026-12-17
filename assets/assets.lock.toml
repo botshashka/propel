@@ -1,5 +1,5 @@
-# Pinned upstream runtime assets (spec §2.4), embedded into `propel` and installed by
-# `propel setup`. Every digest below was verified against the live upstream object when pinned
+# Pinned upstream runtime assets (spec §2.4), embedded into `propel-engine` and installed by
+# `propel-engine setup`. Every digest below was verified against the live upstream object when pinned
 # (2026-12-09). `assets_hash` covers every sha256 here plus the embedded guest artefacts, and never
 # the URLs or the provider, so mirrors and the GitHub-release provider leave it unchanged.
 schema = 1

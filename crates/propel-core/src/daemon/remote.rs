@@ -134,7 +134,7 @@ impl Remote {
             });
         match handle {
             Ok(h) => *self.renewer.lock().unwrap_or_else(PoisonError::into_inner) = Some((stop, h)),
-            Err(e) => crate::logln!("propel serve: warning: lease renewer not started: {e}"),
+            Err(e) => crate::logln!("propel-engine serve: warning: lease renewer not started: {e}"),
         }
     }
 
@@ -289,7 +289,7 @@ impl PushJobs {
                     },
                 );
             }
-            Err(e) => crate::logln!("propel serve: {id}: push not started: {e}"),
+            Err(e) => crate::logln!("propel-engine serve: {id}: push not started: {e}"),
         }
     }
 
@@ -308,7 +308,7 @@ impl PushJobs {
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    crate::logln!("propel serve: {id}: push dropped: {e}");
+                    crate::logln!("propel-engine serve: {id}: push dropped: {e}");
                     break;
                 }
             }
@@ -319,7 +319,7 @@ impl PushJobs {
             match pushed {
                 Ok((_, r)) => {
                     crate::logln!(
-                        "propel serve: {id}: pushed to {} ({} bytes, {:.0} ms)",
+                        "propel-engine serve: {id}: pushed to {} ({} bytes, {:.0} ms)",
                         r.key_prefix,
                         r.bytes,
                         r.ms
@@ -328,7 +328,7 @@ impl PushJobs {
                 }
                 Err(e) if e.code() == ErrorCode::RemoteStoreFailed => {
                     crate::logln!(
-                        "propel serve: {id}: push failed ({e}); the local tiers stay authoritative, retrying in {} ms",
+                        "propel-engine serve: {id}: push failed ({e}); the local tiers stay authoritative, retrying in {} ms",
                         delay.as_millis()
                     );
                     if stop.sleep(delay) {
@@ -337,7 +337,7 @@ impl PushJobs {
                     delay = (delay * 2).min(RETRY_MAX);
                 }
                 Err(e) => {
-                    crate::logln!("propel serve: {id}: push dropped: {e}");
+                    crate::logln!("propel-engine serve: {id}: push dropped: {e}");
                     break;
                 }
             }
@@ -377,7 +377,7 @@ impl PushJobs {
 /// `invalid_argument` for an operation that needs a store when the daemon has none.
 pub fn no_store(what: &str) -> PropelError {
     PropelError::InvalidArgument(format!(
-        "{what} needs an object store: start the daemon with `propel serve --remote-url URL` (or PROPEL_REMOTE_URL)"
+        "{what} needs an object store: start the daemon with `propel-engine serve --remote-url URL` (or PROPEL_REMOTE_URL)"
     ))
 }
 

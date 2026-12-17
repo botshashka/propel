@@ -73,7 +73,7 @@ const BUILD_STOP_WAIT: Duration = Duration::from_secs(10);
 /// A control connection's timeout (exec, logs).
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// What `propel serve` decided before the daemon starts.
+/// What `propel-engine serve` decided before the daemon starts.
 pub struct DaemonConfig {
     pub store: Store,
     /// What runs instances (§5.1 of v0.2: decided once, at startup).
@@ -386,7 +386,7 @@ impl Supervisor {
             crate::fsx::lock_file(&cfg.store.daemon_lock(), false)?.ok_or_else(|| PropelError::InUse {
                 kind: "daemon".into(),
                 id: cfg.store.run.display().to_string(),
-                dependents: vec!["another `propel serve` (systemctl status propel)".into()],
+                dependents: vec!["another `propel-engine serve` (systemctl status propel)".into()],
             })?;
         let disk = DiskJobs::new(cfg.store.clone(), super::disk::Placement::for_daemon(cfg.cgroup));
         if let Some(rt) = &cfg.gvisor {
@@ -396,7 +396,7 @@ impl Supervisor {
                 + crate::gvisor::linux::sweep_roots(&rt.roots)
                 + crate::gvisor::linux::sweep_images(&cfg.store.shm().join(crate::gvisor::IMAGES_DIR));
             if swept > 0 {
-                crate::logln!("propel serve: reconcile: {swept} gVisor leftover(s) removed");
+                crate::logln!("propel-engine serve: reconcile: {swept} gVisor leftover(s) removed");
             }
             crate::gvisor::linux::guard_control(&cfg.net.cidr(), true)?;
         }
@@ -412,7 +412,7 @@ impl Supervisor {
                 evict: false,
             };
             if let Err(e) = env.mount(&crate::manifest::HotKind::Hugetlbfs) {
-                crate::logln!("propel serve: the hot tier's filesystems: {e}");
+                crate::logln!("propel-engine serve: the hot tier's filesystems: {e}");
             }
         }
         let (sleeping, released, stopped) = durable::reconcile(&cfg.store);
@@ -456,7 +456,7 @@ impl Supervisor {
             .spawn(move || warm.warm())
             .map_err(PropelError::internal)?;
         crate::logln!(
-            "propel serve: reconcile: {} orphan(s) killed, {} instance dir(s), {} staging, {} scratch, {} slot(s), {} hot file(s) removed; {} disk tier(s) resumed; {} volume lease(s) released, {} instance(s) stopped, {} asleep or stopped kept",
+            "propel-engine serve: reconcile: {} orphan(s) killed, {} instance dir(s), {} staging, {} scratch, {} slot(s), {} hot file(s) removed; {} disk tier(s) resumed; {} volume lease(s) released, {} instance(s) stopped, {} asleep or stopped kept",
             report.orphans_killed,
             report.instances_removed,
             report.staging_removed,
@@ -498,7 +498,7 @@ impl Supervisor {
         if let Some(r) = &inner.cfg.remote {
             r.start_renewer();
             crate::logln!(
-                "propel serve: object store {} (prefix {:?}, {}), host {}",
+                "propel-engine serve: object store {} (prefix {:?}, {}), host {}",
                 r.cfg.store_id(),
                 r.cfg.prefix,
                 if r.cfg.credentials.is_some() {
@@ -513,12 +513,14 @@ impl Supervisor {
                 .filter_map(|v| v.committed_snapshot);
             let resumed = r.resume_pushes(committed);
             if resumed > 0 {
-                crate::logln!("propel serve: reconcile: {resumed} hibernate push(es) resumed");
+                crate::logln!("propel-engine serve: reconcile: {resumed} hibernate push(es) resumed");
             }
         }
         let gateways = inner.reconcile_gateways();
         if gateways > 0 {
-            crate::logln!("propel serve: reconcile: {gateways} wake-on-join gateway(s) back on their slots");
+            crate::logln!(
+                "propel-engine serve: reconcile: {gateways} wake-on-join gateway(s) back on their slots"
+            );
         }
         if inner.cfg.prewarm {
             inner.start_prewarm();
@@ -597,7 +599,7 @@ impl Inner {
                     handle: Some(h),
                 });
             }
-            Err(e) => crate::logln!("propel serve: {}: no pre-warm ({e})", m.id),
+            Err(e) => crate::logln!("propel-engine serve: {}: no pre-warm ({e})", m.id),
         }
     }
 
@@ -620,14 +622,14 @@ impl Inner {
         })();
         match r {
             Ok(Some(w)) => crate::logln!(
-                "propel serve: pre-warmed {id} from its disk tier in {:.0} ms",
+                "propel-engine serve: pre-warmed {id} from its disk tier in {:.0} ms",
                 w.timings_ms.values().sum::<f64>()
             ),
             Ok(None) => {}
             Err(_) if cancel.load(Ordering::SeqCst) => {
-                crate::logln!("propel serve: the pre-warm of {id} gave way to a request");
+                crate::logln!("propel-engine serve: the pre-warm of {id} gave way to a request");
             }
-            Err(e) => crate::logln!("propel serve: no pre-warm of {id}: {e}"),
+            Err(e) => crate::logln!("propel-engine serve: no pre-warm of {id}: {e}"),
         }
     }
 
@@ -723,7 +725,7 @@ impl Inner {
         let restoring = self.disk.restores().begin();
         if m.lifecycle == crate::manifest::Lifecycle::Durable {
             return Err(PropelError::InvalidArgument(format!(
-                "snapshot {} is a hibernate snapshot: `propel wake` its instance instead",
+                "snapshot {} is a hibernate snapshot: `propel-engine wake` its instance instead",
                 m.id
             )));
         }
@@ -804,7 +806,7 @@ impl Inner {
                     m.id
                 ),
                 remedy: Some(format!(
-                    "`propel snapshots pull {} --chunks` downloads it whole",
+                    "`propel-engine snapshots pull {} --chunks` downloads it whole",
                     m.id
                 )),
             });
@@ -975,12 +977,12 @@ impl Inner {
         let env = self.hot_env();
         let b = self.builder(&http, &hv, &env);
         crate::logln!(
-            "propel serve: {} is stale here; rebuilding it from its recorded recipe",
+            "propel-engine serve: {} is stale here; rebuilding it from its recorded recipe",
             stale.id
         );
         let built = self.as_build(Arc::new(AtomicBool::new(false)), || {
             b.rebuild(stale, &mut |phase, msg| {
-                crate::logln!("propel serve: [{}] {msg}", phase.as_str())
+                crate::logln!("propel-engine serve: [{}] {msg}", phase.as_str())
             })
         })?;
         if snapshots::disk_pending(&built.manifest) {
@@ -1181,7 +1183,7 @@ impl Inner {
                 Ok(l) => l,
                 Err(e) if e.code() == ErrorCode::InfraKvmEntryFailed && !kvm_retried => {
                     kvm_retried = true;
-                    crate::logln!("propel serve: {}: {e}; retrying once", spec.id);
+                    crate::logln!("propel-engine serve: {}: {e}; retrying once", spec.id);
                     turn = self.gate.turn(deadline, true).ok();
                     continue;
                 }
@@ -1202,7 +1204,7 @@ impl Inner {
             if let Err(e) = live.await_ready(&spec) {
                 if e.code() == ErrorCode::InfraKvmEntryFailed && !kvm_retried && !report.sent() {
                     kvm_retried = true;
-                    crate::logln!("propel serve: {}: {e}; retrying once", spec.id);
+                    crate::logln!("propel-engine serve: {}: {e}; retrying once", spec.id);
                     drop(live);
                     turn = self.gate.turn(deadline, true).ok();
                     continue;
@@ -1250,7 +1252,7 @@ impl Inner {
                 Ended::Stopped => return None,
                 Ended::Crashed(r) => {
                     crate::logln!(
-                        "propel serve: {} crashed: {}",
+                        "propel-engine serve: {} crashed: {}",
                         r.instance.id,
                         r.instance.error.as_ref().map_or("", |e| e.message.as_str())
                     );
@@ -1272,7 +1274,7 @@ impl Inner {
                             let e = PropelError::Internal(
                                 "the checkpoint's request gave up before the snapshot was reported".into(),
                             );
-                            crate::logln!("propel serve: checkpoint failed after the pause: {e}");
+                            crate::logln!("propel-engine serve: checkpoint failed after the pause: {e}");
                             return Some(Instance {
                                 state: InstanceState::Failed,
                                 error: Some(e.to_object()),
@@ -1281,12 +1283,12 @@ impl Inner {
                             });
                         }
                         Err((Some(l), e)) => {
-                            crate::logln!("propel serve: checkpoint refused, still ready: {e}");
+                            crate::logln!("propel-engine serve: checkpoint refused, still ready: {e}");
                             job.finish(Err(e));
                             live = *l;
                         }
                         Err((None, e)) => {
-                            crate::logln!("propel serve: checkpoint failed after the pause: {e}");
+                            crate::logln!("propel-engine serve: checkpoint failed after the pause: {e}");
                             // Listed as failed: its VM is gone, its slot idled.
                             let failed = Instance {
                                 state: InstanceState::Failed,
@@ -1331,7 +1333,7 @@ impl Inner {
     fn hold_for_successor(&self, spec: &SpawnSpec) -> Option<Placeholder> {
         let res = Reservation::for_backing(spec.memory_backing, spec.mem_mib);
         crate::instance::linux::hold_room(self.run(), res)
-            .inspect_err(|e| crate::logln!("propel serve: {}: its room isn't held: {e}", spec.id))
+            .inspect_err(|e| crate::logln!("propel-engine serve: {}: its room isn't held: {e}", spec.id))
             .ok()
     }
 
@@ -1354,11 +1356,11 @@ impl Inner {
             return false;
         }
         crate::logln!(
-            "propel serve: short of room: finishing the disk tier of {} to evict its hot tier",
+            "propel-engine serve: short of room: finishing the disk tier of {} to evict its hot tier",
             pending.join(", ")
         );
         if !self.disk.rush(&pending, RUSH_WAIT) {
-            crate::logln!("propel serve: the disk tiers took longer than {RUSH_WAIT:?}");
+            crate::logln!("propel-engine serve: the disk tiers took longer than {RUSH_WAIT:?}");
         }
         snapshots::evict_one_for(store, except, &self.hot_env(), short).is_some()
     }
@@ -1538,13 +1540,13 @@ fn send_transfers(id: &str, uds: &Path, lines: &[String]) -> usize {
             for (line, r) in lines.iter().zip(results) {
                 match r {
                     Ok(()) => sent += 1,
-                    Err(e) => crate::logln!("propel serve: reset {id}: `{line}`: {e}"),
+                    Err(e) => crate::logln!("propel-engine serve: reset {id}: `{line}`: {e}"),
                 }
             }
             sent
         }
         Err(e) => {
-            crate::logln!("propel serve: reset {id}: no transfer sent: {e}");
+            crate::logln!("propel-engine serve: reset {id}: no transfer sent: {e}");
             0
         }
     }
@@ -2085,7 +2087,7 @@ impl Backend for Supervisor {
         if let (Ok(inst), Some(h)) = (&mut i, handoff) {
             let d = h.done();
             crate::logln!(
-                "propel serve: reset {} → {}: {} player(s) transferred, drained in {:.1} ms ({} cut), ready {:.1} ms after the request",
+                "propel-engine serve: reset {} → {}: {} player(s) transferred, drained in {:.1} ms ({} cut), ready {:.1} ms after the request",
                 l.id,
                 inst.id,
                 d.transferred,
@@ -2384,7 +2386,7 @@ impl Backend for Supervisor {
             for id in &durable {
                 s.spawn(move || {
                     if let Err(e) = inner.flush_before_kill(id) {
-                        crate::logln!("propel serve: stopping unsaved: {e}");
+                        crate::logln!("propel-engine serve: stopping unsaved: {e}");
                     }
                     if let Some(l) = guard(&inner.table).live.get(id) {
                         l.stop.store(true, Ordering::SeqCst);
@@ -2432,7 +2434,7 @@ impl Backend for Supervisor {
             let _ = crate::gvisor::linux::guard_control(&inner.cfg.net.cidr(), false);
         }
         release_pool(inner.run(), 0);
-        crate::logln!("propel serve: stopped");
+        crate::logln!("propel-engine serve: stopped");
     }
 }
 

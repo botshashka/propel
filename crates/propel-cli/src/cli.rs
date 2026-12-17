@@ -1,4 +1,5 @@
-//! The `propel` command tree (spec §5.1).
+//! The `propel-engine` command tree (spec §5.1; the binary was `propel` before the platform
+//! split, which left module dispatch to the front door `propel`).
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use propel_core::duration::{HumanDuration, SignedDuration};
@@ -8,19 +9,18 @@ use propel_proto::api::{
     DEFAULT_EXEC_IDLE_MS, DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_HIBERNATE_TIMEOUT_MS, DEFAULT_READY_TIMEOUT_MS,
     DEFAULT_SPAWN_COUNT, MAX_SPAWN_COUNT,
 };
-use std::ffi::OsString;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "propel",
+    name = "propel-engine",
+    bin_name = "propel-engine",
     version,
     about = "Instant, disposable Minecraft servers restored from microVM snapshots",
     propagate_version = true,
-    disable_help_subcommand = true,
-    after_help = "Any other `propel NAME …` runs the plugin `propel-NAME`, found next to propel or on PATH."
+    disable_help_subcommand = true
 )]
 pub struct Cli {
     #[command(flatten)]
@@ -151,9 +151,6 @@ pub enum Cmd {
     /// Developer tools: cold-boot a server, step its clock, talk to its guest (hidden).
     #[command(subcommand, hide = true)]
     Debug(DebugCmd),
-    /// Any other name, with everything after it unparsed: a plugin (`crate::external`).
-    #[command(external_subcommand)]
-    External(Vec<OsString>),
 }
 
 impl Cmd {
@@ -184,7 +181,6 @@ impl Cmd {
             Cmd::Uninstall(_) => "uninstall",
             Cmd::Version => "version",
             Cmd::Debug(_) => "debug",
-            Cmd::External(_) => "external",
         }
     }
 }
@@ -228,7 +224,7 @@ pub struct UninstallArgs {
 #[derive(Debug, Args)]
 pub struct DoctorArgs {
     /// Which backend to check: `auto` is Firecracker where KVM works, else gVisor (pass the
-    /// one `propel setup --backend` installed).
+    /// one `propel-engine setup --backend` installed).
     #[arg(long, value_enum, default_value_t = BackendArg::Auto, env = "PROPEL_BACKEND")]
     pub backend: BackendArg,
 }
@@ -400,7 +396,7 @@ impl SnapArgs {
             (Some(ForkArg::Count(n)), i) => Ok((*n, i)),
             (Some(ForkArg::Instance(w)), None) => Ok((1, Some(w))),
             (Some(ForkArg::Instance(w)), Some(i)) => Err(propel_core::PropelError::InvalidArgument(format!(
-                "--fork takes a count, not {w:?} (the instance is {i:?}): `propel snap {i} --fork N`"
+                "--fork takes a count, not {w:?} (the instance is {i:?}): `propel-engine snap {i} --fork N`"
             ))),
         }
     }
@@ -594,9 +590,10 @@ impl ExecArgs {
                 "--shell takes at most an INSTANCE before `--`, not {:?}",
                 self.words
             )),
-            (false, []) => {
-                Err("a console line is required: `propel exec [INSTANCE] LINE` (or --shell -- ARGV…)".into())
-            }
+            (false, []) => Err(
+                "a console line is required: `propel-engine exec [INSTANCE] LINE` (or --shell -- ARGV…)"
+                    .into(),
+            ),
             (false, [line]) => Ok((None, Some(line))),
             (false, [i, line]) => Ok((Some(i), Some(line))),
             (false, _) => Err(format!(
@@ -908,7 +905,7 @@ pub struct ServeArgs {
     #[arg(long, requires = "idle_exit", conflicts_with = "session")]
     pub idle_poweroff: bool,
     /// What runs instances, decided once at start: `auto` is Firecracker where KVM works,
-    /// else gVisor when `propel setup` installed it.
+    /// else gVisor when `propel-engine setup` installed it.
     #[arg(long, value_enum, default_value_t = BackendArg::Auto, env = "PROPEL_BACKEND")]
     pub backend: BackendArg,
     #[arg(long, value_enum, default_value_t = MemoryBackingArg::Auto)]

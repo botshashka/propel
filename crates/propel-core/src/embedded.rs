@@ -9,7 +9,7 @@
 
 include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
 
-/// The embedded guest init, or `env_unsupported` for a dev build (spec §1: `propel setup`
+/// The embedded guest init, or `env_unsupported` for a dev build (spec §1: `propel-engine setup`
 /// refuses to build a rootfs from a stub).
 pub fn guest_init() -> crate::Result<&'static [u8]> {
     if GUEST_INIT.is_empty() {

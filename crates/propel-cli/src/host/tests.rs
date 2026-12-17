@@ -158,11 +158,11 @@ impl Host {
         // The binary setup runs as (`Ctx::for_tests`): a system binary, writable by root alone.
         let bin = dir.path().join("sys/usr/local/bin");
         std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("propel"), "propel").unwrap();
+        std::fs::write(bin.join("propel-engine"), "propel").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            for p in [bin.clone(), bin.join("propel")] {
+            for p in [bin.clone(), bin.join("propel-engine")] {
                 std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
         }
@@ -198,7 +198,7 @@ impl Host {
     }
     fn run(&self, args: &[&str]) -> Run {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let argv = std::iter::once("propel").chain(args.iter().copied());
+        let argv = std::iter::once("propel-engine").chain(args.iter().copied());
         let code = crate::run_with(argv, || Ok(self.ctx()), &mut out, &mut err);
         Run {
             code,
@@ -225,24 +225,24 @@ fn doctor_on_a_ready_azure_runner() {
     let r = h.run(&["doctor"]);
     assert_eq!(r.code, 8, "{}", r.err);
     assert!(r.out.contains("✗ Runtime assets"), "{}", r.out);
-    assert!(r.out.contains("hint: sudo propel setup"), "{}", r.out);
+    assert!(r.out.contains("hint: sudo propel-engine setup"), "{}", r.out);
     // A fresh runner reports ignored MSRs: a warning, with the same fix.
     assert!(
         r.out.contains(
-            "! KVM MSR reports        on: nested KVM logs two per restore, and once they fill the console each one slows later restores\n                         hint: sudo propel setup\n"
+            "! KVM MSR reports        on: nested KVM logs two per restore, and once they fill the console each one slows later restores\n                         hint: sudo propel-engine setup\n"
         ),
         "{}",
         r.out
     );
     assert!(
         r.out
-            .ends_with("1 problem: run the hints above, then propel doctor again.\n"),
+            .ends_with("1 problem: run the hints above, then propel-engine doctor again.\n"),
         "{}",
         r.out
     );
     assert_eq!(
         r.err,
-        "error[env_unsupported]: Runtime assets: not installed; sudo propel setup\n"
+        "error[env_unsupported]: Runtime assets: not installed; sudo propel-engine setup\n"
     );
 
     assert_eq!(h.run(&["setup", "--ci"]).code, 0);
@@ -253,7 +253,7 @@ fn doctor_on_a_ready_azure_runner() {
     let r = h.run(&["doctor"]);
     assert_eq!(r.code, 0, "{}", r.err);
     let want = "\
-propel VERSION · Linux x86_64 · AMD EPYC 7763 64-Core Processor · hyperv-nested
+propel-engine VERSION · Linux x86_64 · AMD EPYC 7763 64-Core Processor · hyperv-nested
 
 ✓ KVM                    /dev/kvm is usable (API 12)
 ✓ Environment            nested under Hyper-V
@@ -320,7 +320,7 @@ fn doctor_json_is_the_report() {
     assert_eq!(v["facts"]["cpuid"]["hyperv_recommendations_eax"], 0x140c2c);
     let body = err_body(&r);
     assert_eq!(body.error.code, ErrorCode::EnvUnsupported);
-    assert_eq!(body.error.details.unwrap()["remedy"], "sudo propel setup");
+    assert_eq!(body.error.details.unwrap()["remedy"], "sudo propel-engine setup");
 }
 
 #[test]
@@ -360,7 +360,7 @@ fn doctor_unprivileged_and_without_kvm() {
     h.root = false;
     let r = h.run(&["doctor"]);
     assert!(r.out.contains("! KVM"), "{}", r.out);
-    assert!(r.out.contains("hint: sudo propel doctor"));
+    assert!(r.out.contains("hint: sudo propel-engine doctor"));
     assert!(r.out.contains("– Hugepages"));
 
     f.kvm = KvmFacts::missing();
@@ -389,7 +389,7 @@ fn doctor_on_macs() {
     assert_eq!(
         r.out,
         "\
-propel VERSION · macOS ARCH · Apple M3 Pro
+propel-engine VERSION · macOS ARCH · Apple M3 Pro
 
 ✓ Apple silicon  Apple M3 Pro
 ✓ macOS          15.3.1
@@ -410,7 +410,7 @@ Ready: this Mac can run Propel (its Linux VM, propel-vm, starts on demand and sl
     assert_eq!(r.code, 8);
     assert!(
         r.out
-            .ends_with("2 problems: run the hints above, then propel doctor again.\n"),
+            .ends_with("2 problems: run the hints above, then propel-engine doctor again.\n"),
         "{}",
         r.out
     );
@@ -501,7 +501,7 @@ fn setup_human_output() {
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(
         r.out.starts_with(&format!(
-            "propel {} · Linux x86_64 · AMD EPYC 7763 64-Core Processor · hyperv-nested\n\n✓ Backend         Firecracker microVMs\n✓ Runtime assets  installed in ",
+            "propel-engine {} · Linux x86_64 · AMD EPYC 7763 64-Core Processor · hyperv-nested\n\n✓ Backend         Firecracker microVMs\n✓ Runtime assets  installed in ",
             env!("CARGO_PKG_VERSION")
         )),
         "{}",
@@ -524,7 +524,7 @@ fn setup_human_output() {
         r.out
     );
     assert!(r.out.contains("\n\nSetup complete in "), "{}", r.out);
-    assert!(r.out.ends_with("s  next: propel doctor\n"), "{}", r.out);
+    assert!(r.out.ends_with("s  next: propel-engine doctor\n"), "{}", r.out);
     assert_eq!(
         r.err,
         "· Installing runtime assets (Firecracker 1.18.0, kernel 6.1.155, Temurin 25.0.5.1+2, debian:trixie-slim)…\n\
@@ -563,8 +563,8 @@ fn setup_human_output() {
 #[test]
 fn setup_from_a_users_binary_installs_a_root_owned_copy() {
     let h = Host::new(golden("azure-hyperv-nested.json"));
-    let exe = std::path::PathBuf::from("/home/u/bin/propel");
-    let file = h.sysroot().join("home/u/bin/propel");
+    let exe = std::path::PathBuf::from("/home/u/bin/propel-engine");
+    let file = h.sysroot().join("home/u/bin/propel-engine");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, "propel").unwrap();
     let ctx = || {
@@ -578,16 +578,16 @@ fn setup_from_a_users_binary_installs_a_root_owned_copy() {
     let out = String::from_utf8(out).unwrap();
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
     assert!(
-        out.contains("✓ Daemon binary   root-owned copy installed at /usr/local/lib/propel/propel\n"),
+        out.contains("✓ Daemon binary   root-owned copy installed at /usr/local/lib/propel/propel-engine\n"),
         "{out}"
     );
     let unit = std::fs::read_to_string(h.sysroot().join(propel_core::setup::SERVICE_PATH)).unwrap();
     assert!(
-        unit.contains("ExecStart=/usr/local/lib/propel/propel serve\n"),
+        unit.contains("ExecStart=/usr/local/lib/propel/propel-engine serve\n"),
         "{unit}"
     );
     assert_eq!(
-        std::fs::read(h.sysroot().join("usr/local/lib/propel/propel")).unwrap(),
+        std::fs::read(h.sysroot().join("usr/local/lib/propel/propel-engine")).unwrap(),
         b"propel"
     );
 
@@ -610,7 +610,7 @@ fn setup_from_a_users_binary_installs_a_root_owned_copy() {
     let out = String::from_utf8(out).unwrap();
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
     assert!(
-        out.contains("root-owned copy updated at /usr/local/lib/propel/propel\n")
+        out.contains("root-owned copy updated at /usr/local/lib/propel/propel-engine\n")
             && out.contains("✓ Restart         pending: the daemon is busy"),
         "{out}"
     );
@@ -619,7 +619,7 @@ fn setup_from_a_users_binary_installs_a_root_owned_copy() {
         "never restarted under its instance"
     );
     assert_eq!(
-        std::fs::read(h.sysroot().join("usr/local/lib/propel/propel")).unwrap(),
+        std::fs::read(h.sysroot().join("usr/local/lib/propel/propel-engine")).unwrap(),
         b"propel 2"
     );
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -715,11 +715,11 @@ fn setup_refusals() {
     assert_eq!(
         r.err,
         format!(
-            "error[env_unsupported]: propel setup installs into {} and /etc, so it needs root; sudo propel setup --ci\n",
+            "error[env_unsupported]: propel-engine setup installs into {} and /etc, so it needs root; sudo propel-engine setup --ci\n",
             h.home().display()
         )
     );
-    assert!(h.run(&["setup"]).err.ends_with("; sudo propel setup\n"));
+    assert!(h.run(&["setup"]).err.ends_with("; sudo propel-engine setup\n"));
 
     let mut h = Host::new(golden("azure-hyperv-nested.json"));
     h.payload = stub_payload;
@@ -776,7 +776,7 @@ fn setup_on_macs_checks_then_needs_the_bridge() {
     assert_eq!(r.code, 8);
     assert!(
         r.out
-            .starts_with(&format!("propel {} · macOS", env!("CARGO_PKG_VERSION")))
+            .starts_with(&format!("propel-engine {} · macOS", env!("CARGO_PKG_VERSION")))
             && r.out.contains("\n\n✓ Apple silicon"),
         "{}",
         r.out
@@ -784,7 +784,7 @@ fn setup_on_macs_checks_then_needs_the_bridge() {
     // A context without the bridge (a fake macOS probe on Linux) can't set it up.
     assert_eq!(
         r.err,
-        "error[env_unsupported]: the Lima bridge is part of the macOS build of propel; run `propel setup` on the Mac itself\n"
+        "error[env_unsupported]: the Lima bridge is part of the macOS build of propel; run `propel-engine setup` on the Mac itself\n"
     );
     let r = Host::new(mac("Apple M2", "15.1", Some("limactl version 2.1.0"))).run(&["setup", "--json"]);
     assert_eq!(r.out, "");
@@ -913,7 +913,8 @@ fn no_kvm(name: &str) -> HostSnapshot {
 fn serve_args(argv: &[&str]) -> crate::cli::ServeArgs {
     use clap::Parser;
     let cli =
-        crate::cli::Cli::try_parse_from(["propel", "serve"].into_iter().chain(argv.iter().copied())).unwrap();
+        crate::cli::Cli::try_parse_from(["propel-engine", "serve"].into_iter().chain(argv.iter().copied()))
+            .unwrap();
     let crate::cli::Cmd::Serve(a) = cli.cmd else {
         panic!()
     };
@@ -1020,7 +1021,7 @@ fn serve_without_kvm_or_gvisor_is_env_unsupported() {
             .contains("gVisor (the backend without KVM) is not installed"),
         "{e}"
     );
-    assert!(e.to_string().contains("sudo propel setup"), "{e}");
+    assert!(e.to_string().contains("sudo propel-engine setup"), "{e}");
 }
 
 /// `--backend gvisor` on a KVM host: setup installs gVisor and writes the choice into the unit;

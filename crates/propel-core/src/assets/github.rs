@@ -8,7 +8,7 @@
 //! `runtime/rootfs/` (~5–10 s instead of a full build).
 //!
 //! **How to switch.** Set `provider = "github-release"` in `assets/assets.lock.toml` and add a
-//! release workflow that runs `propel setup` (the local build) in CI for each arch and uploads the
+//! release workflow that runs `propel-engine setup` (the local build) in CI for each arch and uploads the
 //! image. Nothing else changes: `assets_hash` hashes inputs, never the provider, so both providers
 //! name the same image identically by construction.
 

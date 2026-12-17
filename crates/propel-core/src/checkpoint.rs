@@ -1,4 +1,4 @@
-//! Mid-game checkpoints (`propel snap`, `POST /v1/instances/{id}/checkpoint`): what is decided
+//! Mid-game checkpoints (`propel-engine snap`, `POST /v1/instances/{id}/checkpoint`): what is decided
 //! before a running instance is touched, and the manifest of the snapshot it becomes.
 //!
 //! A checkpoint applies to an instance without a volume. The daemon admits the new hot tier, the
@@ -50,7 +50,7 @@ pub fn volume_refused(instance: &str, volume: &str) -> PropelError {
         id: instance.to_owned(),
         reason: format!(
             "it writes volume {volume}, and a checkpoint is a snapshot without one; use `propel \
-             hibernate` and `propel wake` to keep a volume's world"
+             hibernate` and `propel-engine wake` to keep a volume's world"
         ),
     }
 }

@@ -1,7 +1,7 @@
 # Recipe reference: `propel.toml` and `propel.lock`
 
 A recipe (`propel.toml`) describes one Paper server: the server jar, plugins, files, an optional
-world, the VM shape, the JVM, the guest network and how the snapshot is taken. `propel build`
+world, the VM shape, the JVM, the guest network and how the snapshot is taken. `propel-engine build`
 resolves it into exact, hashed inputs. It records them in `propel.lock` next to the recipe,
 bakes a server image and snapshots the running server.
 
@@ -18,8 +18,8 @@ Licensed under the Apache License, Version 2.0 (see ../LICENSE-APACHE).
 - [`propel.lock`](#propellock)
 - [`recipe_hash`](#recipe_hash)
 - [Bake cache and snapshot cache](#bake-cache-and-snapshot-cache)
-- [`propel build` options](#propel-build-options)
-- [`propel init`](#propel-init)
+- [`propel-engine build` options](#propel-build-options)
+- [`propel-engine init`](#propel-init)
 
 ## Minimal recipe
 
@@ -111,7 +111,7 @@ The repository has real recipes in `examples/junit-ci/propel.toml`,
 `[snapshot]` and each warmup step. A typo is an error, never a key that is silently ignored:
 
 ```text
-$ propel build
+$ propel-engine build
 error[recipe_invalid]: invalid recipe ./propel.toml: unknown field `settel`, expected one of `ready`, `warmup`, `settle`, `prep`, `max_age`, `debug_exec`, `warmup_join` (at byte 99)
 ```
 
@@ -134,11 +134,11 @@ error[recipe_invalid]: invalid recipe ./propel.toml: java.args[0] "-Xmx2G": set 
 server.eula: missing — Propel never implies the Minecraft EULA; accept it (https://aka.ms/MinecraftEULA) by adding `eula = true` under [server]
 ```
 
-`eula = false` parses, and `propel init` writes it unless you pass `--accept-eula`. `propel build`
+`eula = false` parses, and `propel-engine init` writes it unless you pass `--accept-eula`. `propel-engine build`
 refuses it (`server.eula: must be true …`) and reports that problem first. Accepting the EULA is
 what lets Propel write `eula=true` into the server directory.
 
-`propel build` checks all of this on the client before it contacts the daemon. It also checks that
+`propel-engine build` checks all of this on the client before it contacts the daemon. It also checks that
 every `path` plugin exists and that `--name` is valid.
 
 ## Field reference
@@ -174,7 +174,7 @@ also refused (`… resolves to … through a symlink, outside the recipe directo
 | `sha256` | string | none | 64 lowercase hex characters. A pin on a managed server (the resolved jar must be exactly this), required with `url`, checked against `jar`. For Purpur and Fabric, which publish no sha256, it is the only one there is. |
 | `installer` | string | the newest stable | Fabric only: the server launcher's installer version (e.g. `"1.1.2"`). |
 | `seed_files` | array of tables | `[]` | A custom jar only: `{ dest, url, sha256 }` files downloaded and verified on the host, placed at `dest` (a relative path in the server directory) before the first start, so a Paperclip jar finds its vanilla jar in `cache/` and bakes offline. `dest` must not be a path Propel writes. |
-| `eula` | boolean | **required** for Minecraft servers | Must be present, and `propel build` requires `true`. Refused for Velocity, which has no EULA. |
+| `eula` | boolean | **required** for Minecraft servers | Must be present, and `propel-engine build` requires `true`. Refused for Velocity, which has no EULA. |
 | `properties` | table | `{}` | `server.properties` entries; see below. Minecraft servers only (refused for Velocity). |
 | `velocity` | table | `{}` | `[server.velocity]`: Velocity only; see below. |
 | `plugins` | array | — | Shorthand: moved to the top-level `plugins`; see [Plugin shorthand](#plugin-shorthand). |
@@ -387,7 +387,7 @@ the recipe's `egress`.
 | `prep` | boolean | `true` | Run `GC.run` and `drop_caches` in the guest before the pause. Without it the guest's kernel also boots without `init_on_free=1`, which only `prep` needs: 1.6–4 s sooner, for a disk tier that compresses less well. |
 | `bake` | boolean | Propel decides | `true`: always start the server once before the snapshot's own start, also where a [single-boot build](#single-boot-builds) would do without: for a plugin that prepares something as the first start ends. `false`: a single-boot build also with plugins that get no egress, for ones that download nothing on their first start. Where a single boot is impossible for another reason (no patched Paperclip, `vm.run_mib` too small), the server is baked all the same, without egress where the server itself needs none. |
 | `max_age` | duration | `"7d"` | The snapshot's lifetime. It expires at creation + `max_age`, and an expired snapshot is not eligible for restore. Must be at least `1m`. `--max-age` overrides it. |
-| `debug_exec` | boolean | `true` | Enables the guest control channel's `exec` operation (a root shell in the guest, used by `propel exec --shell`). It is written into `launch.json`. |
+| `debug_exec` | boolean | `true` | Enables the guest control channel's `exec` operation (a root shell in the guest, used by `propel-engine exec --shell`). It is written into `launch.json`. |
 
 Each `snapshot.warmup` entry:
 
@@ -508,7 +508,7 @@ class path (`versions/…`, `libraries/…`), started with `-cp` instead of `-ja
 
 ## How inputs are resolved
 
-`propel build` turns every input into a content-addressed blob verified by sha256.
+`propel-engine build` turns every input into a content-addressed blob verified by sha256.
 
 | Input | Resolution |
 |---|---|
@@ -537,7 +537,7 @@ the lock. A jar whose sha512 the store already has is not downloaded again.
 
 ## `propel.lock`
 
-`propel build` writes `propel.lock` in the same directory as the recipe. It records exactly what
+`propel-engine build` writes `propel.lock` in the same directory as the recipe. It records exactly what
 resolution found, so the same inputs, and the same `recipe_hash`, can be rebuilt without asking
 Fill or Modrinth again. Commit it.
 
@@ -545,7 +545,7 @@ This lock is real. It is for a recipe with `type = "paper@26.3#273"` and
 `plugins = ["modrinth:luckperms@5.5.71"]`:
 
 ```toml
-# Generated by `propel build`. Do not edit; commit it for reproducible builds.
+# Generated by `propel-engine build`. Do not edit; commit it for reproducible builds.
 version = 1
 recipe_hash = "sha256:3e97d8c583b858f30ea2a66ba9f266d3aaa496d3a8ae8061ce6a924f67be902e"
 
@@ -611,13 +611,13 @@ Lock entries for inputs the recipe no longer has are dropped, and new inputs are
 The daemon returns the resolved lock with every build result, including cached ones. The client
 writes it atomically next to the recipe, with mode 0644, when it differs from the existing lock or
 when there was none. Differences are compared in canonical order. An unchanged lock is not
-rewritten, and a failed build writes nothing. When `propel build` runs as root, the lock is given to
+rewritten, and a failed build writes nothing. When `propel-engine build` runs as root, the lock is given to
 the owner of the recipe directory. If that fails, the build prints a warning with the `chown`
 command to run.
 
 ### `--locked`
 
-`propel build --locked` builds exactly what the committed lock records. It fails with
+`propel-engine build --locked` builds exactly what the committed lock records. It fails with
 `recipe_invalid` (exit 2) against `propel.lock` in these cases:
 
 - there is no `propel.lock`;
@@ -625,7 +625,7 @@ command to run.
 - the resolved lock would differ in any way: a local jar, file or world whose hash changed, an
   input added or removed, or a different `recipe_hash`.
 
-The message names the first difference and ends with `(run \`propel build\` without --locked to
+The message names the first difference and ends with `(run \`propel-engine build\` without --locked to
 update it)`. The lock includes `recipe_hash`, so under `--locked` any recipe edit that changes the
 hash fails until the lock is updated. That includes edits such as `vm.vcpus` or
 `snapshot.settle`.
@@ -771,10 +771,10 @@ was built with `--store memory` and this build asks for `--store disk`, its disk
 `--force` skips this check and takes a new snapshot. It still reuses a baked image with the same
 bake key, so `--force` re-snapshots but does not re-bake.
 
-## `propel build` options
+## `propel-engine build` options
 
 ```text
-propel build [RECIPE] [--name NAME] [--locked] [--force] [--store disk|memory] [--max-age DUR]
+propel-engine build [RECIPE] [--name NAME] [--locked] [--force] [--store disk|memory] [--max-age DUR]
 ```
 
 | Option | Effect |
@@ -789,9 +789,9 @@ propel build [RECIPE] [--name NAME] [--locked] [--force] [--store disk|memory] [
 With `--json`, the build prints the API's snapshot object. That object includes `cached`, `lock`
 and `lock_changed`.
 
-## `propel init`
+## `propel-engine init`
 
-`propel init [DIR] [--paper VERSION] [--name NAME] [--accept-eula] [--force]` writes a starter
+`propel-engine init [DIR] [--paper VERSION] [--name NAME] [--accept-eula] [--force]` writes a starter
 `propel.toml`:
 
 - the snapshot `name` comes from `--name`, or is derived from the directory name;
@@ -799,6 +799,6 @@ and `lock_changed`.
 - `[vm]`, `[network]` and `[snapshot]` show the defaults: `memory_mib = 2048`, `vcpus = 2`,
   `egress = "none"`, `ready = "slp"`, `settle = "3s"`, and `warmup_join = false` as a comment;
 - `[server.properties]` and the `path` and `modrinth` plugin forms are included as comments;
-- `eula = false` is written unless `--accept-eula` is given, and `propel build` refuses the recipe
+- `eula = false` is written unless `--accept-eula` is given, and `propel-engine build` refuses the recipe
   until you set it to `true`;
 - an existing `propel.toml` is overwritten only with `--force`.

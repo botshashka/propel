@@ -1,6 +1,6 @@
 //! Host probe and environment classification (spec §6.1).
 //!
-//! [`HostFacts`] is everything `propel doctor` and the daemon learn about the host: raw values
+//! [`HostFacts`] is everything `propel-engine doctor` and the daemon learn about the host: raw values
 //! only, gathered by [`collect`] (Linux) with no lasting side effects. Everything derived from
 //! them — the environment class, whether KVM is usable, whether hugetlbfs can hold the default
 //! working set — is a pure function of the facts, so it is tested from tables of captured runner
@@ -314,7 +314,7 @@ pub fn kvm_verdict(f: &HostFacts, env: Option<EnvClass>) -> KvmVerdict {
         KvmAccess::Missing => {
             let fix = match (f.arch, env) {
                 (Arch::Aarch64, _) => {
-                    "this host has no KVM; Propel runs its gVisor backend here instead (`sudo propel setup` installs it)"
+                    "this host has no KVM; Propel runs its gVisor backend here instead (`sudo propel-engine setup` installs it)"
                 }
                 (_, Some(EnvClass::BareMetal)) => {
                     "enable virtualization (Intel VT-x / AMD-V) in the firmware"

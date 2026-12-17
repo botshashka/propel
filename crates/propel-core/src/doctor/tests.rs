@@ -86,7 +86,7 @@ fn unprivileged_runs_skip_what_needs_root_without_failing() {
     let r = linux_report(&f, installed());
     assert!(r.ok, "{:#?}", r.checks);
     assert_eq!(status_of(&r, "kvm"), Status::Warn);
-    assert_eq!(get(&r, "kvm").fix.as_deref(), Some("sudo propel doctor"));
+    assert_eq!(get(&r, "kvm").fix.as_deref(), Some("sudo propel-engine doctor"));
     assert_eq!(status_of(&r, "hugepages"), Status::Skip);
     assert_eq!(status_of(&r, "userfaultfd"), Status::Skip);
     assert!(
@@ -112,13 +112,13 @@ fn missing_assets_fail_with_the_setup_fix() {
     assert_eq!(e.exit_code(), 8);
     assert_eq!(
         e.to_string(),
-        "environment unsupported: Runtime assets: not installed; sudo propel setup"
+        "environment unsupported: Runtime assets: not installed; sudo propel-engine setup"
     );
     let mut a = installed();
     a.state = AssetsState::Outdated;
     assert_eq!(
         get(&linux_report(&azure_amd(), a), "assets").fix.as_deref(),
-        Some("sudo propel setup")
+        Some("sudo propel-engine setup")
     );
     let mut a = installed();
     a.state = AssetsState::DevBuild;
@@ -471,7 +471,7 @@ fn kvm_msr_report_rows() {
         c.summary,
         "on: nested KVM logs two per restore, and once they fill the console each one slows later restores"
     );
-    assert_eq!(c.fix.as_deref(), Some("sudo propel setup"));
+    assert_eq!(c.fix.as_deref(), Some("sudo propel-engine setup"));
     assert_eq!(
         c.detail.as_deref(),
         Some("/sys/module/kvm/parameters/report_ignored_msrs = Y")
@@ -579,7 +579,7 @@ fn macos_requirements() {
     assert_eq!(serde_json::to_value(&r.host).unwrap()["os"], "macos");
     assert_eq!(r.checks.len(), 3, "the bridge's checks come from the CLI");
     let mut r2 = r.clone();
-    r2.extend([Check::new("bridge", "Lima bridge", Status::Warn, "x").fix("propel setup")]);
+    r2.extend([Check::new("bridge", "Lima bridge", Status::Warn, "x").fix("propel-engine setup")]);
     assert!(r2.ok);
     r2.extend([Check::new("daemon", "Daemon", Status::Fail, "y").detail("z")]);
     assert!(!r2.ok);
@@ -720,7 +720,7 @@ fn windows_requirements() {
     );
     assert_eq!(status_of(&r, "windows"), Status::Warn);
     assert!(r.failure().is_none());
-    // Windows on Arm: an x86_64 propel.exe runs emulated, but WSL2 there is arm64.
+    // Windows on Arm: an x86_64 propel-engine.exe runs emulated, but WSL2 there is arm64.
     let f = crate::windows::WinFacts {
         windows_version: Some("10.0.26100.2605".into()),
         arch: "x86_64".into(),

@@ -1,4 +1,4 @@
-//! `propel logs`' noise filter: an offline guest's Paper (`egress = "none"`, the default) retries
+//! `propel-engine logs`' noise filter: an offline guest's Paper (`egress = "none"`, the default) retries
 //! Mojang's services discovery in the background, and every failed retry logs a 34-line stack
 //! trace that says nothing about the server:
 //!
@@ -12,7 +12,7 @@
 //!     ... 10 more
 //! ```
 //!
-//! Human `propel logs` drops exactly that block: the `Failed to connect` warning when the next
+//! Human `propel-engine logs` drops exactly that block: the `Failed to connect` warning when the next
 //! line is that exception, the exception, and its continuation lines (`\tat …`, `Caused by: …`,
 //! `\t... N more`) up to the next log line. Every other line — any other exception, warning or
 //! error, a `Failed to connect` followed by anything else — passes unchanged. `--raw`, `-v` and

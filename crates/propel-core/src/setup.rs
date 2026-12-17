@@ -1,4 +1,4 @@
-//! `propel setup` host integration on Linux (spec §5.1): the `propel` group, KVM's ignored-MSR
+//! `propel-engine setup` host integration on Linux (spec §5.1): the `propel` group, KVM's ignored-MSR
 //! reports off (now and on every later module load), the KVM udev rule (`--ci`), and the systemd
 //! service + socket units. Every step compares before it writes and runs its reload command only
 //! on a change, so a second `setup` touches nothing.
@@ -15,7 +15,7 @@
 //! than setup's ([`IntegrateOptions::daemon`]) — only when it has no work, and otherwise reports
 //! the restart pending ([`SystemReport::restart_pending`]), again on every run until it is done.
 //!
-//! [`remove`] is `propel uninstall`: every unit, rule, option and copy this module installs,
+//! [`remove`] is `propel-engine uninstall`: every unit, rule, option and copy this module installs,
 //! taken out again, and with `--purge` the daemon's own directories ([`STATE_DIR`],
 //! [`RUNTIME_DIR`], what the unit's `StateDirectory=` and `RuntimeDirectory=` name), never one a
 //! caller's environment points at. A purge unmounts only the daemon's own mounts (source
@@ -28,7 +28,7 @@
 //! Paths are rooted at [`SystemPaths::sysroot`] (`/` for real) — the binary setup runs as too
 //! ([`SystemPaths::host`]) — and commands go through [`Runner`], so the whole flow is tested
 //! against a temp dir and a recording runner. A unit names its binary as a Unix path on every
-//! host the client builds for (a Windows test reads `/usr/local/bin/propel` the same way).
+//! host the client builds for (a Windows test reads `/usr/local/bin/propel-engine` the same way).
 
 use crate::PropelError;
 use serde::{Deserialize, Serialize};
@@ -61,7 +61,7 @@ pub const LIB_DIR: &str = "usr/local/lib/propel";
 pub const TRUSTED_BIN_DIRS: [&str; 3] = ["/usr/local/bin", "/usr/local/lib/propel", "/usr/bin"];
 
 /// The standard hosted-runner rule: `/dev/kvm` usable by every user (CI only).
-pub const UDEV_RULE: &str = "# Installed by `propel setup --ci`: let every user open /dev/kvm on this CI runner.\n\
+pub const UDEV_RULE: &str = "# Installed by `propel-engine setup --ci`: let every user open /dev/kvm on this CI runner.\n\
 KERNEL==\"kvm\", GROUP=\"kvm\", MODE=\"0666\", OPTIONS+=\"static_node=kvm\"\n";
 
 /// KVM's "Unhandled WRMSR" reports. On a nested host every restore logs two at KERN_ERR, which
@@ -70,14 +70,14 @@ KERNEL==\"kvm\", GROUP=\"kvm\", MODE=\"0666\", OPTIONS+=\"static_node=kvm\"\n";
 pub const KVM_REPORT_IGNORED_MSRS: &str = "sys/module/kvm/parameters/report_ignored_msrs";
 /// Keeps the reports off across reboots and kvm module reloads.
 pub const KVM_MODPROBE_PATH: &str = "etc/modprobe.d/propel-kvm.conf";
-pub const KVM_MODPROBE_CONF: &str = "# Installed by `propel setup`: KVM's ignored-MSR reports slow restores once they fill the console.\n\
+pub const KVM_MODPROBE_CONF: &str = "# Installed by `propel-engine setup`: KVM's ignored-MSR reports slow restores once they fill the console.\n\
 options kvm report_ignored_msrs=0\n";
 
 /// The socket unit: the API socket, reachable by the `propel` group.
 pub fn socket_unit() -> String {
     format!(
         "\
-# Installed by `propel setup`.
+# Installed by `propel-engine setup`.
 [Unit]
 Description=Propel daemon API socket
 
@@ -106,7 +106,7 @@ pub const STOP_TIMEOUT_SECS: u64 = 90;
 pub fn service_unit(exe: &Path, force_gvisor: bool) -> String {
     format!(
         "\
-# Installed by `propel setup`.
+# Installed by `propel-engine setup`.
 [Unit]
 Description=Propel microVM daemon
 Requires=propel.socket
@@ -280,7 +280,7 @@ pub fn plain_unix_path(p: &Path) -> bool {
 #[derive(Clone, Copy)]
 pub struct IntegrateOptions<'a> {
     pub ci: bool,
-    /// The `propel` binary setup runs as (a host path, read under the sysroot): the service
+    /// The `propel-engine` binary setup runs as (a host path, read under the sysroot): the service
     /// runs it, or its root-owned copy ([`daemon_exe`]). Absolute and canonical.
     pub exe: &'a Path,
     /// `$SUDO_USER`: added to the `propel` group so it can reach the daemon socket.
@@ -460,7 +460,9 @@ fn lib_dir(paths: &SystemPaths) -> crate::Result<PathBuf> {
                 message: format!(
                     "/{LIB_DIR} is not a directory: Propel keeps the root-owned copy of the daemon's binary there"
                 ),
-                remedy: Some(format!("remove /{LIB_DIR}, then `sudo propel setup` again")),
+                remedy: Some(format!(
+                    "remove /{LIB_DIR}, then `sudo propel-engine setup` again"
+                )),
             });
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -711,7 +713,7 @@ pub struct RemoveReport {
     pub purged: Vec<PathBuf>,
 }
 
-/// `propel uninstall` on Linux, the reverse of [`integrate`] (the `propel` group stays, as its
+/// `propel-engine uninstall` on Linux, the reverse of [`integrate`] (the `propel` group stays, as its
 /// members may still be in it): the units stopped and disabled, [`LIB_DIR`] removed with every
 /// copy of the binary in it (before the units, so a failure leaves them to say there is more to
 /// remove), the units removed with their drop-ins and links, the udev rule (udev reloaded and
@@ -811,7 +813,7 @@ pub fn purgeable(paths: &SystemPaths, rel: &str) -> crate::Result<Vec<PathBuf>> 
             host.display()
         ),
         remedy: Some(format!(
-            "unmount it, or empty {} yourself, then `sudo propel uninstall --purge` again",
+            "unmount it, or empty {} yourself, then `sudo propel-engine uninstall --purge` again",
             host.display()
         )),
     };
@@ -915,7 +917,7 @@ mod tests {
     fn opts(ci: bool, member: Option<&str>) -> IntegrateOptions<'_> {
         IntegrateOptions {
             ci,
-            exe: Path::new("/usr/local/bin/propel"),
+            exe: Path::new("/usr/local/bin/propel-engine"),
             member,
             force_gvisor: false,
             build_id: BUILD,
@@ -923,7 +925,7 @@ mod tests {
         }
     }
 
-    /// A sysroot at `dir` with `propel` installed as a system binary in `/usr/local/bin` and
+    /// A sysroot at `dir` with `propel-engine` installed as a system binary in `/usr/local/bin` and
     /// `/usr/bin`: `0755` files in `0755` directories, owned by the sysroot's owner (the test's
     /// root, [`SystemPaths::root_owner`]).
     fn sysroot(dir: &Path) -> SystemPaths {
@@ -935,8 +937,9 @@ mod tests {
             let d = paths.path(d);
             std::fs::create_dir_all(&d).unwrap();
             std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
-            std::fs::write(d.join("propel"), "system propel").unwrap();
-            std::fs::set_permissions(d.join("propel"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(d.join("propel-engine"), "system propel").unwrap();
+            std::fs::set_permissions(d.join("propel-engine"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
         }
         paths
     }
@@ -972,7 +975,7 @@ mod tests {
                 kvm_msr_reports: None,
                 units: Change::Created,
                 socket_started: true,
-                daemon_exe: PathBuf::from("/usr/local/bin/propel"),
+                daemon_exe: PathBuf::from("/usr/local/bin/propel-engine"),
                 daemon_copy: None,
                 restart_pending: false,
             }
@@ -999,9 +1002,9 @@ mod tests {
             "no KVM MSR parameter, no option"
         );
         let svc = std::fs::read_to_string(paths.path(SERVICE_PATH)).unwrap();
-        assert!(svc.contains("ExecStart=/usr/local/bin/propel serve\n"));
-        let forced = service_unit(Path::new("/usr/local/bin/propel"), true);
-        assert!(forced.contains("ExecStart=/usr/local/bin/propel serve --backend gvisor\n"));
+        assert!(svc.contains("ExecStart=/usr/local/bin/propel-engine serve\n"));
+        let forced = service_unit(Path::new("/usr/local/bin/propel-engine"), true);
+        assert!(forced.contains("ExecStart=/usr/local/bin/propel-engine serve --backend gvisor\n"));
         assert!(
             svc.contains("Delegate=yes")
                 && svc.contains("KillMode=mixed")
@@ -1197,7 +1200,7 @@ mod tests {
         std::fs::write(paths.path("etc/group"), "propel:x:990:\n").unwrap();
         integrate(&paths, &Rec::default(), &opts(false, None)).unwrap();
         let mut o = opts(false, None);
-        o.exe = Path::new("/usr/bin/propel");
+        o.exe = Path::new("/usr/bin/propel-engine");
         let r = Rec::default();
         let rep = integrate(&paths, &r, &o).unwrap();
         assert_eq!(rep.units, Change::Updated);
@@ -1233,7 +1236,7 @@ mod tests {
         integrate(&paths, &Rec::default(), &opts(false, None)).unwrap();
         let old = std::fs::read_to_string(paths.path(SERVICE_PATH)).unwrap();
         let mut o = opts(false, None);
-        o.exe = Path::new("/usr/bin/propel");
+        o.exe = Path::new("/usr/bin/propel-engine");
         let e = integrate(&paths, &Rec::failing(&["systemctl"]), &o).unwrap_err();
         assert!(
             e.to_string().contains("systemctl ") && e.to_string().ends_with(" failed"),
@@ -1286,22 +1289,22 @@ mod tests {
         std::fs::write(lib.join("propel-engine"), "x").unwrap();
         std::fs::set_permissions(lib.join("propel-engine"), std::fs::Permissions::from_mode(0o755)).unwrap();
         for ok in [
-            "/usr/local/bin/propel",
-            "/usr/bin/propel",
+            "/usr/local/bin/propel-engine",
+            "/usr/bin/propel-engine",
             "/usr/local/lib/propel/propel-engine",
         ] {
             assert!(trusted_exe(&paths, Path::new(ok)), "{ok}");
         }
         std::fs::create_dir_all(paths.path("usr/local/bin/sub")).unwrap();
         std::fs::write(paths.path("usr/local/bin/sub/propel"), "x").unwrap();
-        std::os::unix::fs::symlink("propel", paths.path("usr/local/bin/link")).unwrap();
+        std::os::unix::fs::symlink("propel-engine", paths.path("usr/local/bin/link")).unwrap();
         std::fs::create_dir_all(paths.path("usr/bin/dir")).unwrap();
         for no in [
             "/home/u/.propel/engine/0.2.0/propel-engine",
             "/usr/local/bin/sub/propel",
             "/usr/local/bin/../../home/u/propel",
             "/usr/local/bin/./propel",
-            "usr/local/bin/propel",
+            "usr/local/bin/propel-engine",
             "/usr/local/bin/missing",
             "/usr/local/bin/link",
             "/usr/bin/dir",
@@ -1311,7 +1314,7 @@ mod tests {
             assert!(!trusted_exe(&paths, Path::new(no)), "{no}");
         }
         // Writable by others than root: the binary, or the directory it is in.
-        let exe = Path::new("/usr/local/bin/propel");
+        let exe = Path::new("/usr/local/bin/propel-engine");
         let file = paths.host(exe);
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o775)).unwrap();
         assert!(!trusted_exe(&paths, exe), "group-writable binary");
@@ -1341,18 +1344,18 @@ mod tests {
         assert_eq!((o.daemon)(), idle());
         assert_eq!(
             format!("{o:?}"),
-            "IntegrateOptions { ci: true, exe: \"/usr/local/bin/propel\", member: Some(\"u\"), \
+            "IntegrateOptions { ci: true, exe: \"/usr/local/bin/propel-engine\", member: Some(\"u\"), \
              force_gvisor: false, build_id: \"b1\", .. }"
         );
     }
 
     #[test]
     fn unit_paths_are_plain_unix_paths() {
-        for ok in ["/usr/local/bin/propel", "/a"] {
+        for ok in ["/usr/local/bin/propel-engine", "/a"] {
             assert!(plain_unix_path(Path::new(ok)), "{ok}");
         }
         for no in [
-            "usr/bin/propel",
+            "usr/bin/propel-engine",
             "/usr/./bin",
             "/usr/../bin",
             "/usr//bin",
@@ -1368,15 +1371,15 @@ mod tests {
             sysroot: PathBuf::from("/sys"),
         };
         assert_eq!(
-            paths.host(Path::new("/usr/bin/propel")),
-            Path::new("/sys/usr/bin/propel")
+            paths.host(Path::new("/usr/bin/propel-engine")),
+            Path::new("/sys/usr/bin/propel-engine")
         );
         assert_eq!(paths.host(Path::new("rel")), Path::new("/sys/rel"));
     }
 
     #[test]
     fn the_units_name_the_daemons_own_directories() {
-        let u = service_unit(Path::new("/usr/local/bin/propel"), false);
+        let u = service_unit(Path::new("/usr/local/bin/propel-engine"), false);
         assert!(
             u.contains("\nStateDirectory=propel\n") && u.contains("\nRuntimeDirectory=propel\n"),
             "{u}"
@@ -1395,14 +1398,14 @@ mod tests {
     }
 
     /// A sysroot (`sys` in the temp dir) with the `propel` group and a listening socket, and a
-    /// binary in a user's home (`/home/u/.propel/engine/propel` under it) holding `bytes`.
+    /// binary in a user's home (`/home/u/.propel/engine/propel-engine` under it) holding `bytes`.
     fn home_binary(bytes: &[u8]) -> (tempfile::TempDir, SystemPaths, PathBuf) {
         let d = tempfile::tempdir().unwrap();
         let paths = sysroot(&d.path().join("sys"));
         std::fs::create_dir_all(paths.path("etc")).unwrap();
         std::fs::write(paths.path("etc/group"), "propel:x:990:\n").unwrap();
         activated(&paths);
-        let exe = PathBuf::from("/home/u/.propel/engine/propel");
+        let exe = PathBuf::from("/home/u/.propel/engine/propel-engine");
         user_binary(&paths, &exe, bytes);
         (d, paths, exe)
     }
@@ -1425,16 +1428,19 @@ mod tests {
         let (d, paths, exe) = home_binary(b"build 1");
         let mut o = opts(false, None);
         o.exe = &exe;
-        let copy = paths.path(LIB_DIR).join("propel");
+        let copy = paths.path(LIB_DIR).join("propel-engine");
         let r = Rec::default();
         let rep = integrate(&paths, &r, &o).unwrap();
         assert_eq!(
             (rep.daemon_exe.as_path(), rep.daemon_copy),
-            (Path::new("/usr/local/lib/propel/propel"), Some(Change::Created))
+            (
+                Path::new("/usr/local/lib/propel/propel-engine"),
+                Some(Change::Created)
+            )
         );
         let svc = std::fs::read_to_string(paths.path(SERVICE_PATH)).unwrap();
         assert!(
-            svc.contains("ExecStart=/usr/local/lib/propel/propel serve\n"),
+            svc.contains("ExecStart=/usr/local/lib/propel/propel-engine serve\n"),
             "{svc}"
         );
         assert!(
@@ -1551,7 +1557,7 @@ mod tests {
         let rep = integrate(&paths, &Rec::default(), &opts(false, None)).unwrap();
         assert_eq!(
             (rep.daemon_exe.as_path(), rep.daemon_copy, rep.units),
-            (Path::new("/usr/local/bin/propel"), None, Change::Updated)
+            (Path::new("/usr/local/bin/propel-engine"), None, Change::Updated)
         );
         assert!(!paths.path(LIB_DIR).exists());
         // Nothing to remove the second time.
@@ -1599,10 +1605,13 @@ mod tests {
         let rep = integrate(&paths, &Rec::default(), &opts(false, None)).unwrap();
         assert_eq!(
             (rep.daemon_exe.as_path(), rep.daemon_copy),
-            (Path::new("/usr/local/lib/propel/propel"), Some(Change::Created))
+            (
+                Path::new("/usr/local/lib/propel/propel-engine"),
+                Some(Change::Created)
+            )
         );
         assert_eq!(
-            std::fs::read(paths.path(LIB_DIR).join("propel")).unwrap(),
+            std::fs::read(paths.path(LIB_DIR).join("propel-engine")).unwrap(),
             b"system propel"
         );
     }
@@ -1611,7 +1620,7 @@ mod tests {
     fn a_binary_that_cant_be_copied_fails_setup() {
         let (_d, paths, exe) = home_binary(b"x");
         let mut o = opts(false, None);
-        o.exe = Path::new("propel");
+        o.exe = Path::new("propel-engine");
         let e = integrate(&paths, &Rec::default(), &o).unwrap_err();
         assert_eq!(e.code(), propel_proto::ErrorCode::InvalidArgument, "{e}");
         let missing = exe.with_file_name("missing");
@@ -1671,7 +1680,7 @@ mod tests {
             rep.removed,
             [
                 "/usr/local/lib/propel/other",
-                "/usr/local/lib/propel/propel",
+                "/usr/local/lib/propel/propel-engine",
                 "/usr/local/lib/propel",
                 "/etc/systemd/system/propel.service",
                 "/etc/systemd/system/propel.socket",

@@ -1,4 +1,4 @@
-# M1 exit criteria on real GitHub-hosted KVM runners (spec §8): `sudo propel setup --ci` from
+# M1 exit criteria on real GitHub-hosted KVM runners (spec §8): `sudo propel-engine setup --ci` from
 # scratch, an idempotent second run (≤ 2 s, zero downloads), a corrupted download failing sha
 # (exit 10), `doctor --json` classifying the runner against its DMI with the CPUID 0x40000004
 # EAX bit 2 agreeing with dmesg, and an identical `assets_hash` on two runners.
@@ -40,7 +40,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: propel-m1
-          path: target/dist/${{ env.TARGET }}/propel
+          path: target/dist/${{ env.TARGET }}/propel-engine
 
   verify:
     name: verify (runner ${{ matrix.copy }})
@@ -61,7 +61,7 @@ jobs:
       - name: runner
         run: |
           chmod +x propel
-          ./propel version
+          ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           for f in sys_vendor product_name; do echo "$f=$(sudo cat /sys/class/dmi/id/$f)"; done
           ls -l /dev/kvm
@@ -71,7 +71,7 @@ jobs:
         run: |
           t0=$(date +%s%N)
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
-          sudo ./propel setup --ci --json > setup-1.json
+          sudo ./propel-engine setup --ci --json > setup-1.json
           echo "wall_ms=$(( ($(date +%s%N) - t0) / 1000000 ))" | tee setup-1.time
           jq . setup-1.json
           jq -e '.fresh == true and .downloads.downloads == 4 and .provider == "local-build"' setup-1.json
@@ -85,7 +85,7 @@ jobs:
         run: |
           t0=$(date +%s%N)
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
-          sudo ./propel setup --ci --json > setup-2.json
+          sudo ./propel-engine setup --ci --json > setup-2.json
           ms=$(( ($(date +%s%N) - t0) / 1000000 ))
           echo "wall_ms=$ms" | tee setup-2.time
           jq -e '.fresh == false and .downloads.downloads == 0 and .downloads.bytes == 0' setup-2.json
@@ -101,21 +101,21 @@ jobs:
           if cmp -s assets/assets.lock.toml tampered.toml; then echo "the sed matched nothing"; exit 1; fi
           set +e
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
-          sudo ./propel setup --ci --json --assets-lock tampered.toml 2> tampered.err
+          sudo ./propel-engine setup --ci --json --assets-lock tampered.toml 2> tampered.err
           code=$?
           set -e
           cat tampered.err
           test "$code" -eq 10
           jq -e '.error.code == "download_failed" and (.error.message | contains("sha256 mismatch"))' tampered.err
           # The installed assets are untouched.
-          sudo ./propel setup --ci --json | jq -e '.fresh == false'
+          sudo ./propel-engine setup --ci --json | jq -e '.fresh == false'
 
       - name: doctor classifies the runner
         run: |
-          ./propel doctor --json > doctor-user.json || true
+          ./propel-engine doctor --json > doctor-user.json || true
           # shellcheck disable=SC2024 # the output files belong to the runner user, not root
-          sudo ./propel doctor --json > doctor-root.json
-          sudo ./propel doctor -v
+          sudo ./propel-engine doctor --json > doctor-root.json
+          sudo ./propel-engine doctor -v
           # One file per jq: with several inputs, -e only reflects the last one.
           for f in doctor-user.json doctor-root.json; do jq -e '.ok == true' "$f"; done
           vendor=$(sudo cat /sys/class/dmi/id/sys_vendor)
@@ -141,7 +141,7 @@ jobs:
             # IT-12 in miniature: 4 KiB file backing is refused here before anything starts.
             set +e
             # shellcheck disable=SC2024 # the output files belong to the runner user, not root
-            sudo ./propel serve --memory-backing file-4k 2> serve.err
+            sudo ./propel-engine serve --memory-backing file-4k 2> serve.err
             code=$?
             set -e
             cat serve.err

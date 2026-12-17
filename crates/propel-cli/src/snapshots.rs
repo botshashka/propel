@@ -1,4 +1,4 @@
-//! `propel snapshots ls|inspect|rm|prune|warm|push|pull`: clients of the daemon's `/v1/snapshots`
+//! `propel-engine snapshots ls|inspect|rm|prune|warm|push|pull`: clients of the daemon's `/v1/snapshots`
 //! routes. `--json` prints the daemon's answer as it is.
 
 use crate::cli::SnapshotsCmd;
@@ -30,8 +30,8 @@ pub fn installed_assets_for(ctx: &Ctx, backend: propel_proto::api::BackendId) ->
             backend.title(),
         ),
         remedy: Some(match backend {
-            propel_proto::api::BackendId::Firecracker => "sudo propel setup".into(),
-            propel_proto::api::BackendId::Gvisor => "sudo propel setup --backend gvisor".into(),
+            propel_proto::api::BackendId::Firecracker => "sudo propel-engine setup".into(),
+            propel_proto::api::BackendId::Gvisor => "sudo propel-engine setup --backend gvisor".into(),
         }),
     })
 }
@@ -101,7 +101,10 @@ pub fn tier(r: &Row) -> (String, Paint) {
 /// memory, eligibility and timestamps with `verbose`.
 pub fn ls_lines(rows: &[Row], s: Style, verbose: bool, now: jiff::Timestamp) -> Vec<String> {
     if rows.is_empty() {
-        return vec![format!("No snapshots. {} makes one.", s.accent("propel build"))];
+        return vec![format!(
+            "No snapshots. {} makes one.",
+            s.accent("propel-engine build")
+        )];
     }
     let cells: Vec<Vec<Cell>> = rows
         .iter()
@@ -172,7 +175,7 @@ pub fn inspect_lines(s: &Snapshot<Manifest>, verbose: bool) -> Vec<String> {
         }
     )];
     let evicted = format!(
-        "evicted: `propel snapshots warm {}` restores it",
+        "evicted: `propel-engine snapshots warm {}` restores it",
         m.name.as_deref().unwrap_or(&m.id)
     );
     let g = &m.guest.server;

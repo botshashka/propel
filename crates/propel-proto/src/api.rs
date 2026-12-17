@@ -30,7 +30,7 @@ pub const NDJSON: &str = "application/x-ndjson";
 
 // ---- version / health ----------------------------------------------------------------------
 
-/// `propel version --json` (also the build identity a client compares against `/v1/health`).
+/// `propel-engine version --json` (also the build identity a client compares against `/v1/health`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
     pub version: String,
@@ -40,11 +40,11 @@ pub struct VersionInfo {
     /// sha256 of the embedded guest init, `null` for a dev build that embeds the zero-byte stub.
     pub guest_init_sha256: Option<String>,
     pub api: u32,
-    /// sha256 of the embedded `aarch64-unknown-linux-musl` `propel` a macOS client installs into
+    /// sha256 of the embedded `aarch64-unknown-linux-musl` `propel-engine` a macOS client installs into
     /// its Lima VM; absent when none is embedded (every Linux build, a dev build on macOS).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux_aarch64_sha256: Option<String>,
-    /// sha256 of the embedded `x86_64-unknown-linux-musl` `propel` a Windows client installs into
+    /// sha256 of the embedded `x86_64-unknown-linux-musl` `propel-engine` a Windows client installs into
     /// its WSL2 distro; absent when none is embedded (every Linux and macOS build, a dev build
     /// on Windows).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,7 +199,7 @@ pub struct SlotInfo {
     pub total: u32,
     pub used: u32,
     /// Slots kept by asleep (or stopped) instances for their wake-on-join gateway
-    /// (`propel serve --max-asleep`).
+    /// (`propel-engine serve --max-asleep`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asleep: Option<u32>,
 }
@@ -252,7 +252,7 @@ pub struct Health {
     /// What the startup reconcile cleaned up after the previous daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconcile: Option<ReconcileReport>,
-    /// The object store remote tiers page from (`propel serve --remote-url`).
+    /// The object store remote tiers page from (`propel-engine serve --remote-url`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteInfo>,
     /// The capabilities this daemon offers (its build and its backend), sorted: the names in
@@ -894,7 +894,7 @@ impl Default for ResetRequest {
     }
 }
 
-/// `POST /v1/instances/{id}/checkpoint` (`propel snap`): a mid-game snapshot of a running
+/// `POST /v1/instances/{id}/checkpoint` (`propel-engine snap`): a mid-game snapshot of a running
 /// instance without a volume. Its players are transferred and held, the VM is paused,
 /// snapshotted and killed, and a successor restored from the new snapshot in the same slot (so
 /// a later `reset` rolls back to the checkpoint); `spawn` more instances are restored from it too.

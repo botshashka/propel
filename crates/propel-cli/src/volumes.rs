@@ -1,4 +1,4 @@
-//! `propel volumes ls|create|inspect|rm`: clients of the daemon's `/v1/volumes` routes.
+//! `propel-engine volumes ls|create|inspect|rm`: clients of the daemon's `/v1/volumes` routes.
 //! `--json` prints the daemon's answer as it is.
 
 use crate::cli::VolumesCmd;
@@ -25,7 +25,7 @@ pub fn ls_lines(v: &[Volume], s: Style, verbose: bool) -> Vec<String> {
     if v.is_empty() {
         return vec![format!(
             "No volumes. {} makes one.",
-            s.accent("propel spawn SNAPSHOT --volume NAME")
+            s.accent("propel-engine spawn SNAPSHOT --volume NAME")
         )];
     }
     let rows: Vec<Vec<Cell>> = v
@@ -144,7 +144,7 @@ pub fn run(c: &Client, cmd: &VolumesCmd, o: Out, out: &mut dyn Write) -> Result<
             )?;
             line(
                 out,
-                s.hints(&[("spawn", &format!("propel spawn --volume {}", handle(&v)))]),
+                s.hints(&[("spawn", &format!("propel-engine spawn --volume {}", handle(&v)))]),
             )
         }
         VolumesCmd::Inspect { volume } => {

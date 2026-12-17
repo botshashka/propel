@@ -96,12 +96,12 @@ fn padding_counts_columns_not_escape_codes() {
     assert_eq!(P.pad(Paint::Plain, "–", 2), "– ", "one column per char");
     assert_eq!(cols("⟳ ✓"), 3);
     assert_eq!(
-        P.hints(&[("logs", "propel logs -f"), ("stop", "propel kill")]),
-        "  logs: propel logs -f   stop: propel kill"
+        P.hints(&[("logs", "propel-engine logs -f"), ("stop", "propel-engine kill")]),
+        "  logs: propel-engine logs -f   stop: propel-engine kill"
     );
     assert_eq!(
-        C.hints(&[("stop", "propel kill")]),
-        "  \x1b[2mstop:\x1b[0m \x1b[38;5;105mpropel kill\x1b[0m"
+        C.hints(&[("stop", "propel-engine kill")]),
+        "  \x1b[2mstop:\x1b[0m \x1b[38;5;105mpropel-engine kill\x1b[0m"
     );
 }
 

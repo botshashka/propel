@@ -1,4 +1,4 @@
-//! `propel serve` (spec §3.2, §5.2): the daemon. [`http`] maps the v1 API onto a [`Backend`];
+//! `propel-engine serve` (spec §3.2, §5.2): the daemon. [`http`] maps the v1 API onto a [`Backend`];
 //! [`listen`] opens its listeners (the Unix socket, the token-authenticated localhost TCP port,
 //! systemd socket activation) and runs it until SIGTERM/SIGINT or idle exit; [`gate`] orders
 //! admissions FIFO. The Linux backend — the supervisor that owns every instance — lives in
@@ -122,7 +122,7 @@ pub trait Backend: Send + Sync + 'static {
     /// slot (so the same host ports).
     fn reset(&self, arg: &str, req: ResetRequest) -> Result<Instance>;
 
-    /// `POST /v1/instances/{id}/checkpoint` (`propel snap`): a running instance without a volume
+    /// `POST /v1/instances/{id}/checkpoint` (`propel-engine snap`): a running instance without a volume
     /// snapshotted mid-game with its players held (zero-kick), a successor restored from the new
     /// snapshot in its slot, and `spawn` forks. A volume-backed one is `durable_ineligible`; a
     /// capacity shortfall is refused before any player is touched.
