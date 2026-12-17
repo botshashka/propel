@@ -514,6 +514,16 @@ fn render_setup(
             }
         ),
     ));
+    if let Some(c) = r.system.daemon_copy {
+        rows.push((
+            "Daemon binary",
+            format!(
+                "root-owned copy {} at {}",
+                change_word(c),
+                r.system.daemon_exe.display()
+            ),
+        ));
+    }
     let width = rows.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
     for (t, text) in rows {
         w(out, format!("{} {t:<width$}  {text}", s.ok("✓")))?;

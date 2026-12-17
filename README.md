@@ -105,7 +105,8 @@ On Windows, Propel imports its own WSL 2 distro (`propel`, a pinned Ubuntu 24.04
   - run: propel build && propel spawn --json
   ```
 - **JUnit 5:** [`examples/junit-ci`](examples/junit-ci) — `@PropelTest` adapter giving each test an isolated server in parallel.
-- **HTTP & Unix API:** `127.0.0.1:7171` (bearer token) and `/run/propel/propel.sock` — see [`examples/api-demo`](examples/api-demo) and [`docs/api-v1.md`](docs/api-v1.md).
+- **HTTP & Unix API:** `127.0.0.1:7171` (bearer token) and `/run/propel/propel.sock` — see [`examples/api-demo`](examples/api-demo) and [`docs/api-v1.md`](docs/api-v1.md). `propel connect --json` tells a client where the daemon is (starting it unless `--no-start`), which file holds its token, and which [features](docs/api-v1.md#capabilities-features) it offers.
+- **Uninstall:** `sudo propel uninstall` (Linux) or `propel uninstall` (macOS, Windows) reverses `setup`; `--purge` also deletes snapshots and images.
 
 ## Documentation
 

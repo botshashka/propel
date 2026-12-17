@@ -438,6 +438,7 @@ impl Backend for FakeBackend {
                 pushes_pending: s.pushes_pending,
                 leases: 0,
             }),
+            features: super::features(s.backend),
         }
     }
 

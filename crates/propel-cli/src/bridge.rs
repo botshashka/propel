@@ -414,10 +414,16 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
     fn host(&self) -> String {
         self.endpoint().to_string()
     }
-    /// Holds the bridge's client-side lock (waited for): one command at a time starts the VM or
-    /// replaces its daemon, and the others then see the result instead of starting or uploading
-    /// again.
-    fn lock(&self) -> Result<std::fs::File>;
+    /// The bridge's client-side lock file ([`VmBridge::lock`]).
+    fn lock_path(&self) -> PathBuf;
+    /// Where [`VmBridge::mirror_token`] puts the daemon's API token on this host.
+    fn token_path(&self) -> PathBuf;
+    /// The daemon's token-authenticated TCP API as this host reaches it
+    /// (`http://127.0.0.1:7171`): what `propel connect` hands to clients.
+    fn api_url(&self) -> String;
+    /// The directories this client keeps for the VM beyond [`VmBridge::local_files`] (Lima's
+    /// home, the distro's directory, download caches): removed by `uninstall --purge`.
+    fn state_dirs(&self) -> Vec<PathBuf>;
     /// The VM as the platform lists it, if it exists (no side effects).
     fn machine(&self) -> Result<Option<Machine>>;
     /// Starts a stopped VM.
@@ -457,6 +463,13 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
     fn status_of(&self, m: Option<&Machine>) -> VmStatus;
 
     // ---- provided: the flows ----
+
+    /// Holds the bridge's client-side lock (waited for): one command at a time starts the VM or
+    /// replaces its daemon, and the others then see the result instead of starting or uploading
+    /// again.
+    fn lock(&self) -> Result<std::fs::File> {
+        Ok(propel_core::fsx::lock_file(&self.lock_path(), true)?.expect("a blocking lock is always taken"))
+    }
 
     /// The client every command uses: the endpoint, marked as bridged (no `direct` addresses:
     /// they are inside the VM).

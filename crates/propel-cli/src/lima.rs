@@ -53,6 +53,8 @@ use std::time::{Duration, Instant};
 
 /// The Lima instance.
 pub const VM: &str = "propel-vm";
+/// Where [`TEMPLATE`] forwards the daemon's token-authenticated TCP listener on the Mac.
+pub const API: &str = "127.0.0.1:7171";
 /// The Lima template (spec §5.5); `@@CPUS@@`, `@@MEMORY_GIB@@` and `@@DISK_GIB@@` are filled by
 /// [`render`].
 pub const TEMPLATE: &str = include_str!("../../../lima/propel-vm.yaml.tmpl");
@@ -413,11 +415,21 @@ impl VmBridge for Bridge {
         Target::Unix(self.socket.clone())
     }
 
-    fn lock(&self) -> Result<std::fs::File> {
-        Ok(
-            propel_core::fsx::lock_file(&self.lima_home.join(BRIDGE_LOCK), true)?
-                .expect("a blocking lock is always taken"),
-        )
+    fn lock_path(&self) -> PathBuf {
+        self.lima_home.join(BRIDGE_LOCK)
+    }
+
+    fn token_path(&self) -> PathBuf {
+        self.home.join(TOKEN_FILE)
+    }
+
+    fn api_url(&self) -> String {
+        format!("http://{API}")
+    }
+
+    /// `LIMA_HOME`: Lima's own state (its SSH keys and config) besides the deleted VM.
+    fn state_dirs(&self) -> Vec<PathBuf> {
+        vec![self.lima_home.clone()]
     }
 
     fn machine(&self) -> Result<Option<Machine>> {
@@ -538,7 +550,7 @@ impl VmBridge for Bridge {
         if t.is_empty() {
             return Err(PropelError::Internal(format!("{VM}:{GUEST_TOKEN} is empty")));
         }
-        let p = self.home.join(TOKEN_FILE);
+        let p = self.token_path();
         propel_core::fsx::write_atomic(&p, format!("{t}\n").as_bytes(), 0o600)?;
         Ok(p)
     }

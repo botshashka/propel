@@ -247,6 +247,66 @@ pub struct Health {
     /// The object store remote tiers page from (`propel serve --remote-url`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteInfo>,
+    /// The capabilities this daemon offers (its build and its backend), sorted: the names in
+    /// [`features`]. Absent from a daemon that predates them (read as none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+}
+
+/// `Health.features`: what a client checks before it plans around a capability. Each name is
+/// `<area>.<capability>` (lowercase ASCII, `.` and `_`); within API v1 a name is never renamed or
+/// repurposed, and a backend without the capability leaves it out. A name is added only when a
+/// client would change what it does on its presence (a new route, a backend-conditional route,
+/// a required guest behaviour, a request field an older daemon would ignore), never for an
+/// additive response field.
+pub mod features {
+    use super::BackendId;
+
+    /// `HEAD`/`GET`/`POST /v1/blobs`.
+    pub const BLOBS: &str = "blobs";
+    /// Every restore renews the guest kernel's and the JVM's random state.
+    pub const GUEST_RENEW_ENTROPY: &str = "guest.renew_entropy";
+    /// `POST /v1/instances/{id}/checkpoint` (`snap`).
+    pub const INSTANCES_CHECKPOINT: &str = "instances.checkpoint";
+    /// `clock_offset_ms` on `POST /v1/instances`.
+    pub const INSTANCES_CLOCK_OFFSET: &str = "instances.clock_offset";
+    /// `PUT /v1/instances/{id}/metadata` and the guest metadata service.
+    pub const INSTANCES_METADATA: &str = "instances.metadata";
+    /// `/v1/networks`: one-way network groups.
+    pub const NETWORKS: &str = "networks";
+    /// `POST /v1/plugins/resolve`.
+    pub const PLUGINS_RESOLVE: &str = "plugins.resolve";
+    /// Remote snapshot tiers: push, pull and restores paged from an object store.
+    pub const SNAPSHOTS_REMOTE: &str = "snapshots.remote";
+    /// `/v1/volumes`, hibernate, wake and wake-on-join.
+    pub const VOLUMES: &str = "volumes";
+
+    /// What every backend offers.
+    pub const ALL_BACKENDS: [&str; 5] = [
+        BLOBS,
+        GUEST_RENEW_ENTROPY,
+        INSTANCES_METADATA,
+        NETWORKS,
+        PLUGINS_RESOLVE,
+    ];
+    /// What only Firecracker offers: the daemon refuses each on gVisor (`env_unsupported`).
+    pub const FIRECRACKER_ONLY: [&str; 4] = [
+        INSTANCES_CHECKPOINT,
+        INSTANCES_CLOCK_OFFSET,
+        SNAPSHOTS_REMOTE,
+        VOLUMES,
+    ];
+
+    /// The features of a daemon running `backend`, sorted.
+    pub fn for_backend(backend: BackendId) -> Vec<String> {
+        let only = match backend {
+            BackendId::Firecracker => &FIRECRACKER_ONLY[..],
+            BackendId::Gvisor => &[],
+        };
+        let mut v: Vec<String> = ALL_BACKENDS.iter().chain(only).map(|&f| f.to_owned()).collect();
+        v.sort_unstable();
+        v
+    }
 }
 
 impl Health {
@@ -1823,6 +1883,55 @@ mod tests {
             "slots":{"total":8,"used":0},"instances":0,"prepares_in_flight":0,
             "assets":{"provider":"local-build","assets_hash":"sha256:00","firecracker":"1.18.0"}}),
         );
+    }
+
+    #[test]
+    fn features_are_sorted_per_backend_and_optional_on_the_wire() {
+        let fc = features::for_backend(BackendId::Firecracker);
+        assert_eq!(
+            fc,
+            [
+                "blobs",
+                "guest.renew_entropy",
+                "instances.checkpoint",
+                "instances.clock_offset",
+                "instances.metadata",
+                "networks",
+                "plugins.resolve",
+                "snapshots.remote",
+                "volumes"
+            ]
+        );
+        assert_eq!(
+            features::for_backend(BackendId::Gvisor),
+            [
+                "blobs",
+                "guest.renew_entropy",
+                "instances.metadata",
+                "networks",
+                "plugins.resolve"
+            ]
+        );
+        for f in features::ALL_BACKENDS.iter().chain(&features::FIRECRACKER_ONLY) {
+            assert!(
+                f.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b == b'.' || b == b'_'),
+                "{f}"
+            );
+        }
+        let base = json!({"status":"ok","version":"0.2.0","build_id":"x","api":1,"backend":"gvisor",
+            "host":{"arch":"x86_64","env":"kvm-nested","kernel":"k","cpu":"c","kvm":false},
+            "memory_backing":{"mode":"file-4k","reason":"r"},
+            "hugepages":{"policy":"dynamic","total":0,"free":0,"reserved":0,"baseline":0},
+            "slots":{"total":8,"used":0},"instances":0,"prepares_in_flight":0,
+            "assets":{"provider":"local-build","assets_hash":"sha256:00","gvisor":"release-20250101.0"}});
+        // An older daemon sends none: read as empty, and empty is never sent.
+        let old: Health = rt(base.clone());
+        assert!(old.features.is_empty());
+        let mut with = base;
+        with["features"] = json!(features::for_backend(BackendId::Gvisor));
+        let h: Health = rt(with);
+        assert_eq!(h.features, features::for_backend(BackendId::Gvisor));
     }
 
     #[test]

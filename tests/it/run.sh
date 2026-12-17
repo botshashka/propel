@@ -2280,7 +2280,8 @@ NR_HUGEPAGES=/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
 # upgrades) against this host's daemon — failed units reset, `propel setup`, daemon-reload,
 # restart — then the daemon must answer and stay up: no exit 8, no systemd restart (a crash loop
 # ends in `start-limit-hit`, propel.socket with it). Sets UPGRADE_SINCE (epoch s) for journal greps.
-# `propel setup` runs as SETUP_BIN (default $P): the unit's ExecStart names the binary it ran as.
+# `propel setup` runs as SETUP_BIN (default $P): the unit's ExecStart names that binary when it
+# is in /usr/local/bin (or /usr/bin), else setup's root-owned copy of it in /usr/local/lib/propel.
 upgrade_restart() {
   local tag=$1 since pid
   shift

@@ -150,6 +150,10 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   (`guest/renew/README.md`); a failure is logged, never fatal.
 - **Metadata is pushed, never pulled** (`mds_set` over vsock 52, after STEP, before ready); a
   failed push fails the restore, and versions only grow.
+- **Root never runs a binary a user can replace:** `propel.service`'s `ExecStart` names a binary
+  directly in a root-owned system directory, else setup's root-owned copy in
+  `/usr/local/lib/propel` (`setup::daemon_exe`).
+- **`connect` prints the token's file, never the token** (`connect.rs`).
 - **A bridge never trusts its VM's downloads or shells:** pinned rootfs, the piped daemon checked
   in the distro, argv via `--exec`, `wsl.exe` by full path, an owner-only API token; bridged
   clients drop `direct` addresses.

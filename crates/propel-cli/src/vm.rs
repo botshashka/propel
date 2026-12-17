@@ -117,6 +117,11 @@ fn existing(b: &dyn VmBridge) -> Result<Machine> {
 /// and with it the snapshot) and pushes it still has pending — what keeps it from idling out too.
 pub fn busy(b: &dyn VmBridge) -> Option<String> {
     let h = b.health().ok()?;
+    busy_of(&h, &b.client().with_timeout(b.timing().probe))
+}
+
+/// What the daemon whose health is `h` is busy with ([`busy`]), its instance ids asked of `c`.
+pub fn busy_of(h: &propel_proto::api::Health, c: &crate::client::Client) -> Option<String> {
     let disk = h.disk_tiers_pending.unwrap_or(0);
     let pushes = h.pushes_pending();
     if !propel_core::daemon::busy_with(
@@ -126,9 +131,7 @@ pub fn busy(b: &dyn VmBridge) -> Option<String> {
     ) {
         return None;
     }
-    let ids = b
-        .client()
-        .with_timeout(b.timing().probe)
+    let ids = c
         .get::<Vec<Instance>>("/v1/instances")
         .map(|v| v.into_iter().map(|i| i.id).collect::<Vec<_>>().join(", "))
         .unwrap_or_default();
@@ -194,19 +197,26 @@ fn destroy(b: &dyn VmBridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<D
             "this deletes {vm} with every snapshot, image and instance in it, with no undo: `propel vm destroy --force`"
         )));
     }
+    let (deleted, _) = delete(b, say)?;
+    Ok(Destroyed { name: vm, deleted })
+}
+
+/// Deletes the VM, if it exists, and the files this client keeps for it
+/// ([`VmBridge::local_files`]): whether it existed, and the files removed. Under the bridge's
+/// lock (`vm destroy`, `uninstall`).
+pub(crate) fn delete(b: &dyn VmBridge, say: &mut dyn FnMut(&str)) -> Result<(bool, Vec<std::path::PathBuf>)> {
     let deleted = b.machine()?.is_some();
     if deleted {
-        say(&format!("Deleting {vm}…"));
+        say(&format!("Deleting {}…", b.name()));
         b.delete_vm()?;
     }
+    let mut removed = Vec::new();
     for p in b.local_files() {
-        match std::fs::remove_file(&p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(PropelError::io("remove", &p, e)),
+        if crate::uninstall::remove_file(&p)? {
+            removed.push(p);
         }
     }
-    Ok(Destroyed { name: vm, deleted })
+    Ok((deleted, removed))
 }
 
 fn show_destroyed(d: &Destroyed, o: Out, out: &mut dyn Write) -> Result<()> {

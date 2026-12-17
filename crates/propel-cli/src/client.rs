@@ -238,11 +238,21 @@ pub struct Client {
     stream_idle: Duration,
 }
 
-/// The API token for a TCP target: `$PROPEL_API_TOKEN`, else `$PROPEL_HOME/api-token`, else
-/// `~/.propel/api-token`.
+/// The API token for a TCP target: `$PROPEL_API_TOKEN`, else the one in [`token_file`].
 fn token(ctx: &Ctx) -> Option<String> {
     if let Some(t) = ctx.api_token.clone().filter(|t| !t.is_empty()) {
         return Some(t);
+    }
+    token_file(ctx)
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|s| crate::ctx::clean_token(&s))
+}
+
+/// The file a TCP target's token is read from: the first of `$PROPEL_HOME/api-token` and
+/// `~/.propel/api-token` that can be read. `None` when `$PROPEL_API_TOKEN` gives the token.
+pub fn token_file(ctx: &Ctx) -> Option<PathBuf> {
+    if ctx.api_token.as_ref().is_some_and(|t| !t.is_empty()) {
+        return None;
     }
     let mut files = vec![ctx.propel_home.join(propel_core::daemon::listen::TOKEN_FILE)];
     if let Some(h) = std::env::var_os("HOME") {
@@ -252,10 +262,7 @@ fn token(ctx: &Ctx) -> Option<String> {
                 .join(propel_core::daemon::listen::TOKEN_FILE),
         );
     }
-    files
-        .iter()
-        .find_map(|f| std::fs::read_to_string(f).ok())
-        .and_then(|s| crate::ctx::clean_token(&s))
+    files.into_iter().find(|f| std::fs::read_to_string(f).is_ok())
 }
 
 /// The client for a daemon command: `--host`/`PROPEL_HOST` as given; otherwise, on macOS and
@@ -341,6 +348,25 @@ impl Client {
             autostart,
             timeout: CALL_TIMEOUT,
             stream_idle: STREAM_IDLE,
+        }
+    }
+
+    /// The same client, never starting a session daemon: what asks whether one runs.
+    #[must_use]
+    pub fn without_autostart(mut self) -> Client {
+        self.autostart = None;
+        self
+    }
+
+    /// Whether something listens at the target (one connection, closed at once; no request,
+    /// no session daemon started): `false` when there is no socket or the connection is
+    /// refused, the daemon's own error (`daemon_unreachable`) for anything else.
+    pub fn listening(&self) -> Result<bool> {
+        use std::io::ErrorKind::{ConnectionRefused, NotFound};
+        match self.connect_once(CONNECT_TIMEOUT) {
+            Ok(_) => Ok(true),
+            Err(e) if matches!(e.kind(), NotFound | ConnectionRefused) => Ok(false),
+            Err(e) => Err(self.unreachable(&e)),
         }
     }
 

@@ -253,6 +253,8 @@ struct Inner {
     broken_volumes: Mutex<BTreeSet<String>>,
     /// `nr_hugepages` once the reconcile handed back what a previous daemon grew.
     baseline: u64,
+    /// `Health.features`: decided with the backend, once ([`super::features`]).
+    features: Vec<String>,
     shut: AtomicBool,
     /// Wakes on join whose thread runs ([`durable`]'s `WakeInFlight`): `busy`.
     wakes_in_flight: AtomicUsize,
@@ -468,6 +470,7 @@ impl Supervisor {
             ..Table::default()
         };
         let inner = Arc::new(Inner {
+            features: super::features(cfg.backend),
             cfg,
             gate,
             pool,
@@ -1459,6 +1462,7 @@ impl Inner {
             disk_tiers_pending: Some(self.disk.pending()),
             reconcile: Some(self.reconcile.clone()),
             remote: self.cfg.remote.as_ref().map(|r| r.info()),
+            features: self.features.clone(),
         }
     }
 }

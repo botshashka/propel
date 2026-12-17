@@ -540,6 +540,39 @@ fn setup_human_output() {
     assert_eq!(h.run(&["-q", "setup"]).out, "");
 }
 
+/// Run as a binary in a user's directory, setup installs a root-owned copy for the unit.
+#[cfg(unix)]
+#[test]
+fn setup_from_a_users_binary_installs_a_root_owned_copy() {
+    let h = Host::new(golden("azure-hyperv-nested.json"));
+    let exe = h.dir.path().join("home/u/bin/propel");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, "propel").unwrap();
+    let ctx = || {
+        Ok(Ctx {
+            exe: exe.clone(),
+            ..h.ctx()
+        })
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = crate::run_with(["propel", "setup"], ctx, &mut out, &mut err);
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    assert!(
+        out.contains("✓ Daemon binary   root-owned copy installed at /usr/local/lib/propel/propel\n"),
+        "{out}"
+    );
+    let unit = std::fs::read_to_string(h.sysroot().join(propel_core::setup::SERVICE_PATH)).unwrap();
+    assert!(
+        unit.contains("ExecStart=/usr/local/lib/propel/propel serve\n"),
+        "{unit}"
+    );
+    assert_eq!(
+        std::fs::read(h.sysroot().join("usr/local/lib/propel/propel")).unwrap(),
+        b"propel"
+    );
+}
+
 #[test]
 fn setup_turns_kvm_msr_reports_off_and_persists_it() {
     use propel_core::setup::{KVM_MODPROBE_CONF, KVM_MODPROBE_PATH, KVM_REPORT_IGNORED_MSRS};

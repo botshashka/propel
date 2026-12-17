@@ -140,6 +140,12 @@ pub enum Cmd {
     /// distro).
     #[command(subcommand)]
     Vm(VmCmd),
+    /// Where clients reach the daemon (endpoint, token file, features), starting it unless
+    /// --no-start.
+    Connect(ConnectArgs),
+    /// Remove what `setup` installed: the daemon's units and files (Linux), or the VM with
+    /// everything in it (macOS, Windows).
+    Uninstall(UninstallArgs),
     /// Print version, build id and embedded artefact digests.
     Version,
     /// Developer tools: cold-boot a server, step its clock, talk to its guest (hidden).
@@ -174,6 +180,8 @@ impl Cmd {
             Cmd::Network(_) => "network",
             Cmd::Serve(_) => "serve",
             Cmd::Vm(_) => "vm",
+            Cmd::Connect(_) => "connect",
+            Cmd::Uninstall(_) => "uninstall",
             Cmd::Version => "version",
             Cmd::Debug(_) => "debug",
             Cmd::External(_) => "external",
@@ -195,6 +203,24 @@ pub struct SetupArgs {
     /// Which runtime to install: `auto` is Firecracker where KVM works, else gVisor.
     #[arg(long, value_enum, default_value_t = BackendArg::Auto, env = "PROPEL_BACKEND")]
     pub backend: BackendArg,
+}
+
+#[derive(Debug, Args)]
+pub struct ConnectArgs {
+    /// Report a sleeping VM or an idle daemon as not running instead of starting it.
+    #[arg(long)]
+    pub no_start: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UninstallArgs {
+    /// Uninstall even while instances, builds or background jobs run (they end).
+    #[arg(long)]
+    pub force: bool,
+    /// Also delete the daemon's data: snapshots, images, volumes and the runtime (on Linux,
+    /// /var/lib/propel and /run/propel; elsewhere the bridge's state directories).
+    #[arg(long)]
+    pub purge: bool,
 }
 
 #[derive(Debug, Args)]

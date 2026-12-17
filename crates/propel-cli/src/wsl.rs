@@ -613,9 +613,21 @@ impl VmBridge for WslBridge {
         }
     }
 
-    fn lock(&self) -> Result<std::fs::File> {
-        Ok(propel_core::fsx::lock_file(&self.home.join(BRIDGE_LOCK), true)?
-            .expect("a blocking lock is always taken"))
+    fn lock_path(&self) -> PathBuf {
+        self.home.join(BRIDGE_LOCK)
+    }
+
+    fn token_path(&self) -> PathBuf {
+        self.home.join(TOKEN_FILE)
+    }
+
+    fn api_url(&self) -> String {
+        self.host()
+    }
+
+    /// The distro's directory and the rootfs download cache.
+    fn state_dirs(&self) -> Vec<PathBuf> {
+        vec![self.distro_dir.clone(), self.home.join(CACHE_DIR)]
     }
 
     /// The distro, if it exists. A WSL 1 distro can't run the daemon (no systemd, no KVM).
@@ -736,7 +748,7 @@ impl VmBridge for WslBridge {
         if t.is_empty() {
             return Err(PropelError::Internal(format!("{DISTRO}:{GUEST_TOKEN} is empty")));
         }
-        let p = self.home.join(TOKEN_FILE);
+        let p = self.token_path();
         propel_core::fsx::write_atomic(&p, format!("{t}\n").as_bytes(), 0o600)?;
         Ok(p)
     }

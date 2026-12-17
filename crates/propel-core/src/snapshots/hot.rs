@@ -696,6 +696,15 @@ pub fn mounted(mountinfo: &str, path: &Path, fstype: &str) -> bool {
     })
 }
 
+/// Every mount point `/proc/self/mountinfo` lists, in its order (a mount after its parent).
+pub fn mountpoints(mountinfo: &str) -> Vec<std::path::PathBuf> {
+    mountinfo
+        .lines()
+        .filter_map(|l| l.split(' ').nth(4))
+        .map(|p| std::path::PathBuf::from(unescape_mountinfo(p)))
+        .collect()
+}
+
 /// A staging file that is being allocated ([`HotEnv::stage_ahead`]). Dropped, it waits for the end of
 /// that, so whoever removes its directory next removes the file too.
 #[derive(Debug)]
@@ -1486,6 +1495,17 @@ mod tests {
         assert!(data_extents(&r, 0).is_empty());
         // Extents sharing a page list it once.
         assert_eq!(extent_pages(&[(0, 10), (20, 30), (PAGE, PAGE + 1)]), vec![0, 1]);
+    }
+
+    #[test]
+    fn mountpoints_lists_each_decoded() {
+        let mi = "22 1 0:5 / /run rw - tmpfs tmpfs rw\n\
+                  40 22 0:40 / /run/propel/hot\\040x rw - hugetlbfs propel rw\n\
+                  bogus\n";
+        assert_eq!(
+            mountpoints(mi),
+            [Path::new("/run"), Path::new("/run/propel/hot x")]
+        );
     }
 
     #[test]
