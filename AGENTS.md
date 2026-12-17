@@ -150,6 +150,13 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   (`guest/renew/README.md`); a failure is logged, never fatal.
 - **Metadata is pushed, never pulled** (`mds_set` over vsock 52, after STEP, before ready); a
   failed push fails the restore, and versions only grow.
+- **Root never runs a binary a user can replace:** `propel.service`'s `ExecStart` names a root-owned,
+  root-only-writable binary directly in a root-only system directory, else setup's root-owned
+  copy in `/usr/local/lib/propel`, which is Propel's alone (`setup::trusted_exe`, `daemon_exe`).
+- **`uninstall --purge` removes only the daemon's own directories** (`setup::STATE_DIR`,
+  `RUNTIME_DIR`), never storage it didn't create (`setup::purgeable`); a bridge's VM, which holds
+  the data, is deleted only with `--purge`.
+- **`connect` prints the token's file, never the token** (`connect.rs`).
 - **A bridge never trusts its VM's downloads or shells:** pinned rootfs, the piped daemon checked
   in the distro, argv via `--exec`, `wsl.exe` by full path, an owner-only API token; bridged
   clients drop `direct` addresses.

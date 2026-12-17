@@ -35,6 +35,14 @@ use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+/// `Health.features` for a daemon on `backend`, sorted: everything this build offers there
+/// ([`propel_proto::api::features`]). What only Firecracker offers is exactly what the
+/// supervisor refuses on gVisor (`env_unsupported`): checkpoints (`snap`), `--clock-offset`,
+/// remote tiers, and volumes with hibernate, wake and wake-on-join.
+pub fn features(backend: propel_proto::api::BackendId) -> Vec<String> {
+    propel_proto::api::features::for_backend(backend)
+}
+
 /// A blob being read.
 pub struct OpenBlob {
     /// Exactly what `data` yields.
@@ -219,5 +227,30 @@ mod tests {
         assert!(busy_with(0, 1, 0), "a build");
         assert!(busy_with(0, 0, 1), "a background disk tier alone");
         assert!(busy_with(3, 2, 5));
+    }
+
+    /// Firecracker offers everything; gVisor all but what the supervisor refuses there.
+    #[test]
+    fn health_reports_the_backends_features() {
+        use super::Backend;
+        use propel_proto::api::BackendId;
+        let fake = super::fake::FakeBackend::new();
+        let fc = fake.health().features;
+        assert_eq!(fc, super::features(BackendId::Firecracker));
+        assert!(fc.is_sorted() && fc.iter().any(|f| f == "volumes"));
+        fake.state().backend = BackendId::Gvisor;
+        let gv = fake.health().features;
+        assert!(
+            gv.is_sorted() && gv.len() == propel_proto::api::features::ALL_BACKENDS.len(),
+            "{gv:?}"
+        );
+        for f in [
+            "instances.checkpoint",
+            "instances.clock_offset",
+            "snapshots.remote",
+            "volumes",
+        ] {
+            assert!(fc.iter().any(|x| x == f) && !gv.iter().any(|x| x == f), "{f}");
+        }
     }
 }

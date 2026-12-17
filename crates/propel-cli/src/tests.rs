@@ -152,6 +152,8 @@ fn help_and_clap_version_exit_zero_and_list_every_command() {
         "snapshots",
         "serve",
         "vm",
+        "connect",
+        "uninstall",
         "version",
     ] {
         assert!(
@@ -912,6 +914,8 @@ fn command_metadata_is_total() {
         &["snapshots", "ls"],
         &["serve"],
         &["vm", "status"],
+        &["connect", "--no-start"],
+        &["uninstall", "--force", "--purge"],
         &["version"],
         &["debug", "logs"],
     ] {

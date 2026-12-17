@@ -154,8 +154,20 @@ struct Run {
 
 impl Host {
     fn new(probe: HostSnapshot) -> Host {
+        let dir = tempfile::tempdir().unwrap();
+        // The binary setup runs as (`Ctx::for_tests`): a system binary, writable by root alone.
+        let bin = dir.path().join("sys/usr/local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("propel"), "propel").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [bin.clone(), bin.join("propel")] {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
         Host {
-            dir: tempfile::tempdir().unwrap(),
+            dir,
             probe,
             root: true,
             payload,
@@ -436,6 +448,8 @@ fn setup_installs_then_reruns_without_downloading() {
             "udevadm settle",
             "systemctl daemon-reload",
             "systemctl enable --now propel.socket",
+            // The daemon asked which build it runs, never woken (no answer: not running).
+            "systemctl show -p ActiveState --value propel.service",
         ]
     );
     assert!(h.sysroot().join(UDEV_RULE_PATH).is_file());
@@ -467,7 +481,11 @@ fn setup_installs_then_reruns_without_downloading() {
     assert_eq!(v["system"]["member_added"], Value::Null);
     assert_eq!(v["system"]["socket_started"], false);
     assert_eq!(h.installs(), 1, "no second install");
-    assert!(h.runner.take().is_empty(), "nothing reloads when nothing changed");
+    assert_eq!(
+        h.runner.take(),
+        ["systemctl show -p ActiveState --value propel.service"],
+        "nothing reloads when nothing changed: the daemon is only asked which build it runs"
+    );
 
     // A vanished rootfs, or --force, reinstalls.
     std::fs::remove_file(h.home().join("runtime/rootfs/root.ext4")).unwrap();
@@ -538,6 +556,87 @@ fn setup_human_output() {
     let r = h.run(&["setup"]);
     assert!(r.out.contains("✓ propel group    already in place"), "{}", r.out);
     assert_eq!(h.run(&["-q", "setup"]).out, "");
+}
+
+/// Run as a binary in a user's directory, setup installs a root-owned copy for the unit; a new
+/// build of it reaches a busy daemon only on its next restart.
+#[test]
+fn setup_from_a_users_binary_installs_a_root_owned_copy() {
+    let h = Host::new(golden("azure-hyperv-nested.json"));
+    let exe = std::path::PathBuf::from("/home/u/bin/propel");
+    let file = h.sysroot().join("home/u/bin/propel");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "propel").unwrap();
+    let ctx = || {
+        Ok(Ctx {
+            exe: exe.clone(),
+            ..h.ctx()
+        })
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = crate::run_with(["propel", "setup"], ctx, &mut out, &mut err);
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    assert!(
+        out.contains("✓ Daemon binary   root-owned copy installed at /usr/local/lib/propel/propel\n"),
+        "{out}"
+    );
+    let unit = std::fs::read_to_string(h.sysroot().join(propel_core::setup::SERVICE_PATH)).unwrap();
+    assert!(
+        unit.contains("ExecStart=/usr/local/lib/propel/propel serve\n"),
+        "{unit}"
+    );
+    assert_eq!(
+        std::fs::read(h.sysroot().join("usr/local/lib/propel/propel")).unwrap(),
+        b"propel"
+    );
+
+    // A new build while the daemon runs an instance: copied, never restarted under it.
+    let d = crate::testkit::Daemon::start();
+    d.fake.state().instances = vec![propel_core::daemon::fake::instance(1, None, "snp")];
+    std::fs::write(&file, "propel 2").unwrap();
+    h.runner.take();
+    let ctx = || {
+        Ok(Ctx {
+            exe: exe.clone(),
+            run_dir: d.ctx().run_dir,
+            local_http: d.ctx().local_http,
+            api_token: d.ctx().api_token,
+            ..h.ctx()
+        })
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = crate::run_with(["propel", "setup"], ctx, &mut out, &mut err);
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    assert!(
+        out.contains("root-owned copy updated at /usr/local/lib/propel/propel\n")
+            && out.contains("✓ Restart         pending: the daemon is busy"),
+        "{out}"
+    );
+    assert!(
+        !h.runner.take().iter().any(|l| l.contains("try-restart")),
+        "never restarted under its instance"
+    );
+    assert_eq!(
+        std::fs::read(h.sysroot().join("usr/local/lib/propel/propel")).unwrap(),
+        b"propel 2"
+    );
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(
+        crate::run_with(["propel", "--json", "setup"], ctx, &mut out, &mut err),
+        0
+    );
+    let r = json(&String::from_utf8(out).unwrap());
+    assert_eq!(
+        (&r["system"]["daemon_copy"], &r["system"]["restart_pending"]),
+        (&Value::from("unchanged"), &Value::from(true)),
+        "nothing changed, but the busy daemon still runs another build"
+    );
+    assert!(
+        !h.runner.take().iter().any(|l| l.contains("try-restart")),
+        "still never restarted under its instance"
+    );
 }
 
 #[test]

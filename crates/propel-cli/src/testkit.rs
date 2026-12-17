@@ -704,10 +704,7 @@ impl crate::wsl::Wslctl for FakeWsl {
         s.calls.push(line.clone());
         s.input.push(input.unwrap_or_default().to_vec());
         if s.missing {
-            return Err(PropelError::EnvUnsupported {
-                message: "wsl.exe is not available".into(),
-                remedy: None,
-            });
+            return Err(crate::wsl::not_installed());
         }
         if let Some((_, e)) = s.fail.iter().find(|(k, _)| line.contains(k)) {
             return Err(e.clone());
@@ -877,4 +874,47 @@ pub(crate) fn write_exe(path: &std::path::Path, body: &str) {
         .unwrap();
     c.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
     assert!(c.wait().unwrap().success());
+}
+
+/// A systemd whose `propel.service` is in `state` (`ActiveState`; `None`: `systemctl` can't be
+/// asked), recording every command (the Linux tests').
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct Systemd {
+    state: Option<&'static str>,
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[cfg(unix)]
+impl Systemd {
+    pub fn new(state: Option<&'static str>) -> Systemd {
+        Systemd {
+            state,
+            log: Arc::default(),
+        }
+    }
+
+    /// Every command run, in order.
+    pub fn lines(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+/// `systemctl show -p ActiveState --value propel.service`: how [`Systemd`]'s state is asked.
+#[cfg(unix)]
+pub const SHOW: &str = "systemctl show -p ActiveState --value propel.service";
+
+#[cfg(unix)]
+impl propel_core::setup::Runner for Systemd {
+    fn run(&self, argv: &[&str]) -> propel_core::Result<()> {
+        self.log.lock().unwrap().push(argv.join(" "));
+        Ok(())
+    }
+
+    fn output(&self, argv: &[&str]) -> propel_core::Result<String> {
+        self.run(argv)?;
+        self.state
+            .map(|s| format!("{s}\n"))
+            .ok_or_else(|| propel_core::PropelError::Internal("`systemctl` is not installed".into()))
+    }
 }

@@ -5,6 +5,7 @@ pub mod bridge;
 pub(crate) mod build;
 pub(crate) mod cli;
 pub(crate) mod client;
+pub(crate) mod connect;
 pub mod ctx;
 pub(crate) mod debug;
 pub mod external;
@@ -19,6 +20,7 @@ pub(crate) mod snapshots;
 #[cfg(test)]
 pub(crate) mod testkit;
 pub mod ui;
+pub(crate) mod uninstall;
 pub(crate) mod vm;
 pub(crate) mod volumes;
 pub mod wsl;
@@ -332,6 +334,8 @@ fn dispatch_cmd(cli: &Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn
     let awake = |p, err: &mut dyn Write| client::connect_awake(ctx, host, p, o, err);
     match &cli.cmd {
         Cmd::Version => version(o, out),
+        Cmd::Connect(a) => connect::run(ctx, a, host, o, out, err),
+        Cmd::Uninstall(a) => uninstall::run(ctx, a, host, o, out, err),
         Cmd::Init(a) => init(a, o, out),
         Cmd::Doctor(a) => host::doctor(ctx, a, o, out),
         Cmd::Setup(a) => host::setup(ctx, a, o, out, err),

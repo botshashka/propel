@@ -140,6 +140,12 @@ pub enum Cmd {
     /// distro).
     #[command(subcommand)]
     Vm(VmCmd),
+    /// Where clients reach the daemon (endpoint, token file, features), starting it unless
+    /// --no-start.
+    Connect(ConnectArgs),
+    /// Remove what `setup` installed: the daemon's units and files (Linux), or the bridge's
+    /// files (macOS, Windows). The daemon's data, and the VM that holds it, go only with --purge.
+    Uninstall(UninstallArgs),
     /// Print version, build id and embedded artefact digests.
     Version,
     /// Developer tools: cold-boot a server, step its clock, talk to its guest (hidden).
@@ -174,6 +180,8 @@ impl Cmd {
             Cmd::Network(_) => "network",
             Cmd::Serve(_) => "serve",
             Cmd::Vm(_) => "vm",
+            Cmd::Connect(_) => "connect",
+            Cmd::Uninstall(_) => "uninstall",
             Cmd::Version => "version",
             Cmd::Debug(_) => "debug",
             Cmd::External(_) => "external",
@@ -195,6 +203,26 @@ pub struct SetupArgs {
     /// Which runtime to install: `auto` is Firecracker where KVM works, else gVisor.
     #[arg(long, value_enum, default_value_t = BackendArg::Auto, env = "PROPEL_BACKEND")]
     pub backend: BackendArg,
+}
+
+#[derive(Debug, Args)]
+pub struct ConnectArgs {
+    /// Report a sleeping VM or a stopped daemon as not running instead of starting it.
+    #[arg(long)]
+    pub no_start: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UninstallArgs {
+    /// Uninstall even while the daemon is busy (instances, builds, background jobs end) or
+    /// can't be asked whether it is.
+    #[arg(long)]
+    pub force: bool,
+    /// Also delete the daemon's data (snapshots, images, volumes): on Linux /var/lib/propel and
+    /// /run/propel; on macOS and Windows the VM, which holds it (refused without --purge), and
+    /// the bridge's state (Lima's own state, the rootfs download).
+    #[arg(long)]
+    pub purge: bool,
 }
 
 #[derive(Debug, Args)]
@@ -845,6 +873,7 @@ pub enum HttpListen {
     On(SocketAddr),
 }
 
+/// `serve --http`'s default: the address a bridge's VM forwards to this host as it is.
 pub const DEFAULT_HTTP: &str = "127.0.0.1:7171";
 
 pub fn parse_http(s: &str) -> Result<HttpListen, String> {

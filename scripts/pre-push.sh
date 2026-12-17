@@ -52,6 +52,12 @@ for a in "$@"; do
 done
 
 cd "$(git rev-parse --show-toplevel)" || exit 2
+# A hook inherits the repository git exports to it (GIT_DIR: in a linked worktree an absolute
+# path; GIT_INDEX_FILE, GIT_CONFIG_PARAMETERS, …). Every git below finds the repository from the
+# working directory instead, and a test that runs git in a temp repository of its own must never
+# reach this one through them: every variable git itself names as tying it to one repository.
+# shellcheck disable=SC2046 # one variable name per word
+unset $(git rev-parse --local-env-vars)
 cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
 case ":$PATH:" in *":$cargo_bin:"*) ;; *) [ -d "$cargo_bin" ] && PATH="$cargo_bin:$PATH" ;; esac
 

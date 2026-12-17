@@ -31,19 +31,7 @@ pub(crate) fn run_on(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<()> {
-    let r = run_with(b, c, &mut |m: &str| {
-        if sp.is_live() {
-            progress(sp, m);
-        } else if !o.quiet {
-            let _ = writeln!(err, "{m}");
-        }
-    });
-    // A failed phase isn't shown as done: the error follows it.
-    if r.is_ok() {
-        sp.finish_phase(None);
-    }
-    sp.clear();
-    match r? {
+    match with_progress(sp, o, err, |say| run_with(b, c, say))? {
         Done::Status(s) => show(&s, o, out),
         Done::Destroyed(d) => show_destroyed(&d, o, out),
         Done::Rendered => Ok(()),
@@ -62,6 +50,29 @@ enum Done {
 /// A `say` message on a live spinner: one ending in `…` is the next phase (the previous one
 /// finished), a `✓ …` or `warning: …` line is printed as it is, anything else is printed above
 /// the spinner (and ends the phase it reports on).
+/// `f` with its progress lines on `sp` when it is live (a terminal), else as lines on `err`
+/// (none when quiet); the spinner cleared after, its phase shown done only when `f` succeeded
+/// (a failed one's error follows it). `vm`, `uninstall`.
+pub(crate) fn with_progress<T>(
+    sp: &mut Spinner<'_>,
+    o: Out,
+    err: &mut dyn Write,
+    f: impl FnOnce(&mut dyn FnMut(&str)) -> Result<T>,
+) -> Result<T> {
+    let r = f(&mut |m: &str| {
+        if sp.is_live() {
+            progress(sp, m);
+        } else if !o.quiet {
+            let _ = writeln!(err, "{m}");
+        }
+    });
+    if r.is_ok() {
+        sp.finish_phase(None);
+    }
+    sp.clear();
+    r
+}
+
 pub fn progress(sp: &mut Spinner<'_>, m: &str) {
     if m.ends_with('…') || m.starts_with("✓ ") || m.starts_with("warning: ") {
         sp.step(m);
@@ -117,18 +128,20 @@ fn existing(b: &dyn VmBridge) -> Result<Machine> {
 /// and with it the snapshot) and pushes it still has pending — what keeps it from idling out too.
 pub fn busy(b: &dyn VmBridge) -> Option<String> {
     let h = b.health().ok()?;
+    busy_of(&h, &b.client().with_timeout(b.timing().probe))
+}
+
+/// What the daemon whose health is `h` is busy with ([`busy`]; `None` when it isn't, by its own
+/// answer: [`propel_proto::api::Health::is_busy`]), its instance ids asked of `c`.
+pub fn busy_of(h: &propel_proto::api::Health, c: &crate::client::Client) -> Option<String> {
     let disk = h.disk_tiers_pending.unwrap_or(0);
     let pushes = h.pushes_pending();
-    if !propel_core::daemon::busy_with(
-        h.instances as usize,
-        h.prepares_in_flight as usize,
-        h.background_jobs(),
-    ) {
+    if !h.is_busy() {
         return None;
     }
-    let ids = b
-        .client()
-        .with_timeout(b.timing().probe)
+    // Busy with nothing counted: what holds it up has no count in health.
+    let uncounted = h.instances == 0 && h.prepares_in_flight == 0 && h.background_jobs() == 0;
+    let ids = c
         .get::<Vec<Instance>>("/v1/instances")
         .map(|v| v.into_iter().map(|i| i.id).collect::<Vec<_>>().join(", "))
         .unwrap_or_default();
@@ -143,6 +156,8 @@ pub fn busy(b: &dyn VmBridge) -> Option<String> {
         },
         if pushes > 0 {
             format!(", pushing {pushes} snapshot(s)")
+        } else if uncounted {
+            ", and holds a network group, a wake or a push or pull in flight".to_owned()
         } else {
             String::new()
         },
@@ -195,18 +210,28 @@ fn destroy(b: &dyn VmBridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<D
         )));
     }
     let deleted = b.machine()?.is_some();
-    if deleted {
-        say(&format!("Deleting {vm}…"));
+    delete(b, deleted, say)?;
+    Ok(Destroyed { name: vm, deleted })
+}
+
+/// Deletes the VM if it `exists` (as [`VmBridge::machine`] just listed it), then the files this
+/// client keeps for it ([`VmBridge::local_files`]): the files removed. `vm destroy`, `uninstall`.
+pub(crate) fn delete(
+    b: &dyn VmBridge,
+    exists: bool,
+    say: &mut dyn FnMut(&str),
+) -> Result<Vec<std::path::PathBuf>> {
+    if exists {
+        say(&format!("Deleting {}…", b.name()));
         b.delete_vm()?;
     }
+    let mut removed = Vec::new();
     for p in b.local_files() {
-        match std::fs::remove_file(&p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(PropelError::io("remove", &p, e)),
+        if propel_core::fsx::remove_existing(&p)? {
+            removed.push(p);
         }
     }
-    Ok(Destroyed { name: vm, deleted })
+    Ok(removed)
 }
 
 fn show_destroyed(d: &Destroyed, o: Out, out: &mut dyn Write) -> Result<()> {

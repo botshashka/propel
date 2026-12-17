@@ -24,7 +24,7 @@ pub enum HostSnapshot {
 
 /// Where the Windows client reaches its daemon: WSL2 forwards the distro's loopback listener
 /// (`propel serve --http 127.0.0.1:7171`) to Windows' own loopback.
-pub const WSL_API: &str = "127.0.0.1:7171";
+pub const WSL_API: &str = crate::cli::DEFAULT_HTTP;
 
 /// `PROPEL_FAKE_PROBE=<file>`: a JSON [`HostSnapshot`] replacing the real probe — the "fake
 /// probe" of spec §7.2 IT-12, for exercising refusal paths on hosts that don't have them.
@@ -91,7 +91,8 @@ pub fn default_home(env_home: Option<PathBuf>, user_home: Option<PathBuf>) -> Pa
         let base = user_home.unwrap_or_else(|| PathBuf::from("."));
         std::path::absolute(&base).unwrap_or(base).join("propel")
     } else {
-        PathBuf::from("/var/lib/propel")
+        // The daemon's state directory, the one the unit names and a purge removes.
+        Path::new("/").join(propel_core::setup::STATE_DIR)
     }
 }
 

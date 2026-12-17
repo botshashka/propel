@@ -119,7 +119,9 @@ cmd_it21() {
   cmd_it3 "$rb"
   gv_clean "IT-21 rollback"
 
-  # (d)
+  # (d) What gVisor refuses is exactly what its Health.features leaves out.
+  health | jq -e '.backend == "gvisor" and .features == ["blobs", "guest.renew_entropy", "instances.metadata", "networks", "plugins.resolve"]' > /dev/null \
+    || { health | jq .features >&2; die "IT-21: gVisor's Health.features"; }
   refused_code "IT-21 --clock-offset" 8 env_unsupported "$IT/it21-clock" sudo "$P" --json spawn "$SNAP" --clock-offset 24h
   refused_code "IT-21 --volume" 8 env_unsupported "$IT/it21-volume" sudo "$P" --json spawn "$SNAP" --volume it21
   f=$IT/it21-snap.json

@@ -2,7 +2,7 @@
 //! `snapshots prune --remote`. The store itself, its leases and its background pushes are
 //! [`crate::daemon::remote::Remote`]'s.
 
-use super::{Inner, convert, guard};
+use super::{Inner, Transfer, convert, guard};
 use crate::daemon::remote::require;
 use crate::remote::{ObjectStore, gc, pull};
 use crate::snapshots;
@@ -50,6 +50,7 @@ impl Inner {
 
     pub(super) fn push_snapshot(&self, arg: &str, req: PushRequest) -> Result<Snapshot> {
         self.refuse_if_shut()?;
+        let _busy = Transfer::new(&self.transfers_in_flight);
         let r = require(self.cfg.remote.as_ref(), "`snapshots push`")?;
         let store = &self.cfg.store;
         let m = snapshots::find(store, arg, Some(&self.cfg.host), Timestamp::now())?;
@@ -84,6 +85,7 @@ impl Inner {
 
     pub(super) fn pull_snapshot(&self, req: PullRequest) -> Result<(Snapshot, bool)> {
         self.refuse_if_shut()?;
+        let _busy = Transfer::new(&self.transfers_in_flight);
         let r = pull::PullRef::parse(&req.remote)?;
         let (os, src): (Arc<dyn ObjectStore>, pull::Source) = match &r {
             pull::PullRef::Url(url) => {

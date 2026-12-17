@@ -53,6 +53,11 @@ use std::time::{Duration, Instant};
 
 /// The Lima instance.
 pub const VM: &str = "propel-vm";
+/// How a missing `limactl` is installed (the remedy that marks it missing).
+pub const INSTALL_LIMA: &str = "brew install lima";
+/// Where [`TEMPLATE`] forwards the daemon's token-authenticated TCP listener on the Mac: the
+/// daemon's default `--http`, on the same port.
+pub const API: &str = crate::cli::DEFAULT_HTTP;
 /// The Lima template (spec §5.5); `@@CPUS@@`, `@@MEMORY_GIB@@` and `@@DISK_GIB@@` are filled by
 /// [`render`].
 pub const TEMPLATE: &str = include_str!("../../../lima/propel-vm.yaml.tmpl");
@@ -162,7 +167,7 @@ impl RealLimactl {
         if e.kind() == std::io::ErrorKind::NotFound {
             PropelError::EnvUnsupported {
                 message: format!("{} is not installed (or not on PATH)", self.program.display()),
-                remedy: Some("brew install lima".into()),
+                remedy: Some(INSTALL_LIMA.into()),
             }
         } else {
             PropelError::Internal(format!("running {}: {e}", self.program.display()))
@@ -413,11 +418,44 @@ impl VmBridge for Bridge {
         Target::Unix(self.socket.clone())
     }
 
-    fn lock(&self) -> Result<std::fs::File> {
-        Ok(
-            propel_core::fsx::lock_file(&self.lima_home.join(BRIDGE_LOCK), true)?
-                .expect("a blocking lock is always taken"),
-        )
+    fn lock_path(&self) -> PathBuf {
+        self.lima_home.join(BRIDGE_LOCK)
+    }
+
+    fn token_path(&self) -> PathBuf {
+        self.home.join(TOKEN_FILE)
+    }
+
+    fn api_url(&self) -> String {
+        format!("http://{API}")
+    }
+
+    /// Lima's state in `LIMA_HOME` (`~/.propel/lima`) besides the deleted VM: the entries Lima
+    /// reserves (`_config` with its SSH keys, `_disks`, `_networks`: names starting with `_`,
+    /// which no instance may take) and what is left of the VM's directory. Nothing else in it: the
+    /// bridge's lock stays (held, and never unlinked), and so does whatever a `PROPEL_HOME` of the
+    /// user's choosing put there.
+    fn purge_state(&self) -> Result<Vec<PathBuf>> {
+        let Ok(rd) = std::fs::read_dir(&self.lima_home) else {
+            return Ok(Vec::new());
+        };
+        let mut names: Vec<_> = rd
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with('_') || n == VM)
+            .collect();
+        names.sort();
+        let mut removed = Vec::new();
+        for n in names {
+            let p = self.lima_home.join(n);
+            propel_core::fsx::remove_any(&p)?;
+            removed.push(p);
+        }
+        Ok(removed)
+    }
+
+    /// `limactl` missing ([`RealLimactl`]'s spawn error).
+    fn tool_missing(&self, e: &PropelError) -> bool {
+        matches!(e, PropelError::EnvUnsupported { remedy: Some(r), .. } if r == INSTALL_LIMA)
     }
 
     fn machine(&self) -> Result<Option<Machine>> {
@@ -438,7 +476,7 @@ impl VmBridge for Bridge {
 
     fn local_files(&self) -> Vec<PathBuf> {
         vec![
-            self.home.join(TOKEN_FILE),
+            self.token_path(),
             self.home.join(PAYLOAD_FILE),
             self.lima_home.join(RENDERED),
         ]
@@ -538,7 +576,7 @@ impl VmBridge for Bridge {
         if t.is_empty() {
             return Err(PropelError::Internal(format!("{VM}:{GUEST_TOKEN} is empty")));
         }
-        let p = self.home.join(TOKEN_FILE);
+        let p = self.token_path();
         propel_core::fsx::write_atomic(&p, format!("{t}\n").as_bytes(), 0o600)?;
         Ok(p)
     }
@@ -584,7 +622,7 @@ impl VmBridge for Bridge {
             self.start_vm()?;
             started = true;
         }
-        let token = self.home.join(TOKEN_FILE);
+        let token = self.token_path();
         // A mirrored token means a daemon was installed: one the VM just started gets time to
         // answer (its socket forward comes up after `limactl start` returns).
         let current = !force

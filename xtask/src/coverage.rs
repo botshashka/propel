@@ -17,7 +17,6 @@ use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
-use std::process::Command;
 
 /// The least line coverage of a new module, in percent.
 pub const DEFAULT_MIN: f64 = 90.0;
@@ -321,9 +320,7 @@ pub fn report(verdicts: &[(String, Verdict)], min: f64) -> String {
 /// The [`gated`] modules `HEAD` adds over the merge base with `base`. A moved module is a rename,
 /// not an addition.
 pub fn added_sources(root: &Path, base: &str) -> Result<Vec<String>> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let out = crate::git_in(root)
         .args(["diff", "--name-only", "--diff-filter=A"])
         .arg(format!("{base}...HEAD"))
         .output()
@@ -572,9 +569,7 @@ mod tests {
     fn scratch_repo() -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
-            let st = Command::new("git")
-                .arg("-C")
-                .arg(d.path())
+            let st = crate::git_in(d.path())
                 .args([
                     "-c",
                     "user.name=t",

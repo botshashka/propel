@@ -1139,3 +1139,25 @@ fn the_real_bridge_reaches_7171_with_the_mirrored_token() {
     assert!(ROOTFS_URL.starts_with("https://cloud-images.ubuntu.com/wsl/releases/24.04/"));
     assert!(ROOTFS_URL.ends_with(ROOTFS_FILE));
 }
+
+/// `connect --no-start` changes nothing on the distro: no session (so no start, no upgrade, no
+/// token mirrored), whatever it finds.
+#[test]
+fn probe_is_side_effect_free() {
+    let p = Pc::running("old");
+    let h = p.b.probe().unwrap().expect("it answers");
+    assert_eq!(h.build_id, "old", "reported as it is, never upgraded");
+    // A stale token is the error that says how to mirror it again, never mirrored here.
+    std::fs::write(p.b.token_path(), "stale\n").unwrap();
+    let e = p.b.probe().unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Unauthorized);
+    assert!(e.to_string().contains("without --no-start"), "{e}");
+    assert_eq!(std::fs::read_to_string(p.b.token_path()).unwrap(), "stale\n");
+    // A stopped distro is not running; no distro is not set up.
+    let p = Pc::running("b1").stopped();
+    assert_eq!(p.b.probe().unwrap(), None);
+    let e = Pc::absent().b.probe().unwrap_err();
+    assert_eq!(e.code(), ErrorCode::DaemonUnreachable);
+    assert_eq!(p.wsl.sessions(), 0, "{:?}", p.wsl.calls());
+    assert!(!p.b.lock_path().exists(), "no lock taken");
+}

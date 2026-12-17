@@ -396,15 +396,27 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
     drop(sp);
     let assets_secs = t0.elapsed().as_secs_f64();
 
+    // Asked, never woken: one running another build is restarted onto this one, unless it has
+    // work or can't be asked — then it keeps running what it runs until its next restart.
+    let daemon = || match crate::connect::awake_local(ctx, None) {
+        Ok(None) => setup::RunningDaemon::Stopped,
+        Ok(Some((h, _))) => setup::RunningDaemon::Running {
+            busy: h.is_busy(),
+            build_id: h.build_id,
+        },
+        Err(_) => setup::RunningDaemon::Unknown,
+    };
     let system = setup::integrate(
         &ctx.system,
         ctx.runner.as_ref(),
         &IntegrateOptions {
             // The udev rule opens /dev/kvm to everyone; a host without one gets none.
             ci: a.ci && backend == BackendId::Firecracker,
-            exe: ctx.exe.clone(),
-            member: ctx.sudo_user.clone(),
+            exe: &ctx.exe,
+            member: ctx.sudo_user.as_deref(),
             force_gvisor: a.backend == crate::cli::BackendArg::Gvisor,
+            build_id: env!("PROPEL_BUILD_ID_RESOLVED"),
+            daemon: &daemon,
         },
     )?;
     let elapsed = t0.elapsed();
@@ -514,6 +526,25 @@ fn render_setup(
             }
         ),
     ));
+    if let Some(c) = r.system.daemon_copy {
+        rows.push((
+            "Daemon binary",
+            format!(
+                "root-owned copy {} at {}",
+                change_word(c),
+                r.system.daemon_exe.display()
+            ),
+        ));
+    }
+    if r.system.restart_pending {
+        rows.push((
+            "Restart",
+            format!(
+                "pending: the daemon is busy (or can't be asked) and keeps running its old unit or build until `sudo systemctl restart {}` (once idle)",
+                setup::SERVICE_UNIT
+            ),
+        ));
+    }
     let width = rows.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
     for (t, text) in rows {
         w(out, format!("{} {t:<width$}  {text}", s.ok("✓")))?;
