@@ -914,12 +914,14 @@ impl Inner {
         self.refuse_if_shut()?;
         // A build needs its room more than a guess does.
         self.yield_prewarm(None);
-        let n = self.next_build.fetch_add(1, Ordering::SeqCst);
-        guard(&self.builds).insert(n, cancel.clone());
-        let r = with_cancel(cancel, f);
-        guard(&self.builds).remove(&n);
-        self.builds_done.notify_all();
-        r
+        run_build(
+            &self.builds,
+            &self.next_build,
+            &self.builds_done,
+            &self.gate,
+            cancel,
+            f,
+        )
     }
 
     /// `--rebuild-stale`: a fresh snapshot of the stale one's recorded recipe.
@@ -1502,6 +1504,25 @@ impl Reporter {
 /// How long a request short of room waits for idle hot tiers' disk tiers to be written
 /// ([`Inner::evict_idle_hot`]): a 2 GiB guest's takes ~0.4 s on an idle host.
 const RUSH_WAIT: Duration = Duration::from_secs(20);
+
+/// Tracks one build in `builds`, runs `f` under `cancel`, and signals both `builds_done` and the
+/// capacity `gate` once it finishes so queued spawns retry with the freed room.
+fn run_build<T>(
+    builds: &Mutex<BTreeMap<u64, Arc<AtomicBool>>>,
+    next_build: &AtomicU64,
+    builds_done: &Condvar,
+    gate: &Gate,
+    cancel: Arc<AtomicBool>,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let n = next_build.fetch_add(1, Ordering::SeqCst);
+    guard(builds).insert(n, cancel.clone());
+    let r = with_cancel(cancel, f);
+    guard(builds).remove(&n);
+    builds_done.notify_all();
+    gate.released();
+    r
+}
 
 /// Runs `f` until it succeeds or fails for good: `capacity_exhausted` is waited out (its
 /// `Retry-After`, at most what is left) until `deadline`. A stop or a cancel (the client went
@@ -2517,5 +2538,52 @@ mod tests {
         let e = retry_capacity(Some(Instant::now() + Duration::from_millis(120)), short::<()>);
         assert_eq!(e.unwrap_err().code(), ErrorCode::CapacityExhausted);
         assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_finished_build_wakes_a_spawn_queued_for_capacity() {
+        let builds = Mutex::new(BTreeMap::new());
+        let next_build = AtomicU64::new(0);
+        let builds_done = Condvar::new();
+        let gate = Gate::new();
+        let holding = Arc::new(AtomicBool::new(true));
+        let attempted = Arc::new(AtomicBool::new(false));
+
+        let g = gate.clone();
+        let h = holding.clone();
+        let a = attempted.clone();
+        let waiter = std::thread::spawn(move || {
+            let turn = g.turn(Some(Instant::now() + Duration::from_secs(5)), false)?;
+            turn.admit(|| {
+                a.store(true, Ordering::SeqCst);
+                if h.load(Ordering::SeqCst) { short() } else { Ok(()) }
+            })
+        });
+
+        let wait_started = Instant::now();
+        while !attempted.load(Ordering::SeqCst) || gate.waiters() == 0 {
+            assert!(wait_started.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let t = Instant::now();
+        let res: Result<()> = run_build(
+            &builds,
+            &next_build,
+            &builds_done,
+            &gate,
+            Arc::new(AtomicBool::new(false)),
+            || {
+                holding.store(false, Ordering::SeqCst);
+                Err(crate::boot::stopped("cancelled"))
+            },
+        );
+        assert!(res.is_err());
+        waiter.join().unwrap().unwrap();
+        assert!(
+            t.elapsed() < Duration::from_secs(1),
+            "queued spawn waited {:?}",
+            t.elapsed()
+        );
     }
 }
