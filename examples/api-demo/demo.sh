@@ -4,16 +4,16 @@
 # `POST /v1/instances` over the daemon's Unix socket, read it back over the bearer-token HTTP
 # listener on 127.0.0.1:7171, ping it, run a console command, reset it in place, kill it.
 #
-# Needs: a running daemon you can reach (on Linux: `sudo propel setup`, then membership of the
-# `propel` group; in CI: the setup-propel action), curl and jq.
+# Needs: a running daemon you can reach (on Linux: `sudo propel-engine setup`, then membership of the
+# `propel` group; in CI: the setup-engine action), curl and jq.
 #
-# Env: PROPEL (the CLI, default `propel`), PROPEL_SOCK (default /run/propel/propel.sock),
+# Env: PROPEL (the CLI, default `propel-engine`), PROPEL_SOCK (default /run/propel/propel.sock),
 # PROPEL_HTTP (default http://127.0.0.1:7171), PROPEL_API_TOKEN (default: read from
 # /var/lib/propel/api-token), DEMO_OUT (a directory to keep every response in).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-PROPEL=${PROPEL:-propel}
+PROPEL=${PROPEL:-propel-engine}
 SOCK=${PROPEL_SOCK:-/run/propel/propel.sock}
 HTTP=${PROPEL_HTTP:-http://127.0.0.1:7171}
 OUT=${DEMO_OUT:-$(mktemp -d)}
@@ -54,7 +54,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-step "propel build (bake once, then snapshot; cached on the next run)"
+step "propel-engine build (bake once, then snapshot; cached on the next run)"
 "$PROPEL" --json build "$here" --name api-demo > "$OUT/build.json"
 jq '{id, name, cached: (.cached // false), server: .guest.server, critical_path_ms: .stats.critical_path_ms}' "$OUT/build.json"
 snapshot=$(jq -r .id "$OUT/build.json")
@@ -74,16 +74,16 @@ echo "without the token: HTTP $unauth"
 web GET "/v1/instances/$instance" | tee "$OUT/instance-http.json" | jq -c '{id, state, slot}'
 jq -e '.state == "ready"' "$OUT/instance-http.json" > /dev/null || die "the instance isn't ready"
 
-step "propel ping $host (a real Server List Ping)"
+step "propel-engine ping $host (a real Server List Ping)"
 "$PROPEL" ping "$host"
 "$PROPEL" --json ping "$host" > "$OUT/ping.json"
 
-step "propel exec: a console command, its output matched"
+step "propel-engine exec: a console command, its output matched"
 "$PROPEL" exec "$instance" "say hello from the api demo" --expect "hello from the api demo" | tee "$OUT/exec.txt"
 # The same over HTTP: the lines it logged, ANSI-stripped.
 web POST "/v1/instances/$instance/exec" '{"line":"list","idle_ms":500}' | tee "$OUT/exec-http.json" | jq -c '{matched, lines}'
 
-step "propel reset: a fresh copy of the snapshot in the same slot and port"
+step "propel-engine reset: a fresh copy of the snapshot in the same slot and port"
 "$PROPEL" --json reset "$instance" > "$OUT/reset.json"
 instance=$(jq -r .id "$OUT/reset.json")
 jq '{id, name, state, slot, ports, timings_ms}' "$OUT/reset.json"
@@ -92,7 +92,7 @@ host2=$(jq -r '.ports[] | select(.role == "game") | .host' "$OUT/reset.json")
 [ "$(jq -r .name "$OUT/reset.json")" = "$name" ] || die "reset renamed $name"
 "$PROPEL" ping "$host2"
 
-step "propel kill"
+step "propel-engine kill"
 "$PROPEL" kill "$instance"
 api GET "/v1/instances?all=true" | jq -e --arg id "$instance" 'all(.[]; .id != $id or .state == "gone")' > /dev/null \
   || die "$instance is still listed"

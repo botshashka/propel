@@ -9,9 +9,9 @@
 //! A job is zstd-1 on 4 threads ([`crate::chunks::write_chunks_parallel`]): a 2 GiB guest in
 //! ~0.4 s on an idle host. It never competes with live VMs ([`Placement`]): where an idle cgroup
 //! can be made (`cpu.idle = 1`, beside the instances' cgroups) it runs in a helper process
-//! there (`propel debug compress`), which only gets CPU no VM wants; elsewhere on the daemon's
-//! threads at nice 19. And it waits while a restore is in flight ([`Restores`]): between pages
-//! on threads, the helper stopped (`SIGSTOP`) until the restores are done.
+//! there (`propel-engine debug compress`), which only gets CPU no VM wants; elsewhere on the
+//! daemon's threads at nice 19. And it waits while a restore is in flight ([`Restores`]): between
+//! pages on threads, the helper stopped (`SIGSTOP`) until the restores are done.
 
 use crate::snapshots;
 use crate::store::Store;
@@ -56,7 +56,7 @@ impl Placement {
                     };
                 }
                 Err(e) => crate::logln!(
-                    "propel serve: disk tiers compress at nice 19 in the daemon's cgroup (no idle cgroup: {e})"
+                    "propel-engine serve: disk tiers compress at nice 19 in the daemon's cgroup (no idle cgroup: {e})"
                 ),
             }
         }
@@ -71,7 +71,7 @@ impl Placement {
         if let Placement::Helper { cgroup, .. } = self
             && let Err(e) = cgroup.set_idle(idle)
         {
-            crate::logln!("propel serve: {}: cpu.idle: {e}", cgroup.path.display());
+            crate::logln!("propel-engine serve: {}: cpu.idle: {e}", cgroup.path.display());
         }
         let _ = idle;
     }
@@ -211,7 +211,7 @@ impl DiskJobs {
                     },
                 );
             }
-            Err(e) => crate::logln!("propel serve: {id}: disk tier not started: {e}"),
+            Err(e) => crate::logln!("propel-engine serve: {id}: disk tier not started: {e}"),
         }
     }
 
@@ -236,12 +236,12 @@ impl DiskJobs {
         };
         match r {
             Ok(r) => crate::logln!(
-                "propel serve: {id}: disk tier written ({} bytes, {:.0} ms)",
+                "propel-engine serve: {id}: disk tier written ({} bytes, {:.0} ms)",
                 r.bytes,
                 r.ms
             ),
             Err(_) if cancel.load(Ordering::SeqCst) => {}
-            Err(e) => crate::logln!("propel serve: {id}: disk tier failed: {e}"),
+            Err(e) => crate::logln!("propel-engine serve: {id}: disk tier failed: {e}"),
         }
         let mut g = self.lock();
         if g.get(id).is_some_and(|j| j.generation == generation) {
@@ -385,7 +385,7 @@ pub mod helper {
             .transpose()?;
         let fd = procs.as_ref().map(AsRawFd::as_raw_fd);
         let mut cmd = std::process::Command::new(exe);
-        cmd.arg0("propel")
+        cmd.arg0("propel-engine")
             .args(["debug", "compress", "--src"])
             .arg(mem)
             .arg("--out")
@@ -446,8 +446,8 @@ pub mod helper {
     }
 }
 
-/// `propel debug compress`: a helper's own side — `src` compressed into `out` (4 threads) and
-/// its index's JSON written to `index`.
+/// `propel-engine debug compress`: a helper's own side — `src` compressed into `out` (4 threads)
+/// and its index's JSON written to `index`.
 pub fn compress_file(
     src: &std::path::Path,
     out: &std::path::Path,

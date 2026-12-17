@@ -1,5 +1,5 @@
-//! `propel build` (spec §5.4): resolve → bake (cached) → boot → warmup → settle → prep → pause →
-//! snapshot-and-kill → hot tier → commit → disk tier.
+//! `propel-engine build` (spec §5.4): resolve → bake (cached) → boot → warmup → settle → prep →
+//! pause → snapshot-and-kill → hot tier → commit → disk tier.
 //!
 //! The orchestration is portable and runs against any [`Hypervisor`] and [`ImageOps`]; unit tests
 //! drive it with fakes, `kvm-it.yml` with Firecracker. Every intermediate (bake scratch, staging
@@ -49,7 +49,7 @@ pub const IMAGE_SLACK_MIB: u64 = 64;
 /// The manifest `stats` key holding the Paper log offset at the snapshot point: a restored
 /// instance's `logs --from` starts there.
 pub const SNAPSHOT_LOG_OFFSET: &str = "snapshot_log_offset";
-/// Idle window of a warmup line without `expect` (the same as `propel exec`'s default).
+/// Idle window of a warmup line without `expect` (the same as `propel-engine exec`'s default).
 pub const WARMUP_IDLE: Duration = Duration::from_millis(propel_proto::api::DEFAULT_EXEC_IDLE_MS);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a build waits, after its warmup join, for Paper to log the player leaving (it has
@@ -322,7 +322,7 @@ pub struct ImageMeta {
     pub sha256: Sha256Hex,
 }
 
-/// `propel build` options.
+/// `propel-engine build` options.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildOptions {
     pub name: Option<String>,
@@ -333,7 +333,7 @@ pub struct BuildOptions {
     pub max_age_s: Option<u64>,
 }
 
-/// The recipe to build, as `propel build` read it.
+/// The recipe to build, as `propel-engine build` read it.
 #[derive(Debug, Clone, Copy)]
 pub struct BuildInput<'a> {
     pub recipe: &'a Recipe,
@@ -600,7 +600,7 @@ impl Builder<'_> {
             let p = dir.join(f);
             let b = std::fs::read(&p).map_err(|e| PropelError::NotFound {
                 kind: "recipe".into(),
-                id: format!("{} ({e}); rebuild it with `propel build`", p.display()),
+                id: format!("{} ({e}); rebuild it with `propel-engine build`", p.display()),
             })?;
             serde_json::from_slice(&b).map_err(|e| PropelError::Internal(format!("{}: {e}", p.display())))
         }

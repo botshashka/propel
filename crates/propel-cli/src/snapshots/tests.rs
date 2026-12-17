@@ -12,7 +12,7 @@ fn formatting_helpers() {
     assert_eq!(human_bytes(1536 << 20), "1.5 GiB");
     assert_eq!(
         ls_lines(&[], Style::PLAIN, false, now()),
-        ["No snapshots. propel build makes one."]
+        ["No snapshots. propel-engine build makes one."]
     );
     assert_eq!(server_label("paper 26.3 #273", false), "Paper 26.3");
     assert_eq!(server_label("paper 26.3 #273", true), "Paper 26.3 #273");

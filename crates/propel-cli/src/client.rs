@@ -79,10 +79,10 @@ fn timed_out(e: &std::io::Error) -> bool {
     )
 }
 
-/// Where a daemon that doesn't answer logs: in the bridge's VM, which `propel vm shell` reaches
-/// (macOS, Windows), or on the Linux host it runs on.
+/// Where a daemon that doesn't answer logs: in the bridge's VM, which `propel-engine vm shell`
+/// reaches (macOS, Windows), or on the Linux host it runs on.
 pub const WHERE_TO_LOOK: &str = if cfg!(any(target_os = "macos", target_os = "windows")) {
-    "its log: `propel vm shell -- journalctl -u propel.service`"
+    "its log: `propel-engine vm shell -- journalctl -u propel.service`"
 } else {
     "its log: `journalctl -u propel.service` on the host it runs on"
 };
@@ -230,7 +230,7 @@ pub struct Client {
     /// Through a bridge (Lima, WSL2): the daemon's `direct` addresses are inside the VM, so they
     /// are dropped from what the CLI shows (spec §5.5, §5.6).
     pub bridged: bool,
-    /// Start `propel serve --session` when the default socket has no daemon (root only).
+    /// Start `propel-engine serve --session` when the default socket has no daemon (root only).
     autostart: Option<PathBuf>,
     /// The read/write timeout of a plain request ([`CALL_TIMEOUT`]).
     timeout: Duration,
@@ -404,7 +404,7 @@ impl Client {
         let message = match (&self.target, e.kind()) {
             // The VM's own daemon (a bridge set it up): nothing to start or join by hand.
             _ if self.bridged => format!(
-                "{e}: the daemon in the VM doesn't answer; see `propel vm status`, its log with `propel vm shell -- journalctl -u propel.service`, or reinstall it with `propel vm upgrade --force`"
+                "{e}: the daemon in the VM doesn't answer; see `propel-engine vm status`, its log with `propel-engine vm shell -- journalctl -u propel.service`, or reinstall it with `propel-engine vm upgrade --force`"
             ),
             (Target::Unix(p), PermissionDenied) => format!(
                 "{e}: {} belongs to root:propel; join the group (`sudo usermod -aG propel $USER`, then log in again) or use sudo",
@@ -412,10 +412,10 @@ impl Client {
             ),
             (Target::Unix(_), NotFound | ConnectionRefused) => {
                 format!(
-                    "{e}: no daemon is running; start it with `sudo systemctl start propel.socket` (installed by `sudo propel setup`)"
+                    "{e}: no daemon is running; start it with `sudo systemctl start propel.socket` (installed by `sudo propel-engine setup`)"
                 )
             }
-            (Target::Tcp { .. }, _) => format!("{e}: is `propel serve` running with --http there?"),
+            (Target::Tcp { .. }, _) => format!("{e}: is `propel-engine serve` running with --http there?"),
             _ => e.to_string(),
         };
         PropelError::DaemonUnreachable {
@@ -439,7 +439,7 @@ impl Client {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
                     format!(
-                        "{}: this propel reaches daemons over TCP only (`--host http://ADDR`)",
+                        "{}: this propel-engine reaches daemons over TCP only (`--host http://ADDR`)",
                         p.display()
                     ),
                 ));
@@ -490,12 +490,12 @@ impl Client {
     fn start_session(&self, exe: &Path, _sock: &Path) -> Result<()> {
         Err(PropelError::EnvUnsupported {
             message: format!("{} can't run a daemon on Windows", exe.display()),
-            remedy: Some("propel setup (the daemon runs in WSL2)".into()),
+            remedy: Some("propel-engine setup (the daemon runs in WSL2)".into()),
         })
     }
 
-    /// No systemd socket: `propel serve --session --idle-exit 10m` in the background (its log in
-    /// the run dir), then wait for its socket.
+    /// No systemd socket: `propel-engine serve --session --idle-exit 10m` in the background (its
+    /// log in the run dir), then wait for its socket.
     #[cfg(unix)]
     fn start_session(&self, exe: &Path, sock: &Path) -> Result<()> {
         use std::os::unix::process::CommandExt;
@@ -585,7 +585,7 @@ impl Client {
             })
         };
         let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAccept: {accept}\r\nUser-Agent: propel/{}\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAccept: {accept}\r\nUser-Agent: propel-engine/{}\r\n",
             env!("CARGO_PKG_VERSION")
         );
         if let Target::Tcp { token: Some(t), .. } = &self.target {

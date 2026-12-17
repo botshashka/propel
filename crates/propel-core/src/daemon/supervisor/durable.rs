@@ -282,7 +282,7 @@ pub(super) fn reconcile(store: &crate::store::Store) -> (Vec<Record>, u32, u32) 
             }
             // Unreadable now (an I/O error, a newer schema after a downgrade): kept, never
             // forgotten on a guess; its wake reports what's wrong.
-            Err(e) => crate::logln!("propel serve: {}: volume {vol}: {e}", r.instance.id),
+            Err(e) => crate::logln!("propel-engine serve: {}: volume {vol}: {e}", r.instance.id),
             Ok(_) => {}
         }
         let r = if r.instance.state == InstanceState::Asleep {
@@ -303,7 +303,10 @@ pub(super) fn reconcile(store: &crate::store::Store) -> (Vec<Record>, u32, u32) 
 impl Inner {
     pub(super) fn persist(&self, r: &Record) {
         if let Err(e) = instance::persist(&self.cfg.store, r) {
-            crate::logln!("propel serve: {}: persisting the record: {e}", r.instance.id);
+            crate::logln!(
+                "propel-engine serve: {}: persisting the record: {e}",
+                r.instance.id
+            );
         }
     }
 
@@ -424,7 +427,7 @@ impl Inner {
             Err(e) => {
                 let killed = stop_requested() && !self.shut.load(Ordering::SeqCst);
                 if let Err(e) = boot.lease.release() {
-                    crate::logln!("propel serve: {id}: releasing volume {}: {e}", boot.vol.id);
+                    crate::logln!("propel-engine serve: {id}: releasing volume {}: {e}", boot.vol.id);
                 }
                 ctl.report(&Err(e.clone()));
                 let untouched = boot.prior.clone().filter(|_| !boot.lease.advanced());
@@ -440,7 +443,10 @@ impl Inner {
                     if let Some(m) = slot_of(&recorder.get()).filter(|m| Some(*m) != slot_of(&p)) {
                         self.pool.unkeep(m, &id);
                     }
-                    crate::logln!("propel serve: {id}: {e}; still {}", state_str(p.instance.state));
+                    crate::logln!(
+                        "propel-engine serve: {id}: {e}; still {}",
+                        state_str(p.instance.state)
+                    );
                     recorder.put(&p);
                     self.persist(&p);
                     Outcome {
@@ -448,7 +454,7 @@ impl Inner {
                         answer: None,
                     }
                 } else {
-                    crate::logln!("propel serve: {id}: {e}; stopped");
+                    crate::logln!("propel-engine serve: {id}: {e}; stopped");
                     let r = stopped(recorder.get(), Some(&e));
                     recorder.put(&r);
                     self.persist(&r);
@@ -545,7 +551,7 @@ impl Inner {
             let attempt = match &path {
                 WakePath::Restore(m) => {
                     crate::logln!(
-                        "propel serve: {id}: restoring {} onto volume {} generation {generation}",
+                        "propel-engine serve: {id}: restoring {} onto volume {} generation {generation}",
                         m.id,
                         b.vol.id
                     );
@@ -553,7 +559,7 @@ impl Inner {
                 }
                 WakePath::ColdBoot(why) => {
                     crate::logln!(
-                        "propel serve: {id}: cold-booting volume {} generation {generation}: {why}",
+                        "propel-engine serve: {id}: cold-booting volume {} generation {generation}: {why}",
                         b.vol.id
                     );
                     cold_boot(&spec, &boot, &dir, recorder, p)
@@ -638,7 +644,7 @@ impl Inner {
                 }
                 Ended::Crashed(r) => {
                     crate::logln!(
-                        "propel serve: {id} crashed: {}",
+                        "propel-engine serve: {id} crashed: {}",
                         r.instance.error.as_ref().map_or("", |e| e.message.as_str())
                     );
                     let _ = b.lease.release();
@@ -672,7 +678,7 @@ impl Inner {
                         }
                         Err((None, e)) => {
                             crate::logln!(
-                                "propel serve: {id}: hibernate failed after the pause: {e}; stopped"
+                                "propel-engine serve: {id}: hibernate failed after the pause: {e}; stopped"
                             );
                             let _ = b.lease.release();
                             let r = stopped(recorder.get(), Some(&e));
@@ -736,7 +742,7 @@ impl Inner {
             if let Err(e) =
                 crate::vsock::console_lines(&live.vsock(), &[KICK.into()], Instant::now() + CONTROL_TIMEOUT)
             {
-                crate::logln!("propel serve: hibernate {id}: kick: {e}");
+                crate::logln!("propel-engine serve: hibernate {id}: kick: {e}");
             }
             // Past the wait, the flush still saves what anyone left behind.
             let until = Instant::now() + KICK_WAIT;
@@ -793,7 +799,7 @@ impl Inner {
         };
         timings.flush = Some(crate::boot::ms(t.elapsed()));
         crate::logln!(
-            "propel serve: hibernate {id}: flushed ({} ms save, {} ms sync, {})",
+            "propel-engine serve: hibernate {id}: flushed ({} ms save, {} ms sync, {})",
             f.flush_ms,
             f.sync_ms,
             f.mechanism
@@ -809,7 +815,7 @@ impl Inner {
             },
             PREP_TIMEOUT,
         ) {
-            crate::logln!("propel serve: hibernate {id}: prep: {e}");
+            crate::logln!("propel-engine serve: hibernate {id}: prep: {e}");
         }
         timings.prep = Some(crate::boot::ms(t.elapsed()));
         // What the gateway serves while it sleeps: the server's own status, nobody online.
@@ -928,7 +934,7 @@ impl Inner {
         self.persist(&r);
         drop(held);
         crate::logln!(
-            "propel serve: hibernate {id}: asleep as {} (generation {}) in {:.1} ms",
+            "propel-engine serve: hibernate {id}: asleep as {} (generation {}) in {:.1} ms",
             m.id,
             v.generation,
             r.instance.timings_ms.hibernate.unwrap_or_default()
@@ -975,7 +981,7 @@ impl Inner {
         let r = lock_store(store, true, SUPERSEDED_PATIENCE)
             .and_then(|_l| crate::snapshots::rm(store, previous, Some(&self.cfg.host), &self.hot_env()));
         if let Err(e) = r {
-            crate::logln!("propel serve: superseded hibernate snapshot {previous} kept: {e}");
+            crate::logln!("propel-engine serve: superseded hibernate snapshot {previous} kept: {e}");
         }
     }
 
@@ -1083,7 +1089,7 @@ impl Inner {
                     Some(&self.cfg.host),
                     jiff::Timestamp::now(),
                 )?;
-                crate::logln!("propel serve: creating volume {arg:?} from {}", m.id);
+                crate::logln!("propel-engine serve: creating volume {arg:?} from {}", m.id);
                 volume::create(
                     store,
                     &m,
@@ -1163,7 +1169,7 @@ impl Inner {
             Ok(r) => r?,
             Err(e) => {
                 if let Err(e) = self.forget_instance(&id, true) {
-                    crate::logln!("propel serve: {id}: {e}");
+                    crate::logln!("propel-engine serve: {id}: {e}");
                 }
                 return Err(e);
             }
@@ -1421,7 +1427,7 @@ impl Inner {
             drop(t);
             match self.flush_before_kill(id) {
                 Ok(()) => {}
-                Err(e) if force => crate::logln!("propel serve: {id}: killed unsaved (forced): {e}"),
+                Err(e) if force => crate::logln!("propel-engine serve: {id}: killed unsaved (forced): {e}"),
                 Err(e) => return Err(e),
             }
             self.kill_id(id);
@@ -1480,7 +1486,7 @@ impl Inner {
                 {
                     Ok(a) => Some(a),
                     Err(e) => {
-                        crate::logln!("propel serve: {id}: no wake-on-join gateway on slot {n}: {e}");
+                        crate::logln!("propel-engine serve: {id}: no wake-on-join gateway on slot {n}: {e}");
                         self.pool.unkeep(n, &id);
                         None
                     }
@@ -1501,7 +1507,7 @@ impl Inner {
             let Some(inner) = weak.upgrade().filter(|i| !i.shut.load(Ordering::SeqCst)) else {
                 return WakeDecision::Refuse(SHUTTING_DOWN.into());
             };
-            crate::logln!("propel serve: {id}: {name} is joining; waking it");
+            crate::logln!("propel-engine serve: {id}: {name} is joining; waking it");
             let id = id.clone();
             // Busy from now (an idle exit mustn't cut it off before its VM thread is listed).
             let busy = WakeInFlight::new(&inner);
@@ -1513,13 +1519,13 @@ impl Inner {
                     match inner.begin_wake(&id, WakeRequest::default()) {
                         // No VM thread: the gateway comes back here.
                         Err(e) => {
-                            crate::logln!("propel serve: {id}: the wake on join failed: {e}");
+                            crate::logln!("propel-engine serve: {id}: the wake on join failed: {e}");
                             inner.regateway(&id);
                         }
                         // Its VM thread hands the gateway back should it fail.
                         Ok(Woken::Report(rx)) => {
                             if let Ok(Err(e)) = rx.recv() {
-                                crate::logln!("propel serve: {id}: the wake on join failed: {e}");
+                                crate::logln!("propel-engine serve: {id}: the wake on join failed: {e}");
                             }
                         }
                         Ok(Woken::Ready(_)) => {}
@@ -1624,13 +1630,13 @@ impl Inner {
         let mut logged = guard(&self.broken_volumes);
         for (id, e) in &scan.broken {
             if logged.insert(id.clone()) {
-                crate::logln!("propel serve: volume {id} not listed: its record is unreadable: {e}");
+                crate::logln!("propel-engine serve: volume {id} not listed: its record is unreadable: {e}");
             }
         }
         if let Some(why) = &scan.listing
             && logged.insert(String::new())
         {
-            crate::logln!("propel serve: volumes not listed in full: {why}");
+            crate::logln!("propel-engine serve: volumes not listed in full: {why}");
         }
         drop(logged);
         scan.ok.iter().map(|v| self.volume_view(v)).collect()
@@ -1653,7 +1659,7 @@ impl Inner {
                     self.end_instance(u, true)?;
                 }
                 volume::rm_unreadable(store, arg)?;
-                crate::logln!("propel serve: volume {arg} removed (its record was unreadable: {e})");
+                crate::logln!("propel-engine serve: volume {arg} removed (its record was unreadable: {e})");
                 return Ok(DeleteVolumeResponse {
                     id: arg.to_owned(),
                     instances_removed: users,
@@ -1695,7 +1701,7 @@ impl Inner {
                 for s in &snaps {
                     if let Err(e) = crate::snapshots::remove(store, s, None, &self.hot_env()) {
                         crate::logln!(
-                            "propel serve: volume {} removed; its snapshot {s} kept: {e}",
+                            "propel-engine serve: volume {} removed; its snapshot {s} kept: {e}",
                             v.id
                         );
                     }
@@ -1703,12 +1709,12 @@ impl Inner {
             });
             if let Err(e) = r {
                 crate::logln!(
-                    "propel serve: volume {} removed; its hibernate snapshots are left to prune: {e}",
+                    "propel-engine serve: volume {} removed; its hibernate snapshots are left to prune: {e}",
                     v.id
                 );
             }
         }
-        crate::logln!("propel serve: volume {} ({}) removed", v.id, v.label());
+        crate::logln!("propel-engine serve: volume {} ({}) removed", v.id, v.label());
         Ok(DeleteVolumeResponse {
             id: v.id,
             instances_removed: users,

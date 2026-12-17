@@ -105,7 +105,7 @@ v22_spawn() {
   jq -e '.state == "ready" and .timings_ms.load_to_slp > 0' "$f" > /dev/null || { jq . "$f" >&2; die "IT-22 $k: not ready"; }
 }
 
-# `refusal CODE CMD…`: CMD (a propel --json command) fails with error CODE; prints the error (the
+# `refusal CODE CMD…`: CMD (a propel-engine --json command) fails with error CODE; prints the error (the
 # last line of its stderr, after any progress).
 refusal() {
   local code=$1 out rc=0
@@ -123,7 +123,7 @@ refusal() {
 # reads hours or days behind; a hang trips the watchdog.
 quiet_log() {
   local out bad rc=0 max=${3:-}
-  out=$(sp logs --raw "$1" | strip_ansi) || die "$2: propel logs failed"
+  out=$(sp logs --raw "$1" | strip_ansi) || die "$2: propel-engine logs failed"
   bad=$(grep -E 'Watchdog|Can.t keep up|ticks behind|DO NOT REPORT' <<< "$out") || rc=$?
   [ "$rc" -le 1 ] || die "$2: the log scan failed (grep exit $rc)"
   if [ -n "$max" ] && [ -n "$bad" ]; then

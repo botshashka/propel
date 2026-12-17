@@ -1,5 +1,5 @@
-//! `propel uninstall [--force] [--purge]` (docs/api-v1.md, "Machine CLI"): the reverse of
-//! `propel setup` on this host. It removes this host's daemon, never the one `--host` /
+//! `propel-engine uninstall [--force] [--purge]` (docs/api-v1.md, "Machine CLI"): the reverse of
+//! `propel-engine setup` on this host. It removes this host's daemon, never the one `--host` /
 //! `PROPEL_HOST` names: one naming another is refused (`invalid_argument`), not ignored.
 //!
 //! `--purge` means the same everywhere: the daemon's data (snapshots, images, volumes) goes too.
@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 /// [`Uninstalled::schema`].
 const SCHEMA: &str = "propel.uninstall/v1";
 
-/// What `propel uninstall --json` prints.
+/// What `propel-engine uninstall --json` prints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Uninstalled {
     pub schema: &'static str,
@@ -76,7 +76,7 @@ pub fn run(
     let own = |h: &Host| ctx.bridge.is_none() && *h == Host::Unix(DAEMON_SOCKET.into());
     if let Some(h) = host.filter(|h| !own(h)) {
         return Err(PropelError::InvalidArgument(format!(
-            "propel uninstall removes this host's own daemon, not the one --host / PROPEL_HOST names ({h}): unset PROPEL_HOST, or run it on that host"
+            "propel-engine uninstall removes this host's own daemon, not the one --host / PROPEL_HOST names ({h}): unset PROPEL_HOST, or run it on that host"
         )));
     }
     let r = match &ctx.bridge {
@@ -91,11 +91,11 @@ pub fn run(
     show(&r, kept, o, out)
 }
 
-/// `propel uninstall` with `a`'s flags, and `--force` / `--purge` when `force` / `purge`
+/// `propel-engine uninstall` with `a`'s flags, and `--force` / `--purge` when `force` / `purge`
 /// (`sudo` first on Linux): what a refusal suggests.
 fn again(sudo: bool, a: &UninstallArgs, force: bool, purge: bool) -> String {
     format!(
-        "{}propel uninstall{}{}",
+        "{}propel-engine uninstall{}{}",
         if sudo { "sudo " } else { "" },
         if force || a.force { " --force" } else { "" },
         if purge || a.purge { " --purge" } else { "" }
@@ -126,7 +126,8 @@ fn busy(name: &str, what: &str, hint: &str) -> PropelError {
 fn linux(ctx: &Ctx, a: &UninstallArgs) -> Result<Uninstalled> {
     if !ctx.is_root {
         return Err(PropelError::EnvUnsupported {
-            message: "propel uninstall removes systemd units and files under /etc, so it needs root".into(),
+            message: "propel-engine uninstall removes systemd units and files under /etc, so it needs root"
+                .into(),
             remedy: Some(again(true, a, false, false)),
         });
     }
@@ -249,7 +250,7 @@ fn show(r: &Uninstalled, kept: bool, o: Out, out: &mut dyn Write) -> Result<()> 
         line(
             out,
             format!(
-                "Kept the daemon's data (snapshots, images, volumes) in /{STATE_DIR}: `sudo propel uninstall --purge` removes it."
+                "Kept the daemon's data (snapshots, images, volumes) in /{STATE_DIR}: `sudo propel-engine uninstall --purge` removes it."
             ),
         )?;
     }

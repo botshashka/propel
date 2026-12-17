@@ -413,7 +413,7 @@ fn ureq_transport_speaks_real_http() {
             let n = s.read(&mut buf).unwrap();
             let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
             assert!(req.contains("x-probe: 1"), "{req}");
-            assert!(req.contains("user-agent: propel/"), "{req}");
+            assert!(req.contains("user-agent: propel-engine/"), "{req}");
             write!(
                 s,
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nRetry-After: 2\r\nConnection: close\r\n\r\n{body}",

@@ -20,10 +20,10 @@ pub const MIN_WSL: (u32, u32) = (2, 0);
 pub struct WinFacts {
     /// The version `cmd /c ver` prints, e.g. `10.0.22631.4602`.
     pub windows_version: Option<String>,
-    /// `std::env::consts::ARCH`: what this `propel.exe` is built for.
+    /// `std::env::consts::ARCH`: what this `propel-engine.exe` is built for.
     pub arch: String,
     /// The machine Windows runs on ([`native_arch`]), when it differs from `arch` or is known:
-    /// `aarch64` on Windows on Arm, where an x86_64 `propel.exe` runs emulated.
+    /// `aarch64` on Windows on Arm, where an x86_64 `propel-engine.exe` runs emulated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_arch: Option<String>,
     /// Whether `wsl.exe` runs at all (it ships with Windows, but may be absent or blocked).
@@ -181,8 +181,8 @@ pub fn build_of(version: &str) -> Option<u32> {
 
 /// A Windows program by its full path in `%SystemRoot%\System32`, never searched for: Windows
 /// looks in the application's own directory first, where a `wsl.exe` planted next to a
-/// downloaded `propel.exe` would run in its place. The bare name when `SystemRoot` is unset or
-/// the file isn't there (and elsewhere than Windows, for the tests' stubs).
+/// downloaded `propel-engine.exe` would run in its place. The bare name when `SystemRoot` is unset
+/// or the file isn't there (and elsewhere than Windows, for the tests' stubs).
 pub fn system_exe(name: &str) -> std::path::PathBuf {
     std::env::var_os("SystemRoot")
         .filter(|_| cfg!(windows))
@@ -191,7 +191,7 @@ pub fn system_exe(name: &str) -> std::path::PathBuf {
         .unwrap_or_else(|| name.into())
 }
 
-/// The machine Windows runs on, whatever this process is built for: an x86_64 `propel.exe`
+/// The machine Windows runs on, whatever this process is built for: an x86_64 `propel-engine.exe`
 /// emulated on Windows on Arm says `aarch64` here (`IsWow64Process2`'s native machine).
 #[cfg(windows)]
 pub fn native_arch() -> Option<String> {

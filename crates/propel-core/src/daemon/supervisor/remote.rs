@@ -61,7 +61,7 @@ impl Inner {
         let (m, report) = r.push(store, &m.id, &AtomicBool::new(false))?;
         if !report.already {
             crate::logln!(
-                "propel serve: {}: pushed to {} ({} objects, {} bytes, {:.0} ms)",
+                "propel-engine serve: {}: pushed to {} ({} objects, {} bytes, {:.0} ms)",
                 m.id,
                 report.key_prefix,
                 report.uploaded.len(),
@@ -73,7 +73,7 @@ impl Inner {
             let freed =
                 snapshots::drop_local_memory(store, &m.id, &self.hot_env(), &|| self.live_dependents(&m.id))?;
             crate::logln!(
-                "propel serve: {}: local memory dropped ({freed} bytes); it restores from {}",
+                "propel-engine serve: {}: local memory dropped ({freed} bytes); it restores from {}",
                 m.id,
                 r.cfg.store_id()
             );
@@ -106,7 +106,7 @@ impl Inner {
         let (m, report) = pull::pull(store, &*os, &src, r.id(), req.chunks, &AtomicBool::new(false))?;
         if !report.already {
             crate::logln!(
-                "propel serve: {}: pulled from {}/{} ({} bytes, {:.0} ms){}",
+                "propel-engine serve: {}: pulled from {}/{} ({} bytes, {:.0} ms){}",
                 m.id,
                 src.store,
                 src.prefix,
@@ -152,7 +152,7 @@ impl Inner {
         let resp = gc::prune(&r.cfg, &*r.os, &self.known()?, Timestamp::now(), req.dry_run)?;
         for p in &resp.removed {
             crate::logln!(
-                "propel serve: remote GC: {} {} ({}, {} bytes)",
+                "propel-engine serve: remote GC: {} {} ({}, {} bytes)",
                 if resp.dry_run { "would remove" } else { "removed" },
                 p.key,
                 p.reason,

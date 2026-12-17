@@ -154,13 +154,15 @@ fn the_idle_dropin_overrides_execstart_without_poweroff() {
     let d = idle_dropin(IdleTimeout::After(HumanDuration::from_secs(15 * 60)));
     assert!(d.starts_with("# Installed by propel on Windows;"), "{d}");
     assert!(d.contains("# After 15m with no instance"), "{d}");
-    assert!(d.ends_with("[Service]\nExecStart=\nExecStart=/usr/local/bin/propel serve --idle-exit 15m\n"));
+    assert!(
+        d.ends_with("[Service]\nExecStart=\nExecStart=/usr/local/bin/propel-engine serve --idle-exit 15m\n")
+    );
     let off = idle_dropin(IdleTimeout::Off);
     assert!(
         !off.contains("ExecStart"),
         "the unit's own `serve` (no idle exit): {off}"
     );
-    assert!(off.contains("runs until propel vm stop"));
+    assert!(off.contains("runs until propel-engine vm stop"));
     assert!(
         !d.contains('\'') && !off.contains('\''),
         "they travel in single quotes"
@@ -182,7 +184,7 @@ fn the_install_script_refuses_a_distro_without_systemd_and_installs_with_it() {
         s.replace("/run/systemd/system", &format!("{root}/run/systemd/system"))
             .replace("/etc/systemd/system", &format!("{root}/etc"))
             .replace("/usr/local/bin", &format!("{root}/bin"))
-            .replace("/tmp/propel.new", &format!("{root}/propel.new"))
+            .replace("/tmp/propel-engine.new", &format!("{root}/propel.new"))
     };
     let run = || {
         std::process::Command::new("sh")
@@ -197,7 +199,7 @@ fn the_install_script_refuses_a_distro_without_systemd_and_installs_with_it() {
     std::fs::create_dir_all(d.path().join("bin")).unwrap();
     std::fs::write(
         d.path().join("propel.new"),
-        format!("#!/bin/sh\necho \"propel $*\" >> {root}/log\n"),
+        format!("#!/bin/sh\necho \"propel-engine $*\" >> {root}/log\n"),
     )
     .unwrap();
     let out = run();
@@ -206,7 +208,7 @@ fn the_install_script_refuses_a_distro_without_systemd_and_installs_with_it() {
         String::from_utf8_lossy(&out.stderr).contains("systemd is not running in the propel distro"),
         "{out:?}"
     );
-    assert!(!d.path().join("bin/propel").exists(), "nothing installed");
+    assert!(!d.path().join("bin/propel-engine").exists(), "nothing installed");
     std::fs::create_dir_all(d.path().join("run/systemd/system")).unwrap();
     let out = run();
     assert!(out.status.success(), "{out:?}");
@@ -214,7 +216,7 @@ fn the_install_script_refuses_a_distro_without_systemd_and_installs_with_it() {
     assert_eq!(
         log.lines().collect::<Vec<_>>(),
         [
-            "propel --quiet setup",
+            "propel-engine --quiet setup",
             "systemctl daemon-reload",
             "systemctl reset-failed propel.socket propel.service",
             "systemctl enable --quiet propel.service",
@@ -508,7 +510,7 @@ fn nothing_set_up_is_daemon_unreachable_with_the_fix() {
     assert_eq!(e.code(), ErrorCode::DaemonUnreachable);
     assert!(
         e.to_string()
-            .contains("propel doesn't exist yet: run `propel setup`"),
+            .contains("propel doesn't exist yet: run `propel-engine setup`"),
         "{e}"
     );
     assert!(e.to_string().contains(&p.b.host()), "{e}");
@@ -561,7 +563,7 @@ fn a_busy_daemon_of_another_build_is_refused_or_tolerated() {
     assert_eq!(e.code(), ErrorCode::VersionMismatch);
     let remedy = e.details().unwrap()["remedy"].as_str().unwrap().to_owned();
     assert!(
-        remedy.contains("1 instance(s)") && remedy.contains("propel vm upgrade --force"),
+        remedy.contains("1 instance(s)") && remedy.contains("propel-engine vm upgrade --force"),
         "{remedy}"
     );
     let mut said = Said::default();
@@ -607,7 +609,7 @@ fn a_dev_build_without_the_payload_cant_upgrade() {
         e.details().unwrap()["remedy"]
             .as_str()
             .unwrap()
-            .contains("linux-x86_64 propel is of another build")
+            .contains("linux-x86_64 propel-engine is of another build")
     );
 }
 
@@ -631,7 +633,7 @@ fn a_new_token_is_mirrored_on_401() {
 fn a_crash_looping_daemon_ends_the_wait_with_its_journal() {
     let p = Pc::running("b1");
     p.wsl
-        .crash(&["propel serve: no /dev/kvm", "propel serve: exit 8"]);
+        .crash(&["propel-engine serve: no /dev/kvm", "propel-engine serve: exit 8"]);
     let e = p.b.ensure(Policy::Strict, &mut |_| {}).unwrap_err();
     assert_eq!(e.code(), ErrorCode::DaemonUnreachable);
     let m = e.to_string();
@@ -640,7 +642,7 @@ fn a_crash_looping_daemon_ends_the_wait_with_its_journal() {
         "{m}"
     );
     assert!(
-        m.contains("propel serve: exit 8") && m.contains("propel vm upgrade --force"),
+        m.contains("propel-engine serve: exit 8") && m.contains("propel-engine vm upgrade --force"),
         "{m}"
     );
     // `vm upgrade --force` reinstalls (the install script resets it).
@@ -686,7 +688,7 @@ fn setup_imports_configures_installs_and_mirrors() {
         "Downloading Ubuntu 24.04 for the propel distro (0 MiB, once)…"
     );
     assert_eq!(said.0[1], "Creating the propel distro (WSL 2, Ubuntu 24.04)…");
-    assert!(said.0[2].starts_with("Installing propel b1 and its runtime in propel"));
+    assert!(said.0[2].starts_with("Installing propel-engine b1 and its runtime in propel"));
     let rootfs = p.home().join(CACHE_DIR).join(ROOTFS_FILE);
     assert_eq!(std::fs::read(&rootfs).unwrap(), ROOTFS);
     let calls = p.wsl.calls();
@@ -817,7 +819,7 @@ fn daemon_commands_go_through_the_bridge_over_tcp() {
     let p = Pc::running("b1").stopped();
     let r = p.run(&["ls"]);
     assert_eq!(r.code, 0, "{}", r.err);
-    assert_eq!(r.out, "No instances. propel spawn restores one.\n");
+    assert_eq!(r.out, "No instances. propel-engine spawn restores one.\n");
     assert_eq!(p.holders(), 0);
     let r = p.run(&["kill", "inst-1"]);
     assert_eq!(r.code, 5, "{}", r.err);
@@ -893,7 +895,7 @@ fn vm_destroy_unregisters_and_cleans_up() {
     std::fs::create_dir_all(&p.b.distro_dir).unwrap();
     let r = p.run(&["vm", "destroy", "--force"]);
     assert_eq!(r.code, 0, "{}", r.err);
-    assert_eq!(r.out, "Deleted propel. `propel setup` creates it again.\n");
+    assert_eq!(r.out, "Deleted propel. `propel-engine setup` creates it again.\n");
     assert!(p.wsl.calls().contains(&"--unregister propel".to_owned()));
     assert!(!p.b.distro_dir.exists());
     assert!(!p.home().join(TOKEN_FILE).exists());

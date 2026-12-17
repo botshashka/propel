@@ -28,7 +28,7 @@ class MyPluginTest {
 ## Run it
 
 ```bash
-propel build examples/junit-ci                    # the `junit-ci` snapshot
+propel-engine build examples/junit-ci                    # the `junit-ci` snapshot
 cd examples/junit-ci && mvn -B test               # Maven 3.9+, JDK 25
 ```
 
@@ -37,7 +37,7 @@ The adapter talks to `http://127.0.0.1:7171` (`PROPEL_URL` overrides it) with th
 (the macOS bridge's copy). Without a reachable daemon the live tests are **skipped**; with
 `-Dpropel.required=true` or `PROPEL_REQUIRED=1` (CI) they fail instead.
 
-In GitHub Actions, the [`setup-propel`](../../.github/actions/setup-propel) action leaves the
+In GitHub Actions, the [`setup-engine`](../../.github/actions/setup-engine) action leaves the
 daemon running and `PROPEL_API_TOKEN` exported; `kvm-acceptance.yml` runs this example that way
 (`mvn -B -ntp -Dpropel.required=true test`). Measured numbers are in
 [`docs/acceptance-v0.1.md`](../../docs/acceptance-v0.1.md#examplesjunit-ci).
@@ -47,7 +47,7 @@ daemon running and `PROPEL_API_TOKEN` exported; `kvm-acceptance.yml` runs this e
 - `@PropelTest` takes `waitCapacityMs` (default 120 s: how long a spawn may queue when every slot
   is busy) and `timeoutMs` (default 30 s: how long it may take to become ready).
 - A spawn the client gives up on (a JUnit `@Timeout` interrupt mid-spawn) is not cancelled by the
-  daemon; end a CI job with `propel kill --all`.
+  daemon; end a CI job with `propel-engine kill --all`.
 
 ## License
 

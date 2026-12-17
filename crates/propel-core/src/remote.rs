@@ -186,7 +186,7 @@ impl RemoteConfig {
         })
     }
 
-    /// The daemon's store from `propel serve`'s flags and its environment (credentials only
+    /// The daemon's store from `propel-engine serve`'s flags and its environment (credentials only
     /// from there).
     pub fn from_env(
         url: &str,

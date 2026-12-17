@@ -1,5 +1,5 @@
-//! `propel debug …` (hidden): developer tools. `boot` cold-boots a server in a microVM (Linux,
-//! root); the rest talk to a running guest through its instance directory's `v.sock`.
+//! `propel-engine debug …` (hidden): developer tools. `boot` cold-boots a server in a microVM
+//! (Linux, root); the rest talk to a running guest through its instance directory's `v.sock`.
 
 use crate::cli::{
     DebugBootArgs, DebugCmd, DebugControlArgs, DebugExecArgs, DebugLogsArgs, DebugStepArgs, EgressArg,
@@ -149,7 +149,7 @@ fn control(ctx: &Ctx, a: &DebugControlArgs, out: &mut dyn Write) -> Result<()> {
     })?;
     if op.is_stream() {
         return Err(PropelError::InvalidArgument(
-            "logs.follow streams: use `propel debug logs --follow`".into(),
+            "logs.follow streams: use `propel-engine debug logs --follow`".into(),
         ));
     }
     let (mut c, _) = Control::connect(&uds(ctx, &a.instance)?, dur(a.timeout))?;
@@ -236,7 +236,7 @@ fn boot_plan(a: &DebugBootArgs) -> Result<Server> {
 fn boot_cmd(_: &Ctx, a: &DebugBootArgs, _: Out, _: &mut dyn Write, _: &mut dyn Write) -> Result<()> {
     boot_plan(a)?;
     Err(PropelError::EnvUnsupported {
-        message: "`propel debug boot` runs Firecracker, which needs Linux with KVM".into(),
+        message: "`propel-engine debug boot` runs Firecracker, which needs Linux with KVM".into(),
         remedy: Some("run it on a Linux host".into()),
     })
 }
@@ -246,7 +246,7 @@ fn boot_cmd(ctx: &Ctx, a: &DebugBootArgs, o: Out, out: &mut dyn Write, err: &mut
     let server = boot_plan(a)?;
     if !ctx.is_root {
         return Err(PropelError::EnvUnsupported {
-            message: "`propel debug boot` needs root (netns slots, iptables, setns)".into(),
+            message: "`propel-engine debug boot` needs root (netns slots, iptables, setns)".into(),
             remedy: Some("run it with sudo".into()),
         });
     }
@@ -284,7 +284,7 @@ fn hold(
     let store = AssetStore::new(&ctx.propel_home);
     let assets = InstalledAssets::read(&store).ok_or_else(|| PropelError::EnvUnsupported {
         message: format!("no runtime assets under {}", store.runtime.display()),
-        remedy: Some("sudo propel setup".into()),
+        remedy: Some("sudo propel-engine setup".into()),
     })?;
     let progress = |err: &mut dyn Write, s: String| {
         if !o.quiet {

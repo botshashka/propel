@@ -1,12 +1,12 @@
 # shellcheck shell=bash disable=SC2024 # outputs belong to the runner user, not root
 # Shared helpers of the restore integration tests (spec §7.2), sourced by tests/it/run.sh.
 #
-# Needs: root via sudo, /dev/kvm, jq, curl, python3; PROPEL = the propel binary; IT = a scratch
+# Needs: root via sudo, /dev/kvm, jq, curl, python3; PROPEL = the propel-engine binary; IT = a scratch
 # directory (results land in $IT/results.jsonl, one JSON object per measured restore).
 
 set -euo pipefail
 
-P=${PROPEL:?set PROPEL to the propel binary}
+P=${PROPEL:?set PROPEL to the propel-engine binary}
 IT=${IT:?set IT to a scratch directory}
 mkdir -p "$IT"
 INSTANCES=/run/propel/instances
@@ -15,7 +15,7 @@ BAD_LOG='ERROR|Exception|Watchdog|Can.t keep up|netty|SQLITE_IOERR|DO NOT REPORT
 # The mock network's server (`pgrep -f`). The brackets keep the pattern from matching a command
 # line that contains it, such as the `sudo pkill -f …` running it.
 MOCKNET_CMD='[m]ocknet\.py serve'
-# The daemon under test is systemd's `propel.service`, socket-activated on SOCK as `propel setup`
+# The daemon under test is systemd's `propel.service`, socket-activated on SOCK as `propel-engine setup`
 # installs it; an IT that needs other `serve` flags sets them in this runtime drop-in.
 SOCK=/run/propel/propel.sock
 DROPIN=/run/systemd/system/propel.service.d/it.conf
@@ -37,7 +37,7 @@ mono_ms() {
 }
 strip_ansi() { sed 's/\x1b\[[0-9;]*m//g'; }
 
-# `spawn_into FILE ARGS…`: `propel --json spawn ARGS…` into FILE (stderr kept next to it).
+# `spawn_into FILE ARGS…`: `propel-engine --json spawn ARGS…` into FILE (stderr kept next to it).
 spawn_into() {
   local out=$1
   shift
@@ -52,7 +52,7 @@ id_of() { jq -r .id "$1"; }
 game_host() { jq -r '.ports[0].host' "$1"; }
 probe_url() { echo "http://$(jq -r '.ports[] | select(.guest == 8123) | .direct' "$1")"; }
 idir() { echo "$INSTANCES/$(id_of "$1")"; }
-# `propel debug …` against the instance in FILE.
+# `propel-engine debug …` against the instance in FILE.
 idebug() {
   local f=$1
   shift
@@ -77,7 +77,7 @@ daemon_wait() {
   die "the daemon didn't answer within 30 s"
 }
 
-# `daemon_flags [SERVE FLAGS…]`: the daemon runs with these `propel serve` flags (none: the
+# `daemon_flags [SERVE FLAGS…]`: the daemon runs with these `propel-engine serve` flags (none: the
 # unit's own command line), restarted if it ran with others. A restart kills every instance.
 # `DAEMON_ENV="K=V …"` (no spaces inside a value) adds `Environment=` lines: the object store's
 # credentials (remote.sh). The drop-in records only their hash.
@@ -111,10 +111,10 @@ daemon_flags() {
   sudo systemctl daemon-reload
   sudo systemctl restart propel.service
   daemon_wait
-  log "daemon: propel serve ${want:-(unit defaults)} (pid $(health | jq .pid))"
+  log "daemon: propel-engine serve ${want:-(unit defaults)} (pid $(health | jq .pid))"
 }
 
-# The binary propel.service runs, as the unit `propel setup` installed names it (its
+# The binary propel.service runs, as the unit `propel-engine setup` installed names it (its
 # `.system.daemon_exe`): setup's root-owned copy in /usr/local/lib/propel when $P isn't in a
 # system directory, so a drop-in never has root run a binary the runner user can replace. $P
 # only for a unit that names no binary.
@@ -132,7 +132,7 @@ daemon_pid() { systemctl show -p MainPID --value propel.service; }
 # if there are any.
 strays() {
   local n found=1
-  n=$(sudo "$P" --json ls --all | jq length) || die "propel ls --all failed"
+  n=$(sudo "$P" --json ls --all | jq length) || die "propel-engine ls --all failed"
   if [ "$n" != 0 ]; then
     sudo "$P" ls --all >&2
     found=0
@@ -241,7 +241,7 @@ timers_ok() {
 }
 
 # `restored_log FILE WANT`: the Paper log since the restore, ANSI-stripped, read whole before
-# anything scans it (a scan piped from `propel logs` passes when the read fails). Use it as
+# anything scans it (a scan piped from `propel-engine logs` passes when the read fails). Use it as
 # `log=$(restored_log …) || exit 1`, then grep the variable.
 #
 # A scan for lines that must be absent passes on an empty or misplaced read, so each read has
@@ -253,7 +253,7 @@ timers_ok() {
 restored_log() {
   local f=$1 want=$2 id raw out
   id=$(id_of "$f")
-  raw=$(sp logs --raw "$id") || die "$id: propel logs failed"
+  raw=$(sp logs --raw "$id") || die "$id: propel-engine logs failed"
   out=$(strip_ansi <<< "$raw")
   if ! grep -qF -- "$want" <<< "$out"; then
     tail -20 <<< "$out" >&2

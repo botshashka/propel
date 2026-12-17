@@ -1,8 +1,9 @@
-//! `propel init` — the starter `propel.toml`.
+//! `propel-engine init` — the starter `propel.toml`.
 //!
 //! The template is a minimal *working* recipe (Paper's newest stable build, offline guest, default VM
 //! shape) with the optional sections present as comments. The EULA is never implied: without
-//! `--accept-eula` the file says `eula = false` and `propel build` refuses until it is flipped.
+//! `--accept-eula` the file says `eula = false` and `propel-engine build` refuses until it is
+//! flipped.
 
 use crate::recipe::validate_snapshot_name;
 use crate::{PropelError, Result};
@@ -56,7 +57,7 @@ pub fn render(opts: &InitOptions) -> Result<String> {
     let vm = crate::recipe::Vm::default();
     let snapshot = crate::recipe::SnapshotSpec::default();
     Ok(format!(
-        r#"# Propel recipe. Build a snapshot with `propel build`, then restore it with `propel spawn {name}`.
+        r#"# Propel recipe. Build a snapshot with `propel-engine build`, then restore it with `propel-engine spawn {name}`.
 schema = {schema}
 name   = "{name}"
 

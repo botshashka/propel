@@ -1,6 +1,7 @@
-//! `propel spawn | reset | snap | metadata set | ls | kill | exec | logs | hibernate | wake` and `ping <INSTANCE>`
-//! (spec §5.1, §6.4): thin clients of the daemon's `/v1/instances` routes. The daemon resolves instance and snapshot
-//! arguments, holds every instance and does the retries; these commands render what it answers.
+//! `propel-engine spawn | reset | snap | metadata set | ls | kill | exec | logs | hibernate | wake`
+//! and `ping <INSTANCE>` (spec §5.1, §6.4): thin clients of the daemon's `/v1/instances` routes.
+//! The daemon resolves instance and snapshot arguments, holds every instance and does the retries;
+//! these commands render what it answers.
 //!
 //! An instance argument left out means the only running instance ([`pick`]); with none or
 //! several running, the error says which names there are.
@@ -92,7 +93,7 @@ pub fn ls_lines(v: &[Instance], s: Style, verbose: bool, now: jiff::Timestamp) -
     if v.is_empty() {
         return vec![format!(
             "No instances. {} restores one.",
-            s.accent("propel spawn")
+            s.accent("propel-engine spawn")
         )];
     }
     let volumes = v.iter().any(|i| i.volume.is_some());
@@ -229,29 +230,29 @@ pub fn hint(v: &[Instance], sole: bool, s: Style) -> Option<String> {
                 format!(" {}", handle(one))
             };
             Some(s.hints(&[
-                ("logs", &format!("propel logs -f{h}")),
-                ("sleep", &format!("propel hibernate{h}")),
-                ("stop", &format!("propel kill{h}")),
+                ("logs", &format!("propel-engine logs -f{h}")),
+                ("sleep", &format!("propel-engine hibernate{h}")),
+                ("stop", &format!("propel-engine kill{h}")),
             ]))
         }
         [_] if sole => Some(s.hints(&[
-            ("logs", "propel logs -f"),
-            ("reset", "propel reset"),
-            ("stop", "propel kill"),
+            ("logs", "propel-engine logs -f"),
+            ("reset", "propel-engine reset"),
+            ("stop", "propel-engine kill"),
         ])),
         [one] => {
             let h = handle(one);
             Some(s.hints(&[
-                ("logs", &format!("propel logs -f {h}")),
-                ("reset", &format!("propel reset {h}")),
-                ("stop", &format!("propel kill {h}")),
+                ("logs", &format!("propel-engine logs -f {h}")),
+                ("reset", &format!("propel-engine reset {h}")),
+                ("stop", &format!("propel-engine kill {h}")),
             ]))
         }
         many => Some(s.hints(&[
-            ("list", "propel ls"),
+            ("list", "propel-engine ls"),
             (
                 "stop",
-                &format!("propel kill --snapshot {}", snapshot_label(&many[0])),
+                &format!("propel-engine kill --snapshot {}", snapshot_label(&many[0])),
             ),
         ])),
     }
@@ -269,8 +270,8 @@ pub fn for_client(c: &Client, mut v: Vec<Instance>) -> Vec<Instance> {
 }
 
 /// The snapshot `spawn` restores when none is named, from `<dir>/propel.toml`: its `name`, else
-/// the name its directory gives (what `propel build` names it). `None` without a recipe there
-/// (the daemon's only snapshot is used then).
+/// the name its directory gives (what `propel-engine build` names it). `None` without a recipe
+/// there (the daemon's only snapshot is used then).
 pub fn default_snapshot(dir: &Path) -> Result<Option<String>> {
     let path = dir.join(propel_core::recipe::RECIPE_FILE);
     let text = match std::fs::read_to_string(&path) {
@@ -314,13 +315,13 @@ pub fn only_snapshot(c: &Client) -> Result<String> {
         [] => Err(hinted(
             ErrorCode::NotFound,
             "no snapshot to spawn here (and no propel.toml in this directory)",
-            "propel init && propel build",
+            "propel-engine init && propel-engine build",
             json!({"kind": "snapshot"}),
         )),
         many => Err(hinted(
             ErrorCode::InvalidArgument,
             format!("{} snapshots could be spawned: {}", many.len(), many.join(", ")),
-            "propel spawn <name>",
+            "propel-engine spawn <name>",
             json!({"snapshots": many}),
         )),
     }
@@ -599,7 +600,7 @@ pub fn emit_ls(v: &[Instance], o: Out, out: &mut dyn Write) -> Result<()> {
         return emit_json(out, &v);
     }
     if o.quiet {
-        // One id per line, for scripts (`propel kill $(propel ls -q)`).
+        // One id per line, for scripts (`propel-engine kill $(propel-engine ls -q)`).
         return v.iter().try_for_each(|i| line(out, &i.id));
     }
     ls_lines(v, o.style(), o.verbose > 0, jiff::Timestamp::now())
@@ -641,7 +642,7 @@ pub fn sole<'a>(v: &'a [Instance], usage: &str) -> Result<&'a Instance> {
         [] => Err(hinted(
             ErrorCode::NotFound,
             "no running instance",
-            "propel spawn",
+            "propel-engine spawn",
             json!({"kind": "instance"}),
         )),
         many => {
@@ -669,7 +670,7 @@ pub fn pick(c: &Client, arg: Option<&str>, usage: &str) -> Result<String> {
 }
 
 pub fn reset(c: &Client, a: &ResetArgs, o: Out, out: &mut dyn Write) -> Result<()> {
-    let target = pick(c, a.instance.as_deref(), "propel reset <name>")?;
+    let target = pick(c, a.instance.as_deref(), "propel-engine reset <name>")?;
     let req = ResetRequest {
         timeout_ms: a.timeout.as_millis().max(1),
     };
@@ -724,7 +725,7 @@ pub fn metadata_args(args: &[String]) -> Result<(Option<&str>, Value)> {
         [v] => Ok((None, parse_metadata(v)?)),
         [i, v] => Ok((Some(i), parse_metadata(v)?)),
         _ => Err(PropelError::InvalidArgument(
-            "usage: propel metadata set [INSTANCE] JSON|@FILE".into(),
+            "usage: propel-engine metadata set [INSTANCE] JSON|@FILE".into(),
         )),
     }
 }
@@ -736,7 +737,7 @@ pub fn set_metadata(
     o: Out,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let target = pick(c, arg, "propel metadata set <name> JSON")?;
+    let target = pick(c, arg, "propel-engine metadata set <name> JSON")?;
     let v: MetadataVersion = c.call(
         "PUT",
         &format!("/v1/instances/{}/metadata", seg(&target)),
@@ -815,8 +816,11 @@ pub fn snapped_lines(r: &CheckpointResponse, s: Style, verbose: bool) -> Vec<Str
             ms(t.total)
         )));
     }
-    let spawn = format!("propel spawn {name}");
-    let rollback = r.instance.as_ref().map(|i| format!("propel reset {}", handle(i)));
+    let spawn = format!("propel-engine spawn {name}");
+    let rollback = r
+        .instance
+        .as_ref()
+        .map(|i| format!("propel-engine reset {}", handle(i)));
     let hints: Vec<(&str, &str)> = rollback
         .iter()
         .map(|r| ("rollback", r.as_str()))
@@ -828,7 +832,7 @@ pub fn snapped_lines(r: &CheckpointResponse, s: Style, verbose: bool) -> Vec<Str
 
 pub fn snap(c: &Client, a: &SnapArgs, o: Out, out: &mut dyn Write) -> Result<()> {
     let (forks, instance) = a.forks_of()?;
-    let target = pick(c, instance, "propel snap <name>")?;
+    let target = pick(c, instance, "propel-engine snap <name>")?;
     let req = CheckpointRequest {
         name: a.name.clone(),
         spawn: forks,
@@ -896,9 +900,9 @@ pub fn exec_request(a: &ExecArgs, line: Option<&str>) -> ExecRequest {
 pub fn exec(c: &Client, a: &ExecArgs, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
     let (instance, console) = a.target().map_err(PropelError::InvalidArgument)?;
     let usage = if a.flags.shell {
-        "propel exec <name> --shell -- ARGV…"
+        "propel-engine exec <name> --shell -- ARGV…"
     } else {
-        "propel exec <name> LINE"
+        "propel-engine exec <name> LINE"
     };
     let target = pick(c, instance, usage)?;
     let path = format!("/v1/instances/{}/exec", seg(&target));
@@ -924,7 +928,7 @@ pub fn exec(c: &Client, a: &ExecArgs, o: Out, out: &mut dyn Write, err: &mut dyn
     r.lines.iter().try_for_each(|l| line(out, l))
 }
 
-/// A line to stdout; `false` once its reader is gone (`propel logs -f x | head`), which ends
+/// A line to stdout; `false` once its reader is gone (`propel-engine logs -f x | head`), which ends
 /// the stream quietly.
 pub fn write_or_stop(out: &mut dyn Write, s: &str) -> Result<bool> {
     match writeln!(out, "{s}").and_then(|()| out.flush()) {
@@ -954,7 +958,7 @@ pub fn logs_path(instance: &str, a: &LogsArgs) -> String {
 /// The Paper log: the text of each line, or with `--json` each line's [`LogEvent`]. Humans don't
 /// see an offline server's Mojang-discovery retries ([`NoiseFilter`]) unless `--raw` or `-v`.
 pub fn logs(c: &Client, a: &LogsArgs, o: Out, out: &mut dyn Write) -> Result<()> {
-    let mut target = pick(c, a.instance.as_deref(), "propel logs <name>")?;
+    let mut target = pick(c, a.instance.as_deref(), "propel-engine logs <name>")?;
     if a.follow {
         // Followed by its id: a reset's or checkpoint's successor (same name) is another
         // instance, whose state says nothing about how this one's log ended.
@@ -1029,7 +1033,7 @@ fn followed_to_the_end(c: &Client, target: &str) -> Result<()> {
         },
         InstanceState::Ready | InstanceState::Starting => PropelError::GuestCrashed {
             message: format!(
-                "the server of instance {name} exited: its log ended while the instance is still {} (`propel kill {name}`)",
+                "the server of instance {name} exited: its log ended while the instance is still {} (`propel-engine kill {name}`)",
                 i.state
             ),
             log_tail: Vec::new(),
@@ -1082,10 +1086,10 @@ pub fn kill(c: &Client, a: &KillArgs, o: Out, out: &mut dyn Write) -> Result<()>
             .filter(|i| a.all || ids.as_ref().is_some_and(|ids| ids.contains(&i.snapshot)))
             .for_each(|i| add(&i.id, handle(i)));
     } else if a.instances.is_empty() {
-        // `propel kill`: the only running instance; none running is nothing to do.
+        // `propel-engine kill`: the only running instance; none running is nothing to do.
         let v = list(c, false)?;
         if v.iter().any(is_live) {
-            let one = sole(&v, "propel kill <name>  or  propel kill --all")?;
+            let one = sole(&v, "propel-engine kill <name>  or  propel-engine kill --all")?;
             add(&one.id, handle(one));
         } else if o.json {
             return emit_json(out, &Vec::<DeleteInstanceResponse>::new());
@@ -1144,7 +1148,7 @@ pub fn sole_sleeping(v: &[Instance]) -> Result<&Instance> {
         [] => Err(hinted(
             ErrorCode::NotFound,
             "no asleep instance",
-            "propel hibernate",
+            "propel-engine hibernate",
             json!({"kind": "instance"}),
         )),
         many => {
@@ -1156,7 +1160,7 @@ pub fn sole_sleeping(v: &[Instance]) -> Result<&Instance> {
                     many.len(),
                     names.join(", ")
                 ),
-                "propel wake <name>",
+                "propel-engine wake <name>",
                 json!({"instances": names}),
             ))
         }
@@ -1191,9 +1195,9 @@ pub fn asleep_lines(i: &Instance, s: Style, sole: bool) -> Vec<String> {
         out.push(s.dim(format!("  {}", parts.join(" · "))));
     }
     let wake = if sole {
-        "propel wake".to_owned()
+        "propel-engine wake".to_owned()
     } else {
-        format!("propel wake {}", handle(i))
+        format!("propel-engine wake {}", handle(i))
     };
     out.push(s.hints(&[("wake", &wake)]));
     out
@@ -1206,7 +1210,7 @@ pub fn hibernate(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<()> {
-    let target = pick(c, a.instance.as_deref(), "propel hibernate <name>")?;
+    let target = pick(c, a.instance.as_deref(), "propel-engine hibernate <name>")?;
     let req = HibernateRequest {
         players: if a.kick {
             HibernatePlayers::Kick
@@ -1257,7 +1261,7 @@ pub fn hibernate(
     if o.quiet {
         return line(out, &i.id);
     }
-    // `propel wake` alone only while it is the one instance asleep (else the hint names it).
+    // `propel-engine wake` alone only while it is the one instance asleep (else the hint names it).
     let sole = a.instance.is_none() && list(c, false).is_ok_and(|l| sole_sleeping(&l).is_ok());
     asleep_lines(&i, o.style(), sole)
         .into_iter()

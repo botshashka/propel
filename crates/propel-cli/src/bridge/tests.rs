@@ -24,7 +24,7 @@ fn dropins_are_written_atomically_in_single_quotes() {
     let d = idle_dropin_with("# head\n", "# off\n", "# after {d}\n", " --x", t);
     assert_eq!(
         d,
-        "# head\n# after 10m\n[Service]\nExecStart=\nExecStart=/usr/local/bin/propel serve --idle-exit 10m --x\n"
+        "# head\n# after 10m\n[Service]\nExecStart=\nExecStart=/usr/local/bin/propel-engine serve --idle-exit 10m --x\n"
     );
     assert_eq!(
         idle_dropin_with("# head\n", "# off\n", "", "", IdleTimeout::Off),

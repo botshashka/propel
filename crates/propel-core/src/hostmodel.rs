@@ -472,7 +472,7 @@ impl Model {
 
     // ---- steps --------------------------------------------------------------------------------
 
-    /// `propel build`: the bake and snapshot VMs' RAM held, the staging copy, the hot tier.
+    /// `propel-engine build`: the bake and snapshot VMs' RAM held, the staging copy, the hot tier.
     pub fn build(&mut self, durable: bool) -> Result<String> {
         let room = 2 * self.mem + VMSTATE;
         crate::instance::with_eviction(
@@ -501,7 +501,7 @@ impl Model {
         out
     }
 
-    /// `propel spawn`: room for the hot tier and the instance checked first, the hot tier
+    /// `propel-engine spawn`: room for the hot tier and the instance checked first, the hot tier
     /// re-warmed if it was evicted, then the instance admitted.
     pub fn spawn(&mut self, id: &str) -> Result<()> {
         let Ok(mut m) = crate::snapshots::load(&self.store, id) else {
@@ -533,8 +533,8 @@ impl Model {
         Ok(())
     }
 
-    /// `propel reset` of instance `i`: its room held for the successor before its VM goes (the
-    /// daemon's placeholder), the snapshot's hot tier pinned by the plan (its tier lock), and
+    /// `propel-engine reset` of instance `i`: its room held for the successor before its VM goes
+    /// (the daemon's placeholder), the snapshot's hot tier pinned by the plan (its tier lock), and
     /// whatever the race lets in meanwhile (`build`: a concurrent build, refused or not); then the
     /// successor takes the room over. It is never refused: what its predecessor held is its own.
     pub fn reset(&mut self, i: usize, build: Option<bool>) -> Result<()> {
@@ -587,8 +587,8 @@ impl Model {
         }
     }
 
-    /// `propel snap [--fork N]`: room for the hot tier, the staging copy and the forks, held for
-    /// the forks until they admit themselves; the instance carries on from the new snapshot.
+    /// `propel-engine snap [--fork N]`: room for the hot tier, the staging copy and the forks, held
+    /// for the forks until they admit themselves; the instance carries on from the new snapshot.
     pub fn checkpoint(&mut self, i: usize, forks: u32) -> Result<()> {
         let parent = self.holders[i].snapshot().unwrap().to_owned();
         let kind = self.hot_kind();
@@ -651,7 +651,7 @@ impl Model {
         Ok(())
     }
 
-    /// `propel hibernate` of a 4 KiB instance: the staging copy admitted before the pause.
+    /// `propel-engine hibernate` of a 4 KiB instance: the staging copy admitted before the pause.
     pub fn hibernate(&mut self, i: usize) -> Result<()> {
         let room = self.mem + VMSTATE;
         crate::instance::with_eviction(
@@ -673,7 +673,7 @@ impl Model {
         Ok(())
     }
 
-    /// `propel snapshots rm`: refused (`in_use`) while a live instance restores from it.
+    /// `propel-engine snapshots rm`: refused (`in_use`) while a live instance restores from it.
     pub fn rm(&mut self, id: &str) -> Result<()> {
         let env = Env {
             host: &self.host,
@@ -698,9 +698,9 @@ impl Model {
         }
     }
 
-    /// `propel serve`'s pre-warm at start: the newest snapshot whose hot tier is gone and whose
-    /// disk tier is ready is re-warmed only if the hot tier and one instance fit as things are —
-    /// it never evicts, and a refusal is no error. Returns whether it re-warmed one.
+    /// `propel-engine serve`'s pre-warm at start: the newest snapshot whose hot tier is gone and
+    /// whose disk tier is ready is re-warmed only if the hot tier and one instance fit as things
+    /// are — it never evicts, and a refusal is no error. Returns whether it re-warmed one.
     pub fn prewarm(&mut self) -> bool {
         let Some(mut m) = self
             .snapshots()

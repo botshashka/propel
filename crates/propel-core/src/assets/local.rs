@@ -19,7 +19,7 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub struct LocalBuildProvider {
     pub http: Http,
-    /// Keep layer uid/gid when extracting (true when running as root, which `propel setup`
+    /// Keep layer uid/gid when extracting (true when running as root, which `propel-engine setup`
     /// requires; tests run without it).
     pub preserve_owner: bool,
     /// Packs the staged tree into an image (`mke2fs -d`; tests substitute a recorder).

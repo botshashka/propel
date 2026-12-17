@@ -88,7 +88,7 @@ fn unreachable_daemons_name_the_fix() {
     let e = |k: std::io::ErrorKind| c.unreachable(&std::io::Error::from(k)).to_string();
     assert!(e(std::io::ErrorKind::PermissionDenied).contains("sudo usermod -aG propel $USER"));
     assert!(e(std::io::ErrorKind::NotFound).contains("sudo systemctl start propel.socket"));
-    assert!(e(std::io::ErrorKind::ConnectionRefused).contains("sudo propel setup"));
+    assert!(e(std::io::ErrorKind::ConnectionRefused).contains("sudo propel-engine setup"));
     assert!(!e(std::io::ErrorKind::Other).contains("systemctl"));
     let t = Client::with(
         Target::Tcp {
@@ -107,7 +107,7 @@ fn unreachable_daemons_name_the_fix() {
             .unreachable(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
             .to_string();
         assert!(
-            m.contains("propel vm status") && m.contains("propel vm shell"),
+            m.contains("propel-engine vm status") && m.contains("propel-engine vm shell"),
             "{m}"
         );
         assert!(!m.contains("--http") && !m.contains("sudo"), "{m}");
@@ -250,7 +250,7 @@ fn a_daemon_that_never_answers_is_unreachable_not_a_hang() {
     assert!(m.contains("journalctl -u propel.service"), "{m}");
     // A bridged user's way in is through the VM; a Linux user's is the host's journal.
     assert_eq!(
-        m.contains("propel vm shell -- journalctl"),
+        m.contains("propel-engine vm shell -- journalctl"),
         cfg!(any(target_os = "macos", target_os = "windows")),
         "{m}"
     );

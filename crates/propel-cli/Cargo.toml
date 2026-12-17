@@ -1,6 +1,6 @@
 [package]
 name = "propel-cli"
-description = "The `propel` command: CLI client, `serve` entry point, macOS Lima bridge"
+description = "The `propel-engine` command: CLI client, `serve` entry point, macOS Lima bridge"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,7 +9,7 @@ license = "AGPL-3.0-only"
 build = "build.rs"
 
 [[bin]]
-name = "propel"
+name = "propel-engine"
 path = "src/main.rs"
 
 [dependencies]

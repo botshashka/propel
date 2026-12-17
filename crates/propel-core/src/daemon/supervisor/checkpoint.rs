@@ -155,7 +155,7 @@ fn prep(id: &str, uds: &std::path::Path) {
         )
     });
     if let Err(e) = r {
-        crate::logln!("propel serve: checkpoint {id}: prep: {e}");
+        crate::logln!("propel-engine serve: checkpoint {id}: prep: {e}");
     }
 }
 
@@ -322,7 +322,7 @@ impl Inner {
             return Err(PropelError::CapacityExhausted {
                 unit: "slots".into(),
                 resource: format!(
-                    "instances: {} fork(s) asked for, {free} slot(s) free (propel serve --max-instances)",
+                    "instances: {} fork(s) asked for, {free} slot(s) free (propel-engine serve --max-instances)",
                     req.spawn
                 ),
                 need: u64::from(req.spawn),
@@ -449,7 +449,7 @@ impl Inner {
         let room = carry_on
             .then(|| crate::instance::linux::hold_room(self.run(), fork))
             .and_then(|r| {
-                r.inspect_err(|e| crate::logln!("propel serve: {succ_id}: its room isn't held: {e}"))
+                r.inspect_err(|e| crate::logln!("propel-engine serve: {succ_id}: its room isn't held: {e}"))
                     .ok()
             });
         let (tx, rx) = mpsc::channel();
@@ -487,7 +487,10 @@ impl Inner {
         timings.snapshot = Some(cap.snapshot_ms);
         // From here its VM is gone: a failure before the commit lists it `failed`.
         let failed = |e: PropelError| {
-            crate::logln!("propel serve: checkpoint of {} failed after the pause: {e}", l.id);
+            crate::logln!(
+                "propel-engine serve: checkpoint of {} failed after the pause: {e}",
+                l.id
+            );
             self.list_exited(propel_proto::api::Instance {
                 state: propel_proto::api::InstanceState::Failed,
                 error: Some(e.to_object()),
@@ -572,7 +575,7 @@ impl Inner {
         hot_guard.path = None;
         timings.commit = Some(ms(t));
         crate::logln!(
-            "propel serve: checkpoint {} → {} ({name}): {transferred} player(s) held",
+            "propel-engine serve: checkpoint {} → {} ({name}): {transferred} player(s) held",
             l.id,
             m.id
         );
@@ -675,7 +678,7 @@ impl Inner {
             Vec::new()
         } else {
             fork().unwrap_or_else(|e| {
-                crate::logln!("propel serve: checkpoint {}: forks: {e}", m.id);
+                crate::logln!("propel-engine serve: checkpoint {}: forks: {e}", m.id);
                 fork_error = Some(e.to_object());
                 Vec::new()
             })
@@ -686,7 +689,7 @@ impl Inner {
         timings.total = Some(ms(t0));
         let snapshot = super::convert::snapshot(store, &m, &self.cfg.host, jiff::Timestamp::now());
         crate::logln!(
-            "propel serve: checkpoint {} → {}: {}, {} fork(s), {:.1} ms in all",
+            "propel-engine serve: checkpoint {} → {}: {}, {} fork(s), {:.1} ms in all",
             l.id,
             m.id,
             successor.as_ref().map_or("no successor".to_owned(), |s| format!(

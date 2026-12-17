@@ -42,11 +42,11 @@ pub fn json(s: &str) -> Value {
     serde_json::from_str(s.trim()).unwrap_or_else(|e| panic!("not JSON ({e}): {s}"))
 }
 
-/// `propel ARGS` with context `ctx`.
+/// `propel-engine ARGS` with context `ctx`.
 pub fn run_ctx(ctx: impl FnOnce() -> propel_core::Result<Ctx>, args: &[&str]) -> Run {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = crate::run_with(
-        std::iter::once("propel").chain(args.iter().copied()),
+        std::iter::once("propel-engine").chain(args.iter().copied()),
         ctx,
         &mut out,
         &mut err,
@@ -148,16 +148,16 @@ impl Daemon {
         ctx
     }
 
-    /// `propel ARGS` against this daemon (on its default socket).
+    /// `propel-engine ARGS` against this daemon (on its default socket).
     pub fn run(&self, args: &[&str]) -> Run {
         run_ctx(|| Ok(self.ctx()), args)
     }
 
-    /// `propel ARGS` on a terminal that shows `term` (colour without a live spinner, say).
+    /// `propel-engine ARGS` on a terminal that shows `term` (colour without a live spinner, say).
     pub fn run_term(&self, args: &[&str], term: crate::ui::Term) -> Run {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = crate::run_term(
-            std::iter::once("propel").chain(args.iter().copied()),
+            std::iter::once("propel-engine").chain(args.iter().copied()),
             term,
             || Ok(self.ctx()),
             &mut out,
@@ -170,11 +170,11 @@ impl Daemon {
         }
     }
 
-    /// `propel ARGS` with stdout going to `out`.
+    /// `propel-engine ARGS` with stdout going to `out`.
     pub fn run_into(&self, args: &[&str], out: &mut dyn std::io::Write) -> (u8, String) {
         let mut err = Vec::new();
         let code = crate::run_with(
-            std::iter::once("propel").chain(args.iter().copied()),
+            std::iter::once("propel-engine").chain(args.iter().copied()),
             || Ok(self.ctx()),
             out,
             &mut err,

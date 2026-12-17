@@ -2,7 +2,7 @@
 # shellcheck disable=SC2154,SC2153 # run.sh sets `here` and SNAP
 # IT-19a/b (remote paging), sourced by tests/it/run.sh: an S3-compatible store (objstore.py, SigV4)
 # in its own network namespace behind `tc netem` 4 Gbit / 1.5 ms each way, the daemon pushing to,
-# pulling from and paging in from it (`propel serve --remote-url`).
+# pulling from and paging in from it (`propel-engine serve --remote-url`).
 #
 #   run.sh it19a [N]   wake → Play on one volume, N rounds of three arms: local (the hibernate
 #                      snapshot's chunks on disk), lazy (only in the store: paged in by Range GETs)
@@ -217,7 +217,7 @@ fault_done() {
   FAULT_PIDS=()
 }
 
-# `refused_wake TAG ID`: `propel wake ID` must fail with remote_fetch_failed (exit 10).
+# `refused_wake TAG ID`: `propel-engine wake ID` must fail with remote_fetch_failed (exit 10).
 refused_wake() {
   local rc=0 out
   out=$(sudo "$P" --json wake "$2" 2>&1 > /dev/null) || rc=$?

@@ -12,7 +12,7 @@ it (`-javaagent:…=/run/propel-renew.sock`). After a restore's clock step the h
 (control `renew_random`), guest init connects to the agent's socket, and the agent answers one line
 once it is done. No client is let in before that, and the instance's metadata is pushed after it. What
 only the server's thread can renew follows when that thread comes around (below).
-`propel spawn --no-inject-entropy` skips it.
+`propel-engine spawn --no-inject-entropy` skips it.
 
 ## What is renewed
 

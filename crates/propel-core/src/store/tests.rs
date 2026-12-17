@@ -160,7 +160,7 @@ fn builds_share_the_lock_and_maintenance_takes_it_alone() {
     let _b = s.lock_shared().unwrap();
     let e = s.lock_exclusive().unwrap_err();
     assert_eq!(e.code(), propel_proto::ErrorCode::InUse);
-    assert!(e.to_string().contains("propel build"), "{e}");
+    assert!(e.to_string().contains("propel-engine build"), "{e}");
     drop(a);
     drop(_b);
     // A child another test thread forks holds our fds until it execs: retry briefly.

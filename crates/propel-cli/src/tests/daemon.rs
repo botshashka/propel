@@ -72,7 +72,7 @@ fn spawn_prints_the_daemons_instance() {
     assert_eq!(
         r.out,
         "✓ lobby   127.0.0.1:25620   80 ms\n  \
-         logs: propel logs -f lobby   reset: propel reset lobby   stop: propel kill lobby\n"
+         logs: propel-engine logs -f lobby   reset: propel-engine reset lobby   stop: propel-engine kill lobby\n"
     );
     assert!(
         !d.fake.state().last_spawn.clone().unwrap().auto_name,
@@ -103,7 +103,7 @@ fn the_only_instance_needs_no_name_in_the_next_commands() {
     assert_eq!(
         r.out,
         "✓ lp-demo-1   127.0.0.1:25600   80 ms\n  \
-         logs: propel logs -f   reset: propel reset   stop: propel kill\n"
+         logs: propel-engine logs -f   reset: propel-engine reset   stop: propel-engine kill\n"
     );
     assert_eq!(r.err, "", "a fast spawn shows no spinner off a terminal");
     // Freed numbers are reused, and a reset keeps the name.
@@ -235,7 +235,7 @@ fn spawn_maps_every_flag_and_count_gives_an_array() {
             "  clock -3600000 ms (1 step, +0 ms from target)",
             "✓ lp-demo-2   127.0.0.1:25660   starting",
             "  clock -3600000 ms (1 step, +0 ms from target)",
-            "  list: propel ls   stop: propel kill --snapshot lp-demo",
+            "  list: propel-engine ls   stop: propel-engine kill --snapshot lp-demo",
         ]
     );
 }
@@ -334,16 +334,20 @@ fn spawn_defaults_to_the_recipes_snapshot_then_the_only_one() {
     assert_eq!(r.code, 2, "{}", r.err);
     assert_eq!(
         r.err,
-        "error[invalid_argument]: 2 snapshots could be spawned: lp-demo, skyblock\nhint:  propel spawn <name>\n"
+        "error[invalid_argument]: 2 snapshots could be spawned: lp-demo, skyblock\nhint:  propel-engine spawn <name>\n"
     );
     let r = d.run(&["--json", "spawn"]);
-    assert_eq!(r.error().error.details.unwrap()["hint"], "propel spawn <name>");
+    assert_eq!(
+        r.error().error.details.unwrap()["hint"],
+        "propel-engine spawn <name>"
+    );
     // None at all.
     d.fake.state().snapshots.clear();
     let r = d.run(&["spawn"]);
     assert_eq!(r.code, 5, "{}", r.err);
     assert!(
-        r.err.ends_with("\nhint:  propel init && propel build\n"),
+        r.err
+            .ends_with("\nhint:  propel-engine init && propel-engine build\n"),
         "{}",
         r.err
     );
@@ -357,7 +361,7 @@ fn ls_lists_the_daemons_instances() {
     let r = d.run(&["ls"]);
     assert_eq!(
         (r.code, r.out.as_str()),
-        (0, "No instances. propel spawn restores one.\n")
+        (0, "No instances. propel-engine spawn restores one.\n")
     );
     assert_eq!(d.run(&["--json", "ls"]).json(), json!([]));
 
@@ -414,10 +418,13 @@ fn ls_lists_the_daemons_instances() {
     durable.volume = Some("vol_1".into());
     let plain = crate::ui::Style::PLAIN;
     let h = crate::instances::hint(std::slice::from_ref(&durable), true, plain).unwrap();
-    assert!(!h.contains("reset") && h.contains("propel hibernate "), "{h}");
+    assert!(
+        !h.contains("reset") && h.contains("propel-engine hibernate "),
+        "{h}"
+    );
     let h = crate::instances::hint(&[durable], false, plain).unwrap();
     assert!(
-        h.contains("propel hibernate w ") && h.contains("propel kill w"),
+        h.contains("propel-engine hibernate w ") && h.contains("propel-engine kill w"),
         "{h}"
     );
 
@@ -441,11 +448,11 @@ fn reset_restores_in_the_same_slot() {
     let d = Daemon::start();
     let r = d.run(&["--json", "reset"]);
     assert_eq!(r.code, 5, "no instance: {}", r.err);
-    assert_eq!(r.error().error.details.unwrap()["hint"], "propel spawn");
+    assert_eq!(r.error().error.details.unwrap()["hint"], "propel-engine spawn");
     let r = d.run(&["reset"]);
     assert_eq!(
         r.err,
-        "error[not_found]: no running instance\nhint:  propel spawn\n"
+        "error[not_found]: no running instance\nhint:  propel-engine spawn\n"
     );
 
     d.run(&["spawn", "lp-demo", "--name", "a"]);
@@ -479,7 +486,11 @@ fn reset_restores_in_the_same_slot() {
     assert_eq!(e.message, "2 instances are running: a, lp-demo-1; name one");
     assert_eq!(e.details.unwrap()["instances"], json!(["a", "lp-demo-1"]));
     let r = d.run(&["reset"]);
-    assert!(r.err.ends_with("\nhint:  propel reset <name>\n"), "{}", r.err);
+    assert!(
+        r.err.ends_with("\nhint:  propel-engine reset <name>\n"),
+        "{}",
+        r.err
+    );
     let r = d.run(&["--json", "reset", "nope"]);
     assert_eq!(r.code, 5);
 }
@@ -562,10 +573,15 @@ fn exec_takes_the_only_instance_in_all_four_forms() {
     let r = d.run(&["exec", "list"]);
     assert_eq!(r.code, 2, "{}", r.err);
     assert!(r.err.contains("lp-demo-1, lp-demo-2"), "{}", r.err);
-    assert!(r.err.ends_with("hint:  propel exec <name> LINE\n"), "{}", r.err);
+    assert!(
+        r.err.ends_with("hint:  propel-engine exec <name> LINE\n"),
+        "{}",
+        r.err
+    );
     let r = d.run(&["exec", "--shell", "--", "id"]);
     assert!(
-        r.err.ends_with("hint:  propel exec <name> --shell -- ARGV…\n"),
+        r.err
+            .ends_with("hint:  propel-engine exec <name> --shell -- ARGV…\n"),
         "{}",
         r.err
     );
@@ -587,7 +603,9 @@ fn exec_takes_the_only_instance_in_all_four_forms() {
 fn exec_words_parse_into_instance_and_line() {
     use clap::Parser;
     let target = |argv: &[&str]| {
-        let cli = crate::cli::Cli::try_parse_from(["propel", "exec"].into_iter().chain(argv.iter().copied()));
+        let cli = crate::cli::Cli::try_parse_from(
+            ["propel-engine", "exec"].into_iter().chain(argv.iter().copied()),
+        );
         cli.map(|c| {
             let crate::cli::Cmd::Exec(a) = c.cmd else { panic!() };
             a.target()
@@ -691,7 +709,7 @@ fn logs_print_the_paper_log() {
     d.run(&["-q", "spawn", "lp-demo"]);
     let r = d.run(&["logs"]);
     assert_eq!(r.code, 2);
-    assert!(r.err.ends_with("hint:  propel logs <name>\n"), "{}", r.err);
+    assert!(r.err.ends_with("hint:  propel-engine logs <name>\n"), "{}", r.err);
 }
 
 #[test]
@@ -838,7 +856,8 @@ fn logs_hide_the_offline_discovery_noise_unless_raw_verbose_or_json() {
 fn logs_args(argv: &[&str]) -> crate::cli::LogsArgs {
     use clap::Parser;
     let cli =
-        crate::cli::Cli::try_parse_from(["propel", "logs"].into_iter().chain(argv.iter().copied())).unwrap();
+        crate::cli::Cli::try_parse_from(["propel-engine", "logs"].into_iter().chain(argv.iter().copied()))
+            .unwrap();
     let crate::cli::Cmd::Logs(a) = cli.cmd else {
         panic!()
     };
@@ -905,7 +924,7 @@ fn ping_without_a_target_pings_the_only_instance() {
     d.run(&["-q", "spawn", "lp-demo"]);
     let r = d.run(&["ping"]);
     assert_eq!(r.code, 2);
-    assert!(r.err.ends_with("hint:  propel ping <name>\n"), "{}", r.err);
+    assert!(r.err.ends_with("hint:  propel-engine ping <name>\n"), "{}", r.err);
 }
 
 #[test]
@@ -981,7 +1000,7 @@ fn kill_without_arguments_stops_the_only_instance() {
     assert_eq!(
         r.err,
         "error[invalid_argument]: 2 instances are running: lp-demo-1, lp-demo-2; name one\n\
-         hint:  propel kill <name>  or  propel kill --all\n"
+         hint:  propel-engine kill <name>  or  propel-engine kill --all\n"
     );
     assert_eq!(d.fake.state().instances.len(), 2, "nothing was killed");
     let r = d.run(&["kill", "--all"]);
@@ -1058,7 +1077,7 @@ fn snapshots_ls_and_inspect_render_the_daemons_view() {
     let r = d.run(&["snapshots", "inspect", "lp-demo"]);
     assert!(
         r.out
-            .contains("(evicted: `propel snapshots warm lp-demo` restores it)"),
+            .contains("(evicted: `propel-engine snapshots warm lp-demo` restores it)"),
         "{}",
         r.out
     );
@@ -1420,7 +1439,7 @@ fn every_error_code_crosses_the_wire_with_its_exit_code() {
         );
         let r = d.run(&["spawn", "lp-demo"]);
         let hint = match code {
-            ErrorCode::SnapshotStale => "hint:  propel spawn --rebuild-stale\n",
+            ErrorCode::SnapshotStale => "hint:  propel-engine spawn --rebuild-stale\n",
             _ => "",
         };
         assert_eq!(r.err, format!("error[{code}]: a {code} error\n{hint}"));
@@ -1545,13 +1564,16 @@ fn volumes_create_list_inspect_and_rm() {
     let r = d.run(&["volumes", "ls"]);
     assert_eq!(
         (r.code, r.out.as_str()),
-        (0, "No volumes. propel spawn SNAPSHOT --volume NAME makes one.\n")
+        (
+            0,
+            "No volumes. propel-engine spawn SNAPSHOT --volume NAME makes one.\n"
+        )
     );
     let r = d.run(&["volumes", "create", "lp-demo", "--name", "smp", "--size", "4GiB"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert_eq!(
         r.out,
-        "✓ Created volume smp (4.0 GiB) from lp-demo\n  spawn: propel spawn --volume smp\n"
+        "✓ Created volume smp (4.0 GiB) from lp-demo\n  spawn: propel-engine spawn --volume smp\n"
     );
     let r = d.run(&["--json", "volumes", "create", "lp-demo"]);
     let unnamed = r.json()["id"].as_str().unwrap().to_owned();
@@ -1695,7 +1717,7 @@ fn hibernate_streams_its_phases_and_wake_brings_it_back() {
     let lines: Vec<&str> = r.out.lines().collect();
     assert_eq!(lines[0], "✓ smp asleep   1300 ms");
     assert_eq!(lines[1], "  flush 40 ms · snapshot 300 ms · compress 900 ms");
-    assert_eq!(lines[2], "  wake: propel wake smp");
+    assert_eq!(lines[2], "  wake: propel-engine wake smp");
     assert!(
         d.calls().contains(&"hibernate smp players=Kick".to_owned()),
         "{:?}",
@@ -1717,7 +1739,7 @@ fn hibernate_streams_its_phases_and_wake_brings_it_back() {
     let r = d.run(&["--json", "wake"]);
     assert_eq!(
         (r.code, r.error().error.details.unwrap()["hint"].clone()),
-        (5, json!("propel hibernate"))
+        (5, json!("propel-engine hibernate"))
     );
     let r = d.run(&["--json", "hibernate", "smp"]);
     assert_eq!(r.json()["state"], "asleep");
@@ -1843,7 +1865,7 @@ fn snap_checkpoints_the_only_instance_and_forks() {
     let d = Daemon::start();
     let r = d.run(&["snap"]);
     assert_eq!(r.code, 5, "no instance: {}", r.err);
-    assert!(r.err.ends_with("hint:  propel spawn\n"), "{}", r.err);
+    assert!(r.err.ends_with("hint:  propel-engine spawn\n"), "{}", r.err);
 
     d.run(&["spawn", "lp-demo", "--name", "a"]);
     d.fake.state().players.insert(I1.to_owned(), 2);
@@ -1886,7 +1908,7 @@ fn snap_checkpoints_the_only_instance_and_forks() {
     assert_eq!(lines[1], "⟳ a   127.0.0.1:25600   carries on");
     assert_eq!(
         lines[2],
-        "  rollback: propel reset a   spawn: propel spawn midgame-snap-1"
+        "  rollback: propel-engine reset a   spawn: propel-engine spawn midgame-snap-1"
     );
     let r = d.run(&["-v", "snap", "a", "--fork", "1"]);
     assert!(r.out.contains("✓ midgame-snap-2-1 "), "{}", r.out);
@@ -1916,7 +1938,7 @@ fn snap_checkpoints_the_only_instance_and_forks() {
     let layer = serde_json::from_value(v).unwrap();
     assert_eq!(
         crate::instances::snapped_lines(&layer, crate::ui::Style::PLAIN, false),
-        ["✓ layer   snapshot", "  spawn: propel spawn layer"]
+        ["✓ layer   snapshot", "  spawn: propel-engine spawn layer"]
     );
 
     // Forks that failed: everything else printed, the forks' error is the exit code.
@@ -1929,7 +1951,11 @@ fn snap_checkpoints_the_only_instance_and_forks() {
     // Several running: name one.
     d.run(&["spawn", "lp-demo"]);
     let r = d.run(&["snap"]);
-    assert!(r.err.ends_with("\nhint:  propel snap <name>\n"), "{}", r.err);
+    assert!(
+        r.err.ends_with("\nhint:  propel-engine snap <name>\n"),
+        "{}",
+        r.err
+    );
 }
 
 #[test]
@@ -2094,7 +2120,7 @@ fn network_create_list_inspect_and_rm() {
     let r = d.run(&["network", "ls"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(
-        r.out.starts_with("No networks. propel network create"),
+        r.out.starts_with("No networks. propel-engine network create"),
         "{}",
         r.out
     );

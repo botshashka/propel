@@ -1,4 +1,4 @@
-//! The daemon's log lines (`propel serve: …` on stderr, which systemd hands to the journal).
+//! The daemon's log lines (`propel-engine serve: …` on stderr, which systemd hands to the journal).
 //!
 //! Each line is one `write(2)` straight to fd 2, never through std's stderr lock: the daemon logs
 //! from its API workers, its supervisor and its UFFD handlers, and a thread that holds the lock
@@ -94,15 +94,15 @@ mod tests {
             // More than a pipe holds: the write completes in parts.
             write_fd(
                 w.as_raw_fd(),
-                render(format_args!("propel serve: {big}")).as_bytes(),
+                render(format_args!("propel-engine serve: {big}")).as_bytes(),
             )
             .unwrap();
         });
         let mut got = String::new();
         r.read_to_string(&mut got).unwrap();
         t.join().unwrap();
-        assert_eq!(got.len(), "propel serve: ".len() + 200_000 + 1);
-        assert!(got.starts_with("propel serve: xx") && got.ends_with("x\n"));
+        assert_eq!(got.len(), "propel-engine serve: ".len() + 200_000 + 1);
+        assert!(got.starts_with("propel-engine serve: xx") && got.ends_with("x\n"));
     }
 
     #[test]
@@ -116,7 +116,7 @@ mod tests {
         );
         assert!(write_fd(-1, b"x").is_err());
         assert!(write_fd(-1, b"").is_ok(), "nothing to write is no write");
-        crate::logln!("propel serve: a test line ({})", 1);
+        crate::logln!("propel-engine serve: a test line ({})", 1);
     }
 
     /// The hang M4's first daemon shipped with: `main` held std's stderr lock for the whole run,
@@ -130,7 +130,7 @@ mod tests {
             let r = write_fd(libc::STDERR_FILENO, b"");
             let r2 = write_fd(
                 libc::STDERR_FILENO,
-                render(format_args!("propel serve: lock test")).as_bytes(),
+                render(format_args!("propel-engine serve: lock test")).as_bytes(),
             );
             tx.send((r.is_ok(), r2.is_ok())).unwrap();
         });

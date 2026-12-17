@@ -1,7 +1,7 @@
 //! `runtime/assets.lock.json` (Firecracker) and `runtime/gvisor.lock.json` (gVisor): what is
 //! installed, written last (write-tmp + rename) so its
-//! presence means the install completed. A second `propel setup` compares it against the plan and
-//! checks every file's size — no hashing, no network — which is what keeps it under 2 s.
+//! presence means the install completed. A second `propel-engine setup` compares it against the
+//! plan and checks every file's size — no hashing, no network — which is what keeps it under 2 s.
 
 use super::{AssetPlan, AssetStore, ProviderKind, RuntimeAssets};
 use crate::PropelError;

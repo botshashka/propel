@@ -24,7 +24,7 @@ fn propel(args: &[&str]) -> Run {
         })
     };
     let code = crate::run_with(
-        std::iter::once("propel").chain(args.iter().copied()),
+        std::iter::once("propel-engine").chain(args.iter().copied()),
         ctx,
         &mut out,
         &mut err,

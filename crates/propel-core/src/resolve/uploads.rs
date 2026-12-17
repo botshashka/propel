@@ -1,4 +1,4 @@
-//! The client half of a recipe's local inputs (spec §5.3): `propel build` hashes its `path`
+//! The client half of a recipe's local inputs (spec §5.3): `propel-engine build` hashes its `path`
 //! plugins and mods, `files`, `world`, a custom server's `jar` and Velocity's
 //! `forwarding_secret_file` where they are, uploads each blob the daemon lacks
 //! (`HEAD /v1/blobs/sha256:{hex}` first) and names them in the request's

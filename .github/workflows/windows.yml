@@ -81,10 +81,10 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: linux-daemon
-          path: target/dist/x86_64-unknown-linux-musl/propel
+          path: target/dist/x86_64-unknown-linux-musl/propel-engine
 
   # `cargo xtask dist --target x86_64-pc-windows-msvc` with that daemon embedded, then a smoke
-  # test of `propel.exe`.
+  # test of `propel-engine.exe`.
   dist:
     needs: linux-daemon
     runs-on: windows-latest
@@ -100,15 +100,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: x86_64-pc-windows-msvc
-      - run: PROPEL_LINUX_X86_64="$PWD/linux-daemon/propel" cargo xtask dist --target x86_64-pc-windows-msvc
-      - name: propel.exe embeds the linux-x86_64 daemon of the same build
+      - run: PROPEL_LINUX_X86_64="$PWD/linux-daemon/propel-engine" cargo xtask dist --target x86_64-pc-windows-msvc
+      - name: propel-engine.exe embeds the linux-x86_64 daemon of the same build
         run: |
           set -euo pipefail
           d=target/dist/x86_64-pc-windows-msvc
-          linux="linux-daemon/propel"
+          linux="linux-daemon/propel-engine"
           ls -l "$d"
           cat "$d/SHA256SUMS"
-          "$d/propel.exe" version --json | tee version.json
+          "$d/propel-engine.exe" version --json | tee version.json
           jq -e --arg s "$(sha256sum "$linux" | awk '{print $1}')" \
                 --arg a "$(awk '{print $1}' guest/agent/SHA256)" \
                 '.linux_x86_64_sha256 == $s and .agent_sha256 == $a and .api == 1 and .linux_aarch64_sha256 == null' version.json
@@ -116,7 +116,7 @@ jobs:
           id=$(jq -r .build_id version.json)
           test "$id" = "$PROPEL_BUILD_ID"
           grep -aF "$id" "$linux" > /dev/null
-          "$d/propel.exe" version | tee version.txt
+          "$d/propel-engine.exe" version | tee version.txt
           grep -E '^  wsl-vm      [0-9a-f]{64} \(linux-x86_64 daemon\)\r?$' version.txt
           if grep -q lima-vm version.txt; then echo "a Windows build embeds no Lima daemon" >&2; exit 1; fi
       - name: what this runner's wsl.exe prints (raw bytes, for the parsers' golden files)
@@ -151,10 +151,10 @@ jobs:
           name: wsl-output
           path: wsl-output/
         continue-on-error: true
-      - name: smoke propel.exe (help, vm commands, doctor, a daemon command with no distro, ping)
+      - name: smoke propel-engine.exe (help, vm commands, doctor, a daemon command with no distro, ping)
         run: |
           set -euo pipefail
-          p=$PWD/target/dist/x86_64-pc-windows-msvc/propel.exe
+          p=$PWD/target/dist/x86_64-pc-windows-msvc/propel-engine.exe
           export PROPEL_HOME="$RUNNER_TEMP/ph"
           "$p" --help > help.txt
           grep 'WSL' help.txt
@@ -180,7 +180,7 @@ jobs:
           code=0; "$p" --json ls 2> ls.err || code=$?
           cat ls.err; echo "ls exit $code"
           if [ "$code" = 3 ]; then
-            jq -e '.error.code == "daemon_unreachable" and (.error.message | contains("propel setup"))' ls.err
+            jq -e '.error.code == "daemon_unreachable" and (.error.message | contains("propel-engine setup"))' ls.err
           else
             test "$code" = 8
             jq -e '.error.code == "env_unsupported"' ls.err
@@ -191,5 +191,5 @@ jobs:
           test "$code" = 5 || test "$code" = 4
       - uses: actions/upload-artifact@v7
         with:
-          name: propel-x86_64-pc-windows-msvc
+          name: propel-engine-x86_64-pc-windows-msvc
           path: target/dist/x86_64-pc-windows-msvc/

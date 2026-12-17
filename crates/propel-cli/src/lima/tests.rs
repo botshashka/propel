@@ -5,6 +5,9 @@ use propel_core::macos::VmShape;
 use propel_proto::ErrorCode;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+/// Where the VM's binary was before the rename to `propel-engine` (its `ppl` alias beside it).
+const PRE_RENAME_BIN: &str = "/usr/local/bin/propel";
+
 /// The bridge's status lines, collected.
 #[derive(Default)]
 struct Said(Vec<String>);
@@ -130,7 +133,8 @@ fn the_template_renders_the_shape_and_pins_a_dated_image() {
         plain,
         y.replace("nestedVirtualization: true\n", "nestedVirtualization: false\n")
     );
-    // Every slot `propel serve`'s defaults may bind: the running ones and the asleep gateways.
+    // Every slot `propel-engine serve`'s defaults may bind: the running ones and the asleep
+    // gateways.
     let last =
         25600 + (8 + crate::cli::DEFAULT_MAX_ASLEEP) * u32::from(propel_core::recipe::PORTS_PER_SLOT) - 1;
     for side in ["guest", "host"] {
@@ -340,7 +344,7 @@ fn an_absent_vm_needs_setup_and_limactl_errors_surface() {
     let b = bridge(d.path(), lima.clone(), "b1");
     let e = b.ensure(Policy::Strict, &mut |_| {}).unwrap_err();
     assert_eq!(e.code(), ErrorCode::DaemonUnreachable);
-    assert!(e.to_string().contains("run `propel setup`"), "{e}");
+    assert!(e.to_string().contains("run `propel-engine setup`"), "{e}");
 
     lima.st().exists = true;
     lima.st().fail.push((
@@ -395,7 +399,7 @@ fn a_running_vm_gets_time_for_its_daemon() {
     b.timing.ready = Duration::from_millis(100);
     let e = b.ensure(Policy::Strict, &mut |_| {}).unwrap_err();
     assert_eq!(e.code(), ErrorCode::DaemonUnreachable);
-    assert!(e.to_string().contains("propel vm shell"), "{e}");
+    assert!(e.to_string().contains("propel-engine vm shell"), "{e}");
 }
 
 #[test]
@@ -413,7 +417,7 @@ fn an_idle_daemon_of_another_build_is_upgraded() {
     assert_eq!(
         lima.calls(),
         [
-            format!("copy {} propel-vm:/tmp/propel.new", bin.display()),
+            format!("copy {} propel-vm:/tmp/propel-engine.new", bin.display()),
             format!("shell --workdir / propel-vm sudo sh -c {INSTALL_SCRIPT}"),
             "shell --workdir / propel-vm sudo cat /var/lib/propel/api-token".into(),
         ]
@@ -466,7 +470,7 @@ fn a_busy_daemon_of_another_build_is_refused_or_tolerated() {
         let e = b.ensure(Policy::Strict, &mut |_| {}).unwrap_err();
         assert_eq!(e.code(), ErrorCode::VersionMismatch);
         let remedy = e.details().unwrap()["remedy"].as_str().unwrap().to_owned();
-        assert!(remedy.contains("propel vm upgrade --force"), "{remedy}");
+        assert!(remedy.contains("propel-engine vm upgrade --force"), "{remedy}");
         assert!(
             remedy.contains(&format!(
                 "{instances} instance(s), {builds} build(s), {} background job(s)",
@@ -713,7 +717,7 @@ fn setup_creates_starts_installs_and_is_idempotent() {
         lima.calls()
     );
     assert!(said.any("Creating propel-vm (8 CPUs, 11 GiB memory, 60 GiB disk"));
-    assert!(said.any("Installing propel b1"));
+    assert!(said.any("Installing propel-engine b1"));
 
     // Again: nothing to do, no SSH.
     let n = calls.len();
@@ -845,7 +849,7 @@ fn the_idle_dropin_adds_idle_exit_and_poweroff_or_records_off() {
     let on = idle_dropin(IdleTimeout::default());
     assert!(
         on.ends_with(
-            "[Service]\nExecStart=\nExecStart=/usr/local/bin/propel serve --idle-exit 30m --idle-poweroff\n"
+            "[Service]\nExecStart=\nExecStart=/usr/local/bin/propel-engine serve --idle-exit 30m --idle-poweroff\n"
         ),
         "{on}"
     );
@@ -893,14 +897,14 @@ fn moved(dir: &Path, text: &str) -> String {
     let root = dir.to_str().unwrap();
     text.replace("/etc/systemd/system", &format!("{root}/etc"))
         .replace("/usr/local/bin", &format!("{root}/bin"))
-        .replace("/tmp/propel.new", &format!("{root}/propel.new"))
+        .replace("/tmp/propel-engine.new", &format!("{root}/propel.new"))
 }
 
 fn dropin_in(dir: &Path) -> PathBuf {
     dir.join("etc/propel.service.d/lima-idle.conf")
 }
 
-/// Where [`sh_in`] keeps the `propel.service` unit `propel setup` writes.
+/// Where [`sh_in`] keeps the `propel.service` unit `propel-engine setup` writes.
 fn unit_in(dir: &Path) -> PathBuf {
     dir.join("etc/propel.service")
 }
@@ -939,7 +943,18 @@ fn the_idle_script_writes_the_dropin_and_restarts_the_daemon() {
 fn the_install_script_is_one_line_with_the_default_idle_dropin() {
     let s = INSTALL_SCRIPT.strip_suffix('\n').unwrap();
     assert!(!s.contains('\n'), "one line, as the proven upgrade path ran");
-    assert!(s.starts_with("set -e; install -m 0755 /tmp/propel.new /usr/local/bin/propel;"));
+    assert!(s.starts_with(&format!(
+        "set -e; install -m 0755 {GUEST_STAGING} {GUEST_BIN}; rm -f {GUEST_STAGING};"
+    )));
+    // A drop-in still running the pre-rename binary runs this one's, its `--idle-exit` kept.
+    assert!(
+        s.contains(&format!(
+            "if grep -q '^ExecStart={PRE_RENAME_BIN} serve' {IDLE_DROPIN}; then \
+             sed 's#^ExecStart={PRE_RENAME_BIN} serve#ExecStart={GUEST_BIN} serve#' {IDLE_DROPIN} \
+             > {IDLE_DROPIN}.new; mv {IDLE_DROPIN}.new {IDLE_DROPIN}; fi;"
+        )),
+        "the pre-rename drop-in migration"
+    );
     assert!(
         s.contains(&format!(
             "fresh=; [ -e {IDLE_DROPIN} ] || {{ {}; fresh=1; }};",
@@ -950,8 +965,11 @@ fn the_install_script_is_one_line_with_the_default_idle_dropin() {
     // Enabled at boot only after `setup` wrote the unit (a fresh VM has none before).
     // A daemon that crash-looped into `start-limit-hit` (propel.socket wedged in
     // `service-start-limit-hit`) is reset first, so the restart always takes.
+    // The pre-rename binaries go only once `setup` pointed the unit at this one, so a failed
+    // setup leaves a daemon the unit can still start.
     assert!(s.ends_with(&format!(
-        "/usr/local/bin/propel --quiet setup; systemctl daemon-reload; \
+        "{GUEST_BIN} --quiet setup; rm -f {PRE_RENAME_BIN} /usr/local/bin/ppl; \
+         systemctl daemon-reload; \
          systemctl reset-failed propel.socket propel.service || true; [ -z \"$fresh\" ] || {}; \
          systemctl restart propel.service",
         boot_idle(IdleTimeout::default())
@@ -967,7 +985,7 @@ fn the_install_script_writes_the_default_dropin_once_and_keeps_a_setting() {
         std::fs::write(
             d.join("propel.new"),
             format!(
-                "#!/bin/sh\necho \"propel $*\" >> {}\nmkdir -p {}; : > {}\n",
+                "#!/bin/sh\necho \"propel-engine $*\" >> {}\nmkdir -p {}; : > {}\n",
                 d.join("log").display(),
                 d.join("etc").display(),
                 unit_in(d).display()
@@ -984,14 +1002,14 @@ fn the_install_script_writes_the_default_dropin_once_and_keeps_a_setting() {
     assert_eq!(
         log,
         [
-            "propel --quiet setup",
+            "propel-engine --quiet setup",
             "systemctl daemon-reload",
             "systemctl reset-failed propel.socket propel.service",
             "systemctl enable --quiet propel.service",
             "systemctl restart propel.service"
         ]
     );
-    assert!(d.path().join("bin/ppl").exists() && !d.path().join("propel.new").exists());
+    assert!(d.path().join("bin/propel-engine").exists() && !d.path().join("propel.new").exists());
     // An upgrade keeps what `vm config --idle-timeout` set (off here).
     std::fs::write(dropin_in(d.path()), idle_dropin(IdleTimeout::Off)).unwrap();
     std::fs::remove_file(d.path().join("log")).unwrap();
@@ -1004,13 +1022,68 @@ fn the_install_script_writes_the_default_dropin_once_and_keeps_a_setting() {
     assert_eq!(
         log,
         [
-            "propel --quiet setup",
+            "propel-engine --quiet setup",
             "systemctl daemon-reload",
             "systemctl reset-failed propel.socket propel.service",
             "systemctl restart propel.service"
         ],
         "no enable: the setting is kept"
     );
+}
+
+/// A VM installed before the rename: its `propel` and `ppl` go, and its drop-in (a custom
+/// `--idle-exit` here) runs `propel-engine serve` from now on, the setting and comments kept.
+#[test]
+fn the_install_script_upgrades_a_pre_rename_vm_keeping_its_idle_setting() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("etc/propel.service.d")).unwrap();
+    std::fs::write(unit_in(dir), "").unwrap();
+    std::fs::write(dir.join("bin/propel"), "old").unwrap();
+    std::fs::write(dir.join("bin/ppl"), "old").unwrap();
+    let old = "# Installed by propel on macOS; change it with: propel vm config --idle-timeout DUR|off\n\
+               # After 2h with no instance\n[Service]\nExecStart=\n\
+               ExecStart=/usr/local/bin/propel serve --idle-exit 2h --idle-poweroff\n";
+    std::fs::write(dropin_in(dir), moved(dir, old)).unwrap();
+    // A failed `setup` stops the script before the old binary goes: the unit it hasn't
+    // rewritten still names one that exists.
+    std::fs::write(dir.join("propel.new"), "#!/bin/sh\nexit 1\n").unwrap();
+    let failed = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(moved(dir, INSTALL_SCRIPT))
+        .status()
+        .unwrap();
+    assert!(!failed.success());
+    assert!(dir.join("bin/propel").exists() && dir.join("bin/ppl").exists());
+    std::fs::write(dir.join("propel.new"), "#!/bin/sh\nexit 0\n").unwrap();
+    let log = sh_in(dir, INSTALL_SCRIPT);
+    assert_eq!(
+        std::fs::read_to_string(dropin_in(dir)).unwrap(),
+        moved(
+            dir,
+            &old.replace(
+                "/usr/local/bin/propel serve",
+                "/usr/local/bin/propel-engine serve"
+            )
+        )
+    );
+    assert!(!dir.join("etc/propel.service.d/lima-idle.conf.new").exists());
+    assert!(!dir.join("bin/propel").exists() && !dir.join("bin/ppl").exists());
+    assert!(dir.join("bin/propel-engine").exists());
+    assert!(
+        !log.iter().any(|l| l.starts_with("systemctl enable")),
+        "the setting is kept: {log:?}"
+    );
+    // Already renamed: left alone.
+    let current = moved(
+        dir,
+        &idle_dropin(IdleTimeout::After(HumanDuration::from_secs(7200))),
+    );
+    std::fs::write(dropin_in(dir), &current).unwrap();
+    std::fs::write(dir.join("propel.new"), "#!/bin/sh\nexit 0\n").unwrap();
+    sh_in(dir, INSTALL_SCRIPT);
+    assert_eq!(std::fs::read_to_string(dropin_in(dir)).unwrap(), current);
 }
 
 #[test]
@@ -1119,7 +1192,7 @@ Id=propel.socket
 ActiveState=failed
 Result=service-start-limit-hit
 --- journal
-propel serve: env_unsupported: 2 MiB hugepages are required on Apple nested KVM (only 1111 2 MiB pages could be freed of the 2112 one snapshot + one instance need)
+propel-engine serve: env_unsupported: 2 MiB hugepages are required on Apple nested KVM (only 1111 2 MiB pages could be freed of the 2112 one snapshot + one instance need)
 propel.service: Main process exited, code=exited, status=8/n/a
 propel.service: Start request repeated too quickly.
 ";
@@ -1146,7 +1219,7 @@ fn diagnoses_parse_failed_units_and_the_journal() {
     let m = failure_message(&units, &journal).unwrap();
     assert!(
         m.starts_with(
-            "propel.service failed (start-limit-hit), propel.socket failed (service-start-limit-hit) in propel-vm; its last log lines:\n    propel serve: env_unsupported"
+            "propel.service failed (start-limit-hit), propel.socket failed (service-start-limit-hit) in propel-vm; its last log lines:\n    propel-engine serve: env_unsupported"
         ),
         "{m}"
     );
@@ -1193,7 +1266,7 @@ fn a_failed_daemon_ends_the_wait_with_its_journal() {
     let d = tempfile::tempdir().unwrap();
     let lima = FakeLima::running(&lima_socket(d.path()), "b1");
     lima.crash(&[
-        "propel serve: only 1111 2 MiB pages could be freed",
+        "propel-engine serve: only 1111 2 MiB pages could be freed",
         "status=8/n/a",
     ]);
     let mut b = bridge(d.path(), lima.clone(), "b1");
@@ -1206,7 +1279,7 @@ fn a_failed_daemon_ends_the_wait_with_its_journal() {
     let m = e.to_string();
     assert!(m.contains("propel.service failed (start-limit-hit)"), "{m}");
     assert!(m.contains("only 1111 2 MiB pages could be freed"), "{m}");
-    assert!(m.contains("propel vm upgrade --force"), "{m}");
+    assert!(m.contains("propel-engine vm upgrade --force"), "{m}");
     let diag = format!("shell --workdir / propel-vm sudo sh -c {DIAGNOSE_SCRIPT}");
     assert_eq!(lima.calls().iter().filter(|c| **c == diag).count(), 1);
     assert_eq!(

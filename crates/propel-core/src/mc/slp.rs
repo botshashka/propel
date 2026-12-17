@@ -157,7 +157,7 @@ pub struct SlpPlayers {
     pub online: i64,
 }
 
-/// `propel ping`'s result: `{version, protocol, players, latency_ms}` (spec §5.1) plus the
+/// `propel-engine ping`'s result: `{version, protocol, players, latency_ms}` (spec §5.1) plus the
 /// server's MOTD and how long the whole exchange took.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SlpResult {
@@ -190,8 +190,8 @@ pub fn flatten_text(v: &Value) -> String {
     }
 }
 
-/// The fields `propel ping` reports, from a status JSON. `version` is required; `players` may be
-/// absent, but is checked when present.
+/// The fields `propel-engine ping` reports, from a status JSON. `version` is required; `players`
+/// may be absent, but is checked when present.
 pub fn summarize(status: &Value) -> Result<(SlpVersion, Option<SlpPlayers>, String), SlpError> {
     let version: SlpVersion = serde_json::from_value(status.get("version").cloned().unwrap_or(Value::Null))
         .map_err(|e| SlpError::Protocol(format!("status.version: {e}")))?;
