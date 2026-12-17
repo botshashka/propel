@@ -624,14 +624,32 @@ fn target_dir(root: &Path) -> Result<PathBuf> {
     Ok(m.target_directory)
 }
 
+/// `git` for the repository at `root` and no other: what a git hook exports (`GIT_DIR`, in a
+/// linked worktree an absolute path) is dropped, so a run inside a hook, or a test's scratch
+/// repository, never reaches the repository the hook runs for.
+pub fn git_in(root: &Path) -> Command {
+    let mut c = Command::new("git");
+    for v in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+    ] {
+        c.env_remove(v);
+    }
+    c.current_dir(root);
+    c
+}
+
 /// The build id every binary of one run gets: `PROPEL_BUILD_ID`, else the short git commit
 /// (what `propel-cli/build.rs` would pick), else `dev`.
 fn build_id(root: &Path) -> String {
     if let Some(id) = std::env::var("PROPEL_BUILD_ID").ok().filter(|s| !s.is_empty()) {
         return id;
     }
-    Command::new("git")
-        .current_dir(root)
+    git_in(root)
         .args(["rev-parse", "--short=12", "HEAD"])
         .output()
         .ok()

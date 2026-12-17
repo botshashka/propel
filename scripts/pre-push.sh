@@ -52,6 +52,10 @@ for a in "$@"; do
 done
 
 cd "$(git rev-parse --show-toplevel)" || exit 2
+# A hook inherits the repository git exports to it (GIT_DIR: in a linked worktree an absolute
+# path). Every git below finds the repository from the working directory instead, and a test that
+# runs git in a temp repository of its own must never reach this one through them.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_PREFIX
 cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
 case ":$PATH:" in *":$cargo_bin:"*) ;; *) [ -d "$cargo_bin" ] && PATH="$cargo_bin:$PATH" ;; esac
 
