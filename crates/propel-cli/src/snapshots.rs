@@ -27,10 +27,7 @@ pub fn installed_assets_for(ctx: &Ctx, backend: propel_proto::api::BackendId) ->
         message: format!(
             "no runtime assets under {} for the {} backend",
             store.runtime.display(),
-            match backend {
-                propel_proto::api::BackendId::Firecracker => "Firecracker",
-                propel_proto::api::BackendId::Gvisor => "gVisor",
-            },
+            backend.title(),
         ),
         remedy: Some(match backend {
             propel_proto::api::BackendId::Firecracker => "sudo propel setup".into(),

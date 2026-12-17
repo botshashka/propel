@@ -45,7 +45,6 @@ use crate::snapshots::{self, HotReady, hot::SystemHot};
 use crate::store::{Store, StoreLock};
 use crate::{PropelError, Result};
 use propel_proto::ErrorCode;
-use propel_proto::api::features;
 use propel_proto::api::{
     AssetsInfo, BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, CreateInstanceRequest,
     CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest, DeleteInstanceResponse,
@@ -53,7 +52,7 @@ use propel_proto::api::{
     HugepageInfo, HugepagePolicy, Instance, InstanceState, LogEvent, MemoryBackingInfo, MetadataVersion,
     Network, PruneRequest, PruneResponse, PullRequest, PushRequest, ReconcileReport, ResetRequest,
     ResolvePluginsRequest, ResolvePluginsResponse, SlotInfo, Snapshot, Volume, WaitMode, WakePolicy,
-    WakeRequest,
+    WakeRequest, features,
 };
 use propel_proto::guest::LaunchEgress;
 use serde_json::Value;
@@ -528,6 +527,9 @@ impl Supervisor {
     }
 }
 
+/// The remedy of what only the Firecracker backend offers.
+const ON_FIRECRACKER: &str = "run the daemon on a host with KVM (the Firecracker backend)";
+
 /// A push or pull running inside its request, counted by `busy` until it returns: a restart,
 /// an upgrade or an uninstall would cut it off.
 struct Transfer<'a>(&'a AtomicUsize);
@@ -890,12 +892,9 @@ impl Inner {
         Err(PropelError::EnvUnsupported {
             message: format!(
                 "{what} is not supported on the {} backend",
-                match self.cfg.backend {
-                    propel_proto::api::BackendId::Firecracker => "Firecracker",
-                    propel_proto::api::BackendId::Gvisor => "gVisor",
-                }
+                self.cfg.backend.title()
             ),
-            remedy: Some("run the daemon on a host with KVM (the Firecracker backend)".into()),
+            remedy: Some(ON_FIRECRACKER.into()),
         })
     }
 
@@ -908,7 +907,7 @@ impl Inner {
         Err(PropelError::EnvUnsupported {
             message: "network.ports 52 (the sandbox's control port) is not supported on the gVisor backend"
                 .into(),
-            remedy: Some("run the daemon on a host with KVM (the Firecracker backend)".into()),
+            remedy: Some(ON_FIRECRACKER.into()),
         })
     }
 

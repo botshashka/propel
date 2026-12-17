@@ -427,7 +427,13 @@ pub fn daemon_exe(paths: &SystemPaths, exe: &Path) -> crate::Result<(PathBuf, Op
     let bytes = std::fs::read(&src).map_err(|e| PropelError::io("read", &src, e))?;
     let copy = lib_dir(paths)?.join(name);
     let change = match std::fs::symlink_metadata(&copy) {
-        Ok(m) if m.is_file() && root_exe(paths, &m) && std::fs::read(&copy).is_ok_and(|b| b == bytes) => {
+        // The size first: a new build is told without reading the old copy.
+        Ok(m)
+            if m.is_file()
+                && root_exe(paths, &m)
+                && m.len() == bytes.len() as u64
+                && std::fs::read(&copy).is_ok_and(|b| b == bytes) =>
+        {
             return Ok((unit_path, Some(Change::Unchanged)));
         }
         Ok(_) => Change::Updated,
@@ -590,6 +596,14 @@ impl Staged {
     }
 }
 
+/// udev's rules reloaded and applied to `/dev/kvm` now (not at the next boot), settled before
+/// anything opens it: after [`UDEV_RULE`] is installed or removed.
+fn reload_udev(run: &dyn Runner) -> crate::Result<()> {
+    run.run(&["udevadm", "control", "--reload-rules"])?;
+    run.run(&["udevadm", "trigger", "--name-match=kvm"])?;
+    run.run(&["udevadm", "settle"])
+}
+
 /// Applies the host integration. Idempotent.
 pub fn integrate(paths: &SystemPaths, run: &dyn Runner, o: &IntegrateOptions) -> crate::Result<SystemReport> {
     let etc_group = std::fs::read_to_string(paths.path("etc/group")).unwrap_or_default();
@@ -612,11 +626,7 @@ pub fn integrate(paths: &SystemPaths, run: &dyn Runner, o: &IntegrateOptions) ->
 
     let udev_rule = if o.ci {
         let (c, staged) = Staged::default().ensure(&paths.path(UDEV_RULE_PATH), UDEV_RULE, 0o644)?;
-        staged.activate(|| {
-            run.run(&["udevadm", "control", "--reload-rules"])?;
-            run.run(&["udevadm", "trigger", "--name-match=kvm"])?;
-            run.run(&["udevadm", "settle"])
-        })?;
+        staged.activate(|| reload_udev(run))?;
         Some(c)
     } else {
         None
@@ -753,9 +763,7 @@ pub fn remove(paths: &SystemPaths, run: &dyn Runner, o: &RemoveOptions) -> crate
     }
     if udev_gone {
         // As setup applied it: the node gets its default mode back now, not at the next boot.
-        run.run(&["udevadm", "control", "--reload-rules"])?;
-        run.run(&["udevadm", "trigger", "--name-match=kvm"])?;
-        run.run(&["udevadm", "settle"])?;
+        reload_udev(run)?;
     }
     for rel in purge {
         // Again now that the daemon is stopped: what it mounted, it may have unmounted.

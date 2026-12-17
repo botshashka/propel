@@ -55,8 +55,9 @@ use std::time::{Duration, Instant};
 pub const VM: &str = "propel-vm";
 /// How a missing `limactl` is installed (the remedy that marks it missing).
 pub const INSTALL_LIMA: &str = "brew install lima";
-/// Where [`TEMPLATE`] forwards the daemon's token-authenticated TCP listener on the Mac.
-pub const API: &str = "127.0.0.1:7171";
+/// Where [`TEMPLATE`] forwards the daemon's token-authenticated TCP listener on the Mac: the
+/// daemon's default `--http`, on the same port.
+pub const API: &str = crate::cli::DEFAULT_HTTP;
 /// The Lima template (spec §5.5); `@@CPUS@@`, `@@MEMORY_GIB@@` and `@@DISK_GIB@@` are filled by
 /// [`render`].
 pub const TEMPLATE: &str = include_str!("../../../lima/propel-vm.yaml.tmpl");

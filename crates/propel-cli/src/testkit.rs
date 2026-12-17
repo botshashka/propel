@@ -875,3 +875,42 @@ pub(crate) fn write_exe(path: &std::path::Path, body: &str) {
     c.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
     assert!(c.wait().unwrap().success());
 }
+
+/// A systemd whose `propel.service` is in `state` (`ActiveState`; `None`: `systemctl` can't be
+/// asked), recording every command.
+#[derive(Clone)]
+pub struct Systemd {
+    state: Option<&'static str>,
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Systemd {
+    pub fn new(state: Option<&'static str>) -> Systemd {
+        Systemd {
+            state,
+            log: Arc::default(),
+        }
+    }
+
+    /// Every command run, in order.
+    pub fn lines(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+/// `systemctl show -p ActiveState --value propel.service`: how [`Systemd`]'s state is asked.
+pub const SHOW: &str = "systemctl show -p ActiveState --value propel.service";
+
+impl propel_core::setup::Runner for Systemd {
+    fn run(&self, argv: &[&str]) -> propel_core::Result<()> {
+        self.log.lock().unwrap().push(argv.join(" "));
+        Ok(())
+    }
+
+    fn output(&self, argv: &[&str]) -> propel_core::Result<String> {
+        self.run(argv)?;
+        self.state
+            .map(|s| format!("{s}\n"))
+            .ok_or_else(|| propel_core::PropelError::Internal("`systemctl` is not installed".into()))
+    }
+}

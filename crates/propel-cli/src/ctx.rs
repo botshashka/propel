@@ -24,7 +24,7 @@ pub enum HostSnapshot {
 
 /// Where the Windows client reaches its daemon: WSL2 forwards the distro's loopback listener
 /// (`propel serve --http 127.0.0.1:7171`) to Windows' own loopback.
-pub const WSL_API: &str = "127.0.0.1:7171";
+pub const WSL_API: &str = crate::cli::DEFAULT_HTTP;
 
 /// `PROPEL_FAKE_PROBE=<file>`: a JSON [`HostSnapshot`] replacing the real probe — the "fake
 /// probe" of spec §7.2 IT-12, for exercising refusal paths on hosts that don't have them.

@@ -873,6 +873,7 @@ pub enum HttpListen {
     On(SocketAddr),
 }
 
+/// `serve --http`'s default: the address a bridge's VM forwards to this host as it is.
 pub const DEFAULT_HTTP: &str = "127.0.0.1:7171";
 
 pub fn parse_http(s: &str) -> Result<HttpListen, String> {

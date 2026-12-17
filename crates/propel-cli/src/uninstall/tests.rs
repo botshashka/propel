@@ -19,45 +19,13 @@ fn uninstall(ctx: impl FnOnce() -> Result<Ctx>, args: &[&str]) -> Run {
 #[cfg(unix)]
 mod unix {
     use super::*;
-    use crate::testkit::{Daemon, FakeLima, bridge, lima_socket};
+    use crate::testkit::{Daemon, FakeLima, Systemd, bridge, lima_socket};
     use propel_core::setup::{
-        LIB_DIR, RUNTIME_DIR, Runner, SERVICE_PATH, SOCKET_PATH, STATE_DIR, SystemPaths, UDEV_RULE_PATH,
+        LIB_DIR, RUNTIME_DIR, SERVICE_PATH, SOCKET_PATH, STATE_DIR, SystemPaths, UDEV_RULE_PATH,
     };
     use serde_json::Value;
     use std::path::Path;
     use std::sync::Mutex;
-
-    /// A systemd whose `propel.service` is in `state` (`ActiveState`), recording every command.
-    #[derive(Clone)]
-    struct Systemd {
-        state: &'static str,
-        log: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl Systemd {
-        fn new(state: &'static str) -> Systemd {
-            Systemd {
-                state,
-                log: Arc::default(),
-            }
-        }
-
-        fn lines(&self) -> Vec<String> {
-            self.log.lock().unwrap().clone()
-        }
-    }
-
-    impl Runner for Systemd {
-        fn run(&self, argv: &[&str]) -> Result<()> {
-            self.log.lock().unwrap().push(argv.join(" "));
-            Ok(())
-        }
-
-        fn output(&self, argv: &[&str]) -> Result<String> {
-            self.run(argv)?;
-            Ok(format!("{}\n", self.state))
-        }
-    }
 
     /// What a CI setup from a user's binary leaves in `sys`: the units, the udev rule and the
     /// root-owned copy the unit runs.
@@ -70,7 +38,7 @@ mod unix {
         std::fs::write(sys.path("etc/group"), "propel:x:990:\n").unwrap();
         propel_core::setup::integrate(
             sys,
-            &Systemd::new("inactive"),
+            &Systemd::new(Some("inactive")),
             &propel_core::setup::IntegrateOptions {
                 ci: true,
                 exe,
@@ -138,7 +106,7 @@ mod unix {
     #[test]
     fn linux_removes_the_units_and_files_and_keeps_the_data() {
         let d = Daemon::start();
-        let sd = Systemd::new("inactive");
+        let sd = Systemd::new(Some("inactive"));
         let (data, run) = daemon_dirs(&root_ctx(&d, &sd));
         let r = uninstall(|| Ok(root_ctx(&d, &sd)), &["--json"]);
         assert_eq!(r.code, 0, "{}", r.err);
@@ -192,7 +160,7 @@ mod unix {
         let d = Daemon::start();
         d.fake.state().instances = vec![propel_core::daemon::fake::instance(1, None, "snp")];
         // `activating` is no answer that it is stopped: the daemon is asked.
-        let sd = Systemd::new("activating");
+        let sd = Systemd::new(Some("activating"));
         let r = uninstall(|| Ok(root_ctx(&d, &sd)), &["--json"]);
         assert_eq!(r.code, 2, "{}", r.err);
         let e = r.error().error;
@@ -233,7 +201,7 @@ mod unix {
     #[test]
     fn linux_purge_removes_the_daemons_directories_and_nothing_of_the_callers() {
         let d = Daemon::start();
-        let sd = Systemd::new("active");
+        let sd = Systemd::new(Some("active"));
         let ctx = root_ctx(&d, &sd);
         let (data, run) = daemon_dirs(&ctx);
         std::fs::create_dir_all(ctx.propel_home.join("snapshots")).unwrap();
@@ -258,7 +226,7 @@ mod unix {
     #[test]
     fn linux_purge_refuses_before_anything_is_removed() {
         let d = Daemon::start();
-        let sd = Systemd::new("inactive");
+        let sd = Systemd::new(Some("inactive"));
         let ctx = root_ctx(&d, &sd);
         let (data, _) = daemon_dirs(&ctx);
         std::fs::remove_file(ctx.system.path("proc/self/mountinfo")).unwrap();
@@ -283,7 +251,7 @@ mod unix {
         let ctx = || {
             Ok(Ctx {
                 is_root: true,
-                runner: Box::new(Systemd::new("inactive")),
+                runner: Box::new(Systemd::new(Some("inactive"))),
                 ..Ctx::for_tests(dir.path())
             })
         };
@@ -589,7 +557,7 @@ mod unix {
             ..crate::ui::Term::plain()
         };
         let buf = Buf::default();
-        let sp = crate::ui::Spinner::live(
+        let mut sp = crate::ui::Spinner::live(
             Box::new(buf.clone()),
             term,
             std::time::Duration::from_millis(5),
@@ -600,7 +568,10 @@ mod unix {
             purge: true,
         };
         let mut err = Vec::new();
-        let r = crate::uninstall::shown(&m.b, &a, crate::Out::plain(false, false, 0), sp, &mut err).unwrap();
+        let r = crate::vm::with_progress(&mut sp, crate::Out::plain(false, false, 0), &mut err, |say| {
+            crate::uninstall::bridged(&m.b, &a, say)
+        })
+        .unwrap();
         assert!(r.vm.unwrap().deleted);
         assert!(err.is_empty(), "nothing besides the spinner");
         let drawn = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();

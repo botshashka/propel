@@ -539,8 +539,10 @@ fn render_setup(
     if r.system.restart_pending {
         rows.push((
             "Restart",
-            "pending: the daemon is busy and keeps its old binary until `sudo systemctl restart propel.service` (once idle)"
-                .to_owned(),
+            format!(
+                "pending: the daemon is busy (or can't be asked) and keeps running its old unit or build until `sudo systemctl restart {}` (once idle)",
+                setup::SERVICE_UNIT
+            ),
         ));
     }
     let width = rows.iter().map(|(t, _)| t.len()).max().unwrap_or(0);

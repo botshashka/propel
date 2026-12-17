@@ -262,7 +262,12 @@ pub fn token_file(ctx: &Ctx) -> Option<PathBuf> {
                 .join(propel_core::daemon::listen::TOKEN_FILE),
         );
     }
-    files.into_iter().find(|f| std::fs::read_to_string(f).is_ok())
+    // Readable: a file this user may open (read once, by whoever uses it).
+    files.into_iter().find(|f| {
+        std::fs::File::open(f)
+            .and_then(|h| h.metadata())
+            .is_ok_and(|m| m.is_file())
+    })
 }
 
 /// The client for a daemon command: `--host`/`PROPEL_HOST` as given; otherwise, on macOS and

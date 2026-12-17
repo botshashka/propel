@@ -81,36 +81,14 @@ pub fn run(
     }
     let r = match &ctx.bridge {
         Some(b) => {
-            let sp = crate::ui::Spinner::transient(o.ui, o.quiet || o.json, std::time::Duration::ZERO);
-            shown(b.as_ref(), a, o, sp, err)?
+            let mut sp = crate::ui::Spinner::transient(o.ui, o.quiet || o.json, std::time::Duration::ZERO);
+            crate::vm::with_progress(&mut sp, o, err, |say| bridged(b.as_ref(), a, say))?
         }
         None => linux(ctx, a)?,
     };
     // Linux's data stays without --purge: said only when there is some.
     let kept = ctx.bridge.is_none() && !a.purge && ctx.system.path(STATE_DIR).exists();
     show(&r, kept, o, out)
-}
-
-/// [`bridged`] with its progress on `sp` when it is live (a terminal), else as lines on `err`.
-fn shown(
-    b: &dyn VmBridge,
-    a: &UninstallArgs,
-    o: Out,
-    mut sp: crate::ui::Spinner<'_>,
-    err: &mut dyn Write,
-) -> Result<Uninstalled> {
-    let r = bridged(b, a, &mut |m: &str| {
-        if sp.is_live() {
-            crate::vm::progress(&mut sp, m);
-        } else if !o.quiet {
-            let _ = writeln!(err, "{m}");
-        }
-    });
-    if r.is_ok() {
-        sp.finish_phase(None);
-    }
-    sp.clear();
-    r
 }
 
 /// `propel uninstall` with `a`'s flags, and `--force` / `--purge` when `force` / `purge`

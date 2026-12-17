@@ -31,19 +31,7 @@ pub(crate) fn run_on(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<()> {
-    let r = run_with(b, c, &mut |m: &str| {
-        if sp.is_live() {
-            progress(sp, m);
-        } else if !o.quiet {
-            let _ = writeln!(err, "{m}");
-        }
-    });
-    // A failed phase isn't shown as done: the error follows it.
-    if r.is_ok() {
-        sp.finish_phase(None);
-    }
-    sp.clear();
-    match r? {
+    match with_progress(sp, o, err, |say| run_with(b, c, say))? {
         Done::Status(s) => show(&s, o, out),
         Done::Destroyed(d) => show_destroyed(&d, o, out),
         Done::Rendered => Ok(()),
@@ -62,6 +50,29 @@ enum Done {
 /// A `say` message on a live spinner: one ending in `…` is the next phase (the previous one
 /// finished), a `✓ …` or `warning: …` line is printed as it is, anything else is printed above
 /// the spinner (and ends the phase it reports on).
+/// `f` with its progress lines on `sp` when it is live (a terminal), else as lines on `err`
+/// (none when quiet); the spinner cleared after, its phase shown done only when `f` succeeded
+/// (a failed one's error follows it). `vm`, `uninstall`.
+pub(crate) fn with_progress<T>(
+    sp: &mut Spinner<'_>,
+    o: Out,
+    err: &mut dyn Write,
+    f: impl FnOnce(&mut dyn FnMut(&str)) -> Result<T>,
+) -> Result<T> {
+    let r = f(&mut |m: &str| {
+        if sp.is_live() {
+            progress(sp, m);
+        } else if !o.quiet {
+            let _ = writeln!(err, "{m}");
+        }
+    });
+    if r.is_ok() {
+        sp.finish_phase(None);
+    }
+    sp.clear();
+    r
+}
+
 pub fn progress(sp: &mut Spinner<'_>, m: &str) {
     if m.ends_with('…') || m.starts_with("✓ ") || m.starts_with("warning: ") {
         sp.step(m);

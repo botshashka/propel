@@ -30,14 +30,14 @@ use crate::net::forward::{Sleep, WakeDecision, WakeHook};
 use crate::volume::{self, Lease, VolumeRecord};
 use crate::{PropelError, Result};
 
-/// What a staged `vmstate` may take besides guest memory (it is a few MiB at most).
-const STAGING_VMSTATE_BYTES: u64 = 16 << 20;
-use propel_proto::api::features;
 use propel_proto::api::{
     CreateInstanceRequest, CreateVolumeRequest, DeleteVolumeResponse, HibernatePhase, HibernatePlayers,
     HibernateRequest, Instance, InstanceState, InstanceWake, MemoryBacking, Timings, Volume, WaitMode,
-    WakePolicy, WakeRequest,
+    WakePolicy, WakeRequest, features,
 };
+
+/// What a staged `vmstate` may take besides guest memory (it is a few MiB at most).
+const STAGING_VMSTATE_BYTES: u64 = 16 << 20;
 use propel_proto::control::{FLUSH_TIMEOUT, FlushResult, Op, PrepResult};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

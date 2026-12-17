@@ -104,6 +104,14 @@ impl BackendId {
             BackendId::Gvisor => "gvisor",
         }
     }
+
+    /// Its name in prose: `Firecracker`, `gVisor`.
+    pub fn title(self) -> &'static str {
+        match self {
+            BackendId::Firecracker => "Firecracker",
+            BackendId::Gvisor => "gVisor",
+        }
+    }
 }
 
 impl std::fmt::Display for BackendId {

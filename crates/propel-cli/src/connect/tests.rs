@@ -3,53 +3,19 @@
 //! runs the fake daemon (macOS; the WSL2 bridge shares every flow but its primitives).
 
 use crate::ctx::Ctx;
-use crate::testkit::{Daemon, FakeLima, Run, bridge, lima_socket, run_ctx};
+use crate::testkit::{Daemon, FakeLima, Run, SHOW, Systemd, bridge, lima_socket, run_ctx};
 use propel_core::Result;
-use propel_core::setup::{Runner, SERVICE_PATH, SOCKET_PATH};
+use propel_core::setup::{SERVICE_PATH, SOCKET_PATH};
 use propel_proto::ErrorCode;
 use serde_json::{Value, json};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Firecracker's features, as the fake daemon reports them.
 fn fc_features() -> Value {
     json!(propel_core::daemon::features(
         propel_proto::api::BackendId::Firecracker
     ))
-}
-
-/// A systemd whose `propel.service` is in `state` (`ActiveState`; `None`: `systemctl` can't be
-/// asked), recording every command.
-#[derive(Clone)]
-struct Systemd {
-    state: Option<&'static str>,
-    log: Arc<Mutex<Vec<String>>>,
-}
-
-impl Systemd {
-    fn new(state: Option<&'static str>) -> Systemd {
-        Systemd {
-            state,
-            log: Arc::default(),
-        }
-    }
-}
-
-/// `systemctl show -p ActiveState --value propel.service`.
-const SHOW: &str = "systemctl show -p ActiveState --value propel.service";
-
-impl Runner for Systemd {
-    fn run(&self, argv: &[&str]) -> Result<()> {
-        self.log.lock().unwrap().push(argv.join(" "));
-        Ok(())
-    }
-
-    fn output(&self, argv: &[&str]) -> Result<String> {
-        self.run(argv)?;
-        self.state
-            .map(|s| format!("{s}\n"))
-            .ok_or_else(|| propel_core::PropelError::Internal("`systemctl` is not installed".into()))
-    }
 }
 
 /// `propel.service` and `propel.socket` installed in `ctx`'s sysroot.
@@ -181,7 +147,7 @@ fn no_start_never_wakes_an_inactive_service() {
         "the socket was never touched: {:?}",
         d.calls()
     );
-    assert_eq!(*sd.log.lock().unwrap(), [SHOW]);
+    assert_eq!(sd.lines(), [SHOW]);
     let r = connect(ctx, &["--no-start"]);
     assert_eq!(
         r.out,
@@ -304,7 +270,7 @@ fn no_start_asks_systemd_for_its_socket_named_by_host() {
     let r = connect(ctx, &["--json", "--no-start", "--host", &host]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert_eq!(r.json()["running"], false);
-    assert_eq!(*sd.log.lock().unwrap(), [SHOW]);
+    assert_eq!(sd.lines(), [SHOW]);
     let r = connect(ctx, &["--no-start", "--host", &host]);
     assert!(
         r.out

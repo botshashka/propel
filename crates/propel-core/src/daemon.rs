@@ -240,7 +240,10 @@ mod tests {
         assert!(fc.is_sorted() && fc.iter().any(|f| f == "volumes"));
         fake.state().backend = BackendId::Gvisor;
         let gv = fake.health().features;
-        assert!(gv.is_sorted() && gv.len() == 5, "{gv:?}");
+        assert!(
+            gv.is_sorted() && gv.len() == propel_proto::api::features::ALL_BACKENDS.len(),
+            "{gv:?}"
+        );
         for f in [
             "instances.checkpoint",
             "instances.clock_offset",
