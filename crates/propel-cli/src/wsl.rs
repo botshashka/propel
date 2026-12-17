@@ -214,9 +214,12 @@ pub fn show_args(args: &[&str]) -> String {
 }
 
 /// `wsl.exe` missing: WSL isn't installed.
+/// [`not_installed`]'s message: what [`WslBridge::tool_missing`] knows it by.
+const NOT_INSTALLED: &str = "wsl.exe is not available: Windows Subsystem for Linux isn't installed";
+
 pub(crate) fn not_installed() -> PropelError {
     PropelError::EnvUnsupported {
-        message: "wsl.exe is not available: Windows Subsystem for Linux isn't installed".into(),
+        message: NOT_INSTALLED.into(),
         remedy: Some(INSTALL_WSL.into()),
     }
 }
@@ -670,9 +673,14 @@ impl VmBridge for WslBridge {
         Ok(removed)
     }
 
-    /// `wsl.exe` missing ([`not_installed`]).
+    /// `wsl.exe` missing ([`not_installed`]; not an old WSL, whose remedy is the same).
     fn tool_missing(&self, e: &PropelError) -> bool {
-        e.to_string() == not_installed().to_string()
+        matches!(e, PropelError::EnvUnsupported { message, .. } if message == NOT_INSTALLED)
+    }
+
+    /// The distro is registered with WSL, not kept in this client's directory.
+    fn vm_outlives_home(&self) -> bool {
+        true
     }
 
     /// The distro, if it exists. A WSL 1 distro can't run the daemon (no systemd, no KVM).

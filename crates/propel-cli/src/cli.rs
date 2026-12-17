@@ -207,7 +207,7 @@ pub struct SetupArgs {
 
 #[derive(Debug, Args)]
 pub struct ConnectArgs {
-    /// Report a sleeping VM or an idle daemon as not running instead of starting it.
+    /// Report a sleeping VM or a stopped daemon as not running instead of starting it.
     #[arg(long)]
     pub no_start: bool,
 }
@@ -220,7 +220,7 @@ pub struct UninstallArgs {
     pub force: bool,
     /// Also delete the daemon's data (snapshots, images, volumes): on Linux /var/lib/propel and
     /// /run/propel; on macOS and Windows the VM, which holds it (refused without --purge), and
-    /// the bridge's state (Lima's home, the rootfs download).
+    /// the bridge's state (Lima's own state, the rootfs download).
     #[arg(long)]
     pub purge: bool,
 }

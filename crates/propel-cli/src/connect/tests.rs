@@ -191,18 +191,24 @@ fn no_start_never_wakes_an_inactive_service() {
         )
     );
 
-    // A failed service is stopped too.
-    let sd = Systemd::new(Some("failed"));
-    let ctx = || {
-        let ctx = Ctx {
-            runner: Box::new(sd.clone()),
-            ..d.ctx()
+    // A failed service is stopped too, and a stopping one (connecting would start it again).
+    for state in ["failed", "deactivating"] {
+        let sd = Systemd::new(Some(state));
+        let ctx = || {
+            let ctx = Ctx {
+                runner: Box::new(sd.clone()),
+                ..d.ctx()
+            };
+            install_units(&ctx);
+            Ok(ctx)
         };
-        install_units(&ctx);
-        Ok(ctx)
-    };
-    assert_eq!(connect(ctx, &["--json", "--no-start"]).json()["running"], false);
-    assert!(d.calls().is_empty());
+        assert_eq!(
+            connect(ctx, &["--json", "--no-start"]).json()["running"],
+            false,
+            "{state}"
+        );
+        assert!(d.calls().is_empty(), "{state}");
+    }
 
     // Active, activating, or a systemd that can't be asked: no answer that it is stopped, so
     // the daemon is.
@@ -379,6 +385,25 @@ fn a_daemon_of_another_api_is_version_mismatch() {
         (&v["running"], &v["features"], &v["engine"]["build_id"]),
         (&json!(true), &json!([]), &json!("future"))
     );
+}
+
+/// A bridged `--no-start` reports only a daemon this binary's clients can talk to, as Linux's.
+#[test]
+fn bridged_no_start_refuses_a_daemon_of_another_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = crate::testkit::wsl_bridge(dir.path(), crate::testkit::FakeWsl::running("b1"), "b1");
+    b.api = other_api_daemon(2).to_string();
+    let r = connect(
+        || {
+            Ok(Ctx {
+                bridge: Some(Arc::new(b.clone())),
+                ..Ctx::for_tests(dir.path())
+            })
+        },
+        &["--json", "--no-start"],
+    );
+    assert_eq!(r.code, 3, "{}", r.err);
+    assert_eq!(r.error().error.code, ErrorCode::VersionMismatch);
 }
 
 // ---- macOS: the Lima bridge ----

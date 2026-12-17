@@ -429,14 +429,27 @@ impl VmBridge for Bridge {
         format!("http://{API}")
     }
 
-    /// `LIMA_HOME` (`~/.propel/lima`, Propel's own): Lima's state (its SSH keys and config)
-    /// besides the deleted VM.
+    /// Lima's state in `LIMA_HOME` (`~/.propel/lima`) besides the deleted VM: the entries Lima
+    /// reserves (`_config` with its SSH keys, `_disks`, `_networks`: names starting with `_`,
+    /// which no instance may take) and what is left of the VM's directory. Nothing else in it: the
+    /// bridge's lock stays (held, and never unlinked), and so does whatever a `PROPEL_HOME` of the
+    /// user's choosing put there.
     fn purge_state(&self) -> Result<Vec<PathBuf>> {
-        if self.lima_home.symlink_metadata().is_err() {
+        let Ok(rd) = std::fs::read_dir(&self.lima_home) else {
             return Ok(Vec::new());
+        };
+        let mut names: Vec<_> = rd
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with('_') || n == VM)
+            .collect();
+        names.sort();
+        let mut removed = Vec::new();
+        for n in names {
+            let p = self.lima_home.join(n);
+            propel_core::fsx::remove_any(&p)?;
+            removed.push(p);
         }
-        propel_core::fsx::remove_any(&self.lima_home)?;
-        Ok(vec![self.lima_home.clone()])
+        Ok(removed)
     }
 
     /// `limactl` missing ([`RealLimactl`]'s spawn error).

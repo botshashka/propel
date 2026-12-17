@@ -482,8 +482,8 @@ resident agent). On a Linux host with `--host http://127.0.0.1:7171`:
   socket activation answers by starting the daemon. With `--no-start` it never starts one: on the
   socket `propel.socket` listens on (the default, or `unix:/run/propel/propel.sock` named by
   `--host`) with `propel.service` installed, it asks systemd first (`systemctl show -p
-  ActiveState --value propel.service`) and reports `inactive` or `failed` as `running: false`
-  without connecting (any other answer, `activating` included, or a `systemctl` that can't be
+  ActiveState --value propel.service`) and reports `inactive`, `failed` or `deactivating` as
+  `running: false` without connecting (any other answer, `activating` included, or a `systemctl` that can't be
   asked, and it asks the daemon). A socket nothing listens on is `running: false` too.
 - **macOS and Windows.** The endpoint is the token-authenticated TCP API the VM forwards
   (`http://127.0.0.1:7171`) and `token_file` its mirrored token (`~/.propel/api-token`,
@@ -495,19 +495,22 @@ resident agent). On a Linux host with `--host http://127.0.0.1:7171`:
   run `connect` without `--no-start`. A sleeping VM (or a daemon that doesn't answer yet) is
   `running: false` and left as it is; a stale mirrored token there is `unauthorized`.
 - **Errors.** `daemon_unreachable` (exit 3): nothing set up (`propel setup` first), or a daemon
-  that doesn't answer. `version_mismatch` (exit 3): a daemon of another API version, or (macOS,
+  that doesn't answer. `version_mismatch` (exit 3): a daemon of another API version (`--no-start`
+  too, on every platform), or (macOS,
   Windows, without `--no-start`) a busy daemon of another build. `unauthorized` (exit 3): a wrong
   token for `--host`, or a stale mirrored one under `--no-start`.
 
 ### `propel uninstall [--force] [--purge] [--json]`
 
-Removes what `propel setup` installed on this host (`--host` doesn't apply). A second run finds
-nothing to remove and succeeds. `--purge` means the same on every host: the daemon's data
+Removes what `propel setup` installed on this host. It never removes the daemon `--host` /
+`PROPEL_HOST` names: naming another one (anything but Linux's own `unix:/run/propel/propel.sock`)
+is refused with `invalid_argument` (exit 2). A second run finds nothing to remove and succeeds. `--purge` means the same on every host: the daemon's data
 (snapshots, images, volumes) goes too; without it, whatever holds that data stays.
 
 - **Linux** (root): refused with `in_use` (exit 2, hint `sudo propel uninstall --force`) while the
   daemon is busy (Health's `busy`: instances, builds, background jobs, network groups); an idle
-  or stopped daemon is asked without being started, and one that can't be asked is the error.
+  or stopped daemon is asked without being started, and one that can't be asked is refused with
+  `daemon_unreachable` (exit 3, hint `sudo propel uninstall --force`).
   Then `propel.socket` and `propel.service` are stopped and disabled, `/usr/local/lib/propel`
   (Propel's own: the root-owned copy of the binary, with anything else in it) is removed, then
   the units, their drop-ins and links, the udev rule and the modprobe option
@@ -518,17 +521,22 @@ nothing to remove and succeeds. `--purge` means the same on every host: the daem
   `--purge` unmounts the daemon's own mounts inside them (source `propel`) and removes both. It
   refuses with `env_unsupported` (exit 8), before anything is stopped, a directory that is a
   mount point or a symlink itself, one with anything else mounted inside it, or a host whose
-  `/proc/self/mountinfo` can't be read. Not root: `env_unsupported` (exit 8).
+  `/proc/self/mountinfo` can't be read (mounts are matched by the directory's path and its
+  resolved one). Not root: `env_unsupported` (exit 8). Without `--purge`, the human output says
+  the data was kept when `/var/lib/propel` exists.
 - **macOS and Windows**: the VM (`propel-vm`, the `propel` distro) holds every snapshot, image
   and volume, so an existing one is deleted only with `--purge`: without it, `invalid_argument`
   (exit 2, hint `propel uninstall --purge`). It is refused with `in_use` (exit 2) while its
-  daemon is busy, and with `daemon_unreachable` (exit 3) while it runs but its daemon can't be
-  asked (both hint `--force`); a sleeping VM runs nothing. Then the VM is deleted, as
-  `propel vm destroy --force` does, with the mirrored token and the bridge's files, and the
-  bridge's own state goes: Lima's home (`~/.propel/lima`), or the rootfs download, and the
-  distro's and cache directories when that empties them (never a directory with anything else in
-  it). With no VM (never set up, or `limactl` / `wsl.exe` no longer installed) the leftovers go
-  without `--purge`. The bridge's lock file stays.
+  daemon is busy (asked even when the VM isn't listed as running), and with `daemon_unreachable`
+  (exit 3) while it runs but its daemon can't be asked (both hint `--force`); a sleeping VM runs
+  nothing. Then the VM is deleted, as `propel vm destroy --force` does, with the mirrored token
+  and the bridge's files, and the bridge's own state goes: Lima's state in its home
+  (`~/.propel/lima`: the entries Lima reserves, `_config`, `_disks`, `_networks`, and what is
+  left of `propel-vm`), or the rootfs download, and the distro's and cache directories when that
+  empties them (never a directory with anything else in it). With no VM (never set up, or
+  `limactl` / `wsl.exe` no longer installed) the leftovers go without `--purge`; the `propel`
+  distro is found even when the client's directory is gone (WSL registers it machine-wide). The
+  bridge's lock file stays.
 
 ```json
 {

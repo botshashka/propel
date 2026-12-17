@@ -289,8 +289,21 @@ mod unix {
         };
         let r = uninstall(ctx, &["--json"]);
         assert_eq!(r.code, 3, "{}", r.err);
-        assert_eq!(r.error().error.code, ErrorCode::DaemonUnreachable);
+        let e = r.error().error;
+        assert_eq!(e.code, ErrorCode::DaemonUnreachable);
+        assert!(
+            e.message
+                .starts_with("can't tell whether the propel daemon is busy ("),
+            "{}",
+            e.message
+        );
+        assert_eq!(e.details.unwrap()["hint"], "sudo propel uninstall --force");
         assert_eq!(uninstall(ctx, &["--json", "--force"]).code, 0);
+        // This host's own socket named explicitly is no other host.
+        assert_eq!(
+            uninstall(ctx, &["--host", "unix:/run/propel/propel.sock", "--force"]).code,
+            0
+        );
     }
 
     // ---- macOS: the Lima bridge ----
@@ -370,8 +383,12 @@ mod unix {
     }
 
     #[test]
-    fn bridged_purge_deletes_the_vm_its_files_and_limas_home() {
+    fn bridged_purge_deletes_the_vm_its_files_and_limas_state() {
         let m = Mac::new(|s| FakeLima::running(s, "b1"));
+        // What `limactl delete` may leave of the VM's directory, and a file of the user's under
+        // a PROPEL_HOME of their choosing.
+        std::fs::create_dir_all(m.b.lima_home.join("propel-vm")).unwrap();
+        std::fs::write(m.b.lima_home.join("notes.txt"), "mine").unwrap();
         let r = m.run(&["--json", "--purge"]);
         assert_eq!(r.code, 0, "{}", r.err);
         assert_eq!(
@@ -381,12 +398,19 @@ mod unix {
                 "vm": {"name": "propel-vm", "deleted": true},
                 "units": [],
                 "removed": [m.token().to_str().unwrap()],
-                "purged": [m.b.lima_home.to_str().unwrap()],
+                "purged": [
+                    m.b.lima_home.join("_config").to_str().unwrap(),
+                    m.b.lima_home.join("propel-vm").to_str().unwrap(),
+                ],
             })
         );
         assert!(r.err.contains("Deleting propel-vm…"), "{}", r.err);
         assert!(m.lima.calls().contains(&"delete --force propel-vm".to_owned()));
-        assert!(!m.token().exists() && !m.b.lima_home.exists());
+        assert!(!m.token().exists() && !m.b.lima_home.join("_config").exists());
+        assert!(
+            crate::bridge::VmBridge::lock_path(&m.b).exists() && m.b.lima_home.join("notes.txt").exists(),
+            "the held lock and what isn't Lima's stay"
+        );
 
         // Again: no VM, nothing to remove, still a success (with --purge or without).
         let r = m.run(&["--purge"]);
@@ -476,12 +500,14 @@ mod unix {
             r.out
         );
         assert!(
-            r.out
-                .contains(&format!("  purged  {}\n", m.b.lima_home.display())),
+            r.out.contains(&format!(
+                "  purged  {}\n",
+                m.b.lima_home.join("_config").display()
+            )),
             "{}",
             r.out
         );
-        assert!(!m.b.lima_home.exists() && !m.token().exists());
+        assert!(!m.b.lima_home.join("_config").exists() && !m.token().exists());
     }
 
     /// A running VM whose daemon doesn't answer (timing out mid-build, say) may be busy: refused
@@ -506,8 +532,21 @@ mod unix {
         assert_eq!(m.deletes(), 1);
     }
 
+    /// A VM listed as stopped (a listing that failed reads so) is still asked: a daemon that
+    /// answers busy is refused.
     #[test]
-    fn bridged_a_sleeping_vm_is_deleted_without_asking_its_daemon() {
+    fn bridged_a_vm_listed_stopped_whose_daemon_answers_busy_is_refused() {
+        let m = Mac::new(|s| FakeLima::running(s, "b1"));
+        m.lima.fake.state().prepares_in_flight = 1;
+        m.lima.st().running = false;
+        let r = m.run(&["--json", "--purge"]);
+        assert_eq!(r.code, 2, "{}", r.err);
+        assert_eq!(r.error().error.code, ErrorCode::InUse);
+        assert_eq!(m.deletes(), 0);
+    }
+
+    #[test]
+    fn bridged_a_sleeping_vm_is_deleted_without_its_daemon_answering() {
         let m = Mac::new(|s| FakeLima::running(s, "b1"));
         m.lima.fake.state().prepares_in_flight = 1;
         m.lima.halt();
@@ -708,4 +747,73 @@ fn wsl_refuses_a_busy_distro_unless_forced() {
         "{}",
         r.out
     );
+}
+
+/// The distro is registered with WSL, not kept in the client's directory: with that directory
+/// gone (another `PROPEL_HOME`, deleted by hand) it is still found, and deleted with `--purge`.
+#[test]
+fn wsl_finds_the_distro_without_the_clients_directory() {
+    let wsl = FakeWsl::running("b1");
+    let dir = tempfile::tempdir().unwrap();
+    let b = wsl_bridge(&dir.path().join("gone"), wsl.clone(), "b1");
+    let run = |args: &[&str]| {
+        uninstall(
+            || {
+                Ok(Ctx {
+                    bridge: Some(Arc::new(b.clone())),
+                    ..Ctx::for_tests(dir.path())
+                })
+            },
+            args,
+        )
+    };
+    let r = run(&["--json"]);
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert_eq!(r.error().error.code, ErrorCode::InvalidArgument);
+    let r = run(&["--json", "--purge"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(r.json()["vm"], json!({"name": "propel", "deleted": true}));
+    assert_eq!(
+        wsl.calls()
+            .iter()
+            .filter(|c| c.starts_with("--unregister"))
+            .count(),
+        1
+    );
+    // Asking the daemon whether it is busy mirrored its token (WSL's health does on a 401):
+    // deleted with the distro.
+    assert!(!crate::bridge::VmBridge::token_path(&b).exists());
+}
+
+/// `--host` / `PROPEL_HOST` naming another daemon is refused, never ignored: uninstall removes
+/// this host's own.
+#[test]
+fn another_hosts_daemon_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = uninstall(
+        || Ok(Ctx::for_tests(dir.path())),
+        &["--host", "http://server:7171", "--json", "--force", "--purge"],
+    );
+    assert_eq!(r.code, 2, "{}", r.err);
+    let e = r.error().error;
+    assert_eq!(e.code, ErrorCode::InvalidArgument);
+    assert!(
+        e.message
+            .contains("not the one --host / PROPEL_HOST names (http://server:7171)"),
+        "{}",
+        e.message
+    );
+    // A bridged client's daemon is never at a Unix socket of this host's either.
+    let p = Pc::running();
+    let r = uninstall(
+        || {
+            Ok(Ctx {
+                bridge: Some(Arc::new(p.b.clone())),
+                ..Ctx::for_tests(p.dir.path())
+            })
+        },
+        &["--host", "unix:/run/propel/propel.sock", "--purge"],
+    );
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert_eq!(p.unregisters(), 0);
 }

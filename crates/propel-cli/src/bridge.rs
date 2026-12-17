@@ -426,12 +426,17 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
     /// The daemon's token-authenticated TCP API as this host reaches it
     /// (`http://127.0.0.1:7171`): what `propel connect` hands to clients.
     fn api_url(&self) -> String;
-    /// Removes what this client keeps for the VM beyond [`VmBridge::local_files`] (Lima's home,
+    /// Removes what this client keeps for the VM beyond [`VmBridge::local_files`] (Lima's state,
     /// the rootfs download), once the VM is deleted (`uninstall --purge`): only what Propel
     /// created, never a directory of the user's with what else is in it. What it removed.
     fn purge_state(&self) -> Result<Vec<PathBuf>>;
     /// The VM as the platform lists it, if it exists (no side effects).
     fn machine(&self) -> Result<Option<Machine>>;
+    /// Whether the VM can exist without the bridge's home ([`VmBridge::lock_path`]'s directory):
+    /// a WSL distro is registered machine-wide, a Lima VM lives in Lima's home.
+    fn vm_outlives_home(&self) -> bool {
+        false
+    }
     /// Whether `e` (from [`VmBridge::machine`]) says the platform's tool (`limactl`, `wsl.exe`)
     /// isn't installed: then no VM can be reached, or exist as this client set it up.
     fn tool_missing(&self, e: &PropelError) -> bool;
@@ -629,7 +634,7 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
             .with_timeout(self.timing().probe)
             .get::<Health>("/v1/health")
         {
-            Ok(h) => Ok(Some(h)),
+            Ok(h) => crate::connect::same_api(h).map(Some),
             Err(e) if e.code() == ErrorCode::Unauthorized => Err(PropelError::Unauthorized {
                 message: format!(
                     "{e}; `propel connect` (without --no-start) mirrors the daemon's token again"

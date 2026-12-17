@@ -13,9 +13,12 @@
 //!   socket activation (or, for root without systemd, a session daemon) answers. `--no-start`
 //!   never wakes a daemon ([`awake_local`]): when the target is the socket `propel.socket`
 //!   listens on (the default one, or `/run/propel/propel.sock` named by `--host`) and
-//!   `propel.service` is installed, systemd's `ActiveState` is asked first, and `inactive` or
-//!   `failed` is `running: false` without connecting; a socket nothing listens on is
-//!   `running: false` too.
+//!   `propel.service` is installed, systemd's `ActiveState` is asked first, and `inactive`,
+//!   `failed` or `deactivating` is `running: false` without connecting; a socket nothing
+//!   listens on is `running: false` too.
+//!
+//! A daemon of another API version is `version_mismatch` on every platform, `--no-start` too
+//! ([`same_api`]).
 //!
 //! The token itself is never printed: `token_file` names the file it is in (`null` for a Unix
 //! socket, which needs none, when `PROPEL_API_TOKEN` supplies it, and for an `http://` host
@@ -34,7 +37,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// How long a health request may take: a daemon socket activation starts answers in seconds; a
+/// How long a health request may take: a socket-activated daemon answers within seconds; a
 /// wedged one fails the command instead of hanging it.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -181,13 +184,14 @@ fn systemd_socket(c: &Client, default: bool) -> bool {
     default || matches!(&c.target, Target::Unix(p) if p == Path::new(DAEMON_SOCKET))
 }
 
-/// Whether systemd reports `propel.service` stopped (`ActiveState` `inactive` or `failed`), so
-/// that connecting would start it. Anything else is no such answer — `active`, `activating`
-/// (it is starting anyway), a `systemctl` that can't be asked — and the socket is asked then.
+/// Whether systemd reports `propel.service` stopped or stopping (`ActiveState` `inactive`,
+/// `failed` or `deactivating`), so that connecting would start it (again). Anything else is no
+/// such answer — `active`, `activating` (it is starting anyway), a `systemctl` that can't be
+/// asked — and the socket is asked then.
 fn service_stopped(ctx: &Ctx) -> bool {
     ctx.runner
         .output(&["systemctl", "show", "-p", "ActiveState", "--value", SERVICE_UNIT])
-        .is_ok_and(|s| matches!(s.trim(), "inactive" | "failed"))
+        .is_ok_and(|s| matches!(s.trim(), "inactive" | "failed" | "deactivating"))
 }
 
 /// The daemon at `host` (else this host's socket or [`Ctx::local_http`]) if it runs, with a
@@ -208,9 +212,14 @@ pub fn awake_local(ctx: &Ctx, host: Option<&Host>) -> Result<Option<(Health, Cli
     Ok(Some((health(&c)?, c)))
 }
 
-/// `GET /v1/health`, refused as `version_mismatch` from a daemon of another API version.
+/// `GET /v1/health` ([`same_api`]).
 fn health(c: &Client) -> Result<Health> {
-    let h: Health = c.clone().with_timeout(PROBE_TIMEOUT).get("/v1/health")?;
+    same_api(c.clone().with_timeout(PROBE_TIMEOUT).get("/v1/health")?)
+}
+
+/// `h`, refused as `version_mismatch` from a daemon of another API version: what `connect`
+/// reports is only ever a daemon this binary's clients can talk to.
+pub fn same_api(h: Health) -> Result<Health> {
     if h.api != propel_proto::API_VERSION {
         return Err(PropelError::VersionMismatch {
             client: env!("PROPEL_BUILD_ID_RESOLVED").to_owned(),
