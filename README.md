@@ -99,7 +99,7 @@ On Windows, Propel imports its own WSL 2 distro (`propel`, a pinned Ubuntu 24.04
 
 - **GitHub Actions:** [`setup-propel`](.github/actions/setup-propel) installs and starts Propel on stock `ubuntu-latest` KVM runners:
   ```yaml
-  - uses: botshashka/propel/.github/actions/setup-propel@v0.1.0
+  - uses: propelmc/propel/.github/actions/setup-propel@v0.1.0
     with:
       version: v0.1.0
   - run: propel build && propel spawn --json

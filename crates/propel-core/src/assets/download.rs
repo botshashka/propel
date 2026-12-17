@@ -108,7 +108,7 @@ impl Transport for UreqTransport {
 /// `propel/<version> (+<repo>)`: Modrinth asks API clients for an identifying User-Agent.
 pub fn user_agent() -> String {
     format!(
-        "propel/{} (+https://github.com/botshashka/propel)",
+        "propel/{} (+https://github.com/propelmc/propel)",
         crate::VERSION
     )
 }

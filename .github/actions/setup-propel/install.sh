@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Installs `propel` as /usr/local/bin/propel (+ the `ppl` link) for setup-propel's action.yml:
-# BINARY_PATH if set, else the release VERSION (a tag or `latest`) of botshashka/propel,
+# BINARY_PATH if set, else the release VERSION (a tag or `latest`) of propelmc/propel,
 # verified against the release's SHA256SUMS. Outputs `binary`, `version` and `build-id` to
 # $GITHUB_OUTPUT when it is set.
 #
 # Release assets: `propel-<target>` (the static binary, e.g. propel-x86_64-unknown-linux-musl)
 # and `SHA256SUMS` (`sha256sum` lines for every asset). PROPEL_RELEASE_BASE replaces
-# https://github.com/botshashka/propel/releases (a mirror, or a test).
+# https://github.com/propelmc/propel/releases (a mirror, or a test).
 set -euo pipefail
 
 VERSION=${VERSION:-latest}
 BINARY_PATH=${BINARY_PATH:-}
-BASE=${PROPEL_RELEASE_BASE:-https://github.com/botshashka/propel/releases}
+BASE=${PROPEL_RELEASE_BASE:-https://github.com/propelmc/propel/releases}
 DEST=${PROPEL_INSTALL_DIR:-/usr/local/bin}
 
 err() {

@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: botshashka/propel/.github/actions/setup-propel@v0.1.0
+      - uses: propelmc/propel/.github/actions/setup-propel@v0.1.0
         id: propel
         with:
           version: v0.1.0
@@ -38,7 +38,7 @@ Inside this repository the workflows install the binary they just built:
 
 | input | default | |
 |---|---|---|
-| `version` | `latest` | release tag of `botshashka/propel` (`v0.1.0`), or `latest`; ignored with `binary-path` |
+| `version` | `latest` | release tag of `propelmc/propel` (`v0.1.0`), or `latest`; ignored with `binary-path` |
 | `binary-path` | — | an already-built `propel` (from `cargo xtask dist`) to install instead |
 | `install-deps` | `true` | apt-install the host tools |
 | `run-setup` | `true` | `sudo propel setup --ci` and start the daemon |

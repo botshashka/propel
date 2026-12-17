@@ -17,7 +17,7 @@ branding:
 inputs:
   version:
     description: >-
-      Release tag of botshashka/propel to download (e.g. `v0.1.0`), or `latest`. The binary is
+      Release tag of propelmc/propel to download (e.g. `v0.1.0`), or `latest`. The binary is
       verified against the release's SHA256SUMS. Ignored when `binary-path` is set.
     required: false
     default: latest
