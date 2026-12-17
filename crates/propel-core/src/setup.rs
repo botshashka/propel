@@ -487,16 +487,18 @@ fn root_own(paths: &SystemPaths, p: &Path) -> crate::Result<()> {
     }
 }
 
-/// Exactly `0755` and root's.
+/// Exactly `0755` and root's (on non-Unix hosts, Unix uid/mode bits don't exist).
 fn root_exe(paths: &SystemPaths, m: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
-    let owner = std::os::unix::fs::MetadataExt::uid(m) == paths.root_owner().0;
+    {
+        std::os::unix::fs::MetadataExt::uid(m) == paths.root_owner().0
+            && crate::fsx::mode_of(m) & 0o7777 == 0o755
+    }
     #[cfg(not(unix))]
-    let owner = {
-        let _ = paths;
+    {
+        let _ = (paths, m);
         true
-    };
-    owner && crate::fsx::mode_of(m) & 0o7777 == 0o755
+    }
 }
 
 /// Keeps [`LIB_DIR`] to the copy the unit runs (`keep`, a name in it): every other entry (an
@@ -504,7 +506,7 @@ fn root_exe(paths: &SystemPaths, m: &std::fs::Metadata) -> bool {
 /// nothing to keep the directory too. What it removed, as the host names it.
 fn prune_lib_dir(paths: &SystemPaths, keep: Option<&std::ffi::OsStr>) -> crate::Result<Vec<PathBuf>> {
     let dir = paths.path(LIB_DIR);
-    let host = Path::new("/").join(LIB_DIR);
+    let host = PathBuf::from(format!("/{LIB_DIR}"));
     match std::fs::symlink_metadata(&dir) {
         Ok(m) if m.is_dir() => {}
         // Not ours to follow (a symlink's target): the entry itself goes.
