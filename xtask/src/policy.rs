@@ -1,34 +1,26 @@
 //! Repository rules checked by `cargo test` rather than left to a reviewer's memory: every CI run
-//! and `scripts/pre-push.sh` run them. Each check is a pure function over source text (tested
-//! against good and bad samples below) plus one test that applies it to this repository.
+//! and `scripts/pre-push.sh` run them. Each check (in `checks`) is a pure function over source
+//! text, tested against good and bad samples, plus one test applying it to this repository:
 //!
-//! - Every Rust source starts with a `//!` module doc ([`has_module_doc`]): module docs are where
-//!   a module's design lives (AGENTS.md points there instead of repeating it).
-//! - `propel-proto` depends on serde, serde_json and hex only ([`proto_dep_problems`]): it
-//!   compiles into the static guest init and must never pull in core or anything heavy.
-//! - Every recipe type rejects unknown keys ([`lenient_items`]): recipes are strict, so a typo is
-//!   an error, never a silently ignored setting.
-//! - `scripts/check-commit-msg.sh` accepts Conventional Commits and nothing else (tested here,
-//!   since the hook and the PR-title workflow both run it).
+//! - every Rust source starts with a `//!` module doc: module docs are where a module's design
+//!   lives (AGENTS.md points there instead of repeating it);
+//! - `propel-proto` depends on serde, serde_json and hex only: it compiles into the static guest
+//!   init and must never pull in core or anything heavy;
+//! - every recipe type rejects unknown keys: recipes are strict, so a typo is an error, never a
+//!   silently ignored setting;
+//! - `scripts/check-commit-msg.sh` accepts Conventional Commits and nothing else (the commit-msg
+//!   hook and the PR-title workflow both run it).
 //!
-//! The checks run only under `cargo test`; [`is_source`] is also the coverage gate's
-//! ([`crate::coverage`]) idea of what a source file is.
-
-#[cfg(test)]
-use std::path::Path;
-
-/// propel-proto's only normal dependencies.
-#[cfg(test)]
-pub const PROTO_DEPS: [&str; 3] = ["hex", "serde", "serde_json"];
+//! [`is_source`] ships: it is also the coverage gate's ([`crate::coverage`]) idea of a source.
 
 /// Whether `rel` (repo-relative, `/`-separated) is test code: a `tests.rs` module or anything
 /// under a `tests/` directory (integration tests, golden files, compile-fail cases).
-pub fn is_test_file(rel: &str) -> bool {
+fn is_test_file(rel: &str) -> bool {
     rel.ends_with("/tests.rs") || rel.split('/').any(|c| c == "tests")
 }
 
-/// Whether `rel` is a Rust source the module-doc rule and the coverage gate cover: under a
-/// crate's `src/` or `xtask/src/`, or a crate's `build.rs`, and not test code.
+/// Whether `rel` is a Rust source the module-doc rule covers: under a crate's `src/` or
+/// `xtask/src/`, or a crate's `build.rs`, and not test code.
 pub fn is_source(rel: &str) -> bool {
     let parts: Vec<&str> = rel.split('/').collect();
     let in_src = matches!(
@@ -39,125 +31,111 @@ pub fn is_source(rel: &str) -> bool {
 }
 
 #[cfg(test)]
-/// Every [`is_source`] file under `root`, repo-relative with `/`, sorted.
-pub fn sources(root: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.join("crates"), root.join("xtask")];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
+mod checks {
+    use super::is_source;
+    use std::path::Path;
+
+    /// propel-proto's only normal dependencies.
+    pub const PROTO_DEPS: [&str; 3] = ["hex", "serde", "serde_json"];
+
+    /// Every [`is_source`] file under `root`'s `crates/` and `xtask/`, repo-relative with `/`,
+    /// sorted.
+    pub fn sources(root: &Path) -> Vec<String> {
+        ["crates", "xtask"]
+            .iter()
+            .flat_map(|d| {
+                crate::sorted_files(&root.join(d), Some("rs"))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(move |rel| format!("{d}/{rel}"))
+            })
+            .filter(|rel| is_source(rel))
+            .collect()
+    }
+
+    /// Whether `src`'s first non-blank line is a `//!` inner doc comment.
+    pub fn has_module_doc(src: &str) -> bool {
+        src.lines()
+            .find(|l| !l.trim().is_empty())
+            .is_some_and(|l| l.starts_with("//!"))
+    }
+
+    /// What breaks propel-proto's dependency rule in its `Cargo.toml`: a normal dependency outside
+    /// [`PROTO_DEPS`], or any build or target-specific dependency (dev-dependencies are free:
+    /// they never reach the guest init).
+    pub fn proto_dep_problems(manifest: &str) -> Vec<String> {
+        let doc: toml::Table = match manifest.parse() {
+            Ok(d) => d,
+            Err(e) => return vec![format!("unparsable Cargo.toml: {e}")],
         };
-        for e in rd.flatten() {
-            let p = e.path();
-            let name = e.file_name();
-            if name == "target" || name.to_string_lossy().starts_with('.') {
-                continue;
-            }
-            if p.is_dir() {
-                stack.push(p);
-            } else if let Ok(rel) = p.strip_prefix(root) {
-                let rel = rel.to_string_lossy().replace('\\', "/");
-                if is_source(&rel) {
-                    out.push(rel);
+        let mut out = Vec::new();
+        if let Some(deps) = doc.get("dependencies").and_then(|d| d.as_table()) {
+            for name in deps.keys() {
+                if !PROTO_DEPS.contains(&name.as_str()) {
+                    out.push(format!(
+                        "dependency `{name}` (allowed: {})",
+                        PROTO_DEPS.join(", ")
+                    ));
                 }
             }
         }
-    }
-    out.sort();
-    out
-}
-
-#[cfg(test)]
-/// Whether `src`'s first non-blank line is a `//!` inner doc comment.
-pub fn has_module_doc(src: &str) -> bool {
-    src.lines()
-        .find(|l| !l.trim().is_empty())
-        .is_some_and(|l| l.starts_with("//!"))
-}
-
-#[cfg(test)]
-/// What breaks propel-proto's dependency rule in its `Cargo.toml`: a normal dependency outside
-/// [`PROTO_DEPS`], or any build or target-specific dependency (dev-dependencies are free: they
-/// never reach the guest init).
-pub fn proto_dep_problems(manifest: &str) -> Vec<String> {
-    let doc: toml::Table = match manifest.parse() {
-        Ok(d) => d,
-        Err(e) => return vec![format!("unparsable Cargo.toml: {e}")],
-    };
-    let mut out = Vec::new();
-    if let Some(deps) = doc.get("dependencies").and_then(|d| d.as_table()) {
-        for name in deps.keys() {
-            if !PROTO_DEPS.contains(&name.as_str()) {
-                out.push(format!(
-                    "dependency `{name}` (allowed: {})",
-                    PROTO_DEPS.join(", ")
-                ));
+        for table in ["build-dependencies", "target"] {
+            if doc.contains_key(table) {
+                out.push(format!("a `[{table}]` table"));
             }
         }
+        out
     }
-    for table in ["build-dependencies", "target"] {
-        if doc.contains_key(table) {
-            out.push(format!("a `[{table}]` table"));
-        }
-    }
-    out
-}
 
-#[cfg(test)]
-/// The items in `src` that derive `Deserialize` but accept unknown keys: `line: name` for each
-/// one without `deny_unknown_fields` among its attributes. Exempt are the items whose
-/// deserialization is another type's (`try_from` / `from`, which that type answers for) and
-/// untagged enums (each variant is a type of its own).
-pub fn lenient_items(src: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    // The outer attributes since the last item, and how deep inside a `#[…]` the scan is.
-    let mut attrs = String::new();
-    let mut depth = 0usize;
-    for (i, line) in src.lines().enumerate() {
-        let t = line.trim();
-        if depth > 0 || t.starts_with("#[") {
-            attrs.push_str(t);
-            attrs.push(' ');
-            depth = (depth + t.matches('[').count()).saturating_sub(t.matches(']').count());
-            continue;
-        }
-        if t.is_empty() || t.starts_with("//") {
-            continue; // docs and comments may sit between attributes
-        }
-        if is_item(t) && attrs.contains("Deserialize") {
-            let exempt = ["deny_unknown_fields", "try_from", "from =", "untagged"]
-                .iter()
-                .any(|k| attrs.contains(k));
-            if !exempt {
-                let name = t
-                    .split_whitespace()
-                    .find(|w| !matches!(*w, "pub" | "pub(crate)" | "struct" | "enum"))
-                    .unwrap_or(t);
-                out.push(format!("{}: {}", i + 1, name.trim_end_matches(['{', '(', ';'])));
+    /// The items in `src` that derive `Deserialize` but accept unknown keys: `line: name` for each
+    /// one without `deny_unknown_fields` among its attributes, unless its deserialization is
+    /// another type's (`try_from` / `from`, which that type answers for).
+    pub fn lenient_items(src: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        // The outer attributes since the last item, and how deep inside a `#[…]` the scan is.
+        let mut attrs = String::new();
+        let mut depth = 0usize;
+        for (i, line) in src.lines().enumerate() {
+            let t = line.trim();
+            if depth > 0 || t.starts_with("#[") {
+                attrs.push_str(t);
+                attrs.push(' ');
+                depth = (depth + t.matches('[').count()).saturating_sub(t.matches(']').count());
+                continue;
             }
+            if t.is_empty() || t.starts_with("//") {
+                continue; // docs and comments may sit between attributes
+            }
+            if let Some(name) = item_name(t)
+                && attrs.contains("Deserialize")
+                && !["deny_unknown_fields", "try_from", "from ="]
+                    .iter()
+                    .any(|k| attrs.contains(k))
+            {
+                out.push(format!("{}: {name}", i + 1));
+            }
+            attrs.clear();
         }
-        attrs.clear();
+        out
     }
-    out
-}
 
-#[cfg(test)]
-fn is_item(t: &str) -> bool {
-    let t = t
-        .strip_prefix("pub(crate) ")
-        .or_else(|| t.strip_prefix("pub "))
-        .unwrap_or(t);
-    t.starts_with("struct ") || t.starts_with("enum ")
+    /// The name of the struct or enum `t` declares, whatever its visibility.
+    fn item_name(t: &str) -> Option<&str> {
+        let t = match t.strip_prefix("pub") {
+            Some(rest) if rest.starts_with('(') => rest.split_once(')')?.1.trim_start(),
+            Some(rest) => rest.trim_start(),
+            None => t,
+        };
+        let rest = t.strip_prefix("struct ").or_else(|| t.strip_prefix("enum "))?;
+        rest.split(|c: char| !(c.is_alphanumeric() || c == '_')).next()
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::checks::*;
     use super::*;
-    use std::path::PathBuf;
-
-    fn root() -> PathBuf {
-        crate::root()
-    }
+    use crate::root;
 
     #[test]
     fn every_source_starts_with_a_module_doc() {
@@ -220,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn sources_walks_crates_and_xtask_only_skipping_targets_and_dot_dirs() {
+    fn sources_are_the_rust_sources_under_crates_and_xtask() {
         let d = tempfile::tempdir().unwrap();
         for rel in [
             "crates/a/src/lib.rs",
@@ -239,7 +217,7 @@ mod tests {
             sources(d.path()),
             ["crates/a/build.rs", "crates/a/src/lib.rs", "xtask/src/main.rs"]
         );
-        // A root without crates/ or xtask/ (unreadable directories) has no sources.
+        // A root without crates/ or xtask/ has no sources.
         assert!(sources(&d.path().join("other")).is_empty());
     }
 
@@ -298,8 +276,8 @@ pub struct WrappedGood { a: u8 }
 pub struct Delegated(u8);
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-pub enum Either { A(u8), B(String) }
+#[serde(untagged, deny_unknown_fields)]
+pub enum Either { A(u8), B { x: u8 } }
 
 #[derive(Debug, Deserialize)]
 /// A doc between attributes.
@@ -318,8 +296,24 @@ struct NoDerive;
 mod tests;
 #[derive(Deserialize)]
 struct AfterAMod { a: u8 }
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum LooseUntagged { A(u8), B { x: u8 } }
+
+#[derive(Deserialize)]
+pub(in crate::recipe) struct Scoped(u8);
 "#;
-        assert_eq!(lenient_items(src), ["29: Lenient", "32: Tagged", "42: AfterAMod"]);
+        assert_eq!(
+            lenient_items(src),
+            [
+                "29: Lenient",
+                "32: Tagged",
+                "42: AfterAMod",
+                "46: LooseUntagged",
+                "49: Scoped"
+            ]
+        );
     }
 
     #[cfg(unix)]
@@ -369,6 +363,7 @@ struct AfterAMod { a: u8 }
             "# comment first\n\nfix: y\n",
             "Merge branch 'main' into feature\n",
             "Revert \"feat: x\"\n",
+            "Reapply \"feat: x\"\n",
             "fixup! feat: x\n",
             "squash! feat: x\n",
             "amend! feat: x\n",

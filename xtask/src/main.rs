@@ -122,6 +122,9 @@ enum Xtask {
         /// The least line coverage of a new module, in percent.
         #[arg(long, value_name = "PCT", default_value_t = coverage::DEFAULT_MIN)]
         min: f64,
+        /// Also append the table here (CI's job summary).
+        #[arg(long, env = "GITHUB_STEP_SUMMARY", value_name = "FILE")]
+        summary: Option<PathBuf>,
     },
 }
 
@@ -134,10 +137,12 @@ fn main() -> Result<()> {
         Xtask::LimaDev => lima_dev(),
         Xtask::It { lima, args } => it(lima, &args),
         Xtask::MacSmoke => it(true, &mac_smoke_args()),
-        Xtask::CoverageGate { lcov, base, min } => {
-            let summary = std::env::var_os("GITHUB_STEP_SUMMARY").map(PathBuf::from);
-            coverage::run(&root(), &lcov, &base, min, summary.as_deref())
-        }
+        Xtask::CoverageGate {
+            lcov,
+            base,
+            min,
+            summary,
+        } => coverage::run(&root(), &lcov, &base, min, summary.as_deref()),
     }
 }
 

@@ -220,13 +220,18 @@ pub fn is_temp_sibling(name: &str) -> bool {
     name.starts_with('.') && name.ends_with(".tmp")
 }
 
-/// `f.sync_all()`, the one fsync every writer goes through. Unit tests skip the flush itself
-/// (the file is still opened, so its errors stay): no test can observe durability, which takes a
-/// power cut, and on macOS, where `sync_all` is `F_FULLFSYNC`, the flushes were ~90% of
-/// propel-core's test time. Only `cfg(test)`: every other build, `testkit` included, flushes.
+/// `f.sync_all()`, the one fsync every writer goes through. propel-core's Unix unit tests skip
+/// the flush itself (the file is still opened, so its errors stay): no test can observe
+/// durability, which takes a power cut, and on macOS, where `sync_all` is `F_FULLFSYNC`, the
+/// flushes dominated the suite's time. Windows tests still flush, so a read-only handle (which
+/// `FlushFileBuffers` refuses) fails there; every other build, `testkit` included, flushes.
 #[allow(clippy::disallowed_methods, reason = "the one sanctioned sync_all")]
 pub fn fsync(f: &File) -> std::io::Result<()> {
-    if cfg!(test) { Ok(()) } else { f.sync_all() }
+    if cfg!(all(test, unix)) {
+        Ok(())
+    } else {
+        f.sync_all()
+    }
 }
 
 /// fsyncs a directory, making the renames and creations inside it durable. On Windows (where a
@@ -668,7 +673,13 @@ mod tests {
         assert!(!try_lock(&other, LockKind::Exclusive, false).unwrap());
         assert!(try_lock(&other, LockKind::Shared, false).unwrap());
         drop((a, b, other));
-        assert!(lock_file(&l, false).unwrap().is_some());
+        // Free again, once any child another test forked meanwhile has exec'd (it inherits the
+        // descriptors until then).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while lock_file(&l, false).unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "the lock stayed held");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         #[cfg(not(unix))]
         assert!(sync_dir(&p).is_err(), "a file is not a directory");
     }

@@ -40,8 +40,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: shellcheck (the scripts pre-push.sh checks)
-        run: shellcheck -x tests/it/*.sh scripts/*.sh .githooks/* examples/*/*.sh .github/actions/*/*.sh
+      - name: bash -n and shellcheck over every script
+        run: scripts/pre-push.sh --shell-only
 
   test:
     runs-on: ubuntu-latest
@@ -59,6 +59,8 @@ jobs:
       - name: coverage summary
         run: cargo llvm-cov report --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
       # AGENTS.md's Testing Standards: every module a PR adds is covered (xtask/src/coverage.rs).
+      # Built on every run so main's saved cache holds xtask's dependencies for the PRs.
+      - run: cargo build -q -p xtask
       - name: coverage of new modules
         if: github.event_name == 'pull_request'
         env:

@@ -588,9 +588,16 @@ pub const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
 /// Takes volume `id`'s lock, retrying for [`LOCK_PATIENCE`]: `in_use` when another writer holds
 /// it.
 pub fn acquire(store: &Store, id: &str) -> Result<Lease> {
+    load(store, id)?;
+    lock_patiently(store, id)
+}
+
+/// [`lock`], retried for [`LOCK_PATIENCE`]: every path that refuses with [`held`] goes through
+/// it, so a lock a forked child briefly inherited never reads as `in_use`.
+fn lock_patiently(store: &Store, id: &str) -> Result<Lease> {
     let deadline = std::time::Instant::now() + LOCK_PATIENCE;
     loop {
-        if let Some(l) = try_acquire(store, id)? {
+        if let Some(l) = lock(store, id)? {
             return Ok(l);
         }
         if std::time::Instant::now() >= deadline {
@@ -726,7 +733,7 @@ pub fn rm_unreadable(store: &Store, id: &str) -> Result<u64> {
         Err(e @ PropelError::NotFound { .. }) => return Err(e),
         Err(_) => {}
     }
-    let lease = lock(store, id)?.ok_or_else(|| held(id))?;
+    let lease = lock_patiently(store, id)?;
     remove_locked(store, id, lease)
 }
 

@@ -335,7 +335,7 @@ pub enum Build {
 
 /// A `server.properties` value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum PropertyValue {
     Bool(bool),
     Int(i64),

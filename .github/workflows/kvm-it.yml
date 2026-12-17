@@ -804,7 +804,6 @@ jobs:
             return 1
           }
           apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
-          shellcheck -x tests/it/lib.sh tests/it/run.sh
           sudo ./propel setup --ci --json | jq -c '{fresh, assets_hash, provider, kvm_msr_reports: .system.kvm_msr_reports}'
           echo "report_ignored_msrs=$(cat /sys/module/kvm/parameters/report_ignored_msrs)"
           {

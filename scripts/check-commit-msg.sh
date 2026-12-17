@@ -5,8 +5,8 @@
 #   scripts/check-commit-msg.sh --title TEXT   # a PR title, which becomes the squash commit
 #
 # A message file's first line that isn't a `#` comment is its subject. git's own subjects
-# (`Merge …`, `Revert "…"`, `fixup!` / `squash!` / `amend!`) pass there; a PR title must be
-# conventional. Tested in xtask/src/policy.rs.
+# (`Merge …`, `Revert "…"`, `Reapply "…"`, `fixup!` / `squash!` / `amend!`) pass there; a PR
+# title must be conventional. Tested in xtask/src/policy.rs.
 set -uo pipefail
 
 types='feat|fix|perf|refactor|docs|test|chore|ci|build'
@@ -34,7 +34,7 @@ esac
 if [[ $subject =~ $re ]]; then
   exit 0
 fi
-if [ "$git_own" = 1 ] && [[ $subject =~ ^(Merge\ |Revert\ \"|fixup!\ |squash!\ |amend!\ ) ]]; then
+if [ "$git_own" = 1 ] && [[ $subject =~ ^(Merge\ |Revert\ \"|Reapply\ \"|fixup!\ |squash!\ |amend!\ ) ]]; then
   exit 0
 fi
 {

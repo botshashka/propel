@@ -26,6 +26,8 @@ on:
       - "scripts/pre-push.sh"
       - "scripts/privacy-check.sh"
       - "clippy.toml"
+      - "rustfmt.toml"
+      - "tests/it/propel.toml"
   workflow_dispatch:
 
 # Superseded PR runs are cancelled; every push to main is verified to completion.

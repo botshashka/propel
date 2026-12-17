@@ -53,7 +53,7 @@ Crates (`crates/`); module docs hold the detail.
   (`PROPEL_CHAOS_SEED=… PROPEL_CHAOS_STEPS=… cargo test -p propel-core hostmodel`).
 - **`propel-cli`** — clap tree in `cli.rs`; `lib.rs::run` is the whole program with injected
   stdout/stderr and `ctx.rs::Ctx` injects the machine, so CLI tests run in-process against
-  `testkit.rs`'s fake-backed daemon (`PROPEL_FAKE_PROBE=<json>` replaces the probe). `lima.rs` and
+  `testkit.rs`'s fake-backed daemon (`PROPEL_FAKE_PROBE=<file>` replaces the probe). `lima.rs` and
   `wsl.rs` are the bridges over `bridge.rs::VmBridge`. `--json` prints the API's object unchanged.
 - **`propel-guest-init`** — guest PID 1: std + libc + `propel-proto`, no async runtime.
 - **`xtask`** — reproducible jars, `dist`, `lima-dev`, `it --lima`.
@@ -62,7 +62,7 @@ Gotchas the code won't tell you up front:
 
 - `clippy.toml` bans std's print macros and stdout/stderr locks (a held lock deadlocked the
   daemon: use `logln!` or `run`'s handles), `process::exit` and `File::sync_all` (`fsx::fsync`,
-  which unit tests skip); an exception is an `#[allow]` with a `reason`.
+  which propel-core's Unix unit tests skip); an exception is an `#[allow]` with a `reason`.
 - `propel NAME` with no built-in `NAME` `exec`s `propel-NAME` (`external.rs`), so nothing may need
   to run after it, and an in-process test must never resolve one (`Ctx::for_tests` finds none;
   `tests/binary.rs` runs them for real).
@@ -87,16 +87,16 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   removed first; everything before the commit is owned by a guard. Remotely too: the manifest is
   uploaded last, objects are never rewritten, and a manifest under another snapshot's id is refused.
 - **The bake key is the image content** (server, artifacts, properties, the files the bake writes,
-  the whole `launch.json`, `assets_hash`, baked vs first-started). VM shape, extra ports and
-  snapshot steps stay out: changing them re-snapshots, never re-bakes.
+  the whole `launch.json`, `assets_hash`, baked vs first-started). VM shape (but for the heap it
+  defaults), extra ports and snapshot steps stay out: changing them re-snapshots, never re-bakes.
 - **Runtime inputs are pinned by sha256** in `assets/assets.lock.toml`; a mismatch is
   `download_failed` with the file discarded. Changing a pin, the guest payload or `rootfs_build`
   changes `assets_hash`, invalidating every snapshot built on the old one.
 - **The backend never changes a Firecracker host:** `auto` picks Firecracker wherever KVM works and
   its `assets_hash` is unaffected by gVisor. A snapshot restores only on its own backend
   (`fingerprint.vmm.name`); `runsc checkpoint` never runs with `--leave-running`.
-- **`--memory-backing file-4k` is refused on `hyperv-nested` and `apple-vz-nested`** (4 KiB CoW
-  there means 10–44 s TLB-flush stalls [CF]). hugetlb-2m stays the 2 MiB backing; there is no `uffd-2m`.
+- **`--memory-backing file-4k` is never chosen by `auto`,** and allowed only on bare-metal and
+  `kvm-nested` hosts without Hyper-V remote TLB flush (else 10–44 s TLB-flush stalls [CF]). hugetlb-2m stays the 2 MiB backing; there is no `uffd-2m`.
 - **Every Firecracker (and foreground `runsc`) is forked on an `fc-spawner` thread:** PDEATHSIG
   fires when the forking *thread* exits. The pre-exec hook never allocates.
 - **Guest identity is fixed** (`172.16.0.2`, `06:00:AC:10:00:02`, CID 3, `tap0`); isolation is one
@@ -117,7 +117,8 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   after `ExitReason::Idle` and a finished shutdown.
 - **What is in use is never removed:** a snapshot a live instance restores from, a committed
   hibernate snapshot a volume or `asleep` instance names (and every hibernate snapshot while volumes
-  can't be fully listed), a leased remote snapshot. `rm` says `in_use`; `prune` keeps them.
+  can't be fully listed), a leased remote snapshot. `rm` says `in_use`
+  (`--force` kills or stops the holders first); `prune` and `prune --remote` keep them.
 - **A volume is deleted only by `volumes rm` / `DELETE /v1/volumes/{id}`;** a kill, crash, failed
   hibernate or forced snapshot removal detaches or stops, never deletes. `reset`, `snap`, Folia
   and Velocity refuse a volume (`durable_ineligible`).
@@ -159,8 +160,8 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
 
 ## Keeping This File Short
 
-It is loaded into every agent session. Describe a module in its `//!` doc (every source starts
-with one; `xtask/src/policy.rs` checks), not here; add an invariant only for a rule whose
+It is loaded into every agent session. Describe a module in its `//!` doc (every non-test source
+starts with one; `xtask/src/policy.rs` checks), not here; add an invariant only for a rule whose
 violation is a bug, in one or two lines naming where it lives. A rule a machine can check belongs
 in `clippy.toml`, `xtask/src/policy.rs` or a hook, with only a pointer here.
 
@@ -178,9 +179,9 @@ This repository and its full history are public. Tracked files and commits must 
 
 ## Commit Convention
 
-[Conventional Commits](https://www.conventionalcommits.org/): `<type>[(scope)]: <description>`,
-with types `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `chore`, `ci`, `build`. The
-commit-msg hook and the `pr-title` workflow (a PR title is its squash commit) enforce it.
+[Conventional Commits](https://www.conventionalcommits.org/): `<type>[(scope)][!]: <description>`,
+types as in `scripts/check-commit-msg.sh`, which the commit-msg hook and the `pr-title` workflow
+(a PR title is its squash commit) run.
 
 ## Testing Standards
 

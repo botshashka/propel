@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Points this clone's git hooks at .githooks/ (once per clone): privacy and rustfmt before a
-# commit, Conventional Commits for its message, CI's push gates before a push.
+# Points this clone's git hooks at .githooks/ (once per clone).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 git config core.hooksPath .githooks

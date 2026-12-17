@@ -166,7 +166,6 @@ fn tmp_sibling(path: &Path) -> PathBuf {
 
 /// Writes `{"version":…,"instance":{…},"metadata":…}` to `path` through a temp sibling and a
 /// rename, so a reader never sees half of it.
-#[allow(clippy::disallowed_methods, reason = "the guest init has no propel_core::fsx")]
 fn write_state(path: &Path, s: &Snapshot) -> io::Result<()> {
     #[derive(Serialize)]
     struct StateFile<'a> {
@@ -187,7 +186,7 @@ fn write_state(path: &Path, s: &Snapshot) -> io::Result<()> {
     let r = std::fs::File::create(&tmp)
         .and_then(|mut f| {
             f.write_all(&body)?;
-            f.sync_all()
+            crate::fsync(&f)
         })
         .and_then(|()| std::fs::rename(&tmp, path));
     if r.is_err() {

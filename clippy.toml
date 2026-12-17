@@ -1,9 +1,10 @@
-# Rules AGENTS.md used to ask for in prose, enforced by `cargo clippy -D warnings` instead.
+# Repository rules, enforced by `cargo clippy -D warnings`. An exception is an
+# `#[allow(<lint>, reason = "…")]` at the narrowest scope.
 
 disallowed-macros = [
     # The daemon logs through `logln!` (one write(2) per line, no lock), and the CLI writes to the
     # handles `run` was given. std's print macros take the process-wide stdout/stderr lock, so one
-    # held for a run deadlocks every other thread's print (M4's first daemon shipped that hang).
+    # held for a run deadlocks every other thread's print.
     # Tests log through `logln!` too: it prints through `eprint!` in test builds.
     { path = "std::print", reason = "write to the injected handle, or log with `logln!`" },
     { path = "std::println", reason = "write to the injected handle, or log with `logln!`" },
@@ -20,4 +21,5 @@ disallowed-methods = [
     { path = "std::process::exit", reason = "return the exit code from `run` (ErrorCode::exit_code)" },
     # One fsync primitive, so unit tests can skip the flush in one place (see its docs).
     { path = "std::fs::File::sync_all", reason = "use propel_core::fsx::fsync" },
+    { path = "std::fs::File::sync_data", reason = "use propel_core::fsx::fsync" },
 ]

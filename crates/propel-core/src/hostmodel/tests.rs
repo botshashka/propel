@@ -2,10 +2,8 @@ use super::*;
 
 const GIB: u64 = 1 << 30;
 
-/// The chaos run is split into this many tests so libtest runs them in parallel: as one test, its
-/// 64 seeds took ~95 s of a ~105 s `cargo test` on one core while the others idled.
-const SHARDS: u64 = 16;
-/// Seeds per shard: 64 in all.
+/// Seeds per chaos shard (64 in all): the run is split into tests so libtest runs it in
+/// parallel; as one test it was most of `cargo test`'s wall time.
 const SEEDS_PER_SHARD: u64 = 4;
 
 /// The seeds and steps shard `shard` runs: `PROPEL_CHAOS_SEED` (one seed, in shard 0 alone) and
@@ -67,10 +65,13 @@ fn chaos_shard(shard: u64) {
         }
         m.teardown();
     }
-    // The run did something either way: work was done and refused.
-    assert!(totals[0] > 0, "{totals:?}");
-    if std::env::var_os("PROPEL_CHAOS_SEED").is_none() {
-        assert!(totals[1] > 0, "nothing was ever refused: {totals:?}");
+    // The default run did something: work was done and refused. A chosen seed or step count is
+    // a debugging run, which may do neither.
+    if std::env::var_os("PROPEL_CHAOS_SEED").is_none() && std::env::var_os("PROPEL_CHAOS_STEPS").is_none() {
+        assert!(
+            totals[0] > 0 && totals[1] > 0,
+            "nothing done or nothing refused: {totals:?}"
+        );
     }
     crate::logln!(
         "chaos shard {shard}: {} done, {} refused, {} skipped",
@@ -80,39 +81,20 @@ fn chaos_shard(shard: u64) {
     );
 }
 
+/// One test per name, numbered from `$n`: `chaos_keeps_every_capacity_invariant::s00` and on.
 macro_rules! chaos_shards {
-    ($($name:ident = $shard:literal),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                chaos_shard($shard);
-            }
-        )*
+    ($n:expr;) => {};
+    ($n:expr; $name:ident $($rest:ident)*) => {
         #[test]
-        fn the_shards_cover_every_seed_once() {
-            let shards = [$($shard),*];
-            assert_eq!(shards, std::array::from_fn::<u64, { SHARDS as usize }, _>(|i| i as u64));
+        fn $name() {
+            super::chaos_shard($n);
         }
+        chaos_shards!($n + 1; $($rest)*);
     };
 }
 
-chaos_shards! {
-    chaos_keeps_every_capacity_invariant_00 = 0,
-    chaos_keeps_every_capacity_invariant_01 = 1,
-    chaos_keeps_every_capacity_invariant_02 = 2,
-    chaos_keeps_every_capacity_invariant_03 = 3,
-    chaos_keeps_every_capacity_invariant_04 = 4,
-    chaos_keeps_every_capacity_invariant_05 = 5,
-    chaos_keeps_every_capacity_invariant_06 = 6,
-    chaos_keeps_every_capacity_invariant_07 = 7,
-    chaos_keeps_every_capacity_invariant_08 = 8,
-    chaos_keeps_every_capacity_invariant_09 = 9,
-    chaos_keeps_every_capacity_invariant_10 = 10,
-    chaos_keeps_every_capacity_invariant_11 = 11,
-    chaos_keeps_every_capacity_invariant_12 = 12,
-    chaos_keeps_every_capacity_invariant_13 = 13,
-    chaos_keeps_every_capacity_invariant_14 = 14,
-    chaos_keeps_every_capacity_invariant_15 = 15,
+mod chaos_keeps_every_capacity_invariant {
+    chaos_shards!(0; s00 s01 s02 s03 s04 s05 s06 s07 s08 s09 s10 s11 s12 s13 s14 s15);
 }
 
 /// A 6 GiB VM (what `propel setup` gives a Mac at least) after three builds of a 2 GiB server:
