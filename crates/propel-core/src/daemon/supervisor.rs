@@ -1457,8 +1457,13 @@ impl Inner {
         let live = guard(&self.table).live.len() + self.wakes_in_flight.load(Ordering::SeqCst);
         let builds = guard(&self.builds).len();
         let pushes = self.cfg.remote.as_ref().map_or(0, |r| r.pushes_pending());
-        let transfers = self.transfers_in_flight.load(Ordering::SeqCst);
-        super::busy_with(live, builds, self.disk.pending() + pushes + transfers) || !self.groups.is_empty()
+        let transfers = u32::try_from(self.transfers_in_flight.load(Ordering::SeqCst)).unwrap_or(u32::MAX);
+        let jobs = self
+            .disk
+            .pending()
+            .saturating_add(pushes)
+            .saturating_add(transfers);
+        super::busy_with(live, builds, jobs) || !self.groups.is_empty()
     }
 
     fn health(&self) -> Health {

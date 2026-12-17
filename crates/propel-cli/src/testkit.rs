@@ -877,13 +877,15 @@ pub(crate) fn write_exe(path: &std::path::Path, body: &str) {
 }
 
 /// A systemd whose `propel.service` is in `state` (`ActiveState`; `None`: `systemctl` can't be
-/// asked), recording every command.
+/// asked), recording every command (the Linux tests').
+#[cfg(unix)]
 #[derive(Clone)]
 pub struct Systemd {
     state: Option<&'static str>,
     log: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
+#[cfg(unix)]
 impl Systemd {
     pub fn new(state: Option<&'static str>) -> Systemd {
         Systemd {
@@ -899,8 +901,10 @@ impl Systemd {
 }
 
 /// `systemctl show -p ActiveState --value propel.service`: how [`Systemd`]'s state is asked.
+#[cfg(unix)]
 pub const SHOW: &str = "systemctl show -p ActiveState --value propel.service";
 
+#[cfg(unix)]
 impl propel_core::setup::Runner for Systemd {
     fn run(&self, argv: &[&str]) -> propel_core::Result<()> {
         self.log.lock().unwrap().push(argv.join(" "));

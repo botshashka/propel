@@ -1044,7 +1044,12 @@ pub mod linux {
     /// `mount(2)` of a `fstype` named `propel` at `path` with `data`.
     fn mount(path: &Path, fstype: &str, data: &str) -> std::io::Result<()> {
         let c = |s: &str| std::ffi::CString::new(s).expect("no NUL");
-        let (src, target, ty, data) = (c(MOUNT_SOURCE), c(&path.to_string_lossy()), c(fstype), c(data));
+        let (src, target, ty, data) = (
+            c(super::MOUNT_SOURCE),
+            c(&path.to_string_lossy()),
+            c(fstype),
+            c(data),
+        );
         // SAFETY: plain mount(2) with NUL-terminated strings.
         let rc = unsafe {
             libc::mount(
