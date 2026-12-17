@@ -1,4 +1,5 @@
-//! End-to-end checks against the built `propel-engine` binary (process exit codes, stdout/stderr split).
+//! End-to-end checks against the built `propel-engine` binary (process exit codes, stdout/stderr
+//! split).
 
 use assert_cmd::Command;
 use predicates::prelude::*;
@@ -200,6 +201,7 @@ fn an_unknown_subcommand_is_a_usage_error_and_runs_nothing() {
         c.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
         assert!(c.wait().unwrap().success());
     }
+    // `new` and `create` were Propel Dev's aliases (dispatched to `propel-dev`, here on PATH).
     for sub in ["foo", "dev", "new", "create"] {
         Command::cargo_bin("propel-engine")
             .unwrap()

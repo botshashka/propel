@@ -274,7 +274,7 @@ fn macos_setup(
     let r = doctor::macos_report(m);
     let shape = propel_core::macos::VmShape::default_for(m);
     let missing = (
-        "the Lima bridge is part of the macOS build of propel",
+        "the Lima bridge is part of the macOS build of propel-engine",
         "run `propel-engine setup` on the Mac itself",
     );
     bridge_setup(ctx, &r, shape, missing, a, o, out, err)
@@ -297,7 +297,7 @@ fn windows_setup(
         nested: true,
     };
     let missing = (
-        "the WSL2 bridge is part of the Windows build of propel",
+        "the WSL2 bridge is part of the Windows build of propel-engine",
         "run `propel-engine setup` on the Windows PC itself",
     );
     bridge_setup(ctx, &r, shape, missing, a, o, out, err)
@@ -479,7 +479,7 @@ fn render_setup(
     };
     let group = match (&r.system.group, &r.system.member_added) {
         (g, Some(u)) => format!(
-            "{}; added {u} (log out and back in to use propel without sudo)",
+            "{}; added {u} (log out and back in to use propel-engine without sudo)",
             if *g == setup::Change::Created {
                 "created"
             } else {

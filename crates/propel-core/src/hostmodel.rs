@@ -533,8 +533,8 @@ impl Model {
         Ok(())
     }
 
-    /// `propel-engine reset` of instance `i`: its room held for the successor before its VM goes (the
-    /// daemon's placeholder), the snapshot's hot tier pinned by the plan (its tier lock), and
+    /// `propel-engine reset` of instance `i`: its room held for the successor before its VM goes
+    /// (the daemon's placeholder), the snapshot's hot tier pinned by the plan (its tier lock), and
     /// whatever the race lets in meanwhile (`build`: a concurrent build, refused or not); then the
     /// successor takes the room over. It is never refused: what its predecessor held is its own.
     pub fn reset(&mut self, i: usize, build: Option<bool>) -> Result<()> {
@@ -587,8 +587,8 @@ impl Model {
         }
     }
 
-    /// `propel-engine snap [--fork N]`: room for the hot tier, the staging copy and the forks, held for
-    /// the forks until they admit themselves; the instance carries on from the new snapshot.
+    /// `propel-engine snap [--fork N]`: room for the hot tier, the staging copy and the forks, held
+    /// for the forks until they admit themselves; the instance carries on from the new snapshot.
     pub fn checkpoint(&mut self, i: usize, forks: u32) -> Result<()> {
         let parent = self.holders[i].snapshot().unwrap().to_owned();
         let kind = self.hot_kind();
@@ -698,9 +698,9 @@ impl Model {
         }
     }
 
-    /// `propel-engine serve`'s pre-warm at start: the newest snapshot whose hot tier is gone and whose
-    /// disk tier is ready is re-warmed only if the hot tier and one instance fit as things are —
-    /// it never evicts, and a refusal is no error. Returns whether it re-warmed one.
+    /// `propel-engine serve`'s pre-warm at start: the newest snapshot whose hot tier is gone and
+    /// whose disk tier is ready is re-warmed only if the hot tier and one instance fit as things
+    /// are — it never evicts, and a refusal is no error. Returns whether it re-warmed one.
     pub fn prewarm(&mut self) -> bool {
         let Some(mut m) = self
             .snapshots()

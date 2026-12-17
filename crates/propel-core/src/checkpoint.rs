@@ -1,5 +1,5 @@
-//! Mid-game checkpoints (`propel-engine snap`, `POST /v1/instances/{id}/checkpoint`): what is decided
-//! before a running instance is touched, and the manifest of the snapshot it becomes.
+//! Mid-game checkpoints (`propel-engine snap`, `POST /v1/instances/{id}/checkpoint`): what is
+//! decided before a running instance is touched, and the manifest of the snapshot it becomes.
 //!
 //! A checkpoint applies to an instance without a volume. The daemon admits the new hot tier, the
 //! staging copy and any forks first (a shortfall is `capacity_exhausted` before any player is

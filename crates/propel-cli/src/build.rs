@@ -1,5 +1,5 @@
-//! `propel-engine build` (spec §5.4): the client checks the recipe, uploads its local inputs and asks
-//! the daemon to build, rendering the progress it streams; it writes the `propel.lock` the
+//! `propel-engine build` (spec §5.4): the client checks the recipe, uploads its local inputs and
+//! asks the daemon to build, rendering the progress it streams; it writes the `propel.lock` the
 //! daemon resolved next to the recipe.
 
 use crate::cli::{BuildArgs, StoreArg};
@@ -27,7 +27,8 @@ pub struct Loaded {
     pub dir_name: Option<String>,
 }
 
-/// The snapshot name directory `dir` gives (`My Server/` → `my-server`), as `propel-engine init` does.
+/// The snapshot name directory `dir` gives (`My Server/` → `my-server`), as `propel-engine init`
+/// does.
 pub fn dir_name(dir: &Path) -> Option<String> {
     let abs = std::fs::canonicalize(dir).ok()?;
     abs.file_name()
@@ -44,8 +45,8 @@ pub fn read_lock(path: &Path) -> Result<Option<Lock>> {
     }
 }
 
-/// `propel.lock`, given the recipe directory's owner so a `sudo propel-engine build` leaves a lock the
-/// user can commit and edit. The lock is written either way; a failed chown is returned as a
+/// `propel.lock`, given the recipe directory's owner so a `sudo propel-engine build` leaves a lock
+/// the user can commit and edit. The lock is written either way; a failed chown is returned as a
 /// warning (the build itself succeeded).
 pub fn write_lock(path: &Path, lock: &Lock) -> Result<Option<String>> {
     propel_core::fsx::write_atomic(path, lock.to_toml().as_bytes(), 0o644)?;
@@ -238,8 +239,8 @@ pub(crate) fn on_event(l: &str, sp: &mut Spinner<'_>, end: &mut Option<Result<Sn
     }
 }
 
-/// `propel-engine build` of a recipe already [`load`]ed (checked before the daemon is reached: on macOS
-/// reaching it may start a VM).
+/// `propel-engine build` of a recipe already [`load`]ed (checked before the daemon is reached: on
+/// macOS reaching it may start a VM).
 pub fn build(
     c: &Client,
     a: &BuildArgs,

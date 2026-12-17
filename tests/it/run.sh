@@ -2780,7 +2780,7 @@ deadline() {
 
 cmd=${1:?usage: run.sh <command> [args]}
 # Re-run under `timeout` once (IT_NO_DEADLINE=1 skips it, e.g. to debug by hand). `timeout`
-# signals the whole process group: `sudo` relays the signal to the propel it runs.
+# signals the whole process group: `sudo` relays the signal to the propel-engine it runs.
 if [ -z "${IT_UNDER_DEADLINE:-}" ] && [ -z "${IT_NO_DEADLINE:-}" ]; then
   limit=$(deadline "$@")
   rc=0

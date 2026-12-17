@@ -468,8 +468,9 @@ Each `propelmc/engine` release publishes, beside the four `propel-engine-<target
 
 `api` is the API major version the binaries serve (`GET /v1/health` `.api`, `version --json`
 `.api`). `SHA256SUMS` lists the same binaries, and both files are signed with the release key
-(`engine.json.minisig`, `SHA256SUMS.minisig`, minisign): verify a signature before trusting the
-file's URLs or hashes.
+(`engine.json.minisig`, `SHA256SUMS.minisig`, minisign), whose public half is
+[`.github/minisign.pub`](../.github/minisign.pub): verify a signature before trusting the file's
+URLs or hashes.
 
 ### `propel-engine connect --json [--no-start]`
 
@@ -569,7 +570,7 @@ is refused with `invalid_argument` (exit 2). A second run finds nothing to remov
   "schema": "propel.uninstall/v1",
   "vm": null,
   "units": ["propel.socket", "propel.service"],
-  "removed": ["/usr/local/lib/propel/propel", "/usr/local/lib/propel", "/etc/systemd/system/propel.service", "/etc/systemd/system/propel.socket"],
+  "removed": ["/usr/local/lib/propel/propel-engine", "/usr/local/lib/propel", "/etc/systemd/system/propel.service", "/etc/systemd/system/propel.socket"],
   "purged": []
 }
 ```

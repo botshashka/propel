@@ -1,6 +1,6 @@
-//! `propel-engine uninstall`: on Linux against a temp sysroot, a scripted systemd and the fake daemon on
-//! its socket; on macOS against a fake `limactl` whose VM runs the fake daemon; on Windows
-//! against a fake `wsl.exe` (those run on every host).
+//! `propel-engine uninstall`: on Linux against a temp sysroot, a scripted systemd and the fake
+//! daemon on its socket; on macOS against a fake `limactl` whose VM runs the fake daemon; on
+//! Windows against a fake `wsl.exe` (those run on every host).
 
 use crate::ctx::Ctx;
 use crate::testkit::{FakeWsl, Run, run_ctx, wsl_bridge};

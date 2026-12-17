@@ -1314,8 +1314,8 @@ fn a_checkpoint_of_the_snapshot_is_never_a_cache_hit() {
         ..Default::default()
     };
     let first = fx.build(&opts);
-    // `propel-engine snap --name <the recipe's name>`: same fingerprint, name and max_age, newer, and
-    // restorable — but mid-game.
+    // `propel-engine snap --name <the recipe's name>`: same fingerprint, name and max_age, newer,
+    // and restorable — but mid-game.
     let id = crate::store::snapshot_id();
     let hot_kind = first
         .manifest

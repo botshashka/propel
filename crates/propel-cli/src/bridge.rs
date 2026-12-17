@@ -38,8 +38,8 @@ use std::time::{Duration, Instant};
 /// How long the VM stays up unused by default: warm across a coding break, yet all of the
 /// host's memory back soon after walking away.
 pub const DEFAULT_IDLE_TIMEOUT: HumanDuration = HumanDuration::from_secs(30 * 60);
-/// The shortest idle timeout `propel-engine vm config` accepts: below it the VM would stop between two
-/// commands.
+/// The shortest idle timeout `propel-engine vm config` accepts: below it the VM would stop between
+/// two commands.
 pub const MIN_IDLE_TIMEOUT: HumanDuration = HumanDuration::from_secs(60);
 
 /// How long the VM's daemon waits, unused, before it shuts down (and the VM with it).
@@ -304,8 +304,8 @@ pub struct Machine {
     /// The platform's own word for its state, lower case (`running`, `stopped`, `broken`, …).
     pub status: String,
     pub running: bool,
-    /// Stopped (by its idle timeout, `propel-engine vm stop` or a reboot of the host): nothing runs in
-    /// it, so nothing can be listed or killed there.
+    /// Stopped (by its idle timeout, `propel-engine vm stop` or a reboot of the host): nothing runs
+    /// in it, so nothing can be listed or killed there.
     pub asleep: bool,
     pub cpus: Option<u32>,
     /// Bytes.
@@ -469,8 +469,8 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
     fn install(&self) -> Result<()>;
     /// Copies the daemon's API token to this host (user-only), for the TCP API.
     fn mirror_token(&self) -> Result<PathBuf>;
-    /// `propel-engine setup` on this platform: the VM created and started, this build's daemon in it,
-    /// its token mirrored. `shape` is the Lima VM's; WSL2 sizes its VM itself.
+    /// `propel-engine setup` on this platform: the VM created and started, this build's daemon in
+    /// it, its token mirrored. `shape` is the Lima VM's; WSL2 sizes its VM itself.
     fn setup(&self, shape: VmShape, force: bool, say: &mut dyn FnMut(&str)) -> Result<SetupReport>;
     /// [`VmStatus`] from what [`VmBridge::machine`] listed (the daemon's part is added by
     /// [`VmBridge::status`]).

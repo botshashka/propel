@@ -4,8 +4,8 @@
 
 The Propel engine (`propel-engine`) restores disposable Paper Minecraft servers from Firecracker
 microVM snapshots. One static Rust binary is both the root daemon (`propel-engine serve`: VMs,
-hugepages, UFFD, network slots) and the CLI/HTTP client; macOS and Windows clients run that daemon in a VM of
-their own (Lima, a WSL2 distro) through a bridge. Hosts without `/dev/kvm` run the gVisor backend
+hugepages, UFFD, network slots) and the CLI/HTTP client; macOS and Windows clients run that
+daemon in a VM of their own (Lima, a WSL2 distro) through a bridge. Hosts without `/dev/kvm` run the gVisor backend
 (`runsc` checkpoint/restore) instead.
 
 - `docs/v0.1-spec.md` is the authoritative spec and milestone plan (§8: what each milestone must prove).
@@ -56,14 +56,14 @@ Crates (`crates/`); module docs hold the detail.
   `testkit.rs`'s fake-backed daemon (`PROPEL_FAKE_PROBE=<file>` replaces the probe). `lima.rs` and
   `wsl.rs` are the bridges over `bridge.rs::VmBridge`. `--json` prints the API's object unchanged.
 - **`propel-guest-init`** — guest PID 1: std + libc + `propel-proto`, no async runtime.
-- **`xtask`** — reproducible jars, `dist`, `lima-dev`, `it --lima`.
+- **`xtask`** — reproducible jars, `dist`, `lima-dev`, `it --lima`, a release's `engine-manifest`.
 
 Gotchas the code won't tell you up front:
 
 - `clippy.toml` bans std's print macros and stdout/stderr locks (a held lock deadlocked the
   daemon: use `logln!` or `run`'s handles), `process::exit` and `File::sync_all` (`fsx::fsync`,
   which propel-core's Unix unit tests skip); an exception is an `#[allow]` with a `reason`.
-- The engine dispatches no plugins or modules (the front door `propel`, `propelmc/propel`, does):
+- The engine dispatches no plugins or modules (the front door `propel` CLI does):
   an unknown subcommand is clap's usage error, and its stable surface is `docs/api-v1.md`'s.
 - propel-core and propel-cli also build and test on `x86_64-pc-windows-msvc`: Unix-only tests are
   `#[cfg(unix)]`, file primitives go through `fsx`'s portable shims.

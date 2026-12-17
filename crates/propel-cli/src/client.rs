@@ -79,8 +79,8 @@ fn timed_out(e: &std::io::Error) -> bool {
     )
 }
 
-/// Where a daemon that doesn't answer logs: in the bridge's VM, which `propel-engine vm shell` reaches
-/// (macOS, Windows), or on the Linux host it runs on.
+/// Where a daemon that doesn't answer logs: in the bridge's VM, which `propel-engine vm shell`
+/// reaches (macOS, Windows), or on the Linux host it runs on.
 pub const WHERE_TO_LOOK: &str = if cfg!(any(target_os = "macos", target_os = "windows")) {
     "its log: `propel-engine vm shell -- journalctl -u propel.service`"
 } else {
@@ -494,8 +494,8 @@ impl Client {
         })
     }
 
-    /// No systemd socket: `propel-engine serve --session --idle-exit 10m` in the background (its log in
-    /// the run dir), then wait for its socket.
+    /// No systemd socket: `propel-engine serve --session --idle-exit 10m` in the background (its
+    /// log in the run dir), then wait for its socket.
     #[cfg(unix)]
     fn start_session(&self, exe: &Path, sock: &Path) -> Result<()> {
         use std::os::unix::process::CommandExt;
@@ -585,7 +585,7 @@ impl Client {
             })
         };
         let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAccept: {accept}\r\nUser-Agent: propel/{}\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAccept: {accept}\r\nUser-Agent: propel-engine/{}\r\n",
             env!("CARGO_PKG_VERSION")
         );
         if let Target::Tcp { token: Some(t), .. } = &self.target {

@@ -20,7 +20,7 @@ examples/api-demo/demo.sh    # DEMO_OUT=dir keeps every response
 ```
 
 The first run bakes the server (Paperclip patches it inside a VM, a minute or two); later runs
-reuse the cached snapshot. In CI, the [setup-propel](../../.github/actions/setup-propel) action
+reuse the cached snapshot. In CI, the [setup-engine](../../.github/actions/setup-engine) action
 gives the runner user the socket and exports `PROPEL_API_TOKEN`; `kvm-acceptance.yml` runs this
 script on every acceptance run (its output is in [`docs/acceptance-v0.1.md`](../../docs/acceptance-v0.1.md)).
 

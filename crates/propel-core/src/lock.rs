@@ -1,5 +1,5 @@
-//! `propel.lock` — the resolution of a recipe, written next to `propel.toml` by `propel-engine build`
-//! and enforced by `--locked` (spec §5.3).
+//! `propel.lock` — the resolution of a recipe, written next to `propel.toml` by `propel-engine
+//! build` and enforced by `--locked` (spec §5.3).
 //!
 //! TOML, strict, versioned. It records exactly what resolution found, so a [`Resolution`] (and
 //! from it the `recipe_hash`) can be rebuilt offline.

@@ -587,7 +587,8 @@ fn idle_poweroff_runs_only_after_an_idle_exit() {
     }
 }
 
-/// Without the bridge (every non-macOS build), `propel-engine vm` explains itself. (With it: vm/tests.rs.)
+/// Without the bridge (every non-macOS build), `propel-engine vm` explains itself. (With it:
+/// vm/tests.rs.)
 #[test]
 fn vm_is_macos_only() {
     let d = tempfile::tempdir().unwrap();

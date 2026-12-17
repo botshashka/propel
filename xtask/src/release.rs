@@ -2,9 +2,9 @@
 //! and `SHA256SUMS` (release.yml's `draft` job, before it signs both with minisign).
 //!
 //! DIR holds the four release binaries, [`TARGETS`]' files and no other `propel-engine-*`;
-//! `--version-json` is one of them's `propel-engine version --json` (the build every binary of a
-//! release shares), which gives the manifest its `version`, `build_id` and `api`. With `--tag`,
-//! the version must be the tag's (`v0.2.0` → `0.2.0`).
+//! `--version-json` is the output of `propel-engine version --json` from one of them (the build
+//! every binary of a release shares), which gives the manifest its `version`, `build_id` and `api`.
+//! With `--tag`, the version must be the tag's (`v0.2.0` → `0.2.0`).
 //!
 //! `engine.json` (schema version [`SCHEMA_VERSION`]) is what the front door `propel` installs the
 //! engine from: per target, the asset's file name and sha256, its targets in [`TARGETS`]' order.
@@ -124,30 +124,31 @@ pub fn read_version(path: &Path, tag: Option<&str>) -> Result<Version> {
 /// `MAJOR.MINOR.PATCH`, optionally with `-PRE` or `+BUILD` (letters, digits, `.`, `-`, `+`).
 fn is_version(s: &str) -> bool {
     let (core, rest) = match s.find(['-', '+']) {
-        Some(i) => (&s[..i], &s[i + 1..]),
-        None => (s, "1"),
+        Some(i) => (&s[..i], Some(&s[i + 1..])),
+        None => (s, None),
     };
     let nums: Vec<&str> = core.split('.').collect();
     nums.len() == 3
         && nums
             .iter()
             .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        && !rest.is_empty()
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        && rest.is_none_or(|r| {
+            !r.is_empty()
+                && r.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        })
 }
 
 /// The manifest for the binaries in `dir`: every [`TARGETS`] file a non-empty regular file, and
 /// no other `propel-engine-*` beside them (an asset the manifest wouldn't name).
 pub fn manifest(dir: &Path, v: &Version) -> Result<Manifest> {
-    let mut stray: Vec<String> = fs::read_dir(dir)
-        .with_context(|| format!("read {}", dir.display()))?
-        .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .filter(|n| n.starts_with(PREFIX) && !TARGETS.iter().any(|(_, f)| f == n))
-        .collect();
+    let mut stray = Vec::new();
+    for e in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let n = e?.file_name().to_string_lossy().into_owned();
+        if n.starts_with(PREFIX) && !TARGETS.iter().any(|(_, f)| *f == n) {
+            stray.push(n);
+        }
+    }
     stray.sort();
     ensure!(
         stray.is_empty(),
@@ -187,7 +188,7 @@ pub fn sums(m: &Manifest) -> String {
 }
 
 /// Reads back `dir`'s [`MANIFEST`] and [`SUMS`]: the manifest of every [`TARGETS`] entry (in
-/// order, schema [`SCHEMA_VERSION`]), each hash its binary's, and the sums naming exactly the
+/// any order, schema [`SCHEMA_VERSION`]), each hash its binary's, and the sums naming exactly the
 /// manifest's files with its hashes. Returns the manifest.
 pub fn verify(dir: &Path) -> Result<Manifest> {
     let path = dir.join(MANIFEST);
@@ -250,7 +251,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// A release dir with each target's binary (`bytes` + its file name) and a version file.
+    /// A release dir with each target's binary (`binary FILE` its content) and a version file.
     fn release(version: &str) -> (tempfile::TempDir, PathBuf) {
         let d = tempfile::tempdir().unwrap();
         for (_, f) in TARGETS {
@@ -323,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn the_version_must_be_well_formed_and_the_tags() {
+    fn the_version_must_be_well_formed_and_match_the_tag() {
         let (d, v) = release("0.2.0");
         let e = run(d.path(), &v, Some("v0.3.0")).unwrap_err();
         assert!(
@@ -434,5 +435,39 @@ mod tests {
         reset();
         fs::remove_file(d.path().join(MANIFEST)).unwrap();
         assert!(err().contains("read "), "{}", err());
+    }
+
+    /// Each asset is `propel-engine-<target>` (`.exe` on Windows): what release.yml uploads and
+    /// the setup-engine action downloads.
+    #[test]
+    fn every_asset_is_named_after_its_target() {
+        for (t, f) in TARGETS {
+            let exe = if t.contains("windows") { ".exe" } else { "" };
+            assert_eq!(f, format!("{PREFIX}{t}{exe}"));
+        }
+    }
+
+    /// release.yml builds exactly [`TARGETS`]: the dist matrix the non-Windows ones, the windows
+    /// job the Windows one, and its draft uploads every `propel-engine-*` with both manifests.
+    #[test]
+    fn release_yml_builds_every_target() {
+        let yml = fs::read_to_string(crate::root().join(".github/workflows/release.yml")).unwrap();
+        let matrix: Vec<&str> = yml
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("- { target: "))
+            .map(|l| l.split(',').next().unwrap())
+            .collect();
+        let want: Vec<&str> = TARGETS
+            .iter()
+            .map(|(t, _)| *t)
+            .filter(|t| !t.contains("windows"))
+            .collect();
+        assert_eq!(matrix, want, "release.yml's dist matrix");
+        let (win, exe) = TARGETS[3];
+        assert!(yml.contains(&format!("cargo xtask dist --target {win}")));
+        assert!(yml.contains(&format!("out/{exe}")));
+        assert!(yml.contains(&format!(
+            "propel-engine-* {MANIFEST} {SUMS} {MANIFEST}.minisig {SUMS}.minisig"
+        )));
     }
 }

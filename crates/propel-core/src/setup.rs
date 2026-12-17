@@ -1,7 +1,7 @@
-//! `propel-engine setup` host integration on Linux (spec §5.1): the `propel` group, KVM's ignored-MSR
-//! reports off (now and on every later module load), the KVM udev rule (`--ci`), and the systemd
-//! service + socket units. Every step compares before it writes and runs its reload command only
-//! on a change, so a second `setup` touches nothing.
+//! `propel-engine setup` host integration on Linux (spec §5.1): the `propel` group, KVM's
+//! ignored-MSR reports off (now and on every later module load), the KVM udev rule (`--ci`), and
+//! the systemd service + socket units. Every step compares before it writes and runs its reload
+//! command only on a change, so a second `setup` touches nothing.
 //!
 //! Root never runs a binary a user can replace: the service's `ExecStart` names the binary setup
 //! ran as only when it is a root-owned file, writable by root alone, directly in a root-owned
@@ -713,8 +713,8 @@ pub struct RemoveReport {
     pub purged: Vec<PathBuf>,
 }
 
-/// `propel-engine uninstall` on Linux, the reverse of [`integrate`] (the `propel` group stays, as its
-/// members may still be in it): the units stopped and disabled, [`LIB_DIR`] removed with every
+/// `propel-engine uninstall` on Linux, the reverse of [`integrate`] (the `propel` group stays, as
+/// its members may still be in it): the units stopped and disabled, [`LIB_DIR`] removed with every
 /// copy of the binary in it (before the units, so a failure leaves them to say there is more to
 /// remove), the units removed with their drop-ins and links, the udev rule (udev reloaded and
 /// `/dev/kvm` given its default mode back) and the modprobe option; then, with
@@ -1565,17 +1565,19 @@ mod tests {
     }
 
     /// `/usr/local/lib/propel` is Propel's: it holds the one copy the unit runs, and uninstall
-    /// leaves nothing of it behind.
+    /// leaves nothing of it behind. A pre-rename host's copy (`propel`) goes on the next setup.
     #[test]
     fn setup_under_another_name_then_uninstall_leaves_no_orphans() {
-        let (_d, paths, exe) = home_binary(b"propel");
+        let (_d, paths, _) = home_binary(b"engine");
+        let exe = PathBuf::from("/home/u/.propel/bin/propel");
+        user_binary(&paths, &exe, b"propel");
         let mut o = opts(false, None);
         o.exe = &exe;
-        integrate(&paths, &Rec::default(), &o).unwrap();
+        let rep = integrate(&paths, &Rec::default(), &o).unwrap();
+        assert_eq!(rep.daemon_exe, Path::new("/usr/local/lib/propel/propel"));
         // A crashed write's temp file.
         std::fs::write(paths.path(LIB_DIR).join(".propel.tmp-1"), "").unwrap();
         let engine = PathBuf::from("/home/u/.propel/engine/propel-engine");
-        user_binary(&paths, &engine, b"engine");
         o.exe = &engine;
         let rep = integrate(&paths, &Rec::default(), &o).unwrap();
         assert_eq!(rep.daemon_exe, Path::new("/usr/local/lib/propel/propel-engine"));

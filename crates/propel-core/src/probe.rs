@@ -1,8 +1,8 @@
 //! Host probe and environment classification (spec §6.1).
 //!
-//! [`HostFacts`] is everything `propel-engine doctor` and the daemon learn about the host: raw values
-//! only, gathered by [`collect`] (Linux) with no lasting side effects. Everything derived from
-//! them — the environment class, whether KVM is usable, whether hugetlbfs can hold the default
+//! [`HostFacts`] is everything `propel-engine doctor` and the daemon learn about the host: raw
+//! values only, gathered by [`collect`] (Linux) with no lasting side effects. Everything derived
+//! from them — the environment class, whether KVM is usable, whether hugetlbfs can hold the default
 //! working set — is a pure function of the facts, so it is tested from tables of captured runner
 //! values instead of from whatever host the tests run on.
 

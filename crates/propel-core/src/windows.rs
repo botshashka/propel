@@ -181,8 +181,8 @@ pub fn build_of(version: &str) -> Option<u32> {
 
 /// A Windows program by its full path in `%SystemRoot%\System32`, never searched for: Windows
 /// looks in the application's own directory first, where a `wsl.exe` planted next to a
-/// downloaded `propel-engine.exe` would run in its place. The bare name when `SystemRoot` is unset or
-/// the file isn't there (and elsewhere than Windows, for the tests' stubs).
+/// downloaded `propel-engine.exe` would run in its place. The bare name when `SystemRoot` is unset
+/// or the file isn't there (and elsewhere than Windows, for the tests' stubs).
 pub fn system_exe(name: &str) -> std::path::PathBuf {
     std::env::var_os("SystemRoot")
         .filter(|_| cfg!(windows))

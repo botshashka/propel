@@ -53,7 +53,7 @@ inputs:
 
 outputs:
   binary:
-    description: The installed binary (`/usr/local/bin/propel-engine`).
+    description: The installed binary (`/usr/local/bin/propel-engine`, or under `PROPEL_INSTALL_DIR`).
     value: ${{ steps.install.outputs.binary }}
   version:
     description: The installed engine version (`propel-engine version --json` .version).
@@ -119,12 +119,14 @@ runs:
       id: setup
       if: inputs.run-setup == 'true'
       shell: bash
+      env:
+        BIN: ${{ steps.install.outputs.binary }}
       run: |
         set -euo pipefail
         out=$RUNNER_TEMP/propel-setup.json
         # sudo-rs ignores `sudo -E`: nothing here depends on the caller's environment.
         # shellcheck disable=SC2024 # the output belongs to the runner user, not root
-        sudo /usr/local/bin/propel-engine setup --ci --json > "$out"
+        sudo "$BIN" setup --ci --json > "$out"
         jq -c '{fresh, assets_hash, provider}' "$out"
         echo "assets-hash=$(jq -r .assets_hash "$out")" >> "$GITHUB_OUTPUT"
         # The KVM udev rule (`--ci`) leaves /dev/kvm usable by everyone.

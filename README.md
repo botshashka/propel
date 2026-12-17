@@ -4,7 +4,7 @@ A snapshot-native execution runtime for Minecraft servers.
 
 Propel boots a Minecraft server once, captures its full memory and disk state, and restores isolated instances in **60–90 ms**. Roll a live server back in place without kicking connected players, or hibernate a persistent world to **0 MB RAM** and wake it right where players left off.
 
-One static Rust binary (`propel-engine`) and a local HTTP API (`127.0.0.1:7171`), built for plugin development, parallel CI testing, minigame instancing, and serverless hosting. This repository is the engine: people use it through the `propel` CLI (`propelmc/propel`) and its modules, such as Propel Dev; integrations talk to its [HTTP API](docs/api-v1.md).
+One static Rust binary (`propel-engine`) and a local HTTP API (`127.0.0.1:7171`), built for plugin development, parallel CI testing, minigame instancing, and serverless hosting. This repository is the engine: people use it through the front door `propel` CLI and its modules, such as Propel Dev; integrations talk to its [HTTP API](docs/api-v1.md).
 
 | | |
 |---|---|

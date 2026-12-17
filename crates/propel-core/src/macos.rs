@@ -95,8 +95,8 @@ pub fn nested_capable(f: &MacFacts) -> bool {
 pub const MAX_DEFAULT_CPUS: u32 = 8;
 /// The most memory the VM gets by default (the least too, [`MIN_MEMORY_GIB`]): one 2 GiB Paper
 /// guest's 2 MiB pool and snapshot beside the L1's own needs, while leaving the Mac most of its
-/// RAM. The VM sleeps when unused (spec §5.5), and `propel-engine vm config --memory 8GiB` (or more)
-/// gives it room for more at once.
+/// RAM. The VM sleeps when unused (spec §5.5), and `propel-engine vm config --memory 8GiB` (or
+/// more) gives it room for more at once.
 pub const MAX_DEFAULT_MEMORY_GIB: u32 = 6;
 /// What macOS keeps by default.
 pub const HOST_RESERVE_GIB: u32 = 6;

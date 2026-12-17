@@ -2,7 +2,8 @@
 //!
 //! The template is a minimal *working* recipe (Paper's newest stable build, offline guest, default VM
 //! shape) with the optional sections present as comments. The EULA is never implied: without
-//! `--accept-eula` the file says `eula = false` and `propel-engine build` refuses until it is flipped.
+//! `--accept-eula` the file says `eula = false` and `propel-engine build` refuses until it is
+//! flipped.
 
 use crate::recipe::validate_snapshot_name;
 use crate::{PropelError, Result};

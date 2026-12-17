@@ -5,6 +5,9 @@ use propel_core::macos::VmShape;
 use propel_proto::ErrorCode;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+/// Where the VM's binary was before the rename to `propel-engine` (its `ppl` alias beside it).
+const PRE_RENAME_BIN: &str = "/usr/local/bin/propel";
+
 /// The bridge's status lines, collected.
 #[derive(Default)]
 struct Said(Vec<String>);
@@ -130,7 +133,8 @@ fn the_template_renders_the_shape_and_pins_a_dated_image() {
         plain,
         y.replace("nestedVirtualization: true\n", "nestedVirtualization: false\n")
     );
-    // Every slot `propel-engine serve`'s defaults may bind: the running ones and the asleep gateways.
+    // Every slot `propel-engine serve`'s defaults may bind: the running ones and the asleep
+    // gateways.
     let last =
         25600 + (8 + crate::cli::DEFAULT_MAX_ASLEEP) * u32::from(propel_core::recipe::PORTS_PER_SLOT) - 1;
     for side in ["guest", "host"] {
@@ -939,10 +943,18 @@ fn the_idle_script_writes_the_dropin_and_restarts_the_daemon() {
 fn the_install_script_is_one_line_with_the_default_idle_dropin() {
     let s = INSTALL_SCRIPT.strip_suffix('\n').unwrap();
     assert!(!s.contains('\n'), "one line, as the proven upgrade path ran");
-    assert!(s.starts_with(
-        "set -e; install -m 0755 /tmp/propel-engine.new /usr/local/bin/propel-engine; \
-         rm -f /tmp/propel-engine.new /usr/local/bin/propel /usr/local/bin/ppl;"
-    ));
+    assert!(s.starts_with(&format!(
+        "set -e; install -m 0755 {GUEST_STAGING} {GUEST_BIN}; rm -f {GUEST_STAGING};"
+    )));
+    // A drop-in still running the pre-rename binary runs this one's, its `--idle-exit` kept.
+    assert!(
+        s.contains(&format!(
+            "if grep -q '^ExecStart={PRE_RENAME_BIN} serve' {IDLE_DROPIN}; then \
+             sed 's#^ExecStart={PRE_RENAME_BIN} serve#ExecStart={GUEST_BIN} serve#' {IDLE_DROPIN} \
+             > {IDLE_DROPIN}.new; mv {IDLE_DROPIN}.new {IDLE_DROPIN}; fi;"
+        )),
+        "the pre-rename drop-in migration"
+    );
     assert!(
         s.contains(&format!(
             "fresh=; [ -e {IDLE_DROPIN} ] || {{ {}; fresh=1; }};",
@@ -953,8 +965,11 @@ fn the_install_script_is_one_line_with_the_default_idle_dropin() {
     // Enabled at boot only after `setup` wrote the unit (a fresh VM has none before).
     // A daemon that crash-looped into `start-limit-hit` (propel.socket wedged in
     // `service-start-limit-hit`) is reset first, so the restart always takes.
+    // The pre-rename binaries go only once `setup` pointed the unit at this one, so a failed
+    // setup leaves a daemon the unit can still start.
     assert!(s.ends_with(&format!(
-        "/usr/local/bin/propel-engine --quiet setup; systemctl daemon-reload; \
+        "{GUEST_BIN} --quiet setup; rm -f {PRE_RENAME_BIN} /usr/local/bin/ppl; \
+         systemctl daemon-reload; \
          systemctl reset-failed propel.socket propel.service || true; [ -z \"$fresh\" ] || {}; \
          systemctl restart propel.service",
         boot_idle(IdleTimeout::default())
@@ -1027,11 +1042,21 @@ fn the_install_script_upgrades_a_pre_rename_vm_keeping_its_idle_setting() {
     std::fs::write(unit_in(dir), "").unwrap();
     std::fs::write(dir.join("bin/propel"), "old").unwrap();
     std::fs::write(dir.join("bin/ppl"), "old").unwrap();
-    std::fs::write(dir.join("propel.new"), "#!/bin/sh\nexit 0\n").unwrap();
     let old = "# Installed by propel on macOS; change it with: propel vm config --idle-timeout DUR|off\n\
                # After 2h with no instance\n[Service]\nExecStart=\n\
                ExecStart=/usr/local/bin/propel serve --idle-exit 2h --idle-poweroff\n";
     std::fs::write(dropin_in(dir), moved(dir, old)).unwrap();
+    // A failed `setup` stops the script before the old binary goes: the unit it hasn't
+    // rewritten still names one that exists.
+    std::fs::write(dir.join("propel.new"), "#!/bin/sh\nexit 1\n").unwrap();
+    let failed = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(moved(dir, INSTALL_SCRIPT))
+        .status()
+        .unwrap();
+    assert!(!failed.success());
+    assert!(dir.join("bin/propel").exists() && dir.join("bin/ppl").exists());
+    std::fs::write(dir.join("propel.new"), "#!/bin/sh\nexit 0\n").unwrap();
     let log = sh_in(dir, INSTALL_SCRIPT);
     assert_eq!(
         std::fs::read_to_string(dropin_in(dir)).unwrap(),

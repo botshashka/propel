@@ -874,8 +874,8 @@ fn dist_one(
 /// The Lima instance the macOS bridge manages.
 const LIMA_VM: &str = "propel-vm";
 /// What runs inside the VM, as root, after the upload: `lima/install.sh`, the very script
-/// `propel-engine` runs to upgrade its daemon (install, default idle drop-in unless one exists, let it
-/// install its runtime and units, restart the daemon on it).
+/// `propel-engine` runs to upgrade its daemon (install, default idle drop-in unless one exists, let
+/// it install its runtime and units, restart the daemon on it).
 const INSTALL_SCRIPT: &str = include_str!("../../lima/install.sh");
 /// Unpacks the suite and runs `run.sh "$@"` from it (the repo-relative paths it uses resolve).
 const IT_SCRIPT: &str = "set -e; rm -rf /tmp/propel-it; mkdir -p /tmp/propel-it/work; \

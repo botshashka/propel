@@ -1,6 +1,7 @@
-//! `propel-engine spawn | reset | snap | metadata set | ls | kill | exec | logs | hibernate | wake` and `ping <INSTANCE>`
-//! (spec §5.1, §6.4): thin clients of the daemon's `/v1/instances` routes. The daemon resolves instance and snapshot
-//! arguments, holds every instance and does the retries; these commands render what it answers.
+//! `propel-engine spawn | reset | snap | metadata set | ls | kill | exec | logs | hibernate | wake`
+//! and `ping <INSTANCE>` (spec §5.1, §6.4): thin clients of the daemon's `/v1/instances` routes.
+//! The daemon resolves instance and snapshot arguments, holds every instance and does the retries;
+//! these commands render what it answers.
 //!
 //! An instance argument left out means the only running instance ([`pick`]); with none or
 //! several running, the error says which names there are.
@@ -269,8 +270,8 @@ pub fn for_client(c: &Client, mut v: Vec<Instance>) -> Vec<Instance> {
 }
 
 /// The snapshot `spawn` restores when none is named, from `<dir>/propel.toml`: its `name`, else
-/// the name its directory gives (what `propel-engine build` names it). `None` without a recipe there
-/// (the daemon's only snapshot is used then).
+/// the name its directory gives (what `propel-engine build` names it). `None` without a recipe
+/// there (the daemon's only snapshot is used then).
 pub fn default_snapshot(dir: &Path) -> Result<Option<String>> {
     let path = dir.join(propel_core::recipe::RECIPE_FILE);
     let text = match std::fs::read_to_string(&path) {

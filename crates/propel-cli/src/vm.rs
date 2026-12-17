@@ -1,7 +1,7 @@
-//! `propel-engine vm start|stop|status|shell|destroy|config|upgrade` (spec §5.1, §5.5, §5.6): managing
-//! the VM the daemon runs in — `propel-vm` (Lima) on macOS, the `propel` WSL2 distro on Windows —
-//! through its [`VmBridge`]; plus the bridge's rows of `propel-engine doctor` and the rendering of
-//! `propel-engine setup` there.
+//! `propel-engine vm start|stop|status|shell|destroy|config|upgrade` (spec §5.1, §5.5, §5.6):
+//! managing the VM the daemon runs in — `propel-vm` (Lima) on macOS, the `propel` WSL2 distro on
+//! Windows — through its [`VmBridge`]; plus the bridge's rows of `propel-engine doctor` and the
+//! rendering of `propel-engine setup` there.
 
 use crate::bridge::{IdleTimeout, Machine, Policy, SetupReport, VmBridge, VmStatus};
 use crate::cli::VmCmd;
@@ -14,8 +14,8 @@ use std::io::Write;
 use std::time::Duration;
 
 pub fn run(b: &dyn VmBridge, c: &VmCmd, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
-    // On a terminal, what takes a while (starting the VM, an upgrade's `propel-engine --quiet setup`
-    // and restart) is a live spinner phase with a timer; elsewhere, one line per message.
+    // On a terminal, what takes a while (starting the VM, an upgrade's `propel-engine --quiet
+    // setup` and restart) is a live spinner phase with a timer; elsewhere, one line per message.
     // `vm shell` hands the terminal over: no spinner there.
     let shell = matches!(c, VmCmd::Shell { .. });
     let mut sp = Spinner::transient(o.ui, o.quiet || o.json || shell, Duration::ZERO);
@@ -273,12 +273,22 @@ fn config(
 }
 
 /// Writes the idle timeout into the VM (started for it) and restarts its daemon on it: refused
-/// while instances or builds run, as the restart would end them.
+/// while instances or builds run, as the restart would end them. A daemon of another build is
+/// upgraded first ([`Policy::Strict`]).
 fn set_idle(b: &dyn VmBridge, t: IdleTimeout, say: &mut dyn FnMut(&str)) -> Result<()> {
     let vm = b.name();
     if !existing(b)?.running {
         say(&format!("Starting {vm}…"));
         b.start_vm()?;
+    }
+    // The drop-in names this build's daemon binary, which a daemon of another build may predate
+    // (`propel-engine` replaced `propel`): it is upgraded first when idle and refused when busy,
+    // as under any daemon command (the handshake alone: `run_with` holds the bridge's lock), so
+    // the restart never runs a binary the VM doesn't have.
+    if let Ok(h) = b.health()
+        && !b.current(&h)
+    {
+        b.handshake(h, Policy::Strict, say)?;
     }
     if let Some(what) = busy(b) {
         return Err(PropelError::InvalidArgument(format!(
@@ -401,8 +411,8 @@ fn show(s: &VmStatus, o: Out, out: &mut dyn Write) -> Result<()> {
     status_lines(s).into_iter().try_for_each(|l| line(out, l))
 }
 
-/// The bridge's rows of `propel-engine doctor` on macOS and Windows: the embedded daemon, the VM and
-/// its daemon (and, on WSL2, the backend it chose). No side effects: nothing is started.
+/// The bridge's rows of `propel-engine doctor` on macOS and Windows: the embedded daemon, the VM
+/// and its daemon (and, on WSL2, the backend it chose). No side effects: nothing is started.
 pub fn doctor_checks(b: &dyn VmBridge, tool_ok: bool) -> Vec<Check> {
     let (vm, kind, payload) = (b.name(), b.kind(), b.payload());
     let mut v = vec![match payload.sha256 {

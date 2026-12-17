@@ -1,5 +1,5 @@
-//! `propel-engine build` (spec §5.4): resolve → bake (cached) → boot → warmup → settle → prep → pause →
-//! snapshot-and-kill → hot tier → commit → disk tier.
+//! `propel-engine build` (spec §5.4): resolve → bake (cached) → boot → warmup → settle → prep →
+//! pause → snapshot-and-kill → hot tier → commit → disk tier.
 //!
 //! The orchestration is portable and runs against any [`Hypervisor`] and [`ImageOps`]; unit tests
 //! drive it with fakes, `kvm-it.yml` with Firecracker. Every intermediate (bake scratch, staging

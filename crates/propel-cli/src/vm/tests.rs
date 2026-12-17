@@ -1,5 +1,5 @@
-//! `propel-engine vm …`, macOS `doctor`/`setup`, and daemon commands through the bridge: the whole CLI
-//! against a fake `limactl` whose VM runs a fake daemon on the bridge's socket.
+//! `propel-engine vm …`, macOS `doctor`/`setup`, and daemon commands through the bridge: the whole
+//! CLI against a fake `limactl` whose VM runs a fake daemon on the bridge's socket.
 
 use crate::bridge::VmBridge;
 use crate::ctx::{Ctx, HostSnapshot};
@@ -425,6 +425,38 @@ fn config_sets_the_idle_timeout_inside_the_vm() {
     assert!(at("edit --tty=false propel-vm --cpus 6") < at("start --tty=false propel-vm"));
     assert!(at("start --tty=false propel-vm") < at(&two_hours));
     assert_eq!(m.lima.ssh_calls(), n + 1);
+}
+
+#[test]
+fn config_upgrades_a_daemon_of_another_build_before_the_idle_timeout() {
+    use crate::lima::idle_script;
+    // The drop-in names this build's binary (`propel-engine`), which an older VM may lack: its
+    // idle daemon is upgraded before the drop-in is written and the daemon restarted.
+    let m = Mac::running("old");
+    let r = m.run(&["vm", "config", "--idle-timeout", "2h"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.err.contains("build old → b1"), "{}", r.err);
+    assert_eq!(m.lima.fake.state().build_id.as_deref(), Some("b1"));
+    let calls = m.lima.calls();
+    let idle = format!(
+        "shell --workdir / propel-vm sudo sh -c {}",
+        idle_script("2h".parse().unwrap())
+    );
+    let at = calls.iter().position(|c| *c == idle).expect("idle script ran");
+    assert!(
+        calls[..at]
+            .iter()
+            .any(|c| c.contains("propel-engine --quiet setup")),
+        "{calls:?}"
+    );
+    // Busy: refused as for any daemon command, nothing written.
+    let m = Mac::running("old");
+    m.lima.fake.state().instances = vec![propel_core::daemon::fake::instance(1, None, "snp")];
+    let n = m.lima.ssh_calls();
+    let r = m.run(&["vm", "config", "--idle-timeout", "2h", "--json"]);
+    assert_eq!(r.code, 3, "{}", r.err);
+    assert_eq!(r.error().error.code, ErrorCode::VersionMismatch);
+    assert_eq!(m.lima.ssh_calls(), n);
 }
 
 #[test]

@@ -508,11 +508,9 @@ fn setup_human_output() {
         r.out
     );
     assert!(r.out.contains("(4 downloads, 3 MiB)"), "{}", r.out);
-    assert!(
-        r.out.contains(
-            "✓ propel group    created; added dev (log out and back in to use propel without sudo)"
-        )
-    );
+    assert!(r.out.contains(
+        "✓ propel group    created; added dev (log out and back in to use propel-engine without sudo)"
+    ));
     assert!(
         r.out
             .contains("✓ KVM access      udev rule installed (every user can open /dev/kvm)")
@@ -784,7 +782,7 @@ fn setup_on_macs_checks_then_needs_the_bridge() {
     // A context without the bridge (a fake macOS probe on Linux) can't set it up.
     assert_eq!(
         r.err,
-        "error[env_unsupported]: the Lima bridge is part of the macOS build of propel; run `propel-engine setup` on the Mac itself\n"
+        "error[env_unsupported]: the Lima bridge is part of the macOS build of propel-engine; run `propel-engine setup` on the Mac itself\n"
     );
     let r = Host::new(mac("Apple M2", "15.1", Some("limactl version 2.1.0"))).run(&["setup", "--json"]);
     assert_eq!(r.out, "");

@@ -1,5 +1,5 @@
-//! `propel-engine connect [--no-start]` (docs/api-v1.md, "Machine CLI"): where a client reaches this
-//! host's daemon, for software that talks to the HTTP API itself. One short-lived run that
+//! `propel-engine connect [--no-start]` (docs/api-v1.md, "Machine CLI"): where a client reaches
+//! this host's daemon, for software that talks to the HTTP API itself. One short-lived run that
 //! prints a [`Connection`] and exits: no proxy, nothing left running but the daemon.
 //!
 //! - **macOS, Windows** (a [`VmBridge`]): [`VmBridge::ensure`] — the VM started if it sleeps (its

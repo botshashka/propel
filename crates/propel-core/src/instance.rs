@@ -1,11 +1,11 @@
 //! Running instances (spec §3.2, §6.4): what a restored VM records about itself and the capacity
 //! each instance reserves.
 //!
-//! The daemon (`propel-engine serve`) holds every instance on a thread of its own: it restores the VM,
-//! serves its UFFD faults and slot forwarder, and releases everything when the instance is killed
-//! or its VM exits. Firecracker is forked on that thread's own `fc-spawner` thread, so a daemon
-//! killed even with SIGKILL leaves no VM behind (PDEATHSIG); the next one's reconcile removes the
-//! rest.
+//! The daemon (`propel-engine serve`) holds every instance on a thread of its own: it restores the
+//! VM, serves its UFFD faults and slot forwarder, and releases everything when the instance is
+//! killed or its VM exits. Firecracker is forked on that thread's own `fc-spawner` thread, so a
+//! daemon killed even with SIGKILL leaves no VM behind (PDEATHSIG); the next one's reconcile
+//! removes the rest.
 //!
 //! An instance directory `/run/propel/instances/ins_<ULID>/` holds:
 //!

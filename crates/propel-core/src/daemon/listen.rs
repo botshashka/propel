@@ -494,10 +494,10 @@ pub fn run(backend: Arc<dyn Backend>, cfg: &ListenConfig) -> Result<ExitReason> 
     run_until(backend, cfg, stop_signal(), |_| {})
 }
 
-/// The daemon ignores SIGPIPE: `propel-engine`'s `main` restores its default for the CLI (`propel-engine … |
-/// head` ends quietly), but in the daemon one write to a Unix socket whose peer is gone — a
-/// killed VM's vsock, an API client that hung up — would end it at once, unlogged, and systemd
-/// counts death by SIGPIPE as a clean exit. Ignored, that write fails with `EPIPE` instead.
+/// The daemon ignores SIGPIPE: `propel-engine`'s `main` restores its default for the CLI
+/// (`propel-engine … | head` ends quietly), but in the daemon one write to a Unix socket whose peer
+/// is gone — a killed VM's vsock, an API client that hung up — would end it at once, unlogged, and
+/// systemd counts death by SIGPIPE as a clean exit. Ignored, that write fails with `EPIPE` instead.
 pub fn ignore_sigpipe() {
     // SAFETY: SIG_IGN is a valid disposition; changing one is async-signal-safe and process-wide.
     #[cfg(unix)]
@@ -569,7 +569,7 @@ pub fn run_until(
             (None, None) => None,
         };
         // The token exists before either listener serves: a client that has its first answer on
-        // the socket (setup-propel, after `/v1/health`) can read the token at once.
+        // the socket (setup-engine, after `/v1/health`) can read the token at once.
         let tcp = match tcp {
             Some(l) => {
                 let addr = l.local_addr().ok();

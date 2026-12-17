@@ -1,6 +1,6 @@
-//! `propel-engine doctor` (spec §5.1, §6): the host probe and backing decision as a list of checks, each
-//! with a plain-English summary and, when it fails, the one command that fixes it. Building the
-//! report is pure; the CLI renders it as text or as the `propel.doctor/v1` JSON below.
+//! `propel-engine doctor` (spec §5.1, §6): the host probe and backing decision as a list of checks,
+//! each with a plain-English summary and, when it fails, the one command that fixes it. Building
+//! the report is pure; the CLI renders it as text or as the `propel.doctor/v1` JSON below.
 
 use crate::PropelError;
 use crate::assets::installed::InstalledAssets;
@@ -476,8 +476,8 @@ pub fn linux_report(f: &HostFacts, assets: AssetsStatus) -> DoctorReport {
     linux_report_for(f, assets, auto_backend(f))
 }
 
-/// The Linux report for `backend` (`propel-engine doctor --backend`): gVisor is checked as gVisor even
-/// where KVM works; Firecracker fails without KVM.
+/// The Linux report for `backend` (`propel-engine doctor --backend`): gVisor is checked as gVisor
+/// even where KVM works; Firecracker fails without KVM.
 pub fn linux_report_for(
     f: &HostFacts,
     assets: AssetsStatus,
@@ -799,7 +799,8 @@ pub fn windows_report(w: &crate::windows::WinFacts) -> DoctorReport {
     checks.push(if w.arch == "x86_64" && native == "x86_64" {
         check("x86_64", "x86_64", Status::Pass, "x86_64")
     } else if w.arch == "x86_64" {
-        // Windows on Arm runs this x86_64 propel-engine.exe emulated, but its WSL2 runs arm64 Linux.
+        // Windows on Arm runs this x86_64 propel-engine.exe emulated, but its WSL2 runs arm64
+        // Linux.
         check(
             "x86_64",
             "x86_64",

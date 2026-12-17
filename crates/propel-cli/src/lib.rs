@@ -1,5 +1,5 @@
-//! The `propel-engine` CLI. [`run`] is the whole program, with its output streams injected so tests can
-//! drive it in-process; `main` only wires stdio and the exit code.
+//! The `propel-engine` CLI. [`run`] is the whole program, with its output streams injected so tests
+//! can drive it in-process; `main` only wires stdio and the exit code.
 
 pub mod bridge;
 pub(crate) mod build;
@@ -63,8 +63,8 @@ impl Out {
     }
 }
 
-/// Runs `propel-engine` with `args` (including argv[0]) on the real machine and terminal; returns the
-/// exit code.
+/// Runs `propel-engine` with `args` (including argv[0]) on the real machine and terminal; returns
+/// the exit code.
 pub fn run<I, T>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> u8
 where
     I: IntoIterator<Item = T>,

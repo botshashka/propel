@@ -1,5 +1,5 @@
-//! `propel-engine debug …` (hidden): developer tools. `boot` cold-boots a server in a microVM (Linux,
-//! root); the rest talk to a running guest through its instance directory's `v.sock`.
+//! `propel-engine debug …` (hidden): developer tools. `boot` cold-boots a server in a microVM
+//! (Linux, root); the rest talk to a running guest through its instance directory's `v.sock`.
 
 use crate::cli::{
     DebugBootArgs, DebugCmd, DebugControlArgs, DebugExecArgs, DebugLogsArgs, DebugStepArgs, EgressArg,

@@ -37,7 +37,7 @@ The adapter talks to `http://127.0.0.1:7171` (`PROPEL_URL` overrides it) with th
 (the macOS bridge's copy). Without a reachable daemon the live tests are **skipped**; with
 `-Dpropel.required=true` or `PROPEL_REQUIRED=1` (CI) they fail instead.
 
-In GitHub Actions, the [`setup-propel`](../../.github/actions/setup-propel) action leaves the
+In GitHub Actions, the [`setup-engine`](../../.github/actions/setup-engine) action leaves the
 daemon running and `PROPEL_API_TOKEN` exported; `kvm-acceptance.yml` runs this example that way
 (`mvn -B -ntp -Dpropel.required=true test`). Measured numbers are in
 [`docs/acceptance-v0.1.md`](../../docs/acceptance-v0.1.md#examplesjunit-ci).

@@ -6,8 +6,8 @@
 //! lease's. Building a slot is ~10 `ip`/`iptables` commands (tens of ms each), so the pool builds
 //! every slot in the background at startup ([`SlotPool::warm`]) and keeps them across leases:
 //! between two leases a slot only forgets the previous guest's connections (`conntrack -F`).
-//! The pool's size is the daemon's instance cap (`propel-engine serve --max-instances`): a spawn that
-//! finds every slot leased is `capacity_exhausted`.
+//! The pool's size is the daemon's instance cap (`propel-engine serve --max-instances`): a spawn
+//! that finds every slot leased is `capacity_exhausted`.
 //!
 //! `reset` keeps an instance's address: it [`SlotPool::reserve`]s the slot for the new instance
 //! before it kills the old one, so the slot it frees goes to nobody else — only while the old

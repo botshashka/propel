@@ -1,6 +1,6 @@
-//! `propel-engine connect`: the whole CLI against the fake daemon on its socket or TCP listener (Linux),
-//! a scripted systemd, a hand-rolled daemon of another API version, and a fake `limactl` whose VM
-//! runs the fake daemon (macOS; the WSL2 bridge shares every flow but its primitives).
+//! `propel-engine connect`: the whole CLI against the fake daemon on its socket or TCP listener
+//! (Linux), a scripted systemd, a hand-rolled daemon of another API version, and a fake `limactl`
+//! whose VM runs the fake daemon (macOS; the WSL2 bridge shares every flow but its primitives).
 
 use crate::ctx::Ctx;
 use crate::testkit::{Daemon, FakeLima, Run, SHOW, Systemd, bridge, lima_socket, run_ctx};

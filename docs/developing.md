@@ -26,8 +26,8 @@ scripts/install-hooks.sh                    # once per clone: the git hooks in .
 scripts/pre-push.sh                         # what CI checks on a push: privacy, fmt, clippy (+ cross targets), tests, shellcheck
 cargo test --workspace
 cargo run -p propel-cli -- doctor           # what this host supports, with a fix under every failure
-cargo xtask dist                            # static guest init + propel with it embedded → target/dist/<triple>/
-sudo target/dist/<triple>/propel setup      # Linux: install runtime assets and the daemon from that build
+cargo xtask dist                            # static guest init + propel-engine with it embedded → target/dist/<triple>/
+sudo target/dist/<triple>/propel-engine setup  # Linux: install runtime assets and the daemon from that build
 cargo xtask agent --check                   # verify the guard agent jar rebuilds byte-identically
 cargo xtask flush-plugin --check            # verify the durable-mode flush plugin jar rebuilds too
 cargo xtask renew-agent --check             # the same for the random renewal agent, and try it out in its JDK
@@ -62,7 +62,7 @@ Without systemd on Linux, running `propel-engine` as root automatically starts a
 
 The binary is `propel-engine`: the daemon, the VM bridges and an internal CLI. People reach it through the front door `propel` (`propelmc/propel`), which installs modules such as Propel Dev and dispatches `propel <module> …` to them; the engine has no module dispatch of its own, and an unknown subcommand is a usage error (exit 2). Its stable machine contract is the HTTP API and the few CLI invocations [`docs/api-v1.md`](api-v1.md#machine-cli) lists.
 
-A `v*` tag runs `release.yml`: the four `propel-engine-<target>` binaries, `engine.json` (the manifest the front door installs from: version, build id, API version, each target's file and sha256, written and checked by `cargo xtask engine-manifest`), `SHA256SUMS`, and minisign signatures of both (`engine.json.minisig`, `SHA256SUMS.minisig`, by the `MINISIGN_SECRET_KEY` secret, with `MINISIGN_PASSWORD` if the key has one), in a draft release a maintainer publishes.
+A `v*` tag runs `release.yml`: the four `propel-engine-<target>` binaries, `engine.json` (the manifest the front door installs from: version, build id, API version, each target's file and sha256, written and checked by `cargo xtask engine-manifest`), `SHA256SUMS`, and minisign signatures of both (`engine.json.minisig`, `SHA256SUMS.minisig`, by the `MINISIGN_SECRET_KEY` secret, with `MINISIGN_PASSWORD` if the key has one, and checked against the committed `.github/minisign.pub`), in a draft release a maintainer publishes. A tag fails before anything is built while the secret or `.github/minisign.pub` is missing.
 
 ## macOS VM tuning (`propel-engine vm`)
 

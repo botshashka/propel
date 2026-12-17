@@ -1,5 +1,5 @@
-//! `propel-engine snapshots ls|inspect|rm|prune|warm|push|pull`: clients of the daemon's `/v1/snapshots`
-//! routes. `--json` prints the daemon's answer as it is.
+//! `propel-engine snapshots ls|inspect|rm|prune|warm|push|pull`: clients of the daemon's
+//! `/v1/snapshots` routes. `--json` prints the daemon's answer as it is.
 
 use crate::cli::SnapshotsCmd;
 use crate::client::{Client, seg};

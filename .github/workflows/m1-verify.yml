@@ -60,7 +60,7 @@ jobs:
           name: propel-m1
       - name: runner
         run: |
-          chmod +x propel
+          chmod +x propel-engine
           ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           for f in sys_vendor product_name; do echo "$f=$(sudo cat /sys/class/dmi/id/$f)"; done

@@ -218,7 +218,7 @@ jobs:
       - name: runner
         timeout-minutes: 10
         run: |
-          chmod +x propel
+          chmod +x propel-engine
           ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^MemTotal' /proc/meminfo
           ls -l /dev/kvm
@@ -300,7 +300,7 @@ jobs:
             echo "ping $i failed"
           done
           test "$ok" = 1
-          # `./sp …`: propel as root, talking to this instance.
+          # `./sp …`: propel-engine as root, talking to this instance.
           printf '#!/bin/sh\nexec sudo env PROPEL_INSTANCE_DIR=%s %s/propel-engine "$@"\n' "$(cat instance.dir)" "$PWD" > sp
           chmod +x sp
 
@@ -308,7 +308,7 @@ jobs:
         timeout-minutes: 5
         run: |
           set -euo pipefail
-          pgrep -a firecracker && pgrep -ax propel
+          pgrep -a firecracker && pgrep -ax propel-engine
           for a in 10.201.0.2:25565 127.0.0.1:25600; do
             ./propel-engine ping "$a" --json | tee -a slp.jsonl
           done
@@ -413,7 +413,7 @@ jobs:
           set -euo pipefail
           pgrep -a firecracker
           test "$(pgrep -cx firecracker)" -eq 1
-          pid=$(pgrep -x propel)
+          pid=$(pgrep -x propel-engine)
           mkdir -p instance
           sudo cp "$PROPEL_INSTANCE_DIR"/fc.log "$PROPEL_INSTANCE_DIR"/serial.log "$PROPEL_INSTANCE_DIR"/state.json instance/ || true
           t0=$(date +%s%N)
@@ -432,7 +432,7 @@ jobs:
         if: failure() || cancelled()
         run: |
           set +e
-          pgrep -a firecracker; pgrep -ax propel; pgrep -af 'sudo|propel'
+          pgrep -a firecracker; pgrep -ax propel-engine; pgrep -af 'sudo|propel'
           cat boot.err
           ip route; ip addr show pvh0
           sudo ip netns list
@@ -494,7 +494,7 @@ jobs:
       - name: runner
         timeout-minutes: 10
         run: |
-          chmod +x propel
+          chmod +x propel-engine
           ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^MemTotal' /proc/meminfo
           # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
@@ -791,7 +791,7 @@ jobs:
       - name: runner
         timeout-minutes: 10
         run: |
-          chmod +x propel
+          chmod +x propel-engine
           ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
@@ -948,7 +948,7 @@ jobs:
       - name: runner
         timeout-minutes: 10
         run: |
-          chmod +x propel
+          chmod +x propel-engine
           ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
@@ -1053,7 +1053,7 @@ jobs:
       - name: runner
         timeout-minutes: 10
         run: |
-          chmod +x propel
+          chmod +x propel-engine
           ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
@@ -1160,7 +1160,7 @@ jobs:
       - name: runner
         timeout-minutes: 10
         run: |
-          chmod +x propel
+          chmod +x propel-engine
           ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
@@ -1271,7 +1271,7 @@ jobs:
       - name: runner
         timeout-minutes: 10
         run: |
-          chmod +x propel
+          chmod +x propel-engine
           ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
@@ -1369,7 +1369,7 @@ jobs:
       - name: runner
         timeout-minutes: 10
         run: |
-          chmod +x propel
+          chmod +x propel-engine
           ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
@@ -1465,7 +1465,7 @@ jobs:
       - name: runner
         timeout-minutes: 10
         run: |
-          chmod +x propel
+          chmod +x propel-engine
           ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
@@ -1579,7 +1579,7 @@ jobs:
       - name: runner
         timeout-minutes: 10
         run: |
-          chmod +x propel
+          chmod +x propel-engine
           ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
@@ -1679,7 +1679,7 @@ jobs:
       - name: runner
         timeout-minutes: 10
         run: |
-          chmod +x propel
+          chmod +x propel-engine
           ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^(MemTotal|MemAvailable|HugePages_Total)' /proc/meminfo
           ls -l /dev/kvm
@@ -1776,7 +1776,7 @@ jobs:
       - name: runner
         timeout-minutes: 10
         run: |
-          chmod +x propel
+          chmod +x propel-engine
           ./propel-engine version
           echo "nproc=$(nproc)"; grep -E '^MemTotal' /proc/meminfo
           # A runner's apt mirror can be briefly inconsistent ("no installation candidate").

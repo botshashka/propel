@@ -8,8 +8,8 @@
 //!   [`tool`]: the host tools Propel runs (e2fsprogs, `cp`).
 //! - [`embedded`]: build-time artefacts (the jars of `guest/`, guest init).
 //! - [`probe`]: host facts and environment classification, [`backing`]: the memory-backing
-//!   decision, [`doctor`]: both as `propel-engine doctor` checks, [`macos`] / [`windows`]: the macOS
-//!   and Windows clients' requirements.
+//!   decision, [`doctor`]: both as `propel-engine doctor` checks, [`macos`] / [`windows`]: the
+//!   macOS and Windows clients' requirements.
 //! - [`assets`]: the pinned runtime assets, `assets_hash` and the asset providers;
 //!   [`setup`]: `propel-engine setup`'s host integration (group, udev rule, systemd units).
 //! - The boot stack: [`boot`] (a cold boot, end to end), [`fc`] (Firecracker's API, config,

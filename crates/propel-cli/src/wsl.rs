@@ -109,8 +109,8 @@ pub fn write_idle(t: IdleTimeout) -> String {
     write_dropin(IDLE_DROPIN, &idle_dropin(t))
 }
 
-/// What `propel-engine vm config --idle-timeout` runs inside the distro, as root: the drop-in, then the
-/// daemon restarted on it.
+/// What `propel-engine vm config --idle-timeout` runs inside the distro, as root: the drop-in, then
+/// the daemon restarted on it.
 pub fn idle_script(t: IdleTimeout) -> String {
     format!(
         "set -e; {}; systemctl daemon-reload; {}; systemctl restart propel.service",
@@ -511,7 +511,7 @@ impl WslBridge {
         match wsl_version(line) {
             Some(v) if v >= propel_core::windows::MIN_WSL => Ok(line.to_owned()),
             _ => Err(PropelError::EnvUnsupported {
-                message: format!("WSL {line:?} is too old: propel needs WSL 2.0 or later"),
+                message: format!("WSL {line:?} is too old: propel-engine needs WSL 2.0 or later"),
                 remedy: Some("`wsl --update`, then `propel-engine setup`".into()),
             }),
         }
@@ -730,7 +730,8 @@ impl VmBridge for WslBridge {
         remove_empty_dir(&self.distro_dir).map(drop)
     }
 
-    /// The mirrored token. The rootfs download stays cached: `propel-engine setup` imports it again.
+    /// The mirrored token. The rootfs download stays cached: `propel-engine setup` imports it
+    /// again.
     fn local_files(&self) -> Vec<PathBuf> {
         vec![self.token_path()]
     }
@@ -836,10 +837,10 @@ impl VmBridge for WslBridge {
         }
     }
 
-    /// `propel-engine setup` on Windows (spec §5.6): WSL 2 checked, the pinned rootfs downloaded and
-    /// imported as the `propel` distro (WSL 2), its `wsl.conf` set (systemd), this build's
-    /// daemon installed (`propel-engine setup` inside picks Firecracker where the distro has KVM, else
-    /// gVisor), its token mirrored. A second run with everything in place changes nothing (two
+    /// `propel-engine setup` on Windows (spec §5.6): WSL 2 checked, the pinned rootfs downloaded
+    /// and imported as the `propel` distro (WSL 2), its `wsl.conf` set (systemd), this build's
+    /// daemon installed (`propel-engine setup` inside picks Firecracker where the distro has KVM,
+    /// else gVisor), its token mirrored. A second run with everything in place changes nothing (two
     /// `wsl.exe` calls, one health request). `shape` is the Lima VM's: WSL2 sizes its own.
     fn setup(&self, _shape: VmShape, force: bool, say: &mut dyn FnMut(&str)) -> Result<SetupReport> {
         let t0 = Instant::now();

@@ -9,9 +9,9 @@
 //! A job is zstd-1 on 4 threads ([`crate::chunks::write_chunks_parallel`]): a 2 GiB guest in
 //! ~0.4 s on an idle host. It never competes with live VMs ([`Placement`]): where an idle cgroup
 //! can be made (`cpu.idle = 1`, beside the instances' cgroups) it runs in a helper process
-//! there (`propel-engine debug compress`), which only gets CPU no VM wants; elsewhere on the daemon's
-//! threads at nice 19. And it waits while a restore is in flight ([`Restores`]): between pages
-//! on threads, the helper stopped (`SIGSTOP`) until the restores are done.
+//! there (`propel-engine debug compress`), which only gets CPU no VM wants; elsewhere on the
+//! daemon's threads at nice 19. And it waits while a restore is in flight ([`Restores`]): between
+//! pages on threads, the helper stopped (`SIGSTOP`) until the restores are done.
 
 use crate::snapshots;
 use crate::store::Store;
@@ -385,7 +385,7 @@ pub mod helper {
             .transpose()?;
         let fd = procs.as_ref().map(AsRawFd::as_raw_fd);
         let mut cmd = std::process::Command::new(exe);
-        cmd.arg0("propel")
+        cmd.arg0("propel-engine")
             .args(["debug", "compress", "--src"])
             .arg(mem)
             .arg("--out")
@@ -446,8 +446,8 @@ pub mod helper {
     }
 }
 
-/// `propel-engine debug compress`: a helper's own side — `src` compressed into `out` (4 threads) and
-/// its index's JSON written to `index`.
+/// `propel-engine debug compress`: a helper's own side — `src` compressed into `out` (4 threads)
+/// and its index's JSON written to `index`.
 pub fn compress_file(
     src: &std::path::Path,
     out: &std::path::Path,
