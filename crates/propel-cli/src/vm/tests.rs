@@ -1090,7 +1090,7 @@ fn busy_of_takes_the_daemons_own_answer() {
     h.busy = Some(true);
     assert_eq!(
         crate::vm::busy_of(&h, &c).as_deref(),
-        Some("0 instance(s) and 0 build(s), and holds a network group or a wake in flight")
+        Some("0 instance(s) and 0 build(s), and holds a network group, a wake or a push or pull in flight")
     );
     h.busy = Some(false);
     h.instances = 2;

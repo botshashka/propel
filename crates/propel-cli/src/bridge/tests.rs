@@ -190,3 +190,16 @@ fn a_childs_exit_is_its_code_or_128_plus_its_signal() {
     assert_eq!(exit_code(std::process::ExitStatus::from_raw(9)), 137);
     assert_eq!(exit_code(std::process::ExitStatus::from_raw(2)), 130);
 }
+
+/// The token the bridges mirror is the one the daemon writes in its state directory.
+#[test]
+fn the_guest_token_is_in_the_daemons_state_directory() {
+    assert_eq!(
+        GUEST_TOKEN,
+        format!(
+            "/{}/{}",
+            propel_core::setup::STATE_DIR,
+            propel_core::daemon::listen::TOKEN_FILE
+        )
+    );
+}

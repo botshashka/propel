@@ -259,6 +259,9 @@ struct Inner {
     shut: AtomicBool,
     /// Wakes on join whose thread runs ([`durable`]'s `WakeInFlight`): `busy`.
     wakes_in_flight: AtomicUsize,
+    /// `snapshots push` and `snapshots pull` running inside their request ([`Transfer`]):
+    /// `busy`, like a background push.
+    transfers_in_flight: AtomicUsize,
     /// Instances whose metadata push is on the wire. Only held briefly: never across a guest
     /// call, so one slow guest can't stall another instance's metadata, reset or snap.
     mds: super::inflight::InFlight,
@@ -487,6 +490,7 @@ impl Supervisor {
             baseline,
             shut: AtomicBool::new(false),
             wakes_in_flight: AtomicUsize::new(0),
+            transfers_in_flight: AtomicUsize::new(0),
             mds: super::inflight::InFlight::new(),
             groups,
             prewarm: Mutex::new(None),
@@ -521,6 +525,23 @@ impl Supervisor {
             inner.start_prewarm();
         }
         Ok(Supervisor { inner })
+    }
+}
+
+/// A push or pull running inside its request, counted by `busy` until it returns: a restart,
+/// an upgrade or an uninstall would cut it off.
+struct Transfer<'a>(&'a AtomicUsize);
+
+impl<'a> Transfer<'a> {
+    fn new(count: &'a AtomicUsize) -> Transfer<'a> {
+        count.fetch_add(1, Ordering::SeqCst);
+        Transfer(count)
+    }
+}
+
+impl Drop for Transfer<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1437,7 +1458,8 @@ impl Inner {
         let live = guard(&self.table).live.len() + self.wakes_in_flight.load(Ordering::SeqCst);
         let builds = guard(&self.builds).len();
         let pushes = self.cfg.remote.as_ref().map_or(0, |r| r.pushes_pending());
-        super::busy_with(live, builds, self.disk.pending() + pushes) || !self.groups.is_empty()
+        let transfers = self.transfers_in_flight.load(Ordering::SeqCst);
+        super::busy_with(live, builds, self.disk.pending() + pushes + transfers) || !self.groups.is_empty()
     }
 
     fn health(&self) -> Health {

@@ -410,7 +410,7 @@ as an empty list).
 | `networks` | `/v1/networks`: one-way [network groups](#network-groups) | yes | yes |
 | `plugins.resolve` | `POST /v1/plugins/resolve` | yes | yes |
 | `snapshots.remote` | remote tiers: push, pull and restores paged from an [object store](#object-store) | yes | no |
-| `volumes` | `/v1/volumes`, hibernate, wake and [wake on join](#wake-on-join) | yes | no |
+| `volumes` | volumes made and used (`POST /v1/volumes`, a spawn's volume), hibernate, wake and [wake on join](#wake-on-join); listing and deleting volumes works on every backend | yes | no |
 
 What gVisor lacks is exactly what a gVisor daemon refuses with `env_unsupported`: the daemon
 checks each request against this same list.
@@ -1901,10 +1901,11 @@ matched.
 | `reconcile` | object, optional | what the startup reconcile cleaned up after the previous daemon (below) |
 | `remote` | object, optional | the [object store](#object-store), absent without one: `{store, prefix, signed, host_id, pushes_pending, leases}` (`pushes_pending`: background pushes queued or waiting to retry; `leases`: the remote leases this host renews) |
 | `features` | `[string]`, optional | the daemon's [capabilities](#capabilities-features), sorted; absent from a daemon that predates them |
-| `busy` | boolean, optional | the daemon has work a stop, an upgrade or an uninstall would end: instances, builds, background jobs, network groups (what keeps an idle-exit daemon up). Absent from a daemon that predates it: read `instances`, `prepares_in_flight` and the background jobs instead |
+| `busy` | boolean, optional | the daemon has work a stop, an upgrade or an uninstall would end: instances, builds, background jobs, network groups, a wake on join or a `snapshots push` / `pull` in progress (what keeps an idle-exit daemon up). Absent from a daemon that predates it: read `instances`, `prepares_in_flight` and the background jobs instead |
 
-The optional fields are always sent by the v0.1 daemon. They are optional only so that older
-clients and daemons stay compatible.
+The optional fields are always sent by the v0.1 daemon (`features` only when non-empty). They
+are optional only so that older clients and daemons stay compatible. The captured example below
+predates `features` and `busy`.
 
 **`reconcile`** (all integers):
 

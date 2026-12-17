@@ -94,6 +94,10 @@ remote_daemon() {
   health | jq -e --arg s "$S3_URL/$S3_BUCKET" --arg p "$S3_PREFIX" \
     '.remote.store == $s and .remote.prefix == $p and .remote.signed == true and (.remote.host_id | startswith("h_"))' > /dev/null \
     || { health | jq .remote >&2; die "the daemon doesn't report the store"; }
+  # A Firecracker daemon offers every feature, the remote tier among them.
+  health | jq -e '.backend == "firecracker" and .features == ["blobs", "guest.renew_entropy", "instances.checkpoint",
+    "instances.clock_offset", "instances.metadata", "networks", "plugins.resolve", "snapshots.remote", "volumes"]' > /dev/null \
+    || { health | jq .features >&2; die "Firecracker's Health.features"; }
 }
 
 snap_json() { sp --json snapshots inspect "$1"; }

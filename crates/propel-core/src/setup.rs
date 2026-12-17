@@ -19,9 +19,11 @@
 //! taken out again, and with `--purge` the daemon's own directories ([`STATE_DIR`],
 //! [`RUNTIME_DIR`], what the unit's `StateDirectory=` and `RuntimeDirectory=` name), never one a
 //! caller's environment points at. A purge unmounts only the daemon's own mounts (source
-//! `propel`) strictly inside them, and refuses (before anything is stopped) a directory that is
-//! itself a mount point or a symlink, one with anything else mounted inside it, or a host whose
-//! mount table can't be read: it never descends into storage that isn't Propel's.
+//! `propel`, and a crashed gVisor sandbox's `null-netns`) strictly inside them, then hands back
+//! the hugepages the daemon grew (the hot tier's files held them at its stop), and refuses
+//! (before anything is stopped) a directory that is itself a mount point or a symlink, one with
+//! anything else mounted inside it (by its path or its resolved one), or a host whose mount
+//! table can't be read: it never descends into storage that isn't Propel's.
 //!
 //! Paths are rooted at [`SystemPaths::sysroot`] (`/` for real) — the binary setup runs as too
 //! ([`SystemPaths::host`]) — and commands go through [`Runner`], so the whole flow is tested
@@ -760,15 +762,33 @@ pub fn remove(paths: &SystemPaths, run: &dyn Runner, o: &RemoveOptions) -> crate
         for m in purgeable(paths, rel)? {
             run.run(&["umount", &m.to_string_lossy()])?;
         }
+        if rel == RUNTIME_DIR {
+            // The hot tier's files held the pages the daemon grew the pool by, so its stop
+            // couldn't hand them back; unmounted, they are free, and the record of them goes
+            // with the directory.
+            crate::hugepool::release(&grown_pool(paths), 0);
+        }
         crate::fsx::remove_any(&paths.path(rel))?;
         r.purged.push(Path::new("/").join(rel));
     }
     Ok(r)
 }
 
+/// The host's 2 MiB pool with the daemon's record of what it grew ([`crate::hugepool::Pool::host`]
+/// for its [`RUNTIME_DIR`]), under the sysroot.
+fn grown_pool(paths: &SystemPaths) -> crate::hugepool::Pool {
+    crate::hugepool::Pool {
+        sysfs: paths.host(Path::new(crate::probe::HUGEPAGES_2M_SYSFS)),
+        // The static policy never grows the pool: nothing is recorded to hand back.
+        fixed: false,
+        meminfo: None,
+        ..crate::hugepool::Pool::host(&paths.path(RUNTIME_DIR))
+    }
+}
+
 /// What `--purge` unmounts before it removes the daemon's directory `rel` (under the sysroot):
-/// the daemon's own mounts (source `propel`: the hot tier's hugetlbfs and tmpfs) strictly
-/// inside it, deepest first. Refused (`env_unsupported`) when the mount table can't be read, or
+/// the daemon's own mounts strictly inside it, deepest first — source `propel` (the hot tier's
+/// hugetlbfs and tmpfs) and the `nsfs` `null-netns` a crashed gVisor sandbox's runsc left. Refused (`env_unsupported`) when the mount table can't be read, or
 /// when `rel` is a symlink or a mount point itself, or has anything else mounted inside it (by
 /// its path or, under a symlinked ancestor, its resolved one): storage of the operator's, which
 /// removing it would descend into.
@@ -800,7 +820,13 @@ pub fn purgeable(paths: &SystemPaths, rel: &str) -> crate::Result<Vec<PathBuf>> 
             return Err(refuse(format!("a mount point ({} {})", m.fstype, m.source)));
         }
         if m.point.starts_with(&dir) || m.point.starts_with(&real) {
-            if m.source != "propel" {
+            // The hot tier's, or the `null-netns` a crashed gVisor sandbox's runsc left.
+            let own = m.source == crate::snapshots::hot::MOUNT_SOURCE
+                || (m.fstype == "nsfs"
+                    && m.point
+                        .file_name()
+                        .is_some_and(|n| n == crate::gvisor::NULL_NETNS));
+            if !own {
                 return Err(refuse(format!(
                     "{} ({} {}) is mounted inside it",
                     m.point.display(),
@@ -1350,6 +1376,8 @@ mod tests {
             Path::new("/").join(STATE_DIR)
         );
         assert_eq!(Path::new("/run").join("propel"), Path::new("/").join(RUNTIME_DIR));
+        // The daemon's default run dir is the one a purge removes.
+        assert_eq!(format!("/{RUNTIME_DIR}"), crate::store::RUN_DIR);
         assert_eq!(
             Path::new(DAEMON_SOCKET).parent(),
             Some(Path::new("/").join(RUNTIME_DIR).as_path())
@@ -1712,6 +1740,13 @@ mod tests {
         let (data, run) = (paths.path(STATE_DIR), paths.path(RUNTIME_DIR));
         std::fs::create_dir_all(data.join("snapshots")).unwrap();
         std::fs::create_dir_all(run.join("hugetlbfs")).unwrap();
+        // The pool the daemon grew by 3 pages, which the hot tier's files held at its stop.
+        let sysfs = paths.host(Path::new(crate::probe::HUGEPAGES_2M_SYSFS));
+        std::fs::create_dir_all(&sysfs).unwrap();
+        for (f, v) in [("nr_hugepages", 10), ("free_hugepages", 6), ("resv_hugepages", 0)] {
+            std::fs::write(sysfs.join(f), format!("{v}\n")).unwrap();
+        }
+        std::fs::write(run.join("hugepages.grown"), "3").unwrap();
         mountinfo(
             &paths,
             &format!(
@@ -1719,6 +1754,7 @@ mod tests {
                  40 22 0:40 / {run}/shm rw - tmpfs propel rw\n\
                  42 22 0:42 / {run}/hugetlbfs rw - hugetlbfs propel rw\n\
                  41 40 0:41 / {run}/shm/x rw - tmpfs propel rw\n\
+                 44 22 0:4 net:[4026532000] {run}/instances/i1/runsc/null-netns rw - nsfs nsfs rw\n\
                  43 22 0:43 / {run}2/other rw - tmpfs tmpfs rw\n",
                 run = run.display()
             ),
@@ -1732,13 +1768,19 @@ mod tests {
         assert!(!data.exists() && !run.exists());
         let lines = r.lines();
         assert_eq!(
-            lines[lines.len() - 3..],
+            lines[lines.len() - 4..],
             [
+                format!("umount {}/instances/i1/runsc/null-netns", run.display()),
                 format!("umount {}/shm/x", run.display()),
                 format!("umount {}/shm", run.display()),
                 format!("umount {}/hugetlbfs", run.display()),
             ],
             "deepest first, after the units: {lines:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sysfs.join("nr_hugepages")).unwrap(),
+            "7",
+            "the pages the daemon grew are handed back"
         );
 
         // A failed unmount stops the purge with the directory still there.

@@ -683,17 +683,16 @@ fn unescape_mountinfo(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The source the daemon's own mounts (the hot tier's hugetlbfs and tmpfs) carry, by which
+/// `uninstall --purge` tells them from anyone else's.
+pub const MOUNT_SOURCE: &str = "propel";
+
 /// Whether `/proc/self/mountinfo` shows a `fstype` filesystem mounted exactly at `path` (which
 /// must be canonical: mountinfo records the resolved path).
 pub fn mounted(mountinfo: &str, path: &Path, fstype: &str) -> bool {
-    let want = path.to_string_lossy();
-    mountinfo.lines().any(|l| {
-        // `id parent maj:min root mountpoint opts [optional…] - fstype source superopts`
-        let mut halves = l.splitn(2, " - ");
-        let (left, right) = (halves.next().unwrap_or(""), halves.next().unwrap_or(""));
-        left.split(' ').nth(4).map(unescape_mountinfo).as_deref() == Some(want.as_ref())
-            && right.split(' ').next() == Some(fstype)
-    })
+    mounts(mountinfo)
+        .iter()
+        .any(|m| m.point == path && m.fstype == fstype)
 }
 
 /// One mount as `/proc/self/mountinfo` lists it.
@@ -702,7 +701,7 @@ pub struct Mount {
     /// Where it is mounted (decoded).
     pub point: std::path::PathBuf,
     pub fstype: String,
-    /// What was mounted: `propel` for the daemon's own hugetlbfs and tmpfs mounts.
+    /// What was mounted: [`MOUNT_SOURCE`] for the daemon's own hugetlbfs and tmpfs mounts.
     pub source: String,
 }
 
@@ -1045,7 +1044,7 @@ pub mod linux {
     /// `mount(2)` of a `fstype` named `propel` at `path` with `data`.
     fn mount(path: &Path, fstype: &str, data: &str) -> std::io::Result<()> {
         let c = |s: &str| std::ffi::CString::new(s).expect("no NUL");
-        let (src, target, ty, data) = (c("propel"), c(&path.to_string_lossy()), c(fstype), c(data));
+        let (src, target, ty, data) = (c(MOUNT_SOURCE), c(&path.to_string_lossy()), c(fstype), c(data));
         // SAFETY: plain mount(2) with NUL-terminated strings.
         let rc = unsafe {
             libc::mount(

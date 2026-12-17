@@ -146,7 +146,7 @@ pub fn busy_of(h: &propel_proto::api::Health, c: &crate::client::Client) -> Opti
         if pushes > 0 {
             format!(", pushing {pushes} snapshot(s)")
         } else if uncounted {
-            ", and holds a network group or a wake in flight".to_owned()
+            ", and holds a network group, a wake or a push or pull in flight".to_owned()
         } else {
             String::new()
         },

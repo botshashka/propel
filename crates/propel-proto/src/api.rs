@@ -252,7 +252,8 @@ pub struct Health {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
     /// The daemon's own answer to whether it has work a stop, an upgrade or an uninstall would
-    /// end (`Backend::busy`: what keeps an idle-exit daemon up, network groups included).
+    /// end (`Backend::busy`: what keeps an idle-exit daemon up, network groups, wakes and a
+    /// push or pull running in its request included).
     /// Absent from a daemon that predates it: [`Health::is_busy`] falls back to the counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub busy: Option<bool>,
@@ -283,7 +284,8 @@ pub mod features {
     pub const PLUGINS_RESOLVE: &str = "plugins.resolve";
     /// Remote snapshot tiers: push, pull and restores paged from an object store.
     pub const SNAPSHOTS_REMOTE: &str = "snapshots.remote";
-    /// `/v1/volumes`, hibernate, wake and wake-on-join.
+    /// Volumes made and used (`POST /v1/volumes`, a spawn's volume), hibernate, wake and
+    /// wake-on-join. Listing and deleting volumes works on every backend.
     pub const VOLUMES: &str = "volumes";
 
     /// What every backend offers.

@@ -424,10 +424,9 @@ pub fn delete_args(state: &Path, id: &str) -> Vec<String> {
 
 /// The mount points runsc left in `mountinfo` under `under` (its `null-netns`), deepest first.
 pub fn null_netns_mounts(mountinfo: &str, under: &Path) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = mountinfo
-        .lines()
-        .filter_map(|l| l.split_whitespace().nth(4))
-        .map(|p| PathBuf::from(p.replace("\\040", " ")))
+    let mut v: Vec<PathBuf> = crate::snapshots::hot::mounts(mountinfo)
+        .into_iter()
+        .map(|m| m.point)
         .filter(|p| p.starts_with(under) && p.file_name().is_some_and(|n| n == NULL_NETNS))
         .collect();
     v.sort();
