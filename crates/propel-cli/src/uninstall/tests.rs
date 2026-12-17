@@ -76,7 +76,8 @@ mod unix {
                 exe,
                 member: None,
                 force_gvisor: false,
-                daemon_busy: &|| false,
+                build_id: "b1",
+                daemon: &|| propel_core::setup::RunningDaemon::Stopped,
             },
         )
         .unwrap();

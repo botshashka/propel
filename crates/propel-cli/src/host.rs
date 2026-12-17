@@ -396,12 +396,15 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
     drop(sp);
     let assets_secs = t0.elapsed().as_secs_f64();
 
-    // Asked (never woken) only when a changed unit or binary needs a restart: one that has work,
-    // or can't be asked, keeps running what it runs until its next restart.
-    let daemon_busy = || match crate::connect::awake_local(ctx, None) {
-        Ok(None) => false,
-        Ok(Some((h, _))) => h.is_busy(),
-        Err(_) => true,
+    // Asked, never woken: one running another build is restarted onto this one, unless it has
+    // work or can't be asked — then it keeps running what it runs until its next restart.
+    let daemon = || match crate::connect::awake_local(ctx, None) {
+        Ok(None) => setup::RunningDaemon::Stopped,
+        Ok(Some((h, _))) => setup::RunningDaemon::Running {
+            busy: h.is_busy(),
+            build_id: h.build_id,
+        },
+        Err(_) => setup::RunningDaemon::Unknown,
     };
     let system = setup::integrate(
         &ctx.system,
@@ -412,7 +415,8 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
             exe: &ctx.exe,
             member: ctx.sudo_user.as_deref(),
             force_gvisor: a.backend == crate::cli::BackendArg::Gvisor,
-            daemon_busy: &daemon_busy,
+            build_id: env!("PROPEL_BUILD_ID_RESOLVED"),
+            daemon: &daemon,
         },
     )?;
     let elapsed = t0.elapsed();

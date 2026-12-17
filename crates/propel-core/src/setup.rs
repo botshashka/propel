@@ -10,9 +10,10 @@
 //! [`LIB_DIR`] is Propel's alone: it holds that one copy (every other file in it goes), and
 //! [`remove`] removes it with everything in it.
 //!
-//! A new unit or a new copy of the binary reaches a running daemon only on a restart, which ends
-//! its instances: setup restarts it only when [`IntegrateOptions::daemon_busy`] says it has no
-//! work, and otherwise reports the restart pending ([`SystemReport::restart_pending`]).
+//! A new unit or a new binary reaches a running daemon only on a restart, which ends its
+//! instances: setup restarts it — on a changed unit or copy, or whenever it runs another build
+//! than setup's ([`IntegrateOptions::daemon`]) — only when it has no work, and otherwise reports
+//! the restart pending ([`SystemReport::restart_pending`]), again on every run until it is done.
 //!
 //! [`remove`] is `propel uninstall`: every unit, rule, option and copy this module installs,
 //! taken out again, and with `--purge` the daemon's own directories ([`STATE_DIR`],
@@ -284,10 +285,24 @@ pub struct IntegrateOptions<'a> {
     pub member: Option<&'a str>,
     /// `setup --backend gvisor`: the unit's `serve` keeps that choice even where KVM works.
     pub force_gvisor: bool,
-    /// Whether the running daemon has work a restart would end (or can't be asked), asked only
-    /// when a changed unit or a new copy of its binary needs a restart: then it is left running
+    /// The build of `exe` (`Health.build_id`): a daemon running another one is restarted onto
+    /// it, whichever setup run copied it.
+    pub build_id: &'a str,
+    /// The running daemon, asked (never woken) once per run: whether it runs this build, and
+    /// whether it has work a restart would end — then it is left running
     /// ([`SystemReport::restart_pending`]).
-    pub daemon_busy: &'a dyn Fn() -> bool,
+    pub daemon: &'a dyn Fn() -> RunningDaemon,
+}
+
+/// What setup knows of the running daemon ([`IntegrateOptions::daemon`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunningDaemon {
+    /// Nothing runs (a socket that would start it on the next request included).
+    Stopped,
+    /// It answered `/v1/health`: its build, and whether it has work (`Health.busy`).
+    Running { build_id: String, busy: bool },
+    /// It couldn't be asked: as good as busy, never restarted.
+    Unknown,
 }
 
 impl std::fmt::Debug for IntegrateOptions<'_> {
@@ -297,6 +312,7 @@ impl std::fmt::Debug for IntegrateOptions<'_> {
             .field("exe", &self.exe)
             .field("member", &self.member)
             .field("force_gvisor", &self.force_gvisor)
+            .field("build_id", &self.build_id)
             .finish_non_exhaustive()
     }
 }
@@ -322,8 +338,9 @@ pub struct SystemReport {
     /// The root-owned copy in [`LIB_DIR`]; `None` when setup ran from a system directory.
     #[serde(default)]
     pub daemon_copy: Option<Change>,
-    /// The running daemon still runs the previous unit or binary: it was busy, so it picks up
-    /// this setup's on its next restart (`sudo systemctl restart propel.service` once idle).
+    /// The running daemon still runs the previous unit or another build: it is busy (or couldn't
+    /// be asked), so it picks up this setup's on its next restart (`sudo systemctl restart
+    /// propel.service` once idle). Reported by every setup until then.
     #[serde(default)]
     pub restart_pending: bool,
 }
@@ -403,7 +420,7 @@ pub fn daemon_exe(paths: &SystemPaths, exe: &Path) -> crate::Result<(PathBuf, Op
     let name = exe.file_name().filter(|_| plain_unix_path(exe)).ok_or_else(|| {
         PropelError::InvalidArgument(format!("{}: not an absolute path to a binary", exe.display()))
     })?;
-    let unit_path = Path::new("/").join(LIB_DIR).join(name);
+    let unit_path = PathBuf::from(format!("/{LIB_DIR}/{}", name.to_string_lossy()));
     let src = paths.host(exe);
     let bytes = std::fs::read(&src).map_err(|e| PropelError::io("read", &src, e))?;
     let copy = lib_dir(paths)?.join(name);
@@ -499,7 +516,11 @@ fn prune_lib_dir(paths: &SystemPaths, keep: Option<&std::ffi::OsStr>) -> crate::
     let mut removed = Vec::new();
     for n in names.into_iter().filter(|n| Some(n.as_os_str()) != keep) {
         crate::fsx::remove_any(&dir.join(&n))?;
-        removed.push(host.join(n));
+        removed.push(PathBuf::from(format!(
+            "{}/{}",
+            host.display(),
+            n.to_string_lossy()
+        )));
     }
     if keep.is_none() {
         std::fs::remove_dir(&dir).map_err(|e| PropelError::io("remove", &dir, e))?;
@@ -622,11 +643,20 @@ pub fn integrate(paths: &SystemPaths, run: &dyn Runner, o: &IntegrateOptions) ->
     if socket_started {
         run.run(&["systemctl", "enable", "--now", SOCKET_UNIT])?;
     }
-    // A running daemon picks up a changed unit (a moved binary) or a new copy of its binary
-    // only on a restart, which ends its instances: never while it has work.
-    let restart = units == Change::Updated || daemon_copy == Some(Change::Updated);
-    let restart_pending = restart && (o.daemon_busy)();
-    if restart && !restart_pending {
+    // A running daemon picks up a changed unit (a moved binary) or a new binary only on a
+    // restart, which ends its instances: never while it has work. One running another build is
+    // restarted onto this one whenever it is idle, so a restart a busy daemon put off (or a
+    // trusted binary upgraded in place) is caught by the next setup, not only the one that wrote.
+    let daemon = (o.daemon)();
+    let restart = units == Change::Updated
+        || daemon_copy == Some(Change::Updated)
+        || matches!(&daemon, RunningDaemon::Running { build_id, .. } if build_id != o.build_id);
+    let restart_pending = restart
+        && matches!(
+            daemon,
+            RunningDaemon::Running { busy: true, .. } | RunningDaemon::Unknown
+        );
+    if restart && matches!(daemon, RunningDaemon::Running { busy: false, .. }) {
         run.run(&["systemctl", "try-restart", SERVICE_UNIT])?;
     }
     // The unit names its binary now: an earlier setup's copy under another name (or every copy,
@@ -739,8 +769,9 @@ pub fn remove(paths: &SystemPaths, run: &dyn Runner, o: &RemoveOptions) -> crate
 /// What `--purge` unmounts before it removes the daemon's directory `rel` (under the sysroot):
 /// the daemon's own mounts (source `propel`: the hot tier's hugetlbfs and tmpfs) strictly
 /// inside it, deepest first. Refused (`env_unsupported`) when the mount table can't be read, or
-/// when `rel` is a symlink or a mount point itself, or has anything else mounted inside it:
-/// storage of the operator's, which removing it would descend into.
+/// when `rel` is a symlink or a mount point itself, or has anything else mounted inside it (by
+/// its path or, under a symlinked ancestor, its resolved one): storage of the operator's, which
+/// removing it would descend into.
 pub fn purgeable(paths: &SystemPaths, rel: &str) -> crate::Result<Vec<PathBuf>> {
     let dir = paths.path(rel);
     let host = Path::new("/").join(rel);
@@ -757,15 +788,18 @@ pub fn purgeable(paths: &SystemPaths, rel: &str) -> crate::Result<Vec<PathBuf>> 
     if dir.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(refuse("a symlink".into()));
     }
+    // The mount table names the resolved path: under a symlinked ancestor (`/var/lib` moved to
+    // other storage) a mount inside the directory is listed under where it really is.
+    let real = std::fs::canonicalize(&dir).map_err(|e| refuse(format!("can't be resolved: {e}")))?;
     let mi = paths.path("proc/self/mountinfo");
     let mountinfo = std::fs::read_to_string(&mi)
         .map_err(|e| refuse(format!("the mount table ({}) can't be read: {e}", mi.display())))?;
     let mut ours = Vec::new();
     for m in crate::snapshots::hot::mounts(&mountinfo) {
-        if m.point == dir {
+        if m.point == dir || m.point == real {
             return Err(refuse(format!("a mount point ({} {})", m.fstype, m.source)));
         }
-        if m.point.starts_with(&dir) {
+        if m.point.starts_with(&dir) || m.point.starts_with(&real) {
             if m.source != "propel" {
                 return Err(refuse(format!(
                     "{} ({} {}) is mounted inside it",
@@ -823,12 +857,23 @@ mod tests {
         std::fs::write(sock, "").unwrap();
     }
 
-    fn idle() -> bool {
-        false
+    /// The build of every test's `exe`.
+    const BUILD: &str = "b1";
+
+    /// A daemon running [`BUILD`] with no work.
+    fn idle() -> RunningDaemon {
+        RunningDaemon::Running {
+            build_id: BUILD.into(),
+            busy: false,
+        }
     }
 
-    fn busy() -> bool {
-        true
+    /// A daemon running [`BUILD`] with an instance.
+    fn busy() -> RunningDaemon {
+        RunningDaemon::Running {
+            build_id: BUILD.into(),
+            busy: true,
+        }
     }
 
     fn opts(ci: bool, member: Option<&str>) -> IntegrateOptions<'_> {
@@ -837,7 +882,8 @@ mod tests {
             exe: Path::new("/usr/local/bin/propel"),
             member,
             force_gvisor: false,
-            daemon_busy: &idle,
+            build_id: BUILD,
+            daemon: &idle,
         }
     }
 
@@ -1254,13 +1300,13 @@ mod tests {
     }
 
     #[test]
-    fn options_debug_without_the_busy_probe() {
+    fn options_debug_without_the_daemon_probe() {
         let o = opts(true, Some("u"));
-        assert!(busy() && !(o.daemon_busy)());
+        assert_eq!((o.daemon)(), idle());
         assert_eq!(
             format!("{o:?}"),
             "IntegrateOptions { ci: true, exe: \"/usr/local/bin/propel\", member: Some(\"u\"), \
-             force_gvisor: false, .. }"
+             force_gvisor: false, build_id: \"b1\", .. }"
         );
     }
 
@@ -1387,18 +1433,73 @@ mod tests {
         // A busy daemon is never restarted under its instances: the restart waits.
         std::fs::write(paths.host(&exe), b"build 3").unwrap();
         let r = Rec::default();
+        let rep = integrate(&paths, &r, &IntegrateOptions { daemon: &busy, ..o }).unwrap();
+        assert!(rep.restart_pending && rep.daemon_copy == Some(Change::Updated));
+        assert!(r.lines().is_empty(), "{:?}", r.lines());
+        assert_eq!(std::fs::read(&copy).unwrap(), b"build 3");
+
+        // Nothing changes on the next run, but the daemon still runs the build before: the
+        // restart stays pending while it is busy, and happens once it is idle.
+        let old_build = |busy| {
+            move || RunningDaemon::Running {
+                build_id: "b0".into(),
+                busy,
+            }
+        };
+        let (busy_old, idle_old) = (old_build(true), old_build(false));
+        let r = Rec::default();
         let rep = integrate(
             &paths,
             &r,
             &IntegrateOptions {
-                daemon_busy: &busy,
+                daemon: &busy_old,
                 ..o
             },
         )
         .unwrap();
-        assert!(rep.restart_pending && rep.daemon_copy == Some(Change::Updated));
+        assert_eq!(
+            (rep.daemon_copy, rep.units, rep.restart_pending),
+            (Some(Change::Unchanged), Change::Unchanged, true)
+        );
         assert!(r.lines().is_empty(), "{:?}", r.lines());
-        assert_eq!(std::fs::read(&copy).unwrap(), b"build 3");
+        let r = Rec::default();
+        let rep = integrate(
+            &paths,
+            &r,
+            &IntegrateOptions {
+                daemon: &idle_old,
+                ..o
+            },
+        )
+        .unwrap();
+        assert!(!rep.restart_pending);
+        assert_eq!(r.lines(), ["systemctl try-restart propel.service"]);
+        // A daemon that can't be asked is as good as busy; a stopped one needs no restart.
+        let unknown = || RunningDaemon::Unknown;
+        let stopped = || RunningDaemon::Stopped;
+        std::fs::write(paths.host(&exe), b"build 4").unwrap();
+        let rep = integrate(
+            &paths,
+            &Rec::default(),
+            &IntegrateOptions {
+                daemon: &unknown,
+                ..o
+            },
+        )
+        .unwrap();
+        assert!(rep.restart_pending);
+        std::fs::write(paths.host(&exe), b"build 5").unwrap();
+        let r = Rec::default();
+        let rep = integrate(
+            &paths,
+            &r,
+            &IntegrateOptions {
+                daemon: &stopped,
+                ..o
+            },
+        )
+        .unwrap();
+        assert!(!rep.restart_pending && r.lines().is_empty(), "{:?}", r.lines());
 
         // A copy or a directory whose mode drifted is repaired.
         std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o777)).unwrap();
@@ -1702,6 +1803,31 @@ mod tests {
         let e = refused("a symlink");
         assert!(e.contains("a symlink"), "{e}");
         assert!(target.exists());
+
+        // /var/lib a symlink to other storage: the mount table lists what is inside
+        // /var/lib/propel under its resolved path, and that is checked too.
+        std::fs::remove_file(&data).unwrap();
+        let lib = paths.path("var/lib");
+        let moved = paths.path("srv/lib");
+        std::fs::rename(&lib, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &lib).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let real = std::fs::canonicalize(&data).unwrap();
+        mountinfo(
+            &paths,
+            &format!(
+                "52 1 0:52 / {}/snapshots rw - nfs server:/export rw\n",
+                real.display()
+            ),
+        );
+        let e = refused("a foreign mount under the resolved path");
+        assert!(e.contains("is mounted inside it"), "{e}");
+        mountinfo(
+            &paths,
+            &format!("53 1 8:2 / {} rw - ext4 /dev/sdc1 rw\n", real.display()),
+        );
+        let e = refused("a mount point at the resolved path");
+        assert!(e.contains("a mount point (ext4 /dev/sdc1)"), "{e}");
     }
 
     #[test]

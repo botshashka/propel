@@ -448,6 +448,8 @@ fn setup_installs_then_reruns_without_downloading() {
             "udevadm settle",
             "systemctl daemon-reload",
             "systemctl enable --now propel.socket",
+            // The daemon asked which build it runs, never woken (no answer: not running).
+            "systemctl show -p ActiveState --value propel.service",
         ]
     );
     assert!(h.sysroot().join(UDEV_RULE_PATH).is_file());
@@ -479,7 +481,11 @@ fn setup_installs_then_reruns_without_downloading() {
     assert_eq!(v["system"]["member_added"], Value::Null);
     assert_eq!(v["system"]["socket_started"], false);
     assert_eq!(h.installs(), 1, "no second install");
-    assert!(h.runner.take().is_empty(), "nothing reloads when nothing changed");
+    assert_eq!(
+        h.runner.take(),
+        ["systemctl show -p ActiveState --value propel.service"],
+        "nothing reloads when nothing changed: the daemon is only asked which build it runs"
+    );
 
     // A vanished rootfs, or --force, reinstalls.
     std::fs::remove_file(h.home().join("runtime/rootfs/root.ext4")).unwrap();
@@ -621,10 +627,15 @@ fn setup_from_a_users_binary_installs_a_root_owned_copy() {
         crate::run_with(["propel", "--json", "setup"], ctx, &mut out, &mut err),
         0
     );
+    let r = json(&String::from_utf8(out).unwrap());
     assert_eq!(
-        json(&String::from_utf8(out).unwrap())["system"]["restart_pending"],
-        false,
-        "unchanged now"
+        (&r["system"]["daemon_copy"], &r["system"]["restart_pending"]),
+        (&Value::from("unchanged"), &Value::from(true)),
+        "nothing changed, but the busy daemon still runs another build"
+    );
+    assert!(
+        !h.runner.take().iter().any(|l| l.contains("try-restart")),
+        "still never restarted under its instance"
     );
 }
 
