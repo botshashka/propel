@@ -1469,6 +1469,10 @@ impl Inner {
     fn health(&self) -> Health {
         let pool = crate::hugepool::Pool::host(self.run());
         let live = guard(&self.table).live.len();
+        // Drop `builds`'s guard before `busy()` takes it again: a guard inside the `Health { … }`
+        // expression would live until the struct finishes and self-deadlock on the same thread.
+        let builds = guard(&self.builds).len();
+        let busy = self.busy();
         let reserved =
             crate::instance::linux::outstanding_here(&crate::store::instances_dir(self.run()), &[]).0;
         Health {
@@ -1499,7 +1503,7 @@ impl Inner {
                 asleep: Some(u32::try_from(self.pool.asleep()).unwrap_or(u32::MAX)),
             },
             instances: u32::try_from(live).unwrap_or(u32::MAX),
-            prepares_in_flight: u32::try_from(guard(&self.builds).len()).unwrap_or(u32::MAX),
+            prepares_in_flight: u32::try_from(builds).unwrap_or(u32::MAX),
             assets: AssetsInfo {
                 provider: self.cfg.assets.provider.to_string(),
                 assets_hash: self.cfg.assets.assets_hash.to_string(),
@@ -1518,7 +1522,7 @@ impl Inner {
             reconcile: Some(self.reconcile.clone()),
             remote: self.cfg.remote.as_ref().map(|r| r.info()),
             features: self.features.clone(),
-            busy: Some(self.busy()),
+            busy: Some(busy),
         }
     }
 }
