@@ -45,6 +45,7 @@ use crate::snapshots::{self, HotReady, hot::SystemHot};
 use crate::store::{Store, StoreLock};
 use crate::{PropelError, Result};
 use propel_proto::ErrorCode;
+use propel_proto::api::features;
 use propel_proto::api::{
     AssetsInfo, BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, CreateInstanceRequest,
     CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest, DeleteInstanceResponse,
@@ -704,7 +705,7 @@ impl Inner {
             )));
         }
         if self.pages_remotely(&m)? {
-            self.refuse_on_gvisor("a restore paged from a remote tier")?;
+            self.require(features::SNAPSHOTS_REMOTE, "a restore paged from a remote tier")?;
             return Ok(Plan {
                 m,
                 hot: None,
@@ -859,13 +860,33 @@ impl Inner {
         }
     }
 
-    /// `env_unsupported` for `what` on the gVisor backend.
-    fn refuse_on_gvisor(&self, what: &str) -> Result<()> {
+    /// `env_unsupported` for `what` unless this daemon offers `feature`: `Health.features` is
+    /// the one list both what it reports and what it refuses come from.
+    fn require(&self, feature: &str, what: &str) -> Result<()> {
+        if self.features.iter().any(|f| f == feature) {
+            return Ok(());
+        }
+        Err(PropelError::EnvUnsupported {
+            message: format!(
+                "{what} is not supported on the {} backend",
+                match self.cfg.backend {
+                    propel_proto::api::BackendId::Firecracker => "Firecracker",
+                    propel_proto::api::BackendId::Gvisor => "gVisor",
+                }
+            ),
+            remedy: Some("run the daemon on a host with KVM (the Firecracker backend)".into()),
+        })
+    }
+
+    /// `env_unsupported` for an extra `network.ports` 52 on the gVisor backend: a sandbox's
+    /// control server listens there (a constraint of the backend, not a feature).
+    fn refuse_control_port(&self) -> Result<()> {
         if self.cfg.gvisor.is_none() {
             return Ok(());
         }
         Err(PropelError::EnvUnsupported {
-            message: format!("{what} is not supported on the gVisor backend"),
+            message: "network.ports 52 (the sandbox's control port) is not supported on the gVisor backend"
+                .into(),
             remedy: Some("run the daemon on a host with KVM (the Firecracker backend)".into()),
         })
     }
@@ -878,7 +899,7 @@ impl Inner {
         };
         // However the snapshot was built (a `--rebuild-stale` of a Firecracker recipe too).
         if crate::gvisor::exposes_control(m.guest.ports.iter().map(|p| p.guest)) {
-            self.refuse_on_gvisor("network.ports 52 (the sandbox's control port)")?;
+            self.refuse_control_port()?;
         }
         let image = m
             .artifacts
@@ -1411,6 +1432,14 @@ impl Inner {
         }
     }
 
+    /// [`Backend::busy`] (see there): `Health.busy` reports the same answer.
+    fn busy(&self) -> bool {
+        let live = guard(&self.table).live.len() + self.wakes_in_flight.load(Ordering::SeqCst);
+        let builds = guard(&self.builds).len();
+        let pushes = self.cfg.remote.as_ref().map_or(0, |r| r.pushes_pending());
+        super::busy_with(live, builds, self.disk.pending() + pushes) || !self.groups.is_empty()
+    }
+
     fn health(&self) -> Health {
         let pool = crate::hugepool::Pool::host(self.run());
         let live = guard(&self.table).live.len();
@@ -1463,6 +1492,7 @@ impl Inner {
             reconcile: Some(self.reconcile.clone()),
             remote: self.cfg.remote.as_ref().map(|r| r.info()),
             features: self.features.clone(),
+            busy: Some(self.busy()),
         }
     }
 }
@@ -1640,7 +1670,7 @@ impl Backend for Supervisor {
         // A sandbox's control server is TCP on its own netns, and every slot port reaches the
         // guest: an extra port 52 would forward host users to it.
         if crate::gvisor::exposes_control(recipe.network.ports.iter().copied()) {
-            inner.refuse_on_gvisor("network.ports 52 (the sandbox's control port)")?;
+            inner.refuse_control_port()?;
         }
         let lock = convert::lock(req.lock.as_ref())?;
         let inputs = req.inputs.clone().unwrap_or_default();
@@ -1774,7 +1804,7 @@ impl Backend for Supervisor {
         // A request it would refuse never stops the disk tiers being written.
         snapshots::check_prune(req)?;
         if req.remote {
-            inner.refuse_on_gvisor("a remote tier")?;
+            inner.require(features::SNAPSHOTS_REMOTE, "a remote tier")?;
             return inner.prune_remote(req);
         }
         inner.yield_prewarm(None);
@@ -1804,12 +1834,12 @@ impl Backend for Supervisor {
     }
 
     fn push_snapshot(&self, arg: &str, req: PushRequest) -> Result<Snapshot> {
-        self.inner.refuse_on_gvisor("a remote tier")?;
+        self.inner.require(features::SNAPSHOTS_REMOTE, "a remote tier")?;
         self.inner.push_snapshot(arg, req)
     }
 
     fn pull_snapshot(&self, req: PullRequest) -> Result<(Snapshot, bool)> {
-        self.inner.refuse_on_gvisor("a remote tier")?;
+        self.inner.require(features::SNAPSHOTS_REMOTE, "a remote tier")?;
         self.inner.pull_snapshot(req)
     }
 
@@ -1835,10 +1865,13 @@ impl Backend for Supervisor {
         let inner = &self.inner;
         inner.refuse_if_shut()?;
         if req.volume.is_some() {
-            inner.refuse_on_gvisor("a durable volume")?;
+            inner.require(features::VOLUMES, "a durable volume")?;
         }
         if req.clock_offset_ms != 0 {
-            inner.refuse_on_gvisor("--clock-offset (a sandbox's clock is the host's)")?;
+            inner.require(
+                features::INSTANCES_CLOCK_OFFSET,
+                "--clock-offset (a sandbox's clock is the host's)",
+            )?;
         }
         if req.volume.is_some() {
             return inner.spawn_volume(req);
@@ -1932,7 +1965,8 @@ impl Backend for Supervisor {
 
     fn set_wake_policy(&self, arg: &str, policy: WakePolicy) -> Result<Instance> {
         self.inner.refuse_if_shut()?;
-        self.inner.refuse_on_gvisor("wake on join (durable volumes)")?;
+        self.inner
+            .require(features::VOLUMES, "wake on join (durable volumes)")?;
         let i = self.inner.set_wake_policy(arg, policy)?;
         Ok(self.inner.with_stats(i))
     }
@@ -2036,8 +2070,10 @@ impl Backend for Supervisor {
     }
 
     fn checkpoint(&self, arg: &str, req: CheckpointRequest) -> Result<CheckpointResponse> {
-        self.inner
-            .refuse_on_gvisor("snap (a checkpoint of a live instance)")?;
+        self.inner.require(
+            features::INSTANCES_CHECKPOINT,
+            "snap (a checkpoint of a live instance)",
+        )?;
         self.inner.checkpoint(arg, req)
     }
 
@@ -2229,19 +2265,20 @@ impl Backend for Supervisor {
         req: HibernateRequest,
         progress: &mut dyn FnMut(HibernatePhase, Option<String>),
     ) -> Result<Instance> {
-        self.inner.refuse_on_gvisor("hibernate (durable volumes)")?;
+        self.inner
+            .require(features::VOLUMES, "hibernate (durable volumes)")?;
         self.inner.hibernate(arg, req, progress)
     }
 
     fn wake(&self, arg: &str, req: WakeRequest) -> Result<Instance> {
-        self.inner.refuse_on_gvisor("wake (durable volumes)")?;
+        self.inner.require(features::VOLUMES, "wake (durable volumes)")?;
         self.inner.refuse_if_shut()?;
         let i = self.inner.wake(arg, req)?;
         Ok(self.inner.with_stats(i))
     }
 
     fn create_volume(&self, req: CreateVolumeRequest) -> Result<Volume> {
-        self.inner.refuse_on_gvisor("a durable volume")?;
+        self.inner.require(features::VOLUMES, "a durable volume")?;
         self.inner.create_volume(req)
     }
 
@@ -2291,11 +2328,7 @@ impl Backend for Supervisor {
     /// network is held in memory alone, so while one exists the daemon stays up (an exit would
     /// forget it, and a woken backend would come back unreachable from its proxies).
     fn busy(&self) -> bool {
-        let inner = &self.inner;
-        let live = guard(&inner.table).live.len() + inner.wakes_in_flight.load(Ordering::SeqCst);
-        let builds = guard(&inner.builds).len();
-        let pushes = inner.cfg.remote.as_ref().map_or(0, |r| r.pushes_pending());
-        super::busy_with(live, builds, inner.disk.pending() + pushes) || !inner.groups.is_empty()
+        self.inner.busy()
     }
 
     fn shutdown(&self) {

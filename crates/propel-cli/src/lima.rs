@@ -53,6 +53,8 @@ use std::time::{Duration, Instant};
 
 /// The Lima instance.
 pub const VM: &str = "propel-vm";
+/// How a missing `limactl` is installed (the remedy that marks it missing).
+pub const INSTALL_LIMA: &str = "brew install lima";
 /// Where [`TEMPLATE`] forwards the daemon's token-authenticated TCP listener on the Mac.
 pub const API: &str = "127.0.0.1:7171";
 /// The Lima template (spec §5.5); `@@CPUS@@`, `@@MEMORY_GIB@@` and `@@DISK_GIB@@` are filled by
@@ -164,7 +166,7 @@ impl RealLimactl {
         if e.kind() == std::io::ErrorKind::NotFound {
             PropelError::EnvUnsupported {
                 message: format!("{} is not installed (or not on PATH)", self.program.display()),
-                remedy: Some("brew install lima".into()),
+                remedy: Some(INSTALL_LIMA.into()),
             }
         } else {
             PropelError::Internal(format!("running {}: {e}", self.program.display()))
@@ -427,9 +429,19 @@ impl VmBridge for Bridge {
         format!("http://{API}")
     }
 
-    /// `LIMA_HOME`: Lima's own state (its SSH keys and config) besides the deleted VM.
-    fn state_dirs(&self) -> Vec<PathBuf> {
-        vec![self.lima_home.clone()]
+    /// `LIMA_HOME` (`~/.propel/lima`, Propel's own): Lima's state (its SSH keys and config)
+    /// besides the deleted VM.
+    fn purge_state(&self) -> Result<Vec<PathBuf>> {
+        if self.lima_home.symlink_metadata().is_err() {
+            return Ok(Vec::new());
+        }
+        propel_core::fsx::remove_any(&self.lima_home)?;
+        Ok(vec![self.lima_home.clone()])
+    }
+
+    /// `limactl` missing ([`RealLimactl`]'s spawn error).
+    fn tool_missing(&self, e: &PropelError) -> bool {
+        matches!(e, PropelError::EnvUnsupported { remedy: Some(r), .. } if r == INSTALL_LIMA)
     }
 
     fn machine(&self) -> Result<Option<Machine>> {
@@ -450,7 +462,7 @@ impl VmBridge for Bridge {
 
     fn local_files(&self) -> Vec<PathBuf> {
         vec![
-            self.home.join(TOKEN_FILE),
+            self.token_path(),
             self.home.join(PAYLOAD_FILE),
             self.lima_home.join(RENDERED),
         ]
@@ -596,7 +608,7 @@ impl VmBridge for Bridge {
             self.start_vm()?;
             started = true;
         }
-        let token = self.home.join(TOKEN_FILE);
+        let token = self.token_path();
         // A mirrored token means a daemon was installed: one the VM just started gets time to
         // answer (its socket forward comes up after `limactl start` returns).
         let current = !force

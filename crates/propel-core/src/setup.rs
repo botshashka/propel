@@ -4,13 +4,28 @@
 //! on a change, so a second `setup` touches nothing.
 //!
 //! Root never runs a binary a user can replace: the service's `ExecStart` names the binary setup
-//! ran as only when it sits in a root-owned system directory ([`TRUSTED_BIN_DIRS`]); otherwise
-//! ([`daemon_exe`]) setup installs a root-owned `0755` copy in [`LIB_DIR`] (temp + rename) and
-//! the unit runs that. [`remove`] is `propel uninstall`: every unit, rule, option and copy this
-//! module installs, taken out again (and, with `--purge`, the daemon's data).
+//! ran as only when it is a root-owned file, writable by root alone, directly in a root-owned
+//! system directory ([`TRUSTED_BIN_DIRS`], [`trusted_exe`]); otherwise ([`daemon_exe`]) setup
+//! installs a root-owned `0755` copy in [`LIB_DIR`] (temp + rename) and the unit runs that.
+//! [`LIB_DIR`] is Propel's alone: it holds that one copy (every other file in it goes), and
+//! [`remove`] removes it with everything in it.
 //!
-//! Paths are rooted at [`SystemPaths::sysroot`] (`/` for real) and commands go through
-//! [`Runner`], so the whole flow is tested against a temp dir and a recording runner.
+//! A new unit or a new copy of the binary reaches a running daemon only on a restart, which ends
+//! its instances: setup restarts it only when [`IntegrateOptions::daemon_busy`] says it has no
+//! work, and otherwise reports the restart pending ([`SystemReport::restart_pending`]).
+//!
+//! [`remove`] is `propel uninstall`: every unit, rule, option and copy this module installs,
+//! taken out again, and with `--purge` the daemon's own directories ([`STATE_DIR`],
+//! [`RUNTIME_DIR`], what the unit's `StateDirectory=` and `RuntimeDirectory=` name), never one a
+//! caller's environment points at. A purge unmounts only the daemon's own mounts (source
+//! `propel`) strictly inside them, and refuses (before anything is stopped) a directory that is
+//! itself a mount point or a symlink, one with anything else mounted inside it, or a host whose
+//! mount table can't be read: it never descends into storage that isn't Propel's.
+//!
+//! Paths are rooted at [`SystemPaths::sysroot`] (`/` for real) — the binary setup runs as too
+//! ([`SystemPaths::host`]) — and commands go through [`Runner`], so the whole flow is tested
+//! against a temp dir and a recording runner. A unit names its binary as a Unix path on every
+//! host the client builds for (a Windows test reads `/usr/local/bin/propel` the same way).
 
 use crate::PropelError;
 use serde::{Deserialize, Serialize};
@@ -18,8 +33,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const GROUP: &str = "propel";
-/// The daemon's API socket (the socket unit listens there).
+/// The daemon's API socket (the socket unit listens there), in [`RUNTIME_DIR`].
 pub const DAEMON_SOCKET: &str = "/run/propel/propel.sock";
+/// The daemon's state: snapshots, images, volumes, its API token. The service unit's
+/// `StateDirectory=` names it, and `uninstall --purge` removes it.
+pub const STATE_DIR: &str = "var/lib/propel";
+/// The daemon's runtime directory: its socket, the hot tier's mounts, staging. The service
+/// unit's `RuntimeDirectory=` names it, and `uninstall --purge` removes it.
+pub const RUNTIME_DIR: &str = "run/propel";
 pub const UDEV_RULE_PATH: &str = "etc/udev/rules.d/99-propel-kvm.rules";
 pub const SERVICE_PATH: &str = "etc/systemd/system/propel.service";
 pub const SOCKET_PATH: &str = "etc/systemd/system/propel.socket";
@@ -96,15 +117,18 @@ KillMode=mixed
 TimeoutStopSec={STOP_TIMEOUT_SECS}
 LimitNOFILE=65536
 Restart=on-failure
-StateDirectory=propel
-RuntimeDirectory=propel
+StateDirectory={state}
+RuntimeDirectory={runtime}
 RuntimeDirectoryPreserve=yes
 
 [Install]
 WantedBy=multi-user.target
 ",
         exe.display(),
-        if force_gvisor { " --backend gvisor" } else { "" }
+        if force_gvisor { " --backend gvisor" } else { "" },
+        // systemd names them relative to `/var/lib` and `/run`.
+        state = STATE_DIR.trim_start_matches("var/lib/"),
+        runtime = RUNTIME_DIR.trim_start_matches("run/"),
     )
 }
 
@@ -125,6 +149,11 @@ impl Change {
 /// Runs a host command.
 pub trait Runner {
     fn run(&self, argv: &[&str]) -> crate::Result<()>;
+    /// [`Runner::run`], answering with the command's standard output. A runner that captures
+    /// nothing (a test's) answers with none.
+    fn output(&self, argv: &[&str]) -> crate::Result<String> {
+        self.run(argv).map(|()| String::new())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -168,6 +197,10 @@ impl Runner for RecordingRunner {
 
 impl Runner for RealRunner {
     fn run(&self, argv: &[&str]) -> crate::Result<()> {
+        self.output(argv).map(drop)
+    }
+
+    fn output(&self, argv: &[&str]) -> crate::Result<String> {
         let (prog, args) = argv
             .split_first()
             .ok_or_else(|| PropelError::internal("an empty command line"))?;
@@ -184,7 +217,7 @@ impl Runner for RealRunner {
                 _ => PropelError::Internal(format!("run {prog}: {e}")),
             })?;
         if out.status.success() {
-            Ok(())
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         } else {
             Err(PropelError::Internal(format!(
                 "{} failed ({}): {}",
@@ -213,18 +246,59 @@ impl SystemPaths {
     pub fn path(&self, rel: &str) -> PathBuf {
         self.sysroot.join(rel)
     }
+
+    /// Host path `p` (absolute, as a unit names it) under the sysroot.
+    pub fn host(&self, p: &Path) -> PathBuf {
+        self.sysroot.join(p.strip_prefix("/").unwrap_or(p))
+    }
+
+    /// The owner `(uid, gid)` of what only root may change: root's on the host; a test
+    /// sysroot's own owner (a test can't make root's files).
+    #[cfg(unix)]
+    pub fn root_owner(&self) -> (u32, u32) {
+        use std::os::unix::fs::MetadataExt;
+        if self.sysroot == Path::new("/") {
+            return (0, 0);
+        }
+        std::fs::metadata(&self.sysroot).map_or((0, 0), |m| (m.uid(), m.gid()))
+    }
 }
 
-#[derive(Debug, Clone)]
-pub struct IntegrateOptions {
+/// Whether `p` is an absolute Unix path of plain components (no prefix, empty, `.` or `..`
+/// component, no `\`), as a unit's `ExecStart` must name a binary — read from its text, the
+/// same on every host the client builds for.
+pub fn plain_unix_path(p: &Path) -> bool {
+    p.to_str().and_then(|s| s.strip_prefix('/')).is_some_and(|rest| {
+        rest.split('/')
+            .all(|c| !c.is_empty() && c != "." && c != ".." && !c.contains('\\'))
+    })
+}
+
+#[derive(Clone, Copy)]
+pub struct IntegrateOptions<'a> {
     pub ci: bool,
-    /// The `propel` binary setup runs as: the service runs it, or its root-owned copy
-    /// ([`daemon_exe`]). Absolute and canonical.
-    pub exe: PathBuf,
+    /// The `propel` binary setup runs as (a host path, read under the sysroot): the service
+    /// runs it, or its root-owned copy ([`daemon_exe`]). Absolute and canonical.
+    pub exe: &'a Path,
     /// `$SUDO_USER`: added to the `propel` group so it can reach the daemon socket.
-    pub member: Option<String>,
+    pub member: Option<&'a str>,
     /// `setup --backend gvisor`: the unit's `serve` keeps that choice even where KVM works.
     pub force_gvisor: bool,
+    /// Whether the running daemon has work a restart would end (or can't be asked), asked only
+    /// when a changed unit or a new copy of its binary needs a restart: then it is left running
+    /// ([`SystemReport::restart_pending`]).
+    pub daemon_busy: &'a dyn Fn() -> bool,
+}
+
+impl std::fmt::Debug for IntegrateOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IntegrateOptions")
+            .field("ci", &self.ci)
+            .field("exe", &self.exe)
+            .field("member", &self.member)
+            .field("force_gvisor", &self.force_gvisor)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +322,10 @@ pub struct SystemReport {
     /// The root-owned copy in [`LIB_DIR`]; `None` when setup ran from a system directory.
     #[serde(default)]
     pub daemon_copy: Option<Change>,
+    /// The running daemon still runs the previous unit or binary: it was busy, so it picks up
+    /// this setup's on its next restart (`sudo systemctl restart propel.service` once idle).
+    #[serde(default)]
+    pub restart_pending: bool,
 }
 
 /// KVM's ignored-MSR reports, turned off for the running module and for every later load.
@@ -277,53 +355,157 @@ impl SystemReport {
     }
 }
 
-/// Whether root may run `exe` where it is: an absolute path with nothing but plain components,
-/// directly in one of [`TRUSTED_BIN_DIRS`].
-pub fn trusted_exe(exe: &Path) -> bool {
-    use std::path::Component;
-    exe.is_absolute()
-        && exe
-            .components()
-            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
-        && exe
-            .parent()
-            .is_some_and(|d| TRUSTED_BIN_DIRS.iter().any(|t| d == Path::new(t)))
+/// Whether root may run `exe` where it is: a [`plain_unix_path`] directly in one of
+/// [`TRUSTED_BIN_DIRS`], a regular file in a directory that only root can change ([`root_only`]).
+pub fn trusted_exe(paths: &SystemPaths, exe: &Path) -> bool {
+    let Some(dir) = exe.parent().filter(|_| plain_unix_path(exe)) else {
+        return false;
+    };
+    TRUSTED_BIN_DIRS.iter().any(|t| dir == Path::new(t))
+        && root_only(paths, &paths.host(exe), false)
+        && root_only(paths, &paths.host(dir), true)
+}
+
+/// Whether `p` (under the sysroot) is a regular file (`dir`: a directory), not a symlink, that
+/// only root can change: [`root_only_bits`]. Elsewhere than Unix only its kind is checked.
+fn root_only(paths: &SystemPaths, p: &Path, dir: bool) -> bool {
+    let Ok(m) = std::fs::symlink_metadata(p) else {
+        return false;
+    };
+    if (dir && !m.is_dir()) || (!dir && !m.is_file()) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        root_only_bits(m.uid(), m.mode(), paths.root_owner().0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = paths;
+        true
+    }
+}
+
+/// Owned by `root` (the uid) and neither group- nor world-writable.
+pub fn root_only_bits(uid: u32, mode: u32, root: u32) -> bool {
+    uid == root && mode & 0o022 == 0
 }
 
 /// The binary the service runs for `exe` (as the unit names it), and its copy's change:
 /// `exe` itself when [`trusted_exe`], else `/usr/local/lib/propel/<its name>`, written (root's,
 /// `0755`, temp + rename) unless it already holds exactly `exe`'s bytes with that mode and owner.
+/// [`LIB_DIR`] is made (or repaired to) a root-owned `0755` directory first.
 pub fn daemon_exe(paths: &SystemPaths, exe: &Path) -> crate::Result<(PathBuf, Option<Change>)> {
-    if trusted_exe(exe) {
+    if trusted_exe(paths, exe) {
         return Ok((exe.to_path_buf(), None));
     }
-    let name = exe.file_name().filter(|_| exe.is_absolute()).ok_or_else(|| {
+    let name = exe.file_name().filter(|_| plain_unix_path(exe)).ok_or_else(|| {
         PropelError::InvalidArgument(format!("{}: not an absolute path to a binary", exe.display()))
     })?;
     let unit_path = Path::new("/").join(LIB_DIR).join(name);
-    let copy = paths.path(LIB_DIR).join(name);
-    let bytes = std::fs::read(exe).map_err(|e| PropelError::io("read", exe, e))?;
+    let src = paths.host(exe);
+    let bytes = std::fs::read(&src).map_err(|e| PropelError::io("read", &src, e))?;
+    let copy = lib_dir(paths)?.join(name);
     let change = match std::fs::symlink_metadata(&copy) {
-        Ok(m) if m.is_file() && root_exe(&m) && std::fs::read(&copy).is_ok_and(|b| b == bytes) => {
+        Ok(m) if m.is_file() && root_exe(paths, &m) && std::fs::read(&copy).is_ok_and(|b| b == bytes) => {
             return Ok((unit_path, Some(Change::Unchanged)));
         }
         Ok(_) => Change::Updated,
         Err(_) => Change::Created,
     };
     crate::fsx::write_atomic(&copy, &bytes, 0o755)?;
-    if crate::is_root() {
-        crate::fsx::lchown(&copy, Some(0), Some(0)).map_err(|e| PropelError::io("chown", &copy, e))?;
-    }
+    root_own(paths, &copy)?;
     Ok((unit_path, Some(change)))
 }
 
-/// `0755` and root's (only root can own a file root's: elsewhere the owner isn't checked).
-fn root_exe(m: &std::fs::Metadata) -> bool {
+/// [`LIB_DIR`] under the sysroot, created if it isn't there and repaired to a root-owned `0755`
+/// directory; refused when it is anything but a directory (a symlink included).
+fn lib_dir(paths: &SystemPaths) -> crate::Result<PathBuf> {
+    let dir = paths.path(LIB_DIR);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() => {
+            if !root_exe(paths, &m) {
+                crate::fsx::chmod(&dir, 0o755)?;
+                root_own(paths, &dir)?;
+            }
+        }
+        Ok(_) => {
+            return Err(PropelError::EnvUnsupported {
+                message: format!(
+                    "/{LIB_DIR} is not a directory: Propel keeps the root-owned copy of the daemon's binary there"
+                ),
+                remedy: Some(format!("remove /{LIB_DIR}, then `sudo propel setup` again")),
+            });
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&dir).map_err(|e| PropelError::io("create", &dir, e))?;
+            crate::fsx::chmod(&dir, 0o755)?;
+            root_own(paths, &dir)?;
+        }
+        Err(e) => return Err(PropelError::io("stat", &dir, e)),
+    }
+    Ok(dir)
+}
+
+/// `chown -h` to [`SystemPaths::root_owner`] (Unix).
+fn root_own(paths: &SystemPaths, p: &Path) -> crate::Result<()> {
     #[cfg(unix)]
-    let owner = !crate::is_root() || std::os::unix::fs::MetadataExt::uid(m) == 0;
+    {
+        let (uid, gid) = paths.root_owner();
+        crate::fsx::lchown(p, Some(uid), Some(gid)).map_err(|e| PropelError::io("chown", p, e))
+    }
     #[cfg(not(unix))]
-    let owner = true;
+    {
+        let _ = (paths, p);
+        Ok(())
+    }
+}
+
+/// Exactly `0755` and root's.
+fn root_exe(paths: &SystemPaths, m: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    let owner = std::os::unix::fs::MetadataExt::uid(m) == paths.root_owner().0;
+    #[cfg(not(unix))]
+    let owner = {
+        let _ = paths;
+        true
+    };
     owner && crate::fsx::mode_of(m) & 0o7777 == 0o755
+}
+
+/// Keeps [`LIB_DIR`] to the copy the unit runs (`keep`, a name in it): every other entry (an
+/// earlier setup's copy under another name, a crashed write's temp file) is removed, and with
+/// nothing to keep the directory too. What it removed, as the host names it.
+fn prune_lib_dir(paths: &SystemPaths, keep: Option<&std::ffi::OsStr>) -> crate::Result<Vec<PathBuf>> {
+    let dir = paths.path(LIB_DIR);
+    let host = Path::new("/").join(LIB_DIR);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() => {}
+        // Not ours to follow (a symlink's target): the entry itself goes.
+        Ok(_) => {
+            crate::fsx::remove_any(&dir)?;
+            return Ok(vec![host]);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(PropelError::io("stat", &dir, e)),
+    }
+    let entries = std::fs::read_dir(&dir).map_err(|e| PropelError::io("list", &dir, e))?;
+    let mut names = entries
+        .map(|e| e.map(|e| e.file_name()))
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|e| PropelError::io("list", &dir, e))?;
+    names.sort();
+    let mut removed = Vec::new();
+    for n in names.into_iter().filter(|n| Some(n.as_os_str()) != keep) {
+        crate::fsx::remove_any(&dir.join(&n))?;
+        removed.push(host.join(n));
+    }
+    if keep.is_none() {
+        std::fs::remove_dir(&dir).map_err(|e| PropelError::io("remove", &dir, e))?;
+        removed.push(host);
+    }
+    Ok(removed)
 }
 
 /// `(group exists, user is a member)` from `/etc/group` text.
@@ -388,7 +570,7 @@ impl Staged {
 /// Applies the host integration. Idempotent.
 pub fn integrate(paths: &SystemPaths, run: &dyn Runner, o: &IntegrateOptions) -> crate::Result<SystemReport> {
     let etc_group = std::fs::read_to_string(paths.path("etc/group")).unwrap_or_default();
-    let member = o.member.as_deref().filter(|u| !u.is_empty() && *u != "root");
+    let member = o.member.filter(|u| !u.is_empty() && *u != "root");
     let (exists, is_member) = group_membership(&etc_group, GROUP, member);
     let group = if exists {
         Change::Unchanged
@@ -419,7 +601,7 @@ pub fn integrate(paths: &SystemPaths, run: &dyn Runner, o: &IntegrateOptions) ->
 
     let kvm_msr_reports = quiet_msr_reports(paths)?;
 
-    let (daemon_exe, daemon_copy) = daemon_exe(paths, &o.exe)?;
+    let (daemon_exe, daemon_copy) = daemon_exe(paths, o.exe)?;
     let (s, staged) = Staged::default().ensure(
         &paths.path(SERVICE_PATH),
         &service_unit(&daemon_exe, o.force_gvisor),
@@ -441,23 +623,19 @@ pub fn integrate(paths: &SystemPaths, run: &dyn Runner, o: &IntegrateOptions) ->
         run.run(&["systemctl", "enable", "--now", SOCKET_UNIT])?;
     }
     // A running daemon picks up a changed unit (a moved binary) or a new copy of its binary
-    // only on a restart.
-    if units == Change::Updated || daemon_copy == Some(Change::Updated) {
+    // only on a restart, which ends its instances: never while it has work.
+    let restart = units == Change::Updated || daemon_copy == Some(Change::Updated);
+    let restart_pending = restart && (o.daemon_busy)();
+    if restart && !restart_pending {
         run.run(&["systemctl", "try-restart", SERVICE_UNIT])?;
     }
-    // The unit runs a system binary now: an earlier setup's copy of it is left to no one.
-    if daemon_copy.is_none()
-        && let Some(name) = daemon_exe.file_name()
-        && !daemon_exe.starts_with(Path::new("/").join(LIB_DIR))
-    {
-        let stale = paths.path(LIB_DIR).join(name);
-        match std::fs::remove_file(&stale) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(PropelError::io("remove", &stale, e));
-            }
-            _ => {}
-        }
-    }
+    // The unit names its binary now: an earlier setup's copy under another name (or every copy,
+    // when it runs a system binary) is left to no one. A running daemon keeps its open file.
+    let keep = daemon_exe
+        .parent()
+        .filter(|d| *d == Path::new("/").join(LIB_DIR))
+        .and(daemon_exe.file_name());
+    prune_lib_dir(paths, keep)?;
     Ok(SystemReport {
         group,
         member_added,
@@ -467,15 +645,15 @@ pub fn integrate(paths: &SystemPaths, run: &dyn Runner, o: &IntegrateOptions) ->
         socket_started,
         daemon_exe,
         daemon_copy,
+        restart_pending,
     })
 }
 
 /// What [`remove`] takes out besides the units and the host files it always removes.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct RemoveOptions {
-    /// `--purge`: the daemon's data and runtime directories (`/var/lib/propel`,
-    /// `/run/propel`), each unmounted of whatever the daemon mounted inside it, then removed.
-    pub purge: Vec<PathBuf>,
+    /// `--purge`: the daemon's own directories, [`STATE_DIR`] and [`RUNTIME_DIR`] ([`purgeable`]).
+    pub purge: bool,
 }
 
 /// What [`remove`] did.
@@ -485,26 +663,27 @@ pub struct RemoveReport {
     pub units: Vec<String>,
     /// Every file and directory removed, as the host names it.
     pub removed: Vec<PathBuf>,
-    /// The `--purge` directories removed.
+    /// The `--purge` directories removed, as the host names them.
     pub purged: Vec<PathBuf>,
 }
 
-/// The binary a service unit's `ExecStart` runs.
-pub fn unit_exe(unit: &str) -> Option<PathBuf> {
-    // As systemd reads it: each `ExecStart=` replaces the last, an empty one clears it.
-    unit.lines()
-        .filter_map(|l| l.trim().strip_prefix("ExecStart="))
-        .fold(None, |_, cmd| cmd.split_whitespace().next().map(PathBuf::from))
-}
-
 /// `propel uninstall` on Linux, the reverse of [`integrate`] (the `propel` group stays, as its
-/// members may still be in it): the units stopped, disabled and removed with their drop-ins,
-/// the udev rule (udev reloaded) and the modprobe option, and the root-owned copy of the binary
-/// in [`LIB_DIR`] the unit ran; then, with [`RemoveOptions::purge`], the daemon's data. Absent
-/// pieces are skipped, so a second run removes nothing.
+/// members may still be in it): the units stopped and disabled, [`LIB_DIR`] removed with every
+/// copy of the binary in it (before the units, so a failure leaves them to say there is more to
+/// remove), the units removed with their drop-ins and links, the udev rule (udev reloaded and
+/// `/dev/kvm` given its default mode back) and the modprobe option; then, with
+/// [`RemoveOptions::purge`], the daemon's own directories — checked ([`purgeable`]) before
+/// anything is stopped, so a refusal leaves everything in place. Absent pieces are skipped, so
+/// a second run removes nothing.
 pub fn remove(paths: &SystemPaths, run: &dyn Runner, o: &RemoveOptions) -> crate::Result<RemoveReport> {
+    let purge: Vec<&str> = [STATE_DIR, RUNTIME_DIR]
+        .into_iter()
+        .filter(|rel| o.purge && paths.path(rel).symlink_metadata().is_ok())
+        .collect();
+    for rel in &purge {
+        purgeable(paths, rel)?;
+    }
     let mut r = RemoveReport::default();
-    let service = std::fs::read_to_string(paths.path(SERVICE_PATH)).ok();
     for (unit, rel) in [(SOCKET_UNIT, SOCKET_PATH), (SERVICE_UNIT, SERVICE_PATH)] {
         if paths.path(rel).exists() {
             r.units.push(unit.to_owned());
@@ -515,6 +694,7 @@ pub fn remove(paths: &SystemPaths, run: &dyn Runner, o: &RemoveOptions) -> crate
         argv.extend(r.units.iter().map(String::as_str));
         run.run(&argv)?;
     }
+    r.removed = prune_lib_dir(paths, None)?;
     let mut gone = |rel: &str| -> crate::Result<bool> {
         let p = paths.path(rel);
         if p.symlink_metadata().is_err() {
@@ -536,61 +716,69 @@ pub fn remove(paths: &SystemPaths, run: &dyn Runner, o: &RemoveOptions) -> crate
     }
     let udev_gone = gone(UDEV_RULE_PATH)?;
     gone(KVM_MODPROBE_PATH)?;
-    let copy = service
-        .as_deref()
-        .and_then(unit_exe)
-        .filter(|e| e.parent() == Some(&Path::new("/").join(LIB_DIR)))
-        .and_then(|e| {
-            e.file_name()
-                .map(|n| format!("{LIB_DIR}/{}", n.to_string_lossy()))
-        });
-    if let Some(rel) = copy {
-        gone(&rel)?;
-    }
-    // Nothing else of ours lives there: an empty directory goes too.
-    if std::fs::remove_dir(paths.path(LIB_DIR)).is_ok() {
-        r.removed.push(Path::new("/").join(LIB_DIR));
-    }
     if units_gone {
         run.run(&["systemctl", "daemon-reload"])?;
     }
     if udev_gone {
+        // As setup applied it: the node gets its default mode back now, not at the next boot.
         run.run(&["udevadm", "control", "--reload-rules"])?;
+        run.run(&["udevadm", "trigger", "--name-match=kvm"])?;
+        run.run(&["udevadm", "settle"])?;
     }
-    for dir in &o.purge {
-        purge(paths, run, dir)?;
-        if dir.symlink_metadata().is_ok() {
-            crate::fsx::remove_any(dir)?;
-            r.purged.push(dir.clone());
+    for rel in purge {
+        // Again now that the daemon is stopped: what it mounted, it may have unmounted.
+        for m in purgeable(paths, rel)? {
+            run.run(&["umount", &m.to_string_lossy()])?;
         }
+        crate::fsx::remove_any(&paths.path(rel))?;
+        r.purged.push(Path::new("/").join(rel));
     }
     Ok(r)
 }
 
-/// Unmounts everything mounted inside `dir` (the hot tier's hugetlbfs and tmpfs), deepest
-/// first; refuses a directory too close to `/` to be the daemon's own.
-fn purge(paths: &SystemPaths, run: &dyn Runner, dir: &Path) -> crate::Result<()> {
-    use std::path::Component;
-    let depth = dir
-        .components()
-        .filter(|c| matches!(c, Component::Normal(_)))
-        .count();
-    if !dir.is_absolute() || depth < 2 || dir.components().any(|c| c == Component::ParentDir) {
-        return Err(PropelError::InvalidArgument(format!(
-            "{}: not a directory `--purge` removes (it must be absolute and at least two levels below /)",
-            dir.display()
-        )));
+/// What `--purge` unmounts before it removes the daemon's directory `rel` (under the sysroot):
+/// the daemon's own mounts (source `propel`: the hot tier's hugetlbfs and tmpfs) strictly
+/// inside it, deepest first. Refused (`env_unsupported`) when the mount table can't be read, or
+/// when `rel` is a symlink or a mount point itself, or has anything else mounted inside it:
+/// storage of the operator's, which removing it would descend into.
+pub fn purgeable(paths: &SystemPaths, rel: &str) -> crate::Result<Vec<PathBuf>> {
+    let dir = paths.path(rel);
+    let host = Path::new("/").join(rel);
+    let refuse = |why: String| PropelError::EnvUnsupported {
+        message: format!(
+            "{}: {why}; `--purge` removes only what Propel created",
+            host.display()
+        ),
+        remedy: Some(format!(
+            "unmount it, or empty {} yourself, then `sudo propel uninstall --purge` again",
+            host.display()
+        )),
+    };
+    if dir.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(refuse("a symlink".into()));
     }
-    let mountinfo = std::fs::read_to_string(paths.path("proc/self/mountinfo")).unwrap_or_default();
-    let mut inside: Vec<PathBuf> = crate::snapshots::hot::mountpoints(&mountinfo)
-        .into_iter()
-        .filter(|m| m.starts_with(dir))
-        .collect();
-    inside.reverse();
-    for m in inside {
-        run.run(&["umount", &m.to_string_lossy()])?;
+    let mi = paths.path("proc/self/mountinfo");
+    let mountinfo = std::fs::read_to_string(&mi)
+        .map_err(|e| refuse(format!("the mount table ({}) can't be read: {e}", mi.display())))?;
+    let mut ours = Vec::new();
+    for m in crate::snapshots::hot::mounts(&mountinfo) {
+        if m.point == dir {
+            return Err(refuse(format!("a mount point ({} {})", m.fstype, m.source)));
+        }
+        if m.point.starts_with(&dir) {
+            if m.source != "propel" {
+                return Err(refuse(format!(
+                    "{} ({} {}) is mounted inside it",
+                    m.point.display(),
+                    m.fstype,
+                    m.source
+                )));
+            }
+            ours.push(m.point);
+        }
     }
-    Ok(())
+    ours.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    Ok(ours)
 }
 
 /// Turns KVM's ignored-MSR reports off on any host whose KVM has the parameter: it only silences
@@ -635,13 +823,40 @@ mod tests {
         std::fs::write(sock, "").unwrap();
     }
 
-    fn opts(ci: bool, member: Option<&str>) -> IntegrateOptions {
+    fn idle() -> bool {
+        false
+    }
+
+    fn busy() -> bool {
+        true
+    }
+
+    fn opts(ci: bool, member: Option<&str>) -> IntegrateOptions<'_> {
         IntegrateOptions {
             ci,
-            exe: PathBuf::from("/usr/local/bin/propel"),
-            member: member.map(str::to_owned),
+            exe: Path::new("/usr/local/bin/propel"),
+            member,
             force_gvisor: false,
+            daemon_busy: &idle,
         }
+    }
+
+    /// A sysroot at `dir` with `propel` installed as a system binary in `/usr/local/bin` and
+    /// `/usr/bin`: `0755` files in `0755` directories, owned by the sysroot's owner (the test's
+    /// root, [`SystemPaths::root_owner`]).
+    fn sysroot(dir: &Path) -> SystemPaths {
+        use std::os::unix::fs::PermissionsExt;
+        let paths = SystemPaths {
+            sysroot: dir.to_path_buf(),
+        };
+        for d in ["usr/local/bin", "usr/bin"] {
+            let d = paths.path(d);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(d.join("propel"), "system propel").unwrap();
+            std::fs::set_permissions(d.join("propel"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        paths
     }
 
     #[test]
@@ -661,9 +876,7 @@ mod tests {
     #[test]
     fn first_run_installs_everything_and_second_run_changes_nothing() {
         let d = tempfile::tempdir().unwrap();
-        let paths = SystemPaths {
-            sysroot: d.path().to_path_buf(),
-        };
+        let paths = sysroot(d.path());
         std::fs::create_dir_all(paths.path("etc")).unwrap();
         std::fs::write(paths.path("etc/group"), "root:x:0:\n").unwrap();
         let r = Rec::default();
@@ -679,6 +892,7 @@ mod tests {
                 socket_started: true,
                 daemon_exe: PathBuf::from("/usr/local/bin/propel"),
                 daemon_copy: None,
+                restart_pending: false,
             }
         );
         assert!(rep.changed());
@@ -743,9 +957,7 @@ mod tests {
     /// A sysroot whose `propel` group exists and whose KVM reports ignored MSRs (`raw`).
     fn msr_host(raw: Option<&str>) -> (tempfile::TempDir, SystemPaths) {
         let d = tempfile::tempdir().unwrap();
-        let paths = SystemPaths {
-            sysroot: d.path().to_path_buf(),
-        };
+        let paths = sysroot(d.path());
         std::fs::create_dir_all(paths.path("etc")).unwrap();
         std::fs::write(paths.path("etc/group"), "propel:x:990:\n").unwrap();
         activated(&paths);
@@ -879,9 +1091,7 @@ mod tests {
     #[test]
     fn without_ci_there_is_no_udev_rule_and_root_is_never_added() {
         let d = tempfile::tempdir().unwrap();
-        let paths = SystemPaths {
-            sysroot: d.path().to_path_buf(),
-        };
+        let paths = sysroot(d.path());
         let r = Rec::default();
         let rep = integrate(&paths, &r, &opts(false, Some("root"))).unwrap();
         assert_eq!(rep.udev_rule, None);
@@ -900,14 +1110,12 @@ mod tests {
     #[test]
     fn a_changed_unit_is_updated_and_reloaded() {
         let d = tempfile::tempdir().unwrap();
-        let paths = SystemPaths {
-            sysroot: d.path().to_path_buf(),
-        };
+        let paths = sysroot(d.path());
         std::fs::create_dir_all(paths.path("etc")).unwrap();
         std::fs::write(paths.path("etc/group"), "propel:x:990:\n").unwrap();
         integrate(&paths, &Rec::default(), &opts(false, None)).unwrap();
         let mut o = opts(false, None);
-        o.exe = PathBuf::from("/usr/bin/propel");
+        o.exe = Path::new("/usr/bin/propel");
         let r = Rec::default();
         let rep = integrate(&paths, &r, &o).unwrap();
         assert_eq!(rep.units, Change::Updated);
@@ -929,9 +1137,7 @@ mod tests {
     #[test]
     fn a_failed_reload_rolls_its_files_back() {
         let d = tempfile::tempdir().unwrap();
-        let paths = SystemPaths {
-            sysroot: d.path().to_path_buf(),
-        };
+        let paths = sysroot(d.path());
         std::fs::create_dir_all(paths.path("etc")).unwrap();
         std::fs::write(paths.path("etc/group"), "propel:x:990:\n").unwrap();
         let e = integrate(&paths, &Rec::failing(&["udevadm"]), &opts(true, None)).unwrap_err();
@@ -945,7 +1151,7 @@ mod tests {
         integrate(&paths, &Rec::default(), &opts(false, None)).unwrap();
         let old = std::fs::read_to_string(paths.path(SERVICE_PATH)).unwrap();
         let mut o = opts(false, None);
-        o.exe = PathBuf::from("/usr/bin/propel");
+        o.exe = Path::new("/usr/bin/propel");
         let e = integrate(&paths, &Rec::failing(&["systemctl"]), &o).unwrap_err();
         assert!(
             e.to_string().contains("systemctl ") && e.to_string().ends_with(" failed"),
@@ -981,49 +1187,152 @@ mod tests {
     #[test]
     fn command_failures_propagate() {
         let d = tempfile::tempdir().unwrap();
-        let paths = SystemPaths {
-            sysroot: d.path().to_path_buf(),
-        };
+        let paths = sysroot(d.path());
         let r = Rec::failing(&["groupadd"]);
         let e = integrate(&paths, &r, &opts(false, None)).unwrap_err();
         assert!(e.to_string().contains("groupadd ") && e.to_string().ends_with(" failed"));
     }
 
     #[test]
-    fn only_binaries_directly_in_system_dirs_are_trusted() {
+    fn only_root_only_binaries_directly_in_system_dirs_are_trusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let paths = sysroot(d.path());
+        let lib = paths.path(LIB_DIR);
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(lib.join("propel-engine"), "x").unwrap();
+        std::fs::set_permissions(lib.join("propel-engine"), std::fs::Permissions::from_mode(0o755)).unwrap();
         for ok in [
             "/usr/local/bin/propel",
             "/usr/bin/propel",
             "/usr/local/lib/propel/propel-engine",
         ] {
-            assert!(trusted_exe(Path::new(ok)), "{ok}");
+            assert!(trusted_exe(&paths, Path::new(ok)), "{ok}");
         }
+        std::fs::create_dir_all(paths.path("usr/local/bin/sub")).unwrap();
+        std::fs::write(paths.path("usr/local/bin/sub/propel"), "x").unwrap();
+        std::os::unix::fs::symlink("propel", paths.path("usr/local/bin/link")).unwrap();
+        std::fs::create_dir_all(paths.path("usr/bin/dir")).unwrap();
         for no in [
             "/home/u/.propel/engine/0.2.0/propel-engine",
             "/usr/local/bin/sub/propel",
             "/usr/local/bin/../../home/u/propel",
+            "/usr/local/bin/./propel",
             "usr/local/bin/propel",
+            "/usr/local/bin/missing",
+            "/usr/local/bin/link",
+            "/usr/bin/dir",
             "/tmp/propel",
             "/",
         ] {
-            assert!(!trusted_exe(Path::new(no)), "{no}");
+            assert!(!trusted_exe(&paths, Path::new(no)), "{no}");
         }
+        // Writable by others than root: the binary, or the directory it is in.
+        let exe = Path::new("/usr/local/bin/propel");
+        let file = paths.host(exe);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(!trusted_exe(&paths, exe), "group-writable binary");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = paths.path("usr/local/bin");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!trusted_exe(&paths, exe), "world-writable directory");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(trusted_exe(&paths, exe));
     }
 
-    /// A sysroot with the `propel` group and a listening socket, and a `propel` binary in a
-    /// user's home (`home/u/.propel/engine/propel` under the temp dir) holding `bytes`.
+    #[test]
+    fn root_only_means_roots_and_writable_by_root_alone() {
+        assert!(root_only_bits(0, 0o100755, 0));
+        assert!(root_only_bits(0, 0o040555, 0));
+        assert!(root_only_bits(1000, 0o755, 1000), "a test sysroot's owner");
+        assert!(!root_only_bits(1000, 0o755, 0), "a user's");
+        assert!(!root_only_bits(0, 0o775, 0), "group-writable");
+        assert!(!root_only_bits(0, 0o757, 0), "world-writable");
+        // The real host's root is uid 0.
+        assert_eq!(SystemPaths::default().root_owner(), (0, 0));
+    }
+
+    #[test]
+    fn options_debug_without_the_busy_probe() {
+        let o = opts(true, Some("u"));
+        assert!(busy() && !(o.daemon_busy)());
+        assert_eq!(
+            format!("{o:?}"),
+            "IntegrateOptions { ci: true, exe: \"/usr/local/bin/propel\", member: Some(\"u\"), \
+             force_gvisor: false, .. }"
+        );
+    }
+
+    #[test]
+    fn unit_paths_are_plain_unix_paths() {
+        for ok in ["/usr/local/bin/propel", "/a"] {
+            assert!(plain_unix_path(Path::new(ok)), "{ok}");
+        }
+        for no in [
+            "usr/bin/propel",
+            "/usr/./bin",
+            "/usr/../bin",
+            "/usr//bin",
+            "/usr/bin/",
+            "/usr\\bin",
+            "/",
+            "",
+            "propel",
+        ] {
+            assert!(!plain_unix_path(Path::new(no)), "{no}");
+        }
+        let paths = SystemPaths {
+            sysroot: PathBuf::from("/sys"),
+        };
+        assert_eq!(
+            paths.host(Path::new("/usr/bin/propel")),
+            Path::new("/sys/usr/bin/propel")
+        );
+        assert_eq!(paths.host(Path::new("rel")), Path::new("/sys/rel"));
+    }
+
+    #[test]
+    fn the_units_name_the_daemons_own_directories() {
+        let u = service_unit(Path::new("/usr/local/bin/propel"), false);
+        assert!(
+            u.contains("\nStateDirectory=propel\n") && u.contains("\nRuntimeDirectory=propel\n"),
+            "{u}"
+        );
+        assert_eq!(
+            Path::new("/var/lib").join("propel"),
+            Path::new("/").join(STATE_DIR)
+        );
+        assert_eq!(Path::new("/run").join("propel"), Path::new("/").join(RUNTIME_DIR));
+        assert_eq!(
+            Path::new(DAEMON_SOCKET).parent(),
+            Some(Path::new("/").join(RUNTIME_DIR).as_path())
+        );
+    }
+
+    /// A sysroot (`sys` in the temp dir) with the `propel` group and a listening socket, and a
+    /// binary in a user's home (`/home/u/.propel/engine/propel` under it) holding `bytes`.
     fn home_binary(bytes: &[u8]) -> (tempfile::TempDir, SystemPaths, PathBuf) {
         let d = tempfile::tempdir().unwrap();
-        let paths = SystemPaths {
-            sysroot: d.path().join("sys"),
-        };
+        let paths = sysroot(&d.path().join("sys"));
         std::fs::create_dir_all(paths.path("etc")).unwrap();
         std::fs::write(paths.path("etc/group"), "propel:x:990:\n").unwrap();
         activated(&paths);
-        let exe = d.path().join("home/u/.propel/engine/propel");
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(&exe, bytes).unwrap();
+        let exe = PathBuf::from("/home/u/.propel/engine/propel");
+        user_binary(&paths, &exe, bytes);
         (d, paths, exe)
+    }
+
+    /// `bytes` at host path `exe` under the sysroot.
+    fn user_binary(paths: &SystemPaths, exe: &Path, bytes: &[u8]) {
+        let p = paths.host(exe);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, bytes).unwrap();
+    }
+
+    fn mode(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
     }
 
     #[test]
@@ -1031,7 +1340,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let (d, paths, exe) = home_binary(b"build 1");
         let mut o = opts(false, None);
-        o.exe = exe.clone();
+        o.exe = &exe;
         let copy = paths.path(LIB_DIR).join("propel");
         let r = Rec::default();
         let rep = integrate(&paths, &r, &o).unwrap();
@@ -1044,14 +1353,14 @@ mod tests {
             svc.contains("ExecStart=/usr/local/lib/propel/propel serve\n"),
             "{svc}"
         );
-        assert_eq!(unit_exe(&svc), Some(rep.daemon_exe.clone()));
         assert!(
             !svc.contains("/home/") && !svc.contains(&*d.path().to_string_lossy()),
             "root never runs a user's binary: {svc}"
         );
         assert_eq!(std::fs::read(&copy).unwrap(), b"build 1");
-        let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
-        assert_eq!(mode & 0o7777, 0o755);
+        assert_eq!(mode(&copy), 0o755);
+        assert_eq!(mode(&paths.path(LIB_DIR)), 0o755);
+        assert!(trusted_exe(&paths, &rep.daemon_exe), "the copy is root's alone");
         assert_eq!(
             r.lines(),
             ["systemctl daemon-reload", "systemctl enable --now propel.socket"]
@@ -1063,65 +1372,132 @@ mod tests {
         assert_eq!(rep.daemon_copy, Some(Change::Unchanged));
         assert!(!rep.changed() && r.lines().is_empty(), "{:?}", r.lines());
 
-        // A new build (or a copy whose mode drifted) is copied again and the daemon restarted
-        // onto it; the unit stays.
-        std::fs::write(&exe, b"build 2").unwrap();
+        // A new build is copied again and the idle daemon restarted onto it; the unit stays.
+        std::fs::write(paths.host(&exe), b"build 2").unwrap();
         let r = Rec::default();
         let rep = integrate(&paths, &r, &o).unwrap();
         assert_eq!(
-            (rep.daemon_copy, rep.units),
-            (Some(Change::Updated), Change::Unchanged)
+            (rep.daemon_copy, rep.units, rep.restart_pending),
+            (Some(Change::Updated), Change::Unchanged, false)
         );
         assert!(rep.changed());
         assert_eq!(r.lines(), ["systemctl try-restart propel.service"]);
         assert_eq!(std::fs::read(&copy).unwrap(), b"build 2");
+
+        // A busy daemon is never restarted under its instances: the restart waits.
+        std::fs::write(paths.host(&exe), b"build 3").unwrap();
+        let r = Rec::default();
+        let rep = integrate(
+            &paths,
+            &r,
+            &IntegrateOptions {
+                daemon_busy: &busy,
+                ..o
+            },
+        )
+        .unwrap();
+        assert!(rep.restart_pending && rep.daemon_copy == Some(Change::Updated));
+        assert!(r.lines().is_empty(), "{:?}", r.lines());
+        assert_eq!(std::fs::read(&copy).unwrap(), b"build 3");
+
+        // A copy or a directory whose mode drifted is repaired.
         std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(paths.path(LIB_DIR), std::fs::Permissions::from_mode(0o777)).unwrap();
         let rep = integrate(&paths, &Rec::default(), &o).unwrap();
         assert_eq!(rep.daemon_copy, Some(Change::Updated));
-        let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
-        assert_eq!(mode & 0o7777, 0o755);
+        assert_eq!((mode(&copy), mode(&paths.path(LIB_DIR))), (0o755, 0o755));
 
-        // Set up again from a system directory: the unit runs that, and the copy goes.
+        // Set up again from a system directory: the unit runs that, and the copy goes with its
+        // directory.
         let rep = integrate(&paths, &Rec::default(), &opts(false, None)).unwrap();
         assert_eq!(
             (rep.daemon_exe.as_path(), rep.daemon_copy, rep.units),
             (Path::new("/usr/local/bin/propel"), None, Change::Updated)
         );
-        assert!(!copy.exists());
+        assert!(!paths.path(LIB_DIR).exists());
         // Nothing to remove the second time.
         integrate(&paths, &Rec::default(), &opts(false, None)).unwrap();
+    }
+
+    /// `/usr/local/lib/propel` is Propel's: it holds the one copy the unit runs, and uninstall
+    /// leaves nothing of it behind.
+    #[test]
+    fn setup_under_another_name_then_uninstall_leaves_no_orphans() {
+        let (_d, paths, exe) = home_binary(b"propel");
+        let mut o = opts(false, None);
+        o.exe = &exe;
+        integrate(&paths, &Rec::default(), &o).unwrap();
+        // A crashed write's temp file.
+        std::fs::write(paths.path(LIB_DIR).join(".propel.tmp-1"), "").unwrap();
+        let engine = PathBuf::from("/home/u/.propel/engine/propel-engine");
+        user_binary(&paths, &engine, b"engine");
+        o.exe = &engine;
+        let rep = integrate(&paths, &Rec::default(), &o).unwrap();
+        assert_eq!(rep.daemon_exe, Path::new("/usr/local/lib/propel/propel-engine"));
+        let names: Vec<_> = std::fs::read_dir(paths.path(LIB_DIR))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["propel-engine"]);
+        let rep = remove(&paths, &Rec::default(), &RemoveOptions::default()).unwrap();
+        assert_eq!(
+            rep.removed[..2],
+            [
+                PathBuf::from("/usr/local/lib/propel/propel-engine"),
+                PathBuf::from("/usr/local/lib/propel")
+            ]
+        );
+        assert!(!paths.path(LIB_DIR).exists());
+    }
+
+    /// A binary in a system directory that someone else than root could change is copied.
+    #[test]
+    fn a_system_binary_writable_by_others_runs_from_a_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, paths, _) = home_binary(b"x");
+        let dir = paths.path("usr/local/bin");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let rep = integrate(&paths, &Rec::default(), &opts(false, None)).unwrap();
+        assert_eq!(
+            (rep.daemon_exe.as_path(), rep.daemon_copy),
+            (Path::new("/usr/local/lib/propel/propel"), Some(Change::Created))
+        );
+        assert_eq!(
+            std::fs::read(paths.path(LIB_DIR).join("propel")).unwrap(),
+            b"system propel"
+        );
     }
 
     #[test]
     fn a_binary_that_cant_be_copied_fails_setup() {
         let (_d, paths, exe) = home_binary(b"x");
         let mut o = opts(false, None);
-        o.exe = PathBuf::from("propel");
+        o.exe = Path::new("propel");
         let e = integrate(&paths, &Rec::default(), &o).unwrap_err();
         assert_eq!(e.code(), propel_proto::ErrorCode::InvalidArgument, "{e}");
-        o.exe = exe.with_file_name("missing");
+        let missing = exe.with_file_name("missing");
+        o.exe = &missing;
         let e = integrate(&paths, &Rec::default(), &o).unwrap_err();
         assert!(e.to_string().contains("missing"), "{e}");
         assert!(!paths.path(SERVICE_PATH).exists(), "no unit names it");
-        // `usr/local/lib/propel` is a file: the copy can't be written.
-        o.exe = exe;
+        // `usr/local/lib/propel` is a file, or a symlink: refused, never written through.
+        o.exe = &exe;
         std::fs::create_dir_all(paths.path("usr/local/lib")).unwrap();
         std::fs::write(paths.path(LIB_DIR), "").unwrap();
-        assert!(integrate(&paths, &Rec::default(), &o).is_err());
-    }
-
-    #[test]
-    fn unit_exe_is_the_last_exec_start() {
-        assert_eq!(
-            unit_exe(&service_unit(Path::new("/usr/local/lib/propel/propel"), true)),
-            Some(PathBuf::from("/usr/local/lib/propel/propel"))
-        );
-        assert_eq!(
-            unit_exe("[Service]\nExecStart=/a serve\nExecStart=\nExecStart=/b serve --idle-exit 30m\n"),
-            Some(PathBuf::from("/b"))
-        );
-        assert_eq!(unit_exe("[Service]\nExecStart=/a serve\nExecStart=\n"), None);
-        assert_eq!(unit_exe(""), None);
+        let e = integrate(&paths, &Rec::default(), &o).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::EnvUnsupported, "{e}");
+        std::fs::remove_file(paths.path(LIB_DIR)).unwrap();
+        let elsewhere = paths.path("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, paths.path(LIB_DIR)).unwrap();
+        let e = integrate(&paths, &Rec::default(), &o).unwrap_err();
+        assert!(e.to_string().contains("not a directory"), "{e}");
+        assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+        // Run from a system binary, a symlink there is removed, never followed.
+        std::fs::write(elsewhere.join("keep"), "").unwrap();
+        integrate(&paths, &Rec::default(), &opts(false, None)).unwrap();
+        assert!(paths.path(LIB_DIR).symlink_metadata().is_err());
+        assert!(elsewhere.join("keep").exists());
     }
 
     /// Everything a CI setup from a user's binary installs, plus a bridge's drop-in and boot link.
@@ -1131,7 +1507,7 @@ mod tests {
         std::fs::create_dir_all(param.parent().unwrap()).unwrap();
         std::fs::write(&param, "Y\n").unwrap();
         let mut o = opts(true, None);
-        o.exe = exe;
+        o.exe = &exe;
         integrate(&paths, &Rec::default(), &o).unwrap();
         let dropin = paths.path(SERVICE_DROPINS_PATH).join("lima-idle.conf");
         std::fs::create_dir_all(dropin.parent().unwrap()).unwrap();
@@ -1144,15 +1520,20 @@ mod tests {
 
     #[test]
     fn remove_takes_out_everything_setup_installed_and_keeps_data() {
-        let (d, paths) = installed();
-        let data = d.path().join("var/lib/propel");
+        let (_d, paths) = installed();
+        let data = paths.path(STATE_DIR);
         std::fs::create_dir_all(&data).unwrap();
+        // Whatever else is in /usr/local/lib/propel is Propel's too.
+        std::fs::write(paths.path(LIB_DIR).join("other"), "").unwrap();
         let r = Rec::default();
         let rep = remove(&paths, &r, &RemoveOptions::default()).unwrap();
         assert_eq!(rep.units, ["propel.socket", "propel.service"]);
         assert_eq!(
             rep.removed,
             [
+                "/usr/local/lib/propel/other",
+                "/usr/local/lib/propel/propel",
+                "/usr/local/lib/propel",
                 "/etc/systemd/system/propel.service",
                 "/etc/systemd/system/propel.socket",
                 "/etc/systemd/system/propel.service.d",
@@ -1160,8 +1541,6 @@ mod tests {
                 "/etc/systemd/system/multi-user.target.wants/propel.service",
                 "/etc/udev/rules.d/99-propel-kvm.rules",
                 "/etc/modprobe.d/propel-kvm.conf",
-                "/usr/local/lib/propel/propel",
-                "/usr/local/lib/propel",
             ]
             .map(PathBuf::from)
         );
@@ -1171,7 +1550,9 @@ mod tests {
             [
                 "systemctl disable --now propel.socket propel.service",
                 "systemctl daemon-reload",
-                "udevadm control --reload-rules"
+                "udevadm control --reload-rules",
+                "udevadm trigger --name-match=kvm",
+                "udevadm settle"
             ]
         );
         for rel in [
@@ -1196,102 +1577,131 @@ mod tests {
     }
 
     #[test]
-    fn remove_keeps_a_system_binary_and_a_shared_lib_dir() {
-        let (_d, paths, _exe) = home_binary(b"x");
-        integrate(&paths, &Rec::default(), &opts(false, None)).unwrap();
-        // Something else in /usr/local/lib/propel: the directory stays.
-        std::fs::create_dir_all(paths.path(LIB_DIR)).unwrap();
-        std::fs::write(paths.path(LIB_DIR).join("other"), "").unwrap();
-        let r = Rec::default();
-        let rep = remove(&paths, &r, &RemoveOptions::default()).unwrap();
-        assert!(
-            !rep.removed.iter().any(|p| p.starts_with("/usr")),
-            "{:?}",
-            rep.removed
-        );
-        assert!(paths.path(LIB_DIR).join("other").exists());
-        assert_eq!(
-            r.lines(),
-            [
-                "systemctl disable --now propel.socket propel.service",
-                "systemctl daemon-reload"
-            ]
-        );
+    fn a_failed_lib_dir_removal_keeps_the_units() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, paths) = installed();
+        // A directory in it that can't be emptied (not as root, which ignores the mode).
+        let stuck = paths.path(LIB_DIR).join("stuck");
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(stuck.join("f"), "").unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res = remove(&paths, &Rec::default(), &RemoveOptions::default());
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if crate::is_root() {
+            return;
+        }
+        assert!(res.is_err());
+        assert!(paths.path(SERVICE_PATH).exists(), "a second run finds them");
+    }
+
+    /// `/proc/self/mountinfo` under the sysroot.
+    fn mountinfo(paths: &SystemPaths, text: &str) {
+        let mi = paths.path("proc/self/mountinfo");
+        std::fs::create_dir_all(mi.parent().unwrap()).unwrap();
+        std::fs::write(&mi, text).unwrap();
+    }
+
+    fn purge() -> RemoveOptions {
+        RemoveOptions { purge: true }
     }
 
     #[test]
-    fn purge_unmounts_then_removes_the_data_dirs() {
-        let (d, paths) = installed();
-        let (data, run) = (d.path().join("var/lib/propel"), d.path().join("run/propel"));
+    fn purge_unmounts_the_daemons_own_mounts_then_removes_its_directories() {
+        let (_d, paths) = installed();
+        let (data, run) = (paths.path(STATE_DIR), paths.path(RUNTIME_DIR));
         std::fs::create_dir_all(data.join("snapshots")).unwrap();
         std::fs::create_dir_all(run.join("hugetlbfs")).unwrap();
-        let mi = paths.path("proc/self/mountinfo");
-        std::fs::create_dir_all(mi.parent().unwrap()).unwrap();
-        std::fs::write(
-            &mi,
-            format!(
+        mountinfo(
+            &paths,
+            &format!(
                 "22 1 0:5 / /run rw - tmpfs tmpfs rw\n\
                  40 22 0:40 / {run}/shm rw - tmpfs propel rw\n\
+                 42 22 0:42 / {run}/hugetlbfs rw - hugetlbfs propel rw\n\
                  41 40 0:41 / {run}/shm/x rw - tmpfs propel rw\n\
-                 42 22 0:42 / {run}/hugetlbfs rw - hugetlbfs propel rw\n",
+                 43 22 0:43 / {run}2/other rw - tmpfs tmpfs rw\n",
                 run = run.display()
             ),
-        )
-        .unwrap();
-        let missing = d.path().join("nothing/here");
+        );
         let r = Rec::default();
-        let rep = remove(
-            &paths,
-            &r,
-            &RemoveOptions {
-                purge: vec![data.clone(), run.clone(), missing],
-            },
-        )
-        .unwrap();
-        assert_eq!(rep.purged, [data.clone(), run.clone()]);
+        let rep = remove(&paths, &r, &purge()).unwrap();
+        assert_eq!(
+            rep.purged,
+            [Path::new("/var/lib/propel"), Path::new("/run/propel")]
+        );
         assert!(!data.exists() && !run.exists());
         let lines = r.lines();
         assert_eq!(
-            &lines[3..],
+            lines[lines.len() - 3..],
             [
-                format!("umount {}/hugetlbfs", run.display()),
                 format!("umount {}/shm/x", run.display()),
                 format!("umount {}/shm", run.display()),
+                format!("umount {}/hugetlbfs", run.display()),
             ],
             "deepest first, after the units: {lines:?}"
         );
 
         // A failed unmount stops the purge with the directory still there.
         std::fs::create_dir_all(&run).unwrap();
-        let e = remove(
-            &paths,
-            &Rec::failing(&["umount"]),
-            &RemoveOptions {
-                purge: vec![run.clone()],
-            },
-        )
-        .unwrap_err();
+        let e = remove(&paths, &Rec::failing(&["umount"]), &purge()).unwrap_err();
         assert!(e.to_string().contains("umount"), "{e}");
         assert!(run.exists());
+
+        // Nothing left to purge: the mount table isn't even read.
+        std::fs::remove_dir_all(&run).unwrap();
+        std::fs::remove_file(paths.path("proc/self/mountinfo")).unwrap();
+        assert_eq!(
+            remove(&paths, &Rec::default(), &purge()).unwrap(),
+            RemoveReport::default()
+        );
     }
 
     #[test]
-    fn purge_refuses_what_isnt_a_data_dir() {
-        let d = tempfile::tempdir().unwrap();
-        let paths = SystemPaths {
-            sysroot: d.path().to_path_buf(),
+    fn purge_never_touches_storage_that_isnt_propels() {
+        let (_d, paths) = installed();
+        let (data, run) = (paths.path(STATE_DIR), paths.path(RUNTIME_DIR));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(run.join("hot")).unwrap();
+        let refused = |why: &str| {
+            let r = Rec::default();
+            let e = remove(&paths, &r, &purge()).unwrap_err();
+            assert_eq!(e.code(), propel_proto::ErrorCode::EnvUnsupported, "{why}: {e}");
+            assert!(
+                r.lines().is_empty() && paths.path(SERVICE_PATH).exists(),
+                "{why}: refused before anything is stopped or removed: {:?}",
+                r.lines()
+            );
+            assert!(data.exists() && run.exists());
+            e.to_string()
         };
-        for bad in ["/", "/var", "var/lib/propel", "/var/lib/../.."] {
-            let e = remove(
-                &paths,
-                &Rec::default(),
-                &RemoveOptions {
-                    purge: vec![PathBuf::from(bad)],
-                },
-            )
-            .unwrap_err();
-            assert_eq!(e.code(), propel_proto::ErrorCode::InvalidArgument, "{bad}: {e}");
-        }
+        // No mount table to check against.
+        let e = refused("no mountinfo");
+        assert!(e.contains("can't be read"), "{e}");
+        // A dedicated filesystem at /var/lib/propel.
+        mountinfo(
+            &paths,
+            &format!("50 1 8:1 / {} rw - ext4 /dev/sdb1 rw\n", data.display()),
+        );
+        let e = refused("a mount point");
+        assert!(
+            e.contains("/var/lib/propel: a mount point (ext4 /dev/sdb1)"),
+            "{e}"
+        );
+        // Someone else's mount inside /run/propel.
+        mountinfo(
+            &paths,
+            &format!("51 1 0:51 / {}/hot rw - nfs server:/export rw\n", run.display()),
+        );
+        let e = refused("a foreign mount inside");
+        assert!(e.contains("is mounted inside it"), "{e}");
+        // /var/lib/propel a symlink to storage elsewhere.
+        mountinfo(&paths, "");
+        std::fs::remove_dir_all(&data).unwrap();
+        let target = paths.path("srv/propel");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &data).unwrap();
+        let e = refused("a symlink");
+        assert!(e.contains("a symlink"), "{e}");
+        assert!(target.exists());
     }
 
     #[test]
@@ -1305,6 +1715,8 @@ mod tests {
     #[test]
     fn real_runner_reports_exit_status_and_spawn_errors() {
         assert!(RealRunner.run(&["true"]).is_ok());
+        assert_eq!(RealRunner.output(&["echo", "active"]).unwrap(), "active\n");
+        assert_eq!(Rec::default().output(&["systemctl", "show"]).unwrap(), "");
         let e = RealRunner.run(&["false"]).unwrap_err();
         assert!(e.to_string().contains("false failed"), "{e}");
         let e = RealRunner.run(&["propel-definitely-not-a-command"]).unwrap_err();

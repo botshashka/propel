@@ -304,6 +304,16 @@ pub fn remove_any(p: &Path) -> Result<()> {
     r.map_err(|e| PropelError::io("remove", p, e))
 }
 
+/// Removes the file (or symlink) at `p`: whether it was there. Absent is fine; anything else
+/// that keeps it (a directory, permissions) is the error.
+pub fn remove_existing(p: &Path) -> Result<bool> {
+    match std::fs::remove_file(p) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(PropelError::io("remove", p, e)),
+    }
+}
+
 /// Removes a path ([`remove_any`]) when dropped, unless disarmed.
 #[derive(Debug)]
 pub struct RemoveOnDrop(pub Option<PathBuf>);
@@ -589,6 +599,20 @@ mod tests {
         assert!(e.to_string().contains("is a symlink"), "{e}");
         std::os::unix::fs::symlink("/etc/passwd", base.join("plugins/x.jar")).unwrap();
         assert!(check_no_symlinks(base, Path::new("plugins/x.jar")).is_err());
+    }
+
+    #[test]
+    fn remove_existing_says_whether_it_was_there() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("f");
+        std::fs::write(&f, "x").unwrap();
+        assert!(remove_existing(&f).unwrap());
+        assert!(!f.exists());
+        assert!(!remove_existing(&f).unwrap(), "absent is fine");
+        // A directory is no file to remove: the error, with it kept.
+        let e = remove_existing(d.path()).unwrap_err();
+        assert!(e.to_string().contains("remove"), "{e}");
+        assert!(d.path().exists());
     }
 
     #[test]

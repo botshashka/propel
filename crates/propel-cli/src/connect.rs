@@ -6,27 +6,32 @@
 //!   progress lines on stderr), an idle daemon of another build upgraded — then the daemon's API
 //!   token mirrored to its owner-only file again (a client that got `401` runs `connect` once
 //!   more). The endpoint is the token-authenticated TCP API. `--no-start` is
-//!   [`VmBridge::ensure_awake`]: a sleeping VM is reported `running: false` and left asleep.
+//!   [`VmBridge::probe`], which changes nothing: no lock, no start, no upgrade, no token
+//!   mirrored. A sleeping VM is `running: false` and left asleep, and a daemon of another build
+//!   is reported as it is.
 //! - **Linux** (the daemon's Unix socket, or `--host` / `PROPEL_HOST`): `GET /v1/health`, which
 //!   socket activation (or, for root without systemd, a session daemon) answers. `--no-start`
-//!   never wakes a daemon: with `propel.service` installed it asks systemd whether the service
-//!   is active before it connects ([`awake_local`]), and a socket nothing listens on is
-//!   `running: false`.
+//!   never wakes a daemon ([`awake_local`]): when the target is the socket `propel.socket`
+//!   listens on (the default one, or `/run/propel/propel.sock` named by `--host`) and
+//!   `propel.service` is installed, systemd's `ActiveState` is asked first, and `inactive` or
+//!   `failed` is `running: false` without connecting; a socket nothing listens on is
+//!   `running: false` too.
 //!
 //! The token itself is never printed: `token_file` names the file it is in (`null` for a Unix
-//! socket, which needs none, and when `PROPEL_API_TOKEN` supplies it).
+//! socket, which needs none, when `PROPEL_API_TOKEN` supplies it, and for an `http://` host
+//! with no readable token file).
 
 use crate::bridge::{Policy, VmBridge};
 use crate::cli::{ConnectArgs, Host};
 use crate::client::{Client, Target};
 use crate::ctx::Ctx;
 use crate::{Out, emit_json, line};
-use propel_core::setup::{SERVICE_PATH, SERVICE_UNIT, SOCKET_PATH};
+use propel_core::setup::{DAEMON_SOCKET, SERVICE_PATH, SERVICE_UNIT, SOCKET_PATH};
 use propel_core::{PropelError, Result};
 use propel_proto::api::{BackendId, Health};
 use serde::Serialize;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// How long a health request may take: a daemon socket activation starts answers in seconds; a
@@ -50,6 +55,10 @@ pub struct Connection {
     pub backend: Option<BackendId>,
     /// `Health.features` (empty when not running).
     pub features: Vec<String>,
+    /// A daemon that isn't running starts on the next request (socket activation, a session
+    /// daemon, a sleeping VM): what the human output says.
+    #[serde(skip)]
+    pub on_demand: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -66,6 +75,7 @@ impl Connection {
         token_file: Option<PathBuf>,
         build_id: &str,
         health: Option<Health>,
+        on_demand: bool,
     ) -> Connection {
         let engine = match &health {
             Some(h) => Engine {
@@ -85,6 +95,7 @@ impl Connection {
             engine,
             backend: health.as_ref().map(|h| h.backend),
             features: health.map(|h| h.features).unwrap_or_default(),
+            on_demand,
         }
     }
 }
@@ -116,21 +127,24 @@ pub fn connect(
 }
 
 fn bridged(b: &dyn VmBridge, no_start: bool, o: Out, err: &mut dyn Write) -> Result<Connection> {
+    let token = b.token_path();
+    if no_start {
+        let h = b.probe()?;
+        return Ok(Connection::new(b.api_url(), Some(token), b.build_id(), h, true));
+    }
     let mut sp = crate::ui::Spinner::new(o.ui, o.quiet, err);
-    let h = if no_start {
-        b.ensure_awake(Policy::Strict, &mut |m| sp.step(m))?
-    } else {
-        Some(b.ensure(Policy::Strict, &mut |m| sp.step(m))?)
-    };
+    let h = b.ensure(Policy::Strict, &mut |m| sp.step(m))?;
     sp.finish_phase(None);
     drop(sp);
-    let token = b.token_path();
-    // A start mirrors the token every time (it may have changed with a new distro or VM); a
-    // status check only when there is none yet.
-    if h.is_some() && (!no_start || !token.is_file()) {
-        b.mirror_token()?;
-    }
-    Ok(Connection::new(b.api_url(), Some(token), b.build_id(), h))
+    // Every time: the token may have changed with a new distro or VM.
+    b.mirror_token()?;
+    Ok(Connection::new(
+        b.api_url(),
+        Some(token),
+        b.build_id(),
+        Some(h),
+        true,
+    ))
 }
 
 fn direct(ctx: &Ctx, host: Option<&Host>, no_start: bool) -> Result<Connection> {
@@ -144,32 +158,50 @@ fn direct(ctx: &Ctx, host: Option<&Host>, no_start: bool) -> Result<Connection> 
     } else {
         Some(health(&client)?)
     };
+    let default = default_target(ctx, host);
+    let on_demand = systemd_socket(&client, default)
+        && (ctx.system.path(SOCKET_PATH).exists() || (default && ctx.autostart));
     Ok(Connection::new(
         endpoint,
         token_file,
         env!("PROPEL_BUILD_ID_RESOLVED"),
         h,
+        on_demand,
     ))
 }
 
+/// No `--host`, and the default is this host's socket ([`Ctx::local_http`] unset).
+fn default_target(ctx: &Ctx, host: Option<&Host>) -> bool {
+    host.is_none() && ctx.local_http.is_none()
+}
+
+/// Whether `c` reaches the socket `propel.socket` listens on: this host's default socket, or
+/// [`DAEMON_SOCKET`] named by `--host` / `PROPEL_HOST`.
+fn systemd_socket(c: &Client, default: bool) -> bool {
+    default || matches!(&c.target, Target::Unix(p) if p == Path::new(DAEMON_SOCKET))
+}
+
+/// Whether systemd reports `propel.service` stopped (`ActiveState` `inactive` or `failed`), so
+/// that connecting would start it. Anything else is no such answer — `active`, `activating`
+/// (it is starting anyway), a `systemctl` that can't be asked — and the socket is asked then.
+fn service_stopped(ctx: &Ctx) -> bool {
+    ctx.runner
+        .output(&["systemctl", "show", "-p", "ActiveState", "--value", SERVICE_UNIT])
+        .is_ok_and(|s| matches!(s.trim(), "inactive" | "failed"))
+}
+
 /// The daemon at `host` (else this host's socket or [`Ctx::local_http`]) if it runs, with a
-/// client for it — never woken: an installed `propel.service` that systemd reports inactive
-/// is not running (connecting would socket-activate it), and neither is a socket nothing
-/// listens on. With nothing set up to answer (no unit, no socket, no session daemon to start)
-/// it is the client's own `daemon_unreachable`, which says so.
+/// client for it — never woken: on `propel.socket`'s socket with `propel.service` installed, a
+/// service systemd reports stopped is not running (connecting would socket-activate it), and
+/// neither is a socket nothing listens on. With nothing set up to answer (no unit, no socket,
+/// no session daemon to start) it is the client's own `daemon_unreachable`, which says so.
 pub fn awake_local(ctx: &Ctx, host: Option<&Host>) -> Result<Option<(Health, Client)>> {
     let c = Client::new(ctx, host).without_autostart();
-    let default_socket = host.is_none() && ctx.local_http.is_none();
-    if default_socket
-        && ctx.system.path(SERVICE_PATH).exists()
-        && ctx
-            .runner
-            .run(&["systemctl", "is-active", "--quiet", SERVICE_UNIT])
-            .is_err()
-    {
+    let default = default_target(ctx, host);
+    if systemd_socket(&c, default) && ctx.system.path(SERVICE_PATH).exists() && service_stopped(ctx) {
         return Ok(None);
     }
-    let set_up = !default_socket || ctx.autostart || ctx.system.path(SOCKET_PATH).exists();
+    let set_up = !default || ctx.autostart || ctx.system.path(SOCKET_PATH).exists();
     if set_up && !c.listening()? {
         return Ok(None);
     }
@@ -205,7 +237,8 @@ fn show(c: &Connection, o: Out, out: &mut dyn Write) -> Result<()> {
             "running propel {} (build {}) on {b}",
             c.engine.version, c.engine.build_id
         ),
-        None => "not running (the next request starts it)".to_owned(),
+        None if c.on_demand => "not running (the next request starts it)".to_owned(),
+        None => "not running".to_owned(),
     };
     line(out, format!("daemon    {state}"))?;
     line(out, format!("endpoint  {}", c.endpoint))?;

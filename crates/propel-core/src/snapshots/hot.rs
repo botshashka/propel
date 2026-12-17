@@ -696,12 +696,32 @@ pub fn mounted(mountinfo: &str, path: &Path, fstype: &str) -> bool {
     })
 }
 
-/// Every mount point `/proc/self/mountinfo` lists, in its order (a mount after its parent).
-pub fn mountpoints(mountinfo: &str) -> Vec<std::path::PathBuf> {
+/// One mount as `/proc/self/mountinfo` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    /// Where it is mounted (decoded).
+    pub point: std::path::PathBuf,
+    pub fstype: String,
+    /// What was mounted: `propel` for the daemon's own hugetlbfs and tmpfs mounts.
+    pub source: String,
+}
+
+/// Every mount `/proc/self/mountinfo` lists, in its order (a mount after its parent); a line
+/// that isn't one is skipped.
+pub fn mounts(mountinfo: &str) -> Vec<Mount> {
     mountinfo
         .lines()
-        .filter_map(|l| l.split(' ').nth(4))
-        .map(|p| std::path::PathBuf::from(unescape_mountinfo(p)))
+        .filter_map(|l| {
+            // `id parent maj:min root mountpoint opts [optional…] - fstype source superopts`
+            let (left, right) = l.split_once(" - ")?;
+            let point = left.split(' ').nth(4)?;
+            let mut right = right.split(' ');
+            Some(Mount {
+                point: std::path::PathBuf::from(unescape_mountinfo(point)),
+                fstype: right.next()?.to_owned(),
+                source: unescape_mountinfo(right.next()?),
+            })
+        })
         .collect()
 }
 
@@ -1498,13 +1518,22 @@ mod tests {
     }
 
     #[test]
-    fn mountpoints_lists_each_decoded() {
-        let mi = "22 1 0:5 / /run rw - tmpfs tmpfs rw\n\
+    fn mounts_lists_each_decoded() {
+        let mi = "22 1 0:5 / /run rw shared:5 - tmpfs tmpfs rw\n\
                   40 22 0:40 / /run/propel/hot\\040x rw - hugetlbfs propel rw\n\
-                  bogus\n";
+                  bogus\n\
+                  41 22 0:41 / /short rw -\n";
+        let m = |point: &str, fstype: &str, source: &str| Mount {
+            point: point.into(),
+            fstype: fstype.into(),
+            source: source.into(),
+        };
         assert_eq!(
-            mountpoints(mi),
-            [Path::new("/run"), Path::new("/run/propel/hot x")]
+            mounts(mi),
+            [
+                m("/run", "tmpfs", "tmpfs"),
+                m("/run/propel/hot x", "hugetlbfs", "propel")
+            ]
         );
     }
 

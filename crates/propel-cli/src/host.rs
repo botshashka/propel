@@ -396,15 +396,23 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
     drop(sp);
     let assets_secs = t0.elapsed().as_secs_f64();
 
+    // Asked (never woken) only when a changed unit or binary needs a restart: one that has work,
+    // or can't be asked, keeps running what it runs until its next restart.
+    let daemon_busy = || match crate::connect::awake_local(ctx, None) {
+        Ok(None) => false,
+        Ok(Some((h, _))) => h.is_busy(),
+        Err(_) => true,
+    };
     let system = setup::integrate(
         &ctx.system,
         ctx.runner.as_ref(),
         &IntegrateOptions {
             // The udev rule opens /dev/kvm to everyone; a host without one gets none.
             ci: a.ci && backend == BackendId::Firecracker,
-            exe: ctx.exe.clone(),
-            member: ctx.sudo_user.clone(),
+            exe: &ctx.exe,
+            member: ctx.sudo_user.as_deref(),
             force_gvisor: a.backend == crate::cli::BackendArg::Gvisor,
+            daemon_busy: &daemon_busy,
         },
     )?;
     let elapsed = t0.elapsed();
@@ -522,6 +530,13 @@ fn render_setup(
                 change_word(c),
                 r.system.daemon_exe.display()
             ),
+        ));
+    }
+    if r.system.restart_pending {
+        rows.push((
+            "Restart",
+            "pending: the daemon is busy and keeps its old binary until `sudo systemctl restart propel.service` (once idle)"
+                .to_owned(),
         ));
     }
     let width = rows.iter().map(|(t, _)| t.len()).max().unwrap_or(0);

@@ -127,7 +127,7 @@ On macOS, the daemon runs inside the Lima VM `propel-vm`. The Lima template forw
 |---|---|
 | `/run/propel/propel.sock` | `~/.propel/lima/propel-vm/sock/propel.sock` (what the CLI uses) |
 | `127.0.0.1:7171` | `127.0.0.1:7171` |
-| `/var/lib/propel/api-token` | mirrored to `~/.propel/api-token` (`0600`) by `propel setup`, each daemon upgrade and each `propel connect` |
+| `/var/lib/propel/api-token` | mirrored to `~/.propel/api-token` (`0600`) by `propel setup`, each daemon upgrade and each `propel connect` (not `--no-start`) |
 
 A port's `direct` address (`10.201.<slot>.2:<port>`) is inside the VM, so it can't be reached from
 macOS. The CLI drops these addresses when it uses the bridge. Other HTTP clients should use `host`.
@@ -412,7 +412,12 @@ as an empty list).
 | `snapshots.remote` | remote tiers: push, pull and restores paged from an [object store](#object-store) | yes | no |
 | `volumes` | `/v1/volumes`, hibernate, wake and [wake on join](#wake-on-join) | yes | no |
 
-What gVisor lacks is exactly what a gVisor daemon refuses with `env_unsupported`.
+What gVisor lacks is exactly what a gVisor daemon refuses with `env_unsupported`: the daemon
+checks each request against this same list.
+
+A feature is what the backend can do, not whether it is configured: `snapshots.remote` says the
+daemon can push, pull and page remote tiers, and Health's `remote` (present only with
+`propel serve --remote-url`) says whether an object store is set up to do it with.
 
 Stability rules within API v1:
 
@@ -435,7 +440,7 @@ stderr, and a failure is the [error body](#error-body) on stderr with its exit c
 |---|---|
 | `propel connect --json [--no-start]` | where to reach the daemon (below) |
 | `propel uninstall [--force] [--purge] [--json]` | the reverse of `setup` (below) |
-| `propel setup --json [--ci]` | installs the runtime and the daemon (Linux), or the VM with this build's daemon (macOS, Windows) |
+| `propel setup --json [--ci]` | installs the runtime and the daemon (Linux), or the VM with this build's daemon (macOS, Windows). On Linux, `system.daemon_exe` is the binary the service runs (the one setup ran as when it is root's alone in `/usr/local/bin` or `/usr/bin`, else setup's root-owned copy in `/usr/local/lib/propel`), and `system.restart_pending` is `true` when a changed unit or binary waits for the daemon's next restart: setup never restarts a busy daemon (`sudo systemctl restart propel.service` once it is idle) |
 | `propel doctor --json` | the host's readiness report |
 | `propel version --json` | this binary's version, build id and embedded digests |
 | `propel vm config --json [--cpus N] [--memory GiB] [--disk GiB] [--idle-timeout DUR\|off]` | the VM's shape and idle timeout (macOS, Windows) |
@@ -464,7 +469,7 @@ resident agent). On a Linux host with `--host http://127.0.0.1:7171`:
 | `api` | the API version this binary speaks |
 | `running` | the daemon answered. `false` only with `--no-start` |
 | `endpoint` | `unix:PATH` or `http://HOST:PORT` |
-| `token_file` | the file holding the bearer token for an `http://` endpoint, read it per connection. `null` for a Unix socket (it needs none) and when `PROPEL_API_TOKEN` supplies the token |
+| `token_file` | the file holding the bearer token for an `http://` endpoint, read it per connection. `null` for a Unix socket (it needs none), when `PROPEL_API_TOKEN` supplies the token, and for an `http://` `--host` when no token file can be read |
 | `engine` | `{version, build_id}`: the daemon's when it runs, else this binary's (what a start runs) |
 | `backend` | the daemon's [backend](#backends); `null` when not running |
 | `features` | the daemon's [features](#capabilities-features); `[]` when not running |
@@ -473,53 +478,72 @@ resident agent). On a Linux host with `--host http://127.0.0.1:7171`:
 
 - **Linux.** The endpoint is the daemon's socket (`unix:/run/propel/propel.sock`), or `--host` /
   `PROPEL_HOST` (an `http://` host names the token file read for it: `$PROPEL_HOME/api-token`,
-  else `~/.propel/api-token`). `connect` asks `GET /v1/health`, which socket activation answers
-  by starting the daemon. With `--no-start` it never starts one: where `propel.service` is
-  installed it asks systemd first (`systemctl is-active propel.service`) and reports an inactive
-  service as `running: false` without connecting, and a socket nothing listens on is
-  `running: false` too.
+  else `~/.propel/api-token`, the first that can be read). `connect` asks `GET /v1/health`, which
+  socket activation answers by starting the daemon. With `--no-start` it never starts one: on the
+  socket `propel.socket` listens on (the default, or `unix:/run/propel/propel.sock` named by
+  `--host`) with `propel.service` installed, it asks systemd first (`systemctl show -p
+  ActiveState --value propel.service`) and reports `inactive` or `failed` as `running: false`
+  without connecting (any other answer, `activating` included, or a `systemctl` that can't be
+  asked, and it asks the daemon). A socket nothing listens on is `running: false` too.
 - **macOS and Windows.** The endpoint is the token-authenticated TCP API the VM forwards
   (`http://127.0.0.1:7171`) and `token_file` its mirrored token (`~/.propel/api-token`,
   `%LOCALAPPDATA%\propel\api-token`, owner-only). `connect` starts a sleeping VM (progress lines
   on stderr), upgrades an idle daemon of another build, and mirrors the token again, so a client
   that got `401` (a VM set up again has a new token) runs `connect` and reads the file once more.
-  With `--no-start`, a sleeping VM is `running: false` and stays asleep.
+  `--no-start` changes nothing: no VM started, no daemon upgraded (one of another build is
+  reported as it is), and no token mirrored, so it never repairs a rotated token: after a `401`,
+  run `connect` without `--no-start`. A sleeping VM (or a daemon that doesn't answer yet) is
+  `running: false` and left as it is; a stale mirrored token there is `unauthorized`.
 - **Errors.** `daemon_unreachable` (exit 3): nothing set up (`propel setup` first), or a daemon
   that doesn't answer. `version_mismatch` (exit 3): a daemon of another API version, or (macOS,
-  Windows) a busy daemon of another build. `unauthorized` (exit 3): a wrong token for `--host`.
+  Windows, without `--no-start`) a busy daemon of another build. `unauthorized` (exit 3): a wrong
+  token for `--host`, or a stale mirrored one under `--no-start`.
 
 ### `propel uninstall [--force] [--purge] [--json]`
 
 Removes what `propel setup` installed on this host (`--host` doesn't apply). A second run finds
-nothing to remove and succeeds.
+nothing to remove and succeeds. `--purge` means the same on every host: the daemon's data
+(snapshots, images, volumes) goes too; without it, whatever holds that data stays.
 
 - **Linux** (root): refused with `in_use` (exit 2, hint `sudo propel uninstall --force`) while the
-  daemon runs instances, builds or background jobs; an idle or inactive daemon is asked without
-  being started. Then `propel.socket` and `propel.service` are stopped and disabled, and their
-  units, drop-ins and links, the udev rule, the modprobe option and the root-owned copy of the
-  binary in `/usr/local/lib/propel` are removed (`systemctl daemon-reload`, and `udevadm control
-  --reload-rules` when there was a rule). The `propel` group stays. `/var/lib/propel` (snapshots,
-  images, volumes) stays unless `--purge`, which also unmounts what the daemon mounted under
-  `/run/propel` and removes both. Not root: `env_unsupported` (exit 8).
-- **macOS and Windows**: refused with `in_use` while the VM's daemon is busy (a sleeping VM runs
-  nothing). Then the VM (`propel-vm`, the `propel` distro) is deleted with everything in it, as
-  `propel vm destroy --force` does, and with it the mirrored token and the bridge's files and
-  lock. `--purge` also removes the bridge's state directories (Lima's home, the distro's
-  directory, the rootfs download cache).
+  daemon is busy (Health's `busy`: instances, builds, background jobs, network groups); an idle
+  or stopped daemon is asked without being started, and one that can't be asked is the error.
+  Then `propel.socket` and `propel.service` are stopped and disabled, `/usr/local/lib/propel`
+  (Propel's own: the root-owned copy of the binary, with anything else in it) is removed, then
+  the units, their drop-ins and links, the udev rule and the modprobe option
+  (`systemctl daemon-reload`; with a rule, `udevadm control --reload-rules`, `udevadm trigger
+  --name-match=kvm` and `udevadm settle`, so `/dev/kvm` gets its default mode back at once). The
+  `propel` group stays. The daemon's own directories, `/var/lib/propel` and `/run/propel`, stay
+  unless `--purge` (never a `PROPEL_HOME` or `PROPEL_RUN_DIR` of the caller's environment);
+  `--purge` unmounts the daemon's own mounts inside them (source `propel`) and removes both. It
+  refuses with `env_unsupported` (exit 8), before anything is stopped, a directory that is a
+  mount point or a symlink itself, one with anything else mounted inside it, or a host whose
+  `/proc/self/mountinfo` can't be read. Not root: `env_unsupported` (exit 8).
+- **macOS and Windows**: the VM (`propel-vm`, the `propel` distro) holds every snapshot, image
+  and volume, so an existing one is deleted only with `--purge`: without it, `invalid_argument`
+  (exit 2, hint `propel uninstall --purge`). It is refused with `in_use` (exit 2) while its
+  daemon is busy, and with `daemon_unreachable` (exit 3) while it runs but its daemon can't be
+  asked (both hint `--force`); a sleeping VM runs nothing. Then the VM is deleted, as
+  `propel vm destroy --force` does, with the mirrored token and the bridge's files, and the
+  bridge's own state goes: Lima's home (`~/.propel/lima`), or the rootfs download, and the
+  distro's and cache directories when that empties them (never a directory with anything else in
+  it). With no VM (never set up, or `limactl` / `wsl.exe` no longer installed) the leftovers go
+  without `--purge`. The bridge's lock file stays.
 
 ```json
 {
   "schema": "propel.uninstall/v1",
   "vm": null,
   "units": ["propel.socket", "propel.service"],
-  "removed": ["/etc/systemd/system/propel.service", "/etc/systemd/system/propel.socket", "/usr/local/lib/propel/propel", "/usr/local/lib/propel"],
+  "removed": ["/usr/local/lib/propel/propel", "/usr/local/lib/propel", "/etc/systemd/system/propel.service", "/etc/systemd/system/propel.socket"],
   "purged": []
 }
 ```
 
 `vm` is `{name, deleted}` on macOS and Windows (`deleted: false` when there was no VM), `units`
 the systemd units stopped and removed (Linux), `removed` every file and directory removed, and
-`purged` the data directories `--purge` removed.
+`purged` what `--purge` removed (the daemon's directories on Linux, the bridge's state
+elsewhere).
 
 ## Routes
 
@@ -1869,6 +1893,7 @@ matched.
 | `reconcile` | object, optional | what the startup reconcile cleaned up after the previous daemon (below) |
 | `remote` | object, optional | the [object store](#object-store), absent without one: `{store, prefix, signed, host_id, pushes_pending, leases}` (`pushes_pending`: background pushes queued or waiting to retry; `leases`: the remote leases this host renews) |
 | `features` | `[string]`, optional | the daemon's [capabilities](#capabilities-features), sorted; absent from a daemon that predates them |
+| `busy` | boolean, optional | the daemon has work a stop, an upgrade or an uninstall would end: instances, builds, background jobs, network groups (what keeps an idle-exit daemon up). Absent from a daemon that predates it: read `instances`, `prepares_in_flight` and the background jobs instead |
 
 The optional fields are always sent by the v0.1 daemon. They are optional only so that older
 clients and daemons stay compatible.

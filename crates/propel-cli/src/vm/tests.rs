@@ -1074,3 +1074,25 @@ fn the_stub_payload_constant_is_not_a_real_binary() {
     assert!(PAYLOAD.bytes.starts_with(b"\x7fELF"));
     assert_eq!(PAYLOAD.sha256.unwrap().len(), 64);
 }
+
+/// A daemon busy by its own answer with nothing counted (a network group, a wake in flight) is
+/// busy all the same, and says what holds it up; one idle by its own answer is idle whatever
+/// the counts.
+#[test]
+fn busy_of_takes_the_daemons_own_answer() {
+    use propel_core::daemon::Backend;
+    let d = tempfile::tempdir().unwrap();
+    let ctx = Ctx::for_tests(d.path());
+    let host = crate::cli::Host::Unix(d.path().join("none.sock"));
+    let c = crate::client::Client::new(&ctx, Some(&host));
+    let mut h = propel_core::daemon::fake::FakeBackend::new().health();
+    assert_eq!(crate::vm::busy_of(&h, &c), None);
+    h.busy = Some(true);
+    assert_eq!(
+        crate::vm::busy_of(&h, &c).as_deref(),
+        Some("0 instance(s) and 0 build(s), and holds a network group or a wake in flight")
+    );
+    h.busy = Some(false);
+    h.instances = 2;
+    assert_eq!(crate::vm::busy_of(&h, &c), None);
+}

@@ -120,17 +120,16 @@ pub fn busy(b: &dyn VmBridge) -> Option<String> {
     busy_of(&h, &b.client().with_timeout(b.timing().probe))
 }
 
-/// What the daemon whose health is `h` is busy with ([`busy`]), its instance ids asked of `c`.
+/// What the daemon whose health is `h` is busy with ([`busy`]; `None` when it isn't, by its own
+/// answer: [`propel_proto::api::Health::is_busy`]), its instance ids asked of `c`.
 pub fn busy_of(h: &propel_proto::api::Health, c: &crate::client::Client) -> Option<String> {
     let disk = h.disk_tiers_pending.unwrap_or(0);
     let pushes = h.pushes_pending();
-    if !propel_core::daemon::busy_with(
-        h.instances as usize,
-        h.prepares_in_flight as usize,
-        h.background_jobs(),
-    ) {
+    if !h.is_busy() {
         return None;
     }
+    // Busy with nothing counted: what holds it up has no count in health.
+    let uncounted = h.instances == 0 && h.prepares_in_flight == 0 && h.background_jobs() == 0;
     let ids = c
         .get::<Vec<Instance>>("/v1/instances")
         .map(|v| v.into_iter().map(|i| i.id).collect::<Vec<_>>().join(", "))
@@ -146,6 +145,8 @@ pub fn busy_of(h: &propel_proto::api::Health, c: &crate::client::Client) -> Opti
         },
         if pushes > 0 {
             format!(", pushing {pushes} snapshot(s)")
+        } else if uncounted {
+            ", and holds a network group or a wake in flight".to_owned()
         } else {
             String::new()
         },
@@ -197,26 +198,29 @@ fn destroy(b: &dyn VmBridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<D
             "this deletes {vm} with every snapshot, image and instance in it, with no undo: `propel vm destroy --force`"
         )));
     }
-    let (deleted, _) = delete(b, say)?;
+    let deleted = b.machine()?.is_some();
+    delete(b, deleted, say)?;
     Ok(Destroyed { name: vm, deleted })
 }
 
-/// Deletes the VM, if it exists, and the files this client keeps for it
-/// ([`VmBridge::local_files`]): whether it existed, and the files removed. Under the bridge's
-/// lock (`vm destroy`, `uninstall`).
-pub(crate) fn delete(b: &dyn VmBridge, say: &mut dyn FnMut(&str)) -> Result<(bool, Vec<std::path::PathBuf>)> {
-    let deleted = b.machine()?.is_some();
-    if deleted {
+/// Deletes the VM if it `exists` (as [`VmBridge::machine`] just listed it), then the files this
+/// client keeps for it ([`VmBridge::local_files`]): the files removed. `vm destroy`, `uninstall`.
+pub(crate) fn delete(
+    b: &dyn VmBridge,
+    exists: bool,
+    say: &mut dyn FnMut(&str),
+) -> Result<Vec<std::path::PathBuf>> {
+    if exists {
         say(&format!("Deleting {}…", b.name()));
         b.delete_vm()?;
     }
     let mut removed = Vec::new();
     for p in b.local_files() {
-        if crate::uninstall::remove_file(&p)? {
+        if propel_core::fsx::remove_existing(&p)? {
             removed.push(p);
         }
     }
-    Ok((deleted, removed))
+    Ok(removed)
 }
 
 fn show_destroyed(d: &Destroyed, o: Out, out: &mut dyn Write) -> Result<()> {

@@ -624,23 +624,47 @@ fn target_dir(root: &Path) -> Result<PathBuf> {
     Ok(m.target_directory)
 }
 
-/// `git` for the repository at `root` and no other: what a git hook exports (`GIT_DIR`, in a
-/// linked worktree an absolute path) is dropped, so a run inside a hook, or a test's scratch
-/// repository, never reaches the repository the hook runs for.
+/// `git` for the repository at `root` and no other: every variable that ties git to one
+/// repository ([`git_local_env_vars`]: what a git hook exports, `GIT_DIR` in a linked worktree an
+/// absolute path, `GIT_INDEX_FILE`, `GIT_CONFIG_PARAMETERS`, …) is dropped, so a run inside a
+/// hook, or a test's scratch repository, never reaches the repository the hook runs for.
 pub fn git_in(root: &Path) -> Command {
     let mut c = Command::new("git");
-    for v in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_PREFIX",
-    ] {
+    for v in git_local_env_vars() {
         c.env_remove(v);
     }
     c.current_dir(root);
     c
+}
+
+/// What `git rev-parse --local-env-vars` lists (asked once; it needs no repository), and always
+/// the variables a hook exports, should git not answer.
+pub fn git_local_env_vars() -> &'static [String] {
+    static VARS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    VARS.get_or_init(|| {
+        let listed = Command::new("git")
+            .args(["rev-parse", "--local-env-vars"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let mut v: Vec<String> = [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_PREFIX",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(listed.split_whitespace().map(str::to_owned))
+        .collect();
+        v.sort();
+        v.dedup();
+        v
+    })
 }
 
 /// The build id every binary of one run gets: `PROPEL_BUILD_ID`, else the short git commit
@@ -979,6 +1003,30 @@ fn it(lima: bool, args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever ties git to the hook's repository is dropped, the variables git itself lists
+    /// included (`GIT_CONFIG_PARAMETERS`: a hook's `-c` options).
+    #[test]
+    fn git_in_drops_every_repository_variable() {
+        let vars = git_local_env_vars();
+        for v in [
+            "GIT_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_COMMON_DIR",
+        ] {
+            assert!(vars.iter().any(|x| x == v), "{v}: {vars:?}");
+        }
+        let c = git_in(Path::new("/"));
+        let removed: Vec<_> = c
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(removed.len(), vars.len());
+        assert!(vars.iter().all(|v| removed.contains(v)));
+        assert_eq!(c.get_current_dir(), Some(Path::new("/")));
+    }
 
     #[test]
     fn cli_parses_and_rejects_typos() {

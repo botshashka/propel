@@ -704,10 +704,7 @@ impl crate::wsl::Wslctl for FakeWsl {
         s.calls.push(line.clone());
         s.input.push(input.unwrap_or_default().to_vec());
         if s.missing {
-            return Err(PropelError::EnvUnsupported {
-                message: "wsl.exe is not available".into(),
-                remedy: None,
-            });
+            return Err(crate::wsl::not_installed());
         }
         if let Some((_, e)) = s.fail.iter().find(|(k, _)| line.contains(k)) {
             return Err(e.clone());

@@ -251,6 +251,11 @@ pub struct Health {
     /// [`features`]. Absent from a daemon that predates them (read as none).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
+    /// The daemon's own answer to whether it has work a stop, an upgrade or an uninstall would
+    /// end (`Backend::busy`: what keeps an idle-exit daemon up, network groups included).
+    /// Absent from a daemon that predates it: [`Health::is_busy`] falls back to the counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy: Option<bool>,
 }
 
 /// `Health.features`: what a client checks before it plans around a capability. Each name is
@@ -321,6 +326,14 @@ impl Health {
         self.disk_tiers_pending
             .unwrap_or(0)
             .saturating_add(self.pushes_pending())
+    }
+
+    /// Whether the daemon has work a stop would end: its own [`Health::busy`], else (a daemon
+    /// that predates it) a live instance, a build or a background job.
+    pub fn is_busy(&self) -> bool {
+        self.busy.unwrap_or_else(|| {
+            self.instances > 0 || self.prepares_in_flight > 0 || self.background_jobs() > 0
+        })
     }
 }
 
@@ -1932,6 +1945,36 @@ mod tests {
         with["features"] = json!(features::for_backend(BackendId::Gvisor));
         let h: Health = rt(with);
         assert_eq!(h.features, features::for_backend(BackendId::Gvisor));
+    }
+
+    #[test]
+    fn busy_is_the_daemons_own_answer_else_the_counts() {
+        let base = json!({"status":"ok","version":"0.2.0","build_id":"x","api":1,
+            "backend":"firecracker",
+            "host":{"arch":"x86_64","env":"kvm-nested","kernel":"k","cpu":"c","kvm":true},
+            "memory_backing":{"mode":"hugetlb-2m","reason":"r"},
+            "hugepages":{"policy":"dynamic","total":0,"free":0,"reserved":0,"baseline":0},
+            "slots":{"total":8,"used":0},"instances":0,"prepares_in_flight":0,
+            "assets":{"provider":"p","assets_hash":"sha256:00","firecracker":"1"}});
+        // An older daemon: the counts decide.
+        let mut h: Health = rt(base.clone());
+        assert_eq!(h.busy, None);
+        assert!(!h.is_busy());
+        for f in ["instances", "prepares_in_flight"] {
+            let mut b = base.clone();
+            b[f] = json!(1);
+            assert!(serde_json::from_value::<Health>(b).unwrap().is_busy(), "{f}");
+        }
+        h.disk_tiers_pending = Some(1);
+        assert!(h.is_busy(), "a background job");
+        // The daemon's own answer wins either way (a network group holds it up with no count).
+        let mut b = base;
+        b["busy"] = json!(true);
+        let h: Health = rt(b.clone());
+        assert!(h.busy == Some(true) && h.is_busy());
+        b["busy"] = json!(false);
+        b["instances"] = json!(2);
+        assert!(!serde_json::from_value::<Health>(b).unwrap().is_busy());
     }
 
     #[test]

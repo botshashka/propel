@@ -18,21 +18,37 @@ fn fc_features() -> Value {
     ))
 }
 
-/// A systemd that answers `is-active propel.service` with `active` and records every command.
-#[derive(Clone, Default)]
+/// A systemd whose `propel.service` is in `state` (`ActiveState`; `None`: `systemctl` can't be
+/// asked), recording every command.
+#[derive(Clone)]
 struct Systemd {
-    active: bool,
+    state: Option<&'static str>,
     log: Arc<Mutex<Vec<String>>>,
 }
 
+impl Systemd {
+    fn new(state: Option<&'static str>) -> Systemd {
+        Systemd {
+            state,
+            log: Arc::default(),
+        }
+    }
+}
+
+/// `systemctl show -p ActiveState --value propel.service`.
+const SHOW: &str = "systemctl show -p ActiveState --value propel.service";
+
 impl Runner for Systemd {
     fn run(&self, argv: &[&str]) -> Result<()> {
-        let line = argv.join(" ");
-        self.log.lock().unwrap().push(line.clone());
-        if line.contains("is-active") && !self.active {
-            return Err(propel_core::PropelError::Internal(format!("{line} failed")));
-        }
+        self.log.lock().unwrap().push(argv.join(" "));
         Ok(())
+    }
+
+    fn output(&self, argv: &[&str]) -> Result<String> {
+        self.run(argv)?;
+        self.state
+            .map(|s| format!("{s}\n"))
+            .ok_or_else(|| propel_core::PropelError::Internal("`systemctl` is not installed".into()))
     }
 }
 
@@ -141,7 +157,7 @@ fn over_tcp_it_names_the_token_file_never_the_token() {
 #[test]
 fn no_start_never_wakes_an_inactive_service() {
     let d = Daemon::start();
-    let sd = Systemd::default();
+    let sd = Systemd::new(Some("inactive"));
     let ctx = || {
         let ctx = Ctx {
             runner: Box::new(sd.clone()),
@@ -165,10 +181,7 @@ fn no_start_never_wakes_an_inactive_service() {
         "the socket was never touched: {:?}",
         d.calls()
     );
-    assert_eq!(
-        *sd.log.lock().unwrap(),
-        ["systemctl is-active --quiet propel.service"]
-    );
+    assert_eq!(*sd.log.lock().unwrap(), [SHOW]);
     let r = connect(ctx, &["--no-start"]);
     assert_eq!(
         r.out,
@@ -178,11 +191,35 @@ fn no_start_never_wakes_an_inactive_service() {
         )
     );
 
-    // Active: asked.
-    let sd = Systemd {
-        active: true,
-        ..Systemd::default()
+    // A failed service is stopped too.
+    let sd = Systemd::new(Some("failed"));
+    let ctx = || {
+        let ctx = Ctx {
+            runner: Box::new(sd.clone()),
+            ..d.ctx()
+        };
+        install_units(&ctx);
+        Ok(ctx)
     };
+    assert_eq!(connect(ctx, &["--json", "--no-start"]).json()["running"], false);
+    assert!(d.calls().is_empty());
+
+    // Active, activating, or a systemd that can't be asked: no answer that it is stopped, so
+    // the daemon is.
+    for state in [Some("activating"), None] {
+        let sd = Systemd::new(state);
+        let ctx = || {
+            let ctx = Ctx {
+                runner: Box::new(sd.clone()),
+                ..d.ctx()
+            };
+            install_units(&ctx);
+            Ok(ctx)
+        };
+        let r = connect(ctx, &["--json", "--no-start"]);
+        assert_eq!(r.json()["running"], true, "{state:?}: {}", r.err);
+    }
+    let sd = Systemd::new(Some("active"));
     let ctx = || {
         let ctx = Ctx {
             runner: Box::new(sd.clone()),
@@ -234,7 +271,41 @@ fn no_start_reports_a_silent_socket_as_not_running() {
         assert_eq!(r.code, 0, "{}", r.err);
         assert_eq!(r.json()["running"], false);
         assert_eq!(r.json()["endpoint"], host);
+        // Nothing starts a daemon there on demand.
+        let r = connect(
+            || Ok(Ctx::for_tests(dir.path())),
+            &["--no-start", "--host", &host],
+        );
+        assert_eq!(r.out, format!("daemon    not running\nendpoint  {host}\n"));
     }
+}
+
+/// `--host` naming the socket `propel.socket` listens on is the default socket's case: a
+/// stopped service is never woken.
+#[test]
+fn no_start_asks_systemd_for_its_socket_named_by_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let sd = Systemd::new(Some("inactive"));
+    let ctx = || {
+        let ctx = Ctx {
+            runner: Box::new(sd.clone()),
+            ..Ctx::for_tests(dir.path())
+        };
+        install_units(&ctx);
+        Ok(ctx)
+    };
+    let host = format!("unix:{}", propel_core::setup::DAEMON_SOCKET);
+    let r = connect(ctx, &["--json", "--no-start", "--host", &host]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(r.json()["running"], false);
+    assert_eq!(*sd.log.lock().unwrap(), [SHOW]);
+    let r = connect(ctx, &["--no-start", "--host", &host]);
+    assert!(
+        r.out
+            .starts_with("daemon    not running (the next request starts it)\n"),
+        "{}",
+        r.out
+    );
 }
 
 #[test]
@@ -385,17 +456,15 @@ fn bridged_it_mirrors_the_token_and_hands_out_the_tcp_api() {
     let mode = std::fs::metadata(m.token()).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600, "owner-only");
     assert!(!r.out.contains("guest-token") && !r.err.contains("guest-token"));
-    // Every start mirrors again (the token may have changed); a status check only when the
-    // file is missing.
+    // Every start mirrors again (the token may have changed); a status check never does.
     assert_eq!(m.mirrors(), 1);
     assert_eq!(m.run(&["--json"]).code, 0);
     assert_eq!(m.mirrors(), 2);
     assert_eq!(m.run(&["--json", "--no-start"]).json()["running"], true);
-    assert_eq!(m.mirrors(), 2);
     std::fs::remove_file(m.token()).unwrap();
-    assert_eq!(m.run(&["--json", "--no-start"]).code, 0);
-    assert_eq!(m.mirrors(), 3);
-    assert!(m.token().exists());
+    assert_eq!(m.run(&["--json", "--no-start"]).json()["running"], true);
+    assert_eq!(m.mirrors(), 2);
+    assert!(!m.token().exists());
 }
 
 #[test]
@@ -438,16 +507,47 @@ fn bridged_a_sleeping_vm_starts_unless_no_start() {
 fn bridged_a_busy_daemon_of_another_build_is_version_mismatch() {
     let m = Mac::running("old");
     m.lima.fake.state().instances = vec![propel_core::daemon::fake::instance(1, None, "snp")];
-    for args in [&["--json"][..], &["--json", "--no-start"]] {
-        let r = m.run(args);
-        assert_eq!(r.code, 3, "{}", r.err);
-        assert_eq!(r.error().error.code, ErrorCode::VersionMismatch);
-    }
+    let r = m.run(&["--json"]);
+    assert_eq!(r.code, 3, "{}", r.err);
+    assert_eq!(r.error().error.code, ErrorCode::VersionMismatch);
+    // A status check reports it as it is.
+    let r = m.run(&["--json", "--no-start"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(
+        (&r.json()["running"], &r.json()["engine"]["build_id"]),
+        (&json!(true), &json!("old"))
+    );
     // Idle, it is upgraded in place.
     m.lima.fake.state().instances.clear();
     let r = m.run(&["--json"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert_eq!(r.json()["engine"]["build_id"], "b1");
+}
+
+/// `--no-start` changes nothing: an idle daemon of another build is reported, never upgraded,
+/// and no lock is taken.
+#[test]
+fn bridged_no_start_never_upgrades_an_idle_daemon() {
+    let m = Mac::running("old");
+    let r = m.run(&["--json", "--no-start"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(r.json()["engine"]["build_id"], "old");
+    assert_eq!(
+        m.lima.ssh_calls(),
+        0,
+        "no install, no token mirrored: {:?}",
+        m.lima.calls()
+    );
+    assert!(
+        !crate::bridge::VmBridge::lock_path(&m.b).exists(),
+        "no lock taken"
+    );
+    assert_eq!(m.lima.fake.state().build_id.as_deref(), Some("old"));
+    // A running VM whose daemon doesn't answer (yet): not running, nothing started.
+    m.lima.halt();
+    let r = m.run(&["--json", "--no-start"]);
+    assert_eq!(r.json()["running"], false, "{}", r.err);
+    assert!(!m.lima.calls().iter().any(|c| c.starts_with("start")));
 }
 
 #[test]

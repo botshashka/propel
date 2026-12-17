@@ -143,8 +143,8 @@ pub enum Cmd {
     /// Where clients reach the daemon (endpoint, token file, features), starting it unless
     /// --no-start.
     Connect(ConnectArgs),
-    /// Remove what `setup` installed: the daemon's units and files (Linux), or the VM with
-    /// everything in it (macOS, Windows).
+    /// Remove what `setup` installed: the daemon's units and files (Linux), or the bridge's
+    /// files (macOS, Windows). The daemon's data, and the VM that holds it, go only with --purge.
     Uninstall(UninstallArgs),
     /// Print version, build id and embedded artefact digests.
     Version,
@@ -214,11 +214,13 @@ pub struct ConnectArgs {
 
 #[derive(Debug, Args)]
 pub struct UninstallArgs {
-    /// Uninstall even while instances, builds or background jobs run (they end).
+    /// Uninstall even while the daemon is busy (instances, builds, background jobs end) or
+    /// can't be asked whether it is.
     #[arg(long)]
     pub force: bool,
-    /// Also delete the daemon's data: snapshots, images, volumes and the runtime (on Linux,
-    /// /var/lib/propel and /run/propel; elsewhere the bridge's state directories).
+    /// Also delete the daemon's data (snapshots, images, volumes): on Linux /var/lib/propel and
+    /// /run/propel; on macOS and Windows the VM, which holds it (refused without --purge), and
+    /// the bridge's state (Lima's home, the rootfs download).
     #[arg(long)]
     pub purge: bool,
 }

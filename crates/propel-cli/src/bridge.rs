@@ -19,12 +19,17 @@
 //!
 //! Steps 2–3 run under [`VmBridge::lock`], so concurrent commands start the VM or upgrade its
 //! daemon once. What only reads instances (`ls`, `kill`, `ping`) never wakes a sleeping VM
-//! ([`VmBridge::ensure_awake`]).
+//! ([`VmBridge::ensure_awake`]), and `connect --no-start` changes nothing at all
+//! ([`VmBridge::probe`]: no lock, no start, no upgrade, no token mirrored).
+//!
+//! Whether the daemon is busy is its own answer (`Health.busy`, [`Health::is_busy`]), the same
+//! one that keeps it from idling out.
 
 use crate::client::{Client, Target};
 use propel_core::duration::HumanDuration;
 use propel_core::macos::VmShape;
 use propel_core::{PropelError, Result};
+use propel_proto::ErrorCode;
 use propel_proto::api::Health;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -421,11 +426,15 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
     /// The daemon's token-authenticated TCP API as this host reaches it
     /// (`http://127.0.0.1:7171`): what `propel connect` hands to clients.
     fn api_url(&self) -> String;
-    /// The directories this client keeps for the VM beyond [`VmBridge::local_files`] (Lima's
-    /// home, the distro's directory, download caches): removed by `uninstall --purge`.
-    fn state_dirs(&self) -> Vec<PathBuf>;
+    /// Removes what this client keeps for the VM beyond [`VmBridge::local_files`] (Lima's home,
+    /// the rootfs download), once the VM is deleted (`uninstall --purge`): only what Propel
+    /// created, never a directory of the user's with what else is in it. What it removed.
+    fn purge_state(&self) -> Result<Vec<PathBuf>>;
     /// The VM as the platform lists it, if it exists (no side effects).
     fn machine(&self) -> Result<Option<Machine>>;
+    /// Whether `e` (from [`VmBridge::machine`]) says the platform's tool (`limactl`, `wsl.exe`)
+    /// isn't installed: then no VM can be reached, or exist as this client set it up.
+    fn tool_missing(&self, e: &PropelError) -> bool;
     /// Starts a stopped VM.
     fn start_vm(&self) -> Result<()>;
     /// Stops a running VM (its instances end with it).
@@ -469,6 +478,15 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
     /// again.
     fn lock(&self) -> Result<std::fs::File> {
         Ok(propel_core::fsx::lock_file(&self.lock_path(), true)?.expect("a blocking lock is always taken"))
+    }
+
+    /// [`VmBridge::machine`], `None` too when [`VmBridge::tool_missing`]: what `uninstall` deletes
+    /// (a second run on a host whose tool went is a success).
+    fn machine_if_tool(&self) -> Result<Option<Machine>> {
+        match self.machine() {
+            Err(e) if self.tool_missing(&e) => Ok(None),
+            r => r,
+        }
     }
 
     /// The client every command uses: the endpoint, marked as bridged (no `direct` addresses:
@@ -600,6 +618,30 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
         self.settle(policy, say).map(Some)
     }
 
+    /// What `connect --no-start` reports, changing nothing: no lock, no start, no upgrade, no
+    /// token mirrored, no session in the VM. The daemon's health when it answers (whatever its
+    /// build); `None` when it doesn't (a sleeping VM, a daemon still starting);
+    /// `daemon_unreachable` with no VM. A `401` stays `unauthorized`: the mirrored token is stale,
+    /// and `connect` (which may change things) mirrors it again.
+    fn probe(&self) -> Result<Option<Health>> {
+        match self
+            .client()
+            .with_timeout(self.timing().probe)
+            .get::<Health>("/v1/health")
+        {
+            Ok(h) => Ok(Some(h)),
+            Err(e) if e.code() == ErrorCode::Unauthorized => Err(PropelError::Unauthorized {
+                message: format!(
+                    "{e}; `propel connect` (without --no-start) mirrors the daemon's token again"
+                ),
+            }),
+            Err(_) => match self.machine()? {
+                None => Err(self.not_set_up()),
+                Some(_) => Ok(None),
+            },
+        }
+    }
+
     /// The daemon reached and handshaken, under [`VmBridge::lock`].
     fn settle(&self, policy: Policy, say: &mut dyn FnMut(&str)) -> Result<Health> {
         let _lock = self.lock()?;
@@ -644,11 +686,7 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
         if self.current(&h) {
             return Ok(h);
         }
-        let busy = propel_core::daemon::busy_with(
-            h.instances as usize,
-            h.prepares_in_flight as usize,
-            h.background_jobs(),
-        );
+        let busy = h.is_busy();
         if !busy && self.payload().present() {
             say(&self.upgrading(Some(&h.build_id), self.build_id()));
             return self.upgrade(say);

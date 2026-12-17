@@ -274,6 +274,15 @@ impl FakeBackend {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// [`Backend::busy`] of state `s` (what `Health.busy` reports too).
+    fn busy_in(s: &FakeState) -> bool {
+        super::busy_with(
+            s.instances.len(),
+            s.prepares_in_flight as usize,
+            s.disk_tiers_pending + s.pushes_pending,
+        )
+    }
+
     /// Records `call` and returns the injected failure of `method`, if any.
     fn enter(&self, method: &'static str, call: String) -> Result<MutexGuard<'_, FakeState>> {
         let mut s = self.state();
@@ -439,6 +448,7 @@ impl Backend for FakeBackend {
                 leases: 0,
             }),
             features: super::features(s.backend),
+            busy: Some(Self::busy_in(&s)),
         }
     }
 
@@ -1415,12 +1425,7 @@ impl Backend for FakeBackend {
     }
 
     fn busy(&self) -> bool {
-        let s = self.state();
-        super::busy_with(
-            s.instances.len(),
-            s.prepares_in_flight as usize,
-            s.disk_tiers_pending + s.pushes_pending,
-        )
+        Self::busy_in(&self.state())
     }
 
     fn shutdown(&self) {

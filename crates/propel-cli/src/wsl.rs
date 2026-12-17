@@ -214,7 +214,7 @@ pub fn show_args(args: &[&str]) -> String {
 }
 
 /// `wsl.exe` missing: WSL isn't installed.
-fn not_installed() -> PropelError {
+pub(crate) fn not_installed() -> PropelError {
     PropelError::EnvUnsupported {
         message: "wsl.exe is not available: Windows Subsystem for Linux isn't installed".into(),
         remedy: Some(INSTALL_WSL.into()),
@@ -386,6 +386,22 @@ pub fn machine_of(d: &WslDistro, running_names: Option<&[String]>) -> Machine {
     }
 }
 
+/// Removes directory `dir` if it is empty: whether it did. Absent or not empty is no error.
+fn remove_empty_dir(dir: &Path) -> Result<bool> {
+    match std::fs::remove_dir(dir) {
+        Ok(()) => Ok(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(PropelError::io("remove", dir, e)),
+    }
+}
+
 /// The bridge: where the distro lives and how to reach it.
 #[derive(Clone)]
 pub struct WslBridge {
@@ -523,7 +539,7 @@ impl WslBridge {
 
     /// The token mirrored on this host, if any.
     fn cached_token(&self) -> Option<String> {
-        std::fs::read_to_string(self.home.join(TOKEN_FILE))
+        std::fs::read_to_string(self.token_path())
             .ok()
             .and_then(|t| crate::ctx::clean_token(&t))
     }
@@ -625,9 +641,38 @@ impl VmBridge for WslBridge {
         self.host()
     }
 
-    /// The distro's directory and the rootfs download cache.
-    fn state_dirs(&self) -> Vec<PathBuf> {
-        vec![self.distro_dir.clone(), self.home.join(CACHE_DIR)]
+    /// The rootfs download (and a crashed download's temp files), then the cache directory and
+    /// the distro's directory if that left them empty. Never a directory with what else is in
+    /// it: under a `PROPEL_HOME` of the user's choosing they may hold the user's files.
+    fn purge_state(&self) -> Result<Vec<PathBuf>> {
+        let cache = self.home.join(CACHE_DIR);
+        let mut removed = Vec::new();
+        let mut files = vec![ROOTFS_FILE.to_owned()];
+        if let Ok(rd) = std::fs::read_dir(&cache) {
+            let prefix = format!(".{ROOTFS_FILE}.");
+            files.extend(
+                rd.filter_map(|e| e.ok()?.file_name().into_string().ok())
+                    .filter(|n| n.starts_with(&prefix) && propel_core::fsx::is_temp_sibling(n)),
+            );
+        }
+        files.sort();
+        for f in files {
+            let p = cache.join(f);
+            if propel_core::fsx::remove_existing(&p)? {
+                removed.push(p);
+            }
+        }
+        for dir in [cache, self.distro_dir.clone()] {
+            if remove_empty_dir(&dir)? {
+                removed.push(dir);
+            }
+        }
+        Ok(removed)
+    }
+
+    /// `wsl.exe` missing ([`not_installed`]).
+    fn tool_missing(&self, e: &PropelError) -> bool {
+        e.to_string() == not_installed().to_string()
     }
 
     /// The distro, if it exists. A WSL 1 distro can't run the daemon (no systemd, no KVM).
@@ -672,22 +717,12 @@ impl VmBridge for WslBridge {
     /// what's in it.
     fn delete_vm(&self) -> Result<()> {
         self.wslctl.run(&["--unregister", DISTRO], None)?;
-        match std::fs::remove_dir(&self.distro_dir) {
-            Err(e)
-                if !matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
-                ) =>
-            {
-                Err(PropelError::io("remove", &self.distro_dir, e))
-            }
-            _ => Ok(()),
-        }
+        remove_empty_dir(&self.distro_dir).map(drop)
     }
 
     /// The mirrored token. The rootfs download stays cached: `propel setup` imports it again.
     fn local_files(&self) -> Vec<PathBuf> {
-        vec![self.home.join(TOKEN_FILE)]
+        vec![self.token_path()]
     }
 
     fn shell(&self, command: &[String]) -> Result<()> {
@@ -839,7 +874,7 @@ impl VmBridge for WslBridge {
             say(&self.starting());
             self.start_vm()?;
         }
-        let token = self.home.join(TOKEN_FILE);
+        let token = self.token_path();
         // A mirrored token means a daemon was installed: one the distro just started gets time
         // to answer.
         let current = !force

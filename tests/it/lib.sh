@@ -105,13 +105,26 @@ daemon_flags() {
       [ -z "$envsum" ] || printf '# env: %s\n' "$envsum"
       printf '[Service]\n'
       for kv in "${envs[@]}"; do printf 'Environment=%s\n' "$kv"; done
-      [ -z "$want" ] || printf 'ExecStart=\nExecStart=%s serve %s\n' "$P" "$want"
+      [ -z "$want" ] || printf 'ExecStart=\nExecStart=%s serve %s\n' "$(daemon_exe)" "$want"
     } | sudo tee "$DROPIN" > /dev/null
   fi
   sudo systemctl daemon-reload
   sudo systemctl restart propel.service
   daemon_wait
   log "daemon: propel serve ${want:-(unit defaults)} (pid $(health | jq .pid))"
+}
+
+# The binary propel.service runs, as `propel setup --json` reported it (`.system.daemon_exe` in
+# $SETUP_JSON, when set) and the unit it installed names: setup's root-owned copy in
+# /usr/local/lib/propel when $P isn't in a system directory, so a drop-in never has root run a
+# binary the runner user can replace. $P only for a unit that names no binary.
+daemon_exe() {
+  local exe=""
+  if [ -n "${SETUP_JSON:-}" ] && [ -f "$SETUP_JSON" ]; then
+    exe=$(jq -r '.system.daemon_exe // empty' "$SETUP_JSON")
+  fi
+  [ -n "$exe" ] || exe=$(sed -n 's/^ExecStart=\([^ ]*\) serve.*/\1/p' /etc/systemd/system/propel.service 2> /dev/null | tail -n 1)
+  echo "${exe:-$P}"
 }
 
 # The daemon's main pid.

@@ -32,6 +32,7 @@ use crate::{PropelError, Result};
 
 /// What a staged `vmstate` may take besides guest memory (it is a few MiB at most).
 const STAGING_VMSTATE_BYTES: u64 = 16 << 20;
+use propel_proto::api::features;
 use propel_proto::api::{
     CreateInstanceRequest, CreateVolumeRequest, DeleteVolumeResponse, HibernatePhase, HibernatePlayers,
     HibernateRequest, Instance, InstanceState, InstanceWake, MemoryBacking, Timings, Volume, WaitMode,
@@ -1235,7 +1236,7 @@ impl Inner {
     /// handle.
     fn begin_wake(self: &Arc<Self>, arg: &str, req: WakeRequest) -> Result<Woken> {
         // Before any lease or generation moves: the gateway's hook calls this directly.
-        self.refuse_on_gvisor("wake (durable volumes)")?;
+        self.require(features::VOLUMES, "wake (durable volumes)")?;
         // The start's pre-warm gives way: its hot file is nothing this wake can use or evict.
         self.yield_prewarm(None);
         let store = &self.cfg.store;
