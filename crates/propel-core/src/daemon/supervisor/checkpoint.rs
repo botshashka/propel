@@ -270,7 +270,6 @@ impl Inner {
             .get(&l.id)
             .and_then(|x| x.ckpt.clone())
             .ok_or_else(|| not_running(&l))?;
-        let deadline = Instant::now() + Duration::from_millis(req.timeout_ms.max(1));
         let carry_on = req.restore_successor;
         let store = &self.cfg.store;
         let env = self.hot_env();
@@ -278,8 +277,10 @@ impl Inner {
         self.yield_prewarm(None);
 
         // The store, shared, until the snapshot is committed and restored from: no `rm` or
-        // `prune` sees it half-made or removes it under its successor.
+        // `prune` sees it half-made or removes it under its successor. Waited for before the
+        // budget starts: the drain and the successor's turn get all of it.
         let _store = store.lock_shared()?;
+        let deadline = Instant::now() + Duration::from_millis(req.timeout_ms.max(1));
         let parent = crate::snapshots::load(store, &r.instance.snapshot)?;
         let id = crate::store::snapshot_id();
         let op = crate::store::op_id();

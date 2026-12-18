@@ -194,29 +194,6 @@ fn reconcile_keeps_a_record_whose_volume_it_cannot_read() {
 }
 
 #[test]
-fn the_store_lock_is_retried_for_its_patience_only() {
-    let (_d, store) = store();
-    lock_store(&store, false, Duration::ZERO).unwrap();
-    let held = store.lock_exclusive().unwrap();
-    let t = Instant::now();
-    let e = lock_store(&store, false, Duration::from_millis(120)).unwrap_err();
-    assert_eq!(e.code(), propel_proto::ErrorCode::InUse);
-    assert!(t.elapsed() >= Duration::from_millis(120), "{:?}", t.elapsed());
-    assert_eq!(
-        lock_store(&store, true, Duration::ZERO).unwrap_err().code(),
-        propel_proto::ErrorCode::InUse
-    );
-    // Released while it waits: taken.
-    let waiter = std::thread::spawn({
-        let store = store.clone();
-        move || lock_store(&store, true, Duration::from_secs(10)).map(drop)
-    });
-    std::thread::sleep(Duration::from_millis(100));
-    drop(held);
-    waiter.join().unwrap().unwrap();
-}
-
-#[test]
 fn wake_policies_live_on_the_record_and_a_running_ones_waits_for_its_end() {
     let mut r = record(1, InstanceState::Ready, Some("vol_x"));
     assert!(

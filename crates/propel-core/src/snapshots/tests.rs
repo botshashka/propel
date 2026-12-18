@@ -1415,9 +1415,15 @@ fn eviction_skips_a_tier_someone_holds_and_waits_for_no_store() {
     assert!(make_hot_headroom(s, 0, 10, &PlainDirs).unwrap().is_empty());
     assert!(ha.exists());
     drop(hold);
-    // A prune or rm holding the store: in_use, nothing touched. (Locks are retried: a
-    // concurrent test's fork keeps a copy of one just released until its exec.)
-    let excl = retry(|| s.lock_exclusive().ok());
+    // A prune or rm holding the store: in_use, nothing touched. (Waited for: a concurrent
+    // test's fork keeps a copy of one just released until its exec.)
+    let excl = s
+        .lock_within(
+            crate::fsx::LockKind::Exclusive,
+            std::time::Duration::from_secs(2),
+            || (),
+        )
+        .unwrap();
     let e = make_hot_headroom(s, 0, 10, &PlainDirs).unwrap_err();
     assert_eq!(e.code(), ErrorCode::InUse);
     drop(excl);
@@ -2197,7 +2203,7 @@ fn queued_spawn(
     planned: &std::sync::Barrier,
     admitted: &std::sync::mpsc::Sender<String>,
 ) -> Result<(String, std::fs::File)> {
-    let _store = retry(|| store.lock_shared().ok());
+    let _store = store.lock_shared().unwrap();
     let evict = |e: &PropelError| evict_one_for(store, &[snap], &PlainDirs, e).is_some();
     let pin = || {
         let mut m = load(store, snap)?;

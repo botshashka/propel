@@ -906,6 +906,35 @@ fn a_second_build_is_cached_and_force_reuses_only_the_bake() {
 }
 
 #[test]
+fn a_build_waits_for_a_store_a_removal_holds_and_says_so() {
+    let fx = Fx::new();
+    let held = fx
+        .store
+        .lock_within(
+            crate::fsx::LockKind::Exclusive,
+            std::time::Duration::from_secs(4),
+            || (),
+        )
+        .unwrap();
+    let note = store_wait_note();
+    let (seen, said) = (&fx.seen, &note);
+    let (r, events) = std::thread::scope(|sc| {
+        // Released once the build says it waits.
+        sc.spawn(move || {
+            while !seen.lock().unwrap().contains(said) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            drop(held);
+        });
+        fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default())
+    });
+    assert!(!r.unwrap().cached);
+    assert_eq!(events[0], (BuildPhase::Resolve, note.clone()));
+    assert_eq!(events.iter().filter(|(_, m)| *m == note).count(), 1, "said once");
+    fx.assert_clean();
+}
+
+#[test]
 fn a_cache_hit_must_be_restorable_and_eligible() {
     let fx = Fx::new();
     let first = fx.build(&BuildOptions {

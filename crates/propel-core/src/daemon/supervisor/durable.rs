@@ -24,6 +24,7 @@
 use super::{CONTROL_TIMEOUT, Inner, Live, Table, guard};
 use crate::boot::{stop_requested, with_cancel};
 use crate::durable::{self, WakePath};
+use crate::fsx::LockKind;
 use crate::instance::linux::{ColdBoot, Ended, Live as Vm, cold_boot, hold_lock, release_pool, restore};
 use crate::instance::{self, Record, Recorder, SpawnSpec};
 use crate::net::forward::{Sleep, WakeDecision, WakeHook};
@@ -63,8 +64,6 @@ const VM_END_GRACE: Duration = Duration::from_millis(500);
 const LEAVE_GRACE: Duration = Duration::from_secs(3);
 /// How often a wake that found its instance between two states looks again.
 const WAKE_POLL: Duration = Duration::from_millis(50);
-/// How long a hibernate waits for the store a `prune`/`rm` holds alone (its VM still `ready`).
-const STORE_PATIENCE: Duration = Duration::from_secs(30);
 /// How long the removal of a superseded hibernate snapshot waits for the store (a cleanup:
 /// a plain `prune` removes what it leaves, as stale).
 const SUPERSEDED_PATIENCE: Duration = Duration::from_secs(5);
@@ -834,8 +833,8 @@ impl Inner {
         // the instance points at it. Taken while the VM can still go back to `ready`.
         let patience = deadline
             .saturating_duration_since(Instant::now())
-            .min(STORE_PATIENCE);
-        let held = match lock_store(store, false, patience) {
+            .min(crate::store::STORE_WAIT);
+        let held = match store.lock_within(LockKind::Shared, patience, || ()) {
             Ok(h) => h,
             Err(e) => return Err(self.back_to_ready(live, e)),
         };
@@ -963,12 +962,12 @@ impl Inner {
         {
             return;
         }
-        // Its background push (if any) stops first: it holds the store and would upload
-        // what is about to go.
+        // Its background push (if any) stops first: it would upload what is about to go.
         if let Some(remote) = &self.cfg.remote {
             remote.cancel_push(previous);
         }
-        let r = lock_store(store, true, SUPERSEDED_PATIENCE)
+        let r = store
+            .lock_within(LockKind::Exclusive, SUPERSEDED_PATIENCE, || ())
             .and_then(|_l| crate::snapshots::rm(store, previous, Some(&self.cfg.host), &self.hot_env()));
         if let Err(e) = r {
             crate::logln!("propel-engine serve: superseded hibernate snapshot {previous} kept: {e}");
@@ -1708,29 +1707,6 @@ impl Inner {
             id: v.id,
             instances_removed: users,
         })
-    }
-}
-
-/// The store lock (`exclusive` or shared), retried while someone else holds it, for at most
-/// `patience` (one try when zero).
-fn lock_store(
-    store: &crate::store::Store,
-    exclusive: bool,
-    patience: Duration,
-) -> Result<crate::store::StoreLock> {
-    let until = Instant::now() + patience;
-    loop {
-        let r = if exclusive {
-            store.lock_exclusive()
-        } else {
-            store.lock_shared()
-        };
-        match r {
-            Err(e) if e.code() == propel_proto::ErrorCode::InUse && Instant::now() < until => {
-                std::thread::sleep(WAKE_POLL);
-            }
-            r => return r,
-        }
     }
 }
 

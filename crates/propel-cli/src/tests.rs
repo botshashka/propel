@@ -491,15 +491,14 @@ fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
     );
     // Nothing left to evict: the decision stands on the probe.
     assert!(crate::serve::make_headroom(&tight, 500, 1088).is_empty());
-    // A store a prune holds: a warning, nothing evicted, the daemon still starts. (Retried: a
+    // A store a prune holds: a warning, nothing evicted, the daemon still starts. (Waited for: a
     // concurrent test's fork can hold the shared lock just released until its exec.)
-    let held = (0..200)
-        .find_map(|_| {
-            store
-                .lock_exclusive()
-                .inspect_err(|_| std::thread::sleep(std::time::Duration::from_millis(10)))
-                .ok()
-        })
+    let held = store
+        .lock_within(
+            propel_core::fsx::LockKind::Exclusive,
+            std::time::Duration::from_secs(2),
+            || (),
+        )
         .expect("the store lock");
     assert!(crate::serve::make_headroom(&tight, 500, 1088).is_empty());
     drop(held);

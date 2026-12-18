@@ -17,6 +17,7 @@ use crate::console::strip_ansi;
 use crate::digest::{Digest, Sha256Hex};
 use crate::duration::HumanDuration;
 use crate::eligibility::{FsProbe, HostFacts};
+use crate::fsx::LockKind;
 use crate::fsx::RemoveOnDrop;
 use crate::lock::Lock;
 use crate::manifest::{
@@ -552,6 +553,14 @@ pub fn ready_of(r: &ResolvedRecipe) -> Result<Ready> {
     })
 }
 
+/// The progress line of a build waiting for the store ([`store::Store::lock_within`]).
+pub fn store_wait_note() -> String {
+    format!(
+        "waiting for the snapshot store: {} holds it",
+        store::holders_of(LockKind::Exclusive)
+    )
+}
+
 impl Builder<'_> {
     /// Runs the pipeline. `progress` gets each phase as it starts.
     pub fn build(
@@ -567,7 +576,9 @@ impl Builder<'_> {
         if let Some(s) = opts.max_age_s {
             check_max_age(s)?;
         }
-        let _lock = self.store.lock_shared()?;
+        let _lock = self.store.lock_within(LockKind::Shared, store::STORE_WAIT, || {
+            progress(BuildPhase::Resolve, store_wait_note());
+        })?;
         // Before anything is staged under shm: mounting later would hide it.
         self.hot_env.mount(&self.hot_kind)?;
         let mut timings = BTreeMap::new();

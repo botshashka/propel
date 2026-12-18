@@ -16,6 +16,11 @@
 //! gate ([`BuildAdmission`]: waiting for room until the request's `wait_capacity_ms`), short of
 //! room evicting idle hot tiers as a spawn does ([`BuildHot`]).
 //!
+//! **The store lock:** requests share it, waiting for a removal, prune or warm
+//! ([`Store::lock_shared`]); those take it alone with one try ([`Store::lock_exclusive`]); the
+//! pre-warm and evictions never wait for it ([`Store::try_lock_shared`]). A request with a
+//! budget (reset, checkpoint) takes it before its clock starts.
+//!
 //! **Kill** sets the instance's stop flag (checked by every restore step, the gate and the
 //! monitor loop) and joins its thread: when `kill` returns, the VM is reaped and its slot and
 //! reservation released. **Reset** reserves the instance's slot for its successor and takes a
@@ -680,7 +685,8 @@ impl Inner {
     fn prewarm(&self, id: &str, cancel: &AtomicBool) {
         let store = &self.cfg.store;
         let r = (|| {
-            let _store = store.lock_shared()?;
+            // Not waited for: an `rm`/`prune`/`warm` holding the store stops the pre-warm anyway.
+            let _store = store.try_lock_shared()?;
             let m = snapshots::load(store, id)?;
             let kind = self.hot_want(&m).unwrap_or_else(|| self.cfg.backing.hot_kind());
             if self.cfg.gvisor.is_some() && kind != crate::manifest::HotKind::Tmpfs {
@@ -1491,7 +1497,7 @@ impl Inner {
     /// Whether one went.
     fn evict_idle_hot(&self, except: &[&str], short: &PropelError) -> bool {
         let store = &self.cfg.store;
-        let Ok(_store) = store.lock_shared() else {
+        let Ok(_store) = store.try_lock_shared() else {
             return false;
         };
         if snapshots::evict_one_for(store, except, &self.hot_env(), short).is_some() {
@@ -1997,8 +2003,8 @@ impl Backend for Supervisor {
         }
         inner.yield_prewarm(None);
         inner.disk.cancel_all();
-        // Background pushes hold the store too: stopped for the prune, and started again for
-        // whatever it kept.
+        // Background pushes read what the prune may remove: stopped for it, and started again
+        // for whatever it kept.
         let pushes = c.remote.as_ref().map(|r| r.cancel_pushes()).unwrap_or_default();
         let r = c.store.lock_exclusive().and_then(|_l| {
             snapshots::prune(
@@ -2175,6 +2181,9 @@ impl Backend for Supervisor {
             .slot
             .and_then(|s| u16::try_from(s).ok())
             .ok_or_else(|| not_running(&l))?;
+        // The store (the plan's hold of it is then at once), waited for before the deadline
+        // starts: the players' handoff gets all of it.
+        let _store = inner.cfg.store.lock_shared()?;
         let k = Knobs {
             clock_offset_ms: r.clock_offset_ms,
             inject_entropy: r.inject_entropy,

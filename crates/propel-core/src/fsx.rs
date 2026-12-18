@@ -419,15 +419,19 @@ pub fn lock_file_shared(path: &Path) -> Result<File> {
     Ok(lock_path(path, LockKind::Shared, true)?.expect("a blocking lock is always taken"))
 }
 
-fn lock_path(path: &Path, kind: LockKind, wait: bool) -> Result<Option<File>> {
-    let dir = parent_dir(path);
-    std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
-    let f = File::options()
+/// Opens (creating it, never truncating) the lock file at `path`, its directory created first.
+/// The error is the open's, for a caller that maps its kind.
+pub fn open_lock_file(path: &Path) -> Result<File, std::io::Error> {
+    std::fs::create_dir_all(parent_dir(path))?;
+    File::options()
         .create(true)
         .truncate(false)
         .write(true)
         .open(path)
-        .map_err(|e| PropelError::io("open", path, e))?;
+}
+
+fn lock_path(path: &Path, kind: LockKind, wait: bool) -> Result<Option<File>> {
+    let f = open_lock_file(path).map_err(|e| PropelError::io("open", path, e))?;
     match try_lock(&f, kind, wait) {
         Ok(true) => Ok(Some(f)),
         Ok(false) => Ok(None),

@@ -153,29 +153,84 @@ fn a_broken_source_is_a_read_error() {
     ));
 }
 
+/// The exclusive lock, retried briefly: a child another test thread forks holds our fds until
+/// it execs.
+fn exclusive(s: &Store) -> StoreLock {
+    s.lock_within(LockKind::Exclusive, Duration::from_secs(4), || ())
+        .expect("free once the shared holds are dropped")
+}
+
 #[test]
 fn builds_share_the_lock_and_maintenance_takes_it_alone() {
     let (_d, s) = store();
     let a = s.lock_shared().unwrap();
-    let _b = s.lock_shared().unwrap();
+    let b = s.lock_shared().unwrap();
+    let c = s.try_lock_shared().unwrap();
+    // Exclusive: one try, refused at once, in API terms.
+    let t = Instant::now();
     let e = s.lock_exclusive().unwrap_err();
+    assert!(t.elapsed() < Duration::from_secs(1), "not waited for");
     assert_eq!(e.code(), propel_proto::ErrorCode::InUse);
-    assert!(e.to_string().contains("propel-engine build"), "{e}");
-    drop(a);
-    drop(_b);
-    // A child another test thread forks holds our fds until it execs: retry briefly.
-    let x = (0..200)
-        .find_map(|_| {
-            s.lock_exclusive().ok().or_else(|| {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                None
-            })
-        })
-        .expect("free once the shared holds are dropped");
-    let e = s.lock_shared().unwrap_err();
-    assert!(e.to_string().contains("snapshots rm"), "{e}");
+    let msg = e.to_string();
+    assert!(
+        msg.contains(holders_of(LockKind::Shared)) && msg.contains("retry"),
+        "{msg}"
+    );
+    assert!(!msg.contains("propel-engine"), "{msg}");
+    drop((a, b, c));
+    let x = exclusive(&s);
+    // Shared, one try: refused at once.
+    let msg = s.try_lock_shared().unwrap_err().to_string();
+    assert!(msg.contains(holders_of(LockKind::Exclusive)), "{msg}");
+    assert!(!msg.contains("propel-engine"), "{msg}");
     drop(x);
     s.lock_shared().unwrap();
+}
+
+#[test]
+fn a_shared_hold_waits_for_an_exclusive_one_for_its_patience_only() {
+    let (_d, s) = store();
+    let held = exclusive(&s);
+    // Given up after its patience, having said once that it waits.
+    let mut said = 0;
+    let t = Instant::now();
+    let e = s
+        .lock_within(LockKind::Shared, Duration::from_millis(120), || said += 1)
+        .unwrap_err();
+    assert!(t.elapsed() >= Duration::from_millis(120), "{:?}", t.elapsed());
+    assert_eq!(said, 1);
+    let PropelError::InUse { kind, .. } = &e else {
+        panic!("{e:?}")
+    };
+    assert_eq!(kind, "store");
+    // Released once it says it waits: taken.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn({
+        let s = s.clone();
+        move || {
+            s.lock_within(LockKind::Shared, STORE_WAIT, move || tx.send(()).unwrap())
+                .map(drop)
+        }
+    });
+    rx.recv().unwrap();
+    drop(held);
+    waiter.join().unwrap().unwrap();
+    // Free at once: never says it waits.
+    let mut said = 0;
+    drop(s.lock_within(LockKind::Shared, STORE_WAIT, || said += 1).unwrap());
+    assert_eq!(said, 0);
+}
+
+#[test]
+fn a_cancel_ends_a_wait_for_the_store() {
+    let (_d, s) = store();
+    let held = exclusive(&s);
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let t = Instant::now();
+    let e = crate::boot::with_cancel(cancel, || s.lock_shared()).unwrap_err();
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert!(e.to_string().contains("waiting for the snapshot store"), "{e}");
+    drop(held);
 }
 
 #[cfg(unix)]
