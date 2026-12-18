@@ -66,12 +66,8 @@ impl State {
         self.short.remove(&ticket);
     }
 
-    /// The refusal of the first blocked turn in the queue: what everyone behind it waits for.
-    fn ahead(&self) -> Option<&PropelError> {
-        self.queue.iter().find_map(|t| self.short.get(t))
-    }
-
-    /// The refusal of the first blocked turn queued ahead of `ticket`.
+    /// The refusal of the first blocked turn queued ahead of `ticket` (of anyone, for a ticket not
+    /// handed out yet): what it waits for behind them.
     fn ahead_of(&self, ticket: u64) -> Option<&PropelError> {
         self.queue
             .iter()
@@ -131,14 +127,9 @@ fn is_capacity(e: &PropelError) -> bool {
 }
 
 /// When a request asking to wait `wait_ms` for capacity gives up: none for `0` (refused at
-/// once), else that long after now (a wait past what the clock can count never ends).
+/// once), else that long after now (at most [`FOREVER`]: a wait the clock can't count never ends).
 pub fn deadline(wait_ms: u64) -> Option<Instant> {
-    if wait_ms == 0 {
-        return None;
-    }
-    let now = Instant::now();
-    now.checked_add(Duration::from_millis(wait_ms))
-        .or_else(|| now.checked_add(FOREVER))
+    (wait_ms > 0).then(|| Instant::now() + Duration::from_millis(wait_ms).min(FOREVER))
 }
 
 /// A deadline no request reaches (~136 years).
@@ -147,7 +138,7 @@ const FOREVER: Duration = Duration::from_secs(u32::MAX as u64);
 /// What a request that starts to wait in the gate waits for ([`Gate::queue`],
 /// [`Turn::admit_or_wait`]).
 #[derive(Debug, Clone, Copy)]
-pub enum Wait<'a> {
+enum Wait<'a> {
     /// Queued behind a turn blocked on capacity: that turn's refusal.
     Behind(&'a PropelError),
     /// Its own admission was refused: it waits for a release.
@@ -157,7 +148,7 @@ pub enum Wait<'a> {
 impl Wait<'_> {
     /// One line for people: `waiting for room: needs 4624 MiB, 1280 MiB available`, or
     /// `waiting for room: queued behind a request that needs …`.
-    pub fn line(&self) -> String {
+    fn line(&self) -> String {
         let (e, behind) = match *self {
             Wait::Behind(e) => (e, "queued behind a request that "),
             Wait::Short(e) => (e, ""),
@@ -168,7 +159,10 @@ impl Wait<'_> {
                 need,
                 available,
                 ..
-            } => format!("waiting for room: {behind}needs {need} {unit}, {available} {unit} available"),
+            } => format!(
+                "waiting for room: {behind}{}",
+                crate::error::shortfall(unit, *need, *available)
+            ),
             _ => "waiting for room".to_owned(),
         }
     }
@@ -205,7 +199,7 @@ impl Gate {
 
     /// [`Gate::turn`], telling `waiting` (once, outside the lock) when it queues behind a turn
     /// blocked on capacity.
-    pub fn queue(
+    fn queue(
         self: &Arc<Gate>,
         deadline: Option<Instant>,
         priority: bool,
@@ -222,7 +216,7 @@ impl Gate {
                     "{} request(s) are already queued for it: queue behind them with --wait-capacity DUR",
                     g.queue.len()
                 ),
-                g.ahead(),
+                g.ahead_of(g.next),
             ));
         }
         let ticket = g.next;
@@ -271,7 +265,7 @@ impl Gate {
     }
 
     /// Capacity was freed (an instance ended, a slot or hot tier went back, a queued spawn let its
-    /// hot tier go): a blocked head retries.
+    /// hot tier go, a build's VM went, a disk tier was written): a blocked head retries.
     pub fn released(&self) {
         let mut g = self.lock();
         g.epoch += 1;
@@ -316,7 +310,7 @@ impl Turn {
     }
 
     /// [`Turn::admit`], telling `waiting` (outside the lock) each time a refusal makes it wait.
-    pub fn admit_or_wait<T>(
+    fn admit_or_wait<T>(
         mut self,
         mut admit: impl FnMut() -> Result<T>,
         waiting: &mut dyn FnMut(Wait<'_>),
@@ -437,9 +431,12 @@ impl crate::build::Admission for BuildAdmission {
                 waiting(w.line());
             }
         };
+        // A deadline that passed while the build resolved, packed or baked: no wait left, but a
+        // turn that is only busy is still waited for, as without one.
+        let deadline = self.deadline.filter(|&d| Instant::now() < d);
         let holds = self
             .gate
-            .queue(self.deadline, false, &mut tell)?
+            .queue(deadline, false, &mut tell)?
             .admit_or_wait(room, &mut tell)?;
         // The room first, then the wake-up (a tuple drops in order).
         Ok(holds

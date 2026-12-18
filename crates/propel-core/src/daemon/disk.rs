@@ -12,6 +12,9 @@
 //! there (`propel-engine debug compress`), which only gets CPU no VM wants; elsewhere on the
 //! daemon's threads at nice 19. And it waits while a restore is in flight ([`Restores`]): between
 //! pages on threads, the helper stopped (`SIGSTOP`) until the restores are done.
+//!
+//! A tier written makes its idle hot tier evictable: [`DiskJobs::on_written`] tells the daemon,
+//! whose capacity gate lets a request waiting for room try again.
 
 use crate::snapshots;
 use crate::store::Store;
@@ -158,14 +161,27 @@ struct Job {
     handle: Option<JoinHandle<()>>,
 }
 
+/// Called after each disk tier written.
+type OnWritten = Box<dyn Fn() + Send + Sync>;
+
 /// The running disk-tier jobs.
-#[derive(Debug)]
 pub struct DiskJobs {
     store: Store,
     jobs: Mutex<BTreeMap<String, Job>>,
     next: AtomicU64,
     placement: Placement,
     restores: Arc<Restores>,
+    written: Mutex<Option<OnWritten>>,
+}
+
+impl std::fmt::Debug for DiskJobs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskJobs")
+            .field("store", &self.store)
+            .field("jobs", &self.jobs)
+            .field("placement", &self.placement)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DiskJobs {
@@ -176,7 +192,13 @@ impl DiskJobs {
             next: AtomicU64::new(0),
             placement,
             restores: Arc::new(Restores::default()),
+            written: Mutex::new(None),
         })
+    }
+
+    /// Calls `f` each time a disk tier is written (its hot tier can be evicted from then on).
+    pub fn on_written(&self, f: OnWritten) {
+        *self.written.lock().unwrap_or_else(|p| p.into_inner()) = Some(f);
     }
 
     /// The restores in flight, which jobs wait for.
@@ -235,11 +257,16 @@ impl DiskJobs {
             }
         };
         match r {
-            Ok(r) => crate::logln!(
-                "propel-engine serve: {id}: disk tier written ({} bytes, {:.0} ms)",
-                r.bytes,
-                r.ms
-            ),
+            Ok(r) => {
+                crate::logln!(
+                    "propel-engine serve: {id}: disk tier written ({} bytes, {:.0} ms)",
+                    r.bytes,
+                    r.ms
+                );
+                if let Some(f) = &*self.written.lock().unwrap_or_else(|p| p.into_inner()) {
+                    f();
+                }
+            }
             Err(_) if cancel.load(Ordering::SeqCst) => {}
             Err(e) => crate::logln!("propel-engine serve: {id}: disk tier failed: {e}"),
         }

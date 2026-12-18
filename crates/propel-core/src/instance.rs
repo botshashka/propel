@@ -37,6 +37,9 @@ pub const HOLDER_LOCK: &str = "holder.lock";
 pub const RESERVED: &str = "reserved.json";
 /// RAM kept free beyond every 4 KiB guest's promise.
 pub const RAM_HEADROOM_MIB: u64 = 512;
+/// What a staged `vmstate` may take besides guest memory (it is a few MiB at most): admitted with
+/// a snapshot VM's RAM (a build's, a hibernate's staging copy).
+pub const VMSTATE_ROOM: u64 = 16 << 20;
 
 /// A new instance id: `ins_<ULID>`.
 pub fn instance_id() -> String {
@@ -754,7 +757,7 @@ pub enum RamUse {
     CheckpointStaging,
     /// A hibernate's staging copy of the memory.
     HibernateStaging,
-    /// A build: its bake VM and the snapshot boot's staging copy.
+    /// A build: its bake VM, its snapshot VM and that VM's staging copy.
     Build,
     /// A tmpfs hot tier (gVisor's restores read it).
     TmpfsHot,
@@ -782,25 +785,33 @@ impl RamUse {
     }
 }
 
+/// What RAM an admission must leave besides its own need, for a refusal's message: `outstanding`
+/// bytes promised to other VMs and staging copies and not yet used (left out when none), and
+/// the headroom (`2048 MiB promised to other VMs and copies, not yet used, + 512 MiB kept free
+/// for the host`).
+pub fn ram_kept(outstanding: u64) -> String {
+    let promised = match outstanding.div_ceil(1 << 20) {
+        0 => String::new(),
+        mib => format!("{mib} MiB promised to other VMs and copies, not yet used, + "),
+    };
+    format!("{promised}{RAM_HEADROOM_MIB} MiB kept free for the host")
+}
+
 /// Whether RAM admits `bytes` more for `what`: `MemAvailable` must cover it, every live guest's
 /// unconsumed promise and the headroom. A refusal counts MiB and says what it is made of
-/// (`build RAM (4112 MiB for it + 512 MiB kept free for the host)`), the running guests' share
-/// only when there is one.
+/// (`build RAM (4112 MiB for it + 512 MiB kept free for the host)`, [`ram_kept`]).
 pub fn ram_admits(mem_available: u64, outstanding: u64, bytes: u64, what: RamUse) -> Result<()> {
     let need = bytes + outstanding + (RAM_HEADROOM_MIB << 20);
     if mem_available >= need {
         return Ok(());
     }
-    let promised = match outstanding.div_ceil(1 << 20) {
-        0 => String::new(),
-        mib => format!(" + {mib} MiB running guests may still claim"),
-    };
     Err(PropelError::CapacityExhausted {
         unit: "MiB".into(),
         resource: format!(
-            "{} ({} MiB for it{promised} + {RAM_HEADROOM_MIB} MiB kept free for the host)",
+            "{} ({} MiB for it + {})",
             what.resource(),
             bytes.div_ceil(1 << 20),
+            ram_kept(outstanding),
         ),
         need: need.div_ceil(1 << 20),
         available: mem_available >> 20,

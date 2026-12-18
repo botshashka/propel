@@ -69,7 +69,7 @@ pub enum PropelError {
         reasons: Vec<IneligibleReason>,
     },
 
-    #[error("capacity exhausted: {resource} needs {need}{}, {available}{} available", unit_suffix(.unit, *.need), unit_suffix(.unit, *.available))]
+    #[error("capacity exhausted: {resource} {}", shortfall(.unit, *.need, *.available))]
     CapacityExhausted {
         resource: String,
         /// What `need` and `available` count (`pages`, `MiB`, `slots`, …); empty for none.
@@ -144,6 +144,15 @@ pub fn human_ms(ms: u64) -> String {
             }
         }
     }
+}
+
+/// What a capacity refusal is short of: `needs 4624 MiB, 1280 MiB available`.
+pub fn shortfall(unit: &str, need: u64, available: u64) -> String {
+    format!(
+        "needs {need}{}, {available}{} available",
+        unit_suffix(unit, need),
+        unit_suffix(unit, available)
+    )
 }
 
 /// ` <unit>` after a count of `n`: singular for one of a counted thing ("1 slot", "1 page"),

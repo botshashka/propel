@@ -316,7 +316,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `name_conflict` | 409 | 2 `*` | no | `{name}` |
 | `snapshot_stale` | 409 | 6 | no | `{snapshot_id, mismatch: [field], reasons: [IneligibleReason]}` |
 | `unsupported_snapshot` | 409 `*` | 6 | no | same as `snapshot_stale` |
-| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM), `slots` or `instances` (queued requests). A request refused while queued behind another that is short (its `wait_capacity_ms` ran out, or it had none) reports that one's shortfall, in its unit; `instances` (`need` 1, `available` 0) when the one ahead was only admitting. A RAM `resource` says what the need is made of: `build RAM (4112 MiB for it + 512 MiB kept free for the host)`, with `+ N MiB running guests may still claim` when live 4 KiB guests haven't touched all of theirs |
+| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM), `slots` or `instances` (queued requests). A request refused while queued behind another that is short (its `wait_capacity_ms` ran out, or it had none) reports that one's shortfall, in its unit; `instances` (`need` 1, `available` 0) when the one ahead was only admitting. A RAM `resource` says what the need is made of: `build RAM (4112 MiB for it + 512 MiB kept free for the host)`, with `N MiB promised to other VMs and copies, not yet used,` before the last part when other VMs or staging copies have room promised that they don't use yet |
 | `env_unsupported` | 501 | 8 | no | `{remedy}` when there is one |
 | `not_implemented` | 501 | 8 `*` | no | `{feature, available_in}` |
 | `boot_failed` | 500 `*` | 9 | no | `{log_tail: [string]}` when there is a log tail |
@@ -426,7 +426,7 @@ Stability rules within API v1:
 2. A name is never renamed or repurposed. A backend without the capability leaves it out.
 3. A name is added only when a client would change what it does on its presence: a new route, a
    route only some backends serve, a guest behaviour a client relies on, or a request field an
-   older daemon would silently ignore. An additive response field gets no feature.
+   older daemon would silently ignore or refuse. An additive response field gets no feature.
 4. `features` is additive and optional, so it keeps `Propel-Api: 1`. A breaking change bumps the
    API version instead.
 
@@ -781,20 +781,24 @@ fails with `400 invalid_argument`: `inputs.files[0]: missing`, or `blob sha256:�
 
 ##### Waiting for room
 
-A build boots up to two VMs: the bake's (the guest's memory) unless its image is cached, then the
-snapshot's (the guest's memory and 16 MiB for its state, plus as much again for the staging copy
-of its memory). Each is admitted against RAM just before it boots, after the resolve, the
-downloads and the packing, which run beside other requests. Short of room, idle hot tiers are
-evicted first, as for a spawn. If that is not enough:
+A build boots up to two VMs: the bake's (the guest's memory) unless its image is cached or the
+build is [single-boot](recipe.md#single-boot-builds), then the snapshot's (the guest's memory and
+16 MiB for its state, plus as much again for the staging copy of its memory). Each is admitted
+against RAM just before it boots, after the resolve, the downloads and the packing, which run
+beside other requests. Short of room, idle hot tiers are evicted first, as for a spawn. If that is
+not enough:
 
 - with `wait_capacity_ms: 0`, the build fails at once with `capacity_exhausted` (a `503`, or a
   stream's `error` line), its `details` the shortfall (`resource` starts with `build RAM`, `unit`
-  `MiB`). So does a build that would only queue behind a request already waiting for room;
+  `MiB`). So does a build that would only queue behind a request already waiting for room, even
+  with room for itself: the `details` are then that request's shortfall, in its unit (`pages`,
+  `MiB`, `slots` or `instances`);
 - otherwise it waits in the daemon's capacity queue, in arrival order with spawns (counted in
-  Health's `capacity_waiters`), and retries whenever room is freed. One deadline,
-  `wait_capacity_ms` from the request's arrival, covers both VMs. Each time a streaming build
-  starts to wait, it sends one `progress` line saying what for, in the phase it waits in (`bake`
-  or `boot`), then only keepalives until it goes on:
+  Health's `capacity_waiters`), and retries whenever room is freed. Each VM's admission queues
+  anew, at the back (so a spawn that arrived during the bake goes before the snapshot VM); one
+  deadline, `wait_capacity_ms` from the request's arrival, covers both. For each VM it waits for, a
+  streaming build sends one `progress` line saying what for, in the phase it waits in (`bake` or
+  `boot`), then only keepalives until it goes on:
   `{"event":"progress","phase":"boot","msg":"waiting for room: needs 4624 MiB, 1280 MiB available"}`
   (`queued behind a request that needs …` when it waits behind another). At the deadline it fails
   with `capacity_exhausted` and the shortfall it last met: its own, or, still queued, that of the
@@ -1122,7 +1126,7 @@ Restores `count` instances of a snapshot. The response comes once all of them ar
 | `wait` | `"ready"` \| `"none"` | `"ready"` | `ready`: answer once the server answers a Server List Ping (SLP). `none`: answer right after the restore and clock step, with `state: "starting"` |
 | `timeout_ms` | integer | `30000` | how long after the clock step to wait for the first SLP answer. Missing it is `500 restore_failed` (`no SLP answer on … within N ms of the clock step`), not `408` |
 | `wait_capacity_ms` | integer | `0` | `0`: when capacity is short, fail at once with `503 capacity_exhausted`. `> 0`: queue in FIFO order (counted in Health's `capacity_waiters`) for up to this long, then fail the same way |
-| `rebuild_stale` | bool | `false` | if the snapshot is ineligible here, rebuild it from its recorded recipe and spawn from the result (the request blocks for the build) |
+| `rebuild_stale` | bool | `false` | if the snapshot is ineligible here, rebuild it from its recorded recipe and spawn from the result (the request blocks for the build). The rebuild [waits for room](#waiting-for-room) within the same `wait_capacity_ms`; with `0` it fails fast as a build would |
 | `replace` | bool | `false` | kill the instances that already hold the requested names (live ones, and volume-backed ones asleep or stopped), once the snapshot is ready to restore; a volume-backed one's world is saved first, as `DELETE` does (a failed save is `500 flush_failed`), and its volume stays. Without it, a taken name is `409 name_conflict` |
 | `inject_entropy` | bool | `true` | inject 32 bytes of host entropy with the clock step, and renew the server's random generators. Turn it off only to test what clones share |
 | `wake` | [WakePolicy](#wake-on-join) | on, 25 s hold, anyone | with `volume` only (`400` otherwise): the instance's wake-on-join gateway |

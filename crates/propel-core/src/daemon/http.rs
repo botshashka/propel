@@ -5,7 +5,10 @@
 //! `Propel-Api: 1`; every error is the `{"error":{…}}` body with the code's status (and
 //! `Retry-After` on 503). Long operations stream `application/x-ndjson` when asked to: a build's
 //! progress (with a keepalive event every [`KEEPALIVE`], so a client that went away is noticed by
-//! the next write and its build cancelled), and the Paper log.
+//! the next write and its build cancelled), and the Paper log. A keepalive is sent only while
+//! nothing else waits to be written: a client that stops reading never fills the stream with
+//! them, so a line the operation sends (a build's while it waits in the capacity gate) never
+//! waits behind keepalives.
 
 use super::{Backend, OpenBlob};
 use crate::PropelError;
@@ -195,6 +198,11 @@ fn ndjson_line<T: serde::Serialize>(v: &T) -> Bytes {
     let mut b = serde_json::to_vec(v).expect("API types serialise");
     b.push(b'\n');
     Bytes::from(b)
+}
+
+/// Nothing waits to be written on `tx`: a keepalive is due.
+fn idle(tx: &mpsc::Sender<Bytes>) -> bool {
+    tx.capacity() == tx.max_capacity()
 }
 
 fn ndjson_response(rx: mpsc::Receiver<Bytes>, guard: InFlight) -> Response {
@@ -408,8 +416,10 @@ async fn create_snapshot(
                     break;
                 }
                 _ = tick.tick() => {
-                    let phase = *last.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = tx.try_send(ndjson_line(&BuildEvent::<()>::Progress { phase, pct: None, msg: None }));
+                    if idle(&tx) {
+                        let phase = *last.lock().unwrap_or_else(|p| p.into_inner());
+                        let _ = tx.try_send(ndjson_line(&BuildEvent::<()>::Progress { phase, pct: None, msg: None }));
+                    }
                 }
             }
         }
@@ -617,11 +627,13 @@ async fn hibernate(
                 _ = &mut done_rx => break,
                 () = tx.closed() => break,
                 _ = tick.tick() => {
-                    let line = match *last.lock().unwrap_or_else(|p| p.into_inner()) {
-                        Some(phase) => ndjson_line(&HibernateEvent::Progress { phase, msg: None }),
-                        None => Bytes::from_static(b"\n"),
-                    };
-                    let _ = tx.try_send(line);
+                    if idle(&tx) {
+                        let line = match *last.lock().unwrap_or_else(|p| p.into_inner()) {
+                            Some(phase) => ndjson_line(&HibernateEvent::Progress { phase, msg: None }),
+                            None => Bytes::from_static(b"\n"),
+                        };
+                        let _ = tx.try_send(line);
+                    }
                 }
             }
         }

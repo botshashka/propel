@@ -312,6 +312,15 @@ fn a_threads_cancel_flag_stops_only_its_own_operation() {
         flag.store(false, Ordering::SeqCst);
         with_cancel(inner.clone(), || assert!(cancelled()));
         assert!(!cancelled());
+        // A nested operation run under the current flag is cancelled with its caller.
+        assert!(Arc::ptr_eq(&current_cancel(), &flag));
+        with_cancel(current_cancel(), || {
+            flag.store(true, Ordering::SeqCst);
+            assert!(cancelled());
+            flag.store(false, Ordering::SeqCst);
+        });
     });
     assert!(!cancelled(), "the flag goes with the operation");
+    // None: a flag nothing sets.
+    assert!(!current_cancel().load(Ordering::SeqCst));
 }

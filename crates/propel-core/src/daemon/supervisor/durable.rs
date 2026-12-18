@@ -36,8 +36,6 @@ use propel_proto::api::{
     WakePolicy, WakeRequest, features,
 };
 
-/// What a staged `vmstate` may take besides guest memory (it is a few MiB at most).
-const STAGING_VMSTATE_BYTES: u64 = 16 << 20;
 use propel_proto::control::{FLUSH_TIMEOUT, FlushResult, Op, PrepResult};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -844,25 +842,16 @@ impl Inner {
         // The staging copy of guest memory is RAM (tmpfs) until it is compressed: admitted
         // before the pause, idle hot tiers evicted on a shortfall, or the VM goes back to
         // `ready`. Held until the VM is gone.
-        let staging_ram = (u64::from(mem_mib) << 20) + STAGING_VMSTATE_BYTES;
-        let room = match instance::with_eviction(
-            || {
-                crate::instance::linux::check_room(
-                    self.run(),
-                    0,
-                    staging_ram,
-                    instance::RamUse::HibernateStaging,
-                    &[instance::Reservation::Ram {
-                        bytes: staging_ram,
-                        fc_pid: None,
-                    }],
-                )
-            },
-            |e| self.evict_idle_hot(&[], e),
-        ) {
-            Ok(p) => p,
-            Err(e) => return Err(self.back_to_ready(live, e)),
-        };
+        let staging_ram = (u64::from(mem_mib) << 20) + instance::VMSTATE_ROOM;
+        let room =
+            match self
+                .hot_env()
+                .room_evicting(&[staging_ram], instance::RamUse::HibernateStaging, &mut |e| {
+                    self.evict_idle_hot(&[], e)
+                }) {
+                Ok(p) => p,
+                Err(e) => return Err(self.back_to_ready(live, e)),
+            };
 
         // 4. Pause, 5. snapshot: the VM dies either way from here.
         let op = format!("hibernate-{}", crate::store::snapshot_id());

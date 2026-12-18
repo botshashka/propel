@@ -747,7 +747,13 @@ impl Builder<'_> {
                     BuildPhase::Bake,
                     format!("waiting for another build baking image {}", key.short()),
                 );
-                crate::fsx::lock_file(&lock_path, true)?.expect("a blocking lock is always taken")
+                // Held through that build's wait for room too: a cancel or a stop ends this wait.
+                crate::fsx::lock_file_polled(
+                    &lock_path,
+                    crate::fsx::LockKind::Exclusive,
+                    boot::stop_requested,
+                )?
+                .ok_or_else(|| boot::stopped("while waiting for another build's bake"))?
             }
         };
         if let Some(meta) = self.cached_image(&key) {
@@ -1163,7 +1169,11 @@ impl Builder<'_> {
         // Hugepages that nothing holds stay in the pool when all this fits beside them: the hot
         // tier takes them, and growing them anew takes the kernel over a second for 2 GiB.
         let mem_bytes = u64::from(r.vm.memory_mib) << 20;
-        let mut room = self.room(&[mem_bytes + (16 << 20), mem_bytes], BuildPhase::Boot, progress)?;
+        let mut room = self.room(
+            &[mem_bytes + crate::instance::VMSTATE_ROOM, mem_bytes],
+            BuildPhase::Boot,
+            progress,
+        )?;
         progress(BuildPhase::Boot, "booting the snapshot VM".into());
         let mut copy_room = room.pop();
         let vm = self.hv.boot(&VmSpec {

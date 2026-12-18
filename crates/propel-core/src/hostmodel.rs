@@ -15,7 +15,8 @@
 //!
 //! Spawns also queue (`--wait-capacity`): planned, their record `queued`, holding nothing, until
 //! the head of the queue takes its turn ([`Model::admit_head`]); so do builds
-//! (`wait_capacity_ms`), holding nothing at all. The liveness property: the head is never refused
+//! (`wait_capacity_ms`), holding nothing at all: the bake VM's admission, then, queued anew at the
+//! back, the snapshot VM's. The liveness property: the head is never refused
 //! room that only the hot tiers of requests queued behind it hold — a queued request holds
 //! nothing the head needs, else both would wait until the later one's deadline.
 
@@ -35,8 +36,8 @@ pub const MIB: u64 = 1 << 20;
 /// The floor `MemAvailable` never goes below past every untouched promise: the kernel's OOM
 /// killer stays away.
 pub const OOM_FLOOR: u64 = 256 * MIB;
-/// What a staged `vmstate` may take besides guest memory (as the daemon admits it).
-const VMSTATE: u64 = 16 * MIB;
+/// What a staged `vmstate` may take besides guest memory, as the daemon admits it.
+const VMSTATE: u64 = crate::instance::VMSTATE_ROOM;
 
 /// splitmix64: small, seedable, good enough to pick steps.
 #[derive(Debug, Clone)]
@@ -236,8 +237,9 @@ enum Queued {
         snapshot: String,
         lock: std::fs::File,
     },
-    /// A build (its snapshot `durable` or not): resolved and packed, holding nothing.
-    Build { durable: bool },
+    /// A build (its snapshot `durable` or not): resolved and packed, holding nothing, `baked`
+    /// once its bake VM ran (or its image was cached), when it waits for its snapshot VM.
+    Build { durable: bool, baked: bool },
 }
 
 impl Queued {
@@ -267,7 +269,7 @@ pub struct Model {
     /// Every instance's memory.
     pub mem: u64,
     holders: Vec<Holder>,
-    /// Spawns queued for capacity, the head first.
+    /// Requests (spawns, builds) queued for capacity, the head first.
     queue: VecDeque<Queued>,
     clock: i64,
     pub log: Vec<String>,
@@ -610,10 +612,32 @@ impl Model {
         Ok(())
     }
 
-    /// `POST /v1/snapshots` with `wait_capacity_ms` behind other waiters: it waits for its turn
-    /// holding nothing.
-    pub fn enqueue_build(&mut self, durable: bool) {
-        self.queue.push_back(Queued::Build { durable });
+    /// `POST /v1/snapshots` with `wait_capacity_ms` behind other waiters (`bake`: its image isn't
+    /// cached): it waits for its turn holding nothing.
+    pub fn enqueue_build(&mut self, durable: bool, bake: bool) {
+        self.queue.push_back(Queued::Build {
+            durable,
+            baked: !bake,
+        });
+    }
+
+    /// A build's bake VM: its RAM admitted (idle hot tiers evicted for it), faulted in, gone.
+    fn bake(&mut self) -> Result<()> {
+        crate::instance::with_eviction(
+            || crate::instance::room_on(&self.host, &|| self.live(), 0, self.mem, RamUse::Build),
+            |e| self.evict(&[], e),
+        )?;
+        let hold = self.hold(Reservation::Ram {
+            bytes: self.mem,
+            fc_pid: None,
+        });
+        self.host.anon.set(self.host.anon.get() + self.mem);
+        self.holders[hold].consumed = self.mem;
+        self.check("bake: the VM ran");
+        self.host.anon.set(self.host.anon.get() - self.mem);
+        self.end(hold);
+        self.check("bake: the VM is gone");
+        Ok(())
     }
 
     /// The head of the queue takes its turn: its hot tier pinned again (re-warmed if it was
@@ -626,18 +650,23 @@ impl Model {
         };
         let snap = match head {
             Queued::Spawn { snapshot, .. } => snapshot.clone(),
-            &Queued::Build { durable } => {
-                // Its VMs admitted, run and gone, then its hot tier (as [`Model::build`]).
-                return match self.build(durable) {
-                    Ok(_) => {
-                        self.queue.pop_front();
-                        Ok(())
-                    }
-                    Err(e) => {
-                        self.check_head_refusal("", &e);
-                        Err(e)
-                    }
+            &Queued::Build { durable, baked } => {
+                // The bake VM, after which the build queues again at the back; or the snapshot
+                // VM, then its hot tier (as [`Model::build`]).
+                let r = if baked {
+                    self.build(durable).map(drop)
+                } else {
+                    self.bake()
                 };
+                if let Err(e) = r {
+                    self.check_head_refusal(None, &e);
+                    return Err(e);
+                }
+                self.queue.pop_front();
+                if !baked {
+                    self.queue.push_back(Queued::Build { durable, baked: true });
+                }
+                return Ok(());
             }
         };
         match self.warm_and_admit(&snap) {
@@ -661,18 +690,18 @@ impl Model {
                 Ok(())
             }
             Err(e) => {
-                self.check_head_refusal(&snap, &e);
+                self.check_head_refusal(Some(&snap), &e);
                 Err(e)
             }
         }
     }
 
-    /// The liveness property: the head of the queue (restoring `head`, `""` for a build) refused `e` while the
+    /// The liveness property: the head of the queue (restoring `head`; none for a build) refused `e` while the
     /// idle hot tiers left (none a live instance maps, its own aside) could cover the shortfall
     /// and some of them are only queued requests' — it waited on a request that waits on it.
     /// Which tiers can go is the daemon's rule; which are idle is the model's own truth (its
     /// holders), not the store's records, so a record wrongly counting as a user is caught.
-    fn check_head_refusal(&self, head: &str, e: &PropelError) {
+    fn check_head_refusal(&self, head: Option<&str>, e: &PropelError) {
         let Some(short) = crate::snapshots::shortfall_mib(e) else {
             return;
         };
@@ -680,7 +709,7 @@ impl Model {
             .snapshots()
             .into_iter()
             .filter(|m| {
-                m.id != head
+                head != Some(m.id.as_str())
                     && crate::snapshots::hot_evictable_as(m, None)
                     && !self.holders.iter().any(|h| h.snapshot() == Some(m.id.as_str()))
             })
@@ -948,9 +977,12 @@ impl Model {
             32..36 => match pick_snap(rng) {
                 Some(s) if rng.chance(75) => (format!("queue a spawn of {s}"), self.enqueue(&s)),
                 _ => {
-                    let durable = rng.chance(85);
-                    self.enqueue_build(durable);
-                    (format!("queue a build (durable: {durable})"), Ok(()))
+                    let (durable, bake) = (rng.chance(85), rng.chance(50));
+                    self.enqueue_build(durable, bake);
+                    (
+                        format!("queue a build (durable: {durable}, bake: {bake})"),
+                        Ok(()),
+                    )
                 }
             },
             36..40 if !self.queue.is_empty() => {

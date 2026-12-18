@@ -410,8 +410,10 @@ struct Pool {
     rooms: RefCell<Vec<Vec<u64>>>,
     held: Arc<std::sync::atomic::AtomicU32>,
     refuse_room: Cell<bool>,
-    /// The calls of [`HotEnv::room`] (counted from 0) refused besides.
+    /// The calls of [`HotEnv::room`] (counted from 0) refused besides, each followed by a
+    /// release of `frees` (room freed elsewhere while that call was being refused).
     refuse_calls: RefCell<Vec<usize>>,
+    frees: RefCell<Option<Arc<crate::daemon::gate::Gate>>>,
     /// Each staging file's size, and the holds alive once it was there ([`HotEnv::stage_ahead`]).
     staged: RefCell<Vec<(u64, u32)>>,
     /// What [`HotEnv::stage`] says: allocated or not, or no room on its tmpfs (`None`).
@@ -438,6 +440,7 @@ impl Pool {
             held: Arc::default(),
             refuse_room: Cell::new(false),
             refuse_calls: RefCell::default(),
+            frees: RefCell::default(),
             staged: RefCell::default(),
             allocates: Cell::new(Some(true)),
         }
@@ -492,7 +495,11 @@ impl HotEnv for Pool {
             .borrow_mut()
             .push(parts.iter().map(|b| b >> 20).collect());
         let call = self.rooms.borrow().len() - 1;
-        if self.refuse_room.get() || self.refuse_calls.borrow().contains(&call) {
+        let refused = self.refuse_calls.borrow().contains(&call);
+        if refused && let Some(g) = &*self.frees.borrow() {
+            g.released();
+        }
+        if self.refuse_room.get() || refused {
             return Err(no_room(what.resource(), parts.iter().sum::<u64>() >> 20));
         }
         let hold = |_: &u64| {
@@ -588,19 +595,16 @@ impl Fx {
         Recipe::from_toml(text, Some("proj/propel.toml")).unwrap()
     }
 
-    fn build_with(
-        &self,
-        t: Arc<Fake>,
-        recipe: &Recipe,
-        lock: Option<&Lock>,
-        opts: &BuildOptions,
-    ) -> (Result<Built>, Vec<(BuildPhase, String)>) {
-        let h = http(t);
-        let admission = self.admission.borrow();
-        let b = Builder {
+    /// The builder under test, over this fixture, `h` and the daemon's `admission` if set.
+    fn builder<'a>(
+        &'a self,
+        h: &'a crate::assets::download::Http,
+        admission: Option<&'a crate::daemon::gate::BuildAdmission>,
+    ) -> Builder<'a> {
+        Builder {
             store: &self.store,
             resolver: Resolver {
-                http: &h,
+                http: h,
                 store: &self.store,
                 endpoints: Endpoints {
                     fill: FILL.into(),
@@ -614,9 +618,21 @@ impl Fx {
             host: &self.host,
             hot_kind: HotKind::Tmpfs,
             hot_env: &self.pool,
-            admission: admission.as_ref().map(|a| a as &dyn Admission),
+            admission: admission.map(|a| a as &dyn Admission),
             defer_disk_tier: self.defer.get(),
-        };
+        }
+    }
+
+    fn build_with(
+        &self,
+        t: Arc<Fake>,
+        recipe: &Recipe,
+        lock: Option<&Lock>,
+        opts: &BuildOptions,
+    ) -> (Result<Built>, Vec<(BuildPhase, String)>) {
+        let h = http(t);
+        let admission = self.admission.borrow();
+        let b = self.builder(&h, admission.as_ref());
         let mut events = Vec::new();
         let r = b.build(
             BuildInput {
@@ -639,26 +655,7 @@ impl Fx {
     fn rebuild(&self, stale: &Manifest) -> (Result<Built>, Vec<(BuildPhase, String)>) {
         let h = http(Fake::with(vec![]));
         let admission = self.admission.borrow();
-        let b = Builder {
-            store: &self.store,
-            resolver: Resolver {
-                http: &h,
-                store: &self.store,
-                endpoints: Endpoints {
-                    fill: FILL.into(),
-                    modrinth: MODRINTH.into(),
-                    ..Endpoints::default()
-                },
-            },
-            hv: &self.hv,
-            images: &self.images,
-            rootfs: &self.rootfs,
-            host: &self.host,
-            hot_kind: HotKind::Tmpfs,
-            hot_env: &self.pool,
-            admission: admission.as_ref().map(|a| a as &dyn Admission),
-            defer_disk_tier: self.defer.get(),
-        };
+        let b = self.builder(&h, admission.as_ref());
         let mut events = Vec::new();
         let r = b.rebuild(stale, &mut |p, m| events.push((p, m)));
         (r, events)
@@ -1499,6 +1496,47 @@ fn concurrent_builds_of_one_recipe_bake_once() {
     );
     assert!(bake[1].starts_with("cached image"), "{bake:?}");
     assert_eq!(fx.calls().bakes.len(), 1);
+
+    // The holder may itself wait for room for a long time: a build waiting behind it is still
+    // cancelled when its client goes away.
+    let _held = crate::fsx::lock_file(&fx.store.bake_lock(&key), false)
+        .unwrap()
+        .unwrap();
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (f, seen) = (Arc::clone(&flag), Arc::clone(&fx.seen));
+    let canceller = std::thread::spawn(move || {
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < end
+            && seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| m.starts_with("waiting for another build"))
+                .count()
+                < 2
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        f.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let (r, _) = crate::boot::with_cancel(flag, || {
+        fx.build_with(
+            online(),
+            &fx.recipe(RECIPE),
+            Some(&first.lock),
+            &BuildOptions {
+                force: true,
+                ..Default::default()
+            },
+        )
+    });
+    canceller.join().unwrap();
+    let e = r.unwrap_err();
+    assert!(
+        e.to_string().contains("while waiting for another build's bake"),
+        "{e}"
+    );
+    assert_eq!(fx.calls().bakes.len(), 1);
 }
 
 #[test]
@@ -2307,23 +2345,13 @@ fn a_build_waits_for_room_for_each_vm_until_its_deadline() {
     use crate::daemon::gate::{BuildAdmission, Gate, deadline};
     let fx = Fx::new();
     let gate = Gate::new();
-    // Releases keep coming (instances ending elsewhere).
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let ticker = {
-        let (g, stop) = (gate.clone(), stop.clone());
-        std::thread::spawn(move || {
-            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                g.released();
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        })
-    };
     *fx.admission.borrow_mut() = Some(BuildAdmission {
         gate: gate.clone(),
         deadline: deadline(10_000),
     });
-    // The bake's first try and the snapshot VM's first try are refused.
+    // The bake's first try and the snapshot VM's first try are refused, room freeing meanwhile.
     *fx.pool.refuse_calls.borrow_mut() = vec![0, 2];
+    *fx.pool.frees.borrow_mut() = Some(gate.clone());
     let (r, events) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
     r.unwrap();
     let rooms = fx.pool.rooms.borrow().clone();
@@ -2383,8 +2411,6 @@ fn a_build_waits_for_room_for_each_vm_until_its_deadline() {
     assert_eq!(r.unwrap_err().code(), ErrorCode::CapacityExhausted);
     assert_eq!(fx.pool.rooms.borrow().len(), 1);
     assert!(!events.iter().any(|(_, m)| m.starts_with("waiting")));
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    ticker.join().unwrap();
     assert_eq!(
         (
             gate.waiters(),

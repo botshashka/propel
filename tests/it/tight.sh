@@ -286,12 +286,17 @@ cmd_tight() {
   # when the other's room (and then its new hot tier, its disk tier finished) is freed.
   pids=()
   for i in 4 5; do
-    sp --json build "$(cat "$IT/recipe-dir")" --force --wait-capacity 15m > "$IT/itt-build$i.json" \
+    sp --json build "$(cat "$IT/recipe-dir")" --force --wait-capacity 10m > "$IT/itt-build$i.json" \
       2> "$IT/itt-build$i.err" < /dev/null &
     pids+=($!)
   done
   for i in 0 1; do
-    wait "${pids[$i]}" || { cat "$IT/itt-build$((i + 4)).err" >&2; die "IT-tight: build $((i + 4)) of two at once failed"; }
+    # A failed one takes the other with it: its client gone, the daemon cancels that build too.
+    wait "${pids[$i]}" || {
+      kill "${pids[@]}" 2> /dev/null
+      cat "$IT/itt-build$((i + 4)).err" >&2
+      die "IT-tight: build $((i + 4)) of two at once failed"
+    }
   done
   waited=$(cat "$IT/itt-build4.err" "$IT/itt-build5.err" | grep -c 'waiting for room: ' || true)
   [ "$waited" -ge 1 ] || { cat "$IT/itt-build4.err" "$IT/itt-build5.err" >&2; die "IT-tight: neither build waited for room"; }
@@ -301,7 +306,7 @@ cmd_tight() {
   log "IT-tight: two builds at once both finished ($waited wait(s) for room): $(grep -h 'waiting for room: ' "$IT"/itt-build[45].err | head -1)"
 
   # 7. Clean up; the pool holds what the hot files left need, and nothing Propel forgot.
-  # Every snapshot but the build's (the two builds', the checkpoints').
+  # Every snapshot but the build's (the four builds', the checkpoints').
   for id in $(sp --json snapshots ls | jq -r --arg a "$a" '.[] | select(.id != $a) | .id'); do
     sp snapshots rm "$id" > /dev/null || die "IT-tight: snapshots rm $id"
   done
@@ -325,5 +330,5 @@ cmd_tight() {
     --arg snap "$snap" --arg fork "$fork" --arg hib "$hib" \
     --argjson waited "$waited" \
     '{it: "tight", runner: $runner, min_mem_available_mib: $min, build_evictions: $ev, snap: $snap, fork: $fork, hibernate: $hib, concurrent_build_waits: $waited}' >> "$IT/results.jsonl"
-  log "IT-tight: MemAvailable ≥ $min MiB throughout, no OOM kill; snap $snap, --fork 1 $fork, hibernate $hib"
+  log "IT-tight: MemAvailable ≥ $min MiB throughout, no OOM kill; snap $snap, --fork 1 $fork, hibernate $hib, $waited wait(s) for room by 2 builds at once"
 }

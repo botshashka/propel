@@ -304,8 +304,9 @@ fn ram_admission_needs_the_promise_the_others_and_headroom() {
     assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
     assert_eq!(
         e.to_string(),
-        "capacity exhausted: 4 KiB guest RAM (2048 MiB for it + 2048 MiB running guests may \
-         still claim + 512 MiB kept free for the host) needs 4608 MiB, 4607 MiB available"
+        "capacity exhausted: 4 KiB guest RAM (2048 MiB for it + 2048 MiB promised to other VMs \
+         and copies, not yet used, + 512 MiB kept free for the host) needs 4608 MiB, 4607 MiB \
+         available"
     );
     // Nothing promised: nothing said of it.
     let e = ram_admits(gib, 0, 4112 << 20, RamUse::Build).unwrap_err();

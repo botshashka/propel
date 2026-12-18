@@ -262,7 +262,8 @@ fn two_queued_spawns_never_wait_on_each_other() {
 }
 
 /// Builds queue too (`wait_capacity_ms`), holding nothing: three of a 2 GiB server started
-/// together on a 6 GiB VM each get their turn, the older hot tiers making room; a build queued
+/// together on a 6 GiB VM each get their turns (bake VM, snapshot VM), the older hot tiers making
+/// room; a build queued
 /// behind a spawn of a cached snapshot is admitted after it, and once that instance is killed a
 /// build blocked at the head goes on, evicting the queued spawn's idle tier if it must.
 #[test]
@@ -270,16 +271,17 @@ fn queued_builds_take_their_turn_with_spawns() {
     for backing in [MemoryBacking::Hugetlb2m, MemoryBacking::Uffd4k] {
         let mut m = Model::new(6 * GIB, 410 * MIB, 0, backing, 2 * GIB);
         for _ in 0..3 {
-            m.enqueue_build(true);
+            m.enqueue_build(true, true);
         }
-        for i in 0..3 {
+        // Three bakes, then (each queued anew at the back) three snapshot VMs.
+        for i in 0..6 {
             m.admit_head().unwrap();
-            m.check(&format!("build {i}"));
+            m.check(&format!("build admission {i}"));
         }
         assert_eq!((m.queued(), m.snapshots().len()), (0, 3), "{backing:?}");
         let newest = m.snapshots().into_iter().max_by_key(|s| s.created_at).unwrap().id;
         m.enqueue(&newest).unwrap();
-        m.enqueue_build(true);
+        m.enqueue_build(true, false);
         m.enqueue(&newest).unwrap();
         m.admit_head().unwrap();
         assert_eq!((m.instances(), m.queued()), (1, 2));

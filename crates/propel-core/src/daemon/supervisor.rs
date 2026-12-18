@@ -332,9 +332,9 @@ impl Drop for Plan {
     }
 }
 
-/// A build's hot tier: the daemon's [`SystemHot`], but short of RAM for a VM it evicts as a
-/// spawn does ([`Inner::evict_idle_hot`]: an idle hot tier whose disk tier is still being
-/// written is finished first), so Propel's own cache never refuses a build either.
+/// A build's hot tier: the daemon's [`SystemHot`], but short of room for a VM or for the new hot
+/// file it evicts as a spawn does ([`Inner::evict_idle_hot`]: an idle hot tier whose disk tier is
+/// still being written is finished first), so Propel's own cache never refuses a build either.
 struct BuildHot<'a>(&'a Inner);
 
 impl snapshots::hot::HotEnv for BuildHot<'_> {
@@ -350,7 +350,9 @@ impl snapshots::hot::HotEnv for BuildHot<'_> {
         path: &Path,
         bytes: u64,
     ) -> Result<snapshots::hot::HotFile> {
-        self.0.hot_env().create(kind, path, bytes)
+        self.0
+            .hot_env()
+            .create_evicting(kind, path, bytes, &mut |e| self.0.evict_idle_hot(&[], e))
     }
     fn release(&self, kind: &crate::manifest::HotKind) {
         self.0.hot_env().release(kind);
@@ -495,6 +497,9 @@ impl Supervisor {
         let groups = Arc::new(Groups::new(cfg.net, runner.clone()));
         groups.clear();
         let gate = Gate::new();
+        // A disk tier written lets its idle hot tier go: a request waiting for room tries again.
+        let g = gate.clone();
+        disk.on_written(Box::new(move || g.released()));
         let g = gate.clone();
         let pool = SlotPool::open(
             PoolConfig {
@@ -1081,7 +1086,8 @@ impl Inner {
             "propel-engine serve: {} is stale here; rebuilding it from its recorded recipe",
             stale.id
         );
-        let built = self.as_build(Arc::new(AtomicBool::new(false)), || {
+        // Cancelled with the spawn: its client going away takes the rebuild out of the gate too.
+        let built = self.as_build(crate::boot::current_cancel(), || {
             b.rebuild(stale, &mut |phase, msg| {
                 crate::logln!("propel-engine serve: [{}] {msg}", phase.as_str())
             })
