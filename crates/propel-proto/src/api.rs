@@ -648,9 +648,9 @@ impl PruneRequest {
         !self.keep_expired && self.expired != Some(false)
     }
 
-    /// How young (seconds) an unreferenced file is kept.
-    pub fn grace_s(&self) -> u64 {
-        self.grace_s.unwrap_or(DEFAULT_PRUNE_GRACE_S)
+    /// How recently changed an unreferenced file is kept.
+    pub fn grace(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.grace_s.unwrap_or(DEFAULT_PRUNE_GRACE_S))
     }
 
     /// Whether snapshots ineligible on this host for a reason but their expiry go.
@@ -2250,9 +2250,9 @@ mod tests {
         // An empty body removes expired and stale snapshots too, and keeps young unreferenced
         // files for the default grace.
         assert!(p.removes_expired() && p.removes_stale() && p.contradiction().is_none());
-        assert_eq!(p.grace_s(), DEFAULT_PRUNE_GRACE_S);
+        assert_eq!(p.grace().as_secs(), DEFAULT_PRUNE_GRACE_S);
         let g: PruneRequest = rt(json!({"dry_run":false,"verify":false,"grace_s":0}));
-        assert_eq!(g.grace_s(), 0, "0: no grace");
+        assert!(g.grace().is_zero(), "0: no grace");
         let _: PruneRequest =
             rt(json!({"expired":true,"stale":true,"keep_last":3,"dry_run":true,"verify":true}));
         let k: PruneRequest = rt(

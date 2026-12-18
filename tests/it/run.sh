@@ -2514,7 +2514,7 @@ cmd_mac_smoke() {
   sp --json snapshots prune > "$IT/smoke-prune.json" || die "mac-smoke: prune"
   sp --json snapshots inspect "$id" > /dev/null || die "mac-smoke: the prune removed a current snapshot"
   sp snapshots rm "$id" > /dev/null
-  sp --json snapshots prune > /dev/null
+  sp --json snapshots prune --grace 0s > /dev/null
   log "mac-smoke: passed in $((($(mono_ms) - t0) / 1000)) s"
   cmd_percentiles "$IT/results.jsonl" >&2
 }

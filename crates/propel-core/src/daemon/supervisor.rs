@@ -1844,19 +1844,12 @@ impl Backend for Supervisor {
         // No prune takes a jar between its download and the answer.
         let _l = cfg.store.lock_shared()?;
         let http = crate::assets::download::Http::new(cfg.transport.clone());
-        let r = crate::resolve::Resolver {
+        crate::resolve::Resolver {
             http: &http,
             store: &cfg.store,
             endpoints: crate::resolve::Endpoints::default(),
         }
-        .plugins(&list)?;
-        // Each jar's grace renewed: a prune spares it until the client has fetched it.
-        for p in &r.plugins {
-            if let Ok(sha) = Sha256Hex::from_api(&p.sha256) {
-                cfg.store.renew_blob(&sha);
-            }
-        }
-        Ok(r)
+        .plugins(&list)
     }
 
     fn build(

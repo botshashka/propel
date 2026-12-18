@@ -709,18 +709,18 @@ jobs:
           set -euo pipefail
           sudo ./propel-engine snapshots rm "$SNAP3"
           sudo ./propel-engine snapshots rm lp-demo
-          # A HEAD renews a blob's grace: with every blob an hour old, all but the one asked for
-          # would go.
+          # With every blob and image an hour old, the default grace (10 minutes) keeps only
+          # what changed since: the blob a HEAD renewed and the image touched (with its record).
+          sudo find /var/lib/propel/blobs/sha256 /var/lib/propel/images -type f -exec touch -d '1 hour ago' {} +
           blob=$(sudo ls /var/lib/propel/blobs/sha256 | head -1)
-          sudo find /var/lib/propel/blobs/sha256 -type f -exec touch -d '1 hour ago' {} +
+          image=$(sudo ls /var/lib/propel/images | grep '\.ext4$' | head -1)
           sudo curl -sfI --unix-socket /run/propel/propel.sock "http://propel/v1/blobs/sha256:$blob" > /dev/null
-          sudo ./propel-engine --json snapshots prune --dry-run | tee prune-head.json
-          jq -e --arg b "blobs/sha256/$blob" 'all(.removed[]; . != $b) and any(.removed[]; startswith("blobs/sha256/"))' prune-head.json
-          # The default grace keeps the images (and that blob) the builds just wrote, and says
-          # so; with none, they go.
+          sudo touch "/var/lib/propel/images/$image"
           sudo ./propel-engine --json snapshots prune | tee prune-grace.json
-          jq -e --arg b "blobs/sha256/$blob" '(.removed | any(startswith("images/") or . == $b) | not) and any(.warnings[]; startswith("kept ") and contains("grace_s"))' prune-grace.json
-          test -n "$(sudo ls -A /var/lib/propel/images)"
+          jq -e --arg b "blobs/sha256/$blob" --arg i "images/$image" --arg j "images/${image%.ext4}.json" '
+            all(.removed[]; . != $b and . != $i and . != $j)
+            and any(.removed[]; startswith("blobs/sha256/")) and any(.warnings[]; startswith("kept ") and contains("grace_s"))' prune-grace.json
+          sudo test -e "/var/lib/propel/images/$image"
           sudo ./propel-engine --json snapshots prune --grace 0s | tee prune.json
           jq -e '.freed_bytes > 0 and (.removed | any(startswith("images/"))) and (.removed | any(startswith("blobs/")))' prune.json
           test -z "$(sudo ls -A /var/lib/propel/images)"

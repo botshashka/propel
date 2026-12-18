@@ -15,7 +15,7 @@ fn prune(
     env: &dyn HotEnv,
 ) -> Result<PruneReport> {
     let req = PruneRequest {
-        grace_s: req.grace_s.or((!req.remote).then_some(0)),
+        grace_s: req.grace_s.or(Some(0)),
         ..req.clone()
     };
     super::prune(store, &req, host, now, env)
@@ -978,9 +978,7 @@ fn prune_flags_remove_expired_stale_superseded_and_corrupt() {
     assert_eq!(
         r.warnings
             .iter()
-            .filter(
-                |w| w.contains("built for the firecracker backend; `propel-engine snapshots rm` removes it")
-            )
+            .filter(|w| w.contains("built for the firecracker backend; removing it by id"))
             .count(),
         2,
         "{:?}",
@@ -1115,7 +1113,17 @@ fn prune_spares_unsupported_snapshots_and_refuses_keep_last_zero() {
     };
     let e = prune(s, &zero, None, now(), &PlainDirs).unwrap_err();
     assert_eq!(e.code(), ErrorCode::InvalidArgument);
-    assert!(e.to_string().contains("propel-engine snapshots rm"), "{e}");
+    assert!(e.to_string().contains("DELETE /v1/snapshots/{id}"), "{e}");
+    // A remote prune has no grace to take.
+    let remote = PruneRequest {
+        remote: true,
+        grace_s: Some(60),
+        ..PruneRequest::default()
+    };
+    assert_eq!(
+        check_prune(&remote).unwrap_err().code(),
+        ErrorCode::InvalidArgument
+    );
 }
 
 #[test]
@@ -2377,8 +2385,8 @@ fn prune_spares_unreferenced_files_younger_than_its_grace() {
         std::fs::create_dir_all(s.patched(&k)).unwrap();
         std::fs::write(s.patched_meta(&k), b"{}").unwrap();
     }
-    // The old ones were last written an hour ago, but for a record: an image and its record go
-    // together, so a young record keeps its image too.
+    // The old ones were last written an hour ago. The young image is aged too, but not its
+    // record: one young keeps both.
     age(&s.blob(&old), hour);
     age(&s.sha512_index(&h512(9)), hour);
     age(&s.image(&k_old), hour);
@@ -2411,9 +2419,10 @@ fn prune_spares_unreferenced_files_younger_than_its_grace() {
     let [w] = &r.warnings[..] else {
         panic!("{:?}", r.warnings)
     };
-    // The young blob, image and record, recipe, patched tree and record.
+    // The young blob (its index entry not counted), image and record, recipe, patched tree and
+    // record.
     assert!(
-        w.starts_with("kept 6 unreferenced file(s)") && w.contains("last 600 s"),
+        w.starts_with("kept 6 unreferenced item(s)") && w.contains("last 600 s"),
         "{w}"
     );
 
@@ -2428,26 +2437,15 @@ fn prune_spares_unreferenced_files_younger_than_its_grace() {
     assert!(r.removed.is_empty(), "{:?}", reasons(&r));
     // A later one, the young ones an hour old: past the default grace.
     let r = super::prune(s, &dry, None, later, &PlainDirs).unwrap();
-    assert_eq!(r.removed.len(), 14, "{:?}", reasons(&r));
+    assert_eq!(r.removed.len(), 2 * want.len(), "{:?}", reasons(&r));
     let none = PruneRequest {
         grace_s: Some(0),
         ..PruneRequest::new(true, true)
     };
     let r = super::prune(s, &none, None, now, &PlainDirs).unwrap();
-    assert_eq!(r.removed.len(), 14, "{:?}", reasons(&r));
+    assert_eq!(r.removed.len(), 2 * want.len(), "{:?}", reasons(&r));
     assert!(r.warnings.is_empty());
     assert!(!s.blob(&young).exists() && s.lookup_sha512(&h512(7)).is_none());
     assert!(s.blob(&Sha256Hex([1; 32])).exists(), "the live snapshot's");
     assert_eq!(find(s, "live", None, now).unwrap(), live);
-
-    // A remote prune has no grace to take.
-    let remote = PruneRequest {
-        remote: true,
-        grace_s: Some(60),
-        ..PruneRequest::default()
-    };
-    assert_eq!(
-        check_prune(&remote).unwrap_err().code(),
-        ErrorCode::InvalidArgument
-    );
 }

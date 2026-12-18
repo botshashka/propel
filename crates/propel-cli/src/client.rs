@@ -705,7 +705,8 @@ impl Client {
         self.send(method, path, body, NDJSON, &[])?.lines(f)
     }
 
-    /// Whether the daemon has blob `sha256`.
+    /// Whether the daemon has blob `sha256` (and renews its prune grace). A `HEAD` refusal has
+    /// no body: a `409` is the store held past the wait (`kind: "store"`, as a body would say).
     pub fn has_blob(&self, sha256: &str) -> Result<bool> {
         let r = self.send_raw(
             "HEAD",
@@ -717,6 +718,14 @@ impl Client {
         match r.status {
             200 => Ok(true),
             404 => Ok(false),
+            409 => Err(PropelError::InUse {
+                kind: "store".into(),
+                id: "daemon".into(),
+                dependents: vec![format!(
+                    "{} (retry once it ends)",
+                    propel_core::store::holders_of(propel_core::fsx::LockKind::Exclusive)
+                )],
+            }),
             _ => Err(r.error()),
         }
     }

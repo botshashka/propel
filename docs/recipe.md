@@ -773,7 +773,8 @@ before it exists (`load: STARTUP`, or a Paper plugin's `bootstrapper`), and it i
 while every plugin it ran with is still in the recipe — exactly those plugins, for a pre-joined
 world, whose joined chunks were generated with every plugin enabled (a plugin added since may
 populate new chunks). `snapshots prune` removes patched servers
-and worlds that no remaining snapshot's recipe would reuse.
+and worlds that no remaining snapshot's recipe would reuse, once past its grace (10 minutes by
+default).
 
 ### What re-bakes and what only re-snapshots
 

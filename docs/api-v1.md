@@ -265,11 +265,11 @@ are live, and a fifth spawn arrives without `wait_capacity_ms`:
 {
   "error": {
     "code": "in_use",
-    "message": "store \"/var/lib/propel\" is in use by a build, upload, restore, checkpoint, hibernate or transfer in progress (retry once it ends)",
+    "message": "store \"/var/lib/propel\" is in use by a build, blob upload or read, plugin resolve, restore, checkpoint, hibernate or transfer in progress (retry once it ends)",
     "retryable": false,
     "details": {
       "dependents": [
-        "a build, upload, restore, checkpoint, hibernate or transfer in progress (retry once it ends)"
+        "a build, blob upload or read, plugin resolve, restore, checkpoint, hibernate or transfer in progress (retry once it ends)"
       ],
       "id": "/var/lib/propel",
       "kind": "store"
@@ -348,7 +348,8 @@ Notes on where codes come from:
 ### The store lock
 
 Requests that read or add to the daemon's store share it: a build (for its whole run, queued for
-room included), `POST /v1/blobs`, `POST /v1/plugins/resolve`, a spawn (until its restores have
+room included), `POST /v1/blobs`, `HEAD` and `GET /v1/blobs/…` (until the blob is open, not while
+it streams), `POST /v1/plugins/resolve`, a spawn (until its restores have
 reported), a reset, a checkpoint, a hibernate, a volume's creation, a push and a pull. `DELETE
 /v1/snapshots/{id}`, `POST /v1/snapshots/prune` (local) and `POST /v1/snapshots/{id}/warm` take it
 alone, and so does `DELETE /v1/volumes/{id}` to remove the volume's hibernate snapshots (while the
@@ -429,8 +430,8 @@ as an empty list).
 | `instances.metadata` | `PUT /v1/instances/{id}/metadata` and the guest [metadata service](#metadata-service) | yes | yes |
 | `networks` | `/v1/networks`: one-way [network groups](#network-groups) | yes | yes |
 | `plugins.resolve` | `POST /v1/plugins/resolve` | yes | yes |
-| `snapshots.remote` | remote tiers: push, pull and restores paged from an [object store](#object-store) | yes | no |
 | `snapshots.prune_grace` | `grace_s` on `POST /v1/snapshots/prune`: unreferenced files changed (uploaded, asked for) within the grace are kept, so a [prune can run beside other work](#a-prune-beside-other-work) | yes | yes |
+| `snapshots.remote` | remote tiers: push, pull and restores paged from an [object store](#object-store) | yes | no |
 | `snapshots.wait_capacity` | `wait_capacity_ms` on `POST /v1/snapshots`: a build [waits for room](#waiting-for-room) | yes | yes |
 | `volumes` | volumes made and used (`POST /v1/volumes`, a spawn's volume), hibernate, wake and [wake on join](#wake-on-join); listing and deleting volumes works on every backend | yes | no |
 
@@ -608,8 +609,8 @@ elsewhere).
 | method & path | request | success | notable errors |
 |---|---|---|---|
 | `GET /v1/health` | — | `200` [Health](#health) | none (never fails) |
-| `HEAD /v1/blobs/sha256:{hex}` | — | `200` present / `404` absent (no body) | `400` malformed digest |
-| `GET /v1/blobs/sha256:{hex}` | — | `200` the blob's bytes | `400` malformed digest, `404` absent |
+| `HEAD /v1/blobs/sha256:{hex}` | — | `200` present / `404` absent (no body) | `400` malformed digest, `409` ([store](#the-store-lock), no body) |
+| `GET /v1/blobs/sha256:{hex}` | — | `200` the blob's bytes | `400` malformed digest, `404` absent, `409 in_use` ([store](#the-store-lock)) |
 | `POST /v1/blobs` | raw bytes + `Propel-Sha256` header | `201` `{"sha256","bytes"}` | `400` missing header or hash mismatch, `409 in_use` |
 | `POST /v1/plugins/resolve` | [ResolvePluginsRequest](#post-v1pluginsresolve) | `200` [ResolvePluginsResponse](#post-v1pluginsresolve) | `400` (a malformed request, a local path), `422 recipe_invalid` (an unknown project or version, a bad `lock`), `409 in_use`, `503 download_failed` |
 | `POST /v1/snapshots` | [CreateSnapshotRequest](#post-v1snapshots) | `201` Snapshot, `200` Snapshot with `cached: true`, or an NDJSON stream | `422 recipe_invalid`, `400`, `409 in_use`, `503 capacity_exhausted` / `download_failed`, `500 boot_failed` / `step_failed` |
@@ -652,9 +653,9 @@ This route is cheap and never fails. It returns the [Health](#health) object. Cl
 Blobs carry a recipe's local inputs (`path` plugins, `files`, the `world` directory's deterministic
 tar) from the client to the daemon, and the jars of [resolved plugins](#plugins) back. They are
 content-addressed by sha256. A blob that no snapshot's recipe uses stays until a
-[prune](#post-v1snapshotsprune) after its grace: `HEAD`, `GET` and `POST` each renew it (see
-[a prune beside other work](#a-prune-beside-other-work)). Whoever may use the API can read every blob whose digest they know,
-Velocity's forwarding secret included (its digest is in `propel.lock`).
+[prune](#post-v1snapshotsprune) after its grace: `HEAD`, `GET` and `POST` each renew it ([a prune
+beside other work](#a-prune-beside-other-work)). Whoever may use the API can read every blob whose
+digest they know, Velocity's forwarding secret included (its digest is in `propel.lock`).
 
 #### `HEAD /v1/blobs/sha256:{hex}`
 
@@ -668,6 +669,7 @@ removal, prune or warm holding the [store](#the-store-lock) (`409 in_use` past t
 | `200` | present; `Content-Length` is its size |
 | `404` | absent |
 | `400` | not a sha256 digest |
+| `409` | a removal, prune or warm held the [store](#the-store-lock) for as long as it waits |
 
 #### `GET /v1/blobs/sha256:{hex}`
 
@@ -678,6 +680,7 @@ The blob itself, streamed from the store. The path segment is the same as for `H
 | `200` | the blob's bytes: `Content-Type: application/octet-stream`, with its exact `Content-Length` |
 | `400 invalid_argument` | not a sha256 digest |
 | `404 not_found` | absent, with `details: {"kind":"blob","id":"sha256:<hex>"}` |
+| `409 in_use` | a removal, prune or warm held the [store](#the-store-lock) for as long as it waits |
 
 A blob that can't be read to its end cuts the connection before `Content-Length` bytes were sent. A
 download that has started is finished even when the blob is removed meanwhile.
@@ -915,19 +918,19 @@ exclusively without waiting, so a running build or a spawn still holding the sto
 | `keep_last` | integer | none | keep the newest N snapshots of each name (unnamed ones group by recipe). `0` is `400` |
 | `dry_run` | bool | `false` | report what would be removed and change nothing |
 | `verify` | bool | `false` | verify every snapshot's files in full (sha256 of the vmstate, the images and each disk-tier chunk) and remove the corrupt ones |
-| `grace_s` | integer | `600` | keep unreferenced recipes, images, blobs and caches changed within the last this many seconds ([below](#a-prune-beside-other-work)); `0` removes them all. Only a daemon with the [`snapshots.prune_grace`](#capabilities-features) feature knows the field: an older one refuses it as unknown, and has no grace |
+| `grace_s` | integer | `600` | keep unreferenced recipes, images, blobs and caches changed less than this many seconds ago ([below](#a-prune-beside-other-work)); `0` removes them all. Only a daemon with the [`snapshots.prune_grace`](#capabilities-features) feature knows the field: an older one refuses it as unknown, and has no grace |
 | `remote` | bool | `false` | prune the daemon's [object store](#object-store) instead of the local store ([remote GC](#remote-gc)). Takes only `dry_run`: `keep_last`, `verify`, `keep_*` and `grace_s` with it are `400` |
 
 A prune always removes the leftovers of interrupted operations, snapshot directories without a
 usable manifest, `invalid` and lost snapshots (memory-only with the hot file gone), orphan hot files,
-and recipes, images and blobs that no remaining snapshot references (but those within the grace);
-and, unless `keep_expired` /
-`keep_stale`, expired snapshots and stale ones (ineligible on this host for a reason other than
+and recipes, images and blobs that no remaining snapshot references (but those within the
+grace); and, unless `keep_expired` / `keep_stale`, expired snapshots and stale ones (ineligible on this host for a reason other than
 expiry: a kernel, CPU or Propel upgrade changed its fingerprint, an image went missing or changed
 size, a volume moved on from a hibernate snapshot's generation; never one built for the other
 backend, whose `fingerprint.vmm.name` differs: a warning names it, and `snapshots rm` removes
 it). An expired snapshot that is also
-stale is removed as stale unless `keep_stale` too. So an empty body cleans everything unusable.
+stale is removed as stale unless `keep_stale` too. So an empty body cleans everything unusable but
+what changed within the grace.
 The CLI (`propel-engine snapshots prune`, `--keep-expired`, `--keep-stale`) sends `expired` and `stale`
 as `true` unless kept, so a daemon that predates these defaults removes the same. It never removes a snapshot that
 a live instance restores from, a volume's committed hibernate snapshot (or one an `asleep`
@@ -941,9 +944,9 @@ A build or spawn holds the [store](#the-store-lock) while it runs, so a prune ne
 one uses. What it could remove is what a client has uploaded or checked for a build it is about to
 start: a blob's files are unreferenced until that build's snapshot exists. The grace keeps it:
 
-- An unreferenced file changed within the last `grace_s` seconds (default 600) is kept: a recipe
-  record, a baked image and its record (both while either is young), a blob and its digest-index
-  entries, a patched Paperclip or base world and its record.
+- An unreferenced file changed less than `grace_s` seconds ago (default 600) is kept: a recipe
+  record, a baked image and its record (both while either is young), a blob with its digest-index
+  and server-build entries, a patched Paperclip or base world and its record.
 - `POST /v1/blobs`, `HEAD` and `GET /v1/blobs/…` and `POST /v1/plugins/resolve`'s answer renew a
   blob's grace, under the store: a prune either ran before (the `HEAD` says `404`, so the client
   uploads it) or keeps it for the whole grace.
@@ -953,7 +956,7 @@ start: a blob's files are unreferenced until that build's snapshot exists. The g
 - The report's `warnings` say how many files the grace kept and their bytes; a later prune removes
   them.
 
-A client that bounds disk use on its own (Propel Box's retention) removes its snapshots with
+A client that bounds disk use on its own removes its snapshots with
 `DELETE /v1/snapshots/{id}`, then sends `{"keep_expired": true, "keep_stale": true}` to free their
 images and blobs without touching anyone else's snapshots, once [`snapshots.prune_grace`](#capabilities-features)
 says the sweep is safe.

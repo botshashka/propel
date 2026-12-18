@@ -1583,7 +1583,7 @@ fn stale_fields(el: &crate::eligibility::Eligibility) -> Vec<&str> {
 pub fn check_prune(req: &PruneRequest) -> Result<()> {
     if req.keep_last == Some(0) {
         return Err(PropelError::InvalidArgument(
-            "--keep-last must be at least 1 (`propel-engine snapshots rm` removes a snapshot outright)"
+            "keep_last must be at least 1 (a snapshot is removed outright by id: `DELETE /v1/snapshots/{id}`)"
                 .into(),
         ));
     }
@@ -1734,7 +1734,7 @@ pub fn prune(
                 // Another backend's (a host switched with `setup --backend`): it restores again
                 // once the host switches back, so only `snapshots rm` removes it.
                 warnings.push(format!(
-                    "kept {} (stale): built for the {} backend; `propel-engine snapshots rm` removes it",
+                    "kept {} (stale): built for the {} backend; removing it by id (`DELETE /v1/snapshots/{{id}}`) drops it",
                     m.id, m.fingerprint.vmm.name
                 ));
                 None
@@ -1841,9 +1841,8 @@ pub fn prune(
     }
 
     // 5. Unreferenced recipes, images and blobs: the blobs a live recipe's artifacts name. One
-    // changed within the grace is spared (an upload a build is about to use, a cache a build
-    // just made): a build running now holds the store, so only one about to start needs it.
-    let mut grace = Grace::new(now, req.grace_s());
+    // changed within the grace is spared (see the module docs).
+    let mut grace = Grace::new(now, req.grace());
     let live_recipes: HashSet<PathBuf> = survivors
         .iter()
         .map(|m| store.recipe_dir(&m.fingerprint.recipe_hash))
@@ -1854,8 +1853,12 @@ pub fn prune(
     let mut blob_gc = gc;
     for p in children(&store.recipes_dir()) {
         if !live_recipes.contains(&p) {
-            if gc && !grace.spares(&p) {
-                plan.path(p, PruneReason::Unreferenced);
+            if gc {
+                if grace.young(&p) {
+                    grace.count(&p);
+                } else {
+                    plan.path(p, PruneReason::Unreferenced);
+                }
             }
             continue;
         }
@@ -1893,33 +1896,14 @@ pub fn prune(
             .filter(|p| p.parent() == Some(store.images_dir().as_path()))
             .filter_map(|p| Store::image_key(&file_name(p)))
             .collect();
-        // An image and its record go together: both kept while either is young.
         let images = children(&store.images_dir());
-        let young_images = grace.keys(&images, |p| Store::image_key(&file_name(p)));
-        for p in images {
-            match Store::image_key(&file_name(&p)) {
-                Some(k) if live_images.contains(&k) => {}
-                Some(k) if young_images.contains(&k) => grace.count(&p),
-                Some(_) => plan.path(p, PruneReason::Unreferenced),
-                None => {}
-            }
-        }
+        sweep_unreferenced(&mut plan, &mut grace, images, Store::image_key, &live_images);
     }
     if blob_gc {
-        // A young blob is as live as a referenced one, its index entries with it.
-        for p in children(&store.blobs_dir()) {
-            let Ok(sha) = file_name(&p).parse::<Sha256Hex>() else {
-                continue;
-            };
-            if live_blobs.contains(&sha) {
-                continue;
-            }
-            if grace.spares(&p) {
-                live_blobs.insert(sha);
-            } else {
-                plan.path(p, PruneReason::Unreferenced);
-            }
-        }
+        // A young blob is as live as a referenced one: its index entries stay too.
+        let blobs = children(&store.blobs_dir());
+        let young = sweep_unreferenced(&mut plan, &mut grace, blobs, |n| n.parse().ok(), &live_blobs);
+        live_blobs.extend(young);
         // An index entry goes with the blob it names.
         let digest_entries = children(&store.sha512_index_dir())
             .into_iter()
@@ -1946,20 +1930,11 @@ pub fn prune(
     }
 
     if blob_gc {
-        let caches: Vec<PathBuf> = children(&store.patched_dir())
+        let caches = children(&store.patched_dir())
             .into_iter()
             .chain(children(&store.worlds_dir()))
             .collect();
-        // A tree or tar and its record go together.
-        let young = grace.keys(&caches, |p| Store::cache_key(&file_name(p)));
-        for p in caches {
-            match Store::cache_key(&file_name(&p)) {
-                Some(k) if live_caches.contains(&k) => {}
-                Some(k) if young.contains(&k) => grace.count(&p),
-                Some(_) => plan.path(p, PruneReason::Unreferenced),
-                None => {}
-            }
-        }
+        sweep_unreferenced(&mut plan, &mut grace, caches, Store::cache_key, &live_caches);
     }
     if let Some(w) = grace.warning() {
         warnings.push(w);
@@ -1984,70 +1959,85 @@ pub fn prune(
     })
 }
 
-/// What a prune's grace spares: unreferenced paths changed after `cutoff_ms` (Unix ms; none
-/// when the grace is 0), counted for the report's warning.
+/// Plans the removal of `paths` whose key (of their file name) isn't `live`, but those under a
+/// key one of whose paths changed within the grace: a file and its record (an image and its
+/// `.json`, a cache and its record) go or stay together. Returns the keys the grace kept.
+fn sweep_unreferenced<K: std::hash::Hash + Eq + Clone>(
+    plan: &mut Plan,
+    grace: &mut Grace,
+    paths: Vec<PathBuf>,
+    key: impl Fn(&str) -> Option<K>,
+    live: &HashSet<K>,
+) -> HashSet<K> {
+    let dead: Vec<(K, PathBuf)> = paths
+        .into_iter()
+        .filter_map(|p| key(&file_name(&p)).map(|k| (k, p)))
+        .filter(|(k, _)| !live.contains(k))
+        .collect();
+    let young: HashSet<K> = dead
+        .iter()
+        .filter(|(_, p)| grace.young(p))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for (k, p) in dead {
+        if young.contains(&k) {
+            grace.count(&p);
+        } else {
+            plan.path(p, PruneReason::Unreferenced);
+        }
+    }
+    young
+}
+
+/// A prune's grace: what changed after `cutoff` (none when the grace is 0) is kept, counted for
+/// the report's warning.
 struct Grace {
-    cutoff_ms: Option<i128>,
-    grace_s: u64,
-    spared: u64,
+    cutoff: Option<Timestamp>,
+    grace: std::time::Duration,
+    kept: u64,
     bytes: u64,
 }
 
 impl Grace {
-    fn new(now: Timestamp, grace_s: u64) -> Grace {
+    fn new(now: Timestamp, grace: std::time::Duration) -> Grace {
+        let cutoff = (!grace.is_zero()).then(|| {
+            jiff::SignedDuration::try_from(grace)
+                .ok()
+                .and_then(|g| now.checked_sub(g).ok())
+                .unwrap_or(Timestamp::MIN)
+        });
         Grace {
-            cutoff_ms: (grace_s > 0).then(|| i128::from(now.as_millisecond()) - i128::from(grace_s) * 1000),
-            grace_s,
-            spared: 0,
+            cutoff,
+            grace,
+            kept: 0,
             bytes: 0,
         }
     }
 
     /// Whether `p` (not followed) changed within the grace.
     fn young(&self, p: &Path) -> bool {
-        let Some(cutoff) = self.cutoff_ms else {
-            return false;
-        };
-        let changed = std::fs::symlink_metadata(p).and_then(|m| m.modified());
-        changed.is_ok_and(|t| match t.duration_since(std::time::UNIX_EPOCH) {
-            Ok(d) => d.as_millis() as i128 > cutoff,
-            Err(_) => false,
+        self.cutoff.is_some_and(|cutoff| {
+            std::fs::symlink_metadata(p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| Timestamp::try_from(t).ok())
+                .is_some_and(|t| t > cutoff)
         })
     }
 
+    /// Counts `p` as kept by the grace.
     fn count(&mut self, p: &Path) {
-        self.spared += 1;
+        self.kept += 1;
         self.bytes += disk_usage(p);
     }
 
-    /// Whether `p` changed within the grace; counted if so.
-    fn spares(&mut self, p: &Path) -> bool {
-        let young = self.young(p);
-        if young {
-            self.count(p);
-        }
-        young
-    }
-
-    /// The keys (`key` of a path) of `paths` changed within the grace: a file and its record
-    /// go together, so one young keeps both ([`Grace::count`] each that it keeps).
-    fn keys<K: std::hash::Hash + Eq>(
-        &self,
-        paths: &[PathBuf],
-        key: impl Fn(&Path) -> Option<K>,
-    ) -> HashSet<K> {
-        paths
-            .iter()
-            .filter(|p| self.young(p))
-            .filter_map(|p| key(p))
-            .collect()
-    }
-
     fn warning(&self) -> Option<String> {
-        (self.spared > 0).then(|| {
+        (self.kept > 0).then(|| {
             format!(
-                "kept {} unreferenced file(s) ({} bytes) changed in the last {} s (grace_s); a later prune removes them",
-                self.spared, self.bytes, self.grace_s
+                "kept {} unreferenced item(s) ({} bytes, and their index entries) changed in the last {} s (grace_s); a later prune removes them",
+                self.kept,
+                self.bytes,
+                self.grace.as_secs()
             )
         })
     }
