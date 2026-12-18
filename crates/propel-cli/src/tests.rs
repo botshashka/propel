@@ -1310,7 +1310,27 @@ fn the_mac_memory_hint_goes_only_on_memory_refusals_without_a_hint() {
     ] {
         assert_eq!(hint(&mac_capacity_hint(cap(slots))), None, "{slots}");
     }
-    // Counted in slots or queued spawns, whatever the resource says: no memory hint.
+    // A spawn refused while queued behind a request short of memory: the hint; behind one
+    // short of slots, or of a turn it never got: none.
+    let queued = |resource: &str, unit: &str| PropelError::CapacityExhausted {
+        unit: unit.into(),
+        resource: format!(
+            "{resource} (still queued when --wait-capacity ran out; the request ahead of it waits for this)"
+        ),
+        need: 1024,
+        available: 300,
+        retry_after_s: 5,
+    };
+    let e = mac_capacity_hint(queued("2 MiB hugepages", "pages"));
+    assert_eq!(hint(&e).as_deref(), Some(MAC_MEMORY_HINT));
+    for (resource, unit) in [("network slots", "slots"), ("capacity", "instances")] {
+        assert_eq!(
+            hint(&mac_capacity_hint(queued(resource, unit))),
+            None,
+            "{resource}"
+        );
+    }
+    // Counted in slots or instances, whatever the resource says: no memory hint.
     for unit in ["slots", "instances"] {
         let e = PropelError::CapacityExhausted {
             unit: unit.into(),

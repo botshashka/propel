@@ -1109,9 +1109,9 @@ Restores `count` instances of a snapshot. The response comes once all of them ar
 - A spawn holds the store (shared) until its restores have reported. It holds it even while
   queued for capacity, so a concurrent `rm` / `prune` / `warm` gets `409 in_use`.
 - A spawn queued for capacity holds nothing the request ahead of it needs: the snapshot's hot
-  tier is held only while it is made usable and from the instance's admission until its restore
-  has mapped it. While queued, it may be evicted for the request ahead (its disk tier stays); it
-  is re-warmed once the instance is admitted (reported in `timings_ms.warm`).
+  tier is held only until its instances are started and from an instance's admission until its
+  restore has mapped it. While queued, it may be evicted for the request ahead (its disk tier
+  stays); it is re-warmed once the instance is admitted (reported in `timings_ms.warm`).
 
 **Response:** `201` and one Instance when `count` is 1, or an array of Instances in request order
 when `count > 1`.
@@ -1712,8 +1712,8 @@ All values are milliseconds (floats). A field is absent when its step didn't run
 
 | field | measures |
 |---|---|
-| `warm` | making the snapshot's hot tier usable for this spawn (rehydrated from the disk tier, or copied to the other hot-tier kind). Absent when it was ready |
-| `admit` | from the start of admission to its end: the capacity-gate turn (**including any wait for capacity**), the slot lease, and the hugepage or RAM reservation |
+| `warm` | making the snapshot's hot tier usable for this spawn (rehydrated from the disk tier, or copied to the other hot-tier kind), plus a re-warm at admission of one evicted while it queued. Absent when it was ready |
+| `admit` | from the start of admission to its end: the capacity-gate turn (**including any wait for capacity**), a re-warm of a hot tier evicted while it queued (also in `warm`), the slot lease, and the hugepage or RAM reservation |
 | `vmm_spawn` | from the Firecracker fork until its API socket answers |
 | `load` | the `PUT /snapshot/load` call |
 | `step` | the clock step over vsock (one or two STEP rounds, including entropy injection) |

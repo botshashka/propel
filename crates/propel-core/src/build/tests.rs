@@ -1608,8 +1608,8 @@ fn the_daemons_builds_commit_a_pending_disk_tier_and_finish_it_after() {
         &snapshots::load(&fx.store, &m.id).unwrap()
     ));
 
-    // A restore (a spawn queued for capacity) holding the tier: the job waits for it, and
-    // stops when it is cancelled, never waiting on the restore.
+    // A restore (admitted, its VM not yet mapping the tier) holding the tier: the job waits for
+    // it, and stops when it is cancelled, never waiting on the restore.
     let held = crate::fsx::lock_file_shared(&snapshots::tier_lock_path(&fx.store, &m.id)).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let job = {

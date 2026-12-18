@@ -3,13 +3,13 @@
 //!
 //! **Instances.** A spawn plans its snapshot once (the store held shared until every restore has
 //! reported, the hot tier made usable), then starts one thread per instance and lets the hot tier
-//! go: a request waiting in the gate holds nothing the head of the queue needs, so a queued
-//! instance's record says so ([`Record::queued`]) and its tier stays evictable. A thread admits
-//! under a [`Turn`] of the capacity gate — its hot tier pinned again (re-warmed if it was evicted
-//! meanwhile), a slot leased from the pre-built [`SlotPool`], then the hugepage or RAM
-//! reservation — restores (the pin held until the VM has mapped its memory), waits for the first
-//! SLP answer and holds the VM until it is killed or exits. A `KVM_EXIT_FAIL_ENTRY` (runner-images #15441)
-//! is retried once. An exited instance (`crashed`, or `failed` before it was ready) stays listed
+//! go: a request waiting in the gate holds nothing the head of the queue needs
+//! ([`super::gate`]), its record [`Record::queued`] until admitted. A thread admits under a
+//! [`Turn`] of the capacity gate (a priority one when room is held for it) — its hot tier pinned
+//! again (re-warmed if it was evicted meanwhile), a slot leased from the pre-built [`SlotPool`],
+//! then the hugepage or RAM reservation — restores (the pin held until the VM has mapped its
+//! memory), waits for the first SLP answer and holds the VM until it is killed or exits. A
+//! `KVM_EXIT_FAIL_ENTRY` (runner-images #15441) is retried once. An exited instance (`crashed`, or `failed` before it was ready) stays listed
 //! in a ring of the last [`EXITED_KEPT`]; a killed one is gone.
 //!
 //! **Kill** sets the instance's stop flag (checked by every restore step, the gate and the
@@ -764,24 +764,7 @@ impl Inner {
                 _restoring: restoring,
             });
         }
-        let want = self.hot_want(&m);
-        let env = self.hot_env();
-        let id = m.id.clone();
-        // Admitted before a warm: a refused spawn never spends seconds rehydrating a hot tier
-        // (and pinning it) for instances that can't run.
-        let hot = retry_capacity(deadline, || {
-            snapshots::pin_hot(
-                store,
-                &mut m,
-                want.as_ref(),
-                &env,
-                |m| match count {
-                    0 => Ok(()),
-                    n => self.precheck(m, want.as_ref(), n),
-                },
-                |e| self.evict_idle_hot(&[id.as_str()], e),
-            )
-        })?;
+        let hot = retry_capacity(deadline, || self.pin(&mut m, count))?;
         let gvisor = self.gvisor_restore(&m)?;
         snapshots::mark_used(store, &m.id);
         Ok(Plan {
@@ -799,20 +782,11 @@ impl Inner {
     /// first for it and the instance (not the instance when `held` is room held for it). `None`
     /// for a restore that maps none (paged from the object store or a volume's chunks).
     fn pin_for(&self, spec: &SpawnSpec, held: bool) -> Result<Option<HotReady>> {
-        if spec.hot.as_os_str().is_empty() || spec.pages.is_some() || spec.chunks.is_some() {
+        if !spec.maps_hot() {
             return Ok(None);
         }
-        let store = &self.cfg.store;
-        let mut m = snapshots::load(store, &spec.snapshot)?;
-        let want = self.hot_want(&m);
-        let hot = snapshots::pin_hot(
-            store,
-            &mut m,
-            want.as_ref(),
-            &self.hot_env(),
-            |m| self.precheck(m, want.as_ref(), u32::from(!held)),
-            |e| self.evict_idle_hot(&[spec.snapshot.as_str()], e),
-        )?;
+        let mut m = snapshots::load(&self.cfg.store, &spec.snapshot)?;
+        let hot = self.pin(&mut m, u32::from(!held))?;
         if let Some(ms) = hot.warm_ms {
             crate::logln!(
                 "propel-engine serve: {}: re-warmed the hot tier of {} in {ms:.0} ms (evicted while it queued)",
@@ -821,6 +795,27 @@ impl Inner {
             );
         }
         Ok(Some(hot))
+    }
+
+    /// Pins `m`'s hot tier for `count` instances ([`snapshots::pin_hot`]): one it must warm is
+    /// admitted first with room for them (none: the instances' room is held already, and the
+    /// hot file's own admission is the check), so a refused spawn never spends seconds
+    /// rehydrating a hot tier for instances that can't run. Short of room, idle hot tiers but
+    /// `m`'s are evicted.
+    fn pin(&self, m: &mut Manifest, count: u32) -> Result<HotReady> {
+        let want = self.hot_want(m);
+        let id = m.id.clone();
+        snapshots::pin_hot(
+            &self.cfg.store,
+            m,
+            want.as_ref(),
+            &self.hot_env(),
+            |m| match count {
+                0 => Ok(()),
+                n => self.precheck(m, want.as_ref(), n),
+            },
+            |e| self.evict_idle_hot(&[id.as_str()], e),
+        )
     }
 
     /// Whether `count` instances of `m` fit beside the hot tier their restore makes first
@@ -1120,11 +1115,11 @@ impl Inner {
         let dir = instance::dir_of(self.run(), &spec.id);
         std::fs::create_dir_all(&dir).map_err(|e| PropelError::io("create", &dir, e))?;
         let lock = hold_lock(&dir)?;
-        // Without a turn yet, it queues for one: its snapshot's hot tier isn't its to keep.
+        // Not admitted yet: its snapshot's hot tier isn't its to keep.
         let recorder = Recorder::new(
             &dir,
             Record {
-                queued: turn.is_none(),
+                queued: true,
                 ..instance::initial_record(&spec)
             },
         );
@@ -1191,9 +1186,11 @@ impl Inner {
         deadline: Option<Instant>,
     ) -> Result<(Prepared, Option<HotReady>)> {
         let t = Instant::now();
+        // Room held for it is no one else's: it goes ahead of the queue rather than wait in it
+        // holding what the head may need.
         let turn = match turn {
             Some(t) => t,
-            None => self.gate.turn(deadline, false)?,
+            None => self.gate.turn(deadline, held.is_some())?,
         };
         let (mut p, hot) = turn.admit(|| {
             let hot = self.pin_for(spec, held.is_some())?;
@@ -1222,9 +1219,9 @@ impl Inner {
         Ok((p, hot))
     }
 
-    /// Admits and restores `spec` ([`Inner::admit`], [`restore`]): admitted, it is no longer
-    /// queued, and restores from the hot tier it pinned (re-warmed, maybe elsewhere), which it
-    /// lets go once its VM has mapped it.
+    /// Admits and restores `spec` ([`Inner::admit`], [`restore`]): [`Record::queued`] until
+    /// admitted (again on a retry), then it restores from the hot tier it pinned (re-warmed,
+    /// maybe elsewhere), which it lets go once its VM has mapped it.
     fn admit_restore(
         &self,
         spec: &mut SpawnSpec,
@@ -1233,8 +1230,13 @@ impl Inner {
         held: &mut Option<Placeholder>,
         deadline: Option<Instant>,
     ) -> Result<crate::instance::linux::Live> {
-        let dir = recorder.dir().to_path_buf();
-        let (p, hot) = self.admit(spec, &dir, turn, held, deadline)?;
+        let dir = recorder.dir();
+        let mut r = recorder.get();
+        if !r.queued {
+            r.queued = true;
+            recorder.put(&r);
+        }
+        let (p, hot) = self.admit(spec, dir, turn, held, deadline)?;
         let mut r = recorder.get();
         r.queued = false;
         if let Some(h) = &hot {
@@ -1245,7 +1247,7 @@ impl Inner {
             }
         }
         recorder.put(&r);
-        let live = restore(spec, &dir, recorder, p);
+        let live = restore(spec, dir, recorder, p);
         drop(hot);
         live
     }

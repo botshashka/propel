@@ -270,7 +270,38 @@ fn a_refusal_while_queued_names_the_shortfall_of_the_request_ahead() {
             "{e}"
         );
     }
+    // A priority turn blocked in front of it, short of something else: those queued behind
+    // both are told of the first one in the queue's order.
+    let other = PropelError::CapacityExhausted {
+        unit: "MiB".into(),
+        resource: "checkpoint staging RAM".into(),
+        need: 4096,
+        available: 1000,
+        retry_after_s: 2,
+    };
+    let ahead = {
+        let (g, other) = (g.clone(), other.clone());
+        std::thread::spawn(move || {
+            g.turn(soon(150), true)
+                .unwrap()
+                .admit(|| Err::<(), _>(other.clone()))
+        })
+    };
+    until(|| g.lock().blocked == 2);
+    let e = g.turn(None, false).unwrap_err();
+    assert!(
+        e.to_string()
+            .starts_with("capacity exhausted: checkpoint staging RAM ("),
+        "{e}"
+    );
+    // It gives up: the spawn's shortfall is the first one again.
+    assert_eq!(ahead.join().unwrap().unwrap_err(), other);
+    let e = g.turn(None, false).unwrap_err();
+    assert!(
+        e.to_string().starts_with("capacity exhausted: 2 MiB hugepages ("),
+        "{e}"
+    );
     u.give(&g);
     head.join().unwrap().unwrap();
-    assert_eq!(g.lock().short, None, "gone with the last blocked turn");
+    assert!(g.lock().short.is_empty(), "gone with the blocked turns");
 }

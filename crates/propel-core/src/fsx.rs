@@ -392,14 +392,22 @@ pub fn lock_file(path: &Path, wait: bool) -> Result<Option<File>> {
 pub const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// An exclusive [`lock_file`], retried every [`LOCK_POLL`] until it is taken (`Some`) or
-/// `cancel` is set (`None`): a background job waiting for a lock a queued request holds still
-/// stops when it is cancelled, so whoever cancels it and joins it never waits on that request.
+/// `cancel` is set (`None`): a background job waiting for a lock a restore holds still stops
+/// when it is cancelled, so whoever cancels it and joins it never waits on that restore.
 pub fn lock_file_unless(path: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<Option<File>> {
+    lock_file_polled(path, LockKind::Exclusive, || {
+        cancel.load(std::sync::atomic::Ordering::SeqCst)
+    })
+}
+
+/// A lock of `kind` on `path`, retried every [`LOCK_POLL`] until it is taken (`Some`) or `stop`
+/// says to give up (`None`): a thread that someone joins never waits on a lock unstoppably.
+pub fn lock_file_polled(path: &Path, kind: LockKind, stop: impl Fn() -> bool) -> Result<Option<File>> {
     loop {
-        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        if stop() {
             return Ok(None);
         }
-        if let Some(f) = lock_file(path, false)? {
+        if let Some(f) = lock_path(path, kind, false)? {
             return Ok(Some(f));
         }
         std::thread::sleep(LOCK_POLL);

@@ -294,7 +294,7 @@ pub struct DiskReport {
 }
 
 /// The lock that orders changes to snapshot `id`'s memory tiers and their manifest updates:
-/// [`ensure_hot`] prepares a hot tier under it, and a background disk tier publishes under it.
+/// [`pin_hot`] prepares a hot tier under it, and a background disk tier publishes under it.
 pub fn tier_lock_path(store: &Store, id: &str) -> PathBuf {
     store.run.join("warm").join(format!("{id}.lock"))
 }
@@ -487,8 +487,8 @@ pub fn finish_disk_tier(
         let _ = std::fs::remove_file(dir.join(store::MEM_INDEX));
     };
     let (index, json) = write_chunk_files(&store.snapshot_dir(id), &m, &hot, cancel, compress)?;
-    // Polled, not waited for: a spawn queued for capacity holds the tier while `rm`, `prune` or
-    // a shutdown cancels this job and joins it.
+    // Polled, not waited for: a restore pins the tier (from its admission until its VM has
+    // mapped it) while `rm`, `prune` or a shutdown cancels this job and joins it.
     let l = crate::fsx::lock_file_unless(&tier_lock_path(store, id), cancel)?;
     let mut now = match load(store, id) {
         Ok(m) if l.is_some() && !cancel.load(Ordering::SeqCst) => m,
@@ -787,10 +787,10 @@ pub fn warm(
     })
 }
 
-/// A hot tier a restore can map, held there: while it is pinned, no other process converts,
-/// rehydrates or evicts this snapshot's hot tier, so the file stays until the restore has mapped
-/// it (a mapping outlives the file's removal). [`HotReady::unpin`] lets it go and keeps where it
-/// was: a spawn waiting for capacity pins nothing ([`pin_hot`] again once it is admitted).
+/// A hot tier a restore can map, held there (shared): while it is pinned, no other process
+/// converts, rehydrates or evicts this snapshot's hot tier, so the file stays until the restore
+/// has mapped it (a mapping outlives the file's removal). [`HotReady::unpin`] lets it go and
+/// keeps where it was.
 #[derive(Debug)]
 pub struct HotReady {
     pub path: PathBuf,
@@ -818,19 +818,28 @@ pub fn hot_ready_as(m: &Manifest, want: Option<&HotKind>) -> bool {
             .is_some_and(|h| want.is_none_or(|k| *k == h.kind))
 }
 
+/// How many times [`ensure_hot`] prepares a tier that is gone again before it holds it.
+const PREPARE_TRIES: u32 = 3;
+
 /// Makes snapshot `m`'s hot tier usable by a restore: present as `want` (`None`: either kind).
 /// Missing, it is rehydrated from the disk tier ([`warm`], which verifies the snapshot: its
 /// images by stamp when they are unchanged since Propel hashed them, [`Verify::TrustStamps`]);
 /// present as the other kind (a backing on another filesystem than the build's), it is copied
-/// over. `<run>/warm/<id>.lock` orders it: a tier that is ready is used under a shared hold, and
-/// one process at a time prepares one under an exclusive hold, which it keeps (the others then
-/// find it ready once its restore has mapped it). `m` is re-read under the hold: what the caller
-/// read may predate an eviction. The caller holds the store lock (shared).
-pub fn ensure_hot(
+/// over — either only once `room` (given the manifest) admits it.
+///
+/// `<run>/warm/<id>.lock` orders it: a tier that is ready is pinned under a shared hold (`m`
+/// re-read under it: what the caller read may predate an eviction), and one process at a time
+/// prepares one under an exclusive hold, then pins it shared like any other. A hold is never
+/// kept exclusive, so a pin waits at most for a preparation, never for a restore; and every
+/// wait for the lock ends when this thread is stopped ([`crate::boot::stop_requested`]), so
+/// whoever kills it and joins it never waits on the lock. The caller holds the store lock
+/// (shared).
+fn ensure_hot(
     store: &Store,
     m: &mut Manifest,
     want: Option<&HotKind>,
     env: &dyn HotEnv,
+    room: &mut dyn FnMut(&Manifest) -> Result<()>,
 ) -> Result<HotReady> {
     let present = |m: &Manifest| {
         (hot_state(m) == HotState::Present)
@@ -838,55 +847,64 @@ pub fn ensure_hot(
             .flatten()
             .filter(|h| want.is_none_or(|k| *k == h.kind))
     };
-    let ready = |h: HotTier, warm_ms, hold| HotReady {
-        path: PathBuf::from(h.path),
-        kind: h.kind,
-        warm_ms,
-        hold: Some(hold),
-    };
     let lock = tier_lock_path(store, &m.id);
-    // Present (checked under the hold: a conversion or an eviction changes it only alone).
-    let shared = crate::fsx::lock_file_shared(&lock)?;
-    *m = load(store, &m.id)?;
-    if let Some(h) = present(m) {
-        return Ok(ready(h, None, shared));
-    }
-    drop(shared);
-    let alone = crate::fsx::lock_file(&lock, true)?.expect("a blocking lock is always taken");
-    // Another process may have prepared it while this one waited.
-    *m = load(store, &m.id)?;
-    if let Some(h) = present(m) {
-        return Ok(ready(h, None, alone));
-    }
-    let t = Instant::now();
-    let kind = want.cloned().unwrap_or(HotKind::Tmpfs);
-    let hot = match m.artifacts.mem.tiers.hot.clone() {
-        Some(old) if hot_state(m) == HotState::Present => convert_hot(store, m, &old, &kind, env)?,
-        _ => warm(store, m, &kind, env, Verify::TrustStamps, &AtomicBool::new(false))?.hot,
+    let take = |kind| {
+        crate::fsx::lock_file_polled(&lock, kind, crate::boot::stop_requested)?
+            .ok_or_else(|| crate::boot::stopped("while waiting for a snapshot's hot tier"))
     };
-    Ok(ready(hot, Some(crate::boot::ms(t.elapsed())), alone))
+    let mut warm_ms: Option<f64> = None;
+    for _ in 0..=PREPARE_TRIES {
+        // Present (checked under the hold: a conversion or an eviction changes it only alone).
+        let shared = take(crate::fsx::LockKind::Shared)?;
+        *m = load(store, &m.id)?;
+        if let Some(h) = present(m) {
+            return Ok(HotReady {
+                path: PathBuf::from(h.path),
+                kind: h.kind,
+                warm_ms,
+                hold: Some(shared),
+            });
+        }
+        drop(shared);
+        let _alone = take(crate::fsx::LockKind::Exclusive)?;
+        // Another process may have prepared it while this one waited.
+        *m = load(store, &m.id)?;
+        if present(m).is_some() {
+            continue;
+        }
+        room(m)?;
+        let t = Instant::now();
+        let kind = want.cloned().unwrap_or(HotKind::Tmpfs);
+        match m.artifacts.mem.tiers.hot.clone() {
+            Some(old) if hot_state(m) == HotState::Present => {
+                convert_hot(store, m, &old, &kind, env)?;
+            }
+            _ => {
+                warm(store, m, &kind, env, Verify::TrustStamps, &AtomicBool::new(false))?;
+            }
+        }
+        warm_ms = Some(warm_ms.unwrap_or_default() + crate::boot::ms(t.elapsed()));
+    }
+    Err(restore_err(
+        m,
+        "its hot tier was evicted each time it was prepared",
+    ))
 }
 
 /// Pins snapshot `m`'s hot tier for a restore ([`ensure_hot`], as `want`): when it must be
-/// rehydrated or converted first, `room` checks first that it fits beside what the restore
-/// needs. A refusal by either for capacity evicts (`evict`, which says whether something went)
-/// and tries again, else it is returned.
-///
-/// A spawn pins it to plan, lets it go while it waits for its turn in the capacity gate (where
-/// it holds nothing the head of the queue needs: the tier stays evictable) and pins it again
-/// once admitted, re-warming a tier evicted meanwhile.
+/// rehydrated or converted first, `room` checks that it fits beside what the restore needs. A
+/// refusal for capacity evicts (`evict`, which says whether something went) and tries again,
+/// else it is returned. A spawn pins it to plan and again under its turn in the capacity gate
+/// ([`crate::daemon::gate`]: a waiter holds nothing the head needs).
 pub fn pin_hot(
     store: &Store,
     m: &mut Manifest,
     want: Option<&HotKind>,
     env: &dyn HotEnv,
     mut room: impl FnMut(&Manifest) -> Result<()>,
-    mut evict: impl FnMut(&PropelError) -> bool,
+    evict: impl FnMut(&PropelError) -> bool,
 ) -> Result<HotReady> {
-    if !hot_ready_as(m, want) {
-        crate::instance::with_eviction(|| room(m), &mut evict)?;
-    }
-    crate::instance::with_eviction(|| ensure_hot(store, m, want, env), evict)
+    crate::instance::with_eviction(|| ensure_hot(store, m, want, env, &mut room), evict)
 }
 
 /// Where the daemon records the snapshot it last restored from ([`mark_used`]).
@@ -1020,7 +1038,7 @@ pub struct Evictable {
 /// `kind` (`None`: either kind — a tmpfs one holds RAM). A memory-only snapshot's hot tier is
 /// all it has: never; nor one with values this build doesn't know (`unsupported_snapshot`),
 /// which it leaves as it is.
-fn hot_evictable_as(m: &Manifest, kind: Option<&HotKind>) -> bool {
+pub(crate) fn hot_evictable_as(m: &Manifest, kind: Option<&HotKind>) -> bool {
     m.state == SnapshotState::Ready
         && !crate::eligibility::has_unsupported_values(m)
         && disk_ready(m)
@@ -1065,9 +1083,8 @@ fn idle_hot(store: &Store, keep: impl Fn(&Manifest) -> bool) -> Vec<Evictable> {
 /// A running daemon short of room (a spawn, a build, a hibernate or a checkpoint): drops the
 /// oldest idle hot tier of either kind whose disk tier is ready — never one in `except` (what
 /// the operation itself restores from), never one a live instance restores from or a restore
-/// holds, never a memory-only one. A spawn still queued for capacity holds none: the head of the
-/// queue may need its room. The caller holds the store lock (shared). Returns what went, `None`
-/// when nothing can.
+/// holds, never a memory-only one. The caller holds the store lock (shared). Returns what went,
+/// `None` when nothing can.
 pub fn evict_one(store: &Store, except: &[&str], env: &dyn HotEnv) -> Option<Evictable> {
     for c in evictable_as(store, None) {
         if except.contains(&c.id.as_str()) {
@@ -1101,7 +1118,7 @@ pub fn evict_one_for(
 
 /// Whether evicting every idle hot tier but `except`'s could cover the shortfall capacity
 /// refusal `short` names (in 2 MiB pages or MiB: either frees RAM, and a hot tier's pages go
-/// back to the kernel). One for anything else (slots, queued spawns) never evicts.
+/// back to the kernel). One for anything else (slots, instances) never evicts.
 pub fn eviction_could_help(store: &Store, except: &[&str], short: &PropelError) -> bool {
     let Some(short_mib) = shortfall_mib(short) else {
         return false;
@@ -1135,8 +1152,8 @@ pub fn evictable_once_written(store: &Store, except: &[&str], short: &PropelErro
 }
 
 /// How far short capacity refusal `short` is, in MiB (2 MiB pages or MiB: either is RAM, and a
-/// hot tier's pages go back to the kernel); `None` for anything else (slots, queued spawns).
-fn shortfall_mib(short: &PropelError) -> Option<u64> {
+/// hot tier's pages go back to the kernel); `None` for anything else (slots, instances).
+pub(crate) fn shortfall_mib(short: &PropelError) -> Option<u64> {
     let PropelError::CapacityExhausted {
         unit,
         need,

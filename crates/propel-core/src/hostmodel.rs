@@ -175,25 +175,6 @@ impl PoolSys for Host {
     }
 }
 
-/// How far short capacity refusal `e` is, in MiB (2 MiB pages or MiB); `None` for anything
-/// else.
-fn shortfall_mib(e: &PropelError) -> Option<u64> {
-    let PropelError::CapacityExhausted {
-        unit,
-        need,
-        available,
-        ..
-    } = e
-    else {
-        return None;
-    };
-    match unit.as_str() {
-        "pages" => Some(need.saturating_sub(*available) * crate::backing::HUGEPAGE_MIB),
-        "MiB" => Some(need.saturating_sub(*available)),
-        _ => None,
-    }
-}
-
 /// A [`HotEnv`] over the simulated host: a removed hot file hands the pool back what nothing
 /// holds beyond `keep` (live instances' untouched pages), as the daemon's does.
 struct Env<'a> {
@@ -565,21 +546,29 @@ impl Model {
         Ok(true)
     }
 
-    /// `propel-engine spawn`: room for the hot tier and the instance checked first, the hot tier
-    /// re-warmed if it was evicted, then the instance admitted.
-    pub fn spawn(&mut self, id: &str) -> Result<()> {
+    /// An instance of snapshot `id` admitted: its hot tier made ready ([`Model::ensure_warm`]),
+    /// then its reservation, evicting idle tiers but `id`'s. `false`: gone or lost.
+    fn warm_and_admit(&self, id: &str) -> Result<bool> {
         let Ok(mut m) = crate::snapshots::load(&self.store, id) else {
-            return Ok(());
+            return Ok(false);
         };
         if !self.ensure_warm(&mut m)? {
-            return Ok(());
+            return Ok(false);
         }
         let each = self.reservation();
         crate::instance::with_eviction(
             || crate::instance::admit_on(&self.host, &|| self.live(), each),
             |e| self.evict(&[id], e),
         )?;
-        self.start_instance(id);
+        Ok(true)
+    }
+
+    /// `propel-engine spawn`: room for the hot tier and the instance checked first, the hot tier
+    /// re-warmed if it was evicted, then the instance admitted.
+    pub fn spawn(&mut self, id: &str) -> Result<()> {
+        if self.warm_and_admit(id)? {
+            self.start_instance(id);
+        }
         Ok(())
     }
 
@@ -592,11 +581,12 @@ impl Model {
         if !self.ensure_warm(&mut m)? {
             return Ok(());
         }
-        let id = crate::instance::instance_id();
-        let mut r = crate::instance::testing::record(&id, None, propel_proto::api::InstanceState::Starting);
-        r.instance.snapshot = snap.to_owned();
-        r.queued = true;
-        let lock = crate::instance::testing::put(&self.store.instances(), &id, Some(&r), true).unwrap();
+        let (id, lock) = crate::instance::testing::instance_of(
+            &self.store.instances(),
+            snap,
+            propel_proto::api::InstanceState::Starting,
+            true,
+        );
         self.queue.push_back(Queued {
             id,
             snapshot: snap.to_owned(),
@@ -613,32 +603,19 @@ impl Model {
         let Some(snap) = self.queue.front().map(|q| q.snapshot.clone()) else {
             return Ok(());
         };
-        let each = self.reservation();
-        let r = crate::snapshots::load(&self.store, &snap).and_then(|mut m| {
-            if !self.ensure_warm(&mut m)? {
-                return Ok(false);
+        match self.warm_and_admit(&snap) {
+            Ok(false) => {
+                self.give_up(0);
+                Ok(())
             }
-            crate::instance::with_eviction(
-                || crate::instance::admit_on(&self.host, &|| self.live(), each),
-                |e| self.evict(&[snap.as_str()], e),
-            )
-            .map(|()| true)
-        });
-        match r {
-            Ok(admitted) => {
+            Ok(true) => {
                 let q = self.queue.pop_front().expect("the head");
-                if !admitted {
-                    let _ = std::fs::remove_dir_all(self.store.instances().join(&q.id));
-                    return Ok(());
-                }
-                let p = self.store.instances().join(&q.id).join(crate::instance::RECORD);
-                let mut rec: crate::instance::Record =
-                    serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-                rec.queued = false;
-                rec.instance.state = propel_proto::api::InstanceState::Ready;
-                crate::fsx::write_json(&p, &rec, 0o644).unwrap();
+                crate::instance::testing::set_record(&self.store.instances(), &q.id, |r| {
+                    r.queued = false;
+                    r.instance.state = propel_proto::api::InstanceState::Ready;
+                });
                 self.holders.push(Holder {
-                    res: each,
+                    res: self.reservation(),
                     consumed: 0,
                     instance: Some((q.id, q.snapshot, q.lock)),
                 });
@@ -654,8 +631,10 @@ impl Model {
     /// The liveness property: the head of the queue (restoring `head`) refused `e` while the
     /// idle hot tiers left (none a live instance maps, its own aside) could cover the shortfall
     /// and some of them are only queued requests' — it waited on a request that waits on it.
+    /// Which tiers can go is the daemon's rule; which are idle is the model's own truth (its
+    /// holders), not the store's records, so a record wrongly counting as a user is caught.
     fn check_head_refusal(&self, head: &str, e: &PropelError) {
-        let Some(short) = shortfall_mib(e) else {
+        let Some(short) = crate::snapshots::shortfall_mib(e) else {
             return;
         };
         let idle: Vec<Manifest> = self
@@ -663,9 +642,7 @@ impl Model {
             .into_iter()
             .filter(|m| {
                 m.id != head
-                    && m.state == crate::manifest::SnapshotState::Ready
-                    && Self::hot_ready(m)
-                    && crate::snapshots::disk_ready(m)
+                    && crate::snapshots::hot_evictable_as(m, None)
                     && !self.holders.iter().any(|h| h.snapshot() == Some(m.id.as_str()))
             })
             .collect();
@@ -691,6 +668,13 @@ impl Model {
         if let Some(q) = self.queue.remove(i) {
             drop(q.lock);
             let _ = std::fs::remove_dir_all(self.store.instances().join(&q.id));
+        }
+    }
+
+    /// Every queued spawn leaves.
+    fn drain_queue(&mut self) {
+        while !self.queue.is_empty() {
+            self.give_up(0);
         }
     }
 
@@ -854,9 +838,7 @@ impl Model {
         while !self.holders.is_empty() {
             self.end(0);
         }
-        while !self.queue.is_empty() {
-            self.give_up(0);
-        }
+        self.drain_queue();
         self.host.pool.set(self.host.baseline);
         self.host.grown.set(0);
         self.host.staging.set(0);
@@ -1097,9 +1079,7 @@ impl Model {
 
     /// Everything stopped and removed: the pool back to its baseline, nothing recorded.
     pub fn teardown(&mut self) {
-        while !self.queue.is_empty() {
-            self.give_up(0);
-        }
+        self.drain_queue();
         while let Some(i) = self.holders.iter().position(Holder::is_instance) {
             self.kill(i);
         }
