@@ -203,6 +203,10 @@ impl PoolSys for Host {
     fn mem_available(&self) -> Option<u64> {
         Some(self.available())
     }
+    /// `frag` is what compaction can't help.
+    fn defragment(&self) -> bool {
+        false
+    }
 }
 
 /// A [`HotEnv`] over the simulated host: a removed hot file hands the pool back what nothing

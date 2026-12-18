@@ -153,15 +153,21 @@ cmd_it21() {
       || { cat "$f.err" >&2; die "IT-21: spawn $i failed, not refused for RAM"; }
     break
   done
-  [ "${#adm[@]}" -ge 1 ] && [ "${#adm[@]}" -lt 16 ] || die "IT-21: ${#adm[@]} admitted: RAM never refused"
-  log "IT-21: admission: ${#adm[@]} admitted, #$((${#adm[@]} + 1)) refused ($(jq -r .error.message "$f.err"))"
+  local admitted=${#adm[@]}
+  [ "$admitted" -lt 16 ] || die "IT-21: all 16 admitted: RAM never refused"
+  [ "$admitted" -ge 3 ] || die "IT-21: only $admitted admitted: too few to tell that kills make room"
+  log "IT-21: admission: $admitted admitted, #$((admitted + 1)) refused ($(jq -r .error.message "$f.err"))"
   alive "IT-21 after the refusal" "${adm[@]}"
   [ "$(gv_sentries)" -ge "${#adm[@]}" ] || die "IT-21: fewer sandboxes than admitted instances"
-  # One kill makes room for one more.
+  # Kills make room for one more. Two: the last one admitted may have fitted by a few MiB, and
+  # MemAvailable comes back up to ~150 MiB short of what a kill freed (the kernel's per-CPU free
+  # lists aren't in it), so one isn't always enough.
   kill_inst "${adm[-1]}"
-  spawn_into "$f" "$SNAP" || die "IT-21: a spawn after a kill"
+  kill_inst "${adm[-2]}"
+  spawn_into "$f" "$SNAP" || die "IT-21: a spawn after two kills"
+  unset 'adm[-1]'
   adm[-1]=$f
-  jq -n -c --arg runner "${RUNNER_LABEL:-local}" --argjson n "${#adm[@]}" \
+  jq -n -c --arg runner "${RUNNER_LABEL:-local}" --argjson n "$admitted" \
     --argjson avail "$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo)" \
     '{it: "it21a", runner: $runner, admitted: $n, mem_available_mib_after: $avail}' >> "$IT/results.jsonl"
   for f in "${adm[@]}"; do kill_inst "$f"; done
