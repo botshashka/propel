@@ -11,11 +11,21 @@
 //!   (it would only ever queue behind a waiter that is already short), and a later request with a
 //!   deadline queues behind it: capacity goes to waiters in arrival order.
 //!
+//! A request refused while others wait is told what the first blocked turn ahead of it is short
+//! of (`resource`, `unit`, `need`, `available` of its last refusal), not that it is short itself.
+//!
+//! **A request waiting for its turn holds nothing the head of the queue needs:** the head waits
+//! for capacity that only a release frees, and nothing behind it moves until the head does. So a
+//! waiter holds no room (one that does, a checkpoint's fork, takes a priority turn) and pins no
+//! hot tier: a spawn's plan lets its pin go once its instances are launched, waking a blocked
+//! head ([`Gate::released`]), and an instance pins the tier again only under its turn
+//! (`snapshots::pin_hot`), its record `queued` until then (`instance::hot_users_in`).
+//!
 //! A `reset` takes a priority turn (to the front of the queue) before it kills the old instance,
 //! and holds it until the new instance is admitted: what the kill frees can't go to anyone else.
 
 use crate::{PropelError, Result};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -34,8 +44,24 @@ struct State {
     blocked: u32,
     /// Bumped on every release: a blocked head retries only after one.
     epoch: u64,
+    /// Each blocked turn's last refusal, by ticket: what a request failing while queued behind
+    /// the first of them is told it waits for.
+    short: BTreeMap<u64, PropelError>,
     /// Shutting down: every waiter fails.
     closed: bool,
+}
+
+impl State {
+    /// Blocked turn `ticket` retries or leaves, taking its shortfall with it.
+    fn unblock(&mut self, ticket: u64) {
+        self.blocked -= 1;
+        self.short.remove(&ticket);
+    }
+
+    /// The refusal of the first blocked turn in the queue: what everyone behind it waits for.
+    fn ahead(&self) -> Option<&PropelError> {
+        self.queue.iter().find_map(|t| self.short.get(t))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -44,12 +70,30 @@ pub struct Gate {
     cv: Condvar,
 }
 
-fn exhausted(why: &str) -> PropelError {
+/// A request refused while queued (`why`): the shortfall of the blocked turn ahead of it when
+/// there is one (`ahead`, its refusal), else a turn it never got (`instances`: 1 needed, 0
+/// available).
+fn exhausted(why: &str, ahead: Option<&PropelError>) -> PropelError {
+    let (resource, unit, need, available) = match ahead {
+        Some(PropelError::CapacityExhausted {
+            resource,
+            unit,
+            need,
+            available,
+            ..
+        }) => (
+            format!("{resource} ({why}; the request ahead of it waits for this)"),
+            unit.clone(),
+            *need,
+            *available,
+        ),
+        _ => (format!("capacity: {why}"), "instances".to_owned(), 1, 0),
+    };
     PropelError::CapacityExhausted {
-        unit: "instances".into(),
-        resource: why.to_owned(),
-        need: 1,
-        available: 0,
+        unit,
+        resource,
+        need,
+        available,
         retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
     }
 }
@@ -101,10 +145,13 @@ impl Gate {
             return Err(shutting_down());
         }
         if !priority && deadline.is_none() && g.blocked > 0 {
-            return Err(exhausted(&format!(
-                "capacity: {} spawn(s) are already queued for it (queue behind them with --wait-capacity DUR)",
-                g.queue.len()
-            )));
+            return Err(exhausted(
+                &format!(
+                    "{} request(s) are already queued for it: queue behind them with --wait-capacity DUR",
+                    g.queue.len()
+                ),
+                g.ahead(),
+            ));
         }
         let ticket = g.next;
         g.next += 1;
@@ -135,7 +182,7 @@ impl Gate {
                 g.queue.retain(|&t| t != ticket);
                 self.cv.notify_all();
                 return Err(if passed {
-                    exhausted("capacity: still queued when --wait-capacity ran out")
+                    exhausted("still queued when --wait-capacity ran out", g.ahead())
                 } else {
                     stopped()
                 });
@@ -143,8 +190,8 @@ impl Gate {
         }
     }
 
-    /// Capacity was freed (an instance ended, a slot or hot tier went back): a blocked head
-    /// retries.
+    /// Capacity was freed (an instance ended, a slot or hot tier went back, a queued spawn let its
+    /// hot tier go): a blocked head retries.
     pub fn released(&self) {
         let mut g = self.lock();
         g.epoch += 1;
@@ -156,6 +203,12 @@ impl Gate {
         let mut g = self.lock();
         g.closed = true;
         self.cv.notify_all();
+    }
+
+    /// Turns blocked on capacity (tests wait for one to be).
+    #[cfg(test)]
+    pub(crate) fn blocked(&self) -> u32 {
+        self.lock().blocked
     }
 
     /// Requests waiting for a turn or for capacity (`Health.capacity_waiters`).
@@ -201,12 +254,13 @@ impl Turn {
         // Blocked for the whole wait, even while a priority turn stands in front of it: a
         // request without a deadline must still fail fast rather than queue behind it.
         g.blocked += 1;
+        g.short.insert(self.ticket, last.clone());
         gate.cv.notify_all();
         loop {
             let mine = g.queue.front() == Some(&self.ticket) && !g.busy;
             if !g.closed && mine && g.epoch != epoch {
                 g.busy = true;
-                g.blocked -= 1;
+                g.unblock(self.ticket);
                 return Ok(());
             }
             let passed = if g.closed {
@@ -220,7 +274,7 @@ impl Turn {
             if passed || stop {
                 // Out of the queue without touching `busy`, which isn't ours now.
                 self.done = true;
-                g.blocked -= 1;
+                g.unblock(self.ticket);
                 g.queue.retain(|&t| t != self.ticket);
                 gate.cv.notify_all();
                 return Err(if g.closed {

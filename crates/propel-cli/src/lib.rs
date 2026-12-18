@@ -289,7 +289,8 @@ pub(crate) fn capacity_hint(e: PropelError, with: &str) -> PropelError {
         .and_then(|d| d.get("resource"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
-    // Only memory is what a bigger VM gives: never slots, queued spawns or instances.
+    // Only memory is what a bigger VM gives: never slots or instances. A request refused while
+    // queued names what the one ahead of it is short of, and gets the hint when that is memory.
     let unit = o
         .details
         .as_ref()

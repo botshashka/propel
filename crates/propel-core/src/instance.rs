@@ -159,6 +159,12 @@ pub struct SpawnSpec {
 }
 
 impl SpawnSpec {
+    /// Whether its restore maps its snapshot's hot file (`hot`): not one paged from the object
+    /// store (`pages`) or a volume's chunks (`chunks`), nor a cold boot (no `hot`).
+    pub fn maps_hot(&self) -> bool {
+        self.pages.is_none() && self.chunks.is_none() && !self.hot.as_os_str().is_empty()
+    }
+
     /// What restores it.
     pub fn backend(&self) -> propel_proto::api::BackendId {
         match self.gvisor {
@@ -231,6 +237,11 @@ pub struct Record {
     /// The version the guest last got (0: never pushed).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub metadata_version: u64,
+    /// Not admitted yet: waiting in the capacity gate (`daemon::gate`), its VM not restored. Its
+    /// snapshot's hot tier stays evictable ([`hot_users_in`]; it pins the tier once admitted),
+    /// though the snapshot is still in use for `rm` and `prune` ([`dependents_in`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -455,6 +466,7 @@ pub fn initial_record(spec: &SpawnSpec) -> Record {
         gateway_status: None,
         metadata: spec.metadata.clone(),
         metadata_version: 0,
+        queued: false,
     }
 }
 
@@ -569,6 +581,12 @@ pub fn dependents_in<'a>(all: &'a [Listed], snapshot_id: &'a str) -> impl Iterat
                 .as_ref()
                 .is_some_and(|r| r.instance.snapshot == snapshot_id && r.reads_snapshot())
     })
+}
+
+/// The [`dependents_in`] that keep snapshot `snapshot_id`'s hot tier in use, so it is never
+/// evicted under them: every one but those still [`Record::queued`] for capacity.
+pub fn hot_users_in<'a>(all: &'a [Listed], snapshot_id: &'a str) -> impl Iterator<Item = &'a Listed> {
+    dependents_in(all, snapshot_id).filter(|l| l.record.as_ref().is_some_and(|r| !r.queued))
 }
 
 /// The instances `snapshots rm --force` kills: the running ones (ready, or already being
@@ -953,7 +971,32 @@ pub(crate) mod testing {
             gateway_status: None,
             metadata: None,
             metadata_version: 0,
+            queued: false,
         }
+    }
+
+    /// A live instance of snapshot `snapshot` in `state` (`queued` or admitted) under `root`:
+    /// its id and holder lock.
+    pub(crate) fn instance_of(
+        root: &Path,
+        snapshot: &str,
+        state: InstanceState,
+        queued: bool,
+    ) -> (String, std::fs::File) {
+        let id = instance_id();
+        let mut r = record(&id, None, state);
+        r.instance.snapshot = snapshot.to_owned();
+        r.queued = queued;
+        let lock = put(root, &id, Some(&r), true).unwrap();
+        (id, lock)
+    }
+
+    /// Rewrites instance `root/id`'s record through `f`.
+    pub(crate) fn set_record(root: &Path, id: &str, f: impl FnOnce(&mut Record)) {
+        let dir = root.join(id);
+        let mut r = read_record(&dir).unwrap();
+        f(&mut r);
+        crate::fsx::write_json(&dir.join(RECORD), &r, 0o644).unwrap();
     }
 
     /// Instance dir `root/id` with record `r`; `live` holds its holder lock (returned).

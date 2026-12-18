@@ -43,6 +43,7 @@ fn record(n: u32, state: InstanceState, vol: Option<&str>) -> Record {
         gateway_status: None,
         metadata: None,
         metadata_version: 0,
+        queued: false,
     }
 }
 
