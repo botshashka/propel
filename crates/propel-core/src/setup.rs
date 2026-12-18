@@ -1765,7 +1765,12 @@ mod tests {
         // The pool the daemon grew by 3 pages, which the hot tier's files held at its stop.
         let sysfs = paths.host(Path::new(crate::probe::HUGEPAGES_2M_SYSFS));
         std::fs::create_dir_all(&sysfs).unwrap();
-        for (f, v) in [("nr_hugepages", 10), ("free_hugepages", 6), ("resv_hugepages", 0)] {
+        for (f, v) in [
+            ("nr_hugepages", 10),
+            ("free_hugepages", 6),
+            ("resv_hugepages", 0),
+            ("surplus_hugepages", 0),
+        ] {
             std::fs::write(sysfs.join(f), format!("{v}\n")).unwrap();
         }
         std::fs::write(run.join("hugepages.grown"), "3").unwrap();

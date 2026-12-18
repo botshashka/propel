@@ -403,6 +403,7 @@ fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
         f.hugetlb.propel_hot_pages = Some(hot);
         f.hugetlb.trial = Some(propel_core::probe::HugepageTrial {
             baseline: hot,
+            surplus: 0,
             free_before: 0,
             requested: hot + 1088,
             granted: hot + free,

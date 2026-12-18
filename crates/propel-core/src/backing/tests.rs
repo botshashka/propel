@@ -84,6 +84,7 @@ fn a_restart_with_a_hot_snapshot_counts_its_pages() {
         let mut f = crate::probe::tests::arm(Some("apple"), None, None);
         f.hugetlb.trial = Some(crate::probe::HugepageTrial {
             baseline: 1024,
+            surplus: 0,
             free_before: 0,
             requested: 1024 + 1088,
             granted: 1024 + free,

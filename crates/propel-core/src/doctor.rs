@@ -315,12 +315,13 @@ fn hugepages_check(f: &HostFacts, c: &probe::Classification) -> Check {
             Status::Fail,
             format!(
                 "the trial grew the pool to {} pages and couldn't shrink it back to {}",
-                t.granted, t.baseline
+                t.granted,
+                t.restores_to()
             ),
         )
         .fix(format!(
             "echo {} | sudo tee {}/nr_hugepages",
-            t.baseline,
+            t.restores_to(),
             probe::HUGEPAGES_2M_SYSFS
         ))
         .detail(detail);
@@ -360,7 +361,7 @@ fn hugepages_check(f: &HostFacts, c: &probe::Classification) -> Check {
                     "{} pages ({}) free at peak{held}; restored to {}",
                     t.free_after,
                     gib(t.free_after),
-                    t.baseline
+                    t.restores_to()
                 ),
             )
             .detail(detail),

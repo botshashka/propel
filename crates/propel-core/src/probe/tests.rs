@@ -29,6 +29,7 @@ pub(crate) fn facts(arch: Arch) -> HostFacts {
             free_hugepages: Some(0),
             trial: Some(HugepageTrial {
                 baseline: 0,
+                surplus: 0,
                 free_before: 0,
                 requested: 2112,
                 granted: 2112,

@@ -304,6 +304,7 @@ fn hugepage_states() {
     let short = with(
         Some(HugepageTrial {
             baseline: 0,
+            surplus: 0,
             free_before: 0,
             requested: 2112,
             granted: 900,
@@ -319,6 +320,7 @@ fn hugepage_states() {
     let reserved = with(
         Some(HugepageTrial {
             baseline: 3000,
+            surplus: 0,
             free_before: 100,
             requested: 5012,
             granted: 5012,
@@ -335,7 +337,8 @@ fn hugepage_states() {
     );
     let stuck = with(
         Some(HugepageTrial {
-            baseline: 16,
+            baseline: 18,
+            surplus: 2,
             free_before: 16,
             requested: 2128,
             granted: 2128,
@@ -378,6 +381,7 @@ fn hugepages_held_by_hot_snapshots_are_reported_and_counted() {
         f.hugetlb.propel_hot_pages = Some(1024);
         f.hugetlb.trial = Some(HugepageTrial {
             baseline: 1024,
+            surplus: 0,
             free_before: 0,
             requested: 1024 + 1088,
             granted: 1024 + free,

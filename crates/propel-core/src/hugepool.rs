@@ -63,11 +63,14 @@ pub fn grow_target(total: u64, usable: u64, need: u64, slack: u64) -> Option<u64
 /// what it grew ([`Pool`]), or a simulated host (`crate::hostmodel`). Every caller serializes
 /// through the hot-tier lock.
 pub trait PoolSys {
-    /// `nr_hugepages`.
+    /// `nr_hugepages`, surplus pages included.
     fn total(&self) -> Result<u64>;
+    /// The pages in the pool to stay, i.e. what a write of `nr_hugepages` sets ([`persistent`]).
+    fn persistent(&self) -> Result<u64>;
     /// Pages a new mapping can take ([`usable`]).
     fn usable(&self) -> Result<u64>;
-    /// Writes `nr_hugepages` (the kernel may grant fewer).
+    /// Writes `nr_hugepages`. A grow takes surplus pages back first and may be granted short; a
+    /// shrink always leaves `n`, the pages in use beyond it as surplus.
     fn set_total(&self, n: u64) -> Result<()>;
     /// Pages Propel added and hasn't handed back.
     fn grown(&self) -> u64;
@@ -125,6 +128,32 @@ fn growable(avail: u64, ram_promised: u64) -> u64 {
 
 fn ram_floor(ram_promised: u64) -> u64 {
     ram_promised.saturating_add(crate::instance::RAM_HEADROOM_MIB << 20)
+}
+
+fn read_knob(sysfs: &Path, name: &str) -> Result<u64> {
+    let p = sysfs.join(name);
+    std::fs::read_to_string(&p)
+        .map_err(|e| PropelError::io("read", &p, e))?
+        .trim()
+        .parse()
+        .map_err(|e| PropelError::Internal(format!("{}: {e}", p.display())))
+}
+
+/// The pages in the pool to stay: `nr_hugepages` without the surplus ones, which were in use as
+/// the pool shrank below them. Those are handed back already: the kernel frees each with its
+/// last user, unless a grow takes it back first. One freed between the two reads would count
+/// twice, so they are read again until none was.
+pub fn persistent(sysfs: &Path) -> Result<u64> {
+    let surplus = || read_knob(sysfs, "surplus_hugepages");
+    let mut before = surplus()?;
+    loop {
+        let total = read_knob(sysfs, "nr_hugepages")?;
+        let after = surplus()?;
+        if after == before {
+            return Ok(total.saturating_sub(after));
+        }
+        before = after;
+    }
 }
 
 /// Grows `sys`'s pool until `need()` pages are usable (plus `slack`), reading the grant back. A
@@ -193,29 +222,29 @@ pub fn ensure_usable(
             }
         }
     }
-    let grown = sys.grown();
-    sys.set_grown(grown + (target - total))?;
+    // A grow takes surplus pages back first, so they count as grown again.
+    let base = sys.persistent()?;
+    let grown = recorded(sys, base);
+    let wanted = grown + target.saturating_sub(base);
+    sys.set_grown(wanted)?;
     if let Err(e) = sys.set_total(target) {
         let _ = sys.set_grown(grown);
         return Err(e);
     }
     // `need` before the free count, as above.
-    let grant = || -> Result<(u64, u64, u64)> { Ok((sys.total()?, need(), sys.usable()?)) };
+    let grant = || -> Result<(u64, u64, u64)> { Ok((sys.persistent()?, need(), sys.usable()?)) };
     let mut got = grant()?;
     if got.2 < got.1 {
         // Recorded as granted meanwhile: defragmenting takes a while, and a SIGKILL then must
         // not leave pages on record that Propel never grew.
-        let _ = sys.set_grown(grown + got.0.saturating_sub(total));
-        if sys.defragment()
-            && sys.set_grown(grown + (target - total)).is_ok()
-            && sys.set_total(target).is_ok()
-        {
+        let _ = sys.set_grown(grown + got.0.saturating_sub(base));
+        if sys.defragment() && sys.set_grown(wanted).is_ok() && sys.set_total(target).is_ok() {
             got = grant()?;
         }
     }
     let (granted, need, free_now) = got;
     if free_now < need {
-        let _ = sys.set_total(total);
+        let _ = sys.set_total(base);
         let _ = sys.set_grown(grown);
         return Err(PropelError::CapacityExhausted {
             unit: "pages".into(),
@@ -225,24 +254,36 @@ pub fn ensure_usable(
             retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
         });
     }
-    sys.set_grown(grown + granted.saturating_sub(total))
+    sys.set_grown(grown + granted.saturating_sub(base))
+}
+
+/// Propel's record, cut to the `base` pages the pool has: a daemon killed as it grew the pool
+/// left more on record than it got. Only what can't exist is cut. Beside an administrator's
+/// pages, such a record still claims some of them.
+fn recorded(sys: &dyn PoolSys, base: u64) -> u64 {
+    sys.grown().min(base)
 }
 
 /// Hands back every page Propel grew that nothing uses now (after a hot file is removed or an
 /// instance is gone), keeping `keep` usable: what live instances were promised and haven't
-/// consumed yet ([`crate::instance::outstanding`]). Best effort; nothing under the static
-/// policy.
+/// consumed yet ([`crate::instance::outstanding`]). A page taken between the read of the free
+/// count and the write stays until its user lets go, as surplus: handed back like the others,
+/// or the record would keep a page the kernel frees by itself, and a later release take one of
+/// the administrator's for it. Best effort; nothing under the static policy.
 pub fn release(sys: &dyn PoolSys, keep: u64) {
-    let grown = sys.grown();
-    if grown == 0 || sys.fixed() {
+    if sys.grown() == 0 || sys.fixed() {
         return;
     }
-    if let (Ok(total), Ok(free)) = (sys.total(), sys.usable()) {
-        let back = grown.min(free.saturating_sub(keep)).min(total);
-        if back > 0 && sys.set_total(total - back).is_ok() {
-            // The kernel may keep pages it can't free yet (surplus): count what went.
-            let went = sys.total().map_or(0, |now| total.saturating_sub(now));
-            let _ = sys.set_grown(grown - went.min(grown));
+    if let (Ok(base), Ok(free)) = (sys.persistent(), sys.usable()) {
+        let grown = recorded(sys, base);
+        let back = grown.min(free.saturating_sub(keep));
+        let left = if back > 0 && sys.set_total(base - back).is_ok() {
+            grown - back
+        } else {
+            grown
+        };
+        if left != sys.grown() {
+            let _ = sys.set_grown(left);
         }
     }
 }
@@ -272,21 +313,20 @@ impl Pool {
         }
     }
 
-    fn read(&self, name: &str) -> Result<u64> {
-        let p = self.sysfs.join(name);
-        std::fs::read_to_string(&p)
-            .map_err(|e| PropelError::io("read", &p, e))?
-            .trim()
-            .parse()
-            .map_err(|e| PropelError::Internal(format!("{}: {e}", p.display())))
+    pub fn total(&self) -> Result<u64> {
+        read_knob(&self.sysfs, "nr_hugepages")
     }
 
-    pub fn total(&self) -> Result<u64> {
-        self.read("nr_hugepages")
+    /// [`persistent`] of the host's pool.
+    pub fn persistent(&self) -> Result<u64> {
+        persistent(&self.sysfs)
     }
 
     pub fn usable(&self) -> Result<u64> {
-        Ok(usable(self.read("free_hugepages")?, self.read("resv_hugepages")?))
+        Ok(usable(
+            read_knob(&self.sysfs, "free_hugepages")?,
+            read_knob(&self.sysfs, "resv_hugepages")?,
+        ))
     }
 
     /// Pages Propel added and hasn't handed back (0 when nothing is recorded).
@@ -316,6 +356,9 @@ impl Pool {
 impl PoolSys for Pool {
     fn total(&self) -> Result<u64> {
         Pool::total(self)
+    }
+    fn persistent(&self) -> Result<u64> {
+        Pool::persistent(self)
     }
     fn usable(&self) -> Result<u64> {
         Pool::usable(self)
@@ -358,6 +401,7 @@ mod tests {
             ("nr_hugepages", total),
             ("free_hugepages", free),
             ("resv_hugepages", resv),
+            ("surplus_hugepages", 0),
         ] {
             std::fs::write(sysfs.join(f), format!("{v}\n")).unwrap();
         }
@@ -540,8 +584,11 @@ mod tests {
 
     /// A simulated pool: every write logged, `nr_hugepages` granted up to `max`.
     struct Sim {
+        /// Those to stay: pages used beyond them are surplus.
         total: std::cell::Cell<u64>,
-        used: u64,
+        used: std::cell::Cell<u64>,
+        /// Pages taken right after the next read of the free count.
+        racing: std::cell::Cell<u64>,
         max: std::cell::Cell<u64>,
         /// What `max` becomes once defragmented; `None`: the kernel takes no such request.
         defragmented: Option<u64>,
@@ -554,7 +601,8 @@ mod tests {
         fn new(total: u64, used: u64, avail_mib: Option<u64>) -> Sim {
             Sim {
                 total: total.into(),
-                used,
+                used: used.into(),
+                racing: 0.into(),
                 max: u64::MAX.into(),
                 defragmented: None,
                 grown: 0.into(),
@@ -566,10 +614,15 @@ mod tests {
 
     impl PoolSys for Sim {
         fn total(&self) -> Result<u64> {
+            Ok(self.total.get().max(self.used.get()))
+        }
+        fn persistent(&self) -> Result<u64> {
             Ok(self.total.get())
         }
         fn usable(&self) -> Result<u64> {
-            Ok(self.total.get() - self.used)
+            let free = self.total.get().saturating_sub(self.used.get());
+            self.used.set(self.used.get() + self.racing.take());
+            Ok(free)
         }
         fn set_total(&self, n: u64) -> Result<()> {
             self.log
@@ -596,6 +649,148 @@ mod tests {
             self.log.borrow_mut().push("defragment".into());
             self.defragmented.inspect(|&m| self.max.set(m)).is_some()
         }
+    }
+
+    #[test]
+    fn a_record_past_the_pool_is_cut_to_it() {
+        // A daemon killed between the record and the grow. (Cut to the pool, not to what Propel
+        // really added: which of the 10 are an administrator's isn't known.)
+        let s = Sim::new(10, 10, None);
+        s.grown.set(2000);
+        release(&s, 0);
+        assert_eq!((s.total.get(), s.grown.get()), (10, 10));
+        let s = Sim::new(0, 0, None);
+        s.grown.set(1);
+        ensure_usable(&s, &|| 20, &|| 0, 0).unwrap();
+        assert_eq!((s.total.get(), s.grown.get()), (20, 20));
+        release(&s, 0);
+        assert_eq!((s.total.get(), s.grown.get()), (0, 0));
+    }
+
+    #[test]
+    fn a_page_taken_as_the_pool_shrinks_is_handed_back_too() {
+        let s = Sim::new(0, 0, None);
+        ensure_usable(&s, &|| 20, &|| 0, 0).unwrap();
+        s.racing.set(1);
+        release(&s, 0);
+        assert_eq!((s.total().unwrap(), s.total.get(), s.grown.get()), (1, 0, 0));
+        // Let go, it is gone: nothing on record claims a page of anyone else's.
+        s.used.set(0);
+        assert_eq!(s.total().unwrap(), 0);
+        // Still in use at the next grow, it is taken back, so it counts as grown.
+        s.used.set(1);
+        ensure_usable(&s, &|| 20, &|| 0, 0).unwrap();
+        assert_eq!((s.total.get(), s.grown.get()), (21, 21));
+        s.used.set(0);
+        release(&s, 0);
+        assert_eq!((s.total().unwrap(), s.grown.get()), (0, 0));
+    }
+
+    #[test]
+    fn the_pages_to_stay_leave_surplus_ones_out() {
+        let (_d, p) = fake(10, 0, 0);
+        assert_eq!(p.persistent().unwrap(), 10);
+        std::fs::write(p.sysfs.join("surplus_hugepages"), "3").unwrap();
+        assert_eq!((p.total().unwrap(), p.persistent().unwrap()), (10, 7));
+        std::fs::remove_file(p.sysfs.join("surplus_hugepages")).unwrap();
+        assert!(p.persistent().is_err());
+    }
+
+    /// The real kernel: a page taken between a release's read of the free count and its write
+    /// is surplus then, and goes by itself once its user lets go.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root and a 2 MiB hugepage pool"]
+    fn a_page_taken_as_the_pool_shrinks_is_handed_back_on_the_real_host() {
+        /// One mapped, touched 2 MiB page.
+        struct Page(*mut libc::c_void);
+        impl Page {
+            fn take() -> Page {
+                // SAFETY: a fresh anonymous mapping of one hugepage, checked before its use.
+                unsafe {
+                    let p = libc::mmap(
+                        std::ptr::null_mut(),
+                        PAGE_BYTES as usize,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_HUGETLB | libc::MAP_HUGE_2MB,
+                        -1,
+                        0,
+                    );
+                    assert_ne!(p, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
+                    p.cast::<u8>().write_volatile(1);
+                    Page(p)
+                }
+            }
+        }
+        impl Drop for Page {
+            fn drop(&mut self) {
+                // SAFETY: the mapping `take` made.
+                unsafe { libc::munmap(self.0, PAGE_BYTES as usize) };
+            }
+        }
+        /// The host's pool, a page taken right after each read of its free count.
+        struct Racing<'a>(&'a Pool, std::cell::RefCell<Option<Page>>);
+        impl PoolSys for Racing<'_> {
+            fn total(&self) -> Result<u64> {
+                self.0.total()
+            }
+            fn persistent(&self) -> Result<u64> {
+                self.0.persistent()
+            }
+            fn usable(&self) -> Result<u64> {
+                let free = self.0.usable();
+                self.1.borrow_mut().get_or_insert_with(Page::take);
+                free
+            }
+            fn set_total(&self, n: u64) -> Result<()> {
+                self.0.set_total(n)
+            }
+            fn grown(&self) -> u64 {
+                self.0.grown()
+            }
+            fn set_grown(&self, n: u64) -> Result<()> {
+                self.0.set_grown(n)
+            }
+            fn fixed(&self) -> bool {
+                false
+            }
+            fn mem_available(&self) -> Option<u64> {
+                None
+            }
+            fn defragment(&self) -> bool {
+                false
+            }
+        }
+
+        let d = tempfile::tempdir().unwrap();
+        let p = Pool {
+            fixed: false,
+            ..Pool::host(d.path())
+        };
+        let surplus = || p.total().unwrap() - p.persistent().unwrap();
+        let state = || (p.total().unwrap(), surplus(), p.grown());
+        let (before, none, _) = state();
+        assert_eq!(none, 0, "someone else's surplus pages");
+        let free = p.usable().unwrap();
+        p.ensure_usable(|| free + 4, || 0, 0).unwrap();
+        assert_eq!(state(), (before + 4, 0, 4));
+        let racing = Racing(&p, None.into());
+        // Every free page, the administrator's too, so the shrink reaches the taken one.
+        p.set_grown(before + 4).unwrap();
+        release(&racing, 0);
+        let used = before - free;
+        assert_eq!(state(), (used + 1, 1, used));
+        // A grow takes it back first: it is Propel's to hand back again.
+        p.ensure_usable(|| 2, || 0, 0).unwrap();
+        assert_eq!(state(), (used + 3, 0, used + 3));
+        // Freed by itself once let go.
+        release(&p, 0);
+        assert_eq!(state(), (used + 1, 0, used + 1));
+        p.set_total(used).unwrap();
+        assert_eq!(surplus(), 1);
+        drop(racing);
+        assert_eq!((p.total().unwrap(), surplus()), (used, 0));
+        p.set_total(before).unwrap();
     }
 
     #[test]
