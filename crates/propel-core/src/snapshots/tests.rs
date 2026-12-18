@@ -22,14 +22,14 @@ fn prune(
 }
 
 /// A store in a temp dir with one rootfs and one server image of known content.
-struct Fx {
+pub(crate) struct Fx {
     _tmp: tempfile::TempDir,
-    store: Store,
+    pub(crate) store: Store,
     rootfs: PathBuf,
 }
 
 impl Fx {
-    fn new() -> Fx {
+    pub(crate) fn new() -> Fx {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::new(&tmp.path().join("home"), &tmp.path().join("run"));
         // Where the store keeps the rootfs of the sample's `assets_hash`.
@@ -119,7 +119,7 @@ impl Fx {
         m
     }
 
-    fn with_disk(&self, name: Option<&str>, recipe: u8, seed: u8) -> Manifest {
+    pub(crate) fn with_disk(&self, name: Option<&str>, recipe: u8, seed: u8) -> Manifest {
         let mut m = self.snapshot(name, recipe, seed);
         let hot = self.store.shm_hot(&m.id);
         write_disk_tier(&self.store, &mut m, &hot).unwrap();
@@ -1335,7 +1335,7 @@ fn ensure_hot_uses_rehydrates_or_converts_the_hot_tier() {
 }
 
 /// Moves `m`'s hot tier onto "hugetlbfs" (the store's hugetlbfs dir, plain files here).
-fn on_hugetlbfs(fx: &Fx, m: &mut Manifest) -> PathBuf {
+pub(crate) fn on_hugetlbfs(fx: &Fx, m: &mut Manifest) -> PathBuf {
     let tmpfs = fx.store.shm_hot(&m.id);
     let huge = fx.store.hugetlb_hot(&m.id);
     std::fs::create_dir_all(huge.parent().unwrap()).unwrap();
@@ -1464,7 +1464,7 @@ fn eviction_skips_a_tier_someone_holds_and_waits_for_no_store() {
 
 /// `f` until it returns something, for up to 2 s: a lock a concurrent test's fork may still
 /// hold a copy of until its exec.
-fn retry<T>(mut f: impl FnMut() -> Option<T>) -> T {
+pub(crate) fn retry<T>(mut f: impl FnMut() -> Option<T>) -> T {
     for _ in 0..200 {
         if let Some(t) = f() {
             return t;
@@ -1535,7 +1535,7 @@ fn a_failed_eviction_keeps_what_was_already_evicted() {
     assert_eq!(load(s, &c.id).unwrap(), c);
 }
 
-fn remote_tier(state: crate::manifest::RemoteTierState) -> crate::manifest::RemoteTier {
+pub(crate) fn remote_tier(state: crate::manifest::RemoteTierState) -> crate::manifest::RemoteTier {
     crate::manifest::RemoteTier {
         state,
         store: "https://s3.example.com/bkt".into(),
@@ -2497,4 +2497,218 @@ fn prune_spares_unreferenced_files_younger_than_its_grace() {
     assert!(!s.blob(&young).exists() && s.lookup_sha512(&h512(7)).is_none());
     assert!(s.blob(&Sha256Hex([1; 32])).exists(), "the live snapshot's");
     assert_eq!(find(s, "live", None, now).unwrap(), live);
+}
+
+/// A hot tier may leave only when nothing is lost by it and nobody else maps it.
+#[test]
+fn a_hot_tier_leaves_only_when_nothing_else_needs_it() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let huge = Some(&HotKind::Hugetlbfs);
+    let none: &[crate::instance::Listed] = &[];
+    let mut m = fx.with_disk(Some("a"), 1, 1);
+    assert_eq!(hot_can_leave(s, &m, huge, none, None), Err(HotStays::OtherKind));
+    assert_eq!(
+        hot_can_leave(s, &m, None, none, None),
+        Ok(()),
+        "an eviction takes either kind"
+    );
+    on_hugetlbfs(&fx, &mut m);
+    assert_eq!(hot_can_leave(s, &m, huge, none, None), Ok(()));
+
+    // Who maps it: the one tolerated, another live one, one still queued for capacity.
+    let list = || crate::instance::list_here(&s.instances());
+    let (mine, _a) = instance_of(s, &m, false);
+    assert_eq!(hot_can_leave(s, &m, huge, &list(), Some(&mine)), Ok(()));
+    assert_eq!(hot_can_leave(s, &m, huge, &list(), None), Err(HotStays::InUse(1)));
+    let (other, _b) = instance_of(s, &m, true);
+    assert_eq!(
+        hot_can_leave(s, &m, huge, &list(), Some(&mine)),
+        Ok(()),
+        "queued, it maps nothing"
+    );
+    set_queued(s, &other, false);
+    assert_eq!(
+        hot_can_leave(s, &m, huge, &list(), Some(&mine)),
+        Err(HotStays::InUse(1))
+    );
+
+    // What the snapshot itself says.
+    let says = |f: &dyn Fn(&mut Manifest)| {
+        let mut x = m.clone();
+        f(&mut x);
+        hot_can_leave(s, &x, huge, none, None).unwrap_err()
+    };
+    assert_eq!(says(&|x| x.state = SnapshotState::Invalid), HotStays::NotReady);
+    assert_eq!(
+        says(&|x| x.lifecycle = crate::manifest::Lifecycle::Other("forever".into())),
+        HotStays::Unsupported
+    );
+    assert_eq!(says(&|x| x.artifacts.mem.tiers.hot = None), HotStays::NoHotTier);
+    assert_eq!(
+        says(&|x| x.artifacts.mem.bytes += 1),
+        HotStays::NoHotTier,
+        "the wrong size"
+    );
+    assert_eq!(says(&|x| x.artifacts.mem.tiers.disk = None), HotStays::NoDiskTier);
+    assert_eq!(says(&|x| mark_disk_pending(x)), HotStays::DiskPending);
+    // A pending disk tier is named only when writing it is all that is missing.
+    let mut pending = m.clone();
+    mark_disk_pending(&mut pending);
+    assert_eq!(
+        hot_can_leave(s, &pending, huge, &list(), Some(&mine)),
+        Err(HotStays::InUse(1))
+    );
+    let elsewhere = fx.store.home.join("elsewhere.mem");
+    std::fs::copy(s.hugetlb_hot(&m.id), &elsewhere).unwrap();
+    assert_eq!(
+        says(&|x| {
+            let h = x.artifacts.mem.tiers.hot.as_mut().unwrap();
+            h.path = elsewhere.to_string_lossy().into_owned();
+        }),
+        HotStays::OutsideHotDirs
+    );
+    for (why, says) in [
+        (HotStays::DiskPending, "its disk tier isn't written yet"),
+        (HotStays::InUse(1), "in use by 1 other instance"),
+        (HotStays::InUse(3), "in use by 3 other instances"),
+        (HotStays::Locked, "a restore is mapping it"),
+    ] {
+        assert_eq!(why.to_string(), says);
+    }
+}
+
+/// A checkpoint takes its parent's hot file over: the parent keeps only its disk tier, the file
+/// is the checkpoint's, byte for byte, and an unwritten one goes back as it was.
+#[test]
+fn a_parents_hot_tier_is_handed_over_and_given_back() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let mut p = fx.with_disk(Some("p"), 1, 1);
+    let from = on_hugetlbfs(&fx, &mut p);
+    let memory = std::fs::read(&from).unwrap();
+    let (source, _lock) = instance_of(s, &p, false);
+    let to = s.hugetlb_hot("snp_NEW");
+    let env = Counting::default();
+
+    // A restore mapping it: not waited for, nothing touched.
+    let hold = crate::fsx::lock_file_shared(&tier_lock_path(s, &p.id)).unwrap();
+    assert_eq!(
+        rehome_take(s, &p.id, &source, &to).unwrap().unwrap_err(),
+        HotStays::Locked
+    );
+    assert!(from.exists() && !to.exists());
+    drop(hold);
+    // Another instance on it.
+    let (_, other) = instance_of(s, &p, false);
+    let why = retry(|| match rehome_take(s, &p.id, &source, &to).unwrap() {
+        Err(HotStays::Locked) => None,
+        r => Some(r.unwrap_err()),
+    });
+    assert_eq!(why, HotStays::InUse(1));
+    assert_eq!(load(s, &p.id).unwrap(), p);
+    drop(other);
+
+    let take = || {
+        retry(|| match rehome_take(s, &p.id, &source, &to).unwrap() {
+            Ok(r) => Some(r),
+            Err(HotStays::Locked | HotStays::InUse(_)) => None,
+            Err(why) => panic!("{why}"),
+        })
+    };
+    let r = take();
+    assert_eq!(
+        (r.parent.as_str(), r.path.as_path()),
+        (p.id.as_str(), to.as_path())
+    );
+    assert!(!from.exists() && std::fs::read(&to).unwrap() == memory);
+    let now = load(s, &p.id).unwrap();
+    assert!(now.artifacts.mem.tiers.hot.is_none() && disk_ready(&now) && !is_lost(&now));
+    assert!(env.released.borrow().is_empty(), "no page was freed");
+
+    // Refused before it was written: back where it was, the manifest too.
+    assert_eq!(rehome_give_back(s, &r, &env, || false), GaveBack::Returned);
+    assert!(!to.exists() && std::fs::read(&from).unwrap() == memory);
+    assert_eq!(load(s, &p.id).unwrap(), p);
+    assert!(env.released.borrow().is_empty());
+
+    // A restore re-warmed the parent meanwhile: ours is removed, its tier left alone.
+    let r = take();
+    let mut warmed = load(s, &p.id).unwrap();
+    let held = ensure_hot(s, &mut warmed, Some(&HotKind::Tmpfs), &env, &mut |_| Ok(())).unwrap();
+    assert!(held.warm_ms.is_some());
+    drop(held);
+    let warmed = load(s, &p.id).unwrap();
+    assert_eq!(rehome_give_back(s, &r, &env, || false), GaveBack::Removed);
+    assert!(!to.exists() && !from.exists());
+    assert_eq!(*env.released.borrow(), [HotKind::Hugetlbfs]);
+    assert_eq!(load(s, &p.id).unwrap(), warmed);
+    assert_eq!(hot_state(&warmed), HotState::Present);
+}
+
+/// A hand-over that can't move the file, or can't wait to give it back, loses nothing.
+#[test]
+fn a_hand_over_that_fails_leaves_the_parent_whole() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let mut p = fx.with_disk(Some("p"), 1, 1);
+    let from = on_hugetlbfs(&fx, &mut p);
+    let (source, _lock) = instance_of(s, &p, false);
+    let e = rehome_take(s, &p.id, &source, &s.home.join("no/such/dir.mem")).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Internal, "{e}");
+    assert!(from.exists());
+    assert_eq!(load(s, &p.id).unwrap(), p, "its record is back");
+    // The daemon stops while a restore holds the tier: removed, not waited for.
+    let to = s.hugetlb_hot("snp_NEW");
+    let r = retry(|| rehome_take(s, &p.id, &source, &to).unwrap().ok());
+    let hold = retry(|| crate::fsx::lock_file(&tier_lock_path(s, &p.id), false).unwrap());
+    let env = Counting::default();
+    assert_eq!(rehome_give_back(s, &r, &env, || true), GaveBack::Removed);
+    assert!(!to.exists() && !from.exists());
+    assert_eq!(env.released.borrow().len(), 1);
+    drop(hold);
+    let now = load(s, &p.id).unwrap();
+    assert!(hot_state(&now) == HotState::None && disk_ready(&now));
+    // Its snapshot gone meanwhile: nothing to give it back to.
+    let mut p = fx.with_disk(Some("q"), 2, 2);
+    on_hugetlbfs(&fx, &mut p);
+    let (source, _lock) = instance_of(s, &p, false);
+    let r = retry(|| rehome_take(s, &p.id, &source, &to).unwrap().ok());
+    std::fs::remove_dir_all(s.snapshot_dir(&p.id)).unwrap();
+    assert_eq!(rehome_give_back(s, &r, &env, || false), GaveBack::Removed);
+    assert!(!to.exists());
+}
+
+/// A daemon that dies anywhere in a hand-over: whatever file no manifest records is an orphan
+/// its next start sweeps, and the parent still restores (from its disk tier).
+#[test]
+fn a_crash_during_a_hand_over_leaves_only_orphans() {
+    for after_rename in [false, true] {
+        let fx = Fx::new();
+        let s = &fx.store;
+        let mut p = fx.with_disk(Some("p"), 1, 1);
+        let from = on_hugetlbfs(&fx, &mut p);
+        let to = s.hugetlb_hot("snp_NEW");
+        let dump = s.disk_dump_staging("op_1");
+        std::fs::create_dir_all(&dump).unwrap();
+        std::fs::write(dump.join("mem"), b"half a dump").unwrap();
+        if after_rename {
+            retry(|| rehome_take(s, &p.id, "ins_x", &to).unwrap().ok());
+            assert!(to.exists());
+        } else {
+            let (_hot, _lock) = retry(|| {
+                drop_hot_record(s, &p.id, Some(&HotKind::Hugetlbfs), None)
+                    .unwrap()
+                    .ok()
+            });
+            assert!(from.exists());
+        }
+        crate::daemon::sweep::run(s);
+        assert!(!from.exists() && !to.exists(), "after the rename: {after_rename}");
+        assert!(!dump.exists(), "the dump on disk goes too");
+        let mut now = load(s, &p.id).unwrap();
+        assert!(disk_ready(&now));
+        let r = ensure_hot(s, &mut now, Some(&HotKind::Tmpfs), &PlainDirs, &mut |_| Ok(())).unwrap();
+        assert!(r.warm_ms.is_some());
+    }
 }

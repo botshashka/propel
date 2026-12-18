@@ -879,11 +879,7 @@ impl Inner {
     fn precheck(&self, m: &Manifest, want: Option<&crate::manifest::HotKind>, count: u32) -> Result<()> {
         let mem = m.artifacts.mem.bytes;
         let kind = want.cloned().unwrap_or(crate::manifest::HotKind::Tmpfs);
-        let (hot_pages, hot_ram) = if kind == crate::manifest::HotKind::Hugetlbfs {
-            (crate::hugepool::pages_for_bytes(mem), 0)
-        } else {
-            (0, mem)
-        };
+        let (hot_pages, hot_ram) = snapshots::hot::hot_room(&kind, mem);
         let mem_mib = match &self.cfg.gvisor {
             Some(_) => m.fingerprint.memory_mib,
             None => u32::try_from(mem >> 20).unwrap_or(u32::MAX),

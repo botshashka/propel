@@ -17,10 +17,17 @@ use std::time::{Duration, Instant};
 /// How long a bake's guest gets to stop Paper and power off.
 const BAKE_SHUTDOWN: Duration = Duration::from_secs(120);
 
-/// How long `snapshot/create` may take: it answers once the whole guest memory is written
-/// (~1 s per 2 GiB on tmpfs), so the limit grows with the memory.
-pub fn snapshot_timeout(mem_mib: u32) -> Duration {
-    Duration::from_secs(60).max(Duration::from_secs(5 * u64::from(mem_mib).div_ceil(1024)))
+/// How long `snapshot/create` into `dst` may take: it answers once the whole guest memory is
+/// written, so the limit grows with the memory — ~1 s per 2 GiB on tmpfs. A disk gets as long as a
+/// slow one needs (17 MB/s): the VM is paused and never resumes, so giving up loses its world. What
+/// ends such a dump early is a stop ([`crate::boot::stop_requested`]).
+pub fn snapshot_timeout(mem_mib: u32, on_disk: bool) -> Duration {
+    let gib = u64::from(mem_mib).div_ceil(1024);
+    Duration::from_secs(if on_disk {
+        (60 * gib).max(120)
+    } else {
+        (5 * gib).max(60)
+    })
 }
 
 /// The Firecracker hypervisor with the installed runtime assets.
@@ -38,12 +45,16 @@ pub struct Firecracker {
     pub gvisor: Option<crate::gvisor::Runtime>,
 }
 
-/// A Full snapshot into `dst`.
+/// A Full snapshot into `dst`, not synced to disk: `dst` is staging, read back on this boot and
+/// removed, and what a snapshot keeps of it is synced at its commit
+/// ([`crate::snapshots::commit`]). Firecracker's default, an `fsync` of both files before it
+/// answers, would hold a dump staged on disk until its last byte is written.
 pub fn snapshot_body(dst: &StagingDir) -> serde_json::Value {
     json!({
         "snapshot_type": "Full",
         "snapshot_path": dst.vmstate(),
         "mem_file_path": dst.mem(),
+        "sync_snapshot_files": false,
     })
 }
 
@@ -278,8 +289,12 @@ impl PausedVm for FcPaused {
         self.pause_ms
     }
 
-    fn snapshot_and_kill(self: Box<Self>, dst: &StagingDir) -> Result<(SnapshotFiles, Exited)> {
-        let created = self.inst.snapshot_into(dst, self.mem_mib);
+    fn snapshot_and_kill(
+        self: Box<Self>,
+        dst: &StagingDir,
+        dumped: &mut dyn FnMut(),
+    ) -> Result<(SnapshotFiles, Exited)> {
+        let created = self.inst.snapshot_into(dst, self.mem_mib).inspect(|_| dumped());
         // The failure report reads fc.log, which outlives the VM.
         let created = created.map_err(|e| boot_failure(e.bare_message(), &self.handle.dir, &[]));
         let ex = exited(self.inst.kill());
@@ -302,7 +317,8 @@ mod tests {
             snapshot_body(&dst),
             json!({"snapshot_type": "Full",
                    "snapshot_path": "/run/propel/shm/staging/op_1/vmstate",
-                   "mem_file_path": "/run/propel/shm/staging/op_1/mem"})
+                   "mem_file_path": "/run/propel/shm/staging/op_1/mem",
+                   "sync_snapshot_files": false})
         );
     }
 
@@ -331,8 +347,10 @@ mod tests {
         let b = fc.spec_with(&spec, GuestMode::Run, 7, None);
         assert_eq!(b.mode, GuestMode::Run);
         assert!(b.fast_boot);
-        assert_eq!(snapshot_timeout(2048), Duration::from_secs(60));
-        assert_eq!(snapshot_timeout(32 * 1024), Duration::from_secs(160));
+        assert_eq!(snapshot_timeout(2048, false), Duration::from_secs(60));
+        assert_eq!(snapshot_timeout(32 * 1024, false), Duration::from_secs(160));
+        assert_eq!(snapshot_timeout(1024, true), Duration::from_secs(120));
+        assert_eq!(snapshot_timeout(8 * 1024, true), Duration::from_secs(480));
         assert!(!b.forward);
         assert_eq!(b.slot, 7);
         assert_eq!(b.dir, PathBuf::from("/run/propel/instances/bld-1"));

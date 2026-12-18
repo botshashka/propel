@@ -246,6 +246,7 @@ mod tests {
         );
         for f in [
             "instances.checkpoint",
+            "instances.checkpoint_lean",
             "instances.clock_offset",
             "snapshots.remote",
             "volumes",

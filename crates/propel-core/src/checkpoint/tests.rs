@@ -93,6 +93,8 @@ fn captured<'a>(hot: &'a Path, timings: BTreeMap<String, f64>) -> Captured<'a> {
         nonzero_bytes: 900 << 20,
         hot_kind: HotKind::Tmpfs,
         hot_path: hot,
+        plan: PLANS[0],
+        changed_bytes: 0,
         log_offset: Some(4242),
         guest_uptime_ms: Some(77_000),
         slot: 3,
@@ -196,7 +198,6 @@ fn a_parent_with_an_unrepresentable_fingerprint_fails_to_seal() {
 
 #[test]
 fn the_room_a_checkpoint_admits_is_its_staging_copy_and_its_forks() {
-    use crate::instance::Reservation;
     let pages = Reservation::Hugepages {
         pages: 1024,
         fc_pid: None,
@@ -209,4 +210,301 @@ fn the_room_a_checkpoint_admits_is_its_staging_copy_and_its_forks() {
     assert_eq!(room(pages, 3, 2 << 30), (3072, 2 << 30));
     assert_eq!(room(ram, 0, 2 << 30), (0, 2 << 30));
     assert_eq!(room(ram, 2, 2 << 30), (0, 6 << 30));
+}
+
+const GIB: u64 = 1 << 30;
+
+#[test]
+fn a_checkpoint_prefers_keeping_the_parents_hot_tier_then_speed() {
+    let order: Vec<_> = PLANS.iter().map(|p| (p.hot, p.staging)).collect();
+    assert_eq!(
+        order,
+        [
+            (CheckpointHot::Fresh, CheckpointStaging::Ram),
+            (CheckpointHot::Fresh, CheckpointStaging::Disk),
+            (CheckpointHot::Parent, CheckpointStaging::Ram),
+            (CheckpointHot::Parent, CheckpointStaging::Disk),
+        ]
+    );
+    assert_eq!(PLANS.map(MemPlan::is_fast), [true, false, false, false]);
+    // A 4 KiB host's tmpfs dump becomes the hot tier: nothing takes less.
+    assert_eq!(plans(&HotKind::Hugetlbfs), PLANS);
+    assert_eq!(plans(&HotKind::Tmpfs), &PLANS[..1]);
+    assert_eq!(
+        PLANS[3].to_string(),
+        "the parent's hot tier handed over, the memory staged on disk"
+    );
+    assert_eq!(PLANS[0].to_string(), "a new hot tier, the memory staged in RAM");
+    assert_eq!(
+        serde_json::to_value(PLANS[3].to_api(7)).unwrap(),
+        json!({"hot": "parent", "staging": "disk", "changed_bytes": 7})
+    );
+}
+
+#[test]
+fn each_memory_plan_admits_exactly_what_it_takes() {
+    let mem = 2 * GIB;
+    let dump = mem + crate::instance::VMSTATE_ROOM;
+    let huge = HotKind::Hugetlbfs;
+    let room = |pages, ram, disk| PlanRoom { pages, ram, disk };
+    assert_eq!(
+        PLANS.map(|p| plan_room(p, &huge, mem)),
+        [
+            room(1024, dump, 0),
+            room(1024, 0, mem),
+            room(0, dump, 0),
+            room(0, 0, mem),
+        ]
+    );
+    // On tmpfs the RAM copy becomes the hot tier: one memory's worth, not two.
+    assert_eq!(plan_room(PLANS[0], &HotKind::Tmpfs, mem), room(0, dump, 0));
+}
+
+fn short(resource: &str) -> PropelError {
+    PropelError::CapacityExhausted {
+        unit: "MiB".into(),
+        resource: resource.into(),
+        need: 2560,
+        available: 1736,
+        retry_after_s: 5,
+    }
+}
+
+/// A host with so many pages, RAM and disk bytes; what was asked of it, in order.
+struct Small<'a> {
+    store: &'a Store,
+    pages: u64,
+    ram: u64,
+    disk: u64,
+    /// Pages and RAM an idle tier gives when it is evicted.
+    idle: Option<(u64, u64)>,
+    /// The parent's disk tier is written when it is asked to be.
+    finishes: Option<&'a dyn Fn()>,
+    asked: Vec<String>,
+    held: usize,
+}
+
+impl PlanHost for Small<'_> {
+    type Room = u64;
+    type Fresh = ();
+    type Dump = ();
+    fn store(&self) -> &Store {
+        self.store
+    }
+    fn hold(&mut self, pages: u64, ram: u64, holds: &[Reservation]) -> Result<Vec<u64>> {
+        self.asked.push(format!("hold {pages} pages, {} MiB", ram >> 20));
+        if pages > self.pages || ram > self.ram {
+            return Err(short("RAM"));
+        }
+        self.held += holds.len();
+        Ok((0..holds.len() as u64).collect())
+    }
+    fn let_go(&mut self, rooms: Vec<u64>) {
+        self.held -= rooms.len();
+    }
+    fn evict(&mut self, except: &[&str], _: &PropelError) -> bool {
+        let Some((pages, ram)) = self.idle.take() else {
+            return false;
+        };
+        self.asked.push(format!("evict one but {except:?}"));
+        self.pages += pages;
+        self.ram += ram;
+        true
+    }
+    fn fresh_hot(&mut self, _: &PlanCtx<'_>) -> Result<()> {
+        self.asked.push("fresh".into());
+        Ok(())
+    }
+    fn dump_on_disk(&mut self, bytes: u64) -> Result<()> {
+        self.asked.push(format!("disk {} MiB", bytes >> 20));
+        if bytes > self.disk {
+            return Err(short("disk"));
+        }
+        Ok(())
+    }
+    fn finish_disk_tier(&mut self, id: &str) -> Result<()> {
+        self.asked.push(format!("finish {id}"));
+        if let Some(f) = self.finishes {
+            f();
+        }
+        Ok(())
+    }
+}
+
+/// A store with parent `p` on hugetlbfs, its disk tier ready.
+fn parent() -> (crate::snapshots::tests::Fx, Manifest) {
+    use crate::snapshots::tests::{Fx, on_hugetlbfs};
+    let fx = Fx::new();
+    let mut p = fx.with_disk(Some("p"), 1, 1);
+    on_hugetlbfs(&fx, &mut p);
+    (fx, p)
+}
+
+fn small(store: &Store, pages: u64, ram: u64, disk: u64) -> Small<'_> {
+    Small {
+        store,
+        pages,
+        ram,
+        disk,
+        idle: None,
+        finishes: None,
+        asked: Vec::new(),
+        held: 0,
+    }
+}
+
+/// [`admit`] of a 2 GiB checkpoint of `p`'s one instance, `forks` beside it.
+fn admit_2_gib(h: &mut Small<'_>, p: &Manifest, kind: &HotKind, forks: u32) -> Result<Admitted<u64, (), ()>> {
+    let to = h.store.hot_path(kind, "snp_NEW");
+    let c = PlanCtx {
+        parent: &p.id,
+        source: "ins_x",
+        kind,
+        hot_path: &to,
+        mem: 2 * GIB,
+        fork: Reservation::Hugepages {
+            pages: 1024,
+            fc_pid: None,
+        },
+        forks,
+    };
+    admit(h, &c)
+}
+
+#[test]
+fn the_first_memory_plan_that_fits_is_admitted() {
+    let huge = HotKind::Hugetlbfs;
+    let dump = crate::instance::dump_bytes(2 * GIB);
+    for (i, (pages, ram, disk)) in [
+        (1024, dump, 0),
+        (1024, 0, 2 * GIB),
+        (0, dump, 2 * GIB),
+        (0, 0, 2 * GIB),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (fx, p) = parent();
+        let mut h = small(&fx.store, pages, ram, disk);
+        let a = admit_2_gib(&mut h, &p, &huge, 0).unwrap();
+        assert_eq!(a.plan, PLANS[i], "{:?}", h.asked);
+        assert_eq!(a.dump.is_some(), a.plan.on_disk());
+        assert_eq!(a.staging_room.is_some(), !a.plan.on_disk());
+        assert_eq!(
+            h.held,
+            usize::from(!a.plan.on_disk()),
+            "nothing of a refused plan"
+        );
+        let now = crate::snapshots::load(&fx.store, &p.id).unwrap();
+        assert_eq!(matches!(a.hot, NewHot::Parent(_)), a.plan.takes_parent());
+        assert_eq!(now.artifacts.mem.tiers.hot.is_none(), a.plan.takes_parent());
+    }
+}
+
+#[test]
+fn an_idle_tier_is_evicted_before_the_next_plan_is_tried_and_never_the_parents() {
+    let (fx, p) = parent();
+    let mut h = small(&fx.store, 0, 0, 0);
+    h.idle = Some((3 * 1024, 3 * GIB));
+    let a = admit_2_gib(&mut h, &p, &HotKind::Hugetlbfs, 2).unwrap();
+    assert!(a.plan.is_fast());
+    // The forks' pages are admitted, and held, with it.
+    assert_eq!((a.fork_rooms.len(), h.held), (2, 3));
+    assert_eq!(
+        h.asked,
+        [
+            "hold 3072 pages, 2064 MiB".to_owned(),
+            format!("evict one but [{:?}]", p.id),
+            "hold 3072 pages, 2064 MiB".into(),
+            "fresh".into()
+        ]
+    );
+}
+
+#[test]
+fn a_parent_that_must_stay_is_asked_once_and_named_in_the_refusal() {
+    let (fx, mut p) = parent();
+    p.artifacts.mem.tiers.disk = None;
+    crate::snapshots::write_manifest(&fx.store, &p).unwrap();
+    let mut h = small(&fx.store, 0, 0, 2 * GIB);
+    let e = admit_2_gib(&mut h, &p, &HotKind::Hugetlbfs, 0).unwrap_err();
+    assert_eq!(e.http_status(), short("RAM").http_status());
+    let s = e.to_string();
+    assert!(
+        s.contains("2560") && s.contains("can't be handed over: it has no disk tier"),
+        "{s}"
+    );
+    assert_eq!(h.held, 0);
+    assert!(!h.asked.iter().any(|a| a.starts_with("finish")), "{:?}", h.asked);
+
+    // A tmpfs hot tier is never handed over, and the refusal doesn't speak of it.
+    let mut h = small(&fx.store, 0, 0, 2 * GIB);
+    let e = admit_2_gib(&mut h, &p, &HotKind::Tmpfs, 0).unwrap_err();
+    assert_eq!(e.to_string(), short("RAM").to_string());
+    assert_eq!(h.asked.len(), 1, "{:?}", h.asked);
+}
+
+#[test]
+fn a_parents_disk_tier_still_being_written_is_finished_once() {
+    let (fx, ready) = parent();
+    let mut p = ready.clone();
+    crate::snapshots::mark_disk_pending(&mut p);
+    crate::snapshots::write_manifest(&fx.store, &p).unwrap();
+    // It doesn't end in time: refused, saying so.
+    let mut h = small(&fx.store, 0, 0, 2 * GIB);
+    let e = admit_2_gib(&mut h, &p, &HotKind::Hugetlbfs, 0).unwrap_err();
+    assert!(e.to_string().contains("isn't written yet"), "{e}");
+    let finished = |h: &Small<'_>| h.asked.iter().filter(|a| a.starts_with("finish")).count();
+    assert_eq!(finished(&h), 1);
+    // Written, the tier is taken.
+    let write = || crate::snapshots::write_manifest(&fx.store, &ready).unwrap();
+    let mut h = small(&fx.store, 0, 0, 2 * GIB);
+    h.finishes = Some(&write);
+    let a = admit_2_gib(&mut h, &p, &HotKind::Hugetlbfs, 0).unwrap();
+    assert_eq!((a.plan, finished(&h)), (PLANS[3], 1));
+}
+
+#[test]
+fn an_error_that_is_no_refusal_ends_the_admission() {
+    let (fx, mut p) = parent();
+    p.id = "snp_GONE".into();
+    let mut h = small(&fx.store, 0, 0, 2 * GIB);
+    let e = admit_2_gib(&mut h, &p, &HotKind::Hugetlbfs, 0).unwrap_err();
+    assert_ne!(e.code(), ErrorCode::CapacityExhausted, "{e}");
+}
+
+/// The parent's uploaded memory isn't the checkpoint's: restored from it, the instance would be
+/// back where its parent was.
+#[test]
+fn a_checkpoint_never_inherits_its_parents_remote_tier() {
+    let mut parent = crate::manifest::tests::sample();
+    parent.artifacts.mem.tiers.remote = Some(crate::snapshots::tests::remote_tier(
+        crate::manifest::RemoteTierState::Ready,
+    ));
+    let m = manifest(&parent, captured(Path::new("/x"), BTreeMap::new())).unwrap();
+    assert!(m.artifacts.mem.tiers.remote.is_none());
+}
+
+#[test]
+fn a_checkpoint_manifest_records_its_memory_plan() {
+    let parent = crate::manifest::tests::sample();
+    let hot = Path::new("/run/propel/hugetlbfs/snp_new.mem");
+    let m = manifest(
+        &parent,
+        Captured {
+            hot_kind: HotKind::Hugetlbfs,
+            plan: PLANS[3],
+            changed_bytes: 1196 << 20,
+            ..captured(hot, BTreeMap::new())
+        },
+    )
+    .unwrap();
+    let v = serde_json::to_value(&m).unwrap().to_string();
+    for want in [
+        "\"checkpoint_hot\":\"parent\"",
+        "\"checkpoint_staging\":\"disk\"",
+        &format!("\"checkpoint_changed_bytes\":{}", 1196u64 << 20),
+    ] {
+        assert!(v.contains(want), "{want} in {v}");
+    }
 }

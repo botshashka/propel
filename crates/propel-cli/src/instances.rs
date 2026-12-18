@@ -16,10 +16,10 @@ use crate::{Out, emit_json, hinted, line};
 use propel_core::{PropelError, Result};
 use propel_proto::ErrorCode;
 use propel_proto::api::{
-    CheckpointRequest, CheckpointResponse, CreateInstanceRequest, DEFAULT_WAKE_HOLD_MS,
-    DeleteInstanceResponse, ExecRequest, ExecResponse, HibernateEvent, HibernatePlayers, HibernateRequest,
-    Instance, InstanceState, LogEvent, MetadataVersion, ResetRequest, ShellExecResponse, Snapshot, WaitMode,
-    WakePolicy, WakeRequest,
+    CheckpointHot, CheckpointMemory, CheckpointRequest, CheckpointResponse, CheckpointStaging,
+    CreateInstanceRequest, DEFAULT_WAKE_HOLD_MS, DeleteInstanceResponse, ExecRequest, ExecResponse,
+    HibernateEvent, HibernatePlayers, HibernateRequest, Instance, InstanceState, LogEvent, MetadataVersion,
+    ResetRequest, ShellExecResponse, Snapshot, WaitMode, WakePolicy, WakeRequest,
 };
 use serde_json::{Value, json};
 use std::io::Write;
@@ -761,6 +761,22 @@ pub fn set_metadata(
     )
 }
 
+/// What a checkpoint that didn't fit the fast way did instead (why its blink was longer, and what
+/// its parent's next restore costs); nothing for the fast one.
+fn short_of_memory(m: CheckpointMemory) -> Option<&'static str> {
+    Some(match (m.hot, m.staging) {
+        (CheckpointHot::Fresh, CheckpointStaging::Ram) => return None,
+        (CheckpointHot::Fresh, CheckpointStaging::Disk) => "short of memory: staged on disk",
+        (CheckpointHot::Parent, CheckpointStaging::Ram) => {
+            "short of memory: took over its parent snapshot's hot tier, which re-warms from disk when next used"
+        }
+        (CheckpointHot::Parent, CheckpointStaging::Disk) => {
+            "short of memory: staged on disk, and took over its parent snapshot's hot tier, which re-warms \
+             from disk when next used"
+        }
+    })
+}
+
 /// What `snap` printed: the snapshot, the instance that carries on, and the forks.
 pub fn snapped_lines(r: &CheckpointResponse, s: Style, verbose: bool) -> Vec<String> {
     let field = |k| r.snapshot.manifest.get(k).and_then(Value::as_str).unwrap_or("–");
@@ -796,6 +812,9 @@ pub fn snapped_lines(r: &CheckpointResponse, s: Style, verbose: bool) -> Vec<Str
             row.push_str(&s.dim(format!(" · {} {players} transferred", r.transferred)));
         }
         out.push(row);
+    }
+    if let Some(l) = r.memory.and_then(short_of_memory) {
+        out.push(s.dim(format!("  {l}")));
     }
     if !r.forks.is_empty() {
         out.extend(spawned_lines(&r.forks, s, false, false));
@@ -842,10 +861,11 @@ pub fn snap(c: &Client, a: &SnapArgs, o: Out, out: &mut dyn Write) -> Result<()>
     };
     let mut sp = Spinner::transient(o.ui, o.quiet || o.json, SLOW);
     sp.set_phase(&format!("Snapshotting {target}"), "players stay connected");
-    // Draining, the snapshot and the disk tier's start come on top of the restores.
+    // Its waits for capacity, the players, the successor and the forks, and what they don't
+    // bound: the memory written out, through a slow disk at worst.
     let budget = Duration::from_millis(req.timeout_ms)
-        .saturating_mul(2)
-        .saturating_add(Duration::from_secs(120));
+        .saturating_mul(4)
+        .saturating_add(Duration::from_secs(15 * 60));
     let mut r: CheckpointResponse = c.patient(budget).call(
         "POST",
         &format!("/v1/instances/{}/checkpoint", seg(&target)),

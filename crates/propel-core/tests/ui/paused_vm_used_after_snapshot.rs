@@ -2,7 +2,7 @@
 use propel_core::vm::{PausedVm, StagingDir};
 
 fn snapshot_twice(vm: Box<dyn PausedVm>, dst: &StagingDir) {
-    let _ = vm.snapshot_and_kill(dst);
+    let _ = vm.snapshot_and_kill(dst, &mut || {});
     let _ = vm.kill();
 }
 

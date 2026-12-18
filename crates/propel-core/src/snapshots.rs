@@ -6,6 +6,11 @@
 //! (the disk tier becoming ready, a warm) re-commits it atomically. `rm` removes the manifest
 //! first, so a half-removed snapshot is invisible and `prune` finishes the job.
 //!
+//! A hot tier leaves a snapshot whose disk tier is ready in one of two ways, both dropping it from
+//! the manifest first ([`drop_hot_record`]): evicted (the file removed, [`evict_hot`]), or handed
+//! to a checkpoint of its only live instance (the file moved, [`rehome_take`]; given back while
+//! unwritten, [`rehome_give_back`]).
+//!
 //! Forward compatibility: a manifest this build can't read (a newer schema, an I/O error) or one
 //! with values it doesn't know is never removed by `prune`, and while one exists nothing it might
 //! reference (images, recipes, blobs) is collected either.
@@ -1035,7 +1040,7 @@ fn convert_hot(
 
 /// Removes a hot file and hands its pages back. Returns the bytes freed. Only a file in a hot-tier
 /// directory is touched, whatever path a manifest records.
-fn remove_hot_file(store: &Store, path: &Path, kind: &HotKind, env: &dyn HotEnv) -> u64 {
+pub(crate) fn remove_hot_file(store: &Store, path: &Path, kind: &HotKind, env: &dyn HotEnv) -> u64 {
     if !store.is_hot_path(path) {
         return 0;
     }
@@ -1059,44 +1064,120 @@ pub struct Evictable {
     pub pages: u64,
 }
 
-/// Whether `m`'s hot tier can go without losing anything: a ready snapshot whose disk tier is
-/// ready (a restore re-warms the hot tier from it, [`ensure_hot`]), its hot file present as
-/// `kind` (`None`: either kind — a tmpfs one holds RAM). A memory-only snapshot's hot tier is
-/// all it has: never; nor one with values this build doesn't know (`unsupported_snapshot`),
-/// which it leaves as it is.
-pub(crate) fn hot_evictable_as(m: &Manifest, kind: Option<&HotKind>) -> bool {
-    m.state == SnapshotState::Ready
-        && !crate::eligibility::has_unsupported_values(m)
-        && disk_ready(m)
-        && hot_state(m) == HotState::Present
-        && m.artifacts
-            .mem
-            .tiers
-            .hot
-            .as_ref()
-            .is_some_and(|h| kind.is_none_or(|k| *k == h.kind))
+/// Why a snapshot's hot tier must stay where it is: neither evicted nor handed to a checkpoint
+/// ([`hot_can_leave`], [`rehome_take`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotStays {
+    /// Not ready (marked invalid).
+    NotReady,
+    /// It has values this build doesn't know (`unsupported_snapshot`): left as it is.
+    Unsupported,
+    /// No hot tier is recorded, or its file is gone or the wrong size.
+    NoHotTier,
+    /// Its hot tier isn't of the kind asked for.
+    OtherKind,
+    /// Memory-only: the hot tier is all it has.
+    NoDiskTier,
+    /// Its disk tier is still being written.
+    DiskPending,
+    /// Its recorded hot file is outside the hot-tier directories (never moved or removed).
+    OutsideHotDirs,
+    /// Live instances (but the one allowed) map it.
+    InUse(usize),
+    /// A restore holds its tier lock (preparing or mapping it).
+    Locked,
 }
 
-/// The hugetlbfs hot tiers that can go ([`hot_evictable_as`]) and no live instance restores from,
+impl std::fmt::Display for HotStays {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HotStays::NotReady => f.write_str("it isn't ready"),
+            HotStays::Unsupported => f.write_str("it has values this engine doesn't know"),
+            HotStays::NoHotTier => f.write_str("it has no hot tier"),
+            HotStays::OtherKind => f.write_str("its hot tier is of another kind"),
+            HotStays::NoDiskTier => f.write_str("it has no disk tier to re-warm from"),
+            HotStays::DiskPending => f.write_str("its disk tier isn't written yet"),
+            HotStays::OutsideHotDirs => f.write_str("its hot file is outside Propel's hot-tier directories"),
+            HotStays::InUse(1) => f.write_str("in use by 1 other instance"),
+            HotStays::InUse(n) => write!(f, "in use by {n} other instances"),
+            HotStays::Locked => f.write_str("a restore is mapping it"),
+        }
+    }
+}
+
+/// Whether snapshot `m`'s hot tier (as `kind`; `None`: either) may leave it without losing anything
+/// — evicted, or handed to a checkpoint of `tolerated`, the one live instance allowed to map it
+/// (its mapping is what is kept): a ready snapshot with no values this build doesn't know, its
+/// hot file present in a hot-tier directory, no live instance of `all` but `tolerated` mapping it
+/// ([`crate::instance::hot_users_in`]: one queued for capacity maps nothing yet), and its disk
+/// tier ready (a restore re-warms from it, [`ensure_hot`]). The disk tier is judged last, so
+/// [`HotStays::DiskPending`] means that writing it is all that is missing. Eviction and a
+/// hand-over check exactly this, again under the tier lock ([`drop_hot_record`]).
+pub fn hot_can_leave(
+    store: &Store,
+    m: &Manifest,
+    kind: Option<&HotKind>,
+    all: &[crate::instance::Listed],
+    tolerated: Option<&str>,
+) -> std::result::Result<(), HotStays> {
+    if m.state != SnapshotState::Ready {
+        return Err(HotStays::NotReady);
+    }
+    if crate::eligibility::has_unsupported_values(m) {
+        return Err(HotStays::Unsupported);
+    }
+    let Some(hot) = &m.artifacts.mem.tiers.hot else {
+        return Err(HotStays::NoHotTier);
+    };
+    if hot_state(m) != HotState::Present {
+        return Err(HotStays::NoHotTier);
+    }
+    if kind.is_some_and(|k| *k != hot.kind) {
+        return Err(HotStays::OtherKind);
+    }
+    // A recorded path outside the hot dirs is never moved or removed: dropping its record frees
+    // nothing.
+    if !store.is_hot_path(Path::new(&hot.path)) {
+        return Err(HotStays::OutsideHotDirs);
+    }
+    let others = crate::instance::hot_users_in(all, &m.id)
+        .filter(|l| Some(l.id.as_str()) != tolerated)
+        .count();
+    if others > 0 {
+        return Err(HotStays::InUse(others));
+    }
+    if disk_pending(m) {
+        return Err(HotStays::DiskPending);
+    }
+    if !disk_ready(m) {
+        return Err(HotStays::NoDiskTier);
+    }
+    Ok(())
+}
+
+/// The hugetlbfs hot tiers that can go ([`hot_can_leave`]: no live instance restores from them),
 /// least recently used ([`last_used`]) first.
 pub fn evictable_hot(store: &Store) -> Vec<Evictable> {
     evictable_as(store, Some(&HotKind::Hugetlbfs))
 }
 
 fn evictable_as(store: &Store, kind: Option<&HotKind>) -> Vec<Evictable> {
-    idle_hot(store, |m| hot_evictable_as(m, kind))
+    idle_hot(store, kind, &Ok(()))
 }
 
-/// The hot tiers `keep` admits that no live instance restores from, least recently used
-/// ([`last_used`]) first. An instance still queued for capacity uses none
-/// ([`crate::instance::hot_users_in`]).
-fn idle_hot(store: &Store, keep: impl Fn(&Manifest) -> bool) -> Vec<Evictable> {
+/// The hot tiers (of `kind`; `None`: either) for which [`hot_can_leave`] says `verdict`, least
+/// recently used ([`last_used`]) first.
+fn idle_hot(
+    store: &Store,
+    kind: Option<&HotKind>,
+    verdict: &std::result::Result<(), HotStays>,
+) -> Vec<Evictable> {
     let instances = crate::instance::list_here(&store.instances());
     let idle = list(store)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|e| e.manifest.ok())
-        .filter(|m| keep(m) && crate::instance::hot_users_in(&instances, &m.id).next().is_none());
+        .filter(|m| hot_can_leave(store, m, kind, &instances, None) == *verdict);
     by_last_used(store, idle)
         .into_iter()
         .map(|m| Evictable {
@@ -1161,15 +1242,10 @@ pub fn evictable_once_written(store: &Store, except: &[&str], short: &PropelErro
     let Some(short_mib) = shortfall_mib(short) else {
         return Vec::new();
     };
-    let pending: Vec<Evictable> = idle_hot(store, |m| {
-        m.state == SnapshotState::Ready
-            && !crate::eligibility::has_unsupported_values(m)
-            && disk_pending(m)
-            && hot_state(m) == HotState::Present
-    })
-    .into_iter()
-    .filter(|c| !except.contains(&c.id.as_str()))
-    .collect();
+    let pending: Vec<Evictable> = idle_hot(store, None, &Err(HotStays::DiskPending))
+        .into_iter()
+        .filter(|c| !except.contains(&c.id.as_str()))
+        .collect();
     let all = mib_of(&pending, except) + mib_of(&evictable_as(store, None), except);
     if pending.is_empty() || all < short_mib {
         return Vec::new();
@@ -1204,7 +1280,7 @@ fn mib_of(tiers: &[Evictable], except: &[&str]) -> u64 {
         .sum()
 }
 
-/// Drops snapshot `id`'s hot tier, if it still can go ([`hot_evictable_as`]): its manifest is
+/// Drops snapshot `id`'s hot tier, if it still can go ([`hot_can_leave`]): its manifest is
 /// re-committed without it first (a restore then re-warms it from the disk tier), then the file
 /// is removed and its pages handed back. Under the snapshot's tier lock, not waited for: `None`
 /// when someone holds it (a restore preparing or mapping it) or the tier can no longer go.
@@ -1214,36 +1290,133 @@ pub fn evict_hot(store: &Store, id: &str, env: &dyn HotEnv) -> Result<Option<u64
 }
 
 fn evict_hot_as(store: &Store, id: &str, kind: Option<&HotKind>, env: &dyn HotEnv) -> Result<Option<u64>> {
-    let Some(_alone) = crate::fsx::lock_file(&tier_lock_path(store, id), false)? else {
-        return Ok(None);
+    let (hot, _alone) = match drop_hot_record(store, id, kind, None)? {
+        Ok(taken) => taken,
+        Err(_) => return Ok(None),
+    };
+    let bytes = remove_hot_file(store, Path::new(&hot.path), &hot.kind, env);
+    Ok(Some(crate::hugepool::pages_for_bytes(bytes)))
+}
+
+/// What eviction and a checkpoint's hand-over share: under snapshot `id`'s tier lock (taken here,
+/// not waited for: a restore preparing or mapping it holds it), `id` is re-read and, if its hot
+/// tier may leave ([`hot_can_leave`], `tolerated` the one live instance allowed to map it), its
+/// manifest is re-committed without the tier. Returns the tier dropped and the lock, held for
+/// what the caller does with the file (remove it, or move it). The file is untouched: a crash
+/// from here leaves it unrecorded in a hot-tier directory, an orphan the daemon's start sweeps.
+fn drop_hot_record(
+    store: &Store,
+    id: &str,
+    kind: Option<&HotKind>,
+    tolerated: Option<&str>,
+) -> Result<std::result::Result<(HotTier, std::fs::File), HotStays>> {
+    let Some(alone) = crate::fsx::lock_file(&tier_lock_path(store, id), false)? else {
+        return Ok(Err(HotStays::Locked));
     };
     let mut m = load(store, id)?;
     // A live instance may have started restoring from it since it was listed (one admitted
     // since pins it too, so the lock above was not taken).
-    if crate::instance::hot_users_in(&crate::instance::list_here(&store.instances()), id)
-        .next()
-        .is_some()
-    {
-        return Ok(None);
-    }
-    // A recorded path outside the hot dirs is never removed: dropping its record frees nothing.
-    if !hot_evictable_as(&m, kind)
-        || !m
-            .artifacts
-            .mem
-            .tiers
-            .hot
-            .as_ref()
-            .is_some_and(|h| store.is_hot_path(Path::new(&h.path)))
-    {
-        return Ok(None);
+    let all = crate::instance::list_here(&store.instances());
+    if let Err(why) = hot_can_leave(store, &m, kind, &all, tolerated) {
+        return Ok(Err(why));
     }
     let Some(hot) = m.artifacts.mem.tiers.hot.take() else {
-        return Ok(None);
+        return Ok(Err(HotStays::NoHotTier));
     };
     write_manifest(store, &m)?;
-    let bytes = remove_hot_file(store, Path::new(&hot.path), &hot.kind, env);
-    Ok(Some(crate::hugepool::pages_for_bytes(bytes)))
+    Ok(Ok((hot, alone)))
+}
+
+/// A parent's hot file handed to its checkpoint ([`rehome_take`]): where it is now, and the
+/// record its parent had, for [`rehome_give_back`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rehomed {
+    /// The parent snapshot.
+    pub parent: String,
+    /// Its hot tier as its manifest recorded it (the path the file came from).
+    pub hot: HotTier,
+    /// Where the file is now: the checkpoint's hot path.
+    pub path: PathBuf,
+}
+
+/// A checkpoint of instance `source` takes over its parent snapshot `parent`'s hugetlbfs hot file
+/// as its own new hot tier at `to`, rather than a second copy of the memory: only when the
+/// parent's disk tier is ready (it re-warms from it) and `source` is the only live instance
+/// mapping it, under the parent's tier lock, not waited for ([`drop_hot_record`], as an eviction).
+/// The parent's manifest drops the tier first, then the file moves; the VM's mapping follows the
+/// inode, so nothing changes for it. The file is not written here: until the checkpoint writes
+/// it, it is the parent's memory byte for byte, and [`rehome_give_back`] returns it.
+///
+/// Crash order: after the manifest, before the rename, the file is unrecorded at the parent's
+/// path; after the rename, unrecorded at `to` (no manifest names it before the checkpoint's
+/// commit). Either way an orphan the daemon's start sweeps; the parent keeps its disk tier.
+pub fn rehome_take(
+    store: &Store,
+    parent: &str,
+    source: &str,
+    to: &Path,
+) -> Result<std::result::Result<Rehomed, HotStays>> {
+    let (hot, _alone) = match drop_hot_record(store, parent, Some(&HotKind::Hugetlbfs), Some(source))? {
+        Ok(taken) => taken,
+        Err(why) => return Ok(Err(why)),
+    };
+    let from = PathBuf::from(&hot.path);
+    let r = Rehomed {
+        parent: parent.to_owned(),
+        hot,
+        path: to.to_path_buf(),
+    };
+    if let Err(e) = std::fs::rename(&from, to) {
+        // Still where it was: the record goes back (the lock is still held).
+        let mut m = load(store, parent)?;
+        m.artifacts.mem.tiers.hot = Some(r.hot);
+        write_manifest(store, &m)?;
+        return Err(PropelError::io("rename", &from, e));
+    }
+    Ok(Ok(r))
+}
+
+/// What [`rehome_give_back`] did with the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GaveBack {
+    /// Back at its parent's path, recorded in its manifest again.
+    Returned,
+    /// Removed (its pages handed back): the parent has a hot tier again meanwhile (a restore
+    /// re-warmed it), or it couldn't be recorded.
+    Removed,
+}
+
+/// A checkpoint that never wrote the file it took over ([`rehome_take`]) gives it back: under the
+/// parent's tier lock (waited for: a re-warm holds it only for that), the file is renamed to its
+/// parent's path and the parent's manifest records it again — rename first, so a crash in
+/// between leaves an orphan the start sweeps, never a record of a missing file. When the parent
+/// has a hot tier again meanwhile, or something is at its path, ours is removed instead, and so
+/// it is once `stop` says the daemon is going (nothing is lost: the parent's disk tier stays).
+pub fn rehome_give_back(store: &Store, r: &Rehomed, env: &dyn HotEnv, stop: impl Fn() -> bool) -> GaveBack {
+    let remove = |p: &Path| {
+        remove_hot_file(store, p, &r.hot.kind, env);
+        GaveBack::Removed
+    };
+    let lock = tier_lock_path(store, &r.parent);
+    let Ok(Some(_alone)) = crate::fsx::lock_file_polled(&lock, crate::fsx::LockKind::Exclusive, stop) else {
+        return remove(&r.path);
+    };
+    let Ok(mut m) = load(store, &r.parent) else {
+        return remove(&r.path);
+    };
+    let back = Path::new(&r.hot.path);
+    if m.artifacts.mem.tiers.hot.is_some() || std::fs::symlink_metadata(back).is_ok() {
+        return remove(&r.path);
+    }
+    if std::fs::rename(&r.path, back).is_err() {
+        return remove(&r.path);
+    }
+    m.artifacts.mem.tiers.hot = Some(r.hot.clone());
+    if write_manifest(store, &m).is_err() {
+        // Unrecorded at the parent's path: it would only be an orphan.
+        return remove(back);
+    }
+    GaveBack::Returned
 }
 
 /// `snapshots push --drop-local`: snapshot `id`'s memory leaves this host once its remote tier
@@ -2234,4 +2407,4 @@ pub fn rows(store: &Store, host: Option<&HostFacts>, now: Timestamp) -> Result<V
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

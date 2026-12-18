@@ -13,6 +13,15 @@
 //! as it is first written, and that — not the copy — is most of an install, so it scales with
 //! CPUs (2 GiB on a bare-metal host: ~0.3 s on one thread, ~0.15 s on four).
 //!
+//! **Handed over.** A checkpoint short of room makes no second hot file: its parent's becomes its
+//! own ([`crate::snapshots::rehome_take`], a rename the VM's private mapping follows) and is
+//! rewritten in place where the memory differs ([`refill`]). It is written only while nothing
+//! maps it: a private mapping sees a file's later changes in every page it hasn't copied, so
+//! only once the checkpointed VM is gone, and never with another instance on it. Most of what a
+//! refill costs is reading the dump back (from disk, at worst): the pages the VM never had of
+//! its own, which `/proc/<pid>/pagemap` tells once they are dumped ([`own_pages_of`]), aren't
+//! read at all.
+//!
 //! The 2 MiB pool is grown when the hot file is created, after the snapshot VM is gone — never
 //! ahead of (or overlapping) the boot: the snapshot VM's own memory, its staging file and the
 //! pool would then all be resident at once (a third more peak memory, which a small host or the
@@ -25,7 +34,7 @@ use crate::manifest::HotKind;
 use crate::{PropelError, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 /// The hot tier's page: one hugetlb page.
@@ -111,6 +120,45 @@ impl HotFile {
         })
     }
 
+    /// Opens hot file `path` of `kind`, which exists already with `len` bytes, to rewrite it in
+    /// place ([`refill`]): a hugetlbfs one through a shared mapping (its pages reserved for it
+    /// since it was created, so a write takes nothing more from the pool), a tmpfs one as a file.
+    /// Nothing is created, removed or zeroed.
+    pub fn open_existing(kind: &HotKind, path: &Path, len: u64) -> Result<HotFile> {
+        let io = |e| PropelError::io("open", path, e);
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(io)?;
+        let have = f.metadata().map_err(io)?.len();
+        if have != len {
+            return Err(PropelError::Internal(format!(
+                "{} is {have} bytes, not the {len} it is rewritten with",
+                path.display()
+            )));
+        }
+        let inner = match kind {
+            HotKind::Tmpfs => Inner::File(f),
+            #[cfg(target_os = "linux")]
+            HotKind::Hugetlbfs if len > 0 => Inner::Map(linux::Mapping::shared(f, len as usize).map_err(io)?),
+            #[cfg(target_os = "linux")]
+            HotKind::Hugetlbfs => Inner::File(f),
+            other => {
+                return Err(PropelError::EnvUnsupported {
+                    message: format!("hot tier {:?} needs Linux", other.as_str()),
+                    remedy: None,
+                });
+            }
+        };
+        Ok(HotFile {
+            path: path.to_path_buf(),
+            len,
+            inner,
+            hold: None,
+        })
+    }
+
     /// Keeps `hold` (the room its RAM was admitted with) until the file is finished or dropped: a
     /// tmpfs file is sparse, its RAM taken only as it fills, so meanwhile the hold is what keeps
     /// other admissions from counting that RAM as free.
@@ -150,51 +198,31 @@ impl HotFile {
         index.validate().map_err(crate::chunks::ChunkError::into_propel)?;
         let w = self.writer();
         let count = index.pages.len();
-        let next = AtomicUsize::new(0);
-        let stop = AtomicBool::new(false);
-        let failed: Mutex<Option<PropelError>> = Mutex::new(None);
-        let fail = |e: PropelError| {
-            stop.store(true, Ordering::Relaxed);
-            failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
-        };
-        let work = || {
-            let mut dec = match crate::chunks::FrameDecoder::new() {
-                Ok(d) => d,
-                Err(e) => return fail(e.into_propel()),
-            };
-            let mut scratch = Vec::new();
-            while !stop.load(Ordering::Relaxed) {
-                let pos = next.fetch_add(1, Ordering::Relaxed);
-                if pos >= count {
-                    return;
-                }
+        each_page(
+            crate::chunks::THREADS,
+            count as u64,
+            || {
+                let dec =
+                    crate::chunks::FrameDecoder::new().map_err(crate::chunks::ChunkError::into_propel)?;
+                Ok((dec, Vec::new()))
+            },
+            |(dec, scratch), pos| {
                 if cancel.load(Ordering::Relaxed) {
-                    return fail(PropelError::Internal(format!(
+                    return Err(PropelError::Internal(format!(
                         "{}: the rehydrate was cancelled",
                         w.path.display()
                     )));
                 }
+                let pos = pos as usize;
                 let idx = index.pages[pos].idx;
                 let len = index.page_len(idx) as usize;
-                let r = w.with_page(idx * index.page_bytes, len, &mut scratch, |out| {
-                    dec.decode(index, pos, src, out).map_err(|e| e.into_propel())
-                });
-                if let Err(e) = r {
-                    return fail(e);
-                }
-            }
-        };
-        let threads = crate::chunks::threads_for(crate::chunks::THREADS, count as u64);
-        std::thread::scope(|s| {
-            for _ in 1..threads {
-                s.spawn(work);
-            }
-            work();
-        });
-        match failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            Some(e) => Err(e),
-            None => Ok(count as u64),
-        }
+                w.with_page(idx * index.page_bytes, len, scratch, |out| {
+                    dec.decode(index, pos, src, out)
+                        .map_err(crate::chunks::ChunkError::into_propel)
+                })
+            },
+        )?;
+        Ok(count as u64)
     }
 
     /// A handle that writes from several threads at once, each to its own range.
@@ -202,7 +230,7 @@ impl HotFile {
         let to = match &mut self.inner {
             Inner::File(f) => Target::File(f),
             #[cfg(target_os = "linux")]
-            Inner::Map(m) => Target::Map(m.slice_mut().as_mut_ptr() as usize, std::marker::PhantomData),
+            Inner::Map(m) => Target::Map(m.as_ptr() as usize, m.file()),
         };
         HotWriter {
             path: &self.path,
@@ -235,9 +263,18 @@ struct HotWriter<'a> {
 #[derive(Debug)]
 enum Target<'a> {
     File(&'a std::fs::File),
-    /// The mapping's address, borrowed mutably for `'a`.
+    /// The mapping's address (its [`HotFile`] borrowed mutably for `'a`) and the file it maps.
     #[cfg(target_os = "linux")]
-    Map(usize, std::marker::PhantomData<&'a mut [u8]>),
+    Map(usize, &'a std::fs::File),
+}
+
+/// What [`HotWriter::rewrite`] found and did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rewrote {
+    /// The range held a non-zero byte before.
+    was_nonzero: bool,
+    /// It differed, and was written.
+    wrote: bool,
 }
 
 impl HotWriter<'_> {
@@ -275,6 +312,82 @@ impl HotWriter<'_> {
                 let page =
                     unsafe { std::slice::from_raw_parts_mut((*base as *mut u8).add(off as usize), len) };
                 fill(page)
+            }
+        }
+    }
+
+    /// Makes the `len` bytes at `off` read as `data` (all zeros for `None`), writing only
+    /// where they differ: through the mapping, a whole page that differs is copied (a zero one
+    /// is read with `pread` first, which reads a hugetlbfs hole as zeros without allocating it);
+    /// in a file, each [`ZERO_RUN`] block that differs is written. `touched` is set before the
+    /// first write. Concurrent calls must rewrite disjoint ranges.
+    fn rewrite(
+        &self,
+        off: u64,
+        data: Option<&[u8]>,
+        len: usize,
+        scratch: &mut Vec<u8>,
+        touched: &AtomicBool,
+    ) -> Result<Rewrote> {
+        self.check_range(off, len)?;
+        let io = |e| PropelError::io("read", self.path, e);
+        scratch.resize(len, 0);
+        let now = &mut scratch[..len];
+        match (&self.to, data) {
+            #[cfg(target_os = "linux")]
+            (Target::Map(base, _), Some(data)) => {
+                // SAFETY: inside the mapping (checked above), which outlives `'a`; callers
+                // rewrite disjoint ranges, so no other thread touches these bytes.
+                let page =
+                    unsafe { std::slice::from_raw_parts_mut((*base as *mut u8).add(off as usize), len) };
+                if page == data {
+                    return Ok(Rewrote {
+                        was_nonzero: !is_zero(data),
+                        wrote: false,
+                    });
+                }
+                let was_nonzero = !is_zero(page);
+                touched.store(true, Ordering::SeqCst);
+                page.copy_from_slice(data);
+                Ok(Rewrote {
+                    was_nonzero,
+                    wrote: true,
+                })
+            }
+            #[cfg(target_os = "linux")]
+            (Target::Map(base, f), None) => {
+                crate::fsx::read_exact_at(f, now, off).map_err(io)?;
+                let was_nonzero = !is_zero(now);
+                if was_nonzero {
+                    touched.store(true, Ordering::SeqCst);
+                    // SAFETY: as above.
+                    unsafe { std::ptr::write_bytes((*base as *mut u8).add(off as usize), 0, len) };
+                }
+                Ok(Rewrote {
+                    was_nonzero,
+                    wrote: was_nonzero,
+                })
+            }
+            (Target::File(f), data) => {
+                crate::fsx::read_exact_at(f, now, off).map_err(io)?;
+                let zeros = [0u8; ZERO_RUN as usize];
+                let mut wrote = false;
+                let mut a = 0;
+                while a < len {
+                    let b = (a + ZERO_RUN as usize).min(len);
+                    let want = data.map_or(&zeros[..b - a], |d| &d[a..b]);
+                    if now[a..b] != *want {
+                        touched.store(true, Ordering::SeqCst);
+                        crate::fsx::write_all_at(f, want, off + a as u64)
+                            .map_err(|e| PropelError::io("write", self.path, e))?;
+                        wrote = true;
+                    }
+                    a = b;
+                }
+                Ok(Rewrote {
+                    was_nonzero: !is_zero(now),
+                    wrote,
+                })
             }
         }
     }
@@ -360,13 +473,11 @@ pub fn preallocate(path: &Path, len: u64) -> Result<bool> {
                     drop(f);
                     let _ = std::fs::remove_file(path);
                     let dir = path.parent().unwrap_or(path);
-                    return Err(PropelError::CapacityExhausted {
-                        unit: "MiB".into(),
-                        resource: format!("space for the memory dump in {}", dir.display()),
-                        need: len >> 20,
-                        available: free_bytes(dir) >> 20,
-                        retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
-                    });
+                    return Err(no_dump_space(
+                        &dir.display().to_string(),
+                        len,
+                        free_bytes(dir).unwrap_or(0),
+                    ));
                 }
                 _ => {
                     drop(f);
@@ -382,22 +493,49 @@ pub fn preallocate(path: &Path, len: u64) -> Result<bool> {
     Ok(false)
 }
 
-/// The bytes free (to an unprivileged writer) on the filesystem holding `dir`; 0 when unknown.
-#[cfg(target_os = "linux")]
-fn free_bytes(dir: &Path) -> u64 {
+/// What a refusal of [`no_dump_space`] is short of.
+pub const DUMP_SPACE: &str = "space for a memory dump in ";
+
+/// The refusal of a memory dump of `need` bytes in `dir`, which has `available` free.
+pub(crate) fn no_dump_space(dir: &str, need: u64, available: u64) -> PropelError {
+    PropelError::CapacityExhausted {
+        unit: "MiB".into(),
+        resource: format!("{DUMP_SPACE}{dir}"),
+        need: need.div_ceil(1 << 20),
+        available: available >> 20,
+        retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
+    }
+}
+
+/// Refuses ([`no_dump_space`]) unless `need` bytes are free on the filesystem holding `dir`; where
+/// it can't say, the allocation decides.
+fn dump_space(dir: &Path, need: u64) -> Result<()> {
+    match free_bytes(dir) {
+        Some(free) if free < need => Err(no_dump_space(&dir.display().to_string(), need, free)),
+        _ => Ok(()),
+    }
+}
+
+/// The bytes free (to an unprivileged writer) on the filesystem holding `dir`; `None` when unknown.
+#[cfg(unix)]
+fn free_bytes(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
-    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
-        return 0;
-    };
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut st = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
     // SAFETY: statvfs fills the struct it is given, for a NUL-terminated path.
     if unsafe { libc::statvfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
-        return 0;
+        return None;
     }
     // SAFETY: initialised by the successful call above.
     let st = unsafe { st.assume_init() };
     #[allow(clippy::useless_conversion)] // c_ulong / fsblkcnt_t: 32 bits on some targets
-    u64::from(st.f_bavail).saturating_mul(u64::from(st.f_frsize))
+    Some(u64::from(st.f_bavail).saturating_mul(u64::from(st.f_frsize)))
+}
+
+/// Windows (never a dump's host): unknown.
+#[cfg(not(unix))]
+fn free_bytes(_: &Path) -> Option<u64> {
+    None
 }
 
 /// What installing a hot tier did.
@@ -541,17 +679,14 @@ pub fn scan_pages(src: &Path, page: impl Fn(u64, &[u8]) -> Result<()> + Sync) ->
     let extents = data_extents(&f, len);
     let pages = extent_pages(&extents);
     let view = View::map(&f, len as usize).map_err(|e| PropelError::io("map", src, e))?;
-    let next = AtomicUsize::new(0);
     let nonzero = AtomicU64::new(0);
-    let stop = AtomicBool::new(false);
-    let failed: Mutex<Option<PropelError>> = Mutex::new(None);
-    let threads = crate::chunks::threads_for(COPY_THREADS, pages.len() as u64);
-    let work = || {
-        let mem = view.slice();
-        while !stop.load(Ordering::Relaxed) {
-            let Some(&p) = pages.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                break;
-            };
+    let mem = view.slice();
+    each_page(
+        COPY_THREADS,
+        pages.len() as u64,
+        || Ok(()),
+        |(), i| {
+            let p = pages[i as usize];
             let (start, end) = (p * PAGE, ((p + 1) * PAGE).min(len));
             // The extents that reach into this page: the first one ending after its start on.
             let first = extents.partition_point(|&(_, b)| b <= start);
@@ -566,14 +701,44 @@ pub fn scan_pages(src: &Path, page: impl Fn(u64, &[u8]) -> Result<()> + Sync) ->
                     nonzero.fetch_add(end - start, Ordering::Relaxed);
                     counted = true;
                 }
-                if let Err(e) = page(a, data) {
-                    stop.store(true, Ordering::Relaxed);
-                    failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
-                    return;
-                }
+                page(a, data)?;
             }
+            Ok(())
+        },
+    )?;
+    Ok((len, nonzero.into_inner()))
+}
+
+/// Runs `each(state, i)` once for every `i` in `0..count`, on up to `threads` threads (fewer for
+/// little work, [`crate::chunks::threads_for`]), each with its own `init()`. The first error stops
+/// them all and is returned.
+fn each_page<S>(
+    threads: usize,
+    count: u64,
+    init: impl Fn() -> Result<S> + Sync,
+    each: impl Fn(&mut S, u64) -> Result<()> + Sync,
+) -> Result<()> {
+    let next = AtomicU64::new(0);
+    let stop = AtomicBool::new(false);
+    let failed: Mutex<Option<PropelError>> = Mutex::new(None);
+    let run = || -> Result<()> {
+        let mut state = init()?;
+        while !stop.load(Ordering::Relaxed) {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= count {
+                break;
+            }
+            each(&mut state, i)?;
+        }
+        Ok(())
+    };
+    let work = || {
+        if let Err(e) = run() {
+            stop.store(true, Ordering::Relaxed);
+            failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
         }
     };
+    let threads = crate::chunks::threads_for(threads, count);
     std::thread::scope(|s| {
         for _ in 1..threads {
             s.spawn(work);
@@ -582,7 +747,7 @@ pub fn scan_pages(src: &Path, page: impl Fn(u64, &[u8]) -> Result<()> + Sync) ->
     });
     match failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
         Some(e) => Err(e),
-        None => Ok((len, nonzero.into_inner())),
+        None => Ok(()),
     }
 }
 
@@ -594,10 +759,10 @@ pub fn install(env: &dyn HotEnv, kind: &HotKind, staging_mem: &Path, dst: &Path)
     let (bytes, nonzero_bytes) = match kind {
         HotKind::Tmpfs => {
             env.check(kind)?;
-            let counted = scan_pages(staging_mem, |_, _| Ok(()))?;
             if let Some(dir) = dst.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
             }
+            let counted = scan_pages(staging_mem, |_, _| Ok(()))?;
             std::fs::rename(staging_mem, dst).map_err(|e| PropelError::io("rename", staging_mem, e))?;
             counted
         }
@@ -609,7 +774,7 @@ pub fn install(env: &dyn HotEnv, kind: &HotKind, staging_mem: &Path, dst: &Path)
             let ta = Instant::now();
             let hot = env.create(kind, dst, len)?;
             alloc_ms = crate::boot::ms(ta.elapsed());
-            let counted = fill(hot, staging_mem)?;
+            let counted = fill(hot, Dump::Ram(staging_mem))?;
             guard.disarm();
             counted
         }
@@ -623,14 +788,347 @@ pub fn install(env: &dyn HotEnv, kind: &HotKind, staging_mem: &Path, dst: &Path)
     })
 }
 
-/// Copies a snapshot's staging memory file into `hot` (created ahead, its pages already
-/// admitted: a checkpoint creates it before it drains anyone), finishes it and removes the
-/// staging file. `(bytes, nonzero bytes)`. A failure leaves `hot`'s file for the caller to remove.
-pub fn fill(mut hot: HotFile, staging_mem: &Path) -> Result<(u64, u64)> {
-    let counted = hot.fill_from(staging_mem)?;
+/// Copies a memory dump into `hot` (created ahead, its pages already admitted: a checkpoint
+/// creates it before it drains anyone), finishes it and removes the dump. `(bytes, nonzero
+/// bytes)`. A failure leaves `hot`'s file for the caller to remove.
+pub fn fill(mut hot: HotFile, dump: Dump<'_>) -> Result<(u64, u64)> {
+    let counted = match dump {
+        Dump::Ram(p) => hot.fill_from(p)?,
+        Dump::Disk(_) => {
+            let src = DumpReader::open(dump)?;
+            let w = hot.writer();
+            let nonzero = AtomicU64::new(0);
+            each_page(
+                COPY_THREADS,
+                src.pages(),
+                || Ok(Vec::new()),
+                |buf, p| {
+                    if let Some(data) = src.page(p, buf)? {
+                        nonzero.fetch_add(data.len() as u64, Ordering::Relaxed);
+                        w.write_at(p * PAGE, data)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            src.done()?;
+            (src.len, nonzero.into_inner())
+        }
+    };
     hot.finish()?;
-    let _ = std::fs::remove_file(staging_mem);
+    let _ = std::fs::remove_file(dump.path());
     Ok(counted)
+}
+
+/// Kept free on the store's filesystem beside a memory dump staged there: what running volumes
+/// (sparse images on it) and other commits may still write while it lasts.
+pub const DUMP_HEADROOM: u64 = 512 << 20;
+
+/// A memory dump staged on the store's disk, its blocks taken before the VM writes it.
+#[derive(Debug)]
+pub struct DiskDump {
+    path: PathBuf,
+    /// Open since before the first write: a writeback the disk fails is reported to it, however
+    /// long before it is asked ([`DiskDump::check_written`]).
+    file: std::fs::File,
+}
+
+impl DiskDump {
+    /// Allocates `len` bytes for a dump at `path`. Refused (`capacity_exhausted`) unless
+    /// [`DUMP_HEADROOM`] stays free beside it, and where the filesystem can't allocate ahead: a
+    /// dump that ran out of space would do so with its VM already paused, never to resume.
+    pub fn allocate(path: &Path, len: u64) -> Result<DiskDump> {
+        let dir = path.parent().unwrap_or(path);
+        dump_space(dir, len + DUMP_HEADROOM)?;
+        if !preallocate(path, len)? && len > 0 && cfg!(target_os = "linux") {
+            let _ = std::fs::remove_file(path);
+            return Err(no_dump_space(
+                &format!("{} (its filesystem can't allocate space ahead)", dir.display()),
+                len,
+                0,
+            ));
+        }
+        let file = std::fs::File::open(path).map_err(|e| PropelError::io("open", path, e))?;
+        Ok(DiskDump {
+            path: path.to_path_buf(),
+            file,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Fails if the disk refused any of the dump: nobody syncs it, so what was written may
+    /// have been dropped from the page cache unwritten and read back as zeros. Asked once all of
+    /// it was read; waits for none of what is still being written (already read from memory).
+    fn check_written(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            // Waits for the first byte's page alone, then reports an error of the whole file's.
+            // SAFETY: sync_file_range on an open descriptor.
+            let r = unsafe {
+                libc::sync_file_range(self.file.as_raw_fd(), 0, 1, libc::SYNC_FILE_RANGE_WAIT_BEFORE)
+            };
+            if r != 0 {
+                return Err(PropelError::io(
+                    "write",
+                    &self.path,
+                    std::io::Error::last_os_error(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Where a VM's memory was dumped, for [`fill`] and [`refill`].
+#[derive(Debug, Clone, Copy)]
+pub enum Dump<'a> {
+    /// A file in RAM (tmpfs): read through a mapping, its holes skipped.
+    Ram(&'a Path),
+    /// On the store's disk: read with `pread`, since a disk error under a mapping is a `SIGBUS`,
+    /// which would end the daemon and every VM with it.
+    Disk(&'a DiskDump),
+}
+
+impl Dump<'_> {
+    pub fn path(&self) -> &Path {
+        match self {
+            Dump::Ram(p) => p,
+            Dump::Disk(d) => &d.path,
+        }
+    }
+}
+
+/// Reads a dump page by page, from several threads.
+struct DumpReader<'a> {
+    dump: Dump<'a>,
+    len: u64,
+    /// [`Dump::Ram`]'s mapping (none when empty) and the [`PAGE`]s that have data: a hole is never
+    /// read through the mapping, which would allocate it.
+    ram: Option<(View, Vec<u64>)>,
+}
+
+impl<'a> DumpReader<'a> {
+    fn open(dump: Dump<'a>) -> Result<DumpReader<'a>> {
+        let io = |what, e| PropelError::io(what, dump.path(), e);
+        let opened;
+        let f = match dump {
+            Dump::Ram(p) => {
+                opened = std::fs::File::open(p).map_err(|e| io("read", e))?;
+                &opened
+            }
+            Dump::Disk(d) => &d.file,
+        };
+        let len = f.metadata().map_err(|e| io("read", e))?.len();
+        let ram = match dump {
+            Dump::Ram(_) if len > 0 => {
+                let view = View::map(f, len as usize).map_err(|e| io("map", e))?;
+                Some((view, extent_pages(&data_extents(f, len))))
+            }
+            _ => None,
+        };
+        Ok(DumpReader { dump, len, ram })
+    }
+
+    fn pages(&self) -> u64 {
+        self.len.div_ceil(PAGE)
+    }
+
+    /// Page `p` (a last one short), or `None` when it is all zeros; `buf` is this thread's.
+    fn page<'b>(&'b self, p: u64, buf: &'b mut Vec<u8>) -> Result<Option<&'b [u8]>> {
+        let (a, b) = (p * PAGE, ((p + 1) * PAGE).min(self.len));
+        let data = match (&self.dump, &self.ram) {
+            (Dump::Disk(d), _) => {
+                buf.resize((b - a) as usize, 0);
+                crate::fsx::read_exact_at(&d.file, buf, a)
+                    .map_err(|e| PropelError::io("read", &d.path, e))?;
+                buf.as_slice()
+            }
+            (Dump::Ram(_), Some((view, data))) if data.binary_search(&p).is_ok() => {
+                &view.slice()[a as usize..b as usize]
+            }
+            (Dump::Ram(_), _) => return Ok(None),
+        };
+        Ok((!is_zero(data)).then_some(data))
+    }
+
+    /// Once every page was read: whether what was read is what was dumped.
+    fn done(&self) -> Result<()> {
+        match self.dump {
+            Dump::Ram(_) => Ok(()),
+            Dump::Disk(d) => d.check_written(),
+        }
+    }
+}
+
+/// What [`refill`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Refilled {
+    /// The memory's size.
+    pub bytes: u64,
+    /// Of it, the bytes of the dump's non-zero [`PAGE`]s.
+    pub nonzero_bytes: u64,
+    /// The bytes of the pages that differed, and were written.
+    pub changed_bytes: u64,
+}
+
+/// Rewrites `hot` — a hot file that already holds other memory, a parent's handed to its
+/// checkpoint ([`crate::snapshots::rehome_take`]) of which `was_nonzero` bytes aren't zero — in
+/// place into the memory dumped at `dump`, writing only the [`PAGE`]s that differ
+/// ([`HotWriter::rewrite`]): a dump page that is all zero over a page that is too costs a `pread`
+/// and nothing else, so a hugetlbfs hole stays a hole. From up to [`COPY_THREADS`] threads, each
+/// page by one. `touched` is set before the first write: until then the file is what it was,
+/// byte for byte. It must be written only while nothing else maps it (its VM is gone). `own`,
+/// when known ([`own_pages_of`], read once the paused VM was dumped), says which pages that VM
+/// had of its own: every other page of the dump is the file's, and neither is read. The dump is
+/// removed once it is done; a failure leaves both for the caller's guards.
+pub fn refill(
+    mut hot: HotFile,
+    dump: Dump<'_>,
+    own: Option<&[bool]>,
+    was_nonzero: u64,
+    touched: &AtomicBool,
+) -> Result<Refilled> {
+    let src = DumpReader::open(dump)?;
+    if src.len != hot.len {
+        return Err(PropelError::Internal(format!(
+            "the dump {} is {} bytes, the hot file {} is {}",
+            dump.path().display(),
+            src.len,
+            hot.path.display(),
+            hot.len
+        )));
+    }
+    let w = hot.writer();
+    // The non-zero bytes of the pages compared, as they were and as they are now.
+    let (before, after) = (AtomicU64::new(0), AtomicU64::new(0));
+    let changed = AtomicU64::new(0);
+    each_page(
+        COPY_THREADS,
+        src.pages(),
+        || Ok((Vec::new(), Vec::new())),
+        |(buf, scratch), p| {
+            if own.is_some_and(|o| o.get(p as usize) == Some(&false)) {
+                return Ok(());
+            }
+            let off = p * PAGE;
+            let len = PAGE.min(src.len - off);
+            let data = src.page(p, buf)?;
+            let r = w.rewrite(off, data, len as usize, scratch, touched)?;
+            for (is, count) in [
+                (r.was_nonzero, &before),
+                (data.is_some(), &after),
+                (r.wrote, &changed),
+            ] {
+                if is {
+                    count.fetch_add(len, Ordering::Relaxed);
+                }
+            }
+            Ok(())
+        },
+    )?;
+    src.done()?;
+    let bytes = src.len;
+    drop(src);
+    hot.finish()?;
+    let _ = std::fs::remove_file(dump.path());
+    Ok(Refilled {
+        bytes,
+        nonzero_bytes: (was_nonzero + after.into_inner()).saturating_sub(before.into_inner()),
+        changed_bytes: changed.into_inner(),
+    })
+}
+
+/// `/proc/<pid>/pagemap`: the page is present.
+const PM_PRESENT: u64 = 1 << 63;
+/// … a file's page (or shared anonymous): for a private file mapping, not copied on write.
+const PM_FILE: u64 = 1 << 61;
+/// The page `/proc/<pid>/pagemap` has one entry (8 bytes) per.
+#[cfg(target_os = "linux")]
+const PAGEMAP_PAGE: u64 = 4096;
+
+/// The mappings in `/proc/<pid>/maps` (`maps`) of the file with device `(major, minor)` and inode
+/// `ino`: `(start, end, file offset)` of each.
+pub fn file_mappings(maps: &str, dev: (u64, u64), ino: u64) -> Vec<(u64, u64, u64)> {
+    maps.lines()
+        .filter_map(|l| {
+            // `start-end perms offset major:minor inode [path]`, numbers in hex but the inode.
+            let mut f = l.split_whitespace();
+            let (range, _perms, off, d, i) = (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
+            let (start, end) = range.split_once('-')?;
+            let (maj, min) = d.split_once(':')?;
+            let hex = |s: &str| u64::from_str_radix(s, 16).ok();
+            ((hex(maj)?, hex(min)?) == dev && i.parse::<u64>().ok()? == ino).then_some((
+                hex(start)?,
+                hex(end)?,
+                hex(off)?,
+            ))
+        })
+        .collect()
+}
+
+/// Whether a `/proc/<pid>/pagemap` entry of a private file mapping, once the whole mapping was
+/// read, is a page that may differ from the file: anything but the file's page, present.
+/// Copied on write, or a hole read: the process's own. Not there: every page was just read, so
+/// it was swapped out or is being migrated, and what it holds can't be told.
+pub fn pagemap_own(entry: u64) -> bool {
+    entry & PM_PRESENT == 0 || entry & PM_FILE == 0
+}
+
+/// For each [`PAGE`] of a `len`-byte file a process maps privately at `mappings`
+/// ([`file_mappings`]), whether that process may see it differently from the file: `entry(addr)`
+/// is the pagemap entry of the address (`None`: unreadable, and so is the whole answer). A page
+/// no mapping covers is counted as one that may differ; no mapping at all is no answer.
+pub fn own_pages(
+    len: u64,
+    mappings: &[(u64, u64, u64)],
+    mut entry: impl FnMut(u64) -> Option<u64>,
+) -> Option<Vec<bool>> {
+    if mappings.is_empty() {
+        return None;
+    }
+    let pages = len.div_ceil(PAGE);
+    let mut own = vec![true; usize::try_from(pages).ok()?];
+    let mut seen = vec![false; own.len()];
+    for &(start, end, off) in mappings {
+        let file_end = off + end.saturating_sub(start);
+        // The pages it maps whole; a short last page whole when it reaches the file's end.
+        let first = off.div_ceil(PAGE);
+        let last = if file_end >= len { pages } else { file_end / PAGE }.min(pages);
+        for p in first..last {
+            let i = usize::try_from(p).ok()?;
+            // Copied on write (or not) as a whole page: its first 4 KiB says for all of it.
+            let o = pagemap_own(entry(start + (p * PAGE - off))?);
+            // Mapped twice: either mapping's own copy counts.
+            own[i] = if seen[i] { own[i] || o } else { o };
+            seen[i] = true;
+        }
+    }
+    Some(own)
+}
+
+/// The [`PAGE`]s of hot file `hot` that Firecracker process `pid` (paused, its memory dumped:
+/// nothing changes it any more — the dump request itself still does, so never asked before it)
+/// may see differently from the file ([`own_pages`]): what it maps of the file is copy-on-write,
+/// so every other page reads exactly as the file does, and a [`refill`] skips it. A hole of the
+/// file the dump read counts as its own (the kernel faulted a zero page in): compared, to no
+/// effect. `None` when it can't tell (no mapping found, `/proc` unreadable): every page is
+/// compared.
+#[cfg(target_os = "linux")]
+pub fn own_pages_of(pid: u32, hot: &Path) -> Option<Vec<bool>> {
+    use std::os::unix::fs::MetadataExt;
+    let md = std::fs::metadata(hot).ok()?;
+    let dev = (u64::from(libc::major(md.dev())), u64::from(libc::minor(md.dev())));
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
+    let mappings = file_mappings(&maps, dev, md.ino());
+    let pagemap = std::fs::File::open(format!("/proc/{pid}/pagemap")).ok()?;
+    own_pages(md.len(), &mappings, |addr| {
+        let mut b = [0u8; 8];
+        crate::fsx::read_exact_at(&pagemap, &mut b, addr / PAGEMAP_PAGE * 8).ok()?;
+        Some(u64::from_ne_bytes(b))
+    })
 }
 
 /// The dump tmpfs's mount options, the first the kernel takes: `huge=always` (2 MiB pages: a
@@ -852,6 +1350,14 @@ pub struct SystemHot {
     pub evict: bool,
 }
 
+/// What a hot file of `kind` and `bytes` takes: `(2 MiB pages, RAM bytes)`.
+pub fn hot_room(kind: &HotKind, bytes: u64) -> (u64, u64) {
+    match kind {
+        HotKind::Hugetlbfs => (crate::hugepool::pages_for_bytes(bytes), 0),
+        _ => (0, bytes),
+    }
+}
+
 /// Admits a hot file of `kind` and `bytes` on `sys` beside what live instances still hold
 /// (`live()`, as in [`crate::instance::admit_on`]): a hugetlbfs one grows the pool for its pages
 /// (live instances' unconsumed promises stay usable, spec §3.3, T5; 4 KiB guests' promised RAM
@@ -1000,10 +1506,12 @@ pub mod linux {
     pub struct Mapping {
         ptr: *mut u8,
         len: usize,
-        _file: std::fs::File,
+        file: std::fs::File,
     }
 
-    // SAFETY: the mapping is owned and only reached through `&mut self`.
+    // SAFETY: the mapping is owned, and unmapped once. What is written through its pointer goes
+    // through a `HotWriter`, which borrows its file mutably and whose threads keep to disjoint
+    // ranges.
     unsafe impl Send for Mapping {}
 
     impl Mapping {
@@ -1026,13 +1534,23 @@ pub mod linux {
             Ok(Mapping {
                 ptr: p.cast(),
                 len,
-                _file: f,
+                file: f,
             })
         }
 
         pub fn slice_mut(&mut self) -> &mut [u8] {
             // SAFETY: `ptr` maps `len` bytes for as long as `self` lives.
             unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+
+        /// The mapping's first byte (writes through it go to disjoint ranges only).
+        pub fn as_ptr(&self) -> *mut u8 {
+            self.ptr
+        }
+
+        /// The file it maps (a `pread` of a hugetlbfs hole reads zeros without allocating it).
+        pub fn file(&self) -> &std::fs::File {
+            &self.file
         }
     }
 
@@ -1234,6 +1752,242 @@ mod tests {
         assert!(left.is_some());
     }
 
+    /// `pages` [`PAGE`]s (the last one short by `short` bytes): page `p` all zeros where `fill(p)`
+    /// is 0, else every 4 KiB block starting with it.
+    fn mem(pages: u64, short: u64, fill: impl Fn(u64) -> u8) -> Vec<u8> {
+        let mut v = vec![0u8; (pages * PAGE - short) as usize];
+        for (p, page) in v.chunks_mut(PAGE as usize).enumerate() {
+            for b in page.chunks_mut(ZERO_RUN as usize) {
+                b[0] = fill(p as u64);
+            }
+        }
+        v
+    }
+
+    /// A dump of `now` staged on disk at `path`, as a VM writes it: into the file allocated.
+    fn on_disk(path: &Path, now: &[u8]) -> DiskDump {
+        use std::io::Write;
+        let d = DiskDump::allocate(path, now.len() as u64).unwrap();
+        let mut f = std::fs::OpenOptions::new().write(true).open(d.path()).unwrap();
+        f.write_all(now).unwrap();
+        d
+    }
+
+    /// The bytes of `v`'s pages that aren't zero.
+    fn nonzero(v: &[u8]) -> u64 {
+        v.chunks(PAGE as usize)
+            .filter(|p| !is_zero(p))
+            .map(|p| p.len() as u64)
+            .sum()
+    }
+
+    /// Refills a hot file holding `was` (a tmpfs one: the same code as hugetlbfs but for how a
+    /// page is written) from a dump of `now`, in RAM and on disk alike; what it did, and whether
+    /// `touched` was set.
+    fn refilled(was: &[u8], now: &[u8], own: Option<&[bool]>) -> (Refilled, bool, Vec<u8>) {
+        let one = |disk: bool| {
+            let d = tempfile::tempdir().unwrap();
+            let (hot, dump) = (d.path().join("hot.mem"), d.path().join("dump"));
+            std::fs::write(&hot, was).unwrap();
+            let staged = disk.then(|| on_disk(&dump, now));
+            if !disk {
+                std::fs::write(&dump, now).unwrap();
+            }
+            let from = staged.as_ref().map_or(Dump::Ram(&dump), Dump::Disk);
+            let h = HotFile::open_existing(&HotKind::Tmpfs, &hot, was.len() as u64).unwrap();
+            let touched = AtomicBool::new(false);
+            let r = refill(h, from, own, nonzero(was), &touched).unwrap();
+            assert!(!dump.exists(), "the dump is consumed");
+            (r, touched.into_inner(), std::fs::read(&hot).unwrap())
+        };
+        let (ram, disk) = (one(false), one(true));
+        assert!(ram == disk, "{:?} {:?}", ram.0, disk.0);
+        ram
+    }
+
+    #[test]
+    fn a_dump_on_disk_fills_a_fresh_hot_file() {
+        let d = tempfile::tempdir().unwrap();
+        let now = mem(2 * COPY_THREADS as u64 + 3, 100, |p| (p % 3) as u8);
+        let dump = on_disk(&d.path().join("dump"), &now);
+        let to = d.path().join("hot/a.mem");
+        let hot = HotFile::create(&HotKind::Tmpfs, &to, now.len() as u64).unwrap();
+        let counted = fill(hot, Dump::Disk(&dump)).unwrap();
+        assert_eq!(counted, (now.len() as u64, nonzero(&now)));
+        assert!(std::fs::read(&to).unwrap() == now);
+        assert!(!dump.path().exists(), "the dump is consumed");
+    }
+
+    #[test]
+    fn a_refill_writes_only_the_pages_that_differ() {
+        // 0 same, 1 changed, 2 zero both, 3 zeroed by the guest, 4 was zero, 5.. same, a short
+        // changed tail: more pages than threads, so each page is done once by some thread.
+        let pages = 2 * COPY_THREADS as u64 + 6;
+        let was = mem(pages, 100, |p| match p {
+            2 | 4 => 0,
+            _ => 1,
+        });
+        let now = mem(pages, 100, |p| match p {
+            2 | 3 => 0,
+            1 => 9,
+            p if p == pages - 1 => 8,
+            _ => 1,
+        });
+        let (r, touched, after) = refilled(&was, &now, None);
+        assert!(after == now, "the hot file reads as the dump");
+        assert!(touched);
+        assert_eq!(
+            r,
+            Refilled {
+                bytes: now.len() as u64,
+                nonzero_bytes: now.len() as u64 - 2 * PAGE,
+                changed_bytes: 4 * PAGE - 100,
+            }
+        );
+    }
+
+    #[test]
+    fn a_refill_with_nothing_changed_never_writes() {
+        let was = mem(5, 0, |p| p as u8);
+        let (r, touched, after) = refilled(&was, &was, None);
+        assert!(!touched, "untouched, the file can still go back to its parent");
+        assert_eq!(r.changed_bytes, 0);
+        assert_eq!(r.nonzero_bytes, 4 * PAGE);
+        assert!(after == was);
+        // Nothing at all.
+        let (r, touched, _) = refilled(&[], &[], None);
+        assert_eq!((r, touched), (Refilled::default(), false));
+    }
+
+    #[test]
+    fn a_refill_skips_the_pages_the_vm_saw_through_the_file() {
+        // The dump's page 2 differs, but the VM had none of its own there: never read (what
+        // shows it was skipped; in a real dump it is the file's page).
+        let was = mem(4, 0, |p| p as u8);
+        let now = mem(4, 0, |p| 10 + p as u8);
+        let own = [true, false, false, true];
+        let (r, _, after) = refilled(&was, &now, Some(&own));
+        let page = |v: &[u8], p: usize| v[p * PAGE as usize];
+        assert_eq!(
+            (0..4).map(|p| page(&after, p)).collect::<Vec<_>>(),
+            [10, 1, 2, 13]
+        );
+        assert_eq!(r.changed_bytes, 2 * PAGE);
+        assert_eq!(
+            r.nonzero_bytes,
+            4 * PAGE,
+            "skipped pages count as they did in the parent's"
+        );
+        // Pages beyond an answer that is too short are compared.
+        let (_, _, after) = refilled(&was, &now, Some(&own[..1]));
+        assert!(after == now);
+    }
+
+    #[test]
+    fn a_refill_refuses_a_dump_or_a_file_of_another_size() {
+        let d = tempfile::tempdir().unwrap();
+        let (hot, dump) = (d.path().join("hot.mem"), d.path().join("dump"));
+        std::fs::write(&hot, mem(2, 0, |_| 1)).unwrap();
+        std::fs::write(&dump, mem(3, 0, |_| 2)).unwrap();
+        let e = HotFile::open_existing(&HotKind::Tmpfs, &hot, 3 * PAGE).unwrap_err();
+        assert!(e.to_string().contains("not the"), "{e}");
+        assert!(HotFile::open_existing(&HotKind::Tmpfs, &d.path().join("none"), 0).is_err());
+        assert!(!d.path().join("none").exists(), "nothing is created");
+        let h = HotFile::open_existing(&HotKind::Tmpfs, &hot, 2 * PAGE).unwrap();
+        let touched = AtomicBool::new(false);
+        let e = refill(h, Dump::Ram(&dump), None, 2 * PAGE, &touched).unwrap_err();
+        assert!(e.to_string().contains("the dump"), "{e}");
+        assert!(!touched.into_inner());
+        assert!(dump.exists() && std::fs::read(&hot).unwrap() == mem(2, 0, |_| 1));
+    }
+
+    #[test]
+    fn a_dump_needs_the_space_it_takes() {
+        let d = tempfile::tempdir().unwrap();
+        dump_space(d.path(), 1).unwrap();
+        if free_bytes(d.path()).is_some() {
+            // Never down to the last block: what else writes there keeps its room.
+            let all = free_bytes(d.path()).unwrap().saturating_sub(DUMP_HEADROOM / 2);
+            let none = d.path().join("dump");
+            let e = DiskDump::allocate(&none, all).unwrap_err();
+            assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
+            assert!(!none.exists());
+            let e = dump_space(d.path(), u64::MAX).unwrap_err();
+            assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
+            let s = e.to_string();
+            assert!(s.contains(DUMP_SPACE) && s.contains("MiB"), "{s}");
+        }
+        // Where it can't tell, it is admitted: the allocation decides.
+        dump_space(&d.path().join("missing"), u64::MAX).unwrap();
+    }
+
+    #[test]
+    fn a_processes_mappings_of_a_file_are_found_by_device_and_inode() {
+        // hugetlbfs is an anonymous device (major 0); the path moved when the file was renamed,
+        // and the kernel prints the new one (or "(deleted)"): never what is matched.
+        let maps = "\
+7f0000000000-7f0040000000 rw-p 00000000 00:2f 1234                       /run/propel/hugetlbfs/snp_new.mem
+7f0040000000-7f0080000000 rw-p 40000000 00:2f 1234                       /run/propel/hugetlbfs/snp new.mem (deleted)
+7f0080000000-7f0080200000 rw-p 00000000 00:2f 99                         /run/propel/hugetlbfs/snp_old.mem
+7f0090000000-7f0090001000 rw-p 00000000 00:30 1234                       /dev/shm/x
+7f00a0000000-7f00a0001000 rw-p 00000000 00:00 0
+garbage
+";
+        assert_eq!(
+            file_mappings(maps, (0, 0x2f), 1234),
+            [
+                (0x7f00_0000_0000, 0x7f00_4000_0000, 0),
+                (0x7f00_4000_0000, 0x7f00_8000_0000, 0x4000_0000)
+            ]
+        );
+        assert!(file_mappings(maps, (0, 0x2f), 7).is_empty());
+    }
+
+    #[test]
+    fn a_page_is_the_vms_own_unless_it_is_the_files() {
+        assert!(!pagemap_own(PM_PRESENT | PM_FILE | 0x1234), "the file's page");
+        assert!(pagemap_own(PM_PRESENT | 0x1234), "copied on write");
+        // Absent, or being moved by the kernel (read as absent): compared, never skipped.
+        assert!(pagemap_own(0) && pagemap_own(PM_FILE));
+    }
+
+    #[test]
+    fn the_vms_own_pages_are_those_its_mappings_show() {
+        let copied = PM_PRESENT;
+        let file = PM_PRESENT | PM_FILE;
+        let base = 0x1000_0000;
+        // One mapping of the whole file, its last page short; page 1 copied, page 2 absent.
+        let len = 4 * PAGE - 100;
+        let at = |addr: u64| {
+            assert_eq!((addr - base) % PAGE, 0);
+            Some(match (addr - base) / PAGE {
+                1 => copied,
+                2 => 0,
+                _ => file,
+            })
+        };
+        let whole = [(base, base + 4 * PAGE, 0)];
+        assert_eq!(own_pages(len, &whole, at).unwrap(), [false, true, true, false]);
+        // Unmapped parts (a balloon's hole, replaced by anonymous memory) may hold anything, and
+        // so may a page only part of which is mapped.
+        let parts = [
+            (base, base + PAGE, 0),
+            (base + 3 * PAGE - 4096, base + 4 * PAGE, 3 * PAGE - 4096),
+        ];
+        let at = |addr: u64| {
+            assert!(addr == base || addr == base + 3 * PAGE, "{addr:x}");
+            Some(file)
+        };
+        assert_eq!(own_pages(len, &parts, at).unwrap(), [false, true, true, false]);
+        // Mapped twice: a copy in either is its own.
+        let twice = [(base, base + PAGE, 0), (base + PAGE, base + 2 * PAGE, 0)];
+        let at = |addr: u64| Some(if addr == base { copied } else { file });
+        assert_eq!(own_pages(PAGE, &twice, at).unwrap(), [true]);
+        // No mapping, or one entry unreadable: no answer, so everything is compared.
+        assert_eq!(own_pages(len, &[], |_| Some(file)), None);
+        assert_eq!(own_pages(len, &whole, |_| None), None);
+    }
+
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn hugetlbfs_needs_linux() {
@@ -1258,6 +2012,169 @@ mod tests {
         assert!(!src.exists());
         let e = HotFile::create(&HotKind::Hugetlbfs, &d.path().join("odd"), 5).unwrap_err();
         assert!(e.to_string().contains("multiple of 2 MiB"), "{e}");
+    }
+
+    /// A private, writable mapping of a file of `len` bytes: what Firecracker has of a hot file.
+    #[cfg(target_os = "linux")]
+    struct Private(*mut u8, usize);
+
+    #[cfg(target_os = "linux")]
+    impl Private {
+        fn of(path: &Path, len: usize) -> Private {
+            use std::os::fd::AsRawFd;
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            // SAFETY: a fresh private mapping of a file of that length.
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_NORESERVE,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(p, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
+            Private(p.cast(), len)
+        }
+        fn read(&self, off: u64) -> u8 {
+            assert!((off as usize) < self.1);
+            // SAFETY: inside the mapping (checked above).
+            unsafe { std::ptr::read_volatile(self.0.add(off as usize)) }
+        }
+        fn write(&self, off: u64, b: u8) {
+            assert!((off as usize) < self.1);
+            // SAFETY: inside the mapping (checked above).
+            unsafe { std::ptr::write_volatile(self.0.add(off as usize), b) }
+        }
+        /// All of it, as a snapshot's dump reads it.
+        fn dump(&self) -> Vec<u8> {
+            // SAFETY: the whole mapping, which nothing writes meanwhile.
+            unsafe { std::slice::from_raw_parts(self.0, self.1) }.to_vec()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Private {
+        fn drop(&mut self) {
+            // SAFETY: unmapping exactly what `of` mapped.
+            unsafe { libc::munmap(self.0.cast(), self.1) };
+        }
+    }
+
+    /// A VM's memory over a parent's hot file, as a checkpoint hands it over: the file renamed
+    /// while it is mapped (the mapping and its own pages stay), what the VM wrote, read once it
+    /// is dumped, the file refilled with the VM gone: exactly the dump.
+    #[cfg(target_os = "linux")]
+    fn hand_over(from: &Path, to: &Path, dump: &Path) -> Refilled {
+        let was = mem(6, 0, |p| if p == 3 || p == 5 { 0 } else { 1 + p as u8 });
+        let mut h = HotFile::create(&HotKind::Hugetlbfs, from, was.len() as u64).unwrap();
+        std::fs::write(dump, &was).unwrap();
+        h.fill_from(dump).unwrap();
+        h.finish().unwrap();
+        let vm = Private::of(from, was.len());
+        assert_eq!((vm.read(0), vm.read(PAGE)), (1, 2));
+        vm.write(PAGE, 77);
+        std::fs::rename(from, to).unwrap();
+        // Still its memory: what it wrote, what it hasn't read yet, and a write after the move.
+        assert_eq!((vm.read(PAGE), vm.read(2 * PAGE)), (77, 3));
+        vm.write(3 * PAGE + 9, 5);
+        assert!(
+            std::fs::read(to).unwrap() == was,
+            "its writes never reach the file"
+        );
+        let now = vm.dump();
+        let own = own_pages_of(std::process::id(), to).expect("found by inode after the rename");
+        assert!(own[1] && own[3], "written: its own, {own:?}");
+        assert!(!own[0] && !own[2], "only read: the file's, {own:?}");
+        drop(vm);
+        std::fs::write(dump, &now).unwrap();
+        let h = HotFile::open_existing(&HotKind::Hugetlbfs, to, now.len() as u64).unwrap();
+        let r = refill(
+            h,
+            Dump::Ram(dump),
+            Some(&own),
+            nonzero(&was),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(
+            std::fs::read(to).unwrap() == now,
+            "the hot file reads as the dump"
+        );
+        r
+    }
+
+    /// A regular file stands in for the hugetlbfs one (same code path).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mapped_hot_file_is_handed_over_and_refilled() {
+        let d = tempfile::tempdir().unwrap();
+        let r = hand_over(
+            &d.path().join("huge/snp_a.mem"),
+            &d.path().join("huge/snp_b.mem"),
+            &d.path().join("dump"),
+        );
+        assert_eq!(
+            r,
+            Refilled {
+                bytes: 6 * PAGE,
+                nonzero_bytes: 5 * PAGE,
+                changed_bytes: 2 * PAGE,
+            }
+        );
+    }
+
+    /// On hugetlbfs, with a pool that holds the file and the VM's own pages and no more: the
+    /// refill takes no page of its own (the file's holes are reserved since it was created), and
+    /// a hole the dump leaves zero stays one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root and a 2 MiB hugepage pool"]
+    fn a_hugetlbfs_hot_file_is_handed_over_and_refilled_on_the_real_host() {
+        let d = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::new(&d.path().join("home"), &d.path().join("run"));
+        let env = SystemHot {
+            store: store.clone(),
+            admit_ram: false,
+            evict: true,
+        };
+        env.mount(&HotKind::Hugetlbfs).unwrap();
+        let nr = format!("{}/nr_hugepages", crate::probe::HUGEPAGES_2M_SYSFS);
+        let read = |f: &str| -> u64 {
+            std::fs::read_to_string(format!("{}/{f}", crate::probe::HUGEPAGES_2M_SYSFS))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        let before = read("nr_hugepages");
+        // Six for the file; three more the VM has of its own (two written, one a hole read).
+        std::fs::write(&nr, (before + 9).to_string()).unwrap();
+        assert!(
+            read("free_hugepages") - read("resv_hugepages") >= 9,
+            "no 2 MiB pages to grow"
+        );
+        let to = store.hugetlb_hot("snp_B");
+        let r = hand_over(&store.hugetlb_hot("snp_A"), &to, &d.path().join("dump"));
+        assert_eq!((r.nonzero_bytes, r.changed_bytes), (5 * PAGE, 2 * PAGE));
+        {
+            use std::os::unix::fs::MetadataExt;
+            let md = std::fs::metadata(&to).unwrap();
+            assert_eq!(md.blocks() * 512, 5 * PAGE, "the page still zero is still a hole");
+        }
+        std::fs::remove_file(&to).unwrap();
+        std::fs::write(&nr, before.to_string()).unwrap();
+        assert_eq!(read("nr_hugepages"), before);
+        for m in [store.hugetlbfs(), store.shm(), store.dump_dir()] {
+            let c = std::ffi::CString::new(m.to_string_lossy().as_bytes()).unwrap();
+            // SAFETY: a NUL-terminated path this test mounted.
+            unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH) };
+        }
     }
 
     /// The real thing: both tier filesystems mounted under a temp run dir, the 2 MiB pool grown
@@ -1446,7 +2363,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let src = d.path().join("mem");
         std::fs::write(&src, vec![1u8; (40 * PAGE) as usize]).unwrap();
-        let calls = AtomicUsize::new(0);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
         let e = scan_pages(&src, |off, _| {
             calls.fetch_add(1, Ordering::Relaxed);
             Err(PropelError::Internal(format!("no room at {off}")))

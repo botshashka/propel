@@ -2051,6 +2051,43 @@ fn snap_names_the_players_it_transferred() {
     assert!(r.json().get("fork_error").is_none(), "{}", r.out);
 }
 
+/// The fast path says nothing of its memory; a checkpoint that was short of room says what it did.
+#[test]
+fn snap_says_when_it_was_short_of_memory() {
+    use propel_proto::api::{CheckpointHot, CheckpointMemory, CheckpointStaging};
+    let d = Daemon::start();
+    d.run(&["spawn", "lp-demo", "--name", "a"]);
+    let mut memory = CheckpointMemory {
+        hot: CheckpointHot::Fresh,
+        staging: CheckpointStaging::Ram,
+        changed_bytes: 1 << 30,
+    };
+    let mut snap = |hot, staging| {
+        (memory.hot, memory.staging) = (hot, staging);
+        d.fake.state().checkpoint_memory = Some(memory);
+        let r = d.run(&["snap", "a"]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        r.out
+    };
+    let fast = snap(CheckpointHot::Fresh, CheckpointStaging::Ram);
+    assert_eq!(fast.lines().count(), 3, "{fast}");
+    let out = snap(CheckpointHot::Parent, CheckpointStaging::Disk);
+    assert_eq!(
+        out.lines().nth(2).unwrap(),
+        "  short of memory: staged on disk, and took over its parent snapshot's hot tier, which re-warms \
+         from disk when next used"
+    );
+    let out = snap(CheckpointHot::Parent, CheckpointStaging::Ram);
+    assert!(out.contains("  short of memory: took over its parent"), "{out}");
+    let out = snap(CheckpointHot::Fresh, CheckpointStaging::Disk);
+    assert!(out.contains("\n  short of memory: staged on disk\n"), "{out}");
+    let r = d.run(&["--json", "snap", "a"]);
+    assert_eq!(
+        r.json()["memory"],
+        json!({"hot": "fresh", "staging": "disk", "changed_bytes": 1u64 << 30})
+    );
+}
+
 #[test]
 fn snap_and_metadata_refuse_a_starting_instance() {
     let d = Daemon::start();

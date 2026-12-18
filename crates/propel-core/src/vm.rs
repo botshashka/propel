@@ -87,22 +87,39 @@ impl VmHandle {
     }
 }
 
-/// Where a snapshot is written: a fresh directory on tmpfs.
+/// Where a snapshot is written: a fresh directory, on tmpfs or on the store's disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StagingDir(PathBuf);
+pub struct StagingDir {
+    dir: PathBuf,
+    on_disk: bool,
+}
 
 impl StagingDir {
+    /// On tmpfs.
     pub fn new(dir: impl Into<PathBuf>) -> StagingDir {
-        StagingDir(dir.into())
+        StagingDir {
+            dir: dir.into(),
+            on_disk: false,
+        }
+    }
+    /// On the store's disk: writing a snapshot there takes as long as the disk does.
+    pub fn on_disk(dir: impl Into<PathBuf>) -> StagingDir {
+        StagingDir {
+            dir: dir.into(),
+            on_disk: true,
+        }
+    }
+    pub fn is_on_disk(&self) -> bool {
+        self.on_disk
     }
     pub fn vmstate(&self) -> PathBuf {
-        self.0.join(crate::store::VMSTATE)
+        self.dir.join(crate::store::VMSTATE)
     }
     pub fn mem(&self) -> PathBuf {
-        self.0.join(crate::store::STAGING_MEM)
+        self.dir.join(crate::store::STAGING_MEM)
     }
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.dir
     }
 }
 
@@ -132,8 +149,13 @@ pub trait PausedVm: Send + std::fmt::Debug {
     /// How long the pause took.
     fn pause_ms(&self) -> f64;
     /// Consumes the VM: a Full `snapshot/create` into `dst`, then SIGKILL. The VM is killed even
-    /// when the snapshot fails.
-    fn snapshot_and_kill(self: Box<Self>, dst: &StagingDir) -> Result<(SnapshotFiles, Exited)>;
+    /// when the snapshot fails. `dumped` runs between the two, once the dump is complete (not
+    /// when it failed): the last look at the VM's process, whose memory is exactly what was dumped.
+    fn snapshot_and_kill(
+        self: Box<Self>,
+        dst: &StagingDir,
+        dumped: &mut dyn FnMut(),
+    ) -> Result<(SnapshotFiles, Exited)>;
     /// SIGKILL without a snapshot.
     fn kill(self: Box<Self>) -> Result<Exited>;
 }

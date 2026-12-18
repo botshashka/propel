@@ -286,6 +286,10 @@ pub mod features {
     pub const GUEST_RENEW_ENTROPY: &str = "guest.renew_entropy";
     /// `POST /v1/instances/{id}/checkpoint` (`snap`).
     pub const INSTANCES_CHECKPOINT: &str = "instances.checkpoint";
+    /// A checkpoint short of memory stages its dump on disk, or takes over its parent's hot tier
+    /// (while nothing else restores from it and its disk tier is ready), before it is refused; on
+    /// hosts with 2 MiB pages. `CheckpointResponse::memory` says what it took.
+    pub const INSTANCES_CHECKPOINT_LEAN: &str = "instances.checkpoint_lean";
     /// `clock_offset_ms` on `POST /v1/instances`.
     pub const INSTANCES_CLOCK_OFFSET: &str = "instances.clock_offset";
     /// `PUT /v1/instances/{id}/metadata` and the guest metadata service.
@@ -316,8 +320,9 @@ pub mod features {
         SNAPSHOTS_WAIT_CAPACITY,
     ];
     /// What only Firecracker offers: the daemon refuses each on gVisor (`env_unsupported`).
-    pub const FIRECRACKER_ONLY: [&str; 4] = [
+    pub const FIRECRACKER_ONLY: [&str; 5] = [
         INSTANCES_CHECKPOINT,
+        INSTANCES_CHECKPOINT_LEAN,
         INSTANCES_CLOCK_OFFSET,
         SNAPSHOTS_REMOTE,
         VOLUMES,
@@ -499,8 +504,9 @@ pub struct Snapshot<M = Map<String, Value>> {
     /// Set on `POST /v1/snapshots` when an identical eligible snapshot was returned.
     #[serde(default, skip_serializing_if = "is_false")]
     pub cached: bool,
-    /// Whether its hot tier is on the host: `present`, `missing` (evicted; a spawn rehydrates it
-    /// from the disk tier) or `none`.
+    /// Whether its hot tier is on the host: `present`, `missing` (recorded, its file gone: a
+    /// reboot) or `none` (evicted, or handed over to a checkpoint). Without one, a spawn re-warms
+    /// it from the disk tier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hot_state: Option<String>,
     /// Bytes it occupies (its directory plus its hot file).
@@ -941,7 +947,8 @@ pub struct CheckpointRequest {
     /// Forks: more instances restored from the new snapshot (at most [`MAX_SPAWN_COUNT`]).
     #[serde(default)]
     pub spawn: u32,
-    /// The successor's (and each fork's) ready timeout.
+    /// Bounds each wait of its own: for capacity, for the players to leave, for the successor and
+    /// for each fork to be ready. Not writing the memory out.
     #[serde(default = "thirty_s")]
     pub timeout_ms: u64,
     /// Run the guest's `prep` (a full GC, dropped caches) first, before any player is drained:
@@ -971,7 +978,7 @@ impl Default for CheckpointRequest {
 /// Where a checkpoint's time went (ms).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct CheckpointTimings {
-    /// The capacity admission: the new hot tier, the staging copy and the forks.
+    /// The capacity admission: the memory plan (a hot tier, the staging) and the forks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admit: Option<f64>,
     /// The staging file the dump goes to, allocated before anyone is drained.
@@ -987,10 +994,11 @@ pub struct CheckpointTimings {
     /// Pause → snapshot written → VM killed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<f64>,
-    /// The memory into the hot tier.
+    /// The memory into the hot tier: copied into a new file, or the parent's file rewritten in
+    /// place where it differs (`CheckpointResponse::memory`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hot: Option<f64>,
-    /// The vmstate copied, the manifest committed.
+    /// The vmstate stored, the manifest committed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<f64>,
     /// The successor's restore → ready.
@@ -1021,6 +1029,39 @@ pub struct CheckpointResponse<S = Snapshot> {
     pub transferred: u32,
     #[serde(default)]
     pub timings_ms: CheckpointTimings,
+    /// How the memory was captured (absent from daemons before `instances.checkpoint_lean`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<CheckpointMemory>,
+}
+
+/// How a checkpoint captured the memory: the first of the daemon's plans that fit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointMemory {
+    pub hot: CheckpointHot,
+    pub staging: CheckpointStaging,
+    /// Bytes written into the hot tier: the pages that differ from the parent's (`parent`), or
+    /// every non-zero page (`fresh`).
+    pub changed_bytes: u64,
+}
+
+/// Where a checkpoint's hot tier came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointHot {
+    /// A new hot file beside the parent's (which stays hot).
+    Fresh,
+    /// The parent's hot file, handed over: the parent re-warms from its disk tier on its next
+    /// restore.
+    Parent,
+}
+
+/// Where a checkpoint's memory dump was staged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointStaging {
+    Ram,
+    /// The store's disk: no RAM for a second copy, a longer blink.
+    Disk,
 }
 
 /// `PUT /v1/instances/{id}/metadata`'s answer: the version the guest now serves.
@@ -1951,6 +1992,7 @@ mod tests {
                 "blobs",
                 "guest.renew_entropy",
                 "instances.checkpoint",
+                "instances.checkpoint_lean",
                 "instances.clock_offset",
                 "instances.metadata",
                 "networks",
@@ -2607,6 +2649,31 @@ mod tests {
                            "commit": 6.0, "restore": 7.0, "blink": 8.0, "total": 9.0}
         }));
         assert_eq!(full.fork_error.unwrap().code, ErrorCode::CapacityExhausted);
+        // `memory`: absent from older daemons (and on the wire when unknown), else the plan.
+        assert!(full.memory.is_none() && serde_json::to_value(&r).unwrap().get("memory").is_none());
+        let lean: CheckpointResponse = rt(json!({
+            "snapshot": snapshot, "instance": instance, "forks": [], "transferred": 0, "timings_ms": {},
+            "memory": {"hot": "parent", "staging": "disk", "changed_bytes": 4096}
+        }));
+        assert_eq!(
+            lean.memory,
+            Some(CheckpointMemory {
+                hot: CheckpointHot::Parent,
+                staging: CheckpointStaging::Disk,
+                changed_bytes: 4096
+            })
+        );
+        let fast: CheckpointMemory = rt(json!({"hot": "fresh", "staging": "ram", "changed_bytes": 0}));
+        assert_eq!(
+            (fast.hot, fast.staging),
+            (CheckpointHot::Fresh, CheckpointStaging::Ram)
+        );
+        assert!(
+            serde_json::from_value::<CheckpointMemory>(
+                json!({"hot": "other", "staging": "ram", "changed_bytes": 0})
+            )
+            .is_err()
+        );
         let v: MetadataVersion = rt(json!({"version": 3}));
         assert_eq!(v.version, 3);
         // `metadata` on a spawn: absent unless given.
