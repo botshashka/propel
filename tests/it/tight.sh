@@ -6,9 +6,13 @@
 #                              #   smallest Mac: three snapshots (each build evicting an older hot
 #                              #   tier), spawn → kill, a re-warm from disk, spawn --volume →
 #                              #   kill → re-attach (a cold boot after lingering pages) →
-#                              #   hibernate → wake, snap and snap --fork 1 (each done, or
-#                              #   refused with exit 7 and the
-#                              #   instance still ready), a spawn beside a concurrent zstd, a
+#                              #   hibernate → wake (done, or refused with exit 7 and the
+#                              #   instance still ready), a snap refused over a player who stays
+#                              #   (the hot tier it took over goes back), a snap and a snap of
+#                              #   its successor (both done, each on its parent's hot tier and
+#                              #   staged on disk), snap --fork 1 (done or cleanly refused), the
+#                              #   snapshot and the first checkpoint re-warmed (each at its own
+#                              #   state), a spawn beside a concurrent zstd, a
 #                              #   simulated VM reboot (/run and the pool gone; TIGHT_REBOOTS,
 #                              #   3) and the cold re-warm after each (the daemon start's
 #                              #   pre-warm, or the spawn's), two builds started together
@@ -81,6 +85,42 @@ oom_count() { awk '$1 == "oom_kill" { print $2 }' /proc/vmstat; }
 hot_file_pages() {
   sudo find /run/propel/hugetlbfs -maxdepth 1 -type f -printf '%s\n' 2> /dev/null \
     | awk '{ n += int(($1 + 2097151) / 2097152) } END { print n + 0 }'
+}
+
+# `hot_files_known TAG`: the hugetlbfs hot files are exactly the hot tiers the manifests record.
+hot_files_known() {
+  local want have
+  want=$(sp --json snapshots ls | jq -r '.[] | select(.hot_state == "present") | "\(.id).mem"' | sort)
+  have=$(sudo find /run/propel/hugetlbfs -maxdepth 1 -type f -printf '%f\n' | sort)
+  [ "$want" = "$have" ] \
+    || die "$1: the hot files aren't the recorded hot tiers: recorded $(paste -sd' ' <<< "$want"), there $(paste -sd' ' <<< "$have")"
+}
+
+# `rewarmed TAG FILE SNAPSHOT MEM`: SNAPSHOT, its hot tier gone, spawns from its disk tier at its
+# own state: the next /bump counts MEM.
+rewarmed() {
+  local tag=$1 f=$2
+  spawn_into "$f" "$3" || die "$tag: the re-warm"
+  jq -e '.timings_ms.warm > 0' "$f" > /dev/null || { jq . "$f" >&2; die "$tag: it wasn't re-warmed"; }
+  probe "$f" /bump | jq -e --argjson mem "$4" '.mem == $mem' > /dev/null || die "$tag: not at its own state"
+  kill_checked "$f"
+}
+
+# `lean_snap TAG FILE INSTANCE PARENT`: snaps INSTANCE (of snapshot PARENT) into FILE where neither
+# a second hot tier nor a copy in RAM fits: done on PARENT's hot tier, staged on disk, the
+# successor ready, PARENT left with its disk tier.
+lean_snap() {
+  local tag=$1 f=$2 inst=$3 parent=$4
+  sp --json snap "$inst" > "$f" 2> "$f.err" || { cat "$f.err" >&2; die "$tag: refused or failed"; }
+  jq -e --arg id "$inst" --arg p "$parent" '.instance.state == "ready" and .instance.id != $id
+    and .snapshot.lineage.parent_snapshot == $p and .snapshot.hot_state == "present"
+    and .memory.hot == "parent" and .memory.staging == "disk" and .memory.changed_bytes > 0' "$f" > /dev/null \
+    || { jq . "$f" >&2; die "$tag: not done on its parent's hot tier, staged on disk"; }
+  sp --json snapshots inspect "$parent" \
+    | jq -e '.hot_state != "present" and .artifacts.mem.tiers.disk.state == "ready"' > /dev/null \
+    || { sp --json snapshots inspect "$parent" | jq '{hot_state, artifacts}' >&2; die "$tag: $parent isn't left with its disk tier alone"; }
+  hot_files_known "$tag"
+  log "$tag: done: $(jq -c '{memory, timings_ms}' "$f") ($(mem_line))"
 }
 
 # The lowest MemAvailable (MiB) seen every 100 ms from `ramwatch_up` until `ramwatch_down`.
@@ -163,10 +203,12 @@ refused_or_done() {
 }
 
 cmd_tight() {
-  local a b c f id vol=itt-world hp_boot oom0 ev snap fork hib min hot_left total grown since
-  local i t0 line rewarm pre waited pids
+  local a b c f id vol=itt-world hp_boot oom0 ev fork hib min hot_left total grown since host
+  local i t0 line rewarm pre waited
+  local p=
+  local -a pids=()
   daemon_flags
-  trap 'ramwatch_down; balloon_down; swaps_on; sp kill --all > /dev/null 2>&1; sp volumes rm --force itt-world > /dev/null 2>&1; shm_back; true' EXIT
+  trap 'for p in "${pids[@]}"; do kill "$p" 2> /dev/null; done; ramwatch_down; balloon_down; swaps_on; sp kill --all > /dev/null 2>&1; sp volumes rm --force itt-world > /dev/null 2>&1; shm_back; true' EXIT
   a=$(jq -r .id "$IT/build.json")
   disk_ready "$a"
   command -v zstd > /dev/null || die "IT-tight: zstd is missing"
@@ -226,22 +268,46 @@ cmd_tight() {
   sp kill "$id" > /dev/null
   sp volumes rm "$vol" > /dev/null || die "IT-tight: volumes rm"
 
-  # 4. snap, then snap --fork 1 (whatever fits; a refusal never touches the instance).
+  # 4. snap: neither a second hot tier nor a copy of the memory in RAM fits beside the instance.
   f=$IT/itt-snap.json
   spawn_into "$f" "$c" || die "IT-tight: the instance to snap"
   id=$(id_of "$f")
-  snap=$(refused_or_done "IT-tight snap" "$IT/itt-snap1.json" "$id" snap "$id")
-  if [ "$snap" = ok ]; then
-    jq -e --arg id "$id" '.instance.state == "ready" and .instance.id != $id' "$IT/itt-snap1.json" > /dev/null \
-      || { jq . "$IT/itt-snap1.json" >&2; die "IT-tight: the snap's successor isn't ready"; }
-    id=$(jq -r .instance.id "$IT/itt-snap1.json")
-  fi
-  fork=$(refused_or_done "IT-tight snap --fork 1" "$IT/itt-snap2.json" "$id" snap "$id" --fork 1)
+  probe "$f" /bump > /dev/null
+  # Refused before the pause (a player past the forwarder, whom no drain moves): the instance
+  # plays on and the hot tier the snap took over is its snapshot's again.
+  t0=$(date '+%Y-%m-%d %H:%M:%S')
+  # shellcheck disable=SC2034 # what `client` connects to
+  host=$(jq -r '.ports[] | select(.guest == 25565) | .direct' "$f")
+  client Stays "$IT/itt-stays.client" --no-transfer
+  client_event "$IT/itt-stays.client" '.event == "play"' 60
+  refused_code "IT-tight snap with a player left" 2 in_use "$IT/itt-snap0" sp --json snap "$id"
+  inst_json "$id" | jq -e '.state == "ready"' > /dev/null || die "IT-tight: the refused snap left $id not ready"
+  stop_clients "$IT/itt-stays.client"
+  sudo journalctl -u propel.service --since "$t0" --no-pager -o cat \
+    | grep "didn't use the hot tier of $c: it went back to it" >&2 || die "IT-tight: the refused snap never took $c's hot tier"
+  [ "$(hot_state "$c")" = present ] || die "IT-tight: the refused snap kept $c's hot tier"
+  hot_files_known "IT-tight refused snap"
+  probe "$f" /bump | jq -e '.mem == 2' > /dev/null || die "IT-tight: the refused snap changed $id"
+  # Done; then the successor's, whose parent's disk tier is only just being written.
+  lean_snap "IT-tight snap" "$IT/itt-snap1.json" "$id" "$c"
+  jq .instance "$IT/itt-snap1.json" > "$f"
+  probe "$f" /bump | jq -e '.mem == 3' > /dev/null || die "IT-tight: the successor isn't at the checkpoint's state"
+  lean_snap "IT-tight second snap" "$IT/itt-snap2.json" "$(id_of "$f")" "$(jq -r .snapshot.id "$IT/itt-snap1.json")"
+  jq .instance "$IT/itt-snap2.json" > "$f"
+  probe "$f" /bump | jq -e '.mem == 4' > /dev/null || die "IT-tight: the second successor isn't at its checkpoint's state"
+  disk_ready "$(jq -r .snapshot.id "$IT/itt-snap2.json")"
+  # With a fork: whatever fits; a refusal never touches the instance.
+  id=$(id_of "$f")
+  fork=$(refused_or_done "IT-tight snap --fork 1" "$IT/itt-snap3.json" "$id" snap "$id" --fork 1)
   if [ "$fork" = ok ]; then
     jq -e '.instance.state == "ready" and (.forks | length) == 1 and .forks[0].state == "ready"' \
-      "$IT/itt-snap2.json" > /dev/null || { jq . "$IT/itt-snap2.json" >&2; die "IT-tight: snap --fork 1's answer"; }
+      "$IT/itt-snap3.json" > /dev/null || { jq . "$IT/itt-snap3.json" >&2; die "IT-tight: snap --fork 1's answer"; }
   fi
+  hot_files_known "IT-tight snap --fork 1"
   sp kill --all > /dev/null
+  # The first snapshot and the first checkpoint, both hot tiers handed on, restore what they were.
+  rewarmed "IT-tight: $c after its snap" "$f" "$c" 1
+  rewarmed "IT-tight: the first checkpoint" "$f" "$(jq -r .snapshot.id "$IT/itt-snap1.json")" 3
 
   # 5. A spawn while zstd compresses beside it (memory and CPU taken outside Propel).
   head -c 1536M /dev/urandom | zstd -T0 -3 -q -o "$IT/itt.zst" -f &
@@ -327,8 +393,11 @@ cmd_tight() {
   shm_back
   trap - EXIT
   jq -nc --arg runner "${RUNNER_LABEL:-local}" --argjson min "$min" --argjson ev "$ev" \
-    --arg snap "$snap" --arg fork "$fork" --arg hib "$hib" \
+    --slurpfile s1 "$IT/itt-snap1.json" --slurpfile s2 "$IT/itt-snap2.json" --arg fork "$fork" --arg hib "$hib" \
     --argjson waited "$waited" \
-    '{it: "tight", runner: $runner, min_mem_available_mib: $min, build_evictions: $ev, snap: $snap, fork: $fork, hibernate: $hib, concurrent_build_waits: $waited}' >> "$IT/results.jsonl"
-  log "IT-tight: MemAvailable ≥ $min MiB throughout, no OOM kill; snap $snap, --fork 1 $fork, hibernate $hib, $waited wait(s) for room by 2 builds at once"
+    '{it: "tight", runner: $runner, min_mem_available_mib: $min, build_evictions: $ev,
+      snap_blink_ms: $s1[0].timings_ms.blink, snap_total_ms: $s1[0].timings_ms.total,
+      snap2_blink_ms: $s2[0].timings_ms.blink, snap2_total_ms: $s2[0].timings_ms.total,
+      fork: $fork, hibernate: $hib, concurrent_build_waits: $waited}' >> "$IT/results.jsonl"
+  log "IT-tight: MemAvailable ≥ $min MiB throughout, no OOM kill; snap blinks $(jq .timings_ms.blink "$IT/itt-snap1.json") and $(jq .timings_ms.blink "$IT/itt-snap2.json") ms, --fork 1 $fork, hibernate $hib, $waited wait(s) for room by 2 builds at once"
 }

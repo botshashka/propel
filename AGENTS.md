@@ -115,7 +115,8 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
 - **Propel's own cache never refuses a start or a request:** its hot files' pages count towards the
   need; short of room, the least recently used (`snapshots::last_used`: last restored, else
   created) idle hot tier whose disk tier is ready is evicted (never a hot-only one, never one in
-  use), first rushing pending disk tiers when that could cover it.
+  use), first rushing pending disk tiers when that could cover it. A checkpoint takes over its
+  parent's tier (its disk tier ready) rather than be refused.
 - **Idle exit never cuts work short** (`daemon::busy_with`), and `--idle-poweroff` powers off only
   after `ExitReason::Idle` and a finished shutdown.
 - **What is in use is never removed:** a snapshot a live instance restores from, a committed
@@ -134,9 +135,12 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
 - **A hibernate commits in order** (manifest → `volume.json` → record, under a shared `store.lock`
   taken before the pause; the superseded snapshot removed only after). A failure before the pause
   leaves `ready`, after it `stopped` with the volume intact; a refused wake stays `asleep`.
-- **A checkpoint admits before it drains** and pauses only at 0 players online; the gate turn is
-  never held across the guest-paced drain, capture or fill. Refused before the pause, the VM is
-  handed back `ready`; failed after it, the instance is `failed` and its staging is removed.
+- **A checkpoint admits one memory plan before it drains** (`checkpoint::admit`, which the host model
+  runs too) and pauses only at 0 players online; the gate turn is never held across the guest-paced
+  drain, capture or fill. Refused before the pause, the VM is handed back `ready`; failed after it,
+  the instance is `failed` and its staging is removed.
+- **A hot file is written only while no VM maps it:** a parent's handed to its checkpoint
+  (`snapshots::rehome_take`) only once that VM is gone, and until then it can go back.
 - **A zero-kick reset never idles a gate it handed off** (`daemon::handoff`): the gate is drained
   before `minecraft:transfer` and handed off, a failure idles it, and no supervisor, pool or
   instance lock is held while sending or waiting. A login is a player only after its guest sent it

@@ -62,6 +62,8 @@ pub fn hot_lock_path(run: &Path) -> PathBuf {
     run.join("hot.lock")
 }
 pub const STAGING: &str = ".staging";
+/// What a [`Store::disk_dump_staging`] directory's name starts with.
+pub const DISK_DUMP_PREFIX: &str = "dump-";
 pub const MANIFEST: &str = "manifest.json";
 pub const VMSTATE: &str = "vmstate";
 pub const BOOT_LOG: &str = "boot.log";
@@ -289,6 +291,14 @@ impl Store {
     }
     pub fn snapshot_staging(&self, op: &str) -> PathBuf {
         self.snapshots_dir().join(STAGING).join(op)
+    }
+    /// Where a memory dump goes when it is staged on the store's disk rather than in RAM (a
+    /// checkpoint short of RAM): beside [`Store::snapshot_staging`] (one filesystem, so its
+    /// vmstate is renamed into the commit), never the same directory, and swept with it.
+    pub fn disk_dump_staging(&self, op: &str) -> PathBuf {
+        self.snapshots_dir()
+            .join(STAGING)
+            .join(format!("{DISK_DUMP_PREFIX}{op}"))
     }
     pub fn shm(&self) -> PathBuf {
         self.run.join("shm")

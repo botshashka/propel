@@ -303,3 +303,170 @@ fn queued_builds_take_their_turn_with_spawns() {
         m.teardown();
     }
 }
+
+/// The 6 GiB gate (a Mac's default VM, `MemAvailable` 5734 MiB at rest): a 2 GiB server that has
+/// faulted in 1 GiB is checkpointed with neither a second hot tier nor a RAM copy — the parent's
+/// hot file becomes the new snapshot's and the dump is staged on disk — without growing the
+/// pool; the instance carries on from it, and the parent is left to re-warm from its disk tier.
+#[test]
+fn a_2_gib_checkpoint_fits_a_6_gib_mac() {
+    use propel_proto::api::{CheckpointHot, CheckpointStaging};
+    let mut m = Model::new(6 * GIB, 410 * MIB, 0, MemoryBacking::Hugetlb2m, 2 * GIB);
+    assert_eq!(m.host.available(), 5734 * MIB);
+    let parent = m.build(true).unwrap();
+    m.spawn(&parent).unwrap();
+    m.fault_holder(0, 512);
+    m.check("a 2 GiB instance, 1 GiB faulted");
+    let parent_file = m.store.hugetlb_hot(&parent);
+    let grown = m.host.grown.get();
+    let plan = m.checkpoint_racing(0, 0, Race::default()).unwrap();
+    assert_eq!(
+        (plan.hot, plan.staging),
+        (CheckpointHot::Parent, CheckpointStaging::Disk),
+        "neither a fresh hot tier nor a RAM copy fits beside the instance"
+    );
+    assert!(
+        m.host.grown.get() <= grown,
+        "the pool grew for a handed-over hot tier"
+    );
+    // One instance, of the new snapshot, mapping what was the parent's file.
+    assert_eq!(m.instances(), 1);
+    let child = m.holders[0].snapshot().unwrap().to_owned();
+    assert_ne!(child, parent);
+    assert_eq!(
+        m.holders[0].maps.as_deref(),
+        Some(m.store.hugetlb_hot(&child).as_path())
+    );
+    assert!(!parent_file.exists());
+    let p = crate::snapshots::load(&m.store, &parent).unwrap();
+    assert!(p.artifacts.mem.tiers.hot.is_none() && crate::snapshots::disk_ready(&p));
+    assert!(Model::hot_ready(
+        &crate::snapshots::load(&m.store, &child).unwrap()
+    ));
+    // Its fresh promise fits where the old one's was: faulting it all in is safe.
+    m.fault_holder(0, 1024);
+    m.check("the successor faulted everything");
+    // With the disk full too, nothing fits; what was admitted on the way is let go.
+    let full = Race {
+        disk_full: true,
+        ..Race::default()
+    };
+    let before = m.state();
+    let e = m.checkpoint_racing(0, 0, full).unwrap_err();
+    assert!(e.to_string().contains(crate::snapshots::hot::DUMP_SPACE), "{e}");
+    assert_eq!(m.state(), before);
+    assert!(Model::hot_ready(
+        &crate::snapshots::load(&m.store, &child).unwrap()
+    ));
+    // A second checkpoint, of the successor, hands over again.
+    let plan = m
+        .checkpoint(0, 0)
+        .map(|()| m.holders[0].snapshot().unwrap().to_owned());
+    assert_ne!(plan.unwrap(), child);
+    m.teardown();
+}
+
+/// Where there is room (1 GiB guests on the same host), the fast path stays: a fresh hot tier and the
+/// copy in RAM, the parent's hot tier kept.
+#[test]
+fn a_1_gib_checkpoint_keeps_the_fast_path() {
+    let mut m = Model::new(6 * GIB, 410 * MIB, 0, MemoryBacking::Hugetlb2m, GIB);
+    let parent = m.build(true).unwrap();
+    m.spawn(&parent).unwrap();
+    m.fault_holder(0, 256);
+    let plan = m.checkpoint_racing(0, 0, Race::default()).unwrap();
+    assert!(plan.is_fast(), "{plan:?}");
+    assert!(Model::hot_ready(
+        &crate::snapshots::load(&m.store, &parent).unwrap()
+    ));
+    m.teardown();
+}
+
+/// An idle tier is only a cache: it goes before the parent's is handed over, and before a
+/// checkpoint is refused.
+#[test]
+fn a_checkpoint_evicts_idle_tiers_before_it_takes_its_parents() {
+    let mut m = Model::new(6 * GIB, 410 * MIB, 0, MemoryBacking::Hugetlb2m, GIB);
+    let idle = m.build(true).unwrap();
+    let parent = m.build(true).unwrap();
+    m.spawn(&parent).unwrap();
+    let hog = m.host.available() - 2300 * MIB;
+    m.host.anon.set(m.host.anon.get() + hog);
+    let plan = m.checkpoint_racing(0, 0, Race::default()).unwrap();
+    assert!(!plan.takes_parent(), "{plan:?}");
+    let hot = |id: &str| Model::hot_ready(&crate::snapshots::load(&m.store, id).unwrap());
+    assert!(!hot(&idle) && hot(&parent));
+    m.host.anon.set(m.host.anon.get() - hog);
+    m.teardown();
+}
+
+/// A snapshot two live instances restore from is never handed over: the checkpoint of one of
+/// them on the tight host is refused, naming why, and leaves everything as it was.
+#[test]
+fn a_shared_parent_is_never_handed_over() {
+    let mut m = Model::new(16 * GIB, 410 * MIB, 0, MemoryBacking::Hugetlb2m, 2 * GIB);
+    let parent = m.build(true).unwrap();
+    m.spawn(&parent).unwrap();
+    m.spawn(&parent).unwrap();
+    // Everything else taken: RAM for neither a copy nor a second hot tier.
+    let hog = m.host.available() - 2200 * MIB;
+    m.host.anon.set(m.host.anon.get() + hog);
+    let e = m.checkpoint(0, 0).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::CapacityExhausted);
+    assert!(
+        e.to_string()
+            .contains("can't be handed over: in use by 1 other instance"),
+        "{e}"
+    );
+    assert!(Model::hot_ready(
+        &crate::snapshots::load(&m.store, &parent).unwrap()
+    ));
+    m.host.anon.set(m.host.anon.get() - hog);
+    m.teardown();
+}
+
+/// Refused before the pause, a handed-over tier goes back to its parent; with the parent
+/// re-warmed meanwhile by another restore, the checkpoint's copy is removed instead (the
+/// instance's mapping keeps its pages until it ends).
+#[test]
+fn a_refused_checkpoint_gives_the_parents_tier_back() {
+    let mut m = Model::new(6 * GIB, 410 * MIB, 0, MemoryBacking::Hugetlb2m, 2 * GIB);
+    let parent = m.build(true).unwrap();
+    m.spawn(&parent).unwrap();
+    let refuse = Race {
+        refuse: true,
+        ..Race::default()
+    };
+    let plan = m.checkpoint_racing(0, 0, refuse).unwrap();
+    assert!(plan.takes_parent(), "{plan:?}");
+    let p = crate::snapshots::load(&m.store, &parent).unwrap();
+    assert!(Model::hot_ready(&p), "the tier went back");
+    assert_eq!(
+        m.holders[0].maps.as_deref(),
+        Some(m.store.hugetlb_hot(&parent).as_path())
+    );
+    assert_eq!(m.snapshots().len(), 1);
+    // On a roomier host a restore of the parent re-warms it meanwhile; ours is removed.
+    let mut m = Model::new(16 * GIB, 410 * MIB, 0, MemoryBacking::Hugetlb2m, 2 * GIB);
+    let parent = m.build(true).unwrap();
+    m.spawn(&parent).unwrap();
+    let hog = m.host.available() - 1700 * MIB;
+    m.host.anon.set(m.host.anon.get() + hog);
+    let plan = m
+        .checkpoint_racing(
+            0,
+            0,
+            Race {
+                frees: hog,
+                spawn_parent: true,
+                refuse: true,
+                ..Race::default()
+            },
+        )
+        .unwrap();
+    assert!(plan.takes_parent(), "{plan:?}");
+    assert_eq!(m.instances(), 2, "the parent was restored meanwhile");
+    assert!(m.holders[0].maps.is_none() && m.holders[0].unlinked == 1024);
+    m.check("both instances");
+    m.teardown();
+}

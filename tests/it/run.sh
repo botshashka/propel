@@ -77,8 +77,8 @@
 #                                #   never what a live or an asleep instance uses
 #   run.sh tight                 # IT-tight (tests/it/tight.sh): a 6 GiB Mac's VM (~5.6 GiB
 #                                #   MemAvailable, a 3 GiB shm): 3 snapshots, re-warms, a volume's
-#                                #   wake and hibernate, snap/--fork (done or refused cleanly), a
-#                                #   VM reboot, 2 builds at once (one waits for room);
+#                                #   wake and hibernate, snaps on their parent's hot tier, --fork
+#                                #   (done or refused cleanly), a VM reboot, 2 builds at once (one waits for room);
 #                                #   MemAvailable ≥ 256 MiB, no OOM kill, the pool back
 #   run.sh mac-smoke             # the macOS pre-release smoke, inside propel-vm (`cargo xtask
 #                                #   mac-smoke`): build, spawn, upgrade restart over the hot
@@ -2118,8 +2118,9 @@ cmd_it17() {
     and .transferred == 2 and .instance.id != $id and .instance.state == "ready"
     and .instance.ports[0].host == $host and .instance.transferred == 2
     and (.forks | length) == 1 and .forks[0].state == "ready" and .forks[0].snapshot == .snapshot.id
-    and (has("fork_error") | not) and .timings_ms.blink > 0' "$s" > /dev/null \
-    || { jq . "$s" >&2; die "IT-17: the snap's answer"; }
+    and (has("fork_error") | not) and .timings_ms.blink > 0
+    and .memory.hot == "fresh" and .memory.staging == "ram"' "$s" > /dev/null \
+    || { jq . "$s" >&2; die "IT-17: the snap's answer (with room to spare: a fresh hot tier, staged in RAM)"; }
   succ=$IT/it17-succ.json
   fork=$IT/it17-fork.json
   jq .instance "$s" > "$succ"
@@ -2692,7 +2693,7 @@ cmd_summary() {
     echo "  snap total ms            $(jq -r 'select(.it == "it17p") | .snap_total_ms' "$r" | pstats)"
     echo "  post-snap spawn api→ready ms $(jq -r 'select(.it == "it17p") | .post_snap_spawn_ms' "$r" | pstats)"
   fi
-  jq -r 'select(.it == "tight") | "tight (~5.6 GiB): MemAvailable ≥ \(.min_mem_available_mib) MiB throughout, \(.build_evictions) hot tier(s) evicted by builds, \(.concurrent_build_waits // 0) wait(s) for room by 2 builds at once; hibernate \(.hibernate), snap \(.snap), snap --fork 1 \(.fork)"' "$r"
+  jq -r 'select(.it == "tight") | "tight (~5.6 GiB): MemAvailable ≥ \(.min_mem_available_mib) MiB throughout, \(.build_evictions) hot tier(s) evicted by builds, \(.concurrent_build_waits // 0) wait(s) for room by 2 builds at once; hibernate \(.hibernate); snap over its parent hot tier, staged on disk: blink \(.snap_blink_ms) ms, then \(.snap2_blink_ms) ms; snap --fork 1 \(.fork)"' "$r"
   if grep -q '"it":"itt' "$r"; then
     echo "tight re-warms ms: $(jq -r 'select(.it == "itt") | .timings_ms.warm' "$r" | pstats)"
     echo "tight cold re-warms after a reboot ms: $(jq -r 'select(.it == "itt-reboot") | .cold_rewarm_ms // .timings_ms.warm' "$r" | pstats)"

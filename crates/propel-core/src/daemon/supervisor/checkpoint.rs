@@ -1,35 +1,45 @@
 //! `POST /v1/instances/{id}/checkpoint` on Linux ([`crate::checkpoint`] has the rules).
 //!
-//! The request's thread admits (under a priority [`super::Turn`], so what the old VM frees goes
-//! to its successor alone) and allocates the staging file the dump goes to (a `huge=always`
-//! tmpfs for a hugetlbfs hot tier), runs the guest's `prep` (GC) only when asked — before any
-//! player is drained, never while they wait — reserves the slot, drains it
+//! The request's thread admits a memory plan ([`rules::admit`], on [`Host`]) under a priority
+//! [`super::Turn`], so what the old VM frees goes to its successor alone: a fresh hot file, or
+//! the parent's taken over, and where the dump goes ([`Staged`]: a `huge=always` tmpfs for a
+//! hugetlbfs hot tier, or the store's disk), allocated. It runs the guest's `prep` (GC) only when
+//! asked — before any player is drained, never while they wait — reserves the slot, drains it
 //! ([`super::handoff`]) and hands a [`Job`] to the instance's own thread, which owns the VM: it
 //! holds new connections, waits until the server lists nobody, pauses, snapshots and kills it,
-//! and reports the files. The request's thread then installs the hot tier, commits the
-//! manifest, restores the successor into the reserved slot (taking over the hand-off) and
-//! starts the forks; the disk tier is compressed only after them, so it never slows their
+//! and reports the files. The request's thread then fills the hot tier ([`Inner::fill_hot`]),
+//! commits the manifest, restores the successor into the reserved slot (taking over the hand-off)
+//! and starts the forks; the disk tier is compressed only after them, so it never slows their
 //! restores.
+//!
+//! The request's timeout bounds each wait of its own (its turn, the drain, the successor, the
+//! forks), not their sum: a dump through the store's disk takes as long as the disk does
+//! ([`crate::fc::vm::snapshot_timeout`]), and the successor gets all of its time after it.
 //!
 //! Failure cleanup: refused before the pause, the VM is `ready` again and its gate live (held
 //! reconnects spliced back into it); after it, the dropped [`super::handoff::Handoff`] and
 //! [`super::Reserved`] idle the gate (no client hangs), and the staging files and an uncommitted
-//! hot file are removed by their guards.
+//! hot file are removed by their guards — but a parent's hot file it took over, which goes back
+//! to the parent as long as nothing was written to it ([`HotGuard`]). The instance's VM maps
+//! that file until it is killed, so it is written only after its thread reported the dump: by
+//! then the VM is reaped.
 
 use super::{Inner, Knobs, guard, not_running, send_transfers};
-use crate::checkpoint::{self as rules, Captured};
+use crate::checkpoint::{self as rules, Captured, NewHot, PlanCtx, PlanHost};
 use crate::fsx::RemoveOnDrop;
-use crate::instance::linux::{Live as Vm, check_room};
+use crate::instance::linux::{Live as Vm, Placeholder, check_room};
 use crate::instance::{self, Reservation, SpawnSpec};
 use crate::manifest::{FileDigest, HotKind};
-use crate::snapshots::hot::{HotEnv, HotFile};
+use crate::snapshots::hot::{DiskDump, Dump, HotEnv, HotFile, Refilled};
+use crate::snapshots::{self, Rehomed};
 use crate::vm::{SnapshotFiles, StagingDir};
 use crate::vsock::Control;
 use crate::{PropelError, Result};
 use propel_proto::api::{CheckpointRequest, CheckpointResponse, CheckpointTimings};
 use propel_proto::control::{HealthResult, Op, PREP_TIMEOUT, PrepResult};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -38,15 +48,19 @@ use std::time::{Duration, Instant};
 const PLAYERS_GONE: Duration = Duration::from_secs(5);
 const PLAYERS_POLL: Duration = Duration::from_millis(20);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
-/// Beyond the request's own timeout: how long its thread waits for the instance's report
-/// (the snapshot of a large guest takes its time).
-const CAPTURE_GRACE: Duration = Duration::from_secs(120);
+/// How long the request waits for its instance's report beyond what the report's own waits may
+/// take (the server listing nobody, the control socket, the snapshot).
+const REPORT_MARGIN: Duration = Duration::from_secs(60);
 
 /// A checkpoint handed to an instance's thread.
 #[derive(Debug)]
 pub(super) struct Job {
-    staging: PathBuf,
-    deadline: Instant,
+    staging: StagingDir,
+    /// A hot file the VM maps that the dump will be refilled into: which of its pages the VM
+    /// had of its own is read once they are dumped ([`crate::snapshots::hot::own_pages_of`]).
+    own_of: Option<PathBuf>,
+    /// How long new connections are held at most.
+    hold_until: Instant,
     done: mpsc::Sender<std::result::Result<Capture, PropelError>>,
 }
 
@@ -61,6 +75,8 @@ impl Job {
 #[derive(Debug)]
 pub(super) struct Capture {
     files: SnapshotFiles,
+    /// The pages of [`Job::own_of`] the VM had of its own (`None`: not asked, or unknown).
+    own: Option<Vec<bool>>,
     log_offset: Option<u64>,
     uptime_ms: Option<u64>,
     snapshot_ms: f64,
@@ -122,19 +138,135 @@ impl Slot {
     }
 }
 
-/// A hot file not committed yet: removed (its pages handed back) when dropped armed.
+/// What becomes of the new snapshot's hot file if the checkpoint ends before its commit: removed,
+/// its pages handed back — but the parent's, taken over ([`snapshots::rehome_take`]), goes back to it
+/// ([`snapshots::rehome_give_back`]) until the first write into it.
 struct HotGuard<'a> {
-    path: Option<PathBuf>,
-    kind: HotKind,
+    /// The file, until the manifest names it ([`HotGuard::disarm`]).
+    path: Option<&'a Path>,
+    /// Whose it was.
+    parent: Option<Rehomed>,
+    /// Set by [`snapshots::hot::refill`] before it first writes a handed-over file.
+    touched: AtomicBool,
+    kind: &'a HotKind,
+    store: &'a crate::store::Store,
     env: &'a dyn HotEnv,
+}
+
+impl HotGuard<'_> {
+    /// The manifest names the file now: it stays.
+    fn disarm(&mut self) {
+        self.path = None;
+    }
 }
 
 impl Drop for HotGuard<'_> {
     fn drop(&mut self) {
-        if let Some(p) = self.path.take() {
-            let _ = std::fs::remove_file(p);
-            self.env.release(&self.kind);
+        let Some(path) = self.path else { return };
+        match self.parent.take() {
+            Some(r) if !self.touched.load(Ordering::SeqCst) => {
+                let back = snapshots::rehome_give_back(self.store, &r, self.env, crate::boot::stop_requested);
+                crate::logln!(
+                    "propel-engine serve: the checkpoint didn't use the hot tier of {}: {}",
+                    r.parent,
+                    match back {
+                        snapshots::GaveBack::Returned => "it went back to it",
+                        snapshots::GaveBack::Removed => "removed (it was re-warmed meanwhile)",
+                    }
+                );
+            }
+            _ => {
+                snapshots::remove_hot_file(self.store, path, self.kind, self.env);
+            }
         }
+    }
+}
+
+/// Where the VM's memory and state go, made before anyone is drained: nothing may fail between
+/// the drain and the hand-over to the instance's thread, which reopens the gate if it refuses.
+/// Dropped, it goes.
+struct Staged {
+    dir: StagingDir,
+    /// The memory's file, on the store's disk.
+    disk: Option<DiskDump>,
+    _gone: RemoveOnDrop,
+}
+
+impl Staged {
+    fn new(dir: StagingDir) -> Result<Staged> {
+        std::fs::create_dir_all(dir.path()).map_err(|e| PropelError::io("create", dir.path(), e))?;
+        Ok(Staged {
+            _gone: RemoveOnDrop::new(dir.path()),
+            dir,
+            disk: None,
+        })
+    }
+
+    /// The memory dumped here, as `files` reports it.
+    fn dump<'a>(&'a self, files: &'a SnapshotFiles) -> Dump<'a> {
+        match &self.disk {
+            Some(d) => Dump::Disk(d),
+            None => Dump::Ram(&files.mem),
+        }
+    }
+}
+
+/// The daemon as a checkpoint's memory plans are admitted on it ([`rules::admit`]).
+struct Host<'a> {
+    inner: &'a Inner,
+    /// The admission's turn: let go only while a disk tier is finished.
+    turn: Option<super::Turn>,
+    deadline: Instant,
+    /// The checkpoint's op and its instance.
+    op: &'a str,
+    id: &'a str,
+}
+
+impl PlanHost for Host<'_> {
+    type Room = Placeholder;
+    /// A hugetlbfs file, made; a tmpfs one is the dump, renamed later.
+    type Fresh = Option<HotFile>;
+    type Dump = Staged;
+
+    fn store(&self) -> &crate::store::Store {
+        &self.inner.cfg.store
+    }
+    fn hold(&mut self, pages: u64, ram: u64, holds: &[Reservation]) -> Result<Vec<Placeholder>> {
+        let what = instance::RamUse::CheckpointStaging;
+        check_room(self.inner.run(), pages, ram, what, holds)
+    }
+    fn evict(&mut self, except: &[&str], short: &PropelError) -> bool {
+        self.inner.evict_idle_hot(except, short)
+    }
+    fn fresh_hot(&mut self, c: &PlanCtx<'_>) -> Result<Option<HotFile>> {
+        let env = self.inner.hot_env();
+        if *c.kind == HotKind::Hugetlbfs {
+            env.create(c.kind, c.hot_path, c.mem).map(Some)
+        } else {
+            env.check(c.kind).map(|()| None)
+        }
+    }
+    fn dump_on_disk(&mut self, bytes: u64) -> Result<Staged> {
+        let dir = StagingDir::on_disk(self.store().disk_dump_staging(self.op));
+        let mut staged = Staged::new(dir)?;
+        staged.disk = Some(DiskDump::allocate(&staged.dir.mem(), bytes)?);
+        Ok(staged)
+    }
+    fn finish_disk_tier(&mut self, id: &str) -> Result<()> {
+        // It takes seconds: others are admitted meanwhile.
+        self.turn = None;
+        crate::logln!(
+            "propel-engine serve: checkpoint {}: short of room: finishing the disk tier of {id} to hand its hot tier over",
+            self.id
+        );
+        if !self.inner.disk.rush(&[id.to_owned()], super::RUSH_WAIT) {
+            crate::logln!(
+                "propel-engine serve: the disk tier took longer than {:?}",
+                super::RUSH_WAIT
+            );
+        }
+        self.turn = Some(self.inner.gate.turn(Some(self.deadline), true)?);
+        Ok(())
     }
 }
 
@@ -144,7 +276,7 @@ fn ms(t: Instant) -> f64 {
 
 /// The guest's `prep` (GC, dropped caches) over instance `id`'s control socket `uds`: best
 /// effort, logged on failure (fewer pages to copy is all it buys).
-fn prep(id: &str, uds: &std::path::Path) {
+fn prep(id: &str, uds: &Path) {
     let r = Control::connect(uds, CONTROL_TIMEOUT).and_then(|(mut c, _)| {
         c.call::<PrepResult>(
             Op::Prep {
@@ -189,7 +321,7 @@ impl Inner {
             (Some(Box::new(live)), e)
         };
         // New connections wait from here (a drained gate is handed off already).
-        live.hold_clients(job.deadline);
+        live.hold_clients(job.hold_until);
         // No player's session is in the snapshot: the server saw them all leave.
         let until = Instant::now() + PLAYERS_GONE;
         loop {
@@ -227,15 +359,77 @@ impl Inner {
         }
         // Pause, snapshot, kill: the VM is gone either way from here, never resumed.
         let t = Instant::now();
-        let staging = StagingDir::new(&job.staging);
+        let pid = live.pid();
         let paused = live.into_vm(mem_mib).pause().map_err(|e| (None, e))?;
-        let (files, _) = paused.snapshot_and_kill(&staging).map_err(|e| (None, e))?;
+        // Read once the dump is complete, never before: `snapshot/create` itself writes guest
+        // memory after the pause (the vsock's reset event), and a page read as the file's until
+        // then would be skipped with that write in it.
+        let mut own = None;
+        let (files, _) = paused
+            .snapshot_and_kill(&job.staging, &mut || {
+                own = job
+                    .own_of
+                    .as_deref()
+                    .and_then(|hot| crate::snapshots::hot::own_pages_of(pid, hot));
+            })
+            .map_err(|e| (None, e))?;
         Ok(Capture {
             files,
+            own,
             log_offset,
             uptime_ms,
             snapshot_ms: ms(t),
         })
+    }
+
+    /// The dump's file in RAM, its room `room` held already: allocated now, the dump only copies
+    /// (~0.2 s for 2 GiB into 2 MiB tmpfs pages rather than ~0.8 s into fresh 4 KiB ones).
+    /// Returns what must stay held until the hot tier is filled.
+    fn stage_in_ram(
+        &self,
+        kind: &HotKind,
+        op: &str,
+        mem: u64,
+        room: Option<Placeholder>,
+    ) -> Result<(Staged, Option<Placeholder>)> {
+        let staged = Staged::new(StagingDir::new(self.cfg.store.mem_staging(kind, op)))?;
+        let allocated = self.cfg.gvisor.is_none() && self.hot_env().stage(&staged.dir.mem(), mem)?;
+        // The allocated file holds its RAM itself now (shmem, gone from `MemAvailable`), and a
+        // tmpfs one becomes the hot tier: nothing more stays held, or everything admitted until
+        // the dump would count the staging copy twice.
+        Ok((staged, room.filter(|_| !allocated)))
+    }
+
+    /// The captured memory into the new snapshot's hot tier at `path`: copied into a fresh file
+    /// (`file`; a tmpfs dump is renamed), or written into the parent's where it differs (its VM is
+    /// gone: nothing maps it now).
+    fn fill_hot(
+        &self,
+        file: Option<HotFile>,
+        guard: &HotGuard<'_>,
+        path: &Path,
+        dump: Dump<'_>,
+        own: Option<&[bool]>,
+        parent: &crate::manifest::Manifest,
+    ) -> Result<Refilled> {
+        let fresh = |(bytes, nonzero_bytes)| Refilled {
+            bytes,
+            nonzero_bytes,
+            changed_bytes: nonzero_bytes,
+        };
+        let mem = &parent.artifacts.mem;
+        match file {
+            Some(f) => snapshots::hot::fill(f, dump).map(fresh),
+            None if guard.parent.is_some() => snapshots::hot::refill(
+                HotFile::open_existing(guard.kind, path, mem.bytes)?,
+                dump,
+                own,
+                mem.nonzero_bytes,
+                &guard.touched,
+            ),
+            None => snapshots::hot::install(guard.env, guard.kind, dump.path(), path)
+                .map(|h| fresh((h.bytes, h.nonzero_bytes))),
+        }
     }
 
     /// `POST /v1/instances/{id}/checkpoint`.
@@ -280,7 +474,7 @@ impl Inner {
         // `prune` sees it half-made or removes it under its successor. Waited for before the
         // budget starts: the drain and the successor's turn get all of it.
         let _store = store.lock_shared()?;
-        let deadline = Instant::now() + Duration::from_millis(req.timeout_ms.max(1));
+        let within = || Instant::now() + Duration::from_millis(req.timeout_ms.max(1));
         let parent = crate::snapshots::load(store, &r.instance.snapshot)?;
         let id = crate::store::snapshot_id();
         let op = crate::store::op_id();
@@ -291,6 +485,7 @@ impl Inner {
         // its pages taken), the staging copy, the forks and their slots, under a priority turn.
         // The turn is let go once they are admitted: the guest-paced drain, capture and the hot
         // tier's fill never hold every other tenant's spawn, reset or snap behind it.
+        let deadline = within();
         let turn = self.gate.turn(Some(deadline), true)?;
         let t = Instant::now();
         // An auto name is claimed until the commit: two checkpoints of one parent never pick
@@ -315,9 +510,7 @@ impl Inner {
                 (n, Some(claim))
             }
         };
-        // Slots first (the cheapest refusal), then RAM for the staging copy (and a tmpfs hot
-        // tier, and 4 KiB forks), then the pool grown for the hot tier and hugepage forks —
-        // never past that RAM — with idle hot tiers evicted on a shortfall (never the parent's).
+        // Slots first (the cheapest refusal), then a memory plan.
         let free = self.pool.free();
         if (req.spawn as usize) > free {
             return Err(PropelError::CapacityExhausted {
@@ -334,73 +527,50 @@ impl Inner {
         let kind = self.cfg.backing.hot_kind();
         let hot_path = store.hot_path(&kind, &id);
         let fork = Reservation::for_backing(self.cfg.backing.mode, mem_mib);
-        let (fork_pages, fork_ram) = rules::room(fork, req.spawn, 0);
-        let (hot_pages, hot_ram) = if kind == HotKind::Hugetlbfs {
-            (crate::hugepool::pages_for_bytes(mem_bytes), 0)
-        } else {
-            (0, mem_bytes)
+        let ctx = PlanCtx {
+            parent: &parent.id,
+            source: &l.id,
+            kind: &kind,
+            hot_path: &hot_path,
+            mem: mem_bytes,
+            fork,
+            forks: req.spawn,
         };
-        // Held under the same lock: the staging copy (and a tmpfs hot tier) until the hot tier is
-        // filled, and each fork's room until that fork admits itself. Only checked, they'd be
-        // free for a build, a hibernate or a warm to take meanwhile.
-        let staging_hold = Reservation::Ram {
-            bytes: mem_bytes + hot_ram,
-            fc_pid: None,
+        let mut host = Host {
+            inner: self,
+            turn: Some(turn),
+            deadline,
+            op: &op,
+            id: &l.id,
         };
-        let hold: Vec<Reservation> = std::iter::once(staging_hold)
-            .chain(std::iter::repeat_n(fork, req.spawn as usize))
-            .collect();
-        let mut placeholders = instance::with_eviction(
-            || {
-                check_room(
-                    self.run(),
-                    hot_pages + fork_pages,
-                    mem_bytes + hot_ram + fork_ram,
-                    instance::RamUse::CheckpointStaging,
-                    &hold,
-                )
-            },
-            |e| self.evict_idle_hot(&[parent.id.as_str()], e),
-        )?;
-        let staging_room = placeholders.remove(0);
-        let fork_rooms = placeholders;
+        let admitted = rules::admit(&mut host, &ctx)?;
+        let mem_plan = admitted.plan;
+        let fork_rooms = admitted.fork_rooms;
+        let (hot_file, taken) = match admitted.hot {
+            NewHot::Fresh(f) => (f, None),
+            NewHot::Parent(r) => (None, Some(r)),
+        };
         let mut hot_guard = HotGuard {
-            path: Some(hot_path.clone()),
-            kind: kind.clone(),
+            path: Some(&hot_path),
+            parent: taken,
+            touched: AtomicBool::new(false),
+            kind: &kind,
+            store,
             env: &env,
         };
-        let hot_file: Option<HotFile> = if kind == HotKind::Hugetlbfs {
-            Some(env.create(&kind, &hot_path, mem_bytes)?)
-        } else {
-            env.check(&kind)?;
-            None
-        };
         timings.admit = Some(ms(t));
-        drop(turn);
-        // Where the VM's memory and state go (made now: nothing may fail between the drain and
-        // the hand-over to the instance's thread, which reopens the gate if it refuses). The
-        // memory file is allocated now, its room held already: the dump then only copies
-        // (~0.2 s for 2 GiB into 2 MiB tmpfs pages rather than ~0.8 s into fresh 4 KiB ones).
+        drop(host);
+        if !mem_plan.is_fast() {
+            crate::logln!(
+                "propel-engine serve: checkpoint {}: short of room: {mem_plan}",
+                l.id
+            );
+        }
         let t = Instant::now();
-        let staging = store.mem_staging(&kind, &op);
-        std::fs::create_dir_all(&staging).map_err(|e| PropelError::io("create", &staging, e))?;
-        let _staging = RemoveOnDrop::new(&staging);
-        let staging_room =
-            if self.cfg.gvisor.is_none() && env.stage(&StagingDir::new(&staging).mem(), mem_bytes)? {
-                // The allocated file holds its RAM itself now (shmem, gone from `MemAvailable`):
-                // only a tmpfs hot tier's room stays held, or everything admitted until the dump
-                // would count the staging copy twice.
-                instance::linux::replace_room(
-                    self.run(),
-                    staging_room,
-                    Reservation::Ram {
-                        bytes: hot_ram,
-                        fc_pid: None,
-                    },
-                )?
-            } else {
-                staging_room
-            };
+        let (staged, staging_room) = match admitted.dump {
+            Some(staged) => (staged, None),
+            None => self.stage_in_ram(&kind, &op, mem_bytes, admitted.staging_room)?,
+        };
         timings.stage = Some(ms(t));
         // 1b. `prep` (GC, dropped caches) only when asked, and while the players still play.
         if req.prep {
@@ -416,6 +586,11 @@ impl Inner {
         }
         let succ_id = instance::instance_id();
         let reserved = self.pool.reserve(slot, &succ_id, &l.id)?;
+        // New connections are held while the memory is written out and, through a disk, read
+        // back; whatever ends the checkpoint earlier lets them go.
+        let deadline = within();
+        let snapshot_limit = crate::fc::vm::snapshot_timeout(mem_mib, mem_plan.on_disk());
+        let hold_until = deadline + snapshot_limit * 2;
         let blink = Instant::now();
         let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
         // A proxy has no `transfer` to send: its players are cut (by the hold below), and so are
@@ -436,10 +611,10 @@ impl Inner {
         timings.drain = handoff.as_ref().map(|h| h.drained.drain_ms);
         let held = handoff
             .is_none()
-            .then(|| super::handoff::hold(&reserved.gate, deadline));
+            .then(|| super::handoff::hold(&reserved.gate, hold_until));
 
         // 4. Its metadata frozen for the successor (a PUT from here is refused, not lost), then
-        // the instance's thread pauses, snapshots and kills its VM into tmpfs staging. A kill
+        // the instance's thread pauses, snapshots and kills its VM into the staging. A kill
         // from here still finds it, even once its VM is gone.
         let Some((metadata, metadata_version)) = self.freeze_mds(&l.id) else {
             return Err(not_running(&l));
@@ -455,14 +630,15 @@ impl Inner {
             });
         let (tx, rx) = mpsc::channel();
         let job = Job {
-            staging: staging.clone(),
-            deadline,
+            staging: staged.dir.clone(),
+            own_of: mem_plan.takes_parent().then(|| hot_path.clone()),
+            hold_until,
             done: tx,
         };
         if job_slot.offer(job).is_err() {
             return Err(not_running(&l));
         }
-        let wait = deadline.saturating_duration_since(Instant::now()) + CAPTURE_GRACE;
+        let wait = snapshot_limit + REPORT_MARGIN;
         let cap = match rx.recv_timeout(wait) {
             Ok(Ok(c)) => c,
             Ok(Err(e)) => {
@@ -503,27 +679,32 @@ impl Inner {
 
         // 5. The hot tier.
         let t = Instant::now();
-        let (bytes, nonzero) = match hot_file {
-            Some(f) => crate::snapshots::hot::fill(f, &cap.files.mem).map_err(&failed)?,
-            None => {
-                let h = crate::snapshots::hot::install(&env, &kind, &cap.files.mem, &hot_path)
-                    .map_err(&failed)?;
-                (h.bytes, h.nonzero_bytes)
-            }
-        };
+        let hot = self
+            .fill_hot(
+                hot_file,
+                &hot_guard,
+                &hot_path,
+                staged.dump(&cap.files),
+                cap.own.as_deref(),
+                &parent,
+            )
+            .map_err(&failed)?;
         timings.hot = Some(ms(t));
         // The staging copy is gone (or is the tmpfs hot tier now, which RAM counts itself).
         drop(staging_room);
 
-        // 6. The commit: the vmstate copied into the store, the manifest written last.
+        // 6. The commit: the vmstate into the store, the manifest written last.
         let t = Instant::now();
         let snap_staging = store.snapshot_staging(&op);
         std::fs::create_dir_all(&snap_staging)
             .map_err(|e| failed(PropelError::io("create", &snap_staging, e)))?;
         let snap_guard = RemoveOnDrop::new(&snap_staging);
         let vmstate = snap_staging.join(crate::store::VMSTATE);
-        std::fs::copy(&cap.files.vmstate, &vmstate)
-            .map_err(|e| failed(PropelError::io("copy", &cap.files.vmstate, e)))?;
+        // Staged on the store's disk it is moved (one filesystem), from RAM copied.
+        if !mem_plan.on_disk() || std::fs::rename(&cap.files.vmstate, &vmstate).is_err() {
+            std::fs::copy(&cap.files.vmstate, &vmstate)
+                .map_err(|e| failed(PropelError::io("copy", &cap.files.vmstate, e)))?;
+        }
         let vmstate_digest = FileDigest {
             sha256: crate::assets::download::sha256_file(&vmstate)
                 .map_err(|e| failed(PropelError::io("read", &vmstate, e)))?,
@@ -552,10 +733,12 @@ impl Inner {
                 name: name.clone(),
                 instance: &l.id,
                 vmstate: vmstate_digest,
-                mem_bytes: bytes,
-                nonzero_bytes: nonzero,
+                mem_bytes: hot.bytes,
+                nonzero_bytes: hot.nonzero_bytes,
                 hot_kind: kind.clone(),
                 hot_path: &hot_path,
+                plan: mem_plan,
+                changed_bytes: hot.changed_bytes,
                 log_offset: cap.log_offset,
                 guest_uptime_ms: cap.uptime_ms,
                 slot,
@@ -573,7 +756,7 @@ impl Inner {
             disk: crate::snapshots::disk_pending(&m).then(|| self.disk.clone()),
             id: m.id.clone(),
         };
-        hot_guard.path = None;
+        hot_guard.disarm();
         timings.commit = Some(ms(t));
         crate::logln!(
             "propel-engine serve: checkpoint {} → {} ({name}): {transferred} player(s) held",
@@ -581,8 +764,13 @@ impl Inner {
             m.id
         );
 
-        // 7. The successor, restored from the new snapshot into the reserved slot.
+        // 7. The successor, restored from the new snapshot into the reserved slot, its timeout
+        // starting now.
         let t = Instant::now();
+        let deadline = within();
+        if carry_on {
+            reserved.gate.hand_off(deadline);
+        }
         let k = Knobs {
             clock_offset_ms: r.clock_offset_ms,
             inject_entropy: r.inject_entropy,
@@ -650,9 +838,14 @@ impl Inner {
             None
         };
 
+        // A dump left on disk goes now: unlinked already, freeing its blocks takes a moment no
+        // player waits for.
+        drop(staged);
+
         // 8. The forks: fresh instances of the new snapshot, all or none. Their failure is
         // reported beside what was made (the snapshot and the successor stay).
         let mut fork_error = None;
+        let deadline = within();
         let fork = || {
             let mut plan = match plan {
                 Some(p) => p,
@@ -661,6 +854,7 @@ impl Inner {
             let k = Knobs {
                 wait_ready: true,
                 started_mono_ns: instance::mono_ns(),
+                deadline: Some(deadline),
                 ..k
             };
             let claim = self.claim_names(Some(&name), req.spawn);
@@ -710,6 +904,7 @@ impl Inner {
             fork_error,
             transferred,
             timings_ms: timings,
+            memory: Some(mem_plan.to_api(hot.changed_bytes)),
         })
     }
 }
@@ -721,8 +916,9 @@ mod tests {
     fn job() -> (Job, mpsc::Receiver<std::result::Result<Capture, PropelError>>) {
         let (tx, rx) = mpsc::channel();
         let job = Job {
-            staging: PathBuf::from("/x"),
-            deadline: Instant::now(),
+            staging: StagingDir::new("/x"),
+            own_of: None,
+            hold_until: Instant::now(),
             done: tx,
         };
         (job, rx)
@@ -771,6 +967,54 @@ mod tests {
         slot.offer(j).unwrap();
         let (found, after) = thread.join().unwrap();
         assert!(found && after < Duration::from_secs(30), "{after:?}");
+    }
+
+    /// A checkpoint that ends before its commit: a fresh hot file is removed, a parent's goes back
+    /// to it — but once written to, it is nobody's memory any more.
+    #[test]
+    fn the_guard_gives_a_hot_tier_back_until_it_is_written() {
+        use crate::snapshots::hot::PlainDirs;
+        use crate::snapshots::tests::{Fx, on_hugetlbfs, retry};
+        let fx = Fx::new();
+        let s = &fx.store;
+        let mut p = fx.with_disk(Some("p"), 1, 1);
+        let from = on_hugetlbfs(&fx, &mut p);
+        let memory = std::fs::read(&from).unwrap();
+        let to = s.hugetlb_hot("snp_NEW");
+        let guard = |parent, touched| HotGuard {
+            path: Some(&to),
+            parent,
+            touched: AtomicBool::new(touched),
+            kind: &HotKind::Hugetlbfs,
+            store: s,
+            env: &PlainDirs,
+        };
+        let take = || {
+            Some(retry(|| {
+                snapshots::rehome_take(s, &p.id, "ins_x", &to).unwrap().ok()
+            }))
+        };
+
+        drop(guard(take(), false));
+        assert!(!to.exists() && std::fs::read(&from).unwrap() == memory);
+        assert_eq!(snapshots::load(s, &p.id).unwrap(), p);
+
+        // Committed: the file is the new snapshot's.
+        let mut g = guard(take(), true);
+        g.disarm();
+        drop(g);
+        assert!(to.exists() && !from.exists());
+        std::fs::rename(&to, &from).unwrap();
+        snapshots::write_manifest(s, &p).unwrap();
+
+        drop(guard(take(), true));
+        assert!(!to.exists() && !from.exists(), "half rewritten: removed");
+        let now = snapshots::load(s, &p.id).unwrap();
+        assert!(now.artifacts.mem.tiers.hot.is_none() && snapshots::disk_ready(&now));
+
+        std::fs::write(&to, b"x").unwrap();
+        drop(guard(None, false));
+        assert!(!to.exists());
     }
 
     #[test]

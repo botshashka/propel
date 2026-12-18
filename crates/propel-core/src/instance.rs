@@ -41,6 +41,11 @@ pub const RAM_HEADROOM_MIB: u64 = 512;
 /// a snapshot VM's RAM (a build's, a hibernate's staging copy).
 pub const VMSTATE_ROOM: u64 = 16 << 20;
 
+/// What dumping a VM of `mem` bytes takes where it is staged: its memory and its vmstate.
+pub const fn dump_bytes(mem: u64) -> u64 {
+    mem + VMSTATE_ROOM
+}
+
 /// A new instance id: `ins_<ULID>`.
 pub fn instance_id() -> String {
     crate::store::new_id(ID_PREFIX)

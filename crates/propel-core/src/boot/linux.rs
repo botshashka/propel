@@ -595,9 +595,10 @@ pub(crate) fn snapshot_held(
     mem_mib: u32,
 ) -> crate::Result<crate::vm::SnapshotFiles> {
     let t = Instant::now();
+    let timeout = crate::fc::vm::snapshot_timeout(mem_mib, dst.is_on_disk());
     if let Some(sb) = &held.sandbox {
         // Like Firecracker's snapshot/create: the whole memory is written.
-        sb.checkpoint(dst.path(), crate::fc::vm::snapshot_timeout(mem_mib))?;
+        sb.checkpoint(dst.path(), timeout)?;
         let (vmstate, mem, meta) = crate::gvisor::linux::checkpoint_files(dst.path());
         return Ok(crate::vm::SnapshotFiles {
             vmstate,
@@ -606,12 +607,11 @@ pub(crate) fn snapshot_held(
             create_ms: ms(t.elapsed()),
         });
     }
-    FcApi::new(
-        &held.dir.join(config::API_SOCK),
-        crate::fc::vm::snapshot_timeout(mem_mib),
-    )
-    .put("/snapshot/create", &crate::fc::vm::snapshot_body(dst))
-    .map_err(|e| PropelError::Internal(format!("snapshot/create: {e}")))?;
+    // A dump to disk takes long enough that a kill or the daemon's shutdown must not wait for it.
+    let stop = || dst.is_on_disk() && super::stop_requested();
+    FcApi::new(&held.dir.join(config::API_SOCK), timeout)
+        .put_unless("/snapshot/create", &crate::fc::vm::snapshot_body(dst), &stop)
+        .map_err(|e| PropelError::Internal(format!("snapshot/create: {e}")))?;
     Ok(crate::vm::SnapshotFiles {
         vmstate: dst.vmstate(),
         mem: dst.mem(),

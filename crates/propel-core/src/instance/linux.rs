@@ -239,15 +239,6 @@ pub fn hold_room(run_dir: &Path, res: Reservation) -> Result<Placeholder> {
     hold_room_locked(run_dir, res)
 }
 
-/// Swaps the room `old` holds for `res` (no more than it held: nothing is admitted) under
-/// `hot.lock`, so nothing admitted meanwhile sees neither or both.
-pub fn replace_room(run_dir: &Path, old: Placeholder, res: Reservation) -> Result<Placeholder> {
-    let _l = hot_lock(run_dir)?;
-    let new = hold_room_locked(run_dir, res)?;
-    drop(old);
-    Ok(new)
-}
-
 /// [`hold_room`] for a caller that already holds `hot.lock` (and admitted `res` under it).
 pub fn hold_room_locked(run_dir: &Path, res: Reservation) -> Result<Placeholder> {
     placeholder(&instances_dir(run_dir), res)
@@ -1013,6 +1004,11 @@ impl Live {
         self.held.dir.join(config::VSOCK_UDS)
     }
 
+    /// Its Firecracker's pid.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
     /// When the first player joined it (its forwarder's [`crate::net::forward::JOINED_AFTER`]).
     fn first_joined(&self) -> Option<Instant> {
         self.held
@@ -1138,9 +1134,11 @@ impl crate::vm::PausedVm for LivePaused {
     fn snapshot_and_kill(
         self: Box<Self>,
         dst: &crate::vm::StagingDir,
+        dumped: &mut dyn FnMut(),
     ) -> Result<(crate::vm::SnapshotFiles, crate::vm::Exited)> {
         let dir = self.vm.handle.dir.clone();
         let created = crate::boot::linux::snapshot_held(&self.vm.live.held, dst, self.vm.mem_mib)
+            .inspect(|_| dumped())
             .map_err(|e| boot_failure(e.bare_message(), &dir, &[]));
         let ex = kill_live(self.vm.live);
         Ok((created?, ex))
@@ -1277,28 +1275,6 @@ mod tests {
         // A plain admission takes nothing over.
         let a = admit(run.path(), &dir, &id, res).unwrap();
         assert_eq!(a.reservation(), res);
-    }
-
-    #[test]
-    fn a_replaced_room_counts_only_what_it_holds_now() {
-        let run = tempfile::tempdir().unwrap();
-        let root = instances_dir(run.path());
-        std::fs::create_dir_all(&root).unwrap();
-        let ram = |bytes| Reservation::Ram { bytes, fc_pid: None };
-        let held = hold_room(run.path(), ram(3 << 20)).unwrap();
-        assert_eq!(outstanding_here(&root, &[]), (0, 3 << 20));
-        // A staging file allocated: only the tmpfs hot tier's part stays held.
-        let held = replace_room(run.path(), held, ram(1 << 20)).unwrap();
-        assert_eq!(outstanding_here(&root, &[]), (0, 1 << 20));
-        assert_eq!(
-            std::fs::read_dir(&root).unwrap().count(),
-            1,
-            "the old one is gone"
-        );
-        let held = replace_room(run.path(), held, ram(0)).unwrap();
-        assert_eq!(outstanding_here(&root, &[]), (0, 0));
-        drop(held);
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
 
     #[test]

@@ -153,7 +153,11 @@ impl PausedVm for FakePaused {
     fn pause_ms(&self) -> f64 {
         0.5
     }
-    fn snapshot_and_kill(self: Box<Self>, dst: &StagingDir) -> Result<(SnapshotFiles, Exited)> {
+    fn snapshot_and_kill(
+        self: Box<Self>,
+        dst: &StagingDir,
+        dumped: &mut dyn FnMut(),
+    ) -> Result<(SnapshotFiles, Exited)> {
         let vm = self.0;
         vm.calls.lock().unwrap().snapshots += 1;
         if vm.fail == Fail::Snapshot {
@@ -166,6 +170,7 @@ impl PausedVm for FakePaused {
             std::fs::write(&p, b"pages-meta").unwrap();
             p
         });
+        dumped();
         Ok((
             SnapshotFiles {
                 vmstate: dst.vmstate(),
@@ -1390,6 +1395,8 @@ fn a_checkpoint_of_the_snapshot_is_never_a_cache_hit() {
             nonzero_bytes: first.manifest.artifacts.mem.nonzero_bytes,
             hot_kind,
             hot_path: &hot,
+            plan: crate::checkpoint::PLANS[0],
+            changed_bytes: 0,
             log_offset: None,
             guest_uptime_ms: None,
             slot: 0,

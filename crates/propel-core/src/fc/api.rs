@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 /// Largest response accepted (instance info and errors are a few hundred bytes).
 pub const MAX_RESPONSE: usize = 1 << 20;
 
+/// How often a request waiting for its answer asks whether to give up.
+const STOP_POLL: Duration = Duration::from_millis(200);
+
 #[derive(Debug)]
 pub enum FcError {
     Io {
@@ -143,15 +146,28 @@ impl FcApi {
     }
 
     pub fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Response, FcError> {
+        self.request_unless(method, path, body, &|| false)
+    }
+
+    /// [`FcApi::request`], given up as soon as `stop` says so (asked every [`STOP_POLL`]).
+    fn request_unless(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Response, FcError> {
         let request = format!("{method} {path}");
         let io = |err| FcError::Io {
             request: request.clone(),
             err,
         };
         let mut s = UnixStream::connect(&self.sock).map_err(io)?;
-        s.set_read_timeout(Some(self.timeout)).map_err(io)?;
+        s.set_read_timeout(Some(self.timeout.min(STOP_POLL)))
+            .map_err(io)?;
         s.set_write_timeout(Some(self.timeout)).map_err(io)?;
         s.write_all(&encode(method, path, body)).map_err(io)?;
+        let deadline = Instant::now() + self.timeout;
         let mut raw = Vec::with_capacity(512);
         let mut buf = [0u8; 4096];
         loop {
@@ -163,6 +179,15 @@ impl FcApi {
             let n = match s.read(&mut buf) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    if stop() {
+                        return Err(io(io::Error::new(io::ErrorKind::Interrupted, "stopped")));
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(io(e));
+                    }
+                    continue;
+                }
                 Err(e) => return Err(io(e)),
             };
             if n == 0 {
@@ -175,8 +200,14 @@ impl FcApi {
         }
     }
 
-    fn checked(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Response, FcError> {
-        let r = self.request(method, path, body)?;
+    fn checked(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Response, FcError> {
+        let r = self.request_unless(method, path, body, stop)?;
         if (200..300).contains(&r.status) {
             Ok(r)
         } else {
@@ -189,18 +220,28 @@ impl FcApi {
     }
 
     pub fn put(&self, path: &str, body: &Value) -> Result<(), FcError> {
-        self.checked("PUT", path, Some(body)).map(drop)
+        self.put_unless(path, body, &|| false)
+    }
+
+    /// [`FcApi::put`], given up as soon as `stop` says so.
+    pub fn put_unless(&self, path: &str, body: &Value, stop: &dyn Fn() -> bool) -> Result<(), FcError> {
+        self.checked("PUT", path, Some(body), stop).map(drop)
     }
 
     /// `PATCH /vm {"state": "Paused"}`: the only state change this client can make. There is
     /// no call that moves a VM back to running.
     pub fn pause(&self) -> Result<(), FcError> {
-        self.checked("PATCH", "/vm", Some(&serde_json::json!({ "state": "Paused" })))
-            .map(drop)
+        self.checked(
+            "PATCH",
+            "/vm",
+            Some(&serde_json::json!({ "state": "Paused" })),
+            &|| false,
+        )
+        .map(drop)
     }
 
     pub fn get(&self, path: &str) -> Result<Value, FcError> {
-        let r = self.checked("GET", path, None)?;
+        let r = self.checked("GET", path, None, &|| false)?;
         serde_json::from_slice(&r.body).map_err(|e| FcError::Malformed {
             request: format!("GET {path}"),
             why: e.to_string(),

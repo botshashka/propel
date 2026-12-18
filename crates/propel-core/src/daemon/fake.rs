@@ -87,6 +87,8 @@ pub struct FakeState {
     pub last_checkpoint: Option<CheckpointRequest>,
     /// Set: a checkpoint's forks fail with this (the snapshot and successor still succeed).
     pub fork_error: Option<propel_proto::error::ErrorObject>,
+    /// Set: a checkpoint reports this memory plan (default: the fast one, fresh and in RAM).
+    pub checkpoint_memory: Option<propel_proto::api::CheckpointMemory>,
     /// The daemon has no object store: push, pull and `prune --remote` are refused.
     pub remote_unset: bool,
     /// Background pushes `health` reports.
@@ -1051,6 +1053,14 @@ impl Backend for FakeBackend {
                 total: Some(1000.0),
                 ..CheckpointTimings::default()
             },
+            memory: Some(
+                s.checkpoint_memory
+                    .unwrap_or(propel_proto::api::CheckpointMemory {
+                        hot: propel_proto::api::CheckpointHot::Fresh,
+                        staging: propel_proto::api::CheckpointStaging::Ram,
+                        changed_bytes: 1 << 30,
+                    }),
+            ),
         })
     }
 

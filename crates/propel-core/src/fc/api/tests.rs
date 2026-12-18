@@ -184,6 +184,30 @@ fn connection_failures_and_waiting_for_the_socket() {
 }
 
 #[test]
+fn a_request_waits_past_its_polls_until_its_answer_a_stop_or_its_timeout() {
+    let d = tempfile::tempdir().unwrap();
+    let sock = d.path().join("api.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    // Answers the first request only after several polls, the others never.
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        std::thread::sleep(STOP_POLL * 3);
+        s.write_all(&golden("put-204-no-content.http")).unwrap();
+        [l.accept().unwrap(), l.accept().unwrap()]
+    });
+    let body = json!({});
+    let patient = FcApi::new(&sock, Duration::from_secs(60));
+    patient.put_unless("/x", &body, &|| false).unwrap();
+    let t0 = Instant::now();
+    let e = patient.put_unless("/x", &body, &|| true).unwrap_err();
+    assert!(e.to_string().contains("stopped"), "{e}");
+    let hasty = FcApi::new(&sock, STOP_POLL * 2);
+    hasty.put_unless("/x", &body, &|| false).unwrap_err();
+    assert!(t0.elapsed() < Duration::from_secs(30));
+    drop(server.join().unwrap());
+}
+
+#[test]
 fn an_unconnectable_path_fails_at_once_instead_of_waiting_out_the_timeout() {
     // sun_path holds 108 bytes on Linux (104 on macOS); a longer path can never connect.
     let d = tempfile::tempdir().unwrap();

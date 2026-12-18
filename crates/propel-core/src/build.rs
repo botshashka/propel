@@ -1301,7 +1301,7 @@ impl Builder<'_> {
         }
         let paused = vm.pause()?;
         timings.insert("pause".to_owned(), paused.pause_ms());
-        let (files, _exited) = paused.snapshot_and_kill(&shm)?;
+        let (files, _exited) = paused.snapshot_and_kill(&shm, &mut || {})?;
         drop((room, copy_room));
         timings.insert("snapshot_create".to_owned(), files.create_ms);
 
@@ -1317,6 +1317,7 @@ impl Builder<'_> {
         let hot_guard = HotGuard {
             path: Some(hot_dst.clone()),
             kind: self.hot_kind.clone(),
+            store: self.store,
             env: self.hot_env,
         };
         let hot = snapshots::hot::install(self.hot_env, &self.hot_kind, &files.mem, &hot_dst)?;
@@ -1543,6 +1544,7 @@ fn new_manifest(t: Taken<'_>) -> Manifest {
 struct HotGuard<'a> {
     path: Option<PathBuf>,
     kind: HotKind,
+    store: &'a Store,
     env: &'a dyn HotEnv,
 }
 
@@ -1555,8 +1557,7 @@ impl HotGuard<'_> {
 impl Drop for HotGuard<'_> {
     fn drop(&mut self) {
         if let Some(p) = self.path.take() {
-            let _ = std::fs::remove_file(p);
-            self.env.release(&self.kind);
+            snapshots::remove_hot_file(self.store, &p, &self.kind, self.env);
         }
     }
 }

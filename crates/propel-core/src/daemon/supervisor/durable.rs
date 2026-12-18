@@ -845,7 +845,7 @@ impl Inner {
         // The staging copy of guest memory is RAM (tmpfs) until it is compressed: admitted
         // before the pause, idle hot tiers evicted on a shortfall, or the VM goes back to
         // `ready`. Held until the VM is gone.
-        let staging_ram = (u64::from(mem_mib) << 20) + instance::VMSTATE_ROOM;
+        let staging_ram = instance::dump_bytes(u64::from(mem_mib) << 20);
         let room =
             match self
                 .hot_env()
@@ -868,7 +868,9 @@ impl Inner {
         let t = Instant::now();
         let paused = live.into_vm(mem_mib).pause().map_err(|e| (None, e))?;
         phase(HibernatePhase::Snapshot, None);
-        let (files, _) = paused.snapshot_and_kill(&staging).map_err(|e| (None, e))?;
+        let (files, _) = paused
+            .snapshot_and_kill(&staging, &mut || {})
+            .map_err(|e| (None, e))?;
         // The VM is gone and the copy is in `MemAvailable` itself.
         drop(room);
         timings.snapshot = Some(crate::boot::ms(t.elapsed()));

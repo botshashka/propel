@@ -426,6 +426,7 @@ as an empty list).
 | `blobs` | `HEAD` / `GET` / `POST /v1/blobs` | yes | yes |
 | `guest.renew_entropy` | every restore renews the guest kernel's and the JVM's random state | yes | yes |
 | `instances.checkpoint` | `POST /v1/instances/{id}/checkpoint` (`propel-engine snap`) | yes | no |
+| `instances.checkpoint_lean` | on a host with 2 MiB pages, a checkpoint short of memory stages on disk, or takes over its parent snapshot's hot tier, before it is refused; every answer says what it took ([`memory`](#post-v1instancesidcheckpoint)) | yes | no |
 | `instances.clock_offset` | `clock_offset_ms` on `POST /v1/instances` | yes | no |
 | `instances.metadata` | `PUT /v1/instances/{id}/metadata` and the guest [metadata service](#metadata-service) | yes | yes |
 | `networks` | `/v1/networks`: one-way [network groups](#network-groups) | yes | yes |
@@ -509,9 +510,9 @@ resident agent). On a Linux host with `--host http://127.0.0.1:7171`:
   "token_file": "/var/lib/propel/api-token",
   "engine": {"version": "0.2.0", "build_id": "1e7c19e00000"},
   "backend": "firecracker",
-  "features": ["blobs", "guest.renew_entropy", "instances.checkpoint", "instances.clock_offset",
-               "instances.metadata", "networks", "plugins.resolve", "snapshots.prune_grace",
-               "snapshots.remote", "snapshots.wait_capacity", "volumes"]
+  "features": ["blobs", "guest.renew_entropy", "instances.checkpoint", "instances.checkpoint_lean",
+               "instances.clock_offset", "instances.metadata", "networks", "plugins.resolve",
+               "snapshots.prune_grace", "snapshots.remote", "snapshots.wait_capacity", "volumes"]
 }
 ```
 
@@ -1309,16 +1310,16 @@ is the volume; hibernate it instead).
 |---|---|---|---|
 | `name` | string | `<snapshot name>-snap-<n>` | the new snapshot's name; the auto name takes the lowest free `n` and counts on from a checkpoint's base (`lobby-snap-1` → `lobby-snap-2`); `snap-<n>` for an unnamed snapshot. A build never takes a checkpoint as its cached snapshot, whatever its name |
 | `spawn` | integer | `0` | forks: `0..=64` more instances restored from the new snapshot, named `<name>-<n>`, with the instance's metadata |
-| `timeout_ms` | integer | `30000` | bounds the wait for capacity and each restore's wait for SLP |
+| `timeout_ms` | integer | `30000` | bounds each wait of its own: for capacity, for the players to leave, then for the successor's and each fork's SLP. Not writing the memory out, which takes as long as [its plan](#a-checkpoints-memory) does |
 | `prep` | bool | `false` | prep the guest (GC, drop caches) before the drain, as a build does: may shrink the disk tier (hardly with a snapshot built with `snapshot.prep = false`, whose kernel runs without `init_on_free=1`), adds 1–2 s to the request, never to the blink |
 | `restore_successor` | bool | `true` | `false`: no instance carries on. The old one ends with its snapshot, its players are disconnected and its slot is free; `spawn` forks start all the same |
 
 **Pipeline.** Everything is admitted **before anyone is touched**: a priority capacity turn (what the
-old VM frees goes to its successor alone), the hot tier (a hugetlbfs file is created and its pages
-taken), the staging copy of the memory, the forks' memory and free slots for them (checked, not
+old VM frees goes to its successor alone), a [memory plan](#a-checkpoints-memory) for the hot tier
+and the staging copy, the forks' memory and free slots for them (checked, not
 held: forks that lose that room to a spawn meanwhile come back as `fork_error`). A shortfall is
 `503 capacity_exhausted` with the instance untouched. The staging file is then preallocated at
-its full size (`timings_ms.stage`; on a hugetlbfs host in `/run/propel/dump`, a tmpfs mounted
+its full size (`timings_ms.stage`; in RAM on a hugetlbfs host in `/run/propel/dump`, a tmpfs mounted
 `huge=always` when the kernel allows it, plain tmpfs otherwise), and with `prep` the guest is
 prepped, all before anyone is touched. Then the slot is reserved for the successor
 and drained exactly like a [zero-kick reset](#post-v1instancesidreset): new connections held
@@ -1338,17 +1339,47 @@ free before the forks start.
 
 | field | type | |
 |---|---|---|
-| `snapshot` | [Snapshot](#snapshot) | the new one: `lifecycle: "ephemeral"`, `lineage: {"kind": "checkpoint", "parent_snapshot", "instance", "metadata_version"}`, the recipe and identity of its parent, `stats.checkpoint_*_ms` |
+| `snapshot` | [Snapshot](#snapshot) | the new one: `lifecycle: "ephemeral"`, `lineage: {"kind": "checkpoint", "parent_snapshot", "instance", "metadata_version"}`, the recipe and identity of its parent, `stats.checkpoint_*_ms` and, as in `memory`, `stats.checkpoint_hot`, `checkpoint_staging` and `checkpoint_changed_bytes` |
 | `instance` | [Instance](#instance), optional | absent with `restore_successor: false`; else the successor: a new `ins_` id with the old `name`, `slot` and `ports`, `snapshot` the new one. Like a reset's, it carries `transferred` and `timings_ms.drain` when players were transferred |
 | `forks` | `[Instance]` | the forks, `[]` without `spawn` |
 | `fork_error` | [error object](#error-body), optional | the forks failed (all or none are kept); the snapshot and successor stand. The CLI exits with its code |
 | `transferred` | integer | players sent `minecraft:transfer` (`transfer` on Fabric and a vanilla jar; always 0 for a Velocity proxy) |
 | `timings_ms` | object | `admit`, `stage`, `prep` (with `prep: true`), `drain`, `snapshot`, `hot`, `commit`, `restore` and `blink` (the slot's dark time: drain → successor ready; both only with a successor) and `total`, in ms; each optional |
+| `memory` | object, optional | the [memory plan](#a-checkpoints-memory) it took: `hot` (`"fresh"` or `"parent"`), `staging` (`"ram"` or `"disk"`) and `changed_bytes`, the bytes written into the hot tier (for `"parent"`, only what differs). Absent from a daemon without the feature `instances.checkpoint_lean` |
+
+#### A checkpoint's memory
+
+The new snapshot needs a hot tier, and its memory a place to be dumped to. With `mem` the guest's
+memory, the first of these that fits is taken:
+
+| `hot` | `staging` | takes, besides the forks' | |
+|---|---|---|---|
+| `fresh` | `ram` | `mem` of 2 MiB pages and `mem` + 16 MiB of RAM | the fast way: what a host with room always does |
+| `fresh` | `disk` | `mem` of 2 MiB pages and `mem` of the store's disk | |
+| `parent` | `ram` | `mem` + 16 MiB of RAM | |
+| `parent` | `disk` | `mem` of the store's disk | no new memory at all |
+
+The parent snapshot's hot tier is kept first, then speed counts. Before any of them is given up, the
+idle hot tiers of other snapshots are evicted for it.
+
+- **`fresh`** is a new hot file beside the parent snapshot's.
+- **`parent`** takes over the hot file the instance was restored from, rewritten where its memory
+  differs. The parent snapshot stays, with its disk tier only (`hot_state: "none"`), and re-warms
+  from it when next restored. Only when that disk tier is ready (a pending one is finished first)
+  and no other live instance restores from the parent; otherwise the refusal says why it wasn't.
+- **`disk`** stages the dump under `snapshots/.staging/`, so the blink takes as long as the disk needs
+  to write and read back `mem`: seconds rather than tenths of one. It leaves at least 512 MiB of
+  that disk free, and needs a filesystem that can allocate space ahead (ext4 and XFS can).
+
+On a host without 2 MiB pages the hot tier is RAM, which the staging copy becomes: it is always
+`fresh` + `ram`, for `mem` + 16 MiB of RAM in all.
 
 **Failures.** Refused before the pause (players still listed, the guest's control channel gone, a
-stop), the instance stays `ready` and its slot's held connections are let in. After the pause, the
+stop), the instance stays `ready`, its slot's held connections are let in and a hot tier it took
+over goes back to the parent snapshot. After the pause, the
 VM is gone: the slot's gate is idled (held clients are closed, never left hanging), the staging
-files and an uncommitted hot tier removed, and the instance is listed (`ls --all`) as `failed`
+files and an uncommitted hot tier removed (one taken over still goes back if nothing was written to
+it yet; else the parent re-warms from its disk tier), and the instance is listed (`ls --all`) as `failed`
 with the error. A committed snapshot
 whose successor fails to restore stays (`500 restore_failed`; spawn it to retry).
 
@@ -1869,7 +1900,7 @@ newer writer added are preserved. The API adds:
 | `eligible` | bool | restorable on this host now |
 | `ineligible_reasons` | `[IneligibleReason]` | empty when eligible |
 | `cached` | bool, optional | `POST /v1/snapshots` only: an identical eligible snapshot was returned. Omitted when `false` |
-| `hot_state` | `"present"` \| `"missing"` \| `"none"` | `missing`: evicted (for example by a reboot). A spawn rehydrates it from the disk tier |
+| `hot_state` | `"present"` \| `"missing"` \| `"none"` | `missing`: recorded, but its file is gone (a reboot). `none`: evicted, or handed over to a [checkpoint](#a-checkpoints-memory). Either way a spawn re-warms it from the disk tier |
 | `bytes` | integer | bytes it occupies (its directory plus its hot file) |
 | `last_restored_at` | string, optional | RFC 3339 UTC, nanoseconds (like `created_at`): when an instance restored from it last came up — a spawn, reset or checkpoint once ready, or a wake that restored a hibernate snapshot. Absent when none has (a build is not a restore). Kept across daemon restarts, gone with the snapshot. To evict the least recently used, order by `last_restored_at`, else `created_at`, as the daemon's own hot-tier eviction does |
 | `lock` | object, optional | `POST /v1/snapshots` only: this resolution's `propel.lock` |
