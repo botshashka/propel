@@ -176,8 +176,7 @@ in `clippy.toml`, `xtask/src/policy.rs` or a hook, with only a pointer here.
 This repository and its full history are public. Tracked files and commits must never contain:
 
 - local home directories (a macOS `Users`, real Linux or Windows `C:\Users` home; fixtures like `/home/u` are fine);
-- real names or personal email addresses — commits are authored as
-  `botshashka <65119511+botshashka@users.noreply.github.com>` (repo-local `git config`);
+- real names or private personal email addresses (configure your public or GitHub noreply identity via repo-local `git config`);
 - references to private notes or unpublished research by path or filename (cite results inline,
   e.g. "[CF] 44–100 ms").
 
