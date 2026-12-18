@@ -116,12 +116,12 @@ pub fn ls_lines(rows: &[Row], s: Style, verbose: bool, now: jiff::Timestamp) -> 
                 None if r.memory_mib > 0 => human_bytes(u64::from(r.memory_mib) << 20),
                 None => "–".into(),
             };
+            // A daemon clock ahead of this one's gives no age: the time itself, then.
             let restored = match r.last_restored_at {
                 None => Cell::new("–", Paint::Dim),
-                Some(t) if verbose => Cell::plain(t.strftime("%Y-%m-%d %H:%M").to_string()),
-                Some(t) => match ui::since_ts(t, now) {
-                    a if a == "–" => Cell::new(a, Paint::Dim),
-                    a => Cell::new(format!("{a} ago"), Paint::Dim),
+                Some(t) => match ui::ago(t, now).filter(|_| !verbose) {
+                    Some(a) => Cell::new(format!("{a} ago"), Paint::Dim),
+                    None => Cell::plain(ui::stamp(t)),
                 },
             };
             let expires = if let Some(e) = &r.error {
@@ -129,7 +129,7 @@ pub fn ls_lines(rows: &[Row], s: Style, verbose: bool, now: jiff::Timestamp) -> 
             } else if r.state == SnapshotState::Ready.as_str() && !r.eligible {
                 Cell::new(format!("stale ({})", r.ineligible.join(", ")), Paint::Warn)
             } else if verbose {
-                Cell::plain(r.expires_at.strftime("%Y-%m-%d %H:%M").to_string())
+                Cell::plain(ui::stamp(r.expires_at))
             } else {
                 let u = ui::until(r.expires_at, now);
                 let p = if u == "expired" { Paint::Warn } else { Paint::Dim };

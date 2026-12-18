@@ -912,17 +912,22 @@ pub fn pin_hot(
     crate::instance::with_eviction(|| ensure_hot(store, m, want, env, &mut room), evict)
 }
 
-/// Records that an instance restored from snapshot `id` came up now: the mtime of its
-/// [`store::RESTORED`] file (`last_restored_at`), set in place — no temp file, no fsync — and
-/// never creating the dir of a snapshot removed meanwhile. Best effort: a failure is logged.
+/// Records that an instance restored from snapshot `id` came up now ([`mark_restored_at`]).
 pub fn mark_restored(store: &Store, id: &str) {
+    mark_restored_at(store, id, std::time::SystemTime::now());
+}
+
+/// Records a restore of snapshot `id` at `at`: the mtime of its [`store::RESTORED`] file
+/// (`last_restored_at`), set in place — no temp file, no fsync — and never creating the dir of a
+/// snapshot removed meanwhile. Best effort: a failure is logged.
+pub fn mark_restored_at(store: &Store, id: &str, at: std::time::SystemTime) {
     let p = store.snapshot_dir(id).join(store::RESTORED);
     let r = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .open(&p)
-        .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        .and_then(|f| f.set_modified(at));
     if let Err(e) = r {
         crate::logln!("propel-engine serve: {id}: its restore not recorded ({e})");
     }
@@ -936,30 +941,38 @@ pub fn last_restored(store: &Store, id: &str) -> Option<Timestamp> {
     Timestamp::try_from(t).ok()
 }
 
-/// The snapshot a daemon's start pre-warms: the ephemeral one last restored from
-/// ([`last_restored`]), else (none ever was) the newest — if it is ready, eligible here, its hot
-/// tier missing and its disk tier ready (a re-warm is all it needs). `None` when there is nothing
-/// to do.
+/// When snapshot `m` was last used: its last restore ([`last_restored`]), else its creation. The
+/// pre-warm takes the most recently used; eviction drops the least recently used first.
+pub fn last_used(store: &Store, m: &Manifest) -> Timestamp {
+    last_restored(store, &m.id).map_or(m.created_at, |t| t.max(m.created_at))
+}
+
+/// Orders `ms` by [`last_used`], least recent first (ties: the older first).
+fn by_last_used(store: &Store, ms: impl IntoIterator<Item = Manifest>) -> Vec<Manifest> {
+    let mut v: Vec<(Timestamp, Manifest)> = ms.into_iter().map(|m| (last_used(store, &m), m)).collect();
+    v.sort_by(|(ta, a), (tb, b)| ta.cmp(tb).then_with(|| newest_first(b, a)));
+    v.into_iter().map(|(_, m)| m).collect()
+}
+
+/// Of `ms`, the snapshot a pre-warm considers: the most recently used ([`last_used`]) that a
+/// re-warm could serve (ephemeral, its disk tier ready). Whether it needs one is the caller's.
+pub fn prewarm_candidate(store: &Store, ms: impl IntoIterator<Item = Manifest>) -> Option<Manifest> {
+    // A hibernate snapshot's wake restores it from its chunks, never from a hot tier.
+    let ms = ms
+        .into_iter()
+        .filter(|m| m.lifecycle != crate::manifest::Lifecycle::Durable && disk_ready(m));
+    by_last_used(store, ms).pop()
+}
+
+/// The snapshot a daemon's start pre-warms: the most recently used one a re-warm could serve
+/// ([`prewarm_candidate`]) — if it is ready, eligible here and its hot tier missing (a re-warm is
+/// all it needs). The most recent or nothing: an older snapshot isn't worth the room.
 pub fn prewarm_pick(store: &Store, host: Option<&HostFacts>, now: Timestamp) -> Option<Manifest> {
-    let wanted = |m: &Manifest| {
+    prewarm_candidate(store, list(store).ok()?.into_iter().filter_map(Entry::ok)).filter(|m| {
         m.state == SnapshotState::Ready
             && hot_state(m) != HotState::Present
-            && disk_ready(m)
             && eligibility(store, m, host, now).is_eligible()
-    };
-    let all = list(store).ok()?.into_iter().filter_map(Entry::ok);
-    // A hibernate snapshot's wake restores it from its chunks, never from a hot tier.
-    let mut all: Vec<Manifest> = all
-        .filter(|m| m.lifecycle != crate::manifest::Lifecycle::Durable)
-        .collect();
-    all.sort_by(newest_first);
-    // The last restored one, or nothing: an older snapshot isn't worth the room.
-    let last = all
-        .iter()
-        .filter_map(|m| Some((last_restored(store, &m.id)?, m)))
-        .max_by_key(|(t, _)| *t)
-        .map(|(_, m)| m);
-    last.or(all.first()).filter(|m| wanted(m)).cloned()
+    })
 }
 
 /// The daemon start's pre-warm of snapshot `id` as `kind` ([`warm`], images trusted by stamp):
@@ -1065,7 +1078,7 @@ pub(crate) fn hot_evictable_as(m: &Manifest, kind: Option<&HotKind>) -> bool {
 }
 
 /// The hugetlbfs hot tiers that can go ([`hot_evictable_as`]) and no live instance restores from,
-/// oldest first.
+/// least recently used ([`last_used`]) first.
 pub fn evictable_hot(store: &Store) -> Vec<Evictable> {
     evictable_as(store, Some(&HotKind::Hugetlbfs))
 }
@@ -1074,18 +1087,18 @@ fn evictable_as(store: &Store, kind: Option<&HotKind>) -> Vec<Evictable> {
     idle_hot(store, |m| hot_evictable_as(m, kind))
 }
 
-/// The hot tiers `keep` admits that no live instance restores from, oldest first. An instance
-/// still queued for capacity uses none ([`crate::instance::hot_users_in`]).
+/// The hot tiers `keep` admits that no live instance restores from, least recently used
+/// ([`last_used`]) first. An instance still queued for capacity uses none
+/// ([`crate::instance::hot_users_in`]).
 fn idle_hot(store: &Store, keep: impl Fn(&Manifest) -> bool) -> Vec<Evictable> {
     let instances = crate::instance::list_here(&store.instances());
-    let mut v: Vec<Manifest> = list(store)
+    let idle = list(store)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|e| e.manifest.ok())
-        .filter(|m| keep(m) && crate::instance::hot_users_in(&instances, &m.id).next().is_none())
-        .collect();
-    v.sort_by(|a, b| newest_first(b, a));
-    v.into_iter()
+        .filter(|m| keep(m) && crate::instance::hot_users_in(&instances, &m.id).next().is_none());
+    by_last_used(store, idle)
+        .into_iter()
         .map(|m| Evictable {
             pages: crate::hugepool::pages_for_bytes(m.artifacts.mem.bytes),
             id: m.id,
@@ -1094,7 +1107,7 @@ fn idle_hot(store: &Store, keep: impl Fn(&Manifest) -> bool) -> Vec<Evictable> {
 }
 
 /// A running daemon short of room (a spawn, a build, a hibernate or a checkpoint): drops the
-/// oldest idle hot tier of either kind whose disk tier is ready — never one in `except` (what
+/// least recently used ([`last_used`]) idle hot tier of either kind whose disk tier is ready — never one in `except` (what
 /// the operation itself restores from), never one a live instance restores from or a restore
 /// holds, never a memory-only one. The caller holds the store lock (shared). Returns what went,
 /// `None` when nothing can.
@@ -1285,7 +1298,7 @@ pub fn drop_local_memory(
 }
 
 /// The daemon's start with less than `want` pages free beyond its hot snapshots (`free`):
-/// evicts the oldest hugetlbfs hot tiers that have a ready disk tier until `want` is free, so
+/// evicts the least recently used hugetlbfs hot tiers that have a ready disk tier until `want` is free, so
 /// Propel's own cache never keeps an instance (or the daemon) from starting. Never a
 /// memory-only snapshot, never one a live instance restores from. Takes the store lock
 /// (shared, not waited for); returns what was evicted — up to a failure too, which ends it

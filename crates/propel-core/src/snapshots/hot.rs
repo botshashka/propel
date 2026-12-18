@@ -920,7 +920,7 @@ impl SystemHot {
         }
         let instances = self.store.instances();
         // Propel's own cache never refuses a hot tier (a build's, a re-warm's, a checkpoint's):
-        // short of room, the oldest idle hot tier whose disk tier is ready goes and it tries
+        // short of room, the least recently used idle hot tier whose disk tier is ready goes and it tries
         // again. Evicted outside `hot.lock` (its release takes it); a tier whose lock its caller
         // holds (the one being re-warmed or converted) is never the one that goes.
         let attempt = || {

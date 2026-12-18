@@ -408,8 +408,8 @@ impl Inner {
         Ok(rx)
     }
 
-    /// A volume's VM thread: up (restore or cold boot), report (and record a restore on its
-    /// snapshot, [`crate::snapshots::mark_restored`]), hold; hibernate on request.
+    /// A volume's VM thread: up (restore or cold boot; a restore recorded on its snapshot first,
+    /// [`crate::snapshots::mark_restored`]), report, hold; hibernate on request.
     fn durable_main(self: Arc<Self>, s: Start) {
         let Start {
             boot,
@@ -465,12 +465,12 @@ impl Inner {
             Ok((live, spec, restored)) => {
                 mem_backing = spec.memory_backing;
                 mem_mib = spec.mem_mib;
-                let r = live.record().clone();
-                self.persist(&r);
-                ctl.report(&Ok(r.instance));
                 if restored {
                     crate::snapshots::mark_restored(&self.cfg.store, &spec.snapshot);
                 }
+                let r = live.record().clone();
+                self.persist(&r);
+                ctl.report(&Ok(r.instance));
                 self.hold_durable(live, &boot, &recorder, &ctl, spec.mem_mib)
             }
         };

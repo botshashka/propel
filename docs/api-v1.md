@@ -110,10 +110,10 @@ or the token file can't be read or written, the daemon exits before serving any 
   signal) then runs `systemctl poweroff --no-block`: the macOS Lima VM sleeps this way after
   30 minutes unused, so HTTP clients there see the API go away until a `propel-engine` command (or
   `propel-engine vm start`) wakes it, or `propel-engine vm config --idle-timeout off` keeps it up.
-- At start, the daemon pre-warms one snapshot in the background: the one last restored from (its
-  `last_restored_at`; hibernate snapshots aside), else, with none recorded, the newest, if its hot tier is missing (after a reboot) and its disk tier
-  is ready, and only if that hot tier and one instance of it fit beside everything else with
-  nothing evicted. A spawn, reset or checkpoint of another snapshot, a wake, a volume-backed spawn,
+- At start, the daemon pre-warms one snapshot in the background: of those a re-warm can serve
+  (not a hibernate snapshot, its disk tier ready), the one last used (its `last_restored_at`, else
+  its `created_at`), if its hot tier is missing (after a reboot), and only if that hot tier and
+  one instance of it fit beside everything else with nothing evicted. A spawn, reset or checkpoint of another snapshot, a wake, a volume-backed spawn,
   a hibernate, a build, `rm`, `prune`, `warm`, `volumes rm` or the shutdown cancels it between
   chunks, leaving nothing behind; a spawn of that snapshot waits for it and finds the hot tier
   ready. The log says `pre-warmed ID from its disk tier in N ms`. `propel-engine serve
@@ -1871,7 +1871,7 @@ newer writer added are preserved. The API adds:
 | `cached` | bool, optional | `POST /v1/snapshots` only: an identical eligible snapshot was returned. Omitted when `false` |
 | `hot_state` | `"present"` \| `"missing"` \| `"none"` | `missing`: evicted (for example by a reboot). A spawn rehydrates it from the disk tier |
 | `bytes` | integer | bytes it occupies (its directory plus its hot file) |
-| `last_restored_at` | string, optional | RFC 3339 UTC, nanoseconds (like `created_at`): when an instance restored from it last came up — a spawn, reset or checkpoint once ready, or a wake that restored a hibernate snapshot. Absent when none has (a build is not a restore). Kept across daemon restarts, gone with the snapshot. Order snapshots by it to evict the least recently used |
+| `last_restored_at` | string, optional | RFC 3339 UTC, nanoseconds (like `created_at`): when an instance restored from it last came up — a spawn, reset or checkpoint once ready, or a wake that restored a hibernate snapshot. Absent when none has (a build is not a restore). Kept across daemon restarts, gone with the snapshot. To evict the least recently used, order by `last_restored_at`, else `created_at`, as the daemon's own hot-tier eviction does |
 | `lock` | object, optional | `POST /v1/snapshots` only: this resolution's `propel.lock` |
 | `lock_changed` | bool, optional | `POST /v1/snapshots` only: write `lock` to `propel.lock`. Omitted when `false` |
 
