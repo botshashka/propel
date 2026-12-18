@@ -239,6 +239,8 @@ impl Resolver<'_> {
             })?;
         let sha256 = jar.sha256();
         let (_, bytes) = self.store.open_blob(&sha256)?;
+        // Its client fetches it next: a prune spares it meanwhile.
+        self.store.renew_blob(&sha256);
         Ok(ResolvedPlugin {
             filename: filename.to_owned(),
             sha256: format!("sha256:{sha256}"),

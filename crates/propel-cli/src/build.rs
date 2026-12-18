@@ -197,18 +197,30 @@ fn to_json<T: serde::Serialize>(v: &T) -> Result<serde_json::Value> {
 /// Uploads the blobs the daemon lacks (`HEAD` first, so a rebuild uploads nothing).
 /// Uploads the inputs the daemon lacks; `--json` shows only the daemon's own progress.
 fn upload(c: &Client, local: &LocalInputs, sp: &mut Spinner<'_>, json: bool) -> Result<()> {
-    for u in &local.uploads {
-        let sha = u.sha256.to_string();
-        if c.has_blob(&sha)? {
-            continue;
-        }
+    let mut put = |u: &propel_core::resolve::uploads::Upload| -> Result<()> {
         if !json {
             sp.advance(
                 "upload",
                 &format!("{} ({})", u.what, crate::snapshots::human_bytes(u.bytes)),
             );
         }
-        c.put_blob(&sha, &u.path, u.bytes)?;
+        c.put_blob(&u.sha256.to_string(), &u.path, u.bytes)
+    };
+    let mut uploaded = false;
+    for u in &local.uploads {
+        if !c.has_blob(&u.sha256.to_string())? {
+            put(u)?;
+            uploaded = true;
+        }
+    }
+    // After uploads, which may take long, every input is asked for again just before the
+    // build: each one's prune grace starts now (one a prune took meanwhile goes up again).
+    if uploaded {
+        for u in &local.uploads {
+            if !c.has_blob(&u.sha256.to_string())? {
+                put(u)?;
+            }
+        }
     }
     Ok(())
 }

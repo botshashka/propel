@@ -296,6 +296,9 @@ pub mod features {
     pub const PLUGINS_RESOLVE: &str = "plugins.resolve";
     /// Remote snapshot tiers: push, pull and restores paged from an object store.
     pub const SNAPSHOTS_REMOTE: &str = "snapshots.remote";
+    /// `grace_s` on `POST /v1/snapshots/prune`: unreferenced files are kept for a grace after
+    /// they were last written or asked for, so a prune can run beside other work.
+    pub const SNAPSHOTS_PRUNE_GRACE: &str = "snapshots.prune_grace";
     /// `wait_capacity_ms` on `POST /v1/snapshots`: a build waits for room in the capacity gate.
     pub const SNAPSHOTS_WAIT_CAPACITY: &str = "snapshots.wait_capacity";
     /// Volumes made and used (`POST /v1/volumes`, a spawn's volume), hibernate, wake and
@@ -303,12 +306,13 @@ pub mod features {
     pub const VOLUMES: &str = "volumes";
 
     /// What every backend offers.
-    pub const ALL_BACKENDS: [&str; 6] = [
+    pub const ALL_BACKENDS: [&str; 7] = [
         BLOBS,
         GUEST_RENEW_ENTROPY,
         INSTANCES_METADATA,
         NETWORKS,
         PLUGINS_RESOLVE,
+        SNAPSHOTS_PRUNE_GRACE,
         SNAPSHOTS_WAIT_CAPACITY,
     ];
     /// What only Firecracker offers: the daemon refuses each on gVisor (`env_unsupported`).
@@ -614,7 +618,15 @@ pub struct PruneRequest {
     /// goes only with no unexpired lease and while no known volume commits it.
     #[serde(skip_serializing_if = "is_false")]
     pub remote: bool,
+    /// Unreferenced recipes, images, blobs and caches changed less than this many seconds ago
+    /// are kept ([`features::SNAPSHOTS_PRUNE_GRACE`]); absent: [`DEFAULT_PRUNE_GRACE_S`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grace_s: Option<u64>,
 }
+
+/// The grace of a prune that names none: unreferenced files younger than this are kept, so an
+/// upload a build is about to use survives a prune beside it.
+pub const DEFAULT_PRUNE_GRACE_S: u64 = 600;
 
 impl PruneRequest {
     /// The request a client sends: every default removal asked for explicitly too
@@ -634,6 +646,11 @@ impl PruneRequest {
     /// Whether expired snapshots go.
     pub fn removes_expired(&self) -> bool {
         !self.keep_expired && self.expired != Some(false)
+    }
+
+    /// How recently changed an unreferenced file is kept.
+    pub fn grace(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.grace_s.unwrap_or(DEFAULT_PRUNE_GRACE_S))
     }
 
     /// Whether snapshots ineligible on this host for a reason but their expiry go.
@@ -1933,6 +1950,7 @@ mod tests {
                 "instances.metadata",
                 "networks",
                 "plugins.resolve",
+                "snapshots.prune_grace",
                 "snapshots.remote",
                 "snapshots.wait_capacity",
                 "volumes"
@@ -1946,6 +1964,7 @@ mod tests {
                 "instances.metadata",
                 "networks",
                 "plugins.resolve",
+                "snapshots.prune_grace",
                 "snapshots.wait_capacity"
             ]
         );
@@ -2228,8 +2247,12 @@ mod tests {
         assert_eq!(w.wait_capacity_ms, 90_000);
         let p: PruneRequest = serde_json::from_value(json!({})).unwrap();
         assert_eq!(p, PruneRequest::default());
-        // An empty body removes expired and stale snapshots too.
+        // An empty body removes expired and stale snapshots too, and keeps young unreferenced
+        // files for the default grace.
         assert!(p.removes_expired() && p.removes_stale() && p.contradiction().is_none());
+        assert_eq!(p.grace().as_secs(), DEFAULT_PRUNE_GRACE_S);
+        let g: PruneRequest = rt(json!({"dry_run":false,"verify":false,"grace_s":0}));
+        assert!(g.grace().is_zero(), "0: no grace");
         let _: PruneRequest =
             rt(json!({"expired":true,"stale":true,"keep_last":3,"dry_run":true,"verify":true}));
         let k: PruneRequest = rt(

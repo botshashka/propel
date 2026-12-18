@@ -1621,6 +1621,7 @@ async fn push_pull_and_remote_prune_go_to_the_object_store() {
         json!({"remote": true, "keep_last": 2}),
         json!({"remote": true, "verify": true}),
         json!({"remote": true, "keep_stale": true}),
+        json!({"remote": true, "grace_s": 60}),
     ] {
         let g = send(&r, "POST", "/v1/snapshots/prune", Some(bad), &[]).await;
         assert_eq!(g.code(), "invalid_argument");

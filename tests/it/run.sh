@@ -259,7 +259,7 @@ cmd_it1() {
   disk_ready "$id"
   sp snapshots rm "$fid" > /dev/null
   sp snapshots rm "$id" > /dev/null
-  sp --json snapshots prune > "$IT/it1-prune.json"
+  sp --json snapshots prune --grace 0s > "$IT/it1-prune.json"
   jq -e '.cold_ok' "$IT/it1.json" > /dev/null || die "IT-1: the cold build took ${cold} ms > 120000 ms"
   jq -e '.critical_path_ok' "$IT/it1.json" > /dev/null || die "IT-1: the snapshot critical path on a cached bake > 45000 ms"
 }
@@ -2514,7 +2514,7 @@ cmd_mac_smoke() {
   sp --json snapshots prune > "$IT/smoke-prune.json" || die "mac-smoke: prune"
   sp --json snapshots inspect "$id" > /dev/null || die "mac-smoke: the prune removed a current snapshot"
   sp snapshots rm "$id" > /dev/null
-  sp --json snapshots prune > /dev/null
+  sp --json snapshots prune --grace 0s > /dev/null
   log "mac-smoke: passed in $((($(mono_ms) - t0) / 1000)) s"
   cmd_percentiles "$IT/results.jsonl" >&2
 }

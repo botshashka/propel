@@ -120,6 +120,22 @@ impl Store {
         let bytes = f.metadata().map_err(|e| PropelError::io("read", &path, e))?.len();
         Ok((f, bytes))
     }
+    /// Marks blob `sha` as just asked for: its mtime is now, so a prune's grace
+    /// ([`crate::snapshots::prune`]) spares it as long as a fresh upload. Best effort (logged):
+    /// a blob that isn't there needs nothing. Unix only, where the daemon runs (Windows can't
+    /// stamp a file opened read-only).
+    pub fn renew_blob(&self, sha: &Sha256Hex) {
+        if cfg!(windows) {
+            return;
+        }
+        let path = self.blob(sha);
+        let r = std::fs::File::open(&path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        if let Err(e) = r
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            crate::logln!("propel: {} was not renewed: {e}", path.display());
+        }
+    }
     /// The index of blobs by sha512, the only digest Modrinth publishes: each file is named by a
     /// blob's sha512 and holds its sha256. Only a hint: an entry whose blob is gone counts for
     /// nothing.
@@ -493,7 +509,9 @@ impl<W: Write> Write for Hashing<W> {
 pub fn holders_of(how: LockKind) -> &'static str {
     match how {
         LockKind::Exclusive => "a snapshot or volume removal, prune or warm",
-        LockKind::Shared => "a build, upload, restore, checkpoint, hibernate or transfer in progress",
+        LockKind::Shared => {
+            "a build, blob upload or read, plugin resolve, restore, checkpoint, hibernate or transfer in progress"
+        }
     }
 }
 

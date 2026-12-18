@@ -1176,6 +1176,14 @@ fn snapshots_prune_and_warm_render_the_reports() {
         d.calls().last().unwrap(),
         r#"prune {"expired":true,"stale":false,"keep_stale":true,"dry_run":false,"verify":false}"#
     );
+    // A grace only when asked for (the daemon's default otherwise).
+    d.run(&["snapshots", "prune", "--grace", "0s"]);
+    assert_eq!(
+        d.calls().last().unwrap(),
+        r#"prune {"expired":true,"stale":true,"dry_run":false,"verify":false,"grace_s":0}"#
+    );
+    d.run(&["snapshots", "prune", "--grace", "1h"]);
+    assert!(d.calls().last().unwrap().ends_with(r#""grace_s":3600}"#));
     // The old flags, now the default, contradict their opt-outs.
     let r = d.run(&["snapshots", "prune", "--stale", "--keep-stale"]);
     assert_eq!(r.code, 2, "{}", r.err);
@@ -1256,6 +1264,9 @@ fn build_uploads_local_inputs_streams_progress_and_writes_the_lock() {
     let calls = d.calls();
     let puts = calls.iter().filter(|c| c.starts_with("put_blob ")).count();
     assert_eq!(puts, 2, "the jar and the file: {calls:?}");
+    // Each asked for before its upload and again after them all (its prune grace from then).
+    let heads = calls.iter().filter(|c| c.starts_with("open_blob ")).count();
+    assert_eq!(heads, 4, "{calls:?}");
     let req = d.fake.state().last_build.clone().unwrap();
     assert_eq!(req.name.as_deref(), Some("lp-demo"));
     assert_eq!(req.store, propel_proto::api::Store::Memory);
@@ -1349,6 +1360,20 @@ fn build_failures_keep_their_codes() {
         "only the first: {:?}",
         d.calls()
     );
+    // A store held past the wait refuses the HEAD, bodiless: still `in_use` for the store.
+    d.fake.state().fail.clear();
+    d.fake.state().fail.insert(
+        "open_blob",
+        propel_core::PropelError::InUse {
+            kind: "store".into(),
+            id: "/var/lib/propel".into(),
+            dependents: vec!["a prune".into()],
+        },
+    );
+    let r = d.run(&["--json", "build", p]);
+    assert_eq!((r.code, r.error().error.code), (2, ErrorCode::InUse));
+    assert_eq!(r.error().error.details.unwrap()["kind"], "store");
+    d.fake.state().fail.clear();
     // Recipe errors never reach the daemon.
     std::fs::write(dir.join("propel.toml"), "[server]\ntype = \"paper@26.3\"\n").unwrap();
     let before = d.calls().len();
@@ -2456,6 +2481,10 @@ fn snapshots_push_pull_and_prune_remote() {
         2
     );
     assert_eq!(d.run(&["snapshots", "prune", "--remote", "--verify"]).code, 2);
+    assert_eq!(
+        d.run(&["snapshots", "prune", "--remote", "--grace", "1m"]).code,
+        2
+    );
 
     // hibernate --push asks for the background upload.
     d.run(&["spawn", "lp-demo", "--volume", "w", "--name", "smp"]);

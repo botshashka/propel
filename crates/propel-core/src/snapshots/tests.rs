@@ -5,6 +5,22 @@ use crate::manifest::{Arch, FileDigest, ImageRef, ImageRole};
 use propel_proto::ErrorCode;
 use std::cell::RefCell;
 
+/// [`super::prune`] with no grace unless the request names one: fixtures are written now, while
+/// [`now`] is a fixed earlier date (the grace has its own tests).
+fn prune(
+    store: &Store,
+    req: &PruneRequest,
+    host: Option<&HostFacts>,
+    now: Timestamp,
+    env: &dyn HotEnv,
+) -> Result<PruneReport> {
+    let req = PruneRequest {
+        grace_s: req.grace_s.or(Some(0)),
+        ..req.clone()
+    };
+    super::prune(store, &req, host, now, env)
+}
+
 /// A store in a temp dir with one rootfs and one server image of known content.
 struct Fx {
     _tmp: tempfile::TempDir,
@@ -962,9 +978,7 @@ fn prune_flags_remove_expired_stale_superseded_and_corrupt() {
     assert_eq!(
         r.warnings
             .iter()
-            .filter(
-                |w| w.contains("built for the firecracker backend; `propel-engine snapshots rm` removes it")
-            )
+            .filter(|w| w.contains("built for the firecracker backend; removing it by id"))
             .count(),
         2,
         "{:?}",
@@ -1099,7 +1113,17 @@ fn prune_spares_unsupported_snapshots_and_refuses_keep_last_zero() {
     };
     let e = prune(s, &zero, None, now(), &PlainDirs).unwrap_err();
     assert_eq!(e.code(), ErrorCode::InvalidArgument);
-    assert!(e.to_string().contains("propel-engine snapshots rm"), "{e}");
+    assert!(e.to_string().contains("DELETE /v1/snapshots/{id}"), "{e}");
+    // A remote prune has no grace to take.
+    let remote = PruneRequest {
+        remote: true,
+        grace_s: Some(60),
+        ..PruneRequest::default()
+    };
+    assert_eq!(
+        check_prune(&remote).unwrap_err().code(),
+        ErrorCode::InvalidArgument
+    );
 }
 
 #[test]
@@ -2325,4 +2349,103 @@ fn two_spawns_queued_together_never_wait_on_each_other() {
 #[test]
 fn two_spawns_of_hot_snapshots_queued_together_never_wait_on_each_other() {
     two_spawns_queued_together(true);
+}
+
+/// Sets `p`'s mtime `ago` before now (a file or a directory).
+#[cfg(unix)]
+fn age(p: &Path, ago: std::time::Duration) {
+    std::fs::File::open(p)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - ago)
+        .unwrap();
+}
+
+// prune runs in the Linux daemon (its report names `/`-separated paths).
+#[cfg(unix)]
+#[test]
+fn prune_spares_unreferenced_files_younger_than_its_grace() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let live = fx.with_disk(Some("live"), 1, 1);
+    let hour = std::time::Duration::from_secs(3600);
+    // Unreferenced, all just written: an upload a build is about to use (with its index
+    // entries), an image, a recipe record, a patched Paperclip and a world.
+    let (young, old) = (Sha256Hex([7; 32]), Sha256Hex([9; 32]));
+    for b in [young, old] {
+        std::fs::write(s.blob(&b), b"blob").unwrap();
+    }
+    let h512 = |d: u8| crate::digest::Sha512Hex([d; 64]);
+    s.record_sha512(&h512(7), &young);
+    s.record_sha512(&h512(9), &old);
+    let (k_young, k_old) = (Digest([7; 32]), Digest([9; 32]));
+    for k in [k_young, k_old] {
+        std::fs::write(s.image(&k), b"image").unwrap();
+        std::fs::write(s.image_meta(&k), b"{}").unwrap();
+        std::fs::create_dir_all(s.recipe_dir(&k)).unwrap();
+        std::fs::create_dir_all(s.patched(&k)).unwrap();
+        std::fs::write(s.patched_meta(&k), b"{}").unwrap();
+    }
+    // The old ones were last written an hour ago. The young image is aged too, but not its
+    // record: one young keeps both.
+    age(&s.blob(&old), hour);
+    age(&s.sha512_index(&h512(9)), hour);
+    age(&s.image(&k_old), hour);
+    age(&s.image(&k_young), hour);
+    age(&s.image_meta(&k_old), hour);
+    age(&s.recipe_dir(&k_old), hour);
+    age(&s.patched(&k_old), hour);
+    age(&s.patched_meta(&k_old), hour);
+
+    // The default grace (what a client sends without one): the young ones stay, and the
+    // report says so. (Snapshots kept: the fixtures expire before the real clock.)
+    let dry = PruneRequest {
+        dry_run: true,
+        ..PruneRequest::new(true, true)
+    };
+    let now = Timestamp::now();
+    let r = super::prune(s, &dry, None, now, &PlainDirs).unwrap();
+    let o = k_old.file_stem();
+    let mut want = vec![
+        (format!("blobs/sha256/{old}"), PruneReason::Unreferenced),
+        (format!("blobs/sha512/{}", h512(9)), PruneReason::Unreferenced),
+        (format!("images/{o}.ext4"), PruneReason::Unreferenced),
+        (format!("images/{o}.json"), PruneReason::Unreferenced),
+        (format!("recipes/{o}"), PruneReason::Unreferenced),
+        (format!("patched/{o}"), PruneReason::Unreferenced),
+        (format!("patched/{o}.json"), PruneReason::Unreferenced),
+    ];
+    want.sort();
+    assert_eq!(reasons(&r), want);
+    let [w] = &r.warnings[..] else {
+        panic!("{:?}", r.warnings)
+    };
+    // The young blob (its index entry not counted), image and record, recipe, patched tree and
+    // record.
+    assert!(
+        w.starts_with("kept 6 unreferenced item(s)") && w.contains("last 600 s"),
+        "{w}"
+    );
+
+    // An hour later (the old ones two hours old), a grace of three keeps them all; one of 0
+    // none.
+    let later = now + jiff::SignedDuration::from_hours(1);
+    let three_hours = PruneRequest {
+        grace_s: Some(3 * 3600),
+        ..dry.clone()
+    };
+    let r = super::prune(s, &three_hours, None, later, &PlainDirs).unwrap();
+    assert!(r.removed.is_empty(), "{:?}", reasons(&r));
+    // A later one, the young ones an hour old: past the default grace.
+    let r = super::prune(s, &dry, None, later, &PlainDirs).unwrap();
+    assert_eq!(r.removed.len(), 2 * want.len(), "{:?}", reasons(&r));
+    let none = PruneRequest {
+        grace_s: Some(0),
+        ..PruneRequest::new(true, true)
+    };
+    let r = super::prune(s, &none, None, now, &PlainDirs).unwrap();
+    assert_eq!(r.removed.len(), 2 * want.len(), "{:?}", reasons(&r));
+    assert!(r.warnings.is_empty());
+    assert!(!s.blob(&young).exists() && s.lookup_sha512(&h512(7)).is_none());
+    assert!(s.blob(&Sha256Hex([1; 32])).exists(), "the live snapshot's");
+    assert_eq!(find(s, "live", None, now).unwrap(), live);
 }

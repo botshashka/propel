@@ -9,6 +9,11 @@
 //! Forward compatibility: a manifest this build can't read (a newer schema, an I/O error) or one
 //! with values it doesn't know is never removed by `prune`, and while one exists nothing it might
 //! reference (images, recipes, blobs) is collected either.
+//!
+//! A prune runs beside other work: builds and spawns hold the store, so it never sees their
+//! staging or removes what they use, and unreferenced files changed within its grace
+//! (`PruneRequest::grace_s`) are kept: an upload (or a `HEAD`, which renews it,
+//! [`Store::renew_blob`]) for a build that hasn't started yet.
 
 pub mod hot;
 pub mod stamp;
@@ -1578,13 +1583,19 @@ fn stale_fields(el: &crate::eligibility::Eligibility) -> Vec<&str> {
 pub fn check_prune(req: &PruneRequest) -> Result<()> {
     if req.keep_last == Some(0) {
         return Err(PropelError::InvalidArgument(
-            "--keep-last must be at least 1 (`propel-engine snapshots rm` removes a snapshot outright)"
+            "keep_last must be at least 1 (a snapshot is removed outright by id: `DELETE /v1/snapshots/{id}`)"
                 .into(),
         ));
     }
-    if req.remote && (req.keep_last.is_some() || req.verify || req.keep_expired || req.keep_stale) {
+    if req.remote
+        && (req.keep_last.is_some()
+            || req.verify
+            || req.keep_expired
+            || req.keep_stale
+            || req.grace_s.is_some())
+    {
         return Err(PropelError::InvalidArgument(
-            "a remote prune takes only `dry_run`: `keep_last`, `verify` and `keep_*` judge the local store"
+            "a remote prune takes only `dry_run`: `keep_last`, `verify`, `keep_*` and `grace_s` judge the local store"
                 .into(),
         ));
     }
@@ -1596,7 +1607,8 @@ pub fn check_prune(req: &PruneRequest) -> Result<()> {
 
 /// `snapshots prune`. Always removes leftovers of interrupted operations, snapshot dirs without
 /// a manifest or with a malformed one, `invalid` and lost (memory-only, hot file gone)
-/// snapshots, orphan hot files and unreferenced recipes, images and blobs; expired and stale
+/// snapshots, orphan hot files and unreferenced recipes, images and blobs (but those changed
+/// within `grace_s` of `now`); expired and stale
 /// (needs `host`) snapshots unless `keep_expired` / `keep_stale` (never another backend's:
 /// `vmm.name` differs). `keep_last` and `verify` remove more. A snapshot this build can't fully judge
 /// (a newer schema or unknown values) is never removed. The caller holds the store lock
@@ -1722,7 +1734,7 @@ pub fn prune(
                 // Another backend's (a host switched with `setup --backend`): it restores again
                 // once the host switches back, so only `snapshots rm` removes it.
                 warnings.push(format!(
-                    "kept {} (stale): built for the {} backend; `propel-engine snapshots rm` removes it",
+                    "kept {} (stale): built for the {} backend; removing it by id (`DELETE /v1/snapshots/{{id}}`) drops it",
                     m.id, m.fingerprint.vmm.name
                 ));
                 None
@@ -1828,7 +1840,9 @@ pub fn prune(
         }
     }
 
-    // 5. Unreferenced recipes, images and blobs: the blobs a live recipe's artifacts name.
+    // 5. Unreferenced recipes, images and blobs: the blobs a live recipe's artifacts name. One
+    // changed within the grace is spared (see the module docs).
+    let mut grace = Grace::new(now, req.grace());
     let live_recipes: HashSet<PathBuf> = survivors
         .iter()
         .map(|m| store.recipe_dir(&m.fingerprint.recipe_hash))
@@ -1840,7 +1854,11 @@ pub fn prune(
     for p in children(&store.recipes_dir()) {
         if !live_recipes.contains(&p) {
             if gc {
-                plan.path(p, PruneReason::Unreferenced);
+                if grace.young(&p) {
+                    grace.count(&p);
+                } else {
+                    plan.path(p, PruneReason::Unreferenced);
+                }
             }
             continue;
         }
@@ -1878,21 +1896,14 @@ pub fn prune(
             .filter(|p| p.parent() == Some(store.images_dir().as_path()))
             .filter_map(|p| Store::image_key(&file_name(p)))
             .collect();
-        for p in children(&store.images_dir()) {
-            if Store::image_key(&file_name(&p)).is_some_and(|k| !live_images.contains(&k)) {
-                plan.path(p, PruneReason::Unreferenced);
-            }
-        }
+        let images = children(&store.images_dir());
+        sweep_unreferenced(&mut plan, &mut grace, images, Store::image_key, &live_images);
     }
     if blob_gc {
-        for p in children(&store.blobs_dir()) {
-            if file_name(&p)
-                .parse::<Sha256Hex>()
-                .is_ok_and(|sha| !live_blobs.contains(&sha))
-            {
-                plan.path(p, PruneReason::Unreferenced);
-            }
-        }
+        // A young blob is as live as a referenced one: its index entries stay too.
+        let blobs = children(&store.blobs_dir());
+        let young = sweep_unreferenced(&mut plan, &mut grace, blobs, |n| n.parse().ok(), &live_blobs);
+        live_blobs.extend(young);
         // An index entry goes with the blob it names.
         let digest_entries = children(&store.sha512_index_dir())
             .into_iter()
@@ -1919,14 +1930,14 @@ pub fn prune(
     }
 
     if blob_gc {
-        for p in children(&store.patched_dir())
+        let caches = children(&store.patched_dir())
             .into_iter()
             .chain(children(&store.worlds_dir()))
-        {
-            if Store::cache_key(&file_name(&p)).is_some_and(|k| !live_caches.contains(&k)) {
-                plan.path(p, PruneReason::Unreferenced);
-            }
-        }
+            .collect();
+        sweep_unreferenced(&mut plan, &mut grace, caches, Store::cache_key, &live_caches);
+    }
+    if let Some(w) = grace.warning() {
+        warnings.push(w);
     }
 
     let freed_bytes = plan.items.iter().map(|(_, p)| p.bytes).sum();
@@ -1946,6 +1957,90 @@ pub fn prune(
         kept: survivors.into_iter().map(|m| m.id).collect(),
         warnings,
     })
+}
+
+/// Plans the removal of `paths` whose key (of their file name) isn't `live`, but those under a
+/// key one of whose paths changed within the grace: a file and its record (an image and its
+/// `.json`, a cache and its record) go or stay together. Returns the keys the grace kept.
+fn sweep_unreferenced<K: std::hash::Hash + Eq + Clone>(
+    plan: &mut Plan,
+    grace: &mut Grace,
+    paths: Vec<PathBuf>,
+    key: impl Fn(&str) -> Option<K>,
+    live: &HashSet<K>,
+) -> HashSet<K> {
+    let dead: Vec<(K, PathBuf)> = paths
+        .into_iter()
+        .filter_map(|p| key(&file_name(&p)).map(|k| (k, p)))
+        .filter(|(k, _)| !live.contains(k))
+        .collect();
+    let young: HashSet<K> = dead
+        .iter()
+        .filter(|(_, p)| grace.young(p))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for (k, p) in dead {
+        if young.contains(&k) {
+            grace.count(&p);
+        } else {
+            plan.path(p, PruneReason::Unreferenced);
+        }
+    }
+    young
+}
+
+/// A prune's grace: what changed after `cutoff` (none when the grace is 0) is kept, counted for
+/// the report's warning.
+struct Grace {
+    cutoff: Option<Timestamp>,
+    grace: std::time::Duration,
+    kept: u64,
+    bytes: u64,
+}
+
+impl Grace {
+    fn new(now: Timestamp, grace: std::time::Duration) -> Grace {
+        let cutoff = (!grace.is_zero()).then(|| {
+            jiff::SignedDuration::try_from(grace)
+                .ok()
+                .and_then(|g| now.checked_sub(g).ok())
+                .unwrap_or(Timestamp::MIN)
+        });
+        Grace {
+            cutoff,
+            grace,
+            kept: 0,
+            bytes: 0,
+        }
+    }
+
+    /// Whether `p` (not followed) changed within the grace.
+    fn young(&self, p: &Path) -> bool {
+        self.cutoff.is_some_and(|cutoff| {
+            std::fs::symlink_metadata(p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| Timestamp::try_from(t).ok())
+                .is_some_and(|t| t > cutoff)
+        })
+    }
+
+    /// Counts `p` as kept by the grace.
+    fn count(&mut self, p: &Path) {
+        self.kept += 1;
+        self.bytes += disk_usage(p);
+    }
+
+    fn warning(&self) -> Option<String> {
+        (self.kept > 0).then(|| {
+            format!(
+                "kept {} unreferenced item(s) ({} bytes, and their index entries) changed in the last {} s (grace_s); a later prune removes them",
+                self.kept,
+                self.bytes,
+                self.grace.as_secs()
+            )
+        })
+    }
 }
 
 /// The `patched/` and `worlds/` keys a build of `r` would use: its Paperclip patched against

@@ -305,13 +305,25 @@ fn offline_uses_the_lock_and_the_store_alone() {
     };
     refused(&offline(both.clone(), Some(&pins)), LP_URL, "is not in the store");
     refused(&offline(json!([foo()]), None), FOO_URL, "is not in the store");
-    store.ingest(LP, &Default::default()).unwrap();
+    let (lp, _) = store.ingest(LP, &Default::default()).unwrap();
     store.ingest(FOO, &Default::default()).unwrap();
+    assert!(store.blob(&lp).is_file());
+    // Stored an hour ago: the answer renews it, so a prune spares it until it is fetched.
+    #[cfg(unix)]
+    std::fs::File::open(store.blob(&lp))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
     let r = resolve(&store, &net, &offline(both.clone(), Some(&pins))).unwrap();
     assert_eq!(
         jars(&r).iter().map(|j| j.0).collect::<Vec<_>>(),
         ["LP.jar", "Foo-1.2.jar"]
     );
+    #[cfg(unix)]
+    {
+        let changed = std::fs::metadata(store.blob(&lp)).unwrap().modified().unwrap();
+        assert!(changed.elapsed().unwrap() < std::time::Duration::from_secs(60));
+    }
     // Which jar a version is, only Modrinth or a lock can say.
     refused(
         &offline(both, None),

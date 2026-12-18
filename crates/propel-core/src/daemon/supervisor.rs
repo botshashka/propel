@@ -1825,7 +1825,12 @@ impl Backend for Supervisor {
     }
 
     fn open_blob(&self, sha256: &Sha256Hex) -> Result<OpenBlob> {
-        let (f, bytes) = self.inner.cfg.store.open_blob(sha256)?;
+        let store = &self.inner.cfg.store;
+        // Under the store: a prune either removed it before (`404`) or runs after its grace
+        // was renewed. Once open it is read whole whatever removes it.
+        let _l = store.lock_shared()?;
+        let (f, bytes) = store.open_blob(sha256)?;
+        store.renew_blob(sha256);
         Ok(OpenBlob {
             bytes,
             data: Box::new(f),

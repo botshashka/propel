@@ -793,7 +793,8 @@ pub enum SnapshotsCmd {
         force: bool,
     },
     /// Remove leftovers, broken, unrestorable, expired and stale snapshots, and unreferenced
-    /// recipes, images and blobs. Never one a live instance, a volume or an asleep instance uses.
+    /// recipes, images and blobs (but those changed within the grace, 10m by default). Never one
+    /// a live instance, a volume or an asleep instance uses.
     Prune {
         /// Keep snapshots past their `expires_at`.
         #[arg(long, conflicts_with = "expired")]
@@ -819,9 +820,13 @@ pub enum SnapshotsCmd {
         /// chunk) and remove the corrupt ones.
         #[arg(long)]
         verify: bool,
+        /// Keep unreferenced recipes, images, blobs and caches changed this recently (an upload
+        /// a build is about to use); `0s` removes them all. Default: the daemon's, 10m.
+        #[arg(long, value_name = "DUR")]
+        grace: Option<HumanDuration>,
         /// Prune the daemon's object store instead: expired, superseded and interrupted remote
         /// snapshots go; never one with an unexpired lease or that a known volume commits.
-        #[arg(long, conflicts_with_all = ["keep_expired", "keep_stale", "keep_last", "verify"])]
+        #[arg(long, conflicts_with_all = ["keep_expired", "keep_stale", "keep_last", "verify", "grace"])]
         remote: bool,
     },
     /// Upload a snapshot to the daemon's object store (its manifest last), then record its
