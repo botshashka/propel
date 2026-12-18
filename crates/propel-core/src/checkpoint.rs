@@ -16,7 +16,7 @@
 //! ready and the checkpointed instance is its only user; the parent re-warms from its disk tier
 //! later, like an evicted tier, and the file is rewritten in place only where the memory
 //! differs, [`crate::snapshots::hot::refill`]). The dump is staged in RAM
-//! ([`CheckpointStaging::Ram`]: tmpfs, fast) or on the store's disk ([`CheckpointStaging::Disk`]:
+//! ([`DumpStaging::Ram`]: tmpfs, fast) or on the store's disk ([`DumpStaging::Disk`]:
 //! preallocated there, page cache the kernel reclaims, no RAM admitted). The first plan
 //! admitted wins: the parent's hot tier is kept first, then speed counts — Fresh+Ram (the fast
 //! path), Fresh+Disk, Parent+Ram, Parent+Disk. Every plan evicts the other idle hot tiers before
@@ -35,9 +35,7 @@ use crate::snapshots::{HotStays, Rehomed};
 use crate::store::Store;
 use crate::{PropelError, Result};
 use jiff::{SignedDuration, Timestamp};
-use propel_proto::api::{
-    CheckpointHot, CheckpointMemory, CheckpointRequest, CheckpointStaging, MAX_SPAWN_COUNT,
-};
+use propel_proto::api::{CheckpointHot, CheckpointMemory, CheckpointRequest, DumpStaging, MAX_SPAWN_COUNT};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -107,7 +105,7 @@ pub fn auto_name<'a>(parent: Option<&str>, taken: impl IntoIterator<Item = &'a s
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemPlan {
     pub hot: CheckpointHot,
-    pub staging: CheckpointStaging,
+    pub staging: DumpStaging,
 }
 
 /// Every plan, in the order a checkpoint tries them: the parent's hot tier (a cache) is kept
@@ -115,28 +113,29 @@ pub struct MemPlan {
 pub const PLANS: [MemPlan; 4] = [
     MemPlan {
         hot: CheckpointHot::Fresh,
-        staging: CheckpointStaging::Ram,
+        staging: DumpStaging::Ram,
     },
     MemPlan {
         hot: CheckpointHot::Fresh,
-        staging: CheckpointStaging::Disk,
+        staging: DumpStaging::Disk,
     },
     MemPlan {
         hot: CheckpointHot::Parent,
-        staging: CheckpointStaging::Ram,
+        staging: DumpStaging::Ram,
     },
     MemPlan {
         hot: CheckpointHot::Parent,
-        staging: CheckpointStaging::Disk,
+        staging: DumpStaging::Disk,
     },
 ];
 
 /// The plans a hot tier of `kind` has: all of [`PLANS`] on hugetlbfs. A tmpfs one is the RAM
 /// dump renamed, so staging it on disk would save nothing, and it is never handed over.
 pub fn plans(kind: &HotKind) -> &'static [MemPlan] {
-    match kind {
-        HotKind::Hugetlbfs => &PLANS,
-        _ => &PLANS[..1],
+    if crate::staging::disk_for(kind) {
+        &PLANS
+    } else {
+        &PLANS[..1]
     }
 }
 
@@ -153,7 +152,7 @@ impl MemPlan {
 
     /// Whether the dump is staged on the store's disk.
     pub fn on_disk(self) -> bool {
-        self.staging == CheckpointStaging::Disk
+        self.staging == DumpStaging::Disk
     }
 
     /// The plan as a checkpoint's answer reports it, with `changed_bytes` written into the hot
@@ -174,8 +173,8 @@ impl std::fmt::Display for MemPlan {
             CheckpointHot::Parent => "the parent's hot tier handed over",
         })?;
         f.write_str(match self.staging {
-            CheckpointStaging::Ram => ", the memory staged in RAM",
-            CheckpointStaging::Disk => ", the memory staged on disk",
+            DumpStaging::Ram => ", the memory staged in RAM",
+            DumpStaging::Disk => ", the memory staged on disk",
         })
     }
 }
@@ -201,12 +200,12 @@ pub fn plan_room(p: MemPlan, kind: &HotKind, mem: u64) -> PlanRoom {
         CheckpointHot::Parent => 0,
     };
     match p.staging {
-        CheckpointStaging::Ram => PlanRoom {
+        DumpStaging::Ram => PlanRoom {
             pages,
             ram: crate::instance::dump_bytes(mem),
             disk: 0,
         },
-        CheckpointStaging::Disk => PlanRoom {
+        DumpStaging::Disk => PlanRoom {
             pages,
             ram: 0,
             disk: mem,
@@ -315,24 +314,11 @@ impl Refused {
     /// The refusal a client sees: the last capacity refusal, its resource saying why the
     /// parent's hot tier wasn't handed over instead.
     fn into_error(self) -> PropelError {
-        match (self.room, self.parent) {
-            (
-                PropelError::CapacityExhausted {
-                    unit,
-                    resource,
-                    need,
-                    available,
-                    retry_after_s,
-                },
-                Some(why),
-            ) => PropelError::CapacityExhausted {
-                unit,
-                resource: format!("{resource}; the parent's hot tier can't be handed over: {why}"),
-                need,
-                available,
-                retry_after_s,
-            },
-            (e, _) => e,
+        match self.parent {
+            Some(why) => self
+                .room
+                .noting(format_args!("the parent's hot tier can't be handed over: {why}")),
+            None => self.room,
         }
     }
 }
@@ -389,8 +375,8 @@ fn try_plan<H: PlanHost>(
     }
     let need = plan_room(plan, c.kind, c.mem);
     let dump = match plan.staging {
-        CheckpointStaging::Disk => Some(host.dump_on_disk(need.disk)?),
-        CheckpointStaging::Ram => None,
+        DumpStaging::Disk => Some(host.dump_on_disk(need.disk)?),
+        DumpStaging::Ram => None,
     };
     let (fork_pages, fork_ram) = room(c.fork, c.forks, 0);
     let staging = (need.ram > 0).then_some(Reservation::Ram {
@@ -507,11 +493,11 @@ pub struct Captured<'a> {
 }
 
 /// A checkpoint's memory plan in its manifest's `stats` (open fields): `checkpoint_hot`,
-/// `checkpoint_staging` and `checkpoint_changed_bytes`.
+/// `staging` (as every snapshot's) and `checkpoint_changed_bytes`.
 fn stats_of(m: CheckpointMemory) -> [(String, Value); 3] {
     [
         ("checkpoint_hot".to_owned(), json!(m.hot)),
-        ("checkpoint_staging".to_owned(), json!(m.staging)),
+        (crate::staging::STAT.to_owned(), json!(m.staging)),
         ("checkpoint_changed_bytes".to_owned(), json!(m.changed_bytes)),
     ]
 }

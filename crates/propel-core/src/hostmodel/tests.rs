@@ -24,6 +24,11 @@ fn plan(shard: u64) -> (Vec<u64>, usize) {
     (seeds, steps)
 }
 
+/// Whether snapshot `id` has a usable hot tier.
+fn hot(m: &Model, id: &str) -> bool {
+    Model::hot_ready(&crate::snapshots::load(&m.store, id).unwrap())
+}
+
 /// A host for `seed`: mostly tight (a 6 or 8 GiB VM), sometimes roomy; either backing.
 fn host_for(seed: u64) -> (Model, Rng) {
     let mut rng = Rng::new(seed);
@@ -106,10 +111,7 @@ fn lone_instance_fits_6g_with_3_snapshots() {
     assert!(m.host.available() >= 5600 * MIB);
     let ids: Vec<String> = (0..3).map(|_| m.build(true).unwrap()).collect();
     m.check("three builds");
-    let hot: Vec<bool> = ids
-        .iter()
-        .map(|id| Model::hot_ready(&crate::snapshots::load(&m.store, id).unwrap()))
-        .collect();
+    let hot: Vec<bool> = ids.iter().map(|id| hot(&m, id)).collect();
     assert_eq!(hot, [false, false, true], "the older hot tiers made room");
     m.spawn(&ids[2]).unwrap();
     m.check("the spawn");
@@ -178,11 +180,28 @@ fn the_rng_is_seeded_and_spread() {
 
 #[test]
 fn a_refused_build_or_hibernate_holds_nothing() {
-    // 3 GiB of RAM: a 2 GiB build needs 4 GiB plus headroom.
-    let mut m = Model::new(3 * GIB, 0, 0, MemoryBacking::Uffd4k, 2 * GIB);
-    let e = m.build(true).unwrap_err();
-    assert!(e.to_string().starts_with("capacity exhausted: build RAM"), "{e}");
-    m.check("refused build");
+    // 2 GiB of RAM: even with its memory staged on disk, a 2 GiB build needs its VM's and the
+    // headroom. With 3 GiB that fits, where the hot tier is hugetlbfs: a tmpfs one is the copy in
+    // RAM itself.
+    let refused = |m: &mut Model, need: &str| {
+        let e = m.build(true).unwrap_err().to_string();
+        assert!(
+            e.starts_with("capacity exhausted: build RAM") && e.contains(need),
+            "{e}"
+        );
+        m.check("refused build");
+    };
+    refused(
+        &mut Model::new(2 * GIB, 0, 0, MemoryBacking::Hugetlb2m, 2 * GIB),
+        "2576",
+    );
+    refused(
+        &mut Model::new(3 * GIB, 0, 0, MemoryBacking::Uffd4k, 2 * GIB),
+        "4624",
+    );
+    let mut m = Model::new(3 * GIB, 0, 0, MemoryBacking::Hugetlb2m, 2 * GIB);
+    m.build(true).unwrap();
+    m.teardown();
     let mut m = Model::new(16 * GIB, 0, 0, MemoryBacking::Uffd4k, 2 * GIB);
     let id = m.build(true).unwrap();
     m.spawn(&id).unwrap();
@@ -203,7 +222,6 @@ fn a_prewarm_after_a_reboot_takes_only_free_room() {
     m.reboot();
     assert!(m.prewarm());
     m.check("pre-warmed");
-    let hot = |m: &Model, id: &str| Model::hot_ready(&crate::snapshots::load(&m.store, id).unwrap());
     assert!(hot(&m, &new) && !hot(&m, &old), "the newest one is warmed");
     m.spawn(&new).unwrap();
     m.teardown();
@@ -229,7 +247,6 @@ fn two_queued_spawns_never_wait_on_each_other() {
         let mut m = Model::new(6 * GIB, 410 * MIB, 0, backing, 2 * GIB);
         let a = m.build(true).unwrap();
         let b = m.build(true).unwrap();
-        let hot = |m: &Model, id: &str| Model::hot_ready(&crate::snapshots::load(&m.store, id).unwrap());
         // The second build evicted the first's tier; both are cached again (as after two
         // earlier runs on a roomier moment), which fits beside no instance.
         assert!(!hot(&m, &a));
@@ -310,7 +327,7 @@ fn queued_builds_take_their_turn_with_spawns() {
 /// pool; the instance carries on from it, and the parent is left to re-warm from its disk tier.
 #[test]
 fn a_2_gib_checkpoint_fits_a_6_gib_mac() {
-    use propel_proto::api::{CheckpointHot, CheckpointStaging};
+    use propel_proto::api::{CheckpointHot, DumpStaging};
     let mut m = Model::new(6 * GIB, 410 * MIB, 0, MemoryBacking::Hugetlb2m, 2 * GIB);
     assert_eq!(m.host.available(), 5734 * MIB);
     let parent = m.build(true).unwrap();
@@ -322,7 +339,7 @@ fn a_2_gib_checkpoint_fits_a_6_gib_mac() {
     let plan = m.checkpoint_racing(0, 0, Race::default()).unwrap();
     assert_eq!(
         (plan.hot, plan.staging),
-        (CheckpointHot::Parent, CheckpointStaging::Disk),
+        (CheckpointHot::Parent, DumpStaging::Disk),
         "neither a fresh hot tier nor a RAM copy fits beside the instance"
     );
     assert!(
@@ -340,29 +357,56 @@ fn a_2_gib_checkpoint_fits_a_6_gib_mac() {
     assert!(!parent_file.exists());
     let p = crate::snapshots::load(&m.store, &parent).unwrap();
     assert!(p.artifacts.mem.tiers.hot.is_none() && crate::snapshots::disk_ready(&p));
-    assert!(Model::hot_ready(
-        &crate::snapshots::load(&m.store, &child).unwrap()
-    ));
+    assert!(hot(&m, &child));
     // Its fresh promise fits where the old one's was: faulting it all in is safe.
     m.fault_holder(0, 1024);
     m.check("the successor faulted everything");
     // With the disk full too, nothing fits; what was admitted on the way is let go.
-    let full = Race {
-        disk_full: true,
-        ..Race::default()
-    };
     let before = m.state();
-    let e = m.checkpoint_racing(0, 0, full).unwrap_err();
+    m.host.disk_full.set(true);
+    let e = m.checkpoint(0, 0).unwrap_err();
+    m.host.disk_full.set(false);
     assert!(e.to_string().contains(crate::snapshots::hot::DUMP_SPACE), "{e}");
     assert_eq!(m.state(), before);
-    assert!(Model::hot_ready(
-        &crate::snapshots::load(&m.store, &child).unwrap()
-    ));
+    assert!(hot(&m, &child));
     // A second checkpoint, of the successor, hands over again.
     let plan = m
         .checkpoint(0, 0)
         .map(|()| m.holders[0].snapshot().unwrap().to_owned());
     assert_ne!(plan.unwrap(), child);
+    m.teardown();
+}
+
+/// The 6 GiB gate of a build: a 2 GiB one fits beside a 2 GiB hot tier that can't go (memory-only
+/// here), its memory staged on disk; both are hot after it.
+#[test]
+fn a_2_gib_build_fits_beside_a_hot_tier_on_a_6_gib_mac() {
+    let mut m = Model::new(6 * GIB, 410 * MIB, 0, MemoryBacking::Hugetlb2m, 2 * GIB);
+    let kept = m.build(false).unwrap();
+    // The disk full, it takes a second copy in RAM, which doesn't fit.
+    m.host.disk_full.set(true);
+    let e = m.build(true).unwrap_err().to_string();
+    assert!(e.contains("4624"), "{e}");
+    assert!(e.contains("nor can the memory be staged on disk"), "{e}");
+    m.host.disk_full.set(false);
+    let built = m.build(true).unwrap();
+    m.check("the build beside it");
+    assert!(hot(&m, &kept) && hot(&m, &built));
+    m.teardown();
+}
+
+/// A hibernate needs no RAM of its own: what is staged on disk is only written out.
+#[test]
+fn a_hibernate_fits_wherever_its_instance_runs() {
+    let mut m = Model::new(6 * GIB, 410 * MIB, 0, MemoryBacking::Uffd4k, 2 * GIB);
+    let s = m.build(true).unwrap();
+    m.spawn(&s).unwrap();
+    m.fault_holder(0, 2 * GIB);
+    let hog = m.host.available() - 300 * MIB;
+    m.host.anon.set(m.host.anon.get() + hog);
+    m.hibernate(0).unwrap();
+    assert_eq!(m.instances(), 0);
+    m.host.anon.set(m.host.anon.get() - hog);
     m.teardown();
 }
 
@@ -376,9 +420,7 @@ fn a_1_gib_checkpoint_keeps_the_fast_path() {
     m.fault_holder(0, 256);
     let plan = m.checkpoint_racing(0, 0, Race::default()).unwrap();
     assert!(plan.is_fast(), "{plan:?}");
-    assert!(Model::hot_ready(
-        &crate::snapshots::load(&m.store, &parent).unwrap()
-    ));
+    assert!(hot(&m, &parent));
     m.teardown();
 }
 
@@ -394,8 +436,7 @@ fn a_checkpoint_evicts_idle_tiers_before_it_takes_its_parents() {
     m.host.anon.set(m.host.anon.get() + hog);
     let plan = m.checkpoint_racing(0, 0, Race::default()).unwrap();
     assert!(!plan.takes_parent(), "{plan:?}");
-    let hot = |id: &str| Model::hot_ready(&crate::snapshots::load(&m.store, id).unwrap());
-    assert!(!hot(&idle) && hot(&parent));
+    assert!(!hot(&m, &idle) && hot(&m, &parent));
     m.host.anon.set(m.host.anon.get() - hog);
     m.teardown();
 }
@@ -418,9 +459,7 @@ fn a_shared_parent_is_never_handed_over() {
             .contains("can't be handed over: in use by 1 other instance"),
         "{e}"
     );
-    assert!(Model::hot_ready(
-        &crate::snapshots::load(&m.store, &parent).unwrap()
-    ));
+    assert!(hot(&m, &parent));
     m.host.anon.set(m.host.anon.get() - hog);
     m.teardown();
 }
@@ -460,7 +499,6 @@ fn a_refused_checkpoint_gives_the_parents_tier_back() {
                 frees: hog,
                 spawn_parent: true,
                 refuse: true,
-                ..Race::default()
             },
         )
         .unwrap();

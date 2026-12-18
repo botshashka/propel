@@ -18,8 +18,9 @@
 //!
 //! A checkpoint runs the daemon's own admission ([`crate::checkpoint::admit`], the model being its
 //! [`PlanHost`]): a fresh hot tier or the parent's handed over, the dump staged in RAM (a tmpfs
-//! copy) or on disk (no RAM: its dirty page cache, bounded by the kernel's `dirty_ratio`, is a
-//! transient term of its own).
+//! copy) or on disk (no RAM: its page cache counts as available, written back and dropped as
+//! guests need it). Builds and hibernates stage theirs the same two ways
+//! ([`crate::staging::admit`]).
 //!
 //! Spawns also queue (`--wait-capacity`): planned, their record `queued`, holding nothing, until
 //! the head of the queue takes its turn ([`Model::admit_head`]); so do builds
@@ -32,11 +33,12 @@ use crate::checkpoint::{MemPlan, NewHot, PlanCtx, PlanHost};
 use crate::hugepool::{PAGE_BYTES, PoolSys};
 use crate::instance::{RamUse, Reservation};
 use crate::manifest::{HotKind, HotTier, Manifest};
-use crate::snapshots::hot::{HotEnv, HotFile};
+use crate::snapshots::hot::{Hold, HotEnv, HotFile};
+use crate::staging::{DumpHost, DumpOf};
 use crate::store::Store;
 use crate::{PropelError, Result};
 use propel_proto::ErrorCode;
-use propel_proto::api::MemoryBacking;
+use propel_proto::api::{DumpStaging, MemoryBacking};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -45,9 +47,6 @@ pub const MIB: u64 = 1 << 20;
 /// The floor `MemAvailable` never goes below past every untouched promise: the kernel's OOM
 /// killer stays away.
 pub const OOM_FLOOR: u64 = 256 * MIB;
-/// The share of available memory the kernel lets a writer dirty before it waits for writeback
-/// (`vm.dirty_ratio`'s default).
-const DIRTY_RATIO: u64 = 20;
 
 /// What happens while a checkpoint runs ([`Model::checkpoint_racing`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -59,8 +58,6 @@ pub struct Race {
     pub spawn_parent: bool,
     /// It is refused before the pause (players stay online).
     pub refuse: bool,
-    /// The store's disk has no room for a dump.
-    pub disk_full: bool,
 }
 
 /// splitmix64: small, seedable, good enough to pick steps.
@@ -98,6 +95,8 @@ pub struct Host {
     pub baseline: u64,
     /// The most pages a grow still finds (fragmentation), beyond what RAM allows.
     pub frag: Cell<u64>,
+    /// The store's disk has no room for a dump.
+    pub disk_full: Cell<bool>,
     pool: Cell<u64>,
     grown: Cell<u64>,
     /// Pages hugetlb-2m guests faulted in.
@@ -106,8 +105,6 @@ pub struct Host {
     anon: Cell<u64>,
     /// Bytes of tmpfs staging copies.
     staging: Cell<u64>,
-    /// Dirty page cache of a dump being written to disk (not yet reclaimable).
-    dirty: Cell<u64>,
     /// Pages of hot files removed while a live instance still maps them (the kernel frees them
     /// with its VM).
     unlinked: Cell<u64>,
@@ -122,12 +119,12 @@ impl Host {
             os,
             baseline,
             frag: Cell::new(u64::MAX),
+            disk_full: Cell::new(false),
             pool: Cell::new(baseline),
             grown: Cell::new(0),
             guest_pages: Cell::new(0),
             anon: Cell::new(0),
             staging: Cell::new(0),
-            dirty: Cell::new(0),
             unlinked: Cell::new(0),
             hugetlbfs: store.hot_dir(&HotKind::Hugetlbfs),
             tmpfs_hot: store.hot_dir(&HotKind::Tmpfs),
@@ -158,7 +155,6 @@ impl Host {
             .saturating_sub(self.pool.get() * PAGE_BYTES)
             .saturating_sub(self.anon.get())
             .saturating_sub(self.staging.get())
-            .saturating_sub(self.dirty.get())
             .saturating_sub(self.tmpfs_hot_bytes())
     }
 
@@ -225,7 +221,7 @@ impl HotEnv for Env<'_> {
     fn check(&self, _: &HotKind) -> Result<()> {
         Ok(())
     }
-    fn create(&self, kind: &HotKind, path: &Path, bytes: u64) -> Result<HotFile> {
+    fn create(&self, kind: &HotKind, path: &Path, bytes: u64, _: Option<Hold>) -> Result<HotFile> {
         Err(PropelError::Internal(format!(
             "the model creates its hot files itself ({kind:?} {} of {bytes})",
             path.display()
@@ -612,34 +608,66 @@ impl Model {
 
     // ---- steps --------------------------------------------------------------------------------
 
-    /// `propel-engine build`: the bake and snapshot VMs' RAM held, the staging copy, the hot tier.
-    pub fn build(&mut self, durable: bool) -> Result<String> {
-        let dump = crate::instance::dump_bytes(self.mem);
-        let room = self.mem + dump;
+    /// RAM for `parts`, idle hot tiers evicted for it.
+    fn ram_room(&self, parts: &[u64], what: RamUse) -> Result<Vec<Reservation>> {
+        let need = parts.iter().sum();
         crate::instance::with_eviction(
-            || crate::instance::room_on(&self.host, &|| self.live(), 0, room, RamUse::Build),
+            || crate::instance::room_on(&self.host, &|| self.live(), 0, need, what),
             |e| self.evict(&[], e),
         )?;
-        let ram = |bytes| Reservation::Ram { bytes, fc_pid: None };
-        let hold = self.hold(ram(dump));
-        let copy = self.hold(ram(self.mem));
-        // The snapshot VM faults its memory in while the file for its copy is allocated, which
-        // holds its RAM itself from then on; then the VM is dumped and killed.
-        self.host.staging.set(self.host.staging.get() + self.mem);
-        self.held(copy).consumed = self.mem;
-        self.check("build: allocating the copy");
-        self.end_hold(copy);
-        self.check("build: the copy is allocated");
+        let ram = |&bytes| Reservation::Ram { bytes, fc_pid: None };
+        Ok(parts.iter().map(ram).collect())
+    }
+
+    /// A build's or a hibernate's dump, admitted as the daemon admits it
+    /// ([`crate::staging::admit`]): the RAM to hold, and where it goes.
+    fn admit_dump(&self, of: DumpOf) -> Result<crate::staging::Admitted<Reservation, DumpStaging>> {
+        crate::staging::admit(&mut Dumping(self), of, self.mem)
+    }
+
+    /// Room for a dump on the store's disk, if it has any.
+    fn dump_space(&self) -> Result<()> {
+        if self.host.disk_full.get() {
+            return Err(crate::snapshots::hot::no_dump_space("the store", self.mem, 0));
+        }
+        Ok(())
+    }
+
+    /// A build's VM, its room held by `hold`: it faults its memory in, and is gone.
+    fn vm_ran(&mut self, hold: u64, what: &str) {
         self.host.anon.set(self.host.anon.get() + self.mem);
         self.held(hold).consumed = self.mem;
-        self.check("build: the VM ran");
+        self.check(&format!("{what}: the VM ran"));
         self.host.anon.set(self.host.anon.get() - self.mem);
         self.end_hold(hold);
-        self.check("build: the VM is gone");
-        let r = self.admit_hot(&[]);
-        let out = r.map(|()| self.commit_snapshot(durable));
-        self.host.staging.set(self.host.staging.get() - self.mem);
-        out
+        self.check(&format!("{what}: the VM is gone"));
+    }
+
+    /// `propel-engine build`: the snapshot VM's RAM held and its memory's copy staged (in RAM, or
+    /// on disk), then the hot tier, which takes the VM's room over: nobody is admitted between.
+    pub fn build(&mut self, durable: bool) -> Result<String> {
+        let a = self.admit_dump(DumpOf::Build {
+            disk: crate::staging::disk_for(&self.hot_kind()),
+        })?;
+        let vm = self.hold(a.vm.expect("a build's VM is admitted"));
+        // The snapshot VM faults its memory in while the file for its copy is allocated, which
+        // holds its RAM itself from then on; then the VM is dumped and killed.
+        if let Some(copy) = a.copy {
+            let copy = self.hold(copy);
+            self.host.staging.set(self.host.staging.get() + self.mem);
+            self.held(copy).consumed = self.mem;
+            self.check("build: allocating the copy");
+            self.end_hold(copy);
+            self.check("build: the copy is allocated");
+        }
+        self.vm_ran(vm, "build");
+        // A tmpfs copy becomes the hot tier; a hugetlbfs one is filled from it.
+        let renamed = self.hot_kind() == HotKind::Tmpfs;
+        let admitted = if renamed { Ok(()) } else { self.admit_hot(&[]) };
+        if a.staged == DumpStaging::Ram {
+            self.host.staging.set(self.host.staging.get() - self.mem);
+        }
+        admitted.map(|()| self.commit_snapshot(durable))
     }
 
     /// `m`'s hot tier made ready, as a spawn's plan does (and a queued spawn again once it has
@@ -726,20 +754,9 @@ impl Model {
 
     /// A build's bake VM: its RAM admitted (idle hot tiers evicted for it), faulted in, gone.
     fn bake(&mut self) -> Result<()> {
-        crate::instance::with_eviction(
-            || crate::instance::room_on(&self.host, &|| self.live(), 0, self.mem, RamUse::Build),
-            |e| self.evict(&[], e),
-        )?;
-        let hold = self.hold(Reservation::Ram {
-            bytes: self.mem,
-            fc_pid: None,
-        });
-        self.host.anon.set(self.host.anon.get() + self.mem);
-        self.held(hold).consumed = self.mem;
-        self.check("bake: the VM ran");
-        self.host.anon.set(self.host.anon.get() - self.mem);
-        self.end_hold(hold);
-        self.check("bake: the VM is gone");
+        let room = self.ram_room(&[self.mem], RamUse::Build)?;
+        let hold = self.hold(room[0]);
+        self.vm_ran(hold, "bake");
         Ok(())
     }
 
@@ -910,9 +927,9 @@ impl Model {
 
     /// `propel-engine snap [--fork N]` of instance `i`, as the daemon runs it: a memory plan admitted
     /// with the forks' room ([`crate::checkpoint::admit`]); then (`race`) a restore of the parent
-    /// meanwhile, a refusal before the pause; the dump (in RAM, or on disk with its dirty page
-    /// cache), the VM's end, the hot tier filled (a handed-over one only now: nothing maps it), the
-    /// commit, and the instance carries on from the new snapshot. Returns the plan.
+    /// meanwhile, a refusal before the pause; the dump (in RAM, or on disk), the VM's end, the hot
+    /// tier filled (a handed-over one only now: nothing maps it), the commit, and the instance
+    /// carries on from the new snapshot. Returns the plan.
     pub fn checkpoint_racing(&mut self, i: usize, forks: u32, race: Race) -> Result<MemPlan> {
         let (source, parent) = match &self.holders[i].instance {
             Some((id, snap, _)) => (id.clone(), snap.clone()),
@@ -931,10 +948,7 @@ impl Model {
             fork,
             forks,
         };
-        let mut host = PlanModel {
-            model: self,
-            disk_full: race.disk_full,
-        };
+        let mut host = PlanModel { model: self };
         let a = crate::checkpoint::admit(&mut host, &ctx)?;
         let plan = a.plan;
         let grown = self.host.grown.get();
@@ -971,13 +985,7 @@ impl Model {
             self.refused_before_the_pause(i, &new_hot, rehomed);
             return Ok(plan);
         }
-        // Pause, snapshot into the staging file (on disk: through the page cache, at most
-        // `dirty_ratio` of it dirty at once), kill.
-        if plan.on_disk() {
-            self.host.dirty.set(self.host.available() * DIRTY_RATIO / 100);
-            self.check("checkpoint: dumping to disk");
-            self.host.dirty.set(0);
-        }
+        // Pause, snapshot into the staging file, kill.
         let old = self.end(i);
         // The hot tier: a handed-over file is written only now that nothing maps it.
         if plan.takes_parent() {
@@ -1045,24 +1053,23 @@ impl Model {
         self.check("checkpoint: refused before the pause");
     }
 
-    /// `propel-engine hibernate` of a 4 KiB instance: the staging copy admitted before the pause.
+    /// `propel-engine hibernate` of a 4 KiB instance: where its memory is staged admitted before the
+    /// pause.
     pub fn hibernate(&mut self, i: usize) -> Result<()> {
-        let room = crate::instance::dump_bytes(self.mem);
-        crate::instance::with_eviction(
-            || crate::instance::room_on(&self.host, &|| self.live(), 0, room, RamUse::HibernateStaging),
-            |e| self.evict(&[], e),
-        )?;
-        let hold = self.hold(Reservation::Ram {
-            bytes: room,
-            fc_pid: None,
-        });
-        self.host.staging.set(self.host.staging.get() + self.mem);
-        self.held(hold).consumed = self.mem;
+        let a = self.admit_dump(DumpOf::Hibernate)?;
+        if a.staged == DumpStaging::Ram {
+            let copy = self.hold(a.copy.expect("a copy in RAM is held"));
+            self.host.staging.set(self.host.staging.get() + self.mem);
+            self.held(copy).consumed = self.mem;
+            self.check("hibernate: allocating the copy");
+            self.end_hold(copy);
+        }
         self.check("hibernate: staged");
         self.kill(i);
-        self.end_hold(hold);
         self.check("hibernate: the VM is gone");
-        self.host.staging.set(self.host.staging.get() - self.mem);
+        if a.staged == DumpStaging::Ram {
+            self.host.staging.set(self.host.staging.get() - self.mem);
+        }
         Ok(())
     }
 
@@ -1125,6 +1132,7 @@ impl Model {
         self.host
             .frag
             .set(if rng.chance(20) { rng.below(2048) } else { u64::MAX });
+        self.host.disk_full.set(rng.chance(20));
         let before = self.state();
         let snaps = self.snapshots();
         let instances: Vec<usize> = (0..self.holders.len())
@@ -1194,7 +1202,6 @@ impl Model {
                         frees: 0,
                         spawn_parent: rng.chance(20),
                         refuse: rng.chance(15),
-                        disk_full: rng.chance(15),
                     };
                     let r = self.checkpoint_racing(i, forks, race);
                     (
@@ -1360,7 +1367,27 @@ impl Model {
 /// The model as a checkpoint is admitted on it.
 struct PlanModel<'a> {
     model: &'a mut Model,
-    disk_full: bool,
+}
+
+/// The model as a [`DumpHost`]: what it admits, the step holds and stages itself.
+struct Dumping<'a>(&'a Model);
+
+impl DumpHost for Dumping<'_> {
+    type Room = Reservation;
+    type Staged = DumpStaging;
+
+    fn room(&mut self, parts: &[u64], what: RamUse) -> Result<Vec<Reservation>> {
+        self.0.ram_room(parts, what)
+    }
+    fn in_ram(&mut self, copy: Option<Reservation>) -> Result<(DumpStaging, Option<Reservation>)> {
+        Ok((DumpStaging::Ram, copy))
+    }
+    fn disk_space(&mut self, _: u64) -> Result<()> {
+        self.0.dump_space()
+    }
+    fn on_disk(&mut self) -> Result<DumpStaging> {
+        Ok(DumpStaging::Disk)
+    }
 }
 
 impl PlanHost for PlanModel<'_> {
@@ -1392,11 +1419,8 @@ impl PlanHost for PlanModel<'_> {
         }
         Ok(())
     }
-    fn dump_on_disk(&mut self, bytes: u64) -> Result<()> {
-        if self.disk_full {
-            return Err(crate::snapshots::hot::no_dump_space("the store", bytes, 0));
-        }
-        Ok(())
+    fn dump_on_disk(&mut self, _: u64) -> Result<()> {
+        self.model.dump_space()
     }
     /// The model writes disk tiers at once.
     fn finish_disk_tier(&mut self, id: &str) -> Result<()> {

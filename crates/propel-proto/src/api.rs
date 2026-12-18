@@ -1038,7 +1038,7 @@ pub struct CheckpointResponse<S = Snapshot> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointMemory {
     pub hot: CheckpointHot,
-    pub staging: CheckpointStaging,
+    pub staging: DumpStaging,
     /// Bytes written into the hot tier: the pages that differ from the parent's (`parent`), or
     /// every non-zero page (`fresh`).
     pub changed_bytes: u64,
@@ -1055,12 +1055,12 @@ pub enum CheckpointHot {
     Parent,
 }
 
-/// Where a checkpoint's memory dump was staged.
+/// Where a VM's memory was dumped before its snapshot was made (a snapshot's `stats.staging`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CheckpointStaging {
+pub enum DumpStaging {
     Ram,
-    /// The store's disk: no RAM for a second copy, a longer blink.
+    /// The store's disk: no RAM for a second copy, but as slow as the disk.
     Disk,
 }
 
@@ -2659,15 +2659,12 @@ mod tests {
             lean.memory,
             Some(CheckpointMemory {
                 hot: CheckpointHot::Parent,
-                staging: CheckpointStaging::Disk,
+                staging: DumpStaging::Disk,
                 changed_bytes: 4096
             })
         );
         let fast: CheckpointMemory = rt(json!({"hot": "fresh", "staging": "ram", "changed_bytes": 0}));
-        assert_eq!(
-            (fast.hot, fast.staging),
-            (CheckpointHot::Fresh, CheckpointStaging::Ram)
-        );
+        assert_eq!((fast.hot, fast.staging), (CheckpointHot::Fresh, DumpStaging::Ram));
         assert!(
             serde_json::from_value::<CheckpointMemory>(
                 json!({"hot": "other", "staging": "ram", "changed_bytes": 0})

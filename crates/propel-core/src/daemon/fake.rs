@@ -1057,7 +1057,7 @@ impl Backend for FakeBackend {
                 s.checkpoint_memory
                     .unwrap_or(propel_proto::api::CheckpointMemory {
                         hot: propel_proto::api::CheckpointHot::Fresh,
-                        staging: propel_proto::api::CheckpointStaging::Ram,
+                        staging: propel_proto::api::DumpStaging::Ram,
                         changed_bytes: 1 << 30,
                     }),
             ),

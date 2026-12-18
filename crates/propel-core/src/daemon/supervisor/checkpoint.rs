@@ -2,15 +2,15 @@
 //!
 //! The request's thread admits a memory plan ([`rules::admit`], on [`Host`]) under a priority
 //! [`super::Turn`], so what the old VM frees goes to its successor alone: a fresh hot file, or
-//! the parent's taken over, and where the dump goes ([`Staged`]: a `huge=always` tmpfs for a
-//! hugetlbfs hot tier, or the store's disk), allocated. It runs the guest's `prep` (GC) only when
-//! asked — before any player is drained, never while they wait — reserves the slot, drains it
-//! ([`super::handoff`]) and hands a [`Job`] to the instance's own thread, which owns the VM: it
-//! holds new connections, waits until the server lists nobody, pauses, snapshots and kills it,
-//! and reports the files. The request's thread then fills the hot tier ([`Inner::fill_hot`]),
-//! commits the manifest, restores the successor into the reserved slot (taking over the hand-off)
-//! and starts the forks; the disk tier is compressed only after them, so it never slows their
-//! restores.
+//! the parent's taken over, and where the dump goes ([`Staged`], made before anyone is drained: a
+//! `huge=always` tmpfs for a hugetlbfs hot tier, or the store's disk), allocated. It runs the
+//! guest's `prep` (GC) only when asked — before any player is drained, never while they wait —
+//! reserves the slot, drains it ([`super::handoff`]) and hands a [`Job`] to the instance's own
+//! thread, which owns the VM: it holds new connections, waits until the server lists nobody,
+//! pauses, snapshots and kills it, and reports the files. The request's thread then fills the hot
+//! tier ([`Inner::fill_hot`]), commits the manifest, restores the successor into the reserved slot
+//! (taking over the hand-off) and starts the forks; the disk tier is compressed only after them, so
+//! it never slows their restores.
 //!
 //! The request's timeout bounds each wait of its own (its turn, the drain, the successor, the
 //! forks), not their sum: a dump through the store's disk takes as long as the disk does
@@ -29,9 +29,10 @@ use crate::checkpoint::{self as rules, Captured, NewHot, PlanCtx, PlanHost};
 use crate::fsx::RemoveOnDrop;
 use crate::instance::linux::{Live as Vm, Placeholder, check_room};
 use crate::instance::{self, Reservation, SpawnSpec};
-use crate::manifest::{FileDigest, HotKind};
-use crate::snapshots::hot::{DiskDump, Dump, HotEnv, HotFile, Refilled};
+use crate::manifest::HotKind;
+use crate::snapshots::hot::{Dump, HotEnv, HotFile, Refilled};
 use crate::snapshots::{self, Rehomed};
+use crate::staging::{self, Staged};
 use crate::vm::{SnapshotFiles, StagingDir};
 use crate::vsock::Control;
 use crate::{PropelError, Result};
@@ -182,35 +183,6 @@ impl Drop for HotGuard<'_> {
     }
 }
 
-/// Where the VM's memory and state go, made before anyone is drained: nothing may fail between
-/// the drain and the hand-over to the instance's thread, which reopens the gate if it refuses.
-/// Dropped, it goes.
-struct Staged {
-    dir: StagingDir,
-    /// The memory's file, on the store's disk.
-    disk: Option<DiskDump>,
-    _gone: RemoveOnDrop,
-}
-
-impl Staged {
-    fn new(dir: StagingDir) -> Result<Staged> {
-        std::fs::create_dir_all(dir.path()).map_err(|e| PropelError::io("create", dir.path(), e))?;
-        Ok(Staged {
-            _gone: RemoveOnDrop::new(dir.path()),
-            dir,
-            disk: None,
-        })
-    }
-
-    /// The memory dumped here, as `files` reports it.
-    fn dump<'a>(&'a self, files: &'a SnapshotFiles) -> Dump<'a> {
-        match &self.disk {
-            Some(d) => Dump::Disk(d),
-            None => Dump::Ram(&files.mem),
-        }
-    }
-}
-
 /// The daemon as a checkpoint's memory plans are admitted on it ([`rules::admit`]).
 struct Host<'a> {
     inner: &'a Inner,
@@ -241,16 +213,13 @@ impl PlanHost for Host<'_> {
     fn fresh_hot(&mut self, c: &PlanCtx<'_>) -> Result<Option<HotFile>> {
         let env = self.inner.hot_env();
         if *c.kind == HotKind::Hugetlbfs {
-            env.create(c.kind, c.hot_path, c.mem).map(Some)
+            env.create(c.kind, c.hot_path, c.mem, None).map(Some)
         } else {
             env.check(c.kind).map(|()| None)
         }
     }
     fn dump_on_disk(&mut self, bytes: u64) -> Result<Staged> {
-        let dir = StagingDir::on_disk(self.store().disk_dump_staging(self.op));
-        let mut staged = Staged::new(dir)?;
-        staged.disk = Some(DiskDump::allocate(&staged.dir.mem(), bytes)?);
-        Ok(staged)
+        Staged::on_disk(self.store(), self.op, bytes)
     }
     fn finish_disk_tier(&mut self, id: &str) -> Result<()> {
         // It takes seconds: others are admitted meanwhile.
@@ -392,12 +361,9 @@ impl Inner {
         mem: u64,
         room: Option<Placeholder>,
     ) -> Result<(Staged, Option<Placeholder>)> {
-        let staged = Staged::new(StagingDir::new(self.cfg.store.mem_staging(kind, op)))?;
-        let allocated = self.cfg.gvisor.is_none() && self.hot_env().stage(&staged.dir.mem(), mem)?;
-        // The allocated file holds its RAM itself now (shmem, gone from `MemAvailable`), and a
-        // tmpfs one becomes the hot tier: nothing more stays held, or everything admitted until
-        // the dump would count the staging copy twice.
-        Ok((staged, room.filter(|_| !allocated)))
+        Staged::allocated_in_ram(self.cfg.store.mem_staging(kind, op), room, |file| {
+            Ok(self.cfg.gvisor.is_none() && self.hot_env().stage(file, mem)?)
+        })
     }
 
     /// The captured memory into the new snapshot's hot tier at `path`: copied into a fresh file
@@ -427,7 +393,7 @@ impl Inner {
                 mem.nonzero_bytes,
                 &guard.touched,
             ),
-            None => snapshots::hot::install(guard.env, guard.kind, dump.path(), path)
+            None => snapshots::hot::install(guard.env, guard.kind, dump, path, None)
                 .map(|h| fresh((h.bytes, h.nonzero_bytes))),
         }
     }
@@ -630,7 +596,7 @@ impl Inner {
             });
         let (tx, rx) = mpsc::channel();
         let job = Job {
-            staging: staged.dir.clone(),
+            staging: staged.dir().clone(),
             own_of: mem_plan.takes_parent().then(|| hot_path.clone()),
             hold_until,
             done: tx,
@@ -700,19 +666,7 @@ impl Inner {
             .map_err(|e| failed(PropelError::io("create", &snap_staging, e)))?;
         let snap_guard = RemoveOnDrop::new(&snap_staging);
         let vmstate = snap_staging.join(crate::store::VMSTATE);
-        // Staged on the store's disk it is moved (one filesystem), from RAM copied.
-        if !mem_plan.on_disk() || std::fs::rename(&cap.files.vmstate, &vmstate).is_err() {
-            std::fs::copy(&cap.files.vmstate, &vmstate)
-                .map_err(|e| failed(PropelError::io("copy", &cap.files.vmstate, e)))?;
-        }
-        let vmstate_digest = FileDigest {
-            sha256: crate::assets::download::sha256_file(&vmstate)
-                .map_err(|e| failed(PropelError::io("read", &vmstate, e)))?,
-            bytes: std::fs::metadata(&vmstate)
-                .map_err(|e| failed(PropelError::io("read", &vmstate, e)))?
-                .len(),
-            extra: serde_json::Map::new(),
-        };
+        let vmstate_digest = staging::keep(&cap.files.vmstate, &vmstate).map_err(&failed)?;
         let mut stats = BTreeMap::new();
         for (k, v) in [
             ("admit", timings.admit),

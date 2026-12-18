@@ -6,14 +6,15 @@
 #                              #   smallest Mac: three snapshots (each build evicting an older hot
 #                              #   tier), spawn → kill, a re-warm from disk, spawn --volume →
 #                              #   kill → re-attach (a cold boot after lingering pages) →
-#                              #   hibernate → wake (done, or refused with exit 7 and the
-#                              #   instance still ready), a snap refused over a player who stays
+#                              #   hibernate → wake (never refused: short of RAM it is staged on
+#                              #   disk), a snap refused over a player who stays
 #                              #   (the hot tier it took over goes back), a snap and a snap of
 #                              #   its successor (both done, each on its parent's hot tier and
 #                              #   staged on disk), snap --fork 1 (done or cleanly refused), the
 #                              #   snapshot and the first checkpoint re-warmed (each at its own
-#                              #   state), a spawn beside a concurrent zstd, a
-#                              #   simulated VM reboot (/run and the pool gone; TIGHT_REBOOTS,
+#                              #   state), a spawn beside a concurrent zstd, a hibernate and a build
+#                              #   beside a memory-only snapshot (whose hot tier nothing evicts:
+#                              #   both staged on disk), a simulated VM reboot (/run and the pool gone; TIGHT_REBOOTS,
 #                              #   3) and the cold re-warm after each (the daemon start's
 #                              #   pre-warm, or the spawn's), two builds started together
 #                              #   (--wait-capacity: one waits for the other's room, both
@@ -96,13 +97,18 @@ hot_files_known() {
     || die "$1: the hot files aren't the recorded hot tiers: recorded $(paste -sd' ' <<< "$want"), there $(paste -sd' ' <<< "$have")"
 }
 
+# `at_mem TAG FILE MEM`: the instance in FILE is at its snapshot's state: the next /bump counts MEM.
+at_mem() {
+  probe "$2" /bump | jq -e --argjson mem "$3" '.mem == $mem' > /dev/null || die "$1: not at its own state"
+}
+
 # `rewarmed TAG FILE SNAPSHOT MEM`: SNAPSHOT, its hot tier gone, spawns from its disk tier at its
 # own state: the next /bump counts MEM.
 rewarmed() {
   local tag=$1 f=$2
   spawn_into "$f" "$3" || die "$tag: the re-warm"
   jq -e '.timings_ms.warm > 0' "$f" > /dev/null || { jq . "$f" >&2; die "$tag: it wasn't re-warmed"; }
-  probe "$f" /bump | jq -e --argjson mem "$4" '.mem == $mem' > /dev/null || die "$tag: not at its own state"
+  at_mem "$tag" "$f" "$4"
   kill_checked "$f"
 }
 
@@ -160,15 +166,17 @@ shm_back() {
   true
 }
 
-# `tight_build N`: another snapshot of the IT recipe (the bake cached) into $IT/itt-buildN.json;
-# its disk tier written before the next step (an idle hot tier can only go once it is).
+# `tight_build N [ARGS…]`: another snapshot of the IT recipe (the bake cached) into
+# $IT/itt-buildN.json; its disk tier, if it gets one, written before the next step (an idle hot
+# tier can only go once it is).
 tight_build() {
   local n=$1 id
-  sp --json build "$(cat "$IT/recipe-dir")" --force > "$IT/itt-build$n.json" 2> "$IT/itt-build$n.err" \
+  shift
+  sp --json build "$(cat "$IT/recipe-dir")" --force "$@" > "$IT/itt-build$n.json" 2> "$IT/itt-build$n.err" \
     || { cat "$IT/itt-build$n.err" >&2; die "IT-tight: build $n refused or failed at ~$TIGHT_AVAIL_MIB MiB"; }
   id=$(jq -r .id "$IT/itt-build$n.json")
-  disk_ready "$id"
-  log "IT-tight: build $n → $id ($(mem_line))"
+  [[ " $* " == *" --store memory "* ]] || disk_ready "$id"
+  log "IT-tight: build $n → $id, staged on $(jq -r .stats.staging "$IT/itt-build$n.json") ($(mem_line))"
   echo "$id"
 }
 
@@ -203,7 +211,7 @@ refused_or_done() {
 }
 
 cmd_tight() {
-  local a b c f id vol=itt-world hp_boot oom0 ev fork hib min hot_left total grown since host
+  local a b c m f id vol=itt-world hp_boot oom0 ev fork min hot_left total grown since host
   local i t0 line rewarm pre waited
   local p=
   local -a pids=()
@@ -254,17 +262,15 @@ cmd_tight() {
 
   # 3. A volume: spawn → kill (the world flushed, the instance forgotten, its pages lingering)
   # → re-attached (a cold boot, admitted once the lingering pages are handed back) → hibernate
-  # (done, or refused with it ready) → wake.
+  # (never refused: its VM is there already, and its memory stages on disk if RAM is short) → wake.
   f=$IT/itt-vol.json
   spawn_into "$f" "$c" --volume "$vol" --name itt || die "IT-tight: spawn --volume"
   sp kill "$(id_of "$f")" > /dev/null || die "IT-tight: kill of the volume's instance"
   spawn_into "$f" --volume "$vol" --name itt || die "IT-tight: the volume's re-attach (a cold boot)"
   id=$(id_of "$f")
-  hib=$(refused_or_done "IT-tight hibernate" "$IT/itt-hib.json" "$id" hibernate "$id")
-  if [ "$hib" = ok ]; then
-    jq -e '.state == "asleep"' "$IT/itt-hib.json" > /dev/null || die "IT-tight: hibernated but not asleep"
-    wake_into "$IT/itt-wake.json" "$id"
-  fi
+  hibernate_into "$IT/itt-hib.json" "$id"
+  wake_into "$IT/itt-wake.json" "$id"
+  restored "$IT/itt-wake.json" || { jq . "$IT/itt-wake.json" >&2; die "IT-tight: the wake was a cold boot"; }
   sp kill "$id" > /dev/null
   sp volumes rm "$vol" > /dev/null || die "IT-tight: volumes rm"
 
@@ -287,14 +293,14 @@ cmd_tight() {
     | grep "didn't use the hot tier of $c: it went back to it" >&2 || die "IT-tight: the refused snap never took $c's hot tier"
   [ "$(hot_state "$c")" = present ] || die "IT-tight: the refused snap kept $c's hot tier"
   hot_files_known "IT-tight refused snap"
-  probe "$f" /bump | jq -e '.mem == 2' > /dev/null || die "IT-tight: the refused snap changed $id"
+  at_mem "IT-tight: $id after the refused snap" "$f" 2
   # Done; then the successor's, whose parent's disk tier is only just being written.
   lean_snap "IT-tight snap" "$IT/itt-snap1.json" "$id" "$c"
   jq .instance "$IT/itt-snap1.json" > "$f"
-  probe "$f" /bump | jq -e '.mem == 3' > /dev/null || die "IT-tight: the successor isn't at the checkpoint's state"
+  at_mem "IT-tight: the successor" "$f" 3
   lean_snap "IT-tight second snap" "$IT/itt-snap2.json" "$(id_of "$f")" "$(jq -r .snapshot.id "$IT/itt-snap1.json")"
   jq .instance "$IT/itt-snap2.json" > "$f"
-  probe "$f" /bump | jq -e '.mem == 4' > /dev/null || die "IT-tight: the second successor isn't at its checkpoint's state"
+  at_mem "IT-tight: the second successor" "$f" 4
   disk_ready "$(jq -r .snapshot.id "$IT/itt-snap2.json")"
   # With a fork: whatever fits; a refusal never touches the instance.
   id=$(id_of "$f")
@@ -317,6 +323,36 @@ cmd_tight() {
   wait "$zp" || die "IT-tight: zstd failed"
   rm -f "$IT/itt.zst"
   kill_checked "$f"
+
+  # 5b. A memory-only snapshot's hot tier is its only copy, so nothing evicts it: beside it a VM
+  # fits, a copy of that VM's memory in RAM doesn't. A hibernate's and a build's are staged on disk.
+  m=$(tight_build m --store memory)
+  f=$IT/itt-vol2.json
+  spawn_into "$f" "$m" --volume "$vol" --name itt || die "IT-tight: spawn --volume beside a memory-only snapshot"
+  id=$(id_of "$f")
+  hibernate_into "$IT/itt-hib2.json" "$id"
+  sp --json snapshots inspect "$(jq -r .snapshot "$IT/itt-hib2.json")" > "$IT/itt-hib2-snap.json"
+  jq -e '.stats.staging == "disk"' "$IT/itt-hib2-snap.json" > /dev/null \
+    || { jq .stats "$IT/itt-hib2-snap.json" >&2; die "IT-tight: the hibernate beside a memory-only snapshot wasn't staged on disk"; }
+  wake_into "$IT/itt-wake2.json" "$id"
+  restored "$IT/itt-wake2.json" || { jq . "$IT/itt-wake2.json" >&2; die "IT-tight: the wake from a disk-staged hibernate was a cold boot"; }
+  probe "$IT/itt-wake2.json" /bump > /dev/null || die "IT-tight: the woken server doesn't answer"
+  sp kill "$id" > /dev/null
+  sp volumes rm "$vol" > /dev/null || die "IT-tight: volumes rm"
+  log "IT-tight: hibernate staged on disk: $(jq -c .timings_ms "$IT/itt-hib2.json") ($(mem_line))"
+  id=$(tight_build d)
+  jq -e '.stats.staging == "disk"' "$IT/itt-buildd.json" > /dev/null \
+    || { jq .stats "$IT/itt-buildd.json" >&2; die "IT-tight: the build beside a memory-only snapshot wasn't staged on disk"; }
+  [ "$(hot_state "$m")" = present ] || die "IT-tight: the memory-only $m lost its hot tier"
+  hot_files_known "IT-tight build beside a memory-only snapshot"
+  # Both restore what was built, the memory-only one from the only copy it has.
+  f=$IT/itt-lean.json
+  for i in "$m" "$id"; do
+    spawn_into "$f" "$i" || die "IT-tight: the spawn of $i"
+    at_mem "IT-tight: $i as built" "$f" 1
+    kill_checked "$f"
+    sp snapshots rm "$i" > /dev/null || die "IT-tight: snapshots rm $i"
+  done
 
   # 6. The VM reboots ($TIGHT_REBOOTS times): /run (the hot files, Propel's record of its pool)
   # and the pool are gone. The daemon's start pre-warms $c (the last used) when it fits beside
@@ -393,11 +429,13 @@ cmd_tight() {
   shm_back
   trap - EXIT
   jq -nc --arg runner "${RUNNER_LABEL:-local}" --argjson min "$min" --argjson ev "$ev" \
-    --slurpfile s1 "$IT/itt-snap1.json" --slurpfile s2 "$IT/itt-snap2.json" --arg fork "$fork" --arg hib "$hib" \
+    --slurpfile s1 "$IT/itt-snap1.json" --slurpfile s2 "$IT/itt-snap2.json" --arg fork "$fork" \
+    --slurpfile bd "$IT/itt-buildd.json" --argjson hib "$(jq .timings_ms.hibernate "$IT/itt-hib.json")" \
+    --argjson hib2 "$(jq .timings_ms.hibernate "$IT/itt-hib2.json")" \
     --argjson waited "$waited" \
     '{it: "tight", runner: $runner, min_mem_available_mib: $min, build_evictions: $ev,
       snap_blink_ms: $s1[0].timings_ms.blink, snap_total_ms: $s1[0].timings_ms.total,
       snap2_blink_ms: $s2[0].timings_ms.blink, snap2_total_ms: $s2[0].timings_ms.total,
-      fork: $fork, hibernate: $hib, concurrent_build_waits: $waited}' >> "$IT/results.jsonl"
-  log "IT-tight: MemAvailable ≥ $min MiB throughout, no OOM kill; snap blinks $(jq .timings_ms.blink "$IT/itt-snap1.json") and $(jq .timings_ms.blink "$IT/itt-snap2.json") ms, --fork 1 $fork, hibernate $hib, $waited wait(s) for room by 2 builds at once"
+      fork: $fork, hibernate_ms: $hib, disk_staged_hibernate_ms: $hib2, disk_staged_build_ms: $bd[0].stats.critical_path_ms, concurrent_build_waits: $waited}' >> "$IT/results.jsonl"
+  log "IT-tight: MemAvailable ≥ $min MiB throughout, no OOM kill; snap blinks $(jq .timings_ms.blink "$IT/itt-snap1.json") and $(jq .timings_ms.blink "$IT/itt-snap2.json") ms, --fork 1 $fork, $waited wait(s) for room by 2 builds at once"
 }

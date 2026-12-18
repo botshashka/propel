@@ -9,6 +9,7 @@ use crate::resolve::tests::{
     stable_url,
 };
 use crate::snapshots::hot::PAGE;
+use crate::vm::StagingDir;
 use crate::vm::{BakeReport, Exited, PausedVm, RunningVm, SnapshotFiles, VmHandle};
 use propel_guest_init::testkit::{FakeVm, fake_vm};
 use propel_proto::ErrorCode;
@@ -410,6 +411,8 @@ struct Pool {
     shm: PathBuf,
     mounts: Cell<u32>,
     created: RefCell<Vec<u64>>,
+    /// The room each hot file took over (MiB), its VM's.
+    taken_over: RefCell<Vec<Option<u64>>>,
     released: RefCell<Vec<HotKind>>,
     /// RAM held for each boot ([`HotEnv::room`]), by its parts, and how many holds are still alive.
     rooms: RefCell<Vec<Vec<u64>>>,
@@ -440,6 +443,7 @@ impl Pool {
             shm,
             mounts: Cell::new(0),
             created: RefCell::default(),
+            taken_over: RefCell::default(),
             released: RefCell::default(),
             rooms: RefCell::default(),
             held: Arc::default(),
@@ -470,8 +474,17 @@ impl HotEnv for Pool {
     fn check(&self, _: &HotKind) -> Result<()> {
         self.mounted()
     }
-    fn create(&self, kind: &HotKind, path: &Path, bytes: u64) -> Result<snapshots::hot::HotFile> {
+    fn create(
+        &self,
+        kind: &HotKind,
+        path: &Path,
+        bytes: u64,
+        over: Option<snapshots::hot::Hold>,
+    ) -> Result<snapshots::hot::HotFile> {
         self.mounted()?;
+        self.taken_over
+            .borrow_mut()
+            .push(over.as_ref().map(|h| h.ram() >> 20));
         self.created.borrow_mut().push(bytes);
         snapshots::hot::HotFile::create(kind, path, bytes)
     }
@@ -507,9 +520,9 @@ impl HotEnv for Pool {
         if self.refuse_room.get() || refused {
             return Err(no_room(what.resource(), parts.iter().sum::<u64>() >> 20));
         }
-        let hold = |_: &u64| {
+        let hold = |&ram: &u64| {
             self.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            snapshots::hot::Hold::new(Held(self.held.clone()))
+            snapshots::hot::Hold::new(ram, Held(self.held.clone()))
         };
         Ok(parts.iter().map(hold).collect())
     }
@@ -534,8 +547,11 @@ struct Fx {
     hv: FakeHv,
     images: FakeImages,
     pool: Pool,
+    hot_kind: HotKind,
     /// Builds defer the disk tier (the daemon's builder).
     defer: std::cell::Cell<bool>,
+    /// The commit's staging goes once the hot tier was filled: the commit fails.
+    break_commit: std::cell::Cell<bool>,
     /// Every progress message as it happens, for a thread watching a build in flight.
     seen: Arc<Mutex<Vec<String>>>,
     /// The daemon's admission through its capacity gate (none: refused at once).
@@ -590,7 +606,9 @@ impl Fx {
             hv: FakeHv::new(),
             images: FakeImages::default(),
             pool,
+            hot_kind: HotKind::Tmpfs,
             defer: std::cell::Cell::new(false),
+            break_commit: std::cell::Cell::new(false),
             seen: Arc::default(),
             admission: std::cell::RefCell::default(),
         }
@@ -621,7 +639,7 @@ impl Fx {
             images: &self.images,
             rootfs: &self.rootfs,
             host: &self.host,
-            hot_kind: HotKind::Tmpfs,
+            hot_kind: self.hot_kind.clone(),
             hot_env: &self.pool,
             admission: admission.map(|a| a as &dyn Admission),
             defer_disk_tier: self.defer.get(),
@@ -649,6 +667,9 @@ impl Fx {
             },
             opts,
             &mut |p, m| {
+                if p == BuildPhase::Commit && self.break_commit.get() {
+                    std::fs::remove_dir_all(self.store.snapshots_dir().join(store::STAGING)).unwrap();
+                }
                 self.seen.lock().unwrap().push(m.clone());
                 events.push((p, m));
             },
@@ -1328,9 +1349,7 @@ fn e2fs_extracts_a_directory_without_mounting() {
 #[test]
 fn a_commit_failure_after_the_hot_copy_removes_it_and_returns_the_pages() {
     let fx = Fx::new();
-    // `snapshots/.staging` can't be created: the commit fails after the hot tier was filled.
-    std::fs::create_dir_all(fx.store.snapshots_dir()).unwrap();
-    std::fs::write(fx.store.snapshots_dir().join(store::STAGING), b"in the way").unwrap();
+    fx.break_commit.set(true);
     let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
     assert!(r.is_err());
     assert_eq!(fx.pool.released.borrow().len(), 1, "the pages are handed back");
@@ -2370,6 +2389,72 @@ fn every_boot_holds_its_ram_until_the_vm_is_gone_or_never_starts() {
         "nothing forked"
     );
     fx.assert_clean();
+}
+
+/// A hugetlbfs host's fixture and its recipe, of a small VM: what is staged on disk is allocated
+/// for real.
+fn hugetlb_fx() -> (Fx, Recipe) {
+    let mut fx = Fx::new();
+    fx.hot_kind = HotKind::Hugetlbfs;
+    let r = fx.recipe(&format!("{RECIPE}[vm]\nmemory_mib = 1024\n"));
+    (fx, r)
+}
+
+/// Short of RAM for a copy of the memory beside the VM, the build goes through the store's disk:
+/// only the VM's room is held, and the snapshot is the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_short_of_ram_stages_its_memory_on_disk() {
+    let (fx, recipe) = hugetlb_fx();
+    *fx.pool.refuse_calls.borrow_mut() = vec![1];
+    let (r, events) = fx.build_with(online(), &recipe, None, &BuildOptions::default());
+    let b = r.unwrap();
+    assert_eq!(
+        *fx.pool.rooms.borrow(),
+        [vec![1024], vec![1040, 1024], vec![1040]]
+    );
+    assert!(fx.pool.staged.borrow().is_empty());
+    assert!(events.iter().any(|(_, m)| m == crate::staging::ON_DISK));
+    // The VM's room went to the hot tier, not back to whoever waits.
+    assert_eq!(*fx.pool.taken_over.borrow(), [Some(1040)]);
+    assert_eq!(fx.pool.held.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let m = snapshots::load(&fx.store, &b.manifest.id).unwrap();
+    assert_eq!(m.stats["staging"], "disk");
+    assert_eq!(snapshots::hot_state(&m), snapshots::HotState::Present);
+    let vmstate = fx.store.snapshot_dir(&m.id).join(store::VMSTATE);
+    assert_eq!(std::fs::read(vmstate).unwrap(), b"vmstate-bytes");
+
+    // With room in RAM: the same memory, byte for byte.
+    let (ram, recipe) = hugetlb_fx();
+    let (r, _) = ram.build_with(online(), &recipe, None, &BuildOptions::default());
+    let r = snapshots::load(&ram.store, &r.unwrap().manifest.id).unwrap();
+    assert_eq!(r.stats["staging"], "ram");
+    assert_eq!(*ram.pool.taken_over.borrow(), [Some(1040)]);
+    let hot = |m: &Manifest| std::fs::read(&m.artifacts.mem.tiers.hot.as_ref().unwrap().path).unwrap();
+    assert!(hot(&m) == hot(&r));
+    assert_eq!(m.artifacts.mem.nonzero_bytes, r.artifacts.mem.nonzero_bytes);
+}
+
+#[test]
+fn a_build_short_of_ram_is_refused_where_the_disk_is_no_help() {
+    // No room for the VM either: refused by what it is short of then, no space taken.
+    let (fx, recipe) = hugetlb_fx();
+    *fx.pool.refuse_calls.borrow_mut() = vec![1, 2];
+    let (r, _) = fx.build_with(online(), &recipe, None, &BuildOptions::default());
+    let e = r.unwrap_err();
+    assert!(
+        matches!(e, PropelError::CapacityExhausted { need: 1040, .. }),
+        "{e}"
+    );
+    assert!(fx.calls().boots.is_empty());
+    fx.assert_clean();
+
+    // A tmpfs hot tier (a 4 KiB host's, gVisor's) is the copy in RAM itself: never on disk.
+    let fx = Fx::new();
+    *fx.pool.refuse_calls.borrow_mut() = vec![1];
+    let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+    assert_eq!(r.unwrap_err().code(), ErrorCode::CapacityExhausted);
+    assert_eq!(fx.pool.rooms.borrow().len(), 2);
 }
 
 /// The daemon's build waits for room in its capacity gate: each VM's admission says once, in

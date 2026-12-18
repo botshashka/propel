@@ -78,11 +78,27 @@ fn hibernate(e: &Env) -> Manifest {
     );
     let vmstate = e.d.path().join("vmstate");
     std::fs::write(&vmstate, b"state").unwrap();
-    let mem = e.d.path().join("mem");
-    let mut bytes = vec![0u8; 4 << 20];
-    bytes[3 << 20] = 9;
-    std::fs::write(&mem, bytes).unwrap();
-    crate::snapshots::commit_hibernate(&e.store, &mut m, &vmstate, &mem, &crate::store::op_id()).unwrap();
+    // Staged on disk, as a hibernate short of RAM does (a build's tests cover RAM).
+    let staged = crate::staging::Staged::on_disk(&e.store, "hibernate-x", 4 << 20).unwrap();
+    let mem = staged.dir().mem();
+    let f = std::fs::OpenOptions::new().write(true).open(&mem).unwrap();
+    crate::fsx::write_all_at(&f, &[9], 3 << 20).unwrap();
+    let files = crate::vm::SnapshotFiles {
+        vmstate: vmstate.clone(),
+        mem,
+        pages_meta: None,
+        create_ms: 1.0,
+    };
+    crate::snapshots::commit_hibernate(
+        &e.store,
+        &mut m,
+        &vmstate,
+        staged.dump(&files),
+        &crate::store::op_id(),
+    )
+    .unwrap();
+    assert_eq!(m.stats["staging"], "disk");
+    assert_eq!(m.artifacts.mem.nonzero_bytes, 2 << 20);
     lease.sleep(&m.id).unwrap();
     m
 }

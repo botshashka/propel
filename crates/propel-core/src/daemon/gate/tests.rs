@@ -360,7 +360,7 @@ fn build_admits(
     };
     let mut told = Vec::new();
     let r = a.admit(
-        &mut || u.take().map(|()| vec![Hold::new(Unit(u.clone()))]),
+        &mut || u.take().map(|()| vec![Hold::new(0, Unit(u.clone()))]),
         &mut |l| told.push(l),
     );
     (r, told)

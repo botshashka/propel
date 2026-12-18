@@ -876,24 +876,11 @@ pub fn admit_on(
                 &|| live().1,
                 crate::backing::POOL_SLACK_PAGES,
             )
-            .map_err(|e| match e {
-                PropelError::CapacityExhausted {
-                    need: n,
-                    available,
-                    retry_after_s,
-                    resource,
-                    unit,
-                } => PropelError::CapacityExhausted {
-                    unit,
-                    resource: format!(
-                        "{resource}; this instance's worst case is {need} pages and live instances hold {} more",
-                        held.get()
-                    ),
-                    need: n,
-                    available,
-                    retry_after_s,
-                },
-                other => other,
+            .map_err(|e| {
+                e.noting(format_args!(
+                    "this instance's worst case is {need} pages and live instances hold {} more",
+                    held.get()
+                ))
             })
         }
         Reservation::Ram { bytes: need, .. } | Reservation::Sandbox { bytes: need, .. } => {

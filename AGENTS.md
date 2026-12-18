@@ -139,6 +139,8 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   runs too) and pauses only at 0 players online; the gate turn is never held across the guest-paced
   drain, capture or fill. Refused before the pause, the VM is handed back `ready`; failed after it,
   the instance is `failed` and its staging is removed.
+- **A build and a hibernate admit their dump through `staging::admit`** (the host model runs it
+  too): RAM first, idle hot tiers evicted, else the store's disk; a hibernate decides before the pause.
 - **A hot file is written only while no VM maps it:** a parent's handed to its checkpoint
   (`snapshots::rehome_take`) only once that VM is gone, and until then it can go back.
 - **A zero-kick reset never idles a gate it handed off** (`daemon::handoff`): the gate is drained
