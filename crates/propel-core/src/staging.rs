@@ -337,9 +337,12 @@ mod tests {
         let dir = s.dir().path().to_owned();
         drop(s);
         assert!(!dir.exists() && kept.exists());
-        // Refused, it leaves nothing.
+        // Refused, it leaves nothing. (Windows, where no daemon runs, can't say what is free: it
+        // refuses the file's size instead.)
         let e = Staged::on_disk(&store, "big", 1 << 60).unwrap_err();
-        assert_eq!(e.code(), ErrorCode::CapacityExhausted, "{e}");
+        if cfg!(unix) {
+            assert_eq!(e.code(), ErrorCode::CapacityExhausted, "{e}");
+        }
         assert!(!store.disk_dump_staging("big").exists());
 
         // In RAM: its room goes once its file holds it, stays when it doesn't, and a full tmpfs
