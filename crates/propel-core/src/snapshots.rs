@@ -1643,12 +1643,10 @@ pub fn prune(
             plan.path(p, PruneReason::Leftover);
         }
     }
-    for dir in [
-        store.blobs_dir(),
-        store.sha512_index_dir(),
-        store.snapshots_dir(),
-        store.home.clone(),
-    ] {
+    for dir in [store.blobs_dir(), store.snapshots_dir(), store.home.clone()]
+        .into_iter()
+        .chain(store.index_dirs())
+    {
         for p in children(&dir).into_iter().filter(|p| is_temp(p)) {
             plan.path(p, PruneReason::Leftover);
         }
@@ -1895,12 +1893,25 @@ pub fn prune(
             }
         }
         // An index entry goes with the blob it names.
-        for p in children(&store.sha512_index_dir()) {
-            let named = file_name(&p).parse::<crate::digest::Sha512Hex>().is_ok();
-            let blob = std::fs::read_to_string(&p)
-                .ok()
-                .and_then(|s| s.trim().parse::<Sha256Hex>().ok());
-            if named && blob.is_none_or(|sha| !live_blobs.contains(&sha)) {
+        let digest_entries = children(&store.sha512_index_dir())
+            .into_iter()
+            .filter(|p| file_name(p).parse::<crate::digest::Sha512Hex>().is_ok())
+            .chain(
+                children(&store.sha1_index_dir())
+                    .into_iter()
+                    .filter(|p| crate::assets::download::parse_hex::<20>(&file_name(p)).is_some()),
+            );
+        for p in digest_entries {
+            if Store::index_entry(&p).is_none_or(|sha| !live_blobs.contains(&sha)) {
+                plan.path(p, PruneReason::Unreferenced);
+            }
+        }
+        // A recorded server build too (one torn, or of another format, names none).
+        let builds = children(&store.servers_index_dir())
+            .into_iter()
+            .filter(|p| crate::resolve::known::is_key(&file_name(p)));
+        for p in builds {
+            if crate::resolve::known::entry_blob(&p).is_none_or(|sha| !live_blobs.contains(&sha)) {
                 plan.path(p, PruneReason::Unreferenced);
             }
         }

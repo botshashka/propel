@@ -698,6 +698,26 @@ fn prune_always_collects_leftovers_broken_lost_and_unreferenced() {
     s.record_sha512(&h512(9), &Sha256Hex([9; 32]));
     std::fs::write(s.sha512_index(&h512(8)), b"torn").unwrap();
     std::fs::write(s.sha512_index_dir().join(".x.1-0.tmp"), b"t").unwrap();
+    // The sha1 index and the recorded server builds, alike.
+    s.record_sha1(&[1; 20], &Sha256Hex([1; 32]));
+    s.record_sha1(&[9; 20], &Sha256Hex([9; 32]));
+    std::fs::write(s.sha1_index_dir().join(".x.1-0.tmp"), b"t").unwrap();
+    std::fs::write(s.sha1_index_dir().join("not-a-digest"), b"kept").unwrap();
+    let build = |n: u32, d: u8| {
+        crate::lock::LockedServer::managed(
+            crate::recipe::ServerType::Paper,
+            "26.3",
+            Some(n),
+            "",
+            Sha256Hex([d; 32]),
+        )
+    };
+    for (n, d) in [(1, 1), (9, 9)] {
+        crate::resolve::known::record(s, "https://fill.test/v3", &build(n, d));
+    }
+    std::fs::write(s.servers_index_dir().join("README"), b"not ours").unwrap();
+    std::fs::write(s.servers_index_dir().join("paper+26.3+8"), b"torn").unwrap();
+    std::fs::write(s.servers_index_dir().join(".y.1-0.tmp"), b"t").unwrap();
     std::fs::create_dir_all(s.recipe_dir(&Digest([9; 32]))).unwrap();
 
     // Dry run: everything is reported, nothing is touched.
@@ -728,6 +748,14 @@ fn prune_always_collects_leftovers_broken_lost_and_unreferenced() {
         ("blobs/sha512/.x.1-0.tmp".to_owned(), PruneReason::Leftover),
         (format!("blobs/sha512/{}", h512(8)), PruneReason::Unreferenced),
         (format!("blobs/sha512/{}", h512(9)), PruneReason::Unreferenced),
+        ("blobs/sha1/.x.1-0.tmp".to_owned(), PruneReason::Leftover),
+        (
+            format!("blobs/sha1/{}", hex::encode([9u8; 20])),
+            PruneReason::Unreferenced,
+        ),
+        ("blobs/servers/.y.1-0.tmp".to_owned(), PruneReason::Leftover),
+        ("blobs/servers/paper+26.3+8".to_owned(), PruneReason::Unreferenced),
+        ("blobs/servers/paper+26.3+9".to_owned(), PruneReason::Unreferenced),
         (
             format!("snapshots/{}/.manifest.json.1-0.tmp", live.id),
             PruneReason::Leftover,
@@ -775,6 +803,10 @@ fn prune_always_collects_leftovers_broken_lost_and_unreferenced() {
     assert!(s.image(&Digest([1; 32])).exists() && s.image_meta(&Digest([1; 32])).exists());
     assert!(s.blob(&Sha256Hex([1; 32])).exists());
     assert_eq!(s.lookup_sha512(&h512(1)), Some(Sha256Hex([1; 32])));
+    assert_eq!(s.lookup_sha1(&[1; 20]), Some(Sha256Hex([1; 32])));
+    assert!(s.sha1_index_dir().join("not-a-digest").exists());
+    assert!(s.servers_index_dir().join("paper+26.3+1").exists());
+    assert!(s.servers_index_dir().join("README").exists());
     assert!(s.recipe_dir(&Digest([1; 32])).exists());
     assert!(s.images_dir().join("README").exists());
     assert!(s.blobs_dir().join("not-a-digest").exists());

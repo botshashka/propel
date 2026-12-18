@@ -13,8 +13,12 @@
 //! - **Fabric** via Fabric Meta v2 ([`fabric`]) and Mojang's piston-meta ([`mojang`]): stable
 //!   game, loader and installer; the launcher's sha256 is pinned on first resolve, the libraries'
 //!   come from Meta (and the loader's Maven `.sha256` sidecar), the vanilla jar's is computed
-//!   from Mojang's sha1-checked download. The launcher downloads them in the bake, which keeps
-//!   egress; the build checks every file it wrote against the lock afterwards.
+//!   from Mojang's sha1-checked download (none when the store has a blob with that sha1). The
+//!   launcher downloads them in the bake, which keeps egress; the build checks every file it
+//!   wrote against the lock afterwards.
+//! - **A pinned build the store has** ([`known`]): a numbered build, or Fabric's loader with its
+//!   installer, resolves with no API call and no download once its jar was verified here, to
+//!   the same lock. An unpinned one asks which build is newest, then finds that one there.
 //! - **A custom jar**: a local `jar` (hashed like a `path` plugin) or a `url` with its required
 //!   `sha256`, plus its `seed_files`.
 //! - **Modrinth** ([`modrinth`]): an exact version → the primary jar, verified by size + sha512,
@@ -31,6 +35,7 @@
 pub mod fabric;
 pub mod fetch;
 pub mod fill;
+pub mod known;
 pub mod modrinth;
 pub mod mojang;
 pub mod plugins;
@@ -318,6 +323,34 @@ pub fn lock_diff(old: &Lock, new: &Lock) -> String {
     format!("recipe_hash: locked {}, now {}", old.recipe_hash, new.recipe_hash)
 }
 
+/// How a recipe's `server.sha256` pin refuses server `l`, whose jar is another: whether the API,
+/// the store ([`known`]), a lock or the recipe's own jar named it.
+fn pin_refusal(s: &crate::recipe::Server, l: &LockedServer) -> Option<String> {
+    let pin = s.sha256.filter(|pin| *pin != l.sha256)?;
+    let what = match (&l.jar, l.build) {
+        (Some(path), _) => format!("server.jar {path:?}"),
+        (None, Some(n)) => format!("{} {} build {n}", l.kind.title(), l.version),
+        (None, None) => format!("the {} launcher", l.kind.title()),
+    };
+    Some(format!(
+        "server.sha256: the recipe pins {pin}, but {what} is {}",
+        l.sha256
+    ))
+}
+
+fn check_pin(
+    s: &crate::recipe::Server,
+    l: &LockedServer,
+    invalid: &dyn Fn(String) -> PropelError,
+) -> Result<()> {
+    pin_refusal(s, l).map_or(Ok(()), |m| Err(invalid(m)))
+}
+
+/// The progress line of a server the store had.
+fn in_store(l: &LockedServer) -> String {
+    format!("{} (sha256 {}): in the store", l.spec(), l.sha256)
+}
+
 impl Resolver<'_> {
     pub fn resolve(&self, req: &Request, progress: &mut dyn FnMut(String)) -> Result<Outcome> {
         let r = req.recipe;
@@ -352,7 +385,7 @@ impl Resolver<'_> {
             urls.extend(self.unlocked_urls(&plugin_kind, &r.plugins, req.lock.map(|l| &l.plugins)));
             urls.extend(self.unlocked_urls(&mod_kind, &r.mods, req.lock.map(|l| &l.mods)));
         }
-        let ((server, peeked), mut answers) = self.ahead(&urls, || {
+        let ((server, peeked, fresh), mut answers) = self.ahead(&urls, || {
             self.server(req, progress, &invalid, &stale, &mut fetches)
         })?;
         for f in &r.server.seed_files {
@@ -409,6 +442,10 @@ impl Resolver<'_> {
             let whole = crate::jar::download_context(&self.store.blob(&server.sha256))
                 .map_err(|m| download_failed(&server.url, m))?;
             fetch::confirm(ctx, whole.as_ref(), &server.url)?;
+        }
+        if fresh {
+            // Its jar is in the store and verified: the next resolve of this build needs no API.
+            known::record(self.store, self.api(&server.kind), &server);
         }
         self.check_folia(kind, &plugins, &invalid)?;
 
@@ -662,8 +699,9 @@ impl Resolver<'_> {
         }
     }
 
-    /// The recipe's server: locked, resolved from its project, or the custom jar; its jar (and a
-    /// Paperclip's or Fabric's vanilla jar) in the store.
+    /// The recipe's server: locked, a pinned build the store has ([`known`]), resolved from its
+    /// project, or the custom jar; its jar (and a Paperclip's or Fabric's vanilla jar) queued for
+    /// the store. `true` when its project's API resolved it ([`known::record`] it once in).
     fn server(
         &self,
         req: &Request,
@@ -671,7 +709,7 @@ impl Resolver<'_> {
         invalid: &dyn Fn(String) -> PropelError,
         stale: &dyn Fn(String) -> PropelError,
         fetches: &mut Fetches,
-    ) -> Result<(LockedServer, Option<crate::jar::DownloadContext>)> {
+    ) -> Result<(LockedServer, Option<crate::jar::DownloadContext>, bool)> {
         let s = &req.recipe.server;
         let custom = |jar: Option<String>, url: String, sha256: Sha256Hex| LockedServer {
             kind: s.kind.clone(),
@@ -695,14 +733,9 @@ impl Resolver<'_> {
                     "server.jar",
                     "inputs.server_jar",
                 )?;
-                if let Some(pin) = s.sha256
-                    && pin != sha256
-                {
-                    return Err(invalid(format!(
-                        "server.sha256: the recipe pins {pin}, but server.jar {path:?} is {sha256}"
-                    )));
-                }
-                return Ok((custom(Some(path.clone()), String::new(), sha256), None));
+                let server = custom(Some(path.clone()), String::new(), sha256);
+                check_pin(s, &server, invalid)?;
+                return Ok((server, None, false));
             }
             ServerSource::Url(url) => {
                 let sha256 = s.sha256.expect("validated: url needs sha256");
@@ -711,21 +744,32 @@ impl Resolver<'_> {
                     ..Check::default()
                 };
                 fetches.want(self.store, url, check);
-                return Ok((custom(None, url.clone(), sha256), None));
+                return Ok((custom(None, url.clone(), sha256), None, false));
             }
             ServerSource::Managed { .. } => {}
         }
         let reusable = req
             .lock
             .map(|l| &l.server)
-            .filter(|l| crate::lock::check_server(l, s).is_ok() && s.sha256.is_none_or(|x| x == l.sha256));
+            .filter(|l| crate::lock::check_server(l, s).is_ok() && pin_refusal(s, l).is_none());
+        let mut fresh = false;
         let mut server = match reusable {
             Some(l) => l.clone(),
             None if req.locked => return Err(stale(format!("{} is not locked", s.type_spec()))),
-            None => match s.kind {
-                ServerType::Purpur => self.purpur(req.recipe, progress, invalid, fetches)?,
-                ServerType::Fabric => self.fabric(req.recipe, progress, invalid, fetches)?,
-                _ => self.fill(req.recipe, progress, invalid)?,
+            None => match self.known(s) {
+                Some(l) => {
+                    check_pin(s, &l, invalid)?;
+                    progress(in_store(&l));
+                    l
+                }
+                None => {
+                    fresh = true;
+                    match s.kind {
+                        ServerType::Purpur => self.purpur(req.recipe, progress, invalid, fetches)?,
+                        ServerType::Fabric => self.fabric(req.recipe, progress, invalid, fetches)?,
+                        _ => self.fill(req.recipe, progress, invalid)?,
+                    }
+                }
             },
         };
         let check = Check {
@@ -762,7 +806,7 @@ impl Resolver<'_> {
             };
             fetches.want(self.store, &v.url, check);
         }
-        Ok((server, peeked))
+        Ok((server, peeked, fresh))
     }
 
     /// The vanilla jar a Paperclip patches, from its `META-INF/download-context`.
@@ -1005,17 +1049,8 @@ impl Resolver<'_> {
             }
         }
         let d = build.server().map_err(bad)?;
-        if let Some(pin) = r.server.sha256
-            && pin != d.checksums.sha256
-        {
-            return Err(invalid(format!(
-                "server.sha256: the recipe pins {pin}, but {title} {v} build {} is {}",
-                build.id, d.checksums.sha256
-            )));
-        }
-        progress(format!("{title} {v} build {} ({} bytes)", build.id, d.size));
         // The size is checked on download through the sha256 (Fill's size is the same object's).
-        Ok(LockedServer {
+        let server = LockedServer {
             kind: kind.clone(),
             version: v.to_owned(),
             build: Some(build.id),
@@ -1027,7 +1062,10 @@ impl Resolver<'_> {
             sha256: d.checksums.sha256,
             vanilla: None,
             libraries: Vec::new(),
-        })
+        };
+        check_pin(&r.server, &server, invalid)?;
+        progress(format!("{title} {v} build {} ({} bytes)", build.id, d.size));
+        Ok(server)
     }
 
     /// Purpur from its v2 API: a `SUCCESS` build, md5-checked, its sha256 pinned.
@@ -1086,35 +1124,32 @@ impl Resolver<'_> {
         }
         let md5 = build.md5().map_err(bad)?;
         let jar = purpur::download_url(base, v, id);
-        let check = Check {
-            md5: Some(md5),
-            ..Check::default()
+        let md5_hex = build.md5.to_ascii_lowercase();
+        // The newest build may be one the store has: Purpur's md5 says it is the same jar.
+        let have = self
+            .recorded(&ServerType::Purpur, v, Some(id), None, None)
+            .filter(|l| l.md5.as_deref() == Some(md5_hex.as_str()));
+        let server = match have {
+            Some(l) => l,
+            None => {
+                let check = Check {
+                    md5: Some(md5),
+                    ..Check::default()
+                };
+                let sha256 = self.download_blob(&jar, &check, progress)?;
+                fetches.downloads += 1;
+                LockedServer {
+                    md5: Some(md5_hex),
+                    ..LockedServer::managed(ServerType::Purpur, v, Some(id), &jar, sha256)
+                }
+            }
         };
-        let sha256 = self.download_blob(&jar, &check, progress)?;
-        fetches.downloads += 1;
-        if let Some(pin) = r.server.sha256
-            && pin != sha256
-        {
-            return Err(invalid(format!(
-                "server.sha256: the recipe pins {pin}, but Purpur {v} build {id} is {sha256}"
-            )));
-        }
+        check_pin(&r.server, &server, invalid)?;
         progress(format!(
-            "Purpur {v} build {id} (sha256 {sha256}, pinned in propel.lock)"
+            "Purpur {v} build {id} (sha256 {}, pinned in propel.lock)",
+            server.sha256
         ));
-        Ok(LockedServer {
-            kind: ServerType::Purpur,
-            version: v.to_owned(),
-            build: Some(id),
-            loader: None,
-            installer: None,
-            jar: None,
-            url: jar,
-            md5: Some(build.md5.to_ascii_lowercase()),
-            sha256,
-            vanilla: None,
-            libraries: Vec::new(),
-        })
+        Ok(server)
     }
 
     /// Fabric: stable game, loader and installer from Fabric Meta; the launcher, the libraries it
@@ -1198,6 +1233,12 @@ impl Resolver<'_> {
             "installer",
             r.server.installer.as_deref(),
         )?;
+        // The newest loader and installer may be a build the store has.
+        if let Some(l) = self.recorded(&ServerType::Fabric, game, None, Some(&loader), Some(&installer)) {
+            check_pin(&r.server, &l, invalid)?;
+            progress(in_store(&l));
+            return Ok(l);
+        }
         let json_url = fabric::server_json_url(meta, game, &loader);
         let json =
             fabric::parse_server_json(&self.api_ok(&json_url)?).map_err(|m| download_failed(&json_url, m))?;
@@ -1226,19 +1267,11 @@ impl Resolver<'_> {
         let launcher = fabric::launcher_url(meta, game, &loader, &installer);
         let sha256 = self.download_blob(&launcher, &Check::default(), progress)?;
         fetches.downloads += 1;
-        if let Some(pin) = r.server.sha256
-            && pin != sha256
-        {
-            return Err(invalid(format!(
-                "server.sha256: the recipe pins {pin}, but the Fabric launcher is {sha256}"
-            )));
-        }
-        let vanilla = self.mojang_server(game, progress, invalid, fetches)?;
-        progress(format!(
+        let done = format!(
             "Fabric {game} loader {loader} installer {installer} ({} libraries)",
             libraries.len()
-        ));
-        Ok(LockedServer {
+        );
+        let mut server = LockedServer {
             kind: ServerType::Fabric,
             version: game.to_owned(),
             build: None,
@@ -1248,9 +1281,13 @@ impl Resolver<'_> {
             url: launcher,
             md5: None,
             sha256,
-            vanilla: Some(vanilla),
+            vanilla: None,
             libraries,
-        })
+        };
+        check_pin(&r.server, &server, invalid)?;
+        server.vanilla = Some(self.mojang_server(game, progress, invalid, fetches)?);
+        progress(done);
+        Ok(server)
     }
 
     /// Minecraft `game`'s vanilla server jar from Mojang: sha1- and size-checked, sha256 pinned.
@@ -1280,13 +1317,20 @@ impl Resolver<'_> {
             .ok_or_else(|| invalid(format!("server.type: Minecraft {game} has no server download")))?;
         let sha1 = parse_hex(&server.sha1)
             .ok_or_else(|| download_failed(&entry.url, format!("{:?} is not a sha1", server.sha1)))?;
-        let check = Check {
-            sha1: Some(sha1),
-            size: Some(server.size),
-            ..Check::default()
+        // A jar the store has (another Fabric loader on this game) is found by Mojang's sha1.
+        let sha256 = match self.store.lookup_sha1(&sha1) {
+            Some(have) => have,
+            None => {
+                let check = Check {
+                    sha1: Some(sha1),
+                    size: Some(server.size),
+                    ..Check::default()
+                };
+                let sha256 = self.download_blob(&server.url, &check, progress)?;
+                fetches.downloads += 1;
+                sha256
+            }
         };
-        let sha256 = self.download_blob(&server.url, &check, progress)?;
-        fetches.downloads += 1;
         Ok(LockedVanilla {
             url: server.url,
             sha1: Some(server.sha1.to_ascii_lowercase()),

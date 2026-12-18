@@ -287,6 +287,25 @@ fn a_blob_checked_by_sha512_is_found_by_it_while_it_is_there() {
     assert_eq!(s.lookup_sha512(&sha512), None);
 }
 
+#[test]
+fn a_blob_checked_by_sha1_is_found_by_it_too() {
+    let (_d, s) = store();
+    let sha1: [u8; 20] = sha1::Sha1::digest(b"jar").into();
+    let want = Check {
+        sha1: Some(sha1),
+        ..Check::default()
+    };
+    assert_eq!(s.lookup_sha1(&sha1), None);
+    let (sha256, _) = s.ingest(&b"jar"[..], &want).unwrap();
+    assert_eq!(s.lookup_sha1(&sha1), Some(sha256));
+    assert_eq!(
+        s.sha1_index(&sha1),
+        s.home.join("blobs/sha1").join(hex::encode(sha1))
+    );
+    std::fs::remove_file(s.blob(&sha256)).unwrap();
+    assert_eq!(s.lookup_sha1(&sha1), None);
+}
+
 #[cfg(unix)]
 #[test]
 fn an_index_that_cannot_be_written_never_fails_an_ingest() {

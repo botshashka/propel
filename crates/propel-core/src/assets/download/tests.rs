@@ -62,6 +62,8 @@ pub(crate) struct Fake {
     pub replies: Mutex<HashMap<String, VecDeque<Reply>>>,
     /// Every request: (url, headers).
     pub log: Mutex<Vec<Logged>>,
+    /// The network is down: every request is refused (and logged).
+    pub down: bool,
 }
 
 impl Fake {
@@ -71,6 +73,14 @@ impl Fake {
             f.replies.lock().unwrap().insert(u, r.into());
         }
         Arc::new(f)
+    }
+
+    /// A network that is down: every connection is refused.
+    pub(crate) fn unreachable() -> Arc<Fake> {
+        Arc::new(Fake {
+            down: true,
+            ..Fake::default()
+        })
     }
 
     pub(crate) fn urls(&self) -> Vec<String> {
@@ -139,6 +149,12 @@ impl Transport for Fake {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
         ));
+        if self.down {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "network is unreachable",
+            ));
+        }
         let mut map = self.replies.lock().unwrap();
         let q = map.get_mut(url).unwrap_or_else(|| panic!("unexpected GET {url}"));
         let r = if q.len() > 1 {

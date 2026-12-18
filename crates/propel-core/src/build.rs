@@ -1067,7 +1067,20 @@ impl Builder<'_> {
             for dir in [".fabric", "libraries", "versions"] {
                 self.images.extract(&tmp, dir, &out)?;
             }
-            verify_fabric(self.store, r, &out)?;
+            verify_fabric(self.store, r, &out).inspect_err(|_| {
+                // What the store recorded for this build may be what failed: ask again next time.
+                let s = &r.server;
+                let key = crate::resolve::known::key(
+                    &s.kind,
+                    &s.version,
+                    None,
+                    s.loader.as_deref(),
+                    s.installer.as_deref(),
+                );
+                if let Some(key) = key {
+                    crate::resolve::known::forget(self.store, &key);
+                }
+            })?;
         }
         if let WorldPlan::Save { key, plugins } = &plan.world {
             let scratch = self.store.shm_staging(&op).join("world");

@@ -550,6 +550,15 @@ class path (`versions/…`, `libraries/…`), started with `-cp` instead of `-ja
 | URL | Downloaded and checked against the recipe's `sha256`. |
 | Path, files, world | Hashed from the local tree on every build. The client hashes them, uploads only the blobs the daemon lacks (it asks with `HEAD /v1/blobs/…` first), and sends their digests with the request. The daemon never reads your directory. |
 
+A pinned server build is asked for once. After its jar is downloaded and verified, the store
+records the build, and a recipe that pins it again (`paper@26.3#273`, `purpur@26.2#2618`, or
+`fabric@26.3+0.20.1` with its `installer`) resolves from that record: no API call, no download,
+and the same lock, with or without a network or a `propel.lock` (`--locked` still needs the
+lock). `server.sha256` must match the recorded build as it must match the API's. A version
+without `#<build>` still asks its API for the newest build, and downloads only a jar the store
+lacks: Purpur's is matched by build and md5, Mojang's vanilla jar by its sha1. A Fabric bake whose
+downloads fail their check drops the record, so the next build asks again.
+
 Downloads are retried. A digest mismatch is `download_failed` (exit 10), and the file is
 discarded. A Paper version or build that Fill does not have, or a Modrinth project or version that
 does not exist, is `recipe_invalid`.
