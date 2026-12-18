@@ -160,9 +160,13 @@ pub struct RealLimactl {
 }
 
 impl RealLimactl {
+    /// `limactl ARGS` in `/`, never the caller's directory (one that is later removed, or
+    /// unreadable, must not reach `limactl` or the shells it opens), nor `lima_home`: that need
+    /// not exist yet (`doctor`, `ls`, `connect --no-start`, `uninstall` before any setup), and a
+    /// missing working directory fails the spawn with the `NotFound` that means "no `limactl`".
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(&self.program);
-        c.args(args).env("LIMA_HOME", &self.lima_home);
+        c.args(args).env("LIMA_HOME", &self.lima_home).current_dir("/");
         c
     }
 

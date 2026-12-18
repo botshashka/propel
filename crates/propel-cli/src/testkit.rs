@@ -747,7 +747,18 @@ impl crate::wsl::Wslctl for FakeWsl {
                 self.halt();
                 Ok(String::new())
             }
-            ["-d", "propel", "-u", "root", "--exec", "sh", "-c", script] if s.exists => {
+            [
+                "-d",
+                "propel",
+                "-u",
+                "root",
+                "--cd",
+                "/",
+                "--exec",
+                "sh",
+                "-c",
+                script,
+            ] if s.exists => {
                 let script = *script;
                 let start = self.boot(&mut s);
                 let out = if script == crate::wsl::INSTALL_SCRIPT {

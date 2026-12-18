@@ -277,6 +277,26 @@ fn real_limactl_run_within_bounds_a_hung_child() {
     );
 }
 
+/// Every `limactl` runs in `/`, never the caller's directory — and never `LIMA_HOME`, which need
+/// not exist yet: a missing working directory would fail the spawn with the `NotFound` that
+/// reads as "Lima isn't installed".
+#[test]
+fn real_limactl_runs_in_root_even_before_lima_home_exists() {
+    let d = tempfile::tempdir().unwrap();
+    let home = d.path().join("not-yet").join("lima");
+    let l = sh(&home);
+    assert_ne!(std::env::current_dir().unwrap(), Path::new("/"));
+    assert_eq!(l.run(&["-c", "pwd"]).unwrap(), "/\n");
+    assert_eq!(
+        l.run_within(&["-c", "pwd"], Duration::from_secs(30)).unwrap(),
+        "/\n"
+    );
+    assert_eq!(l.attach(&["-c", "[ \"$(pwd)\" = / ] || exit 9"]).unwrap(), 0);
+    assert!(!home.exists(), "never created");
+    // The command each one builds names `/`, whatever the caller's directory is.
+    assert_eq!(l.command(&["list"]).get_current_dir(), Some(Path::new("/")));
+}
+
 #[test]
 fn stderr_tails() {
     assert_eq!(stderr_tail(b""), "no output");

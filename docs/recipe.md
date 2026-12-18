@@ -433,6 +433,23 @@ build then fails unless the whitelist admits the player: bring a `whitelist.json
 (`proxies.velocity.enabled` in `config/paper-global.yml`) refuses every direct login, so its
 recipe sets `warmup_join = false`.
 
+#### Plugin startup runs once, at the build
+
+A plugin's `onEnable()`, and every task it starts with the server, runs once: in the build's
+snapshot boot, whose memory the snapshot captures. A `spawn` or `reset` restores that memory, so
+nothing in it runs again, and every clone resumes with what it left (a timer keeps its schedule, a
+connection made then is long gone). Work each instance does for itself starts after the restore:
+
+- from the host, a console command once the instance is ready:
+  `propel-engine exec INSTANCE "LINE" --expect REGEX`;
+- from the plugin, a long poll on the guest's metadata service
+  (`http://127.0.0.1:7172/v1/metadata?wait=<version>`, [API](api-v1.md#metadata-service)),
+  which answers once the daemon pushed this instance's metadata, before it is reported ready;
+- or on a player's join.
+
+A self-contained local plugin (no `libraries:` in its `plugin.yml`, so no Maven resolution on its
+first start) needs no bake boot: `snapshot.bake = false` builds it in a single boot.
+
 ## Plugin shorthand
 
 The shorthand is rewritten into the full schema before parsing. Validation, `recipe_hash` and the

@@ -83,7 +83,7 @@ propel-engine setup
 propel-engine init my-server --accept-eula && cd my-server && propel-engine build && propel-engine spawn
 ```
 
-On macOS, Propel manages an Ubuntu 24.04 Lima VM automatically: it starts on demand, powers off after 30 minutes idle, and upgrades itself when idle. Nested virtualization adds latency (~400 ms warm restores). M1/M2 Macs lack nested KVM: their VM runs the gVisor backend instead (unmeasured there).
+On macOS, Propel manages an Ubuntu 24.04 Lima VM automatically: it starts on demand, powers off after 30 minutes idle, and upgrades itself when idle. While it is awake it holds `127.0.0.1:7171` and `127.0.0.1:25600–25759` on the Mac (loopback only: 8 instance slots × 20 ports, bound up front so a restore is reachable at once; a connection to an empty slot is closed immediately). Nested virtualization adds latency (~400 ms warm restores). M1/M2 Macs lack nested KVM: their VM runs the gVisor backend instead (unmeasured there).
 
 **Windows 11 (`x86_64`, WSL 2) — preview:**
 
