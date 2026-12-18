@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 pub struct Swept {
     /// `shm/staging/*` and `snapshots/.staging/*`.
     pub staging: u32,
-    /// `images/.tmp-*` bake scratch and every crashed writer's temp file (images, blobs and
-    /// their indexes, snapshot directories).
+    /// `images/.tmp-*` bake scratch, every crashed writer's temp file (images, blobs and
+    /// their indexes, snapshot directories) and an older daemon's pre-warm record (`last-used`,
+    /// now each snapshot's [`store::RESTORED`]).
     pub scratch: u32,
     /// Hot files no ready manifest records (with its memory's size).
     pub hot_files: u32,
@@ -82,6 +83,7 @@ pub fn run(store: &Store) -> Swept {
         .into_iter()
         .filter(|p| Store::is_image_tmp(&name(p)) || temp(p))
         .collect();
+    scratch.push(store.home.join("last-used"));
     for dir in std::iter::once(store.blobs_dir()).chain(store.index_dirs()) {
         scratch.extend(children(&dir).into_iter().filter(temp));
     }
