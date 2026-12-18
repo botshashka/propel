@@ -813,6 +813,7 @@ bake key, so `--force` re-snapshots but does not re-bake.
 
 ```text
 propel-engine build [RECIPE] [--name NAME] [--locked] [--force] [--store disk|memory] [--max-age DUR]
+                     [--wait-capacity DUR]
 ```
 
 | Option | Effect |
@@ -823,6 +824,7 @@ propel-engine build [RECIPE] [--name NAME] [--locked] [--force] [--store disk|me
 | `--force` | Take a new snapshot even if an identical eligible one exists. |
 | `--store disk` (default) or `memory` | `disk` also writes the compressed disk tier, which survives a reboot. `memory` keeps only the hot tier, which is lost when the daemon restarts or the host reboots. |
 | `--max-age DUR` | Overrides `snapshot.max_age` for this snapshot. At least `1m`. It does not change `recipe_hash`, but it is part of the snapshot cache match. |
+| `--wait-capacity DUR` | When there isn't room yet to boot the build's VMs (the bake's, then the snapshot's: the guest's memory, and as much again for its staging copy), wait for it, queued in turn with spawns, for up to `DUR` in all, saying once for each VM what it waits for. Without it the build fails at once with exit 7 (`capacity_exhausted`), as it does when another request is already queued for room. |
 
 With `--json`, the build prints the API's snapshot object. That object includes `cached`, `lock`
 and `lock_changed`.

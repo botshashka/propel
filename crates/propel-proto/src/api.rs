@@ -17,6 +17,10 @@ fn is_true(b: &bool) -> bool {
     *b
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 fn yes() -> bool {
     true
 }
@@ -243,7 +247,7 @@ pub struct Health {
     /// (`--max-asleep`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_asleep: Option<u32>,
-    /// Spawns queued for capacity (`wait_capacity_ms`).
+    /// Spawns and builds queued for capacity (`wait_capacity_ms`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity_waiters: Option<u32>,
     /// Disk tiers still being written in the background.
@@ -292,17 +296,20 @@ pub mod features {
     pub const PLUGINS_RESOLVE: &str = "plugins.resolve";
     /// Remote snapshot tiers: push, pull and restores paged from an object store.
     pub const SNAPSHOTS_REMOTE: &str = "snapshots.remote";
+    /// `wait_capacity_ms` on `POST /v1/snapshots`: a build waits for room in the capacity gate.
+    pub const SNAPSHOTS_WAIT_CAPACITY: &str = "snapshots.wait_capacity";
     /// Volumes made and used (`POST /v1/volumes`, a spawn's volume), hibernate, wake and
     /// wake-on-join. Listing and deleting volumes works on every backend.
     pub const VOLUMES: &str = "volumes";
 
     /// What every backend offers.
-    pub const ALL_BACKENDS: [&str; 5] = [
+    pub const ALL_BACKENDS: [&str; 6] = [
         BLOBS,
         GUEST_RENEW_ENTROPY,
         INSTANCES_METADATA,
         NETWORKS,
         PLUGINS_RESOLVE,
+        SNAPSHOTS_WAIT_CAPACITY,
     ];
     /// What only Firecracker offers: the daemon refuses each on gVisor (`env_unsupported`).
     pub const FIRECRACKER_ONLY: [&str; 4] = [
@@ -408,6 +415,11 @@ pub struct CreateSnapshotRequest<R = Value> {
     /// uploaded as blobs first. Without it, a recipe with local inputs is `recipe_invalid`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<UploadedInputs>,
+    /// How long the build may wait for room ([`features::SNAPSHOTS_WAIT_CAPACITY`]), from its
+    /// arrival, for both its VMs: `0` refuses at once (`capacity_exhausted`), as a daemon without
+    /// the feature always does. Left out when `0`, so an older daemon still takes the request.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub wait_capacity_ms: u64,
 }
 
 /// A recipe's local inputs as uploaded blobs (spec §5.3: the client uploads `path`/`files`/`world`
@@ -1922,6 +1934,7 @@ mod tests {
                 "networks",
                 "plugins.resolve",
                 "snapshots.remote",
+                "snapshots.wait_capacity",
                 "volumes"
             ]
         );
@@ -1932,7 +1945,8 @@ mod tests {
                 "guest.renew_entropy",
                 "instances.metadata",
                 "networks",
-                "plugins.resolve"
+                "plugins.resolve",
+                "snapshots.wait_capacity"
             ]
         );
         for f in features::ALL_BACKENDS.iter().chain(&features::FIRECRACKER_ONLY) {
@@ -2207,6 +2221,11 @@ mod tests {
         );
         let _: CreateSnapshotRequest =
             rt(json!({"recipe":{},"name":"x","store":"memory","force":true,"max_age_s":60}));
+        // `wait_capacity_ms`: 0 (refused at once) unless sent, and sent only when not 0.
+        assert_eq!(r.wait_capacity_ms, 0);
+        let w: CreateSnapshotRequest =
+            rt(json!({"recipe":{},"store":"disk","force":false,"wait_capacity_ms":90000}));
+        assert_eq!(w.wait_capacity_ms, 90_000);
         let p: PruneRequest = serde_json::from_value(json!({})).unwrap();
         assert_eq!(p, PruneRequest::default());
         // An empty body removes expired and stale snapshots too.

@@ -110,7 +110,8 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   guests or sandboxes, and grown pages are recorded before the kernel is asked. A reset's or
   checkpoint's successor takes over its predecessor's held room.
 - **A request waiting in the gate holds nothing the head of the queue needs** (`daemon::gate`): no
-  room, no hot-tier pin, and its `queued` record uses no tier (`instance::hot_users_in`).
+  room (a build waits before each VM's admission), no hot-tier pin, and its `queued` record uses no
+  tier (`instance::hot_users_in`).
 - **Propel's own cache never refuses a start or a request:** its hot files' pages count towards the
   need; short of room, the oldest idle hot tier whose disk tier is ready is evicted (never a
   hot-only one, never one in use), first rushing pending disk tiers when that could cover it.

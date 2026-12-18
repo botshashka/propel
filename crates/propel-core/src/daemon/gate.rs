@@ -1,8 +1,11 @@
 //! The daemon's capacity gate (spec §3.3): admissions run one at a time, in FIFO order.
 //!
 //! A spawn takes a [`Turn`] before it admits (instance cap, slot, hugepages or RAM) and gives it
-//! back right after, so the restore itself runs in parallel with other spawns. A turn whose
-//! admission is refused for capacity:
+//! back right after, so the restore itself runs in parallel with other spawns. A build takes one
+//! for each of its RAM admissions, the bake VM's and the snapshot VM's ([`BuildAdmission`]), so
+//! its resolve, downloads and packing run beside everything else, and one deadline from the
+//! request's arrival (`wait_capacity_ms`) bounds both waits. A turn whose admission is refused
+//! for capacity:
 //!
 //! - fails at once when the request has no deadline (`wait_capacity_ms: 0`: HTTP 503 + `Retry-After`,
 //!   CLI exit 7);
@@ -13,17 +16,22 @@
 //!
 //! A request refused while others wait is told what the first blocked turn ahead of it is short
 //! of (`resource`, `unit`, `need`, `available` of its last refusal), not that it is short itself.
+//! A request that starts to wait can be told what for ([`Wait`]: a build streams it as one
+//! progress line), outside the gate's lock.
 //!
 //! **A request waiting for its turn holds nothing the head of the queue needs:** the head waits
 //! for capacity that only a release frees, and nothing behind it moves until the head does. So a
 //! waiter holds no room (one that does, a checkpoint's fork, takes a priority turn) and pins no
 //! hot tier: a spawn's plan lets its pin go once its instances are launched, waking a blocked
 //! head ([`Gate::released`]), and an instance pins the tier again only under its turn
-//! (`snapshots::pin_hot`), its record `queued` until then (`instance::hot_users_in`).
+//! (`snapshots::pin_hot`), its record `queued` until then (`instance::hot_users_in`). A build
+//! holds no room between its two admissions (the bake VM's goes with it), and room it held wakes
+//! a blocked head as it goes.
 //!
 //! A `reset` takes a priority turn (to the front of the queue) before it kills the old instance,
 //! and holds it until the new instance is admitted: what the kill frees can't go to anyone else.
 
+use crate::snapshots::hot::Hold;
 use crate::{PropelError, Result};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -58,9 +66,13 @@ impl State {
         self.short.remove(&ticket);
     }
 
-    /// The refusal of the first blocked turn in the queue: what everyone behind it waits for.
-    fn ahead(&self) -> Option<&PropelError> {
-        self.queue.iter().find_map(|t| self.short.get(t))
+    /// The refusal of the first blocked turn queued ahead of `ticket` (of anyone, for a ticket not
+    /// handed out yet): what it waits for behind them.
+    fn ahead_of(&self, ticket: u64) -> Option<&PropelError> {
+        self.queue
+            .iter()
+            .take_while(|&&t| t != ticket)
+            .find_map(|t| self.short.get(t))
     }
 }
 
@@ -114,6 +126,48 @@ fn is_capacity(e: &PropelError) -> bool {
     e.code() == propel_proto::ErrorCode::CapacityExhausted
 }
 
+/// When a request asking to wait `wait_ms` for capacity gives up: none for `0` (refused at
+/// once), else that long after now (at most [`FOREVER`]: a wait the clock can't count never ends).
+pub fn deadline(wait_ms: u64) -> Option<Instant> {
+    (wait_ms > 0).then(|| Instant::now() + Duration::from_millis(wait_ms).min(FOREVER))
+}
+
+/// A deadline no request reaches (~136 years).
+const FOREVER: Duration = Duration::from_secs(u32::MAX as u64);
+
+/// What a request that starts to wait in the gate waits for ([`Gate::queue`],
+/// [`Turn::admit_or_wait`]).
+#[derive(Debug, Clone, Copy)]
+enum Wait<'a> {
+    /// Queued behind a turn blocked on capacity: that turn's refusal.
+    Behind(&'a PropelError),
+    /// Its own admission was refused: it waits for a release.
+    Short(&'a PropelError),
+}
+
+impl Wait<'_> {
+    /// One line for people: `waiting for room: needs 4624 MiB, 1280 MiB available`, or
+    /// `waiting for room: queued behind a request that needs …`.
+    fn line(&self) -> String {
+        let (e, behind) = match *self {
+            Wait::Behind(e) => (e, "queued behind a request that "),
+            Wait::Short(e) => (e, ""),
+        };
+        match e {
+            PropelError::CapacityExhausted {
+                unit,
+                need,
+                available,
+                ..
+            } => format!(
+                "waiting for room: {behind}{}",
+                crate::error::shortfall(unit, *need, *available)
+            ),
+            _ => "waiting for room".to_owned(),
+        }
+    }
+}
+
 impl Gate {
     pub fn new() -> Arc<Gate> {
         Arc::new(Gate::default())
@@ -140,6 +194,18 @@ impl Gate {
     /// `deadline`. Without a deadline and with any turn blocked on capacity (at the head, or
     /// behind a priority turn), it fails at once with `capacity_exhausted`.
     pub fn turn(self: &Arc<Gate>, deadline: Option<Instant>, priority: bool) -> Result<Turn> {
+        self.queue(deadline, priority, &mut |_| {})
+    }
+
+    /// [`Gate::turn`], telling `waiting` (once, outside the lock) when it queues behind a turn
+    /// blocked on capacity.
+    fn queue(
+        self: &Arc<Gate>,
+        deadline: Option<Instant>,
+        priority: bool,
+        waiting: &mut dyn FnMut(Wait<'_>),
+    ) -> Result<Turn> {
+        let mut told = false;
         let mut g = self.lock();
         if g.closed {
             return Err(shutting_down());
@@ -150,7 +216,7 @@ impl Gate {
                     "{} request(s) are already queued for it: queue behind them with --wait-capacity DUR",
                     g.queue.len()
                 ),
-                g.ahead(),
+                g.ahead_of(g.next),
             ));
         }
         let ticket = g.next;
@@ -175,23 +241,31 @@ impl Gate {
                     done: false,
                 });
             }
+            if !told && let Some(e) = g.ahead_of(ticket).cloned() {
+                told = true;
+                drop(g);
+                waiting(Wait::Behind(&e));
+                g = self.lock();
+                continue;
+            }
             let (ng, passed) = self.wait(g, deadline);
             g = ng;
             let ready = g.queue.front() == Some(&ticket) && !g.busy;
             if !ready && (passed || crate::boot::stop_requested()) {
-                g.queue.retain(|&t| t != ticket);
-                self.cv.notify_all();
-                return Err(if passed {
-                    exhausted("still queued when --wait-capacity ran out", g.ahead())
+                let e = if passed {
+                    exhausted("still queued when --wait-capacity ran out", g.ahead_of(ticket))
                 } else {
                     stopped()
-                });
+                };
+                g.queue.retain(|&t| t != ticket);
+                self.cv.notify_all();
+                return Err(e);
             }
         }
     }
 
     /// Capacity was freed (an instance ended, a slot or hot tier went back, a queued spawn let its
-    /// hot tier go): a blocked head retries.
+    /// hot tier go, a build's VM went, a disk tier was written): a blocked head retries.
     pub fn released(&self) {
         let mut g = self.lock();
         g.epoch += 1;
@@ -211,7 +285,7 @@ impl Gate {
         self.lock().blocked
     }
 
-    /// Requests waiting for a turn or for capacity (`Health.capacity_waiters`).
+    /// Requests (spawns, builds) waiting for a turn or for capacity (`Health.capacity_waiters`).
     pub fn waiters(&self) -> u32 {
         let g = self.lock();
         u32::try_from(g.queue.len()).unwrap_or(u32::MAX)
@@ -231,23 +305,37 @@ impl Turn {
     /// Runs `admit` under this turn. A capacity refusal is retried after each release until the
     /// turn's deadline (none: returned at once); anything else is returned as it is. The turn
     /// ends either way.
-    pub fn admit<T>(mut self, mut admit: impl FnMut() -> Result<T>) -> Result<T> {
+    pub fn admit<T>(self, admit: impl FnMut() -> Result<T>) -> Result<T> {
+        self.admit_or_wait(admit, &mut |_| {})
+    }
+
+    /// [`Turn::admit`], telling `waiting` (outside the lock) each time a refusal makes it wait.
+    fn admit_or_wait<T>(
+        mut self,
+        mut admit: impl FnMut() -> Result<T>,
+        waiting: &mut dyn FnMut(Wait<'_>),
+    ) -> Result<T> {
         loop {
             let epoch = self.gate.lock().epoch;
             let r = admit();
             match r {
                 Err(e) if is_capacity(&e) && self.deadline.is_some_and(|d| Instant::now() < d) => {
-                    self.wait_release(epoch, e)?;
+                    self.wait_release(epoch, e, waiting)?;
                 }
                 other => return other,
             }
         }
     }
 
-    /// Lets go of `busy` while blocked (a priority turn may admit meanwhile) and waits for a
-    /// release after `epoch`, then for the turn again. `last` is the refusal to return if the
-    /// deadline passes first.
-    fn wait_release(&mut self, epoch: u64, last: PropelError) -> Result<()> {
+    /// Lets go of `busy` while blocked (a priority turn may admit meanwhile), tells `waiting`,
+    /// and waits for a release after `epoch`, then for the turn again. `last` is the refusal to
+    /// return if the deadline passes first.
+    fn wait_release(
+        &mut self,
+        epoch: u64,
+        last: PropelError,
+        waiting: &mut dyn FnMut(Wait<'_>),
+    ) -> Result<()> {
         let gate = self.gate.clone();
         let mut g = gate.lock();
         g.busy = false;
@@ -256,6 +344,10 @@ impl Turn {
         g.blocked += 1;
         g.short.insert(self.ticket, last.clone());
         gate.cv.notify_all();
+        // Not under the lock: telling may block (a stream's client reading slowly).
+        drop(g);
+        waiting(Wait::Short(&last));
+        let mut g = gate.lock();
         loop {
             let mine = g.queue.front() == Some(&self.ticket) && !g.busy;
             if !g.closed && mine && g.epoch != epoch {
@@ -303,6 +395,54 @@ impl Turn {
 impl Drop for Turn {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+/// A build's RAM admissions through the gate ([`crate::build::Admission`]): each takes a turn
+/// and, refused for room, waits for a release until `deadline`, one deadline for both of a
+/// build's admissions (none: refused at once, also when it would queue behind a blocked turn).
+/// `waiting` is told once, the first time it waits. The room it admits wakes blocked turns as
+/// it goes.
+#[derive(Debug, Clone)]
+pub struct BuildAdmission {
+    pub gate: Arc<Gate>,
+    pub deadline: Option<Instant>,
+}
+
+/// Wakes the gate's blocked turns when dropped: room a build held went back.
+struct Released(Arc<Gate>);
+
+impl Drop for Released {
+    fn drop(&mut self) {
+        self.0.released();
+    }
+}
+
+impl crate::build::Admission for BuildAdmission {
+    fn admit(
+        &self,
+        room: &mut dyn FnMut() -> Result<Vec<Hold>>,
+        waiting: &mut dyn FnMut(String),
+    ) -> Result<Vec<Hold>> {
+        let mut told = false;
+        let mut tell = |w: Wait<'_>| {
+            if !told {
+                told = true;
+                waiting(w.line());
+            }
+        };
+        // A deadline that passed while the build resolved, packed or baked: no wait left, but a
+        // turn that is only busy is still waited for, as without one.
+        let deadline = self.deadline.filter(|&d| Instant::now() < d);
+        let holds = self
+            .gate
+            .queue(deadline, false, &mut tell)?
+            .admit_or_wait(room, &mut tell)?;
+        // The room first, then the wake-up (a tuple drops in order).
+        Ok(holds
+            .into_iter()
+            .map(|h| Hold::new((h, Released(self.gate.clone()))))
+            .collect())
     }
 }
 

@@ -2,22 +2,32 @@ use super::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-/// A pool of `n` units: admission takes one or fails for capacity.
-struct Units(AtomicU32);
+/// A pool of `n` units: admission takes one or fails for capacity. `tries` counts the attempts.
+struct Units {
+    n: AtomicU32,
+    tries: AtomicU32,
+}
 
 impl Units {
     fn new(n: u32) -> Arc<Units> {
-        Arc::new(Units(AtomicU32::new(n)))
+        Arc::new(Units {
+            n: AtomicU32::new(n),
+            tries: AtomicU32::new(0),
+        })
     }
     fn take(&self) -> Result<()> {
-        self.0
+        self.tries.fetch_add(1, Ordering::SeqCst);
+        self.n
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
             .map(drop)
             .map_err(|_| short())
     }
     fn give(&self, gate: &Gate) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.n.fetch_add(1, Ordering::SeqCst);
         gate.released();
+    }
+    fn tries(&self) -> u32 {
+        self.tries.load(Ordering::SeqCst)
     }
 }
 
@@ -30,10 +40,6 @@ fn short() -> PropelError {
         available: 300,
         retry_after_s: 2,
     }
-}
-
-fn soon(ms: u64) -> Option<Instant> {
-    Some(Instant::now() + Duration::from_millis(ms))
 }
 
 fn code(r: &Result<()>) -> Option<propel_proto::ErrorCode> {
@@ -61,7 +67,7 @@ fn turns_admit_one_at_a_time_and_refusals_without_a_deadline_fail_at_once() {
     assert!(t.elapsed() < Duration::from_millis(100));
     // Other errors pass through, deadline or not.
     let r: Result<()> = g
-        .turn(soon(1000), false)
+        .turn(deadline(1000), false)
         .unwrap()
         .admit(|| Err(PropelError::Internal("boom".into())));
     assert_eq!(code(&r), Some(propel_proto::ErrorCode::Internal));
@@ -77,7 +83,7 @@ fn a_blocked_head_retries_after_a_release_and_others_queue_or_fail_fast() {
     let head = {
         let (g, u, order) = (g.clone(), u.clone(), order.clone());
         std::thread::spawn(move || {
-            let r = g.turn(soon(5000), false).unwrap().admit(|| u.take());
+            let r = g.turn(deadline(5000), false).unwrap().admit(|| u.take());
             order.lock().unwrap().push("head");
             r
         })
@@ -91,7 +97,7 @@ fn a_blocked_head_retries_after_a_release_and_others_queue_or_fail_fast() {
     let second = {
         let (g, u, order) = (g.clone(), u.clone(), order.clone());
         std::thread::spawn(move || {
-            let r = g.turn(soon(5000), false).unwrap().admit(|| u.take());
+            let r = g.turn(deadline(5000), false).unwrap().admit(|| u.take());
             order.lock().unwrap().push("second");
             r
         })
@@ -114,7 +120,7 @@ fn a_priority_turn_admits_ahead_of_a_blocked_head() {
     let u = Units::new(0);
     let head = {
         let (g, u) = (g.clone(), u.clone());
-        std::thread::spawn(move || g.turn(soon(5000), false).unwrap().admit(|| u.take()))
+        std::thread::spawn(move || g.turn(deadline(5000), false).unwrap().admit(|| u.take()))
     };
     until(|| g.lock().blocked == 1);
     // A reset: its turn first; it frees a unit and takes it back under the same turn.
@@ -136,7 +142,7 @@ fn deadlines_end_the_wait_whether_blocked_or_queued() {
     let g = Gate::new();
     let u = Units::new(0);
     let t = Instant::now();
-    let r = g.turn(soon(60), false).unwrap().admit(|| u.take());
+    let r = g.turn(deadline(60), false).unwrap().admit(|| u.take());
     assert_eq!(code(&r), Some(propel_proto::ErrorCode::CapacityExhausted));
     assert!(t.elapsed() >= Duration::from_millis(60));
     assert_eq!(g.waiters(), 0);
@@ -144,7 +150,7 @@ fn deadlines_end_the_wait_whether_blocked_or_queued() {
 
     // Queued behind a busy turn past its deadline.
     let held = g.turn(None, false).unwrap();
-    let e = g.turn(soon(30), false).unwrap_err();
+    let e = g.turn(deadline(30), false).unwrap_err();
     assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
     assert!(e.to_string().contains("still queued"), "{e}");
     drop(held);
@@ -152,7 +158,7 @@ fn deadlines_end_the_wait_whether_blocked_or_queued() {
     // A release during the attempt is not missed: the retry is immediate.
     let u2 = Units::new(0);
     let tries = AtomicU32::new(0);
-    g.turn(soon(5000), false)
+    g.turn(deadline(5000), false)
         .unwrap()
         .admit(|| {
             if tries.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -170,12 +176,12 @@ fn closing_fails_waiters_and_later_turns() {
     let u = Units::new(0);
     let blocked = {
         let (g, u) = (g.clone(), u.clone());
-        std::thread::spawn(move || g.turn(soon(10_000), false).unwrap().admit(|| u.take()))
+        std::thread::spawn(move || g.turn(deadline(10_000), false).unwrap().admit(|| u.take()))
     };
     until(|| g.lock().blocked == 1);
     let queued = {
         let g = g.clone();
-        std::thread::spawn(move || g.turn(soon(10_000), false).map(drop))
+        std::thread::spawn(move || g.turn(deadline(10_000), false).map(drop))
     };
     until(|| g.waiters() == 2);
     g.close();
@@ -197,7 +203,8 @@ fn a_stopped_waiter_leaves_the_queue_either_way() {
     let held = gate.turn(None, false).unwrap();
     let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (g, f) = (gate.clone(), flag.clone());
-    let t = std::thread::spawn(move || crate::boot::with_cancel(f, || g.turn(soon(5_000), false).map(drop)));
+    let t =
+        std::thread::spawn(move || crate::boot::with_cancel(f, || g.turn(deadline(5_000), false).map(drop)));
     until(|| gate.waiters() == 2);
     flag.store(true, Ordering::SeqCst);
     let e = t.join().unwrap().unwrap_err();
@@ -209,7 +216,7 @@ fn a_stopped_waiter_leaves_the_queue_either_way() {
     let (g, f, u) = (gate.clone(), flag.clone(), units.clone());
     let t = std::thread::spawn(move || {
         crate::boot::with_cancel(f, || {
-            g.turn(soon(5_000), false).and_then(|t| t.admit(|| u.take()))
+            g.turn(deadline(5_000), false).and_then(|t| t.admit(|| u.take()))
         })
     });
     until(|| gate.lock().blocked == 1);
@@ -230,7 +237,7 @@ fn a_refusal_while_queued_names_the_shortfall_of_the_request_ahead() {
     let u = Units::new(0);
     // Behind a turn that is only busy: no shortfall to name.
     let held = g.turn(None, false).unwrap();
-    let e = g.turn(soon(20), false).unwrap_err();
+    let e = g.turn(deadline(20), false).unwrap_err();
     let PropelError::CapacityExhausted {
         unit,
         need,
@@ -245,11 +252,11 @@ fn a_refusal_while_queued_names_the_shortfall_of_the_request_ahead() {
 
     let head = {
         let (g, u) = (g.clone(), u.clone());
-        std::thread::spawn(move || g.turn(soon(5000), false).unwrap().admit(|| u.take()))
+        std::thread::spawn(move || g.turn(deadline(5000), false).unwrap().admit(|| u.take()))
     };
     until(|| g.lock().blocked == 1);
     for e in [
-        g.turn(soon(30), false).unwrap_err(),
+        g.turn(deadline(30), false).unwrap_err(),
         g.turn(None, false).unwrap_err(),
     ] {
         let PropelError::CapacityExhausted {
@@ -282,7 +289,7 @@ fn a_refusal_while_queued_names_the_shortfall_of_the_request_ahead() {
     let ahead = {
         let (g, other) = (g.clone(), other.clone());
         std::thread::spawn(move || {
-            g.turn(soon(150), true)
+            g.turn(deadline(150), true)
                 .unwrap()
                 .admit(|| Err::<(), _>(other.clone()))
         })
@@ -304,4 +311,252 @@ fn a_refusal_while_queued_names_the_shortfall_of_the_request_ahead() {
     u.give(&g);
     head.join().unwrap().unwrap();
     assert!(g.lock().short.is_empty(), "gone with the blocked turns");
+}
+
+#[test]
+fn a_deadline_is_none_for_no_wait_and_never_overflows() {
+    assert!(deadline(0).is_none());
+    let t = Instant::now();
+    let d = deadline(1_000).unwrap();
+    assert!(d >= t + Duration::from_millis(1_000) && d <= Instant::now() + Duration::from_millis(1_000));
+    // Longer than the clock counts: no panic, just a wait that never ends.
+    assert!(deadline(u64::MAX).unwrap() > Instant::now() + Duration::from_secs(100 * 365 * 86_400));
+}
+
+#[test]
+fn a_wait_says_what_it_waits_for() {
+    assert_eq!(
+        Wait::Short(&short()).line(),
+        "waiting for room: needs 1024 pages, 300 pages available"
+    );
+    assert_eq!(
+        Wait::Behind(&short()).line(),
+        "waiting for room: queued behind a request that needs 1024 pages, 300 pages available"
+    );
+    assert_eq!(
+        Wait::Short(&PropelError::Internal("x".into())).line(),
+        "waiting for room"
+    );
+}
+
+/// A build's admission of `units` through gate `g` until `deadline`: what it was told while it
+/// waited, and its holds (each gives its unit back when dropped, as a VM's room does).
+fn build_admits(
+    g: &Arc<Gate>,
+    u: &Arc<Units>,
+    deadline: Option<Instant>,
+) -> (Result<Vec<Hold>>, Vec<String>) {
+    use crate::build::Admission;
+    /// A unit held until dropped (without a release of its own: the admission's hold sends it).
+    struct Unit(Arc<Units>);
+    impl Drop for Unit {
+        fn drop(&mut self) {
+            self.0.n.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let a = BuildAdmission {
+        gate: g.clone(),
+        deadline,
+    };
+    let mut told = Vec::new();
+    let r = a.admit(
+        &mut || u.take().map(|()| vec![Hold::new(Unit(u.clone()))]),
+        &mut |l| told.push(l),
+    );
+    (r, told)
+}
+
+/// A build short of room waits in the gate, says so once, and goes on once room is released; its
+/// holds wake a blocked head when they go. Without a deadline it is refused at once, silently;
+/// past it, with its own shortfall.
+#[test]
+fn a_build_waits_for_room_and_its_room_wakes_the_head_when_it_goes() {
+    let g = Gate::new();
+    let u = Units::new(0);
+    let build = {
+        let (g, u) = (g.clone(), u.clone());
+        std::thread::spawn(move || build_admits(&g, &u, deadline(5_000)))
+    };
+    until(|| g.lock().blocked == 1);
+    // A release that frees nothing: it tries again and still waits, telling nobody again.
+    let tries = u.tries();
+    g.released();
+    until(|| u.tries() > tries && g.lock().blocked == 1);
+    u.give(&g);
+    let (holds, told) = build.join().unwrap();
+    let holds = holds.unwrap();
+    assert_eq!(told, ["waiting for room: needs 1024 pages, 300 pages available"]);
+    assert_eq!(g.waiters(), 0);
+
+    // A spawn blocked behind the build's room is let in when the build's VM goes.
+    let head = {
+        let (g, u) = (g.clone(), u.clone());
+        std::thread::spawn(move || g.turn(deadline(5_000), false).unwrap().admit(|| u.take()))
+    };
+    until(|| g.lock().blocked == 1);
+    drop(holds);
+    head.join().unwrap().unwrap();
+
+    // No deadline: today's instant refusal, nothing said.
+    let t = Instant::now();
+    let (r, told) = build_admits(&g, &u, None);
+    assert_eq!(r.unwrap_err(), short());
+    assert!(told.is_empty() && t.elapsed() < Duration::from_millis(100));
+    // Its deadline passed before this admission (a long bake): a turn that is only busy is
+    // still waited for, and the build tries once.
+    u.give(&g);
+    let held = g.turn(None, false).unwrap();
+    let late = {
+        let (g, u) = (g.clone(), u.clone());
+        std::thread::spawn(move || build_admits(&g, &u, Some(Instant::now())))
+    };
+    until(|| g.waiters() == 2);
+    std::thread::sleep(Duration::from_millis(30));
+    drop(held);
+    let (holds, told) = late.join().unwrap();
+    assert!(told.is_empty());
+    drop(holds.unwrap());
+    u.take().unwrap();
+    // Past its deadline: its own shortfall, out of the queue.
+    let t = Instant::now();
+    let (r, told) = build_admits(&g, &u, deadline(60));
+    assert_eq!(r.unwrap_err(), short());
+    assert!(t.elapsed() >= Duration::from_millis(60));
+    assert_eq!(told.len(), 1);
+    assert_eq!((g.waiters(), g.lock().blocked), (0, 0));
+}
+
+/// Builds and spawns share one queue: a build queued behind a blocked spawn says what that one
+/// waits for and is admitted before a spawn that came after it.
+#[test]
+fn builds_and_spawns_are_admitted_in_arrival_order() {
+    let g = Gate::new();
+    let u = Units::new(0);
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let spawn = |name: &'static str| {
+        let (g, u, order) = (g.clone(), u.clone(), order.clone());
+        std::thread::spawn(move || {
+            let r = g.turn(deadline(5_000), false).unwrap().admit(|| u.take());
+            order.lock().unwrap().push(name);
+            r
+        })
+    };
+    let head = spawn("head");
+    until(|| g.lock().blocked == 1);
+    let build = {
+        let (g, u, order) = (g.clone(), u.clone(), order.clone());
+        std::thread::spawn(move || {
+            let r = build_admits(&g, &u, deadline(5_000));
+            order.lock().unwrap().push("build");
+            r
+        })
+    };
+    until(|| g.waiters() == 2);
+    let later = spawn("later");
+    until(|| g.waiters() == 3);
+    for _ in 0..3 {
+        u.give(&g);
+        until(|| u.n.load(Ordering::SeqCst) == 0);
+    }
+    head.join().unwrap().unwrap();
+    let (holds, told) = build.join().unwrap();
+    later.join().unwrap().unwrap();
+    assert_eq!(*order.lock().unwrap(), ["head", "build", "later"]);
+    assert_eq!(
+        told,
+        ["waiting for room: queued behind a request that needs 1024 pages, 300 pages available"]
+    );
+    assert_eq!(holds.unwrap().len(), 1);
+}
+
+/// A build whose client went away leaves the queue, whether it waited for its turn or for room.
+#[test]
+fn a_cancelled_build_leaves_the_queue() {
+    let g = Gate::new();
+    let u = Units::new(0);
+    for blocked_ahead in [true, false] {
+        let head = blocked_ahead.then(|| {
+            let (g, u) = (g.clone(), u.clone());
+            std::thread::spawn(move || g.turn(deadline(5_000), false).unwrap().admit(|| u.take()))
+        });
+        if blocked_ahead {
+            until(|| g.lock().blocked == 1);
+        }
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let build = {
+            let (g, u, f) = (g.clone(), u.clone(), flag.clone());
+            std::thread::spawn(move || crate::boot::with_cancel(f, || build_admits(&g, &u, deadline(5_000))))
+        };
+        until(|| g.lock().blocked == 1 && g.waiters() == 1 + u32::from(blocked_ahead));
+        flag.store(true, Ordering::SeqCst);
+        let (r, told) = build.join().unwrap();
+        let e = r.unwrap_err();
+        assert!(e.to_string().contains("while queued for capacity"), "{e}");
+        assert_eq!(told.len(), 1);
+        assert_eq!(g.waiters(), u32::from(blocked_ahead));
+        if let Some(h) = head {
+            u.give(&g);
+            h.join().unwrap().unwrap();
+        }
+    }
+    assert_eq!((g.waiters(), g.lock().blocked), (0, 0));
+}
+
+/// A build without a deadline is refused at once while another request waits for room, told
+/// what that one is short of, as a spawn would be.
+#[test]
+fn a_build_without_a_deadline_fails_fast_behind_a_blocked_request() {
+    let g = Gate::new();
+    let u = Units::new(0);
+    let head = {
+        let (g, u) = (g.clone(), u.clone());
+        std::thread::spawn(move || g.turn(deadline(5_000), false).unwrap().admit(|| u.take()))
+    };
+    until(|| g.lock().blocked == 1);
+    let tries = u.tries();
+    let (r, told) = build_admits(&g, &u, None);
+    let e = r.unwrap_err();
+    let PropelError::CapacityExhausted {
+        unit,
+        need,
+        available,
+        ..
+    } = &e
+    else {
+        panic!("{e}")
+    };
+    assert_eq!((unit.as_str(), *need, *available), ("pages", 1024, 300), "{e}");
+    assert!(e.to_string().contains("already queued"), "{e}");
+    assert!(told.is_empty());
+    assert_eq!(u.tries(), tries, "never tried");
+    u.give(&g);
+    head.join().unwrap().unwrap();
+}
+
+/// A priority turn that gives up in front of a blocked head waited only for a busy turn: it
+/// names no shortfall but its own wait for a turn.
+#[test]
+fn a_priority_turn_timing_out_names_no_shortfall_behind_it() {
+    let g = Gate::new();
+    let u = Units::new(0);
+    let head = {
+        let (g, u) = (g.clone(), u.clone());
+        std::thread::spawn(move || g.turn(deadline(5_000), false).unwrap().admit(|| u.take()))
+    };
+    until(|| g.lock().blocked == 1);
+    let busy = g.turn(None, true).unwrap();
+    let e = g.turn(deadline(30), true).unwrap_err();
+    let PropelError::CapacityExhausted {
+        unit,
+        need,
+        available,
+        ..
+    } = &e
+    else {
+        panic!("{e}")
+    };
+    assert_eq!((unit.as_str(), *need, *available), ("instances", 1, 0), "{e}");
+    drop(busy);
+    u.give(&g);
+    head.join().unwrap().unwrap();
 }

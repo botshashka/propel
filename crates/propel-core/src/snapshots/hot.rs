@@ -886,25 +886,34 @@ pub fn tmpfs_admits(meminfo: &str, outstanding: u64, bytes: u64) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 impl SystemHot {
-    fn host_lock(&self) -> Result<std::fs::File> {
-        linux::lock_blocking(&self.store.hot_lock())
+    /// [`HotEnv::room`], short of room evicting with `evict` (the daemon's own eviction, which
+    /// finishes pending disk tiers first) until it frees nothing more.
+    pub fn room_evicting(
+        &self,
+        parts: &[u64],
+        what: crate::instance::RamUse,
+        evict: &mut dyn FnMut(&PropelError) -> bool,
+    ) -> Result<Vec<Hold>> {
+        let holds: Vec<_> = parts
+            .iter()
+            .map(|&bytes| crate::instance::Reservation::Ram { bytes, fc_pid: None })
+            .collect();
+        let placeholders = crate::instance::with_eviction(
+            || crate::instance::linux::check_room(&self.store.run, 0, parts.iter().sum(), what, &holds),
+            evict,
+        )?;
+        Ok(placeholders.into_iter().map(Hold::new).collect())
     }
 
-    fn pool(&self) -> crate::hugepool::Pool {
-        crate::hugepool::Pool::host(&self.store.run)
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl HotEnv for SystemHot {
-    fn mount(&self, kind: &HotKind) -> Result<()> {
-        let _l = self.host_lock()?;
-        linux::ensure_runtime_mounts(&self.store, *kind == HotKind::Hugetlbfs)
-    }
-    fn check(&self, kind: &HotKind) -> Result<()> {
-        linux::require_runtime_mounts(&self.store, *kind == HotKind::Hugetlbfs)
-    }
-    fn create(&self, kind: &HotKind, path: &Path, bytes: u64) -> Result<HotFile> {
+    /// [`HotEnv::create`], short of room evicting with `evict` (the daemon's own eviction, which
+    /// finishes pending disk tiers first) until it frees nothing more.
+    pub fn create_evicting(
+        &self,
+        kind: &HotKind,
+        path: &Path,
+        bytes: u64,
+        evict: &mut dyn FnMut(&PropelError) -> bool,
+    ) -> Result<HotFile> {
         self.check(kind)?;
         if *kind != HotKind::Hugetlbfs && !self.admit_ram {
             return HotFile::create(kind, path, bytes);
@@ -933,23 +942,37 @@ impl HotEnv for SystemHot {
             let p = crate::instance::linux::hold_room_locked(&self.store.run, res)?;
             Ok(f.holding(Hold::new(p)))
         };
-        if !self.evict {
-            return attempt();
-        }
-        crate::instance::with_eviction(attempt, |e| {
-            crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some()
+        crate::instance::with_eviction(attempt, evict)
+    }
+
+    fn host_lock(&self) -> Result<std::fs::File> {
+        linux::lock_blocking(&self.store.hot_lock())
+    }
+
+    fn pool(&self) -> crate::hugepool::Pool {
+        crate::hugepool::Pool::host(&self.store.run)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl HotEnv for SystemHot {
+    fn mount(&self, kind: &HotKind) -> Result<()> {
+        let _l = self.host_lock()?;
+        linux::ensure_runtime_mounts(&self.store, *kind == HotKind::Hugetlbfs)
+    }
+    fn check(&self, kind: &HotKind) -> Result<()> {
+        linux::require_runtime_mounts(&self.store, *kind == HotKind::Hugetlbfs)
+    }
+    fn create(&self, kind: &HotKind, path: &Path, bytes: u64) -> Result<HotFile> {
+        let evict = self.evict;
+        self.create_evicting(kind, path, bytes, &mut |e| {
+            evict && crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some()
         })
     }
     fn room(&self, parts: &[u64], what: crate::instance::RamUse) -> Result<Vec<Hold>> {
-        let holds: Vec<_> = parts
-            .iter()
-            .map(|&bytes| crate::instance::Reservation::Ram { bytes, fc_pid: None })
-            .collect();
-        let placeholders = crate::instance::with_eviction(
-            || crate::instance::linux::check_room(&self.store.run, 0, parts.iter().sum(), what, &holds),
-            |e| crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some(),
-        )?;
-        Ok(placeholders.into_iter().map(Hold::new).collect())
+        self.room_evicting(parts, what, &mut |e| {
+            crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some()
+        })
     }
     /// Whatever kind was released, pages the pool grew that no hot file or live instance needs
     /// go back.

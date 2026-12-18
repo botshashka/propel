@@ -198,6 +198,14 @@ fn the_command_line_maps_onto_the_build_request() {
     assert_eq!(r.store, Store::Disk);
     assert!(!r.force && !r.locked && r.lock.is_none() && r.inputs.is_none());
     assert_eq!(r.max_age_s, None);
+    // No wait: refused at once, and the field left out (an older daemon refuses unknown ones).
+    assert_eq!(r.wait_capacity_ms, 0);
+    assert!(
+        serde_json::to_value(&r)
+            .unwrap()
+            .get("wait_capacity_ms")
+            .is_none()
+    );
     assert_eq!(
         r.origin.as_deref(),
         Some(d.path().join("propel.toml").to_str().unwrap())
@@ -217,6 +225,8 @@ fn the_command_line_maps_onto_the_build_request() {
         "--locked",
         "--max-age",
         "90m",
+        "--wait-capacity",
+        "2m",
     ]);
     let mut l = load(&a).unwrap();
     l.lock = Some(propel_core::daemon::fake::lock());
@@ -229,6 +239,8 @@ fn the_command_line_maps_onto_the_build_request() {
     assert_eq!(r.store, Store::Memory);
     assert!(r.force && r.locked);
     assert_eq!(r.max_age_s, Some(5400));
+    assert_eq!(r.wait_capacity_ms, 120_000);
+    assert_eq!(serde_json::to_value(&r).unwrap()["wait_capacity_ms"], 120_000);
     assert_eq!(
         r.lock,
         Some(serde_json::to_value(propel_core::daemon::fake::lock()).unwrap())

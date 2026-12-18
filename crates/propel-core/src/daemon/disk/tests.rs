@@ -49,9 +49,19 @@ fn a_pending_disk_tier_is_written_in_the_background() {
     let fx = Fx::new();
     fx.pending(A, 4);
     let jobs = DiskJobs::new(fx.store.clone(), Placement::Threads { nice: true });
+    let written = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let w = written.clone();
+    jobs.on_written(Box::new(move || {
+        w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
     jobs.start(A);
     jobs.start(A); // already running (or done): no second job
     jobs.wait();
+    assert_eq!(
+        written.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "told once it was written"
+    );
     let m = fx.load(A);
     assert!(snapshots::disk_ready(&m), "{:?}", m.artifacts.mem.tiers.disk);
     snapshots::verify_chunks(&fx.store, &m).unwrap();
@@ -59,6 +69,11 @@ fn a_pending_disk_tier_is_written_in_the_background() {
     // A job that fails (nothing pending any more) just ends.
     jobs.start(A);
     jobs.wait();
+    assert_eq!(
+        written.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "nothing written, nothing told"
+    );
     assert!(format!("{jobs:?}").contains("DiskJobs"));
 }
 

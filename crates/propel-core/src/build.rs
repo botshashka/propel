@@ -5,6 +5,10 @@
 //! drive it with fakes, `kvm-it.yml` with Firecracker. Every intermediate (bake scratch, staging
 //! dirs, the hot file before commit, the instance dir) is owned by a guard, so a failure at any
 //! step leaves only what `prune` would remove anyway.
+//!
+//! The bake VM's and the snapshot VM's RAM is admitted just before each boots
+//! ([`Builder::admission`]): the daemon queues both in its capacity gate, where they may wait for
+//! room, saying so once in the phase they wait in.
 
 use crate::assets::download::sha256_file;
 use crate::assets::installed::InstalledFile;
@@ -355,9 +359,24 @@ pub struct Builder<'a> {
     pub host: &'a HostFacts,
     pub hot_kind: HotKind,
     pub hot_env: &'a dyn HotEnv,
+    /// How the bake VM's and the snapshot VM's RAM is admitted ([`HotEnv::room`]): the daemon's
+    /// capacity gate, which may wait for room; `None` asks once.
+    pub admission: Option<&'a dyn Admission>,
     /// Commit with the disk tier `pending` and leave step 10 to the caller (the daemon writes
     /// it in the background, [`snapshots::finish_disk_tier`]).
     pub defer_disk_tier: bool,
+}
+
+/// How a build's RAM admissions ([`HotEnv::room`]) are made: the daemon's queues each in its
+/// capacity gate, beside spawns, and may wait for room (`daemon::gate::BuildAdmission`).
+pub trait Admission {
+    /// Runs `room` as this admission allows. If it waits, `waiting` gets one line saying what
+    /// for (`waiting for room: needs 4624 MiB, 1280 MiB available`).
+    fn admit(
+        &self,
+        room: &mut dyn FnMut() -> Result<Vec<snapshots::hot::Hold>>,
+        waiting: &mut dyn FnMut(String),
+    ) -> Result<Vec<snapshots::hot::Hold>>;
 }
 
 impl std::fmt::Debug for Builder<'_> {
@@ -728,7 +747,13 @@ impl Builder<'_> {
                     BuildPhase::Bake,
                     format!("waiting for another build baking image {}", key.short()),
                 );
-                crate::fsx::lock_file(&lock_path, true)?.expect("a blocking lock is always taken")
+                // Held through that build's wait for room too: a cancel or a stop ends this wait.
+                crate::fsx::lock_file_polled(
+                    &lock_path,
+                    crate::fsx::LockKind::Exclusive,
+                    boot::stop_requested,
+                )?
+                .ok_or_else(|| boot::stopped("while waiting for another build's bake"))?
             }
         };
         if let Some(meta) = self.cached_image(&key) {
@@ -891,6 +916,21 @@ impl Builder<'_> {
         (len == meta.bytes).then_some(meta)
     }
 
+    /// Room for a build VM's `parts` ([`HotEnv::room`]) through [`Builder::admission`]: a wait
+    /// for it is reported in `phase`.
+    fn room(
+        &self,
+        parts: &[u64],
+        phase: BuildPhase,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> Result<Vec<snapshots::hot::Hold>> {
+        let mut room = || self.hot_env.room(parts, crate::instance::RamUse::Build);
+        match self.admission {
+            Some(a) => a.admit(&mut room, &mut |line| progress(phase, line)),
+            None => room(),
+        }
+    }
+
     /// Packs the staged server dir into `images/.tmp-<op>.ext4` (2 GiB of sparse scratch room
     /// for a bake's writes).
     fn pack(
@@ -975,6 +1015,9 @@ impl Builder<'_> {
             WorldPlan::Off(_) => {}
             WorldPlan::Save { .. } => {}
         }
+        // The boot's RAM is held against every other admission until it is gone. Hugepages nothing
+        // needs go back only when it is short without them ([`HotEnv::room`]).
+        let room = self.room(&[u64::from(r.vm.memory_mib) << 20], BuildPhase::Bake, progress)?;
         progress(
             BuildPhase::Bake,
             format!(
@@ -1001,12 +1044,6 @@ impl Builder<'_> {
         // generated and saved with it: every later warmup join finds them on disk.
         let prejoin = matches!(plan.world, WorldPlan::Save { .. }) && r.snapshot.warmup_join;
         let mut prejoined = false;
-        // The boot's RAM is held against every other admission until it is gone. Hugepages nothing
-        // needs go back only when it is short without them ([`HotEnv::room`]).
-        let room = self.hot_env.room(
-            &[u64::from(r.vm.memory_mib) << 20],
-            crate::instance::RamUse::Build,
-        )?;
         let report = {
             let progress = &mut *progress;
             let prejoined = &mut prejoined;
@@ -1127,16 +1164,17 @@ impl Builder<'_> {
         let t_critical = Instant::now();
 
         // 3. boot
-        progress(BuildPhase::Boot, "booting the snapshot VM".into());
         // The VM's RAM (and its vmstate's), held until the VM is gone, and the tmpfs copy of it,
         // held until that shows in `MemAvailable` itself, which the hot tier is admitted against.
         // Hugepages that nothing holds stay in the pool when all this fits beside them: the hot
         // tier takes them, and growing them anew takes the kernel over a second for 2 GiB.
         let mem_bytes = u64::from(r.vm.memory_mib) << 20;
-        let mut room = self.hot_env.room(
-            &[mem_bytes + (16 << 20), mem_bytes],
-            crate::instance::RamUse::Build,
+        let mut room = self.room(
+            &[mem_bytes + crate::instance::VMSTATE_ROOM, mem_bytes],
+            BuildPhase::Boot,
+            progress,
         )?;
+        progress(BuildPhase::Boot, "booting the snapshot VM".into());
         let mut copy_room = room.pop();
         let vm = self.hv.boot(&VmSpec {
             id: format!("bld-{}", store::op_suffix(&op)),

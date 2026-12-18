@@ -145,14 +145,13 @@ pub fn ensure_usable(
             // Without the slack, then not at all.
             target = grow_target(total, free, want, 0).unwrap_or(total);
             if !grow_leaves_ram(avail, target - total, promised) {
-                let headroom = crate::instance::RAM_HEADROOM_MIB;
                 return Err(PropelError::CapacityExhausted {
                     unit: "pages".into(),
                     resource: format!(
-                        "2 MiB hugepages (growing the pool by {} pages would leave {} MiB of RAM, short of the {} MiB 4 KiB guests were promised plus {headroom} MiB headroom)",
+                        "2 MiB hugepages (growing the pool by {} pages would leave {} MiB of RAM, short of the {})",
                         target - total,
                         avail.saturating_sub((target - total) * PAGE_BYTES) >> 20,
-                        promised >> 20,
+                        crate::instance::ram_kept(promised),
                     ),
                     need: want,
                     available: free + growable(avail, promised),
@@ -552,8 +551,8 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "capacity exhausted: 2 MiB hugepages (growing the pool by 300 pages would leave \
-             1448 MiB of RAM, short of the 1024 MiB 4 KiB guests were promised plus 512 MiB \
-             headroom) needs 300 pages, 256 pages available"
+             1448 MiB of RAM, short of the 1024 MiB promised to other VMs and copies, not yet \
+             used, + 512 MiB kept free for the host) needs 300 pages, 256 pages available"
         );
         assert_eq!((s.total.get(), s.grown.get()), (100, 0));
         assert!(s.log.borrow().is_empty(), "nothing written");

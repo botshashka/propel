@@ -373,6 +373,12 @@ pub fn with_cancel<T>(flag: std::sync::Arc<std::sync::atomic::AtomicBool>, f: im
     f()
 }
 
+/// This thread's cancel flag ([`with_cancel`]), or a new one that nothing sets: what a nested
+/// operation runs under so that it is cancelled with its caller.
+pub fn current_cancel() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    CANCEL.with(|c| c.borrow().clone()).unwrap_or_default()
+}
+
 /// This thread's operation was cancelled ([`with_cancel`]).
 pub fn cancelled() -> bool {
     CANCEL.with(|c| {

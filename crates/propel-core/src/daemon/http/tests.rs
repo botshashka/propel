@@ -1676,3 +1676,14 @@ async fn push_pull_and_remote_prune_go_to_the_object_store() {
     .await;
     assert_eq!(g.status, StatusCode::OK, "already pulled: {:?}", g.body);
 }
+
+/// A keepalive goes out only while nothing else waits to be written.
+#[test]
+fn a_keepalive_is_due_only_when_the_stream_is_drained() {
+    let (tx, mut rx) = mpsc::channel::<Bytes>(4);
+    assert!(idle(&tx));
+    tx.try_send(Bytes::from_static(b"x\n")).unwrap();
+    assert!(!idle(&tx));
+    rx.try_recv().unwrap();
+    assert!(idle(&tx));
+}

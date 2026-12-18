@@ -78,7 +78,8 @@
 #   run.sh tight                 # IT-tight (tests/it/tight.sh): a 6 GiB Mac's VM (~5.6 GiB
 #                                #   MemAvailable, a 3 GiB shm): 3 snapshots, re-warms, a volume's
 #                                #   wake and hibernate, snap/--fork (done or refused cleanly), a
-#                                #   VM reboot; MemAvailable ≥ 256 MiB, no OOM kill, the pool back
+#                                #   VM reboot, 2 builds at once (one waits for room);
+#                                #   MemAvailable ≥ 256 MiB, no OOM kill, the pool back
 #   run.sh mac-smoke             # the macOS pre-release smoke, inside propel-vm (`cargo xtask
 #                                #   mac-smoke`): build, spawn, upgrade restart over the hot
 #                                #   snapshot, spawn, reset, prune, cleanup
@@ -2673,7 +2674,7 @@ cmd_summary() {
     echo "  snap total ms            $(jq -r 'select(.it == "it17p") | .snap_total_ms' "$r" | pstats)"
     echo "  post-snap spawn api→ready ms $(jq -r 'select(.it == "it17p") | .post_snap_spawn_ms' "$r" | pstats)"
   fi
-  jq -r 'select(.it == "tight") | "tight (~5.6 GiB): MemAvailable ≥ \(.min_mem_available_mib) MiB throughout, \(.build_evictions) hot tier(s) evicted by builds; hibernate \(.hibernate), snap \(.snap), snap --fork 1 \(.fork)"' "$r"
+  jq -r 'select(.it == "tight") | "tight (~5.6 GiB): MemAvailable ≥ \(.min_mem_available_mib) MiB throughout, \(.build_evictions) hot tier(s) evicted by builds, \(.concurrent_build_waits // 0) wait(s) for room by 2 builds at once; hibernate \(.hibernate), snap \(.snap), snap --fork 1 \(.fork)"' "$r"
   if grep -q '"it":"itt' "$r"; then
     echo "tight re-warms ms: $(jq -r 'select(.it == "itt") | .timings_ms.warm' "$r" | pstats)"
     echo "tight cold re-warms after a reboot ms: $(jq -r 'select(.it == "itt-reboot") | .cold_rewarm_ms // .timings_ms.warm' "$r" | pstats)"

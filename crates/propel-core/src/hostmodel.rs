@@ -14,9 +14,11 @@
 //! and no hot tier a live instance maps is ever evicted.
 //!
 //! Spawns also queue (`--wait-capacity`): planned, their record `queued`, holding nothing, until
-//! the head of the queue takes its turn ([`Model::admit_head`]). The liveness property: the head
-//! is never refused room that only the hot tiers of requests queued behind it hold — a queued
-//! request holds nothing the head needs, else both would wait until the later one's deadline.
+//! the head of the queue takes its turn ([`Model::admit_head`]); so do builds
+//! (`wait_capacity_ms`), holding nothing at all: the bake VM's admission, then, queued anew at the
+//! back, the snapshot VM's. The liveness property: the head is never refused
+//! room that only the hot tiers of requests queued behind it hold — a queued request holds
+//! nothing the head needs, else both would wait until the later one's deadline.
 
 use crate::hugepool::{PAGE_BYTES, PoolSys};
 use crate::instance::{RamUse, Reservation};
@@ -34,8 +36,8 @@ pub const MIB: u64 = 1 << 20;
 /// The floor `MemAvailable` never goes below past every untouched promise: the kernel's OOM
 /// killer stays away.
 pub const OOM_FLOOR: u64 = 256 * MIB;
-/// What a staged `vmstate` may take besides guest memory (as the daemon admits it).
-const VMSTATE: u64 = 16 * MIB;
+/// What a staged `vmstate` may take besides guest memory, as the daemon admits it.
+const VMSTATE: u64 = crate::instance::VMSTATE_ROOM;
 
 /// splitmix64: small, seedable, good enough to pick steps.
 #[derive(Debug, Clone)]
@@ -226,13 +228,28 @@ impl Holder {
     }
 }
 
-/// A spawn waiting in the capacity gate: planned, its record `queued` (live: `lock`), holding
-/// nothing else.
+/// A request waiting in the capacity gate.
 #[derive(Debug)]
-struct Queued {
-    id: String,
-    snapshot: String,
-    lock: std::fs::File,
+enum Queued {
+    /// A spawn: planned, its record `queued` (live: `lock`), holding nothing else.
+    Spawn {
+        id: String,
+        snapshot: String,
+        lock: std::fs::File,
+    },
+    /// A build (its snapshot `durable` or not): resolved and packed, holding nothing, `baked`
+    /// once its bake VM ran (or its image was cached), when it waits for its snapshot VM.
+    Build { durable: bool, baked: bool },
+}
+
+impl Queued {
+    /// The snapshot a queued spawn restores (none for a build).
+    fn snapshot(&self) -> Option<&str> {
+        match self {
+            Queued::Spawn { snapshot, .. } => Some(snapshot),
+            Queued::Build { .. } => None,
+        }
+    }
 }
 
 /// What a step did, for the log a failure prints.
@@ -252,7 +269,7 @@ pub struct Model {
     /// Every instance's memory.
     pub mem: u64,
     holders: Vec<Holder>,
-    /// Spawns queued for capacity, the head first.
+    /// Requests (spawns, builds) queued for capacity, the head first.
     queue: VecDeque<Queued>,
     clock: i64,
     pub log: Vec<String>,
@@ -587,11 +604,39 @@ impl Model {
             propel_proto::api::InstanceState::Starting,
             true,
         );
-        self.queue.push_back(Queued {
+        self.queue.push_back(Queued::Spawn {
             id,
             snapshot: snap.to_owned(),
             lock,
         });
+        Ok(())
+    }
+
+    /// `POST /v1/snapshots` with `wait_capacity_ms` behind other waiters (`bake`: its image isn't
+    /// cached): it waits for its turn holding nothing.
+    pub fn enqueue_build(&mut self, durable: bool, bake: bool) {
+        self.queue.push_back(Queued::Build {
+            durable,
+            baked: !bake,
+        });
+    }
+
+    /// A build's bake VM: its RAM admitted (idle hot tiers evicted for it), faulted in, gone.
+    fn bake(&mut self) -> Result<()> {
+        crate::instance::with_eviction(
+            || crate::instance::room_on(&self.host, &|| self.live(), 0, self.mem, RamUse::Build),
+            |e| self.evict(&[], e),
+        )?;
+        let hold = self.hold(Reservation::Ram {
+            bytes: self.mem,
+            fc_pid: None,
+        });
+        self.host.anon.set(self.host.anon.get() + self.mem);
+        self.holders[hold].consumed = self.mem;
+        self.check("bake: the VM ran");
+        self.host.anon.set(self.host.anon.get() - self.mem);
+        self.end(hold);
+        self.check("bake: the VM is gone");
         Ok(())
     }
 
@@ -600,8 +645,29 @@ impl Model {
     /// refusal must be one the requests queued behind it couldn't have helped
     /// ([`Model::check_head_refusal`]).
     pub fn admit_head(&mut self) -> Result<()> {
-        let Some(snap) = self.queue.front().map(|q| q.snapshot.clone()) else {
+        let Some(head) = self.queue.front() else {
             return Ok(());
+        };
+        let snap = match head {
+            Queued::Spawn { snapshot, .. } => snapshot.clone(),
+            &Queued::Build { durable, baked } => {
+                // The bake VM, after which the build queues again at the back; or the snapshot
+                // VM, then its hot tier (as [`Model::build`]).
+                let r = if baked {
+                    self.build(durable).map(drop)
+                } else {
+                    self.bake()
+                };
+                if let Err(e) = r {
+                    self.check_head_refusal(None, &e);
+                    return Err(e);
+                }
+                self.queue.pop_front();
+                if !baked {
+                    self.queue.push_back(Queued::Build { durable, baked: true });
+                }
+                return Ok(());
+            }
         };
         match self.warm_and_admit(&snap) {
             Ok(false) => {
@@ -609,31 +675,33 @@ impl Model {
                 Ok(())
             }
             Ok(true) => {
-                let q = self.queue.pop_front().expect("the head");
-                crate::instance::testing::set_record(&self.store.instances(), &q.id, |r| {
+                let Some(Queued::Spawn { id, snapshot, lock }) = self.queue.pop_front() else {
+                    unreachable!("the head is a spawn");
+                };
+                crate::instance::testing::set_record(&self.store.instances(), &id, |r| {
                     r.queued = false;
                     r.instance.state = propel_proto::api::InstanceState::Ready;
                 });
                 self.holders.push(Holder {
                     res: self.reservation(),
                     consumed: 0,
-                    instance: Some((q.id, q.snapshot, q.lock)),
+                    instance: Some((id, snapshot, lock)),
                 });
                 Ok(())
             }
             Err(e) => {
-                self.check_head_refusal(&snap, &e);
+                self.check_head_refusal(Some(&snap), &e);
                 Err(e)
             }
         }
     }
 
-    /// The liveness property: the head of the queue (restoring `head`) refused `e` while the
+    /// The liveness property: the head of the queue (restoring `head`; none for a build) refused `e` while the
     /// idle hot tiers left (none a live instance maps, its own aside) could cover the shortfall
     /// and some of them are only queued requests' — it waited on a request that waits on it.
     /// Which tiers can go is the daemon's rule; which are idle is the model's own truth (its
     /// holders), not the store's records, so a record wrongly counting as a user is caught.
-    fn check_head_refusal(&self, head: &str, e: &PropelError) {
+    fn check_head_refusal(&self, head: Option<&str>, e: &PropelError) {
         let Some(short) = crate::snapshots::shortfall_mib(e) else {
             return;
         };
@@ -641,7 +709,7 @@ impl Model {
             .snapshots()
             .into_iter()
             .filter(|m| {
-                m.id != head
+                head != Some(m.id.as_str())
                     && crate::snapshots::hot_evictable_as(m, None)
                     && !self.holders.iter().any(|h| h.snapshot() == Some(m.id.as_str()))
             })
@@ -653,7 +721,7 @@ impl Model {
         let queued: Vec<&str> = idle
             .iter()
             .map(|m| m.id.as_str())
-            .filter(|id| self.queue.iter().any(|q| q.snapshot == *id))
+            .filter(|id| self.queue.iter().any(|q| q.snapshot() == Some(*id)))
             .collect();
         assert!(
             idle_mib < short || queued.is_empty(),
@@ -663,22 +731,22 @@ impl Model {
         );
     }
 
-    /// A queued spawn whose `--wait-capacity` ran out (or whose client went away) leaves.
+    /// A queued request whose `--wait-capacity` ran out (or whose client went away) leaves.
     pub fn give_up(&mut self, i: usize) {
-        if let Some(q) = self.queue.remove(i) {
-            drop(q.lock);
-            let _ = std::fs::remove_dir_all(self.store.instances().join(&q.id));
+        if let Some(Queued::Spawn { id, lock, .. }) = self.queue.remove(i) {
+            drop(lock);
+            let _ = std::fs::remove_dir_all(self.store.instances().join(&id));
         }
     }
 
-    /// Every queued spawn leaves.
+    /// Every queued request leaves.
     fn drain_queue(&mut self) {
         while !self.queue.is_empty() {
             self.give_up(0);
         }
     }
 
-    /// Spawns queued for capacity.
+    /// Requests queued for capacity.
     pub fn queued(&self) -> usize {
         self.queue.len()
     }
@@ -907,14 +975,21 @@ impl Model {
                 None => return Outcome::Skipped,
             },
             32..36 => match pick_snap(rng) {
-                Some(s) => (format!("queue a spawn of {s}"), self.enqueue(&s)),
-                None => return Outcome::Skipped,
+                Some(s) if rng.chance(75) => (format!("queue a spawn of {s}"), self.enqueue(&s)),
+                _ => {
+                    let (durable, bake) = (rng.chance(85), rng.chance(50));
+                    self.enqueue_build(durable, bake);
+                    (
+                        format!("queue a build (durable: {durable}, bake: {bake})"),
+                        Ok(()),
+                    )
+                }
             },
             36..40 if !self.queue.is_empty() => {
                 if rng.chance(15) {
                     let i = rng.below(self.queue.len() as u64) as usize;
                     self.give_up(i);
-                    (format!("queued spawn {i} gives up"), Ok(()))
+                    (format!("queued request {i} gives up"), Ok(()))
                 } else {
                     ("the head of the queue takes its turn".into(), self.admit_head())
                 }
