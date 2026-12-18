@@ -88,6 +88,7 @@ jobs:
           sudo "$bin" --ignored --test-threads 1 2>&1 | tee netns.out
           grep -E 'real_slot_lifecycle_when_privileged \.\.\. ok' netns.out
           grep -E 'the_guard_releases_the_slot_and_the_lock_on_drop \.\.\. ok' netns.out
+          grep -E 'a_page_taken_as_the_pool_shrinks_is_handed_back_on_the_real_host \.\.\. ok' netns.out
 
   musl:
     name: musl (${{ matrix.target }})

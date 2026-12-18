@@ -265,7 +265,8 @@ struct Inner {
     reconcile: ReconcileReport,
     /// Volume records already logged as unreadable (once each, however often volumes are listed).
     broken_volumes: Mutex<BTreeSet<String>>,
-    /// `nr_hugepages` once the reconcile handed back what a previous daemon grew.
+    /// The pool's pages (surplus ones aside) once the reconcile handed back what a previous
+    /// daemon grew.
     baseline: u64,
     /// `Health.features`: decided with the backend, once ([`super::features`]).
     features: Vec<String>,
@@ -498,7 +499,9 @@ impl Supervisor {
         report.leases_released = released;
         report.instances_stopped = stopped;
         report.disk_tiers_resumed = disk.resume();
-        let baseline = crate::hugepool::Pool::host(&cfg.store.run).total().unwrap_or(0);
+        let baseline = crate::hugepool::Pool::host(&cfg.store.run)
+            .persistent()
+            .unwrap_or(0);
         let runner: Arc<dyn crate::setup::Runner + Send + Sync> = Arc::new(crate::setup::RealRunner);
         // Networks live as long as the daemon: a previous one's host rules go (its slots' netns
         // are rebuilt by the pool).

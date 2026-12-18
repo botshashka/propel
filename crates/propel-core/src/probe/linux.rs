@@ -259,6 +259,7 @@ fn hugetlb(is_root: bool, (need, floor): (u64, u64), run_dir: Option<&Path>) -> 
         let resv = read_u64(dir.join("resv_hugepages")).unwrap_or(0);
         read_u64(dir.join("free_hugepages")).map(|f| crate::hugepool::usable(f, resv))
     };
+    let persistent = || crate::hugepool::persistent(dir).ok();
     let hot_dir = run_dir.map(|r| crate::store::Store::new(Path::new(""), r).hugetlbfs());
     let hot = || hot_dir.as_deref().and_then(propel_hot_pages);
     let mut f = HugetlbFacts {
@@ -288,7 +289,9 @@ fn hugetlb(is_root: bool, (need, floor): (u64, u64), run_dir: Option<&Path>) -> 
         f.nr_hugepages = read_u64(&nr);
         f.free_hugepages = free();
         f.propel_hot_pages = hot();
-        let (Some(baseline), Some(free_before)) = (f.nr_hugepages, f.free_hugepages) else {
+        let (Some(baseline), Some(free_before), Some(kept)) =
+            (f.nr_hugepages, f.free_hugepages, persistent())
+        else {
             f.trial_error = Some(format!("{} unreadable", dir.display()));
             return f;
         };
@@ -296,6 +299,7 @@ fn hugetlb(is_root: bool, (need, floor): (u64, u64), run_dir: Option<&Path>) -> 
         if free_before >= want {
             f.trial = Some(HugepageTrial {
                 baseline,
+                surplus: baseline.saturating_sub(kept),
                 free_before,
                 requested: baseline,
                 granted: baseline,
@@ -331,8 +335,7 @@ fn hugetlb(is_root: bool, (need, floor): (u64, u64), run_dir: Option<&Path>) -> 
             let grown = std::fs::write(&nr, requested.to_string());
             let granted = read_u64(&nr).unwrap_or(0);
             let free_after = free().unwrap_or(0);
-            let restored = granted == baseline
-                || (std::fs::write(&nr, baseline.to_string()).is_ok() && read_u64(&nr) == Some(baseline));
+            let restored = std::fs::write(&nr, kept.to_string()).is_ok() && persistent() == Some(kept);
             (grown, granted, free_after, restored)
         };
         // Short: memory may only be fragmented (a page cache full of a rootfs just built).
@@ -351,6 +354,7 @@ fn hugetlb(is_root: bool, (need, floor): (u64, u64), run_dir: Option<&Path>) -> 
         }
         f.trial = Some(HugepageTrial {
             baseline,
+            surplus: baseline.saturating_sub(kept),
             free_before,
             requested,
             granted,

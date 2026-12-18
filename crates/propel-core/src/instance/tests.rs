@@ -730,6 +730,9 @@ impl crate::hugepool::PoolSys for PoolHost {
     fn total(&self) -> Result<u64> {
         Ok(self.pool.get())
     }
+    fn persistent(&self) -> Result<u64> {
+        Ok(self.pool.get())
+    }
     fn usable(&self) -> Result<u64> {
         Ok(self.pool.get())
     }

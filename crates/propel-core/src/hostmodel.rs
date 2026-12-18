@@ -97,7 +97,9 @@ pub struct Host {
     pub frag: Cell<u64>,
     /// The store's disk has no room for a dump.
     pub disk_full: Cell<bool>,
-    pool: Cell<u64>,
+    /// The pages a write of `nr_hugepages` left in the pool for good: those in use beyond them
+    /// are surplus, the kernel's once their user lets go.
+    persistent: Cell<u64>,
     grown: Cell<u64>,
     /// Pages hugetlb-2m guests faulted in.
     guest_pages: Cell<u64>,
@@ -120,7 +122,7 @@ impl Host {
             baseline,
             frag: Cell::new(u64::MAX),
             disk_full: Cell::new(false),
-            pool: Cell::new(baseline),
+            persistent: Cell::new(baseline),
             grown: Cell::new(0),
             guest_pages: Cell::new(0),
             anon: Cell::new(0),
@@ -152,7 +154,7 @@ impl Host {
     pub fn available(&self) -> u64 {
         self.ram
             .saturating_sub(self.os)
-            .saturating_sub(self.pool.get() * PAGE_BYTES)
+            .saturating_sub(self.pool() * PAGE_BYTES)
             .saturating_sub(self.anon.get())
             .saturating_sub(self.staging.get())
             .saturating_sub(self.tmpfs_hot_bytes())
@@ -160,33 +162,38 @@ impl Host {
 
     /// Pages in the pool nothing holds.
     pub fn free_pages(&self) -> u64 {
-        self.pool
-            .get()
-            .saturating_sub(self.hot_pages() + self.guest_pages.get())
+        self.pool().saturating_sub(self.used_pages())
     }
 
+    fn used_pages(&self) -> u64 {
+        self.hot_pages() + self.guest_pages.get()
+    }
+
+    /// `nr_hugepages`, surplus pages included.
     pub fn pool(&self) -> u64 {
-        self.pool.get()
+        self.persistent.get().max(self.used_pages())
     }
 }
 
 impl PoolSys for Host {
     fn total(&self) -> Result<u64> {
-        Ok(self.pool.get())
+        Ok(self.pool())
+    }
+    fn persistent(&self) -> Result<u64> {
+        Ok(self.persistent.get())
     }
     fn usable(&self) -> Result<u64> {
         Ok(self.free_pages())
     }
-    /// Grows by what RAM and fragmentation allow (the kernel's partial grant), or shrinks down to
-    /// the pages in use (the kernel frees only free ones).
+    /// Grows by what RAM and fragmentation allow (the kernel's partial grant), surplus pages
+    /// taken back first, or shrinks: pages in use beyond `n` are surplus.
     fn set_total(&self, n: u64) -> Result<()> {
-        let now = self.pool.get();
+        let now = self.pool();
         if n > now {
             let can = (self.available() / PAGE_BYTES).min(self.frag.get());
-            self.pool.set(now + (n - now).min(can));
+            self.persistent.set(now + (n - now).min(can));
         } else {
-            let used = self.hot_pages() + self.guest_pages.get();
-            self.pool.set(n.max(used));
+            self.persistent.set(n);
         }
         Ok(())
     }
@@ -1094,7 +1101,7 @@ impl Model {
             self.end(0);
         }
         self.drain_queue();
-        self.host.pool.set(self.host.baseline);
+        self.host.persistent.set(self.host.baseline);
         self.host.grown.set(0);
         self.host.staging.set(0);
         for kind in [HotKind::Hugetlbfs, HotKind::Tmpfs] {
@@ -1313,11 +1320,13 @@ impl Model {
         let ctx = || format!("after {after}\n{:#?}\n{}", self.host, self.log.join("\n"));
         let h = &self.host;
         assert_eq!(
-            h.pool.get(),
+            h.persistent.get(),
             h.baseline + h.grown.get(),
             "every page Propel grew is recorded, and only those: {}",
             ctx()
         );
+        // Nothing here takes a page as the pool shrinks, so a surplus one is miscounted.
+        assert_eq!(h.pool(), h.persistent.get(), "surplus pages: {}", ctx());
         let (pages, bytes) = self.truly_outstanding();
         assert!(
             h.free_pages() >= pages,
@@ -1355,7 +1364,7 @@ impl Model {
         }
         crate::hugepool::release(&self.host, 0);
         assert_eq!(
-            (self.host.pool.get(), self.host.grown.get()),
+            (self.host.pool(), self.host.grown.get()),
             (self.host.baseline, 0),
             "no 2 MiB page leaked\n{}",
             self.log.join("\n")

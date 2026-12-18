@@ -81,6 +81,10 @@ pub const HUGEPAGES_2M_SYSFS: &str = "/sys/kernel/mm/hugepages/hugepages-2048kB"
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HugepageTrial {
     pub baseline: u64,
+    /// Pages of `baseline` that were surplus, in use since the pool shrank below them: the
+    /// kernel's to free, so not restored ([`HugepageTrial::restores_to`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub surplus: u64,
     pub free_before: u64,
     /// The `nr_hugepages` written; `baseline` when enough pages were already free (no write).
     pub requested: u64,
@@ -88,13 +92,24 @@ pub struct HugepageTrial {
     pub granted: u64,
     /// Free, unreserved pages at the peak: what Propel could use.
     pub free_after: u64,
-    /// The pool was written back to `baseline` (and read back equal).
+    /// The pool was written back to [`HugepageTrial::restores_to`] (and read back equal).
     pub restored: bool,
     /// The first grow fell short, so the trial dropped the page cache and compacted memory
     /// (`/proc/sys/vm/drop_caches`, `compact_memory`) and grew again: a host whose free memory
     /// is only fragmented (a rootfs just rebuilt) still counts what it can really give.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reclaimed: bool,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+impl HugepageTrial {
+    /// The `nr_hugepages` to write to undo the trial.
+    pub fn restores_to(&self) -> u64 {
+        self.baseline.saturating_sub(self.surplus)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
