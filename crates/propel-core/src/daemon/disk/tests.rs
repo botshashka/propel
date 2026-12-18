@@ -123,9 +123,7 @@ fn a_disk_tier_being_written_counts_as_pending_and_keeps_the_daemon_busy() {
     let fx = Fx::new();
     fx.pending(A, 2);
     // Hold the tier lock: the job writes its chunks, then waits to commit them.
-    let held = crate::fsx::lock_file(&snapshots::tier_lock_path(&fx.store, A), true)
-        .unwrap()
-        .unwrap();
+    let held = crate::fsx::lock_file(&snapshots::tier_lock_path(&fx.store, A)).unwrap();
     let jobs = DiskJobs::new(fx.store.clone(), Placement::Threads { nice: false });
     jobs.start(A);
     for _ in 0..10 {

@@ -137,8 +137,8 @@ impl Drop for Admission {
     }
 }
 
-fn hot_lock(run_dir: &Path) -> Result<File> {
-    crate::snapshots::hot::linux::lock_blocking(&hot_lock_path(run_dir))
+fn hot_lock(run_dir: &Path) -> Result<crate::fsx::FileLock> {
+    crate::fsx::lock_file(&hot_lock_path(run_dir))
 }
 
 /// Hands back grown hugepages that neither a hot file nor a live instance's promise needs,
@@ -191,7 +191,7 @@ pub fn admit_over(
 #[derive(Debug)]
 pub struct Placeholder {
     dir: PathBuf,
-    _lock: File,
+    _lock: crate::fsx::FileLock,
 }
 
 impl Placeholder {
@@ -1151,8 +1151,8 @@ impl crate::vm::PausedVm for LivePaused {
 
 /// Takes `dir/holder.lock` for an instance's whole life: held = live, for every reader of the
 /// instance directories (snapshot `rm`/`prune` dependents, capacity accounting).
-pub fn hold_lock(dir: &Path) -> Result<File> {
-    crate::fsx::lock_file(&dir.join(HOLDER_LOCK), false)?.ok_or_else(|| PropelError::InUse {
+pub fn hold_lock(dir: &Path) -> Result<crate::fsx::FileLock> {
+    crate::fsx::try_lock_file(&dir.join(HOLDER_LOCK))?.ok_or_else(|| PropelError::InUse {
         kind: "instance".into(),
         id: dir.display().to_string(),
         dependents: vec!["another daemon".into()],
@@ -1284,11 +1284,7 @@ mod tests {
             let d = root.path().join(id);
             std::fs::create_dir_all(&d).unwrap();
             crate::fsx::write_json(&d.join(RESERVED), &r, 0o644).unwrap();
-            live.then(|| {
-                crate::fsx::lock_file(&d.join(HOLDER_LOCK), false)
-                    .unwrap()
-                    .unwrap()
-            })
+            live.then(|| crate::fsx::try_lock_file(&d.join(HOLDER_LOCK)).unwrap().unwrap())
         };
         let a = "ins_01JAAAAAAAAAAAAAAAAAAAAAAA";
         let b = "ins_01JBBBBBBBBBBBBBBBBBBBBBBB";

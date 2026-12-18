@@ -408,16 +408,23 @@ impl Store {
         on_wait: impl FnOnce(),
     ) -> Result<StoreLock> {
         let path = self.lock_file();
-        let f = crate::fsx::open_lock_file(&path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::PermissionDenied => PropelError::EnvUnsupported {
-                message: format!("the store {} belongs to root", self.home.display()),
-                remedy: Some("re-run the command with `sudo`".into()),
-            },
-            _ => PropelError::io("open", &path, e),
-        })?;
+        let open = || {
+            crate::fsx::open_lock_file(&path).map_err(|e| match e.kind() {
+                std::io::ErrorKind::PermissionDenied => PropelError::EnvUnsupported {
+                    message: format!("the store {} belongs to root", self.home.display()),
+                    remedy: Some("re-run the command with `sudo`".into()),
+                },
+                _ => PropelError::io("open", &path, e),
+            })
+        };
         let until = Instant::now() + patience;
         let mut on_wait = Some(on_wait);
-        while !crate::fsx::try_lock(&f, how, false).map_err(|e| PropelError::io("lock", &path, e))? {
+        loop {
+            if let Some(held) =
+                crate::fsx::try_lock(open()?, how).map_err(|e| PropelError::io("lock", &path, e))?
+            {
+                return Ok(StoreLock { _held: held });
+            }
             if Instant::now() >= until {
                 return Err(PropelError::InUse {
                     kind: "store".into(),
@@ -431,7 +438,6 @@ impl Store {
             }
             std::thread::sleep(crate::fsx::LOCK_POLL.min(until.saturating_duration_since(Instant::now())));
         }
-        Ok(StoreLock { _file: f })
     }
 
     /// Stores what `fill` writes as a blob, hashing it as it is written (one pass, no re-read).
@@ -541,7 +547,7 @@ fn other(how: LockKind) -> LockKind {
 /// A held `store.lock`; released on drop.
 #[derive(Debug)]
 pub struct StoreLock {
-    _file: std::fs::File,
+    _held: crate::fsx::FileLock,
 }
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";

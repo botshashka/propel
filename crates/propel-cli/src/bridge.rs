@@ -481,8 +481,8 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
     /// Holds the bridge's client-side lock (waited for): one command at a time starts the VM or
     /// replaces its daemon, and the others then see the result instead of starting or uploading
     /// again.
-    fn lock(&self) -> Result<std::fs::File> {
-        Ok(propel_core::fsx::lock_file(&self.lock_path(), true)?.expect("a blocking lock is always taken"))
+    fn lock(&self) -> Result<propel_core::fsx::FileLock> {
+        propel_core::fsx::lock_file(&self.lock_path())
     }
 
     /// [`VmBridge::machine`], `None` too when [`VmBridge::tool_missing`]: what `uninstall` deletes

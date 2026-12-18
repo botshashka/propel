@@ -277,9 +277,7 @@ fn hugetlb(is_root: bool, (need, floor): (u64, u64), run_dir: Option<&Path>) -> 
     }
     let mut reclaimed = false;
     loop {
-        let pool_lock = match run_dir
-            .map(|r| crate::snapshots::hot::linux::lock_blocking(&crate::store::hot_lock_path(r)))
-        {
+        let pool_lock = match run_dir.map(|r| crate::fsx::lock_file(&crate::store::hot_lock_path(r))) {
             Some(Err(e)) => {
                 f.trial_error = Some(e.to_string());
                 return f;

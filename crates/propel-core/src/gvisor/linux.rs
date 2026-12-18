@@ -155,11 +155,6 @@ pub fn restore_image(dir: &Path, vmstate: &Path, pages_meta: &Path, hot: &Path) 
     Ok(dir.to_path_buf())
 }
 
-fn lock(path: &Path) -> Result<std::fs::File> {
-    crate::fsx::lock_file(path, true)?
-        .ok_or_else(|| PropelError::Internal(format!("lock {}", path.display())))
-}
-
 /// `debugfs rdump` of image `img`'s root into the existing directory `out`.
 fn rdump(img: &Path, out: &Path) -> Result<()> {
     let debugfs = crate::tool::e2fsprogs("debugfs")?;
@@ -204,7 +199,7 @@ pub fn ensure_rootfs(rt: &Runtime) -> Result<()> {
     }
     let parent = crate::fsx::parent_dir(&rt.rootfs_dir);
     std::fs::create_dir_all(parent).map_err(|e| PropelError::io("create", parent, e))?;
-    let _l = lock(&parent.join(".lock"))?;
+    let _l = crate::fsx::lock_file(&parent.join(".lock"))?;
     if rt.rootfs_dir.is_dir() {
         return Ok(());
     }
@@ -250,7 +245,7 @@ pub fn ensure_root(rt: &Runtime, image: &Path) -> Result<PathBuf> {
     }
     ensure_rootfs(rt)?;
     std::fs::create_dir_all(&rt.roots).map_err(|e| PropelError::io("create", &rt.roots, e))?;
-    let _l = lock(&dir.with_extension("lock"))?;
+    let _l = crate::fsx::lock_file(&dir.with_extension("lock"))?;
     if dir.is_dir() {
         return Ok(dir);
     }

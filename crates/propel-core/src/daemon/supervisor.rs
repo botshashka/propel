@@ -282,7 +282,7 @@ struct Inner {
     groups: Arc<Groups>,
     /// The start's pre-warm while it runs ([`Inner::start_prewarm`]).
     prewarm: Mutex<Option<PrewarmJob>>,
-    _daemon_lock: std::fs::File,
+    _daemon_lock: crate::fsx::FileLock,
 }
 
 /// The start's pre-warm of one snapshot.
@@ -399,7 +399,7 @@ struct Knobs {
 struct Start {
     spec: SpawnSpec,
     recorder: Recorder,
-    lock: std::fs::File,
+    lock: crate::fsx::FileLock,
     turn: Option<Turn>,
     reserved: Option<Reserved>,
     /// The room of the instance it replaces, held for it ([`Inner::hold_for_successor`]).
@@ -462,7 +462,7 @@ impl Supervisor {
     pub fn start(cfg: DaemonConfig) -> Result<Supervisor> {
         crate::hugepool::set_static(cfg.static_hugepages);
         let daemon_lock =
-            crate::fsx::lock_file(&cfg.store.daemon_lock(), false)?.ok_or_else(|| PropelError::InUse {
+            crate::fsx::try_lock_file(&cfg.store.daemon_lock())?.ok_or_else(|| PropelError::InUse {
                 kind: "daemon".into(),
                 id: cfg.store.run.display().to_string(),
                 dependents: vec!["another `propel-engine serve` (systemctl status propel)".into()],

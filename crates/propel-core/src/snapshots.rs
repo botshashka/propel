@@ -803,7 +803,7 @@ pub struct HotReady {
     pub kind: HotKind,
     /// Rehydrated or converted now (ms); `None` when it was ready.
     pub warm_ms: Option<f64>,
-    hold: Option<std::fs::File>,
+    hold: Option<crate::fsx::FileLock>,
 }
 
 impl HotReady {
@@ -988,7 +988,7 @@ pub fn prewarm(
     env: &dyn HotEnv,
     cancel: &AtomicBool,
 ) -> Result<Option<WarmReport>> {
-    let Some(_alone) = crate::fsx::lock_file(&tier_lock_path(store, id), false)? else {
+    let Some(_alone) = crate::fsx::try_lock_file(&tier_lock_path(store, id))? else {
         return Ok(None);
     };
     let mut m = load(store, id)?;
@@ -1305,8 +1305,8 @@ fn drop_hot_record(
     id: &str,
     kind: Option<&HotKind>,
     tolerated: Option<&str>,
-) -> Result<std::result::Result<(HotTier, std::fs::File), HotStays>> {
-    let Some(alone) = crate::fsx::lock_file(&tier_lock_path(store, id), false)? else {
+) -> Result<std::result::Result<(HotTier, crate::fsx::FileLock), HotStays>> {
+    let Some(alone) = crate::fsx::try_lock_file(&tier_lock_path(store, id))? else {
         return Ok(Err(HotStays::Locked));
     };
     let mut m = load(store, id)?;
@@ -1427,8 +1427,7 @@ pub fn drop_local_memory(
     env: &dyn HotEnv,
     dependents: &dyn Fn() -> Vec<String>,
 ) -> Result<u64> {
-    let _l =
-        crate::fsx::lock_file(&tier_lock_path(store, id), true)?.expect("a blocking lock is always taken");
+    let _l = crate::fsx::lock_file(&tier_lock_path(store, id))?;
     let deps = dependents();
     if !deps.is_empty() {
         return Err(PropelError::InUse {
