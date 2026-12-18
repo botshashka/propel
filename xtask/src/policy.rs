@@ -6,6 +6,8 @@
 //!   lives (AGENTS.md points there instead of repeating it);
 //! - `propel-proto` depends on serde, serde_json and hex only: it compiles into the static guest
 //!   init and must never pull in core or anything heavy;
+//! - the guest init and `propel-proto` have versions of their own: the release's would make every
+//!   snapshot stale at every release;
 //! - every recipe type rejects unknown keys: recipes are strict, so a typo is an error, never a
 //!   silently ignored setting;
 //! - `scripts/check-commit-msg.sh` accepts Conventional Commits and nothing else (the commit-msg
@@ -159,6 +161,17 @@ mod tests {
     fn propel_proto_depends_on_serde_serde_json_and_hex_only() {
         let manifest = std::fs::read_to_string(root().join("crates/propel-proto/Cargo.toml")).unwrap();
         assert_eq!(proto_dep_problems(&manifest), Vec::<String>::new());
+    }
+
+    /// The guest init's bytes are part of every snapshot's identity, and a crate's version ends
+    /// up in them: with the release's, every release would make every snapshot stale.
+    #[test]
+    fn the_guest_crates_do_not_take_the_release_version() {
+        for c in ["propel-guest-init", "propel-proto"] {
+            let manifest = std::fs::read_to_string(root().join(format!("crates/{c}/Cargo.toml"))).unwrap();
+            let doc: toml::Table = manifest.parse().unwrap();
+            assert!(doc["package"]["version"].is_str(), "{c} has a version of its own");
+        }
     }
 
     #[test]
