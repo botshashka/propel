@@ -102,8 +102,9 @@ impl Fx {
         let installed = hot::install(
             &PlainDirs,
             &HotKind::Tmpfs,
-            &shm.join("mem"),
+            hot::Dump::Ram(&shm.join("mem")),
             &self.store.shm_hot(&m.id),
+            None,
         )
         .unwrap();
         std::fs::remove_dir(&shm).unwrap();
@@ -178,7 +179,7 @@ impl HotEnv for Counting {
     fn check(&self, _: &HotKind) -> Result<()> {
         Ok(())
     }
-    fn create(&self, kind: &HotKind, path: &Path, bytes: u64) -> Result<hot::HotFile> {
+    fn create(&self, kind: &HotKind, path: &Path, bytes: u64, _: Option<hot::Hold>) -> Result<hot::HotFile> {
         assert!(self.mounts.get() > 0, "create before mount");
         if self.refuse {
             return Err(PropelError::CapacityExhausted {

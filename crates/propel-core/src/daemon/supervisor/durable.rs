@@ -6,10 +6,11 @@
 //! one restore) and a pending hibernate, which the thread picks up between two monitor ticks.
 //! Before it forks a VM that writes the volume, the thread holds the volume's lease and has
 //! advanced its generation ([`volume::Lease::advance`]). A hibernate flushes the world, pauses,
-//! snapshots and kills the VM, compresses its memory into a disk-tier-only snapshot and commits
-//! it, then the volume (`committed_snapshot`, no lease), then the instance (`asleep`, in
-//! `instances.d`). A wake restores that snapshot through userfaultfd straight from its chunks
-//! when it is still eligible (the generation rule) and cold-boots the volume otherwise.
+//! snapshots and kills the VM (its memory dumped into RAM, or short of it onto the store's disk:
+//! [`crate::staging`]), compresses its memory into a disk-tier-only snapshot and commits it, then
+//! the volume (`committed_snapshot`, no lease), then the instance (`asleep`, in `instances.d`). A
+//! wake restores that snapshot through userfaultfd straight from its chunks when it is still
+//! eligible (the generation rule) and cold-boots the volume otherwise.
 //!
 //! An instance without a VM (`asleep`, `stopped`) lives in [`Table::sleeping`] and in
 //! `instances.d`; `kill` forgets it and never touches the volume.
@@ -21,13 +22,15 @@
 //! the first admitted login calls [`Inner::wake`] — the same wake as the API's — on a thread of
 //! its own. The gateway comes back on the same slot after a daemon restart (reconcile).
 
-use super::{CONTROL_TIMEOUT, Inner, Live, Table, guard};
+use super::{CONTROL_TIMEOUT, EvictingHot, Inner, Live, Table, guard};
 use crate::boot::{stop_requested, with_cancel};
 use crate::durable::{self, WakePath};
 use crate::fsx::LockKind;
 use crate::instance::linux::{ColdBoot, Ended, Live as Vm, cold_boot, hold_lock, release_pool, restore};
 use crate::instance::{self, Record, Recorder, SpawnSpec};
 use crate::net::forward::{Sleep, WakeDecision, WakeHook};
+use crate::snapshots::hot::{DiskDump, Hold, HotEnv as _};
+use crate::staging::{DumpHost, DumpOf, Staged};
 use crate::volume::{self, Lease, VolumeRecord};
 use crate::{PropelError, Result};
 
@@ -295,6 +298,32 @@ pub(super) fn reconcile(store: &crate::store::Store) -> (Vec<Record>, u32, u32) 
     let released = volume::release_stale(store, &|_| false);
     volume::sweep_staging(store);
     (kept, u32::try_from(released.len()).unwrap_or(u32::MAX), stopped_n)
+}
+
+/// Where a hibernate's memory is staged ([`crate::staging::admit`]).
+struct Dumping<'a> {
+    inner: &'a Inner,
+    op: &'a str,
+    mem: u64,
+}
+
+impl DumpHost for Dumping<'_> {
+    type Room = Hold;
+    type Staged = Staged;
+
+    fn room(&mut self, parts: &[u64], what: instance::RamUse) -> Result<Vec<Hold>> {
+        EvictingHot(self.inner).room(parts, what)
+    }
+    fn in_ram(&mut self, copy: Option<Hold>) -> Result<(Staged, Option<Hold>)> {
+        let dir = self.inner.cfg.store.shm_staging(self.op);
+        Staged::allocated_in_ram(dir, copy, |file| self.inner.hot_env().stage(file, self.mem))
+    }
+    fn disk_space(&mut self, need: u64) -> Result<()> {
+        DiskDump::space(&self.inner.cfg.store.snapshots_dir(), need)
+    }
+    fn on_disk(&mut self) -> Result<Staged> {
+        Staged::on_disk(&self.inner.cfg.store, self.op, self.mem)
+    }
 }
 
 impl Inner {
@@ -842,37 +871,38 @@ impl Inner {
             Ok(h) => h,
             Err(e) => return Err(self.back_to_ready(live, e)),
         };
-        // The staging copy of guest memory is RAM (tmpfs) until it is compressed: admitted
-        // before the pause, idle hot tiers evicted on a shortfall, or the VM goes back to
-        // `ready`. Held until the VM is gone.
-        let staging_ram = instance::dump_bytes(u64::from(mem_mib) << 20);
-        let room =
-            match self
-                .hot_env()
-                .room_evicting(&[staging_ram], instance::RamUse::HibernateStaging, &mut |e| {
-                    self.evict_idle_hot(&[], e)
-                }) {
-                Ok(p) => p,
-                Err(e) => return Err(self.back_to_ready(live, e)),
-            };
+        // Where guest memory is staged until it is compressed, admitted before the pause, or the VM
+        // goes back to `ready`.
+        let op = format!("hibernate-{}", crate::store::snapshot_id());
+        let mem_bytes = u64::from(mem_mib) << 20;
+        let mut host = Dumping {
+            inner: self,
+            op: &op,
+            mem: mem_bytes,
+        };
+        let admitted = match crate::staging::admit(&mut host, DumpOf::Hibernate, mem_bytes) {
+            Ok(a) => a,
+            Err(e) => return Err(self.back_to_ready(live, e)),
+        };
+        let staged = admitted.staged;
+        let on_disk = staged.dir().is_on_disk();
+        if on_disk {
+            crate::logln!("propel-engine serve: hibernate {id}: {}", crate::staging::ON_DISK);
+        }
 
         // 4. Pause, 5. snapshot: the VM dies either way from here.
-        let op = format!("hibernate-{}", crate::store::snapshot_id());
-        let staging = crate::vm::StagingDir::new(store.shm_staging(&op));
-        if let Err(e) = std::fs::create_dir_all(staging.path()) {
-            let e = PropelError::io("create", staging.path(), e);
-            return Err(self.back_to_ready(live, e));
-        }
-        let _staging = crate::fsx::RemoveOnDrop::new(staging.path());
         phase(HibernatePhase::Pause, None);
         let t = Instant::now();
         let paused = live.into_vm(mem_mib).pause().map_err(|e| (None, e))?;
-        phase(HibernatePhase::Snapshot, None);
+        phase(
+            HibernatePhase::Snapshot,
+            on_disk.then(|| crate::staging::ON_DISK.to_owned()),
+        );
         let (files, _) = paused
-            .snapshot_and_kill(&staging, &mut || {})
+            .snapshot_and_kill(staged.dir(), &mut || {})
             .map_err(|e| (None, e))?;
         // The VM is gone and the copy is in `MemAvailable` itself.
-        drop(room);
+        drop(admitted.copy);
         timings.snapshot = Some(crate::boot::ms(t.elapsed()));
         // Everything the VM wrote is on the host's disk before a snapshot that depends on it
         // commits.
@@ -894,8 +924,10 @@ impl Inner {
             log_offset,
             mds_version,
         );
-        let report = crate::snapshots::commit_hibernate(store, &mut m, &files.vmstate, &files.mem, &op)
-            .map_err(|e| (None, e))?;
+        let report =
+            crate::snapshots::commit_hibernate(store, &mut m, &files.vmstate, staged.dump(&files), &op)
+                .map_err(|e| (None, e))?;
+        drop(staged);
         timings.compress = Some(crate::boot::ms(t.elapsed()));
         phase(
             HibernatePhase::Commit,

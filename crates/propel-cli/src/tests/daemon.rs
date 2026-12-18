@@ -2054,12 +2054,12 @@ fn snap_names_the_players_it_transferred() {
 /// The fast path says nothing of its memory; a checkpoint that was short of room says what it did.
 #[test]
 fn snap_says_when_it_was_short_of_memory() {
-    use propel_proto::api::{CheckpointHot, CheckpointMemory, CheckpointStaging};
+    use propel_proto::api::{CheckpointHot, CheckpointMemory, DumpStaging};
     let d = Daemon::start();
     d.run(&["spawn", "lp-demo", "--name", "a"]);
     let mut memory = CheckpointMemory {
         hot: CheckpointHot::Fresh,
-        staging: CheckpointStaging::Ram,
+        staging: DumpStaging::Ram,
         changed_bytes: 1 << 30,
     };
     let mut snap = |hot, staging| {
@@ -2069,17 +2069,17 @@ fn snap_says_when_it_was_short_of_memory() {
         assert_eq!(r.code, 0, "{}", r.err);
         r.out
     };
-    let fast = snap(CheckpointHot::Fresh, CheckpointStaging::Ram);
+    let fast = snap(CheckpointHot::Fresh, DumpStaging::Ram);
     assert_eq!(fast.lines().count(), 3, "{fast}");
-    let out = snap(CheckpointHot::Parent, CheckpointStaging::Disk);
+    let out = snap(CheckpointHot::Parent, DumpStaging::Disk);
     assert_eq!(
         out.lines().nth(2).unwrap(),
         "  short of memory: staged on disk, and took over its parent snapshot's hot tier, which re-warms \
          from disk when next used"
     );
-    let out = snap(CheckpointHot::Parent, CheckpointStaging::Ram);
+    let out = snap(CheckpointHot::Parent, DumpStaging::Ram);
     assert!(out.contains("  short of memory: took over its parent"), "{out}");
-    let out = snap(CheckpointHot::Fresh, CheckpointStaging::Disk);
+    let out = snap(CheckpointHot::Fresh, DumpStaging::Disk);
     assert!(out.contains("\n  short of memory: staged on disk\n"), "{out}");
     let r = d.run(&["--json", "snap", "a"]);
     assert_eq!(

@@ -68,17 +68,16 @@ pub fn commit(store: &Store, staging: &Path, m: &Manifest) -> Result<PathBuf> {
     Ok(dst)
 }
 
-/// A hibernate's steps 7–8 (spec §2.4): the paused VM's `vmstate` and memory `mem` (tmpfs
-/// staging) become snapshot `m` with a disk tier only — the memory compressed into
-/// `propel.chunks/v1` beside a copy of the vmstate in `snapshots/.staging/<op>` — committed like
-/// any snapshot (renamed into place, the manifest written last). `m` brings its identity,
-/// fingerprint and guest; this fills in its artifacts. Before the commit nothing is visible, and
-/// a failure leaves nothing behind.
+/// A hibernate's steps 7–8 (spec §2.4): the paused VM's staged `vmstate` and memory `dump` become
+/// snapshot `m` with a disk tier only — the memory compressed into `propel.chunks/v1` beside the
+/// vmstate, moved there, in `snapshots/.staging/<op>` — committed like any snapshot (renamed into
+/// place, the manifest written last). `m` brings its identity, fingerprint and guest; this fills in
+/// its artifacts. Before the commit nothing is visible, and a failure leaves nothing behind.
 pub fn commit_hibernate(
     store: &Store,
     m: &mut Manifest,
     vmstate: &Path,
-    mem: &Path,
+    dump: hot::Dump<'_>,
     op: &str,
 ) -> Result<DiskReport> {
     let t = Instant::now();
@@ -86,19 +85,16 @@ pub fn commit_hibernate(
     std::fs::create_dir_all(&staging).map_err(|e| PropelError::io("create", &staging, e))?;
     let guard = RemoveOnDrop::new(&staging);
     let dst = staging.join(store::VMSTATE);
-    std::fs::copy(vmstate, &dst).map_err(|e| PropelError::io("copy", vmstate, e))?;
-    m.artifacts.vmstate = crate::manifest::FileDigest {
-        sha256: sha256_file(&dst).map_err(|e| PropelError::io("read", &dst, e))?,
-        bytes: std::fs::metadata(&dst)
-            .map_err(|e| PropelError::io("read", &dst, e))?
-            .len(),
-        extra: Map::new(),
-    };
+    m.artifacts.vmstate = crate::staging::keep(vmstate, &dst)?;
+    let mem = dump.path();
     m.artifacts.mem.bytes = std::fs::metadata(mem)
         .map_err(|e| PropelError::io("read", mem, e))?
         .len();
     m.artifacts.mem.tiers.hot = None;
     let (index, json) = write_chunk_files(&staging, m, mem, &AtomicBool::new(false), &compress_now)?;
+    dump.check_read()?;
+    m.stats
+        .insert(crate::staging::STAT.to_owned(), json!(dump.place()));
     m.artifacts.mem.nonzero_bytes = index.pages.len() as u64 * index.page_bytes;
     let report = record_disk_tier(m, &index, &json, t);
     m.seal()?;
@@ -760,7 +756,7 @@ pub fn warm(
     let tmp = crate::fsx::temp_sibling(&dst);
     let result = (|| {
         let guard = RemoveOnDrop::new(&tmp);
-        let mut file = env.create(kind, &tmp, bytes)?;
+        let mut file = env.create(kind, &tmp, bytes, None)?;
         let n = file.fill_chunks(&index, &src, cancel)?;
         file.finish()?;
         std::fs::rename(&tmp, &dst).map_err(|e| PropelError::io("rename", &tmp, e))?;
@@ -1016,7 +1012,7 @@ fn convert_hot(
     let tmp = crate::fsx::temp_sibling(&dst);
     let result = (|| {
         let guard = RemoveOnDrop::new(&tmp);
-        let mut file = env.create(kind, &tmp, m.artifacts.mem.bytes)?;
+        let mut file = env.create(kind, &tmp, m.artifacts.mem.bytes, None)?;
         file.fill_from(Path::new(&old.path))?;
         file.finish()?;
         std::fs::rename(&tmp, &dst).map_err(|e| PropelError::io("rename", &tmp, e))?;
@@ -1188,10 +1184,10 @@ fn idle_hot(
 }
 
 /// A running daemon short of room (a spawn, a build, a hibernate or a checkpoint): drops the
-/// least recently used ([`last_used`]) idle hot tier of either kind whose disk tier is ready — never one in `except` (what
-/// the operation itself restores from), never one a live instance restores from or a restore
-/// holds, never a memory-only one. The caller holds the store lock (shared). Returns what went,
-/// `None` when nothing can.
+/// least recently used ([`last_used`]) idle hot tier of either kind whose disk tier is ready —
+/// never one in `except` (what the operation itself restores from), never one a live instance
+/// restores from or a restore holds, never a memory-only one. The caller holds the store lock
+/// (shared). Returns what went, `None` when nothing can.
 pub fn evict_one(store: &Store, except: &[&str], env: &dyn HotEnv) -> Option<Evictable> {
     for c in evictable_as(store, None) {
         if except.contains(&c.id.as_str()) {

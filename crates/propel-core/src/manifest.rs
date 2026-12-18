@@ -142,6 +142,18 @@ pub struct FileDigest {
     pub extra: Extra,
 }
 
+impl FileDigest {
+    /// The file at `path`, as it is now.
+    pub fn of(path: &std::path::Path) -> crate::Result<FileDigest> {
+        let f = crate::assets::installed::InstalledFile::record(path)?;
+        Ok(FileDigest {
+            sha256: f.sha256,
+            bytes: f.bytes,
+            extra: Extra::new(),
+        })
+    }
+}
+
 open_enum!(pub ImageRole { Rootfs => "rootfs", Server => "server" });
 
 /// A drive image the vmstate references by absolute path (§2.1 absolute-path invariant).

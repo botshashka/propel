@@ -9,12 +9,13 @@
 //! again (re-warmed if it was evicted meanwhile), a slot leased from the pre-built [`SlotPool`],
 //! then the hugepage or RAM reservation — restores (the pin held until the VM has mapped its
 //! memory), waits for the first SLP answer and holds the VM until it is killed or exits. A
-//! `KVM_EXIT_FAIL_ENTRY` (runner-images #15441) is retried once. An exited instance (`crashed`, or `failed` before it was ready) stays listed
-//! in a ring of the last [`EXITED_KEPT`]; a killed one is gone.
+//! `KVM_EXIT_FAIL_ENTRY` (runner-images #15441) is retried once. An exited instance (`crashed`, or
+//! `failed` before it was ready) stays listed in a ring of the last [`EXITED_KEPT`]; a killed one
+//! is gone.
 //!
 //! **Builds** run on their request's thread. Each VM's RAM is admitted under a turn of the same
 //! gate ([`BuildAdmission`]: waiting for room until the request's `wait_capacity_ms`), short of
-//! room evicting idle hot tiers as a spawn does ([`BuildHot`]).
+//! room evicting idle hot tiers as a spawn does ([`EvictingHot`]).
 //!
 //! **The store lock:** requests share it, waiting for a removal, prune or warm
 //! ([`Store::lock_shared`]); those take it alone with one try ([`Store::lock_exclusive`]); the
@@ -337,12 +338,13 @@ impl Drop for Plan {
     }
 }
 
-/// A build's hot tier: the daemon's [`SystemHot`], but short of room for a VM or for the new hot
-/// file it evicts as a spawn does ([`Inner::evict_idle_hot`]: an idle hot tier whose disk tier is
-/// still being written is finished first), so Propel's own cache never refuses a build either.
-struct BuildHot<'a>(&'a Inner);
+/// A build's hot tier, and a hibernate's staging: the daemon's [`SystemHot`], but short of room for
+/// a VM, a dump or the new hot file it evicts as a spawn does ([`Inner::evict_idle_hot`]: an idle
+/// hot tier whose disk tier is still being written is finished first), so Propel's own cache never
+/// refuses these either.
+struct EvictingHot<'a>(&'a Inner);
 
-impl snapshots::hot::HotEnv for BuildHot<'_> {
+impl snapshots::hot::HotEnv for EvictingHot<'_> {
     fn mount(&self, kind: &crate::manifest::HotKind) -> Result<()> {
         self.0.hot_env().mount(kind)
     }
@@ -354,10 +356,11 @@ impl snapshots::hot::HotEnv for BuildHot<'_> {
         kind: &crate::manifest::HotKind,
         path: &Path,
         bytes: u64,
+        over: Option<snapshots::hot::Hold>,
     ) -> Result<snapshots::hot::HotFile> {
         self.0
             .hot_env()
-            .create_evicting(kind, path, bytes, &mut |e| self.0.evict_idle_hot(&[], e))
+            .create_evicting(kind, path, bytes, over, &mut |e| self.0.evict_idle_hot(&[], e))
     }
     fn release(&self, kind: &crate::manifest::HotKind) {
         self.0.hot_env().release(kind);
@@ -954,7 +957,7 @@ impl Inner {
         &'a self,
         http: &'a crate::assets::download::Http,
         hv: &'a crate::fc::vm::Firecracker,
-        env: &'a BuildHot<'a>,
+        env: &'a EvictingHot<'a>,
         admission: &'a BuildAdmission,
     ) -> crate::build::Builder<'a> {
         crate::build::Builder {
@@ -1077,7 +1080,7 @@ impl Inner {
     fn rebuild(&self, stale: &Manifest, deadline: Option<Instant>) -> Result<Manifest> {
         let http = crate::assets::download::Http::new(self.cfg.transport.clone());
         let hv = self.hypervisor();
-        let env = BuildHot(self);
+        let env = EvictingHot(self);
         let admission = BuildAdmission {
             gate: self.gate.clone(),
             deadline,
@@ -1881,7 +1884,7 @@ impl Backend for Supervisor {
         };
         let http = crate::assets::download::Http::new(inner.cfg.transport.clone());
         let hv = inner.hypervisor();
-        let env = BuildHot(inner);
+        let env = EvictingHot(inner);
         let b = inner.builder(&http, &hv, &env, &admission);
         let built = inner.as_build(cancel, || {
             b.build(

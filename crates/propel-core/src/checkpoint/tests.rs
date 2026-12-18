@@ -220,10 +220,10 @@ fn a_checkpoint_prefers_keeping_the_parents_hot_tier_then_speed() {
     assert_eq!(
         order,
         [
-            (CheckpointHot::Fresh, CheckpointStaging::Ram),
-            (CheckpointHot::Fresh, CheckpointStaging::Disk),
-            (CheckpointHot::Parent, CheckpointStaging::Ram),
-            (CheckpointHot::Parent, CheckpointStaging::Disk),
+            (CheckpointHot::Fresh, DumpStaging::Ram),
+            (CheckpointHot::Fresh, DumpStaging::Disk),
+            (CheckpointHot::Parent, DumpStaging::Ram),
+            (CheckpointHot::Parent, DumpStaging::Disk),
         ]
     );
     assert_eq!(PLANS.map(MemPlan::is_fast), [true, false, false, false]);
@@ -502,7 +502,7 @@ fn a_checkpoint_manifest_records_its_memory_plan() {
     let v = serde_json::to_value(&m).unwrap().to_string();
     for want in [
         "\"checkpoint_hot\":\"parent\"",
-        "\"checkpoint_staging\":\"disk\"",
+        "\"staging\":\"disk\"",
         &format!("\"checkpoint_changed_bytes\":{}", 1196u64 << 20),
     ] {
         assert!(v.contains(want), "{want} in {v}");

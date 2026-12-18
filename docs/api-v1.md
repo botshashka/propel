@@ -317,7 +317,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `name_conflict` | 409 | 2 `*` | no | `{name}` |
 | `snapshot_stale` | 409 | 6 | no | `{snapshot_id, mismatch: [field], reasons: [IneligibleReason]}` |
 | `unsupported_snapshot` | 409 `*` | 6 | no | same as `snapshot_stale` |
-| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM), `slots` or `instances` (queued requests). A request refused while queued behind another that is short (its `wait_capacity_ms` ran out, or it had none) reports that one's shortfall, in its unit; `instances` (`need` 1, `available` 0) when the one ahead was only admitting. A RAM `resource` says what the need is made of: `build RAM (4112 MiB for it + 512 MiB kept free for the host)`, with `N MiB promised to other VMs and copies, not yet used,` before the last part when other VMs or staging copies have room promised that they don't use yet |
+| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM), `slots` or `instances` (queued requests). A request refused while queued behind another that is short (its `wait_capacity_ms` ran out, or it had none) reports that one's shortfall, in its unit; `instances` (`need` 1, `available` 0) when the one ahead was only admitting. A RAM `resource` says what the need is made of: `build RAM (2064 MiB for it + 512 MiB kept free for the host)`, with `N MiB promised to other VMs and copies, not yet used,` before the last part when other VMs or staging copies have room promised that they don't use yet |
 | `env_unsupported` | 501 | 8 | no | `{remedy}` when there is one |
 | `not_implemented` | 501 | 8 `*` | no | `{feature, available_in}` |
 | `boot_failed` | 500 `*` | 9 | no | `{log_tail: [string]}` when there is a log tail |
@@ -814,7 +814,12 @@ build is [single-boot](recipe.md#single-boot-builds), then the snapshot's (the g
 16 MiB for its state, plus as much again for the staging copy of its memory). Each is admitted
 against RAM just before it boots, after the resolve, the downloads and the packing, which run
 beside other requests. Short of room, idle hot tiers are evicted first, as for a spawn. If that is
-not enough:
+not enough for the staging copy, it goes to the store's disk, as a checkpoint's
+[`disk`](#a-checkpoints-memory) staging does: with the same 512 MiB left free, and only on a host
+with 2 MiB pages (elsewhere the copy becomes the hot tier, which is RAM). The VM alone then needs RAM: 2576 MiB for a 2 GiB guest, with the 512 MiB kept free for the host, rather
+than 4624. The build is then slower by what the disk needs to write and read the memory, and one
+`progress` line says so. The snapshot's `stats.staging` says which it was, `"ram"` or `"disk"`. If
+even that is not enough:
 
 - with `wait_capacity_ms: 0`, the build fails at once with `capacity_exhausted` (a `503`, or a
   stream's `error` line), its `details` the shortfall (`resource` starts with `build RAM`, `unit`
@@ -827,7 +832,7 @@ not enough:
   deadline, `wait_capacity_ms` from the request's arrival, covers both. For each VM it waits for, a
   streaming build sends one `progress` line saying what for, in the phase it waits in (`bake` or
   `boot`), then only keepalives until it goes on:
-  `{"event":"progress","phase":"boot","msg":"waiting for room: needs 4624 MiB, 1280 MiB available"}`
+  `{"event":"progress","phase":"boot","msg":"waiting for room: needs 2576 MiB, 1280 MiB available"}`
   (`queued behind a request that needs …` when it waits behind another). At the deadline it fails
   with `capacity_exhausted` and the shortfall it last met: its own, or, still queued, that of the
   request ahead of it (as a spawn's). A client that goes away while the build waits takes it out
@@ -835,10 +840,10 @@ not enough:
 
 ```json
 {"error": {"code": "capacity_exhausted",
-  "message": "capacity exhausted: build RAM (4112 MiB for it + 512 MiB kept free for the host) needs 4624 MiB, 1280 MiB available",
+  "message": "capacity exhausted: build RAM (2064 MiB for it + 512 MiB kept free for the host) needs 2576 MiB, 1280 MiB available",
   "retryable": true,
-  "details": {"resource": "build RAM (4112 MiB for it + 512 MiB kept free for the host)",
-              "unit": "MiB", "need": 4624, "available": 1280, "retry_after_s": 1}}}
+  "details": {"resource": "build RAM (2064 MiB for it + 512 MiB kept free for the host)",
+              "unit": "MiB", "need": 2576, "available": 1280, "retry_after_s": 1}}}
 ```
 
 **Response (blocking):** `201` and the new Snapshot. If a cached snapshot was returned, the status
@@ -1339,7 +1344,7 @@ free before the forks start.
 
 | field | type | |
 |---|---|---|
-| `snapshot` | [Snapshot](#snapshot) | the new one: `lifecycle: "ephemeral"`, `lineage: {"kind": "checkpoint", "parent_snapshot", "instance", "metadata_version"}`, the recipe and identity of its parent, `stats.checkpoint_*_ms` and, as in `memory`, `stats.checkpoint_hot`, `checkpoint_staging` and `checkpoint_changed_bytes` |
+| `snapshot` | [Snapshot](#snapshot) | the new one: `lifecycle: "ephemeral"`, `lineage: {"kind": "checkpoint", "parent_snapshot", "instance", "metadata_version"}`, the recipe and identity of its parent, `stats.checkpoint_*_ms` and, as in `memory`, `stats.checkpoint_hot`, `staging` and `checkpoint_changed_bytes` |
 | `instance` | [Instance](#instance), optional | absent with `restore_successor: false`; else the successor: a new `ins_` id with the old `name`, `slot` and `ports`, `snapshot` the new one. Like a reset's, it carries `transferred` and `timings_ms.drain` when players were transferred |
 | `forks` | `[Instance]` | the forks, `[]` without `spawn` |
 | `fork_error` | [error object](#error-body), optional | the forks failed (all or none are kept); the snapshot and successor stand. The CLI exits with its code |
@@ -1543,13 +1548,16 @@ hibernate snapshot on disk, then the VM exits. While asleep it holds no VM, slot
 — the `propel-flush` plugin on Paper and Purpur, `save-all flush` until `Saved the game` then a
 `list` as a best-effort tick barrier on Fabric (≤ 2 s; its lapse doesn't fail the flush) — then `syncfs`es the volume; `flush_failed` leaves the instance `ready`),
 `prep` (GC and dropped caches, best effort), `pause`, `snapshot` (the VM state and memory are
-written, then the VM is killed: never resumed in place), `compress` (the memory as a
+written, then the VM is killed: never resumed in place; short of RAM for the memory, idle hot tiers
+evicted included, it is written to the store's disk like a [checkpoint's](#a-checkpoints-memory),
+which takes seconds longer and as much free space again for `compress`; the phase's `msg` and
+`stats.staging` say so), `compress` (the memory as a
 `propel.chunks/v1` disk tier, zstd level 1, no hot tier), `commit` (the snapshot's `manifest.json`,
 then `volume.json`, then the instance's record), and `push` (only with `push` or
 `--remote-push-hibernate`: the background upload is queued). The snapshot has `lifecycle: "durable"`,
 `fingerprint.disk_mode: "durable-volume"` and the volume's `disk_generation`; the previous one is
 removed once this one is committed. A failure before `pause` (the flush, a [store](#the-store-lock) a `prune` holds
-for longer than 30 s or the budget) leaves the instance `ready`; one after it leaves the instance
+for longer than 30 s or the budget, neither RAM nor disk for the memory) leaves the instance `ready`; one after it leaves the instance
 `stopped`: its volume is intact and the next `wake` cold-boots it.
 
 **Response:** `200` and the Instance, `state: "asleep"`, `ports: []`, `snapshot` the new hibernate

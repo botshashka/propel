@@ -174,6 +174,14 @@ fn mismatch_list(reasons: &[IneligibleReason]) -> String {
 }
 
 impl PropelError {
+    /// A capacity refusal whose resource also says `why` (after a `; `); any other error as it is.
+    pub fn noting(mut self, why: impl std::fmt::Display) -> PropelError {
+        if let PropelError::CapacityExhausted { resource, .. } = &mut self {
+            *resource = format!("{resource}; {why}");
+        }
+        self
+    }
+
     pub fn code(&self) -> ErrorCode {
         match self {
             PropelError::Internal(_) => ErrorCode::Internal,

@@ -8,7 +8,8 @@
 //!
 //! The bake VM's and the snapshot VM's RAM is admitted just before each boots
 //! ([`Builder::admission`]): the daemon queues both in its capacity gate, where they may wait for
-//! room, saying so once in the phase they wait in.
+//! room, saying so once in the phase they wait in. The snapshot's memory is dumped into RAM when a
+//! copy of it fits too, else onto the store's disk ([`crate::staging`]).
 
 use crate::assets::download::sha256_file;
 use crate::assets::installed::InstalledFile;
@@ -28,8 +29,9 @@ use crate::recipe::{ReadyCondition, Recipe, ServerType};
 use crate::resolve::{Request, Resolver};
 use crate::resolved::{ArtifactRole, ImageKind, ResolvedRecipe};
 use crate::snapshots::{self, DiskReport, hot::HotEnv};
+use crate::staging::{DumpOf, Staged};
 use crate::store::{self, Store};
-use crate::vm::{Hypervisor, Ready, StagingDir, VmSpec};
+use crate::vm::{Hypervisor, Ready, VmSpec};
 use crate::vsock::Control;
 use crate::{PropelError, Result};
 
@@ -366,6 +368,36 @@ pub struct Builder<'a> {
     /// Commit with the disk tier `pending` and leave step 10 to the caller (the daemon writes
     /// it in the background, [`snapshots::finish_disk_tier`]).
     pub defer_disk_tier: bool,
+}
+
+/// Where a build's memory is staged ([`crate::staging::admit`]).
+struct SnapshotVm<'a, 'b> {
+    b: &'a Builder<'b>,
+    op: &'a str,
+    mem: u64,
+}
+
+impl crate::staging::DumpHost for SnapshotVm<'_, '_> {
+    type Room = snapshots::hot::Hold;
+    type Staged = Staged;
+
+    fn room(&mut self, parts: &[u64], what: crate::instance::RamUse) -> Result<Vec<snapshots::hot::Hold>> {
+        self.b.hot_env.room(parts, what)
+    }
+    /// The memory's file isn't allocated yet: that is done while the server warms up.
+    fn in_ram(
+        &mut self,
+        copy: Option<snapshots::hot::Hold>,
+    ) -> Result<(Staged, Option<snapshots::hot::Hold>)> {
+        let dir = self.b.store.mem_staging(&self.b.hot_kind, self.op);
+        Ok((Staged::in_ram(dir)?, copy))
+    }
+    fn disk_space(&mut self, need: u64) -> Result<()> {
+        snapshots::hot::DiskDump::space(&self.b.store.snapshots_dir(), need)
+    }
+    fn on_disk(&mut self) -> Result<Staged> {
+        Staged::on_disk(self.b.store, self.op, self.mem)
+    }
 }
 
 /// How a build's RAM admissions ([`HotEnv::room`]) are made: the daemon's queues each in its
@@ -936,10 +968,48 @@ impl Builder<'_> {
         progress: &mut dyn FnMut(BuildPhase, String),
     ) -> Result<Vec<snapshots::hot::Hold>> {
         let mut room = || self.hot_env.room(parts, crate::instance::RamUse::Build);
+        self.admitted(&mut room, phase, progress)
+    }
+
+    /// `room` through [`Builder::admission`] (asked again after a wait), reported in `phase`.
+    fn admitted(
+        &self,
+        room: &mut dyn FnMut() -> Result<Vec<snapshots::hot::Hold>>,
+        phase: BuildPhase,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> Result<Vec<snapshots::hot::Hold>> {
         match self.admission {
-            Some(a) => a.admit(&mut room, &mut |line| progress(phase, line)),
+            Some(a) => a.admit(room, &mut |line| progress(phase, line)),
             None => room(),
         }
+    }
+
+    /// Admits the snapshot VM of `mem` bytes and the dump of its memory ([`crate::staging::admit`]):
+    /// the VM's room, the dump's while it still has to be held, and where it goes.
+    fn admit_snapshot_vm(
+        &self,
+        op: &str,
+        mem: u64,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> Result<(Option<snapshots::hot::Hold>, Option<snapshots::hot::Hold>, Staged)> {
+        let of = DumpOf::Build {
+            disk: crate::staging::disk_for(&self.hot_kind),
+        };
+        // The holds pass through the admission (which wraps them); the place stays here.
+        let mut staged = None;
+        let mut attempt = || {
+            let a = crate::staging::admit(&mut SnapshotVm { b: self, op, mem }, of, mem)?;
+            staged = Some(a.staged);
+            Ok(a.vm.into_iter().chain(a.copy).collect())
+        };
+        let mut holds = self
+            .admitted(&mut attempt, BuildPhase::Boot, progress)?
+            .into_iter();
+        let staged = staged.ok_or_else(|| PropelError::internal("admitted without a staging place"))?;
+        if staged.dir().is_on_disk() {
+            progress(BuildPhase::Boot, crate::staging::ON_DISK.into());
+        }
+        Ok((holds.next(), holds.next(), staged))
     }
 
     /// Packs the staged server dir into `images/.tmp-<op>.ext4` (2 GiB of sparse scratch room
@@ -1175,18 +1245,14 @@ impl Builder<'_> {
         let t_critical = Instant::now();
 
         // 3. boot
-        // The VM's RAM (and its vmstate's), held until the VM is gone, and the tmpfs copy of it,
-        // held until that shows in `MemAvailable` itself, which the hot tier is admitted against.
+        // The VM's RAM (and its vmstate's), held until its hot tier takes it over, and the tmpfs copy
+        // of it, held until that shows in `MemAvailable` itself.
         // Hugepages that nothing holds stay in the pool when all this fits beside them: the hot
         // tier takes them, and growing them anew takes the kernel over a second for 2 GiB.
         let mem_bytes = u64::from(r.vm.memory_mib) << 20;
-        let mut room = self.room(
-            &[mem_bytes + crate::instance::VMSTATE_ROOM, mem_bytes],
-            BuildPhase::Boot,
-            progress,
-        )?;
+        let gvisor = self.hv.backend() == propel_proto::api::BackendId::Gvisor;
+        let (room, mut copy_room, staged) = self.admit_snapshot_vm(&op, mem_bytes, progress)?;
         progress(BuildPhase::Boot, "booting the snapshot VM".into());
-        let mut copy_room = room.pop();
         let vm = self.hv.boot(&VmSpec {
             id: format!("bld-{}", store::op_suffix(&op)),
             server_image: image.path.clone(),
@@ -1211,15 +1277,13 @@ impl Builder<'_> {
             ),
         );
 
-        // gVisor: no prep (its checkpoint copies out what the sandbox holds; the guest's page
-        // cache is the host's), recorded as `prep_ms: null`.
-        let gvisor = self.hv.backend() == propel_proto::api::BackendId::Gvisor;
-        // A dump copied into hugetlbfs goes to the 2 MiB-page tmpfs. Its file is allocated while the
-        // server is warmed up and settles (the VM's RAM and this copy are held already).
-        let shm = StagingDir::new(self.store.mem_staging(&self.hot_kind, &op));
-        let _shm = RemoveOnDrop::new(shm.path());
-        std::fs::create_dir_all(shm.path()).map_err(|e| PropelError::io("create", shm.path(), e))?;
-        let staging = (!gvisor).then(|| self.hot_env.stage_ahead(&shm.mem(), mem_bytes, copy_room.take()));
+        // Its file in RAM is allocated while the server warms up and settles (the VM's RAM and this
+        // copy are held already), on the 2 MiB-page tmpfs when it is copied into hugetlbfs; one on
+        // disk is allocated since it was admitted.
+        let allocating = (!gvisor && !staged.dir().is_on_disk()).then(|| {
+            self.hot_env
+                .stage_ahead(&staged.dir().mem(), mem_bytes, copy_room.take())
+        });
 
         // 4–6 on the control channel; any failure kills the VM (the box drops).
         let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT)?;
@@ -1294,20 +1358,35 @@ impl Builder<'_> {
 
         // 7. snapshot: pause → snapshot_and_kill (the VM dies either way).
         progress(BuildPhase::Snapshot, "pause + snapshot/create".into());
-        if let Some(s) = staging {
+        if let Some(s) = allocating {
             let t = Instant::now();
             copy_room = s.finish()?;
             timings.insert("stage".to_owned(), ms_since(t));
         }
         let paused = vm.pause()?;
         timings.insert("pause".to_owned(), paused.pause_ms());
-        let (files, _exited) = paused.snapshot_and_kill(&shm, &mut || {})?;
-        drop((room, copy_room));
+        let (files, _exited) = paused.snapshot_and_kill(staged.dir(), &mut || {})?;
+        drop(copy_room);
         timings.insert("snapshot_create".to_owned(), files.create_ms);
 
+        // What is kept of the staging besides the memory, which a disk then frees once it is read.
+        let commit = self.store.snapshot_staging(&op);
+        let commit_guard = RemoveOnDrop::new(&commit);
+        std::fs::create_dir_all(&commit).map_err(|e| PropelError::io("create", &commit, e))?;
+        let vmstate = crate::staging::keep(&files.vmstate, &commit.join(store::VMSTATE))?;
+        let pages_meta = match &files.pages_meta {
+            Some(src) => Some(crate::staging::keep(
+                src,
+                &commit.join(crate::gvisor::PAGES_META_IMG),
+            )?),
+            None => None,
+        };
+
         // 8. hot
-        let mem_bytes = std::fs::metadata(&files.mem)
-            .map_err(|e| PropelError::io("read", &files.mem, e))?
+        let dump = staged.dump(&files);
+        let staged_on = dump.place();
+        let mem_bytes = std::fs::metadata(dump.path())
+            .map_err(|e| PropelError::io("read", dump.path(), e))?
             .len();
         progress(
             BuildPhase::Hot,
@@ -1320,48 +1399,23 @@ impl Builder<'_> {
             store: self.store,
             env: self.hot_env,
         };
-        let hot = snapshots::hot::install(self.hot_env, &self.hot_kind, &files.mem, &hot_dst)?;
+        let hot = snapshots::hot::install(self.hot_env, &self.hot_kind, dump, &hot_dst, room)?;
+        // Its blocks go now: nothing waits for the disk to write a dump that was read.
+        drop(staged);
         timings.insert("hot_copy".to_owned(), hot.ms);
         timings.insert("hot_alloc".to_owned(), hot.alloc_ms);
 
         // 9. commit
         progress(BuildPhase::Commit, id.clone());
         let t = Instant::now();
-        let staging = self.store.snapshot_staging(&op);
-        let staging_guard = RemoveOnDrop::new(&staging);
-        std::fs::create_dir_all(&staging).map_err(|e| PropelError::io("create", &staging, e))?;
-        let vmstate = staging.join(store::VMSTATE);
-        std::fs::copy(&files.vmstate, &vmstate).map_err(|e| PropelError::io("copy", &files.vmstate, e))?;
-        let vmstate_digest = FileDigest {
-            sha256: sha256_file(&vmstate).map_err(|e| PropelError::io("read", &vmstate, e))?,
-            bytes: std::fs::metadata(&vmstate)
-                .map_err(|e| PropelError::io("read", &vmstate, e))?
-                .len(),
-            extra: Map::new(),
-        };
-        write_boot_log(&staging.join(store::BOOT_LOG), &paper_log, &h.dir)?;
-        let pages_meta = match &files.pages_meta {
-            Some(src) => {
-                let dst = staging.join(crate::gvisor::PAGES_META_IMG);
-                std::fs::copy(src, &dst).map_err(|e| PropelError::io("copy", src, e))?;
-                Some(FileDigest {
-                    sha256: sha256_file(&dst).map_err(|e| PropelError::io("read", &dst, e))?,
-                    bytes: std::fs::metadata(&dst)
-                        .map_err(|e| PropelError::io("read", &dst, e))?
-                        .len(),
-                    extra: Map::new(),
-                })
-            }
-            None => None,
-        };
-
+        write_boot_log(&commit.join(store::BOOT_LOG), &paper_log, &h.dir)?;
         timings.insert("critical_path".to_owned(), ms_since(t_critical));
         let mut m = new_manifest(Taken {
             r,
             id: id.clone(),
             eff,
             fingerprint,
-            vmstate: vmstate_digest,
+            vmstate,
             rootfs: self.rootfs,
             image,
             hot: &hot,
@@ -1372,9 +1426,12 @@ impl Builder<'_> {
             guest_uptime_ms: uptime.uptime_ms,
             timings,
         });
+        m.stats.insert(crate::staging::STAT.to_owned(), json!(staged_on));
         if let Some(d) = &pages_meta {
             m.artifacts.set_pages_meta(d);
         }
+        // gVisor: no prep (its checkpoint copies out what the sandbox holds; the guest's page cache
+        // is the host's).
         if gvisor && r.snapshot.prep {
             m.stats.insert("prep_ms".to_owned(), Value::Null);
         }
@@ -1382,8 +1439,8 @@ impl Builder<'_> {
             snapshots::mark_disk_pending(&mut m);
         }
         m.seal()?;
-        snapshots::commit(self.store, &staging, &m)?;
-        staging_guard.disarm();
+        snapshots::commit(self.store, &commit, &m)?;
+        commit_guard.disarm();
         hot_guard.disarm();
         timings.insert("commit".to_owned(), ms_since(t));
 

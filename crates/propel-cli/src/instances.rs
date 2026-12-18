@@ -16,10 +16,10 @@ use crate::{Out, emit_json, hinted, line};
 use propel_core::{PropelError, Result};
 use propel_proto::ErrorCode;
 use propel_proto::api::{
-    CheckpointHot, CheckpointMemory, CheckpointRequest, CheckpointResponse, CheckpointStaging,
-    CreateInstanceRequest, DEFAULT_WAKE_HOLD_MS, DeleteInstanceResponse, ExecRequest, ExecResponse,
-    HibernateEvent, HibernatePlayers, HibernateRequest, Instance, InstanceState, LogEvent, MetadataVersion,
-    ResetRequest, ShellExecResponse, Snapshot, WaitMode, WakePolicy, WakeRequest,
+    CheckpointHot, CheckpointMemory, CheckpointRequest, CheckpointResponse, CreateInstanceRequest,
+    DEFAULT_WAKE_HOLD_MS, DeleteInstanceResponse, DumpStaging, ExecRequest, ExecResponse, HibernateEvent,
+    HibernatePlayers, HibernateRequest, Instance, InstanceState, LogEvent, MetadataVersion, ResetRequest,
+    ShellExecResponse, Snapshot, WaitMode, WakePolicy, WakeRequest,
 };
 use serde_json::{Value, json};
 use std::io::Write;
@@ -765,12 +765,12 @@ pub fn set_metadata(
 /// its parent's next restore costs); nothing for the fast one.
 fn short_of_memory(m: CheckpointMemory) -> Option<&'static str> {
     Some(match (m.hot, m.staging) {
-        (CheckpointHot::Fresh, CheckpointStaging::Ram) => return None,
-        (CheckpointHot::Fresh, CheckpointStaging::Disk) => "short of memory: staged on disk",
-        (CheckpointHot::Parent, CheckpointStaging::Ram) => {
+        (CheckpointHot::Fresh, DumpStaging::Ram) => return None,
+        (CheckpointHot::Fresh, DumpStaging::Disk) => "short of memory: staged on disk",
+        (CheckpointHot::Parent, DumpStaging::Ram) => {
             "short of memory: took over its parent snapshot's hot tier, which re-warms from disk when next used"
         }
-        (CheckpointHot::Parent, CheckpointStaging::Disk) => {
+        (CheckpointHot::Parent, DumpStaging::Disk) => {
             "short of memory: staged on disk, and took over its parent snapshot's hot tier, which re-warms \
              from disk when next used"
         }

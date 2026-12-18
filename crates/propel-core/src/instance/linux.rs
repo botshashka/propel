@@ -61,8 +61,8 @@ const STATS_EVERY: Duration = Duration::from_secs(1);
 // ---- capacity ---------------------------------------------------------------------------------
 
 /// What a live instance's Firecracker has consumed of its reservation so far: copy-on-write
-/// hugepages, or anonymous bytes (a sandbox's: its own cgroup's anon and shmem). 0 when unknown (no pid yet, or `/proc` unreadable), which only
-/// ever over-reserves.
+/// hugepages, or anonymous bytes (a sandbox's: its own cgroup's anon and shmem). 0 when unknown (no
+/// pid yet, or `/proc` unreadable), which only ever over-reserves.
 pub fn consumed(r: &Reservation) -> u64 {
     match *r {
         Reservation::Hugepages { fc_pid: Some(p), .. } => {
@@ -211,11 +211,11 @@ impl Drop for Placeholder {
 }
 
 /// Checks, under the hot-tier lock, that `ram` more bytes of RAM for `what` (where it is short,
-/// once the pool handed back what nothing holds) and then `pages` more 2 MiB pages (the pool grown for them, leaving
-/// that RAM) fit on top of every live instance's unconsumed promise: a checkpoint's staging
-/// copy, hot tier and forks, admitted before it drains anyone. Each of `hold` (the staging copy,
-/// each fork's reservation) is then recorded as a [`Placeholder`], under the same lock, until
-/// what it was for is done or admits itself.
+/// once the pool handed back what nothing holds) and then `pages` more 2 MiB pages (the pool grown
+/// for them, leaving that RAM) fit on top of every live instance's unconsumed promise: a
+/// checkpoint's staging copy, hot tier and forks, admitted before it drains anyone. Each of `hold`
+/// (the staging copy, each fork's reservation) is then recorded as a [`Placeholder`], under the
+/// same lock, until what it was for is done or admits itself.
 pub fn check_room(
     run_dir: &Path,
     pages: u64,

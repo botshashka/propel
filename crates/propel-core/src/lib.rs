@@ -58,6 +58,7 @@ pub mod resolved;
 pub mod scaffold;
 pub mod setup;
 pub mod snapshots;
+pub mod staging;
 pub mod store;
 pub mod tool;
 pub mod uffd;

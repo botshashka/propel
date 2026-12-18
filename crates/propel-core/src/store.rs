@@ -17,6 +17,7 @@
 //!             snapshots/<id>/restored           empty: its mtime is when an instance restored
 //!                                               from it last came up
 //!             snapshots/.staging/<op>/          a snapshot being committed
+//!             snapshots/.staging/dump-<op>/{mem,vmstate}  snapshot/create target when RAM is short
 //!             verified/<sha256 of path>.json    images whose sha256 Propel checked, by stamp
 //!             store.lock                        requests share it (waiting up to [`STORE_WAIT`]);
 //!                                               removals, prune and warm take it alone
@@ -292,8 +293,8 @@ impl Store {
     pub fn snapshot_staging(&self, op: &str) -> PathBuf {
         self.snapshots_dir().join(STAGING).join(op)
     }
-    /// Where a memory dump goes when it is staged on the store's disk rather than in RAM (a
-    /// checkpoint short of RAM): beside [`Store::snapshot_staging`] (one filesystem, so its
+    /// Where a memory dump goes when it is staged on the store's disk rather than in RAM
+    /// ([`crate::staging`]): beside [`Store::snapshot_staging`] (one filesystem, so its
     /// vmstate is renamed into the commit), never the same directory, and swept with it.
     pub fn disk_dump_staging(&self, op: &str) -> PathBuf {
         self.snapshots_dir()

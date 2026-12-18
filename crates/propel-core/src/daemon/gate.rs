@@ -441,7 +441,7 @@ impl crate::build::Admission for BuildAdmission {
         // The room first, then the wake-up (a tuple drops in order).
         Ok(holds
             .into_iter()
-            .map(|h| Hold::new((h, Released(self.gate.clone()))))
+            .map(|h| Hold::new(h.ram(), (h, Released(self.gate.clone()))))
             .collect())
     }
 }
