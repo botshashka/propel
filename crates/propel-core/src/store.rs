@@ -6,6 +6,9 @@
 //!             images/.tmp-<op>.ext4             bake scratch
 //!             blobs/sha256/<hex>                inputs: paper and plugin jars, files, world tars
 //!             blobs/sha512/<hex>                the sha256 of the blob with this sha512 (an index)
+//!             blobs/sha1/<hex>                  the same by sha1, the digest Mojang publishes
+//!             blobs/servers/<key>               a pinned server build as first resolved and
+//!                                               verified: its locked JSON ([`crate::resolve::known`])
 //!             patched/sha256-<key>/              a Paperclip patched once (versions/, libraries/)
 //!             patched/sha256-<key>.json          its record, written last ([`crate::paperclip`])
 //!             worlds/sha256-<key>.tar            a cached base world (+ .json, written last)
@@ -121,15 +124,49 @@ impl Store {
     }
     /// The blob in the store whose content has this sha512, as recorded when it was ingested.
     pub fn lookup_sha512(&self, sha512: &Sha512Hex) -> Option<Sha256Hex> {
-        let text = std::fs::read_to_string(self.sha512_index(sha512)).ok()?;
-        let sha256: Sha256Hex = text.trim().parse().ok()?;
-        self.blob(&sha256).is_file().then_some(sha256)
+        self.lookup_index(&self.sha512_index(sha512))
     }
     /// Records that blob `sha256` has this sha512. Best effort: without it the blob is only
     /// downloaded again.
     pub fn record_sha512(&self, sha512: &Sha512Hex, sha256: &Sha256Hex) {
-        let path = self.sha512_index(sha512);
-        if let Err(e) = crate::fsx::write_atomic(&path, sha256.to_string().as_bytes(), 0o644) {
+        Self::record_index(&self.sha512_index(sha512), sha256);
+    }
+    /// The same index by sha1, the digest Mojang publishes for its jars.
+    pub fn sha1_index_dir(&self) -> PathBuf {
+        self.home.join("blobs/sha1")
+    }
+    pub fn sha1_index(&self, sha1: &[u8; 20]) -> PathBuf {
+        self.sha1_index_dir().join(hex::encode(sha1))
+    }
+    /// The blob in the store whose content has this sha1, as recorded when it was ingested.
+    pub fn lookup_sha1(&self, sha1: &[u8; 20]) -> Option<Sha256Hex> {
+        self.lookup_index(&self.sha1_index(sha1))
+    }
+    /// Records that blob `sha256` has this sha1 (best effort, as [`Store::record_sha512`]).
+    pub fn record_sha1(&self, sha1: &[u8; 20], sha256: &Sha256Hex) {
+        Self::record_index(&self.sha1_index(sha1), sha256);
+    }
+    /// The index of pinned server builds ([`crate::resolve::known`]).
+    pub fn servers_index_dir(&self) -> PathBuf {
+        self.home.join("blobs/servers")
+    }
+    /// Every index beside the blobs: their temp siblings are scratch, their entries go with the
+    /// blobs they name.
+    pub fn index_dirs(&self) -> [PathBuf; 3] {
+        [
+            self.sha512_index_dir(),
+            self.sha1_index_dir(),
+            self.servers_index_dir(),
+        ]
+    }
+    /// The sha256 a digest index entry at `path` names, while that blob is in the store.
+    fn lookup_index(&self, path: &Path) -> Option<Sha256Hex> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let sha256: Sha256Hex = text.trim().parse().ok()?;
+        self.blob(&sha256).is_file().then_some(sha256)
+    }
+    fn record_index(path: &Path, sha256: &Sha256Hex) {
+        if let Err(e) = crate::fsx::write_atomic(path, sha256.to_string().as_bytes(), 0o644) {
             crate::logln!("propel: {} was not recorded: {e}", path.display());
         }
     }
@@ -385,7 +422,8 @@ impl Store {
 
     /// Streams `body` into the blob store through [`copy_verified`]: every expectation in `want`
     /// is checked before the blob is published, and a partial file never survives a failure. A
-    /// blob checked against a sha512 is found by it from then on ([`Store::lookup_sha512`]).
+    /// blob checked against a sha512 or a sha1 is found by it from then on
+    /// ([`Store::lookup_sha512`], [`Store::lookup_sha1`]).
     pub fn ingest(&self, body: impl Read, want: &Check) -> Result<(Sha256Hex, u64), VerifyError> {
         let dir = self.blobs_dir();
         let local = |what: &str, p: &Path, e: std::io::Error| VerifyError::Local(PropelError::io(what, p, e));
@@ -399,6 +437,9 @@ impl Store {
         guard.disarm();
         if let Some(sha512) = &want.sha512 {
             self.record_sha512(sha512, &sha256);
+        }
+        if let Some(sha1) = &want.sha1 {
+            self.record_sha1(sha1, &sha256);
         }
         Ok((sha256, total))
     }

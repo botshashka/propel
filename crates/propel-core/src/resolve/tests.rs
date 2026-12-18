@@ -454,6 +454,42 @@ fn a_pinned_build_different_from_the_lock_re_resolves() {
 }
 
 #[test]
+fn a_pinned_paper_build_in_the_store_resolves_with_no_network() {
+    let e = env();
+    let pinned = Recipe::from_toml("[server]\ntype = \"paper@26.3#273\"\neula = true\n", None).unwrap();
+    let body = golden("fill/paper-26.3-build-273.json")
+        .replacen(REAL_PAPER_SHA, &Sha256Hex::of(&PAPER).to_string(), 1)
+        .replace("\"size\":55322066", &format!("\"size\":{}", PAPER.len()));
+    let t = Fake::with(vec![
+        (
+            format!("{FILL}/projects/paper/versions/26.3/builds/273"),
+            vec![ok(body.as_bytes())],
+        ),
+        (REAL_PAPER_URL.into(), vec![ok(&PAPER)]),
+        (VANILLA_URL.into(), vec![ok(VANILLA)]),
+    ]);
+    let first = resolve(&e, t, &pinned, None, false).unwrap();
+    assert_eq!(first.downloads, 2);
+    // No Fill call, no download, the same lock (its vanilla jar too).
+    let t = Fake::unreachable();
+    let again = resolve(&e, t.clone(), &pinned, None, false).unwrap();
+    assert!(t.urls().is_empty(), "{:?}", t.urls());
+    assert_eq!((&again.lock, again.downloads), (&first.lock, 0));
+    // The newest STABLE build is still asked for.
+    let t = online();
+    let latest = resolve(&e, t.clone(), &full_recipe(), None, false).unwrap();
+    assert_eq!(latest.lock.server, first.lock.server);
+    assert!(t.urls().contains(&stable_url()));
+    assert!(!t.urls().contains(&REAL_PAPER_URL.to_owned()));
+    // A recorded vanilla jar that went missing is fetched from its URL, still without Fill.
+    std::fs::remove_file(e.store.blob(&Sha256Hex::of(VANILLA))).unwrap();
+    let t = Fake::with(vec![(VANILLA_URL.into(), vec![ok(VANILLA)])]);
+    let out = resolve(&e, t.clone(), &pinned, None, false).unwrap();
+    assert_eq!((&out.lock, out.downloads), (&first.lock, 1));
+    assert_eq!(t.urls(), [VANILLA_URL]);
+}
+
+#[test]
 fn fill_errors_are_recipe_or_download_errors() {
     let e = env();
     // The plugins' API is asked meanwhile; whatever it says, the server's error is the one.

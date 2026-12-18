@@ -755,7 +755,7 @@ Builds a snapshot: resolve → bake (cached) → boot → warmup → settle → 
 | `force` | bool | `false` | build anew even if an identical eligible snapshot exists |
 | `max_age_s` | integer | the recipe's `snapshot.max_age` | at least 60 |
 | `locked` | bool | `false` | fail (`422 recipe_invalid`) if the resolution would change `lock` |
-| `lock` | object or string | none | the client's `propel.lock`, as JSON or as its TOML text. It pins remote inputs |
+| `lock` | object or string | none | the client's `propel.lock`, as JSON or as its TOML text. It pins remote inputs. Without it, a pinned server build whose jar the store has resolves with no network all the same ([recipe.md](recipe.md#how-inputs-are-resolved)) |
 | `origin` | string | none | the recipe's path on the client, used in messages |
 | `inputs` | object | none | the recipe's local inputs, uploaded as blobs first (below) |
 
@@ -877,7 +877,7 @@ daemon sends the full report:
 
 | field | type | |
 |---|---|---|
-| `removed` | `[string]` | snapshot ids, and paths relative to the store (`images/…`, `blobs/sha256/…`, `blobs/sha512/…`, `recipes/…`) |
+| `removed` | `[string]` | snapshot ids, and paths relative to the store (`images/…`, `blobs/sha256/…`, `blobs/sha512/…`, `blobs/sha1/…`, `blobs/servers/…`, `recipes/…`) |
 | `freed_bytes` | integer | |
 | `dry_run` | bool | |
 | `details` | `[{what, reason, bytes, detail?}]` | one per removed item. `reason` is one of `leftover`, `broken`, `invalid`, `lost`, `expired`, `stale`, `corrupt`, `superseded`, `orphan_hot`, `unreferenced` |

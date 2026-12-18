@@ -342,6 +342,18 @@ fn velocity_refuses_a_pinned_beta_and_a_version_with_no_release() {
     .unwrap();
     assert_eq!(out.lock.server.build, Some(45));
     assert!(out.lock.secret.is_none());
+    // Its jar in the store, it resolves again with the network down, to the same lock.
+    let t = Fake::unreachable();
+    let again = resolve(
+        &e,
+        t.clone(),
+        &recipe("[server]\ntype = \"velocity@4.3.1#45\"\n"),
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(t.urls().is_empty(), "{:?}", t.urls());
+    assert_eq!((again.lock, again.downloads), (out.lock, 0));
     // Velocity plugins are Velocity's on Modrinth.
     let url = modrinth::versions_url_for(MODRINTH, "luckperms", &modrinth::VELOCITY_LOADERS, &[]);
     assert!(url.contains("loaders=%5B%22velocity%22%5D"), "{url}");
@@ -661,6 +673,116 @@ fn purpur_refuses_failed_missing_and_mismatched_builds() {
     );
 }
 
+const PURPUR_2662: &str = "[server]\ntype = \"purpur@26.3#2662\"\neula = true\n";
+
+fn purpur_pinned(sha256: Sha256Hex) -> Recipe {
+    recipe(&format!("{PURPUR_2662}sha256 = \"{sha256}\"\n"))
+}
+
+#[test]
+fn a_pinned_purpur_build_in_the_store_resolves_with_no_network() {
+    let e = env();
+    let pinned = recipe(PURPUR_2662);
+    // Nothing in the store yet: the network is needed.
+    let err = resolve(&e, Fake::unreachable(), &pinned, None, false).unwrap_err();
+    assert_err(&err, ErrorCode::DownloadFailed, "network is unreachable");
+    let first = resolve(&e, Fake::with(purpur_routes()), &pinned, None, false).unwrap();
+    assert_eq!(first.downloads, 2, "purpur and its vanilla jar");
+
+    // No lock, the network down: no request at all, and the same lock (so the same recipe hash).
+    let t = Fake::unreachable();
+    let again = resolve(&e, t.clone(), &pinned, None, false).unwrap();
+    assert!(t.urls().is_empty(), "{:?}", t.urls());
+    assert_eq!((&again.lock, again.downloads), (&first.lock, 0));
+    // The same with the recipe's sha256 pin; one that isn't this build's jar is refused, offline.
+    let sha = Sha256Hex::of(&purpur_jar());
+    let t = Fake::unreachable();
+    let out = resolve(&e, t.clone(), &purpur_pinned(sha), None, false).unwrap();
+    assert_eq!((&out.lock.server, t.urls().len()), (&first.lock.server, 0));
+    let t = Fake::unreachable();
+    let err = resolve(&e, t.clone(), &purpur_pinned(Sha256Hex([7; 32])), None, false).unwrap_err();
+    assert_err(
+        &err,
+        ErrorCode::RecipeInvalid,
+        &format!(
+            "server.sha256: the recipe pins {}, but Purpur 26.3 build 2662 is {sha}",
+            Sha256Hex([7; 32])
+        ),
+    );
+    assert!(t.urls().is_empty(), "{:?}", t.urls());
+
+    // The newest build is still asked for; the jar it names is not downloaded again.
+    let t = Fake::with(purpur_routes());
+    let latest = resolve(&e, t.clone(), &recipe(PURPUR), None, false).unwrap();
+    assert_eq!(t.urls(), [purpur::build_url(purpur::BASE, "26.3", None)]);
+    assert_eq!((&latest.lock.server, latest.downloads), (&first.lock.server, 0));
+    // Unless Purpur's md5 says it's another jar than the one recorded.
+    let other = purpur_doc("purpur/26.3-latest.json").replace(&md5_hex(&purpur_jar()), &md5_hex(b"x"));
+    let t = routes_with(
+        purpur_routes(),
+        vec![(
+            purpur::build_url(purpur::BASE, "26.3", None),
+            vec![ok(other.as_bytes())],
+        )],
+    );
+    let err = resolve(&e, t.clone(), &recipe(PURPUR), None, false).unwrap_err();
+    assert_err(&err, ErrorCode::DownloadFailed, "md5 mismatch");
+    assert!(t.urls().contains(&purpur_dl()));
+
+    // An entry whose jar is gone counts for nothing: Purpur is asked again.
+    std::fs::remove_file(e.store.blob(&sha)).unwrap();
+    let t = Fake::with(purpur_routes());
+    let out = resolve(&e, t.clone(), &pinned, None, false).unwrap();
+    assert_eq!((&out.lock, out.downloads), (&first.lock, 1));
+    assert!(t.urls().contains(&purpur_dl()));
+    // An entry of another endpoint's is not this resolver's: asked again too.
+    let mut moved = first.lock.server.clone();
+    moved.url = purpur::download_url("https://mirror.test/v2/purpur", "26.3", 2662);
+    known::record(&e.store, &moved);
+    let t = Fake::with(purpur_routes());
+    resolve(&e, t.clone(), &pinned, None, false).unwrap();
+    assert!(
+        t.urls()
+            .contains(&purpur::build_url(purpur::BASE, "26.3", Some(2662)))
+    );
+}
+
+#[test]
+fn a_purpur_sha256_pin_finds_its_jar_in_the_store_without_an_entry() {
+    let e = env();
+    let first = resolve(&e, Fake::with(purpur_routes()), &recipe(PURPUR_2662), None, false).unwrap();
+    std::fs::remove_dir_all(e.store.servers_index_dir()).unwrap();
+    let sha = Sha256Hex::of(&purpur_jar());
+    let t = Fake::unreachable();
+    let out = resolve(&e, t.clone(), &purpur_pinned(sha), None, false).unwrap();
+    assert!(t.urls().is_empty(), "{:?}", t.urls());
+    assert_eq!(out.lock.server, first.lock.server, "the md5 is the jar's own");
+    // A recipe's word is never recorded for other recipes: only Purpur's is.
+    assert!(!e.store.servers_index_dir().exists());
+    // Without the pin, Purpur is asked (and the build recorded).
+    let t = Fake::with(purpur_routes());
+    resolve(&e, t.clone(), &recipe(PURPUR_2662), None, false).unwrap();
+    assert!(!t.urls().is_empty());
+    assert!(e.store.servers_index_dir().join("purpur+26.3+2662").is_file());
+
+    // A pinned jar that no longer hashes to its name is downloaded again, and replaced.
+    std::fs::remove_dir_all(e.store.servers_index_dir()).unwrap();
+    let blob = e.store.blob(&sha);
+    let mut perm = std::fs::metadata(&blob).unwrap().permissions();
+    #[allow(
+        clippy::permissions_set_readonly_false,
+        reason = "a test corrupting a read-only blob"
+    )]
+    perm.set_readonly(false);
+    std::fs::set_permissions(&blob, perm).unwrap();
+    std::fs::write(&blob, b"bit rot").unwrap();
+    let t = Fake::with(purpur_routes());
+    let out = resolve(&e, t.clone(), &purpur_pinned(sha), None, false).unwrap();
+    assert!(t.urls().contains(&purpur_dl()));
+    assert_eq!(out.lock.server, first.lock.server);
+    assert_eq!(std::fs::read(&blob).unwrap(), purpur_jar());
+}
+
 // ---- Fabric ------------------------------------------------------------------------------------
 
 const LAUNCHER: &[u8] = b"fake fabric server launcher";
@@ -806,6 +928,74 @@ fn fabric_pins_its_launcher_libraries_and_vanilla_jar() {
     )
     .unwrap();
     assert_eq!(pinned.lock.server, out.lock.server);
+}
+
+const FABRIC_PINNED: &str = "[server]\ntype = \"fabric@26.3+0.20.1\"\ninstaller = \"1.1.2\"\neula = true\n";
+
+#[test]
+fn a_pinned_fabric_build_in_the_store_resolves_with_no_network() {
+    let e = env();
+    let pinned = recipe(FABRIC_PINNED);
+    let first = resolve(&e, Fake::with(fabric_routes()), &pinned, None, false).unwrap();
+    assert_eq!(first.downloads, 2, "the launcher and the vanilla jar");
+    let t = Fake::unreachable();
+    let again = resolve(&e, t.clone(), &pinned, None, false).unwrap();
+    assert!(t.urls().is_empty(), "{:?}", t.urls());
+    assert_eq!((&again.lock, again.downloads), (&first.lock, 0));
+    // The launcher's pin must match, offline as online.
+    let pin = |sha: Sha256Hex| recipe(&format!("{FABRIC_PINNED}sha256 = \"{sha}\"\n"));
+    let t = Fake::unreachable();
+    resolve(&e, t.clone(), &pin(Sha256Hex::of(LAUNCHER)), None, false).unwrap();
+    let err = resolve(&e, t.clone(), &pin(Sha256Hex([7; 32])), None, false).unwrap_err();
+    assert_err(
+        &err,
+        ErrorCode::RecipeInvalid,
+        &format!(
+            "server.sha256: the recipe pins {}, but the Fabric launcher is {}",
+            Sha256Hex([7; 32]),
+            Sha256Hex::of(LAUNCHER)
+        ),
+    );
+    assert!(t.urls().is_empty(), "{:?}", t.urls());
+    // Without a pinned installer Fabric Meta is asked which one is newest, and nothing more.
+    let t = Fake::with(fabric_routes());
+    let latest = resolve(&e, t.clone(), &recipe(FABRIC), None, false).unwrap();
+    assert_eq!((&latest.lock.server, latest.downloads), (&first.lock.server, 0));
+    let m = fabric::META;
+    assert_eq!(
+        t.urls(),
+        [
+            fabric::versions_url(m, "game"),
+            fabric::versions_url(m, "loader"),
+            fabric::pair_url(m, "26.3", "0.20.1"),
+            fabric::versions_url(m, "installer"),
+        ]
+    );
+    // A pin the build's launcher doesn't match is refused there too.
+    let err = resolve(
+        &e,
+        Fake::with(fabric_routes()),
+        &recipe(&format!("{FABRIC}sha256 = \"{}\"\n", Sha256Hex([7; 32]))),
+        None,
+        false,
+    )
+    .unwrap_err();
+    assert_err(&err, ErrorCode::RecipeInvalid, "but the Fabric launcher is");
+}
+
+#[test]
+fn mojangs_jar_in_the_store_is_found_by_its_sha1() {
+    let e = env();
+    resolve(&e, Fake::with(fabric_routes()), &recipe(FABRIC), None, false).unwrap();
+    // Another build on the same game: the launcher is new, the vanilla jar is not downloaded.
+    std::fs::remove_dir_all(e.store.servers_index_dir()).unwrap();
+    std::fs::remove_file(e.store.blob(&Sha256Hex::of(LAUNCHER))).unwrap();
+    let t = Fake::with(fabric_routes());
+    let out = resolve(&e, t.clone(), &recipe(FABRIC), None, false).unwrap();
+    assert_eq!(out.downloads, 1);
+    assert!(t.urls().contains(&launcher_url()));
+    assert!(!t.urls().contains(&VANILLA_URL.to_owned()));
+    assert_eq!(out.lock.server.vanilla.unwrap().sha256, Sha256Hex::of(VANILLA));
 }
 
 #[test]
