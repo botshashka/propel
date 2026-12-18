@@ -393,3 +393,36 @@ fn an_open_blob_is_read_whole_even_when_it_is_removed_meanwhile() {
     std::io::Read::read_to_end(&mut f, &mut got).unwrap();
     assert_eq!((&got[..], bytes), (&b"jar"[..], 3));
 }
+
+// The daemon (Linux) renews blobs: Windows opens a read-only file without the right to stamp it.
+#[cfg(unix)]
+#[test]
+fn a_renewed_blob_is_as_young_as_a_fresh_upload() {
+    let (_d, s) = store();
+    let sha = s
+        .put_blob_with(|w| {
+            w.write_all(b"jar").unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::open(s.blob(&sha))
+        .unwrap()
+        .set_modified(hour_ago)
+        .unwrap();
+    s.renew_blob(&sha);
+    let age = std::fs::metadata(s.blob(&sha))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .elapsed()
+        .unwrap();
+    assert!(age < Duration::from_secs(60), "{age:?}");
+    assert_eq!(
+        std::fs::read(s.blob(&sha)).unwrap(),
+        b"jar",
+        "only its time changed"
+    );
+    // One that isn't there: nothing to do.
+    s.renew_blob(&Sha256Hex([5; 32]));
+}

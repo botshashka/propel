@@ -6,6 +6,7 @@ use crate::client::{Client, seg};
 use crate::ui::{self, Cell, Paint, Spinner, Style};
 use crate::{Ctx, Out, emit_json, line};
 use propel_core::assets::installed::InstalledAssets;
+use propel_core::duration::HumanDuration;
 use propel_core::manifest::{Manifest, SnapshotState};
 use propel_core::snapshots::{HotState, PruneReport, Row, WarmReport};
 use propel_core::{PropelError, Result};
@@ -421,6 +422,7 @@ pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Resul
             keep_last,
             dry_run,
             verify,
+            grace,
             remote,
         } => {
             let req = PruneRequest {
@@ -428,6 +430,7 @@ pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Resul
                 dry_run: *dry_run,
                 verify: *verify,
                 remote: *remote,
+                grace_s: grace.map(HumanDuration::as_secs),
                 ..PruneRequest::new(*keep_expired, *keep_stale)
             };
             let v: Value = c.call("POST", "/v1/snapshots/prune", Some(&req))?;

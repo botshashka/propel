@@ -1176,6 +1176,14 @@ fn snapshots_prune_and_warm_render_the_reports() {
         d.calls().last().unwrap(),
         r#"prune {"expired":true,"stale":false,"keep_stale":true,"dry_run":false,"verify":false}"#
     );
+    // A grace only when asked for (the daemon's default otherwise).
+    d.run(&["snapshots", "prune", "--grace", "0s"]);
+    assert_eq!(
+        d.calls().last().unwrap(),
+        r#"prune {"expired":true,"stale":true,"dry_run":false,"verify":false,"grace_s":0}"#
+    );
+    d.run(&["snapshots", "prune", "--grace", "1h"]);
+    assert!(d.calls().last().unwrap().ends_with(r#""grace_s":3600}"#));
     // The old flags, now the default, contradict their opt-outs.
     let r = d.run(&["snapshots", "prune", "--stale", "--keep-stale"]);
     assert_eq!(r.code, 2, "{}", r.err);
@@ -2456,6 +2464,10 @@ fn snapshots_push_pull_and_prune_remote() {
         2
     );
     assert_eq!(d.run(&["snapshots", "prune", "--remote", "--verify"]).code, 2);
+    assert_eq!(
+        d.run(&["snapshots", "prune", "--remote", "--grace", "1m"]).code,
+        2
+    );
 
     // hibernate --push asks for the background upload.
     d.run(&["spawn", "lp-demo", "--volume", "w", "--name", "smp"]);

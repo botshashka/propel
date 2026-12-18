@@ -1825,7 +1825,12 @@ impl Backend for Supervisor {
     }
 
     fn open_blob(&self, sha256: &Sha256Hex) -> Result<OpenBlob> {
-        let (f, bytes) = self.inner.cfg.store.open_blob(sha256)?;
+        let store = &self.inner.cfg.store;
+        // Under the store: a prune either removed it before (`404`) or runs after its grace
+        // was renewed. Once open it is read whole whatever removes it.
+        let _l = store.lock_shared()?;
+        let (f, bytes) = store.open_blob(sha256)?;
+        store.renew_blob(sha256);
         Ok(OpenBlob {
             bytes,
             data: Box::new(f),
@@ -1839,12 +1844,19 @@ impl Backend for Supervisor {
         // No prune takes a jar between its download and the answer.
         let _l = cfg.store.lock_shared()?;
         let http = crate::assets::download::Http::new(cfg.transport.clone());
-        crate::resolve::Resolver {
+        let r = crate::resolve::Resolver {
             http: &http,
             store: &cfg.store,
             endpoints: crate::resolve::Endpoints::default(),
         }
-        .plugins(&list)
+        .plugins(&list)?;
+        // Each jar's grace renewed: a prune spares it until the client has fetched it.
+        for p in &r.plugins {
+            if let Ok(sha) = Sha256Hex::from_api(&p.sha256) {
+                cfg.store.renew_blob(&sha);
+            }
+        }
+        Ok(r)
     }
 
     fn build(

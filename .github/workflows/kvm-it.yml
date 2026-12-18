@@ -709,7 +709,19 @@ jobs:
           set -euo pipefail
           sudo ./propel-engine snapshots rm "$SNAP3"
           sudo ./propel-engine snapshots rm lp-demo
-          sudo ./propel-engine --json snapshots prune | tee prune.json
+          # A HEAD renews a blob's grace: with every blob an hour old, all but the one asked for
+          # would go.
+          blob=$(sudo ls /var/lib/propel/blobs/sha256 | head -1)
+          sudo find /var/lib/propel/blobs/sha256 -type f -exec touch -d '1 hour ago' {} +
+          sudo curl -sfI --unix-socket /run/propel/propel.sock "http://propel/v1/blobs/sha256:$blob" > /dev/null
+          sudo ./propel-engine --json snapshots prune --dry-run | tee prune-head.json
+          jq -e --arg b "blobs/sha256/$blob" 'all(.removed[]; . != $b) and any(.removed[]; startswith("blobs/sha256/"))' prune-head.json
+          # The default grace keeps the images (and that blob) the builds just wrote, and says
+          # so; with none, they go.
+          sudo ./propel-engine --json snapshots prune | tee prune-grace.json
+          jq -e --arg b "blobs/sha256/$blob" '(.removed | any(startswith("images/") or . == $b) | not) and any(.warnings[]; startswith("kept ") and contains("grace_s"))' prune-grace.json
+          test -n "$(sudo ls -A /var/lib/propel/images)"
+          sudo ./propel-engine --json snapshots prune --grace 0s | tee prune.json
           jq -e '.freed_bytes > 0 and (.removed | any(startswith("images/"))) and (.removed | any(startswith("blobs/")))' prune.json
           test -z "$(sudo ls -A /var/lib/propel/images)"
           test -z "$(sudo ls -A /var/lib/propel/blobs/sha256)"

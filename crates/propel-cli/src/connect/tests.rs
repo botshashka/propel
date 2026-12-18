@@ -69,6 +69,7 @@ fn a_running_daemon_on_its_socket_needs_no_token() {
             "instances.metadata",
             "networks",
             "plugins.resolve",
+            "snapshots.prune_grace",
             "snapshots.wait_capacity"
         ])
     );

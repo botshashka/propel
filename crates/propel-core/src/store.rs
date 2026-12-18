@@ -120,6 +120,19 @@ impl Store {
         let bytes = f.metadata().map_err(|e| PropelError::io("read", &path, e))?.len();
         Ok((f, bytes))
     }
+    /// Marks blob `sha` as just asked for: its mtime is now, so a prune's grace
+    /// ([`crate::snapshots::prune`]) spares it as long as a fresh upload. Best effort (logged):
+    /// a blob that isn't there needs nothing.
+    pub fn renew_blob(&self, sha: &Sha256Hex) {
+        let path = self.blob(sha);
+        let r = std::fs::File::open(&path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        match r {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                crate::logln!("propel: {} was not renewed: {e}", path.display());
+            }
+            _ => {}
+        }
+    }
     /// The index of blobs by sha512, the only digest Modrinth publishes: each file is named by a
     /// blob's sha512 and holds its sha256. Only a hint: an entry whose blob is gone counts for
     /// nothing.
