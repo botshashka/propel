@@ -388,7 +388,7 @@ fn eviction_retries_only_capacity_refusals_while_something_goes() {
 fn a_held_lock_is_live_and_a_released_one_is_not() {
     let d = tempfile::tempdir().unwrap();
     assert!(!lock_held(d.path()), "no lock file");
-    let l = crate::fsx::lock_file(&d.path().join(HOLDER_LOCK), false)
+    let l = crate::fsx::try_lock_file(&d.path().join(HOLDER_LOCK))
         .unwrap()
         .unwrap();
     assert!(lock_held(d.path()));
@@ -403,7 +403,7 @@ fn dependents_are_the_live_instances_of_a_snapshot() {
     let snp = "snp_01JQ7Z0000000000000000000A";
     mkdir(root.path(), A, Some(&record(A, None, InstanceState::Ready)));
     mkdir(root.path(), B, Some(&record(B, None, InstanceState::Ready)));
-    let _l = crate::fsx::lock_file(&root.path().join(A).join(HOLDER_LOCK), false)
+    let _l = crate::fsx::try_lock_file(&root.path().join(A).join(HOLDER_LOCK))
         .unwrap()
         .unwrap();
     assert_eq!(dependents(root.path(), snp), [A], "B's holder is gone");

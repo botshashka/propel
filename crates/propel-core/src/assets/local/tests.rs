@@ -393,11 +393,11 @@ fn concurrent_installs_serialise_on_the_lock() {
     let d = tempfile::tempdir().unwrap();
     let store = AssetStore::new(d.path());
     fs::create_dir_all(&store.runtime).unwrap();
-    let first = InstallLock::take(&store).unwrap();
+    let first = install_lock(&store).unwrap();
     let s2 = store.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     let h = std::thread::spawn(move || {
-        let _second = InstallLock::take(&s2).unwrap();
+        let _second = install_lock(&s2).unwrap();
         tx.send(()).unwrap();
     });
     assert!(

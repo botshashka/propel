@@ -1206,7 +1206,7 @@ fn helpers() {
 }
 
 /// A live instance (its holder's lock held) restoring from `m`.
-fn live_instance(store: &Store, m: &Manifest) -> std::fs::File {
+fn live_instance(store: &Store, m: &Manifest) -> crate::fsx::FileLock {
     instance_of(store, m, false).1
 }
 
@@ -1444,35 +1444,16 @@ fn eviction_skips_a_tier_someone_holds_and_waits_for_no_store() {
     assert!(make_hot_headroom(s, 0, 10, &PlainDirs).unwrap().is_empty());
     assert!(ha.exists());
     drop(hold);
-    // A prune or rm holding the store: in_use, nothing touched. (Waited for: a concurrent
-    // test's fork keeps a copy of one just released until its exec.)
-    let excl = s
-        .lock_within(
-            crate::fsx::LockKind::Exclusive,
-            std::time::Duration::from_secs(2),
-            || (),
-        )
-        .unwrap();
+    // A prune or rm holding the store: in_use, nothing touched.
+    let excl = s.lock_exclusive().unwrap();
     let e = make_hot_headroom(s, 0, 10, &PlainDirs).unwrap_err();
     assert_eq!(e.code(), ErrorCode::InUse);
     drop(excl);
     assert!(ha.exists());
-    assert_eq!(retry(|| evict_hot(s, &a.id, &PlainDirs).unwrap()), 4);
+    assert_eq!(evict_hot(s, &a.id, &PlainDirs).unwrap(), Some(4));
     // Gone already: nothing more to evict.
     assert_eq!(evict_hot(s, &a.id, &PlainDirs).unwrap(), None);
     assert!(evict_hot(s, "snap_missing", &PlainDirs).is_err());
-}
-
-/// `f` until it returns something, for up to 2 s: a lock a concurrent test's fork may still
-/// hold a copy of until its exec.
-pub(crate) fn retry<T>(mut f: impl FnMut() -> Option<T>) -> T {
-    for _ in 0..200 {
-        if let Some(t) = f() {
-            return t;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    f().expect("still held after 2 s")
 }
 
 #[test]
@@ -2033,7 +2014,7 @@ fn prune_keeps_the_patched_jars_and_worlds_a_live_recipe_reuses() {
 }
 
 /// A live instance of `m`, `queued` for capacity or admitted (`ready`): its id and holder lock.
-fn instance_of(store: &Store, m: &Manifest, queued: bool) -> (String, std::fs::File) {
+fn instance_of(store: &Store, m: &Manifest, queued: bool) -> (String, crate::fsx::FileLock) {
     use propel_proto::api::InstanceState;
     let state = if queued {
         InstanceState::Starting
@@ -2071,7 +2052,7 @@ fn a_queued_instance_keeps_no_hot_tier_from_eviction() {
     assert!(ha.exists());
     // Queued again (a retry), and evicted.
     set_queued(s, &id, true);
-    assert_eq!(retry(|| evict_hot(s, &a.id, &PlainDirs).unwrap()), 4);
+    assert_eq!(evict_hot(s, &a.id, &PlainDirs).unwrap(), Some(4));
     assert!(!ha.exists());
     // An admitted record never says `queued`, so records from before it existed read the same.
     let r = crate::instance::read_record(&s.instances().join(&id)).unwrap();
@@ -2095,7 +2076,7 @@ fn a_pin_holds_the_tier_shared_until_unpinned_and_rereads_the_manifest() {
     assert!(pin.unpin());
     assert!(!pin.unpin(), "once");
     assert_eq!(pin.path, ha, "where it was stays known");
-    assert_eq!(retry(|| evict_hot(s, &a.id, &PlainDirs).unwrap()), 4);
+    assert_eq!(evict_hot(s, &a.id, &PlainDirs).unwrap(), Some(4));
     // `stale` still records the evicted tier as present.
     assert_eq!(
         stale.artifacts.mem.tiers.hot.as_ref().unwrap().path,
@@ -2124,7 +2105,9 @@ fn a_stopped_pin_gives_up_waiting_for_the_tier() {
     let s = &fx.store;
     let a = fx.with_disk(Some("a"), 1, 1);
     std::fs::remove_file(s.shm_hot(&a.id)).unwrap();
-    let held = retry(|| crate::fsx::lock_file(&tier_lock_path(s, &a.id), false).unwrap());
+    let held = crate::fsx::try_lock_file(&tier_lock_path(s, &a.id))
+        .unwrap()
+        .unwrap();
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let waiter = {
         let (store, mut m, stop) = (s.clone(), a.clone(), stop.clone());
@@ -2276,7 +2259,7 @@ fn queued_spawn(
     deadline: std::time::Instant,
     planned: &std::sync::Barrier,
     admitted: &std::sync::mpsc::Sender<String>,
-) -> Result<(String, std::fs::File)> {
+) -> Result<(String, crate::fsx::FileLock)> {
     let _store = store.lock_shared().unwrap();
     let evict = |e: &PropelError| evict_one_for(store, &[snap], &PlainDirs, e).is_some();
     let pin = || {
@@ -2319,10 +2302,7 @@ fn two_spawns_queued_together(both_hot: bool) {
     let a = fx.with_disk(Some("a"), 1, 1);
     let b = fx.with_disk(Some("b"), 2, 2);
     if !both_hot {
-        assert_eq!(
-            retry(|| evict_hot_as(&fx.store, &b.id, None, &PlainDirs).unwrap()),
-            4
-        );
+        assert_eq!(evict_hot_as(&fx.store, &b.id, None, &PlainDirs).unwrap(), Some(4));
     }
     // Two tiers and one instance don't fit; one tier and one instance do.
     let room = Room {
@@ -2602,21 +2582,12 @@ fn a_parents_hot_tier_is_handed_over_and_given_back() {
     drop(hold);
     // Another instance on it.
     let (_, other) = instance_of(s, &p, false);
-    let why = retry(|| match rehome_take(s, &p.id, &source, &to).unwrap() {
-        Err(HotStays::Locked) => None,
-        r => Some(r.unwrap_err()),
-    });
+    let why = rehome_take(s, &p.id, &source, &to).unwrap().unwrap_err();
     assert_eq!(why, HotStays::InUse(1));
     assert_eq!(load(s, &p.id).unwrap(), p);
     drop(other);
 
-    let take = || {
-        retry(|| match rehome_take(s, &p.id, &source, &to).unwrap() {
-            Ok(r) => Some(r),
-            Err(HotStays::Locked | HotStays::InUse(_)) => None,
-            Err(why) => panic!("{why}"),
-        })
-    };
+    let take = || rehome_take(s, &p.id, &source, &to).unwrap().unwrap();
     let r = take();
     assert_eq!(
         (r.parent.as_str(), r.path.as_path()),
@@ -2661,8 +2632,10 @@ fn a_hand_over_that_fails_leaves_the_parent_whole() {
     assert_eq!(load(s, &p.id).unwrap(), p, "its record is back");
     // The daemon stops while a restore holds the tier: removed, not waited for.
     let to = s.hugetlb_hot("snp_NEW");
-    let r = retry(|| rehome_take(s, &p.id, &source, &to).unwrap().ok());
-    let hold = retry(|| crate::fsx::lock_file(&tier_lock_path(s, &p.id), false).unwrap());
+    let r = rehome_take(s, &p.id, &source, &to).unwrap().unwrap();
+    let hold = crate::fsx::try_lock_file(&tier_lock_path(s, &p.id))
+        .unwrap()
+        .unwrap();
     let env = Counting::default();
     assert_eq!(rehome_give_back(s, &r, &env, || true), GaveBack::Removed);
     assert!(!to.exists() && !from.exists());
@@ -2674,7 +2647,7 @@ fn a_hand_over_that_fails_leaves_the_parent_whole() {
     let mut p = fx.with_disk(Some("q"), 2, 2);
     on_hugetlbfs(&fx, &mut p);
     let (source, _lock) = instance_of(s, &p, false);
-    let r = retry(|| rehome_take(s, &p.id, &source, &to).unwrap().ok());
+    let r = rehome_take(s, &p.id, &source, &to).unwrap().unwrap();
     std::fs::remove_dir_all(s.snapshot_dir(&p.id)).unwrap();
     assert_eq!(rehome_give_back(s, &r, &env, || false), GaveBack::Removed);
     assert!(!to.exists());
@@ -2694,14 +2667,12 @@ fn a_crash_during_a_hand_over_leaves_only_orphans() {
         std::fs::create_dir_all(&dump).unwrap();
         std::fs::write(dump.join("mem"), b"half a dump").unwrap();
         if after_rename {
-            retry(|| rehome_take(s, &p.id, "ins_x", &to).unwrap().ok());
+            rehome_take(s, &p.id, "ins_x", &to).unwrap().unwrap();
             assert!(to.exists());
         } else {
-            let (_hot, _lock) = retry(|| {
-                drop_hot_record(s, &p.id, Some(&HotKind::Hugetlbfs), None)
-                    .unwrap()
-                    .ok()
-            });
+            let (_hot, _lock) = drop_hot_record(s, &p.id, Some(&HotKind::Hugetlbfs), None)
+                .unwrap()
+                .unwrap();
             assert!(from.exists());
         }
         crate::daemon::sweep::run(s);

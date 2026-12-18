@@ -51,26 +51,9 @@ impl Drop for Scratch {
     }
 }
 
-/// An exclusive `flock` on `runtime/.lock`, held while it lives, so two concurrent `setup`s
-/// don't interleave.
-struct InstallLock {
-    _file: fs::File,
-}
-
-impl InstallLock {
-    fn take(store: &AssetStore) -> crate::Result<InstallLock> {
-        let p = store.runtime.join(".lock");
-        let f = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&p)
-            .map_err(|e| PropelError::io("open", &p, e))?;
-        // Blocks until the other installer finishes.
-        crate::fsx::try_lock(&f, crate::fsx::LockKind::Exclusive, true)
-            .map_err(|e| PropelError::io("lock", &p, e))?;
-        Ok(InstallLock { _file: f })
-    }
+/// `runtime/.lock`, waited for, so two concurrent `setup`s don't interleave.
+fn install_lock(store: &AssetStore) -> crate::Result<crate::fsx::FileLock> {
+    crate::fsx::lock_file(&store.runtime.join(".lock"))
 }
 
 fn op_id() -> String {
@@ -367,7 +350,7 @@ impl AssetProvider for LocalBuildProvider {
             return Err(PropelError::dev_build());
         }
         fs::create_dir_all(&store.runtime).map_err(|e| PropelError::io("mkdir", &store.runtime, e))?;
-        let _lock = InstallLock::take(store)?;
+        let _lock = install_lock(store)?;
         sweep_leftovers(store);
 
         let hash = plan.assets_hash();

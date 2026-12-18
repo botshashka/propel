@@ -467,21 +467,14 @@ fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
     assert_eq!(crate::serve::headroom_short(&tf), Some((500, 1088)));
     // Not root (refused next anyway) or a daemon already running: nothing is touched.
     crate::serve::decide(&ctx(500, 2048, false), &args()).unwrap();
-    let running = propel_core::fsx::lock_file(&store.daemon_lock(), false)
+    let running = propel_core::fsx::try_lock_file(&store.daemon_lock())
         .unwrap()
         .unwrap();
     crate::serve::decide(&tight, &args()).unwrap();
     assert!(hot.exists());
     drop(running);
-    // (Retried while a concurrent test's fork may still hold the daemon lock's fd.)
-    for _ in 0..200 {
-        let (_, dec, _) = crate::serve::decide(&tight, &args()).unwrap();
-        assert_eq!(dec.mode, propel_proto::api::MemoryBacking::Hugetlb2m);
-        if !hot.exists() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    let (_, dec, _) = crate::serve::decide(&tight, &args()).unwrap();
+    assert_eq!(dec.mode, propel_proto::api::MemoryBacking::Hugetlb2m);
     assert!(!hot.exists(), "evicted");
     let after = propel_core::snapshots::load(&store, &m.id).unwrap();
     assert_eq!(after.artifacts.mem.tiers.hot, None);
@@ -491,15 +484,8 @@ fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
     );
     // Nothing left to evict: the decision stands on the probe.
     assert!(crate::serve::make_headroom(&tight, 500, 1088).is_empty());
-    // A store a prune holds: a warning, nothing evicted, the daemon still starts. (Waited for: a
-    // concurrent test's fork can hold the shared lock just released until its exec.)
-    let held = store
-        .lock_within(
-            propel_core::fsx::LockKind::Exclusive,
-            std::time::Duration::from_secs(2),
-            || (),
-        )
-        .expect("the store lock");
+    // A store a prune holds: a warning, nothing evicted, the daemon still starts.
+    let held = store.lock_exclusive().expect("the store lock");
     assert!(crate::serve::make_headroom(&tight, 500, 1088).is_empty());
     drop(held);
     // `--memory-backing uffd` doesn't measure the pool: no eviction either.

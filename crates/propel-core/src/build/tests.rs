@@ -934,14 +934,7 @@ fn a_second_build_is_cached_and_force_reuses_only_the_bake() {
 #[test]
 fn a_build_waits_for_a_store_a_removal_holds_and_says_so() {
     let fx = Fx::new();
-    let held = fx
-        .store
-        .lock_within(
-            crate::fsx::LockKind::Exclusive,
-            std::time::Duration::from_secs(4),
-            || (),
-        )
-        .unwrap();
+    let held = fx.store.lock_exclusive().unwrap();
     let note = store_wait_note();
     let (seen, said) = (&fx.seen, &note);
     let (r, events) = std::thread::scope(|sc| {
@@ -1511,7 +1504,7 @@ fn concurrent_builds_of_one_recipe_bake_once() {
     let image = Path::new(&first.manifest.artifacts.images[1].path);
     let key = Store::image_key(&image.file_name().unwrap().to_string_lossy()).unwrap();
     // Another build holds the key's bake lock until this one waits for it.
-    let held = crate::fsx::lock_file(&fx.store.bake_lock(&key), false)
+    let held = crate::fsx::try_lock_file(&fx.store.bake_lock(&key))
         .unwrap()
         .unwrap();
     let seen = Arc::clone(&fx.seen);
@@ -1554,7 +1547,7 @@ fn concurrent_builds_of_one_recipe_bake_once() {
 
     // The holder may itself wait for room for a long time: a build waiting behind it is still
     // cancelled when its client goes away.
-    let _held = crate::fsx::lock_file(&fx.store.bake_lock(&key), false)
+    let _held = crate::fsx::try_lock_file(&fx.store.bake_lock(&key))
         .unwrap()
         .unwrap();
     let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));

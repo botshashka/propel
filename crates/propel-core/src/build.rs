@@ -529,7 +529,7 @@ pub fn stage_image_dir(store: &Store, r: &ResolvedRecipe, plan: &ImagePlan, dir:
     }
     let staged_world = match &plan.world {
         WorldPlan::Stage { key, plugins, .. } => {
-            let _lock = crate::fsx::lock_file(&store.world_lock(key), true)?;
+            let _lock = crate::fsx::lock_file(&store.world_lock(key))?;
             // Gone or replaced since the plan: the server generates its world instead.
             world::stage(store, key, plugins, dir)?.is_some()
         }
@@ -783,7 +783,7 @@ impl Builder<'_> {
         let key = plan.key;
         let t = Instant::now();
         let lock_path = self.store.bake_lock(&key);
-        let _bake_lock = match crate::fsx::lock_file(&lock_path, false)? {
+        let _bake_lock = match crate::fsx::try_lock_file(&lock_path)? {
             Some(l) => l,
             None => {
                 progress(
@@ -1202,7 +1202,7 @@ impl Builder<'_> {
         }
         if let WorldPlan::Save { key, plugins } = &plan.world {
             let scratch = self.store.shm_staging(&op).join("world");
-            let _lock = crate::fsx::lock_file(&self.store.world_lock(key), true)?;
+            let _lock = crate::fsx::lock_file(&self.store.world_lock(key))?;
             match world::save(
                 self.store,
                 self.images,

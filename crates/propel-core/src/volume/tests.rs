@@ -450,8 +450,8 @@ fn the_lease_advances_before_write_and_is_single_writer() {
     lease.release().unwrap();
     assert_eq!(lease.record().unwrap().committed_snapshot, None);
     drop(lease);
-    // Free again (within LOCK_PATIENCE: another test's child may hold the descriptor until its
-    // exec, as in the daemon).
+    // Free again at once.
+    drop(try_acquire(&e.store, &v.id).unwrap().unwrap());
     drop(acquire(&e.store, &v.id).unwrap());
     acquire(&e.store, &v.id).unwrap();
     assert_eq!(
@@ -578,7 +578,7 @@ fn a_volume_backed_instance_refuses_with_a_way_forward() {
 fn a_lock_held_for_a_moment_is_waited_for_and_a_held_one_is_in_use() {
     let e = env();
     let v = create(&e.store, &e.template, None, 8, &Fake::default()).unwrap();
-    // Like a child forked between a release and its exec: the lock goes within the patience.
+    // A writer letting go: the lock goes within the patience.
     let held = acquire(&e.store, &v.id).unwrap();
     let t = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(50));

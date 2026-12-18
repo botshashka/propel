@@ -207,7 +207,7 @@ struct Boot {
 struct Start {
     boot: Boot,
     recorder: Recorder,
-    lock: std::fs::File,
+    lock: crate::fsx::FileLock,
     ctl: Arc<Ctl>,
 }
 

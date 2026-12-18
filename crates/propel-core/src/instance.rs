@@ -563,8 +563,7 @@ pub fn lock_held(dir: &Path) -> bool {
     let Ok(f) = std::fs::File::open(dir.join(HOLDER_LOCK)) else {
         return false;
     };
-    // Dropping `f` releases the probe's own shared lock.
-    crate::fsx::try_lock(&f, crate::fsx::LockKind::Shared, false).is_ok_and(|taken| !taken)
+    crate::fsx::try_lock(f, crate::fsx::LockKind::Shared).is_ok_and(|taken| taken.is_none())
 }
 
 /// Every instance under `root` with its real liveness.
@@ -990,7 +989,7 @@ pub(crate) mod testing {
         snapshot: &str,
         state: InstanceState,
         queued: bool,
-    ) -> (String, std::fs::File) {
+    ) -> (String, crate::fsx::FileLock) {
         let id = instance_id();
         let mut r = record(&id, None, state);
         r.instance.snapshot = snapshot.to_owned();
@@ -1008,17 +1007,13 @@ pub(crate) mod testing {
     }
 
     /// Instance dir `root/id` with record `r`; `live` holds its holder lock (returned).
-    pub(crate) fn put(root: &Path, id: &str, r: Option<&Record>, live: bool) -> Option<std::fs::File> {
+    pub(crate) fn put(root: &Path, id: &str, r: Option<&Record>, live: bool) -> Option<crate::fsx::FileLock> {
         let d = root.join(id);
         std::fs::create_dir_all(&d).unwrap();
         if let Some(r) = r {
             crate::fsx::write_json(&d.join(RECORD), r, 0o644).unwrap();
         }
-        live.then(|| {
-            crate::fsx::lock_file(&d.join(HOLDER_LOCK), false)
-                .unwrap()
-                .unwrap()
-        })
+        live.then(|| crate::fsx::try_lock_file(&d.join(HOLDER_LOCK)).unwrap().unwrap())
     }
 }
 

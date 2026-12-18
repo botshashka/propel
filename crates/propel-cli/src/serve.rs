@@ -120,7 +120,7 @@ pub fn headroom_short(f: &HostFacts) -> Option<(u64, u64)> {
 /// still short after it is logged.
 pub fn make_headroom(ctx: &Ctx, free: u64, want: u64) -> Vec<propel_core::snapshots::Evictable> {
     let store = ctx.store();
-    let Ok(Some(_daemon)) = propel_core::fsx::lock_file(&store.daemon_lock(), false) else {
+    let Ok(Some(_daemon)) = propel_core::fsx::try_lock_file(&store.daemon_lock()) else {
         return Vec::new();
     };
     #[cfg(target_os = "linux")]

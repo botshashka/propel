@@ -18,8 +18,6 @@
 use crate::PropelError;
 use crate::setup::Runner;
 use propel_proto::guest::{GAME_PORT, GUEST_GATEWAY, GUEST_IP, GUEST_PREFIX_LEN, LaunchEgress, TAP};
-use std::fs::File;
-use std::io::{Read, Seek, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
@@ -172,20 +170,9 @@ impl Slot {
     /// An exclusive, non-blocking `flock` on `<dir>/<n>.lock`, so two boots never share a
     /// slot. The holder writes its pid into the file so a refused boot can name it.
     pub fn lock(&self, dir: &Path) -> crate::Result<SlotLock> {
-        std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
         let path = dir.join(format!("{}.lock", self.n));
-        let mut f = File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(|e| PropelError::io("open", &path, e))?;
-        let taken = crate::fsx::try_lock(&f, crate::fsx::LockKind::Exclusive, false)
-            .map_err(|e| PropelError::io("lock", &path, e))?;
-        if !taken {
-            let mut holder = String::new();
-            let _ = f.read_to_string(&mut holder);
+        let Some(held) = crate::fsx::try_lock_file(&path)? else {
+            let holder = std::fs::read_to_string(&path).unwrap_or_default();
             let holder = match holder.trim() {
                 "" => "another boot".to_owned(),
                 pid => format!("pid {pid}"),
@@ -195,13 +182,10 @@ impl Slot {
                 id: self.n.to_string(),
                 dependents: vec![holder],
             });
-        }
+        };
         // Informational only; the flock is what holds the slot.
-        let _ = f
-            .set_len(0)
-            .and_then(|()| f.rewind())
-            .and_then(|()| writeln!(f, "{}", std::process::id()));
-        Ok(SlotLock { _file: f })
+        let _ = std::fs::write(&path, format!("{}\n", std::process::id()));
+        Ok(SlotLock { _held: held })
     }
 
     fn ns(&self, rest: &[&str]) -> Vec<String> {
@@ -324,7 +308,7 @@ impl Slot {
 /// A held slot lock; dropping it (or the process exiting) releases the slot.
 #[derive(Debug)]
 pub struct SlotLock {
-    _file: File,
+    _held: crate::fsx::FileLock,
 }
 
 /// One host `iptables` rule: `-t <table> <op> <chain> <spec…>`.

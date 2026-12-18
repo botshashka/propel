@@ -449,7 +449,7 @@ pub fn create(
     let dst = dir(store, &id);
     // The name checked again, and published, under the names lock (a creation that took it
     // meanwhile wins; this one goes with its staging directory).
-    let _names = fsx::lock_file(&root.join(NAMES_LOCK), true)?;
+    let _names = fsx::lock_file(&root.join(NAMES_LOCK))?;
     if let Some(n) = name {
         name_taken(n)?;
     }
@@ -574,12 +574,12 @@ pub struct Lease {
     id: String,
     /// [`Lease::advance`] ran: a VM may have written the volume.
     advanced: std::sync::atomic::AtomicBool,
-    _lock: std::fs::File,
+    _lock: fsx::FileLock,
 }
 
-/// How long [`acquire`] retries a held lock. A writer holds it for its instance's life; a child
-/// forked between a release and its `exec` (Firecracker's spawner, any `Command`) holds the
-/// inherited descriptor's lock for a moment too, which must not read as `in_use`.
+/// How long [`acquire`] retries a held lock. A writer holds it for its instance's life; one that
+/// is just letting go (its thread ending, or a child that a killed daemon left before its
+/// `exec`) must not read as `in_use`.
 pub const LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How often [`acquire`] (and a caller retrying [`try_acquire`]) tries a held lock again.
@@ -593,7 +593,7 @@ pub fn acquire(store: &Store, id: &str) -> Result<Lease> {
 }
 
 /// [`lock`], retried for [`LOCK_PATIENCE`]: every path that refuses with [`held`] goes through
-/// it, so a lock a forked child briefly inherited never reads as `in_use`.
+/// it, so a lock just being let go never reads as `in_use`.
 fn lock_patiently(store: &Store, id: &str) -> Result<Lease> {
     let deadline = std::time::Instant::now() + LOCK_PATIENCE;
     loop {
@@ -617,14 +617,12 @@ pub fn try_acquire(store: &Store, id: &str) -> Result<Option<Lease>> {
 
 /// Takes volume `id`'s lock if it is free now, whatever its record holds.
 fn lock(store: &Store, id: &str) -> Result<Option<Lease>> {
-    Ok(
-        fsx::lock_file(&dir(store, id).join(LOCK), false)?.map(|lock| Lease {
-            store: store.clone(),
-            id: id.to_owned(),
-            advanced: std::sync::atomic::AtomicBool::new(false),
-            _lock: lock,
-        }),
-    )
+    Ok(fsx::try_lock_file(&dir(store, id).join(LOCK))?.map(|lock| Lease {
+        store: store.clone(),
+        id: id.to_owned(),
+        advanced: std::sync::atomic::AtomicBool::new(false),
+        _lock: lock,
+    }))
 }
 
 /// Volume `id`'s lock stayed held past [`LOCK_PATIENCE`]: another writer has it.

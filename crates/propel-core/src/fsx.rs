@@ -365,36 +365,51 @@ pub enum LockKind {
     Shared,
 }
 
-/// Locks the open file `f` (`flock` on Unix, `LockFileEx` on Windows, through std): with
-/// `wait`, blocks until it is free; without, `Ok(false)` when another open file holds it.
-pub fn try_lock(f: &File, kind: LockKind, wait: bool) -> std::io::Result<bool> {
+/// A locked file; dropping it releases the lock, at once. Closing the file alone would not: a
+/// child another thread forks (any `Command`) holds a copy of the descriptor until its `exec`,
+/// and an `flock` lasts until every copy is closed or one of them unlocks it.
+#[derive(Debug)]
+pub struct FileLock(File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Locks the open file `f` if it is free (`flock` on Unix, `LockFileEx` on Windows, through
+/// std): `None` when another open file holds it.
+pub fn try_lock(f: File, kind: LockKind) -> std::io::Result<Option<FileLock>> {
     use std::fs::TryLockError;
-    let tried = match (kind, wait) {
-        (LockKind::Exclusive, true) => return f.lock().map(|()| true),
-        (LockKind::Shared, true) => return f.lock_shared().map(|()| true),
-        (LockKind::Exclusive, false) => f.try_lock(),
-        (LockKind::Shared, false) => f.try_lock_shared(),
+    let tried = match kind {
+        LockKind::Exclusive => f.try_lock(),
+        LockKind::Shared => f.try_lock_shared(),
     };
     match tried {
-        Ok(()) => Ok(true),
-        Err(TryLockError::WouldBlock) => Ok(false),
+        Ok(()) => Ok(Some(FileLock(f))),
+        Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => Err(e),
     }
 }
 
-/// An exclusive lock on `path` (created with its parent). Without `wait`, returns `None`
-/// when another process holds it; with `wait`, blocks until it is free. Released on drop.
-pub fn lock_file(path: &Path, wait: bool) -> Result<Option<File>> {
-    lock_path(path, LockKind::Exclusive, wait)
+/// An exclusive lock on `path` (created with its parent), waited for until it is free.
+pub fn lock_file(path: &Path) -> Result<FileLock> {
+    lock_waiting(path, File::lock)
+}
+
+/// An exclusive lock on `path` (created with its parent) if it is free: `None` while another
+/// open file holds it.
+pub fn try_lock_file(path: &Path) -> Result<Option<FileLock>> {
+    try_lock_path(path, LockKind::Exclusive)
 }
 
 /// How often [`lock_file_unless`] retries.
 pub const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
-/// An exclusive [`lock_file`], retried every [`LOCK_POLL`] until it is taken (`Some`) or
+/// A [`try_lock_file`] retried every [`LOCK_POLL`] until it is taken (`Some`) or
 /// `cancel` is set (`None`): a background job waiting for a lock a restore holds still stops
 /// when it is cancelled, so whoever cancels it and joins it never waits on that restore.
-pub fn lock_file_unless(path: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<Option<File>> {
+pub fn lock_file_unless(path: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<Option<FileLock>> {
     lock_file_polled(path, LockKind::Exclusive, || {
         cancel.load(std::sync::atomic::Ordering::SeqCst)
     })
@@ -402,12 +417,12 @@ pub fn lock_file_unless(path: &Path, cancel: &std::sync::atomic::AtomicBool) -> 
 
 /// A lock of `kind` on `path`, retried every [`LOCK_POLL`] until it is taken (`Some`) or `stop`
 /// says to give up (`None`): a thread that someone joins never waits on a lock unstoppably.
-pub fn lock_file_polled(path: &Path, kind: LockKind, stop: impl Fn() -> bool) -> Result<Option<File>> {
+pub fn lock_file_polled(path: &Path, kind: LockKind, stop: impl Fn() -> bool) -> Result<Option<FileLock>> {
     loop {
         if stop() {
             return Ok(None);
         }
-        if let Some(f) = lock_path(path, kind, false)? {
+        if let Some(f) = try_lock_path(path, kind)? {
             return Ok(Some(f));
         }
         std::thread::sleep(LOCK_POLL);
@@ -415,8 +430,8 @@ pub fn lock_file_polled(path: &Path, kind: LockKind, stop: impl Fn() -> bool) ->
 }
 
 /// A shared [`lock_file`], waited for: any number of holders, none alongside an exclusive one.
-pub fn lock_file_shared(path: &Path) -> Result<File> {
-    Ok(lock_path(path, LockKind::Shared, true)?.expect("a blocking lock is always taken"))
+pub fn lock_file_shared(path: &Path) -> Result<FileLock> {
+    lock_waiting(path, File::lock_shared)
 }
 
 /// Opens (creating it, never truncating) the lock file at `path`, its directory created first.
@@ -430,13 +445,15 @@ pub fn open_lock_file(path: &Path) -> Result<File, std::io::Error> {
         .open(path)
 }
 
-fn lock_path(path: &Path, kind: LockKind, wait: bool) -> Result<Option<File>> {
+fn try_lock_path(path: &Path, kind: LockKind) -> Result<Option<FileLock>> {
     let f = open_lock_file(path).map_err(|e| PropelError::io("open", path, e))?;
-    match try_lock(&f, kind, wait) {
-        Ok(true) => Ok(Some(f)),
-        Ok(false) => Ok(None),
-        Err(e) => Err(PropelError::io("lock", path, e)),
-    }
+    try_lock(f, kind).map_err(|e| PropelError::io("lock", path, e))
+}
+
+fn lock_waiting(path: &Path, lock: fn(&File) -> std::io::Result<()>) -> Result<FileLock> {
+    let f = open_lock_file(path).map_err(|e| PropelError::io("open", path, e))?;
+    lock(&f).map_err(|e| PropelError::io("lock", path, e))?;
+    Ok(FileLock(f))
 }
 
 /// [`write_atomic`] of `v` as pretty JSON with a trailing newline.
@@ -631,12 +648,12 @@ mod tests {
     fn lock_file_is_exclusive_across_handles() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("locks/a.lock");
-        let held = lock_file(&p, false).unwrap().expect("free");
-        assert!(lock_file(&p, false).unwrap().is_none(), "flock is per open file");
+        let held = try_lock_file(&p).unwrap().expect("free");
+        assert!(try_lock_file(&p).unwrap().is_none(), "flock is per open file");
         drop(held);
-        assert!(lock_file(&p, true).unwrap().is_some());
+        drop(lock_file(&p).unwrap());
         std::fs::create_dir(d.path().join("dir.lock")).unwrap();
-        assert!(lock_file(&d.path().join("dir.lock"), false).is_err());
+        assert!(try_lock_file(&d.path().join("dir.lock")).is_err());
     }
 
     #[test]
@@ -704,18 +721,19 @@ mod tests {
         // Shared locks coexist; an exclusive one waits for both to go.
         let l = d.path().join("s.lock");
         let (a, b) = (lock_file_shared(&l).unwrap(), lock_file_shared(&l).unwrap());
-        assert!(lock_file(&l, false).unwrap().is_none());
-        let other = File::open(&l).unwrap();
-        assert!(!try_lock(&other, LockKind::Exclusive, false).unwrap());
-        assert!(try_lock(&other, LockKind::Shared, false).unwrap());
-        drop((a, b, other));
-        // Free again, once any child another test forked meanwhile has exec'd (it inherits the
-        // descriptors until then).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while lock_file(&l, false).unwrap().is_none() {
-            assert!(std::time::Instant::now() < deadline, "the lock stayed held");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        assert!(try_lock_file(&l).unwrap().is_none());
+        let other = |kind| try_lock(File::open(&l).unwrap(), kind).unwrap();
+        assert!(other(LockKind::Exclusive).is_none());
+        let c = other(LockKind::Shared).unwrap();
+        // What a child forked meanwhile holds until its exec: a copy of each descriptor.
+        let copies = [&a, &b, &c].map(|l| l.0.try_clone().unwrap());
+        drop((a, b, c));
+        // Free at once all the same.
+        let alone = try_lock_file(&l).unwrap().expect("released on drop");
+        let copy = alone.0.try_clone().unwrap();
+        drop(alone);
+        assert!(try_lock_file(&l).unwrap().is_some());
+        drop((copies, copy));
         #[cfg(not(unix))]
         assert!(sync_dir(&p).is_err(), "a file is not a directory");
     }

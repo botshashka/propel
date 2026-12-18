@@ -439,8 +439,7 @@ pub fn pull(
         } else {
             None
         };
-        let _l = crate::fsx::lock_file(&snapshots::tier_lock_path(store, id), true)?
-            .expect("a blocking lock is always taken");
+        let _l = crate::fsx::lock_file(&snapshots::tier_lock_path(store, id))?;
         let mut now = snapshots::load(store, id)?;
         if now.artifacts.mem.tiers.remote.is_none() {
             now.artifacts.mem.tiers.remote = Some(tier);

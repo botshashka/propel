@@ -1496,8 +1496,8 @@ impl SystemHot {
         crate::instance::with_eviction(attempt, evict)
     }
 
-    fn host_lock(&self) -> Result<std::fs::File> {
-        linux::lock_blocking(&self.store.hot_lock())
+    fn host_lock(&self) -> Result<crate::fsx::FileLock> {
+        crate::fsx::lock_file(&self.store.hot_lock())
     }
 
     fn pool(&self) -> crate::hugepool::Pool {
@@ -1604,11 +1604,6 @@ pub mod linux {
             // SAFETY: unmapping exactly what `shared` mapped.
             unsafe { libc::munmap(self.ptr.cast(), self.len) };
         }
-    }
-
-    /// An exclusive `flock` on `path` (created), waiting for any holder.
-    pub fn lock_blocking(path: &Path) -> Result<std::fs::File> {
-        Ok(crate::fsx::lock_file(path, true)?.expect("a blocking lock is always taken"))
     }
 
     fn mountinfo() -> String {

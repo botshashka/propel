@@ -399,9 +399,7 @@ pub fn ensure(
     vanilla: Sha256Hex,
 ) -> std::result::Result<(Record, bool), String> {
     let key = key(&server, &vanilla);
-    let _lock = crate::fsx::lock_file(&store.patch_lock(&key), true)
-        .map_err(|e| e.to_string())?
-        .expect("a blocking lock is always taken");
+    let _lock = crate::fsx::lock_file(&store.patch_lock(&key)).map_err(|e| e.to_string())?;
     if let Some(r) = cached(store, &key, &server, &vanilla) {
         return Ok((r, true));
     }

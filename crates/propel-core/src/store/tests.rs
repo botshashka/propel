@@ -153,13 +153,6 @@ fn a_broken_source_is_a_read_error() {
     ));
 }
 
-/// The exclusive lock, retried briefly: a child another test thread forks holds our fds until
-/// it execs.
-fn exclusive(s: &Store) -> StoreLock {
-    s.lock_within(LockKind::Exclusive, Duration::from_secs(4), || ())
-        .expect("free once the shared holds are dropped")
-}
-
 #[test]
 fn builds_share_the_lock_and_maintenance_takes_it_alone() {
     let (_d, s) = store();
@@ -178,7 +171,7 @@ fn builds_share_the_lock_and_maintenance_takes_it_alone() {
     );
     assert!(!msg.contains("propel-engine"), "{msg}");
     drop((a, b, c));
-    let x = exclusive(&s);
+    let x = s.lock_exclusive().unwrap();
     // Shared, one try: refused at once.
     let msg = s.try_lock_shared().unwrap_err().to_string();
     assert!(msg.contains(holders_of(LockKind::Exclusive)), "{msg}");
@@ -190,7 +183,7 @@ fn builds_share_the_lock_and_maintenance_takes_it_alone() {
 #[test]
 fn a_shared_hold_waits_for_an_exclusive_one_for_its_patience_only() {
     let (_d, s) = store();
-    let held = exclusive(&s);
+    let held = s.lock_exclusive().unwrap();
     // Given up after its patience, having said once that it waits.
     let mut said = 0;
     let t = Instant::now();
@@ -224,7 +217,7 @@ fn a_shared_hold_waits_for_an_exclusive_one_for_its_patience_only() {
 #[test]
 fn a_cancel_ends_a_wait_for_the_store() {
     let (_d, s) = store();
-    let held = exclusive(&s);
+    let held = s.lock_exclusive().unwrap();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let t = Instant::now();
     let e = crate::boot::with_cancel(cancel, || s.lock_shared()).unwrap_err();

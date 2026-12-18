@@ -928,7 +928,7 @@ mod tests {
     #[test]
     fn the_guard_gives_a_hot_tier_back_until_it_is_written() {
         use crate::snapshots::hot::PlainDirs;
-        use crate::snapshots::tests::{Fx, on_hugetlbfs, retry};
+        use crate::snapshots::tests::{Fx, on_hugetlbfs};
         let fx = Fx::new();
         let s = &fx.store;
         let mut p = fx.with_disk(Some("p"), 1, 1);
@@ -943,11 +943,7 @@ mod tests {
             store: s,
             env: &PlainDirs,
         };
-        let take = || {
-            Some(retry(|| {
-                snapshots::rehome_take(s, &p.id, "ins_x", &to).unwrap().ok()
-            }))
-        };
+        let take = || Some(snapshots::rehome_take(s, &p.id, "ins_x", &to).unwrap().unwrap());
 
         drop(guard(take(), false));
         assert!(!to.exists() && std::fs::read(&from).unwrap() == memory);

@@ -249,7 +249,7 @@ struct Holder {
     /// What it really faulted in (the truth the invariants check).
     consumed: u64,
     /// An instance: its id, snapshot and record lock (its record makes it live to the store).
-    instance: Option<(String, String, std::fs::File)>,
+    instance: Option<(String, String, crate::fsx::FileLock)>,
     /// The hot file an instance maps (followed when it is handed over).
     maps: Option<std::path::PathBuf>,
     /// Pages of a hot file it maps that was removed meanwhile ([`Host::unlinked`]).
@@ -290,7 +290,7 @@ enum Queued {
     Spawn {
         id: String,
         snapshot: String,
-        lock: std::fs::File,
+        lock: crate::fsx::FileLock,
     },
     /// A build (its snapshot `durable` or not): resolved and packed, holding nothing, `baked`
     /// once its bake VM ran (or its image was cached), when it waits for its snapshot VM.
@@ -554,7 +554,7 @@ impl Model {
     }
 
     /// Instance `id` (its record there, held by `lock`) maps `snapshot`'s hot file from now on.
-    fn run_instance(&mut self, id: String, snapshot: String, lock: std::fs::File) {
+    fn run_instance(&mut self, id: String, snapshot: String, lock: crate::fsx::FileLock) {
         let maps = self.hot_file_of(&snapshot);
         self.holders.push(Holder {
             maps,
