@@ -1,7 +1,9 @@
 [package]
 name = "propel-guest-init"
 description = "Guest PID 1: static musl, std + libc (no async runtime)."
-version.workspace = true
+# Not the release's version: it ends up in the guest init, whose bytes are part of every snapshot's
+# identity (`assets_hash`), so a new release would make every snapshot stale.
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
