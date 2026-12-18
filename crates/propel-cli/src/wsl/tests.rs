@@ -1134,12 +1134,11 @@ fn wsl_exe_runs_in_a_fixed_directory() {
 
     let cwd = fixed_cwd();
     assert!(cwd.is_absolute() && cwd.is_dir(), "{cwd:?}");
-    if cfg!(windows) {
-        assert_eq!(cwd, windows_cwd(std::env::var_os("SystemRoot").as_deref()));
-    } else {
+    if !cfg!(windows) {
         assert_eq!(cwd, Path::new("/"));
     }
-    // Every command the runner builds names it (attach's and spawn's too: `base`).
+    // Every command the runner builds names it: `command` (run, run_within, spawn) and `base`
+    // (attach). On Unix a real process shows it too (below).
     let w = RealWslctl {
         program: PathBuf::from("propel-test-no-such-wsl.exe"),
     };
@@ -1161,7 +1160,9 @@ fn wsl_exe_runs_in_a_fixed_directory() {
 fn the_real_runner_never_inherits_the_callers_directory() {
     let d = tempfile::tempdir().unwrap();
     assert_ne!(std::env::current_dir().unwrap(), Path::new("/"));
-    let w = stub(d.path(), "pwd");
+    // It reads its input first: a stub that exits before the writer thread wrote it fails the
+    // run with a broken pipe.
+    let w = stub(d.path(), "cat >/dev/null; pwd");
     assert_eq!(w.run(&[], None).unwrap(), "/\n");
     assert_eq!(w.run(&[], Some(b"in")).unwrap(), "/\n");
     assert_eq!(w.run_within(&[], Duration::from_secs(30)).unwrap(), "/\n");

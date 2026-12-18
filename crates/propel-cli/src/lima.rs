@@ -31,7 +31,8 @@
 //! sleeping VM ([`Bridge::ensure_awake`]): nothing can run in a stopped one.
 //!
 //! SSH (`limactl copy` / `limactl shell`) happens only in `setup`, an upgrade, `vm shell` and
-//! `vm config --idle-timeout`.
+//! `vm config --idle-timeout`. Every `limactl` runs in `/`, never the caller's directory nor
+//! `LIMA_HOME` (which need not exist yet).
 
 pub use crate::bridge::DEFAULT_IDLE_TIMEOUT;
 pub use crate::bridge::{

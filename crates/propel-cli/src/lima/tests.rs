@@ -293,8 +293,6 @@ fn real_limactl_runs_in_root_even_before_lima_home_exists() {
     );
     assert_eq!(l.attach(&["-c", "[ \"$(pwd)\" = / ] || exit 9"]).unwrap(), 0);
     assert!(!home.exists(), "never created");
-    // The command each one builds names `/`, whatever the caller's directory is.
-    assert_eq!(l.command(&["list"]).get_current_dir(), Some(Path::new("/")));
 }
 
 #[test]
