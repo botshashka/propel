@@ -258,17 +258,18 @@ are live, and a fifth spawn arrives without `wait_capacity_ms`:
 }
 ```
 
-**Captured:** `409`. `DELETE /v1/snapshots/{id}` while a queued spawn holds the store:
+**Captured:** `409`. `DELETE /v1/snapshots/{id}` while a queued spawn holds the
+[store](#the-store-lock):
 
 ```json
 {
   "error": {
     "code": "in_use",
-    "message": "store \"/var/lib/propel\" is in use by a running `propel-engine build` or snapshot command (wait for it to finish, then re-run)",
+    "message": "store \"/var/lib/propel\" is in use by a build, upload, restore or transfer in progress (retry once it ends)",
     "retryable": false,
     "details": {
       "dependents": [
-        "a running `propel-engine build` or snapshot command (wait for it to finish, then re-run)"
+        "a build, upload, restore or transfer in progress (retry once it ends)"
       ],
       "id": "/var/lib/propel",
       "kind": "store"
@@ -343,6 +344,23 @@ Notes on where codes come from:
 - `unauthorized` comes only from the TCP listener.
 - `snapshot_stale` is returned for every ineligible snapshot (an expired one included), unless one of
   the reasons is `unsupported`, which makes it `unsupported_snapshot`.
+
+### The store lock
+
+Requests that read or add to the daemon's store share it: a build (for its whole run, queued for
+room included), `POST /v1/blobs`, `POST /v1/plugins/resolve`, a spawn (until its restores have
+reported), a checkpoint, a hibernate, a volume's creation, a push and a pull. `DELETE
+/v1/snapshots/{id}`, `POST /v1/snapshots/prune` (local) and `POST /v1/snapshots/{id}/warm` take it
+alone.
+
+- **A sharing request waits for it:** while a removal, prune or warm holds the store, it waits up
+  to 30 s for it to end (they are short), then fails with `409 in_use` and `details.kind:
+  "store"`. A streamed build says it waits in one progress line (`waiting for the snapshot store:
+  …`). A hibernate waits at most until its own `timeout_ms`.
+- **A removal, prune or warm never waits:** while anything shares the store, it fails at once with
+  the same `409 in_use` (`kind: "store"`). Builds and queued spawns can hold the store for
+  minutes, and these stop background work (the start's pre-warm, disk tiers, pushes) to take it.
+- Either way nothing the request is about has changed, so a client may send it again later.
 
 ## Backends
 
@@ -671,7 +689,7 @@ The body is the blob's raw bytes, streamed. There is no size limit.
 |---|---|
 | `201` | `{"sha256": "<bare hex>", "bytes": <n>}` |
 | `400 invalid_argument` | the header is missing or malformed, the body doesn't hash to it, or the body failed mid-upload. Nothing is stored |
-| `409 in_use` | the store is held exclusively (`snapshots rm` / `prune` / `warm` running) |
+| `409 in_use` | a snapshot removal, prune or warm held the [store](#the-store-lock) for the whole 30 s the upload waited |
 
 ### Plugins
 
@@ -731,7 +749,7 @@ were downloaded stay in the store.
 |---|---|
 | `400 invalid_argument` | malformed JSON, an unknown field or server software, a plugin that isn't one of the two forms or is a local path. The message names every plugin that can't be one (`plugins[2]: …`); one of another JSON shape fails the whole body (`request body: …`) |
 | `422 recipe_invalid` | Modrinth has no such project or version for this server, a plugin can't run on Folia, two different jars have one file name, a file name (Modrinth's or the `lock`'s) is no plain `.jar` name, or `lock` isn't a lock |
-| `409 in_use` | the store is held exclusively (`snapshots rm` / `prune` / `warm` running) |
+| `409 in_use` | a snapshot removal, prune or warm held the [store](#the-store-lock) for the whole 30 s the resolve waited |
 | `503 download_failed` | an API or a download failed after its retries, or a jar isn't what its digest says |
 
 The request isn't cancelled when its client leaves: what it downloads is there for the next one. A
@@ -874,9 +892,9 @@ or unusable is listed as `{"id": …, "state": "broken", "error": "<why>", "elig
 
 `200` `{"removed": ["snp_…"], "freed_bytes": <n>}`. A snapshot that a live (or queued) spawn
 restores from is never removed. Without `force`, that is `409 in_use` with
-`details.dependents` = the instance ids. The removal takes the store exclusively, so a running
-build or a spawn still holding the store makes it `409 in_use` (`kind: "store"`) too. See the
-captured examples under [Errors](#errors).
+`details.dependents` = the instance ids. The removal takes the [store](#the-store-lock)
+exclusively without waiting, so a running build or a spawn still holding the store makes it
+`409 in_use` (`kind: "store"`) at once too. See the captured examples under [Errors](#errors).
 
 #### `POST /v1/snapshots/prune`
 
@@ -906,8 +924,8 @@ The CLI (`propel-engine snapshots prune`, `--keep-expired`, `--keep-stale`) send
 as `true` unless kept, so a daemon that predates these defaults removes the same. It never removes a snapshot that
 a live instance restores from, a volume's committed hibernate snapshot (or one an `asleep`
 instance wakes from, even when stale on this host: `DELETE …?force=true` drops it), or one this
-build can't fully judge. It takes the store exclusively,
-so it returns `409 in_use` while a build or spawn holds the store.
+build can't fully judge. It takes the [store](#the-store-lock) exclusively without waiting,
+so it returns `409 in_use` (`kind: "store"`) at once while a build or spawn holds the store.
 
 **Response:** `200` and the prune report. Spec §5.2 shows only `removed` and `freed_bytes`. The
 daemon sends the full report:
@@ -947,8 +965,9 @@ corrupted:
 The body is ignored. This verifies the snapshot (the vmstate and images in full, plus every
 disk-tier chunk's sha256). If the hot tier is missing, for example after a reboot, it is rebuilt
 from the disk tier: up to 4 threads decompress chunks straight into the hot file (a tmpfs one
-leaves its all-zero 4 KiB blocks unwritten). `warm` takes the store exclusively and always hashes
-every file in full.
+leaves its all-zero 4 KiB blocks unwritten). `warm` takes the [store](#the-store-lock)
+exclusively (`409 in_use` at once while a build or spawn holds it) and always hashes every file in
+full.
 
 A spawn whose hot tier is missing re-warms it the same way, except that a server or rootfs
 image whose stamp (device, inode, size, mtime and ctime) is unchanged since Propel last hashed it
@@ -1143,8 +1162,8 @@ Restores `count` instances of a snapshot. The response comes once all of them ar
   none is listed afterwards, and the response is the first error.
 - A `KVM_EXIT_FAIL_ENTRY` is retried once automatically. A second failure is
   `503 infra_kvm_entry_failed`.
-- A spawn holds the store (shared) until its restores have reported. It holds it even while
-  queued for capacity, so a concurrent `rm` / `prune` / `warm` gets `409 in_use`.
+- A spawn holds the [store](#the-store-lock) (shared) until its restores have reported. It holds
+  it even while queued for capacity, so a concurrent `rm` / `prune` / `warm` gets `409 in_use`.
 - A spawn queued for capacity holds nothing the request ahead of it needs: the snapshot's hot
   tier is held only until its instances are started and from an instance's admission until its
   restore has mapped it. While queued, it may be evicted for the request ahead (its disk tier

@@ -16,7 +16,9 @@
 //!             snapshots/<id>/{manifest.json,vmstate,boot.log,mem.chunks,mem.index.json}
 //!             snapshots/.staging/<op>/          a snapshot being committed
 //!             verified/<sha256 of path>.json    images whose sha256 Propel checked, by stamp
-//!             store.lock                        builds and spawns share it; rm/prune/warm take it alone
+//!             store.lock                        builds and spawns share it (waiting up to
+//!                                               [`STORE_WAIT`]); rm/prune/warm take it alone,
+//!                                               never waiting
 //! /run/propel/shm/staging/<op>/{mem,vmstate}     snapshot/create target (tmpfs)
 //!             dump/<op>/{mem,vmstate}           the same for a dump copied into hugetlbfs: its
 //!                                               own tmpfs, `huge=always`, the mem preallocated
@@ -33,14 +35,19 @@
 pub use crate::assets::download::Check;
 use crate::assets::download::{VerifyError, copy_verified, sha256_file};
 use crate::digest::{Digest, Sha256Hex, Sha512Hex};
-use crate::fsx::RemoveOnDrop;
+use crate::fsx::{LockKind, RemoveOnDrop};
 use crate::manifest::HotKind;
 use crate::{PropelError, Result};
 use sha2::{Digest as _, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const RUN_DIR: &str = "/run/propel";
+
+/// How long a request waits for the store an `rm`, `prune` or `warm` holds alone
+/// ([`Store::lock_shared`]): those are short, so a wait this long means one is stuck.
+pub const STORE_WAIT: Duration = Duration::from_secs(30);
 
 /// Where instance directories live under run dir `run` (the hugepage accounting reads them).
 pub fn instances_dir(run: &Path) -> PathBuf {
@@ -335,23 +342,41 @@ impl Store {
         self.home.join("store.lock")
     }
 
-    /// Shared hold on the store (a build): any number at once, never alongside an exclusive one.
+    /// Shared hold on the store (a build, an upload, a spawn): any number at once, never
+    /// alongside an exclusive one. A request waits up to [`STORE_WAIT`] for an exclusive holder
+    /// (whose work is short) to finish, then is refused `in_use` (`kind: "store"`).
     pub fn lock_shared(&self) -> Result<StoreLock> {
-        self.lock(
-            crate::fsx::LockKind::Shared,
-            "a running `propel-engine snapshots rm`/`prune`/`warm` (wait for it to finish, then re-run)",
-        )
+        self.lock_within(LockKind::Shared, STORE_WAIT, &mut || ())
     }
 
-    /// Exclusive hold (rm, prune, warm): staging dirs are only removed while no build runs.
+    /// [`Store::lock_shared`], calling `waiting` once if it has to wait (a build says so in its
+    /// progress).
+    pub fn lock_shared_or_wait(&self, waiting: &mut dyn FnMut()) -> Result<StoreLock> {
+        self.lock_within(LockKind::Shared, STORE_WAIT, waiting)
+    }
+
+    /// One try for a shared hold: background work (a pre-warm, an eviction, the daemon start's
+    /// headroom) skips its turn rather than wait.
+    pub fn try_lock_shared(&self) -> Result<StoreLock> {
+        self.lock_within(LockKind::Shared, Duration::ZERO, &mut || ())
+    }
+
+    /// Exclusive hold (rm, prune, warm): staging dirs are only removed while no build runs. One
+    /// try, never waited for: the caller has stopped the background work that holds the store
+    /// (pre-warm, pushes, disk tiers) to take it, and holders of the shared lock (a build, a
+    /// queued spawn) may keep it for minutes. A refused caller retries later.
     pub fn lock_exclusive(&self) -> Result<StoreLock> {
-        self.lock(
-            crate::fsx::LockKind::Exclusive,
-            "a running `propel-engine build` or snapshot command (wait for it to finish, then re-run)",
-        )
+        self.lock_within(LockKind::Exclusive, Duration::ZERO, &mut || ())
     }
 
-    fn lock(&self, how: crate::fsx::LockKind, holder: &str) -> Result<StoreLock> {
+    /// The store lock as `how`, retried every [`crate::fsx::LOCK_POLL`] for at most `patience`
+    /// (one try when zero); `waiting` is called once if the first try fails and it waits.
+    pub fn lock_within(
+        &self,
+        how: LockKind,
+        patience: Duration,
+        waiting: &mut dyn FnMut(),
+    ) -> Result<StoreLock> {
         let path = self.lock_file();
         let dir = crate::fsx::parent_dir(&path);
         std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
@@ -367,13 +392,20 @@ impl Store {
                 },
                 _ => PropelError::io("open", &path, e),
             })?;
-        let taken = crate::fsx::try_lock(&f, how, false).map_err(|e| PropelError::io("lock", &path, e))?;
-        if !taken {
-            return Err(PropelError::InUse {
-                kind: "store".into(),
-                id: self.home.display().to_string(),
-                dependents: vec![holder.to_owned()],
-            });
+        let until = Instant::now() + patience;
+        let mut first = true;
+        while !crate::fsx::try_lock(&f, how, false).map_err(|e| PropelError::io("lock", &path, e))? {
+            if Instant::now() >= until {
+                return Err(PropelError::InUse {
+                    kind: "store".into(),
+                    id: self.home.display().to_string(),
+                    dependents: vec![store_holders(how).to_owned()],
+                });
+            }
+            if std::mem::take(&mut first) {
+                waiting();
+            }
+            std::thread::sleep(crate::fsx::LOCK_POLL.min(until.saturating_duration_since(Instant::now())));
         }
         Ok(StoreLock { _file: f })
     }
@@ -461,6 +493,16 @@ impl<W: Write> Write for Hashing<W> {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
+    }
+}
+
+/// Who holds the store when a `how` hold is refused, in API terms: the other kind's holders.
+fn store_holders(how: LockKind) -> &'static str {
+    match how {
+        LockKind::Shared => "a snapshot removal, prune or warm (retry once it ends)",
+        LockKind::Exclusive => {
+            "a build, upload, plugin resolve, restore, checkpoint, hibernate or snapshot transfer (retry once it ends)"
+        }
     }
 }
 

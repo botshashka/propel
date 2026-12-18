@@ -906,6 +906,42 @@ fn a_second_build_is_cached_and_force_reuses_only_the_bake() {
 }
 
 #[test]
+fn a_build_waits_for_a_store_a_removal_holds_and_says_so() {
+    let fx = Fx::new();
+    let held = fx
+        .store
+        .lock_within(
+            crate::fsx::LockKind::Exclusive,
+            std::time::Duration::from_secs(4),
+            &mut || (),
+        )
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(held);
+    });
+    let (r, events) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+    release.join().unwrap();
+    assert!(!r.unwrap().cached);
+    assert_eq!(
+        events[0],
+        (
+            BuildPhase::Resolve,
+            "waiting for the snapshot store: a snapshot removal, prune or warm holds it".into()
+        )
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|(_, m)| m.contains("snapshot store"))
+            .count(),
+        1,
+        "said once"
+    );
+    fx.assert_clean();
+}
+
+#[test]
 fn a_cache_hit_must_be_restorable_and_eligible() {
     let fx = Fx::new();
     let first = fx.build(&BuildOptions {

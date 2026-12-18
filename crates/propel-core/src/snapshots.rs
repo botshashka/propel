@@ -1275,9 +1275,10 @@ pub fn drop_local_memory(
 /// evicts the oldest hugetlbfs hot tiers that have a ready disk tier until `want` is free, so
 /// Propel's own cache never keeps an instance (or the daemon) from starting. Never a
 /// memory-only snapshot, never one a live instance restores from. Takes the store lock
-/// (shared); returns what was evicted — up to a failure too, which ends it (logged).
+/// (shared, not waited for); returns what was evicted — up to a failure too, which ends it
+/// (logged).
 pub fn make_hot_headroom(store: &Store, free: u64, want: u64, env: &dyn HotEnv) -> Result<Vec<Evictable>> {
-    let _store = store.lock_shared()?;
+    let _store = store.try_lock_shared()?;
     let mut evicted = Vec::new();
     let mut have = free;
     for c in evictable_hot(store) {

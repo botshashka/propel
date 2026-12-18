@@ -16,6 +16,12 @@
 //! gate ([`BuildAdmission`]: waiting for room until the request's `wait_capacity_ms`), short of
 //! room evicting idle hot tiers as a spawn does ([`BuildHot`]).
 //!
+//! **The store lock** ([`Store::lock_shared`]): builds, uploads, plugin resolves, spawns,
+//! checkpoints, hibernates, volume creation and transfers share it, each waiting up to
+//! [`crate::store::STORE_WAIT`] for an `rm`, `prune` or `warm` that holds it alone. Those take it
+//! with one try after stopping the background work that shares it (the start's pre-warm, disk
+//! tiers, pushes), and background work (the pre-warm, an eviction) never waits for it.
+//!
 //! **Kill** sets the instance's stop flag (checked by every restore step, the gate and the
 //! monitor loop) and joins its thread: when `kill` returns, the VM is reaped and its slot and
 //! reservation released. **Reset** reserves the instance's slot for its successor and takes a
@@ -680,7 +686,8 @@ impl Inner {
     fn prewarm(&self, id: &str, cancel: &AtomicBool) {
         let store = &self.cfg.store;
         let r = (|| {
-            let _store = store.lock_shared()?;
+            // Not waited for: an `rm`/`prune`/`warm` holding the store stops the pre-warm anyway.
+            let _store = store.try_lock_shared()?;
             let m = snapshots::load(store, id)?;
             let kind = self.hot_want(&m).unwrap_or_else(|| self.cfg.backing.hot_kind());
             if self.cfg.gvisor.is_some() && kind != crate::manifest::HotKind::Tmpfs {
@@ -1491,7 +1498,7 @@ impl Inner {
     /// Whether one went.
     fn evict_idle_hot(&self, except: &[&str], short: &PropelError) -> bool {
         let store = &self.cfg.store;
-        let Ok(_store) = store.lock_shared() else {
+        let Ok(_store) = store.try_lock_shared() else {
             return false;
         };
         if snapshots::evict_one_for(store, except, &self.hot_env(), short).is_some() {

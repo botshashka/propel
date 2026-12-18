@@ -567,7 +567,12 @@ impl Builder<'_> {
         if let Some(s) = opts.max_age_s {
             check_max_age(s)?;
         }
-        let _lock = self.store.lock_shared()?;
+        let _lock = self.store.lock_shared_or_wait(&mut || {
+            progress(
+                BuildPhase::Resolve,
+                "waiting for the snapshot store: a snapshot removal, prune or warm holds it".into(),
+            );
+        })?;
         // Before anything is staged under shm: mounting later would hide it.
         self.hot_env.mount(&self.hot_kind)?;
         let mut timings = BTreeMap::new();
