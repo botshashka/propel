@@ -121,7 +121,7 @@ fn win_facts(build: &str, wsl: Option<&str>) -> HostSnapshot {
 }
 
 fn root_call(script: &str) -> String {
-    format!("-d propel -u root --exec sh -c {script}")
+    format!("-d propel -u root --cd / --exec sh -c {script}")
 }
 
 // ---- the scripts ----
@@ -1111,6 +1111,75 @@ fn the_real_runner_pipes_decodes_and_bounds() {
     let w = stub(d.path(), "echo 'the distro failed to start: boom'; exit 1");
     let e = w.run(&["-d", "propel"], Some(&big)).unwrap_err();
     assert!(e.to_string().contains("boom"), "{e}");
+}
+
+/// On Windows `wsl.exe` runs in `%SystemRoot%` (an absolute, existing directory), else the
+/// temp directory; elsewhere (the tests' stubs) in `/`.
+#[test]
+fn wsl_exe_runs_in_a_fixed_directory() {
+    let d = tempfile::tempdir().unwrap();
+    assert_eq!(windows_cwd(Some(d.path().as_os_str())), d.path());
+    let tmp = std::env::temp_dir();
+    assert_eq!(windows_cwd(None), tmp);
+    assert_eq!(
+        windows_cwd(Some(std::ffi::OsStr::new("Windows"))),
+        tmp,
+        "relative"
+    );
+    let gone = d.path().join("no-such-windows");
+    assert_eq!(windows_cwd(Some(gone.as_os_str())), tmp, "missing");
+    let file = d.path().join("a-file");
+    std::fs::write(&file, "").unwrap();
+    assert_eq!(windows_cwd(Some(file.as_os_str())), tmp, "not a directory");
+
+    let cwd = fixed_cwd();
+    assert!(cwd.is_absolute() && cwd.is_dir(), "{cwd:?}");
+    if !cfg!(windows) {
+        assert_eq!(cwd, Path::new("/"));
+    }
+    // Every command the runner builds names it: `command` (run, run_within, spawn) and `base`
+    // (attach). On Unix a real process shows it too (below).
+    let w = RealWslctl {
+        program: PathBuf::from("propel-test-no-such-wsl.exe"),
+    };
+    assert_eq!(w.command(&["--version"]).get_current_dir(), Some(cwd.as_path()));
+    assert_eq!(w.base().get_current_dir(), Some(cwd.as_path()));
+    // In the distro, scripts run in its `/`, not the Windows directory under `/mnt`.
+    assert_eq!(
+        WslBridge::root("true"),
+        [
+            "-d", "propel", "-u", "root", "--cd", "/", "--exec", "sh", "-c", "true"
+        ]
+    );
+}
+
+/// The real runner's `run`, `run_within`, `attach` and `spawn` all start `wsl.exe` in `/`
+/// here, never the caller's directory; scripts in the distro run in its `/` as well.
+#[cfg(unix)]
+#[test]
+fn the_real_runner_never_inherits_the_callers_directory() {
+    let d = tempfile::tempdir().unwrap();
+    assert_ne!(std::env::current_dir().unwrap(), Path::new("/"));
+    // It reads its input first: a stub that exits before the writer thread wrote it fails the
+    // run with a broken pipe.
+    let w = stub(d.path(), "cat >/dev/null; pwd");
+    assert_eq!(w.run(&[], None).unwrap(), "/\n");
+    assert_eq!(w.run(&[], Some(b"in")).unwrap(), "/\n");
+    assert_eq!(w.run_within(&[], Duration::from_secs(30)).unwrap(), "/\n");
+    let w = stub(d.path(), "[ \"$(pwd)\" = / ] || exit 9");
+    assert_eq!(w.attach(&[]).unwrap(), 0);
+    let seen = d.path().join("spawned-in");
+    let w = stub(d.path(), &format!("pwd > {}.tmp; mv {0}.tmp {0}", seen.display()));
+    w.spawn(&[]).unwrap();
+    let t = Instant::now();
+    while !seen.exists() {
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "the spawned stub never ran"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), "/\n");
 }
 
 #[test]

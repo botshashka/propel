@@ -22,9 +22,11 @@
 //!   `wsl --shutdown`. `propel-engine vm config --cpus/--memory/--disk` is refused here.
 //!
 //! Every command in the distro runs as root without a shell on the Windows side (`wsl.exe -d
-//! propel -u root --exec sh -c SCRIPT`), with `WSL_UTF8=1` so `wsl.exe`'s own messages are
-//! UTF-8 (older WSLs ignore it and write UTF-16LE: [`propel_core::windows::decode_output`]
-//! takes either).
+//! propel -u root --cd / --exec sh -c SCRIPT`), with `WSL_UTF8=1` so `wsl.exe`'s own messages
+//! are UTF-8 (older WSLs ignore it and write UTF-16LE: [`propel_core::windows::decode_output`]
+//! takes either). `wsl.exe` itself runs in `fixed_cwd` (`%SystemRoot%`, else the temp
+//! directory), never the caller's: the detached holder would keep that one from being removed for
+//! as long as it lives.
 
 use crate::bridge::{
     DIAGNOSE_LIMIT, DIAGNOSE_SCRIPT, DaemonInfo, GUEST_STAGING, GUEST_TOKEN, IdleTimeout, Machine, Payload,
@@ -45,6 +47,9 @@ use std::time::{Duration, Instant};
 
 /// The WSL distro.
 pub const DISTRO: &str = "propel";
+/// `wsl.exe`'s arguments for anything in the distro: as root, in its `/` (never the Windows
+/// directory translated to a `/mnt/c/…` drvfs mount).
+const AS_ROOT: [&str; 6] = ["-d", DISTRO, "-u", "root", "--cd", "/"];
 /// The distro's disk (`ext4.vhdx`), under `%LOCALAPPDATA%\propel`.
 pub const DISTRO_DIR: &str = "wsl";
 /// The distro's disk in [`DISTRO_DIR`], which `wsl --import` creates.
@@ -224,9 +229,37 @@ pub(crate) fn not_installed() -> PropelError {
     }
 }
 
+/// `system_root` if it is an absolute directory, else the temp directory.
+fn windows_cwd(system_root: Option<&std::ffi::OsStr>) -> PathBuf {
+    system_root
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Where every `wsl.exe` runs: `%SystemRoot%` (else the temp directory) on Windows, `/`
+/// elsewhere (the tests' stubs). A Windows process holds its working directory open, so the
+/// caller's (or `%LOCALAPPDATA%\propel`'s) could then be neither removed nor renamed while the
+/// detached holder ([`HOLD_SCRIPT`]) lives — `uninstall --purge` among them.
+fn fixed_cwd() -> PathBuf {
+    if cfg!(windows) {
+        windows_cwd(std::env::var_os("SystemRoot").as_deref())
+    } else {
+        PathBuf::from("/")
+    }
+}
+
 impl RealWslctl {
-    fn command(&self, args: &[&str]) -> Command {
+    /// `wsl.exe` in [`fixed_cwd`].
+    fn base(&self) -> Command {
         let mut c = Command::new(&self.program);
+        c.current_dir(fixed_cwd());
+        c
+    }
+
+    /// [`Self::base`] with `WSL_UTF8=1` and no console window.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = self.base();
         c.args(args).env("WSL_UTF8", "1");
         #[cfg(windows)]
         {
@@ -319,7 +352,7 @@ impl Wslctl for RealWslctl {
     }
 
     fn attach(&self, args: &[&str]) -> Result<i32> {
-        let mut c = Command::new(&self.program);
+        let mut c = self.base();
         c.args(args);
         let st = c.status().map_err(|e| self.spawn_error(&e))?;
         Ok(crate::bridge::exit_code(st))
@@ -481,9 +514,11 @@ impl WslBridge {
         Ok(parse_list_verbose(&text).into_iter().find(|d| d.name == DISTRO))
     }
 
-    /// `wsl.exe -d propel -u root --exec sh -c SCRIPT`: no shell on the Windows side.
-    fn root(script: &str) -> [&str; 8] {
-        ["-d", DISTRO, "-u", "root", "--exec", "sh", "-c", script]
+    /// `wsl.exe -d propel -u root --cd / --exec sh -c SCRIPT`: no shell on the Windows side.
+    fn root(script: &str) -> Vec<&str> {
+        let mut args = AS_ROOT.to_vec();
+        args.extend(["--exec", "sh", "-c", script]);
+        args
     }
 
     /// `script` in the distro as root (starting it if it is stopped).
@@ -737,7 +772,7 @@ impl VmBridge for WslBridge {
     }
 
     fn shell(&self, command: &[String]) -> Result<()> {
-        let mut args = vec!["-d", DISTRO, "-u", "root", "--cd", "/"];
+        let mut args = AS_ROOT.to_vec();
         if !command.is_empty() {
             args.push("--exec");
             args.extend(command.iter().map(String::as_str));

@@ -68,6 +68,8 @@ A `v*` tag runs `release.yml`: the four `propel-engine-<target>` binaries, `engi
 
 On Apple M3+, Propel manages a small Ubuntu 24.04 Lima VM (`propel-vm`, nested KVM, 6 GiB RAM default, auto-poweroff after 30 minutes idle, in-place daemon upgrades once idle). Commands talk over the forwarded Unix socket (`~/.propel/lima/propel-vm/sock/propel.sock`) with no SSH per command; game ports forward to `127.0.0.1:256xx` and the HTTP API to `127.0.0.1:7171` (token in `~/.propel/api-token`) while awake. `propel-engine ls`, `propel-engine kill`, and `propel-engine ping` never wake a sleeping VM.
 
+While `propel-vm` is awake, the Mac's loopback holds `127.0.0.1:7171` (the API) and `127.0.0.1:25600–25759` (the default 8 slots × 20 ports, bound when the daemon starts, before any instance exists). Each instance asleep with wake-on-join keeps a further 20-port block above those for its gateway, up to `127.0.0.1:27039` (`--max-asleep 64`), which Lima forwards too. Lima forwards a guest port only once its `guestagent` has seen it listening, so binding every slot up front means a slot is already forwarded when a spawn or reset hands it out, rather than only once Lima notices a new listener; on a slot without an instance a connection is closed immediately. They are loopback-only, and released when the VM sleeps; while it is awake, nothing else on the Mac can listen on them.
+
 When you want to override defaults:
 
 - `propel-engine vm config --memory 8GiB` (or more) — raise the RAM ceiling for more parallel servers
