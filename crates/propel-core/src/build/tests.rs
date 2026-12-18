@@ -913,31 +913,24 @@ fn a_build_waits_for_a_store_a_removal_holds_and_says_so() {
         .lock_within(
             crate::fsx::LockKind::Exclusive,
             std::time::Duration::from_secs(4),
-            &mut || (),
+            || (),
         )
         .unwrap();
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        drop(held);
+    let note = store_wait_note();
+    let (seen, said) = (&fx.seen, &note);
+    let (r, events) = std::thread::scope(|sc| {
+        // Released once the build says it waits.
+        sc.spawn(move || {
+            while !seen.lock().unwrap().contains(said) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            drop(held);
+        });
+        fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default())
     });
-    let (r, events) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
-    release.join().unwrap();
     assert!(!r.unwrap().cached);
-    assert_eq!(
-        events[0],
-        (
-            BuildPhase::Resolve,
-            "waiting for the snapshot store: a snapshot removal, prune or warm holds it".into()
-        )
-    );
-    assert_eq!(
-        events
-            .iter()
-            .filter(|(_, m)| m.contains("snapshot store"))
-            .count(),
-        1,
-        "said once"
-    );
+    assert_eq!(events[0], (BuildPhase::Resolve, note.clone()));
+    assert_eq!(events.iter().filter(|(_, m)| *m == note).count(), 1, "said once");
     fx.assert_clean();
 }
 

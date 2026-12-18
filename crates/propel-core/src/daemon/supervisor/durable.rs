@@ -834,7 +834,7 @@ impl Inner {
         let patience = deadline
             .saturating_duration_since(Instant::now())
             .min(crate::store::STORE_WAIT);
-        let held = match store.lock_within(LockKind::Shared, patience, &mut || ()) {
+        let held = match store.lock_within(LockKind::Shared, patience, || ()) {
             Ok(h) => h,
             Err(e) => return Err(self.back_to_ready(live, e)),
         };
@@ -962,13 +962,12 @@ impl Inner {
         {
             return;
         }
-        // Its background push (if any) stops first: it holds the store and would upload
-        // what is about to go.
+        // Its background push (if any) stops first: it would upload what is about to go.
         if let Some(remote) = &self.cfg.remote {
             remote.cancel_push(previous);
         }
         let r = store
-            .lock_within(LockKind::Exclusive, SUPERSEDED_PATIENCE, &mut || ())
+            .lock_within(LockKind::Exclusive, SUPERSEDED_PATIENCE, || ())
             .and_then(|_l| crate::snapshots::rm(store, previous, Some(&self.cfg.host), &self.hot_env()));
         if let Err(e) = r {
             crate::logln!("propel-engine serve: superseded hibernate snapshot {previous} kept: {e}");

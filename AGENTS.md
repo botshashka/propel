@@ -121,9 +121,9 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   hibernate snapshot a volume or `asleep` instance names (and every hibernate snapshot while volumes
   can't be fully listed), a leased remote snapshot. `rm` says `in_use`
   (`--force` kills or stops the holders first); `prune` and `prune --remote` keep them.
-- **`store.lock`: requests sharing it wait (bounded, `store::STORE_WAIT`); `rm`, `prune` and
-  `warm` take it alone with one try**, after stopping the background work that shares it
-  (`store::Store::lock_exclusive`), and background work never waits for it.
+- **`store.lock`: requests sharing it wait (bounded, `store::STORE_WAIT`); a request taking it
+  alone (`rm`, `prune`, `warm`, `volumes rm`) tries once, never waits** (`Store::lock_exclusive`),
+  and background work never waits for it either.
 - **A volume is deleted only by `volumes rm` / `DELETE /v1/volumes/{id}`;** a kill, crash, failed
   hibernate or forced snapshot removal detaches or stops, never deletes. `reset`, `snap`, Folia
   and Velocity refuse a volume (`durable_ineligible`).
