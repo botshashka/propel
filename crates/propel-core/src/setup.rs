@@ -794,6 +794,7 @@ fn grown_pool(paths: &SystemPaths) -> crate::hugepool::Pool {
         // The static policy never grows the pool: nothing is recorded to hand back.
         fixed: false,
         meminfo: None,
+        vm: None,
         ..crate::hugepool::Pool::host(&paths.path(RUNTIME_DIR))
     }
 }

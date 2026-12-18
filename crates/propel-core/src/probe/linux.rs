@@ -238,14 +238,12 @@ fn propel_hot_pages(dir: &Path) -> Option<u64> {
     (magic == HUGETLBFS_MAGIC).then(|| crate::hugepool::files_pages(dir))
 }
 
-/// Writes the dirty page cache back, drops the clean cache and compacts memory, so a short grow
-/// can find contiguous 2 MiB blocks it couldn't before. Whether the kernel took either request.
+/// [`crate::hugepool::defragment`], the dirty page cache written back first so all of it can be
+/// dropped (an admission doesn't wait for that: it holds the hot-tier lock).
 fn reclaim() -> bool {
     // SAFETY: sync(2) takes nothing and can't fail.
     unsafe { libc::sync() };
-    let dropped = std::fs::write("/proc/sys/vm/drop_caches", "3").is_ok();
-    let compacted = std::fs::write("/proc/sys/vm/compact_memory", "1").is_ok();
-    dropped || compacted
+    crate::hugepool::defragment(Path::new(crate::hugepool::PROC_VM))
 }
 
 /// `(need, floor)`: [`CollectOptions::hugepage_trial_pages`] and `hugepage_floor_pages`.

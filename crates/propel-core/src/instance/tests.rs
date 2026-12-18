@@ -751,6 +751,9 @@ impl crate::hugepool::PoolSys for PoolHost {
     fn mem_available(&self) -> Option<u64> {
         Some(self.ram? - self.pool.get() * crate::hugepool::PAGE_BYTES)
     }
+    fn defragment(&self) -> bool {
+        false
+    }
 }
 
 /// The pages the last instance left behind are still there for the hot tier of the build (or the

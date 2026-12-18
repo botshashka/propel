@@ -9,6 +9,8 @@
 use crate::{PropelError, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// `propel-engine serve --hugepages static`: the pool is the host's boot-time reservation; Propel
 /// never writes `nr_hugepages` and admits against what is free.
@@ -76,6 +78,36 @@ pub trait PoolSys {
     /// grow must leave what 4 KiB guests were promised ([`grow_leaves_ram`]). `None` skips that
     /// check (a sysfs stand-in in tests).
     fn mem_available(&self) -> Option<u64>;
+    /// Asks the kernel to make 2 MiB blocks out of free memory too fragmented to give them
+    /// ([`defragment`]), at most once per [`DEFRAGMENT_EVERY`]. Whether it did anything (else
+    /// growing again is pointless).
+    fn defragment(&self) -> bool;
+}
+
+/// Where the kernel takes requests about its memory.
+pub const PROC_VM: &str = "/proc/sys/vm";
+
+/// Drops the clean page cache and compacts memory, so a short grow can find contiguous 2 MiB
+/// blocks it couldn't before. `vm` is [`PROC_VM`]; whether the kernel took either request.
+pub fn defragment(vm: &Path) -> bool {
+    let dropped = std::fs::write(vm.join("drop_caches"), "3").is_ok();
+    let compacted = std::fs::write(vm.join("compact_memory"), "1").is_ok();
+    dropped || compacted
+}
+
+/// How often an admission may [`defragment`]: it drops the whole host's page cache under the
+/// hot-tier lock, and a request retried as idle hot tiers are evicted, or while it waits for
+/// room, would ask again each time with little to gain.
+pub const DEFRAGMENT_EVERY: Duration = Duration::from_secs(30);
+
+/// Whether [`DEFRAGMENT_EVERY`] has passed since `last`, which is set to `now` if so.
+fn defragment_due(last: &Mutex<Option<Instant>>, now: Instant) -> bool {
+    let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+    let due = last.is_none_or(|t| now.duration_since(t) >= DEFRAGMENT_EVERY);
+    if due {
+        *last = Some(now);
+    }
+    due
 }
 
 /// Whether growing the pool by `grow` pages leaves `MemAvailable` (`avail`) covering what live
@@ -95,9 +127,10 @@ fn ram_floor(ram_promised: u64) -> u64 {
     ram_promised.saturating_add(crate::instance::RAM_HEADROOM_MIB << 20)
 }
 
-/// Grows `sys`'s pool until `need()` pages are usable (plus `slack`), reading the grant back: a
-/// short pool (fragmentation) is `capacity_exhausted` with the pool restored, never a partial
-/// grant. A grow that would leave less RAM than `ram_promised()` (4 KiB guests' unconsumed
+/// Grows `sys`'s pool until `need()` pages are usable (plus `slack`), reading the grant back. A
+/// short one (the RAM is there, but fragmented) is asked for once more after
+/// [`PoolSys::defragment`]; still short, it is `capacity_exhausted` with the pool restored, never a
+/// partial grant. A grow that would leave less RAM than `ram_promised()` (4 KiB guests' unconsumed
 /// promises, and whatever the caller is about to take besides) plus the headroom is refused
 /// first — without the slack, then at all. That refusal counts as available what the pool could
 /// have grown to as well: the rest is what freeing RAM has to bring
@@ -166,9 +199,21 @@ pub fn ensure_usable(
         let _ = sys.set_grown(grown);
         return Err(e);
     }
-    let granted = sys.total()?;
-    let need = need();
-    let free_now = sys.usable()?;
+    // `need` before the free count, as above.
+    let grant = || -> Result<(u64, u64, u64)> { Ok((sys.total()?, need(), sys.usable()?)) };
+    let mut got = grant()?;
+    if got.2 < got.1 {
+        // Recorded as granted meanwhile: defragmenting takes a while, and a SIGKILL then must
+        // not leave pages on record that Propel never grew.
+        let _ = sys.set_grown(grown + got.0.saturating_sub(total));
+        if sys.defragment()
+            && sys.set_grown(grown + (target - total)).is_ok()
+            && sys.set_total(target).is_ok()
+        {
+            got = grant()?;
+        }
+    }
+    let (granted, need, free_now) = got;
     if free_now < need {
         let _ = sys.set_total(total);
         let _ = sys.set_grown(grown);
@@ -211,6 +256,8 @@ pub struct Pool {
     pub fixed: bool,
     /// Where `MemAvailable` is read (`/proc/meminfo`); `None`: unknown, never checked.
     pub meminfo: Option<PathBuf>,
+    /// Where the kernel is asked to defragment ([`PROC_VM`]); `None`: never.
+    pub vm: Option<PathBuf>,
 }
 
 impl Pool {
@@ -221,6 +268,7 @@ impl Pool {
             grown_file: run_dir.join("hugepages.grown"),
             fixed: is_static(),
             meminfo: Some(PathBuf::from("/proc/meminfo")),
+            vm: Some(PathBuf::from(PROC_VM)),
         }
     }
 
@@ -289,6 +337,12 @@ impl PoolSys for Pool {
         let text = std::fs::read_to_string(self.meminfo.as_ref()?).ok()?;
         crate::instance::mem_available(&text)
     }
+    fn defragment(&self) -> bool {
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        self.vm
+            .as_deref()
+            .is_some_and(|vm| defragment_due(&LAST, Instant::now()) && defragment(vm))
+    }
 }
 
 #[cfg(test)]
@@ -312,6 +366,7 @@ mod tests {
             grown_file: d.path().join("run/hugepages.grown"),
             fixed: false,
             meminfo: None,
+            vm: None,
         };
         (d, pool)
     }
@@ -447,6 +502,7 @@ mod tests {
             grown_file: PathBuf::from("/nonexistent/grown"),
             fixed: false,
             meminfo: None,
+            vm: None,
         };
         assert!(p.total().is_err());
         assert!(p.usable().is_err());
@@ -460,6 +516,7 @@ mod tests {
             grown_file: d.path().join("g"),
             fixed: false,
             meminfo: None,
+            vm: None,
         };
         assert!(p.total().unwrap_err().to_string().contains("nr_hugepages"));
     }
@@ -485,7 +542,9 @@ mod tests {
     struct Sim {
         total: std::cell::Cell<u64>,
         used: u64,
-        max: u64,
+        max: std::cell::Cell<u64>,
+        /// What `max` becomes once defragmented; `None`: the kernel takes no such request.
+        defragmented: Option<u64>,
         grown: std::cell::Cell<u64>,
         avail: Option<u64>,
         log: std::cell::RefCell<Vec<String>>,
@@ -496,7 +555,8 @@ mod tests {
             Sim {
                 total: total.into(),
                 used,
-                max: u64::MAX,
+                max: u64::MAX.into(),
+                defragmented: None,
                 grown: 0.into(),
                 avail: avail_mib.map(|m| m << 20),
                 log: Vec::new().into(),
@@ -515,7 +575,7 @@ mod tests {
             self.log
                 .borrow_mut()
                 .push(format!("total {n} (grown {})", self.grown.get()));
-            self.total.set(n.min(self.max));
+            self.total.set(n.min(self.max.get()));
             Ok(())
         }
         fn grown(&self) -> u64 {
@@ -532,6 +592,79 @@ mod tests {
         fn mem_available(&self) -> Option<u64> {
             self.avail
         }
+        fn defragment(&self) -> bool {
+            self.log.borrow_mut().push("defragment".into());
+            self.defragmented.inspect(|&m| self.max.set(m)).is_some()
+        }
+    }
+
+    #[test]
+    fn a_fragmented_host_is_defragmented_once_before_a_grow_is_refused() {
+        let fragmented = |after| {
+            let mut s = Sim::new(10, 10, None);
+            s.max = 15.into();
+            s.defragmented = Some(after);
+            s
+        };
+        let s = fragmented(u64::MAX);
+        ensure_usable(&s, &|| 20, &|| 0, 0).unwrap();
+        assert_eq!((s.total.get(), s.grown.get()), (30, 20));
+        assert_eq!(
+            *s.log.borrow(),
+            [
+                "grown 20",
+                "total 30 (grown 20)",
+                "grown 5",
+                "defragment",
+                "grown 20",
+                "total 30 (grown 20)",
+                "grown 20"
+            ]
+        );
+        // Still short: refused, as restored as after one try.
+        let s = fragmented(29);
+        let e = ensure_usable(&s, &|| 20, &|| 0, 0).unwrap_err();
+        assert!(e.to_string().contains("grew to 29 of 30 requested"), "{e}");
+        assert_eq!((s.total.get(), s.grown.get()), (10, 0));
+        let asked = |s: &Sim| s.log.borrow().iter().filter(|l| *l == "defragment").count();
+        assert_eq!(asked(&s), 1);
+        // With the room there, or the RAM short, it is never asked.
+        let s = Sim::new(10, 10, None);
+        ensure_usable(&s, &|| 20, &|| 0, 0).unwrap();
+        let t = Sim::new(10, 10, Some(512));
+        ensure_usable(&t, &|| 20, &|| 0, 0).unwrap_err();
+        assert_eq!(asked(&s) + asked(&t), 0);
+    }
+
+    #[test]
+    fn an_admission_defragments_at_most_once_per_interval() {
+        let last = Mutex::new(None);
+        let t = Instant::now();
+        let due = |after| defragment_due(&last, t + after);
+        assert!(due(Duration::ZERO));
+        assert!(!due(Duration::ZERO));
+        // Asking in vain doesn't put the next one off.
+        assert!(!due(DEFRAGMENT_EVERY - Duration::from_millis(1)));
+        assert!(due(DEFRAGMENT_EVERY));
+        assert!(!due(DEFRAGMENT_EVERY + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn the_kernel_is_asked_to_drop_caches_and_compact() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(defragment(d.path()));
+        let read = |f: &str| std::fs::read_to_string(d.path().join(f)).unwrap();
+        assert_eq!(
+            (read("drop_caches").as_str(), read("compact_memory").as_str()),
+            ("3", "1")
+        );
+        assert!(!defragment(&d.path().join("missing")));
+        let (_d, p) = fake(0, 0, 0);
+        assert!(!p.defragment(), "a stand-in never touches the host");
+        assert_eq!(
+            Pool::host(Path::new("/run/propel")).vm.as_deref(),
+            Some(Path::new(PROC_VM))
+        );
     }
 
     #[test]
@@ -592,7 +725,7 @@ mod tests {
     #[test]
     fn grown_pages_are_recorded_before_the_pool_grows_and_trimmed_to_the_grant() {
         let mut s = Sim::new(10, 10, None);
-        s.max = 15;
+        s.max = 15.into();
         let e = ensure_usable(&s, &|| 20, &|| 0, 0).unwrap_err();
         assert!(
             e.to_string().contains("the pool grew to 15 of 30 requested"),
@@ -603,12 +736,14 @@ mod tests {
             [
                 "grown 20",
                 "total 30 (grown 20)",
-                "total 10 (grown 20)",
+                "grown 5",
+                "defragment",
+                "total 10 (grown 5)",
                 "grown 0"
             ],
             "recorded first, restored on a short grant"
         );
-        s.max = u64::MAX;
+        s.max = u64::MAX.into();
         s.log.borrow_mut().clear();
         ensure_usable(&s, &|| 20, &|| 0, 0).unwrap();
         assert_eq!(*s.log.borrow(), ["grown 20", "total 30 (grown 20)", "grown 20"]);
