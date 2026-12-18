@@ -450,6 +450,14 @@ the restore:
   metadata, before it is reported ready;
 - or on a player's join.
 
+Each restore gives the guest kernel and the JVM's random generators new seeds, unless the spawn
+sets `inject_entropy: false` ([API](api-v1.md#post-v1instances)); a `reset` keeps the spawn's
+choice. So every clone draws its own entity UUIDs, `Math.random()` and unseeded `new Random()`.
+Two things repeat in every clone: what was drawn before the snapshot, such as a value a plugin
+picked in `onEnable` or a list it shuffled then, and what a generator given a seed draws, which is
+meant to repeat. The renew agent's [What is not](../guest/renew/README.md#what-is-not) lists the
+rest.
+
 A plugin that downloads nothing on its first start (no `libraries:` in its `plugin.yml`, no
 downloader of its own as LuckPerms has) needs no bake boot: `snapshot.bake = false` builds it in a
 [single boot](#single-boot-builds) where one is possible.
