@@ -2089,11 +2089,16 @@ mod variants {
         std::fs::write(baked.join(LOADER_PATH), b"swapped on the wire").unwrap();
         *fx.images.baked.borrow_mut() = Some(baked);
         let lock = fabric_lock(&fx);
+        // The store's record of the build may be what was wrong: it is forgotten.
+        crate::resolve::known::record(&fx.store, "https://meta.test/v2", &lock.server);
+        let entry = fx.store.servers_index_dir().join("fabric+26.3+0.20.1+1.1.2");
+        assert!(entry.is_file());
         let (r, _) = fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &BuildOptions::default());
         let (url, message) = download_failed(r.unwrap_err());
         assert_eq!(url, format!("the Fabric bake's {LOADER_PATH}"));
         assert!(message.contains("the image was discarded"), "{message}");
         assert_eq!(std::fs::read_dir(fx.store.images_dir()).unwrap().count(), 0);
+        assert!(!entry.exists());
         assert!(fx.calls().boots.is_empty());
         fx.assert_clean();
     }

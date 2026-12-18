@@ -343,16 +343,7 @@ fn velocity_refuses_a_pinned_beta_and_a_version_with_no_release() {
     assert_eq!(out.lock.server.build, Some(45));
     assert!(out.lock.secret.is_none());
     // Its jar in the store, it resolves again with the network down, to the same lock.
-    let t = Fake::unreachable();
-    let again = resolve(
-        &e,
-        t.clone(),
-        &recipe("[server]\ntype = \"velocity@4.3.1#45\"\n"),
-        None,
-        false,
-    )
-    .unwrap();
-    assert!(t.urls().is_empty(), "{:?}", t.urls());
+    let again = offline(&e, &recipe("[server]\ntype = \"velocity@4.3.1#45\"\n")).unwrap();
     assert_eq!((again.lock, again.downloads), (out.lock, 0));
     // Velocity plugins are Velocity's on Modrinth.
     let url = modrinth::versions_url_for(MODRINTH, "luckperms", &modrinth::VELOCITY_LOADERS, &[]);
@@ -690,17 +681,13 @@ fn a_pinned_purpur_build_in_the_store_resolves_with_no_network() {
     assert_eq!(first.downloads, 2, "purpur and its vanilla jar");
 
     // No lock, the network down: no request at all, and the same lock (so the same recipe hash).
-    let t = Fake::unreachable();
-    let again = resolve(&e, t.clone(), &pinned, None, false).unwrap();
-    assert!(t.urls().is_empty(), "{:?}", t.urls());
+    let again = offline(&e, &pinned).unwrap();
     assert_eq!((&again.lock, again.downloads), (&first.lock, 0));
     // The same with the recipe's sha256 pin; one that isn't this build's jar is refused, offline.
     let sha = Sha256Hex::of(&purpur_jar());
-    let t = Fake::unreachable();
-    let out = resolve(&e, t.clone(), &purpur_pinned(sha), None, false).unwrap();
-    assert_eq!((&out.lock.server, t.urls().len()), (&first.lock.server, 0));
-    let t = Fake::unreachable();
-    let err = resolve(&e, t.clone(), &purpur_pinned(Sha256Hex([7; 32])), None, false).unwrap_err();
+    let out = offline(&e, &purpur_pinned(sha)).unwrap();
+    assert_eq!(out.lock.server, first.lock.server);
+    let err = offline(&e, &purpur_pinned(Sha256Hex([7; 32]))).unwrap_err();
     assert_err(
         &err,
         ErrorCode::RecipeInvalid,
@@ -709,7 +696,6 @@ fn a_pinned_purpur_build_in_the_store_resolves_with_no_network() {
             Sha256Hex([7; 32])
         ),
     );
-    assert!(t.urls().is_empty(), "{:?}", t.urls());
 
     // The newest build is still asked for; the jar it names is not downloaded again.
     let t = Fake::with(purpur_routes());
@@ -735,10 +721,9 @@ fn a_pinned_purpur_build_in_the_store_resolves_with_no_network() {
     let out = resolve(&e, t.clone(), &pinned, None, false).unwrap();
     assert_eq!((&out.lock, out.downloads), (&first.lock, 1));
     assert!(t.urls().contains(&purpur_dl()));
-    // An entry of another endpoint's is not this resolver's: asked again too.
-    let mut moved = first.lock.server.clone();
-    moved.url = purpur::download_url("https://mirror.test/v2/purpur", "26.3", 2662);
-    known::record(&e.store, &moved);
+    // So is one resolved through another endpoint.
+    std::fs::remove_dir_all(e.store.servers_index_dir()).unwrap();
+    known::record(&e.store, "https://mirror.test/v2/purpur", &first.lock.server);
     let t = Fake::with(purpur_routes());
     resolve(&e, t.clone(), &pinned, None, false).unwrap();
     assert!(
@@ -748,39 +733,44 @@ fn a_pinned_purpur_build_in_the_store_resolves_with_no_network() {
 }
 
 #[test]
-fn a_purpur_sha256_pin_finds_its_jar_in_the_store_without_an_entry() {
+fn a_purpur_sha256_pin_alone_never_names_the_build() {
     let e = env();
-    let first = resolve(&e, Fake::with(purpur_routes()), &recipe(PURPUR_2662), None, false).unwrap();
+    resolve(&e, Fake::with(purpur_routes()), &recipe(PURPUR_2662), None, false).unwrap();
     std::fs::remove_dir_all(e.store.servers_index_dir()).unwrap();
+    // The pinned jar is in the store, but nothing recorded says it is build 2662's: asked.
     let sha = Sha256Hex::of(&purpur_jar());
-    let t = Fake::unreachable();
-    let out = resolve(&e, t.clone(), &purpur_pinned(sha), None, false).unwrap();
-    assert!(t.urls().is_empty(), "{:?}", t.urls());
-    assert_eq!(out.lock.server, first.lock.server, "the md5 is the jar's own");
-    // A recipe's word is never recorded for other recipes: only Purpur's is.
-    assert!(!e.store.servers_index_dir().exists());
-    // Without the pin, Purpur is asked (and the build recorded).
     let t = Fake::with(purpur_routes());
-    resolve(&e, t.clone(), &recipe(PURPUR_2662), None, false).unwrap();
-    assert!(!t.urls().is_empty());
+    let out = resolve(&e, t.clone(), &purpur_pinned(sha), None, false).unwrap();
+    assert!(
+        t.urls()
+            .contains(&purpur::build_url(purpur::BASE, "26.3", Some(2662)))
+    );
+    assert_eq!(out.downloads, 1, "Purpur's md5 checks a download");
     assert!(e.store.servers_index_dir().join("purpur+26.3+2662").is_file());
-
-    // A pinned jar that no longer hashes to its name is downloaded again, and replaced.
-    std::fs::remove_dir_all(e.store.servers_index_dir()).unwrap();
-    let blob = e.store.blob(&sha);
-    let mut perm = std::fs::metadata(&blob).unwrap().permissions();
-    #[allow(
-        clippy::permissions_set_readonly_false,
-        reason = "a test corrupting a read-only blob"
-    )]
-    perm.set_readonly(false);
-    std::fs::set_permissions(&blob, perm).unwrap();
-    std::fs::write(&blob, b"bit rot").unwrap();
-    let t = Fake::with(purpur_routes());
-    let out = resolve(&e, t.clone(), &purpur_pinned(sha), None, false).unwrap();
-    assert!(t.urls().contains(&purpur_dl()));
-    assert_eq!(out.lock.server, first.lock.server);
-    assert_eq!(std::fs::read(&blob).unwrap(), purpur_jar());
+    // A pin left on build 2662's jar when the recipe moved to 2661 is refused, never taken as
+    // 2661's, even though that jar is in the store.
+    let doc = purpur_doc("purpur/26.3-2662.json").replace("\"2662\"", "\"2661\"");
+    let other = paperclip(b"purpur 2661");
+    let doc = doc.replace(&md5_hex(&purpur_jar()), &md5_hex(&other));
+    let t = Fake::with(vec![
+        (
+            purpur::build_url(purpur::BASE, "26.3", Some(2661)),
+            vec![ok(doc.as_bytes())],
+        ),
+        (purpur::download_url(purpur::BASE, "26.3", 2661), vec![ok(&other)]),
+    ]);
+    let bumped = recipe(&format!(
+        "[server]\ntype = \"purpur@26.3#2661\"\neula = true\nsha256 = \"{sha}\"\n"
+    ));
+    let err = resolve(&e, t, &bumped, None, false).unwrap_err();
+    assert_err(
+        &err,
+        ErrorCode::RecipeInvalid,
+        &format!(
+            "server.sha256: the recipe pins {sha}, but Purpur 26.3 build 2661 is {}",
+            Sha256Hex::of(&other)
+        ),
+    );
 }
 
 // ---- Fabric ------------------------------------------------------------------------------------
@@ -938,15 +928,12 @@ fn a_pinned_fabric_build_in_the_store_resolves_with_no_network() {
     let pinned = recipe(FABRIC_PINNED);
     let first = resolve(&e, Fake::with(fabric_routes()), &pinned, None, false).unwrap();
     assert_eq!(first.downloads, 2, "the launcher and the vanilla jar");
-    let t = Fake::unreachable();
-    let again = resolve(&e, t.clone(), &pinned, None, false).unwrap();
-    assert!(t.urls().is_empty(), "{:?}", t.urls());
+    let again = offline(&e, &pinned).unwrap();
     assert_eq!((&again.lock, again.downloads), (&first.lock, 0));
     // The launcher's pin must match, offline as online.
     let pin = |sha: Sha256Hex| recipe(&format!("{FABRIC_PINNED}sha256 = \"{sha}\"\n"));
-    let t = Fake::unreachable();
-    resolve(&e, t.clone(), &pin(Sha256Hex::of(LAUNCHER)), None, false).unwrap();
-    let err = resolve(&e, t.clone(), &pin(Sha256Hex([7; 32])), None, false).unwrap_err();
+    offline(&e, &pin(Sha256Hex::of(LAUNCHER))).unwrap();
+    let err = offline(&e, &pin(Sha256Hex([7; 32]))).unwrap_err();
     assert_err(
         &err,
         ErrorCode::RecipeInvalid,
@@ -956,7 +943,6 @@ fn a_pinned_fabric_build_in_the_store_resolves_with_no_network() {
             Sha256Hex::of(LAUNCHER)
         ),
     );
-    assert!(t.urls().is_empty(), "{:?}", t.urls());
     // Without a pinned installer Fabric Meta is asked which one is newest, and nothing more.
     let t = Fake::with(fabric_routes());
     let latest = resolve(&e, t.clone(), &recipe(FABRIC), None, false).unwrap();
@@ -981,6 +967,12 @@ fn a_pinned_fabric_build_in_the_store_resolves_with_no_network() {
     )
     .unwrap_err();
     assert_err(&err, ErrorCode::RecipeInvalid, "but the Fabric launcher is");
+    // A build recorded through another Fabric Meta isn't this resolver's: Meta is asked.
+    std::fs::remove_dir_all(e.store.servers_index_dir()).unwrap();
+    known::record(&e.store, "https://meta.mirror.test", &first.lock.server);
+    let t = Fake::with(fabric_routes());
+    resolve(&e, t.clone(), &pinned, None, false).unwrap();
+    assert!(t.urls().contains(&launcher_url()));
 }
 
 #[test]

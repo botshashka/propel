@@ -166,6 +166,14 @@ fn resolve_uploaded(
     )
 }
 
+/// Resolves `recipe` with the network down, asserting no request was even tried.
+fn offline(e: &Env, recipe: &Recipe) -> Result<Outcome> {
+    let t = Fake::unreachable();
+    let out = resolve(e, t.clone(), recipe, None, false);
+    assert!(t.urls().is_empty(), "{:?}", t.urls());
+    out
+}
+
 #[test]
 fn a_fresh_resolution_fetches_verifies_and_locks_everything() {
     let e = env();
@@ -471,9 +479,7 @@ fn a_pinned_paper_build_in_the_store_resolves_with_no_network() {
     let first = resolve(&e, t, &pinned, None, false).unwrap();
     assert_eq!(first.downloads, 2);
     // No Fill call, no download, the same lock (its vanilla jar too).
-    let t = Fake::unreachable();
-    let again = resolve(&e, t.clone(), &pinned, None, false).unwrap();
-    assert!(t.urls().is_empty(), "{:?}", t.urls());
+    let again = offline(&e, &pinned).unwrap();
     assert_eq!((&again.lock, again.downloads), (&first.lock, 0));
     // The newest STABLE build is still asked for.
     let t = online();

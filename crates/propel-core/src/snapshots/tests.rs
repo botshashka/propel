@@ -703,27 +703,19 @@ fn prune_always_collects_leftovers_broken_lost_and_unreferenced() {
     s.record_sha1(&[9; 20], &Sha256Hex([9; 32]));
     std::fs::write(s.sha1_index_dir().join(".x.1-0.tmp"), b"t").unwrap();
     std::fs::write(s.sha1_index_dir().join("not-a-digest"), b"kept").unwrap();
-    let build = |n: u32, d: u8| crate::lock::LockedServer {
-        kind: crate::recipe::ServerType::Paper,
-        version: "26.3".into(),
-        build: Some(n),
-        loader: None,
-        installer: None,
-        jar: None,
-        url: String::new(),
-        md5: None,
-        sha256: Sha256Hex([d; 32]),
-        vanilla: None,
-        libraries: Vec::new(),
-    };
-    std::fs::create_dir_all(s.servers_index_dir()).unwrap();
-    for (n, d) in [(1, 1), (9, 9)] {
-        std::fs::write(
-            s.servers_index_dir().join(format!("paper+26.3+{n}")),
-            serde_json::to_vec(&build(n, d)).unwrap(),
+    let build = |n: u32, d: u8| {
+        crate::lock::LockedServer::managed(
+            crate::recipe::ServerType::Paper,
+            "26.3",
+            Some(n),
+            "",
+            Sha256Hex([d; 32]),
         )
-        .unwrap();
+    };
+    for (n, d) in [(1, 1), (9, 9)] {
+        crate::resolve::known::record(s, "https://fill.test/v3", &build(n, d));
     }
+    std::fs::write(s.servers_index_dir().join("README"), b"not ours").unwrap();
     std::fs::write(s.servers_index_dir().join("paper+26.3+8"), b"torn").unwrap();
     std::fs::write(s.servers_index_dir().join(".y.1-0.tmp"), b"t").unwrap();
     std::fs::create_dir_all(s.recipe_dir(&Digest([9; 32]))).unwrap();
@@ -814,6 +806,7 @@ fn prune_always_collects_leftovers_broken_lost_and_unreferenced() {
     assert_eq!(s.lookup_sha1(&[1; 20]), Some(Sha256Hex([1; 32])));
     assert!(s.sha1_index_dir().join("not-a-digest").exists());
     assert!(s.servers_index_dir().join("paper+26.3+1").exists());
+    assert!(s.servers_index_dir().join("README").exists());
     assert!(s.recipe_dir(&Digest([1; 32])).exists());
     assert!(s.images_dir().join("README").exists());
     assert!(s.blobs_dir().join("not-a-digest").exists());

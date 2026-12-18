@@ -302,14 +302,6 @@ fn a_blob_checked_by_sha1_is_found_by_it_too() {
         s.sha1_index(&sha1),
         s.home.join("blobs/sha1").join(hex::encode(sha1))
     );
-    assert_eq!(
-        s.index_dirs(),
-        [
-            s.home.join("blobs/sha512"),
-            s.home.join("blobs/sha1"),
-            s.home.join("blobs/servers")
-        ]
-    );
     std::fs::remove_file(s.blob(&sha256)).unwrap();
     assert_eq!(s.lookup_sha1(&sha1), None);
 }

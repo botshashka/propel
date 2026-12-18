@@ -150,8 +150,8 @@ impl Store {
     pub fn servers_index_dir(&self) -> PathBuf {
         self.home.join("blobs/servers")
     }
-    /// Every index beside the blobs: their temp siblings are scratch, their entries go with the
-    /// blobs they name.
+    /// Every index beside the blobs: their temp siblings are scratch, and an entry (a file named
+    /// as one: a digest, a build's key) goes with the blob it names, or when it names none.
     pub fn index_dirs(&self) -> [PathBuf; 3] {
         [
             self.sha512_index_dir(),
@@ -159,11 +159,13 @@ impl Store {
             self.servers_index_dir(),
         ]
     }
-    /// The sha256 a digest index entry at `path` names, while that blob is in the store.
+    /// The sha256 a digest index entry at `path` names, if it is readable.
+    pub fn index_entry(path: &Path) -> Option<Sha256Hex> {
+        std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    }
+    /// [`Store::index_entry`], while that blob is in the store.
     fn lookup_index(&self, path: &Path) -> Option<Sha256Hex> {
-        let text = std::fs::read_to_string(path).ok()?;
-        let sha256: Sha256Hex = text.trim().parse().ok()?;
-        self.blob(&sha256).is_file().then_some(sha256)
+        Self::index_entry(path).filter(|sha| self.blob(sha).is_file())
     }
     fn record_index(path: &Path, sha256: &Sha256Hex) {
         if let Err(e) = crate::fsx::write_atomic(path, sha256.to_string().as_bytes(), 0o644) {
