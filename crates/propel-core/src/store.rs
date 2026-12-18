@@ -500,9 +500,7 @@ impl<W: Write> Write for Hashing<W> {
 fn store_holders(how: LockKind) -> &'static str {
     match how {
         LockKind::Shared => "a snapshot removal, prune or warm (retry once it ends)",
-        LockKind::Exclusive => {
-            "a build, upload, plugin resolve, restore, checkpoint, hibernate or snapshot transfer (retry once it ends)"
-        }
+        LockKind::Exclusive => "a build, upload, restore or transfer in progress (retry once it ends)",
     }
 }
 
