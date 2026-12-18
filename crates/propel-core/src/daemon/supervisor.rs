@@ -822,7 +822,6 @@ impl Inner {
         }
         let hot = retry_capacity(deadline, || self.pin(&mut m, count))?;
         let gvisor = self.gvisor_restore(&m)?;
-        snapshots::mark_used(store, &m.id);
         Ok(Plan {
             m,
             hot: Some(hot),
@@ -1316,7 +1315,9 @@ impl Inner {
         live
     }
 
-    /// An instance's thread: admit, restore (one retry of a KVM entry failure), report, hold.
+    /// An instance's thread: admit, restore (one retry of a KVM entry failure), report, record
+    /// the restore on its snapshot once it is up ([`snapshots::mark_restored`]: rm refuses the
+    /// snapshot while the instance lives), hold.
     fn instance_main(self: Arc<Self>, s: Start) {
         let Start {
             mut spec,
@@ -1374,6 +1375,7 @@ impl Inner {
                 self.groups.attach(&spec.id, n as u16);
             }
             report.send(Ok(live.record().instance.clone()));
+            snapshots::mark_restored(&self.cfg.store, &spec.snapshot);
             // Its slot is its own now: a reset's reservation has done its job.
             drop(reserved);
             break self.hold_ephemeral(live, &ckpt, spec.mem_mib);

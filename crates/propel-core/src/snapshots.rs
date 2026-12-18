@@ -912,46 +912,54 @@ pub fn pin_hot(
     crate::instance::with_eviction(|| ensure_hot(store, m, want, env, &mut room), evict)
 }
 
-/// Where the daemon records the snapshot it last restored from ([`mark_used`]).
-pub fn last_used_path(store: &Store) -> PathBuf {
-    store.home.join("last-used")
+/// Records that an instance restored from snapshot `id` came up now: the mtime of its
+/// [`store::RESTORED`] file (`last_restored_at`), set in place — no temp file, no fsync — and
+/// never creating the dir of a snapshot removed meanwhile. Best effort: a failure is logged.
+pub fn mark_restored(store: &Store, id: &str) {
+    let p = store.snapshot_dir(id).join(store::RESTORED);
+    let r = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&p)
+        .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    if let Err(e) = r {
+        crate::logln!("propel-engine serve: {id}: its restore not recorded ({e})");
+    }
 }
 
-/// Records snapshot `id` as the one last restored from (best effort; written only when it
-/// changes, so a run of spawns of one snapshot writes it once).
-pub fn mark_used(store: &Store, id: &str) {
-    let p = last_used_path(store);
-    if std::fs::read_to_string(&p).is_ok_and(|s| s.trim() == id) {
-        return;
-    }
-    if let Err(e) = crate::fsx::write_atomic(&p, id.as_bytes(), 0o644) {
-        crate::logln!("propel-engine serve: {id}: not recorded as last used ({e})");
-    }
+/// When an instance restored from snapshot `id` last came up ([`mark_restored`]); `None` when
+/// none has (or the record can't be read).
+pub fn last_restored(store: &Store, id: &str) -> Option<Timestamp> {
+    let p = store.snapshot_dir(id).join(store::RESTORED);
+    let t = std::fs::symlink_metadata(p).ok()?.modified().ok()?;
+    Timestamp::try_from(t).ok()
 }
 
-/// The snapshot a daemon's start pre-warms: the one last restored from ([`mark_used`]), else the
-/// newest — if it is ready, ephemeral, eligible here, its hot tier missing and its disk tier
-/// ready (a re-warm is all it needs). `None` when there is nothing to do.
+/// The snapshot a daemon's start pre-warms: the ephemeral one last restored from
+/// ([`last_restored`]), else (none ever was) the newest — if it is ready, eligible here, its hot
+/// tier missing and its disk tier ready (a re-warm is all it needs). `None` when there is nothing
+/// to do.
 pub fn prewarm_pick(store: &Store, host: Option<&HostFacts>, now: Timestamp) -> Option<Manifest> {
     let wanted = |m: &Manifest| {
         m.state == SnapshotState::Ready
-            && m.lifecycle != crate::manifest::Lifecycle::Durable
             && hot_state(m) != HotState::Present
             && disk_ready(m)
             && eligibility(store, m, host, now).is_eligible()
     };
-    let last = std::fs::read_to_string(last_used_path(store)).ok();
-    if let Some(id) = last
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| store::is_snapshot_id(id))
-    {
-        // The last used one, or nothing: an older snapshot isn't worth the room.
-        return load(store, id).ok().filter(wanted);
-    }
-    let mut all: Vec<Manifest> = list(store).ok()?.into_iter().filter_map(Entry::ok).collect();
+    let all = list(store).ok()?.into_iter().filter_map(Entry::ok);
+    // A hibernate snapshot's wake restores it from its chunks, never from a hot tier.
+    let mut all: Vec<Manifest> = all
+        .filter(|m| m.lifecycle != crate::manifest::Lifecycle::Durable)
+        .collect();
     all.sort_by(newest_first);
-    all.into_iter().next().filter(wanted)
+    // The last restored one, or nothing: an older snapshot isn't worth the room.
+    let last = all
+        .iter()
+        .filter_map(|m| Some((last_restored(store, &m.id)?, m)))
+        .max_by_key(|(t, _)| *t)
+        .map(|(_, m)| m);
+    last.or(all.first()).filter(|m| wanted(m)).cloned()
 }
 
 /// The daemon start's pre-warm of snapshot `id` as `kind` ([`warm`], images trusted by stamp):
@@ -2082,6 +2090,9 @@ pub struct Row {
     pub state: String,
     pub created_at: Timestamp,
     pub expires_at: Timestamp,
+    /// When an instance restored from it last came up ([`last_restored`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_restored_at: Option<Timestamp>,
     pub server: String,
     pub memory_mib: u32,
     pub hot: HotState,
@@ -2108,14 +2119,21 @@ pub fn unusable_detail(e: &PropelError) -> String {
 }
 
 impl Row {
-    /// The row of manifest `m`.
-    fn of(m: &Manifest, hot: HotState, eligible: bool, ineligible: Vec<String>) -> Row {
+    /// The row of manifest `m`, last restored at `last_restored_at`.
+    fn of(
+        m: &Manifest,
+        last_restored_at: Option<Timestamp>,
+        hot: HotState,
+        eligible: bool,
+        ineligible: Vec<String>,
+    ) -> Row {
         Row {
             id: m.id.clone(),
             name: m.name.clone(),
             state: m.state.to_string(),
             created_at: m.created_at,
             expires_at: m.expires_at,
+            last_restored_at,
             server: format!(
                 "{} {} #{}",
                 m.guest.server.kind, m.guest.server.version, m.guest.server.build
@@ -2140,6 +2158,7 @@ impl Row {
             state: "broken".into(),
             created_at: Timestamp::UNIX_EPOCH,
             expires_at: Timestamp::UNIX_EPOCH,
+            last_restored_at: None,
             server: String::new(),
             memory_mib: 0,
             hot: HotState::None,
@@ -2170,6 +2189,7 @@ impl Row {
                     .unwrap_or(HotState::None);
                 Row::of(
                     &m,
+                    s.last_restored_at.as_deref().and_then(|t| t.parse().ok()),
                     hot,
                     s.eligible,
                     s.ineligible_reasons.iter().map(|r| r.field.clone()).collect(),
@@ -2189,6 +2209,7 @@ pub fn rows(store: &Store, host: Option<&HostFacts>, now: Timestamp) -> Result<V
                 let el = eligibility(store, &m, host, now);
                 Row::of(
                     &m,
+                    last_restored(store, &m.id),
                     hot_state(&m),
                     el.is_eligible(),
                     el.reasons.into_iter().map(|r| r.field).collect(),

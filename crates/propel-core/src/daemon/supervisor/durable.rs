@@ -408,7 +408,8 @@ impl Inner {
         Ok(rx)
     }
 
-    /// A volume's VM thread: up (restore or cold boot), report, hold; hibernate on request.
+    /// A volume's VM thread: up (restore or cold boot), report (and record a restore on its
+    /// snapshot, [`crate::snapshots::mark_restored`]), hold; hibernate on request.
     fn durable_main(self: Arc<Self>, s: Start) {
         let Start {
             boot,
@@ -461,12 +462,15 @@ impl Inner {
                     }
                 }
             }
-            Ok((live, spec)) => {
+            Ok((live, spec, restored)) => {
                 mem_backing = spec.memory_backing;
                 mem_mib = spec.mem_mib;
                 let r = live.record().clone();
                 self.persist(&r);
                 ctl.report(&Ok(r.instance));
+                if restored {
+                    crate::snapshots::mark_restored(&self.cfg.store, &spec.snapshot);
+                }
                 self.hold_durable(live, &boot, &recorder, &ctl, spec.mem_mib)
             }
         };
@@ -504,9 +508,9 @@ impl Inner {
     }
 
     /// Admits and starts the VM: the committed snapshot restored from its chunks, or (none
-    /// eligible, or its restore failed) the volume cold-booted. The generation advances before
-    /// each fork.
-    fn bring_up(&self, b: &Boot, recorder: &Recorder, ctl: &Ctl) -> Result<(Vm, SpawnSpec)> {
+    /// eligible, or its restore failed) the volume cold-booted — and which (`true`: restored).
+    /// The generation advances before each fork.
+    fn bring_up(&self, b: &Boot, recorder: &Recorder, ctl: &Ctl) -> Result<(Vm, SpawnSpec, bool)> {
         let id = &b.record.instance.id;
         let dir = recorder.dir().to_path_buf();
         let mut path = b.path.clone();
@@ -597,7 +601,7 @@ impl Inner {
                         live.record_mut().gateway_status = Some(s);
                         live.save();
                     }
-                    return Ok((live, spec));
+                    return Ok((live, spec, restoring));
                 }
                 Err(e) if fallback(&e) => {
                     live.fail(&e);

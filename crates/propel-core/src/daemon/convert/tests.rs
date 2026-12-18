@@ -67,7 +67,7 @@ fn a_lock_comes_as_toml_text_or_json() {
 }
 
 #[test]
-fn snapshots_are_served_with_eligibility_hot_state_and_size() {
+fn snapshots_are_served_with_eligibility_hot_state_size_and_last_restore() {
     let d = tempfile::tempdir().unwrap();
     let store = Store::new(&d.path().join("home"), &d.path().join("run"));
     let mut m = crate::manifest::tests::sample_in(&store);
@@ -87,6 +87,20 @@ fn snapshots_are_served_with_eligibility_hot_state_and_size() {
     assert_eq!(s.manifest["id"], json!(m.id));
     assert_eq!(s.hot_state.as_deref(), Some("present"));
     assert!(s.bytes.unwrap() >= 4096);
+    // Never restored: no `last_restored_at`, in the JSON either.
+    assert_eq!(s.last_restored_at, None);
+    assert!(
+        serde_json::to_value(&s)
+            .unwrap()
+            .get("last_restored_at")
+            .is_none()
+    );
+    snapshots::mark_restored(&store, &m.id);
+    let at = snapshot(&store, &m, &host, now).last_restored_at.unwrap();
+    assert_eq!(
+        Some(at.parse::<Timestamp>().unwrap()),
+        snapshots::last_restored(&store, &m.id)
+    );
     // Images absent here: not eligible, with the reasons.
     assert!(!s.eligible && !s.ineligible_reasons.is_empty());
 
