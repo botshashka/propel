@@ -219,3 +219,44 @@ fn a_prewarm_after_a_reboot_takes_only_free_room() {
     m.check("no pre-warm");
     m.teardown();
 }
+
+/// Two spawns of two hot snapshots queued together on a 6 GiB VM with room for one instance:
+/// the head is admitted at once, evicting the tier of the request queued behind it (which holds
+/// nothing); the second waits, and is admitted, its tier re-warmed, once the first is killed.
+#[test]
+fn two_queued_spawns_never_wait_on_each_other() {
+    for backing in [MemoryBacking::Hugetlb2m, MemoryBacking::Uffd4k] {
+        let mut m = Model::new(6 * GIB, 410 * MIB, 0, backing, 2 * GIB);
+        let a = m.build(true).unwrap();
+        let b = m.build(true).unwrap();
+        let hot = |m: &Model, id: &str| Model::hot_ready(&crate::snapshots::load(&m.store, id).unwrap());
+        // The second build evicted the first's tier; both are cached again (as after two
+        // earlier runs on a roomier moment), which fits beside no instance.
+        assert!(!hot(&m, &a));
+        m.admit_hot(&[]).unwrap();
+        m.rewarm(&mut crate::snapshots::load(&m.store, &a).unwrap());
+        m.check("both tiers hot");
+        m.enqueue(&a).unwrap();
+        m.enqueue(&b).unwrap();
+        assert!(
+            hot(&m, &a) && hot(&m, &b),
+            "{backing:?}: both planned, both tiers hot"
+        );
+        assert_eq!(m.queued(), 2);
+        m.admit_head().unwrap();
+        m.check("the head admitted");
+        assert_eq!((m.instances(), m.queued()), (1, 1));
+        assert!(!hot(&m, &b), "{backing:?}: the queued request's tier made room");
+        let e = m.admit_head().unwrap_err();
+        assert_eq!(e.code(), ErrorCode::CapacityExhausted, "{e}");
+        assert_eq!(m.queued(), 1, "the refused head stays the head");
+        m.kill(0);
+        m.admit_head().unwrap();
+        m.check("the second admitted");
+        assert!(
+            hot(&m, &b) && m.queued() == 0,
+            "{backing:?}: re-warmed once admitted"
+        );
+        m.teardown();
+    }
+}

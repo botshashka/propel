@@ -109,6 +109,9 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   and a refusal leaves the instance `ready`. Growing the pool never takes RAM promised to 4 KiB
   guests or sandboxes, and grown pages are recorded before the kernel is asked. A reset's or
   checkpoint's successor takes over its predecessor's held room.
+- **A request still waiting in the gate holds nothing the head of the queue needs** (`daemon::gate`,
+  `snapshots::pin_hot`): a queued spawn pins no hot tier and its `queued` record doesn't make one in
+  use (`instance::hot_users_in`), so the head may evict it; it is re-warmed once admitted.
 - **Propel's own cache never refuses a start or a request:** its hot files' pages count towards the
   need; short of room, the oldest idle hot tier whose disk tier is ready is evicted (never a
   hot-only one, never one in use), first rushing pending disk tiers when that could cover it.

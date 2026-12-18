@@ -787,16 +787,24 @@ pub fn warm(
     })
 }
 
-/// A hot tier a restore can map, held there: while it lives, no other process converts or
-/// rehydrates this snapshot's hot tier, so the file stays until the restore has mapped it (a
-/// mapping outlives the file's removal).
+/// A hot tier a restore can map, held there: while it is pinned, no other process converts,
+/// rehydrates or evicts this snapshot's hot tier, so the file stays until the restore has mapped
+/// it (a mapping outlives the file's removal). [`HotReady::unpin`] lets it go and keeps where it
+/// was: a spawn waiting for capacity pins nothing ([`pin_hot`] again once it is admitted).
 #[derive(Debug)]
 pub struct HotReady {
     pub path: PathBuf,
     pub kind: HotKind,
     /// Rehydrated or converted now (ms); `None` when it was ready.
     pub warm_ms: Option<f64>,
-    _hold: std::fs::File,
+    hold: Option<std::fs::File>,
+}
+
+impl HotReady {
+    /// Lets the tier go (it may be evicted from now on); whether it was still pinned.
+    pub fn unpin(&mut self) -> bool {
+        self.hold.take().is_some()
+    }
 }
 
 /// Whether `m`'s hot tier is present as `want` (`None`: either kind): a restore needs no warm.
@@ -816,7 +824,8 @@ pub fn hot_ready_as(m: &Manifest, want: Option<&HotKind>) -> bool {
 /// present as the other kind (a backing on another filesystem than the build's), it is copied
 /// over. `<run>/warm/<id>.lock` orders it: a tier that is ready is used under a shared hold, and
 /// one process at a time prepares one under an exclusive hold, which it keeps (the others then
-/// find it ready once its restore has mapped it). The caller holds the store lock (shared).
+/// find it ready once its restore has mapped it). `m` is re-read under the hold: what the caller
+/// read may predate an eviction. The caller holds the store lock (shared).
 pub fn ensure_hot(
     store: &Store,
     m: &mut Manifest,
@@ -833,11 +842,12 @@ pub fn ensure_hot(
         path: PathBuf::from(h.path),
         kind: h.kind,
         warm_ms,
-        _hold: hold,
+        hold: Some(hold),
     };
     let lock = tier_lock_path(store, &m.id);
-    // Present (checked under the hold: a conversion removes the old file only alone).
+    // Present (checked under the hold: a conversion or an eviction changes it only alone).
     let shared = crate::fsx::lock_file_shared(&lock)?;
+    *m = load(store, &m.id)?;
     if let Some(h) = present(m) {
         return Ok(ready(h, None, shared));
     }
@@ -855,6 +865,28 @@ pub fn ensure_hot(
         _ => warm(store, m, &kind, env, Verify::TrustStamps, &AtomicBool::new(false))?.hot,
     };
     Ok(ready(hot, Some(crate::boot::ms(t.elapsed())), alone))
+}
+
+/// Pins snapshot `m`'s hot tier for a restore ([`ensure_hot`], as `want`): when it must be
+/// rehydrated or converted first, `room` checks first that it fits beside what the restore
+/// needs. A refusal by either for capacity evicts (`evict`, which says whether something went)
+/// and tries again, else it is returned.
+///
+/// A spawn pins it to plan, lets it go while it waits for its turn in the capacity gate (where
+/// it holds nothing the head of the queue needs: the tier stays evictable) and pins it again
+/// once admitted, re-warming a tier evicted meanwhile.
+pub fn pin_hot(
+    store: &Store,
+    m: &mut Manifest,
+    want: Option<&HotKind>,
+    env: &dyn HotEnv,
+    mut room: impl FnMut(&Manifest) -> Result<()>,
+    mut evict: impl FnMut(&PropelError) -> bool,
+) -> Result<HotReady> {
+    if !hot_ready_as(m, want) {
+        crate::instance::with_eviction(|| room(m), &mut evict)?;
+    }
+    crate::instance::with_eviction(|| ensure_hot(store, m, want, env), evict)
 }
 
 /// Where the daemon records the snapshot it last restored from ([`mark_used`]).
@@ -1011,14 +1043,15 @@ fn evictable_as(store: &Store, kind: Option<&HotKind>) -> Vec<Evictable> {
     idle_hot(store, |m| hot_evictable_as(m, kind))
 }
 
-/// The hot tiers `keep` admits that no live instance restores from, oldest first.
+/// The hot tiers `keep` admits that no live instance restores from, oldest first. An instance
+/// still queued for capacity uses none ([`crate::instance::hot_users_in`]).
 fn idle_hot(store: &Store, keep: impl Fn(&Manifest) -> bool) -> Vec<Evictable> {
     let instances = crate::instance::list_here(&store.instances());
     let mut v: Vec<Manifest> = list(store)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|e| e.manifest.ok())
-        .filter(|m| keep(m) && crate::instance::dependents_in(&instances, &m.id).next().is_none())
+        .filter(|m| keep(m) && crate::instance::hot_users_in(&instances, &m.id).next().is_none())
         .collect();
     v.sort_by(|a, b| newest_first(b, a));
     v.into_iter()
@@ -1032,8 +1065,9 @@ fn idle_hot(store: &Store, keep: impl Fn(&Manifest) -> bool) -> Vec<Evictable> {
 /// A running daemon short of room (a spawn, a build, a hibernate or a checkpoint): drops the
 /// oldest idle hot tier of either kind whose disk tier is ready — never one in `except` (what
 /// the operation itself restores from), never one a live instance restores from or a restore
-/// holds, never a memory-only one. The caller holds the store lock (shared). Returns what went,
-/// `None` when nothing can.
+/// holds, never a memory-only one. A spawn still queued for capacity holds none: the head of the
+/// queue may need its room. The caller holds the store lock (shared). Returns what went, `None`
+/// when nothing can.
 pub fn evict_one(store: &Store, except: &[&str], env: &dyn HotEnv) -> Option<Evictable> {
     for c in evictable_as(store, None) {
         if except.contains(&c.id.as_str()) {
@@ -1141,8 +1175,9 @@ fn evict_hot_as(store: &Store, id: &str, kind: Option<&HotKind>, env: &dyn HotEn
         return Ok(None);
     };
     let mut m = load(store, id)?;
-    // A live instance may have started restoring from it since it was listed.
-    if crate::instance::dependents_in(&crate::instance::list_here(&store.instances()), id)
+    // A live instance may have started restoring from it since it was listed (one admitted
+    // since pins it too, so the lock above was not taken).
+    if crate::instance::hot_users_in(&crate::instance::list_here(&store.instances()), id)
         .next()
         .is_some()
     {

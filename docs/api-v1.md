@@ -316,7 +316,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `name_conflict` | 409 | 2 `*` | no | `{name}` |
 | `snapshot_stale` | 409 | 6 | no | `{snapshot_id, mismatch: [field], reasons: [IneligibleReason]}` |
 | `unsupported_snapshot` | 409 `*` | 6 | no | same as `snapshot_stale` |
-| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM), `slots` or `instances` (queued spawns) |
+| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM), `slots` or `instances` (queued spawns). A request refused while queued behind another that is short (its `wait_capacity_ms` ran out, or it had none) reports that one's shortfall, in its unit; `instances` (`need` 1, `available` 0) when the one ahead was only admitting |
 | `env_unsupported` | 501 | 8 | no | `{remedy}` when there is one |
 | `not_implemented` | 501 | 8 `*` | no | `{feature, available_in}` |
 | `boot_failed` | 500 `*` | 9 | no | `{log_tail: [string]}` when there is a log tail |
@@ -1106,9 +1106,12 @@ Restores `count` instances of a snapshot. The response comes once all of them ar
   none is listed afterwards, and the response is the first error.
 - A `KVM_EXIT_FAIL_ENTRY` is retried once automatically. A second failure is
   `503 infra_kvm_entry_failed`.
-- A spawn holds the store (shared) and the snapshot's hot tier until its restores have reported.
-  It holds them even while queued for capacity, so a concurrent `rm` / `prune` / `warm` gets
-  `409 in_use`.
+- A spawn holds the store (shared) until its restores have reported. It holds it even while
+  queued for capacity, so a concurrent `rm` / `prune` / `warm` gets `409 in_use`.
+- A spawn queued for capacity holds nothing the request ahead of it needs: the snapshot's hot
+  tier is held only while it is made usable and from the instance's admission until its restore
+  has mapped it. While queued, it may be evicted for the request ahead (its disk tier stays); it
+  is re-warmed once the instance is admitted (reported in `timings_ms.warm`).
 
 **Response:** `201` and one Instance when `count` is 1, or an array of Instances in request order
 when `count > 1`.

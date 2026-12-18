@@ -1916,3 +1916,390 @@ fn prune_keeps_the_patched_jars_and_worlds_a_live_recipe_reuses() {
         assert!(!p.exists(), "{} survived: {:?}", p.display(), reasons(&r));
     }
 }
+
+/// An instance of `m` as the daemon records it, `queued` for capacity or not; its holder lock
+/// (returned) makes it live.
+fn instance_of(store: &Store, m: &Manifest, queued: bool) -> (String, std::fs::File) {
+    use crate::instance::testing::{put, record};
+    let id = crate::instance::instance_id();
+    let mut r = record(&id, None, propel_proto::api::InstanceState::Starting);
+    r.instance.snapshot = m.id.clone();
+    r.queued = queued;
+    let lock = put(&store.instances(), &id, Some(&r), true).unwrap();
+    (id, lock)
+}
+
+/// Marks instance `id`'s record admitted (no longer queued).
+fn admitted(store: &Store, id: &str) {
+    let p = store.instances().join(id).join(crate::instance::RECORD);
+    let mut r: crate::instance::Record = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    r.queued = false;
+    crate::fsx::write_json(&p, &r, 0o644).unwrap();
+}
+
+/// A spawn waiting in the capacity gate holds nothing the head of the queue needs: its record
+/// doesn't make its snapshot's hot tier in use for eviction, though `rm` and `prune` still keep
+/// the snapshot. Once admitted, it does.
+#[test]
+fn a_queued_instance_keeps_no_hot_tier_from_eviction() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let mut a = fx.with_disk(Some("a"), 1, 1);
+    let ha = on_hugetlbfs(&fx, &mut a);
+    let (id, _lock) = instance_of(s, &a, true);
+    let listed = crate::instance::list_here(&s.instances());
+    assert_eq!(crate::instance::dependents_in(&listed, &a.id).count(), 1);
+    assert_eq!(crate::instance::hot_users_in(&listed, &a.id).count(), 0);
+    assert_eq!(evictable_hot(s).len(), 1, "evictable while it queues");
+    let e = rm(s, &a.id, None, &PlainDirs).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InUse, "the snapshot itself stays in use");
+    // Admitted: in use.
+    admitted(s, &id);
+    assert!(evictable_hot(s).is_empty());
+    assert_eq!(evict_hot(s, &a.id, &PlainDirs).unwrap(), None);
+    assert!(ha.exists());
+    // Queued again (a fresh record), and evicted.
+    let p = s.instances().join(&id).join(crate::instance::RECORD);
+    let mut r: crate::instance::Record = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    r.queued = true;
+    crate::fsx::write_json(&p, &r, 0o644).unwrap();
+    assert_eq!(retry(|| evict_hot(s, &a.id, &PlainDirs).unwrap()), 4);
+    assert!(!ha.exists());
+    // An admitted record never says `queued`, so records from before it existed read the same.
+    r.queued = false;
+    let json = serde_json::to_value(&r).unwrap();
+    assert!(json.get("queued").is_none(), "{json}");
+}
+
+/// A pin is held until it is let go ([`HotReady::unpin`]): only then can the tier be evicted.
+/// One taken on a manifest read before an eviction re-warms rather than hand out a removed file.
+#[test]
+fn a_pin_holds_the_tier_until_unpinned_and_rereads_the_manifest() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let mut a = fx.with_disk(Some("a"), 1, 1);
+    let ha = on_hugetlbfs(&fx, &mut a);
+    let mut stale = load(s, &a.id).unwrap();
+    let mut pin = ensure_hot(s, &mut stale, None, &PlainDirs).unwrap();
+    assert_eq!((pin.path.as_path(), pin.warm_ms), (ha.as_path(), None));
+    assert_eq!(evict_hot(s, &a.id, &PlainDirs).unwrap(), None, "pinned");
+    assert!(pin.unpin());
+    assert!(!pin.unpin(), "once");
+    assert_eq!(pin.path, ha, "where it was stays known");
+    assert_eq!(retry(|| evict_hot(s, &a.id, &PlainDirs).unwrap()), 4);
+    // `stale` still records the evicted tier as present.
+    assert_eq!(
+        stale.artifacts.mem.tiers.hot.as_ref().unwrap().path,
+        ha.to_string_lossy()
+    );
+    let again = ensure_hot(s, &mut stale, Some(&HotKind::Tmpfs), &PlainDirs).unwrap();
+    assert!(again.warm_ms.is_some(), "re-warmed");
+    assert_eq!(again.path, s.shm_hot(&a.id));
+    assert!(again.path.exists());
+}
+
+/// [`pin_hot`] checks room only for a tier it must warm, evicts on a refusal of either step and
+/// returns a refusal nothing more can be evicted for.
+#[test]
+fn pin_hot_checks_room_for_a_warm_and_evicts_when_refused() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let mut a = fx.with_disk(Some("a"), 1, 1);
+    let id = a.id.clone();
+    let short = || PropelError::CapacityExhausted {
+        unit: "MiB".into(),
+        resource: "tmpfs hot tier RAM".into(),
+        need: 8,
+        available: 0,
+        retry_after_s: 1,
+    };
+    // Present: no room asked for.
+    let r = pin_hot(
+        s,
+        &mut a,
+        None,
+        &PlainDirs,
+        |_| panic!("no room needed"),
+        |_| false,
+    )
+    .unwrap();
+    assert_eq!(r.warm_ms, None);
+    drop(r);
+    std::fs::remove_file(s.shm_hot(&a.id)).unwrap();
+    // Missing: room first, refused once and evicted for; then refused for good.
+    let (mut asked, mut evicted) = (0, 0);
+    let r = pin_hot(
+        s,
+        &mut a,
+        None,
+        &PlainDirs,
+        |m| {
+            assert_eq!(m.id, id);
+            asked += 1;
+            if asked == 1 { Err(short()) } else { Ok(()) }
+        },
+        |_| {
+            evicted += 1;
+            true
+        },
+    )
+    .unwrap();
+    assert!(r.warm_ms.is_some());
+    assert_eq!((asked, evicted), (2, 1));
+    drop(r);
+    std::fs::remove_file(s.shm_hot(&a.id)).unwrap();
+    let e = pin_hot(s, &mut a, None, &PlainDirs, |_| Err(short()), |_| false).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::CapacityExhausted);
+    // The warm itself refused (its hot file's room): evicted for, then returned.
+    let refusing = Counting {
+        refuse: true,
+        ..Counting::default()
+    };
+    let mut tries = 0;
+    let e = pin_hot(
+        s,
+        &mut a,
+        None,
+        &refusing,
+        |_| Ok(()),
+        |_| {
+            tries += 1;
+            tries < 3
+        },
+    )
+    .unwrap_err();
+    assert_eq!((e.code(), tries), (ErrorCode::CapacityExhausted, 3));
+}
+
+// ---- spawns queued together -----------------------------------------------------------------
+
+/// A tier's or an instance's RAM in the queue scenarios: what a 4-page Fx snapshot's hot file
+/// counts for in an eviction ([`mib_of`]).
+const UNIT_MIB: u64 = 8;
+
+/// The host of the queue scenarios: `total` MiB for hot tiers (each file in the tmpfs hot dir)
+/// and live instances. Refusals name RAM in MiB, as the daemon's do.
+struct Room {
+    store: Store,
+    total: u64,
+    live: std::sync::Mutex<u64>,
+}
+
+impl Room {
+    fn used(&self) -> u64 {
+        self.used_with(*self.live.lock().unwrap())
+    }
+
+    fn check(&self, need: u64) -> Result<()> {
+        let available = self.total.saturating_sub(self.used());
+        if available >= need {
+            return Ok(());
+        }
+        Err(PropelError::CapacityExhausted {
+            unit: "MiB".into(),
+            resource: "4 KiB guest RAM".into(),
+            need,
+            available,
+            retry_after_s: 1,
+        })
+    }
+
+    /// An instance admitted (its RAM taken), or refused.
+    fn admit(&self) -> Result<()> {
+        let mut live = self.live.lock().unwrap();
+        let available = self.total.saturating_sub(self.used_with(*live));
+        if available < UNIT_MIB {
+            return Err(PropelError::CapacityExhausted {
+                unit: "MiB".into(),
+                resource: "4 KiB guest RAM".into(),
+                need: UNIT_MIB,
+                available,
+                retry_after_s: 1,
+            });
+        }
+        *live += 1;
+        Ok(())
+    }
+
+    fn used_with(&self, live: u64) -> u64 {
+        let tiers = std::fs::read_dir(self.store.hot_dir(&HotKind::Tmpfs))
+            .map(|rd| rd.flatten().count() as u64)
+            .unwrap_or(0);
+        (tiers + live) * UNIT_MIB
+    }
+}
+
+/// How a queue scenario's spawn went: when it was admitted, and its instance (record, lock) to
+/// kill.
+struct Spawned {
+    admitted: std::time::Duration,
+    record: (String, std::fs::File),
+}
+
+/// A spawn of `snap` as the daemon runs one (`daemon::supervisor`: plan, launch, admit): the
+/// store held shared; planned (room for its tier and an instance when it must warm, polled until
+/// `deadline` as a plan's `retry_capacity` does; its tier pinned); launched (its record
+/// `queued`); its pin let go, waking the gate; then, under its turn, the tier pinned again
+/// (re-warmed if it was evicted meanwhile) and an instance admitted, evicting idle tiers but its
+/// own when short; admitted, its record no longer queued, its pin gone once "mapped".
+fn queued_spawn(
+    store: &Store,
+    gate: &std::sync::Arc<crate::daemon::gate::Gate>,
+    room: &Room,
+    snap: &str,
+    deadline: std::time::Instant,
+    planned: &std::sync::Barrier,
+) -> Result<Spawned> {
+    let t = std::time::Instant::now();
+    let _store = retry(|| store.lock_shared().ok());
+    let evict = |e: &PropelError| evict_one_for(store, &[snap], &PlainDirs, e).is_some();
+    let mut m = load(store, snap)?;
+    let mut plan = loop {
+        match pin_hot(
+            store,
+            &mut m,
+            None,
+            &PlainDirs,
+            |_| room.check(2 * UNIT_MIB),
+            evict,
+        ) {
+            Err(e) if e.code() == ErrorCode::CapacityExhausted && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => break r?,
+        }
+    };
+    let record = instance_of(store, &m, true);
+    planned.wait();
+    if plan.unpin() {
+        gate.released();
+    }
+    let pin = gate.turn(Some(deadline), false)?.admit(|| {
+        let mut m = load(store, snap)?;
+        let pin = pin_hot(
+            store,
+            &mut m,
+            None,
+            &PlainDirs,
+            |_| room.check(2 * UNIT_MIB),
+            evict,
+        )?;
+        crate::instance::with_eviction(|| room.admit(), evict)?;
+        Ok(pin)
+    })?;
+    admitted(store, &record.0);
+    drop(pin);
+    Ok(Spawned {
+        admitted: t.elapsed(),
+        record,
+    })
+}
+
+/// Two spawns of two snapshots queued together, room for one instance (and, beside it, one hot
+/// tier): whichever is the head of the queue is admitted at once — evicting the tier of the
+/// spawn queued behind it, which holds nothing it needs — not when the other's
+/// `--wait-capacity` runs out. The other waits, and is admitted (its tier re-warmed) once the
+/// first instance is killed.
+fn two_spawns_queued_together(both_hot: bool) {
+    use std::sync::Barrier;
+    use std::time::{Duration, Instant};
+    let fx = Fx::new();
+    let a = fx.with_disk(Some("a"), 1, 1);
+    let b = fx.with_disk(Some("b"), 2, 2);
+    if !both_hot {
+        assert_eq!(
+            retry(|| evict_hot_as(&fx.store, &b.id, None, &PlainDirs).unwrap()),
+            4
+        );
+    }
+    // Two tiers and one instance don't fit; one tier and one instance do.
+    let room = Room {
+        store: fx.store.clone(),
+        total: 2 * UNIT_MIB + UNIT_MIB / 2,
+        live: std::sync::Mutex::new(0),
+    };
+    let gate = crate::daemon::gate::Gate::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    // With both tiers hot, both plans finish before either queues (the deadlock's setting);
+    // otherwise the second plan waits for room, as the daemon's polls.
+    let planned = Barrier::new(if both_hot { 2 } else { 1 });
+    let t0 = Instant::now();
+    let (first, second) = std::thread::scope(|sc| {
+        let (store, gate, room, planned) = (&fx.store, &gate, &room, &planned);
+        let mut spawns = vec![(
+            a.id.as_str(),
+            sc.spawn(|| queued_spawn(store, gate, room, &a.id, deadline, planned)),
+        )];
+        let live = || *room.live.lock().unwrap();
+        if !both_hot {
+            // The first one is admitted before the second one plans.
+            while live() == 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        spawns.push((
+            b.id.as_str(),
+            sc.spawn(|| queued_spawn(store, gate, room, &b.id, deadline, planned)),
+        ));
+        while live() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "the head waited {:?}: it waited on the spawn queued behind it",
+            t0.elapsed()
+        );
+        let i = spawns
+            .iter()
+            .position(|(_, h)| h.is_finished())
+            .unwrap_or_else(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                spawns
+                    .iter()
+                    .position(|(_, h)| h.is_finished())
+                    .expect("the admitted one returned")
+            });
+        let (first_id, h) = spawns.remove(i);
+        let first = h.join().unwrap().unwrap_or_else(|e| panic!("the first: {e}"));
+        let (second_id, second) = spawns.pop().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !second.is_finished(),
+            "no room for the second while the first runs"
+        );
+        // The first instance is killed: its RAM goes back, the gate retries.
+        *room.live.lock().unwrap() -= 1;
+        let (id, lock) = first.record;
+        drop(lock);
+        let _ = std::fs::remove_dir_all(fx.store.instances().join(&id));
+        gate.released();
+        let second = second
+            .join()
+            .unwrap()
+            .unwrap_or_else(|e| panic!("the second: {e}"));
+        (
+            (first_id.to_owned(), first.admitted),
+            (second_id.to_owned(), second.admitted),
+        )
+    });
+    assert!(
+        Instant::now() < deadline,
+        "the second didn't need its whole deadline"
+    );
+    assert!(second.1 > first.1);
+    assert_eq!(*room.live.lock().unwrap(), 1);
+    let hot = |id: &str| hot_state(&load(&fx.store, id).unwrap());
+    assert_eq!(hot(&second.0), HotState::Present, "re-warmed for the second");
+    assert_eq!(hot(&first.0), HotState::None, "evicted for it");
+    assert_eq!(gate.waiters(), 0);
+}
+
+#[test]
+fn two_spawns_queued_together_never_wait_on_each_other() {
+    two_spawns_queued_together(false);
+}
+
+#[test]
+fn two_spawns_of_hot_snapshots_queued_together_never_wait_on_each_other() {
+    two_spawns_queued_together(true);
+}

@@ -533,8 +533,9 @@ impl Inner {
             r.instance.memory_backing = spec.memory_backing;
             r.instance.log_offset = spec.log_offset.or(Some(0));
             recorder.put(&r);
-            // Its previous slot (and so its address) when free, else any.
-            let p = match self.admit(&spec, &dir, None, &mut None, b.deadline) {
+            // Its previous slot (and so its address) when free, else any. A volume's restore
+            // maps no hot tier (`hot` is empty): nothing is pinned.
+            let (p, _) = match self.admit(&spec, &dir, None, &mut None, b.deadline) {
                 Err(e) if spec.slot.is_some() && e.code() == propel_proto::ErrorCode::InUse => {
                     spec.slot = None;
                     self.admit(&spec, &dir, None, &mut None, b.deadline)?

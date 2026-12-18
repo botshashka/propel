@@ -231,6 +231,12 @@ pub struct Record {
     /// The version the guest last got (0: never pushed).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub metadata_version: u64,
+    /// Waiting in the capacity gate for its turn (a `starting` instance with no VM yet): it
+    /// holds nothing the request ahead of it needs, so its snapshot's hot tier stays evictable
+    /// ([`hot_users_in`]) and is re-warmed once it is admitted. Its snapshot is still in use for
+    /// `rm` and `prune` ([`dependents_in`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -455,6 +461,7 @@ pub fn initial_record(spec: &SpawnSpec) -> Record {
         gateway_status: None,
         metadata: spec.metadata.clone(),
         metadata_version: 0,
+        queued: false,
     }
 }
 
@@ -569,6 +576,14 @@ pub fn dependents_in<'a>(all: &'a [Listed], snapshot_id: &'a str) -> impl Iterat
                 .as_ref()
                 .is_some_and(|r| r.instance.snapshot == snapshot_id && r.reads_snapshot())
     })
+}
+
+/// The [`dependents_in`] that keep snapshot `snapshot_id`'s hot tier in use, so it is never
+/// evicted under them: every one but those still [`Record::queued`] for capacity. A queued
+/// request holds nothing the head of the queue needs (a restore pins the tier only once it is
+/// admitted, `snapshots::pin_hot`), else the head could wait on a request that waits on it.
+pub fn hot_users_in<'a>(all: &'a [Listed], snapshot_id: &'a str) -> impl Iterator<Item = &'a Listed> {
+    dependents_in(all, snapshot_id).filter(|l| l.record.as_ref().is_some_and(|r| !r.queued))
 }
 
 /// The instances `snapshots rm --force` kills: the running ones (ready, or already being
@@ -953,6 +968,7 @@ pub(crate) mod testing {
             gateway_status: None,
             metadata: None,
             metadata_version: 0,
+            queued: false,
         }
     }
 

@@ -622,6 +622,8 @@ impl Inner {
                     // is a member any more.
                     self.groups.forget(&succ);
                 })?;
+            // Its thread pins the tier again under the turn it holds.
+            plan.unpin();
             let mut successor = rx.recv().unwrap_or_else(|_| {
                 Err(PropelError::Internal(
                     "the checkpoint's successor ended without a report".into(),
@@ -651,7 +653,7 @@ impl Inner {
         // reported beside what was made (the snapshot and the successor stay).
         let mut fork_error = None;
         let fork = || {
-            let plan = match plan {
+            let mut plan = match plan {
                 Some(p) => p,
                 None => self.plan(&m.id, false, Some(deadline), 0)?,
             };
@@ -670,7 +672,7 @@ impl Inner {
                 })
                 .collect();
             // Each fork takes over the room held for it.
-            self.start_all(specs, fork_rooms, &k)
+            self.start_all(specs, fork_rooms, &k, &mut plan)
         };
         let forks = if req.spawn == 0 {
             // With the successor's plan, which would keep the disk tier waiting.

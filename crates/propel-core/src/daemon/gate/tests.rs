@@ -13,11 +13,22 @@ impl Units {
         self.0
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
             .map(drop)
-            .map_err(|_| exhausted("units"))
+            .map_err(|_| short())
     }
     fn give(&self, gate: &Gate) {
         self.0.fetch_add(1, Ordering::SeqCst);
         gate.released();
+    }
+}
+
+/// A refusal as an admission words it: 1024 pages short.
+fn short() -> PropelError {
+    PropelError::CapacityExhausted {
+        unit: "pages".into(),
+        resource: "2 MiB hugepages".into(),
+        need: 1024,
+        available: 300,
+        retry_after_s: 2,
     }
 }
 
@@ -146,7 +157,7 @@ fn deadlines_end_the_wait_whether_blocked_or_queued() {
         .admit(|| {
             if tries.fetch_add(1, Ordering::SeqCst) == 0 {
                 u2.give(&g);
-                return Err(exhausted("units"));
+                return Err(short());
             }
             u2.take()
         })
@@ -208,4 +219,58 @@ fn a_stopped_waiter_leaves_the_queue_either_way() {
     assert_eq!(gate.waiters(), 0);
     assert_eq!(gate.lock().blocked, 0);
     gate.turn(None, false).unwrap().admit(|| Ok(())).unwrap();
+}
+
+/// A request that fails while queued (its deadline passed, or it had none) is told what the
+/// blocked request ahead of it is short of, in that one's unit; with nobody blocked, that it never
+/// got a turn. The shortfall goes with the last blocked turn.
+#[test]
+fn a_refusal_while_queued_names_the_shortfall_of_the_request_ahead() {
+    let g = Gate::new();
+    let u = Units::new(0);
+    // Behind a turn that is only busy: no shortfall to name.
+    let held = g.turn(None, false).unwrap();
+    let e = g.turn(soon(20), false).unwrap_err();
+    let PropelError::CapacityExhausted {
+        unit,
+        need,
+        available,
+        ..
+    } = &e
+    else {
+        panic!("{e}")
+    };
+    assert_eq!((unit.as_str(), *need, *available), ("instances", 1, 0), "{e}");
+    drop(held);
+
+    let head = {
+        let (g, u) = (g.clone(), u.clone());
+        std::thread::spawn(move || g.turn(soon(5000), false).unwrap().admit(|| u.take()))
+    };
+    until(|| g.lock().blocked == 1);
+    for e in [
+        g.turn(soon(30), false).unwrap_err(),
+        g.turn(None, false).unwrap_err(),
+    ] {
+        let PropelError::CapacityExhausted {
+            unit,
+            need,
+            available,
+            resource,
+            ..
+        } = &e
+        else {
+            panic!("{e}")
+        };
+        assert_eq!((unit.as_str(), *need, *available), ("pages", 1024, 300), "{e}");
+        assert!(resource.starts_with("2 MiB hugepages ("), "{e}");
+        assert!(resource.contains("the request ahead of it waits for this"), "{e}");
+        assert!(
+            e.to_string().contains("still queued") || e.to_string().contains("already queued"),
+            "{e}"
+        );
+    }
+    u.give(&g);
+    head.join().unwrap().unwrap();
+    assert_eq!(g.lock().short, None, "gone with the last blocked turn");
 }
