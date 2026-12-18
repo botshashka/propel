@@ -260,3 +260,44 @@ fn two_queued_spawns_never_wait_on_each_other() {
         m.teardown();
     }
 }
+
+/// Builds queue too (`wait_capacity_ms`), holding nothing: three of a 2 GiB server started
+/// together on a 6 GiB VM each get their turn, the older hot tiers making room; a build queued
+/// behind a spawn of a cached snapshot is admitted after it, and once that instance is killed a
+/// build blocked at the head goes on, evicting the queued spawn's idle tier if it must.
+#[test]
+fn queued_builds_take_their_turn_with_spawns() {
+    for backing in [MemoryBacking::Hugetlb2m, MemoryBacking::Uffd4k] {
+        let mut m = Model::new(6 * GIB, 410 * MIB, 0, backing, 2 * GIB);
+        for _ in 0..3 {
+            m.enqueue_build(true);
+        }
+        for i in 0..3 {
+            m.admit_head().unwrap();
+            m.check(&format!("build {i}"));
+        }
+        assert_eq!((m.queued(), m.snapshots().len()), (0, 3), "{backing:?}");
+        let newest = m.snapshots().into_iter().max_by_key(|s| s.created_at).unwrap().id;
+        m.enqueue(&newest).unwrap();
+        m.enqueue_build(true);
+        m.enqueue(&newest).unwrap();
+        m.admit_head().unwrap();
+        assert_eq!((m.instances(), m.queued()), (1, 2));
+        // Beside a live 2 GiB instance, a build's two VMs don't fit: it stays the head.
+        let e = m.admit_head().unwrap_err();
+        assert_eq!(e.code(), ErrorCode::CapacityExhausted, "{e}");
+        assert!(
+            e.to_string().starts_with("capacity exhausted: build RAM ("),
+            "{e}"
+        );
+        assert_eq!(m.queued(), 2);
+        m.kill(0);
+        m.admit_head().unwrap();
+        m.check("the queued build");
+        assert_eq!((m.snapshots().len(), m.queued()), (4, 1), "{backing:?}");
+        m.admit_head().unwrap();
+        m.check("the spawn behind it");
+        assert_eq!((m.instances(), m.queued()), (1, 0));
+        m.teardown();
+    }
+}

@@ -886,6 +886,25 @@ pub fn tmpfs_admits(meminfo: &str, outstanding: u64, bytes: u64) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 impl SystemHot {
+    /// [`HotEnv::room`], short of room evicting with `evict` (the daemon's own eviction, which
+    /// finishes pending disk tiers first) until it frees nothing more.
+    pub fn room_evicting(
+        &self,
+        parts: &[u64],
+        what: crate::instance::RamUse,
+        evict: &mut dyn FnMut(&PropelError) -> bool,
+    ) -> Result<Vec<Hold>> {
+        let holds: Vec<_> = parts
+            .iter()
+            .map(|&bytes| crate::instance::Reservation::Ram { bytes, fc_pid: None })
+            .collect();
+        let placeholders = crate::instance::with_eviction(
+            || crate::instance::linux::check_room(&self.store.run, 0, parts.iter().sum(), what, &holds),
+            evict,
+        )?;
+        Ok(placeholders.into_iter().map(Hold::new).collect())
+    }
+
     fn host_lock(&self) -> Result<std::fs::File> {
         linux::lock_blocking(&self.store.hot_lock())
     }
@@ -941,15 +960,9 @@ impl HotEnv for SystemHot {
         })
     }
     fn room(&self, parts: &[u64], what: crate::instance::RamUse) -> Result<Vec<Hold>> {
-        let holds: Vec<_> = parts
-            .iter()
-            .map(|&bytes| crate::instance::Reservation::Ram { bytes, fc_pid: None })
-            .collect();
-        let placeholders = crate::instance::with_eviction(
-            || crate::instance::linux::check_room(&self.store.run, 0, parts.iter().sum(), what, &holds),
-            |e| crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some(),
-        )?;
-        Ok(placeholders.into_iter().map(Hold::new).collect())
+        self.room_evicting(parts, what, &mut |e| {
+            crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some()
+        })
     }
     /// Whatever kind was released, pages the pool grew that no hot file or live instance needs
     /// go back.

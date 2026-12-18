@@ -68,7 +68,8 @@ fn a_running_daemon_on_its_socket_needs_no_token() {
             "guest.renew_entropy",
             "instances.metadata",
             "networks",
-            "plugins.resolve"
+            "plugins.resolve",
+            "snapshots.wait_capacity"
         ])
     );
 }

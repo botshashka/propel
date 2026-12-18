@@ -305,3 +305,175 @@ fn a_refusal_while_queued_names_the_shortfall_of_the_request_ahead() {
     head.join().unwrap().unwrap();
     assert!(g.lock().short.is_empty(), "gone with the blocked turns");
 }
+
+#[test]
+fn a_deadline_is_none_for_no_wait_and_never_overflows() {
+    assert!(deadline(0).is_none());
+    let t = Instant::now();
+    let d = deadline(1_000).unwrap();
+    assert!(d >= t + Duration::from_millis(1_000) && d <= Instant::now() + Duration::from_millis(1_000));
+    // Longer than the clock counts: no panic, just a wait that never ends.
+    assert!(deadline(u64::MAX).unwrap() > Instant::now() + Duration::from_secs(100 * 365 * 86_400));
+}
+
+#[test]
+fn a_wait_says_what_it_waits_for() {
+    assert_eq!(
+        Wait::Short(&short()).line(),
+        "waiting for room: needs 1024 pages, 300 pages available"
+    );
+    assert_eq!(
+        Wait::Behind(&short()).line(),
+        "waiting for room: queued behind a request that needs 1024 pages, 300 pages available"
+    );
+    assert_eq!(
+        Wait::Short(&PropelError::Internal("x".into())).line(),
+        "waiting for room"
+    );
+}
+
+/// A build's admission of `units` through gate `g` until `deadline`: what it was told while it
+/// waited, and its holds (each gives its unit back when dropped, as a VM's room does).
+fn build_admits(
+    g: &Arc<Gate>,
+    u: &Arc<Units>,
+    deadline: Option<Instant>,
+) -> (Result<Vec<Hold>>, Vec<String>) {
+    use crate::build::Admission;
+    /// A unit held until dropped (without a release of its own: the admission's hold sends it).
+    struct Unit(Arc<Units>);
+    impl Drop for Unit {
+        fn drop(&mut self) {
+            self.0.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let a = BuildAdmission {
+        gate: g.clone(),
+        deadline,
+    };
+    let mut told = Vec::new();
+    let r = a.admit(
+        &mut || u.take().map(|()| vec![Hold::new(Unit(u.clone()))]),
+        &mut |l| told.push(l),
+    );
+    (r, told)
+}
+
+/// A build short of room waits in the gate, says so once, and goes on once room is released; its
+/// holds wake a blocked head when they go. Without a deadline it is refused at once, silently;
+/// past it, with its own shortfall.
+#[test]
+fn a_build_waits_for_room_and_its_room_wakes_the_head_when_it_goes() {
+    let g = Gate::new();
+    let u = Units::new(0);
+    let build = {
+        let (g, u) = (g.clone(), u.clone());
+        std::thread::spawn(move || build_admits(&g, &u, soon(5_000)))
+    };
+    until(|| g.lock().blocked == 1);
+    // A release that frees nothing: it tries again and still waits, telling nobody again.
+    g.released();
+    u.give(&g);
+    let (holds, told) = build.join().unwrap();
+    let holds = holds.unwrap();
+    assert_eq!(told, ["waiting for room: needs 1024 pages, 300 pages available"]);
+    assert_eq!(g.waiters(), 0);
+
+    // A spawn blocked behind the build's room is let in when the build's VM goes.
+    let head = {
+        let (g, u) = (g.clone(), u.clone());
+        std::thread::spawn(move || g.turn(soon(5_000), false).unwrap().admit(|| u.take()))
+    };
+    until(|| g.lock().blocked == 1);
+    drop(holds);
+    head.join().unwrap().unwrap();
+
+    // No deadline: today's instant refusal, nothing said.
+    let t = Instant::now();
+    let (r, told) = build_admits(&g, &u, None);
+    assert_eq!(r.unwrap_err(), short());
+    assert!(told.is_empty() && t.elapsed() < Duration::from_millis(100));
+    // Past its deadline: its own shortfall, out of the queue.
+    let t = Instant::now();
+    let (r, told) = build_admits(&g, &u, soon(60));
+    assert_eq!(r.unwrap_err(), short());
+    assert!(t.elapsed() >= Duration::from_millis(60));
+    assert_eq!(told.len(), 1);
+    assert_eq!((g.waiters(), g.lock().blocked), (0, 0));
+}
+
+/// Builds and spawns share one queue: a build queued behind a blocked spawn says what that one
+/// waits for and is admitted before a spawn that came after it.
+#[test]
+fn builds_and_spawns_are_admitted_in_arrival_order() {
+    let g = Gate::new();
+    let u = Units::new(0);
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let spawn = |name: &'static str| {
+        let (g, u, order) = (g.clone(), u.clone(), order.clone());
+        std::thread::spawn(move || {
+            let r = g.turn(soon(5_000), false).unwrap().admit(|| u.take());
+            order.lock().unwrap().push(name);
+            r
+        })
+    };
+    let head = spawn("head");
+    until(|| g.lock().blocked == 1);
+    let build = {
+        let (g, u, order) = (g.clone(), u.clone(), order.clone());
+        std::thread::spawn(move || {
+            let r = build_admits(&g, &u, soon(5_000));
+            order.lock().unwrap().push("build");
+            r
+        })
+    };
+    until(|| g.waiters() == 2);
+    let later = spawn("later");
+    until(|| g.waiters() == 3);
+    for _ in 0..3 {
+        u.give(&g);
+        until(|| u.0.load(Ordering::SeqCst) == 0);
+    }
+    head.join().unwrap().unwrap();
+    let (holds, told) = build.join().unwrap();
+    later.join().unwrap().unwrap();
+    assert_eq!(*order.lock().unwrap(), ["head", "build", "later"]);
+    assert_eq!(
+        told,
+        ["waiting for room: queued behind a request that needs 1024 pages, 300 pages available"]
+    );
+    assert_eq!(holds.unwrap().len(), 1);
+}
+
+/// A build whose client went away leaves the queue, whether it waited for its turn or for room.
+#[test]
+fn a_cancelled_build_leaves_the_queue() {
+    let g = Gate::new();
+    let u = Units::new(0);
+    for blocked_ahead in [true, false] {
+        let head = blocked_ahead.then(|| {
+            let (g, u) = (g.clone(), u.clone());
+            std::thread::spawn(move || g.turn(soon(5_000), false).unwrap().admit(|| u.take()))
+        });
+        if blocked_ahead {
+            until(|| g.lock().blocked == 1);
+        }
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let build = {
+            let (g, u, f) = (g.clone(), u.clone(), flag.clone());
+            std::thread::spawn(move || crate::boot::with_cancel(f, || build_admits(&g, &u, soon(5_000))))
+        };
+        until(|| g.lock().blocked == 1 && g.waiters() == 1 + u32::from(blocked_ahead));
+        flag.store(true, Ordering::SeqCst);
+        let (r, told) = build.join().unwrap();
+        let e = r.unwrap_err();
+        assert!(e.to_string().contains("while queued for capacity"), "{e}");
+        assert_eq!(told.len(), 1);
+        assert_eq!(g.waiters(), u32::from(blocked_ahead));
+        if let Some(h) = head {
+            u.give(&g);
+            h.join().unwrap().unwrap();
+        }
+    }
+    assert_eq!((g.waiters(), g.lock().blocked), (0, 0));
+}

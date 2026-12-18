@@ -11,7 +11,9 @@
 #                              #   instance still ready), a spawn beside a concurrent zstd, a
 #                              #   simulated VM reboot (/run and the pool gone; TIGHT_REBOOTS,
 #                              #   3) and the cold re-warm after each (the daemon start's
-#                              #   pre-warm, or the spawn's). Throughout: MemAvailable ≥ 256 MiB (sampled
+#                              #   pre-warm, or the spawn's), two builds started together
+#                              #   (--wait-capacity: one waits for the other's room, both
+#                              #   finish). Throughout: MemAvailable ≥ 256 MiB (sampled
 #                              #   every 100 ms), no OOM kill (/proc/vmstat); at the end the pool holds
 #                              #   only what the hot files left need.
 #
@@ -162,7 +164,7 @@ refused_or_done() {
 
 cmd_tight() {
   local a b c f id vol=itt-world hp_boot oom0 ev snap fork hib min hot_left total grown since
-  local i t0 line rewarm pre
+  local i t0 line rewarm pre waited pids
   daemon_flags
   trap 'ramwatch_down; balloon_down; swaps_on; sp kill --all > /dev/null 2>&1; sp volumes rm --force itt-world > /dev/null 2>&1; shm_back; true' EXIT
   a=$(jq -r .id "$IT/build.json")
@@ -279,6 +281,25 @@ cmd_tight() {
     kill_checked "$f"
   done
 
+  # 6b. Two builds started together (a 6 GiB Mac once refused all but one of them at once): both
+  # VMs' RAM doesn't fit twice, so one waits in the capacity queue, says so once, and goes on
+  # when the other's room (and then its new hot tier, its disk tier finished) is freed.
+  pids=()
+  for i in 4 5; do
+    sp --json build "$(cat "$IT/recipe-dir")" --force --wait-capacity 15m > "$IT/itt-build$i.json" \
+      2> "$IT/itt-build$i.err" < /dev/null &
+    pids+=($!)
+  done
+  for i in 0 1; do
+    wait "${pids[$i]}" || { cat "$IT/itt-build$((i + 4)).err" >&2; die "IT-tight: build $((i + 4)) of two at once failed"; }
+  done
+  waited=$(cat "$IT/itt-build4.err" "$IT/itt-build5.err" | grep -c 'waiting for room: ' || true)
+  [ "$waited" -ge 1 ] || { cat "$IT/itt-build4.err" "$IT/itt-build5.err" >&2; die "IT-tight: neither build waited for room"; }
+  for i in 4 5; do
+    disk_ready "$(jq -r .id "$IT/itt-build$i.json")"
+  done
+  log "IT-tight: two builds at once both finished ($waited wait(s) for room): $(grep -h 'waiting for room: ' "$IT"/itt-build[45].err | head -1)"
+
   # 7. Clean up; the pool holds what the hot files left need, and nothing Propel forgot.
   # Every snapshot but the build's (the two builds', the checkpoints').
   for id in $(sp --json snapshots ls | jq -r --arg a "$a" '.[] | select(.id != $a) | .id'); do
@@ -302,6 +323,7 @@ cmd_tight() {
   trap - EXIT
   jq -nc --arg runner "${RUNNER_LABEL:-local}" --argjson min "$min" --argjson ev "$ev" \
     --arg snap "$snap" --arg fork "$fork" --arg hib "$hib" \
-    '{it: "tight", runner: $runner, min_mem_available_mib: $min, build_evictions: $ev, snap: $snap, fork: $fork, hibernate: $hib}' >> "$IT/results.jsonl"
+    --argjson waited "$waited" \
+    '{it: "tight", runner: $runner, min_mem_available_mib: $min, build_evictions: $ev, snap: $snap, fork: $fork, hibernate: $hib, concurrent_build_waits: $waited}' >> "$IT/results.jsonl"
   log "IT-tight: MemAvailable ≥ $min MiB throughout, no OOM kill; snap $snap, --fork 1 $fork, hibernate $hib"
 }

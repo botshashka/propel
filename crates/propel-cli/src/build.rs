@@ -186,6 +186,7 @@ pub fn request(a: &BuildArgs, l: &Loaded, inputs: Option<UploadedInputs>) -> Res
         lock: l.lock.as_ref().map(to_json).transpose()?,
         origin: Some(l.origin.clone()),
         inputs,
+        wait_capacity_ms: a.wait_capacity.map_or(0, |d| d.as_millis()),
     })
 }
 

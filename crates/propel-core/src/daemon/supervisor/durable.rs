@@ -1102,8 +1102,7 @@ impl Inner {
             Err(e) => return Err(e),
         };
         let started = instance::mono_ns();
-        let deadline =
-            (req.wait_capacity_ms > 0).then(|| Instant::now() + Duration::from_millis(req.wait_capacity_ms));
+        let deadline = crate::daemon::gate::deadline(req.wait_capacity_ms);
         if let Some(l) = &taken {
             // Saved above, so this save is quick; a volume made for this spawn stays if it fails
             // (only `volumes rm` deletes one).

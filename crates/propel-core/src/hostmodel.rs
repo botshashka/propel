@@ -14,9 +14,10 @@
 //! and no hot tier a live instance maps is ever evicted.
 //!
 //! Spawns also queue (`--wait-capacity`): planned, their record `queued`, holding nothing, until
-//! the head of the queue takes its turn ([`Model::admit_head`]). The liveness property: the head
-//! is never refused room that only the hot tiers of requests queued behind it hold — a queued
-//! request holds nothing the head needs, else both would wait until the later one's deadline.
+//! the head of the queue takes its turn ([`Model::admit_head`]); so do builds
+//! (`wait_capacity_ms`), holding nothing at all. The liveness property: the head is never refused
+//! room that only the hot tiers of requests queued behind it hold — a queued request holds
+//! nothing the head needs, else both would wait until the later one's deadline.
 
 use crate::hugepool::{PAGE_BYTES, PoolSys};
 use crate::instance::{RamUse, Reservation};
@@ -226,13 +227,27 @@ impl Holder {
     }
 }
 
-/// A spawn waiting in the capacity gate: planned, its record `queued` (live: `lock`), holding
-/// nothing else.
+/// A request waiting in the capacity gate.
 #[derive(Debug)]
-struct Queued {
-    id: String,
-    snapshot: String,
-    lock: std::fs::File,
+enum Queued {
+    /// A spawn: planned, its record `queued` (live: `lock`), holding nothing else.
+    Spawn {
+        id: String,
+        snapshot: String,
+        lock: std::fs::File,
+    },
+    /// A build (its snapshot `durable` or not): resolved and packed, holding nothing.
+    Build { durable: bool },
+}
+
+impl Queued {
+    /// The snapshot a queued spawn restores (none for a build).
+    fn snapshot(&self) -> Option<&str> {
+        match self {
+            Queued::Spawn { snapshot, .. } => Some(snapshot),
+            Queued::Build { .. } => None,
+        }
+    }
 }
 
 /// What a step did, for the log a failure prints.
@@ -587,7 +602,7 @@ impl Model {
             propel_proto::api::InstanceState::Starting,
             true,
         );
-        self.queue.push_back(Queued {
+        self.queue.push_back(Queued::Spawn {
             id,
             snapshot: snap.to_owned(),
             lock,
@@ -595,13 +610,35 @@ impl Model {
         Ok(())
     }
 
+    /// `POST /v1/snapshots` with `wait_capacity_ms` behind other waiters: it waits for its turn
+    /// holding nothing.
+    pub fn enqueue_build(&mut self, durable: bool) {
+        self.queue.push_back(Queued::Build { durable });
+    }
+
     /// The head of the queue takes its turn: its hot tier pinned again (re-warmed if it was
     /// evicted while it queued), then its instance admitted. Refused, it stays the head; its
     /// refusal must be one the requests queued behind it couldn't have helped
     /// ([`Model::check_head_refusal`]).
     pub fn admit_head(&mut self) -> Result<()> {
-        let Some(snap) = self.queue.front().map(|q| q.snapshot.clone()) else {
+        let Some(head) = self.queue.front() else {
             return Ok(());
+        };
+        let snap = match head {
+            Queued::Spawn { snapshot, .. } => snapshot.clone(),
+            &Queued::Build { durable } => {
+                // Its VMs admitted, run and gone, then its hot tier (as [`Model::build`]).
+                return match self.build(durable) {
+                    Ok(_) => {
+                        self.queue.pop_front();
+                        Ok(())
+                    }
+                    Err(e) => {
+                        self.check_head_refusal("", &e);
+                        Err(e)
+                    }
+                };
+            }
         };
         match self.warm_and_admit(&snap) {
             Ok(false) => {
@@ -609,15 +646,17 @@ impl Model {
                 Ok(())
             }
             Ok(true) => {
-                let q = self.queue.pop_front().expect("the head");
-                crate::instance::testing::set_record(&self.store.instances(), &q.id, |r| {
+                let Some(Queued::Spawn { id, snapshot, lock }) = self.queue.pop_front() else {
+                    unreachable!("the head is a spawn");
+                };
+                crate::instance::testing::set_record(&self.store.instances(), &id, |r| {
                     r.queued = false;
                     r.instance.state = propel_proto::api::InstanceState::Ready;
                 });
                 self.holders.push(Holder {
                     res: self.reservation(),
                     consumed: 0,
-                    instance: Some((q.id, q.snapshot, q.lock)),
+                    instance: Some((id, snapshot, lock)),
                 });
                 Ok(())
             }
@@ -628,7 +667,7 @@ impl Model {
         }
     }
 
-    /// The liveness property: the head of the queue (restoring `head`) refused `e` while the
+    /// The liveness property: the head of the queue (restoring `head`, `""` for a build) refused `e` while the
     /// idle hot tiers left (none a live instance maps, its own aside) could cover the shortfall
     /// and some of them are only queued requests' — it waited on a request that waits on it.
     /// Which tiers can go is the daemon's rule; which are idle is the model's own truth (its
@@ -653,7 +692,7 @@ impl Model {
         let queued: Vec<&str> = idle
             .iter()
             .map(|m| m.id.as_str())
-            .filter(|id| self.queue.iter().any(|q| q.snapshot == *id))
+            .filter(|id| self.queue.iter().any(|q| q.snapshot() == Some(*id)))
             .collect();
         assert!(
             idle_mib < short || queued.is_empty(),
@@ -663,22 +702,22 @@ impl Model {
         );
     }
 
-    /// A queued spawn whose `--wait-capacity` ran out (or whose client went away) leaves.
+    /// A queued request whose `--wait-capacity` ran out (or whose client went away) leaves.
     pub fn give_up(&mut self, i: usize) {
-        if let Some(q) = self.queue.remove(i) {
-            drop(q.lock);
-            let _ = std::fs::remove_dir_all(self.store.instances().join(&q.id));
+        if let Some(Queued::Spawn { id, lock, .. }) = self.queue.remove(i) {
+            drop(lock);
+            let _ = std::fs::remove_dir_all(self.store.instances().join(&id));
         }
     }
 
-    /// Every queued spawn leaves.
+    /// Every queued request leaves.
     fn drain_queue(&mut self) {
         while !self.queue.is_empty() {
             self.give_up(0);
         }
     }
 
-    /// Spawns queued for capacity.
+    /// Requests queued for capacity.
     pub fn queued(&self) -> usize {
         self.queue.len()
     }
@@ -907,14 +946,18 @@ impl Model {
                 None => return Outcome::Skipped,
             },
             32..36 => match pick_snap(rng) {
-                Some(s) => (format!("queue a spawn of {s}"), self.enqueue(&s)),
-                None => return Outcome::Skipped,
+                Some(s) if rng.chance(75) => (format!("queue a spawn of {s}"), self.enqueue(&s)),
+                _ => {
+                    let durable = rng.chance(85);
+                    self.enqueue_build(durable);
+                    (format!("queue a build (durable: {durable})"), Ok(()))
+                }
             },
             36..40 if !self.queue.is_empty() => {
                 if rng.chance(15) {
                     let i = rng.below(self.queue.len() as u64) as usize;
                     self.give_up(i);
-                    (format!("queued spawn {i} gives up"), Ok(()))
+                    (format!("queued request {i} gives up"), Ok(()))
                 } else {
                     ("the head of the queue takes its turn".into(), self.admit_head())
                 }

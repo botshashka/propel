@@ -174,8 +174,8 @@ curl -N --unix-socket /run/propel/propel.sock 'http://propel/v1/instances/ins_01
   `invalid_argument` (`"PUT is not allowed on /v1/health"`). This is the one response whose HTTP
   status doesn't come from its code's mapping (`invalid_argument` maps to 400).
 - The daemon has no request timeout of its own. Long requests, such as a blocking build or a spawn
-  that waits for capacity, are bounded by their own `timeout_ms` / `wait_capacity_ms` and by the
-  client's timeout. The CLI allows 600 s for a plain call (6 h for a push, a pull or a warm) and
+  or build that waits for capacity, are bounded by their own `timeout_ms` / `wait_capacity_ms` and
+  by the client's timeout. The CLI allows 600 s for a plain call (6 h for a push, a pull or a warm) and
   60 s of silence on a stream; a spawn whose client gives up is cancelled (below).
 
 ## Streaming (NDJSON)
@@ -316,7 +316,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `name_conflict` | 409 | 2 `*` | no | `{name}` |
 | `snapshot_stale` | 409 | 6 | no | `{snapshot_id, mismatch: [field], reasons: [IneligibleReason]}` |
 | `unsupported_snapshot` | 409 `*` | 6 | no | same as `snapshot_stale` |
-| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM), `slots` or `instances` (queued spawns). A request refused while queued behind another that is short (its `wait_capacity_ms` ran out, or it had none) reports that one's shortfall, in its unit; `instances` (`need` 1, `available` 0) when the one ahead was only admitting |
+| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM), `slots` or `instances` (queued requests). A request refused while queued behind another that is short (its `wait_capacity_ms` ran out, or it had none) reports that one's shortfall, in its unit; `instances` (`need` 1, `available` 0) when the one ahead was only admitting. A RAM `resource` says what the need is made of: `build RAM (4112 MiB for it + 512 MiB kept free for the host)`, with `+ N MiB running guests may still claim` when live 4 KiB guests haven't touched all of theirs |
 | `env_unsupported` | 501 | 8 | no | `{remedy}` when there is one |
 | `not_implemented` | 501 | 8 `*` | no | `{feature, available_in}` |
 | `boot_failed` | 500 `*` | 9 | no | `{log_tail: [string]}` when there is a log tail |
@@ -410,6 +410,7 @@ as an empty list).
 | `networks` | `/v1/networks`: one-way [network groups](#network-groups) | yes | yes |
 | `plugins.resolve` | `POST /v1/plugins/resolve` | yes | yes |
 | `snapshots.remote` | remote tiers: push, pull and restores paged from an [object store](#object-store) | yes | no |
+| `snapshots.wait_capacity` | `wait_capacity_ms` on `POST /v1/snapshots`: a build [waits for room](#waiting-for-room) | yes | yes |
 | `volumes` | volumes made and used (`POST /v1/volumes`, a spawn's volume), hibernate, wake and [wake on join](#wake-on-join); listing and deleting volumes works on every backend | yes | no |
 
 What gVisor lacks is exactly what a gVisor daemon refuses with `env_unsupported`: the daemon
@@ -487,7 +488,8 @@ resident agent). On a Linux host with `--host http://127.0.0.1:7171`:
   "engine": {"version": "0.2.0", "build_id": "1e7c19e00000"},
   "backend": "firecracker",
   "features": ["blobs", "guest.renew_entropy", "instances.checkpoint", "instances.clock_offset",
-               "instances.metadata", "networks", "plugins.resolve", "snapshots.remote", "volumes"]
+               "instances.metadata", "networks", "plugins.resolve", "snapshots.remote",
+               "snapshots.wait_capacity", "volumes"]
 }
 ```
 
@@ -589,7 +591,7 @@ elsewhere).
 | `GET /v1/blobs/sha256:{hex}` | — | `200` the blob's bytes | `400` malformed digest, `404` absent |
 | `POST /v1/blobs` | raw bytes + `Propel-Sha256` header | `201` `{"sha256","bytes"}` | `400` missing header or hash mismatch, `409 in_use` |
 | `POST /v1/plugins/resolve` | [ResolvePluginsRequest](#post-v1pluginsresolve) | `200` [ResolvePluginsResponse](#post-v1pluginsresolve) | `400` (a malformed request, a local path), `422 recipe_invalid` (an unknown project or version, a bad `lock`), `409 in_use`, `503 download_failed` |
-| `POST /v1/snapshots` | [CreateSnapshotRequest](#post-v1snapshots) | `201` Snapshot, `200` Snapshot with `cached: true`, or an NDJSON stream | `422 recipe_invalid`, `400`, `409 in_use`, `503 download_failed`, `500 boot_failed` / `step_failed` |
+| `POST /v1/snapshots` | [CreateSnapshotRequest](#post-v1snapshots) | `201` Snapshot, `200` Snapshot with `cached: true`, or an NDJSON stream | `422 recipe_invalid`, `400`, `409 in_use`, `503 capacity_exhausted` / `download_failed`, `500 boot_failed` / `step_failed` |
 | `GET /v1/snapshots` | — | `200` `[Snapshot]` | |
 | `GET /v1/snapshots/{id}` | — | `200` Snapshot | `404` |
 | `DELETE /v1/snapshots/{id}` | `?force=true` | `200` `{"removed":[id],"freed_bytes"}` | `409 in_use`, `404` |
@@ -758,6 +760,7 @@ Builds a snapshot: resolve → bake (cached) → boot → warmup → settle → 
 | `lock` | object or string | none | the client's `propel.lock`, as JSON or as its TOML text. It pins remote inputs. Without it, a pinned server build whose jar the store has resolves with no network all the same ([recipe.md](recipe.md#how-inputs-are-resolved)) |
 | `origin` | string | none | the recipe's path on the client, used in messages |
 | `inputs` | object | none | the recipe's local inputs, uploaded as blobs first (below) |
+| `wait_capacity_ms` | integer | `0` | `0`: when there is no room for one of the build's VMs, fail at once with `503 capacity_exhausted`. `> 0`: wait for room, queued in FIFO order with spawns, for up to this long from the request's arrival, then fail the same way ([below](#waiting-for-room)). Only a daemon with the [`snapshots.wait_capacity`](#capabilities-features) feature knows the field: an older one refuses it as unknown |
 
 `inputs` (`UploadedInputs`, strict) maps the recipe's array indexes, written as JSON object keys,
 to blob digests:
@@ -774,6 +777,36 @@ fails with `400 invalid_argument`: `inputs.files[0]: missing`, or `blob sha256:�
 
 ```json
 {"recipe": "[server]\ntype = \"paper@26.3#273\"\neula = true\n", "name": "lp-demo", "store": "disk"}
+```
+
+##### Waiting for room
+
+A build boots up to two VMs: the bake's (the guest's memory) unless its image is cached, then the
+snapshot's (the guest's memory and 16 MiB for its state, plus as much again for the staging copy
+of its memory). Each is admitted against RAM just before it boots, after the resolve, the
+downloads and the packing, which run beside other requests. Short of room, idle hot tiers are
+evicted first, as for a spawn. If that is not enough:
+
+- with `wait_capacity_ms: 0`, the build fails at once with `capacity_exhausted` (a `503`, or a
+  stream's `error` line), its `details` the shortfall (`resource` starts with `build RAM`, `unit`
+  `MiB`). So does a build that would only queue behind a request already waiting for room;
+- otherwise it waits in the daemon's capacity queue, in arrival order with spawns (counted in
+  Health's `capacity_waiters`), and retries whenever room is freed. One deadline,
+  `wait_capacity_ms` from the request's arrival, covers both VMs. Each time a streaming build
+  starts to wait, it sends one `progress` line saying what for, in the phase it waits in (`bake`
+  or `boot`), then only keepalives until it goes on:
+  `{"event":"progress","phase":"boot","msg":"waiting for room: needs 4624 MiB, 1280 MiB available"}`
+  (`queued behind a request that needs …` when it waits behind another). At the deadline it fails
+  with `capacity_exhausted` and the shortfall it last met: its own, or, still queued, that of the
+  request ahead of it (as a spawn's). A client that goes away while the build waits takes it out
+  of the queue.
+
+```json
+{"error": {"code": "capacity_exhausted",
+  "message": "capacity exhausted: build RAM (4112 MiB for it + 512 MiB kept free for the host) needs 4624 MiB, 1280 MiB available",
+  "retryable": true,
+  "details": {"resource": "build RAM (4112 MiB for it + 512 MiB kept free for the host)",
+              "unit": "MiB", "need": 4624, "available": 1280, "retry_after_s": 1}}}
 ```
 
 **Response (blocking):** `201` and the new Snapshot. If a cached snapshot was returned, the status
@@ -1926,7 +1959,7 @@ matched.
 | `pid` | integer, optional | the daemon's pid |
 | `max_instances` | integer, optional | the concurrency cap |
 | `max_asleep` | integer, optional | the most wake-on-join gateways at once (`--max-asleep`) |
-| `capacity_waiters` | integer, optional | spawns queued for capacity (`wait_capacity_ms`) |
+| `capacity_waiters` | integer, optional | spawns and builds queued for capacity (`wait_capacity_ms`) |
 | `disk_tiers_pending` | integer, optional | disk tiers still being written in the background |
 | `reconcile` | object, optional | what the startup reconcile cleaned up after the previous daemon (below) |
 | `remote` | object, optional | the [object store](#object-store), absent without one: `{store, prefix, signed, host_id, pushes_pending, leases}` (`pushes_pending`: background pushes queued or waiting to retry; `leases`: the remote leases this host renews) |

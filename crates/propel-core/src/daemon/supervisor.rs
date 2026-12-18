@@ -12,6 +12,10 @@
 //! `KVM_EXIT_FAIL_ENTRY` (runner-images #15441) is retried once. An exited instance (`crashed`, or `failed` before it was ready) stays listed
 //! in a ring of the last [`EXITED_KEPT`]; a killed one is gone.
 //!
+//! **Builds** run on their request's thread. Each VM's RAM is admitted under a turn of the same
+//! gate ([`BuildAdmission`]: waiting for room until the request's `wait_capacity_ms`), short of
+//! room evicting idle hot tiers as a spawn does ([`BuildHot`]).
+//!
 //! **Kill** sets the instance's stop flag (checked by every restore step, the gate and the
 //! monitor loop) and joins its thread: when `kill` returns, the VM is reaped and its slot and
 //! reservation released. **Reset** reserves the instance's slot for its successor and takes a
@@ -30,7 +34,7 @@ mod remote;
 
 use super::convert;
 use super::disk::DiskJobs;
-use super::gate::{Gate, Turn};
+use super::gate::{BuildAdmission, Gate, Turn, deadline};
 use super::handoff;
 use super::pool::{LeaseRequest, PoolConfig, Reserved, SlotPool};
 use super::{Backend, OpenBlob};
@@ -325,6 +329,47 @@ impl Plan {
 impl Drop for Plan {
     fn drop(&mut self) {
         self.unpin();
+    }
+}
+
+/// A build's hot tier: the daemon's [`SystemHot`], but short of RAM for a VM it evicts as a
+/// spawn does ([`Inner::evict_idle_hot`]: an idle hot tier whose disk tier is still being
+/// written is finished first), so Propel's own cache never refuses a build either.
+struct BuildHot<'a>(&'a Inner);
+
+impl snapshots::hot::HotEnv for BuildHot<'_> {
+    fn mount(&self, kind: &crate::manifest::HotKind) -> Result<()> {
+        self.0.hot_env().mount(kind)
+    }
+    fn check(&self, kind: &crate::manifest::HotKind) -> Result<()> {
+        self.0.hot_env().check(kind)
+    }
+    fn create(
+        &self,
+        kind: &crate::manifest::HotKind,
+        path: &Path,
+        bytes: u64,
+    ) -> Result<snapshots::hot::HotFile> {
+        self.0.hot_env().create(kind, path, bytes)
+    }
+    fn release(&self, kind: &crate::manifest::HotKind) {
+        self.0.hot_env().release(kind);
+    }
+    fn stage(&self, path: &Path, bytes: u64) -> Result<bool> {
+        self.0.hot_env().stage(path, bytes)
+    }
+    fn stage_ahead(
+        &self,
+        path: &Path,
+        bytes: u64,
+        room: Option<snapshots::hot::Hold>,
+    ) -> snapshots::hot::Staging {
+        self.0.hot_env().stage_ahead(path, bytes, room)
+    }
+    fn room(&self, parts: &[u64], what: instance::RamUse) -> Result<Vec<snapshots::hot::Hold>> {
+        self.0
+            .hot_env()
+            .room_evicting(parts, what, &mut |e| self.0.evict_idle_hot(&[], e))
     }
 }
 
@@ -742,7 +787,7 @@ impl Inner {
             if !rebuild_stale || m.lifecycle == crate::manifest::Lifecycle::Durable {
                 el.into_result(&m.id)?;
             }
-            m = self.rebuild(&m)?;
+            m = self.rebuild(&m, deadline)?;
         }
         // Disk tiers being compressed wait until the restores are in (not across a rebuild's
         // bake); one short of room finishes them anyway ([`Inner::evict_idle_hot`]).
@@ -903,7 +948,8 @@ impl Inner {
         &'a self,
         http: &'a crate::assets::download::Http,
         hv: &'a crate::fc::vm::Firecracker,
-        env: &'a SystemHot,
+        env: &'a BuildHot<'a>,
+        admission: &'a BuildAdmission,
     ) -> crate::build::Builder<'a> {
         crate::build::Builder {
             store: &self.cfg.store,
@@ -918,6 +964,7 @@ impl Inner {
             host: &self.cfg.host,
             hot_kind: self.cfg.backing.hot_kind(),
             hot_env: env,
+            admission: Some(admission),
             defer_disk_tier: true,
         }
     }
@@ -1019,12 +1066,17 @@ impl Inner {
         )
     }
 
-    /// `--rebuild-stale`: a fresh snapshot of the stale one's recorded recipe.
-    fn rebuild(&self, stale: &Manifest) -> Result<Manifest> {
+    /// `--rebuild-stale`: a fresh snapshot of the stale one's recorded recipe, waiting for room
+    /// until the spawn's `deadline`.
+    fn rebuild(&self, stale: &Manifest, deadline: Option<Instant>) -> Result<Manifest> {
         let http = crate::assets::download::Http::new(self.cfg.transport.clone());
         let hv = self.hypervisor();
-        let env = self.hot_env();
-        let b = self.builder(&http, &hv, &env);
+        let env = BuildHot(self);
+        let admission = BuildAdmission {
+            gate: self.gate.clone(),
+            deadline,
+        };
+        let b = self.builder(&http, &hv, &env, &admission);
         crate::logln!(
             "propel-engine serve: {} is stale here; rebuilding it from its recorded recipe",
             stale.id
@@ -1665,7 +1717,7 @@ impl Reporter {
 const RUSH_WAIT: Duration = Duration::from_secs(20);
 
 /// Tracks one build in `builds`, runs `f` under `cancel`, and signals both `builds_done` and the
-/// capacity `gate` once it finishes so queued spawns retry with the freed room.
+/// capacity `gate` once it finishes so queued requests retry with the freed room.
 fn run_build<T>(
     builds: &Mutex<BTreeMap<u64, Arc<AtomicBool>>>,
     next_build: &AtomicU64,
@@ -1789,6 +1841,11 @@ impl Backend for Supervisor {
         progress: &mut dyn FnMut(BuildPhase, String),
         cancel: Arc<AtomicBool>,
     ) -> Result<Snapshot> {
+        // From the request's arrival: both of its VMs' admissions wait at most until then.
+        let admission = BuildAdmission {
+            gate: self.inner.gate.clone(),
+            deadline: deadline(req.wait_capacity_ms),
+        };
         let inner = &self.inner;
         let origin = req.origin.as_deref();
         let recipe = convert::recipe(&req.recipe, origin)?;
@@ -1808,8 +1865,8 @@ impl Backend for Supervisor {
         };
         let http = crate::assets::download::Http::new(inner.cfg.transport.clone());
         let hv = inner.hypervisor();
-        let env = inner.hot_env();
-        let b = inner.builder(&http, &hv, &env);
+        let env = BuildHot(inner);
+        let b = inner.builder(&http, &hv, &env, &admission);
         let built = inner.as_build(cancel, || {
             b.build(
                 crate::build::BuildInput {
@@ -2015,8 +2072,7 @@ impl Backend for Supervisor {
             wait_ready: req.wait == WaitMode::Ready,
             timeout_ms: req.timeout_ms,
             started_mono_ns: instance::mono_ns(),
-            deadline: (req.wait_capacity_ms > 0)
-                .then(|| Instant::now() + Duration::from_millis(req.wait_capacity_ms)),
+            deadline: deadline(req.wait_capacity_ms),
         };
         if let Some(n) = &req.name {
             crate::build::check_name(n)?;

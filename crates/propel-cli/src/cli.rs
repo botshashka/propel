@@ -288,6 +288,9 @@ pub struct BuildArgs {
     /// Overrides the recipe's `snapshot.max_age`.
     #[arg(long, value_name = "DUR")]
     pub max_age: Option<HumanDuration>,
+    /// Queue for room to boot the build's VMs instead of failing with exit 7.
+    #[arg(long, value_name = "DUR")]
+    pub wait_capacity: Option<HumanDuration>,
 }
 
 impl BuildArgs {

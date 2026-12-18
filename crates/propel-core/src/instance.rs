@@ -783,19 +783,24 @@ impl RamUse {
 }
 
 /// Whether RAM admits `bytes` more for `what`: `MemAvailable` must cover it, every live guest's
-/// unconsumed promise and the headroom. A refusal counts MiB and says what it is made of.
+/// unconsumed promise and the headroom. A refusal counts MiB and says what it is made of
+/// (`build RAM (4112 MiB for it + 512 MiB kept free for the host)`), the running guests' share
+/// only when there is one.
 pub fn ram_admits(mem_available: u64, outstanding: u64, bytes: u64, what: RamUse) -> Result<()> {
     let need = bytes + outstanding + (RAM_HEADROOM_MIB << 20);
     if mem_available >= need {
         return Ok(());
     }
+    let promised = match outstanding.div_ceil(1 << 20) {
+        0 => String::new(),
+        mib => format!(" + {mib} MiB running guests may still claim"),
+    };
     Err(PropelError::CapacityExhausted {
         unit: "MiB".into(),
         resource: format!(
-            "{} ({} MiB for it, {} MiB live guests haven't touched yet, {RAM_HEADROOM_MIB} MiB headroom)",
+            "{} ({} MiB for it{promised} + {RAM_HEADROOM_MIB} MiB kept free for the host)",
             what.resource(),
             bytes.div_ceil(1 << 20),
-            outstanding.div_ceil(1 << 20),
         ),
         need: need.div_ceil(1 << 20),
         available: mem_available >> 20,
