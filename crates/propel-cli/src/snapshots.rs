@@ -98,8 +98,8 @@ pub fn tier(r: &Row) -> (String, Paint) {
     }
 }
 
-/// The snapshot table: name (or short id), server, tier, size, time to expiry. The full id,
-/// memory, eligibility and timestamps with `verbose`.
+/// The snapshot table: name (or short id), server, tier, size, how long ago it was last restored,
+/// time to expiry. The full id, memory, eligibility and timestamps with `verbose`.
 pub fn ls_lines(rows: &[Row], s: Style, verbose: bool, now: jiff::Timestamp) -> Vec<String> {
     if rows.is_empty() {
         return vec![format!(
@@ -116,12 +116,20 @@ pub fn ls_lines(rows: &[Row], s: Style, verbose: bool, now: jiff::Timestamp) -> 
                 None if r.memory_mib > 0 => human_bytes(u64::from(r.memory_mib) << 20),
                 None => "–".into(),
             };
+            // A daemon clock ahead of this one's gives no age: the time itself, then.
+            let restored = match r.last_restored_at {
+                None => Cell::new("–", Paint::Dim),
+                Some(t) => match ui::ago(t, now).filter(|_| !verbose) {
+                    Some(a) => Cell::new(format!("{a} ago"), Paint::Dim),
+                    None => Cell::plain(ui::stamp(t)),
+                },
+            };
             let expires = if let Some(e) = &r.error {
                 Cell::new(e, Paint::Error)
             } else if r.state == SnapshotState::Ready.as_str() && !r.eligible {
                 Cell::new(format!("stale ({})", r.ineligible.join(", ")), Paint::Warn)
             } else if verbose {
-                Cell::plain(r.expires_at.strftime("%Y-%m-%d %H:%M").to_string())
+                Cell::plain(ui::stamp(r.expires_at))
             } else {
                 let u = ui::until(r.expires_at, now);
                 let p = if u == "expired" { Paint::Warn } else { Paint::Dim };
@@ -148,14 +156,17 @@ pub fn ls_lines(rows: &[Row], s: Style, verbose: bool, now: jiff::Timestamp) -> 
                     format!("{}M", r.memory_mib)
                 }));
             }
+            v.push(restored);
             v.push(expires);
             v
         })
         .collect();
     let header: &[&str] = if verbose {
-        &["ID", "NAME", "SERVER", "TIER", "SIZE", "MEM", "EXPIRES"]
+        &[
+            "ID", "NAME", "SERVER", "TIER", "SIZE", "MEM", "RESTORED", "EXPIRES",
+        ]
     } else {
-        &["NAME", "SERVER", "TIER", "SIZE", "EXPIRES"]
+        &["NAME", "SERVER", "TIER", "SIZE", "RESTORED", "EXPIRES"]
     };
     ui::table(s, header, &cells)
 }
@@ -187,6 +198,10 @@ pub fn inspect_lines(s: &Snapshot<Manifest>, verbose: bool) -> Vec<String> {
     v.push(format!(
         "  created   {}  ·  expires {}",
         m.created_at, m.expires_at
+    ));
+    v.push(format!(
+        "  restored  {}",
+        s.last_restored_at.as_deref().unwrap_or("never")
     ));
     v.push(format!(
         "  vm        {} MiB, {} vCPUs  ·  {} non-zero",

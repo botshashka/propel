@@ -50,6 +50,19 @@ fn the_sweep_removes_what_interrupted_work_left_and_keeps_ready_hot_tiers() {
     touch(&store.servers_index_dir().join("keep"), 1);
     let a = snapshot(&store, A, 4096);
     touch(&store.snapshot_dir(A).join(".mem.chunks.tmp"), 1);
+    // An older daemon's pre-warm record names B (A has a record of its own already): carried
+    // over to B at its time, then gone.
+    snapshots::mark_restored(&store, A);
+    let a_restored = snapshots::last_restored(&store, A);
+    let legacy = store.home.join(LEGACY_LAST_USED);
+    std::fs::write(&legacy, format!("{B}\n")).unwrap();
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&legacy)
+        .unwrap()
+        .set_modified(then)
+        .unwrap();
     // Hot files: A's is kept; B's is the wrong size; C has no manifest; a file of the other
     // kind for A is an orphan; D's manifest is from a newer Propel, so its files stay.
     snapshot(&store, B, 100);
@@ -75,7 +88,7 @@ fn the_sweep_removes_what_interrupted_work_left_and_keeps_ready_hot_tiers() {
         s,
         Swept {
             staging: 3,
-            scratch: 7,
+            scratch: 8,
             hot_files: 4,
         }
     );
@@ -86,5 +99,11 @@ fn the_sweep_removes_what_interrupted_work_left_and_keeps_ready_hot_tiers() {
     assert!(store.sha512_index_dir().join("keep").exists());
     assert!(store.servers_index_dir().join("keep").exists());
     assert!(store.snapshot_dir(A).join(store::MANIFEST).exists());
+    assert_eq!(snapshots::last_restored(&store, A), a_restored);
+    assert_eq!(
+        snapshots::last_restored(&store, B),
+        Some(jiff::Timestamp::try_from(then).unwrap())
+    );
+    assert!(!legacy.exists());
     assert_eq!(run(&store), Swept::default(), "idempotent");
 }

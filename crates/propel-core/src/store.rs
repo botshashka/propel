@@ -14,6 +14,8 @@
 //!             worlds/sha256-<key>.tar            a cached base world (+ .json, written last)
 //!             recipes/<recipe_hash>/{recipe.json,lock.json}
 //!             snapshots/<id>/{manifest.json,vmstate,boot.log,mem.chunks,mem.index.json}
+//!             snapshots/<id>/restored           empty: its mtime is when an instance restored
+//!                                               from it last came up
 //!             snapshots/.staging/<op>/          a snapshot being committed
 //!             verified/<sha256 of path>.json    images whose sha256 Propel checked, by stamp
 //!             store.lock                        requests share it (waiting up to [`STORE_WAIT`]);
@@ -65,6 +67,9 @@ pub const VMSTATE: &str = "vmstate";
 pub const BOOT_LOG: &str = "boot.log";
 pub const MEM_CHUNKS: &str = "mem.chunks";
 pub const MEM_INDEX: &str = "mem.index.json";
+/// An empty file in a snapshot's dir whose mtime records its last restore
+/// ([`crate::snapshots::mark_restored`]).
+pub const RESTORED: &str = "restored";
 /// The staging memory file Firecracker writes.
 pub const STAGING_MEM: &str = "mem";
 pub const SNAPSHOT_ID_PREFIX: &str = "snp_";

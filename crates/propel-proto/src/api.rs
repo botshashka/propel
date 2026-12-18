@@ -506,6 +506,10 @@ pub struct Snapshot<M = Map<String, Value>> {
     /// Bytes it occupies (its directory plus its hot file).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
+    /// When an instance restored from it (a spawn, reset, checkpoint or wake) last came up, RFC
+    /// 3339 UTC; absent when none has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_restored_at: Option<String>,
     /// `POST /v1/snapshots`: the lock of this resolution, for the client's `propel.lock`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock: Option<Value>,
@@ -524,6 +528,7 @@ impl<M> Snapshot<M> {
             cached: false,
             hot_state: None,
             bytes: None,
+            last_restored_at: None,
             lock: None,
             lock_changed: false,
         }

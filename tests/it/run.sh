@@ -265,8 +265,9 @@ cmd_it1() {
 }
 
 cmd_it2() {
-  local n=${1:-10} i f pool=""
+  local n=${1:-10} i f pool="" since
   daemon_flags
+  since=$(date +%s)
   for i in $(seq 1 "$n"); do
     f=$IT/it2-$i.json
     spawn_it "IT-2 #$i" "$f"
@@ -289,6 +290,8 @@ cmd_it2() {
     without_renewal it2 "$i"
     log "IT-2 #$i ok: load→SLP $(jq .timings_ms.load_to_slp "$f") ms"
   done
+  # Each restore is recorded on the snapshot (`last_restored_at`).
+  restored_since IT-2 "$SNAP" "$since"
   sudo dmesg -T > "$IT/dmesg-it2.log" 2>&1 || true
   # `setup --ci` silences KVM's ignored-MSR reports: on a nested runner each restore logs two,
   # and a full framebuffer console turns every line into a screen scroll that slows restores.
@@ -1318,6 +1321,18 @@ wake_into() {
 # `restored FILE`: the instance in FILE came from its hibernate snapshot (paged from its chunks
 # through userfaultfd, clock stepped), not a cold boot.
 restored() { jq -e '.memory_backing == "uffd-4k" and .timings_ms.step != null' "$1" > /dev/null; }
+# `restored_since TAG SNAPSHOT EPOCH`: SNAPSHOT's `last_restored_at` is EPOCH (seconds) or later;
+# `restored_since TAG SNAPSHOT never`: it has none.
+restored_since() {
+  local s
+  s=$(sp --json snapshots inspect "$2") || die "$1: inspect $2"
+  if [ "$3" = never ]; then
+    jq -e '.last_restored_at == null' <<< "$s" > /dev/null || die "$1: $2 records a restore: $(jq -c '{last_restored_at}' <<< "$s")"
+  else
+    jq -e --argjson t "$3" '.last_restored_at != null and (.last_restored_at | sub("\\.[0-9]+"; "") | fromdateiso8601) >= $t' <<< "$s" > /dev/null \
+      || die "$1: $2 records no restore since $3: $(jq -c '{last_restored_at}' <<< "$s")"
+  fi
+}
 cold_booted() { jq -e '.memory_backing == "file-4k" and .timings_ms.step == null' "$1" > /dev/null; }
 
 # `asleep_ok TAG ID VOLUME SNAPSHOT GEN`: no VM, no instance dir, no hot file, the volume free
@@ -1372,7 +1387,7 @@ calm_ok() {
 }
 
 cmd_it14() {
-  local n=${1:-5} vol=it14-world f id id2 i snap prev gen want_mem want_db mem r h w rss t off
+  local n=${1:-5} vol=it14-world f id id2 i snap prev gen want_mem want_db mem r h w rss t off since
   daemon_flags
   trap 'sp kill --all > /dev/null 2>&1; sp volumes rm --force it14-world > /dev/null 2>&1; true' EXIT
   # 1. A new volume from the IT snapshot: created, then cold-booted from it.
@@ -1429,10 +1444,13 @@ cmd_it14() {
     w=$IT/it14-w$i.json
     off=()
     [ "$i" = 3 ] && off=(--clock-offset +7d)
+    restored_since "IT-14 #$i" "$snap" never
+    since=$(date +%s)
     t=$(mono_ms)
     wake_into "$w" "$id" "${off[@]}"
     t=$(($(mono_ms) - t))
     restored "$w" || { jq . "$w" >&2; die "IT-14 #$i: the wake didn't restore $snap"; }
+    restored_since "IT-14 #$i" "$snap" "$since"
     vol_json "$vol" | jq -e --argjson g $((gen + 1)) --arg id "$id" '.generation == $g and .lease.instance == $id' > /dev/null \
       || die "IT-14 #$i: the wake didn't advance the generation to $((gen + 1))"
     stale_ok "IT-14 #$i" "$snap"

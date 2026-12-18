@@ -1038,18 +1038,18 @@ fn snapshots_ls_and_inspect_render_the_daemons_view() {
     let r = d.run(&["snapshots", "ls"]);
     let lines: Vec<&str> = r.out.lines().collect();
     assert_eq!(
-        lines[0], "NAME              SERVER      TIER      SIZE     EXPIRES",
+        lines[0], "NAME              SERVER      TIER      SIZE     RESTORED  EXPIRES",
         "{}",
         r.out
     );
     let left = crate::ui::until("2026-12-16T14:02:00Z".parse().unwrap(), jiff::Timestamp::now());
     assert_eq!(
         lines[1],
-        format!("lp-demo           Paper 26.3  hot/disk  522 MiB  {left}")
+        format!("lp-demo           Paper 26.3  hot/disk  522 MiB  –         {left}")
     );
     assert_eq!(
         lines[2],
-        "snp_01JF7Q3XKZ8T  –           broken    –        no manifest"
+        "snp_01JF7Q3XKZ8T  –           broken    –        –         no manifest"
     );
     let v = d.run(&["-v", "snapshots", "ls"]);
     assert!(v.out.contains(&format!("{SNAPSHOT_ID}  lp-demo")), "{}", v.out);

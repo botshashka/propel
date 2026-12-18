@@ -362,10 +362,22 @@ pub fn span(secs: i64) -> String {
 /// How long ago `then` was (`14s`, `2m`, `1h`); `–` when it doesn't parse or is in the future
 /// by more than a clock skew.
 pub fn since(then: &str, now: jiff::Timestamp) -> String {
-    match then.parse::<jiff::Timestamp>() {
-        Ok(t) if now.as_second() - t.as_second() >= -5 => span(now.as_second() - t.as_second()),
-        _ => "–".to_owned(),
-    }
+    then.parse()
+        .ok()
+        .and_then(|t| ago(t, now))
+        .unwrap_or_else(|| "–".to_owned())
+}
+
+/// How long ago `then` was (`14s`, `2m`, `1h`); `None` when it is in the future by more than a
+/// clock skew.
+pub fn ago(then: jiff::Timestamp, now: jiff::Timestamp) -> Option<String> {
+    let secs = now.as_second() - then.as_second();
+    (secs >= -5).then(|| span(secs))
+}
+
+/// A timestamp to the minute, as tables show it: `2026-12-16 14:02` (UTC).
+pub fn stamp(t: jiff::Timestamp) -> String {
+    t.strftime("%Y-%m-%d %H:%M").to_string()
 }
 
 /// How long until `when`: `7d`, `5h`, or `expired`.

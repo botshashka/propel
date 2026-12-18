@@ -1348,7 +1348,7 @@ fn on_hugetlbfs(fx: &Fx, m: &mut Manifest) -> PathBuf {
 }
 
 #[test]
-fn only_disk_backed_idle_hugetlbfs_hot_tiers_are_evictable_oldest_first() {
+fn only_disk_backed_idle_hugetlbfs_hot_tiers_are_evictable_least_recently_used_first() {
     let fx = Fx::new();
     let s = &fx.store;
     let mut old = fx.with_disk(Some("a"), 1, 1);
@@ -1377,6 +1377,10 @@ fn only_disk_backed_idle_hugetlbfs_hot_tiers_are_evictable_oldest_first() {
             }
         ]
     );
+    // Restored since: the older one was used last, so the newer goes first.
+    restored_ago(s, &old.id, 5);
+    let order: Vec<String> = evictable_hot(s).into_iter().map(|e| e.id).collect();
+    assert_eq!(order, [new.id.clone(), old.id.clone()]);
 }
 
 #[test]
@@ -1790,10 +1794,45 @@ fn a_cancelled_warm_leaves_nothing() {
     assert_eq!(hot_state(&load(&fx.store, &m.id).unwrap()), HotState::Missing);
 }
 
-/// `serve`'s pre-warm: the last used snapshot (else the newest) when its hot tier is missing and
-/// its disk tier ready; nothing while a restore holds its tier lock, nothing once it is hot.
+/// Records a restore of snapshot `id` `secs` ago ([`mark_restored_at`]).
+fn restored_ago(store: &Store, id: &str, secs: u64) {
+    let at = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+    mark_restored_at(store, id, at);
+}
+
+/// A restore is recorded on its snapshot (`last_restored_at`), each one moving it on; never on
+/// a snapshot removed meanwhile.
 #[test]
-fn a_prewarm_picks_the_last_used_snapshot_and_yields_to_its_tier_lock() {
+fn a_restore_is_recorded_on_its_snapshot() {
+    let fx = Fx::new();
+    let m = fx.snapshot(None, 1, 5);
+    assert_eq!(last_restored(&fx.store, &m.id), None);
+    let before = Timestamp::now();
+    mark_restored(&fx.store, &m.id);
+    let first = last_restored(&fx.store, &m.id).unwrap();
+    assert!(
+        first >= before - jiff::SignedDuration::from_secs(1),
+        "{first} {before}"
+    );
+    restored_ago(&fx.store, &m.id, 3600);
+    assert!(last_restored(&fx.store, &m.id).unwrap() < first);
+    mark_restored(&fx.store, &m.id);
+    assert!(last_restored(&fx.store, &m.id).unwrap() >= first);
+    // As the API shows it: RFC 3339, like `created_at`.
+    let s = last_restored(&fx.store, &m.id).unwrap().to_string();
+    assert!(s.parse::<Timestamp>().is_ok() && s.ends_with('Z'), "{s}");
+    // Removed: no record, and none brings its dir back.
+    rm(&fx.store, &m.id, None, &PlainDirs).unwrap();
+    mark_restored(&fx.store, &m.id);
+    assert!(!fx.store.snapshot_dir(&m.id).exists());
+    assert_eq!(last_restored(&fx.store, &m.id), None);
+}
+
+/// `serve`'s pre-warm: of the snapshots a re-warm can serve, the one last used (restored, else
+/// created) when its hot tier is missing; nothing while a restore holds its tier lock, nothing
+/// once it is hot.
+#[test]
+fn a_prewarm_picks_the_last_restored_snapshot_and_yields_to_its_tier_lock() {
     let fx = Fx::new();
     let a = fx.with_disk(None, 1, 5);
     let b = fx.with_disk(None, 2, 6);
@@ -1805,19 +1844,29 @@ fn a_prewarm_picks_the_last_used_snapshot_and_yields_to_its_tier_lock() {
     for m in [&a, &b, &mem_only] {
         std::fs::remove_file(fx.store.shm_hot(&m.id)).unwrap();
     }
-    // The newest is memory-only (lost): with no record, the newest is that one, so nothing.
-    assert_eq!(pick(), None);
-    mark_used(&fx.store, &a.id);
+    // None restored: the newest a re-warm can serve (the memory-only one can't).
+    assert_eq!(pick().as_deref(), Some(b.id.as_str()));
+    restored_ago(&fx.store, &a.id, 60);
     assert_eq!(pick().as_deref(), Some(a.id.as_str()));
-    mark_used(&fx.store, &a.id); // unchanged: not rewritten
-    assert_eq!(std::fs::read_to_string(last_used_path(&fx.store)).unwrap(), a.id);
-    // A last-used snapshot that is gone or unwanted means no pre-warm, never an older one.
-    mark_used(&fx.store, &mem_only.id);
+    assert!(last_used(&fx.store, &a) > last_used(&fx.store, &b));
+    restored_ago(&fx.store, &mem_only.id, 30);
+    assert_eq!(
+        pick().as_deref(),
+        Some(a.id.as_str()),
+        "memory-only: never a candidate"
+    );
+    // The last used one hot already means no pre-warm, never an older one.
+    restored_ago(&fx.store, &b.id, 10);
+    let hot = std::fs::File::create(fx.store.shm_hot(&b.id)).unwrap();
+    hot.set_len(b.artifacts.mem.bytes).unwrap();
+    let all = || list(&fx.store).unwrap().into_iter().filter_map(Entry::ok);
+    assert_eq!(
+        prewarm_candidate(&fx.store, all()).map(|m| m.id),
+        Some(b.id.clone())
+    );
     assert_eq!(pick(), None);
-    std::fs::write(last_used_path(&fx.store), "garbage").unwrap();
-    assert_eq!(pick(), None, "the newest, memory-only, is unwanted");
-    rm(&fx.store, &mem_only.id, None, &PlainDirs).unwrap();
-    assert_eq!(pick().as_deref(), Some(b.id.as_str()), "else the newest");
+    std::fs::remove_file(fx.store.shm_hot(&b.id)).unwrap();
+    assert_eq!(pick().as_deref(), Some(b.id.as_str()));
 
     // A restore preparing it holds its tier lock: the pre-warm gives way.
     let never = AtomicBool::new(false);

@@ -75,9 +75,13 @@ fn inspect_lists_why_a_snapshot_is_ineligible() {
         snapshot: Some("6.1".into()),
         host: Some("6.2".into()),
     }];
-    let m: Snapshot<Manifest> = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+    let mut m: Snapshot<Manifest> = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
     let l = inspect_lines(&m, false);
     assert!(l[0].ends_with("ready, not eligible here"), "{}", l[0]);
+    assert!(l.iter().any(|x| x == "  restored  never"), "{l:?}");
+    m.last_restored_at = Some("2026-12-11T12:01:30Z".into());
+    let l = inspect_lines(&m, false);
+    assert!(l.iter().any(|x| x == "  restored  2026-12-11T12:01:30Z"), "{l:?}");
     assert!(
         l.iter()
             .any(|x| x == "  ✗ fingerprint.host_kernel.release (Mismatch): snapshot \"6.1\", host \"6.2\""),
@@ -122,9 +126,18 @@ fn the_table_shows_tiers_sizes_and_expiry_in_80_columns() {
     let base = Row::from_api(&propel_core::daemon::fake::snapshot());
     let p = Style::PLAIN;
     let l = ls_lines(std::slice::from_ref(&base), p, false, now());
-    assert_eq!(l[0], "NAME     SERVER      TIER      SIZE     EXPIRES");
-    assert_eq!(l[1], "lp-demo  Paper 26.3  hot/disk  522 MiB  5d");
+    assert_eq!(l[0], "NAME     SERVER      TIER      SIZE     RESTORED  EXPIRES");
+    assert_eq!(l[1], "lp-demo  Paper 26.3  hot/disk  522 MiB  –         5d");
     assert!(l.iter().all(|x| x.chars().count() <= 80));
+    // Restored two hours ago (and a clock ahead of this one's: no age).
+    let mut r = base.clone();
+    r.last_restored_at = Some("2026-12-11T12:01:30Z".parse().unwrap());
+    let l = ls_lines(std::slice::from_ref(&r), p, false, now());
+    assert_eq!(l[1], "lp-demo  Paper 26.3  hot/disk  522 MiB  2h ago    5d");
+    assert!(ls_lines(std::slice::from_ref(&r), p, true, now())[1].contains("  2026-12-11 12:01  "));
+    r.last_restored_at = Some("2026-12-11T15:00:00Z".parse().unwrap());
+    let l = ls_lines(&[r], p, false, now());
+    assert!(l[1].ends_with("  2026-12-11 15:00  5d"), "{}", l[1]);
     // Every tier.
     let mut r = base.clone();
     r.disk = None;
@@ -153,9 +166,9 @@ fn the_table_shows_tiers_sizes_and_expiry_in_80_columns() {
     let v = ls_lines(std::slice::from_ref(&base), p, true, now());
     assert_eq!(
         v[0],
-        "ID                              NAME     SERVER           TIER      SIZE     MEM    EXPIRES"
+        "ID                              NAME     SERVER           TIER      SIZE     MEM    RESTORED  EXPIRES"
     );
-    assert!(v[1].ends_with("2048M  2026-12-16 14:02"), "{}", v[1]);
+    assert!(v[1].ends_with("2048M  –         2026-12-16 14:02"), "{}", v[1]);
     assert!(v[1].contains("Paper 26.3 #273"), "{}", v[1]);
     let mut unnamed = base;
     unnamed.name = None;

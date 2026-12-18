@@ -13,11 +13,35 @@ use std::path::{Path, PathBuf};
 pub struct Swept {
     /// `shm/staging/*` and `snapshots/.staging/*`.
     pub staging: u32,
-    /// `images/.tmp-*` bake scratch and every crashed writer's temp file (images, blobs and
-    /// their indexes, snapshot directories).
+    /// `images/.tmp-*` bake scratch, every crashed writer's temp file (images, blobs and
+    /// their indexes, snapshot directories) and the pre-warm record older daemons wrote
+    /// ([`LEGACY_LAST_USED`]).
     pub scratch: u32,
     /// Hot files no ready manifest records (with its memory's size).
     pub hot_files: u32,
+}
+
+/// Where daemons before `last_restored_at` recorded the snapshot they last restored from (its
+/// id, at that time): carried over to that snapshot's [`store::RESTORED`] when it has none, then
+/// removed.
+pub const LEGACY_LAST_USED: &str = "last-used";
+
+/// Carries a [`LEGACY_LAST_USED`] record over to its snapshot (best effort), so the first start
+/// after an upgrade pre-warms what was last used.
+fn carry_over_last_used(store: &Store, p: &Path) {
+    let Ok(id) = std::fs::read_to_string(p) else {
+        return;
+    };
+    let id = id.trim();
+    if !store::is_snapshot_id(id)
+        || !store.snapshot_dir(id).join(store::MANIFEST).is_file()
+        || snapshots::last_restored(store, id).is_some()
+    {
+        return;
+    }
+    if let Ok(at) = std::fs::metadata(p).and_then(|m| m.modified()) {
+        snapshots::mark_restored_at(store, id, at);
+    }
 }
 
 fn children(dir: &Path) -> Vec<PathBuf> {
@@ -82,6 +106,9 @@ pub fn run(store: &Store) -> Swept {
         .into_iter()
         .filter(|p| Store::is_image_tmp(&name(p)) || temp(p))
         .collect();
+    let legacy = store.home.join(LEGACY_LAST_USED);
+    carry_over_last_used(store, &legacy);
+    scratch.push(legacy);
     for dir in std::iter::once(store.blobs_dir()).chain(store.index_dirs()) {
         scratch.extend(children(&dir).into_iter().filter(temp));
     }

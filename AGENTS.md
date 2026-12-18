@@ -113,8 +113,9 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   room (a build waits before each VM's admission), no hot-tier pin, and its `queued` record uses no
   tier (`instance::hot_users_in`).
 - **Propel's own cache never refuses a start or a request:** its hot files' pages count towards the
-  need; short of room, the oldest idle hot tier whose disk tier is ready is evicted (never a
-  hot-only one, never one in use), first rushing pending disk tiers when that could cover it.
+  need; short of room, the least recently used (`snapshots::last_used`: last restored, else
+  created) idle hot tier whose disk tier is ready is evicted (never a hot-only one, never one in
+  use), first rushing pending disk tiers when that could cover it.
 - **Idle exit never cuts work short** (`daemon::busy_with`), and `--idle-poweroff` powers off only
   after `ExitReason::Idle` and a finished shutdown.
 - **What is in use is never removed:** a snapshot a live instance restores from, a committed

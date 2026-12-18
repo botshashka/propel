@@ -459,6 +459,7 @@ impl Model {
         let mut r = crate::instance::testing::record(&id, None, propel_proto::api::InstanceState::Ready);
         r.instance.snapshot = snapshot.to_owned();
         let lock = crate::instance::testing::put(&self.store.instances(), &id, Some(&r), true).unwrap();
+        crate::snapshots::mark_restored(&self.store, snapshot);
         self.holders.push(Holder {
             res: self.reservation(),
             consumed: 0,
@@ -917,15 +918,13 @@ impl Model {
         }
     }
 
-    /// `propel-engine serve`'s pre-warm at start: the newest snapshot whose hot tier is gone and
-    /// whose disk tier is ready is re-warmed only if the hot tier and one instance fit as things
-    /// are — it never evicts, and a refusal is no error. Returns whether it re-warmed one.
+    /// `propel-engine serve`'s pre-warm at start: the daemon's pick
+    /// ([`crate::snapshots::prewarm_candidate`]), when its hot tier is gone, is re-warmed only if
+    /// the hot tier and one instance fit as things are — it never evicts, and a refusal is no
+    /// error. Returns whether it re-warmed one.
     pub fn prewarm(&mut self) -> bool {
-        let Some(mut m) = self
-            .snapshots()
-            .into_iter()
-            .filter(|m| !Self::hot_ready(m) && crate::snapshots::disk_ready(m))
-            .max_by_key(|m| m.created_at)
+        let Some(mut m) = crate::snapshots::prewarm_candidate(&self.store, self.snapshots())
+            .filter(|m| !Self::hot_ready(m))
         else {
             return false;
         };

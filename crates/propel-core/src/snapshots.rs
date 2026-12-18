@@ -912,46 +912,67 @@ pub fn pin_hot(
     crate::instance::with_eviction(|| ensure_hot(store, m, want, env, &mut room), evict)
 }
 
-/// Where the daemon records the snapshot it last restored from ([`mark_used`]).
-pub fn last_used_path(store: &Store) -> PathBuf {
-    store.home.join("last-used")
+/// Records that an instance restored from snapshot `id` came up now ([`mark_restored_at`]).
+pub fn mark_restored(store: &Store, id: &str) {
+    mark_restored_at(store, id, std::time::SystemTime::now());
 }
 
-/// Records snapshot `id` as the one last restored from (best effort; written only when it
-/// changes, so a run of spawns of one snapshot writes it once).
-pub fn mark_used(store: &Store, id: &str) {
-    let p = last_used_path(store);
-    if std::fs::read_to_string(&p).is_ok_and(|s| s.trim() == id) {
-        return;
-    }
-    if let Err(e) = crate::fsx::write_atomic(&p, id.as_bytes(), 0o644) {
-        crate::logln!("propel-engine serve: {id}: not recorded as last used ({e})");
+/// Records a restore of snapshot `id` at `at`: the mtime of its [`store::RESTORED`] file
+/// (`last_restored_at`), set in place — no temp file, no fsync — and never creating the dir of a
+/// snapshot removed meanwhile. Best effort: a failure is logged.
+pub fn mark_restored_at(store: &Store, id: &str, at: std::time::SystemTime) {
+    let p = store.snapshot_dir(id).join(store::RESTORED);
+    let r = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&p)
+        .and_then(|f| f.set_modified(at));
+    if let Err(e) = r {
+        crate::logln!("propel-engine serve: {id}: its restore not recorded ({e})");
     }
 }
 
-/// The snapshot a daemon's start pre-warms: the one last restored from ([`mark_used`]), else the
-/// newest — if it is ready, ephemeral, eligible here, its hot tier missing and its disk tier
-/// ready (a re-warm is all it needs). `None` when there is nothing to do.
+/// When an instance restored from snapshot `id` last came up ([`mark_restored`]); `None` when
+/// none has (or the record can't be read).
+pub fn last_restored(store: &Store, id: &str) -> Option<Timestamp> {
+    let p = store.snapshot_dir(id).join(store::RESTORED);
+    let t = std::fs::symlink_metadata(p).ok()?.modified().ok()?;
+    Timestamp::try_from(t).ok()
+}
+
+/// When snapshot `m` was last used: its last restore ([`last_restored`]), else its creation. The
+/// pre-warm takes the most recently used; eviction drops the least recently used first.
+pub fn last_used(store: &Store, m: &Manifest) -> Timestamp {
+    last_restored(store, &m.id).map_or(m.created_at, |t| t.max(m.created_at))
+}
+
+/// Orders `ms` by [`last_used`], least recent first (ties: the older first).
+fn by_last_used(store: &Store, ms: impl IntoIterator<Item = Manifest>) -> Vec<Manifest> {
+    let mut v: Vec<(Timestamp, Manifest)> = ms.into_iter().map(|m| (last_used(store, &m), m)).collect();
+    v.sort_by(|(ta, a), (tb, b)| ta.cmp(tb).then_with(|| newest_first(b, a)));
+    v.into_iter().map(|(_, m)| m).collect()
+}
+
+/// Of `ms`, the snapshot a pre-warm considers: the most recently used ([`last_used`]) that a
+/// re-warm could serve (ephemeral, its disk tier ready). Whether it needs one is the caller's.
+pub fn prewarm_candidate(store: &Store, ms: impl IntoIterator<Item = Manifest>) -> Option<Manifest> {
+    // A hibernate snapshot's wake restores it from its chunks, never from a hot tier.
+    let ms = ms
+        .into_iter()
+        .filter(|m| m.lifecycle != crate::manifest::Lifecycle::Durable && disk_ready(m));
+    by_last_used(store, ms).pop()
+}
+
+/// The snapshot a daemon's start pre-warms: the most recently used one a re-warm could serve
+/// ([`prewarm_candidate`]) — if it is ready, eligible here and its hot tier missing (a re-warm is
+/// all it needs). The most recent or nothing: an older snapshot isn't worth the room.
 pub fn prewarm_pick(store: &Store, host: Option<&HostFacts>, now: Timestamp) -> Option<Manifest> {
-    let wanted = |m: &Manifest| {
+    prewarm_candidate(store, list(store).ok()?.into_iter().filter_map(Entry::ok)).filter(|m| {
         m.state == SnapshotState::Ready
-            && m.lifecycle != crate::manifest::Lifecycle::Durable
             && hot_state(m) != HotState::Present
-            && disk_ready(m)
             && eligibility(store, m, host, now).is_eligible()
-    };
-    let last = std::fs::read_to_string(last_used_path(store)).ok();
-    if let Some(id) = last
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| store::is_snapshot_id(id))
-    {
-        // The last used one, or nothing: an older snapshot isn't worth the room.
-        return load(store, id).ok().filter(wanted);
-    }
-    let mut all: Vec<Manifest> = list(store).ok()?.into_iter().filter_map(Entry::ok).collect();
-    all.sort_by(newest_first);
-    all.into_iter().next().filter(wanted)
+    })
 }
 
 /// The daemon start's pre-warm of snapshot `id` as `kind` ([`warm`], images trusted by stamp):
@@ -1057,7 +1078,7 @@ pub(crate) fn hot_evictable_as(m: &Manifest, kind: Option<&HotKind>) -> bool {
 }
 
 /// The hugetlbfs hot tiers that can go ([`hot_evictable_as`]) and no live instance restores from,
-/// oldest first.
+/// least recently used ([`last_used`]) first.
 pub fn evictable_hot(store: &Store) -> Vec<Evictable> {
     evictable_as(store, Some(&HotKind::Hugetlbfs))
 }
@@ -1066,18 +1087,18 @@ fn evictable_as(store: &Store, kind: Option<&HotKind>) -> Vec<Evictable> {
     idle_hot(store, |m| hot_evictable_as(m, kind))
 }
 
-/// The hot tiers `keep` admits that no live instance restores from, oldest first. An instance
-/// still queued for capacity uses none ([`crate::instance::hot_users_in`]).
+/// The hot tiers `keep` admits that no live instance restores from, least recently used
+/// ([`last_used`]) first. An instance still queued for capacity uses none
+/// ([`crate::instance::hot_users_in`]).
 fn idle_hot(store: &Store, keep: impl Fn(&Manifest) -> bool) -> Vec<Evictable> {
     let instances = crate::instance::list_here(&store.instances());
-    let mut v: Vec<Manifest> = list(store)
+    let idle = list(store)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|e| e.manifest.ok())
-        .filter(|m| keep(m) && crate::instance::hot_users_in(&instances, &m.id).next().is_none())
-        .collect();
-    v.sort_by(|a, b| newest_first(b, a));
-    v.into_iter()
+        .filter(|m| keep(m) && crate::instance::hot_users_in(&instances, &m.id).next().is_none());
+    by_last_used(store, idle)
+        .into_iter()
         .map(|m| Evictable {
             pages: crate::hugepool::pages_for_bytes(m.artifacts.mem.bytes),
             id: m.id,
@@ -1086,7 +1107,7 @@ fn idle_hot(store: &Store, keep: impl Fn(&Manifest) -> bool) -> Vec<Evictable> {
 }
 
 /// A running daemon short of room (a spawn, a build, a hibernate or a checkpoint): drops the
-/// oldest idle hot tier of either kind whose disk tier is ready — never one in `except` (what
+/// least recently used ([`last_used`]) idle hot tier of either kind whose disk tier is ready — never one in `except` (what
 /// the operation itself restores from), never one a live instance restores from or a restore
 /// holds, never a memory-only one. The caller holds the store lock (shared). Returns what went,
 /// `None` when nothing can.
@@ -1277,7 +1298,7 @@ pub fn drop_local_memory(
 }
 
 /// The daemon's start with less than `want` pages free beyond its hot snapshots (`free`):
-/// evicts the oldest hugetlbfs hot tiers that have a ready disk tier until `want` is free, so
+/// evicts the least recently used hugetlbfs hot tiers that have a ready disk tier until `want` is free, so
 /// Propel's own cache never keeps an instance (or the daemon) from starting. Never a
 /// memory-only snapshot, never one a live instance restores from. Takes the store lock
 /// (shared, not waited for); returns what was evicted — up to a failure too, which ends it
@@ -2082,6 +2103,9 @@ pub struct Row {
     pub state: String,
     pub created_at: Timestamp,
     pub expires_at: Timestamp,
+    /// When an instance restored from it last came up ([`last_restored`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_restored_at: Option<Timestamp>,
     pub server: String,
     pub memory_mib: u32,
     pub hot: HotState,
@@ -2108,14 +2132,21 @@ pub fn unusable_detail(e: &PropelError) -> String {
 }
 
 impl Row {
-    /// The row of manifest `m`.
-    fn of(m: &Manifest, hot: HotState, eligible: bool, ineligible: Vec<String>) -> Row {
+    /// The row of manifest `m`, last restored at `last_restored_at`.
+    fn of(
+        m: &Manifest,
+        last_restored_at: Option<Timestamp>,
+        hot: HotState,
+        eligible: bool,
+        ineligible: Vec<String>,
+    ) -> Row {
         Row {
             id: m.id.clone(),
             name: m.name.clone(),
             state: m.state.to_string(),
             created_at: m.created_at,
             expires_at: m.expires_at,
+            last_restored_at,
             server: format!(
                 "{} {} #{}",
                 m.guest.server.kind, m.guest.server.version, m.guest.server.build
@@ -2140,6 +2171,7 @@ impl Row {
             state: "broken".into(),
             created_at: Timestamp::UNIX_EPOCH,
             expires_at: Timestamp::UNIX_EPOCH,
+            last_restored_at: None,
             server: String::new(),
             memory_mib: 0,
             hot: HotState::None,
@@ -2170,6 +2202,7 @@ impl Row {
                     .unwrap_or(HotState::None);
                 Row::of(
                     &m,
+                    s.last_restored_at.as_deref().and_then(|t| t.parse().ok()),
                     hot,
                     s.eligible,
                     s.ineligible_reasons.iter().map(|r| r.field.clone()).collect(),
@@ -2189,6 +2222,7 @@ pub fn rows(store: &Store, host: Option<&HostFacts>, now: Timestamp) -> Result<V
                 let el = eligibility(store, &m, host, now);
                 Row::of(
                     &m,
+                    last_restored(store, &m.id),
                     hot_state(&m),
                     el.is_eligible(),
                     el.reasons.into_iter().map(|r| r.field).collect(),
