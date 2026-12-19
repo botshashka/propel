@@ -57,16 +57,42 @@ pub struct HotFile {
 /// [`HotFile`] holds until it is finished).
 pub struct Hold {
     ram: u64,
+    filler: Filler,
     _what: Box<dyn std::any::Any + Send>,
 }
+
+/// Records which VM fills held room ([`crate::instance::linux::Placeholder::filler`]): what it has
+/// taken is gone from `MemAvailable`, so it must not count as promised too. `None`: no VM does
+/// (any more), and the room counts whole.
+pub type Filler = crate::vm::Hook<Option<crate::instance::Reservation>>;
 
 impl Hold {
     /// `what` holds `ram` bytes until it is dropped.
     pub fn new(ram: u64, what: impl std::any::Any + Send) -> Hold {
         Hold {
             ram,
+            filler: Filler::default(),
             _what: Box::new(what),
         }
+    }
+
+    /// The same room, whose VM is told to `filler`.
+    pub fn filled_by(mut self, filler: Filler) -> Hold {
+        self.filler = filler;
+        self
+    }
+
+    /// The same room; `then` is dropped right after it.
+    pub fn then(self, then: impl std::any::Any + Send) -> Hold {
+        Hold {
+            // A tuple drops in order.
+            _what: Box::new((self._what, then)),
+            ..self
+        }
+    }
+
+    pub fn filler(&self) -> Filler {
+        self.filler.clone()
     }
 
     pub fn ram(&self) -> u64 {
@@ -85,6 +111,36 @@ enum Inner {
     File(std::fs::File),
     #[cfg(target_os = "linux")]
     Map(linux::Mapping),
+}
+
+/// A hot file being made, emptied and removed when dropped before [`Unfinished::disarm`]. Emptied
+/// first, or its pages would only come back with its last open descriptor, which any process the
+/// daemon is just starting holds until its `exec`: after the pool was handed back
+/// ([`HotEnv::release`]), so they would stay in the pool.
+#[derive(Debug)]
+pub struct Unfinished<'a>(Option<&'a Path>);
+
+impl<'a> Unfinished<'a> {
+    pub fn new(path: &'a Path) -> Unfinished<'a> {
+        Unfinished(Some(path))
+    }
+
+    /// Keeps the file.
+    pub fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.0 {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .and_then(|f| f.set_len(0));
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 impl HotFile {
@@ -764,13 +820,22 @@ fn each_page<S>(
 
 /// Makes a snapshot's `dump` its hot tier at `dst`, the dump consumed: one in RAM is renamed into a
 /// tmpfs hot tier (one filesystem, no copy); any other is copied into a file `env` makes room for
-/// first, taking over `vm`, the room of the VM it was dumped from ([`HotEnv::create`]).
-pub fn install(
+/// first.
+pub fn install(env: &dyn HotEnv, kind: &HotKind, dump: Dump<'_>, dst: &Path) -> Result<HotInstall> {
+    install_with(env, kind, dump, dst, None, &mut |len, vm| {
+        env.create(kind, dst, len, vm)
+    })
+}
+
+/// [`install`], a copied dump's file made by `create(bytes, vm)` (a build's waits for room), taking
+/// over `vm`, the room of the VM it was dumped from ([`HotEnv::create`]).
+pub fn install_with(
     env: &dyn HotEnv,
     kind: &HotKind,
     dump: Dump<'_>,
     dst: &Path,
-    vm: Option<Hold>,
+    mut vm: Option<Hold>,
+    create: &mut dyn FnMut(u64, &mut Option<Hold>) -> Result<HotFile>,
 ) -> Result<HotInstall> {
     let t = Instant::now();
     let mut alloc_ms = 0.0;
@@ -789,9 +854,9 @@ pub fn install(
             let len = std::fs::metadata(dump.path())
                 .map_err(|e| PropelError::io("read", dump.path(), e))?
                 .len();
-            let guard = crate::fsx::RemoveOnDrop::new(dst);
+            let guard = Unfinished::new(dst);
             let ta = Instant::now();
-            let hot = env.create(kind, dst, len, vm)?;
+            let hot = create(len, &mut vm)?;
             alloc_ms = crate::boot::ms(ta.elapsed());
             let counted = fill(hot, dump)?;
             guard.disarm();
@@ -1321,9 +1386,10 @@ pub trait HotEnv {
     fn check(&self, kind: &HotKind) -> Result<()>;
     /// Creates the zero-filled hot file `path` of `bytes`, making room for it first (the 2 MiB
     /// pool), atomically with respect to every other Propel process. `over` is the room of a VM
-    /// that is gone, whose memory this file takes over: let go only as the file takes its own, so
-    /// that no request admitted between the two takes it.
-    fn create(&self, kind: &HotKind, path: &Path, bytes: u64, over: Option<Hold>) -> Result<HotFile>;
+    /// that is gone, whose memory this file takes over: taken only as the file takes its own, so
+    /// that no request admitted between the two gets it, and left to the caller on a refusal, to
+    /// ask again with.
+    fn create(&self, kind: &HotKind, path: &Path, bytes: u64, over: &mut Option<Hold>) -> Result<HotFile>;
     /// A hot file of `kind` was removed: hand back what nothing uses now.
     fn release(&self, kind: &HotKind);
     /// Allocates the staging file a VM's memory is about to be dumped to (`bytes`, the guest's
@@ -1363,7 +1429,7 @@ impl HotEnv for PlainDirs {
     fn check(&self, _: &HotKind) -> Result<()> {
         Ok(())
     }
-    fn create(&self, kind: &HotKind, path: &Path, bytes: u64, _: Option<Hold>) -> Result<HotFile> {
+    fn create(&self, kind: &HotKind, path: &Path, bytes: u64, _: &mut Option<Hold>) -> Result<HotFile> {
         HotFile::create(kind, path, bytes)
     }
     fn release(&self, _: &HotKind) {}
@@ -1447,7 +1513,10 @@ impl SystemHot {
         Ok(parts
             .iter()
             .zip(placeholders)
-            .map(|(&ram, p)| Hold::new(ram, p))
+            .map(|(&ram, p)| {
+                let filler = Filler::new(p.filler(&self.store.run));
+                Hold::new(ram, p).filled_by(filler)
+            })
             .collect())
     }
 
@@ -1458,7 +1527,7 @@ impl SystemHot {
         kind: &HotKind,
         path: &Path,
         bytes: u64,
-        mut over: Option<Hold>,
+        over: &mut Option<Hold>,
         evict: &mut dyn FnMut(&PropelError) -> bool,
     ) -> Result<HotFile> {
         self.check(kind)?;
@@ -1483,7 +1552,7 @@ impl SystemHot {
                 bytes,
             )?;
             let f = HotFile::create(kind, path, bytes)?;
-            over = None;
+            *over = None;
             if *kind == HotKind::Hugetlbfs {
                 // Its shared mapping reserved its pages already.
                 return Ok(f);
@@ -1514,7 +1583,7 @@ impl HotEnv for SystemHot {
     fn check(&self, kind: &HotKind) -> Result<()> {
         linux::require_runtime_mounts(&self.store, *kind == HotKind::Hugetlbfs)
     }
-    fn create(&self, kind: &HotKind, path: &Path, bytes: u64, over: Option<Hold>) -> Result<HotFile> {
+    fn create(&self, kind: &HotKind, path: &Path, bytes: u64, over: &mut Option<Hold>) -> Result<HotFile> {
         let evict = self.evict;
         self.create_evicting(kind, path, bytes, over, &mut |e| {
             evict && crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some()
@@ -1719,7 +1788,7 @@ mod tests {
         let src = image(d.path());
         let want = std::fs::read(&src).unwrap();
         let dst = d.path().join("hot/snp.mem");
-        let r = install(&PlainDirs, &HotKind::Tmpfs, Dump::Ram(&src), &dst, None).unwrap();
+        let r = install(&PlainDirs, &HotKind::Tmpfs, Dump::Ram(&src), &dst).unwrap();
         assert_eq!(r.bytes, want.len() as u64);
         assert_eq!(r.nonzero_bytes, 2 * PAGE + 100);
         assert!(!src.exists(), "staging is consumed");
@@ -1764,8 +1833,7 @@ mod tests {
                 &PlainDirs,
                 &HotKind::Tmpfs,
                 Dump::Ram(&d.path().join("missing")),
-                &p,
-                None
+                &p
             )
             .is_err()
         );
@@ -2055,7 +2123,7 @@ garbage
         let src = d.path().join("mem2");
         std::fs::write(&src, &v).unwrap();
         let dst = d.path().join("huge/snp.mem");
-        let r = install(&PlainDirs, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst, None).unwrap();
+        let r = install(&PlainDirs, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst).unwrap();
         assert_eq!((r.bytes, r.nonzero_bytes), (3 * PAGE, 2 * PAGE));
         assert_eq!(std::fs::read(&dst).unwrap(), v);
         assert!(!src.exists());
@@ -2269,7 +2337,7 @@ garbage
         assert!(staged.exists());
         std::fs::remove_file(&staged).unwrap();
         let dst = store.hugetlb_hot("snp_TEST");
-        let r = install(&env, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst, None).unwrap();
+        let r = install(&env, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst).unwrap();
         assert_eq!((r.bytes, r.nonzero_bytes), (3 * PAGE, 2 * PAGE));
         assert_eq!(
             std::fs::read(&dst).unwrap(),
@@ -2288,7 +2356,7 @@ garbage
         assert!(resv() >= 1, "the unwritten page is reserved");
         std::fs::write(&src, &v).unwrap(); // `install` consumed it
         let dst2 = store.hugetlb_hot("snp_TEST2");
-        install(&env, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst2, None).unwrap();
+        install(&env, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst2).unwrap();
         for d in [&dst, &dst2] {
             std::fs::remove_file(d).unwrap();
             env.release(&HotKind::Hugetlbfs);
@@ -2384,7 +2452,7 @@ garbage
         assert_eq!((len, nz), (n * PAGE, want.len() as u64 * PAGE));
         // Byte for byte through the mapped writer (a regular file stands in for hugetlbfs).
         let dst = d.path().join("out/hot.mem");
-        let r = install(&PlainDirs, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst, None);
+        let r = install(&PlainDirs, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst);
         #[cfg(target_os = "linux")]
         {
             let r = r.unwrap();
@@ -2616,6 +2684,25 @@ garbage
         let back = std::fs::read(&f).unwrap();
         assert_eq!(back[100], 7);
         assert!(back.iter().enumerate().all(|(i, &b)| i == 100 || b == 0));
+    }
+
+    /// A descriptor still open elsewhere (a process being started) doesn't keep its pages.
+    #[test]
+    fn an_unfinished_hot_file_is_emptied_and_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("hot.mem");
+        let made = || {
+            std::fs::write(&p, [1u8; 4096]).unwrap();
+            std::fs::File::open(&p).unwrap()
+        };
+        let open = made();
+        drop(Unfinished::new(&p));
+        assert!(!p.exists());
+        assert_eq!(open.metadata().unwrap().len(), 0);
+        let open = made();
+        Unfinished::new(&p).disarm();
+        assert!(p.exists());
+        assert_eq!(open.metadata().unwrap().len(), 4096);
     }
 
     fn packed(d: &Path, img: &[u8]) -> (crate::chunks::ChunkIndex, std::fs::File) {

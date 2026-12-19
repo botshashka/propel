@@ -13,6 +13,7 @@ use crate::mc::slp::SlpResult;
 use propel_proto::guest::LaunchEgress;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How a VM ended.
@@ -46,6 +47,43 @@ pub enum Ready {
     Log(regex::Regex),
 }
 
+/// Told something as it happens; the default tells nobody.
+pub struct Hook<T>(Option<Arc<dyn Fn(T) + Send + Sync>>);
+
+impl<T> Hook<T> {
+    pub fn new(told: impl Fn(T) + Send + Sync + 'static) -> Hook<T> {
+        Hook(Some(Arc::new(told)))
+    }
+
+    pub fn tell(&self, what: T) {
+        if let Some(told) = &self.0 {
+            told(what);
+        }
+    }
+}
+
+impl<T> Default for Hook<T> {
+    fn default() -> Self {
+        Hook(None)
+    }
+}
+
+impl<T> Clone for Hook<T> {
+    fn clone(&self) -> Self {
+        Hook(self.0.clone())
+    }
+}
+
+impl<T> std::fmt::Debug for Hook<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Hook({})", self.0.is_some())
+    }
+}
+
+/// Told the pid of a VM's process (Firecracker, `runsc`) as soon as it exists, long before the VM is
+/// ready: what its memory takes can be read from then on.
+pub type Started = Hook<u32>;
+
 /// What to boot.
 #[derive(Debug, Clone)]
 pub struct VmSpec {
@@ -62,6 +100,7 @@ pub struct VmSpec {
     pub extra_ports: Vec<u16>,
     pub ready: Ready,
     pub ready_timeout: Duration,
+    pub started: Started,
 }
 
 /// A ready VM.

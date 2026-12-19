@@ -67,6 +67,7 @@ pub struct BootSpec {
     /// Run mode: ready on this Paper log line (ANSI stripped) instead of a real SLP; both also
     /// need `Done (`.
     pub ready_log: Option<regex::Regex>,
+    pub started: crate::vm::Started,
     /// A gVisor sandbox instead of a Firecracker VM (`firecracker`, `kernel`, `rootfs` and
     /// `server_image` unused).
     pub gvisor: Option<GvisorBoot>,
@@ -356,6 +357,7 @@ impl Instance {
                 held.spawner = Some(spawner);
                 let pid = child.id();
                 held.child = Some(child);
+                spec.started.tell(pid);
                 let api = FcApi::new(&dir.join(config::API_SOCK), API_TIMEOUT);
                 let spawn = api
                     .wait_listening(API_TIMEOUT, || running(pid))
@@ -402,6 +404,7 @@ impl Instance {
                 held.spawner = Some(spawner);
                 let pid = child.id();
                 held.child = Some(child);
+                spec.started.tell(pid);
                 (Duration::ZERO, Duration::ZERO, Duration::ZERO, t_fork, pid)
             }
         };

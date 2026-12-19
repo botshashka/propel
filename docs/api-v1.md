@@ -827,8 +827,8 @@ even that is not enough:
   with room for itself: the `details` are then that request's shortfall, in its unit (`pages`,
   `MiB`, `slots` or `instances`);
 - otherwise it waits in the daemon's capacity queue, in arrival order with spawns (counted in
-  Health's `capacity_waiters`), and retries whenever room is freed. Each VM's admission queues
-  anew, at the back (so a spawn that arrived during the bake goes before the snapshot VM); one
+  Health's `capacity_waiters`), and retries whenever room is freed, and every second. Each VM's
+  admission queues anew, at the back (so a spawn that arrived during the bake goes before the snapshot VM); one
   deadline, `wait_capacity_ms` from the request's arrival, covers both. For each VM it waits for, a
   streaming build sends one `progress` line saying what for, in the phase it waits in (`bake` or
   `boot`), then only keepalives until it goes on:
@@ -837,6 +837,12 @@ even that is not enough:
   with `capacity_exhausted` and the shortfall it last met: its own, or, still queued, that of the
   request ahead of it (as a spawn's). A client that goes away while the build waits takes it out
   of the queue.
+
+The snapshot's memory then takes over the room of the VM it came from, so there is normally nothing to
+wait for. If the host ran short meanwhile all the same, a build with a `wait_capacity_ms` waits for
+it too rather than throw its finished boot away (a `progress` line in phase `hot`), and nothing
+queued is admitted before it: until its deadline, or 15 s if that is nearer or past. One without
+gets 2 s, as another build's VM may be ending just then.
 
 ```json
 {"error": {"code": "capacity_exhausted",
@@ -1319,7 +1325,7 @@ is the volume; hibernate it instead).
 | `prep` | bool | `false` | prep the guest (GC, drop caches) before the drain, as a build does: may shrink the disk tier (hardly with a snapshot built with `snapshot.prep = false`, whose kernel runs without `init_on_free=1`), adds 1–2 s to the request, never to the blink |
 | `restore_successor` | bool | `true` | `false`: no instance carries on. The old one ends with its snapshot, its players are disconnected and its slot is free; `spawn` forks start all the same |
 
-**Pipeline.** Everything is admitted **before anyone is touched**: a priority capacity turn (what the
+**Pipeline.** Everything is admitted **before anyone is touched**: a capacity turn ahead of the queue (what the
 old VM frees goes to its successor alone), a [memory plan](#a-checkpoints-memory) for the hot tier
 and the staging copy, the forks' memory and free slots for them (checked, not
 held: forks that lose that room to a spawn meanwhile come back as `fork_error`). A shortfall is

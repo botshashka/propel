@@ -5,7 +5,7 @@
 //! reported, the hot tier made usable), then starts one thread per instance and lets the hot tier
 //! go: a request waiting in the gate holds nothing the head of the queue needs
 //! ([`super::gate`]), its record [`Record::queued`] until admitted. A thread admits under a
-//! [`Turn`] of the capacity gate (a priority one when room is held for it) — its hot tier pinned
+//! [`Turn`] of the capacity gate ([`Order::WithRoom`] when room is held for it) — its hot tier pinned
 //! again (re-warmed if it was evicted meanwhile), a slot leased from the pre-built [`SlotPool`],
 //! then the hugepage or RAM reservation — restores (the pin held until the VM has mapped its
 //! memory), waits for the first SLP answer and holds the VM until it is killed or exits. A
@@ -25,7 +25,7 @@
 //! **Kill** sets the instance's stop flag (checked by every restore step, the gate and the
 //! monitor loop) and joins its thread: when `kill` returns, the VM is reaped and its slot and
 //! reservation released. **Reset** reserves the instance's slot for its successor and takes a
-//! priority turn before it kills the old one, so the same slot and host ports go to nobody else.
+//! [`Order::WithRoom`] turn before it kills the old one, so the same slot and host ports go to nobody else.
 //! With players connected it is zero-kick ([`super::handoff`]): they are sent `/transfer`, and
 //! their reconnects held on the slot's gate across the kill and spliced into the new instance.
 //!
@@ -40,7 +40,7 @@ mod remote;
 
 use super::convert;
 use super::disk::DiskJobs;
-use super::gate::{BuildAdmission, Gate, Turn, deadline};
+use super::gate::{BuildAdmission, Gate, Order, Turn, deadline};
 use super::handoff;
 use super::pool::{LeaseRequest, PoolConfig, Reserved, SlotPool};
 use super::{Backend, OpenBlob};
@@ -357,7 +357,7 @@ impl snapshots::hot::HotEnv for EvictingHot<'_> {
         kind: &crate::manifest::HotKind,
         path: &Path,
         bytes: u64,
-        over: Option<snapshots::hot::Hold>,
+        over: &mut Option<snapshots::hot::Hold>,
     ) -> Result<snapshots::hot::HotFile> {
         self.0
             .hot_env()
@@ -706,6 +706,10 @@ impl Inner {
             };
             snapshots::prewarm(store, id, &kind, &env, cancel)
         })();
+        if !matches!(r, Ok(Some(_))) {
+            // What the check grew the pool by, for a pre-warm that isn't.
+            release_pool(self.run(), 0);
+        }
         match r {
             Ok(Some(w)) => crate::logln!(
                 "propel-engine serve: pre-warmed {id} from its disk tier in {:.0} ms",
@@ -1251,11 +1255,13 @@ impl Inner {
         deadline: Option<Instant>,
     ) -> Result<(Prepared, Option<HotReady>)> {
         let t = Instant::now();
-        // Room held for it is no one else's: it goes ahead of the queue rather than wait in it
-        // holding what the head may need.
+        let order = match held {
+            Some(_) => Order::WithRoom,
+            None => Order::Queued,
+        };
         let turn = match turn {
             Some(t) => t,
-            None => self.gate.turn(deadline, held.is_some())?,
+            None => self.gate.turn(deadline, order)?,
         };
         let (mut p, hot) = turn.admit(|| {
             let hot = self.pin_for(spec, held.is_some())?;
@@ -1342,7 +1348,7 @@ impl Inner {
                 Err(e) if e.code() == ErrorCode::InfraKvmEntryFailed && !kvm_retried => {
                     kvm_retried = true;
                     crate::logln!("propel-engine serve: {}: {e}; retrying once", spec.id);
-                    turn = self.gate.turn(deadline, true).ok();
+                    turn = self.gate.turn(deadline, Order::First).ok();
                     continue;
                 }
                 Err(e) => {
@@ -1364,7 +1370,7 @@ impl Inner {
                     kvm_retried = true;
                     crate::logln!("propel-engine serve: {}: {e}; retrying once", spec.id);
                     drop(live);
-                    turn = self.gate.turn(deadline, true).ok();
+                    turn = self.gate.turn(deadline, Order::First).ok();
                     continue;
                 }
                 let stopped = crate::boot::stop_requested();
@@ -2218,7 +2224,7 @@ impl Backend for Supervisor {
         };
         // The old instance's slot goes to its successor alone, admitted ahead of every queued
         // spawn.
-        let turn = inner.gate.turn(k.deadline, true).map_err(thaw)?;
+        let turn = inner.gate.turn(k.deadline, Order::WithRoom).map_err(thaw)?;
         // Refused if the old instance no longer holds the slot (it died, and a spawn took it).
         let reserved = inner.pool.reserve(slot, &spec.id, &l.id).map_err(thaw)?;
         // Players connected: transfer them, and hold their reconnects for the new instance until
@@ -2798,7 +2804,7 @@ mod tests {
         let h = holding.clone();
         let a = attempted.clone();
         let waiter = std::thread::spawn(move || {
-            let turn = g.turn(Some(Instant::now() + Duration::from_secs(5)), false)?;
+            let turn = g.turn(Some(Instant::now() + Duration::from_secs(5)), Order::Queued)?;
             turn.admit(|| {
                 a.store(true, Ordering::SeqCst);
                 if h.load(Ordering::SeqCst) { short() } else { Ok(()) }

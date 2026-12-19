@@ -83,6 +83,7 @@ impl Firecracker {
                 Ready::Slp => None,
                 Ready::Log(re) => Some(re.clone()),
             },
+            started: s.started.clone(),
         }
     }
 
@@ -343,6 +344,7 @@ mod tests {
             extra_ports: vec![8123],
             ready: Ready::Log(regex::Regex::new("x").unwrap()),
             ready_timeout: Duration::from_secs(300),
+            started: Default::default(),
         };
         let b = fc.spec_with(&spec, GuestMode::Run, 7, None);
         assert_eq!(b.mode, GuestMode::Run);

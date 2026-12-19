@@ -755,8 +755,8 @@ pub fn warm(
     env.mount(kind)?;
     let tmp = crate::fsx::temp_sibling(&dst);
     let result = (|| {
-        let guard = RemoveOnDrop::new(&tmp);
-        let mut file = env.create(kind, &tmp, bytes, None)?;
+        let guard = hot::Unfinished::new(&tmp);
+        let mut file = env.create(kind, &tmp, bytes, &mut None)?;
         let n = file.fill_chunks(&index, &src, cancel)?;
         file.finish()?;
         std::fs::rename(&tmp, &dst).map_err(|e| PropelError::io("rename", &tmp, e))?;
@@ -1011,8 +1011,8 @@ fn convert_hot(
     env.mount(kind)?;
     let tmp = crate::fsx::temp_sibling(&dst);
     let result = (|| {
-        let guard = RemoveOnDrop::new(&tmp);
-        let mut file = env.create(kind, &tmp, m.artifacts.mem.bytes, None)?;
+        let guard = hot::Unfinished::new(&tmp);
+        let mut file = env.create(kind, &tmp, m.artifacts.mem.bytes, &mut None)?;
         file.fill_from(Path::new(&old.path))?;
         file.finish()?;
         std::fs::rename(&tmp, &dst).map_err(|e| PropelError::io("rename", &tmp, e))?;

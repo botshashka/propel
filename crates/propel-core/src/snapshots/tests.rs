@@ -104,7 +104,6 @@ impl Fx {
             &HotKind::Tmpfs,
             hot::Dump::Ram(&shm.join("mem")),
             &self.store.shm_hot(&m.id),
-            None,
         )
         .unwrap();
         std::fs::remove_dir(&shm).unwrap();
@@ -179,7 +178,13 @@ impl HotEnv for Counting {
     fn check(&self, _: &HotKind) -> Result<()> {
         Ok(())
     }
-    fn create(&self, kind: &HotKind, path: &Path, bytes: u64, _: Option<hot::Hold>) -> Result<hot::HotFile> {
+    fn create(
+        &self,
+        kind: &HotKind,
+        path: &Path,
+        bytes: u64,
+        _: &mut Option<hot::Hold>,
+    ) -> Result<hot::HotFile> {
         assert!(self.mounts.get() > 0, "create before mount");
         if self.refuse {
             return Err(PropelError::CapacityExhausted {
@@ -2279,11 +2284,13 @@ fn queued_spawn(
     if plan.unpin() {
         gate.released();
     }
-    let hot = gate.turn(Some(deadline), false)?.admit(|| {
-        let hot = pin()?;
-        crate::instance::with_eviction(|| room.admit(), evict)?;
-        Ok(hot)
-    })?;
+    let hot = gate
+        .turn(Some(deadline), crate::daemon::gate::Order::Queued)?
+        .admit(|| {
+            let hot = pin()?;
+            crate::instance::with_eviction(|| room.admit(), evict)?;
+            Ok(hot)
+        })?;
     set_queued(store, &record.0, false);
     drop(hot);
     admitted.send(snap.to_owned()).unwrap();
