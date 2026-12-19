@@ -232,7 +232,7 @@ impl HotEnv for Env<'_> {
     fn check(&self, _: &HotKind) -> Result<()> {
         Ok(())
     }
-    fn create(&self, kind: &HotKind, path: &Path, bytes: u64, _: Option<Hold>) -> Result<HotFile> {
+    fn create(&self, kind: &HotKind, path: &Path, bytes: u64, _: &mut Option<Hold>) -> Result<HotFile> {
         Err(PropelError::Internal(format!(
             "the model creates its hot files itself ({kind:?} {} of {bytes})",
             path.display()
@@ -248,8 +248,8 @@ impl HotEnv for Env<'_> {
     }
 }
 
-/// Something holding capacity: an instance (its pid known, so what it faulted in is read) or a
-/// hold ahead of instances or VMs (no pid: admissions count it whole).
+/// Something holding capacity: an instance or a build's VM (its pid known, so what it faulted in is
+/// read), or a hold ahead of them (no pid: admissions count it whole).
 #[derive(Debug)]
 struct Holder {
     res: Reservation,
@@ -263,6 +263,8 @@ struct Holder {
     unlinked: u64,
     /// Which hold it is ([`Model::hold`]); none for an instance.
     hold: Option<u64>,
+    /// A hold a running VM fills, its pid known ([`crate::snapshots::hot::Filler`]).
+    filled: bool,
 }
 
 impl Holder {
@@ -274,6 +276,7 @@ impl Holder {
             maps: None,
             unlinked: 0,
             hold: None,
+            filled: false,
         }
     }
     fn is_instance(&self) -> bool {
@@ -312,6 +315,13 @@ impl Queued {
             Queued::Build { .. } => None,
         }
     }
+}
+
+/// A build whose snapshot VM was admitted: that VM's hold ([`Model::hold`]), and where its dump goes.
+#[derive(Debug)]
+struct Building {
+    vm: u64,
+    staged: DumpStaging,
 }
 
 /// What a step did, for the log a failure prints.
@@ -387,8 +397,8 @@ impl Model {
         Reservation::for_backing(self.backing, u32::try_from(self.mem / MIB).unwrap())
     }
 
-    /// Live holders' untouched `(pages, bytes)` as an admission reads them: an instance's
-    /// faulted memory is known, a hold's isn't (counted whole).
+    /// Live holders' untouched `(pages, bytes)` as an admission reads them: what an instance or a
+    /// build's VM faulted in is known, what else fills a hold isn't (counted whole).
     fn live(&self) -> (u64, u64) {
         let (rs, used) = self.views();
         crate::instance::outstanding(&rs, &|r| match r {
@@ -416,14 +426,14 @@ impl Model {
         })
     }
 
-    /// Reservations, instances tagged with their index as a pid, and what each consumed.
+    /// Reservations, those of instances and build VMs tagged with their index as a pid, and what each consumed.
     fn views(&self) -> (Vec<Reservation>, Vec<u64>) {
         let rs = self
             .holders
             .iter()
             .enumerate()
             .map(|(i, h)| {
-                if h.is_instance() {
+                if h.is_instance() || h.filled {
                     h.res.with_pid(u32::try_from(i).unwrap())
                 } else {
                     h.res
@@ -644,10 +654,18 @@ impl Model {
         Ok(())
     }
 
-    /// A build's VM, its room held by `hold`: it faults its memory in, and is gone.
+    /// A build's VM, its room held by `hold`, faults its memory in up to `upto` bytes.
+    fn vm_faults(&mut self, hold: u64, upto: u64) {
+        let h = self.held(hold);
+        let more = upto - h.consumed;
+        h.filled = true;
+        h.consumed = upto;
+        self.host.anon.set(self.host.anon.get() + more);
+    }
+
+    /// A build's VM, its room held by `hold`: it faults all its memory in, and is gone.
     fn vm_ran(&mut self, hold: u64, what: &str) {
-        self.host.anon.set(self.host.anon.get() + self.mem);
-        self.held(hold).consumed = self.mem;
+        self.vm_faults(hold, self.mem);
         self.check(&format!("{what}: the VM ran"));
         self.host.anon.set(self.host.anon.get() - self.mem);
         self.end_hold(hold);
@@ -657,6 +675,41 @@ impl Model {
     /// `propel-engine build`: the snapshot VM's RAM held and its memory's copy staged (in RAM, or
     /// on disk), then the hot tier, which takes the VM's room over: nobody is admitted between.
     pub fn build(&mut self, durable: bool) -> Result<String> {
+        let b = self.start_build()?;
+        self.finish_build(b, durable)
+    }
+
+    /// Two builds at once (both `durable` or not): the second's VM is admitted once the first's has
+    /// faulted `early` bytes in, and has faulted `faulted` in as the first's hot tier is made.
+    /// `false`: it wasn't admitted, and the first went on alone. One whose VM was admitted is never
+    /// refused its hot tier.
+    pub fn builds_at_once(&mut self, durable: bool, early: u64, faulted: u64) -> Result<bool> {
+        let first = self.start_build()?;
+        self.vm_faults(first.vm, early);
+        let second = self.start_build();
+        if let Ok(b) = &second {
+            self.vm_faults(b.vm, faulted);
+        }
+        self.check("two builds at once");
+        let mut made = vec![self.finish_build(first, durable)];
+        let both = second.is_ok();
+        if let Ok(b) = second {
+            made.push(self.finish_build(b, durable));
+        }
+        for r in made {
+            if let Err(e) = r {
+                assert!(
+                    self.host.frag.get() < u64::MAX,
+                    "an admitted build was refused its hot tier: {e}\n{}",
+                    self.log.join("\n")
+                );
+                return Err(e);
+            }
+        }
+        Ok(both)
+    }
+
+    fn start_build(&mut self) -> Result<Building> {
         let a = self.admit_dump(DumpOf::Build {
             disk: crate::staging::disk_for(&self.hot_kind()),
         })?;
@@ -671,11 +724,15 @@ impl Model {
             self.end_hold(copy);
             self.check("build: the copy is allocated");
         }
-        self.vm_ran(vm, "build");
+        Ok(Building { vm, staged: a.staged })
+    }
+
+    fn finish_build(&mut self, b: Building, durable: bool) -> Result<String> {
+        self.vm_ran(b.vm, "build");
         // A tmpfs copy becomes the hot tier; a hugetlbfs one is filled from it.
         let renamed = self.hot_kind() == HotKind::Tmpfs;
         let admitted = if renamed { Ok(()) } else { self.admit_hot(&[]) };
-        if a.staged == DumpStaging::Ram {
+        if b.staged == DumpStaging::Ram {
             self.host.staging.set(self.host.staging.get() - self.mem);
         }
         admitted.map(|()| self.commit_snapshot(durable))
@@ -1156,7 +1213,19 @@ impl Model {
             (!instances.is_empty()).then(|| instances[rng.below(instances.len() as u64) as usize])
         };
         let (what, r): (String, Result<()>) = match rng.below(100) {
-            0..15 => {
+            0..5 => {
+                let durable = rng.chance(85);
+                let (early, faulted) = (rng.below(self.mem), rng.below(self.mem));
+                (
+                    format!(
+                        "two builds at once ({} MiB in, {} MiB in)",
+                        early / MIB,
+                        faulted / MIB
+                    ),
+                    self.builds_at_once(durable, early, faulted).map(drop),
+                )
+            }
+            5..15 => {
                 let durable = rng.chance(85);
                 ("build".into(), self.build(durable).map(drop))
             }

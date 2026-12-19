@@ -31,7 +31,7 @@ use crate::resolved::{ArtifactRole, ImageKind, ResolvedRecipe};
 use crate::snapshots::{self, DiskReport, hot::HotEnv};
 use crate::staging::{DumpOf, Staged};
 use crate::store::{self, Store};
-use crate::vm::{Hypervisor, Ready, VmSpec};
+use crate::vm::{Hypervisor, Ready, Started, VmSpec};
 use crate::vsock::Control;
 use crate::{PropelError, Result};
 
@@ -370,6 +370,15 @@ pub struct Builder<'a> {
     pub defer_disk_tier: bool,
 }
 
+/// How the ids of a build's VMs start: the bake VM's, and the snapshot VM's.
+const BAKE_VM: &str = "bake-";
+const SNAPSHOT_VM: &str = "bld-";
+
+/// Whether `id` is a build VM's (its instance dir's and cgroup's name).
+pub fn is_build_vm_id(id: &str) -> bool {
+    [BAKE_VM, SNAPSHOT_VM].iter().any(|p| id.starts_with(p))
+}
+
 /// Where a build's memory is staged ([`crate::staging::admit`]).
 struct SnapshotVm<'a, 'b> {
     b: &'a Builder<'b>,
@@ -410,6 +419,14 @@ pub trait Admission {
         room: &mut dyn FnMut() -> Result<Vec<snapshots::hot::Hold>>,
         waiting: &mut dyn FnMut(String),
     ) -> Result<Vec<snapshots::hot::Hold>>;
+
+    /// Runs `create`, which makes a build's hot file in the room of its VM ([`HotEnv::create`]), as
+    /// this admission allows; `waiting` as for [`Admission::admit`].
+    fn hot(
+        &self,
+        create: &mut dyn FnMut() -> Result<snapshots::hot::HotFile>,
+        waiting: &mut dyn FnMut(String),
+    ) -> Result<snapshots::hot::HotFile>;
 }
 
 impl std::fmt::Debug for Builder<'_> {
@@ -984,6 +1001,20 @@ impl Builder<'_> {
         }
     }
 
+    /// What tells `room` which VM fills it, as that VM starts: from then on other admissions count
+    /// what the VM has taken as used, and only the rest as promised.
+    fn fills(&self, room: Option<&snapshots::hot::Hold>) -> Started {
+        let Some(room) = room else {
+            return Started::default();
+        };
+        let (filler, bytes, backend) = (room.filler(), room.ram(), self.hv.backend());
+        Started::new(move |pid| {
+            filler.set(Some(crate::instance::Reservation::of_build_vm(
+                backend, bytes, pid,
+            )));
+        })
+    }
+
     /// Admits the snapshot VM of `mem` bytes and the dump of its memory ([`crate::staging::admit`]):
     /// the VM's room, the dump's while it still has to be held, and where it goes.
     fn admit_snapshot_vm(
@@ -1139,7 +1170,7 @@ impl Builder<'_> {
             };
             self.hv.bake(
                 &VmSpec {
-                    id: format!("bake-{}", store::op_suffix(&op)),
+                    id: format!("{BAKE_VM}{}", store::op_suffix(&op)),
                     server_image: tmp.clone(),
                     vcpus: r.vm.vcpus,
                     mem_mib: r.vm.memory_mib,
@@ -1149,6 +1180,7 @@ impl Builder<'_> {
                     extra_ports: Vec::new(),
                     ready: Ready::Slp,
                     ready_timeout: READY_TIMEOUT,
+                    started: self.fills(room.first()),
                 },
                 &mut during,
             )?
@@ -1254,7 +1286,7 @@ impl Builder<'_> {
         let (room, mut copy_room, staged) = self.admit_snapshot_vm(&op, mem_bytes, progress)?;
         progress(BuildPhase::Boot, "booting the snapshot VM".into());
         let vm = self.hv.boot(&VmSpec {
-            id: format!("bld-{}", store::op_suffix(&op)),
+            id: format!("{SNAPSHOT_VM}{}", store::op_suffix(&op)),
             server_image: image.path.clone(),
             vcpus: r.vm.vcpus,
             mem_mib: r.vm.memory_mib,
@@ -1263,6 +1295,7 @@ impl Builder<'_> {
             extra_ports: r.network.ports.clone(),
             ready: ready_of(r)?,
             ready_timeout: READY_TIMEOUT,
+            started: self.fills(room.as_ref()),
         })?;
         let h = vm.handle().clone();
         let _instance = RemoveOnDrop::new(&h.dir);
@@ -1365,7 +1398,12 @@ impl Builder<'_> {
         }
         let paused = vm.pause()?;
         timings.insert("pause".to_owned(), paused.pause_ms());
-        let (files, _exited) = paused.snapshot_and_kill(staged.dir(), &mut || {})?;
+        // Its hot tier takes the whole room over, so before the VM ends nothing fills it any more.
+        let (files, _exited) = paused.snapshot_and_kill(staged.dir(), &mut || {
+            if let Some(room) = &room {
+                room.filler().set(None);
+            }
+        })?;
         drop(copy_room);
         timings.insert("snapshot_create".to_owned(), files.create_ms);
 
@@ -1399,7 +1437,20 @@ impl Builder<'_> {
             store: self.store,
             env: self.hot_env,
         };
-        let hot = snapshots::hot::install(self.hot_env, &self.hot_kind, dump, &hot_dst, room)?;
+        let hot = snapshots::hot::install_with(
+            self.hot_env,
+            &self.hot_kind,
+            dump,
+            &hot_dst,
+            room,
+            &mut |len, vm| {
+                let mut create = || self.hot_env.create(&self.hot_kind, &hot_dst, len, vm);
+                match self.admission {
+                    Some(a) => a.hot(&mut create, &mut |line| progress(BuildPhase::Hot, line)),
+                    None => create(),
+                }
+            },
+        )?;
         // Its blocks go now: nothing waits for the disk to write a dump that was read.
         drop(staged);
         timings.insert("hot_copy".to_owned(), hot.ms);

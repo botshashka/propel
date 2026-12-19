@@ -357,7 +357,7 @@ impl snapshots::hot::HotEnv for EvictingHot<'_> {
         kind: &crate::manifest::HotKind,
         path: &Path,
         bytes: u64,
-        over: Option<snapshots::hot::Hold>,
+        over: &mut Option<snapshots::hot::Hold>,
     ) -> Result<snapshots::hot::HotFile> {
         self.0
             .hot_env()

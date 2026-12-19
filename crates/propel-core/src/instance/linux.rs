@@ -202,6 +202,27 @@ impl Placeholder {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()
     }
+
+    /// Says what fills the room it holds ([`crate::snapshots::hot::Filler`]): `Some` as a VM starts
+    /// in it, so others count only what that VM hasn't taken yet, and `None` again before that VM
+    /// ends, for whoever takes the room over. That one waits for the admission under way: one
+    /// that read how little the VM had left to take, and then the RAM its end gave back, would
+    /// admit against room that is still held.
+    pub fn filler(&self, run_dir: &Path) -> impl Fn(Option<Reservation>) + Send + Sync + 'static {
+        let (run, path) = (run_dir.to_path_buf(), self.dir.join(RESERVED));
+        let whole = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Reservation>(&b).ok());
+        move |vm| {
+            let _l = match vm {
+                Some(_) => None,
+                None => hot_lock(&run).ok(),
+            };
+            if let Some(res) = vm.or(whole) {
+                let _ = crate::fsx::write_json(&path, &res, 0o644);
+            }
+        }
+    }
 }
 
 impl Drop for Placeholder {
@@ -1275,6 +1296,29 @@ mod tests {
         // A plain admission takes nothing over.
         let a = admit(run.path(), &dir, &id, res).unwrap();
         assert_eq!(a.reservation(), res);
+    }
+
+    /// What a build's VM has taken of its room isn't promised any more, and all of it is again
+    /// once the VM is about to go.
+    #[test]
+    fn a_held_room_counts_what_its_vm_has_not_taken() {
+        let run = tempfile::tempdir().unwrap();
+        let root = instances_dir(run.path());
+        let bytes = 1 << 40;
+        let held = hold_room(run.path(), Reservation::Ram { bytes, fc_pid: None }).unwrap();
+        let filler = held.filler(run.path());
+        // Our own process stands in for Firecracker.
+        let vm = Reservation::Ram {
+            bytes,
+            fc_pid: Some(std::process::id()),
+        };
+        filler(Some(vm));
+        let (_, left) = outstanding_here(&root, &[]);
+        assert!(left > 0 && left < bytes, "{left}");
+        filler(None);
+        assert_eq!(outstanding_here(&root, &[]), (0, bytes));
+        drop(held);
+        assert_eq!(outstanding_here(&root, &[]), (0, 0));
     }
 
     #[test]

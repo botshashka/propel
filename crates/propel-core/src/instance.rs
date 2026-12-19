@@ -670,6 +670,20 @@ impl Reservation {
         }
     }
 
+    /// What a build's VM holds: `bytes` of RAM, as process `pid` on `backend` fills them.
+    pub fn of_build_vm(backend: propel_proto::api::BackendId, bytes: u64, pid: u32) -> Reservation {
+        match backend {
+            propel_proto::api::BackendId::Gvisor => Reservation::Sandbox {
+                bytes,
+                pid: Some(pid),
+            },
+            propel_proto::api::BackendId::Firecracker => Reservation::Ram {
+                bytes,
+                fc_pid: Some(pid),
+            },
+        }
+    }
+
     pub fn with_pid(self, pid: u32) -> Reservation {
         match self {
             Reservation::Hugepages { pages, .. } => Reservation::Hugepages {
@@ -712,11 +726,15 @@ pub fn hugetlb_anon_pages(numa_maps: &str) -> u64 {
         .sum()
 }
 
-/// A sandbox's own instance cgroup in its `/proc/<pid>/cgroup`: one named by an instance id
-/// (`None` when it ran without one, e.g. in the daemon's service cgroup, whose usage is every
+/// A sandbox's own cgroup in its `/proc/<pid>/cgroup`: one named by an instance id, or a build
+/// VM's ([`crate::build::is_build_vm_id`]) (`None` when it ran without one, e.g. in the daemon's service cgroup, whose usage is every
 /// sandbox's).
 pub fn sandbox_cgroup(proc_cgroup: &str) -> Option<&str> {
-    cgroup_of(proc_cgroup).filter(|p| p.rsplit('/').next().is_some_and(is_instance_id))
+    cgroup_of(proc_cgroup).filter(|p| {
+        p.rsplit('/')
+            .next()
+            .is_some_and(|id| is_instance_id(id) || crate::build::is_build_vm_id(id))
+    })
 }
 
 /// What a sandbox's cgroup holds of its own memory, from its `memory.stat`: `anon` plus

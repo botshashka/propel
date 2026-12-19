@@ -13,6 +13,7 @@ use crate::mc::slp::SlpResult;
 use propel_proto::guest::LaunchEgress;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How a VM ended.
@@ -46,6 +47,29 @@ pub enum Ready {
     Log(regex::Regex),
 }
 
+/// Told the pid of a VM's process (Firecracker, `runsc`) as soon as it exists, long before the VM is
+/// ready: what its memory takes can be read from then on.
+#[derive(Clone, Default)]
+pub struct Started(Option<Arc<dyn Fn(u32) + Send + Sync>>);
+
+impl Started {
+    pub fn new(told: impl Fn(u32) + Send + Sync + 'static) -> Started {
+        Started(Some(Arc::new(told)))
+    }
+
+    pub fn tell(&self, pid: u32) {
+        if let Some(told) = &self.0 {
+            told(pid);
+        }
+    }
+}
+
+impl std::fmt::Debug for Started {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Started({})", self.0.is_some())
+    }
+}
+
 /// What to boot.
 #[derive(Debug, Clone)]
 pub struct VmSpec {
@@ -62,6 +86,7 @@ pub struct VmSpec {
     pub extra_ports: Vec<u16>,
     pub ready: Ready,
     pub ready_timeout: Duration,
+    pub started: Started,
 }
 
 /// A ready VM.

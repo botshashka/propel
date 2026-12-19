@@ -324,6 +324,7 @@ fn hold(
         ready_timeout: dur(a.timeout),
         forward: true,
         ready_log: None,
+        started: Default::default(),
         // A debug boot is Firecracker's (its STEP and image tooling are).
         gvisor: None,
     };

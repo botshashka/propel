@@ -395,6 +395,26 @@ fn a_2_gib_build_fits_beside_a_hot_tier_on_a_6_gib_mac() {
     m.teardown();
 }
 
+/// Two 1 GiB builds at once on a 6 GiB Mac, however tight what else is on it makes that, and
+/// whatever the second's VM has taken as the first's hot tier is made: a build whose VM was
+/// admitted gets its hot tier. (What a VM had taken once counted as still promised too, so
+/// the first was refused and thrown away, its boot done.)
+#[test]
+fn a_build_is_not_refused_its_hot_tier_by_another_ones_vm() {
+    let mut both = 0;
+    for os in (300..1500).step_by(100) {
+        for (early, faulted) in [(0, 0), (0, 240 * MIB), (300 * MIB, 700 * MIB), (GIB, GIB)] {
+            let mut m = Model::new(6 * GIB, os * MIB, 0, MemoryBacking::Hugetlb2m, GIB);
+            // A hot tier that can't go: memory-only here, its disk tier still being written there.
+            m.build(false).unwrap();
+            m.log.push(format!("{os} MiB OS"));
+            both += u32::from(m.builds_at_once(true, early, faulted).unwrap());
+            m.teardown();
+        }
+    }
+    assert!(both > 0, "no second build was ever admitted");
+}
+
 /// A hibernate needs no RAM of its own: what is staged on disk is only written out.
 #[test]
 fn a_hibernate_fits_wherever_its_instance_runs() {

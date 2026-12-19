@@ -57,7 +57,26 @@ pub struct HotFile {
 /// [`HotFile`] holds until it is finished).
 pub struct Hold {
     ram: u64,
+    filler: Filler,
     _what: Box<dyn std::any::Any + Send>,
+}
+
+/// Records which VM fills held room ([`crate::instance::linux::Placeholder::filler`]): what it has
+/// taken is gone from `MemAvailable`, so it must not count as promised too. `None`: no VM does
+/// (any more), and the room counts whole.
+#[derive(Clone, Default)]
+pub struct Filler(Option<std::sync::Arc<dyn Fn(Option<crate::instance::Reservation>) + Send + Sync>>);
+
+impl Filler {
+    pub fn new(set: impl Fn(Option<crate::instance::Reservation>) + Send + Sync + 'static) -> Filler {
+        Filler(Some(std::sync::Arc::new(set)))
+    }
+
+    pub fn set(&self, vm: Option<crate::instance::Reservation>) {
+        if let Some(set) = &self.0 {
+            set(vm);
+        }
+    }
 }
 
 impl Hold {
@@ -65,12 +84,39 @@ impl Hold {
     pub fn new(ram: u64, what: impl std::any::Any + Send) -> Hold {
         Hold {
             ram,
+            filler: Filler::default(),
             _what: Box::new(what),
         }
     }
 
+    /// The same room, whose VM is told to `filler`.
+    pub fn filled_by(mut self, filler: Filler) -> Hold {
+        self.filler = filler;
+        self
+    }
+
+    /// The same room; `then` is dropped right after it.
+    pub fn then(self, then: impl std::any::Any + Send) -> Hold {
+        Hold {
+            ram: self.ram,
+            filler: self.filler.clone(),
+            // A tuple drops in order.
+            _what: Box::new((self, then)),
+        }
+    }
+
+    pub fn filler(&self) -> Filler {
+        self.filler.clone()
+    }
+
     pub fn ram(&self) -> u64 {
         self.ram
+    }
+}
+
+impl std::fmt::Debug for Filler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Filler({})", self.0.is_some())
     }
 }
 
@@ -772,6 +818,20 @@ pub fn install(
     dst: &Path,
     vm: Option<Hold>,
 ) -> Result<HotInstall> {
+    install_with(env, kind, dump, dst, vm, &mut |len, vm| {
+        env.create(kind, dst, len, vm)
+    })
+}
+
+/// [`install`], a copied dump's file made by `create(bytes, vm)` (a build's waits for room).
+pub fn install_with(
+    env: &dyn HotEnv,
+    kind: &HotKind,
+    dump: Dump<'_>,
+    dst: &Path,
+    mut vm: Option<Hold>,
+    create: &mut dyn FnMut(u64, &mut Option<Hold>) -> Result<HotFile>,
+) -> Result<HotInstall> {
     let t = Instant::now();
     let mut alloc_ms = 0.0;
     let (bytes, nonzero_bytes) = match (kind, dump) {
@@ -791,7 +851,7 @@ pub fn install(
                 .len();
             let guard = crate::fsx::RemoveOnDrop::new(dst);
             let ta = Instant::now();
-            let hot = env.create(kind, dst, len, vm)?;
+            let hot = create(len, &mut vm)?;
             alloc_ms = crate::boot::ms(ta.elapsed());
             let counted = fill(hot, dump)?;
             guard.disarm();
@@ -1321,9 +1381,10 @@ pub trait HotEnv {
     fn check(&self, kind: &HotKind) -> Result<()>;
     /// Creates the zero-filled hot file `path` of `bytes`, making room for it first (the 2 MiB
     /// pool), atomically with respect to every other Propel process. `over` is the room of a VM
-    /// that is gone, whose memory this file takes over: let go only as the file takes its own, so
-    /// that no request admitted between the two takes it.
-    fn create(&self, kind: &HotKind, path: &Path, bytes: u64, over: Option<Hold>) -> Result<HotFile>;
+    /// that is gone, whose memory this file takes over: taken only as the file takes its own, so
+    /// that no request admitted between the two gets it, and left to the caller on a refusal, to
+    /// ask again with.
+    fn create(&self, kind: &HotKind, path: &Path, bytes: u64, over: &mut Option<Hold>) -> Result<HotFile>;
     /// A hot file of `kind` was removed: hand back what nothing uses now.
     fn release(&self, kind: &HotKind);
     /// Allocates the staging file a VM's memory is about to be dumped to (`bytes`, the guest's
@@ -1363,7 +1424,7 @@ impl HotEnv for PlainDirs {
     fn check(&self, _: &HotKind) -> Result<()> {
         Ok(())
     }
-    fn create(&self, kind: &HotKind, path: &Path, bytes: u64, _: Option<Hold>) -> Result<HotFile> {
+    fn create(&self, kind: &HotKind, path: &Path, bytes: u64, _: &mut Option<Hold>) -> Result<HotFile> {
         HotFile::create(kind, path, bytes)
     }
     fn release(&self, _: &HotKind) {}
@@ -1447,7 +1508,10 @@ impl SystemHot {
         Ok(parts
             .iter()
             .zip(placeholders)
-            .map(|(&ram, p)| Hold::new(ram, p))
+            .map(|(&ram, p)| {
+                let filler = Filler::new(p.filler(&self.store.run));
+                Hold::new(ram, p).filled_by(filler)
+            })
             .collect())
     }
 
@@ -1458,7 +1522,7 @@ impl SystemHot {
         kind: &HotKind,
         path: &Path,
         bytes: u64,
-        mut over: Option<Hold>,
+        over: &mut Option<Hold>,
         evict: &mut dyn FnMut(&PropelError) -> bool,
     ) -> Result<HotFile> {
         self.check(kind)?;
@@ -1483,7 +1547,7 @@ impl SystemHot {
                 bytes,
             )?;
             let f = HotFile::create(kind, path, bytes)?;
-            over = None;
+            *over = None;
             if *kind == HotKind::Hugetlbfs {
                 // Its shared mapping reserved its pages already.
                 return Ok(f);
@@ -1514,7 +1578,7 @@ impl HotEnv for SystemHot {
     fn check(&self, kind: &HotKind) -> Result<()> {
         linux::require_runtime_mounts(&self.store, *kind == HotKind::Hugetlbfs)
     }
-    fn create(&self, kind: &HotKind, path: &Path, bytes: u64, over: Option<Hold>) -> Result<HotFile> {
+    fn create(&self, kind: &HotKind, path: &Path, bytes: u64, over: &mut Option<Hold>) -> Result<HotFile> {
         let evict = self.evict;
         self.create_evicting(kind, path, bytes, over, &mut |e| {
             evict && crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some()

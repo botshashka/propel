@@ -179,7 +179,13 @@ impl HotEnv for Counting {
     fn check(&self, _: &HotKind) -> Result<()> {
         Ok(())
     }
-    fn create(&self, kind: &HotKind, path: &Path, bytes: u64, _: Option<hot::Hold>) -> Result<hot::HotFile> {
+    fn create(
+        &self,
+        kind: &HotKind,
+        path: &Path,
+        bytes: u64,
+        _: &mut Option<hot::Hold>,
+    ) -> Result<hot::HotFile> {
         assert!(self.mounts.get() > 0, "create before mount");
         if self.refuse {
             return Err(PropelError::CapacityExhausted {

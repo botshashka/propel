@@ -213,7 +213,7 @@ impl PlanHost for Host<'_> {
     fn fresh_hot(&mut self, c: &PlanCtx<'_>) -> Result<Option<HotFile>> {
         let env = self.inner.hot_env();
         if *c.kind == HotKind::Hugetlbfs {
-            env.create(c.kind, c.hot_path, c.mem, None).map(Some)
+            env.create(c.kind, c.hot_path, c.mem, &mut None).map(Some)
         } else {
             env.check(c.kind).map(|()| None)
         }

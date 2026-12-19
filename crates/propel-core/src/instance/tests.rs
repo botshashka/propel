@@ -672,6 +672,8 @@ fn a_gvisor_sandbox_reserves_ram_and_counts_its_cgroup() {
         sandbox_cgroup(&own),
         Some(format!("propel/instances/{id}").as_str())
     );
+    let build = "0::/propel/instances/bld-01JAAAAAAA\n";
+    assert_eq!(sandbox_cgroup(build), Some("propel/instances/bld-01JAAAAAAA"));
     assert_eq!(sandbox_cgroup("0::/system.slice/propel.service\n"), None);
     assert_eq!(sandbox_cgroup("0::/\n"), None);
     // Its anon and shmem (the memfd), never its page cache.

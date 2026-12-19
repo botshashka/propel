@@ -426,6 +426,62 @@ fn a_build_waits_for_room_and_its_room_wakes_the_head_when_it_goes() {
     assert_eq!((g.waiters(), g.lock().blocked), (0, 0));
 }
 
+/// RAM comes back from what the gate doesn't see, too: a blocked head asks again by itself.
+#[test]
+fn a_blocked_head_asks_again_without_a_release() {
+    let g = Gate::new();
+    let u = Units::new(0);
+    let head = {
+        let (g, u) = (g.clone(), u.clone());
+        std::thread::spawn(move || g.turn(deadline(30_000), false).unwrap().admit(|| u.take()))
+    };
+    until(|| g.lock().blocked == 1);
+    u.n.fetch_add(1, Ordering::SeqCst);
+    head.join().unwrap().unwrap();
+}
+
+/// A build's hot tier goes ahead of a blocked head: the build holds room that one may wait for. Its
+/// wait outlasts a deadline that has passed, since its boot is done.
+#[test]
+fn a_builds_hot_tier_goes_ahead_of_the_queue() {
+    use crate::build::Admission;
+    let d = tempfile::tempdir().unwrap();
+    let g = Gate::new();
+    let (head_units, hot_units) = (Units::new(0), Units::new(0));
+    let head = {
+        let (g, u) = (g.clone(), head_units.clone());
+        std::thread::spawn(move || g.turn(deadline(30_000), false).unwrap().admit(|| u.take()))
+    };
+    until(|| g.lock().blocked == 1);
+    let hot = |deadline| {
+        let (g, u, path) = (g.clone(), hot_units.clone(), d.path().join("hot"));
+        std::thread::spawn(move || {
+            let mut told = Vec::new();
+            let r = BuildAdmission { gate: g, deadline }.hot(
+                &mut || {
+                    u.take()?;
+                    HotFile::create(&crate::manifest::HotKind::Tmpfs, &path, 0)
+                },
+                &mut |l| told.push(l),
+            );
+            (r.map(drop), told)
+        })
+    };
+    let waits = hot(Some(Instant::now()));
+    until(|| g.lock().blocked == 2);
+    hot_units.give(&g);
+    let (r, told) = waits.join().unwrap();
+    r.unwrap();
+    assert_eq!(told, ["waiting for room: needs 1024 pages, 300 pages available"]);
+    assert_eq!(g.lock().blocked, 1, "the head waits on");
+    // One that may not wait asks once, also with others blocked.
+    let (r, told) = hot(None).join().unwrap();
+    assert_eq!(r.unwrap_err(), short());
+    assert!(told.is_empty());
+    head_units.give(&g);
+    head.join().unwrap().unwrap();
+}
+
 /// Builds and spawns share one queue: a build queued behind a blocked spawn says what that one
 /// waits for and is admitted before a spawn that came after it.
 #[test]

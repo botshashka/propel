@@ -9,8 +9,8 @@
 //!
 //! - fails at once when the request has no deadline (`wait_capacity_ms: 0`: HTTP 503 + `Retry-After`,
 //!   CLI exit 7);
-//! - otherwise stays at the head of the queue and retries after every release ([`Gate::released`])
-//!   until it fits or its deadline passes. While it waits, a request without a deadline fails fast
+//! - otherwise stays at the head of the queue and retries after every release ([`Gate::released`]),
+//!   and every [`RETRY_EVERY`], until it fits or its deadline passes. While it waits, a request without a deadline fails fast
 //!   (it would only ever queue behind a waiter that is already short), and a later request with a
 //!   deadline queues behind it: capacity goes to waiters in arrival order.
 //!
@@ -26,12 +26,14 @@
 //! head ([`Gate::released`]), and an instance pins the tier again only under its turn
 //! (`snapshots::pin_hot`), its record `queued` until then (`instance::hot_users_in`). A build
 //! holds no room between its two admissions (the bake VM's goes with it), and room it held wakes
-//! a blocked head as it goes.
+//! a blocked head as it goes. Its hot tier takes over its snapshot VM's room, so that normally fits;
+//! should RAM have gone elsewhere meanwhile, it waits under a priority turn rather than throw the
+//! boot away ([`BuildAdmission`]'s `hot`).
 //!
 //! A `reset` takes a priority turn (to the front of the queue) before it kills the old instance,
 //! and holds it until the new instance is admitted: what the kill frees can't go to anyone else.
 
-use crate::snapshots::hot::Hold;
+use crate::snapshots::hot::{Hold, HotFile};
 use crate::{PropelError, Result};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -39,6 +41,12 @@ use std::time::{Duration, Instant};
 
 /// How often a waiting turn checks for a stop ([`crate::boot::stop_requested`]).
 const STOP_POLL: Duration = Duration::from_millis(50);
+/// How often a blocked head asks again without a release: RAM also comes back from what the gate
+/// doesn't see (a build's packing, a download, the OS).
+const RETRY_EVERY: Duration = Duration::from_secs(1);
+/// The least a build that may wait at all waits for its hot tier's room, its deadline near or
+/// past: the boot is done by then, and a refusal throws it away.
+const HOT_WAIT_MIN: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Default)]
 struct State {
@@ -328,7 +336,7 @@ impl Turn {
     }
 
     /// Lets go of `busy` while blocked (a priority turn may admit meanwhile), tells `waiting`,
-    /// and waits for a release after `epoch`, then for the turn again. `last` is the refusal to
+    /// and waits for a release after `epoch` (or [`RETRY_EVERY`]), then for the turn again. `last` is the refusal to
     /// return if the deadline passes first.
     fn wait_release(
         &mut self,
@@ -347,10 +355,11 @@ impl Turn {
         // Not under the lock: telling may block (a stream's client reading slowly).
         drop(g);
         waiting(Wait::Short(&last));
+        let refused = Instant::now();
         let mut g = gate.lock();
         loop {
             let mine = g.queue.front() == Some(&self.ticket) && !g.busy;
-            if !g.closed && mine && g.epoch != epoch {
+            if !g.closed && mine && (g.epoch != epoch || refused.elapsed() >= RETRY_EVERY) {
                 g.busy = true;
                 g.unblock(self.ticket);
                 return Ok(());
@@ -438,11 +447,31 @@ impl crate::build::Admission for BuildAdmission {
             .gate
             .queue(deadline, false, &mut tell)?
             .admit_or_wait(room, &mut tell)?;
-        // The room first, then the wake-up (a tuple drops in order).
+        // The room first, then the wake-up.
         Ok(holds
             .into_iter()
-            .map(|h| Hold::new(h.ram(), (h, Released(self.gate.clone()))))
+            .map(|h| h.then(Released(self.gate.clone())))
             .collect())
+    }
+
+    /// A priority turn: the build holds the room its hot tier takes over and its dump, which
+    /// whoever is ahead in the queue may be waiting for.
+    fn hot(
+        &self,
+        create: &mut dyn FnMut() -> Result<HotFile>,
+        waiting: &mut dyn FnMut(String),
+    ) -> Result<HotFile> {
+        let deadline = self.deadline.map(|d| d.max(Instant::now() + HOT_WAIT_MIN));
+        let mut told = false;
+        let mut tell = |w: Wait<'_>| {
+            if !told {
+                told = true;
+                waiting(w.line());
+            }
+        };
+        self.gate
+            .queue(deadline, true, &mut tell)?
+            .admit_or_wait(create, &mut tell)
     }
 }
 

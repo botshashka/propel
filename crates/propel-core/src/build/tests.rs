@@ -234,6 +234,7 @@ impl Hypervisor for FakeHv {
             done?;
             self.calls.lock().unwrap().bake_hooks += 1;
         } else {
+            spec.started.tell(1);
             during(&VmHandle {
                 id: spec.id.clone(),
                 dir: self.instances.path().join(&spec.id),
@@ -265,6 +266,7 @@ impl FakeHv {
     /// A running fake VM for `spec`: the guest's control server over a fake vsock, a fake game
     /// server on its direct address.
     fn start(&self, spec: &VmSpec) -> FakeRunning {
+        spec.started.tell(1);
         let vm = fake_vm(0, 0, true, LP_CREATED);
         let server_dir = vm.dir.path().join("server");
         for f in WARMUP_FILES.iter().filter(|_| self.saves_player.get()) {
@@ -413,6 +415,10 @@ struct Pool {
     created: RefCell<Vec<u64>>,
     /// The room each hot file took over (MiB), its VM's.
     taken_over: RefCell<Vec<Option<u64>>>,
+    /// How many more hot files are refused for room.
+    refuse_hot: Cell<u32>,
+    /// What each room was told fills it, as it was told.
+    fills: Arc<Mutex<Vec<Option<crate::instance::Reservation>>>>,
     released: RefCell<Vec<HotKind>>,
     /// RAM held for each boot ([`HotEnv::room`]), by its parts, and how many holds are still alive.
     rooms: RefCell<Vec<Vec<u64>>>,
@@ -444,6 +450,8 @@ impl Pool {
             mounts: Cell::new(0),
             created: RefCell::default(),
             taken_over: RefCell::default(),
+            refuse_hot: Cell::new(0),
+            fills: Arc::default(),
             released: RefCell::default(),
             rooms: RefCell::default(),
             held: Arc::default(),
@@ -479,9 +487,13 @@ impl HotEnv for Pool {
         kind: &HotKind,
         path: &Path,
         bytes: u64,
-        over: Option<snapshots::hot::Hold>,
+        over: &mut Option<snapshots::hot::Hold>,
     ) -> Result<snapshots::hot::HotFile> {
         self.mounted()?;
+        if let Some(n) = self.refuse_hot.get().checked_sub(1) {
+            self.refuse_hot.set(n);
+            return Err(no_room("2 MiB hugepages", 512));
+        }
         self.taken_over
             .borrow_mut()
             .push(over.as_ref().map(|h| h.ram() >> 20));
@@ -522,7 +534,9 @@ impl HotEnv for Pool {
         }
         let hold = |&ram: &u64| {
             self.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            snapshots::hot::Hold::new(ram, Held(self.held.clone()))
+            let fills = self.fills.clone();
+            let filler = snapshots::hot::Filler::new(move |vm| fills.lock().unwrap().push(vm));
+            snapshots::hot::Hold::new(ram, Held(self.held.clone())).filled_by(filler)
         };
         Ok(parts.iter().map(hold).collect())
     }
@@ -2426,6 +2440,76 @@ fn a_build_short_of_ram_stages_its_memory_on_disk() {
     let hot = |m: &Manifest| std::fs::read(&m.artifacts.mem.tiers.hot.as_ref().unwrap().path).unwrap();
     assert!(hot(&m) == hot(&r));
     assert_eq!(m.artifacts.mem.nonzero_bytes, r.artifacts.mem.nonzero_bytes);
+}
+
+/// Each VM is told to the room it fills as it starts, so others don't count what it has taken as
+/// promised too; the snapshot VM's counts whole again before the VM goes, for its hot tier. Through
+/// the gate's admission, as without one.
+#[test]
+fn a_builds_room_knows_the_vm_that_fills_it() {
+    use crate::instance::Reservation;
+    for (gvisor, gated) in [(false, false), (false, true), (true, false)] {
+        let fx = Fx::new();
+        fx.hv.gvisor.set(gvisor);
+        if gated {
+            *fx.admission.borrow_mut() = Some(crate::daemon::gate::BuildAdmission {
+                gate: crate::daemon::gate::Gate::new(),
+                deadline: None,
+            });
+        }
+        let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+        r.unwrap();
+        let rooms = fx.pool.rooms.borrow().clone();
+        let filled = |mib: u64| {
+            let bytes = mib << 20;
+            Some(match gvisor {
+                true => Reservation::Sandbox { bytes, pid: Some(1) },
+                false => Reservation::Ram {
+                    bytes,
+                    fc_pid: Some(1),
+                },
+            })
+        };
+        assert_eq!(
+            *fx.pool.fills.lock().unwrap(),
+            [filled(rooms[0][0]), filled(rooms[1][0]), None],
+            "gvisor: {gvisor}, gated: {gated}"
+        );
+    }
+}
+
+/// The hot tier refused for room once the VM is gone: a build that may wait does, says so, and
+/// takes over its VM's room then; one that may not is refused with nothing left behind.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_booted_build_waits_for_its_hot_tiers_room() {
+    use crate::daemon::gate::{BuildAdmission, Gate, deadline};
+    let (fx, recipe) = hugetlb_fx();
+    fx.pool.refuse_hot.set(1);
+    // Its deadline has passed by then: the finished boot still isn't thrown away at once.
+    *fx.admission.borrow_mut() = Some(BuildAdmission {
+        gate: Gate::new(),
+        deadline: deadline(1),
+    });
+    let (r, events) = fx.build_with(online(), &recipe, None, &BuildOptions::default());
+    r.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|(p, m)| *p == BuildPhase::Hot && m == "waiting for room: needs 512 MiB, 0 MiB available")
+    );
+    assert_eq!(*fx.pool.taken_over.borrow(), [Some(1040)]);
+    assert_eq!(fx.pool.held.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let (fx, recipe) = hugetlb_fx();
+    fx.pool.refuse_hot.set(1);
+    *fx.admission.borrow_mut() = Some(BuildAdmission {
+        gate: Gate::new(),
+        deadline: deadline(0),
+    });
+    let (r, _) = fx.build_with(online(), &recipe, None, &BuildOptions::default());
+    assert_eq!(r.unwrap_err().code(), ErrorCode::CapacityExhausted);
+    assert_eq!(fx.pool.held.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[test]
