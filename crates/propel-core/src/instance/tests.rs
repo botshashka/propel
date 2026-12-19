@@ -49,6 +49,7 @@ fn spec() -> SpawnSpec {
         timeout_ms: 60_000,
         started_mono_ns: 1,
         warm_ms: Some(812.5),
+        queued_ms: None,
         log_offset: None,
         run_dir: "/run/propel".into(),
         cgroup: true,

@@ -1291,6 +1291,9 @@ cmd_it6() {
   refused_code "IT-6e rm --force" 2 in_use "$IT/it6e-rmf" sudo "$P" --json snapshots rm "$SNAP" --force
   wait "$qpid" || { cat "$IT/it6e-queued.err"; die "IT-6e: the queued spawn failed"; }
   jq -e '.state == "ready"' "$IT/it6e-queued.json" > /dev/null || die "IT-6e: the queued spawn isn't ready"
+  # What it waited is told apart from its restore (at least the two refused `rm`s, well under its total).
+  jq -e '.timings_ms | .queued > 10 and .queued < .api_to_ready' "$IT/it6e-queued.json" > /dev/null \
+    || { jq -c .timings_ms "$IT/it6e-queued.json" >&2; die "IT-6e: the wait isn't in timings_ms.queued"; }
   alive "IT-6e queued" "$IT/it6e-queued.json"
   [ "$(sp --json ls --all | jq length)" = 1 ] || { sp ls --all >&2; die "IT-6e: rm --force didn't kill the 4 dependents"; }
   sp --json snapshots inspect "$SNAP" | jq -e '.state == "ready"' > /dev/null || die "IT-6e: the snapshot is gone"

@@ -1857,6 +1857,7 @@ All values are milliseconds (floats). A field is absent when its step didn't run
 |---|---|
 | `warm` | making the snapshot's hot tier usable for this spawn (rehydrated from the disk tier, or copied to the other hot-tier kind), plus a re-warm at admission of one evicted while it queued. Absent when it was ready |
 | `admit` | from the start of admission to its end: the capacity-gate turn (**including any wait for capacity**), a re-warm of a hot tier evicted while it queued (also in `warm`), the slot lease, and the hugepage or RAM reservation |
+| `queued` | waiting only: for a turn or for room, until the admission that succeeded began (in `admit`), and for the room to warm a missing hot tier before it. `0` or close to it when nothing was short. Making room (growing the hugepage pool, evicting a hot tier) counts as work |
 | `vmm_spawn` | from the Firecracker fork until its API socket answers |
 | `load` | the `PUT /snapshot/load` call |
 | `step` | the clock step over vsock (one or two STEP rounds, including entropy injection) |

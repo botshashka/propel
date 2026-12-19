@@ -1196,9 +1196,12 @@ pub struct Timings {
     /// warm-restore acceptance metric.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_to_slp: Option<f64>,
-    /// Slot, forwarder, hugepage admission and cgroup before the fork.
+    /// Slot, forwarder, hugepage admission and cgroup before the fork, the wait for them included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admit: Option<f64>,
+    /// Waiting for room or for a turn, before the admission that succeeded began: no work of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<f64>,
     /// A zero-kick `reset`'s response: the old instance's slot draining → `/transfer` sent →
     /// its players gone (their clients disconnected or cut at the drain timeout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1897,13 +1900,14 @@ mod tests {
             "backend": "firecracker", "memory_backing": "uffd-4k", "ports": [], "pid": 7, "created_at": "2026-12-09T14:05:44Z",
             "clock": {"offset_ms": 86400000, "target_ns": 1, "guest_wall_delta_ms": 0, "steps": 2,
                       "rng_injected": 0, "first_delta_ms": 412.5, "ur0": "00ff"},
-            "timings_ms": {"load": 3.0, "load_to_slp": 120.5, "admit": 4.25, "drain": 61.4},
+            "timings_ms": {"load": 3.0, "load_to_slp": 120.5, "admit": 4.25, "queued": 1.5, "drain": 61.4},
             "log_offset": 51234, "transferred": 2,
             "uffd": {"demand_faults": 9, "bytes_copied": 589824, "zero_blocks": 2, "eexist": 1,
                      "eagain": 0, "removes": 0, "fault_us_p50": 21.0, "fault_us_p99": 80.5}
         }));
         assert_eq!(i.uffd.as_ref().unwrap().demand_faults, 9);
         assert_eq!(i.timings_ms.load_to_slp, Some(120.5));
+        assert_eq!(i.timings_ms.queued, Some(1.5));
         assert_eq!(i.clock.unwrap().first_delta_ms, Some(412.5));
         assert_eq!((i.transferred, i.timings_ms.drain), (Some(2), Some(61.4)));
         // Every new field is optional: an older daemon's instance still parses.

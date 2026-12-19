@@ -708,15 +708,17 @@ impl ReadyWait {
     /// How the boot ended: a `fail_on` line is why, whatever came of it since (the server exited,
     /// the VM is off, the time is up) but a stop.
     fn verdict(&self, end: crate::Result<()>, dir: &Path) -> crate::Result<()> {
-        match (&self.failed, end) {
-            (Some((_, line)), Ok(()) | Err(PropelError::BootFailed { .. })) if !super::stop_requested() => {
-                Err(boot_failure(
-                    format!("the server logged: {line}"),
-                    dir,
-                    &self.tail_vec(),
-                ))
-            }
-            (_, end) => end,
+        let Some((_, line)) = &self.failed else {
+            return end;
+        };
+        match end {
+            Ok(()) if super::stop_requested() => Err(super::stopped("during boot")),
+            Err(e) if super::stop_requested() || !matches!(e, PropelError::BootFailed { .. }) => Err(e),
+            _ => Err(boot_failure(
+                format!("the server logged: {line}"),
+                dir,
+                &self.tail_vec(),
+            )),
         }
     }
 
@@ -784,6 +786,17 @@ impl ReadyWait {
         self.verdict(end, dir)
     }
 
+    /// Reads what was logged since; whether that was all (`false`: the guest took too long).
+    fn drain(&mut self, c: &mut Control, dir: &Path, t_start: Instant) -> crate::Result<bool> {
+        let drained = c.drain_logs(self.offset, CONTROL_TIMEOUT, |l| {
+            self.observe(l, t_start.elapsed());
+            Ok(())
+        });
+        let next = self.transient(drained, dir)?;
+        self.offset = next.unwrap_or(self.offset);
+        Ok(next.is_some())
+    }
+
     /// Until it is ready or [`ReadyWait::failed`].
     fn until_ready(
         &mut self,
@@ -796,13 +809,7 @@ impl ReadyWait {
         let mut last_health: Option<Instant> = None;
         loop {
             check_alive(pid, dir, "during boot", &self.tail_vec())?;
-            let drained = c.drain_logs(self.offset, CONTROL_TIMEOUT, |l| {
-                self.observe(l, t_start.elapsed());
-                Ok(())
-            });
-            if let Some(next) = self.transient(drained, dir)? {
-                self.offset = next;
-            }
+            self.drain(c, dir, t_start)?;
             if self.failed(t_start.elapsed()) {
                 return Ok(());
             }
@@ -815,7 +822,8 @@ impl ReadyWait {
                 self.slp_at = Some(t_start.elapsed());
                 self.slp = Some(s);
             }
-            if self.ready() {
+            // What it logged up to here counts too: a ping takes a while.
+            if self.ready() && (self.fail_on.is_empty() || self.drain(c, dir, t_start)? && self.ready()) {
                 return Ok(());
             }
             if last_health.is_none_or(|t| t.elapsed() >= HEALTH_EVERY) {
@@ -1001,6 +1009,10 @@ mod tests {
                 "{e}"
             );
         }
+        // A stop is told as one, also when it comes as the boot had ended: never as ready.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let e = crate::boot::with_cancel(stop, || w.verdict(Ok(()), d.path())).unwrap_err();
+        assert!(e.to_string().contains("stopped (cancelled) during boot"), "{e}");
         let Err(PropelError::BootFailed { message, log_tail }) = w.verdict(Ok(()), d.path()) else {
             panic!("not failed");
         };

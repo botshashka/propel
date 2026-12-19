@@ -136,6 +136,8 @@ pub struct SpawnSpec {
     pub started_mono_ns: i64,
     /// The spawn rehydrated the hot tier first (ms).
     pub warm_ms: Option<f64>,
+    /// How long it queued for the hot tier's room before that (ms).
+    pub queued_ms: Option<f64>,
     /// The Paper log offset at the snapshot point.
     pub log_offset: Option<u64>,
     /// The store's run dir (`/run/propel`): the hot-tier lock and the pool record live there.
@@ -460,6 +462,7 @@ pub fn initial_record(spec: &SpawnSpec) -> Record {
             clock: None,
             timings_ms: propel_proto::api::Timings {
                 warm: spec.warm_ms,
+                queued: spec.queued_ms,
                 ..Default::default()
             },
             pid: None,

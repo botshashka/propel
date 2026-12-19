@@ -557,8 +557,11 @@ pub struct ExecFlags {
     /// Return once a logged line matches this regex (ANSI stripped).
     #[arg(long, conflicts_with = "shell")]
     pub expect: Option<String>,
+    /// Without --expect: return once nothing was logged for this long. The first line gets longer
+    /// (2 s, at most the timeout).
     #[arg(long, value_name = "DUR", default_value_t = HumanDuration::from_millis(DEFAULT_EXEC_IDLE_MS), conflicts_with = "shell")]
     pub idle: HumanDuration,
+    /// Give up after this long.
     #[arg(long, value_name = "DUR", default_value_t = HumanDuration::from_millis(DEFAULT_EXEC_TIMEOUT_MS))]
     pub timeout: HumanDuration,
     /// Run a guest command instead (`-- ARGV…`; needs a debug_exec launch config).
