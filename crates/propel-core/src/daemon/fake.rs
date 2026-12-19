@@ -188,6 +188,7 @@ pub fn instance(n: u32, name: Option<String>, snapshot: &str) -> Instance {
     Instance {
         id: format!("ins_01JQ8000000000000000000{n:03}"),
         name,
+        owner: None,
         snapshot: snapshot.to_owned(),
         snapshot_name: (snapshot == SNAPSHOT_ID).then(|| SNAPSHOT_NAME.to_owned()),
         state: InstanceState::Ready,
@@ -543,6 +544,7 @@ impl Backend for FakeBackend {
         let (phases, blocks) = {
             let mut s = self.enter("build", "build".into())?;
             s.last_build = Some(req.clone());
+            crate::build::fail_on_log(&req.fail_on_log)?;
             (s.build_phases.clone(), s.build_blocks)
         };
         for (p, m) in phases {
@@ -808,9 +810,7 @@ impl Backend for FakeBackend {
         if req.wake.is_some() && req.volume.is_none() {
             return Err(PropelError::InvalidArgument("wake needs a volume".into()));
         }
-        if let Some(m) = &req.metadata {
-            crate::instance::check_metadata(m)?;
-        }
+        crate::instance::check_spawn(&req)?;
         if let Some(why) = req.wake.as_ref().and_then(WakePolicy::problem) {
             return Err(PropelError::InvalidArgument(why));
         }
@@ -874,6 +874,7 @@ impl Backend for FakeBackend {
             let n = s.next;
             s.next += 1;
             let mut i = instance(n, name, &snap);
+            i.owner.clone_from(&req.owner);
             i.snapshot_name.clone_from(&snap_name);
             if req.wait == WaitMode::None {
                 i.state = InstanceState::Starting;
@@ -938,6 +939,7 @@ impl Backend for FakeBackend {
         s.next += 1;
         let mut i = instance(n, old.name.clone(), &old.snapshot);
         i.snapshot_name.clone_from(&old.snapshot_name);
+        i.owner.clone_from(&old.owner);
         // Same slot, same ports.
         i.slot = old.slot;
         i.ports = old.ports.clone();
@@ -1017,6 +1019,7 @@ impl Backend for FakeBackend {
             s.next += 1;
             let mut succ = instance(n, old.name.clone(), &id);
             succ.snapshot_name = Some(name.clone());
+            succ.owner.clone_from(&old.owner);
             succ.slot = old.slot;
             succ.ports = old.ports.clone();
             succ.transferred = Some(transferred);
@@ -1286,6 +1289,7 @@ impl Backend for FakeBackend {
         let mut w = instance(slot + 1, i.name.clone(), &i.snapshot);
         w.id.clone_from(&i.id);
         w.snapshot_name.clone_from(&i.snapshot_name);
+        w.owner.clone_from(&i.owner);
         w.volume = i.volume.clone();
         w.volume_name = i.volume_name.clone();
         w.wake = i.wake.clone().map(|mut x| {

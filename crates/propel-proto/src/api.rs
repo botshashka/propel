@@ -294,6 +294,8 @@ pub mod features {
     pub const INSTANCES_CLOCK_OFFSET: &str = "instances.clock_offset";
     /// `PUT /v1/instances/{id}/metadata` and the guest metadata service.
     pub const INSTANCES_METADATA: &str = "instances.metadata";
+    /// `owner` on `POST /v1/instances` and on an instance: whose it is.
+    pub const INSTANCES_OWNER: &str = "instances.owner";
     /// `/v1/networks`: one-way network groups.
     pub const NETWORKS: &str = "networks";
     /// `POST /v1/plugins/resolve`.
@@ -303,6 +305,8 @@ pub mod features {
     /// `grace_s` on `POST /v1/snapshots/prune`: unreferenced files are kept for a grace after
     /// they were last written or asked for, so a prune can run beside other work.
     pub const SNAPSHOTS_PRUNE_GRACE: &str = "snapshots.prune_grace";
+    /// `fail_on_log` on `POST /v1/snapshots`: a build stops at a log line that says it can't work.
+    pub const SNAPSHOTS_FAIL_ON_LOG: &str = "snapshots.fail_on_log";
     /// `wait_capacity_ms` on `POST /v1/snapshots`: a build waits for room in the capacity gate.
     pub const SNAPSHOTS_WAIT_CAPACITY: &str = "snapshots.wait_capacity";
     /// Volumes made and used (`POST /v1/volumes`, a spawn's volume), hibernate, wake and
@@ -310,12 +314,14 @@ pub mod features {
     pub const VOLUMES: &str = "volumes";
 
     /// What every backend offers.
-    pub const ALL_BACKENDS: [&str; 7] = [
+    pub const ALL_BACKENDS: [&str; 9] = [
         BLOBS,
         GUEST_RENEW_ENTROPY,
         INSTANCES_METADATA,
+        INSTANCES_OWNER,
         NETWORKS,
         PLUGINS_RESOLVE,
+        SNAPSHOTS_FAIL_ON_LOG,
         SNAPSHOTS_PRUNE_GRACE,
         SNAPSHOTS_WAIT_CAPACITY,
     ];
@@ -429,6 +435,11 @@ pub struct CreateSnapshotRequest<R = Value> {
     /// the feature always does. Left out when `0`, so an older daemon still takes the request.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub wait_capacity_ms: u64,
+    /// Regexes ([`features::SNAPSHOTS_FAIL_ON_LOG`]): the build fails (`boot_failed`) as soon as
+    /// its snapshot VM logs an ANSI-stripped line one of them matches before it is ready. Never
+    /// part of what the snapshot is: an identical one already built is reused whatever it logged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fail_on_log: Vec<String>,
 }
 
 /// A recipe's local inputs as uploaded blobs (spec §5.3: the client uploads `path`/`files`/`world`
@@ -894,6 +905,10 @@ pub struct CreateInstanceRequest {
     /// most [`crate::mds::MAX_METADATA_BYTES`]; `{}` when absent), pushed before it is ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
+    /// Who the instances belong to ([`features::INSTANCES_OWNER`]): a client's own tag (a name's
+    /// characters), so it finds its instances whatever snapshot they are on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 impl CreateInstanceRequest {
@@ -914,6 +929,7 @@ impl CreateInstanceRequest {
             volume: None,
             wake: None,
             metadata: None,
+            owner: None,
         }
     }
 }
@@ -1180,9 +1196,12 @@ pub struct Timings {
     /// warm-restore acceptance metric.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_to_slp: Option<f64>,
-    /// Slot, forwarder, hugepage admission and cgroup before the fork.
+    /// Slot, forwarder, hugepage admission and cgroup before the fork, the wait for them included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admit: Option<f64>,
+    /// Waiting for room or for a turn, before the admission that succeeded began: no work of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<f64>,
     /// A zero-kick `reset`'s response: the old instance's slot draining → `/transfer` sent →
     /// its players gone (their clients disconnected or cut at the drain timeout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1280,6 +1299,10 @@ pub struct Instance {
     /// The snapshot's name, when it has one (so a listing needs no second request).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_name: Option<String>,
+    /// The spawn's `owner`. A reset's and a checkpoint's successor keep it, a checkpoint's forks
+    /// don't have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     pub state: InstanceState,
     pub slot: Option<u32>,
     /// What runs it (absent from a daemon before v0.2: Firecracker).
@@ -1355,6 +1378,9 @@ pub enum ExecKind {
 }
 
 pub const DEFAULT_EXEC_IDLE_MS: u64 = 250;
+/// How long a console line without `expect` waits for its first log line, when `idle_ms` is
+/// shorter: a server just restored can take longer than that to answer.
+pub const EXEC_FIRST_LINE_MS: u64 = 2_000;
 pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 10_000;
 
 impl ExecRequest {
@@ -1874,13 +1900,14 @@ mod tests {
             "backend": "firecracker", "memory_backing": "uffd-4k", "ports": [], "pid": 7, "created_at": "2026-12-09T14:05:44Z",
             "clock": {"offset_ms": 86400000, "target_ns": 1, "guest_wall_delta_ms": 0, "steps": 2,
                       "rng_injected": 0, "first_delta_ms": 412.5, "ur0": "00ff"},
-            "timings_ms": {"load": 3.0, "load_to_slp": 120.5, "admit": 4.25, "drain": 61.4},
+            "timings_ms": {"load": 3.0, "load_to_slp": 120.5, "admit": 4.25, "queued": 1.5, "drain": 61.4},
             "log_offset": 51234, "transferred": 2,
             "uffd": {"demand_faults": 9, "bytes_copied": 589824, "zero_blocks": 2, "eexist": 1,
                      "eagain": 0, "removes": 0, "fault_us_p50": 21.0, "fault_us_p99": 80.5}
         }));
         assert_eq!(i.uffd.as_ref().unwrap().demand_faults, 9);
         assert_eq!(i.timings_ms.load_to_slp, Some(120.5));
+        assert_eq!(i.timings_ms.queued, Some(1.5));
         assert_eq!(i.clock.unwrap().first_delta_ms, Some(412.5));
         assert_eq!((i.transferred, i.timings_ms.drain), (Some(2), Some(61.4)));
         // Every new field is optional: an older daemon's instance still parses.
@@ -1995,8 +2022,10 @@ mod tests {
                 "instances.checkpoint_lean",
                 "instances.clock_offset",
                 "instances.metadata",
+                "instances.owner",
                 "networks",
                 "plugins.resolve",
+                "snapshots.fail_on_log",
                 "snapshots.prune_grace",
                 "snapshots.remote",
                 "snapshots.wait_capacity",
@@ -2009,8 +2038,10 @@ mod tests {
                 "blobs",
                 "guest.renew_entropy",
                 "instances.metadata",
+                "instances.owner",
                 "networks",
                 "plugins.resolve",
+                "snapshots.fail_on_log",
                 "snapshots.prune_grace",
                 "snapshots.wait_capacity"
             ]

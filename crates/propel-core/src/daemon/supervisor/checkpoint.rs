@@ -739,6 +739,7 @@ impl Inner {
             // `spec` pushes past the snapshot's own version (the frozen one).
             let spec = SpawnSpec {
                 id: succ_id,
+                owner: r.instance.owner.clone(),
                 metadata: metadata.clone(),
                 ..self.spec(plan, r.instance.name.clone(), Some(slot), &k)
             };

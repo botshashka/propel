@@ -113,7 +113,8 @@ public final class PropelInstance implements AutoCloseable {
     return client.exec(id(), line, expect, null, EXEC_TIMEOUT);
   }
 
-  /** Runs a console line and returns what it logged until {@code idle} passed quietly. */
+  /** Runs a console line and returns what it logged until {@code idle} passed quietly (2 s, if
+   * longer, for the first line). */
   public PropelClient.ExecResult exec(String line, Duration idle) {
     return client.exec(id(), line, null, idle, EXEC_TIMEOUT);
   }

@@ -83,6 +83,7 @@ impl Firecracker {
                 Ready::Slp => None,
                 Ready::Log(re) => Some(re.clone()),
             },
+            fail_on_log: s.fail_on_log.clone(),
             started: s.started.clone(),
         }
     }
@@ -344,6 +345,7 @@ mod tests {
             extra_ports: vec![8123],
             ready: Ready::Log(regex::Regex::new("x").unwrap()),
             ready_timeout: Duration::from_secs(300),
+            fail_on_log: regex::RegexSet::new(["boom"]).unwrap(),
             started: Default::default(),
         };
         let b = fc.spec_with(&spec, GuestMode::Run, 7, None);
@@ -357,6 +359,7 @@ mod tests {
         assert_eq!(b.slot, 7);
         assert_eq!(b.dir, PathBuf::from("/run/propel/instances/bld-1"));
         assert_eq!(b.ready_log.unwrap().as_str(), "x");
+        assert_eq!(b.fail_on_log.patterns(), ["boom"]);
         assert_eq!(b.extra_ports, [8123]);
         let b = fc.spec_with(
             &VmSpec {

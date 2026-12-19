@@ -291,6 +291,10 @@ pub struct BuildArgs {
     /// Queue for room to boot the build's VMs instead of failing with exit 7.
     #[arg(long, value_name = "DUR")]
     pub wait_capacity: Option<HumanDuration>,
+    /// Fail as soon as the snapshot's server logs a line this matches before it is ready (a
+    /// regex on the ANSI-stripped line; repeatable).
+    #[arg(long, value_name = "REGEX")]
+    pub fail_on_log: Vec<String>,
 }
 
 impl BuildArgs {
@@ -371,6 +375,9 @@ pub struct SpawnArgs {
     /// What the guest's metadata service serves: inline JSON, or `@FILE` (at most 64 KiB).
     #[arg(long, value_name = "JSON|@FILE")]
     pub metadata: Option<String>,
+    /// Whose the instances are: a tag `ls --json` shows, for a tool to find its own.
+    #[arg(long, value_name = "TAG")]
+    pub owner: Option<String>,
 }
 
 /// What followed `snap --fork`: a count, or (a bare `--fork` before the instance) its name.
@@ -550,8 +557,11 @@ pub struct ExecFlags {
     /// Return once a logged line matches this regex (ANSI stripped).
     #[arg(long, conflicts_with = "shell")]
     pub expect: Option<String>,
+    /// Without --expect: return once nothing was logged for this long. The first line gets longer
+    /// (2 s, at most the timeout).
     #[arg(long, value_name = "DUR", default_value_t = HumanDuration::from_millis(DEFAULT_EXEC_IDLE_MS), conflicts_with = "shell")]
     pub idle: HumanDuration,
+    /// Give up after this long.
     #[arg(long, value_name = "DUR", default_value_t = HumanDuration::from_millis(DEFAULT_EXEC_TIMEOUT_MS))]
     pub timeout: HumanDuration,
     /// Run a guest command instead (`-- ARGV…`; needs a debug_exec launch config).

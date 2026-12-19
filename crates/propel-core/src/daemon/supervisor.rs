@@ -313,6 +313,8 @@ impl std::fmt::Debug for Supervisor {
 struct Plan {
     m: Manifest,
     hot: Option<HotReady>,
+    /// How long it waited for the hot tier's room.
+    queued: Duration,
     /// Woken when the pin goes: a blocked head may need the tier's room.
     gate: Arc<Gate>,
     /// gVisor: what its restores run (each gets its own `image_dir`).
@@ -824,17 +826,24 @@ impl Inner {
             return Ok(Plan {
                 m,
                 hot: None,
+                queued: Duration::ZERO,
                 gate: self.gate.clone(),
                 gvisor: None,
                 _store: lock,
                 _restoring: restoring,
             });
         }
-        let hot = retry_capacity(deadline, || self.pin(&mut m, count))?;
+        let asked = Instant::now();
+        let mut began = asked;
+        let hot = retry_capacity(deadline, || {
+            began = Instant::now();
+            self.pin(&mut m, count)
+        })?;
         let gvisor = self.gvisor_restore(&m)?;
         Ok(Plan {
             m,
             hot: Some(hot),
+            queued: began - asked,
             gate: self.gate.clone(),
             gvisor,
             _store: lock,
@@ -1119,6 +1128,7 @@ impl Inner {
         SpawnSpec {
             id,
             name,
+            owner: None,
             snapshot: m.id.clone(),
             snapshot_name: m.name.clone(),
             firecracker: self.cfg.assets.firecracker_path(),
@@ -1147,6 +1157,7 @@ impl Inner {
             timeout_ms: k.timeout_ms.max(1),
             started_mono_ns: k.started_mono_ns,
             warm_ms: p.hot.as_ref().and_then(|h| h.warm_ms),
+            queued_ms: Some(crate::boot::ms(p.queued)),
             log_offset: m
                 .stats
                 .get(crate::build::SNAPSHOT_LOG_OFFSET)
@@ -1263,7 +1274,9 @@ impl Inner {
             Some(t) => t,
             None => self.gate.turn(deadline, order)?,
         };
+        let mut began = t;
         let (mut p, hot) = turn.admit(|| {
+            began = Instant::now();
             let hot = self.pin_for(spec, held.is_some())?;
             let lease = self.pool.lease(&LeaseRequest {
                 want: spec.slot,
@@ -1287,6 +1300,7 @@ impl Inner {
             Ok((Prepared::new(slot, forwarder, release, a), hot))
         })?;
         p.admit_ms = crate::boot::ms(t.elapsed());
+        p.queued_ms = crate::boot::ms(began - t);
         Ok((p, hot))
     }
 
@@ -1890,6 +1904,7 @@ impl Backend for Supervisor {
             force: req.force,
             locked: req.locked,
             max_age_s: req.max_age_s,
+            fail_on_log: req.fail_on_log.clone(),
         };
         let http = crate::assets::download::Http::new(inner.cfg.transport.clone());
         let hv = inner.hypervisor();
@@ -2102,12 +2117,7 @@ impl Backend for Supervisor {
             started_mono_ns: instance::mono_ns(),
             deadline: deadline(req.wait_capacity_ms),
         };
-        if let Some(n) = &req.name {
-            crate::build::check_name(n)?;
-        }
-        if let Some(m) = &req.metadata {
-            instance::check_metadata(m)?;
-        }
+        instance::check_spawn(&req)?;
         let names: Vec<Option<String>> = (0..req.count)
             .map(|i| instance::instance_name(req.name.as_deref(), i, req.count))
             .collect();
@@ -2144,6 +2154,7 @@ impl Backend for Supervisor {
             .into_iter()
             .map(|n| {
                 Ok(SpawnSpec {
+                    owner: req.owner.clone(),
                     metadata: req.metadata.clone(),
                     pages: inner.pages(&plan)?,
                     ..inner.spec(&plan, n, None, &k)
@@ -2211,6 +2222,7 @@ impl Backend for Supervisor {
         // No pre-check: the old instance's reservation goes to its successor.
         let mut plan = inner.plan(&r.instance.snapshot, false, k.deadline, 0)?;
         let mut spec = inner.spec(&plan, r.instance.name.clone(), Some(slot), &k);
+        spec.owner.clone_from(&r.instance.owner);
         spec.pages = inner.pages(&plan)?;
         // Its metadata frozen for the successor before the gate is taken: a push in flight to
         // this guest is waited for here, never while every other spawn queues behind the
@@ -2224,7 +2236,9 @@ impl Backend for Supervisor {
         };
         // The old instance's slot goes to its successor alone, admitted ahead of every queued
         // spawn.
+        let asked = Instant::now();
         let turn = inner.gate.turn(k.deadline, Order::WithRoom).map_err(thaw)?;
+        spec.queued_ms = Some(spec.queued_ms.unwrap_or_default() + crate::boot::ms(asked.elapsed()));
         // Refused if the old instance no longer holds the slot (it died, and a spawn took it).
         let reserved = inner.pool.reserve(slot, &spec.id, &l.id).map_err(thaw)?;
         // Players connected: transfer them, and hold their reconnects for the new instance until

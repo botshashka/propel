@@ -360,6 +360,7 @@ pub fn spawn_request(a: &SpawnArgs, snapshot: String) -> Result<CreateInstanceRe
         volume: a.volume.clone(),
         wake,
         metadata: a.metadata.as_deref().map(parse_metadata).transpose()?,
+        owner: a.owner.clone(),
         ..CreateInstanceRequest::new(snapshot)
     })
 }

@@ -292,6 +292,8 @@ pub struct Prepared {
     pub admission: Option<Admission>,
     /// How long the admission took (its queue included).
     pub admit_ms: f64,
+    /// Of that, how long it queued: until the attempt that succeeded began.
+    pub queued_ms: f64,
 }
 
 impl std::fmt::Debug for Prepared {
@@ -311,7 +313,14 @@ impl Prepared {
             release: Some(release),
             admission: Some(admission),
             admit_ms: 0.0,
+            queued_ms: 0.0,
         }
+    }
+
+    /// Adds its times to `t` (its queue to what the spawn queued before).
+    fn record(&self, t: &mut propel_proto::api::Timings) {
+        t.admit = Some(self.admit_ms);
+        t.queued = Some(t.queued.unwrap_or_default() + self.queued_ms);
     }
 }
 
@@ -483,7 +492,7 @@ pub fn restore(spec: &SpawnSpec, dir: &Path, recorder: &Recorder, mut p: Prepare
     held.admission = p.admission.take();
     let mut record = recorder.get();
     record.instance.slot = Some(u32::from(slot.n));
-    record.instance.timings_ms.admit = Some(p.admit_ms);
+    p.record(&mut record.instance.timings_ms);
     recorder.put(&record);
     crate::boot::stop_checkpoint("before the restore")?;
 
@@ -765,7 +774,7 @@ pub fn cold_boot(
     held.admission = p.admission.take();
     let mut record = recorder.get();
     record.instance.slot = Some(u32::from(slot.n));
-    record.instance.timings_ms.admit = Some(p.admit_ms);
+    p.record(&mut record.instance.timings_ms);
     recorder.put(&record);
     crate::boot::stop_checkpoint("before the boot")?;
 

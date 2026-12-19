@@ -429,8 +429,10 @@ as an empty list).
 | `instances.checkpoint_lean` | on a host with 2 MiB pages, a checkpoint short of memory stages on disk, or takes over its parent snapshot's hot tier, before it is refused; every answer says what it took ([`memory`](#post-v1instancesidcheckpoint)) | yes | no |
 | `instances.clock_offset` | `clock_offset_ms` on `POST /v1/instances` | yes | no |
 | `instances.metadata` | `PUT /v1/instances/{id}/metadata` and the guest [metadata service](#metadata-service) | yes | yes |
+| `instances.owner` | `owner` on `POST /v1/instances` and on an [instance](#instance): whose it is | yes | yes |
 | `networks` | `/v1/networks`: one-way [network groups](#network-groups) | yes | yes |
 | `plugins.resolve` | `POST /v1/plugins/resolve` | yes | yes |
+| `snapshots.fail_on_log` | `fail_on_log` on `POST /v1/snapshots`: a build stops at a log line that says it can't work | yes | yes |
 | `snapshots.prune_grace` | `grace_s` on `POST /v1/snapshots/prune`: unreferenced files changed (uploaded, asked for) within the grace are kept, so a [prune can run beside other work](#a-prune-beside-other-work) | yes | yes |
 | `snapshots.remote` | remote tiers: push, pull and restores paged from an [object store](#object-store) | yes | no |
 | `snapshots.wait_capacity` | `wait_capacity_ms` on `POST /v1/snapshots`: a build [waits for room](#waiting-for-room) | yes | yes |
@@ -511,8 +513,9 @@ resident agent). On a Linux host with `--host http://127.0.0.1:7171`:
   "engine": {"version": "0.2.0", "build_id": "1e7c19e00000"},
   "backend": "firecracker",
   "features": ["blobs", "guest.renew_entropy", "instances.checkpoint", "instances.checkpoint_lean",
-               "instances.clock_offset", "instances.metadata", "networks", "plugins.resolve",
-               "snapshots.prune_grace", "snapshots.remote", "snapshots.wait_capacity", "volumes"]
+               "instances.clock_offset", "instances.metadata", "instances.owner", "networks",
+               "plugins.resolve", "snapshots.fail_on_log", "snapshots.prune_grace",
+               "snapshots.remote", "snapshots.wait_capacity", "volumes"]
 }
 ```
 
@@ -789,6 +792,7 @@ Builds a snapshot: resolve → bake (cached) → boot → warmup → settle → 
 | `origin` | string | none | the recipe's path on the client, used in messages |
 | `inputs` | object | none | the recipe's local inputs, uploaded as blobs first (below) |
 | `wait_capacity_ms` | integer | `0` | `0`: when there is no room for one of the build's VMs, fail at once with `503 capacity_exhausted`. `> 0`: wait for room, queued in FIFO order with spawns, for up to this long from the request's arrival, then fail the same way ([below](#waiting-for-room)). Only a daemon with the [`snapshots.wait_capacity`](#capabilities-features) feature knows the field: an older one refuses it as unknown |
+| `fail_on_log` | `[string]` | `[]` | regular expressions (Rust `regex` syntax): as soon as the snapshot VM's server logs an ANSI-stripped line one of them matches, before it is ready, the build fails with `500 boot_failed`: the message has the line, `details.log_tail` what was logged from it on (for 1 s more, so a stack trace is in it). A bake's log isn't matched. An identical snapshot already built is reused whatever its boot logged. Only a daemon with the [`snapshots.fail_on_log`](#capabilities-features) feature knows the field |
 
 `inputs` (`UploadedInputs`, strict) maps the recipe's array indexes, written as JSON object keys,
 to blob digests:
@@ -1196,6 +1200,7 @@ Restores `count` instances of a snapshot. The response comes once all of them ar
 | `inject_entropy` | bool | `true` | inject 32 bytes of host entropy with the clock step, and renew the server's random generators. Turn it off only to test what clones share |
 | `wake` | [WakePolicy](#wake-on-join) | on, 25 s hold, anyone | with `volume` only (`400` otherwise): the instance's wake-on-join gateway |
 | `metadata` | any JSON | `{}` | what the guest's [metadata service](#metadata-service) serves; at most 64 KiB encoded (`400` otherwise). Each instance of a `count > 1` spawn gets the same; set them apart with `PUT …/metadata` |
+| `owner` | string | none | whose the instances are: a client's own tag (`[a-z0-9][a-z0-9._-]{0,62}`), so it finds its instances whatever snapshot they are on. A `reset`'s and a checkpoint's successor keep it, as does a volume's instance through hibernate and wake; a checkpoint's forks don't have it. Only a daemon with the [`instances.owner`](#capabilities-features) feature knows the field |
 
 **Semantics:**
 
@@ -1456,7 +1461,9 @@ log lines logged from that point:
 
 - With `expect`: until an ANSI-stripped line matches the regex. If `timeout_ms` passes first, the
   result is `422 expect_not_matched`, with `details: {expect, lines}` listing the lines seen.
-- Without `expect`: until `idle_ms` passes with no new line, or until `timeout_ms`. This is always
+- Without `expect`: until `idle_ms` passes with no new line, or until `timeout_ms`. The first line
+  gets 2 s (or `idle_ms`, if longer), as a server just restored can take longer than `idle_ms` to
+  answer: a command that logs nothing takes that long. This is always
   `200`, with `matched: false`.
 
 ```json
@@ -1753,6 +1760,7 @@ group's rules down (its members keep running) and returns the Network as it was.
 | `name` | string \| null | |
 | `snapshot` | string | the snapshot id it was restored from |
 | `snapshot_name` | string, optional | that snapshot's name, absent for an unnamed snapshot |
+| `owner` | string, optional | the spawn's `owner` |
 | `state` | string | see [states](#instance-states) |
 | `slot` | integer \| null | the network slot (its netns and host-port block) |
 | `backend` | `"firecracker"` \| `"gvisor"` | the daemon's [backend](#backends) |
@@ -1849,6 +1857,7 @@ All values are milliseconds (floats). A field is absent when its step didn't run
 |---|---|
 | `warm` | making the snapshot's hot tier usable for this spawn (rehydrated from the disk tier, or copied to the other hot-tier kind), plus a re-warm at admission of one evicted while it queued. Absent when it was ready |
 | `admit` | from the start of admission to its end: the capacity-gate turn (**including any wait for capacity**), a re-warm of a hot tier evicted while it queued (also in `warm`), the slot lease, and the hugepage or RAM reservation |
+| `queued` | waiting only: for a turn or for room, until the admission that succeeded began (in `admit`), and for the room to warm a missing hot tier before it. `0` or close to it when nothing was short. Making room (growing the hugepage pool, evicting a hot tier) counts as work |
 | `vmm_spawn` | from the Firecracker fork until its API socket answers |
 | `load` | the `PUT /snapshot/load` call |
 | `step` | the clock step over vsock (one or two STEP rounds, including entropy injection) |

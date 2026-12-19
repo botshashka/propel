@@ -366,6 +366,7 @@ impl Inner {
         SpawnSpec {
             id: i.id.clone(),
             name: i.name.clone(),
+            owner: i.owner.clone(),
             snapshot,
             snapshot_name: None,
             firecracker: self.cfg.assets.firecracker_path(),
@@ -382,6 +383,7 @@ impl Inner {
             timeout_ms: b.timeout_ms.max(1),
             started_mono_ns: b.started_mono_ns,
             warm_ms: None,
+            queued_ms: None,
             log_offset,
             run_dir: self.run().to_path_buf(),
             cgroup: self.cfg.cgroup,
@@ -1075,15 +1077,10 @@ impl Inner {
                 "a volume has one writer: spawn --volume needs count 1".into(),
             ));
         }
-        if let Some(n) = &req.name {
-            crate::build::check_name(n)?;
-        }
+        instance::check_spawn(&req)?;
         let policy = req.wake.clone().unwrap_or_default();
         if let Some(why) = policy.problem() {
             return Err(PropelError::InvalidArgument(why));
-        }
-        if let Some(m) = &req.metadata {
-            instance::check_metadata(m)?;
         }
         // The name first: a conflict fails before a volume is made for it.
         let taken = req.name.as_deref().and_then(|n| {
@@ -1169,6 +1166,7 @@ impl Inner {
             let path = durable::wake_path(store, &vol, InstanceState::Ready, &self.cfg.host, self.cfg.uffd);
             let mut record = self.new_record(&vol, name, req.clock_offset_ms, req.inject_entropy);
             record.metadata.clone_from(&req.metadata);
+            record.instance.owner.clone_from(&req.owner);
             set_policy(&mut record, policy);
             let id = record.instance.id.clone();
             let rx = self.start_durable(
@@ -1215,6 +1213,7 @@ impl Inner {
         let spec = SpawnSpec {
             id: instance::instance_id(),
             name,
+            owner: None,
             snapshot: vol.template.id.clone(),
             snapshot_name: None,
             firecracker: PathBuf::new(),
@@ -1231,6 +1230,7 @@ impl Inner {
             timeout_ms: 1,
             started_mono_ns: 0,
             warm_ms: None,
+            queued_ms: None,
             log_offset: None,
             run_dir: self.run().to_path_buf(),
             cgroup: false,

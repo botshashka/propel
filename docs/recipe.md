@@ -394,7 +394,7 @@ Each `snapshot.warmup` entry:
 | Key | Type | Default | Rules |
 |---|---|---|---|
 | `line` | string | required | One console line: not blank, no newline. |
-| `expect` | string | none | A regex (Rust `regex` syntax) matched against the ANSI-stripped log lines the command produces. If nothing matches within `timeout`, the build fails with `expect_not_matched` (exit 4). Without `expect`, the step ends after 250 ms with no new log line, or at `timeout`. |
+| `expect` | string | none | A regex (Rust `regex` syntax) matched against the ANSI-stripped log lines the command produces. If nothing matches within `timeout`, the build fails with `expect_not_matched` (exit 4). Without `expect`, the step ends after 250 ms with no new log line (2 s while there was none at all), or at `timeout`. |
 | `timeout` | duration | `"10s"` | Must be greater than 0. |
 
 #### The warmup join

@@ -734,6 +734,24 @@ fn names(events: &[(BuildPhase, String)]) -> Vec<BuildPhase> {
 }
 
 #[test]
+fn fail_on_log_is_the_snapshot_boots_and_a_bad_regex_is_refused_before_it() {
+    let fx = Fx::new();
+    let build = |re: &str| {
+        let opts = BuildOptions {
+            fail_on_log: vec![re.into()],
+            ..Default::default()
+        };
+        fx.build_with(online(), &fx.recipe(RECIPE), None, &opts).0
+    };
+    let e = build("(").unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::InvalidArgument, "{e}");
+    assert!(fx.hv.calls.lock().unwrap().boots.is_empty());
+    build("^Could not load").unwrap();
+    let calls = fx.hv.calls.lock().unwrap();
+    assert_eq!(calls.boots[0].fail_on_log.patterns(), ["^Could not load"]);
+}
+
+#[test]
 fn a_cold_build_bakes_snapshots_and_commits_both_tiers() {
     let fx = Fx::new();
     let (r, events) = fx.build_with(

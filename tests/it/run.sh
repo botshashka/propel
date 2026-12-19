@@ -1200,6 +1200,16 @@ cmd_it6() {
     || { cat "$IT/it6a-final.err"; die "IT-6a: the build after the crashes"; }
   local s6
   s6=$(jq -r .id "$IT/it6a-final.json")
+  # A build told to stop at a log line does, with that line, and leaves nothing.
+  if sp --json build "$RECIPE6" --force --name it6-stopped --fail-on-log 'Starting minecraft server version' \
+    > /dev/null 2> "$IT/it6a-stopped.err"; then
+    die "IT-6a: --fail-on-log let the build through"
+  fi
+  tail -n 1 "$IT/it6a-stopped.err" | jq -e '.error.code == "boot_failed"
+    and (.error.message | test("the server logged: .*Starting minecraft server version"))
+    and any(.error.details.log_tail[]; startswith("paper: ") and test("Starting minecraft server version"))' > /dev/null \
+    || { cat "$IT/it6a-stopped.err" >&2; die "IT-6a: the stopped build's error"; }
+  sp --json snapshots ls | jq -e 'all(.[]; .name != "it6-stopped")' > /dev/null || die "IT-6a: the stopped build left a snapshot"
   sp snapshots rm "$s6" > /dev/null
   log "IT-6a: the next build succeeded ($s6, removed)"
 
@@ -1281,6 +1291,9 @@ cmd_it6() {
   refused_code "IT-6e rm --force" 2 in_use "$IT/it6e-rmf" sudo "$P" --json snapshots rm "$SNAP" --force
   wait "$qpid" || { cat "$IT/it6e-queued.err"; die "IT-6e: the queued spawn failed"; }
   jq -e '.state == "ready"' "$IT/it6e-queued.json" > /dev/null || die "IT-6e: the queued spawn isn't ready"
+  # What it waited is told apart from its restore (at least the two refused `rm`s, well under its total).
+  jq -e '.timings_ms | .queued > 10 and .queued < .api_to_ready' "$IT/it6e-queued.json" > /dev/null \
+    || { jq -c .timings_ms "$IT/it6e-queued.json" >&2; die "IT-6e: the wait isn't in timings_ms.queued"; }
   alive "IT-6e queued" "$IT/it6e-queued.json"
   [ "$(sp --json ls --all | jq length)" = 1 ] || { sp ls --all >&2; die "IT-6e: rm --force didn't kill the 4 dependents"; }
   sp --json snapshots inspect "$SNAP" | jq -e '.state == "ready"' > /dev/null || die "IT-6e: the snapshot is gone"
@@ -2093,6 +2106,7 @@ cmd_it17() {
   trap 'for p in "${pids[@]}"; do kill "$p" 2> /dev/null; done
     sp kill --all > /dev/null 2>&1; sp volumes rm --force it17-world > /dev/null 2>&1
     sp snapshots rm --force midgame > /dev/null 2>&1; sp snapshots rm --force it17-layer > /dev/null 2>&1
+    sp snapshots rm --force it17-owned > /dev/null 2>&1
     for n in $(seq 1 "${IT17_SNAPS:-8}"); do sp snapshots rm --force "it17p-$n" > /dev/null 2>&1; done; true' EXIT
   daemon_flags
 
@@ -2251,7 +2265,7 @@ cmd_it17() {
   d0=$(drops)
   c1=$IT/it17-c1.json
   c2=$IT/it17-c2.json
-  spawn_into "$c1" "$SNAP" --name it17-red --metadata '{"team": "red", "n": 1}' || die "IT-17: spawn red failed"
+  spawn_into "$c1" "$SNAP" --name it17-red --owner it17 --metadata '{"team": "red", "n": 1}' || die "IT-17: spawn red failed"
   spawn_into "$c2" "$SNAP" --name it17-blue --metadata '{"team": "blue", "n": 2}' || die "IT-17: spawn blue failed"
   mds "$c1" /v1/metadata | mds_body | jq -e '. == {"team": "red", "n": 1}' > /dev/null || die "IT-17: red's metadata"
   mds "$c2" /v1/metadata/team | mds_body | jq -e '. == "blue"' > /dev/null || die "IT-17: blue's /team"
@@ -2281,12 +2295,23 @@ cmd_it17() {
   mds "$r" /v1/instance | mds_body | jq -e --arg id "$(id_of "$r")" '.id == $id and .version == 2' > /dev/null \
     || die "IT-17: the reset didn't re-push the instance"
   mds "$r" /v1/metadata/team | mds_body | jq -e '. == "red"' > /dev/null || die "IT-17: the reset lost red's metadata"
+  # So does its owner, also through a checkpoint, whose forks are nobody's.
+  jq -e '.owner == "it17"' "$r" > /dev/null || die "IT-17: the reset lost red's owner"
+  g=$IT/it17-owned.json
+  sp --json snap it17-red --name it17-owned --fork 1 > "$g" 2> "$g.err" || { cat "$g.err"; die "IT-17: snap red"; }
+  jq -e '.instance.owner == "it17" and .instance.snapshot_name == "it17-owned" and (.forks[0] | has("owner") | not)' "$g" > /dev/null \
+    || { jq . "$g" >&2; die "IT-17: the owner after a snap"; }
+  jq '.forks[0]' "$g" > "$g.fork"
+  kill_inst "$g.fork"
+  jq .instance "$g" > "$r"
   # The service is the guest's own: not reachable at its direct address from the host.
   ip=$(jq -r '.ports[0].direct' "$r")
   ip=${ip%:*}
   if timeout 3 bash -c "exec 3<>/dev/tcp/$ip/7172" 2> /dev/null; then die "IT-17: $ip:7172 answers from the host"; fi
   [ "$(drops)" = "$d0" ] || die "IT-17: guest → host drops went from $d0 to $(drops)"
   kill_inst "$r"
+  disk_ready it17-owned
+  sp snapshots rm it17-owned > /dev/null || die "IT-17: snapshots rm it17-owned"
   kill_checked "$c2"
   trap - EXIT
   jq -n -c --arg runner "${RUNNER_LABEL:-local}" --argjson w "$woke" '{it: "it17c", runner: $runner, long_poll_wake_ms: $w}' >> "$IT/results.jsonl"

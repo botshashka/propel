@@ -8,6 +8,7 @@
 use crate::console::strip_ansi;
 use crate::error::{duration_ms, is_timeout};
 use crate::{PropelError, Result};
+use propel_proto::api::EXEC_FIRST_LINE_MS;
 use propel_proto::control::{
     ConsoleResult, ControlError, ControlErrorCode, Event, ExecResult, GuestFrame, HelloResult, LogLine,
     LogsResult, MAX_LINE_BYTES, MdsSetResult, Op, PROTOCOL, RenewRandomResult, Reply, Request,
@@ -519,6 +520,9 @@ pub struct ConsoleExec {
 /// Sends a console line and collects the log lines it produced: until `expect` matches (an
 /// ANSI-stripped line), or — without `expect` — until `idle` passes with no new line, or until
 /// `timeout`. An unmatched `expect` is `expect_not_matched`.
+///
+/// Without `expect`, the first line gets [`EXEC_FIRST_LINE_MS`] (or `idle`, if longer): a server
+/// just restored runs the command, but not always within `idle`.
 pub fn console_exec(
     uds: &Path,
     line: &str,
@@ -537,17 +541,19 @@ pub fn console_exec(
     let mut lines = Vec::new();
     let mut matched = false;
     let last_activity = std::cell::Cell::new(Instant::now());
+    let quiet = std::cell::Cell::new(idle.max(Duration::from_millis(EXEC_FIRST_LINE_MS)));
     let wait = || {
         let left = timeout.checked_sub(t0.elapsed())?;
         if expect.is_some() {
             return Some(left);
         }
-        let idle_left = idle.checked_sub(last_activity.get().elapsed())?;
+        let idle_left = quiet.get().checked_sub(last_activity.get().elapsed())?;
         Some(left.min(idle_left))
     };
     let mut offset_to = c.log_offset;
     ctl.follow(c.log_offset, wait, |l, next| {
         last_activity.set(Instant::now());
+        quiet.set(idle);
         offset_to = next;
         let text = strip_ansi(&l.text);
         let hit = expect.is_some_and(|re| re.is_match(&text));

@@ -111,6 +111,9 @@ pub fn load_body(vmstate: &Path, backing: MemoryBacking, hot: &Path) -> serde_js
 pub struct SpawnSpec {
     pub id: String,
     pub name: Option<String>,
+    /// Whose it is ([`propel_proto::api::CreateInstanceRequest::owner`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     pub snapshot: String,
     pub snapshot_name: Option<String>,
     pub firecracker: PathBuf,
@@ -133,6 +136,8 @@ pub struct SpawnSpec {
     pub started_mono_ns: i64,
     /// The spawn rehydrated the hot tier first (ms).
     pub warm_ms: Option<f64>,
+    /// How long it queued for the hot tier's room before that (ms).
+    pub queued_ms: Option<f64>,
     /// The Paper log offset at the snapshot point.
     pub log_offset: Option<u64>,
     /// The store's run dir (`/run/propel`): the hot-tier lock and the pool record live there.
@@ -446,6 +451,7 @@ pub fn initial_record(spec: &SpawnSpec) -> Record {
         instance: Instance {
             id: spec.id.clone(),
             name: spec.name.clone(),
+            owner: spec.owner.clone(),
             snapshot: spec.snapshot.clone(),
             snapshot_name: spec.snapshot_name.clone(),
             state: InstanceState::Starting,
@@ -456,6 +462,7 @@ pub fn initial_record(spec: &SpawnSpec) -> Record {
             clock: None,
             timings_ms: propel_proto::api::Timings {
                 warm: spec.warm_ms,
+                queued: spec.queued_ms,
                 ..Default::default()
             },
             pid: None,
@@ -485,6 +492,20 @@ pub fn check_metadata(metadata: &serde_json::Value) -> Result<()> {
         Some(p) => Err(PropelError::InvalidArgument(p)),
         None => Ok(()),
     }
+}
+
+/// A spawn's `name`, `metadata` and `owner`, or `invalid_argument`.
+pub fn check_spawn(req: &propel_proto::api::CreateInstanceRequest) -> Result<()> {
+    if let Some(n) = &req.name {
+        crate::build::check_name(n)?;
+    }
+    if let Some(m) = &req.metadata {
+        check_metadata(m)?;
+    }
+    if let Some(o) = &req.owner {
+        crate::recipe::validate_name(o).map_err(|e| PropelError::InvalidArgument(format!("owner {e}")))?;
+    }
+    Ok(())
 }
 
 /// The `name` of instance `i` of a spawn of `count`: the name itself for one, `<name>-<i+1>`
@@ -971,6 +992,7 @@ pub(crate) mod testing {
             instance: Instance {
                 id: id.into(),
                 name: name.map(str::to_owned),
+                owner: None,
                 snapshot: "snp_01JQ7Z0000000000000000000A".into(),
                 snapshot_name: Some("lobby".into()),
                 state,

@@ -67,6 +67,8 @@ pub struct BootSpec {
     /// Run mode: ready on this Paper log line (ANSI stripped) instead of a real SLP; both also
     /// need `Done (`.
     pub ready_log: Option<regex::Regex>,
+    /// [`crate::vm::VmSpec::fail_on_log`].
+    pub fail_on_log: regex::RegexSet,
     pub started: crate::vm::Started,
     /// A gVisor sandbox instead of a Firecracker VM (`firecracker`, `kernel`, `rootfs` and
     /// `server_image` unused).
@@ -419,6 +421,7 @@ impl Instance {
         let (direct, host) = slot.game();
         let mut wait = ReadyWait::new(spec.mode, direct.into());
         wait.log = spec.ready_log.clone();
+        wait.fail_on = spec.fail_on_log.clone();
         wait.run(&mut control, &dir, pid, t_start, deadline)?;
         if wait.slp.is_none() && spec.mode == GuestMode::Run {
             // Ready by log line: one best-effort ping for the protocol number.
@@ -649,6 +652,10 @@ fn connect_control(dir: &Path, pid: u32, deadline: Instant) -> crate::Result<(Co
     Ok((c, hello))
 }
 
+/// How long a boot that logged a [`BootSpec::fail_on_log`] line goes on, for the rest of what it
+/// has to say about it.
+const FAIL_ON_LOG_REST: Duration = Duration::from_secs(1);
+
 /// The readiness poll: Paper's log through `logs`, `health` once a second, and in run mode —
 /// once `Done (` is logged — a real SLP every poll.
 struct ReadyWait {
@@ -657,6 +664,9 @@ struct ReadyWait {
     /// Ready on a log line instead of an SLP.
     log: Option<regex::Regex>,
     log_at: Option<Duration>,
+    /// A line that ends the boot, and the one that did.
+    fail_on: regex::RegexSet,
+    failed: Option<(Duration, String)>,
     offset: u64,
     tail: VecDeque<String>,
     done_at: Option<Duration>,
@@ -672,6 +682,8 @@ impl ReadyWait {
             direct,
             log: None,
             log_at: None,
+            fail_on: regex::RegexSet::empty(),
+            failed: None,
             offset: 0,
             tail: VecDeque::with_capacity(TAIL_LINES),
             done_at: None,
@@ -685,8 +697,34 @@ impl ReadyWait {
         self.tail.iter().cloned().collect()
     }
 
+    /// Whether a `fail_on` line was logged, and what follows it (a stack trace, its `Caused by:`)
+    /// had [`FAIL_ON_LOG_REST`] to be logged.
+    fn failed(&self, since_start: Duration) -> bool {
+        self.failed
+            .as_ref()
+            .is_some_and(|(at, _)| since_start.saturating_sub(*at) >= FAIL_ON_LOG_REST)
+    }
+
+    /// How the boot ended: a `fail_on` line is why, whatever came of it since (the server exited,
+    /// the VM is off, the time is up) but a stop.
+    fn verdict(&self, end: crate::Result<()>, dir: &Path) -> crate::Result<()> {
+        let Some((_, line)) = &self.failed else {
+            return end;
+        };
+        match end {
+            Ok(()) if super::stop_requested() => Err(super::stopped("during boot")),
+            Err(e) if super::stop_requested() || !matches!(e, PropelError::BootFailed { .. }) => Err(e),
+            _ => Err(boot_failure(
+                format!("the server logged: {line}"),
+                dir,
+                &self.tail_vec(),
+            )),
+        }
+    }
+
     fn ready(&self) -> bool {
-        self.done_at.is_some()
+        self.failed.is_none()
+            && self.done_at.is_some()
             && match (self.mode, &self.log) {
                 (GuestMode::Bake, _) => true,
                 (GuestMode::Run | GuestMode::Durable, Some(_)) => self.log_at.is_some(),
@@ -701,13 +739,22 @@ impl ReadyWait {
             self.done_at = Some(since_start);
             self.done_secs = Some(s);
         }
+        let text = crate::console::strip_ansi(&l.text);
         if self.log_at.is_none()
             && let Some(re) = &self.log
-            && re.is_match(&crate::console::strip_ansi(&l.text))
+            && re.is_match(&text)
         {
             self.log_at = Some(since_start);
         }
+        if self.failed.is_none() && self.fail_on.is_match(&text) {
+            // The report starts at this line: what came before doesn't explain it.
+            self.tail.clear();
+            self.failed = Some((since_start, text));
+        }
         if self.tail.len() == TAIL_LINES {
+            if self.failed.is_some() {
+                return;
+            }
             self.tail.pop_front();
         }
         self.tail.push_back(l.text);
@@ -735,15 +782,36 @@ impl ReadyWait {
         t_start: Instant,
         deadline: Instant,
     ) -> crate::Result<()> {
+        let end = self.until_ready(c, dir, pid, t_start, deadline);
+        self.verdict(end, dir)
+    }
+
+    /// Reads what was logged since; whether that was all (`false`: the guest took too long).
+    fn drain(&mut self, c: &mut Control, dir: &Path, t_start: Instant) -> crate::Result<bool> {
+        let drained = c.drain_logs(self.offset, CONTROL_TIMEOUT, |l| {
+            self.observe(l, t_start.elapsed());
+            Ok(())
+        });
+        let next = self.transient(drained, dir)?;
+        self.offset = next.unwrap_or(self.offset);
+        Ok(next.is_some())
+    }
+
+    /// Until it is ready or [`ReadyWait::failed`].
+    fn until_ready(
+        &mut self,
+        c: &mut Control,
+        dir: &Path,
+        pid: u32,
+        t_start: Instant,
+        deadline: Instant,
+    ) -> crate::Result<()> {
         let mut last_health: Option<Instant> = None;
         loop {
             check_alive(pid, dir, "during boot", &self.tail_vec())?;
-            let drained = c.drain_logs(self.offset, CONTROL_TIMEOUT, |l| {
-                self.observe(l, t_start.elapsed());
-                Ok(())
-            });
-            if let Some(next) = self.transient(drained, dir)? {
-                self.offset = next;
+            self.drain(c, dir, t_start)?;
+            if self.failed(t_start.elapsed()) {
+                return Ok(());
             }
             if self.mode != GuestMode::Bake
                 && self.log.is_none()
@@ -754,7 +822,8 @@ impl ReadyWait {
                 self.slp_at = Some(t_start.elapsed());
                 self.slp = Some(s);
             }
-            if self.ready() {
+            // What it logged up to here counts too: a ping takes a while.
+            if self.ready() && (self.fail_on.is_empty() || self.drain(c, dir, t_start)? && self.ready()) {
                 return Ok(());
             }
             if last_health.is_none_or(|t| t.elapsed() >= HEALTH_EVERY) {
@@ -763,6 +832,11 @@ impl ReadyWait {
                 if let Some(h) = self.transient(h, dir)?
                     && h.java.state == JavaState::Exited
                 {
+                    // What it logged last is why.
+                    let _ = c.drain_logs(self.offset, CONTROL_TIMEOUT, |l| {
+                        self.observe(l, t_start.elapsed());
+                        Ok(())
+                    });
                     return Err(boot_failure(
                         format!(
                             "the server exited (code {:?}) before it was ready",
@@ -900,6 +974,58 @@ mod tests {
         w.observe(line("Done (1.0s)! For help"), Duration::from_millis(4));
         assert!(w.ready());
         assert!(w.slp_at.is_none());
+    }
+
+    #[test]
+    fn a_fail_on_log_line_ends_the_boot_with_what_follows_it() {
+        let d = tempfile::tempdir().unwrap();
+        let line = |t: &str| LogLine {
+            offset: 0,
+            text: t.to_owned(),
+        };
+        let at = Duration::from_secs;
+        let mut w = ReadyWait::new(GuestMode::Run, "10.201.0.2:25565".parse().unwrap());
+        w.fail_on = regex::RegexSet::new(["^Could not load"]).unwrap();
+        w.observe(line("Loading plugins"), at(1));
+        assert!(!w.failed(at(9)) && w.verdict(Ok(()), d.path()).is_ok());
+        w.observe(line("\x1b[31mCould not load 'a.jar'\x1b[0m"), at(10));
+        w.observe(line("Caused by: ClassNotFoundException: a.B"), at(10));
+        w.observe(line("Done (1.0s)! For help"), at(10));
+        w.slp_at = Some(at(10));
+        assert!(!w.ready(), "ready or not, it failed");
+        assert!(!w.failed(at(10)), "its stack trace may still come");
+        // However much it logs after it, the report starts at the line.
+        for i in 0..TAIL_LINES {
+            w.observe(line(&format!("l{i}")), at(10));
+        }
+        assert!(w.failed(at(11)));
+        // The line is why, also when the server exited over it meanwhile.
+        let exited = boot_failure("firecracker exited during boot".into(), d.path(), &[]);
+        for end in [Ok(()), Err(exited)] {
+            let e = w.verdict(end, d.path()).unwrap_err();
+            assert!(
+                e.to_string()
+                    .contains("the server logged: Could not load 'a.jar'"),
+                "{e}"
+            );
+        }
+        // A stop is told as one, also when it comes as the boot had ended: never as ready.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let e = crate::boot::with_cancel(stop, || w.verdict(Ok(()), d.path())).unwrap_err();
+        assert!(e.to_string().contains("stopped (cancelled) during boot"), "{e}");
+        let Err(PropelError::BootFailed { message, log_tail }) = w.verdict(Ok(()), d.path()) else {
+            panic!("not failed");
+        };
+        assert_eq!(message, "the server logged: Could not load 'a.jar'");
+        let paper: Vec<&str> = log_tail
+            .iter()
+            .filter_map(|l| l.strip_prefix("paper: "))
+            .collect();
+        assert_eq!(
+            paper[..2],
+            ["Could not load 'a.jar'", "Caused by: ClassNotFoundException: a.B"]
+        );
+        assert_eq!(paper.len(), TAIL_LINES);
     }
 
     #[test]

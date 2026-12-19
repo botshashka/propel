@@ -187,6 +187,7 @@ pub fn request(a: &BuildArgs, l: &Loaded, inputs: Option<UploadedInputs>) -> Res
         origin: Some(l.origin.clone()),
         inputs,
         wait_capacity_ms: a.wait_capacity.map_or(0, |d| d.as_millis()),
+        fail_on_log: a.fail_on_log.clone(),
     })
 }
 

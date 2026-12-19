@@ -315,11 +315,13 @@ pub fn pinned_seed(key: &Digest) -> i64 {
 }
 
 /// What this build's snapshot is called and how long it lives (the options over the recipe).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct Effective {
     name: Option<String>,
     max_age_s: u64,
     store: propel_proto::api::Store,
+    /// [`BuildOptions::fail_on_log`].
+    fail_on_log: regex::RegexSet,
 }
 
 /// A baked image's record (`images/sha256-<key>.json`): what a build needs without rehashing.
@@ -338,6 +340,9 @@ pub struct BuildOptions {
     pub locked: bool,
     /// Overrides the recipe's `snapshot.max_age`.
     pub max_age_s: Option<u64>,
+    /// Regexes: a line of the snapshot VM's boot that one matches ends the build. Not asked of a
+    /// bake, whose first start of a plugin may fail where the next one doesn't.
+    pub fail_on_log: Vec<String>,
 }
 
 /// The recipe to build, as `propel-engine build` read it.
@@ -478,6 +483,11 @@ pub fn check_max_age(secs: u64) -> Result<()> {
         Some(p) => Err(PropelError::InvalidArgument(p)),
         None => Ok(()),
     }
+}
+
+/// [`BuildOptions::fail_on_log`], compiled.
+pub fn fail_on_log(patterns: &[String]) -> Result<regex::RegexSet> {
+    regex::RegexSet::new(patterns).map_err(|e| PropelError::InvalidArgument(format!("fail_on_log: {e}")))
 }
 
 /// The `server.properties` a baked image carries: `server-port` is always the guest game port.
@@ -626,6 +636,7 @@ impl Builder<'_> {
         if let Some(s) = opts.max_age_s {
             check_max_age(s)?;
         }
+        let fail_on_log = fail_on_log(&opts.fail_on_log)?;
         let _lock = self.store.lock_within(LockKind::Shared, store::STORE_WAIT, || {
             progress(BuildPhase::Resolve, store_wait_note());
         })?;
@@ -654,6 +665,7 @@ impl Builder<'_> {
             name,
             max_age_s: opts.max_age_s.unwrap_or(r.snapshot.max_age_s),
             store: opts.store,
+            fail_on_log,
         };
         let p = self.prepare(r, &eff, opts.force, &mut timings, progress)?;
         Ok(Built {
@@ -700,6 +712,7 @@ impl Builder<'_> {
             } else {
                 propel_proto::api::Store::Memory
             },
+            fail_on_log: regex::RegexSet::empty(),
         };
         let mut timings = BTreeMap::new();
         let p = self.prepare(&r, &eff, false, &mut timings, progress)?;
@@ -1181,6 +1194,7 @@ impl Builder<'_> {
                     extra_ports: Vec::new(),
                     ready: Ready::Slp,
                     ready_timeout: READY_TIMEOUT,
+                    fail_on_log: regex::RegexSet::empty(),
                     started: self.fills(room.first()),
                 },
                 &mut during,
@@ -1296,6 +1310,7 @@ impl Builder<'_> {
             extra_ports: r.network.ports.clone(),
             ready: ready_of(r)?,
             ready_timeout: READY_TIMEOUT,
+            fail_on_log: eff.fail_on_log.clone(),
             started: self.fills(room.as_ref()),
         })?;
         let h = vm.handle().clone();
