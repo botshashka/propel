@@ -173,7 +173,7 @@ fn stop(b: &dyn VmBridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<()> 
     let vm = b.name();
     let i = existing(b)?;
     if !i.running {
-        return Ok(());
+        return b.reap_vm();
     }
     if !force && let Some(what) = busy(b) {
         return Err(PropelError::InvalidArgument(format!(
