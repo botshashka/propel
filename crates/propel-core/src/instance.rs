@@ -726,9 +726,9 @@ pub fn hugetlb_anon_pages(numa_maps: &str) -> u64 {
         .sum()
 }
 
-/// A sandbox's own cgroup in its `/proc/<pid>/cgroup`: one named by an instance id, or a build
-/// VM's ([`crate::build::is_build_vm_id`]) (`None` when it ran without one, e.g. in the daemon's service cgroup, whose usage is every
-/// sandbox's).
+/// A sandbox's own cgroup in its `/proc/<pid>/cgroup`: one named by an instance id or a build
+/// VM's ([`crate::build::is_build_vm_id`]). `None` when it ran without one, e.g. in the daemon's
+/// service cgroup, whose usage is every sandbox's.
 pub fn sandbox_cgroup(proc_cgroup: &str) -> Option<&str> {
     cgroup_of(proc_cgroup).filter(|p| {
         p.rsplit('/')

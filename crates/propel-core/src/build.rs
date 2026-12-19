@@ -420,8 +420,9 @@ pub trait Admission {
         waiting: &mut dyn FnMut(String),
     ) -> Result<Vec<snapshots::hot::Hold>>;
 
-    /// Runs `create`, which makes a build's hot file in the room of its VM ([`HotEnv::create`]), as
-    /// this admission allows; `waiting` as for [`Admission::admit`].
+    /// Runs `create`, which makes a build's hot file in the room of its VM ([`HotEnv::create`]),
+    /// again while that is refused for room, as long as this admission allows; `waiting` as for
+    /// [`Admission::admit`].
     fn hot(
         &self,
         create: &mut dyn FnMut() -> Result<snapshots::hot::HotFile>,
@@ -1009,7 +1010,7 @@ impl Builder<'_> {
         };
         let (filler, bytes, backend) = (room.filler(), room.ram(), self.hv.backend());
         Started::new(move |pid| {
-            filler.set(Some(crate::instance::Reservation::of_build_vm(
+            filler.tell(Some(crate::instance::Reservation::of_build_vm(
                 backend, bytes, pid,
             )));
         })
@@ -1401,7 +1402,7 @@ impl Builder<'_> {
         // Its hot tier takes the whole room over, so before the VM ends nothing fills it any more.
         let (files, _exited) = paused.snapshot_and_kill(staged.dir(), &mut || {
             if let Some(room) = &room {
-                room.filler().set(None);
+                room.filler().tell(None);
             }
         })?;
         drop(copy_room);

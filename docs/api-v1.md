@@ -827,8 +827,8 @@ even that is not enough:
   with room for itself: the `details` are then that request's shortfall, in its unit (`pages`,
   `MiB`, `slots` or `instances`);
 - otherwise it waits in the daemon's capacity queue, in arrival order with spawns (counted in
-  Health's `capacity_waiters`), and retries whenever room is freed, and every second. Each VM's admission queues
-  anew, at the back (so a spawn that arrived during the bake goes before the snapshot VM); one
+  Health's `capacity_waiters`), and retries whenever room is freed, and every second. Each VM's
+  admission queues anew, at the back (so a spawn that arrived during the bake goes before the snapshot VM); one
   deadline, `wait_capacity_ms` from the request's arrival, covers both. For each VM it waits for, a
   streaming build sends one `progress` line saying what for, in the phase it waits in (`bake` or
   `boot`), then only keepalives until it goes on:
@@ -840,8 +840,9 @@ even that is not enough:
 
 The snapshot's memory then takes over the room of the VM it came from, so there is normally nothing to
 wait for. If the host ran short meanwhile all the same, a build with a `wait_capacity_ms` waits for
-it too rather than throw its finished boot away (a `progress` line in phase `hot`), ahead of the
-queue: until its deadline, or 15 s if that is nearer or past.
+it too rather than throw its finished boot away (a `progress` line in phase `hot`), and nothing
+queued is admitted before it: until its deadline, or 15 s if that is nearer or past. One without
+gets 2 s, as another build's VM may be ending just then.
 
 ```json
 {"error": {"code": "capacity_exhausted",

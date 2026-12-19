@@ -64,20 +64,7 @@ pub struct Hold {
 /// Records which VM fills held room ([`crate::instance::linux::Placeholder::filler`]): what it has
 /// taken is gone from `MemAvailable`, so it must not count as promised too. `None`: no VM does
 /// (any more), and the room counts whole.
-#[derive(Clone, Default)]
-pub struct Filler(Option<std::sync::Arc<dyn Fn(Option<crate::instance::Reservation>) + Send + Sync>>);
-
-impl Filler {
-    pub fn new(set: impl Fn(Option<crate::instance::Reservation>) + Send + Sync + 'static) -> Filler {
-        Filler(Some(std::sync::Arc::new(set)))
-    }
-
-    pub fn set(&self, vm: Option<crate::instance::Reservation>) {
-        if let Some(set) = &self.0 {
-            set(vm);
-        }
-    }
-}
+pub type Filler = crate::vm::Hook<Option<crate::instance::Reservation>>;
 
 impl Hold {
     /// `what` holds `ram` bytes until it is dropped.
@@ -98,10 +85,9 @@ impl Hold {
     /// The same room; `then` is dropped right after it.
     pub fn then(self, then: impl std::any::Any + Send) -> Hold {
         Hold {
-            ram: self.ram,
-            filler: self.filler.clone(),
             // A tuple drops in order.
-            _what: Box::new((self, then)),
+            _what: Box::new((self._what, then)),
+            ..self
         }
     }
 
@@ -111,12 +97,6 @@ impl Hold {
 
     pub fn ram(&self) -> u64 {
         self.ram
-    }
-}
-
-impl std::fmt::Debug for Filler {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Filler({})", self.0.is_some())
     }
 }
 
@@ -810,20 +790,15 @@ fn each_page<S>(
 
 /// Makes a snapshot's `dump` its hot tier at `dst`, the dump consumed: one in RAM is renamed into a
 /// tmpfs hot tier (one filesystem, no copy); any other is copied into a file `env` makes room for
-/// first, taking over `vm`, the room of the VM it was dumped from ([`HotEnv::create`]).
-pub fn install(
-    env: &dyn HotEnv,
-    kind: &HotKind,
-    dump: Dump<'_>,
-    dst: &Path,
-    vm: Option<Hold>,
-) -> Result<HotInstall> {
-    install_with(env, kind, dump, dst, vm, &mut |len, vm| {
+/// first.
+pub fn install(env: &dyn HotEnv, kind: &HotKind, dump: Dump<'_>, dst: &Path) -> Result<HotInstall> {
+    install_with(env, kind, dump, dst, None, &mut |len, vm| {
         env.create(kind, dst, len, vm)
     })
 }
 
-/// [`install`], a copied dump's file made by `create(bytes, vm)` (a build's waits for room).
+/// [`install`], a copied dump's file made by `create(bytes, vm)` (a build's waits for room), taking
+/// over `vm`, the room of the VM it was dumped from ([`HotEnv::create`]).
 pub fn install_with(
     env: &dyn HotEnv,
     kind: &HotKind,
@@ -1783,7 +1758,7 @@ mod tests {
         let src = image(d.path());
         let want = std::fs::read(&src).unwrap();
         let dst = d.path().join("hot/snp.mem");
-        let r = install(&PlainDirs, &HotKind::Tmpfs, Dump::Ram(&src), &dst, None).unwrap();
+        let r = install(&PlainDirs, &HotKind::Tmpfs, Dump::Ram(&src), &dst).unwrap();
         assert_eq!(r.bytes, want.len() as u64);
         assert_eq!(r.nonzero_bytes, 2 * PAGE + 100);
         assert!(!src.exists(), "staging is consumed");
@@ -1828,8 +1803,7 @@ mod tests {
                 &PlainDirs,
                 &HotKind::Tmpfs,
                 Dump::Ram(&d.path().join("missing")),
-                &p,
-                None
+                &p
             )
             .is_err()
         );
@@ -2119,7 +2093,7 @@ garbage
         let src = d.path().join("mem2");
         std::fs::write(&src, &v).unwrap();
         let dst = d.path().join("huge/snp.mem");
-        let r = install(&PlainDirs, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst, None).unwrap();
+        let r = install(&PlainDirs, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst).unwrap();
         assert_eq!((r.bytes, r.nonzero_bytes), (3 * PAGE, 2 * PAGE));
         assert_eq!(std::fs::read(&dst).unwrap(), v);
         assert!(!src.exists());
@@ -2333,7 +2307,7 @@ garbage
         assert!(staged.exists());
         std::fs::remove_file(&staged).unwrap();
         let dst = store.hugetlb_hot("snp_TEST");
-        let r = install(&env, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst, None).unwrap();
+        let r = install(&env, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst).unwrap();
         assert_eq!((r.bytes, r.nonzero_bytes), (3 * PAGE, 2 * PAGE));
         assert_eq!(
             std::fs::read(&dst).unwrap(),
@@ -2352,7 +2326,7 @@ garbage
         assert!(resv() >= 1, "the unwritten page is reserved");
         std::fs::write(&src, &v).unwrap(); // `install` consumed it
         let dst2 = store.hugetlb_hot("snp_TEST2");
-        install(&env, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst2, None).unwrap();
+        install(&env, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst2).unwrap();
         for d in [&dst, &dst2] {
             std::fs::remove_file(d).unwrap();
             env.release(&HotKind::Hugetlbfs);
@@ -2448,7 +2422,7 @@ garbage
         assert_eq!((len, nz), (n * PAGE, want.len() as u64 * PAGE));
         // Byte for byte through the mapped writer (a regular file stands in for hugetlbfs).
         let dst = d.path().join("out/hot.mem");
-        let r = install(&PlainDirs, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst, None);
+        let r = install(&PlainDirs, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst);
         #[cfg(target_os = "linux")]
         {
             let r = r.unwrap();
