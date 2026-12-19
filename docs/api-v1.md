@@ -1330,7 +1330,7 @@ is the volume; hibernate it instead).
 | `prep` | bool | `false` | prep the guest (GC, drop caches) before the drain, as a build does: may shrink the disk tier (hardly with a snapshot built with `snapshot.prep = false`, whose kernel runs without `init_on_free=1`), adds 1–2 s to the request, never to the blink |
 | `restore_successor` | bool | `true` | `false`: no instance carries on. The old one ends with its snapshot, its players are disconnected and its slot is free; `spawn` forks start all the same |
 
-**Pipeline.** Everything is admitted **before anyone is touched**: a priority capacity turn (what the
+**Pipeline.** Everything is admitted **before anyone is touched**: a capacity turn ahead of the queue (what the
 old VM frees goes to its successor alone), a [memory plan](#a-checkpoints-memory) for the hot tier
 and the staging copy, the forks' memory and free slots for them (checked, not
 held: forks that lose that room to a spawn meanwhile come back as `fork_error`). A shortfall is

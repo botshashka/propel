@@ -2284,11 +2284,13 @@ fn queued_spawn(
     if plan.unpin() {
         gate.released();
     }
-    let hot = gate.turn(Some(deadline), false)?.admit(|| {
-        let hot = pin()?;
-        crate::instance::with_eviction(|| room.admit(), evict)?;
-        Ok(hot)
-    })?;
+    let hot = gate
+        .turn(Some(deadline), crate::daemon::gate::Order::Queued)?
+        .admit(|| {
+            let hot = pin()?;
+            crate::instance::with_eviction(|| room.admit(), evict)?;
+            Ok(hot)
+        })?;
     set_queued(store, &record.0, false);
     drop(hot);
     admitted.send(snap.to_owned()).unwrap();
