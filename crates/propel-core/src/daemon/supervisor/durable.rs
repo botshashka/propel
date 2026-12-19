@@ -1076,18 +1076,10 @@ impl Inner {
                 "a volume has one writer: spawn --volume needs count 1".into(),
             ));
         }
-        if let Some(n) = &req.name {
-            crate::build::check_name(n)?;
-        }
+        instance::check_spawn(&req)?;
         let policy = req.wake.clone().unwrap_or_default();
         if let Some(why) = policy.problem() {
             return Err(PropelError::InvalidArgument(why));
-        }
-        if let Some(m) = &req.metadata {
-            instance::check_metadata(m)?;
-        }
-        if let Some(o) = &req.owner {
-            instance::check_owner(o)?;
         }
         // The name first: a conflict fails before a volume is made for it.
         let taken = req.name.as_deref().and_then(|n| {

@@ -252,18 +252,6 @@ cmd_it1() {
   fid=$(jq -r .id "$IT/it1-forced.json")
   jq -e --arg id "$id" '(.cached // false) == false and .id != $id and (.stats | has("bake_ms") or has("image_ms") | not)' "$IT/it1-forced.json" > /dev/null \
     || die "IT-1: the forced build made its image again"
-  # A build told to stop at a log line does, with that line, and leaves no snapshot.
-  t0=$(mono_ms)
-  if sp --json build "$dir" --force --store memory --name it1-stopped --fail-on-log 'Starting minecraft server version' \
-    > /dev/null 2> "$IT/it1-stopped.err"; then
-    die "IT-1: --fail-on-log let the build through"
-  fi
-  tail -n 1 "$IT/it1-stopped.err" | jq -e '.error.code == "boot_failed"
-    and (.error.message | test("the server logged: .*Starting minecraft server version"))
-    and any(.error.details.log_tail[]; startswith("paper: ") and test("Starting minecraft server version"))' > /dev/null \
-    || { cat "$IT/it1-stopped.err" >&2; die "IT-1: the stopped build's error"; }
-  sp --json snapshots ls | jq -e 'all(.[]; .name != "it1-stopped")' > /dev/null || die "IT-1: the stopped build left a snapshot"
-  log "IT-1: a build stopped at its log line after $(($(mono_ms) - t0)) ms"
   jq -n --argjson cold "$cold" --argjson forced "$forced" --slurpfile c "$IT/it1-cold.json" --slurpfile f "$IT/it1-forced.json" '{
     cold_build_wall_ms: $cold, cold_stats: $c[0].stats, forced_build_wall_ms: $forced, forced_stats: $f[0].stats,
     cold_ok: ($cold <= 120000), critical_path_ok: ($f[0].stats.critical_path_ms <= 45000)}' | tee "$IT/it1.json"
@@ -1212,6 +1200,16 @@ cmd_it6() {
     || { cat "$IT/it6a-final.err"; die "IT-6a: the build after the crashes"; }
   local s6
   s6=$(jq -r .id "$IT/it6a-final.json")
+  # A build told to stop at a log line does, with that line, and leaves nothing.
+  if sp --json build "$RECIPE6" --force --name it6-stopped --fail-on-log 'Starting minecraft server version' \
+    > /dev/null 2> "$IT/it6a-stopped.err"; then
+    die "IT-6a: --fail-on-log let the build through"
+  fi
+  tail -n 1 "$IT/it6a-stopped.err" | jq -e '.error.code == "boot_failed"
+    and (.error.message | test("the server logged: .*Starting minecraft server version"))
+    and any(.error.details.log_tail[]; startswith("paper: ") and test("Starting minecraft server version"))' > /dev/null \
+    || { cat "$IT/it6a-stopped.err" >&2; die "IT-6a: the stopped build's error"; }
+  sp --json snapshots ls | jq -e 'all(.[]; .name != "it6-stopped")' > /dev/null || die "IT-6a: the stopped build left a snapshot"
   sp snapshots rm "$s6" > /dev/null
   log "IT-6a: the next build succeeded ($s6, removed)"
 
@@ -2105,6 +2103,7 @@ cmd_it17() {
   trap 'for p in "${pids[@]}"; do kill "$p" 2> /dev/null; done
     sp kill --all > /dev/null 2>&1; sp volumes rm --force it17-world > /dev/null 2>&1
     sp snapshots rm --force midgame > /dev/null 2>&1; sp snapshots rm --force it17-layer > /dev/null 2>&1
+    sp snapshots rm --force it17-owned > /dev/null 2>&1
     for n in $(seq 1 "${IT17_SNAPS:-8}"); do sp snapshots rm --force "it17p-$n" > /dev/null 2>&1; done; true' EXIT
   daemon_flags
 

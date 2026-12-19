@@ -114,7 +114,7 @@ public final class PropelClient implements AutoCloseable {
   /**
    * {@code POST /v1/instances/{id}/exec} with a console line: the lines it logged until {@code
    * expect} (a regex over ANSI-stripped lines) matched, or, without one, until {@code idle} passed
-   * with nothing new. An unmatched {@code expect} throws {@code expect_not_matched}.
+   * with nothing new (2 s, if longer, for the first line). An unmatched {@code expect} throws {@code expect_not_matched}.
    */
   public ExecResult exec(String id, String line, String expect, Duration idle, Duration timeout) {
     Map<String, Object> req = new LinkedHashMap<>();

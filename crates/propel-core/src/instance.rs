@@ -491,9 +491,18 @@ pub fn check_metadata(metadata: &serde_json::Value) -> Result<()> {
     }
 }
 
-/// `owner` as whose an instance is, or `invalid_argument`: what a name may hold.
-pub fn check_owner(owner: &str) -> Result<()> {
-    crate::recipe::validate_name(owner).map_err(|e| PropelError::InvalidArgument(format!("owner {e}")))
+/// A spawn's `name`, `metadata` and `owner`, or `invalid_argument`.
+pub fn check_spawn(req: &propel_proto::api::CreateInstanceRequest) -> Result<()> {
+    if let Some(n) = &req.name {
+        crate::build::check_name(n)?;
+    }
+    if let Some(m) = &req.metadata {
+        check_metadata(m)?;
+    }
+    if let Some(o) = &req.owner {
+        crate::recipe::validate_name(o).map_err(|e| PropelError::InvalidArgument(format!("owner {e}")))?;
+    }
+    Ok(())
 }
 
 /// The `name` of instance `i` of a spawn of `count`: the name itself for one, `<name>-<i+1>`

@@ -697,12 +697,27 @@ impl ReadyWait {
         self.tail.iter().cloned().collect()
     }
 
-    /// The failure of a boot that logged a `fail_on` line, once what follows it (a stack trace,
-    /// its `Caused by:`) had [`FAIL_ON_LOG_REST`] to be logged.
-    fn failure(&self, since_start: Duration, dir: &Path) -> Option<PropelError> {
-        let (at, line) = self.failed.as_ref()?;
-        (since_start.saturating_sub(*at) >= FAIL_ON_LOG_REST)
-            .then(|| boot_failure(format!("the server logged: {line}"), dir, &self.tail_vec()))
+    /// Whether a `fail_on` line was logged, and what follows it (a stack trace, its `Caused by:`)
+    /// had [`FAIL_ON_LOG_REST`] to be logged.
+    fn failed(&self, since_start: Duration) -> bool {
+        self.failed
+            .as_ref()
+            .is_some_and(|(at, _)| since_start.saturating_sub(*at) >= FAIL_ON_LOG_REST)
+    }
+
+    /// How the boot ended: a `fail_on` line is why, whatever came of it since (the server exited,
+    /// the VM is off, the time is up) but a stop.
+    fn verdict(&self, end: crate::Result<()>, dir: &Path) -> crate::Result<()> {
+        match (&self.failed, end) {
+            (Some((_, line)), Ok(()) | Err(PropelError::BootFailed { .. })) if !super::stop_requested() => {
+                Err(boot_failure(
+                    format!("the server logged: {line}"),
+                    dir,
+                    &self.tail_vec(),
+                ))
+            }
+            (_, end) => end,
+        }
     }
 
     fn ready(&self) -> bool {
@@ -765,6 +780,19 @@ impl ReadyWait {
         t_start: Instant,
         deadline: Instant,
     ) -> crate::Result<()> {
+        let end = self.until_ready(c, dir, pid, t_start, deadline);
+        self.verdict(end, dir)
+    }
+
+    /// Until it is ready or [`ReadyWait::failed`].
+    fn until_ready(
+        &mut self,
+        c: &mut Control,
+        dir: &Path,
+        pid: u32,
+        t_start: Instant,
+        deadline: Instant,
+    ) -> crate::Result<()> {
         let mut last_health: Option<Instant> = None;
         loop {
             check_alive(pid, dir, "during boot", &self.tail_vec())?;
@@ -775,8 +803,8 @@ impl ReadyWait {
             if let Some(next) = self.transient(drained, dir)? {
                 self.offset = next;
             }
-            if let Some(e) = self.failure(t_start.elapsed(), dir) {
-                return Err(e);
+            if self.failed(t_start.elapsed()) {
+                return Ok(());
             }
             if self.mode != GuestMode::Bake
                 && self.log.is_none()
@@ -796,6 +824,11 @@ impl ReadyWait {
                 if let Some(h) = self.transient(h, dir)?
                     && h.java.state == JavaState::Exited
                 {
+                    // What it logged last is why.
+                    let _ = c.drain_logs(self.offset, CONTROL_TIMEOUT, |l| {
+                        self.observe(l, t_start.elapsed());
+                        Ok(())
+                    });
                     return Err(boot_failure(
                         format!(
                             "the server exited (code {:?}) before it was ready",
@@ -946,21 +979,29 @@ mod tests {
         let mut w = ReadyWait::new(GuestMode::Run, "10.201.0.2:25565".parse().unwrap());
         w.fail_on = regex::RegexSet::new(["^Could not load"]).unwrap();
         w.observe(line("Loading plugins"), at(1));
-        assert!(w.failure(at(9), d.path()).is_none());
+        assert!(!w.failed(at(9)) && w.verdict(Ok(()), d.path()).is_ok());
         w.observe(line("\x1b[31mCould not load 'a.jar'\x1b[0m"), at(10));
         w.observe(line("Caused by: ClassNotFoundException: a.B"), at(10));
         w.observe(line("Done (1.0s)! For help"), at(10));
         w.slp_at = Some(at(10));
         assert!(!w.ready(), "ready or not, it failed");
-        assert!(
-            w.failure(at(10), d.path()).is_none(),
-            "its stack trace may still come"
-        );
+        assert!(!w.failed(at(10)), "its stack trace may still come");
         // However much it logs after it, the report starts at the line.
         for i in 0..TAIL_LINES {
             w.observe(line(&format!("l{i}")), at(10));
         }
-        let Some(PropelError::BootFailed { message, log_tail }) = w.failure(at(11), d.path()) else {
+        assert!(w.failed(at(11)));
+        // The line is why, also when the server exited over it meanwhile.
+        let exited = boot_failure("firecracker exited during boot".into(), d.path(), &[]);
+        for end in [Ok(()), Err(exited)] {
+            let e = w.verdict(end, d.path()).unwrap_err();
+            assert!(
+                e.to_string()
+                    .contains("the server logged: Could not load 'a.jar'"),
+                "{e}"
+            );
+        }
+        let Err(PropelError::BootFailed { message, log_tail }) = w.verdict(Ok(()), d.path()) else {
             panic!("not failed");
         };
         assert_eq!(message, "the server logged: Could not load 'a.jar'");

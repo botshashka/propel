@@ -485,6 +485,11 @@ pub fn check_max_age(secs: u64) -> Result<()> {
     }
 }
 
+/// [`BuildOptions::fail_on_log`], compiled.
+pub fn fail_on_log(patterns: &[String]) -> Result<regex::RegexSet> {
+    regex::RegexSet::new(patterns).map_err(|e| PropelError::InvalidArgument(format!("fail_on_log: {e}")))
+}
+
 /// The `server.properties` a baked image carries: `server-port` is always the guest game port.
 pub fn server_properties(r: &ResolvedRecipe) -> String {
     let mut s = String::from("# Written by Propel from the recipe.\n");
@@ -631,8 +636,7 @@ impl Builder<'_> {
         if let Some(s) = opts.max_age_s {
             check_max_age(s)?;
         }
-        let fail_on_log = regex::RegexSet::new(&opts.fail_on_log)
-            .map_err(|e| PropelError::InvalidArgument(format!("fail_on_log: {e}")))?;
+        let fail_on_log = fail_on_log(&opts.fail_on_log)?;
         let _lock = self.store.lock_within(LockKind::Shared, store::STORE_WAIT, || {
             progress(BuildPhase::Resolve, store_wait_note());
         })?;

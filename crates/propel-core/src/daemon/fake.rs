@@ -544,6 +544,7 @@ impl Backend for FakeBackend {
         let (phases, blocks) = {
             let mut s = self.enter("build", "build".into())?;
             s.last_build = Some(req.clone());
+            crate::build::fail_on_log(&req.fail_on_log)?;
             (s.build_phases.clone(), s.build_blocks)
         };
         for (p, m) in phases {
@@ -809,12 +810,7 @@ impl Backend for FakeBackend {
         if req.wake.is_some() && req.volume.is_none() {
             return Err(PropelError::InvalidArgument("wake needs a volume".into()));
         }
-        if let Some(m) = &req.metadata {
-            crate::instance::check_metadata(m)?;
-        }
-        if let Some(o) = &req.owner {
-            crate::instance::check_owner(o)?;
-        }
+        crate::instance::check_spawn(&req)?;
         if let Some(why) = req.wake.as_ref().and_then(WakePolicy::problem) {
             return Err(PropelError::InvalidArgument(why));
         }
@@ -1293,6 +1289,7 @@ impl Backend for FakeBackend {
         let mut w = instance(slot + 1, i.name.clone(), &i.snapshot);
         w.id.clone_from(&i.id);
         w.snapshot_name.clone_from(&i.snapshot_name);
+        w.owner.clone_from(&i.owner);
         w.volume = i.volume.clone();
         w.volume_name = i.volume_name.clone();
         w.wake = i.wake.clone().map(|mut x| {

@@ -2098,15 +2098,7 @@ impl Backend for Supervisor {
             started_mono_ns: instance::mono_ns(),
             deadline: deadline(req.wait_capacity_ms),
         };
-        if let Some(n) = &req.name {
-            crate::build::check_name(n)?;
-        }
-        if let Some(m) = &req.metadata {
-            instance::check_metadata(m)?;
-        }
-        if let Some(o) = &req.owner {
-            instance::check_owner(o)?;
-        }
+        instance::check_spawn(&req)?;
         let names: Vec<Option<String>> = (0..req.count)
             .map(|i| instance::instance_name(req.name.as_deref(), i, req.count))
             .collect();

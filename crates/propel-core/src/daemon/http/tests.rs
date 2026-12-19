@@ -1336,7 +1336,7 @@ async fn checkpoint_route_snapshots_in_place_and_forks() {
 /// An owner follows the instance to its successors, whatever snapshot they are on; a
 /// checkpoint's forks are nobody's.
 #[tokio::test]
-async fn an_owner_follows_a_reset_and_a_checkpoint() {
+async fn an_owner_follows_its_instance() {
     let fake = FakeBackend::new();
     let r = app(&fake);
     let spawn = |owner: &str| json!({"snapshot": "lp-demo", "name": "a", "owner": owner});
@@ -1355,6 +1355,16 @@ async fn an_owner_follows_a_reset_and_a_checkpoint() {
     assert_eq!(v["instance"]["snapshot_name"], "mark");
     assert_eq!(v["instance"]["owner"], "box");
     assert_eq!(v["forks"][0].get("owner"), None);
+
+    // A volume's instance keeps it asleep and awake.
+    let body = json!({"snapshot": "lp-demo", "name": "w", "volume": "world", "owner": "box"});
+    send(&r, "POST", "/v1/instances", Some(body), &[]).await;
+    for verb in ["hibernate", "wake"] {
+        let g = send(&r, "POST", &format!("/v1/instances/w/{verb}"), None, &[]).await;
+        assert!(g.status.is_success(), "{verb}: {}", g.json());
+        let g = send(&r, "GET", "/v1/instances/w", None, &[]).await;
+        assert_eq!(g.json()["owner"], "box", "{verb}");
+    }
 }
 
 #[tokio::test]
