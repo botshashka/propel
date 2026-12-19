@@ -30,6 +30,10 @@
 //! command starts it again. What only reads instances (`ls`, `kill`, `ping`) never wakes a
 //! sleeping VM ([`Bridge::ensure_awake`]): nothing can run in a stopped one.
 //!
+//! Lima may miss that the VM is off: when macOS ends it with an error instead of a stop, Lima's host
+//! agent lives on and `limactl list` says `Running` for good ([`ended_unnoticed`]). The bridge counts
+//! such a VM as stopped, and ends the host agent before it starts the VM again ([`Bridge::reap`]).
+//!
 //! SSH (`limactl copy` / `limactl shell`) happens only in `setup`, an upgrade, `vm shell` and
 //! `vm config --idle-timeout`. Every `limactl` runs in `/`, never the caller's directory nor
 //! `LIMA_HOME` (which need not exist yet).
@@ -223,6 +227,9 @@ impl Limactl for RealLimactl {
     }
 }
 
+/// Lima's status of a VM that is off.
+const STOPPED: &str = "Stopped";
+
 /// One instance of `limactl list --json` (one JSON object per line).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -254,7 +261,7 @@ impl LimaInstance {
     /// Stopped (by its idle timeout, `propel-engine vm stop` or a reboot of the Mac): nothing runs
     /// in it, so nothing can be listed or killed there.
     pub fn asleep(&self) -> bool {
-        self.status == "Stopped"
+        self.status == STOPPED
     }
 }
 
@@ -269,6 +276,27 @@ pub fn parse_list(text: &str, name: &str) -> Result<Option<LimaInstance>> {
         }
     }
     Ok(None)
+}
+
+/// What Lima's host agent logs when Virtualization.framework ends a VM with an error (`[VZ] - vm
+/// state change: ...`), which it does now and then as the guest powers off. The state is final, but
+/// Lima 2.3.1 only logs it: the agent stays, and the VM is listed as running.
+const VZ_ERROR_STATE: &[u8] = b"VirtualMachineStateError";
+
+/// Whether the VM in instance directory `dir` ended without Lima noticing: its host agent is still
+/// there (`ha.pid`) and has logged [`VZ_ERROR_STATE`]. Each start begins the log anew.
+pub fn ended_unnoticed(dir: &Path) -> bool {
+    use std::io::BufRead;
+    if !dir.join("ha.pid").is_file() {
+        return false;
+    }
+    let Ok(log) = std::fs::File::open(dir.join("ha.stderr.log")) else {
+        return false;
+    };
+    std::io::BufReader::new(log)
+        .split(b'\n')
+        .map_while(std::result::Result::ok)
+        .any(|l| l.windows(VZ_ERROR_STATE.len()).any(|w| w == VZ_ERROR_STATE))
 }
 
 /// Why the daemon in `propel-vm` will not answer, if systemd says so
@@ -356,9 +384,28 @@ impl Bridge {
         }
     }
 
-    /// `propel-vm` as Lima lists it, if it exists.
+    /// `propel-vm` as Lima lists it, if it exists; one that [`ended_unnoticed`] is `Stopped`.
     pub fn instance(&self) -> Result<Option<LimaInstance>> {
-        parse_list(&self.limactl.run(&["list", "--json"])?, VM)
+        let mut i = parse_list(&self.limactl.run(&["list", "--json"])?, VM)?;
+        if let Some(i) = i.as_mut().filter(|i| i.running())
+            && self.ended_unnoticed()
+        {
+            i.status = STOPPED.to_owned();
+        }
+        Ok(i)
+    }
+
+    fn ended_unnoticed(&self) -> bool {
+        ended_unnoticed(&self.lima_home.join(VM))
+    }
+
+    /// Ends what is left of a VM that [`ended_unnoticed`] (Lima's host agent): until then Lima
+    /// neither starts nor edits it.
+    fn reap(&self) -> Result<()> {
+        if self.ended_unnoticed() {
+            self.limactl.run(&["stop", "--force", VM])?;
+        }
+        Ok(())
     }
 
     /// Writes the payload to `~/.propel/bin/propel-linux-aarch64` (unless it is already there).
@@ -471,6 +518,7 @@ impl VmBridge for Bridge {
     }
 
     fn start_vm(&self) -> Result<()> {
+        self.reap()?;
         self.limactl.run(&["start", "--tty=false", VM]).map(drop)
     }
 
@@ -533,6 +581,7 @@ impl VmBridge for Bridge {
             say(&format!("Stopping {VM} to reconfigure it…"));
             self.limactl.run(&["stop", VM])?;
         }
+        self.reap()?;
         say(&format!(
             "Reconfiguring {VM} (it starts again with the next command)…"
         ));
