@@ -32,7 +32,8 @@
 //!
 //! Lima may miss that the VM is off: when macOS ends it with an error instead of a stop, Lima's host
 //! agent lives on and `limactl list` says `Running` for good ([`ended_unnoticed`]). The bridge counts
-//! such a VM as stopped, and ends the host agent before it starts the VM again ([`Bridge::reap`]).
+//! such a VM as stopped, and ends the host agent on `vm stop` or before it starts the VM again
+//! ([`VmBridge::reap_vm`]).
 //!
 //! SSH (`limactl copy` / `limactl shell`) happens only in `setup`, an upgrade, `vm shell` and
 //! `vm config --idle-timeout`. Every `limactl` runs in `/`, never the caller's directory nor
@@ -281,7 +282,7 @@ pub fn parse_list(text: &str, name: &str) -> Result<Option<LimaInstance>> {
 /// What Lima's host agent logs when Virtualization.framework ends a VM with an error (`[VZ] - vm
 /// state change: ...`), which it does now and then as the guest powers off. The state is final, but
 /// Lima 2.3.1 only logs it: the agent stays, and the VM is listed as running.
-const VZ_ERROR_STATE: &[u8] = b"VirtualMachineStateError";
+const VZ_ERROR_STATE: &str = "VirtualMachineStateError";
 
 /// Whether the VM in instance directory `dir` ended without Lima noticing: its host agent is still
 /// there (`ha.pid`) and has logged [`VZ_ERROR_STATE`]. Each start begins the log anew.
@@ -296,7 +297,7 @@ pub fn ended_unnoticed(dir: &Path) -> bool {
     std::io::BufReader::new(log)
         .split(b'\n')
         .map_while(std::result::Result::ok)
-        .any(|l| l.windows(VZ_ERROR_STATE.len()).any(|w| w == VZ_ERROR_STATE))
+        .any(|l| String::from_utf8_lossy(&l).contains(VZ_ERROR_STATE))
 }
 
 /// Why the daemon in `propel-vm` will not answer, if systemd says so
@@ -397,15 +398,6 @@ impl Bridge {
 
     fn ended_unnoticed(&self) -> bool {
         ended_unnoticed(&self.lima_home.join(VM))
-    }
-
-    /// Ends what is left of a VM that [`ended_unnoticed`] (Lima's host agent): until then Lima
-    /// neither starts nor edits it.
-    fn reap(&self) -> Result<()> {
-        if self.ended_unnoticed() {
-            self.limactl.run(&["stop", "--force", VM])?;
-        }
-        Ok(())
     }
 
     /// Writes the payload to `~/.propel/bin/propel-linux-aarch64` (unless it is already there).
@@ -518,12 +510,21 @@ impl VmBridge for Bridge {
     }
 
     fn start_vm(&self) -> Result<()> {
-        self.reap()?;
+        self.reap_vm()?;
         self.limactl.run(&["start", "--tty=false", VM]).map(drop)
     }
 
     fn stop_vm(&self) -> Result<()> {
         self.limactl.run(&["stop", VM]).map(drop)
+    }
+
+    /// Ends what is left of a VM that [`ended_unnoticed`] (Lima's host agent): until then Lima
+    /// neither starts nor edits it.
+    fn reap_vm(&self) -> Result<()> {
+        if self.ended_unnoticed() {
+            self.limactl.run(&["stop", "--force", VM])?;
+        }
+        Ok(())
     }
 
     fn delete_vm(&self) -> Result<()> {
@@ -581,7 +582,7 @@ impl VmBridge for Bridge {
             say(&format!("Stopping {VM} to reconfigure it…"));
             self.limactl.run(&["stop", VM])?;
         }
-        self.reap()?;
+        self.reap_vm()?;
         say(&format!(
             "Reconfiguring {VM} (it starts again with the next command)…"
         ));

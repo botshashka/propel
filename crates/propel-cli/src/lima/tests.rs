@@ -1255,6 +1255,17 @@ fn a_vm_that_ended_unnoticed_is_started_again() {
 }
 
 #[test]
+fn stopping_a_vm_that_ended_unnoticed_ends_its_host_agent() {
+    let d = tempfile::tempdir().unwrap();
+    let lima = FakeLima::running(&lima_socket(d.path()), "b1");
+    let b = bridge(d.path(), lima.clone(), "b1");
+    end_unnoticed(&b, &lima);
+    assert!(!b.machine().unwrap().unwrap().running);
+    b.reap_vm().unwrap();
+    assert!(lima.calls().contains(&"stop --force propel-vm".to_owned()));
+}
+
+#[test]
 fn a_vm_that_ends_unnoticed_while_a_command_waits_is_started_again() {
     let d = tempfile::tempdir().unwrap();
     let lima = FakeLima::running(&lima_socket(d.path()), "b1");

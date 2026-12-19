@@ -444,6 +444,10 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
     fn start_vm(&self) -> Result<()>;
     /// Stops a running VM (its instances end with it).
     fn stop_vm(&self) -> Result<()>;
+    /// Ends what the platform still runs for a VM that is off (a no-op where nothing can be left).
+    fn reap_vm(&self) -> Result<()> {
+        Ok(())
+    }
     /// Deletes the VM with everything in it.
     fn delete_vm(&self) -> Result<()>;
     /// What this client keeps for the VM on the host (removed by `vm destroy`).
