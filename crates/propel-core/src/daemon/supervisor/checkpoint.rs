@@ -1,7 +1,7 @@
 //! `POST /v1/instances/{id}/checkpoint` on Linux ([`crate::checkpoint`] has the rules).
 //!
-//! The request's thread admits a memory plan ([`rules::admit`], on [`Host`]) under a priority
-//! [`super::Turn`], so what the old VM frees goes to its successor alone: a fresh hot file, or
+//! The request's thread admits a memory plan ([`rules::admit`], on [`Host`]) under a [`super::Turn`]
+//! ahead of the queue, and its successor under one of its own room, so what the old VM frees goes to its successor alone: a fresh hot file, or
 //! the parent's taken over, and where the dump goes ([`Staged`], made before anyone is drained: a
 //! `huge=always` tmpfs for a hugetlbfs hot tier, or the store's disk), allocated. It runs the
 //! guest's `prep` (GC) only when asked — before any player is drained, never while they wait —
@@ -24,7 +24,7 @@
 //! that file until it is killed, so it is written only after its thread reported the dump: by
 //! then the VM is reaped.
 
-use super::{Inner, Knobs, guard, not_running, send_transfers};
+use super::{Inner, Knobs, Order, guard, not_running, send_transfers};
 use crate::checkpoint::{self as rules, Captured, NewHot, PlanCtx, PlanHost};
 use crate::fsx::RemoveOnDrop;
 use crate::instance::linux::{Live as Vm, Placeholder, check_room};
@@ -234,7 +234,7 @@ impl PlanHost for Host<'_> {
                 super::RUSH_WAIT
             );
         }
-        self.turn = Some(self.inner.gate.turn(Some(self.deadline), true)?);
+        self.turn = Some(self.inner.gate.turn(Some(self.deadline), Order::First)?);
         Ok(())
     }
 }
@@ -448,11 +448,11 @@ impl Inner {
         let mem_mib = u32::try_from(mem_bytes >> 20).unwrap_or(u32::MAX);
 
         // 1. Admit, before anyone is touched: the hot tier (a hugetlbfs file is created now,
-        // its pages taken), the staging copy, the forks and their slots, under a priority turn.
+        // its pages taken), the staging copy, the forks and their slots, under a turn ahead of the queue.
         // The turn is let go once they are admitted: the guest-paced drain, capture and the hot
         // tier's fill never hold every other tenant's spawn, reset or snap behind it.
         let deadline = within();
-        let turn = self.gate.turn(Some(deadline), true)?;
+        let turn = self.gate.turn(Some(deadline), Order::First)?;
         let t = Instant::now();
         // An auto name is claimed until the commit: two checkpoints of one parent never pick
         // the same one.
@@ -748,7 +748,7 @@ impl Inner {
             // Admitted ahead of every queued spawn, into the room held for it.
             let turn = self
                 .gate
-                .turn(Some(deadline), true)
+                .turn(Some(deadline), Order::WithRoom)
                 .inspect_err(|_| self.groups.forget(&succ))
                 .map_err(&failed)?;
             let (_, rx) = self

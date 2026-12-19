@@ -1,4 +1,5 @@
-//! The daemon's capacity gate (spec §3.3): admissions run one at a time, in FIFO order.
+//! The daemon's capacity gate (spec §3.3): admissions run one at a time, in FIFO order, but for
+//! a finished build's hot tier (below).
 //!
 //! A spawn takes a [`Turn`] before it admits (instance cap, slot, hugepages or RAM) and gives it
 //! back right after, so the restore itself runs in parallel with other spawns. A build takes one
@@ -22,7 +23,7 @@
 //!
 //! **A request waiting for its turn holds nothing the head of the queue needs:** the head waits
 //! for capacity that only a release frees, and nothing behind it moves until the head does. So a
-//! waiter holds no room (one that does, a checkpoint's fork, takes a priority turn) and pins no
+//! waiter holds no room (one that does takes an [`Order::WithRoom`] turn) and pins no
 //! hot tier: a spawn's plan lets its pin go once its instances are launched, waking a blocked
 //! head ([`Gate::released`]), and an instance pins the tier again only under its turn
 //! (`snapshots::pin_hot`), its record `queued` until then (`instance::hot_users_in`). A build
@@ -32,10 +33,10 @@
 //! **A finished build's hot tier takes no turn** ([`Gate::insist`]): it takes over its snapshot
 //! VM's room, so it normally fits at once, and the build holds that room and its dump, which
 //! whoever is ahead of it might be waiting for. Refused all the same, it asks again whatever
-//! the queue does, and no turn but a priority one admits until it has its room.
+//! the queue does, and only an [`Order::WithRoom`] turn admits until it has its room.
 //!
-//! A `reset` takes a priority turn (to the front of the queue) before it kills the old instance,
-//! and holds it until the new instance is admitted: what the kill frees can't go to anyone else.
+//! A `reset` takes an [`Order::WithRoom`] turn before it kills the old instance, and holds it
+//! until the new instance is admitted: what the kill frees can't go to anyone else.
 
 use crate::snapshots::hot::{Hold, HotFile};
 use crate::{PropelError, Result};
@@ -55,15 +56,28 @@ const HOT_WAIT_MIN: Duration = Duration::from_secs(15);
 /// RAM is back, its room promised whole for the hot tier that follows it.
 const HOT_SETTLE: Duration = Duration::from_secs(2);
 
+/// Where a turn queues, and whom it lets go first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Order {
+    /// It admits into room already held for it (a reset's or a checkpoint's successor): ahead of
+    /// everyone, since what it holds may be what they wait for.
+    WithRoom,
+    /// Ahead of the queue, for new room: a checkpoint (its players wait), a restore tried again.
+    /// A finished build's hot tier still goes first.
+    First,
+    /// In arrival order.
+    Queued,
+}
+
 #[derive(Debug, Default)]
 struct State {
     next: u64,
-    /// Tickets in turn order; the front one may admit once `busy` is clear.
-    queue: VecDeque<u64>,
+    /// Tickets in turn order ([`Order`], then arrival); the front one may admit once `busy` is clear.
+    queue: VecDeque<(u64, Order)>,
     /// A turn is admitting now.
     busy: bool,
-    /// Turns waiting for capacity (their last admission was refused). Usually the head; a
-    /// priority turn (a reset) may queue in front of it meanwhile, and may itself wait.
+    /// Turns waiting for capacity (their last admission was refused). Usually the head; one of
+    /// an earlier [`Order`] may queue in front of it meanwhile, and may itself wait.
     blocked: u32,
     /// Tickets of those asking without a turn ([`Gate::insist`]), oldest first; `blocked` counts them too.
     insisting: Vec<u64>,
@@ -83,17 +97,54 @@ impl State {
         self.short.remove(&ticket);
     }
 
+    /// Takes a ticket and queues it: behind its own [`Order`] when that is [`Order::Queued`],
+    /// else in front of it.
+    fn enqueue(&mut self, order: Order) -> u64 {
+        let ticket = self.next;
+        self.next += 1;
+        let at = match order {
+            Order::Queued => None,
+            _ => self.queue.iter().position(|&(_, o)| o >= order),
+        };
+        self.queue.insert(at.unwrap_or(self.queue.len()), (ticket, order));
+        ticket
+    }
+
+    fn leave(&mut self, ticket: u64) {
+        self.queue.retain(|&(t, _)| t != ticket);
+    }
+
+    /// Those asking without a turn whom a turn of `order` lets go first.
+    fn insisting_before(&self, order: Order) -> &[u64] {
+        match order {
+            Order::WithRoom => &[],
+            _ => &self.insisting,
+        }
+    }
+
     /// Whether turn `ticket` may admit now.
-    fn may_admit(&self, ticket: u64, priority: bool) -> bool {
-        self.queue.front() == Some(&ticket) && !self.busy && (priority || self.insisting.is_empty())
+    fn may_admit(&self, ticket: u64, order: Order) -> bool {
+        self.queue.front().is_some_and(|&(t, _)| t == ticket)
+            && !self.busy
+            && self.insisting_before(order).is_empty()
+    }
+
+    /// Whether a turn of `order` waits for someone who waits for capacity: one that may not wait
+    /// is refused then (it waits for a turn that is only busy).
+    fn behind_blocked(&self, order: Order) -> bool {
+        match order {
+            Order::Queued => self.blocked > 0,
+            _ => !self.insisting_before(order).is_empty(),
+        }
     }
 
     /// The refusal of the first one blocked ahead of turn `ticket` (of anyone, for a ticket not
     /// handed out yet): what it waits for behind them.
-    fn ahead_of(&self, ticket: u64, priority: bool) -> Option<&PropelError> {
-        let insisting = self.insisting.iter().filter(|_| !priority);
-        insisting
-            .chain(self.queue.iter().take_while(|&&t| t != ticket))
+    fn ahead_of(&self, ticket: u64, order: Order) -> Option<&PropelError> {
+        let queued = self.queue.iter().map(|(t, _)| t).take_while(|&&t| t != ticket);
+        self.insisting_before(order)
+            .iter()
+            .chain(queued)
             .find_map(|t| self.short.get(t))
     }
 
@@ -217,11 +268,11 @@ impl Gate {
         (g, deadline.is_some_and(|d| Instant::now() >= d))
     }
 
-    /// Takes a turn: queued behind earlier ones (or at the front with `priority`), until
-    /// `deadline`. Without a deadline and with any turn blocked on capacity (at the head, or
-    /// behind a priority turn), it fails at once with `capacity_exhausted`.
-    pub fn turn(self: &Arc<Gate>, deadline: Option<Instant>, priority: bool) -> Result<Turn> {
-        self.queue(deadline, priority, &mut |_| {})
+    /// Takes a turn, queued by `order`, until `deadline`. Without a deadline it fails with
+    /// `capacity_exhausted` as soon as one it waits for is blocked on capacity, whether that was
+    /// so when it came or it happened while it queued.
+    pub fn turn(self: &Arc<Gate>, deadline: Option<Instant>, order: Order) -> Result<Turn> {
+        self.queue(deadline, order, &mut |_| {})
     }
 
     /// [`Gate::turn`], telling `waiting` (once, outside the lock) when it queues behind a turn
@@ -229,7 +280,7 @@ impl Gate {
     fn queue(
         self: &Arc<Gate>,
         deadline: Option<Instant>,
-        priority: bool,
+        order: Order,
         waiting: &mut dyn FnMut(Wait<'_>),
     ) -> Result<Turn> {
         let mut told = false;
@@ -237,39 +288,35 @@ impl Gate {
         if g.closed {
             return Err(shutting_down());
         }
-        if !priority && deadline.is_none() && g.blocked > 0 {
-            return Err(exhausted(
-                &format!(
-                    "{} request(s) are already queued for it: queue behind them with --wait-capacity DUR",
-                    g.waiting()
-                ),
-                g.ahead_of(g.next, priority),
-            ));
-        }
-        let ticket = g.next;
-        g.next += 1;
-        if priority {
-            g.queue.push_front(ticket);
-        } else {
-            g.queue.push_back(ticket);
-        }
+        let ticket = g.enqueue(order);
         loop {
             if g.closed {
-                g.queue.retain(|&t| t != ticket);
+                g.leave(ticket);
                 self.cv.notify_all();
                 return Err(shutting_down());
             }
-            if g.may_admit(ticket, priority) {
+            if g.may_admit(ticket, order) {
                 g.busy = true;
                 return Ok(Turn {
                     gate: self.clone(),
                     ticket,
-                    priority,
+                    order,
                     deadline,
                     done: false,
                 });
             }
-            if !told && let Some(e) = g.ahead_of(ticket, priority).cloned() {
+            if deadline.is_none() && g.behind_blocked(order) {
+                g.leave(ticket);
+                self.cv.notify_all();
+                return Err(exhausted(
+                    &format!(
+                        "{} request(s) are already queued for it: queue behind them with --wait-capacity DUR",
+                        g.waiting()
+                    ),
+                    g.ahead_of(ticket, order),
+                ));
+            }
+            if !told && let Some(e) = g.ahead_of(ticket, order).cloned() {
                 told = true;
                 drop(g);
                 waiting(Wait::Behind(&e));
@@ -278,17 +325,17 @@ impl Gate {
             }
             let (ng, passed) = self.wait(g, deadline);
             g = ng;
-            let ready = g.may_admit(ticket, priority);
+            let ready = g.may_admit(ticket, order);
             if !ready && (passed || crate::boot::stop_requested()) {
                 let e = if passed {
                     exhausted(
                         "still queued when --wait-capacity ran out",
-                        g.ahead_of(ticket, priority),
+                        g.ahead_of(ticket, order),
                     )
                 } else {
                     stopped()
                 };
-                g.queue.retain(|&t| t != ticket);
+                g.leave(ticket);
                 self.cv.notify_all();
                 return Err(e);
             }
@@ -297,8 +344,8 @@ impl Gate {
 
     /// Runs `attempt` without a turn, for one that already holds what it admits into: at once, and
     /// refused for capacity again after each release and every [`RETRY_EVERY`], whoever is
-    /// queued or blocked, the last time at `deadline`. Meanwhile only priority turns admit (they
-    /// too bring their own room). `waiting` is told (outside the lock) each time it waits.
+    /// queued or blocked, the last time at `deadline`. Meanwhile only [`Order::WithRoom`] turns
+    /// admit. `waiting` is told (outside the lock) each time it waits.
     fn insist<T>(
         self: &Arc<Gate>,
         deadline: Instant,
@@ -396,7 +443,7 @@ impl Drop for Insisting<'_> {
 pub struct Turn {
     gate: Arc<Gate>,
     ticket: u64,
-    priority: bool,
+    order: Order,
     deadline: Option<Instant>,
     done: bool,
 }
@@ -427,7 +474,7 @@ impl Turn {
         }
     }
 
-    /// Lets go of `busy` while blocked (a priority turn may admit meanwhile), tells `waiting`,
+    /// Lets go of `busy` while blocked (one of an earlier order may admit meanwhile), tells `waiting`,
     /// and waits for a release after `epoch` (or [`RETRY_EVERY`]), then for the turn again. `last`
     /// is the refusal to return if the deadline passes first.
     fn wait_release(
@@ -439,7 +486,7 @@ impl Turn {
         let gate = self.gate.clone();
         let mut g = gate.lock();
         g.busy = false;
-        // Blocked for the whole wait, even while a priority turn stands in front of it: a
+        // Blocked for the whole wait, even while another turn stands in front of it: a
         // request without a deadline must still fail fast rather than queue behind it.
         g.blocked += 1;
         g.short.insert(self.ticket, last.clone());
@@ -450,7 +497,7 @@ impl Turn {
         let refused = Instant::now();
         let mut g = gate.lock();
         loop {
-            let mine = g.may_admit(self.ticket, self.priority);
+            let mine = g.may_admit(self.ticket, self.order);
             if !g.closed && mine && (g.epoch != epoch || refused.elapsed() >= RETRY_EVERY) {
                 g.busy = true;
                 g.unblock(self.ticket);
@@ -468,7 +515,7 @@ impl Turn {
                 // Out of the queue without touching `busy`, which isn't ours now.
                 self.done = true;
                 g.unblock(self.ticket);
-                g.queue.retain(|&t| t != self.ticket);
+                g.leave(self.ticket);
                 gate.cv.notify_all();
                 return Err(if g.closed {
                     shutting_down()
@@ -487,7 +534,7 @@ impl Turn {
         }
         self.done = true;
         let mut g = self.gate.lock();
-        g.queue.retain(|&t| t != self.ticket);
+        g.leave(self.ticket);
         g.busy = false;
         self.gate.cv.notify_all();
     }
@@ -542,7 +589,7 @@ impl crate::build::Admission for BuildAdmission {
         let deadline = self.deadline.filter(|&d| Instant::now() < d);
         let holds = self
             .gate
-            .queue(deadline, false, &mut tell)?
+            .queue(deadline, Order::Queued, &mut tell)?
             .admit_or_wait(room, &mut tell)?;
         // The room first, then the wake-up.
         Ok(holds

@@ -113,6 +113,36 @@ enum Inner {
     Map(linux::Mapping),
 }
 
+/// A hot file being made, emptied and removed when dropped before [`Unfinished::disarm`]. Emptied
+/// first, or its pages would only come back with its last open descriptor, which any process the
+/// daemon is just starting holds until its `exec`: after the pool was handed back
+/// ([`HotEnv::release`]), so they would stay in the pool.
+#[derive(Debug)]
+pub struct Unfinished<'a>(Option<&'a Path>);
+
+impl<'a> Unfinished<'a> {
+    pub fn new(path: &'a Path) -> Unfinished<'a> {
+        Unfinished(Some(path))
+    }
+
+    /// Keeps the file.
+    pub fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.0 {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .and_then(|f| f.set_len(0));
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 impl HotFile {
     /// Creates (replacing) the hot file of `len` bytes, zero-filled.
     pub fn create(kind: &HotKind, path: &Path, len: u64) -> Result<HotFile> {
@@ -824,7 +854,7 @@ pub fn install_with(
             let len = std::fs::metadata(dump.path())
                 .map_err(|e| PropelError::io("read", dump.path(), e))?
                 .len();
-            let guard = crate::fsx::RemoveOnDrop::new(dst);
+            let guard = Unfinished::new(dst);
             let ta = Instant::now();
             let hot = create(len, &mut vm)?;
             alloc_ms = crate::boot::ms(ta.elapsed());
@@ -2654,6 +2684,25 @@ garbage
         let back = std::fs::read(&f).unwrap();
         assert_eq!(back[100], 7);
         assert!(back.iter().enumerate().all(|(i, &b)| i == 100 || b == 0));
+    }
+
+    /// A descriptor still open elsewhere (a process being started) doesn't keep its pages.
+    #[test]
+    fn an_unfinished_hot_file_is_emptied_and_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("hot.mem");
+        let made = || {
+            std::fs::write(&p, [1u8; 4096]).unwrap();
+            std::fs::File::open(&p).unwrap()
+        };
+        let open = made();
+        drop(Unfinished::new(&p));
+        assert!(!p.exists());
+        assert_eq!(open.metadata().unwrap().len(), 0);
+        let open = made();
+        Unfinished::new(&p).disarm();
+        assert!(p.exists());
+        assert_eq!(open.metadata().unwrap().len(), 4096);
     }
 
     fn packed(d: &Path, img: &[u8]) -> (crate::chunks::ChunkIndex, std::fs::File) {
