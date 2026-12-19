@@ -140,7 +140,18 @@ fn console_exec_without_expect_returns_on_idle() {
     assert!(!r.matched);
     assert_eq!(r.lines, ["[12:00:01 INFO]: > list", "[12:00:01 INFO]: second"]);
     assert!(t.elapsed() < Duration::from_secs(5));
-    // A line that logs nothing returns empty after the idle period.
+    // The first line gets longer than the idle period: a server just restored may need it.
+    let r = console_exec(
+        &vm.uds,
+        "late",
+        None,
+        Duration::from_millis(50),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(r.lines, ["[12:00:01 INFO]: late"]);
+    // A line that logs nothing returns empty after that, or at the timeout.
+    let t = Instant::now();
     let r = console_exec(
         &vm.uds,
         "quiet",
@@ -150,6 +161,7 @@ fn console_exec_without_expect_returns_on_idle() {
     )
     .unwrap();
     assert!(r.lines.is_empty());
+    assert!(t.elapsed() >= Duration::from_millis(EXEC_FIRST_LINE_MS));
     assert_eq!(r.offset_to, r.offset_from);
 }
 

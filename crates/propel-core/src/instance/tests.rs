@@ -32,6 +32,7 @@ fn spec() -> SpawnSpec {
     SpawnSpec {
         id: A.into(),
         name: None,
+        owner: None,
         snapshot: "snp_X".into(),
         snapshot_name: Some("lobby".into()),
         firecracker: "/fc".into(),

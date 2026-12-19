@@ -1333,6 +1333,30 @@ async fn checkpoint_route_snapshots_in_place_and_forks() {
     );
 }
 
+/// An owner follows the instance to its successors, whatever snapshot they are on; a
+/// checkpoint's forks are nobody's.
+#[tokio::test]
+async fn an_owner_follows_a_reset_and_a_checkpoint() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let spawn = |owner: &str| json!({"snapshot": "lp-demo", "name": "a", "owner": owner});
+    let g = send(&r, "POST", "/v1/instances", Some(spawn("Not a name")), &[]).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::BAD_REQUEST, "invalid_argument")
+    );
+    let g = send(&r, "POST", "/v1/instances", Some(spawn("box")), &[]).await;
+    assert_eq!(g.json()["owner"], "box");
+    let g = send(&r, "POST", "/v1/instances/a/reset", None, &[]).await;
+    assert_eq!(g.json()["owner"], "box");
+    let body = json!({"name": "mark", "spawn": 1});
+    let g = send(&r, "POST", "/v1/instances/a/checkpoint", Some(body), &[]).await;
+    let v = g.json();
+    assert_eq!(v["instance"]["snapshot_name"], "mark");
+    assert_eq!(v["instance"]["owner"], "box");
+    assert_eq!(v["forks"][0].get("owner"), None);
+}
+
 #[tokio::test]
 async fn metadata_route_puts_and_versions() {
     let fake = FakeBackend::new();

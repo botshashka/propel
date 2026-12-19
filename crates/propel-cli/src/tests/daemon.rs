@@ -189,6 +189,8 @@ fn spawn_maps_every_flag_and_count_gives_an_array() {
         "--rebuild-stale",
         "--replace",
         "--no-inject-entropy",
+        "--owner",
+        "ci",
     ]);
     assert_eq!(r.code, 0, "{}", r.err);
     let want = CreateInstanceRequest {
@@ -201,6 +203,7 @@ fn spawn_maps_every_flag_and_count_gives_an_array() {
         rebuild_stale: true,
         replace: true,
         inject_entropy: false,
+        owner: Some("ci".into()),
         ..CreateInstanceRequest::new("lp-demo")
     };
     assert_eq!(d.fake.state().last_spawn.clone().unwrap(), want);

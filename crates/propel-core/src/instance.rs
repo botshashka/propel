@@ -111,6 +111,9 @@ pub fn load_body(vmstate: &Path, backing: MemoryBacking, hot: &Path) -> serde_js
 pub struct SpawnSpec {
     pub id: String,
     pub name: Option<String>,
+    /// Whose it is ([`propel_proto::api::CreateInstanceRequest::owner`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     pub snapshot: String,
     pub snapshot_name: Option<String>,
     pub firecracker: PathBuf,
@@ -446,6 +449,7 @@ pub fn initial_record(spec: &SpawnSpec) -> Record {
         instance: Instance {
             id: spec.id.clone(),
             name: spec.name.clone(),
+            owner: spec.owner.clone(),
             snapshot: spec.snapshot.clone(),
             snapshot_name: spec.snapshot_name.clone(),
             state: InstanceState::Starting,
@@ -485,6 +489,11 @@ pub fn check_metadata(metadata: &serde_json::Value) -> Result<()> {
         Some(p) => Err(PropelError::InvalidArgument(p)),
         None => Ok(()),
     }
+}
+
+/// `owner` as whose an instance is, or `invalid_argument`: what a name may hold.
+pub fn check_owner(owner: &str) -> Result<()> {
+    crate::recipe::validate_name(owner).map_err(|e| PropelError::InvalidArgument(format!("owner {e}")))
 }
 
 /// The `name` of instance `i` of a spawn of `count`: the name itself for one, `<name>-<i+1>`
@@ -971,6 +980,7 @@ pub(crate) mod testing {
             instance: Instance {
                 id: id.into(),
                 name: name.map(str::to_owned),
+                owner: None,
                 snapshot: "snp_01JQ7Z0000000000000000000A".into(),
                 snapshot_name: Some("lobby".into()),
                 state,

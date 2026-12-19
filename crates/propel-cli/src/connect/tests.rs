@@ -67,8 +67,10 @@ fn a_running_daemon_on_its_socket_needs_no_token() {
             "blobs",
             "guest.renew_entropy",
             "instances.metadata",
+            "instances.owner",
             "networks",
             "plugins.resolve",
+            "snapshots.fail_on_log",
             "snapshots.prune_grace",
             "snapshots.wait_capacity"
         ])

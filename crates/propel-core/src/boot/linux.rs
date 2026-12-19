@@ -67,6 +67,8 @@ pub struct BootSpec {
     /// Run mode: ready on this Paper log line (ANSI stripped) instead of a real SLP; both also
     /// need `Done (`.
     pub ready_log: Option<regex::Regex>,
+    /// [`crate::vm::VmSpec::fail_on_log`].
+    pub fail_on_log: regex::RegexSet,
     pub started: crate::vm::Started,
     /// A gVisor sandbox instead of a Firecracker VM (`firecracker`, `kernel`, `rootfs` and
     /// `server_image` unused).
@@ -419,6 +421,7 @@ impl Instance {
         let (direct, host) = slot.game();
         let mut wait = ReadyWait::new(spec.mode, direct.into());
         wait.log = spec.ready_log.clone();
+        wait.fail_on = spec.fail_on_log.clone();
         wait.run(&mut control, &dir, pid, t_start, deadline)?;
         if wait.slp.is_none() && spec.mode == GuestMode::Run {
             // Ready by log line: one best-effort ping for the protocol number.
@@ -649,6 +652,10 @@ fn connect_control(dir: &Path, pid: u32, deadline: Instant) -> crate::Result<(Co
     Ok((c, hello))
 }
 
+/// How long a boot that logged a [`BootSpec::fail_on_log`] line goes on, for the rest of what it
+/// has to say about it.
+const FAIL_ON_LOG_REST: Duration = Duration::from_secs(1);
+
 /// The readiness poll: Paper's log through `logs`, `health` once a second, and in run mode —
 /// once `Done (` is logged — a real SLP every poll.
 struct ReadyWait {
@@ -657,6 +664,9 @@ struct ReadyWait {
     /// Ready on a log line instead of an SLP.
     log: Option<regex::Regex>,
     log_at: Option<Duration>,
+    /// A line that ends the boot, and the one that did.
+    fail_on: regex::RegexSet,
+    failed: Option<(Duration, String)>,
     offset: u64,
     tail: VecDeque<String>,
     done_at: Option<Duration>,
@@ -672,6 +682,8 @@ impl ReadyWait {
             direct,
             log: None,
             log_at: None,
+            fail_on: regex::RegexSet::empty(),
+            failed: None,
             offset: 0,
             tail: VecDeque::with_capacity(TAIL_LINES),
             done_at: None,
@@ -685,8 +697,17 @@ impl ReadyWait {
         self.tail.iter().cloned().collect()
     }
 
+    /// The failure of a boot that logged a `fail_on` line, once what follows it (a stack trace,
+    /// its `Caused by:`) had [`FAIL_ON_LOG_REST`] to be logged.
+    fn failure(&self, since_start: Duration, dir: &Path) -> Option<PropelError> {
+        let (at, line) = self.failed.as_ref()?;
+        (since_start.saturating_sub(*at) >= FAIL_ON_LOG_REST)
+            .then(|| boot_failure(format!("the server logged: {line}"), dir, &self.tail_vec()))
+    }
+
     fn ready(&self) -> bool {
-        self.done_at.is_some()
+        self.failed.is_none()
+            && self.done_at.is_some()
             && match (self.mode, &self.log) {
                 (GuestMode::Bake, _) => true,
                 (GuestMode::Run | GuestMode::Durable, Some(_)) => self.log_at.is_some(),
@@ -701,13 +722,22 @@ impl ReadyWait {
             self.done_at = Some(since_start);
             self.done_secs = Some(s);
         }
+        let text = crate::console::strip_ansi(&l.text);
         if self.log_at.is_none()
             && let Some(re) = &self.log
-            && re.is_match(&crate::console::strip_ansi(&l.text))
+            && re.is_match(&text)
         {
             self.log_at = Some(since_start);
         }
+        if self.failed.is_none() && self.fail_on.is_match(&text) {
+            // The report starts at this line: what came before doesn't explain it.
+            self.tail.clear();
+            self.failed = Some((since_start, text));
+        }
         if self.tail.len() == TAIL_LINES {
+            if self.failed.is_some() {
+                return;
+            }
             self.tail.pop_front();
         }
         self.tail.push_back(l.text);
@@ -744,6 +774,9 @@ impl ReadyWait {
             });
             if let Some(next) = self.transient(drained, dir)? {
                 self.offset = next;
+            }
+            if let Some(e) = self.failure(t_start.elapsed(), dir) {
+                return Err(e);
             }
             if self.mode != GuestMode::Bake
                 && self.log.is_none()
@@ -900,6 +933,46 @@ mod tests {
         w.observe(line("Done (1.0s)! For help"), Duration::from_millis(4));
         assert!(w.ready());
         assert!(w.slp_at.is_none());
+    }
+
+    #[test]
+    fn a_fail_on_log_line_ends_the_boot_with_what_follows_it() {
+        let d = tempfile::tempdir().unwrap();
+        let line = |t: &str| LogLine {
+            offset: 0,
+            text: t.to_owned(),
+        };
+        let at = Duration::from_secs;
+        let mut w = ReadyWait::new(GuestMode::Run, "10.201.0.2:25565".parse().unwrap());
+        w.fail_on = regex::RegexSet::new(["^Could not load"]).unwrap();
+        w.observe(line("Loading plugins"), at(1));
+        assert!(w.failure(at(9), d.path()).is_none());
+        w.observe(line("\x1b[31mCould not load 'a.jar'\x1b[0m"), at(10));
+        w.observe(line("Caused by: ClassNotFoundException: a.B"), at(10));
+        w.observe(line("Done (1.0s)! For help"), at(10));
+        w.slp_at = Some(at(10));
+        assert!(!w.ready(), "ready or not, it failed");
+        assert!(
+            w.failure(at(10), d.path()).is_none(),
+            "its stack trace may still come"
+        );
+        // However much it logs after it, the report starts at the line.
+        for i in 0..TAIL_LINES {
+            w.observe(line(&format!("l{i}")), at(10));
+        }
+        let Some(PropelError::BootFailed { message, log_tail }) = w.failure(at(11), d.path()) else {
+            panic!("not failed");
+        };
+        assert_eq!(message, "the server logged: Could not load 'a.jar'");
+        let paper: Vec<&str> = log_tail
+            .iter()
+            .filter_map(|l| l.strip_prefix("paper: "))
+            .collect();
+        assert_eq!(
+            paper[..2],
+            ["Could not load 'a.jar'", "Caused by: ClassNotFoundException: a.B"]
+        );
+        assert_eq!(paper.len(), TAIL_LINES);
     }
 
     #[test]

@@ -366,6 +366,7 @@ impl Inner {
         SpawnSpec {
             id: i.id.clone(),
             name: i.name.clone(),
+            owner: i.owner.clone(),
             snapshot,
             snapshot_name: None,
             firecracker: self.cfg.assets.firecracker_path(),
@@ -1085,6 +1086,9 @@ impl Inner {
         if let Some(m) = &req.metadata {
             instance::check_metadata(m)?;
         }
+        if let Some(o) = &req.owner {
+            instance::check_owner(o)?;
+        }
         // The name first: a conflict fails before a volume is made for it.
         let taken = req.name.as_deref().and_then(|n| {
             self.listed()
@@ -1169,6 +1173,7 @@ impl Inner {
             let path = durable::wake_path(store, &vol, InstanceState::Ready, &self.cfg.host, self.cfg.uffd);
             let mut record = self.new_record(&vol, name, req.clock_offset_ms, req.inject_entropy);
             record.metadata.clone_from(&req.metadata);
+            record.instance.owner.clone_from(&req.owner);
             set_policy(&mut record, policy);
             let id = record.instance.id.clone();
             let rx = self.start_durable(
@@ -1215,6 +1220,7 @@ impl Inner {
         let spec = SpawnSpec {
             id: instance::instance_id(),
             name,
+            owner: None,
             snapshot: vol.template.id.clone(),
             snapshot_name: None,
             firecracker: PathBuf::new(),

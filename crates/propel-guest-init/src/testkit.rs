@@ -141,6 +141,7 @@ while read -r l; do
     lp*) cat "$LP_LINE" ;;
     stop) exit 0 ;;
     quiet) ;;
+    late) sleep 0.6; echo "[12:00:01 INFO]: late" ;;
     crlf) printf '[12:00:01 INFO]: crlf\r\n\377\376\n' ;;
     *) echo "[12:00:01 INFO]: > $l"; echo "[12:00:01 INFO]: second" ;;
   esac

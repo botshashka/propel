@@ -86,6 +86,8 @@ pub struct VmSpec {
     pub extra_ports: Vec<u16>,
     pub ready: Ready,
     pub ready_timeout: Duration,
+    /// Log lines (ANSI stripped) that end a boot before it is ready. Empty: none does.
+    pub fail_on_log: regex::RegexSet,
     pub started: Started,
 }
 

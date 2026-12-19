@@ -1115,6 +1115,7 @@ impl Inner {
         SpawnSpec {
             id,
             name,
+            owner: None,
             snapshot: m.id.clone(),
             snapshot_name: m.name.clone(),
             firecracker: self.cfg.assets.firecracker_path(),
@@ -1884,6 +1885,7 @@ impl Backend for Supervisor {
             force: req.force,
             locked: req.locked,
             max_age_s: req.max_age_s,
+            fail_on_log: req.fail_on_log.clone(),
         };
         let http = crate::assets::download::Http::new(inner.cfg.transport.clone());
         let hv = inner.hypervisor();
@@ -2102,6 +2104,9 @@ impl Backend for Supervisor {
         if let Some(m) = &req.metadata {
             instance::check_metadata(m)?;
         }
+        if let Some(o) = &req.owner {
+            instance::check_owner(o)?;
+        }
         let names: Vec<Option<String>> = (0..req.count)
             .map(|i| instance::instance_name(req.name.as_deref(), i, req.count))
             .collect();
@@ -2138,6 +2143,7 @@ impl Backend for Supervisor {
             .into_iter()
             .map(|n| {
                 Ok(SpawnSpec {
+                    owner: req.owner.clone(),
                     metadata: req.metadata.clone(),
                     pages: inner.pages(&plan)?,
                     ..inner.spec(&plan, n, None, &k)
@@ -2205,6 +2211,7 @@ impl Backend for Supervisor {
         // No pre-check: the old instance's reservation goes to its successor.
         let mut plan = inner.plan(&r.instance.snapshot, false, k.deadline, 0)?;
         let mut spec = inner.spec(&plan, r.instance.name.clone(), Some(slot), &k);
+        spec.owner.clone_from(&r.instance.owner);
         spec.pages = inner.pages(&plan)?;
         // Its metadata frozen for the successor before the gate is taken: a push in flight to
         // this guest is waited for here, never while every other spawn queues behind the
