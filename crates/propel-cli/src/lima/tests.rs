@@ -1198,6 +1198,94 @@ fn a_vm_that_powers_off_while_a_command_waits_is_started_again() {
     assert_eq!(starts, 1);
 }
 
+/// What Lima 2.3.1's host agent logged (macOS 26.4, shortened) as a VM that powered itself off ended in
+/// an error: the state change, and from then on this every 30 s.
+const VZ_ERROR_LOG: &str = r#"{"level":"debug","msg":"Time sync: drift 1ms within threshold","time":"2026-12-19T01:47:32+01:00"}
+{"level":"debug","msg":"[VZ] - vm state change: `VirtualMachineStateError`","time":"2026-12-19T01:47:41+01:00"}
+{"error":"rpc error: code = Unavailable desc = error reading from server: EOF","level":"warning","msg":"guest agent events closed unexpectedly","time":"2026-12-19T01:47:41+01:00"}
+"#;
+
+/// `lima`'s VM ends in an error: no daemon, its host agent left, listed as `Running` all the same.
+fn end_unnoticed(b: &Bridge, lima: &FakeLima) {
+    lima.halt();
+    let dir = b.lima_home.join(VM);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("ha.pid"), "123\n").unwrap();
+    std::fs::write(dir.join("ha.stderr.log"), VZ_ERROR_LOG).unwrap();
+}
+
+#[test]
+fn a_vm_that_ended_unnoticed_is_told_from_a_running_one() {
+    let d = tempfile::tempdir().unwrap();
+    assert!(!ended_unnoticed(d.path()));
+    std::fs::write(d.path().join("ha.stderr.log"), VZ_ERROR_LOG).unwrap();
+    assert!(!ended_unnoticed(d.path()), "its host agent is gone: Lima knows");
+    std::fs::write(d.path().join("ha.pid"), "123\n").unwrap();
+    assert!(ended_unnoticed(d.path()));
+    let running = VZ_ERROR_LOG.replace("`VirtualMachineStateError`", "running");
+    std::fs::write(d.path().join("ha.stderr.log"), running).unwrap();
+    assert!(!ended_unnoticed(d.path()));
+}
+
+#[test]
+fn a_vm_that_ended_unnoticed_is_started_again() {
+    let d = tempfile::tempdir().unwrap();
+    let lima = FakeLima::running(&lima_socket(d.path()), "b1");
+    let b = bridge(d.path(), lima.clone(), "b1");
+    end_unnoticed(&b, &lima);
+    // Nothing can run in it: `ls` and `kill` leave it alone, and `vm status` says it is stopped.
+    assert!(b.ensure_awake(Policy::Lenient, &mut |_| {}).unwrap().is_none());
+    let s = b.status().unwrap();
+    assert!(s.status == "stopped" && s.daemon_error.is_none(), "{s:?}");
+    assert!(
+        lima.calls().iter().all(|c| c == "list --json"),
+        "{:?}",
+        lima.calls()
+    );
+    // Anything else starts it, with no wait for a daemon that can't answer.
+    let mut said = Said::default();
+    b.ensure(Policy::Strict, &mut said.f()).unwrap();
+    assert!(
+        said.any("Starting propel-vm") && !said.any("Waiting"),
+        "{:?}",
+        said.0
+    );
+    let changes: Vec<String> = lima.calls().into_iter().filter(|c| c != "list --json").collect();
+    assert_eq!(changes, ["stop --force propel-vm", "start --tty=false propel-vm"]);
+}
+
+#[test]
+fn stopping_a_vm_that_ended_unnoticed_ends_its_host_agent() {
+    let d = tempfile::tempdir().unwrap();
+    let lima = FakeLima::running(&lima_socket(d.path()), "b1");
+    let b = bridge(d.path(), lima.clone(), "b1");
+    end_unnoticed(&b, &lima);
+    assert!(!b.machine().unwrap().unwrap().running);
+    b.reap_vm().unwrap();
+    assert!(lima.calls().contains(&"stop --force propel-vm".to_owned()));
+}
+
+#[test]
+fn a_vm_that_ends_unnoticed_while_a_command_waits_is_started_again() {
+    let d = tempfile::tempdir().unwrap();
+    let lima = FakeLima::running(&lima_socket(d.path()), "b1");
+    let b = bridge(d.path(), lima.clone(), "b1");
+    lima.halt();
+    let (b2, l2) = (b.clone(), lima.clone());
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        end_unnoticed(&b2, &l2);
+    });
+    let mut said = Said::default();
+    b.ensure(Policy::Strict, &mut said.f()).unwrap();
+    t.join().unwrap();
+    assert!(
+        said.any("Waiting") && said.any("Starting propel-vm"),
+        "{:?}",
+        said.0
+    );
+}
+
 // ---- a daemon systemd gave up on ----
 
 /// What `DIAGNOSE_SCRIPT` printed in a Lima VM whose upgrade restart crash-looped (systemd 255,

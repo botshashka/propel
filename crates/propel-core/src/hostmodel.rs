@@ -426,7 +426,8 @@ impl Model {
         })
     }
 
-    /// Reservations, those of instances and build VMs tagged with their index as a pid, and what each consumed.
+    /// Reservations, those of instances and build VMs tagged with their index as a pid, and what
+    /// each consumed.
     fn views(&self) -> (Vec<Reservation>, Vec<u64>) {
         let rs = self
             .holders
@@ -665,10 +666,22 @@ impl Model {
 
     /// A build's VM, its room held by `hold`: it faults all its memory in, and is gone.
     fn vm_ran(&mut self, hold: u64, what: &str) {
+        self.vm_dumped(hold, what);
+        self.vm_off(what);
+        self.end_hold(hold);
+    }
+
+    /// A build's VM faulted all its memory in and was dumped: its room counts whole again, for
+    /// what takes it over, while the VM still ends.
+    fn vm_dumped(&mut self, hold: u64, what: &str) {
         self.vm_faults(hold, self.mem);
         self.check(&format!("{what}: the VM ran"));
+        self.held(hold).filled = false;
+    }
+
+    /// A dumped VM's memory is back.
+    fn vm_off(&mut self, what: &str) {
         self.host.anon.set(self.host.anon.get() - self.mem);
-        self.end_hold(hold);
         self.check(&format!("{what}: the VM is gone"));
     }
 
@@ -709,6 +722,26 @@ impl Model {
         Ok(both)
     }
 
+    /// Two builds dumped at once, the second's hot tier made while the first's VM still ends.
+    /// Whether that was refused; once that VM is gone, neither is. `None`: one wasn't admitted.
+    pub fn builds_ending_at_once(&mut self, durable: bool) -> Result<Option<bool>> {
+        let first = self.start_build()?;
+        self.vm_faults(first.vm, self.mem);
+        let Ok(second) = self.start_build() else {
+            return self.finish_build(first, durable).map(|_| None);
+        };
+        self.vm_dumped(first.vm, "the first build");
+        self.vm_dumped(second.vm, "the second build");
+        self.vm_off("the second build");
+        self.end_hold(second.vm);
+        let refused = self.admit_hot(&[]).is_err();
+        self.vm_off("the first build");
+        self.make_hot(&second, durable)?;
+        self.end_hold(first.vm);
+        self.make_hot(&first, durable)?;
+        Ok(Some(refused))
+    }
+
     fn start_build(&mut self) -> Result<Building> {
         let a = self.admit_dump(DumpOf::Build {
             disk: crate::staging::disk_for(&self.hot_kind()),
@@ -729,6 +762,11 @@ impl Model {
 
     fn finish_build(&mut self, b: Building, durable: bool) -> Result<String> {
         self.vm_ran(b.vm, "build");
+        self.make_hot(&b, durable)
+    }
+
+    /// The hot tier of build `b`, whose VM is gone and its room let go for it.
+    fn make_hot(&mut self, b: &Building, durable: bool) -> Result<String> {
         // A tmpfs copy becomes the hot tier; a hugetlbfs one is filled from it.
         let renamed = self.hot_kind() == HotKind::Tmpfs;
         let admitted = if renamed { Ok(()) } else { self.admit_hot(&[]) };

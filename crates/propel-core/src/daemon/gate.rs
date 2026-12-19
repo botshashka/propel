@@ -10,9 +10,10 @@
 //! - fails at once when the request has no deadline (`wait_capacity_ms: 0`: HTTP 503 + `Retry-After`,
 //!   CLI exit 7);
 //! - otherwise stays at the head of the queue and retries after every release ([`Gate::released`]),
-//!   and every [`RETRY_EVERY`], until it fits or its deadline passes. While it waits, a request without a deadline fails fast
-//!   (it would only ever queue behind a waiter that is already short), and a later request with a
-//!   deadline queues behind it: capacity goes to waiters in arrival order.
+//!   and every [`RETRY_EVERY`], until it fits or its deadline passes. While it waits, a request
+//!   without a deadline fails fast (it would only ever queue behind a waiter that is already
+//!   short), and a later request with a deadline queues behind it: capacity goes to waiters in
+//!   arrival order.
 //!
 //! A request refused while others wait is told what the first blocked turn ahead of it is short
 //! of (`resource`, `unit`, `need`, `available` of its last refusal), not that it is short itself.
@@ -26,9 +27,12 @@
 //! head ([`Gate::released`]), and an instance pins the tier again only under its turn
 //! (`snapshots::pin_hot`), its record `queued` until then (`instance::hot_users_in`). A build
 //! holds no room between its two admissions (the bake VM's goes with it), and room it held wakes
-//! a blocked head as it goes. Its hot tier takes over its snapshot VM's room, so that normally fits;
-//! should RAM have gone elsewhere meanwhile, it waits under a priority turn rather than throw the
-//! boot away ([`BuildAdmission`]'s `hot`).
+//! a blocked head as it goes.
+//!
+//! **A finished build's hot tier takes no turn** ([`Gate::insist`]): it takes over its snapshot
+//! VM's room, so it normally fits at once, and the build holds that room and its dump, which
+//! whoever is ahead of it might be waiting for. Refused all the same, it asks again whatever
+//! the queue does, and no turn but a priority one admits until it has its room.
 //!
 //! A `reset` takes a priority turn (to the front of the queue) before it kills the old instance,
 //! and holds it until the new instance is admitted: what the kill frees can't go to anyone else.
@@ -47,6 +51,9 @@ const RETRY_EVERY: Duration = Duration::from_secs(1);
 /// The least a build that may wait at all waits for its hot tier's room, its deadline near or
 /// past: the boot is done by then, and a refusal throws it away.
 const HOT_WAIT_MIN: Duration = Duration::from_secs(15);
+/// What one that may not wait gets: a VM just ended (another build's) is counted twice until its
+/// RAM is back, its room promised whole for the hot tier that follows it.
+const HOT_SETTLE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Default)]
 struct State {
@@ -58,6 +65,8 @@ struct State {
     /// Turns waiting for capacity (their last admission was refused). Usually the head; a
     /// priority turn (a reset) may queue in front of it meanwhile, and may itself wait.
     blocked: u32,
+    /// Tickets of those asking without a turn ([`Gate::insist`]), oldest first; `blocked` counts them too.
+    insisting: Vec<u64>,
     /// Bumped on every release: a blocked head retries only after one.
     epoch: u64,
     /// Each blocked turn's last refusal, by ticket: what a request failing while queued behind
@@ -74,13 +83,23 @@ impl State {
         self.short.remove(&ticket);
     }
 
-    /// The refusal of the first blocked turn queued ahead of `ticket` (of anyone, for a ticket not
+    /// Whether turn `ticket` may admit now.
+    fn may_admit(&self, ticket: u64, priority: bool) -> bool {
+        self.queue.front() == Some(&ticket) && !self.busy && (priority || self.insisting.is_empty())
+    }
+
+    /// The refusal of the first one blocked ahead of turn `ticket` (of anyone, for a ticket not
     /// handed out yet): what it waits for behind them.
-    fn ahead_of(&self, ticket: u64) -> Option<&PropelError> {
-        self.queue
-            .iter()
-            .take_while(|&&t| t != ticket)
+    fn ahead_of(&self, ticket: u64, priority: bool) -> Option<&PropelError> {
+        let insisting = self.insisting.iter().filter(|_| !priority);
+        insisting
+            .chain(self.queue.iter().take_while(|&&t| t != ticket))
             .find_map(|t| self.short.get(t))
+    }
+
+    /// Requests waiting, or admitting.
+    fn waiting(&self) -> usize {
+        self.queue.len() + self.insisting.len()
     }
 }
 
@@ -222,9 +241,9 @@ impl Gate {
             return Err(exhausted(
                 &format!(
                     "{} request(s) are already queued for it: queue behind them with --wait-capacity DUR",
-                    g.queue.len()
+                    g.waiting()
                 ),
-                g.ahead_of(g.next),
+                g.ahead_of(g.next, priority),
             ));
         }
         let ticket = g.next;
@@ -240,16 +259,17 @@ impl Gate {
                 self.cv.notify_all();
                 return Err(shutting_down());
             }
-            if g.queue.front() == Some(&ticket) && !g.busy {
+            if g.may_admit(ticket, priority) {
                 g.busy = true;
                 return Ok(Turn {
                     gate: self.clone(),
                     ticket,
+                    priority,
                     deadline,
                     done: false,
                 });
             }
-            if !told && let Some(e) = g.ahead_of(ticket).cloned() {
+            if !told && let Some(e) = g.ahead_of(ticket, priority).cloned() {
                 told = true;
                 drop(g);
                 waiting(Wait::Behind(&e));
@@ -258,16 +278,61 @@ impl Gate {
             }
             let (ng, passed) = self.wait(g, deadline);
             g = ng;
-            let ready = g.queue.front() == Some(&ticket) && !g.busy;
+            let ready = g.may_admit(ticket, priority);
             if !ready && (passed || crate::boot::stop_requested()) {
                 let e = if passed {
-                    exhausted("still queued when --wait-capacity ran out", g.ahead_of(ticket))
+                    exhausted(
+                        "still queued when --wait-capacity ran out",
+                        g.ahead_of(ticket, priority),
+                    )
                 } else {
                     stopped()
                 };
                 g.queue.retain(|&t| t != ticket);
                 self.cv.notify_all();
                 return Err(e);
+            }
+        }
+    }
+
+    /// Runs `attempt` without a turn, for one that already holds what it admits into: at once, and
+    /// refused for capacity again after each release and every [`RETRY_EVERY`], whoever is
+    /// queued or blocked, the last time at `deadline`. Meanwhile only priority turns admit (they
+    /// too bring their own room). `waiting` is told (outside the lock) each time it waits.
+    fn insist<T>(
+        self: &Arc<Gate>,
+        deadline: Instant,
+        attempt: &mut dyn FnMut() -> Result<T>,
+        waiting: &mut dyn FnMut(Wait<'_>),
+    ) -> Result<T> {
+        let mut me: Option<Insisting<'_>> = None;
+        loop {
+            let epoch = self.lock().epoch;
+            let last = Instant::now() >= deadline;
+            let e = match attempt() {
+                Err(e) if is_capacity(&e) && !last => e,
+                other => return other,
+            };
+            let ticket = me.get_or_insert_with(|| Insisting::new(self)).ticket;
+            self.lock().short.insert(ticket, e.clone());
+            waiting(Wait::Short(&e));
+            let refused = Instant::now();
+            let mut g = self.lock();
+            loop {
+                if g.closed {
+                    return Err(shutting_down());
+                }
+                if crate::boot::stop_requested() {
+                    return Err(stopped());
+                }
+                if g.epoch != epoch || refused.elapsed() >= RETRY_EVERY {
+                    break;
+                }
+                let (ng, passed) = self.wait(g, Some(deadline));
+                g = ng;
+                if passed {
+                    break;
+                }
             }
         }
     }
@@ -296,7 +361,33 @@ impl Gate {
     /// Requests (spawns, builds) waiting for a turn or for capacity (`Health.capacity_waiters`).
     pub fn waiters(&self) -> u32 {
         let g = self.lock();
-        u32::try_from(g.queue.len()).unwrap_or(u32::MAX)
+        u32::try_from(g.waiting()).unwrap_or(u32::MAX)
+    }
+}
+
+/// One blocked without a turn ([`Gate::insist`]), until dropped.
+struct Insisting<'a> {
+    gate: &'a Gate,
+    ticket: u64,
+}
+
+impl<'a> Insisting<'a> {
+    fn new(gate: &'a Gate) -> Self {
+        let mut g = gate.lock();
+        let ticket = g.next;
+        g.next += 1;
+        g.insisting.push(ticket);
+        g.blocked += 1;
+        Insisting { gate, ticket }
+    }
+}
+
+impl Drop for Insisting<'_> {
+    fn drop(&mut self) {
+        let mut g = self.gate.lock();
+        g.insisting.retain(|&t| t != self.ticket);
+        g.unblock(self.ticket);
+        self.gate.cv.notify_all();
     }
 }
 
@@ -305,6 +396,7 @@ impl Gate {
 pub struct Turn {
     gate: Arc<Gate>,
     ticket: u64,
+    priority: bool,
     deadline: Option<Instant>,
     done: bool,
 }
@@ -336,8 +428,8 @@ impl Turn {
     }
 
     /// Lets go of `busy` while blocked (a priority turn may admit meanwhile), tells `waiting`,
-    /// and waits for a release after `epoch` (or [`RETRY_EVERY`]), then for the turn again. `last` is the refusal to
-    /// return if the deadline passes first.
+    /// and waits for a release after `epoch` (or [`RETRY_EVERY`]), then for the turn again. `last`
+    /// is the refusal to return if the deadline passes first.
     fn wait_release(
         &mut self,
         epoch: u64,
@@ -358,7 +450,7 @@ impl Turn {
         let refused = Instant::now();
         let mut g = gate.lock();
         loop {
-            let mine = g.queue.front() == Some(&self.ticket) && !g.busy;
+            let mine = g.may_admit(self.ticket, self.priority);
             if !g.closed && mine && (g.epoch != epoch || refused.elapsed() >= RETRY_EVERY) {
                 g.busy = true;
                 g.unblock(self.ticket);
@@ -427,19 +519,24 @@ impl Drop for Released {
     }
 }
 
+/// `waiting` told the first time only, as a line for people.
+fn once(waiting: &mut dyn FnMut(String)) -> impl FnMut(Wait<'_>) {
+    let mut told = false;
+    move |w| {
+        if !told {
+            told = true;
+            waiting(w.line());
+        }
+    }
+}
+
 impl crate::build::Admission for BuildAdmission {
     fn admit(
         &self,
         room: &mut dyn FnMut() -> Result<Vec<Hold>>,
         waiting: &mut dyn FnMut(String),
     ) -> Result<Vec<Hold>> {
-        let mut told = false;
-        let mut tell = |w: Wait<'_>| {
-            if !told {
-                told = true;
-                waiting(w.line());
-            }
-        };
+        let mut tell = once(waiting);
         // A deadline that passed while the build resolved, packed or baked: no wait left, but a
         // turn that is only busy is still waited for, as without one.
         let deadline = self.deadline.filter(|&d| Instant::now() < d);
@@ -454,24 +551,17 @@ impl crate::build::Admission for BuildAdmission {
             .collect())
     }
 
-    /// A priority turn: the build holds the room its hot tier takes over and its dump, which
-    /// whoever is ahead in the queue may be waiting for.
+    /// Without a turn ([`Gate::insist`]), and for a while past the deadline.
     fn hot(
         &self,
         create: &mut dyn FnMut() -> Result<HotFile>,
         waiting: &mut dyn FnMut(String),
     ) -> Result<HotFile> {
-        let deadline = self.deadline.map(|d| d.max(Instant::now() + HOT_WAIT_MIN));
-        let mut told = false;
-        let mut tell = |w: Wait<'_>| {
-            if !told {
-                told = true;
-                waiting(w.line());
-            }
-        };
-        self.gate
-            .queue(deadline, true, &mut tell)?
-            .admit_or_wait(create, &mut tell)
+        let now = Instant::now();
+        let until = self
+            .deadline
+            .map_or(now + HOT_SETTLE, |d| d.max(now + HOT_WAIT_MIN));
+        self.gate.insist(until, create, &mut once(waiting))
     }
 }
 

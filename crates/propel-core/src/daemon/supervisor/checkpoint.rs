@@ -393,7 +393,7 @@ impl Inner {
                 mem.nonzero_bytes,
                 &guard.touched,
             ),
-            None => snapshots::hot::install(guard.env, guard.kind, dump, path, None)
+            None => snapshots::hot::install(guard.env, guard.kind, dump, path)
                 .map(|h| fresh((h.bytes, h.nonzero_bytes))),
         }
     }

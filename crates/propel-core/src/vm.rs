@@ -47,28 +47,42 @@ pub enum Ready {
     Log(regex::Regex),
 }
 
-/// Told the pid of a VM's process (Firecracker, `runsc`) as soon as it exists, long before the VM is
-/// ready: what its memory takes can be read from then on.
-#[derive(Clone, Default)]
-pub struct Started(Option<Arc<dyn Fn(u32) + Send + Sync>>);
+/// Told something as it happens; the default tells nobody.
+pub struct Hook<T>(Option<Arc<dyn Fn(T) + Send + Sync>>);
 
-impl Started {
-    pub fn new(told: impl Fn(u32) + Send + Sync + 'static) -> Started {
-        Started(Some(Arc::new(told)))
+impl<T> Hook<T> {
+    pub fn new(told: impl Fn(T) + Send + Sync + 'static) -> Hook<T> {
+        Hook(Some(Arc::new(told)))
     }
 
-    pub fn tell(&self, pid: u32) {
+    pub fn tell(&self, what: T) {
         if let Some(told) = &self.0 {
-            told(pid);
+            told(what);
         }
     }
 }
 
-impl std::fmt::Debug for Started {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Started({})", self.0.is_some())
+impl<T> Default for Hook<T> {
+    fn default() -> Self {
+        Hook(None)
     }
 }
+
+impl<T> Clone for Hook<T> {
+    fn clone(&self) -> Self {
+        Hook(self.0.clone())
+    }
+}
+
+impl<T> std::fmt::Debug for Hook<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Hook({})", self.0.is_some())
+    }
+}
+
+/// Told the pid of a VM's process (Firecracker, `runsc`) as soon as it exists, long before the VM is
+/// ready: what its memory takes can be read from then on.
+pub type Started = Hook<u32>;
 
 /// What to boot.
 #[derive(Debug, Clone)]

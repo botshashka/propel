@@ -191,6 +191,7 @@ pub fn admit_over(
 #[derive(Debug)]
 pub struct Placeholder {
     dir: PathBuf,
+    res: Reservation,
     _lock: crate::fsx::FileLock,
 }
 
@@ -210,17 +211,13 @@ impl Placeholder {
     /// admit against room that is still held.
     pub fn filler(&self, run_dir: &Path) -> impl Fn(Option<Reservation>) + Send + Sync + 'static {
         let (run, path) = (run_dir.to_path_buf(), self.dir.join(RESERVED));
-        let whole = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Reservation>(&b).ok());
+        let whole = self.res;
         move |vm| {
             let _l = match vm {
                 Some(_) => None,
                 None => hot_lock(&run).ok(),
             };
-            if let Some(res) = vm.or(whole) {
-                let _ = crate::fsx::write_json(&path, &res, 0o644);
-            }
+            let _ = crate::fsx::write_json(&path, &vm.unwrap_or(whole), 0o644);
         }
     }
 }
@@ -275,7 +272,11 @@ fn placeholder(root: &Path, res: Reservation) -> Result<Placeholder> {
             return Err(e);
         }
     };
-    let p = Placeholder { dir, _lock: lock };
+    let p = Placeholder {
+        dir,
+        res,
+        _lock: lock,
+    };
     crate::fsx::write_json(&p.dir.join(RESERVED), &res, 0o644)?;
     Ok(p)
 }

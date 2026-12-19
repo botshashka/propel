@@ -415,6 +415,21 @@ fn a_build_is_not_refused_its_hot_tier_by_another_ones_vm() {
     assert!(both > 0, "no second build was ever admitted");
 }
 
+/// A VM that is ending is counted twice, its RAM not back and its room promised whole: another
+/// build's hot tier may be refused just then, so a finished build asks again for a moment even
+/// when it may not wait ([`crate::daemon::gate`]).
+#[test]
+fn a_build_is_refused_its_hot_tier_at_most_while_another_ones_vm_ends() {
+    let mut refused = 0;
+    for os in (300..1500).step_by(100) {
+        let mut m = Model::new(6 * GIB, os * MIB, 0, MemoryBacking::Hugetlb2m, GIB);
+        m.build(false).unwrap();
+        refused += u32::from(m.builds_ending_at_once(true).unwrap() == Some(true));
+        m.teardown();
+    }
+    assert!(refused > 0, "never counted twice");
+}
+
 /// A hibernate needs no RAM of its own: what is staged on disk is only written out.
 #[test]
 fn a_hibernate_fits_wherever_its_instance_runs() {

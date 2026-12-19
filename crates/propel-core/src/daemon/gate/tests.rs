@@ -440,12 +440,34 @@ fn a_blocked_head_asks_again_without_a_release() {
     head.join().unwrap().unwrap();
 }
 
-/// A build's hot tier goes ahead of a blocked head: the build holds room that one may wait for. Its
-/// wait outlasts a deadline that has passed, since its boot is done.
+/// A build asking for its hot tier of one unit of `u` until `deadline`, on a thread: how that went,
+/// and what it was told while it waited.
+fn makes_hot(
+    g: &Arc<Gate>,
+    u: &Arc<Units>,
+    deadline: Option<Instant>,
+) -> std::thread::JoinHandle<(Result<()>, Vec<String>)> {
+    use crate::build::Admission;
+    let (gate, u) = (g.clone(), u.clone());
+    std::thread::spawn(move || {
+        let d = tempfile::tempdir().unwrap();
+        let mut told = Vec::new();
+        let r = BuildAdmission { gate, deadline }.hot(
+            &mut || {
+                u.take()?;
+                HotFile::create(&crate::manifest::HotKind::Tmpfs, &d.path().join("hot"), 0)
+            },
+            &mut |l| told.push(l),
+        );
+        (r.map(drop), told)
+    })
+}
+
+/// A build's hot tier waits for nobody in the queue: the build holds room a blocked head may wait
+/// for. Its wait outlasts a deadline that has passed, since its boot is done; others hold back
+/// meanwhile.
 #[test]
 fn a_builds_hot_tier_goes_ahead_of_the_queue() {
-    use crate::build::Admission;
-    let d = tempfile::tempdir().unwrap();
     let g = Gate::new();
     let (head_units, hot_units) = (Units::new(0), Units::new(0));
     let head = {
@@ -453,33 +475,78 @@ fn a_builds_hot_tier_goes_ahead_of_the_queue() {
         std::thread::spawn(move || g.turn(deadline(30_000), false).unwrap().admit(|| u.take()))
     };
     until(|| g.lock().blocked == 1);
-    let hot = |deadline| {
-        let (g, u, path) = (g.clone(), hot_units.clone(), d.path().join("hot"));
-        std::thread::spawn(move || {
-            let mut told = Vec::new();
-            let r = BuildAdmission { gate: g, deadline }.hot(
-                &mut || {
-                    u.take()?;
-                    HotFile::create(&crate::manifest::HotKind::Tmpfs, &path, 0)
-                },
-                &mut |l| told.push(l),
-            );
-            (r.map(drop), told)
-        })
-    };
-    let waits = hot(Some(Instant::now()));
+    let hot = makes_hot(&g, &hot_units, Some(Instant::now()));
     until(|| g.lock().blocked == 2);
+    assert_eq!(g.waiters(), 2);
+    // Room for the head is the build's first.
+    let tries = head_units.tries();
+    head_units.give(&g);
+    until(|| hot_units.tries() >= 2);
+    assert_eq!(head_units.tries(), tries);
+    // A reset brings its own room.
+    g.turn(deadline(5_000), true).unwrap().admit(|| Ok(())).unwrap();
     hot_units.give(&g);
-    let (r, told) = waits.join().unwrap();
+    let (r, told) = hot.join().unwrap();
     r.unwrap();
     assert_eq!(told, ["waiting for room: needs 1024 pages, 300 pages available"]);
-    assert_eq!(g.lock().blocked, 1, "the head waits on");
-    // One that may not wait asks once, also with others blocked.
-    let (r, told) = hot(None).join().unwrap();
-    assert_eq!(r.unwrap_err(), short());
-    assert!(told.is_empty());
-    head_units.give(&g);
     head.join().unwrap().unwrap();
+    assert_eq!((g.waiters(), g.lock().blocked), (0, 0));
+}
+
+/// An admission that takes long (it waits for a disk tier) delays no finished build.
+#[test]
+fn a_builds_hot_tier_needs_no_turn() {
+    let g = Gate::new();
+    let held = g.turn(None, false).unwrap();
+    let (r, told) = makes_hot(&g, &Units::new(1), None).join().unwrap();
+    r.unwrap();
+    assert!(told.is_empty());
+    drop(held);
+}
+
+/// Two finished builds wait at once: room that only the first one's smaller file fits goes to it,
+/// whatever the second waits for, and so does the room a blocked priority turn stands before.
+#[test]
+fn finished_builds_never_wait_for_each_other() {
+    let g = Gate::new();
+    let (a_units, b_units, other) = (Units::new(0), Units::new(0), Units::new(0));
+    let a = makes_hot(&g, &a_units, deadline(30_000));
+    until(|| g.lock().blocked == 1);
+    let b = makes_hot(&g, &b_units, deadline(30_000));
+    until(|| g.lock().blocked == 2);
+    let retry = {
+        let (g, u) = (g.clone(), other.clone());
+        std::thread::spawn(move || g.turn(deadline(30_000), true).unwrap().admit(|| u.take()))
+    };
+    until(|| g.lock().blocked == 3);
+    a_units.give(&g);
+    a.join().unwrap().0.unwrap();
+    assert_eq!(g.lock().blocked, 2);
+    b_units.give(&g);
+    b.join().unwrap().0.unwrap();
+    other.give(&g);
+    retry.join().unwrap().unwrap();
+}
+
+/// One that may not wait still asks for a moment: RAM of a VM that just ended is on its way.
+#[test]
+fn a_finished_build_that_may_not_wait_settles() {
+    let g = Gate::new();
+    let u = Units::new(0);
+    let t = Instant::now();
+    let hot = makes_hot(&g, &u, None);
+    until(|| g.lock().blocked == 1);
+    u.n.fetch_add(1, Ordering::SeqCst);
+    hot.join().unwrap().0.unwrap();
+    let (r, _) = makes_hot(&g, &u, None).join().unwrap();
+    assert_eq!(r.unwrap_err(), short());
+    assert!(t.elapsed() < HOT_SETTLE * 3);
+    assert_eq!((g.waiters(), g.lock().blocked), (0, 0));
+    // A shutdown ends it.
+    let hot = makes_hot(&g, &u, deadline(30_000));
+    until(|| g.lock().blocked == 1);
+    g.close();
+    assert!(hot.join().unwrap().0.is_err());
 }
 
 /// Builds and spawns share one queue: a build queued behind a blocked spawn says what that one

@@ -104,7 +104,6 @@ impl Fx {
             &HotKind::Tmpfs,
             hot::Dump::Ram(&shm.join("mem")),
             &self.store.shm_hot(&m.id),
-            None,
         )
         .unwrap();
         std::fs::remove_dir(&shm).unwrap();

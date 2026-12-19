@@ -2520,7 +2520,7 @@ fn a_booted_build_waits_for_its_hot_tiers_room() {
     assert_eq!(fx.pool.held.load(std::sync::atomic::Ordering::SeqCst), 0);
 
     let (fx, recipe) = hugetlb_fx();
-    fx.pool.refuse_hot.set(1);
+    fx.pool.refuse_hot.set(u32::MAX);
     *fx.admission.borrow_mut() = Some(BuildAdmission {
         gate: Gate::new(),
         deadline: deadline(0),
